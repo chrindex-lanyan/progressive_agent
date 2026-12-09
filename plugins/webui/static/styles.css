@@ -4179,3 +4179,72 @@ details[open]>summary{margin-bottom:8px}
   line-height:1.4;
   color:var(--text);
 }
+
+/* Workspace branch expand/collapse toggle */
+.workbench-project-row button.workbench-project-toggle{
+  flex:1 1 auto;
+  min-width:0;
+  min-height:0;
+  display:flex;
+  align-items:flex-start;
+  gap:6px;
+  padding:3px 6px 3px 2px;
+  border:0;
+  border-radius:var(--radius-sm);
+  text-align:start;
+  font:inherit;
+  color:inherit;
+  cursor:pointer;
+}
+.workbench-project-heading-body{
+  display:flex;
+  flex-direction:column;
+  flex:1 1 auto;
+  min-width:0;
+}
+.workbench-project-toggle .workbench-project-path{
+  display:block;
+}
+.workbench-project-chevron{
+  flex:none;
+  width:12px;
+  height:18px;
+  margin-top:1px;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+}
+.workbench-project-chevron::before{
+  content:'';
+  width:0;
+  height:0;
+  border-style:solid;
+  border-width:4px 0 4px 5.5px;
+  border-color:transparent transparent transparent var(--muted);
+  transition:transform var(--duration,140ms) var(--ease,ease),border-color var(--duration,140ms) var(--ease,ease);
+}
+.workbench-project-toggle[aria-expanded="true"] .workbench-project-chevron::before{
+  transform:rotate(90deg);
+}
+.workbench-project-toggle:hover .workbench-project-chevron::before{
+  border-left-color:var(--text-strong);
+}
+.workbench-project-current > .workbench-project-row .workbench-project-chevron::before{
+  border-left-color:var(--blue);
+}
+.workbench-project-current > .workbench-project-row button.workbench-project-toggle:hover:not(:disabled){
+  background:transparent;
+}
+:root[data-style="material-design"] .workbench-project-row button.workbench-project-toggle{
+  min-height:0;
+  padding:3px 6px 3px 2px;
+  border-radius:8px;
+}
+:root[data-style="material-design"] .workbench-project-current > .workbench-project-row button.workbench-project-toggle:hover:not(:disabled){
+  background:transparent;
+}
+@media (prefers-reduced-motion: reduce){
+  .workbench-project-chevron::before{
+    transition:none;
+  }
+}

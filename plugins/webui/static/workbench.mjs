@@ -402,10 +402,25 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     currentSuffix.textContent=isArchivedWorkspace(selected)?' · 已归档':' · 活动';
     currentLabel.dataset.workspaceId=selected.id;currentLabel.hidden=false;
   }
+  function setCollapsed(branch,collapsed){
+    const next=!!collapsed;
+    if(branch.collapsed===next)return;
+    branch.collapsed=next;
+    branch.panel.hidden=next;
+    branch.li.classList.toggle('is-collapsed',next);
+    branch.toggle.setAttribute('aria-expanded',String(!next));
+    if(next&&menuState?.branch===branch)closeSessionMenu();
+    mark(branch);
+    tooltip.position();
+  }
   function mark(branch){
-    const {item,add,manage,name,path,runningSessions}=branch;
+    const {item,toggle,panel,add,manage,name,path,runningSessions}=branch;
     name.set(item.name,runningSessions.size>0);path.textContent=item.path;path.title=item.path;
     branch.li.classList.toggle('workbench-project-current',item.id===selected?.id);
+    branch.li.classList.toggle('is-collapsed',branch.collapsed);
+    panel.hidden=branch.collapsed;
+    toggle.setAttribute('aria-expanded',String(!branch.collapsed));
+    toggle.setAttribute('aria-label',(branch.collapsed?'展开':'收起')+' '+item.name+' 会话');
     branch.status.textContent=labels[item.status]??'';
     add.disabled=selecting;manage.disabled=selecting;
     add.setAttribute('aria-label','在 '+item.name+' 新建会话');manage.setAttribute('aria-label','管理 '+item.name);
@@ -448,7 +463,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     filter.textContent=branch.lifecycle==='archived'?'返回活动会话':'已归档会话';
     filter.hidden=!branch.loaded&&!branch.error;
     mark(branch);
-    if(focused)branch.sessionButtons.get(focused)?.open.focus();
+    if(focused&&!branch.collapsed)branch.sessionButtons.get(focused)?.open.focus();
     tooltip.position();
   }
   function load(branch,{more=false,force=false,opened=null}={}){
@@ -543,20 +558,25 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
   function branchFor(item){
     const li=doc.createElement('li');li.dataset.workspaceId=item.id;li.dataset.workspacePath=item.path;
     const head=doc.createElement('div');head.className='workbench-project-row';
-    const heading=doc.createElement('div');heading.className='workbench-project-heading';
-    const name=nameLabel('workbench-project-name'),path=doc.createElement('div'),status=doc.createElement('span');
+    const toggle=button('');toggle.className='workbench-project-heading workbench-project-toggle';
+    toggle.dataset.workspaceToggle='';toggle.setAttribute('aria-expanded','true');
+    const chevron=doc.createElement('span');chevron.className='workbench-project-chevron';chevron.setAttribute('aria-hidden','true');
+    const headingBody=doc.createElement('span');headingBody.className='workbench-project-heading-body';
+    const name=nameLabel('workbench-project-name',toggle),path=doc.createElement('span'),status=doc.createElement('span');
     path.className='workbench-project-path';status.className='workbench-project-status';
-    heading.append(name.node,path);
+    headingBody.append(name.node,path);toggle.append(chevron,headingBody);
     const add=button('＋'),manage=button('⋯');add.dataset.workspaceNewSession='';manage.dataset.workspaceManage='';
     const tools=doc.createElement('div');tools.className='workbench-project-actions';tools.append(add,manage);
     manage.setAttribute('aria-haspopup','dialog');manage.setAttribute('aria-controls','workbench-management-dialog');
     const panel=doc.createElement('div');panel.dataset.workspaceSessions='';
+    const panelId='workbench-sessions-'+item.id;panel.id=panelId;toggle.setAttribute('aria-controls',panelId);
     const items=doc.createElement('ul'),notice=doc.createElement('p');notice.className='workbench-branch-note';notice.setAttribute('role','status');
     const actions=doc.createElement('div');actions.className='workbench-branch-actions';
     const more=button('加载更多'),retry=button('重试'),filter=button('已归档会话');more.hidden=retry.hidden=filter.hidden=true;
-    actions.append(retry,more,filter);panel.append(items,notice,actions);head.append(heading,status,tools);li.append(head,panel);
-    const branch={item,li,add,manage,name,path,status,items,notice,more,retry,filter,pass:0,ready:false,loading:false,inFlight:false,loaded:false,error:null,
+    actions.append(retry,more,filter);panel.append(items,notice,actions);head.append(toggle,status,tools);li.append(head,panel);
+    const branch={item,li,toggle,panel,add,manage,name,path,status,items,notice,more,retry,filter,pass:0,ready:false,loading:false,inFlight:false,loaded:false,error:null,collapsed:false,
       lifecycle:'active',cursor:null,opened:null,sessions:new Map(),activeSessions:[],sessionButtons:new Map(),runningSessions:new Set()};
+    toggle.onclick=()=>setCollapsed(branch,!branch.collapsed);
     add.onclick=()=>void run(()=>open(item.id),null,{create:true});
     manage.onclick=()=>{manageTrigger=doc.activeElement??null;void manageWorkspace(item.id);};
     more.onclick=()=>void load(branch,{more:true});retry.onclick=()=>void load(branch,{force:true});
@@ -607,9 +627,12 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
   }
   function setCurrent(row){
     // Preserve branch results (including archivals) received during the open.
+    const switched=selected?.id!==row.id;
     selected=row;
     rows=rows.some(item=>item.id===row.id)?rows.map(item=>item.id===row.id?row:item):[...rows,row];
-    renderList();bindCurrentBranch();
+    renderList();
+    if(switched){const branch=branches.get(row.id);if(branch)setCollapsed(branch,false);}
+    bindCurrentBranch();
   }
   function reset(){
     scopeGeneration++;browseGeneration++;selecting=false;browsing=false;selected=null;sessionId=null;rows=[];filterQuery='';
@@ -691,6 +714,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
       const branch=branches.get(row.id);
       if(branch){
         branch.opened=row;noteReady(branch,row);
+        if(created||session)setCollapsed(branch,false);
         if(created){
           if(branch.lifecycle!=='active')branch.sessions.clear();
           branch.lifecycle='active';branch.loaded=false;branch.cursor=null;branch.sessions.set(created.id,created);

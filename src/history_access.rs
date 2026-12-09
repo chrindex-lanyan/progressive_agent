@@ -52,9 +52,6 @@ const MAX_GRANTS_PER_CLIENT: usize = 32;
 pub(crate) const MAX_SOURCES_PER_CONSUMER: usize = 32;
 const HISTORY_LIMIT: usize = 128;
 
-mod global_kb;
-pub(crate) use global_kb::{GlobalKbSource, MODEL_KB_TARGET};
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ReadTarget {
@@ -121,7 +118,6 @@ pub(crate) enum SourcePermission {
     Root(RootSource),
     RootDocument(RootDocumentSource),
     RootImage(RootImageSource),
-    GlobalKb(GlobalKbSource),
     RemoteSsh(RemoteSshPermission),
 }
 impl SourcePermission {
@@ -190,11 +186,7 @@ impl SourcePermission {
             Self::Session(s) => Some(s.source_workspace_id.unwrap_or(current)),
             Self::WorkspaceText(s) => Some(s.workspace_id),
             Self::ManagedText(s) => Some(s.source_workspace),
-            Self::Root(_)
-            | Self::RootDocument(_)
-            | Self::RootImage(_)
-            | Self::GlobalKb(_)
-            | Self::RemoteSsh(_) => None,
+            Self::Root(_) | Self::RootDocument(_) | Self::RootImage(_) | Self::RemoteSsh(_) => None,
         }
     }
     pub(crate) fn rebase(&self, origin: Uuid, consumer_workspace: Uuid) -> Self {
@@ -216,7 +208,6 @@ impl SourcePermission {
             | Self::Root(_)
             | Self::RootDocument(_)
             | Self::RootImage(_)
-            | Self::GlobalKb(_)
             | Self::RemoteSsh(_) => self.clone(),
         }
     }
@@ -229,11 +220,7 @@ impl SourcePermission {
             Self::WorkspaceText(s) => Some(s.workspace_text_session_id),
             // The foreign worker owns that session. It is never a local history lookup.
             Self::ManagedText(_) => None,
-            Self::Root(_)
-            | Self::RootDocument(_)
-            | Self::RootImage(_)
-            | Self::GlobalKb(_)
-            | Self::RemoteSsh(_) => None,
+            Self::Root(_) | Self::RootDocument(_) | Self::RootImage(_) | Self::RemoteSsh(_) => None,
         }
     }
     pub(crate) fn valid_for(&self, workspace: Uuid, consumer: Uuid) -> bool {
@@ -267,7 +254,6 @@ impl SourcePermission {
                         .owner_session_id
                         .is_none_or(|owner| owner == consumer)
             }
-            Self::GlobalKb(source) => !workspace.is_nil() && !source.global_scope_id.is_nil(),
             Self::RemoteSsh(source) => !consumer.is_nil() && source.ssh.valid_for(workspace),
         }
     }
@@ -278,10 +264,6 @@ impl SourcePermission {
 
     pub(crate) fn is_workspace_text(&self) -> bool {
         matches!(self, Self::WorkspaceText(_))
-    }
-
-    pub(crate) fn is_global_kb(&self) -> bool {
-        matches!(self, Self::GlobalKb(_))
     }
 }
 
@@ -371,7 +353,6 @@ struct State {
     managed: BTreeMap<Uuid, managed_text::ManagedGrant>,
     context: BTreeMap<Uuid, shared_context::Grant>,
     grants: Vec<HistoryGrant>,
-    model_kb: global_kb::ModelKbState,
     remote_ssh: crate::remote_ssh::Registry,
     cross_operations: BTreeMap<Uuid, BTreeMap<Uuid, cross_workspace::IssuedGrant>>,
     changes: BTreeMap<Uuid, Changes>,
@@ -1683,15 +1664,6 @@ impl HistoryAccess {
                         source: source.clone(),
                     });
                 }
-                SourcePermission::GlobalKb(source) => {
-                    // Global KB is shared read-only content, not another
-                    // workspace. Use the verified scope ID as the implicit
-                    // read authority identifier in source-aligned audits.
-                    grants.push(AccessGrant {
-                        grant_id: source.global_scope_id,
-                        source: SourcePermission::GlobalKb(source.clone()),
-                    });
-                }
             }
         }
         if !roots.is_empty() {
@@ -1866,7 +1838,6 @@ impl HistoryAccess {
                 .retain(|g| g.lifetime.is_some() || g.created_by != creator);
             state.changes.remove(&creator);
             state.cross_operations.remove(&creator);
-            state.model_kb.clear_client(creator);
             state.remote_ssh.grants.retain(|g| g.created_by != creator);
             state.remote_ssh.history.remove(&creator);
             state.remote_ssh.truncated.remove(&creator);
@@ -1886,7 +1857,6 @@ impl HistoryAccess {
             state.grants.clear();
             state.changes.clear();
             state.cross_operations.clear();
-            state.model_kb.clear();
             state.remote_ssh = crate::remote_ssh::Registry::default();
             if let Some(roots) = self.roots.get() {
                 roots.clear();
@@ -2060,13 +2030,9 @@ impl LifecycleFence {
         for grant in &removed_ssh {
             state.remote_ssh.record(grant, "revoked");
         }
-        let global_removed = state.model_kb.clear_session(self.session);
         drop(state);
         for grant in &removed_ssh {
             self.access.notify_remote_ssh(grant);
-        }
-        for grant in &global_removed {
-            self.access.notify_model_global_kb(grant);
         }
         for grant in &removed {
             self.access.notify(grant);
@@ -2092,9 +2058,6 @@ impl Drop for LifecycleFence {
 
 pub(crate) const AUDIT_ACTION: &str = "session_history_read";
 
-#[cfg(test)]
-#[path = "../tests/unit/history_access_global_kb.rs"]
-mod global_kb_tests;
 #[cfg(test)]
 #[path = "../tests/unit/history_access.rs"]
 mod tests;

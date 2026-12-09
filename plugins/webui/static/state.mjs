@@ -20,19 +20,6 @@ export function teamSupported(state) {
   return !!state?.authenticated && TEAM_CAPABILITIES.every(cap => state.capabilities?.has(cap));
 }
 
-export const KB_CAPABILITIES = Object.freeze([
-  'kb.observe', 'kb.categories', 'kb.tags', 'kb.items', 'kb.evidence',
-  'kb.relations', 'kb.revisions', 'kb.search', 'grant.manage',
-]);
-export const KB_MERGE = 'kb.merge';
-export function hostKbOnly(state) {
-  return !!state?.workbench && !state.workspaceId && hasHostCapability(state, 'kb.global');
-}
-export function kbSupported(state) {
-  if (state?.workbench && !state.workspaceId) return hostKbOnly(state);
-  return !!state?.authenticated && KB_CAPABILITIES.every(cap => state.capabilities?.has(cap));
-}
-
 export function hasHostCapability(state, method) {
   return !!state?.authenticated && state?.workbench === true
     && state?.hostCapabilities?.has?.('workbench.' + method) === true;

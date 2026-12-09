@@ -13,7 +13,6 @@ const COMPLETION_STATUSES = ['completed', 'failed', 'stopped', 'orphaned'];
 const MEMBER_ACTIVITY_STATES = ['idle', 'busy', 'stopped'];
 const ASSIGNMENT_MODES = ['auto', 'manual'];
 export const TEAM_MEMBER_TOOLS_CAPABILITY = 'team.member.tools';
-export const TEAM_MEMBER_KB_PROPOSAL_CAPABILITY = 'team.member.kb_proposal';
 export const TEAM_TASK_REDISPATCH_CAPABILITY = 'team.task.redispatch';
 export const TEAM_MESSAGE_WAKE_CAPABILITY = 'team.message.wake';
 export const TEAM_COMPLETION_WAKE_CAPABILITY = 'team.completion.wake';
@@ -44,13 +43,6 @@ function teamCapabilityStatus(state, data, capability, field) {
   return enabled ? 'ready' : 'legacy';
 }
 
-export function teamMemberKbProposalStatus(state, data) {
-  return teamCapabilityStatus(state, data, TEAM_MEMBER_KB_PROPOSAL_CAPABILITY, 'kb_proposal');
-}
-export function teamMemberKbProposalEnabled(state, data) {
-  return teamToolsEnabled(state, data) && teamMemberKbProposalStatus(state, data) === 'ready';
-}
-
 export function taskRedispatchSupported(state) {
   return state?.capabilities?.has?.(TEAM_TASK_REDISPATCH_CAPABILITY) === true;
 }
@@ -79,7 +71,6 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     + ':' + (state.capabilities?.has?.(TEAM_COMPLETION_WAKE_CAPABILITY) ? '1' : '0')
     + ':' + (state.capabilities?.has?.(TEAM_TASK_INVOKE_CAPABILITY) ? '1' : '0')
     + ':' + (state.capabilities?.has?.(TEAM_MANUAL_COMPLETION_WAKE_CAPABILITY) ? '1' : '0')
-     + ':' + (state.capabilities?.has?.(TEAM_MEMBER_KB_PROPOSAL_CAPABILITY) ? '1' : '0')
     + ':' + (modeSupported() ? '1' : '0')
     + ':' + (teamSupported(state) ? '1' : '0')
     + ':' + (state.capabilities?.has(TEAM_MEMBER_OBSERVE) ? '1' : '0');
@@ -144,10 +135,9 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
   function assignmentUiAvailable() { return completionReadReady(); }
 
   function toolsEnabled() { return teamToolsEnabled(state, data); }
-  function kbProposalEnabled() { return teamMemberKbProposalEnabled(state, data); }
   function memberToolsLabel(enabled = toolsEnabled()) {
     if (!enabled) return '无工具';
-    return kbProposalEnabled() ? 'KB 检索 + 待审核提案' : '只读工具';
+    return '只读工具';
   }
   function safeCounter(value) { return Number.isSafeInteger(value) && value >= 0 ? value : null; }
   function counterSummary(run) {
@@ -626,20 +616,17 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     const caps = data?.capabilities;
     if (!caps) { setText('settings-team-capabilities', '—'); return; }
     const toolLoop = toolsEnabled();
-    const proposalStatus = teamMemberKbProposalStatus(state, data);
     const completionWakeStatus = teamCompletionWakeStatus(state, data);
     const systemCompletionWake = state.capabilities?.has?.(TEAM_COMPLETION_WAKE_CAPABILITY) === true;
     const enabled = [];
     if (caps.single_turn) enabled.push('单轮');
     if (caps.tools && toolLoop) enabled.push('工具');
-    if (proposalStatus === 'ready' && toolLoop) enabled.push('资料提案');
     if (caps.auto_dispatch) enabled.push('自动派发');
     if (caps.await) enabled.push('等待');
     if (caps.auto_wake) enabled.push('自动唤醒');
     if (completionWakeStatus === 'ready') enabled.push('完成通知唤醒');
     const warns = [];
     if (caps.tools === true && !toolLoop) warns.push('工具能力门未就绪');
-    if (proposalStatus === 'mismatch') warns.push('资料提案状态不一致');
     if (completionWakeStatus === 'mismatch') warns.push(`完成唤醒不一致(${capabilityFact(systemCompletionWake)}/${capabilityFact(caps.completion_wake)})`);
     setText('settings-team-capabilities',
       (enabled.length ? '已启用：' + enabled.join(' · ') : '无已启用能力')

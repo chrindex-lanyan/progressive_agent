@@ -437,9 +437,6 @@ impl RuntimeService {
         // `user_stopped` so a wake claimed at this exact boundary is audited as a
         // stop rather than a generic cancellation.
         self.cancel_unsettled_wakes(session, "user_stopped").await?;
-        // Destructive side effects run only once the stop is durable: a rejected
-        // control write must not cancel background jobs or KB organization work.
-        self.cancel_kb_organizations(Some(session));
         // Answer/cancel only needs the stopped control snapshot, not the
         // potentially 30-second background-job drain below.
         drop(_question_guard);

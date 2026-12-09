@@ -211,7 +211,7 @@ export function toHarnessSettings(draft) {
     if (Object.hasOwn(runtime.reminders ?? {}, field)) runtimePayload[field] = toggle ? runtime.reminders[field] : Number(runtime.reminders[field]);
   }
   // Preserve supported settings without round-tripping unrelated host fields.
-  for (const field of ['kb_wrapup_reminder', 'tool_failure_help_threshold', 'max_team_members', 'context_policy', 'cumulative']) {
+  for (const field of ['tool_failure_help_threshold', 'max_team_members', 'context_policy', 'cumulative']) {
     if (Object.hasOwn(originalRuntime, field)) runtimePayload[field] = clone(originalRuntime[field]);
   }
   delete runtimePayload.compaction.l2_enabled_supported;

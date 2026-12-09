@@ -49,7 +49,6 @@ pub struct Core {
     team_coordinator: OnceLock<Arc<TeamCoordinator>>,
     process_epoch: String,
     runtime: OnceLock<Arc<RuntimeService>>,
-    kb: OnceLock<Arc<crate::kb::KbService>>,
     exports: OnceLock<Arc<crate::exports::ExportService>>,
     /// Durable harness overlay plus the exact ToolSettings used to build the
     /// live ToolHost. save/reset are serialized by §harness_write§.
@@ -504,7 +503,6 @@ impl Core {
             team_coordinator: OnceLock::new(),
             process_epoch: Uuid::new_v4().to_string(),
             runtime: OnceLock::new(),
-            kb: OnceLock::new(),
             exports: OnceLock::new(),
             harness: OnceLock::new(),
             ingress: OnceLock::new(),
@@ -731,56 +729,6 @@ impl Core {
         }))
     }
 
-    /// Wires the workspace-scoped and global KB services. Their state lives in
-    /// Core SQLite; global grants stay in memory only.
-    pub fn configure_kb(
-        &self,
-        workspace_dir: std::path::PathBuf,
-        limits: crate::kb::KbLimits,
-        protected_roots: Vec<std::path::PathBuf>,
-    ) -> Result<(), RpcError> {
-        self.configure_kb_with_host(workspace_dir, limits, protected_roots, None)
-    }
-
-    pub fn configure_kb_with_host(
-        &self,
-        workspace_dir: std::path::PathBuf,
-        limits: crate::kb::KbLimits,
-        protected_roots: Vec<std::path::PathBuf>,
-        host: Option<Storage>,
-    ) -> Result<(), RpcError> {
-        let kb = crate::kb::KbService::with_host_global(
-            self.storage.clone(),
-            workspace_dir,
-            limits,
-            protected_roots,
-            host,
-        )?;
-        let kb = Arc::new(kb);
-        self.kb
-            .set(kb.clone())
-            .map_err(|_| RpcError::new(wire::CONFLICT, "kb is already configured"))?;
-        if let Some(exports) = self.exports.get() {
-            kb.install_exports(exports.clone())?;
-        }
-        // The two startup paths may run in either order. Publishing Core's KB
-        // first and then re-checking the runtime slot closes both interleavings.
-        if let Some(runtime) = self.runtime.get() {
-            self.install_kb_into(runtime);
-        }
-        Ok(())
-    }
-
-    /// Installs Core's KB service into an already constructed runtime. Both
-    /// configure_runtime paths call this before and after publishing the
-    /// runtime slot, so KB-before-runtime and runtime-before-KB both converge.
-    fn install_kb_into(&self, runtime: &RuntimeService) {
-        runtime.install_history_access(self.history_access.clone());
-        if let Some(kb) = self.kb.get() {
-            runtime.install_kb(kb.clone());
-        }
-    }
-
     fn install_jobs_into(&self, runtime: &Arc<RuntimeService>, tools: Arc<ToolHost>) {
         if runtime.jobs().is_some() {
             return;
@@ -853,7 +801,7 @@ impl Core {
             self.events.clone(),
         );
         self.install_jobs_into(&runtime, tools.clone());
-        self.install_kb_into(&runtime);
+        runtime.install_history_access(self.history_access.clone());
         runtime.install_team_member_runs(self.team_runs.clone());
         runtime.recover().await?;
         if let Some(sup) = self.plugin_supervisor.get() {
@@ -863,9 +811,6 @@ impl Core {
             .set(runtime)
             .map_err(|_| RpcError::new(wire::CONFLICT, "runtime is already configured"))?;
         self.history_access.install_roots(tools);
-        if let Some(runtime) = self.runtime.get() {
-            self.install_kb_into(runtime);
-        }
         Ok(())
     }
     pub async fn configure_catalog_runtime(
@@ -936,16 +881,13 @@ impl Core {
             self.events.clone(),
         );
         self.install_jobs_into(&runtime, tools.clone());
-        self.install_kb_into(&runtime);
+        runtime.install_history_access(self.history_access.clone());
         runtime.install_team_member_runs(self.team_runs.clone());
         runtime.recover().await?;
         self.runtime
             .set(runtime)
             .map_err(|_| RpcError::new(wire::CONFLICT, "runtime is already configured"))?;
         self.history_access.install_roots(tools);
-        if let Some(runtime) = self.runtime.get() {
-            self.install_kb_into(runtime);
-        }
         Ok(())
     }
 
@@ -983,9 +925,6 @@ impl Core {
         self.exports
             .set(service.clone())
             .map_err(|_| RpcError::new(wire::CONFLICT, "exports are already configured"))?;
-        if let Some(kb) = self.kb.get() {
-            kb.install_exports(service)?;
-        }
         Ok(())
     }
     /// Startup wiring for the durable harness overlay. Called before the
@@ -1427,17 +1366,6 @@ impl Core {
                 .is_some_and(|store| store.schema_version() >= 12)
     }
 
-    /// The pending-proposal member tool has its own capability and schema
-    /// gate. It never raises the base member_tools_ready schema floor, so v15
-    /// keeps the five-tool read surface.
-    pub fn member_kb_proposal_ready(&self) -> bool {
-        self.member_tools_ready()
-            && self
-                .runtime
-                .get()
-                .is_some_and(|runtime| runtime.member_kb_proposal_available())
-    }
-
     /// Task-linked manual invocation has its own opt-in contract. It needs the
     /// active runtime and recovered v14 storage, but not member tools unless
     /// the selected task itself requests the tool loop.
@@ -1547,9 +1475,6 @@ impl Core {
                 .clients
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            if let Some(kb) = self.kb.get() {
-                kb.grants().clear();
-            }
             self.history_access.clear();
         }
         if let Some(exports) = self.exports.get() {
@@ -1826,9 +1751,6 @@ impl Core {
         let references = clients.references(instance);
         let released = clients.clear_instance(instance);
         for client_ref in references {
-            if let Some(kb) = self.kb.get() {
-                kb.grants().clear_subject(&client_ref.to_string());
-            }
             self.history_access.clear_client(client_ref);
         }
         released
@@ -2036,9 +1958,6 @@ impl Core {
                     .lock()
                     .map_err(|_| internal())?
                     .close(instance, value.client_ref)?;
-                if let Some(kb) = self.kb.get() {
-                    kb.grants().clear_subject(&value.client_ref.to_string());
-                }
                 self.history_access.clear_client(value.client_ref);
                 Ok(json!({"released":released}))
             }
@@ -2163,17 +2082,6 @@ impl Core {
         self.business_with_subject(method, params, "operator").await
     }
 
-    #[cfg(test)]
-    async fn grant_rpc(
-        &self,
-        method: &str,
-        params: Value,
-        subject: &str,
-    ) -> Result<Value, RpcError> {
-        self.grant_rpc_with_access(method, params, subject, false)
-            .await
-    }
-
     async fn grant_rpc_with_access(
         &self,
         method: &str,
@@ -2188,13 +2096,11 @@ impl Core {
         }
         let method = method.to_owned();
         let subject = subject.to_owned();
-        let kb = self.kb.get().cloned();
         let history = self.history_access.clone();
         let history_ready = self.runtime.get().is_some();
         let storage = self.storage.clone();
         let clients = self.clients.clone();
         let stopping = self.stopping.clone();
-        let notifications = self.client_events.clone();
         // Bind a persistent grant to the ingress generation before it can wait
         // in the blocking pool or for Storage. An archive/restore in between
         // is not fresh operator consent, even if both endpoints are active again.
@@ -2209,233 +2115,377 @@ impl Core {
         };
         tokio::task::spawn_blocking(move || {
             let client = Uuid::parse_str(&subject).ok();
-            if matches!(method.as_str(), "grant.grant" | "grant.revoke") && params.get("lifetime").is_some() {
+            if matches!(method.as_str(), "grant.grant" | "grant.revoke")
+                && params.get("lifetime").is_some()
+            {
                 if !operator || !history_ready {
-                    return Err(RpcError::new(wire::NOT_READY, "session-lifetime grant management requires an operator ingress"));
+                    return Err(RpcError::new(
+                        wire::NOT_READY,
+                        "session-lifetime grant management requires an operator ingress",
+                    ));
                 }
-                let creator = client.ok_or_else(|| RpcError::invalid_params("session history requires an authenticated operator"))?;
+                let creator = client.ok_or_else(|| {
+                    RpcError::invalid_params("session history requires an authenticated operator")
+                })?;
                 let store = storage.lock().map_err(|_| internal())?;
                 let registry = clients.lock().map_err(|_| internal())?;
-                if stopping.load(Ordering::Acquire) { return Err(RpcError::new(wire::NOT_READY, "core is stopping")); }
-                if registry.owner_of(creator).is_none() { return Err(RpcError::new(wire::CLIENT_CLOSED, "client reference is closed")); }
+                if stopping.load(Ordering::Acquire) {
+                    return Err(RpcError::new(wire::NOT_READY, "core is stopping"));
+                }
+                if registry.owner_of(creator).is_none() {
+                    return Err(RpcError::new(
+                        wire::CLIENT_CLOSED,
+                        "client reference is closed",
+                    ));
+                }
                 if method == "grant.revoke" {
                     let request: HistoryRevokeArgs = object(params)?;
-                    if request.lifetime.as_deref() != Some("session") { return Err(RpcError::invalid_params("invalid grant lifetime")); }
+                    if request.lifetime.as_deref() != Some("session") {
+                        return Err(RpcError::invalid_params("invalid grant lifetime"));
+                    }
                     let grant = history.revoke_session_grant(&store, creator, request.grant_id)?;
                     return Ok(json!({"revoked":true,"grant":grant,"target":grant.target}));
                 }
                 let request: HistoryGrantArgs = object(params)?;
-                if request.selected.is_some() || request.lifetime.as_deref() != Some("session") || request.target != "session_history"
-                    || request.scopes != ["read"] || request.source_workspace_id.is_some() || request.operation_id.is_some() || request.confirm.is_some()
-                { return Err(RpcError::invalid_params("session lifetime permits only same-workspace session_history read")); }
+                if request.selected.is_some()
+                    || request.lifetime.as_deref() != Some("session")
+                    || request.target != "session_history"
+                    || request.scopes != ["read"]
+                    || request.source_workspace_id.is_some()
+                    || request.operation_id.is_some()
+                    || request.confirm.is_some()
+                {
+                    return Err(RpcError::invalid_params(
+                        "session lifetime permits only same-workspace session_history read",
+                    ));
+                }
                 let workspace = store.get_session(request.consumer_session_id)?.workspace_id;
-                let permission = crate::history_access::SourcePermission::in_workspace(request.source_session_id, crate::history_access::ReadTarget::SessionHistory, workspace, workspace);
+                let permission = crate::history_access::SourcePermission::in_workspace(
+                    request.source_session_id,
+                    crate::history_access::ReadTarget::SessionHistory,
+                    workspace,
+                    workspace,
+                );
                 let generation = session_generation.ok_or_else(internal)?;
-                let grant = history.grant_session_for(&store, creator, workspace, request.consumer_session_id, permission, generation)?;
+                let grant = history.grant_session_for(
+                    &store,
+                    creator,
+                    workspace,
+                    request.consumer_session_id,
+                    permission,
+                    generation,
+                )?;
                 return Ok(json!({"grants":[grant],"target":"session_history"}));
             }
             // Preflight may perform DB I/O; it must precede the short registry
             // guard. A lifecycle fence invalidates this prepared generation.
-            let prepared = if method == "grant.grant" && matches!(params["target"].as_str(), Some("session_history" | "session_artifacts")) {
-                if !history_ready { return Err(RpcError::new(wire::NOT_READY, "runtime is unavailable")); }
+            let prepared = if method == "grant.grant"
+                && matches!(
+                    params["target"].as_str(),
+                    Some("session_history" | "session_artifacts")
+                ) {
+                if !history_ready {
+                    return Err(RpcError::new(wire::NOT_READY, "runtime is unavailable"));
+                }
                 if params.get("selected").is_some_and(Value::is_null) {
                     return Err(RpcError::invalid_params("selected must identify one asset"));
                 }
                 let mut args: HistoryGrantArgs = object(params.clone())?;
-                if !matches!(args.target.as_str(), "session_history" | "session_artifacts") || args.scopes.is_empty()
+                if !matches!(
+                    args.target.as_str(),
+                    "session_history" | "session_artifacts"
+                ) || args.scopes.is_empty()
                     || args.scopes.iter().any(|scope| scope != "read")
-                    || args.consumer_session_id == args.source_session_id {
-                    return Err(RpcError::invalid_params("session history only grants another session's read scope"));
+                    || args.consumer_session_id == args.source_session_id
+                {
+                    return Err(RpcError::invalid_params(
+                        "session history only grants another session's read scope",
+                    ));
                 }
                 if args.source_workspace_id.is_some() {
-                    if args.confirm != Some(true) || args.operation_id.is_none_or(|id| id.is_nil()) {
-                        return Err(RpcError::invalid_params("cross-workspace reads require explicit confirmation and operation_id"));
+                    if args.confirm != Some(true) || args.operation_id.is_none_or(|id| id.is_nil())
+                    {
+                        return Err(RpcError::invalid_params(
+                            "cross-workspace reads require explicit confirmation and operation_id",
+                        ));
                     }
                 } else if args.operation_id.is_some() || args.confirm.is_some() {
-                    return Err(RpcError::invalid_params("cross-workspace confirmation requires source_workspace_id"));
+                    return Err(RpcError::invalid_params(
+                        "cross-workspace confirmation requires source_workspace_id",
+                    ));
                 }
-                let creator = client.ok_or_else(|| RpcError::invalid_params("session history requires an authenticated client"))?;
+                let creator = client.ok_or_else(|| {
+                    RpcError::invalid_params("session history requires an authenticated client")
+                })?;
                 let generation = history.prepare_generation()?;
                 let store = storage.lock().map_err(|_| internal())?;
                 store.require_workspace_active()?;
                 let workspace = store.get_session(args.consumer_session_id)?.workspace_id;
                 let source_workspace = args.source_workspace_id.unwrap_or(workspace);
-                if args.source_workspace_id.is_some_and(|id| id.is_nil() || id == workspace) {
-                    return Err(RpcError::invalid_params("source_workspace_id must name another workspace"));
+                if args
+                    .source_workspace_id
+                    .is_some_and(|id| id.is_nil() || id == workspace)
+                {
+                    return Err(RpcError::invalid_params(
+                        "source_workspace_id must name another workspace",
+                    ));
                 }
                 store.validate_history_grant_source(args.consumer_session_id, workspace)?;
                 store.validate_history_grant_source(args.source_session_id, source_workspace)?;
                 if let Some(item) = &mut args.selected {
                     if args.target != "session_artifacts" || args.source_workspace_id.is_some() {
-                        return Err(RpcError::invalid_params("selected assets require a same-workspace model artifact grant"));
+                        return Err(RpcError::invalid_params(
+                            "selected assets require a same-workspace model artifact grant",
+                        ));
                     }
-                    item.verify(&store, args.source_session_id, &|| history.check_document_grant_generation(generation, &[args.consumer_session_id,args.source_session_id]))?;
+                    item.verify(&store, args.source_session_id, &|| {
+                        history.check_document_grant_generation(
+                            generation,
+                            &[args.consumer_session_id, args.source_session_id],
+                        )
+                    })?;
                 }
-                Some((args,creator,workspace,generation))
-            } else { None };
+                Some((args, creator, workspace, generation))
+            } else {
+                None
+            };
             let prepared_root = if method == "grant.grant" && params["target"] == "workspace_root" {
-                if !history_ready { return Err(RpcError::new(wire::NOT_READY, "runtime is unavailable")); }
+                if !history_ready {
+                    return Err(RpcError::new(wire::NOT_READY, "runtime is unavailable"));
+                }
                 let args: RootGrantArgs = object(params.clone())?;
-                if args.target != "workspace_root" { return Err(RpcError::invalid_params("invalid root target")); }
+                if args.target != "workspace_root" {
+                    return Err(RpcError::invalid_params("invalid root target"));
+                }
                 let scope = crate::workspace_roots::RootScope::parse(&args.scopes)?;
-                let creator = client.ok_or_else(|| RpcError::invalid_params("root grants require an authenticated client"))?;
+                let creator = client.ok_or_else(|| {
+                    RpcError::invalid_params("root grants require an authenticated client")
+                })?;
                 let generation = history.prepare_generation()?;
                 let workspace = {
                     let store = storage.lock().map_err(|_| internal())?;
                     store.require_workspace_active()?;
                     let info = store.get_session(args.consumer_session_id)?;
-                    if store.session_metadata(args.consumer_session_id)?.lifecycle != crate::journal::SessionLifecycle::Active {
-                        return Err(RpcError::new(wire::CONFLICT, "root grants require an active session"));
+                    if store.session_metadata(args.consumer_session_id)?.lifecycle
+                        != crate::journal::SessionLifecycle::Active
+                    {
+                        return Err(RpcError::new(
+                            wire::CONFLICT,
+                            "root grants require an active session",
+                        ));
                     }
                     info.workspace_id
                 };
                 let roots = history.roots()?;
                 let root = if args.image_read {
-                    roots.prepare_scoped_with_reads(workspace, &args.root_path, scope, args.document_read, true)?
+                    roots.prepare_scoped_with_reads(
+                        workspace,
+                        &args.root_path,
+                        scope,
+                        args.document_read,
+                        true,
+                    )?
                 } else if args.document_read {
-                    roots.prepare_scoped_with_document_read(workspace, &args.root_path, scope, true)?
+                    roots.prepare_scoped_with_document_read(
+                        workspace,
+                        &args.root_path,
+                        scope,
+                        true,
+                    )?
                 } else {
                     roots.prepare_scoped(workspace, &args.root_path, scope)?
                 };
-                Some((creator, workspace, args.consumer_session_id, root, generation))
-            } else { None };
-            let prepared_ssh = if method == "ssh.connections.list" || (method == "grant.grant" && params["target"] == "remote_ssh") {
-                if !cfg!(target_os="linux") || !history_ready {return Err(RpcError::new(wire::NOT_READY,"SSH is unavailable"));}
-                let creator=client.ok_or_else(||RpcError::invalid_params("SSH grants require an authenticated client"))?;
-                let (consumer,args)=if method == "ssh.connections.list" {
-                    let request: SshConnectionsArgs=object(params.clone())?;
-                    (request.consumer_session_id,None)
+                Some((
+                    creator,
+                    workspace,
+                    args.consumer_session_id,
+                    root,
+                    generation,
+                ))
+            } else {
+                None
+            };
+            let prepared_ssh = if method == "ssh.connections.list"
+                || (method == "grant.grant" && params["target"] == "remote_ssh")
+            {
+                if !cfg!(target_os = "linux") || !history_ready {
+                    return Err(RpcError::new(wire::NOT_READY, "SSH is unavailable"));
+                }
+                let creator = client.ok_or_else(|| {
+                    RpcError::invalid_params("SSH grants require an authenticated client")
+                })?;
+                let (consumer, args) = if method == "ssh.connections.list" {
+                    let request: SshConnectionsArgs = object(params.clone())?;
+                    (request.consumer_session_id, None)
                 } else {
-                    let args:SshGrantArgs=object(params.clone())?;
-                    let mut seen=std::collections::BTreeSet::new();
-                    if args.target!="remote_ssh" || !args.confirm || args.scopes.is_empty() || args.scopes.len()>3
-                        || args.scopes.iter().any(|s| !matches!(s.as_str(),"read"|"execute"|"write"))
-                        || !args.scopes.iter().all(|s| seen.insert(s)) {
-                        return Err(RpcError::invalid_params("SSH requires explicit account read/execute/write confirmation"));
+                    let args: SshGrantArgs = object(params.clone())?;
+                    let mut seen = std::collections::BTreeSet::new();
+                    if args.target != "remote_ssh"
+                        || !args.confirm
+                        || args.scopes.is_empty()
+                        || args.scopes.len() > 3
+                        || args
+                            .scopes
+                            .iter()
+                            .any(|s| !matches!(s.as_str(), "read" | "execute" | "write"))
+                        || !args.scopes.iter().all(|s| seen.insert(s))
+                    {
+                        return Err(RpcError::invalid_params(
+                            "SSH requires explicit account read/execute/write confirmation",
+                        ));
                     }
-                    (args.consumer_session_id,Some(args))
+                    (args.consumer_session_id, Some(args))
                 };
-                let generation=history.prepare_generation()?;
-                let store=storage.lock().map_err(|_|internal())?;
-                store.require_workspace_active()?;
-                let workspace=store.get_session(consumer)?.workspace_id;
-                store.validate_history_grant_source(consumer,workspace)?;
-                Some((creator,workspace,consumer,generation,args))
-            } else {None};
-            let prepared_kb_source = if method=="grant.grant" && params["target"]=="workspace_kb" {
-                client.ok_or_else(||RpcError::invalid_params("workspace KB grants require an authenticated client"))?;
-                Some(kb.as_ref().ok_or_else(||RpcError::new(wire::NOT_READY,"kb is unavailable"))?.prepare_source_grant(params.clone())?)
-            } else {None};
-            let prepared_model_kb = if method == "grant.grant" && params["target"] == crate::history_access::MODEL_KB_TARGET {
-                if !history_ready || kb.is_none() {
-                    return Err(RpcError::new(wire::NOT_READY, "model KB is unavailable"));
-                }
-                let args: ModelKbGrantArgs = object(params.clone())?;
-                if args.target != crate::history_access::MODEL_KB_TARGET || args.scopes != ["write"] {
-                    return Err(RpcError::invalid_params("model global KB read is implicit; proposal grants require scopes [\"write\"]"));
-                }
-                let creator = client.ok_or_else(|| RpcError::invalid_params("model KB grants require an authenticated client"))?;
                 let generation = history.prepare_generation()?;
                 let store = storage.lock().map_err(|_| internal())?;
                 store.require_workspace_active()?;
-                let workspace = store.get_session(args.consumer_session_id)?.workspace_id;
-                store.validate_history_grant_source(args.consumer_session_id, workspace)?;
-                let source = crate::history_access::GlobalKbSource {
-                    global_scope_id: store.effective_global_kb_id()?,
-                };
-                Some((creator, workspace, args.consumer_session_id, source, generation))
-            } else { None };
+                let workspace = store.get_session(consumer)?.workspace_id;
+                store.validate_history_grant_source(consumer, workspace)?;
+                Some((creator, workspace, consumer, generation, args))
+            } else {
+                None
+            };
             let registry = clients.lock().map_err(|_| internal())?;
-            if stopping.load(Ordering::Acquire) { return Err(RpcError::new(wire::NOT_READY, "core is stopping")); }
-            if client.is_some_and(|client| registry.owner_of(client).is_none()) {
-                return Err(RpcError::new(wire::CLIENT_CLOSED, "client reference is closed"));
+            if stopping.load(Ordering::Acquire) {
+                return Err(RpcError::new(wire::NOT_READY, "core is stopping"));
             }
-            if let Some((creator,workspace,consumer,generation,args))=prepared_ssh {
-                if let Some(args)=args {
-                    let grant=history.grant_remote_ssh(creator,workspace,consumer,&args.connection_id,&args.expected_configuration_sha256,&args.scopes,generation)?;
+            if client.is_some_and(|client| registry.owner_of(client).is_none()) {
+                return Err(RpcError::new(
+                    wire::CLIENT_CLOSED,
+                    "client reference is closed",
+                ));
+            }
+            if let Some((creator, workspace, consumer, generation, args)) = prepared_ssh {
+                if let Some(args) = args {
+                    let grant = history.grant_remote_ssh(
+                        creator,
+                        workspace,
+                        consumer,
+                        &args.connection_id,
+                        &args.expected_configuration_sha256,
+                        &args.scopes,
+                        generation,
+                    )?;
                     return Ok(json!({"target":"remote_ssh","grants":[grant]}));
                 }
                 // Reject a lifecycle change between DB validation and the short
                 // authenticated-client commit boundary for user metadata too.
-                if history.prepare_generation()? != generation {return Err(crate::remote_ssh::denied("ssh_lifecycle_changed"));}
+                if history.prepare_generation()? != generation {
+                    return Err(crate::remote_ssh::denied("ssh_lifecycle_changed"));
+                }
                 return Ok(json!({"connections":history.configured_remote_ssh(workspace)}));
             }
-            if let Some((binding,operation))=prepared_kb_source {
-                return kb.as_ref().ok_or_else(internal)?.issue_source_grant(&subject,binding,operation);
-            }
-            if let Some((creator, workspace, consumer, source, generation)) = prepared_model_kb {
-                let grant = history.grant_model_global_kb_write(creator, workspace, consumer, source, generation)?;
-                return Ok(json!({"grants":[grant],"target":crate::history_access::MODEL_KB_TARGET}));
-            }
-            if let Some((creator,workspace,consumer,root,generation)) = prepared_root {
-                let grant = history.grant_root(creator,workspace,consumer,root,generation)?;
+            if let Some((creator, workspace, consumer, root, generation)) = prepared_root {
+                let grant = history.grant_root(creator, workspace, consumer, root, generation)?;
                 return Ok(json!({"grants":[grant],"target":"workspace_root"}));
             }
-            if let Some((args,creator,workspace,generation)) = prepared {
-                let target = if args.target == "session_artifacts" { crate::history_access::ReadTarget::SessionArtifacts } else { crate::history_access::ReadTarget::SessionHistory };
-                let mut permission = crate::history_access::SourcePermission::in_workspace(args.source_session_id,target,args.source_workspace_id.unwrap_or(workspace),workspace);
+            if let Some((args, creator, workspace, generation)) = prepared {
+                let target = if args.target == "session_artifacts" {
+                    crate::history_access::ReadTarget::SessionArtifacts
+                } else {
+                    crate::history_access::ReadTarget::SessionHistory
+                };
+                let mut permission = crate::history_access::SourcePermission::in_workspace(
+                    args.source_session_id,
+                    target,
+                    args.source_workspace_id.unwrap_or(workspace),
+                    workspace,
+                );
                 if let crate::history_access::SourcePermission::Session(source) = &mut permission {
                     source.selected = args.selected;
                 }
                 let grant = if let Some(operation_id) = args.operation_id {
-                    history.grant_cross_for(creator,workspace,args.consumer_session_id,permission,operation_id,generation)?
+                    history.grant_cross_for(
+                        creator,
+                        workspace,
+                        args.consumer_session_id,
+                        permission,
+                        operation_id,
+                        generation,
+                    )?
                 } else {
-                    history.grant_for(creator,workspace,args.consumer_session_id,permission,generation)?
+                    history.grant_for(
+                        creator,
+                        workspace,
+                        args.consumer_session_id,
+                        permission,
+                        generation,
+                    )?
                 };
                 return Ok(json!({"grants":[grant],"target":target}));
             }
-            if method == "grant.revoke" && let Some(creator) = client {
+            if method == "grant.revoke"
+                && let Some(creator) = client
+            {
                 let args: HistoryRevokeArgs = object(params.clone())?;
-                match history.revoke(creator,args.grant_id) {
-                    Ok(grant) => return Ok(json!({"revoked":true,"grant":grant,"target":grant.target})),
-                    Err(error) if error.data.as_ref().and_then(|v| v["code"].as_str()) == Some("session_history_grant_not_found") => {},
+                match history.revoke(creator, args.grant_id) {
+                    Ok(grant) => {
+                        return Ok(json!({"revoked":true,"grant":grant,"target":grant.target}));
+                    }
+                    Err(error)
+                        if error.data.as_ref().and_then(|v| v["code"].as_str())
+                            == Some("session_history_grant_not_found") => {}
                     Err(error) => return Err(error),
                 }
             }
-            if method == "grant.revoke" && let Some(creator) = client {
-                let args:HistoryRevokeArgs=object(params.clone())?;
-                match history.revoke_remote_ssh(creator,args.grant_id) {
-                    Ok(grant)=>return Ok(json!({"revoked":true,"grant":grant,"target":"remote_ssh"})),
-                    Err(error) if error.data.as_ref().and_then(|v|v["code"].as_str())==Some("ssh_grant_not_found")=>{},
-                    Err(error)=>return Err(error),
-                }
-            }
-            if method == "grant.revoke" && let Some(creator) = client && history.roots().is_ok() {
+            if method == "grant.revoke"
+                && let Some(creator) = client
+            {
                 let args: HistoryRevokeArgs = object(params.clone())?;
-                match history.revoke_root(creator,args.grant_id) {
-                    Ok(grant) => return Ok(json!({"revoked":true,"grant":grant,"target":"workspace_root"})),
-                    Err(error) if error.data.as_ref().and_then(|v| v["code"].as_str()) == Some("root_grant_not_found") => {},
+                match history.revoke_remote_ssh(creator, args.grant_id) {
+                    Ok(grant) => {
+                        return Ok(json!({"revoked":true,"grant":grant,"target":"remote_ssh"}));
+                    }
+                    Err(error)
+                        if error.data.as_ref().and_then(|v| v["code"].as_str())
+                            == Some("ssh_grant_not_found") => {}
                     Err(error) => return Err(error),
                 }
             }
-            if method == "grant.revoke" && let Some(creator) = client {
+            if method == "grant.revoke"
+                && let Some(creator) = client
+                && history.roots().is_ok()
+            {
                 let args: HistoryRevokeArgs = object(params.clone())?;
-                match history.revoke_model_global_kb(creator, args.grant_id) {
-                    Ok(grant) => return Ok(json!({"revoked":true,"grant":grant,"target":crate::history_access::MODEL_KB_TARGET})),
-                    Err(error) if error.data.as_ref().and_then(|v| v["code"].as_str()) == Some("kb_model_grant_not_found") => {},
+                match history.revoke_root(creator, args.grant_id) {
+                    Ok(grant) => {
+                        return Ok(json!({"revoked":true,"grant":grant,"target":"workspace_root"}));
+                    }
+                    Err(error)
+                        if error.data.as_ref().and_then(|v| v["code"].as_str())
+                            == Some("root_grant_not_found") => {}
                     Err(error) => return Err(error),
                 }
             }
-            let mut result = if let Some(kb) = &kb {
-                kb.handle(&method,params,&subject)?
-            } else if method == "grant.list" && history_ready {
+            let mut result = if method == "grant.list" && history_ready {
                 let _: Empty = object(params)?;
                 json!({"grants":[]})
-            } else { return Err(RpcError::new(wire::NOT_READY,"kb is unavailable")); };
-            if method == "grant.list" && history_ready && let Some(creator) = client {
-                result["session_history"] = if operator { history.snapshot_with_session_grants(creator)? } else { history.snapshot(creator)? };
-                result["model_global_kb"] = history.snapshot_model_global_kb(creator)?;
+            } else {
+                return Err(RpcError::new(
+                    wire::NOT_FOUND,
+                    "unknown grant method or target",
+                ));
+            };
+            if method == "grant.list"
+                && history_ready
+                && let Some(creator) = client
+            {
+                result["session_history"] = if operator {
+                    history.snapshot_with_session_grants(creator)?
+                } else {
+                    history.snapshot(creator)?
+                };
                 result["remote_ssh"] = history.snapshot_remote_ssh(creator)?;
-                result["session_artifacts"] = history.snapshot_for(creator,crate::history_access::ReadTarget::SessionArtifacts)?;
-                if let Ok(roots) = history.roots() { result["workspace_roots"] = roots.snapshot(creator)?; }
-            }
-            if method == "grant.revoke" && result["revoked"] == true && let Some(client_ref) = client {
-                let grant = &result["grant"];
-                let _ = notifications.send(wire::CoreEvent { client_ref,
-                    event:wire::notification("grant.revoked",json!({"grant_id":grant["grant_id"],"scope":grant["scope"],"target":grant["target"]})) });
+                result["session_artifacts"] = history
+                    .snapshot_for(creator, crate::history_access::ReadTarget::SessionArtifacts)?;
+                if let Ok(roots) = history.roots() {
+                    result["workspace_roots"] = roots.snapshot(creator)?;
+                }
             }
             Ok(result)
-        }).await.map_err(|_| internal())?
+        })
+        .await
+        .map_err(|_| internal())?
     }
 
     fn image_upload_owner(&self, subject: &str) -> Result<image_uploads::Owner, RpcError> {
@@ -2517,24 +2567,6 @@ impl Core {
             return self
                 .grant_rpc_with_access(method, params, subject, operator)
                 .await;
-        }
-        if crate::kb::ORGANIZATION_CAPABILITIES.contains(&method) {
-            return self
-                .runtime()?
-                .kb_organization_rpc(method, params, subject.to_owned())
-                .await;
-        }
-        if method.starts_with("kb.") {
-            let kb = self
-                .kb
-                .get()
-                .cloned()
-                .ok_or_else(|| RpcError::new(wire::NOT_READY, "kb is unavailable"))?;
-            let kb_method = method.to_owned();
-            let kb_subject = subject.to_owned();
-            return tokio::task::spawn_blocking(move || kb.handle(&kb_method, params, &kb_subject))
-                .await
-                .map_err(|_| internal())?;
         }
         if method.starts_with("job.") {
             let jobs = self
@@ -2659,9 +2691,6 @@ impl Core {
                 if self.member_tools_ready() {
                     capabilities.push("team.member.tools");
                 }
-                if self.member_kb_proposal_ready() {
-                    capabilities.push("team.member.kb_proposal");
-                }
                 if self.task_invoke_ready() {
                     capabilities.push("team.member.task_invoke");
                 }
@@ -2683,11 +2712,6 @@ impl Core {
                     capabilities.push("grant.session_artifacts");
                     capabilities.push("grant.session_artifacts.selected");
                     capabilities.push("grant.cross_workspace");
-                    if self.kb.get().is_some() {
-                        capabilities.push("grant.model_global_kb");
-                        capabilities.push("grant.model_global_kb.write");
-                        capabilities.push("kb.model_global.implicit_read");
-                    }
                     if cfg!(target_os = "linux") && self.history_access.roots().is_ok() {
                         capabilities.push("grant.workspace_roots");
                     }
@@ -2789,43 +2813,6 @@ impl Core {
                         "workspace.restore",
                     ]);
                 }
-                if self.kb.get().is_some() {
-                    capabilities.extend(crate::kb::CAPABILITIES);
-                    // System.info-only optional capabilities: the base KB group
-                    // (and kb.observe.summary) must not grow just because these
-                    // read-only paged queries are available.
-                    capabilities.push(crate::kb::RELATION_INCIDENTS_CAPABILITY);
-                    capabilities.push(crate::kb::RELATION_QUERY_CAPABILITY);
-                    capabilities.push(crate::kb::REVISION_QUERY_CAPABILITY);
-                    capabilities.push(crate::kb::REVISION_GET_CAPABILITY);
-                    capabilities.push(crate::kb::REVISION_CONTENT_CAPABILITY);
-                    capabilities.push(crate::kb::GRAPH_CAPABILITY);
-                    capabilities.push(crate::kb::MERGE_SOURCES_CAPABILITY);
-                    capabilities.push(crate::kb::MERGE_SOURCE_ITEMS_CAPABILITY);
-                    capabilities.push(crate::kb::MERGE_COLLECTION_CAPABILITY);
-                    capabilities.push(crate::kb::MERGE_CANDIDATE_LIST_CAPABILITY);
-                    capabilities.push(crate::kb::MERGE_CANDIDATE_PREVIEW_CAPABILITY);
-                    capabilities.push(crate::kb::MERGE_CANDIDATE_CONTENT_CAPABILITY);
-                    capabilities.push(crate::kb::MERGE_CANDIDATE_PLAN_CAPABILITY);
-                    capabilities.push(crate::kb::MERGE_CANDIDATE_REVIEW_CAPABILITY);
-                    capabilities.push(crate::kb::MERGE_CANDIDATE_REVIEW_CONTENT_CAPABILITY);
-                    capabilities.push(crate::kb::MERGE_CANDIDATE_APPLY_CAPABILITY);
-                    capabilities.push(crate::kb::MERGE_CANDIDATE_ACTIVE_CAPABILITY);
-                    capabilities.push(crate::kb::MERGE_CANDIDATE_EDITS_CAPABILITY);
-                    if self.runtime.get().is_some() {
-                        capabilities.extend(crate::kb::ORGANIZATION_CAPABILITIES);
-                    }
-                    capabilities.push(crate::kb::AUDIT_LIST_CAPABILITY);
-                    capabilities.push(crate::kb::AUDIT_GET_CAPABILITY);
-                    capabilities.push(crate::kb::AUDIT_ACTOR_FILTER_CAPABILITY);
-                    capabilities.push(crate::kb::SCOPE_ARCHIVE_CAPABILITY);
-                }
-                // KB export is a separate cross-wiring capability: only this
-                // process's shared temporary export service can serve it.
-                if self.kb.get().is_some_and(|kb| kb.has_exports()) && self.exports.get().is_some()
-                {
-                    capabilities.push("kb.export");
-                }
                 // Harness settings are advertised only when this process
                 // actually wired the overlay owner and runtime, so an older or
                 // partial Core keeps the settings UI hidden.
@@ -2843,7 +2830,6 @@ impl Core {
                     .map(|runtime| runtime.configuration_status())
                     .unwrap_or_else(|| json!({"configured":false,"ready":false}));
                 let member_tools = self.member_tools_ready();
-                let kb_proposal = self.member_kb_proposal_ready();
                 let persistence_schema = self
                     .storage
                     .lock()
@@ -2853,9 +2839,7 @@ impl Core {
                     "single_turn": true,
                     "tools": member_tools,
                     "no_tools": !member_tools,
-                    // A proposal-ready member surface is a pending-write
-                    // subset, not read-only. tools/no_tools stay unchanged.
-                    "read_only_tools": member_tools && !kb_proposal,
+                    "read_only_tools": member_tools,
                     "auto_dispatch": self.team_dispatch_ready(),
                     "queue_stealing": true,
                     "await": false,
@@ -3818,7 +3802,6 @@ impl Core {
                 view.capabilities.completion_wake = self.completion_wake_ready();
                 view.capabilities.manual_completion_wake = self.manual_completion_wake_ready();
                 view.capabilities.task_invoke = self.task_invoke_ready();
-                view.capabilities.kb_proposal = self.member_kb_proposal_ready();
                 let budget = board_result_limit(request_id)?;
                 if serde_json::to_vec(&view).map_err(|_| internal())?.len() > budget {
                     // Other team fields can leave less than a normal board page.
@@ -4198,7 +4181,7 @@ impl Core {
                 let persona = if member.context.trim().is_empty() {
                     if tools {
                         format!(
-                            "You are the team member {}. Use only the exposed member tools when useful, then reply with text. KB search and item.get are read-only. If kb.proposal.create is present, it records only a pending review candidate and never changes active knowledge.",
+                            "You are the team member {}. Use only the exposed member tools when useful, then reply with text.",
                             member.name
                         )
                     } else {
@@ -4989,13 +4972,6 @@ struct SshGrantArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ModelKbGrantArgs {
-    target: String,
-    scopes: Vec<String>,
-    consumer_session_id: Uuid,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct HistoryGrantArgs {
     scopes: Vec<String>,
     target: String,
@@ -5577,9 +5553,6 @@ mod workspace_settings_tests;
 #[path = "../tests/unit/core/plugin_status.rs"]
 mod plugin_status_tests;
 
-#[cfg(test)]
-#[path = "../tests/unit/core/kb.rs"]
-mod kb_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../tests/unit/core/root_access.rs"]
 mod root_access_tests;

@@ -12,15 +12,8 @@ pub(super) const MEMBER_BASE_TOOL_NAMES: [&str; 5] =
 /// One authoritative dynamic registry for definitions, help validation and
 /// execution admission. KB presence is a per-runtime registry condition, not
 /// a capability or durable grant.
-pub(super) fn member_tool_names(runtime: &RuntimeService) -> Vec<&'static str> {
-    let mut names = MEMBER_BASE_TOOL_NAMES.to_vec();
-    if runtime.kb_available() {
-        names.extend_from_slice(&super::kb_tools::KB_READ_ONLY_TOOL_NAMES);
-    }
-    if runtime.member_kb_proposal_available() {
-        names.extend_from_slice(&super::kb_tools::KB_PROPOSAL_TOOL_NAMES);
-    }
-    names
+pub(super) fn member_tool_names(_runtime: &RuntimeService) -> Vec<&'static str> {
+    MEMBER_BASE_TOOL_NAMES.to_vec()
 }
 pub(super) const MAX_MEMBER_REQUEST_BYTES: usize = 1024 * 1024;
 pub(super) const MAX_MEMBER_TOOL_RESULT_BYTES: usize = 1024 * 1024;
@@ -137,7 +130,6 @@ fn member_tool_definitions_for(
     team_send: bool,
 ) -> Result<Vec<Value>, RpcError> {
     let host = runtime.tools.definitions();
-    let kb_definitions = super::kb_tools::member_definitions();
     let mut names = member_tool_names(runtime);
     if team_send {
         names.push(super::team_messaging::SEND);
@@ -146,13 +138,8 @@ fn member_tool_definitions_for(
     for allowed in &names {
         let mut definition = if *allowed == super::team_messaging::SEND {
             Some(super::team_messaging::send_definition(false))
-        } else if MEMBER_BASE_TOOL_NAMES.contains(allowed) {
-            host.iter()
-                .find(|definition| definition["function"]["name"] == *allowed)
-                .cloned()
         } else {
-            kb_definitions
-                .iter()
+            host.iter()
                 .find(|definition| definition["function"]["name"] == *allowed)
                 .cloned()
         }
@@ -175,13 +162,6 @@ fn member_tool_definitions_for(
         registry.push(definition);
     }
     Ok(wire_definitions_with_version(registry, version))
-}
-
-pub(super) fn kb_arguments_oversized(arguments: &Value) -> Result<bool, RpcError> {
-    Ok(serde_json::to_vec(arguments)
-        .map_err(|_| problem("cannot encode kb arguments"))?
-        .len()
-        > super::kb_tools::MAX_ARGUMENT_BYTES)
 }
 
 fn validate_slots(slots: &[CallSlot]) -> Result<(), RpcError> {
@@ -268,14 +248,11 @@ struct InboxBatch {
 /// unknown/unknown target.
 pub(super) fn unfinished_target(
     status: &str,
-    durable_tool_name: &str,
+    _durable_tool_name: &str,
     _slot_name: &str,
 ) -> Option<&'static str> {
     match status {
         "intent" | "prepared" => Some("interrupted"),
-        "started" if super::kb_tools::is_read_only_tool_name(durable_tool_name) => {
-            Some("interrupted")
-        }
         "started" => Some("unknown"),
         _ => None,
     }
@@ -829,86 +806,6 @@ impl Engine {
         Ok(normalized)
     }
 
-    async fn execute_kb_read(
-        &mut self,
-        step_index: u32,
-        slot: CallSlot,
-        arguments: Value,
-    ) -> Result<Value, RpcError> {
-        let Some(kb) = self.runtime.kb.get().cloned() else {
-            return self
-                .denied(step_index, &slot, "member_tool_unsupported", false)
-                .await;
-        };
-        if kb_arguments_oversized(&arguments)? {
-            return self
-                .denied(step_index, &slot, "kb_arguments_too_large", false)
-                .await;
-        }
-        let plan_hash = super::kb_tools::kb_hash(&slot.name, &arguments);
-        self.record_prepared(step_index, &slot, &plan_hash, "allow", "none")
-            .await?;
-        self.control()?;
-        let not_after = Instant::now()
-            .checked_add(self.remaining()?)
-            .ok_or_else(|| {
-                member_error("member_time_budget", "budget", "member deadline is invalid")
-            })?;
-        self.record_started(step_index, &slot).await?;
-        #[cfg(test)]
-        super::kb_tools::wait_kb_test_gate(self.session, 0).await;
-        if !self
-            .runs
-            .issue_tool_permit(self.run_id, slot.call_id, plan_hash.clone())
-        {
-            let outcome = super::kb_tools::interrupted("admission_revoked");
-            return self.record_small_outcome(step_index, &slot, outcome).await;
-        }
-        let start = self.start_fn(step_index, &slot, plan_hash);
-        #[cfg(test)]
-        super::kb_tools::wait_kb_test_gate(self.session, 1).await;
-        if let Err(error) = start() {
-            let outcome = super::kb_tools::interrupted(error.code);
-            return self.record_small_outcome(step_index, &slot, outcome).await;
-        }
-        // No worker is created before these checks: cancellation, deadline or
-        // admission revocation is a pre-dispatch interruption.
-        if self.token.is_cancelled() {
-            let outcome = super::kb_tools::interrupted("cancelled");
-            return self.record_small_outcome(step_index, &slot, outcome).await;
-        }
-        if Instant::now() >= not_after {
-            let outcome = super::kb_tools::interrupted("timeout");
-            return self.record_small_outcome(step_index, &slot, outcome).await;
-        }
-        let session = self.session;
-        let name = slot.name.clone();
-        let args = arguments;
-        let worker = tokio::task::spawn_blocking(move || match name.as_str() {
-            "kb.search" => kb.model_search(session, args),
-            "kb.item.get" => kb.model_item_get(session, args),
-            "kb.category.list" => kb.model_category_list(session, args),
-            _ => Err(RpcError::invalid_params("unknown kb tool")),
-        });
-        #[cfg(test)]
-        super::kb_tools::wait_kb_test_gate(self.session, 2).await;
-        tokio::pin!(worker);
-        let deadline = tokio::time::sleep_until(tokio::time::Instant::from_std(not_after));
-        tokio::pin!(deadline);
-        let cancel = self.token.clone();
-        // Once the read is dispatched, wait for the real worker result. A read
-        // has no externally visible effect, so it is never fabricated as an
-        // unknown write.
-        let result = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => worker.await,
-            _ = &mut deadline => worker.await,
-            result = &mut worker => result,
-        };
-        let outcome = super::kb_tools::outcome_from(result, false);
-        self.record_small_outcome(step_index, &slot, outcome).await
-    }
-
     async fn mark_write_unknown(
         &self,
         step_index: u32,
@@ -939,113 +836,6 @@ impl Engine {
             "tool",
             "member tool outcome is unknown",
         ))
-    }
-
-    async fn execute_kb_proposal(
-        &mut self,
-        step_index: u32,
-        slot: CallSlot,
-        arguments: Value,
-    ) -> Result<Value, RpcError> {
-        let Some(kb) = self.runtime.kb.get().cloned() else {
-            return self
-                .denied(step_index, &slot, "member_tool_unsupported", false)
-                .await;
-        };
-        if kb_arguments_oversized(&arguments)? {
-            return self
-                .denied(step_index, &slot, "kb_arguments_too_large", false)
-                .await;
-        }
-        let plan_hash = super::kb_tools::kb_hash(&slot.name, &arguments);
-        // A proposal is a pending-write: prepared must never claim confirmed.
-        self.record_prepared(step_index, &slot, &plan_hash, "allow", "unknown")
-            .await?;
-        self.control()?;
-        let not_after = Instant::now()
-            .checked_add(self.remaining()?)
-            .ok_or_else(|| {
-                member_error("member_time_budget", "budget", "member deadline is invalid")
-            })?;
-        self.record_started(step_index, &slot).await?;
-        #[cfg(test)]
-        super::kb_tools::wait_kb_test_gate(self.session, 0).await;
-        if !self
-            .runs
-            .issue_tool_permit(self.run_id, slot.call_id, plan_hash.clone())
-        {
-            let outcome = super::kb_tools::interrupted("admission_revoked");
-            return self.record_small_outcome(step_index, &slot, outcome).await;
-        }
-        let start = self.start_fn(step_index, &slot, plan_hash);
-        #[cfg(test)]
-        super::kb_tools::wait_kb_test_gate(self.session, 1).await;
-        if let Err(error) = start() {
-            let outcome = super::kb_tools::interrupted(error.code);
-            return self.record_small_outcome(step_index, &slot, outcome).await;
-        }
-        if self.token.is_cancelled() {
-            let outcome = super::kb_tools::interrupted("cancelled");
-            return self.record_small_outcome(step_index, &slot, outcome).await;
-        }
-        if Instant::now() >= not_after {
-            let outcome = super::kb_tools::interrupted("timeout");
-            return self.record_small_outcome(step_index, &slot, outcome).await;
-        }
-        let session = self.session;
-        let call_id = slot.call_id;
-        let name = slot.name.clone();
-        let args = arguments;
-        let worker = tokio::task::spawn_blocking(move || {
-            super::kb_tools::model_member_proposal_create(&name, &kb, session, call_id, args)
-        });
-        #[cfg(test)]
-        super::kb_tools::wait_kb_test_gate(self.session, 2).await;
-        tokio::pin!(worker);
-        let deadline = tokio::time::sleep_until(tokio::time::Instant::from_std(not_after));
-        tokio::pin!(deadline);
-        let cancel = self.token.clone();
-        // A dispatched proposal may already have committed. Wait for the real
-        // worker result rather than fabricating a cancellation/failure.
-        let result = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => worker.await,
-            _ = &mut deadline => worker.await,
-            result = &mut worker => result,
-        };
-        let outcome = super::kb_tools::outcome_from(result, true);
-        if outcome.effect == "unknown" {
-            return self.mark_write_unknown(step_index, &slot).await;
-        }
-        let format_error = outcome.result["format_error"] == true;
-        let outcome_effect = outcome.effect.clone();
-        let mut normalized = json!({
-            "status":outcome.status,
-            "effect":outcome.effect,
-            "result":outcome.result,
-            "artifacts":[],
-        });
-        if encode(&normalized)?.len() > MAX_MEMBER_TOOL_RESULT_BYTES {
-            if outcome_effect == "confirmed" {
-                return self.mark_write_unknown(step_index, &slot).await;
-            }
-            normalized = json!({
-                "status":"failed",
-                "effect":outcome_effect,
-                "result":{"code":"member_tool_result_too_large"},
-                "artifacts":[],
-            });
-        }
-        self.record_result(
-            step_index,
-            &slot,
-            &normalized,
-            &outcome_effect,
-            format_error,
-            false,
-        )
-        .await?;
-        Ok(normalized)
     }
 
     async fn execute_message(
@@ -1079,7 +869,12 @@ impl Engine {
                 .record_small_outcome(
                     step_index,
                     slot,
-                    super::kb_tools::interrupted("admission_revoked"),
+                    ToolOutcome {
+                        status: "interrupted".into(),
+                        effect: "none".into(),
+                        result: json!({"code":"admission_revoked"}),
+                        artifacts: Vec::new(),
+                    },
                 )
                 .await;
         }
@@ -1201,12 +996,6 @@ impl Engine {
 
         if slot.name == super::team_messaging::SEND {
             return self.execute_message(step_index, &slot, arguments).await;
-        }
-        if super::kb_tools::is_read_only_tool_name(&slot.name) {
-            return self.execute_kb_read(step_index, slot, arguments).await;
-        }
-        if super::kb_tools::is_proposal_tool_name(&slot.name) {
-            return self.execute_kb_proposal(step_index, slot, arguments).await;
         }
         let help_names = if slot.name == "help" {
             arguments

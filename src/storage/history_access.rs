@@ -346,26 +346,18 @@ impl Storage {
                     permissions.clone()
                 }
                 (Some(permissions), 3)
-                    if !permissions
-                        .iter()
-                        .any(|p| p.is_cross_workspace() || p.is_global_kb()) =>
+                    if !permissions.iter().any(SourcePermission::is_cross_workspace) =>
                 {
                     permissions.clone()
                 }
                 (Some(permissions), 4)
-                    if permissions.iter().any(SourcePermission::is_cross_workspace)
-                        && !permissions.iter().any(SourcePermission::is_global_kb) =>
+                    if permissions.iter().any(SourcePermission::is_cross_workspace) =>
                 {
                     permissions.clone()
                 }
                 (Some(permissions), 7)
                     if audit.method == managed_text::READ
                         && matches!(permissions.as_slice(), [SourcePermission::ManagedText(_)]) =>
-                {
-                    permissions.clone()
-                }
-                (Some(permissions), 5 | 6)
-                    if permissions.iter().any(SourcePermission::is_global_kb) =>
                 {
                     permissions.clone()
                 }
@@ -394,22 +386,6 @@ impl Storage {
                 .iter()
                 .filter_map(SourcePermission::session_id)
                 .collect();
-            for permission in &permissions {
-                if let SourcePermission::GlobalKb(source) = permission
-                    && source.global_scope_id != self.effective_global_kb_id()?
-                {
-                    return Err(RpcError::new(
-                        CONFLICT,
-                        "global KB provenance scope changed",
-                    ));
-                }
-            }
-            let global_write = matches!(
-                audit.method.as_str(),
-                "kb.global.proposal.create"
-                    | "kb.global.proposal.create_new"
-                    | "kb.global.item.delete"
-            );
             // A catalog with no explicitly granted sources records quota and
             // result integrity, not any authority to open the listed IDs.
             let catalog_only = (audit.method == "history.sources" || managed_catalog)
@@ -420,14 +396,8 @@ impl Storage {
                 .filter(|p| !p.is_workspace_text())
                 .count();
             let own_text_only = grant_count == 0 && !permissions.is_empty();
-            if (audit.version == 6) != global_write
-                || if global_write {
-                    audit
-                        .write_grant_id
-                        .is_none_or(|id| id.is_nil() || audit.grant_ids.contains(&id))
-                } else {
-                    audit.write_grant_id.is_some()
-                }
+            if audit.version == 6
+                || audit.write_grant_id.is_some()
                 || !valid_cross_authorizations(&audit, &permissions)
                 || (permissions.is_empty() && !catalog_only)
                 || permissions.len() > crate::history_access::MAX_SOURCES_PER_CONSUMER
@@ -482,13 +452,6 @@ impl Storage {
                         | "root.file.write"
                         | "root.file.edit"
                         | "root.command.execute"
-                        | "kb.global.search"
-                        | "kb.global.item.get"
-                        | "kb.global.category.list"
-                        | "kb.global.proposal.create"
-                        | "kb.global.proposal.create_new"
-                        | "kb.global.item.delete"
-                        | "kb.global.item.delete.preview"
                 )
                 || (audit.version == 1 && audit.method.starts_with("history.artifact."))
                 || (audit.version < 3 && audit.method.starts_with("root."))
@@ -507,17 +470,11 @@ impl Storage {
                                 .iter()
                                 .any(|p| !matches!(p, SourcePermission::Root(_))))
                 }
-                || (audit.method.starts_with("kb.global.")
-                    && (audit.version != if global_write { 6 } else { 5 }
-                        || permissions.len() != 1
-                        || !permissions[0].is_global_kb()))
                 || audit.result_bytes
                     > if audit.method.starts_with("root.") {
                         65536
                     } else if audit.method == managed_text::READ {
                         managed_text::MAX_REPLY_BYTES
-                    } else if audit.method.starts_with("kb.global.") {
-                        32768
                     } else {
                         16384
                     }
@@ -915,14 +872,11 @@ impl Storage {
             ));
         }
         let cross = required.iter().any(SourcePermission::is_cross_workspace);
-        let global_kb = required.iter().any(SourcePermission::is_global_kb);
         let mut audit = |grants: Vec<AccessGrant>, authorizations| {
             let audit = AccessAudit {
                 action: AUDIT_ACTION.into(),
                 version: if method == managed_text::READ {
                     7
-                } else if global_kb {
-                    5
                 } else if cross {
                     4
                 } else if required.iter().any(|p| p.session_id().is_none()) {
@@ -939,7 +893,7 @@ impl Storage {
                     .into_iter()
                     .collect(),
                 source_permissions: Some(required.iter().cloned().collect()),
-                cross_read_authorizations: (cross || global_kb).then_some(authorizations),
+                cross_read_authorizations: cross.then_some(authorizations),
                 write_grant_id: None,
                 grant_ids: grants.iter().map(|grant| grant.grant_id).collect(),
                 run_id: context.run,

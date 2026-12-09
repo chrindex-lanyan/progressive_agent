@@ -23,7 +23,6 @@ const readable = lifecycle => lifecycle === 'active' || lifecycle === 'archived'
 const isUuid = value => typeof value === 'string' && UUID.test(value);
 const NOTE_ACTIONS = new Set([
   'approval_started', 'approval_evaluation', 'approval_response', 'manual_escalation_cleared', 'model_not_sent',
-  'kb.organization.request', 'kb.organization.response', 'kb.organization.completed', 'kb.organization.failed',
 ]);
 const NOTE_TYPES = new Set(['export_operation','operator_verification_controls_closed']);
 const APPROVAL_CATEGORIES = new Set(['normal','high_risk','format_error','policy_denied','uncertain','workspace_builtin_policy']);

@@ -1035,7 +1035,6 @@ async fn team_wake_capabilities_are_storage_bound_and_runtime_independent() {
     assert_eq!(broken_view["capabilities"]["message_wake"], false);
     assert_eq!(broken_view["capabilities"]["completion_wake"], false);
     assert_eq!(broken_view["capabilities"]["manual_completion_wake"], false);
-    assert_eq!(crate::kb::CAPABILITIES.len(), 13);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1163,13 +1162,29 @@ fn member_prompts_do_not_claim_every_tool_is_read_only() {
             !source.contains("Use only the exposed read-only workspace tools"),
             "{name} still has the blanket read-only member prompt"
         );
-        assert!(
-            source.contains("KB search and item.get are read-only"),
-            "{name} lacks the conditional read-only clarification"
-        );
-        assert!(
-            source.contains("If kb.proposal.create is present"),
-            "{name} lacks the conditional pending proposal clarification"
-        );
     }
+}
+
+pub(super) async fn dispatch(
+    core: &Core,
+    instance: Uuid,
+    client_ref: Uuid,
+    method: &str,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let forwarded = core
+        .handle(
+            instance,
+            "rpc.dispatch",
+            json!({
+                "client_ref": client_ref,
+                "request": wire::request("rpc-test", method, params),
+            }),
+        )
+        .await?;
+    let response = forwarded["response"].clone();
+    if let Some(error) = response.get("error") {
+        return Err(serde_json::from_value(error.clone()).unwrap());
+    }
+    Ok(response["result"].clone())
 }

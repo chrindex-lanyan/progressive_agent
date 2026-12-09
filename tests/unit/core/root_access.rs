@@ -1,4 +1,4 @@
-use super::kb_tests::dispatch;
+use super::tests::dispatch;
 use super::*;
 
 #[tokio::test]

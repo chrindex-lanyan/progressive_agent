@@ -1,4 +1,4 @@
-use super::kb_tests::dispatch;
+use super::tests::dispatch;
 use super::*;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -31,8 +31,6 @@ impl Fixture {
         let session = store.create_session(Uuid::new_v4(), "consumer").unwrap().id;
         let source = store.create_session(Uuid::new_v4(), "source").unwrap().id;
         let core = Core::new(store, 4);
-        core.configure_kb(workspace.clone(), Default::default(), vec![data.clone()])
-            .unwrap();
         let mut tools = ToolHost::new(&workspace, Default::default()).unwrap();
         tools.protect(&data).unwrap();
         let (client, config) = provider.map_or((None, None), |(client, config)| {
@@ -109,13 +107,6 @@ async fn workspace_lifecycle_rpc_preserves_inspection_revokes_grants_and_refresh
         .await
         .unwrap();
     assert_eq!(before["effective_controls"]["user_stopped"], false);
-    let category = f
-        .rpc(
-            "kb.category.create",
-            json!({"scope":"workspace","name":"original"}),
-        )
-        .await
-        .unwrap();
     let mut events = f.core.events.subscribe();
     let archive_args = f.action_args().await;
     let archived = f
@@ -166,30 +157,6 @@ async fn workspace_lifecycle_rpc_preserves_inspection_revokes_grants_and_refresh
         f.rpc("session.resume", json!({"session_id":f.session}))
             .await
             .is_err()
-    );
-    assert!(
-        f.rpc(
-            "kb.category.create",
-            json!({"scope":"workspace","name":"denied"})
-        )
-        .await
-        .is_err()
-    );
-    assert!(
-        f.rpc(
-            "kb.scope.restore",
-            json!({"scope":"workspace","confirm":true})
-        )
-        .await
-        .is_err()
-    );
-    let categories = f
-        .rpc("kb.category.list", json!({"scope":"workspace"}))
-        .await
-        .unwrap();
-    assert_eq!(
-        categories["categories"][0]["id"],
-        category["category"]["id"]
     );
     let state = f
         .rpc("session.state", json!({"session_id":f.session}))

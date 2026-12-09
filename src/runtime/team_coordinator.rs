@@ -1021,7 +1021,7 @@ fn member_messages(
     let persona = if member.context.trim().is_empty() {
         if tools {
             format!(
-                "You are the team member {}. Use only the exposed member tools when useful, then reply with text. KB search and item.get are read-only. If kb.proposal.create is present, it records only a pending review candidate and never changes active knowledge.",
+                "You are the team member {}. Use only the exposed member tools when useful, then reply with text.",
                 member.name
             )
         } else {

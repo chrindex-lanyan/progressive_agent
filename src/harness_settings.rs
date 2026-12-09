@@ -393,9 +393,6 @@ pub fn schema() -> Value {
         "Ask the model to explain the sufficiency of local reads or necessity of whole-document reads.",
     );
     schema["fields"]["runtime.context_policy.inspection_reasoning_bytes"] = serde_json::json!({"type":"integer","nullable":true,"min":1024,"max":16_777_216,"unit":"UTF-8 bytes","description":"Optional canonical reasoning_content byte threshold; advisory only, never truncates or infers task complexity. Null disables it."});
-    schema["fields"]["runtime.kb_wrapup_reminder"] = boolean(
-        "Opt in to an additional KB checkpoint after qualifying interactive turns; disabled by default.",
-    );
     schema["fields"]["runtime.tool_failure_help_threshold"] = integer(
         1,
         100,

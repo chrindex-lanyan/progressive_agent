@@ -140,12 +140,10 @@ pub(crate) fn message_and_original_from_reader(
         crate::progress::validate_periodic_reminder(event, &message)?;
     }
     if event.kind == "kb.wrapup.reminder" {
-        let at = event.payload["injected_at"]
+        let _at = event.payload["injected_at"]
             .as_str()
+            .filter(|at| !at.is_empty())
             .ok_or_else(|| problem("KB wrap-up timestamp missing"))?;
-        if crate::kb::wrapup_message(at)? != message {
-            return Err(problem("frozen KB wrap-up rendering mismatch"));
-        }
     }
     if event.kind == "goal.round" {
         let at = event.payload["injected_at"]

@@ -233,49 +233,13 @@ fn settle_unfinished_tool_evidence(
          WHERE run_id=?2 AND status IN ('intent','prepared')",
         params![now, run_id],
     )?;
-    let started_reads = tx.execute(
-        "UPDATE team_member_tool_calls
-         SET status='interrupted',effect='none',finished_at=?1
-         WHERE run_id=?2 AND status='started'
-           AND tool_name IN ('kb.search','kb.item.get','kb.category.list')",
-        params![now, run_id],
-    )?;
     let unknown = tx.execute(
         "UPDATE team_member_tool_calls
          SET status='unknown',effect='unknown',finished_at=?1
-         WHERE run_id=?2 AND status='started'
-           AND tool_name NOT IN ('kb.search','kb.item.get','kb.category.list')",
+         WHERE run_id=?2 AND status='started'",
         params![now, run_id],
     )?;
-    Ok(interrupted
-        .saturating_add(started_reads)
-        .saturating_add(unknown))
-}
-
-fn valid_non_nil_uuid(value: &Value) -> bool {
-    value
-        .as_str()
-        .and_then(|value| Uuid::parse_str(value).ok())
-        .is_some_and(|value| !value.is_nil())
-}
-
-fn is_member_kb_proposal(name: &str) -> bool {
-    matches!(name, "kb.proposal.create" | "kb.proposal.create_new")
-}
-
-/// The member adapter alone must not decide whether a write was confirmed.
-/// record_member_tool_result validates the complete pending envelope before
-/// any row mutation, so a malformed or dishonest caller cannot claim success.
-fn valid_confirmed_proposal_envelope(result: &Value) -> bool {
-    let Some(pending) = result.get("result").and_then(Value::as_object) else {
-        return false;
-    };
-    result.get("status").and_then(Value::as_str) == Some("completed")
-        && result.get("effect").and_then(Value::as_str) == Some("confirmed")
-        && pending.get("status").and_then(Value::as_str) == Some("pending_review")
-        && pending.get("applied").and_then(Value::as_bool) == Some(false)
-        && pending.get("requires_review").and_then(Value::as_bool) == Some(true)
-        && pending.get("proposal_id").is_some_and(valid_non_nil_uuid)
+    Ok(interrupted.saturating_add(unknown))
 }
 
 fn validate_member_tool_effect(
@@ -291,24 +255,9 @@ fn validate_member_tool_effect(
         return Ok(());
     }
     if effect == "confirmed" {
-        if !is_member_kb_proposal(tool_name) || !valid_confirmed_proposal_envelope(result) {
-            return Err(RpcError::invalid_params(
-                "confirmed effect requires a complete pending proposal envelope",
-            ));
-        }
-        return Ok(());
-    }
-    if is_member_kb_proposal(tool_name) {
-        if effect == "read" {
-            return Err(RpcError::invalid_params(
-                "a proposal cannot have a read effect",
-            ));
-        }
-        if result.get("status").and_then(Value::as_str) == Some("completed") {
-            return Err(RpcError::invalid_params(
-                "a completed proposal result requires the confirmed effect",
-            ));
-        }
+        return Err(RpcError::invalid_params(
+            "confirmed effect is not valid for read-only member tools",
+        ));
     }
     Ok(())
 }
@@ -5601,12 +5550,6 @@ impl Storage {
                     )
                     .map_err(storage_error);
             }
-            if !live && is_member_kb_proposal(&tool_name) && effect != "confirmed" {
-                return Err(RpcError::new(
-                    CONFLICT,
-                    "a late proposal result must remain confirmed evidence",
-                ));
-            }
             if live && status != "started" {
                 return Err(RpcError::new(
                     CONFLICT,
@@ -5951,35 +5894,6 @@ impl Storage {
     ) -> std::result::Result<Vec<MemberToolCall>, RpcError> {
         self.get_session(session)?;
         self.member_tool_calls_for_run(session, run_id, member_id)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn member_tool_result_json_for_test(
-        &self,
-        session: Uuid,
-        run_id: Uuid,
-        member_id: Uuid,
-    ) -> std::result::Result<Option<String>, RpcError> {
-        let value: Option<Option<String>> = self
-            .db
-            .query_row(
-                "SELECT call.result_json
-                 FROM team_member_tool_calls call
-                 JOIN team_member_runs run ON run.id=call.run_id
-                 JOIN teams team ON team.id=run.team_id
-                 WHERE call.run_id=?1 AND call.member_id=?2
-                   AND team.root_session_id=?3
-                 ORDER BY call.rowid LIMIT 1",
-                params![
-                    run_id.to_string(),
-                    member_id.to_string(),
-                    session.to_string()
-                ],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(storage_error)?;
-        Ok(value.flatten())
     }
 
     fn recent_tools_for_team(
@@ -6365,8 +6279,7 @@ impl Storage {
                     UNION ALL SELECT 1 FROM event_index WHERE event_id=?1
                     UNION ALL SELECT 1 FROM team_messages WHERE id=?1
                     UNION ALL SELECT 1 FROM team_completions WHERE id=?1
-                    UNION ALL SELECT 1 FROM background_jobs WHERE id=?1
-                    UNION ALL SELECT 1 FROM kb_change_proposals WHERE operation_id=?1)",
+                    UNION ALL SELECT 1 FROM background_jobs WHERE id=?1)",
                 [&id],
                 |row| row.get(0),
             )
@@ -6512,8 +6425,7 @@ impl Storage {
                     UNION ALL SELECT 1 FROM event_index WHERE event_id=?1
                     UNION ALL SELECT 1 FROM team_messages WHERE id=?1
                     UNION ALL SELECT 1 FROM team_completions WHERE id=?1
-                    UNION ALL SELECT 1 FROM background_jobs WHERE id=?1
-                    UNION ALL SELECT 1 FROM kb_change_proposals WHERE operation_id=?1)",
+                    UNION ALL SELECT 1 FROM background_jobs WHERE id=?1)",
                 [&id],
                 |row| row.get(0),
             )
@@ -8430,28 +8342,15 @@ impl Storage {
                     [now.as_str()],
                 )
                 .map_err(storage_error)?;
-            let started_reads = tx
-                .execute(
-                    "UPDATE team_member_tool_calls
-                     SET status='interrupted',effect='none',finished_at=?1
-                     WHERE status='started'
-                       AND tool_name IN ('kb.search','kb.item.get','kb.category.list')",
-                    [now.as_str()],
-                )
-                .map_err(storage_error)?;
             let unknown = tx
                 .execute(
                     "UPDATE team_member_tool_calls
                      SET status='unknown',effect='unknown',finished_at=?1
-                     WHERE status='started'
-                       AND tool_name NOT IN ('kb.search','kb.item.get','kb.category.list')",
+                     WHERE status='started'",
                     [now.as_str()],
                 )
                 .map_err(storage_error)?;
-            report.interrupted_tools = report
-                .interrupted_tools
-                .saturating_add(interrupted)
-                .saturating_add(started_reads);
+            report.interrupted_tools = report.interrupted_tools.saturating_add(interrupted);
             report.unknown_tools = report.unknown_tools.saturating_add(unknown);
             if let Some(hook) = after_cleanup.as_mut() {
                 hook(&tx);

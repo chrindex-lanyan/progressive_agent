@@ -581,7 +581,7 @@ export function cumulativeView(value) {
   if (!c) return {visible:false, counts:'', tokens:'', cost:''};
   const limit = v => v === null ? '未设置' : tokenText(v);
   const purposes = {main:'主模型',context_summary:'摘要',auto_approval:'自动审批',member:'团队成员',
-    subagent:'子代理',kb_organization:'资料库整理'};
+    subagent:'子代理'};
   const registered = objectValue(c.by_purpose);
   const breakdown = registered && Object.entries(purposes)
     .filter(([key]) => Number.isSafeInteger(registered[key]) && registered[key] > 0)

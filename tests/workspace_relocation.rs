@@ -69,21 +69,7 @@ async fn workspace_relocation_cli_preserves_core_session_and_kb_at_the_new_root(
         .unwrap();
     let workspace = session.workspace_id.to_string();
     let core = Core::new(storage, 4);
-    core.configure_kb(old.clone(), Default::default(), vec![data.clone()])
-        .unwrap();
     core.initialized();
-    let instance = Uuid::new_v4();
-    let client = open_client(&core, instance).await;
-    let category = rpc(
-        &core,
-        instance,
-        client,
-        "kb.category.create",
-        json!({"scope":"workspace","name":"Preserved category"}),
-    )
-    .await;
-    let item=rpc(&core,instance,client,"kb.item.create",json!({"scope":"workspace","category_id":category["category"]["id"],"title":"Preserved knowledge","body":"original body","process":"p","structure":"s","relation_summary":"r","status":"active"})).await;
-    let item_id = item["item"]["id"].clone();
     drop(core);
     let backup = root.path().join("backup");
     let restored = root.path().join("restored-data");
@@ -143,8 +129,6 @@ async fn workspace_relocation_cli_preserves_core_session_and_kb_at_the_new_root(
         session.workspace_id
     );
     let core = Core::new(storage, 4);
-    core.configure_kb(new.clone(), Default::default(), vec![data.clone()])
-        .unwrap();
     core.initialized();
     let instance = Uuid::new_v4();
     let client = open_client(&core, instance).await;
@@ -159,15 +143,6 @@ async fn workspace_relocation_cli_preserves_core_session_and_kb_at_the_new_root(
         .await["id"],
         json!(session.id)
     );
-    let kept = rpc(
-        &core,
-        instance,
-        client,
-        "kb.item.get",
-        json!({"scope":"workspace","id":item_id}),
-    )
-    .await;
-    assert_eq!(kept["item"]["body"], "original body");
     assert!(!data.join("logs").exists());
     assert!(!old.exists());
 }

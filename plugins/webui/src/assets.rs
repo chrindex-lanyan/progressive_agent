@@ -72,89 +72,9 @@ pub const ASSETS: &[StaticAsset] = &[
         body: include_str!("../static/images.mjs"),
     },
     StaticAsset {
-        path: "/static/views/kb-read-summary.mjs",
-        content_type: "text/javascript; charset=utf-8",
-        body: include_str!("../static/views/kb-read-summary.mjs"),
-    },
-    StaticAsset {
-        path: "/static/views/kb-review-relations.mjs",
-        content_type: "text/javascript; charset=utf-8",
-        body: include_str!("../static/views/kb-review-relations.mjs"),
-    },
-    StaticAsset {
-        path: "/static/views/kb-review-text.mjs",
-        content_type: "text/javascript; charset=utf-8",
-        body: include_str!("../static/views/kb-review-text.mjs"),
-    },
-    StaticAsset {
-        path: "/static/views/kb-organization.mjs",
-        content_type: "text/javascript; charset=utf-8",
-        body: include_str!("../static/views/kb-organization.mjs"),
-    },
-    StaticAsset {
-        path: "/static/views/kb-merge-candidate-apply.mjs",
-        content_type: "text/javascript; charset=utf-8",
-        body: include_str!("../static/views/kb-merge-candidate-apply.mjs"),
-    },
-    StaticAsset {
-        path: "/static/views/kb-merge-candidate-targets.mjs",
-        content_type: "text/javascript; charset=utf-8",
-        body: include_str!("../static/views/kb-merge-candidate-targets.mjs"),
-    },
-    StaticAsset {
-        path: "/static/views/kb-merge-candidate-review.mjs",
-        content_type: "text/javascript; charset=utf-8",
-        body: include_str!("../static/views/kb-merge-candidate-review.mjs"),
-    },
-    StaticAsset {
-        path: "/static/views/kb-merge-candidate-plan.mjs",
-        content_type: "text/javascript; charset=utf-8",
-        body: include_str!("../static/views/kb-merge-candidate-plan.mjs"),
-    },
-    StaticAsset {
-        path: "/static/views/kb-merge-candidate-content.mjs",
-        content_type: "text/javascript; charset=utf-8",
-        body: include_str!("../static/views/kb-merge-candidate-content.mjs"),
-    },
-    StaticAsset {
-        path: "/static/views/kb-merge-candidates.mjs",
-        content_type: "text/javascript; charset=utf-8",
-        body: include_str!("../static/views/kb-merge-candidates.mjs"),
-    },
-    StaticAsset {
-        path: "/static/views/kb-merge-collections.mjs",
-        content_type: "text/javascript; charset=utf-8",
-        body: include_str!("../static/views/kb-merge-collections.mjs"),
-    },
-    StaticAsset {
-        path: "/static/views/kb-merge-workspace.mjs",
-        content_type: "text/javascript; charset=utf-8",
-        body: include_str!("../static/views/kb-merge-workspace.mjs"),
-    },
-    StaticAsset {
-        path: "/static/views/kb-merge-source.mjs",
-        content_type: "text/javascript; charset=utf-8",
-        body: include_str!("../static/views/kb-merge-source.mjs"),
-    },
-    StaticAsset {
-        path: "/static/views/kb-merge-mapping.mjs",
-        content_type: "text/javascript; charset=utf-8",
-        body: include_str!("../static/views/kb-merge-mapping.mjs"),
-    },
-    StaticAsset {
-        path: "/static/views/kb-revision-detail.mjs",
-        content_type: "text/javascript; charset=utf-8",
-        body: include_str!("../static/views/kb-revision-detail.mjs"),
-    },
-    StaticAsset {
         path: "/static/views/workspace-lifecycle.mjs",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../static/views/workspace-lifecycle.mjs"),
-    },
-    StaticAsset {
-        path: "/static/kb-model-grants.mjs",
-        content_type: "text/javascript; charset=utf-8",
-        body: include_str!("../static/kb-model-grants.mjs"),
     },
     StaticAsset {
         path: "/static/ssh-grants.mjs",
@@ -170,11 +90,6 @@ pub const ASSETS: &[StaticAsset] = &[
         path: "/static/history-grants.mjs",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../static/history-grants.mjs"),
-    },
-    StaticAsset {
-        path: "/static/views/grant-history.mjs",
-        content_type: "text/javascript; charset=utf-8",
-        body: include_str!("../static/views/grant-history.mjs"),
     },
     StaticAsset {
         path: "/static/session-history.mjs",
@@ -285,11 +200,6 @@ pub const ASSETS: &[StaticAsset] = &[
         path: "/static/views/harness-settings.mjs",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../static/views/harness-settings.mjs"),
-    },
-    StaticAsset {
-        path: "/static/views/kb.mjs",
-        content_type: "text/javascript; charset=utf-8",
-        body: include_str!("../static/views/kb.mjs"),
     },
     StaticAsset {
         path: "/static/views/plugin-status.mjs",

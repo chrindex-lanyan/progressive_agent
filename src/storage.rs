@@ -263,9 +263,6 @@ pub(crate) enum TranscriptCursor {
 }
 
 pub(crate) type StateHistory = (Vec<JournalEvent>, Vec<JournalEvent>);
-mod kb;
-#[cfg(target_os = "linux")]
-mod kb_host;
 mod lifecycle;
 mod workspaces;
 pub(crate) use workspaces::WorkspaceActionArgs;
@@ -347,8 +344,6 @@ pub struct Storage {
     // Drop the connection before releasing the instance lock.
     db: Connection,
     _lock: InstanceLock,
-    /// Shared global KB identity accepted by new grants and session provenance.
-    pub(crate) host_global_scope_id: Option<Uuid>,
     data_dir: PathBuf,
     workspace_id: Uuid,
     workspace_gate: Arc<crate::workspace_gate::WorkspaceGate>,
@@ -423,14 +418,6 @@ impl Storage {
     fn try_schema_version(&self) -> rusqlite::Result<u32> {
         self.db
             .pragma_query_value(None, "user_version", |row| row.get(0))
-    }
-
-    /// Test-only readiness projection: changes user_version without rewriting
-    /// the already-open v16 table. Real legacy table preservation is covered by
-    /// the v15->v16 migration tests, not by this compatibility helper.
-    #[cfg(test)]
-    pub(crate) fn project_schema_version_for_readiness_test(&mut self, version: u32) -> Result<()> {
-        Ok(self.db.pragma_update(None, "user_version", version)?)
     }
 
     /// Test-only real SQLite error: deny reads of the schema header while

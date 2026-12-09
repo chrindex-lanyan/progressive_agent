@@ -2926,15 +2926,6 @@ fn write_zip_cancellable(
     Ok(bytes)
 }
 
-/// Shared bounded ZIP writer used by KB export. The caller supplies only
-/// controlled entry names and bytes; no session manifest semantics are implied.
-pub(crate) fn write_bundle_zip(
-    files: &BTreeMap<String, Vec<u8>>,
-    cancel: &CancellationToken,
-) -> Result<Vec<u8>, RpcError> {
-    write_zip_cancellable(files, cancel)
-}
-
 /// Owned consistency snapshot taken under the caller's Storage serialization
 /// boundary. Compression, dependency validation and self-verification run only
 /// after Storage is released.

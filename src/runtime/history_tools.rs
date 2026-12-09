@@ -26,8 +26,6 @@ pub(super) struct Visibility {
     history: bool,
     artifacts: bool,
     managed: bool,
-    pub(super) global_kb: bool,
-    pub(super) global_kb_write: bool,
     pub(super) roots: bool,
     pub(super) root_document_read: bool,
     pub(super) root_write: bool,
@@ -39,8 +37,6 @@ impl Visibility {
             history: step.history_read,
             managed: step.frozen_history.has_managed(),
             artifacts: step.artifact_read,
-            global_kb: step.kb_global_read,
-            global_kb_write: step.kb_global_write,
             roots: step.root_read,
             root_document_read: step.root_document_read,
             root_write: step.root_write,
@@ -52,10 +48,6 @@ impl Visibility {
         Self {
             managed: step.frozen_history.has_managed(),
             history: step.history_read && access.is_some_and(|a| a.available(session)),
-            global_kb: step.kb_global_read
-                && access.is_some_and(|a| a.model_global_kb_available(session)),
-            global_kb_write: step.kb_global_write
-                && access.is_some_and(|a| a.model_global_kb_write_available(session)),
             roots: step.root_read && access.is_some_and(|a| a.roots_available(session)),
             root_document_read: step.root_document_read
                 && access
@@ -101,12 +93,6 @@ impl Visibility {
     }
     pub(super) fn names(self) -> Vec<&'static str> {
         let mut names: Vec<_> = NAMES.into_iter().filter(|name| self.allows(name)).collect();
-        if self.global_kb {
-            names.extend(super::kb_tools::global::NAMES);
-        }
-        if self.global_kb_write {
-            names.extend(super::kb_tools::global::WRITE_NAMES);
-        }
         if self.roots {
             names.extend(
                 super::root_tools::NAMES

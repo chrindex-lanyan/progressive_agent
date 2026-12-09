@@ -972,7 +972,7 @@ async fn m2_l2_summary_writes_a_replayable_v4_request_in_a_real_process() {
                 json!({
                     "session_id": session,
                     "operation_id": Uuid::new_v4(),
-                    "text": "old".repeat(1000),
+                    "text": "old".repeat(2500),
                 }),
             )
             .await;
@@ -987,7 +987,7 @@ async fn m2_l2_summary_writes_a_replayable_v4_request_in_a_real_process() {
         let mut next = initial["effective"].clone();
         // Keep the raw request gated (~54.4 KB), but allow the compacted v4
         // request (~41 KB), including the main tool schemas and gate overhead.
-        next["runtime"]["context_budget_tokens"] = json!(44_000);
+        next["runtime"]["context_budget_tokens"] = json!(14_000);
         next["runtime"]["compaction"]["enabled"] = json!(true);
         next["runtime"]["compaction"]["l1_enabled"] = json!(true);
         next["runtime"]["compaction"]["l2_enabled"] = json!(true);
@@ -1102,7 +1102,7 @@ async fn m2_l2_invalid_summary_blocks_without_publishing_a_v4_request() {
                 json!({
                     "session_id": session,
                     "operation_id": Uuid::new_v4(),
-                    "text": "old".repeat(1000),
+                    "text": "old".repeat(2500),
                 }),
             )
             .await;

@@ -1063,10 +1063,6 @@ pub struct TeamCapabilities {
     /// Durable task-linked manual terminal notices; independent of auto wake.
     #[serde(default)]
     pub manual_completion_wake: bool,
-    /// Display/discovery capability for the member pending KB proposal tool.
-    /// It is not a second tools=true admission gate.
-    #[serde(default)]
-    pub kb_proposal: bool,
 }
 
 impl Default for TeamCapabilities {
@@ -1082,7 +1078,6 @@ impl Default for TeamCapabilities {
             completion_wake: false,
             task_invoke: false,
             manual_completion_wake: false,
-            kb_proposal: false,
         }
     }
 }

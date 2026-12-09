@@ -237,8 +237,6 @@ impl RuntimeService {
                         .roots()
                         .is_ok_and(|roots| roots.document_available(session)))
                 || (step.history_read && !access.available(session))
-                || (step.kb_global_read && !access.model_global_kb_available(session))
-                || (step.kb_global_write && !access.model_global_kb_write_available(session))
                 || (step.artifact_read
                     && !access.available_for(
                         session,
@@ -302,15 +300,6 @@ impl RuntimeService {
         }
         if step.settings.compaction.enabled {
             registry.extend(super::recall_tools::definitions());
-        }
-        if self.kb_available() {
-            registry.extend(super::kb_tools::definitions());
-            if step.kb_global_read {
-                registry.extend(super::kb_tools::global::definitions());
-            }
-            if step.kb_global_write {
-                registry.extend(super::kb_tools::global::write_definitions());
-            }
         }
         if step.skills.available() {
             registry.extend(super::skills::definitions());
@@ -403,9 +392,6 @@ impl RuntimeService {
             // Periodic progress help retired alongside tool registration.
             if step.settings.compaction.enabled {
                 super::extend_help_names(&mut registry, &crate::recall::NAMES);
-            }
-            if self.kb_available() {
-                super::kb_tools::extend_help_schema(&mut registry);
             }
             if step.skills.available() {
                 super::skills::extend_help_schema(&mut registry);

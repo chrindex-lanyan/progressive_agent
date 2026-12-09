@@ -262,6 +262,7 @@ fn session_retention_dependencies_nested_kb_receipts_match_event_ids_without_dis
     let inner =
         format!("{{\"source\":\"{encoded}\",\"note\":\"never-print-this-knowledge-body\"}}");
     let body = serde_json::to_string(&json!({"nested":inner})).unwrap();
+    storage.db.execute_batch("CREATE TABLE IF NOT EXISTS kb_ops(operation_id TEXT PRIMARY KEY, scope_id TEXT, kind TEXT, digest TEXT, result_json TEXT, created_at TEXT);").unwrap();
     storage.db.execute("INSERT INTO kb_ops(operation_id,scope_id,kind,digest,result_json,created_at) VALUES (?1,?2,'fixture',?3,?4,?5)",
         params![Uuid::new_v4().to_string(),storage.workspace_id.to_string(),"1".repeat(64),body,now_timestamp()]).unwrap();
     ready(&mut storage, source);

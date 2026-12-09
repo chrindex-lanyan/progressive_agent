@@ -54,7 +54,6 @@ impl RuntimeService {
             tools,
             instruction_user_file: RwLock::new(default_instruction_user_file()),
             skill_user_dir: RwLock::new(skills::default_user_dir()),
-            kb: OnceLock::new(),
             history_access: OnceLock::new(),
             jobs: OnceLock::new(),
             team_member_runs: OnceLock::new(),
@@ -79,8 +78,6 @@ impl RuntimeService {
             closing: AtomicBool::new(false),
             poisoned: AtomicBool::new(false),
             leaders: AtomicUsize::new(0),
-            kb_organization_admission: tokio::sync::Mutex::new(()),
-            kb_organization_work: Mutex::new(HashMap::new()),
             changed: Notify::new(),
             #[cfg(test)]
             control_commit_gate: Mutex::new(None),

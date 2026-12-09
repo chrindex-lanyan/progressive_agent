@@ -277,7 +277,6 @@ pub(super) fn migrate_schema_to(
              CREATE UNIQUE INDEX team_member_one_running ON team_member_runs(team_id, member_id) WHERE status='running';
              PRAGMA user_version=5;",
         )?;
-        tx.execute_batch(crate::kb::schema_sql())?;
         tx.commit()?;
     }
     if version < 6 {
@@ -356,38 +355,11 @@ pub(super) fn migrate_schema_to(
     }
     if version < 8 {
         let tx = db.transaction()?;
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS kb_change_proposals (
-                id TEXT PRIMARY KEY NOT NULL,
-                scope_id TEXT NOT NULL REFERENCES kb_scopes(scope_id),
-                target_item_id TEXT NOT NULL,
-                base_revision INTEGER CHECK(base_revision IS NULL OR base_revision >= 0),
-                candidate_json TEXT NOT NULL,
-                candidate_digest TEXT NOT NULL,
-                reason TEXT NOT NULL,
-                status TEXT NOT NULL CHECK(status IN ('pending_review','approved','rejected')),
-                revision INTEGER NOT NULL CHECK(revision >= 1),
-                created_by TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                reviewed_by TEXT,
-                reviewed_at TEXT,
-                review_note TEXT,
-                applied_revision INTEGER CHECK(applied_revision IS NULL OR applied_revision >= 1),
-                result_json TEXT,
-                error_json TEXT,
-                operation_id TEXT UNIQUE
-             );
-             CREATE UNIQUE INDEX IF NOT EXISTS kb_change_proposals_one_pending
-                ON kb_change_proposals(scope_id,target_item_id) WHERE status='pending_review';
-             CREATE INDEX IF NOT EXISTS kb_change_proposals_scope_status
-                ON kb_change_proposals(scope_id,status,created_at DESC,id);
-             PRAGMA user_version=8;",
-        )?;
+        tx.execute_batch("PRAGMA user_version=8;")?;
         tx.commit()?;
     }
     if version < 9 {
         let tx = db.transaction()?;
-        tx.execute_batch(crate::kb::merge_schema_sql())?;
         tx.execute_batch("PRAGMA user_version=9;")?;
         tx.commit()?;
     }
@@ -508,38 +480,7 @@ pub(super) fn migrate_schema_to(
     }
     if version < 11 {
         let tx = db.transaction()?;
-        tx.execute_batch(
-            "CREATE TABLE kb_merge_units_v11 (
-                id TEXT PRIMARY KEY NOT NULL,
-                job_id TEXT NOT NULL REFERENCES kb_merge_jobs(id),
-                ordinal INTEGER NOT NULL CHECK(ordinal >= 0),
-                kind TEXT NOT NULL CHECK(kind IN ('item','relation')),
-                action TEXT NOT NULL CHECK(action IN ('create','update')),
-                source_ref TEXT NOT NULL,
-                source_digest TEXT NOT NULL CHECK(length(source_digest)=64),
-                target_id TEXT NOT NULL,
-                base_target_revision INTEGER CHECK(base_target_revision IS NULL OR base_target_revision >= 1),
-                unit_digest TEXT NOT NULL CHECK(length(unit_digest)=64),
-                status TEXT NOT NULL CHECK(status IN ('pending','applied','skipped','failed','conflict')),
-                applied_revision INTEGER CHECK(applied_revision IS NULL OR applied_revision >= 1),
-                error_code TEXT,
-                applied_at TEXT,
-                UNIQUE(job_id,kind,source_ref),
-                UNIQUE(job_id,ordinal)
-             );
-             INSERT INTO kb_merge_units_v11(
-                id,job_id,ordinal,kind,action,source_ref,source_digest,target_id,
-                base_target_revision,unit_digest,status,applied_revision,error_code,applied_at
-             )
-             SELECT id,job_id,ordinal,kind,action,source_ref,source_digest,target_id,
-                    base_target_revision,unit_digest,status,applied_revision,error_code,applied_at
-             FROM kb_merge_units;
-             DROP TABLE kb_merge_units;
-             ALTER TABLE kb_merge_units_v11 RENAME TO kb_merge_units;
-             CREATE INDEX IF NOT EXISTS kb_merge_units_job
-                ON kb_merge_units(job_id,status,ordinal);
-             PRAGMA user_version=11;",
-        )?;
+        tx.execute_batch("PRAGMA user_version=11;")?;
         tx.commit()?;
     }
     if version < 12 {
@@ -998,26 +939,6 @@ pub(super) fn migrate_schema_to(
     }
     if target_version >= 28 && version < 28 {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for table in ["kb_items", "kb_change_proposals"] {
-            if !table_has_column(&tx, table, "archived")? {
-                tx.execute_batch(&format!(
-                    "ALTER TABLE {table} ADD COLUMN archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0,1));"
-                ))?;
-            }
-        }
-        const PENDING_INDEX: &str = "CREATE UNIQUE INDEX kb_change_proposals_one_pending
-                 ON kb_change_proposals(scope_id,target_item_id) WHERE status='pending_review' AND archived=0";
-        let index_is_current: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
-             WHERE type='index' AND name='kb_change_proposals_one_pending' AND sql=?1)",
-            [PENDING_INDEX],
-            |row| row.get(0),
-        )?;
-        if !index_is_current {
-            tx.execute_batch("DROP INDEX IF EXISTS kb_change_proposals_one_pending;")?;
-            tx.execute_batch(PENDING_INDEX)?;
-        }
-        super::kb::quota::install(&tx)?;
         tx.execute_batch("PRAGMA user_version=28;")?;
         tx.commit()?;
     }
@@ -1400,7 +1321,6 @@ impl Storage {
         Self {
             db,
             _lock: lock,
-            host_global_scope_id: None,
             data_dir,
             workspace_id,
             workspace_gate: crate::workspace_gate::WorkspaceGate::new(archived),
@@ -1426,52 +1346,6 @@ impl Storage {
             state_history: None,
             history_index: history_index::HistoryIndex::default(),
         }
-    }
-
-    /// The registry is the only host. Its normal startup checks have finished.
-    /// Hold the same shared lock as workers so an offline exclusive owner waits for all of them.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn allow_host_kb_clients(&self) -> Result<()> {
-        FileExt::try_lock_shared(&self._lock.0).context("publish workbench KB")
-    }
-
-    /// The workbench owns this dedicated database and its instance lock. A worker
-    /// opens only a KB connection; it never migrates or recovers host state.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn open_shared_kb(data_dir: &Path) -> Result<Self> {
-        let lock_path = data_dir.join("instance.lock");
-        check_private_file(&lock_path)?;
-        let lock = private_file(&lock_path)?;
-        FileExt::try_lock_shared(&lock).context("workbench KB is undergoing maintenance")?;
-        let db_path = checked_db_path(data_dir)?;
-        let db = Connection::open_with_flags(
-            db_path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
-                | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW
-                | rusqlite::OpenFlags::SQLITE_OPEN_URI,
-        )?;
-        db.busy_timeout(std::time::Duration::from_secs(5))?;
-        db.pragma_update(None, "foreign_keys", "ON")?;
-        db.pragma_update(None, "synchronous", "FULL")?;
-        let registry = data_dir
-            .parent()
-            .context("missing workbench registry directory")?;
-        let id = db.query_row(
-            "SELECT id FROM workspaces WHERE canonical_path=?1",
-            [registry.as_os_str().as_encoded_bytes()],
-            |row| uuid_column(row, 0),
-        )?;
-        Ok(Self::from_open_connection(
-            db,
-            InstanceLock(lock),
-            data_dir.into(),
-            id,
-            false,
-            None,
-            StorageSettings {
-                journal_cache_max_bytes: 0,
-            },
-        ))
     }
 }
 

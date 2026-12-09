@@ -54,8 +54,6 @@ pub(super) struct Step {
     pub(super) history_read: bool,
     pub(super) frozen_history: Arc<crate::history_access::FrozenHistoryGrants>,
     pub(super) artifact_read: bool,
-    pub(super) kb_global_read: bool,
-    pub(super) kb_global_write: bool,
     pub(super) root_read: bool,
     pub(super) root_document_read: bool,
     pub(super) root_image_read: Option<bool>,

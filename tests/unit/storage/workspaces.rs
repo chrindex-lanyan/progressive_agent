@@ -1,5 +1,4 @@
 use super::*;
-use crate::kb::{KbLimits, KbScope};
 use crate::storage::legacy_schema;
 
 fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, Storage, Uuid) {
@@ -12,8 +11,6 @@ fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, Storage, Uuid) {
         .create_session(Uuid::new_v4(), "preserved")
         .unwrap()
         .id;
-    storage.kb_ensure_scope(KbScope::Workspace).unwrap();
-    storage.kb_ensure_scope(KbScope::Global).unwrap();
     (root, data, workspace, storage, session)
 }
 fn args(storage: &Storage) -> WorkspaceActionArgs {
@@ -64,16 +61,6 @@ fn workspace_lifecycle_retains_history_assets_kb_and_requires_explicit_resume() 
     storage
         .enqueue_input(session, Uuid::new_v4(), "retained queued input")
         .unwrap();
-    let category = storage
-        .kb_create_category(
-            KbScope::Workspace,
-            None,
-            "Original",
-            "operator",
-            &KbLimits::default(),
-            None,
-        )
-        .unwrap();
     fs::write(workspace.join("keep.txt"), b"project file").unwrap();
     let journal = fs::read(storage.journal_path(session)).unwrap();
     let archived = set(&mut storage, true);
@@ -96,35 +83,6 @@ fn workspace_lifecycle_retains_history_assets_kb_and_requires_explicit_resume() 
             .is_err()
     );
     assert!(storage.create_run(session, Uuid::new_v4()).is_err());
-    assert!(
-        storage
-            .kb_create_category(
-                KbScope::Workspace,
-                None,
-                "Denied",
-                "operator",
-                &KbLimits::default(),
-                None
-            )
-            .is_err()
-    );
-    assert!(
-        storage
-            .kb_restore_scope(KbScope::Workspace, "operator", None)
-            .is_err()
-    );
-    assert!(
-        storage
-            .kb_summary(KbScope::Workspace, &KbLimits::default())
-            .unwrap()
-            .archived
-    );
-    assert_eq!(
-        storage.kb_list_categories(KbScope::Workspace).unwrap()[0]
-            .id
-            .to_string(),
-        category["category"]["id"].as_str().unwrap()
-    );
     assert_eq!(
         storage.session_metadata(session).unwrap().lifecycle,
         SessionLifecycle::Active
@@ -155,12 +113,6 @@ fn workspace_lifecycle_retains_history_assets_kb_and_requires_explicit_resume() 
     assert_eq!(
         fs::read(workspace.join("keep.txt")).unwrap(),
         b"project file"
-    );
-    assert!(
-        !storage
-            .kb_summary(KbScope::Workspace, &KbLimits::default())
-            .unwrap()
-            .archived
     );
 }
 
@@ -244,35 +196,6 @@ fn workspace_lifecycle_refuses_durable_main_member_and_job_activity() {
         assert_eq!(storage.workspace_info().unwrap()["lifecycle"], "active");
         assert!(!storage.controls(session).unwrap().user_stopped);
     }
-}
-
-#[test]
-fn workspace_lifecycle_requires_explicit_pending_merge_resolution() {
-    let (_root, _data, _workspace, mut storage, session) = fixture();
-    let source = storage.kb_scope_id(KbScope::Workspace).unwrap();
-    let target = storage.kb_scope_id(KbScope::Global).unwrap();
-    let id = Uuid::new_v4();
-    // A planned durable record is sufficient to block archival; no worker or
-    // fabricated execution is needed to exercise this pending-plan boundary.
-    storage.db.execute("INSERT INTO kb_merge_jobs(id,source_scope_id,target_scope_id,status,plan_digest,source_digest,target_digest,selection_json,summary_json,created_by,created_at,updated_at) VALUES(?1,?2,?3,'planned',?4,?4,?4,'{}','{}','operator','now','now')",params![id.to_string(),source.to_string(),target.to_string(),"0".repeat(64)]).unwrap();
-    let action = args(&storage);
-    assert_eq!(
-        storage
-            .change_workspace(action, true, "operator")
-            .err()
-            .unwrap()
-            .code,
-        crate::wire::BUSY
-    );
-    assert!(!storage.controls(session).unwrap().user_stopped);
-    storage
-        .db
-        .execute(
-            "UPDATE kb_merge_jobs SET status='cancelled' WHERE id=?1",
-            [id.to_string()],
-        )
-        .unwrap();
-    set(&mut storage, true);
 }
 
 #[test]
@@ -394,31 +317,6 @@ fn workspace_lifecycle_postcommit_publication_failure_stays_closed_until_restart
     assert_eq!(
         apply(&mut storage, action, false)["workspace"]["lifecycle"],
         "active"
-    );
-}
-
-#[test]
-fn workspace_lifecycle_restore_preserves_an_independently_archived_kb_scope() {
-    let (_root, _data, _workspace, mut storage, _) = fixture();
-    storage
-        .kb_archive_scope(KbScope::Workspace, "operator", None)
-        .unwrap();
-    set(&mut storage, true);
-    set(&mut storage, false);
-    assert!(
-        storage
-            .kb_summary(KbScope::Workspace, &KbLimits::default())
-            .unwrap()
-            .archived
-    );
-    storage
-        .kb_restore_scope(KbScope::Workspace, "operator", None)
-        .unwrap();
-    assert!(
-        !storage
-            .kb_summary(KbScope::Workspace, &KbLimits::default())
-            .unwrap()
-            .archived
     );
 }
 

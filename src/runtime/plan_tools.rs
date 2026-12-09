@@ -189,9 +189,6 @@ pub(super) fn augment_generic_help(
     if super::search_tools::available(runtime) {
         super::extend_help_names(tools, &["web.search"]);
     }
-    if runtime.kb_available() {
-        super::kb_tools::extend_help_schema(tools);
-    }
     if skills_available {
         super::skills::extend_help_schema(tools);
     }
@@ -242,15 +239,6 @@ pub(super) fn augment_generic_help(
     }
     if super::search_tools::available(runtime) {
         extra.extend(super::search_tools::definitions());
-    }
-    if runtime.kb_available() {
-        extra.extend(super::kb_tools::definitions());
-        if history_available.global_kb {
-            extra.extend(super::kb_tools::global::definitions());
-        }
-        if history_available.global_kb_write {
-            extra.extend(super::kb_tools::global::write_definitions());
-        }
     }
     if skills_available {
         extra.extend(super::skills::definitions());
@@ -586,15 +574,6 @@ fn help_outcome(
     if super::search_tools::available(runtime) {
         all.extend(super::search_tools::definitions());
     }
-    if runtime.kb_available() {
-        all.extend(super::kb_tools::definitions());
-        if history_available.global_kb {
-            all.extend(super::kb_tools::global::definitions());
-        }
-        if history_available.global_kb_write {
-            all.extend(super::kb_tools::global::write_definitions());
-        }
-    }
     if skills_available {
         all.extend(super::skills::definitions());
     }
@@ -634,9 +613,6 @@ fn help_outcome(
         }
         if super::search_tools::available(runtime) {
             super::extend_help_names(&mut all, &["web.search"]);
-        }
-        if runtime.kb_available() {
-            super::kb_tools::extend_help_schema(&mut all);
         }
         if skills_available {
             super::skills::extend_help_schema(&mut all);

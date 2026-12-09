@@ -477,7 +477,7 @@ fn history_references(
     result
 }
 
-type SchemaObject = super::kb::quota::SchemaObject;
+type SchemaObject = (String, String, String, Option<String>);
 
 pub(super) fn expected_grant_schema(version: u32) -> Result<&'static BTreeSet<SchemaObject>> {
     type Cached = std::sync::OnceLock<std::result::Result<BTreeSet<SchemaObject>, String>>;
@@ -718,11 +718,6 @@ pub(super) fn inspect_selected(
         "dependency report exceeds finding bound"
     );
     let empty = BTreeSet::new();
-    let expected_quota = if storage.schema_version() >= 28 {
-        super::kb::quota::expected_schema_objects()?
-    } else {
-        &empty
-    };
     let expected_history = if storage.schema_version() >= 31 {
         expected_grant_schema(storage.schema_version())?
     } else {
@@ -739,9 +734,7 @@ pub(super) fn inspect_selected(
         .collect::<rusqlite::Result<_>>()?;
     let known_managed_tables: BTreeSet<_> = main_objects
         .iter()
-        .filter(|obj| {
-            obj.0 == "table" && (expected_quota.contains(*obj) || expected_history.contains(*obj))
-        })
+        .filter(|obj| obj.0 == "table" && expected_history.contains(*obj))
         .map(|obj| obj.1.as_str())
         .collect();
     let missing_history_objects = expected_history.difference(&main_objects);
@@ -778,7 +771,7 @@ pub(super) fn inspect_selected(
     );
     let triggers: BTreeSet<_> = triggers
         .into_iter()
-        .filter(|obj| !expected_quota.contains(*obj) && !expected_history.contains(*obj))
+        .filter(|obj| !expected_history.contains(*obj))
         .map(|obj| obj.1.clone())
         .chain(
             missing_history_objects

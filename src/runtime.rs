@@ -44,8 +44,6 @@ mod instructions;
 #[path = "../tests/unit/runtime/instructions.rs"]
 mod instructions_tests;
 mod job_tools;
-mod kb_organization;
-mod kb_tools;
 mod management;
 #[cfg(test)]
 #[path = "../tests/unit/runtime/management.rs"]
@@ -209,7 +207,8 @@ pub struct RuntimeSettings {
     pub progress_reminder_rounds: u64,
     pub progress_reminder_steps: u64,
     pub progress_reminder_minutes: u64,
-    /// Opt in to a follow-up KB checkpoint after qualifying interactive turns.
+    /// Retired KB wrapup flag; kept only so legacy TOML overlays still deserialize.
+    #[serde(default, skip_serializing)]
     pub kb_wrapup_reminder: bool,
     /// Startup TOML baseline only. Older workspace overlays and RPC clients
     /// may still send this field, but it is never published as Harness state.
@@ -382,9 +381,6 @@ pub struct RuntimeService {
     instruction_user_file: RwLock<Option<PathBuf>>,
     /// Captured operator HOME root, never a model-supplied directory.
     skill_user_dir: RwLock<Option<PathBuf>>,
-    /// Installed by Core only after a KbService exists. OnceLock keeps the
-    /// startup wiring order-independent and never exposes a half-installed KB.
-    kb: OnceLock<Arc<crate::kb::KbService>>,
     history_access: OnceLock<Arc<crate::history_access::HistoryAccess>>,
     jobs: OnceLock<Arc<crate::jobs::JobService>>,
     plugin_supervisor: OnceLock<Arc<crate::plugin_supervisor::PluginSupervisor>>,
@@ -417,8 +413,6 @@ pub struct RuntimeService {
     transcript_preview_cache: Arc<Mutex<Option<Arc<DecodedTranscriptPreview>>>>,
     workspace_gate: Arc<crate::workspace_gate::WorkspaceGate>,
     leaders: AtomicUsize,
-    kb_organization_admission: tokio::sync::Mutex<()>,
-    kb_organization_work: Mutex<HashMap<Uuid, kb_organization::OrganizationWork>>,
     changed: Notify,
     #[cfg(test)]
     control_commit_gate: Mutex<Option<Arc<ControlCommitGate>>>,
@@ -757,7 +751,6 @@ impl RuntimeService {
             tools,
             instruction_user_file: RwLock::new(default_instruction_user_file()),
             skill_user_dir: RwLock::new(skills::default_user_dir()),
-            kb: OnceLock::new(),
             history_access: OnceLock::new(),
             jobs: OnceLock::new(),
             plugin_supervisor: OnceLock::new(),
@@ -785,8 +778,6 @@ impl RuntimeService {
             closing: AtomicBool::new(false),
             poisoned: AtomicBool::new(false),
             leaders: AtomicUsize::new(0),
-            kb_organization_admission: tokio::sync::Mutex::new(()),
-            kb_organization_work: Mutex::new(HashMap::new()),
             changed: Notify::new(),
             #[cfg(test)]
             control_commit_gate: Mutex::new(None),
@@ -896,20 +887,8 @@ impl RuntimeService {
         self.live_configuration().settings.clone()
     }
 
-    /// Core installs the already constructed KB service. Later calls keep the
-    /// first service: a process never swaps KB state under a running step.
     pub(crate) fn install_history_access(&self, access: Arc<crate::history_access::HistoryAccess>) {
         let _ = self.history_access.set(access);
-    }
-
-    pub(crate) fn install_kb(&self, kb: Arc<crate::kb::KbService>) {
-        if let Some(existing) = self.kb.get() {
-            if !Arc::ptr_eq(existing, &kb) {
-                log::warn!("runtime kb service is already installed; keeping the first");
-            }
-            return;
-        }
-        let _ = self.kb.set(kb);
     }
 
     pub(crate) fn install_jobs(&self, jobs: Arc<crate::jobs::JobService>) {
@@ -920,23 +899,8 @@ impl RuntimeService {
         self.jobs.get().cloned()
     }
 
-    pub(super) fn kb_available(&self) -> bool {
-        self.kb.get().is_some()
-    }
-
-    /// Independent member proposal availability: a real KbService plus the
-    /// v16 storage schema. Any storage lock failure is treated as unavailable.
-    pub(super) fn member_kb_proposal_available(&self) -> bool {
-        self.kb.get().is_some()
-            && self
-                .store
-                .lock()
-                .ok()
-                .is_some_and(|store| store.schema_version() >= 16)
-    }
-
     pub(super) fn read_only_tool_names(&self) -> Vec<&'static str> {
-        let mut names = vec![
+        vec![
             "file.read",
             "file.list",
             "file.glob",
@@ -944,11 +908,7 @@ impl RuntimeService {
             crate::tools::SYSTEM_TIME_TOOL,
             "help",
             "task.plan.get",
-        ];
-        if self.kb_available() {
-            names.extend(["kb.search", "kb.item.get"]);
-        }
-        names
+        ]
     }
 
     pub(super) fn team_read_only_tool_allowed(&self, name: &str) -> bool {
@@ -1956,7 +1916,6 @@ impl RuntimeService {
     pub fn shutdown(&self) {
         self.closing.store(true, Ordering::SeqCst);
         self.ready.store(false, Ordering::SeqCst);
-        self.cancel_kb_organizations(None);
         for s in self.lock().sessions.values() {
             if let Some(o) = &s.owner {
                 o.cancel.cancel();
@@ -2894,21 +2853,9 @@ fn wire_tool_name(name: &str) -> &str {
         "goal.update" => "goal_update",
         "progress.update" => "progress_update",
         "task.plan.set" => "task_plan_set",
-        "kb.search" => "kb_search",
         "skill.read" => "skill_read",
         "web.search" => "web_search",
         "web.read" => "web_read",
-        "kb.item.get" => "kb_item_get",
-        "kb.proposal.create" => "kb_proposal_create",
-        "kb.category.list" => "kb_category_list",
-        "kb.proposal.create_new" => "kb_proposal_create_new",
-        "kb.item.delete" => "kb_item_delete",
-        "kb.global.search" => "kb_global_search",
-        "kb.global.item.get" => "kb_global_item_get",
-        "kb.global.category.list" => "kb_global_category_list",
-        "kb.global.proposal.create" => "kb_global_proposal_create",
-        "kb.global.proposal.create_new" => "kb_global_proposal_create_new",
-        "kb.global.item.delete" => "kb_global_item_delete",
         "user.question" => "user_question",
         other => other,
     }
@@ -2972,21 +2919,9 @@ pub(crate) fn core_tool_name(name: &str) -> &str {
         "goal_update" => "goal.update",
         "progress_update" => "progress.update",
         "task_plan_set" => "task.plan.set",
-        "kb_search" => "kb.search",
         "skill_read" => "skill.read",
         "web_search" => "web.search",
         "web_read" => "web.read",
-        "kb_item_get" => "kb.item.get",
-        "kb_proposal_create" => "kb.proposal.create",
-        "kb_category_list" => "kb.category.list",
-        "kb_proposal_create_new" => "kb.proposal.create_new",
-        "kb_item_delete" => "kb.item.delete",
-        "kb_global_search" => "kb.global.search",
-        "kb_global_item_get" => "kb.global.item.get",
-        "kb_global_category_list" => "kb.global.category.list",
-        "kb_global_proposal_create" => "kb.global.proposal.create",
-        "kb_global_proposal_create_new" => "kb.global.proposal.create_new",
-        "kb_global_item_delete" => "kb.global.item.delete",
         "user_question" => "user.question",
         other => other,
     }
@@ -3099,16 +3034,6 @@ fn decode_wire_arguments(name: &str, mut arguments: Value) -> Result<Value, Tool
                         | "task_plan_set"
                         | "team_message_send"
                         | "team_member_wait"
-                        | "kb_search"
-                        | "kb_item_get"
-                        | "kb_proposal_create"
-                        | "kb_category_list"
-                        | "kb_proposal_create_new"
-                        | "kb_global_search"
-                        | "kb_global_item_get"
-                        | "kb_global_category_list"
-                        | "kb_global_proposal_create"
-                        | "kb_global_proposal_create_new"
                         | "user_question"
                         | "help"
                 ) {

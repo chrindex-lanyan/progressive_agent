@@ -672,18 +672,6 @@ impl RuntimeService {
             ai_approval: host_settings.ai_approval,
             approval_only: false,
             document_sources: false,
-            kb_global_write: model.capabilities.tools
-                && self.kb_available()
-                && self
-                    .history_access
-                    .get()
-                    .is_some_and(|access| access.model_global_kb_write_available(session)),
-            kb_global_read: model.capabilities.tools
-                && self.kb_available()
-                && self
-                    .history_access
-                    .get()
-                    .is_some_and(|access| access.model_global_kb_available(session)),
             history_read: frozen_history.has_history(),
             frozen_history,
             root_write: model.capabilities.tools
@@ -786,9 +774,7 @@ impl RuntimeService {
         .await?;
         let mut empty = 0u32;
         let mut first_step = Some(first_step);
-        let mut kb_wrapup_sent = false;
         let mut goal_candidate = goal_candidate;
-        let mut substantive_calls = HashSet::new();
         loop {
             let mut step = match first_step.take() {
                 Some(step) => step,
@@ -1361,34 +1347,11 @@ impl RuntimeService {
                     .as_str()
                     .is_some_and(|s| !s.trim().is_empty())
                 {
-                    if step.settings.kb_wrapup_reminder
-                        && !kb_wrapup_sent
-                        && !substantive_calls.is_empty()
-                        && completion.finish_reason == "stop"
-                        && self
-                            .kb_wrapup_eligible(session, run, &step, &substantive_calls)
-                            .await?
-                    {
-                        self.wait_control(session, run, step.id).await?;
-                        let at = now();
-                        let message = crate::kb::wrapup_message(&at)?;
-                        self.append(
-                            session,
-                            "kb.wrapup.reminder",
-                            json!({
-                                "run_id":run,"step_id":step.id,"injected_at":at,"message":message,
-                            }),
-                        )
-                        .await?;
-                        kb_wrapup_sent = true;
-                        empty = 0;
+                    return Ok(if completion.finish_reason == "stop" {
+                        TurnOutcome::NaturalCompleted
                     } else {
-                        return Ok(if completion.finish_reason == "stop" {
-                            TurnOutcome::NaturalCompleted
-                        } else {
-                            TurnOutcome::NonNaturalText
-                        });
-                    }
+                        TurnOutcome::NonNaturalText
+                    });
                 } else {
                     empty += 1;
                 }
@@ -1401,15 +1364,6 @@ impl RuntimeService {
                 empty = 0;
                 let required_descriptions = self.required_descriptions(session, snapshot.0).await?;
                 for slot in slots {
-                    if !kb_wrapup_sent
-                        && self.kb_available()
-                        && matches!(
-                            slot.name.split('.').next(),
-                            Some("file" | "command" | "web" | "document" | "ssh" | "job")
-                        )
-                    {
-                        substantive_calls.insert(slot.call_id.to_string());
-                    }
                     // An individual failure must not strand later manifest slots.
                     if let Err(error) = self
                         .call_from_snapshot(
@@ -1453,74 +1407,6 @@ impl RuntimeService {
                 }
             }
         }
-    }
-
-    async fn kb_wrapup_eligible(
-        &self,
-        session: Uuid,
-        run: Uuid,
-        step: &Step,
-        substantive_calls: &HashSet<String>,
-    ) -> Result<bool, RpcError> {
-        if !self.kb_available() || !step.model.capabilities.tools
-            // A discretionary check must not consume an explicitly capped lifetime budget.
-            || step.settings.cumulative.max_requests.is_some() || step.settings.cumulative.max_tokens.is_some()
-        {
-            return Ok(false);
-        }
-        {
-            let c = self.lock();
-            let Some(s) = c.sessions.get(&session) else {
-                return Ok(false);
-            };
-            let Some(owner) = s.owner.as_ref().filter(|owner| owner.run == run) else {
-                return Ok(false);
-            };
-            if s.team_read_only
-                || s.noninteractive
-                || owner.automatic_wake
-                || s.controls.user_stopped
-                || s.control_pending
-                || s.controls.needs_review
-                || (step.settings.max_steps > 0
-                    && owner.steps >= u64::from(step.settings.max_steps))
-                || (step.settings.max_requests > 0
-                    && owner.requests >= u64::from(step.settings.max_requests))
-                || (step.settings.max_tool_calls > 0
-                    && owner.tools >= u64::from(step.settings.max_tool_calls))
-                || owner.elapsed() >= Duration::from_secs(step.settings.max_turn_seconds)
-            {
-                return Ok(false);
-            }
-        }
-        let calls = substantive_calls.clone();
-        self.db(move |s| {
-            if s.has_pending_inputs(session)? {
-                return Ok(false);
-            }
-            let mut reads = 0_u64;
-            let mut wrote = false;
-            s.visit_observed_journal(session, |event| {
-                if event.kind == "run.started" {
-                    reads = 0;
-                    wrote = false;
-                } else if event.kind == "tool.result"
-                    && event.payload["status"] == "completed"
-                    && event.payload["call_id"]
-                        .as_str()
-                        .is_some_and(|id| calls.contains(id))
-                {
-                    match event.payload["effect"].as_str() {
-                        Some("write" | "confirmed") => wrote = true,
-                        Some("read") => reads += 1,
-                        _ => {}
-                    }
-                }
-                Ok(())
-            })?;
-            Ok(wrote || reads >= 3)
-        })
-        .await
     }
 
     pub(super) async fn attach_message(

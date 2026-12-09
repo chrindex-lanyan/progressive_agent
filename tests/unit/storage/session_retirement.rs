@@ -727,15 +727,6 @@ fn image_input_schema23_retirement_remains_available_without_offline_migration()
     ready(&mut store, session);
     // Build an actual v23 shape, not a current schema carrying only a v23 header.
     super::legacy_schema::demote_schema_to(&store.db, 23, "PRAGMA user_version=23;").unwrap();
-    // The shared helper drops the v28 index definition; v23 had the same name
-    // with a predicate that predates the archived column.
-    store
-        .db
-        .execute_batch(
-            "CREATE UNIQUE INDEX kb_change_proposals_one_pending
-                ON kb_change_proposals(scope_id,target_item_id) WHERE status='pending_review';",
-        )
-        .unwrap();
     let record = root.path().join("schema23-record.zip");
     archive(&store, session, &record);
     drop(store);

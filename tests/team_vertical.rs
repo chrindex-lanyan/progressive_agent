@@ -2,14 +2,11 @@
 //! Team vertical-slice persistence and invariants without a provider:
 //! task DAG/revision CAS, blackboard locks/CAS/TTL/history, messages, plan
 //! separation, restart durability, and v4 -> v10 migration.
-use progressive_agent::kb::{KbLimits, KbService};
 use progressive_agent::plan::PlanItemInput;
 use progressive_agent::storage::Storage;
 use progressive_agent::team::*;
 use progressive_agent::wire;
-use serde_json::json;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 use std::thread::sleep;
 use std::time::Duration;
 use uuid::Uuid;
@@ -873,99 +870,6 @@ fn message_list_returns_latest_page_in_chronological_order() {
             .iter()
             .any(|message| message.content == "message-0")
     );
-}
-
-#[test]
-fn kb_proposal_pending_survives_v8_reopen_and_only_then_applies() {
-    let fixture = Fixture::new();
-    let workspace = fixture.workspace.clone();
-    let data = fixture.data.clone();
-    let storage = Arc::new(Mutex::new(fixture.open()));
-    let service = KbService::new(
-        storage.clone(),
-        &workspace,
-        KbLimits::default(),
-        vec![data.clone()],
-    )
-    .unwrap();
-    let category = service
-        .handle(
-            "kb.category.create",
-            json!({"scope":"workspace","name":"persisted proposal root"}),
-            "operator",
-        )
-        .unwrap()["category"]["id"]
-        .as_str()
-        .unwrap()
-        .parse::<Uuid>()
-        .unwrap();
-    let item = service
-        .handle(
-            "kb.item.create",
-            json!({
-                "scope":"workspace","category_id":category,"title":"before reopen",
-                "body":"body","process":"p","structure":"s","relation_summary":"r",
-                "status":"active"
-            }),
-            "operator",
-        )
-        .unwrap();
-    let item_id = item["item"]["id"]
-        .as_str()
-        .unwrap()
-        .parse::<Uuid>()
-        .unwrap();
-    let revision = item["item"]["revision"].as_u64().unwrap();
-    let proposal = service
-        .handle(
-            "kb.proposal.create",
-            json!({
-                "scope":"workspace","target_item_id":item_id,"base_revision":revision,
-                "candidate":{"title":"after reopen"},"reason":"durable review"
-            }),
-            "operator",
-        )
-        .unwrap();
-    assert_eq!(proposal["proposal"]["scope"], "workspace");
-    assert_eq!(proposal["proposal"]["status"], "pending_review");
-    let proposal_id = proposal["proposal"]["id"]
-        .as_str()
-        .unwrap()
-        .parse::<Uuid>()
-        .unwrap();
-    drop(service);
-    drop(storage);
-
-    let storage = Arc::new(Mutex::new(fixture.open()));
-    let service = KbService::new(storage, &workspace, KbLimits::default(), vec![data]).unwrap();
-    let pending = service
-        .handle(
-            "kb.proposal.get",
-            json!({"scope":"workspace","proposal_id":proposal_id}),
-            "operator",
-        )
-        .unwrap();
-    assert_eq!(pending["proposal"]["scope"], "workspace");
-    assert_eq!(pending["proposal"]["status"], "pending_review");
-    let active_before = service
-        .handle(
-            "kb.item.get",
-            json!({"scope":"workspace","id":item_id}),
-            "operator",
-        )
-        .unwrap();
-    assert_eq!(active_before["item"]["title"], "before reopen");
-    let approved = service
-        .handle(
-            "kb.proposal.approve",
-            json!({"scope":"workspace","proposal_id":proposal_id,"expected_revision":1}),
-            "operator",
-        )
-        .unwrap();
-    assert_eq!(approved["proposal"]["scope"], "workspace");
-    assert_eq!(approved["proposal"]["status"], "approved");
-    assert_eq!(approved["item"]["title"], "after reopen");
-    assert_eq!(approved["item"]["status"], "active");
 }
 
 #[test]

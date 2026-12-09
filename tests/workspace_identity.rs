@@ -39,12 +39,6 @@ fn apply(data: &Path, args: &[&str]) -> Value {
 }
 async fn open(data: &Path, path: &Path) -> (Arc<Core>, Uuid, Uuid) {
     let core = Core::new(Storage::open(data, path).unwrap(), 4);
-    core.configure_kb(
-        path.to_path_buf(),
-        Default::default(),
-        vec![data.to_path_buf()],
-    )
-    .unwrap();
     let mut tools = ToolHost::new(path, Default::default()).unwrap();
     tools.protect(data).unwrap();
     core.configure_runtime(Arc::new(tools), None, None, Default::default())
@@ -131,22 +125,6 @@ async fn workspace_identity_cli_backup_new_select_conflict_and_restore_keep_orig
     let events = storage.events(session.id, 0, 100).unwrap();
     drop(storage);
     let (core, instance, client) = open(&data, &path).await;
-    let category = rpc(
-        &core,
-        instance,
-        client,
-        "kb.category.create",
-        json!({"scope":"workspace","name":"Original knowledge"}),
-    )
-    .await;
-    let item=rpc(&core,instance,client,"kb.item.create",json!({"scope":"workspace","category_id":category["category"]["id"],
-        "title":"Preserved","body":"original knowledge bytes","process":"p","structure":"s","relation_summary":"r","status":"active"})).await;
-    let item_id = item["item"]["id"].clone();
-    let proposal = rpc(&core,instance,client,"kb.proposal.create",json!({
-        "scope":"workspace","target_item_id":item_id,"base_revision":item["item"]["revision"],
-        "candidate":{"title":"Awaiting separate review"},"reason":"preserve through identity changes"
-    })).await;
-    let proposal_id = proposal["proposal"]["id"].clone();
     assert!(
         change(&core, instance, client, true)
             .await
@@ -182,33 +160,12 @@ async fn workspace_identity_cli_backup_new_select_conflict_and_restore_keep_orig
         .await["error"]["code"],
         wire::NOT_FOUND
     );
-    assert_eq!(
-        call(
-            &core,
-            instance,
-            client,
-            "kb.item.get",
-            json!({"scope":"workspace","id":item_id})
-        )
-        .await["error"]["code"],
-        wire::NOT_FOUND
-    );
     close(core).await;
     apply(&data, &["--workspace-select-id", &original]);
     let (core, instance, client) = open(&data, &path).await;
     let info = rpc(&core, instance, client, "workspace.get", json!({})).await;
     assert_eq!(info["workspace"]["workspace_id"], original);
     assert_eq!(info["workspace"]["lifecycle"], "archived");
-    let pending = rpc(
-        &core,
-        instance,
-        client,
-        "kb.proposal.get",
-        json!({"scope":"workspace","proposal_id":proposal_id}),
-    )
-    .await;
-    assert_eq!(pending["proposal"], proposal["proposal"]);
-    assert_eq!(pending["proposal"]["status"], "pending_review");
     assert_eq!(
         rpc(
             &core,
@@ -219,17 +176,6 @@ async fn workspace_identity_cli_backup_new_select_conflict_and_restore_keep_orig
         )
         .await["title"],
         "original history"
-    );
-    assert_eq!(
-        rpc(
-            &core,
-            instance,
-            client,
-            "kb.item.get",
-            json!({"scope":"workspace","id":item_id})
-        )
-        .await["item"]["body"],
-        "original knowledge bytes"
     );
     assert!(
         rpc(
@@ -264,15 +210,6 @@ async fn workspace_identity_cli_backup_new_select_conflict_and_restore_keep_orig
             .get("error")
             .is_none()
     );
-    let pending = rpc(
-        &core,
-        instance,
-        client,
-        "kb.proposal.get",
-        json!({"scope":"workspace","proposal_id":proposal_id}),
-    )
-    .await;
-    assert_eq!(pending["proposal"], proposal["proposal"]);
     let state = rpc(
         &core,
         instance,

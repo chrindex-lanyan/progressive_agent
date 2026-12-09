@@ -123,7 +123,6 @@ test('Harness editing does not round-trip host-owned settings', async t => {
   response.effective.runtime.ai_approval = true;
   response.effective.runtime.auto_approve = true;
   response.effective.runtime.approval_model = {provider_id: 'retired', model_id: 'retired'};
-  response.effective.runtime.kb_wrapup_reminder = true;
   response.schema.fields['runtime.team_enabled_by_default'] = {type: 'boolean'};
   const {view, node, calls} = fixture(t, (method, params) => {
     if (method === 'harness.settings.get') return clone(response);
@@ -133,7 +132,6 @@ test('Harness editing does not round-trip host-owned settings', async t => {
     assert.equal(Object.hasOwn(params.settings.runtime, 'ai_approval'), false);
     assert.equal(Object.hasOwn(params.settings.runtime, 'auto_approve'), false);
     assert.equal(Object.hasOwn(params.settings.runtime, 'approval_model'), false);
-    assert.equal(params.settings.runtime.kb_wrapup_reminder, true);
     return {...clone(response), saved: true, revision: 8};
   }, {capabilities: [...HARNESS_CAPABILITIES, 'team.mode.set']});
   await view.load();
@@ -626,14 +624,6 @@ test('default prompt actions remain draft-only and save null rather than an empt
     {global: null, workspace: null});
 });
 
-test('library toolbar keeps labeled filters and refresh as separate controls', () => {
-  const html = readFileSync(new URL('../../static/index.html', import.meta.url), 'utf8');
-  const toolbar = html.slice(html.indexOf('<div class="settings-kb-toolbar">'), html.indexOf('<p id="settings-kb-summary"'));
-  assert.match(toolbar, /<div class="settings-field"><label for="settings-kb-scope">/);
-  assert.match(toolbar, /<div id="settings-kb-record-archive-filter" class="settings-field" hidden><label for="settings-kb-record-archive-mode">/);
-  assert.match(toolbar, /<\/select><\/div>\s*<button id="settings-kb-refresh" type="button">刷新资料库<\/button>\s*<\/div>/);
-  assert.doesNotMatch(toolbar, /settings-check-field/);
-});
 
 test('detected executors are read-only, capability-gated and never mutate explicit settings', async t => {
   const capabilities = [...HARNESS_CAPABILITIES, 'tool.executors.discover'];

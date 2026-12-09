@@ -23,8 +23,6 @@ pub mod ingress_settings;
 pub mod instructions;
 pub mod jobs;
 pub mod journal;
-pub mod kb;
-mod kb_export;
 pub mod permission;
 pub mod plan;
 pub mod plugin_registry;

@@ -25,8 +25,6 @@ use uuid::Uuid;
 
 use crate::bundle::{self, BuiltExport, ExportOptions};
 use crate::journal::{AppendOutcome, AssetRef, EventDraft};
-use crate::kb::KbScope;
-use crate::kb_export::{self, KbExportArtifact};
 use crate::storage::{ASSET_BLOCK_BYTES, JournalEvent, Storage, read_verified_page};
 use crate::wire::{BUSY, CONFLICT, NOT_FOUND, NOT_READY, RpcError, STORAGE_ERROR};
 
@@ -421,16 +419,9 @@ enum State {
     },
     Expiring,
 }
-#[derive(Clone, Debug)]
-struct KbJob {
-    scope: KbScope,
-    subject: String,
-}
 struct Job {
     operation: Uuid,
-    /// Non-nil only for session exports; KB exports use kb instead.
     session: Uuid,
-    kb: Option<KbJob>,
     options: ExportOptions,
     cancel: CancellationToken,
     timed_out: AtomicBool,
@@ -451,12 +442,7 @@ impl Job {
         }
     }
     fn matches(&self, session: Uuid, options: ExportOptions) -> bool {
-        self.kb.is_none() && self.session == session && self.options.redaction == options.redaction
-    }
-    fn matches_kb(&self, scope: KbScope, subject: &str) -> bool {
-        self.kb
-            .as_ref()
-            .is_some_and(|kb| kb.scope == scope && kb.subject == subject)
+        self.session == session && self.options.redaction == options.redaction
     }
 }
 struct Entry {
@@ -494,7 +480,6 @@ impl Drop for TaskLease<'_> {
 
 pub struct ExportService {
     store: Arc<Mutex<Storage>>,
-    global_kb: std::sync::OnceLock<Arc<Mutex<Storage>>>,
     settings: ExportSettings,
     fs: Arc<CacheFs>,
     jobs: Mutex<Registry>,
@@ -531,7 +516,6 @@ impl ExportService {
             workers: Arc::new(Semaphore::new(settings.max_concurrent)),
             readers: Arc::new(Semaphore::new(settings.max_concurrent)),
             store,
-            global_kb: Default::default(),
             settings,
             fs,
             jobs: Mutex::new(Registry::default()),
@@ -662,7 +646,6 @@ impl ExportService {
                 let job = Arc::new(Job {
                     operation,
                     session,
-                    kb: None,
                     options,
                     cancel: CancellationToken::new(),
                     timed_out: AtomicBool::new(false),
@@ -733,454 +716,6 @@ impl ExportService {
             notified.await;
         }
     }
-    fn kb_basic(operation: Uuid, scope: KbScope) -> Value {
-        json!({"export_id":operation,"operation_id":operation,"scope":scope.as_str(),
-            "temporary":true,"not_full_backup":true,"sensitive":true})
-    }
-    fn kb_building(operation: Uuid, scope: KbScope) -> Value {
-        let mut value = Self::kb_basic(operation, scope);
-        value["state"] = json!("building");
-        value
-    }
-    fn kb_ready_value(operation: Uuid, scope: KbScope, ready: &Ready) -> Value {
-        let mut value = Self::kb_basic(operation, scope);
-        value["state"] = json!("ready");
-        value["archive"] = ready.value["archive"].clone();
-        value["filename"] = ready.value["filename"].clone();
-        value["expires_at"] = ready.value["expires_at"].clone();
-        value["format"] = ready.value["format"].clone();
-        value["counts"] = ready.value["counts"].clone();
-        value
-    }
-    /// Sync admission for KB export. The caller runs on a blocking request
-    /// thread and must receive immediately; ZIP construction stays on the
-    /// shared bounded Tokio worker pool.
-    pub fn export_kb(
-        self: &Arc<Self>,
-        operation: Uuid,
-        scope: KbScope,
-        subject: &str,
-    ) -> Result<Value, RpcError> {
-        if operation.is_nil() {
-            return Err(RpcError::invalid_params("non-nil operation UUID required"));
-        }
-        let subject = subject.trim().to_owned();
-        let (job, fresh) = {
-            let mut tasks = self.tasks.lock().map_err(|_| storage_error())?;
-            self.check_available()?;
-            if tasks.stopping {
-                return Err(unavailable());
-            }
-            let mut registry = self.jobs.lock().map_err(|_| storage_error())?;
-            if let Some(entry) = registry.entries.get(&operation) {
-                if !entry.job.matches_kb(scope, &subject) {
-                    return Err(conflict());
-                }
-                (entry.job.clone(), false)
-            } else {
-                let permit = self
-                    .workers
-                    .clone()
-                    .try_acquire_owned()
-                    .map_err(|_| busy())?;
-                if registry.entries.len() >= self.settings.max_cached_exports
-                    || registry.charged.saturating_add(RESERVATION) > self.settings.max_cache_bytes
-                {
-                    return Err(busy());
-                }
-                let job = Arc::new(Job {
-                    operation,
-                    session: Uuid::nil(),
-                    kb: Some(KbJob {
-                        scope,
-                        subject: subject.clone(),
-                    }),
-                    options: ExportOptions::default(),
-                    cancel: CancellationToken::new(),
-                    timed_out: AtomicBool::new(false),
-                    budget: Instant::now() + Duration::from_secs(self.settings.max_build_seconds),
-                    state: Mutex::new(State::Building),
-                    done: Notify::new(),
-                });
-                registry.charged += RESERVATION;
-                registry.entries.insert(
-                    operation,
-                    Entry {
-                        job: job.clone(),
-                        charge: RESERVATION,
-                    },
-                );
-                tasks.handles.retain(|handle| !handle.is_finished());
-                let service = self.clone();
-                let worker_job = job.clone();
-                tasks.handles.push(tokio::spawn(async move {
-                    let _permit = permit;
-                    let owner = service.clone();
-                    let owned_job = worker_job.clone();
-                    let mut blocking =
-                        tokio::task::spawn_blocking(move || owner.execute_kb(&owned_job));
-                    let result = tokio::select! {
-                        result = &mut blocking => result,
-                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(worker_job.budget)) => {
-                            service.request_timeout(&worker_job);
-                            blocking.await
-                        }
-                    };
-                    let result = match result {
-                        Ok(result) => result,
-                        // KB build failures are task failures, not evidence that
-                        // the shared Store is unhealthy. Keep status reachable.
-                        Err(_) => Err(storage_error()),
-                    };
-                    service.complete(&worker_job, result);
-                }));
-                (job, true)
-            }
-        };
-        if fresh {
-            return Ok(Self::kb_building(operation, scope));
-        }
-        let state = job.state.lock().map_err(|_| storage_error())?;
-        match &*state {
-            State::Building | State::Finalizing => Ok(Self::kb_building(operation, scope)),
-            State::Terminal {
-                result: Ok(ready), ..
-            } if self.clock.now() < ready.expires => {
-                Ok(Self::kb_ready_value(operation, scope, ready))
-            }
-            State::Terminal {
-                result: Err(error), ..
-            } => Err(error.clone()),
-            State::Terminal { .. } | State::Expiring => Err(unavailable()),
-        }
-    }
-    pub(crate) fn set_global_kb(&self, store: Arc<Mutex<Storage>>) -> Result<(), RpcError> {
-        self.global_kb.set(store).map_err(|_| {
-            RpcError::new(
-                crate::wire::CONFLICT,
-                "global export source already configured",
-            )
-        })
-    }
-    fn kb_store(&self, scope: KbScope) -> &Arc<Mutex<Storage>> {
-        if scope == KbScope::Global {
-            self.global_kb.get().unwrap_or(&self.store)
-        } else {
-            &self.store
-        }
-    }
-    fn execute_kb(&self, job: &Job) -> Result<Ready, RpcError> {
-        let kb = job.kb.clone().ok_or_else(storage_error)?;
-        let built = (|| {
-            #[cfg(test)]
-            self.hooks.checkpoint("before_kb_build");
-            job.check_cancel()?;
-            let snapshot = {
-                let mut store = self
-                    .kb_store(kb.scope)
-                    .lock()
-                    .map_err(|_| storage_error())?;
-                store.kb_export_snapshot(kb.scope)?
-            };
-            job.check_cancel()?;
-            kb_export::build(snapshot, &job.cancel)
-        })();
-        let result = built.and_then(|built| self.publish_kb(job, built));
-        if result.is_err() {
-            let should_audit = {
-                let mut state = job.state.lock().map_err(|_| storage_error())?;
-                if matches!(*state, State::Building) {
-                    *state = State::Finalizing;
-                    true
-                } else {
-                    false
-                }
-            };
-            if should_audit {
-                let (outcome, code) = if job.timed_out.load(Ordering::SeqCst) {
-                    ("timed_out", "kb_export_timeout")
-                } else if job.cancel.is_cancelled() {
-                    ("cancelled", "kb_export_cancelled")
-                } else {
-                    ("failed", "kb_export_failed")
-                };
-                self.audit_kb(job, &kb, outcome, Some(code), None, None)?;
-            }
-        }
-        match result {
-            Err(_) if job.cancel.is_cancelled() => {
-                Err(cancelled(job.timed_out.load(Ordering::SeqCst)))
-            }
-            other => other,
-        }
-    }
-    fn publish_kb(&self, job: &Job, built: KbExportArtifact) -> Result<Ready, RpcError> {
-        let kb = job.kb.clone().ok_or_else(storage_error)?;
-        job.check_cancel()?;
-        let reference = built.reference.clone();
-        let file = self.fs.write(job, &built.bytes)?;
-        let id = file.identity;
-        let counts = built.counts.clone();
-        let result = (|| {
-            let expires = self.clock.now() + Duration::from_secs(self.settings.ttl_seconds);
-            let expires_at = (Utc::now()
-                + chrono::Duration::seconds(self.settings.ttl_seconds as i64))
-            .to_rfc3339_opts(SecondsFormat::Millis, true);
-            let value = json!({
-                "archive":reference,
-                "filename":format!("kb-{}-{}.zip",kb.scope.as_str(),job.operation),
-                "export_id":job.operation,
-                "operation_id":job.operation,
-                "expires_at":expires_at,
-                "temporary":true,
-                "scope":kb.scope.as_str(),
-                "format":kb_export::FORMAT,
-                "counts":counts,
-                "not_full_backup":true,
-                "sensitive":true,
-            });
-            {
-                let mut state = job.state.lock().map_err(|_| storage_error())?;
-                job.check_cancel()?;
-                *state = State::Finalizing;
-            }
-            self.audit_kb(job, &kb, "ready", None, Some(&reference), Some(&counts))?;
-            Ok(Ready {
-                value,
-                reference,
-                file,
-                expires,
-            })
-        })();
-        if result.is_err() {
-            self.fs.remove(job.operation, id)?;
-        }
-        result
-    }
-    fn audit_kb(
-        &self,
-        job: &Job,
-        kb: &KbJob,
-        outcome: &str,
-        code: Option<&str>,
-        reference: Option<&AssetRef>,
-        counts: Option<&Value>,
-    ) -> Result<(), RpcError> {
-        let mut result = json!({
-            "export_id":job.operation,
-            "operation_id":job.operation,
-            "format":kb_export::FORMAT,
-            "scope":kb.scope.as_str(),
-            "outcome":outcome,
-            "temporary":true,
-            "not_full_backup":true,
-            "sensitive":true,
-        });
-        if let Some(code) = code {
-            result["code"] = json!(code);
-        }
-        if let Some(reference) = reference {
-            result["archive"] = serde_json::to_value(reference).map_err(|_| storage_error())?;
-        }
-        if let Some(counts) = counts {
-            result["counts"] = counts.clone();
-        }
-        let mut store = self
-            .kb_store(kb.scope)
-            .lock()
-            .map_err(|_| storage_error())?;
-        store
-            .kb_export_audit(kb.scope, job.operation, &kb.subject, &result)
-            .map_err(|_| storage_error())
-    }
-    pub fn kb_options(&self, scope: KbScope) -> Result<Value, RpcError> {
-        self.check_available()?;
-        Ok(json!({
-            "scope":scope.as_str(),
-            "temporary":true,
-            "not_full_backup":true,
-            "sensitive":true,
-            "max_archive_bytes":bundle::MAX_BUNDLE_BYTES as u64,
-            "max_expanded_bytes":kb_export::MAX_EXPANDED_BYTES as u64,
-            "settings":{
-                "ttl_seconds":self.settings.ttl_seconds,
-                "max_concurrent":self.settings.max_concurrent,
-                "max_cached_exports":self.settings.max_cached_exports,
-                "max_cache_bytes":self.settings.max_cache_bytes,
-                "max_build_seconds":self.settings.max_build_seconds,
-            },
-            "notice":"Knowledge base export contains raw sensitive content; it is temporary, not a full backup, and is never uploaded automatically",
-        }))
-    }
-    pub fn kb_status(
-        &self,
-        scope: KbScope,
-        subject: &str,
-        export_id: Uuid,
-    ) -> Result<Value, RpcError> {
-        self.check_available()?;
-        let subject = subject.trim();
-        let (state, operation, ready) = {
-            let registry = self.jobs.lock().map_err(|_| storage_error())?;
-            let Some(entry) = registry.entries.get(&export_id) else {
-                let mut value = Self::kb_basic(export_id, scope);
-                value["state"] = json!("expired");
-                return Ok(value);
-            };
-            if !entry.job.matches_kb(scope, subject) {
-                return Err(conflict());
-            }
-            let state = entry.job.state.lock().map_err(|_| storage_error())?;
-            let ready = match &*state {
-                State::Terminal {
-                    result: Ok(ready), ..
-                } if self.clock.now() < ready.expires => Some(ready.clone()),
-                _ => None,
-            };
-            // Keep the classification under the same state lock as the clone.
-            let status = match &*state {
-                State::Building => {
-                    if entry.job.cancel.is_cancelled() {
-                        "cancellation_requested"
-                    } else {
-                        "building"
-                    }
-                }
-                State::Finalizing => "finishing",
-                State::Terminal { result: Ok(_), .. } if ready.is_some() => "ready",
-                State::Terminal { result: Ok(_), .. } => "expired",
-                State::Terminal { forget_after, .. } if self.clock.now() < *forget_after => {
-                    if entry.job.timed_out.load(Ordering::SeqCst) {
-                        "timed_out"
-                    } else if entry.job.cancel.is_cancelled() {
-                        "cancelled"
-                    } else {
-                        "failed"
-                    }
-                }
-                _ => "expired",
-            };
-            (status, entry.job.operation, ready)
-        };
-        if let Some(ready) = ready
-            && state == "ready"
-        {
-            let mut value = Self::kb_ready_value(operation, scope, &ready);
-            value["state"] = json!(state);
-            return Ok(value);
-        }
-        let mut value = Self::kb_basic(operation, scope);
-        value["state"] = json!(state);
-        Ok(value)
-    }
-    pub fn kb_cancel(
-        &self,
-        scope: KbScope,
-        subject: &str,
-        export_id: Uuid,
-    ) -> Result<Value, RpcError> {
-        self.check_available()?;
-        let subject = subject.trim();
-        let registry = self.jobs.lock().map_err(|_| storage_error())?;
-        let entry = registry.entries.get(&export_id).ok_or_else(unavailable)?;
-        if !entry.job.matches_kb(scope, subject) {
-            return Err(conflict());
-        }
-        let state = entry.job.state.lock().map_err(|_| storage_error())?;
-        let (effective, status) = match &*state {
-            State::Building => {
-                entry.job.cancel.cancel();
-                (true, "cancellation_requested")
-            }
-            State::Finalizing => (false, "finishing"),
-            State::Terminal {
-                result: Ok(ready), ..
-            } if self.clock.now() < ready.expires => (false, "ready"),
-            State::Terminal { result: Ok(_), .. } => (false, "expired"),
-            State::Terminal { forget_after, .. } if self.clock.now() < *forget_after => {
-                if entry.job.timed_out.load(Ordering::SeqCst) {
-                    (false, "timed_out")
-                } else if entry.job.cancel.is_cancelled() {
-                    (false, "cancelled")
-                } else {
-                    (false, "failed")
-                }
-            }
-            _ => (false, "expired"),
-        };
-        Ok(json!({
-            "export_id":export_id,
-            "operation_id":entry.job.operation,
-            "scope":scope.as_str(),
-            "effective":effective,
-            "state":status,
-            "cancellation_requested":entry.job.cancel.is_cancelled(),
-            "temporary":true,
-        }))
-    }
-    pub fn kb_read(
-        &self,
-        scope: KbScope,
-        subject: &str,
-        export_id: Uuid,
-        reference: AssetRef,
-        offset: u64,
-        limit: usize,
-    ) -> Result<Value, RpcError> {
-        if !(1..=CHUNK).contains(&limit) {
-            return Err(RpcError::invalid_params(
-                "asset page limit must be 1..65536",
-            ));
-        }
-        crate::storage::Storage::validate_asset_reference(&reference)?;
-        self.check_available()?;
-        let subject = subject.trim();
-        let (job, ready) = {
-            let registry = self.jobs.lock().map_err(|_| storage_error())?;
-            let entry = registry.entries.get(&export_id).ok_or_else(unavailable)?;
-            if !entry.job.matches_kb(scope, subject) {
-                return Err(conflict());
-            }
-            let state = entry.job.state.lock().map_err(|_| storage_error())?;
-            let ready = match &*state {
-                State::Terminal {
-                    result: Ok(ready), ..
-                } if self.clock.now() < ready.expires => ready.clone(),
-                _ => return Err(unavailable()),
-            };
-            (entry.job.clone(), ready)
-        };
-        if reference.sha256 != ready.reference.sha256 || reference.bytes != ready.reference.bytes {
-            return Err(conflict());
-        }
-        // Sync KbService.handle path: bound concurrent archive reads with the
-        // same reader permits as session assets, without block_on/spawn_io.
-        let _permit = self
-            .readers
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| busy())?;
-        if self.clock.now() >= ready.expires || self.stop.is_cancelled() {
-            return Err(unavailable());
-        }
-        let value = self.fs.read(export_id, &ready, offset, limit);
-        // A slow read must not outlive TTL/shutdown or a terminal state change.
-        if self.clock.now() >= ready.expires || self.stop.is_cancelled() {
-            return Err(unavailable());
-        }
-        let value = value?;
-        let state = job.state.lock().map_err(|_| storage_error())?;
-        match &*state {
-            State::Terminal {
-                result: Ok(current),
-                ..
-            } if current.reference == ready.reference
-                && current.file.identity == ready.file.identity => {}
-            _ => return Err(unavailable()),
-        }
-        Ok(value)
-    }
-
     fn request_timeout(&self, job: &Job) {
         let state = job.state.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(*state, State::Building) {
@@ -1389,17 +924,14 @@ impl ExportService {
         }
         job.done.notify_waiters();
         // Notification is descriptive only; no archive bytes or replay body.
-        // KB export state is polled synchronously and has no session event stream.
-        if job.kb.is_none() {
-            let _ = self.events.send(json!({"jsonrpc":"2.0","method":"session.export.status",
-                "params":{"session_id":job.session,"operation_id":job.operation,"export_id":job.operation,
-                    "state":state_name,"temporary":true,"not_full_backup":true}}));
-        }
+        let _ = self.events.send(json!({"jsonrpc":"2.0","method":"session.export.status",
+            "params":{"session_id":job.session,"operation_id":job.operation,"export_id":job.operation,
+                "state":state_name,"temporary":true,"not_full_backup":true}}));
     }
     pub fn cancel(&self, session: Uuid, operation: Uuid) -> Result<Value, RpcError> {
         let registry = self.jobs.lock().map_err(|_| storage_error())?;
         let entry = registry.entries.get(&operation).ok_or_else(unavailable)?;
-        if entry.job.kb.is_some() || entry.job.session != session {
+        if entry.job.session != session {
             return Err(conflict());
         }
         let state = entry.job.state.lock().map_err(|_| storage_error())?;
@@ -1425,7 +957,7 @@ impl ExportService {
         {
             let registry = self.jobs.lock().map_err(|_| storage_error())?;
             if let Some(entry) = registry.entries.get(&operation) {
-                if entry.job.kb.is_some() || entry.job.session != session {
+                if entry.job.session != session {
                     return Err(conflict());
                 }
                 let state = entry.job.state.lock().map_err(|_| storage_error())?;
@@ -1510,10 +1042,7 @@ impl ExportService {
         let job = {
             let registry = self.jobs.lock().map_err(|_| storage_error())?;
             let entry = registry.entries.get(&export_id).ok_or_else(unavailable)?;
-            if entry.job.kb.is_some()
-                || entry.job.session != session
-                || entry.job.operation != export_id
-            {
+            if entry.job.session != session || entry.job.operation != export_id {
                 return Err(conflict());
             }
             entry.job.clone()

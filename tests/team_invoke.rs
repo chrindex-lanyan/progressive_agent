@@ -3817,16 +3817,6 @@ async fn t32a_stop_and_startup_recovery_block_manual_task_without_notice() {
     assert_eq!(completion.notice_input_id, None);
 }
 
-#[test]
-fn team_capabilities_kb_proposal_is_additive_and_defaults_false() {
-    let default = progressive_agent::team::TeamCapabilities::default();
-    assert!(!default.kb_proposal);
-    let mut wire = serde_json::to_value(&default).unwrap();
-    wire.as_object_mut().unwrap().remove("kb_proposal");
-    let old: progressive_agent::team::TeamCapabilities = serde_json::from_value(wire).unwrap();
-    assert!(!old.kb_proposal);
-}
-
 #[tokio::test]
 async fn pr3_team_cutover_reconciles_original_ids_and_resumes_only_unstarted_auto_task() {
     let fixture = fixture().await;

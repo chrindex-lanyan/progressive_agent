@@ -308,8 +308,6 @@ impl RuntimeService {
             )
         } else {
             if super::plan_tools::help_selects_plan(&args)
-                || (self.kb_available() && super::kb_tools::help_selects_kb(&args))
-                || super::kb_tools::global::help_selected(&args)
                 || (super::search_tools::available(self)
                     && super::search_tools::help_selected(&args))
                 || super::web_read_tools::help_selected(&args)
@@ -371,19 +369,6 @@ impl RuntimeService {
             // Plan tools are owned by RuntimeService and audited through the
             // same intent/started/result chain, but never reach ToolHost.
             return super::plan_tools::call_plan_tool(self, session, run, step, slot, args).await;
-        }
-        if super::kb_tools::KB_TOOL_NAMES.contains(&slot.name.as_str())
-            || super::kb_tools::global::NAMES.contains(&slot.name.as_str())
-            || super::kb_tools::global::WRITE_NAMES.contains(&slot.name.as_str())
-        {
-            // Runtime owns KB audit and admission. Model-facing KB tools
-            // only read or stage candidates for individual human review.
-            if !self.kb_available() {
-                return self
-                    .tool_rejection(session, slot, "unknown_tool", true)
-                    .await;
-            }
-            return super::kb_tools::call(self, session, run, step, slot, args).await;
         }
         if slot.name == "web.search" {
             return super::search_tools::call(self, session, run, step, slot, args).await;

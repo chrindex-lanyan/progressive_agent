@@ -34,8 +34,6 @@ mod document_tests;
 mod failure_reminder_tests;
 #[path = "images.rs"]
 pub(super) mod image_tests;
-#[path = "kb_organization.rs"]
-mod kb_organization_tests;
 mod l2_fallback;
 #[path = "m3_combination.rs"]
 mod m3_combination_tests;
@@ -194,9 +192,6 @@ fn schema_aligned_examples_use_required_wire_arguments() {
     let host = crate::tools::ToolHost::new(temp.path(), ToolSettings::default()).unwrap();
     let mut registry = host.definitions();
     registry.extend(goal_tools::definitions());
-    registry.extend(kb_tools::definitions());
-    registry.extend(kb_tools::global::definitions());
-    registry.extend(kb_tools::global::write_definitions());
     let tools = wire_definitions(registry.clone());
     let system = prompts::compose_system("Example test", &json!({}), &tools);
     let mut tool = None;
@@ -227,13 +222,7 @@ fn schema_aligned_examples_use_required_wire_arguments() {
         }
     }
     assert_eq!(checked.iter().filter(|name| **name == "help").count(), 2);
-    for name in [
-        "file_read",
-        "file_write",
-        "goal_create",
-        "kb_search",
-        "kb_global_category_list",
-    ] {
+    for name in ["file_read", "file_write", "goal_create"] {
         assert!(checked.contains(&name), "missing example for {name}");
     }
 
@@ -5137,8 +5126,6 @@ async fn manual_compact_over_budget_with_l2_disabled_blocks_without_a_summary_ca
     assert_eq!(blocked.payload["reason"], "l2_disabled");
 }
 
-#[path = "kb_tools.rs"]
-mod kb_tools_tests;
 #[path = "plan_tools.rs"]
 mod plan_tools_tests;
 #[path = "search_tools.rs"]

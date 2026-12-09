@@ -1522,9 +1522,6 @@ fn current_model_payloads_are_strict_but_audit_references_are_not_dependencies()
 #[test]
 fn tool_wire_aliases_validate_in_call_manifests() {
     for (wire_name, canonical_name) in [
-        ("kb_search", "kb.search"),
-        ("kb_item_get", "kb.item.get"),
-        ("kb_proposal_create", "kb.proposal.create"),
         ("user_question", "user.question"),
         ("web_search", "web.search"),
     ] {

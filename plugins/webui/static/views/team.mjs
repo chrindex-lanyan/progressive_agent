@@ -285,6 +285,12 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
         const counters = counterSummary(activityMember(member.id));
         if (counters) li.append(el(document, 'p', 'hint settings-team-counters', counters));
       }
+      const modelParts = [];
+      if (member.model_selection?.provider_id && member.model_selection?.model_id) {
+        modelParts.push(member.model_selection.provider_id + '/' + member.model_selection.model_id);
+      }
+      if (member.thinking_level) modelParts.push('思考：' + member.thinking_level);
+      if (modelParts.length) li.append(el(document, 'p', 'hint settings-team-member-model', modelParts.join(' · ')));
       li.append(el(document, 'p', 'hint', 'id：' + member.id + ' · revision：' + member.revision));
       if (completionReadReady()) {
         const state = activityMember(member.id);
@@ -500,6 +506,12 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
         li.append(el(document, 'p', 'hint is-warn', 'auto 资格已保存，但当前 Core auto_dispatch=false（runtime/coordinator 未就绪），不会立即执行。'));
       }
       if (task.description) li.append(el(document, 'p', 'settings-team-task-description', task.description));
+      const affinity = [];
+      if (task.preferred_member_id) affinity.push('优先成员：' + memberName(task.preferred_member_id));
+      if (task.preferred_model?.provider_id && task.preferred_model?.model_id) {
+        affinity.push('优先模型：' + task.preferred_model.provider_id + '/' + task.preferred_model.model_id);
+      }
+      if (affinity.length) li.append(el(document, 'p', 'hint settings-team-task-affinity', affinity.join(' · ')));
       if (Array.isArray(task.blocked_by) && task.blocked_by.length) li.append(el(document, 'p', 'hint', 'blocked_by：' + task.blocked_by.join(', ')));
       if (Array.isArray(task.write_scopes) && task.write_scopes.length) li.append(el(document, 'p', 'hint', 'write_scopes：' + task.write_scopes.join(', ')));
       list.append(li);

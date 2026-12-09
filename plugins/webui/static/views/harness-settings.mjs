@@ -110,6 +110,8 @@ export function fromHarnessResponse(response) {
       model_retry_limit: num(runtime.model_retry_limit, runtimeDefaults.model_retry_limit),
       tool_failure_help_threshold: num(runtime.tool_failure_help_threshold, runtimeDefaults.tool_failure_help_threshold ?? 5),
       tool_failure_help_threshold_supported: Object.hasOwn(runtime, 'tool_failure_help_threshold') && plain(schemaFields['runtime.tool_failure_help_threshold']),
+      max_team_members: num(runtime.max_team_members, runtimeDefaults.max_team_members ?? 8),
+      max_team_members_supported: Object.hasOwn(runtime, 'max_team_members') && plain(schemaFields['runtime.max_team_members']),
       approval_timeout_seconds: num(runtime.approval_timeout_seconds, runtimeDefaults.approval_timeout_seconds),
       context_policy: {
         supported: plain(runtime.context_policy) && ['scenario', 'explain_read_scope', 'inspection_reasoning_bytes'].every(key => plain(schemaFields['runtime.context_policy.' + key])),
@@ -209,11 +211,12 @@ export function toHarnessSettings(draft) {
     if (Object.hasOwn(runtime.reminders ?? {}, field)) runtimePayload[field] = toggle ? runtime.reminders[field] : Number(runtime.reminders[field]);
   }
   // Preserve supported settings without round-tripping unrelated host fields.
-  for (const field of ['kb_wrapup_reminder', 'tool_failure_help_threshold', 'context_policy', 'cumulative']) {
+  for (const field of ['kb_wrapup_reminder', 'tool_failure_help_threshold', 'max_team_members', 'context_policy', 'cumulative']) {
     if (Object.hasOwn(originalRuntime, field)) runtimePayload[field] = clone(originalRuntime[field]);
   }
   delete runtimePayload.compaction.l2_enabled_supported;
   if (runtime.tool_failure_help_threshold_supported) runtimePayload.tool_failure_help_threshold = Number(runtime.tool_failure_help_threshold);
+  if (runtime.max_team_members_supported) runtimePayload.max_team_members = Number(runtime.max_team_members);
   if (runtime.context_policy?.supported) {
     runtimePayload.context_policy = {
       ...(plain(originalRuntime.context_policy) ? clone(originalRuntime.context_policy) : {}),
@@ -273,6 +276,7 @@ const FIELD_LABELS = {
   'runtime.model_retry_limit': '模型重试上限',
   'runtime.approval_timeout_seconds': '审批时限',
   'runtime.tool_failure_help_threshold': '连续失败提醒阈值',
+  'runtime.max_team_members': '团队子智能体上限',
   'runtime.context_policy.inspection_reasoning_bytes': '推理检查阈值',
   'runtime.cumulative.max_requests': '会话累计请求上限',
   'runtime.cumulative.max_tokens': '会话累计词元上限',
@@ -376,6 +380,7 @@ export function validateHarness(draft, {schema = null} = {}) {
     if (policy.inspection_reasoning_bytes !== '') schemaInteger(policy.inspection_reasoning_bytes, 'runtime.context_policy.inspection_reasoning_bytes', fields, errors);
   }
   if (runtime.tool_failure_help_threshold_supported) schemaInteger(runtime.tool_failure_help_threshold, 'runtime.tool_failure_help_threshold', fields, errors);
+  if (runtime.max_team_members_supported) schemaInteger(runtime.max_team_members, 'runtime.max_team_members', fields, errors);
   const compaction = plain(runtime.compaction) ? runtime.compaction : null;
   if (!compaction) errors.push('缺少上下文压缩设置');
   else {
@@ -498,6 +503,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     'runtime.model_retry_limit': 'settings-runtime-model-retry-limit',
     'runtime.approval_timeout_seconds': 'settings-runtime-approval-timeout',
     'runtime.tool_failure_help_threshold': 'settings-failure-help-threshold',
+    'runtime.max_team_members': 'settings-runtime-max-team-members',
     'runtime.context_policy.inspection_reasoning_bytes': 'settings-policy-threshold',
     'runtime.compaction.l2_enabled': 'settings-compaction-l2-enabled',
     'runtime.compaction.l1_keep_recent_messages': 'settings-compaction-keep-recent',
@@ -601,6 +607,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
   bindRuntimeCheck('settings-policy-explain', value => { draft.runtime.context_policy.explain_read_scope = value; });
   bindRuntime('settings-policy-threshold', value => { draft.runtime.context_policy.inspection_reasoning_bytes = value; });
   bindRuntime('settings-failure-help-threshold', value => { draft.runtime.tool_failure_help_threshold = value; });
+  bindRuntime('settings-runtime-max-team-members', value => { draft.runtime.max_team_members = value; });
   bindRuntimeCheck('settings-compaction-enabled', value => { draft.runtime.compaction.enabled = value; });
   bindRuntime('settings-cumulative-requests', value => { draft.runtime.cumulative.max_requests = value; });
   bindRuntime('settings-cumulative-tokens', value => { draft.runtime.cumulative.max_tokens = value; });
@@ -1130,6 +1137,8 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     setValue('settings-runtime-model-retry-limit', runtime.model_retry_limit);
     setHidden('settings-failure-help', !runtime.tool_failure_help_threshold_supported);
     setValue('settings-failure-help-threshold', runtime.tool_failure_help_threshold);
+    setHidden('settings-max-team-members', !runtime.max_team_members_supported);
+    setValue('settings-runtime-max-team-members', runtime.max_team_members);
     const managed = remindersManaged(), reminderKeys = Object.keys(runtime.reminders);
     setHidden('settings-reminders-managed', !managed);
     setHidden('settings-clock-notice', managed || !reminderKeys.some(field => field.startsWith('clock_notice_')));

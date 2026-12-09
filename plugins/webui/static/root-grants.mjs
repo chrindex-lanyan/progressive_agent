@@ -61,9 +61,9 @@ export function createRootGrants(state,{rpc,onError}) {
       const button=el(document,'button','','撤销附加根授权');button.type='button';button.disabled=busy||stale;button.dataset.rootGrant=g.grant_id;button.onclick=()=>void revoke(g.grant_id);row.append(button);return row;
     }));
     $('root-grant-records').replaceChildren(...events.filter(e=>e.grant.consumer_session_id===state.session?.id).map(e=>{
-      const row=el(document,'li','card');row.append(el(document,'strong','',`${e.action==='granted'?'授予':'撤销'}${scopeLabel[e.grant.scope]}附加根 · ${formatLocalTime(e.occurred_at)??'不可得'}`),el(document,'p','history-reference',e.grant.root_path),el(document,'p','hint',`操作者：${e.actor}`),documentScope(e.grant));if(imageReadSupported)row.append(imageScope(e.grant));return row;
+      const row=el(document,'li','card');row.append(el(document,'strong','',`${e.action==='granted'?'授予':'撤销'}${scopeLabel[e.grant.scope]}附加根 · ${formatLocalTime(e.occurred_at)??'—'}`),el(document,'p','history-reference',e.grant.root_path),el(document,'p','hint',`操作者：${e.actor}`),documentScope(e.grant));if(imageReadSupported)row.append(imageScope(e.grant));return row;
     }));
-    $('root-grant-record-note').textContent='本次登录保留最近 128 条附加根授权变更；只显示当前会话；记录不代表当前授权。'+(truncated?'较早记录已超出保留范围。':'')+(stale?'状态待核对，请刷新。':'');
+    $('root-grant-record-note').textContent='最近 128 条（非当前权限）'+(truncated?' · 已截断':'')+(stale?' · 待刷新':'');
   }
   function documentScope(grant){return el(document,'p','hint',`文档解析：${grant.document_read?'已授权':'未授权'}`);}
   function imageScope(grant){return el(document,'p','hint',`图片读取：${grant.image_read?'已授权':'未授权'}`);}

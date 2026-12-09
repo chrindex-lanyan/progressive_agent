@@ -73,7 +73,7 @@ export function createHistoryGrants(state,{rpc,onError,confirm=message=>typeof g
       const option=el(document,'option','',s.title??s.id);option.value=s.id;option.setAttribute('label',s.title??s.id);return option;
     }));
     $('history-grant-list').replaceChildren(...grants.filter(g=>g.consumer_session_id===state.session?.id).map(g=>{
-      const row=el(document,'li','card');row.append(el(document,'p','history-reference',`来源会话：${g.source_session_id}`),el(document,'p','hint',`授权时间：${formatLocalTime(g.created_at)??'不可得'}`));
+      const row=el(document,'li','card');row.append(el(document,'p','history-reference',`来源会话：${g.source_session_id}`),el(document,'p','hint',formatLocalTime(g.created_at)??'—'));
       if(g.selected){
         const source=g.selected.source,identity=source.kind==='input_document'
           ?`仅此 ${g.selected.format.toUpperCase()} 原件 · 文档 ${source.document_id}`:`${source.kind==='input_image'?'仅此原图 · 输入':'仅此工具成果 · 事件'} ${source.source_id} · 槽位 ${source.ordinal}`;
@@ -98,10 +98,10 @@ export function createHistoryGrants(state,{rpc,onError,confirm=message=>typeof g
     }
     $('history-grant-records').replaceChildren(...events.filter(e=>e.grant.consumer_session_id===state.session?.id).map(e=>{
       const action={granted:'授予',revoked:'撤销',read_authorized:'确认下一次',read_consumed:'使用一次授权进行'}[e.action];
-      const row=el(document,'li','card');row.append(el(document,'strong','',`${action}${label(target)}读取 · ${formatLocalTime(e.occurred_at)??'不可得'}`),el(document,'p','history-reference',`来源会话：${e.grant.source_session_id}`),el(document,'p','hint',`操作者：${e.actor}`));
+      const row=el(document,'li','card');row.append(el(document,'strong','',`${action}${label(target)}读取 · ${formatLocalTime(e.occurred_at)??'—'}`),el(document,'p','history-reference',`来源会话：${e.grant.source_session_id}`),el(document,'p','hint',`操作者：${e.actor}`));
       if(e.grant.source_workspace_id)row.append(el(document,'p','history-reference',`来源工作区：${e.grant.source_workspace_id}`));return row;
     }));
-    $('history-grant-record-note').textContent='本次登录两类会话授权共保留最近 128 条变更；这里显示当前会话和所选类型的记录；记录不代表当前授权。使用一次授权表示读取已获准，不保证读取成功。'+(truncated?'较早记录已超出保留范围。':'')+(stale?'状态待核对，请刷新。':'');
+    $('history-grant-record-note').textContent='最近 128 条（非当前权限）'+(truncated?' · 已截断':'')+(stale?' · 待刷新':'');
   }
   function ticket() {
     const ctx=context(state),socket=state.connectionEpoch,scope=target,id=++version;

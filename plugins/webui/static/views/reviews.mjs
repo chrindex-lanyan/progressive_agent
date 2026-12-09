@@ -116,7 +116,7 @@ export function approvalDeadline(a) {
 }
 function approvalCreatedAt(a) { return a?.created_at ?? requestOf(a).created_at; }
 function approvalCreated(a) {
-  return formatLocalTime(approvalCreatedAt(a)) ?? '不可得';
+  return formatLocalTime(approvalCreatedAt(a)) ?? '—';
 }
 // Preserve the Core timestamp's sub-millisecond precision when merging the two feeds.
 function historyTime(value) {
@@ -338,7 +338,7 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
     const check=pendingCheck??(checks&&[...checks.values()].at(-1));
     const canDecide=state.capabilities.has('approval.decide')&&e.active&&e.settled&&!state.busy.has('action')&&!(pendingCheck&&pendingCheck.result!=='pending');
     const evaluations=d?.approval_state?.evaluations??[];
-    $('approvals-note').textContent='待审批编号：'+(pending??'无')+' · 历史审批只读';
+    $('approvals-note').textContent=pending?'待审批 '+pending:'';
     $('approvals-count').textContent=pending?'1':'0';
     $('attention-count').textContent=pending?'1':'0';
     const realPending=pending?state.approvals.find(a=>a.id===pending&&a.status==='pending')??null:null;
@@ -527,7 +527,7 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
       next=node;
     }
     if(!approvalsList.children.length){
-      emptyHistory=el(document,'li','empty','暂无历史审批记录');
+      emptyHistory=el(document,'li','empty','[空]');
       approvalsList.append(emptyHistory);
     }
     if(paged&&(historyBusy||historyError||nextBefore)){

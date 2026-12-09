@@ -56,7 +56,7 @@ test('caps the scan, explicitly marks the possible partial result, and supports 
   assert.equal(f.downloads[0].report.scan_through_seq,'800');
   assert.equal(f.downloads[0].report.events.length,800);
   assert.equal(f.downloads[0].report.scan_limit_reached,true);
-  assert.match(f.status.textContent,/可能未覆盖/);
+  assert.match(f.status.textContent,/达 800 条上限/);
 });
 
 test('rejects absent authority, deleted session and inconsistent selected state without RPC',async()=>{

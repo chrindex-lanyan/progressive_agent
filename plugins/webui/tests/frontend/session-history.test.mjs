@@ -30,7 +30,7 @@ test('history search is explicit and renders literal snippets with event referen
 
 test('zero-hit scan page remains resumable and sends the exact cursor',async t=>{
   const replies=[page([],'next'),page()];const f=fixture(t,()=>replies.shift());
-  await f.view.search();assert.equal(f.node('history-more').hidden,false);assert.match(f.node('history-status').textContent,/尚有内容未扫描/);
+  await f.view.search();assert.equal(f.node('history-more').hidden,false);assert.match(f.node('history-status').textContent,/还有更多/);
   await f.view.search(true);assert.equal(f.calls[1].params.cursor,'next');assert.match(f.node('history-results').textContent,/needle/);
 });
 

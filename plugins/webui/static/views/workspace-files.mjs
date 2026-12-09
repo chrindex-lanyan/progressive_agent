@@ -422,7 +422,7 @@ export function createWorkspaceFilesView(state, {
 
     const totalShown = appendDir('', 0);
     if (totalShown === 0 && !loadingDirs.has('')) {
-      list.append(el(doc, 'li', 'wf-tree-empty', query ? '无匹配文件（仅过滤已展开目录）' : '工作区为空'));
+      list.append(el(doc, 'li', 'wf-tree-empty', query ? '无匹配' : '[空]'));
     }
     refs.tree.replaceChildren(list);
   }
@@ -806,9 +806,9 @@ export function createWorkspaceFilesView(state, {
       } else if (venvError) {
         refs.venvSummary.textContent = venvError;
       } else if (!venvStatus) {
-        refs.venvSummary.textContent = '尚未检测。';
+        refs.venvSummary.textContent = '—';
       } else if (!venvStatus.python3_available) {
-        refs.venvSummary.textContent = '未检测到宿主 python3；基础文件浏览、编辑与图片预览不受影响。';
+        refs.venvSummary.textContent = '未检测到 python3';
       } else if (!venvStatus.venv_module_available) {
         refs.venvSummary.textContent = `已检测到 ${venvStatus.python3_version || 'python3'}，但缺少 venv 模块（如 python3-venv）。`;
       } else {
@@ -882,7 +882,7 @@ export function createWorkspaceFilesView(state, {
       return box;
     }
     if (venvStatus && !venvStatus.python3_available) {
-      box.append(el(doc, 'p', 'hint', `未检测到宿主 python3，无法在页内提取 ${ext.toUpperCase()} 文本；基础文件浏览、编辑与图片预览不受影响。`));
+      box.append(el(doc, 'p', 'hint', `未检测到 python3，无法提取 ${ext.toUpperCase()} 文本。`));
       return box;
     }
     if (venvStatus && !venvStatus.venv_module_available) {

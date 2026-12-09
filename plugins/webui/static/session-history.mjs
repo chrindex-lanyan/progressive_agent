@@ -38,15 +38,13 @@ export function createSessionHistory(state,{rpc,onError}) {
     if(epoch!==state.epoch||connection!==state.connectionEpoch||support!==supported()||viewKey!==key) {
       const changed=epoch!==state.epoch;epoch=state.epoch;connection=state.connectionEpoch;support=supported();viewKey=key;clearResults();
       if(changed){$('history-query').value='';$('history-case').checked=false;}
-      status('history-status',scope()==='workspace'?'搜索当前工作区正文；每页显示最多 20 处，不会启动模型。':'搜索当前会话正文；读取历史不会启动模型。');
+      status('history-status','');
     }
     $('history-workspace-option').disabled=!workspaceSupported();
     $('history-lifecycle').hidden=scope()!=='workspace';$('history-lifecycle-label').hidden=scope()!=='workspace';
-    $('history-scope-hint').textContent=scope()==='workspace'
-      ?'搜索当前工作区中所选状态的会话，不包含已删除会话。模型读取其他会话仍需单独授权。'
-      :'搜索当前会话的用户正文、助手回复和工具结果。引用是历史记录，不会执行原调用。';
+    $('history-scope-hint').textContent=scope()==='workspace'?'不含已删除会话 · 每页 ≤ 20 条':'';
     $('history-controls').hidden=!supported();$('history-unavailable').hidden=!!supported();
-    $('history-unavailable').textContent=scope()==='workspace'?'当前工作区搜索暂不可用，可切回当前会话。':'选择可读取的会话后使用；服务端需提供历史搜索能力。';
+    $('history-unavailable').textContent=scope()==='workspace'?'工作区搜索暂不可用':'请先选择会话';
     $('history-search').disabled=!supported()||searching;
     $('history-more').hidden=cursor===null;$('history-more').disabled=searching;
     $('history-read-more').hidden=nextOffset===null;$('history-read-more').disabled=reading;
@@ -106,7 +104,7 @@ export function createSessionHistory(state,{rpc,onError}) {
           ||new TextEncoder().encode(row.text).length!==row.excerpt_end-row.excerpt_start))throw Error('历史搜索响应无效');
       if(mode==='workspace'&&!await checkSources(result.matches,valid))return;
       rows=mode==='session'&&more?[...rows,...result.matches]:result.matches;cursor=result.has_more?result.next_cursor:null;draw();
-      status('history-status',(mode==='workspace'?'本页':'已')+'找到 '+rows.length+' 处'+(cursor?' · 尚有内容未扫描，可继续搜索':' · 已扫描到本次搜索边界'));
+      status('history-status',rows.length?'找到 '+rows.length+' 处'+(cursor?' · 还有更多':''):cursor?'本页无匹配 · 还有更多':'[空]');
     }catch(error){if(valid()){if(mode==='workspace')clearResults();onError(error,'history-status');}}
     finally{if(valid()){searching=false;render();}else render();}
   }

@@ -38,8 +38,8 @@ test('history remains literal metadata and distinguishes truncation from live au
   renderGrantHistory(d.document,parsed,{stale:true});
   assert.equal(d.root.hidden,false);assert.match(d.rows.textContent,/<img src=x>/);assert.match(d.rows.textContent,/<script>client<\/script>/);
   assert.equal(descendants(d.rows).filter(n=>['IMG','SCRIPT','BUTTON'].includes(n.tagName)).length,0);
-  assert.match(d.note.textContent,/128/);assert.match(d.note.textContent,/不代表当前权限/);
-  assert.match(d.note.textContent,/较早记录/);assert.match(d.note.textContent,/请刷新/);
+  assert.match(d.note.textContent,/128/);assert.match(d.note.textContent,/非当前权限/);
+  assert.match(d.note.textContent,/较早记录/);assert.match(d.note.textContent,/待刷新/);
   // The view owns a projection rather than the mutable transport response.
   const input=history();const copy=parseGrantHistory(input);input.events[0]={...event,actor:'changed'};
   assert.equal(copy.events[0].actor,event.actor);
@@ -53,6 +53,6 @@ test('an invalid history replaces previous content with an explicit error', () =
 
 test('empty current-client history is visible and does not imply a previous grant', () => {
   const d=dom();renderGrantHistory(d.document,parseGrantHistory(history([])));
-  assert.equal(d.root.hidden,false);assert.match(d.rows.textContent,/暂无授权变更/);
+  assert.equal(d.root.hidden,false);assert.equal(d.rows.textContent,'[空]');
   assert.doesNotMatch(d.rows.textContent,/授予|撤销/);
 });

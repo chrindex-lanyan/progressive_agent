@@ -1,7 +1,7 @@
 import {context,current} from './state.mjs';
 import {el,clipped} from './renderers/safe.mjs';
 import {$,status} from './views/dom.mjs';
-import {formatLocalTime} from './time.mjs';
+import {formatTimeRange} from './time.mjs';
 
 const ACTIVE=new Set(['starting','running','cancelling']);
 const MAX_OUTPUT_CHARS=65536;
@@ -194,9 +194,8 @@ export function createJobsView(state,{rpc,onChange,onError}) {
     const text=(node,value)=>{if(node.textContent!==value)node.textContent=value;};
     text(row.title,'后台作业');text(row.badge,jobStatus(job));
     row.badge.className='badge '+(job.status==='completed'?'is-ok':active||job.status==='interrupted'?'is-warn':'');
-    text(row.summary,requestSummary(job));text(row.meta,'作业 ID：'+job.id+' · 创建 '+(formatLocalTime(job.created_at)??'—'));
+    text(row.summary,requestSummary(job));text(row.meta,(formatTimeRange(job.created_at,job.finished_at)??'—')+' · '+job.id);
     const facts=['输出 '+Number(job.output_bytes??0)+' 字节','已截断：'+yesNo(job.output_truncated===true)];
-    if(job.finished_at)facts.push('结束 '+(formatLocalTime(job.finished_at)??'—'));
     if(job.reason)facts.push('原因 '+String(job.reason));
     if(job.result) {
       if(Object.hasOwn(job.result,'business_success'))facts.push('命令执行成功：'+yesNo(job.result.business_success));

@@ -1,5 +1,5 @@
 import {el} from '../renderers/safe.mjs';
-import {formatLocalTime} from '../time.mjs';
+import {formatLocalTime,formatTimeRange} from '../time.mjs';
 import {context,current} from '../state.mjs';
 import {$} from './dom.mjs';
 import {bindDialogFocusTrap} from '../dialog-focus.mjs';
@@ -214,8 +214,7 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
         throw new Error('Unexpected run page');
       if (dto.record) {
         const info = dto.record;
-        const lines = ['运行记录 · ' + stateLabel(info.status) + ' · 创建 ' + (formatLocalTime(info.created_at) ?? '不可得')
-          + (info.finished_at ? ' · 结束 ' + (formatLocalTime(info.finished_at) ?? '不可得') : ''),
+        const lines = ['运行 · ' + stateLabel(info.status) + ' · ' + (formatTimeRange(info.created_at, info.finished_at) ?? '—'),
           ...(info.task_id ? ['关联任务 ' + value(info.task_id)] : []),
           ...(info.dispatch_id ? ['关联派发 ' + value(info.dispatch_id)] : []),
           ...(info.completion_id ? ['关联完成记录 ' + value(info.completion_id)] : []),
@@ -235,7 +234,7 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
         const elapsed = Date.parse(step.completed_at) - Date.parse(step.created_at);
         const outputRate = elapsed > 0 && output !== null ? (Number(output) * 1000 / elapsed).toFixed(1) + ' token/秒' : '不可得';
         list.append(row('步骤 ' + count(step.index) + ' · ' + (labels[step.status] ?? labels.unknown), [
-          '准备：' + (formatLocalTime(step.created_at) ?? '不可得') + ' · 回执：' + (formatLocalTime(step.completed_at) ?? '不可得')
+          (formatTimeRange(step.created_at, step.completed_at) ?? '—')
             + (elapsed >= 0 ? ' · 准备至回执 ' + elapsed + ' ms' : ''),
           step.reported_total_tokens != null ? '回执报告总 token ' + value(step.reported_total_tokens)
             : step.status === 'prepared' ? '尚无用量回执' : '回执未报告总 token',
@@ -278,7 +277,7 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
       const item = row(stateLabel(run.status), [
         '运行：' + value(run.run_id) + ' · 任务：' + value(run.task_id) + ' · 派发：' + value(run.dispatch_id)
           + (run.dispatch_attempt == null ? '' : ' · 第 ' + count(run.dispatch_attempt) + ' 次任务派发'),
-        '创建：' + (formatLocalTime(run.created_at) ?? '不可得') + ' · 结束：' + (formatLocalTime(run.finished_at) ?? '不可得'),
+        (formatTimeRange(run.created_at, run.finished_at) ?? '—'),
         '步骤：' + count(run.steps) + ' · 请求：' + count(run.requests) + ' · 工具调用：' + count(run.tool_calls)
           + ' · 活跃耗时 (ms)：' + count(run.active_ms),
         stepUsageLabel(run.step_usage),
@@ -292,7 +291,7 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
       return item;
     });
     renderRows(tools, dto.tools, '暂无工具记录。', tool => row(value(tool.name) + ' · ' + stateLabel(tool.status), [
-      '运行：' + value(tool.run_id) + ' · 创建：' + (formatLocalTime(tool.created_at) ?? '不可得') + ' · 结束：' + (formatLocalTime(tool.finished_at) ?? '不可得'),
+      (formatTimeRange(tool.created_at, tool.finished_at) ?? '—') + ' · ' + value(tool.run_id),
     ]));
   }
   function valid(dto, params) {

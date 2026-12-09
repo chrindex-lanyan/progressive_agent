@@ -2,7 +2,7 @@ import {el,clipped} from '../renderers/safe.mjs';
 import {toolTitle} from '../renderers/messages.mjs';
 import {eligibility,approvalChecks,pendingApprovalId} from '../state.mjs';
 import {$,status} from './dom.mjs';
-import {formatLocalTime} from '../time.mjs';
+import {formatLocalTime,formatTimeRange} from '../time.mjs';
 
 // querySelectorAll returns a NodeList, not an Array: it has no filter/map.
 // Treat any array-like result uniformly so a real browser and the fake test DOM
@@ -449,7 +449,7 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
         reasonFacts.hidden=!(request.fallback_reason||request.reason);
         reasonFacts.textContent=reasonFacts.hidden?'':'原因：'+approvalReason(request)+(reason?'（'+reason+'）':'');
         const deadline=approvalDeadline(value),timeout=approvalTimeoutText(value);
-        times.replaceChildren('创建：'+approvalCreated(value)+' · 截止：'+(formatLocalTime(deadline)??'不可得')+(timeout?' · 超时：'+timeout:''));
+        times.replaceChildren((formatTimeRange(approvalCreatedAt(value),deadline)??'—')+(timeout?' · 超时 '+timeout:''));
         const remaining=active?deadlineNode(document,value):null;if(remaining)times.append(' · ',remaining);
       }
       updateSummary(a);

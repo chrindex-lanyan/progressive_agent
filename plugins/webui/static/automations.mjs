@@ -3,10 +3,19 @@ import {$,status} from './views/dom.mjs';
 import {el} from './renderers/safe.mjs';
 
 export function scheduleTime(value,timezone) {
-  if(value===null)return '无后续计划';
+  if(value===null)return '—';
   const date=new Date(value);if(!Number.isFinite(date.getTime()))throw new Error('无效时间');
-  try{return new Intl.DateTimeFormat('zh-CN',{timeZone:timezone,dateStyle:'medium',timeStyle:'long'}).format(date)+' · '+timezone;}
-  catch{return date.toISOString()+' · UTC（无法识别保存的时区）';}
+  try{
+    const parts=Object.fromEntries(new Intl.DateTimeFormat('en-GB',{
+      timeZone:timezone,year:'numeric',month:'2-digit',day:'2-digit',
+      hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false,
+    }).formatToParts(date).filter(p=>p.type!=='literal').map(p=>[p.type,p.value]));
+    const hh=parts.hour==='24'?'00':parts.hour;
+    const stamp=`${parts.year}-${parts.month}-${parts.day} ${hh}:${parts.minute}:${parts.second}`;
+    const local=Intl.DateTimeFormat().resolvedOptions().timeZone;
+    return timezone&&local&&timezone!==local?`${stamp} · ${timezone}`:stamp;
+  }
+  catch{return date.toISOString().slice(0,19).replace('T',' ')+' · UTC（未知时区）';}
 }
 export function scheduleDefinition(draft,session,id,revision) {
   const date=new Date(draft.due_at);

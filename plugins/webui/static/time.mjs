@@ -9,10 +9,19 @@ export function formatLocalTime(raw) {
   const date=new Date(parts[1]+parts[2]),day=parts[1].slice(0,10),calendar=new Date(day);
   // Date may silently normalize a nonexistent day such as February 30.
   if(!Number.isFinite(+date)||!Number.isFinite(+calendar)||!calendar.toISOString().startsWith(day+'T'))return null;
-  const offset=-date.getTimezoneOffset(),minutes=Math.abs(offset);
-  const zone=offset===0?'UTC':'UTC'+(offset<0?'-':'+')+two(Math.floor(minutes/60))+':'+two(minutes%60);
   return String(date.getFullYear()).padStart(4,'0')+'-'+two(date.getMonth()+1)+'-'+two(date.getDate())
-    +' '+two(date.getHours())+':'+two(date.getMinutes())+':'+two(date.getSeconds())+' '+zone;
+    +' '+two(date.getHours())+':'+two(date.getMinutes())+':'+two(date.getSeconds());
+}
+
+// Render a start/end pair as `[start] - [end]` without prefixes or timezone suffixes.
+// Omits the repeated date when both instants fall on the same local calendar day.
+export function formatTimeRange(startRaw, endRaw) {
+  const start=formatLocalTime(startRaw);
+  const end=formatLocalTime(endRaw);
+  if(start&&end)return start+' - '+(start.slice(0,10)===end.slice(0,10)?end.slice(11):end);
+  if(start)return endRaw?start+' - —':start;
+  if(end)return '— - '+end;
+  return null;
 }
 
 export function formatDuration(ms) {

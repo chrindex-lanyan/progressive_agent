@@ -2,7 +2,7 @@ import {el,boundedPre,clipped,patchChildren} from '../renderers/safe.mjs';
 import {messageNode,renderPreview,followReasoningOnOpen,transcriptRows,toolCard} from '../renderers/messages.mjs';
 import {decimal,mergeRecords,TRANSCRIPT_WINDOW,eligibility,workspaceWritable,context,current,operationId,activeSession,pendingApprovalId,permissionScope,outcomeAcknowledgementSupported,outcomeAcknowledgementEligible,sessionSettingBlock,LIVE_SESSION_SETTINGS,SESSION_PERMISSION_SET} from '../state.mjs';
 import {$,status,option,capabilityControls} from './dom.mjs';
-import {formatLocalTime} from '../time.mjs';
+import {formatLocalTime,formatTimeRange} from '../time.mjs';
 import {imageInputAvailable,imageMetadataNodes} from '../images.mjs';
 import {artifactDeliveryAvailable,artifactPreviewAvailable,inputDocumentPreviewFormats} from '../artifacts.mjs';
 import {imageUploadSupported} from '../image-uploads.mjs';
@@ -394,8 +394,7 @@ function runNode(document, run, active) {
   const li = el(document, 'li', 'run-item' + (active ? ' is-active' : ''));
   li.append(el(document, 'strong', 'run-title', '运行 · ' + runStatus(run?.status)));
   li.append(el(document, 'span', 'badge ' + (active ? 'is-warn' : (run?.status === 'completed' ? 'is-ok' : '')), active ? '当前' : '历史'));
-  const facts = ['步骤 ' + Number(run?.steps ?? 0), '请求 ' + Number(run?.requests ?? 0), '创建 ' + (formatLocalTime(run?.created_at) ?? '不可得')];
-  if (run?.finished_at) facts.push('结束 ' + (formatLocalTime(run.finished_at) ?? '不可得'));
+  const facts = ['步骤 ' + Number(run?.steps ?? 0), '请求 ' + Number(run?.requests ?? 0), formatTimeRange(run?.created_at, run?.finished_at) ?? '—'];
   li.append(el(document, 'p', 'run-meta', facts.join(' · ')));
   if (run?.reason) li.append(el(document, 'p', 'run-reason', '原因：' + clipped(String(run.reason), 160)));
   li.append(el(document, 'p', 'run-id', '运行 ID：' + String(run?.id ?? '—')));

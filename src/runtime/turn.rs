@@ -343,10 +343,12 @@ impl RuntimeService {
             (false, false, false)
         };
         if creation {
-            registry.push(super::team::creation_definition());
+            let max_members = self.live_settings().max_team_members as usize;
+            let models = self.available_team_models();
+            registry.push(super::team::spawn_definition(max_members, &models));
         }
         if help {
-            super::extend_help_names(&mut registry, &[super::team::CREATION_TOOL]);
+            super::extend_help_names(&mut registry, &[super::team::SPAWN_TOOL]);
         }
         if team_communication {
             registry.extend([
@@ -451,31 +453,15 @@ impl RuntimeService {
             }
         }
         if !read_only && !step.approval_only && step.model.capabilities.tools {
-            for (name, definition) in super::team::extra_management_definitions() {
-                let allowed = layout
-                    .protected_tool_names
-                    .as_ref()
-                    .is_none_or(|tools| tools.contains(wire_tool_name(name)));
-                if creation && allowed {
-                    registry.push(definition);
-                }
-                if help && allowed {
-                    super::extend_help_names(&mut registry, &[name]);
-                }
+            let allowed = layout
+                .protected_tool_names
+                .as_ref()
+                .is_none_or(|tools| tools.contains(wire_tool_name(super::team::ARCHIVE_TOOL)));
+            if creation && allowed {
+                registry.push(super::team::archive_definition());
             }
-        } else if read_only && team_communication && step.model.capabilities.tools {
-            let dynamic = super::team::dynamic_team_tools(&step.model.config);
-            for (name, definition) in super::team::read_only_definitions() {
-                if layout
-                    .protected_tool_names
-                    .as_ref()
-                    .is_none_or(|tools| tools.contains(wire_tool_name(name)))
-                {
-                    registry.push(definition);
-                    if !dynamic {
-                        super::extend_help_names(&mut registry, &[name]);
-                    }
-                }
+            if help && allowed {
+                super::extend_help_names(&mut registry, &[super::team::ARCHIVE_TOOL]);
             }
         }
         if !read_only

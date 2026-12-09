@@ -50,7 +50,7 @@ test('team first opens read-only, renders metrics before the messages request se
   f.view.syncSession(true);
   await settle();
   assert.deepEqual(f.calls, ['team.get','team.message.list']);
-  assert.match(f.node('session-team-metrics').textContent, /在用成员 1.*已完成 1.*正在运行 0.*最近执行结果 0 条/);
+  assert.match(f.node('session-team-metrics').textContent, /在用成员 1.*运行中 0.*最近结果 0 条/);
   messages.resolve([]);
   await settle();
   f.view.syncSession(false);
@@ -83,7 +83,7 @@ test('old Core renders members and tasks without interpreting unavailable metric
   const f = fixture(t, method => method === 'team.get' ? snapshot('Old Core') : [], false);
   f.view.syncSession(true);
   await settle();
-  assert.match(f.node('session-team-metrics').textContent, /在用成员 1.*已完成 1.*正在运行 —.*最近执行结果 —/);
+  assert.match(f.node('session-team-metrics').textContent, /在用成员 1.*运行中 —.*最近结果 —/);
   assert.equal(f.node('settings-team-activity-details').hidden, true);
   assert.deepEqual(f.calls, ['team.get','team.message.list']);
 });

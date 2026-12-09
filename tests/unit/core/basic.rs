@@ -327,7 +327,7 @@ async fn model_discovery_capability_requires_a_wired_runtime() {
     let (_dir, core) = setup();
     let info = core.business("system.info", json!({})).await.unwrap();
     let capabilities = info["capabilities"].as_array().unwrap();
-    assert!(capabilities.contains(&json!("team.task.redispatch")));
+    assert!(!capabilities.contains(&json!("team.task.redispatch")));
     assert!(!capabilities.contains(&json!("provider.models.discover")));
 }
 

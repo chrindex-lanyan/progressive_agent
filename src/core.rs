@@ -1251,10 +1251,7 @@ impl Core {
                     .lock()
                     .ok()
                     .map(|store| {
-                        let mut pending =
-                            store.sessions_with_pending_auto_tasks().unwrap_or_default();
-                        pending
-                            .extend(store.pending_member_delivery_sessions().unwrap_or_default());
+                        let pending = store.pending_member_delivery_sessions().unwrap_or_default();
                         (
                             pending,
                             store
@@ -1386,14 +1383,6 @@ impl Core {
     pub fn notify_team_session(&self, session: Uuid) {
         if let Some(coordinator) = self.team_coordinator.get() {
             coordinator.notify(session);
-        }
-    }
-
-    #[cfg(debug_assertions)]
-    #[doc(hidden)]
-    pub fn set_team_dispatch_error_for_test(&self, enabled: bool) {
-        if let Some(coordinator) = self.team_coordinator.get() {
-            coordinator.set_test_dispatch_error(enabled);
         }
     }
 
@@ -2644,7 +2633,6 @@ impl Core {
                     "team.message.list",
                     "team.task.save",
                     "team.task.list",
-                    "team.task.claim_next",
                     "team.board.list",
                     "team.board.pages",
                     "team.board.acquire",
@@ -2667,9 +2655,6 @@ impl Core {
                 if operator && Self::observation_client(&self.clients, subject).is_ok() {
                     capabilities.extend([team_observation::METHOD, "team.member.observe.steps"]);
                 }
-                // System.info-only admission capability; the base team
-                // capability set and schema remain unchanged.
-                capabilities.push(crate::team::TASK_REDISPATCH_CAPABILITY);
                 if self.message_wake_ready() {
                     capabilities.push("team.message.wake");
                 }
@@ -2840,8 +2825,8 @@ impl Core {
                     "tools": member_tools,
                     "no_tools": !member_tools,
                     "read_only_tools": member_tools,
-                    "auto_dispatch": self.team_dispatch_ready(),
-                    "queue_stealing": true,
+                    "auto_dispatch": false,
+                    "queue_stealing": false,
                     "await": false,
                     "auto_wake": false,
                     "message_wake": self.message_wake_ready(),
@@ -3790,13 +3775,7 @@ impl Core {
                         store.team_view_with_board_window(args.session_id, args.board_window)
                     })
                     .await?;
-                if view.team.is_some()
-                    && let Some(coordinator) = self.team_coordinator.get()
-                {
-                    view.activity.recent_dispatch_skips =
-                        coordinator.recent_dispatch_skips(args.session_id);
-                }
-                view.capabilities.auto_dispatch = self.team_dispatch_ready();
+                view.capabilities.auto_dispatch = false;
                 view.capabilities.tools = self.member_tools_ready();
                 view.capabilities.message_wake = self.message_wake_ready();
                 view.capabilities.completion_wake = self.completion_wake_ready();
@@ -3912,6 +3891,7 @@ impl Core {
                         Some(member_id),
                         "stopped",
                     );
+                    self.team_runs.notify_changed();
                     self.notify_team_session(session_id);
                 }
                 serde_json::to_value(member).map_err(|_| internal())
@@ -3997,13 +3977,6 @@ impl Core {
                     .with_store(move |store| store.tasks(args.session_id))
                     .await?;
                 serde_json::to_value(tasks).map_err(|_| internal())
-            }
-            "team.task.claim_next" => {
-                let args: TeamMemberRef = object(params)?;
-                let task = self
-                    .with_store(move |store| store.claim_next_task(args.session_id, args.member_id))
-                    .await?;
-                serde_json::to_value(task).map_err(|_| internal())
             }
             "team.board.list" => {
                 let args: BoardList = object(params)?;

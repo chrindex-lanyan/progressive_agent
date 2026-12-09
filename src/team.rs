@@ -15,21 +15,21 @@ use serde_json::Value;
 use uuid::Uuid;
 
 pub(crate) const MODE_EVENT: &str = "team.mode.changed";
-pub(crate) const CREATION_TOOL: &str = "team.member.create";
-pub(crate) const MEMBER_ARCHIVE_TOOL: &str = "team.member.archive";
-pub(crate) const MEMBER_LIST_TOOL: &str = "team.member.list";
-pub(crate) const TASK_CREATE_TOOL: &str = "team.task.create";
-pub(crate) const TASK_LIST_TOOL: &str = "team.task.list";
-pub(crate) const TASK_CANCEL_TOOL: &str = "team.task.cancel";
-pub(crate) const MESSAGE_SEND_TOOL: &str = "team.message.send";
+pub(crate) const SPAWN_TOOL: &str = "team.spawn";
+pub(crate) const ARCHIVE_TOOL: &str = "team.archive";
+pub(crate) const MESSAGE_TOOL: &str = "team.message";
+pub(crate) const WAIT_TOOL: &str = "team.wait";
+pub(crate) const LEGACY_CREATION_TOOL: &str = "team.member.create";
+pub(crate) const LEGACY_MESSAGE_SEND_TOOL: &str = "team.message.send";
 pub(crate) const MEMBER_MESSAGE_WAKE_INPUT: &str =
     "Respond to the pending message from your team lead.";
 
-pub(crate) fn mode_change_payload(
+fn mode_change_payload_for(
     previous: bool,
     enabled: bool,
     tool_changed: bool,
     at: &str,
+    tool: &str,
 ) -> Result<Value, crate::wire::RpcError> {
     if previous == enabled {
         return Err(crate::wire::RpcError::invalid_params(
@@ -43,7 +43,7 @@ pub(crate) fn mode_change_payload(
             ("disabled", "removed")
         };
         let content = format!(
-            "Team mode is now {mode} for this session. Main tools {action}: {CREATION_TOOL}. Use only tools offered in the current request; this notice grants no permission."
+            "Team mode is now {mode} for this session. Main tools {action}: {tool}. Use only tools offered in the current request; this notice grants no permission."
         );
         let message = crate::context::render_harness_message(
             crate::context::HarnessOrigin::SystemReminder,
@@ -52,8 +52,8 @@ pub(crate) fn mode_change_payload(
             &content,
         )?;
         (
-            if enabled { vec![CREATION_TOOL] } else { vec![] },
-            if enabled { vec![] } else { vec![CREATION_TOOL] },
+            if enabled { vec![tool] } else { vec![] },
+            if enabled { vec![] } else { vec![tool] },
             message,
         )
     } else {
@@ -65,6 +65,15 @@ pub(crate) fn mode_change_payload(
     )
 }
 
+pub(crate) fn mode_change_payload(
+    previous: bool,
+    enabled: bool,
+    tool_changed: bool,
+    at: &str,
+) -> Result<Value, crate::wire::RpcError> {
+    mode_change_payload_for(previous, enabled, tool_changed, at, SPAWN_TOOL)
+}
+
 pub(crate) fn validate_mode_change(
     payload: &Value,
     at: &str,
@@ -72,7 +81,13 @@ pub(crate) fn validate_mode_change(
     let invalid = || crate::wire::RpcError::invalid_params("invalid team mode change");
     let previous = payload["previous_enabled"].as_bool().ok_or_else(invalid)?;
     let enabled = payload["enabled"].as_bool().ok_or_else(invalid)?;
-    if &mode_change_payload(previous, enabled, !payload["message"].is_null(), at)? != payload {
+    let has_message = !payload["message"].is_null();
+    let matches_current =
+        &mode_change_payload_for(previous, enabled, has_message, at, SPAWN_TOOL)? == payload;
+    let matches_legacy =
+        &mode_change_payload_for(previous, enabled, has_message, at, LEGACY_CREATION_TOOL)?
+            == payload;
+    if !matches_current && !matches_legacy {
         return Err(invalid());
     }
     Ok((previous, enabled))
@@ -90,9 +105,6 @@ pub const MAX_TASK_DEPENDENCIES: usize = 64;
 pub const MAX_WRITE_SCOPES: usize = 64;
 /// A task has one initial attempt plus at most one admitted redispatch.
 pub const MAX_TASK_ATTEMPTS: u32 = 2;
-/// System.info-only capability for the server-side redispatch admission seam.
-/// It is deliberately not part of the base team capability group.
-pub const TASK_REDISPATCH_CAPABILITY: &str = "team.task.redispatch";
 pub const MAX_SCOPE_BYTES: usize = 256;
 pub const MAX_BOARD_LINK_BYTES: usize = 4096;
 pub const DEFAULT_BOARD_LOCK_TTL_MS: u64 = 60_000;
@@ -484,41 +496,6 @@ pub struct TeamRecoveryReport {
     pub released_claims: usize,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct AutoDispatchCandidate {
-    pub task: TeamTask,
-    pub member: TeamMember,
-    pub selection: ModelSelection,
-    pub input: String,
-    pub history: Vec<TeamMessage>,
-    /// Copied from task.tools so the coordinator can reject a model without
-    /// declared tool-calling capability without changing storage semantics.
-    #[serde(default)]
-    pub tools: bool,
-}
-
-/// One idle worker that automatic dispatch skipped because its frozen model
-/// selection is not usable. A skip writes no dispatch, run, completion or
-/// attempt row; the task stays pending for a later catalog-supported pass.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AutoDispatchSkip {
-    pub member_id: Uuid,
-    pub selection: ModelSelection,
-    /// Bounded reason copied from the shape/catalog rejection (for example
-    /// `provider/model_not_found`), safe to log and never a prompt or payload.
-    pub reason: String,
-}
-
-/// Result of one automatic candidate pass. `task_id` names the ready task that
-/// was considered, so a caller can record why it was left pending when every
-/// idle worker was skipped.
-#[derive(Clone, Debug, Default)]
-pub struct AutoDispatchDecision {
-    pub task_id: Option<Uuid>,
-    pub candidate: Option<AutoDispatchCandidate>,
-    pub skipped: Vec<AutoDispatchSkip>,
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FinalizedRun {
     pub run: MemberRun,
@@ -539,19 +516,9 @@ pub struct TeamActivity {
     pub active_dispatches: Vec<DispatchView>,
     pub active_runs: Vec<ActiveRunView>,
     pub recent_completions: Vec<CompletionView>,
-    /// Most recent observed reason per task/member in the current worker.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub recent_dispatch_skips: Vec<DispatchSkipView>,
     /// Bounded, content-free tool evidence for the activity projection.
     #[serde(default)]
     pub recent_tools: Vec<MemberToolCall>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DispatchSkipView {
-    pub task_id: Uuid,
-    pub member_id: Uuid,
-    pub reason: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1071,7 +1038,7 @@ impl Default for TeamCapabilities {
             single_turn: true,
             tools: false,
             auto_dispatch: false,
-            queue_stealing: true,
+            queue_stealing: false,
             await_support: false,
             auto_wake: false,
             message_wake: false,

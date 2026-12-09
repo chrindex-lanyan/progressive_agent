@@ -98,25 +98,19 @@ fn captured_team_limits_reject_approval_configuration() {
 fn start_auto_tool(storage: &mut Storage, session: Uuid, member_id: Uuid) -> MemberRun {
     let mut create = task(None, "automatic tool notice", Some(true));
     create.assignment_mode = Some(ASSIGNMENT_MODE_AUTO.into());
-    storage.save_task(session, &create, None).unwrap();
-    let candidate = storage
-        .auto_dispatch_candidate(session, None)
-        .unwrap()
-        .unwrap();
+    let saved = storage.save_task(session, &create, None).unwrap();
     storage
-        .dispatch_auto_task_with_limits(
+        .seed_legacy_dispatch_run(
             session,
+            member_id,
+            saved.id,
             Uuid::new_v4(),
             Uuid::new_v4(),
             "auto-notice-tool",
-            candidate.task.id,
-            member_id,
-            candidate.task.revision,
-            &candidate.selection,
-            &candidate.input,
-            &tool_limits(),
+            &selection(),
+            "automatic tool notice",
+            Some(&tool_limits()),
         )
-        .unwrap()
         .unwrap()
 }
 
@@ -802,178 +796,6 @@ fn recovery_settles_open_tools_idempotently() {
 }
 
 #[test]
-fn task_tools_opt_in_and_auto_dispatch_requires_limits() {
-    let (_root, mut storage, session, member) = fixture();
-    let mut create = task(None, "with tools", Some(true));
-    create.assignment_mode = Some(ASSIGNMENT_MODE_AUTO.into());
-    let created = storage.save_task(session, &create, None).unwrap();
-    assert!(created.tools);
-    let preserved = storage
-        .save_task(
-            session,
-            &task(Some(created.id), "with tools", None),
-            Some(created.revision),
-        )
-        .unwrap();
-    assert!(preserved.tools);
-    let candidate = storage
-        .auto_dispatch_candidate(session, None)
-        .unwrap()
-        .unwrap();
-    assert!(candidate.tools);
-    let task_id = candidate.task.id;
-    let revision = candidate.task.revision;
-    assert!(
-        storage
-            .dispatch_auto_task(
-                session,
-                Uuid::new_v4(),
-                Uuid::new_v4(),
-                "test-epoch",
-                task_id,
-                member.id,
-                revision,
-                &candidate.selection,
-                &candidate.input,
-            )
-            .is_err()
-    );
-    let run = storage
-        .dispatch_auto_task_with_limits(
-            session,
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-            "test-epoch",
-            task_id,
-            member.id,
-            revision,
-            &candidate.selection,
-            &candidate.input,
-            &tool_limits(),
-        )
-        .unwrap()
-        .unwrap();
-    assert!(run.tools);
-    assert!(
-        storage
-            .prepare_member_step(
-                session,
-                run.id,
-                member.id,
-                1,
-                &json!({"model":"mock"}),
-                &selection(),
-                &json!([]),
-                Some("wrong-epoch"),
-            )
-            .is_err()
-    );
-    storage
-        .prepare_member_step(
-            session,
-            run.id,
-            member.id,
-            1,
-            &json!({"model":"mock"}),
-            &selection(),
-            &json!([]),
-            Some("test-epoch"),
-        )
-        .unwrap();
-    let call_id = Uuid::new_v4();
-    storage
-        .record_member_tool_intent(
-            session,
-            run.id,
-            member.id,
-            1,
-            call_id,
-            "call-auto",
-            "file.read",
-            "{}",
-            Some("test-epoch"),
-        )
-        .unwrap();
-    storage
-        .record_member_tool_prepared(
-            session,
-            run.id,
-            member.id,
-            1,
-            call_id,
-            "p",
-            "allow",
-            "read",
-            Some("test-epoch"),
-        )
-        .unwrap();
-    assert!(
-        storage
-            .record_member_tool_started(
-                session,
-                run.id,
-                member.id,
-                1,
-                call_id,
-                Some("wrong-epoch"),
-            )
-            .is_err()
-    );
-    storage
-        .record_member_tool_started(session, run.id, member.id, 1, call_id, Some("test-epoch"))
-        .unwrap();
-    storage
-        .record_member_tool_result(
-            session,
-            run.id,
-            member.id,
-            1,
-            call_id,
-            &json!({"content":"ok"}),
-            "read",
-            false,
-            Some("test-epoch"),
-        )
-        .unwrap();
-    storage
-        .record_member_step_response(
-            session,
-            run.id,
-            member.id,
-            1,
-            Some(&json!({"role":"assistant","content":"done"})),
-            Some("stop"),
-            None,
-            None,
-        )
-        .unwrap();
-    storage
-        .complete_member_run_progress(
-            session,
-            run.id,
-            member.id,
-            "done",
-            "stop",
-            None,
-            &MemberRunProgress {
-                steps_used: 1,
-                requests_used: 1,
-                tools_used: 1,
-                active_ms: 1,
-            },
-        )
-        .unwrap();
-    let task = storage
-        .tasks(session)
-        .unwrap()
-        .into_iter()
-        .find(|stored| stored.id == task_id)
-        .unwrap();
-    assert_eq!(task.status, "completed");
-    assert_eq!(task.owner_member_id, None);
-}
-
-#[test]
 fn tool_step_and_progress_fail_closed_without_limits() {
     let (_root, mut storage, session, member) = fixture();
     let run = start_tool(&mut storage, session, member.id);
@@ -1013,40 +835,6 @@ fn tool_step_and_progress_fail_closed_without_limits() {
             )
             .is_err()
     );
-}
-
-#[test]
-fn candidate_excluding_skips_only_the_tool_unsupported_head() {
-    let (_root, mut storage, session, _member) = fixture();
-    let mut first = task(None, "first", Some(true));
-    first.assignment_mode = Some(ASSIGNMENT_MODE_AUTO.into());
-    first.priority = Some(10);
-    let mut second = task(None, "second", Some(false));
-    second.assignment_mode = Some(ASSIGNMENT_MODE_AUTO.into());
-    second.priority = Some(0);
-    let first = storage.save_task(session, &first, None).unwrap();
-    let second = storage.save_task(session, &second, None).unwrap();
-    let head = storage
-        .auto_dispatch_candidate(session, None)
-        .unwrap()
-        .unwrap();
-    assert_eq!(head.task.id, first.id);
-    let excluded: BTreeSet<Uuid> = [first.id].into_iter().collect();
-    let next = storage
-        .auto_dispatch_candidate_excluding(session, None, &excluded)
-        .unwrap()
-        .unwrap();
-    assert_eq!(next.task.id, second.id);
-    assert!(!next.tools);
-    let stored_first = storage
-        .tasks(session)
-        .unwrap()
-        .into_iter()
-        .find(|task| task.id == first.id)
-        .unwrap();
-    assert_eq!(stored_first.status, "pending");
-    assert_eq!(stored_first.owner_member_id, None);
-    assert_eq!(stored_first.revision, first.revision);
 }
 
 #[test]

@@ -91,25 +91,6 @@ fn bounded_provider_field(raw: &str, max_bytes: usize, label: &str) -> (String, 
     }
 }
 
-/// Bound a selection rejection to a short stable reason. Provider data is
-/// `kind`/`code` only; the fallback message is our own bounded text.
-fn skipped_selection_reason(error: &RpcError) -> String {
-    let field = |name: &str| {
-        error
-            .data
-            .as_ref()
-            .and_then(|data| data.get(name))
-            .and_then(Value::as_str)
-    };
-    let reason = match (field("kind"), field("code")) {
-        (Some(kind), Some(code)) => format!("{kind}/{code}"),
-        (Some(kind), None) => kind.to_owned(),
-        (None, Some(code)) => code.to_owned(),
-        (None, None) => error.message.clone(),
-    };
-    reason.chars().take(160).collect()
-}
-
 fn active_ms_at(created_at: &str, now: &str, current: u64) -> u64 {
     let Ok(created) = chrono::DateTime::parse_from_rfc3339(created_at) else {
         return current;
@@ -247,7 +228,8 @@ fn validate_member_tool_effect(
     effect: &str,
     result: &Value,
 ) -> std::result::Result<(), RpcError> {
-    if tool_name == crate::team::MESSAGE_SEND_TOOL {
+    if tool_name == crate::team::MESSAGE_TOOL || tool_name == crate::team::LEGACY_MESSAGE_SEND_TOOL
+    {
         let completed = result.get("status").and_then(Value::as_str) == Some("completed");
         if completed != (effect == "confirmed") || effect == "read" {
             return Err(RpcError::invalid_params("invalid team message effect"));
@@ -562,29 +544,8 @@ fn admit_manual_task_in_tx(
     Ok(())
 }
 
-type CandidateHook<'a> = &'a mut dyn FnMut(&mut Storage, Uuid);
 type SaveHook<'a> = &'a mut dyn FnMut(&Connection, Uuid, Uuid);
 type RecoveryHook<'a> = &'a mut dyn FnMut(&Transaction<'_>);
-
-fn is_not_claimable_mode_error(error: &RpcError) -> bool {
-    error.data.as_ref().is_some_and(|data| {
-        data.get("code").and_then(Value::as_str) == Some("team_task_not_claimable")
-    })
-}
-
-fn is_manual_history_error(error: &RpcError) -> bool {
-    error.data.as_ref().is_some_and(|data| {
-        data.get("code").and_then(Value::as_str) == Some("team_task_redispatch_denied")
-            && data
-                .get("reasons")
-                .and_then(Value::as_array)
-                .is_some_and(|reasons| {
-                    reasons
-                        .iter()
-                        .any(|reason| reason.as_str() == Some("manual_history_unsupported"))
-                })
-    })
-}
 
 fn push_redispatch_denied(reasons: Vec<&'static str>) -> RpcError {
     RpcError::new(
@@ -1783,28 +1744,6 @@ impl Storage {
                      AND task.owner_member_id=team_task_claims.member_id
                )",
             params![task_id, team_id],
-        )?;
-        Ok(())
-    }
-
-    /// Record the durable proof that claim_next/claim_task created this
-    /// in_progress+owner row. Overwriting a stale marker is safe because the
-    /// claim CAS just proved the row is pending, unowned and history-free.
-    fn record_task_claim(
-        tx: &rusqlite::Transaction<'_>,
-        task_id: &str,
-        team_id: &str,
-        member_id: &str,
-        claimed_at: &str,
-    ) -> rusqlite::Result<()> {
-        tx.execute(
-            "INSERT INTO team_task_claims(task_id,team_id,member_id,claimed_at)
-             VALUES (?1,?2,?3,?4)
-             ON CONFLICT(task_id) DO UPDATE SET
-                 team_id=excluded.team_id,
-                 member_id=excluded.member_id,
-                 claimed_at=excluded.claimed_at",
-            params![task_id, team_id, member_id, claimed_at],
         )?;
         Ok(())
     }
@@ -3115,322 +3054,6 @@ impl Storage {
             .map_err(storage_error)?;
             tx.commit().map_err(storage_error)?;
             self.task_in_team(team.id, requested_id)?
-                .ok_or_else(|| storage_error(TEAM_SCHEMA))
-        })();
-        self.business_result(result)
-    }
-
-    /// Claim the highest-priority ready internal queue task for an idle worker.
-    /// Only an unowned manual pending task is claimable; an auto task belongs to
-    /// the automatic dispatcher and is never stolen here. External lead-assigned
-    /// work is not stored in this queue; an owned task is a manual assignment and
-    /// is never stolen. No provider request is started.
-    pub fn claim_next_task(
-        &mut self,
-        session: Uuid,
-        member_id: Uuid,
-    ) -> std::result::Result<Option<TeamTask>, RpcError> {
-        self.claim_next_task_inner(session, member_id, None)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn claim_next_task_with_candidate_hook(
-        &mut self,
-        session: Uuid,
-        member_id: Uuid,
-        after_candidate: CandidateHook<'_>,
-    ) -> std::result::Result<Option<TeamTask>, RpcError> {
-        self.claim_next_task_inner(session, member_id, Some(after_candidate))
-    }
-
-    fn claim_next_task_inner(
-        &mut self,
-        session: Uuid,
-        member_id: Uuid,
-        mut after_candidate: Option<CandidateHook<'_>>,
-    ) -> std::result::Result<Option<TeamTask>, RpcError> {
-        self.require_active(session)?;
-        let team = self.require_team(session)?;
-        let member = self
-            .member_in_team(team.id, member_id)?
-            .ok_or_else(|| RpcError::new(NOT_FOUND, "team member not found"))?;
-        self.ensure_claimable_member(session, &member)?;
-        let mut excluded = BTreeSet::new();
-        loop {
-            let tasks = self.tasks(session)?;
-            let mut history_task_ids = BTreeSet::new();
-            for task in &tasks {
-                if task.status == "pending"
-                    && (excluded.contains(&task.id)
-                        || task_has_any_history(&self.db, team.id, task.id)?)
-                {
-                    history_task_ids.insert(task.id);
-                }
-            }
-            let task_ids: Vec<String> = tasks.iter().map(|task| task.id.to_string()).collect();
-            let owner_ids: Vec<Option<String>> = tasks
-                .iter()
-                .map(|task| task.owner_member_id.map(|owner| owner.to_string()))
-                .collect();
-            let dependency_ids: Vec<Vec<String>> = tasks
-                .iter()
-                .map(|task| {
-                    task.blocked_by
-                        .iter()
-                        .map(Uuid::to_string)
-                        .collect::<Vec<_>>()
-                })
-                .collect();
-            let dependency_refs: Vec<Vec<&str>> = dependency_ids
-                .iter()
-                .map(|dependencies| dependencies.iter().map(String::as_str).collect())
-                .collect();
-            let views: Vec<crate::team_dispatch::TeamTaskView<'_>> = tasks
-                .iter()
-                .enumerate()
-                .map(|(index, task)| {
-                    let unowned = task.owner_member_id.is_none();
-                    // claim_next is an explicit manual-queue steal. A task stored
-                    // with assignment_mode=auto belongs to the automatic
-                    // dispatcher; projecting it as queue-eligible let claim_next
-                    // turn it into an in_progress row that no path could execute.
-                    let queue_eligible = unowned && task.assignment_mode == ASSIGNMENT_MODE_MANUAL;
-                    crate::team_dispatch::TeamTaskView {
-                        id: &task_ids[index],
-                        status: match task.status.as_str() {
-                            "pending" => crate::team_dispatch::TaskStatus::Pending,
-                            "in_progress" => crate::team_dispatch::TaskStatus::InProgress,
-                            "completed" => crate::team_dispatch::TaskStatus::Completed,
-                            "blocked" => crate::team_dispatch::TaskStatus::Blocked,
-                            _ => crate::team_dispatch::TaskStatus::Cancelled,
-                        },
-                        assignment_mode: if queue_eligible {
-                            crate::team_dispatch::AssignmentMode::Queue
-                        } else {
-                            crate::team_dispatch::AssignmentMode::Manual
-                        },
-                        queue_state: if task.status == "pending"
-                            && history_task_ids.contains(&task.id)
-                        {
-                            crate::team_dispatch::QueueState::Assigned
-                        } else {
-                            match (queue_eligible, task.status.as_str()) {
-                                (true, "pending") => crate::team_dispatch::QueueState::Queued,
-                                (_, "in_progress") => crate::team_dispatch::QueueState::InProgress,
-                                (_, "completed") => crate::team_dispatch::QueueState::Done,
-                                (_, "blocked" | "cancelled") => {
-                                    crate::team_dispatch::QueueState::Blocked
-                                }
-                                _ => crate::team_dispatch::QueueState::Assigned,
-                            }
-                        },
-                        priority: task.priority,
-                        created_at: &task.created_at,
-                        owner: owner_ids[index].as_deref(),
-                        preferred_member_id: None,
-                        preferred_model: None,
-                        blocked_by: &dependency_refs[index],
-                        external_lead_assigned: false,
-                        revision: task.revision,
-                    }
-                })
-                .collect();
-            let member_key = member.id.to_string();
-            let member_view = crate::team_dispatch::TeamMemberView {
-                id: &member_key,
-                role: crate::team_dispatch::MemberRole::Worker,
-                status: crate::team_dispatch::MemberStatus::Idle,
-                active_run_id: None,
-                model: None,
-                external_lead_assigned: false,
-            };
-            let Some(candidate) = crate::team_dispatch::next_ready_task(&views, &[member_view])
-            else {
-                return Ok(None);
-            };
-            let task_id = Uuid::parse_str(candidate.id)
-                .map_err(|_| RpcError::new(STORAGE_ERROR, TEAM_SCHEMA))?;
-            if let Some(hook) = after_candidate.as_mut() {
-                hook(self, task_id);
-            }
-            match self.claim_task(session, member_id, task_id, candidate.revision) {
-                Ok(task) => return Ok(Some(task)),
-                Err(error)
-                    if is_manual_history_error(&error) || is_not_claimable_mode_error(&error) =>
-                {
-                    // The candidate became history-bearing or had its stored
-                    // assignment_mode switched to auto between selection and the
-                    // claim. Never claim it; skip it for this call and continue
-                    // with the next eligible candidate instead of blocking the
-                    // queue.
-                    excluded.insert(task_id);
-                    continue;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-    }
-
-    fn ensure_claimable_member(
-        &self,
-        session: Uuid,
-        member: &TeamMember,
-    ) -> std::result::Result<(), RpcError> {
-        if member.role != MEMBER_ROLE_MEMBER {
-            return Err(RpcError::new(
-                CONFLICT,
-                "only an internal worker may claim a queue task",
-            ));
-        }
-        if member.status != MEMBER_STATUS_ACTIVE {
-            return Err(RpcError::new(CONFLICT, "team member is stopped"));
-        }
-        if self
-            .member_runs(session, member.id)?
-            .iter()
-            .any(|run| run.status == "running")
-        {
-            return Err(RpcError::new(CONFLICT, "team member is busy"));
-        }
-        if self
-            .tasks(session)?
-            .iter()
-            .any(|task| task.owner_member_id == Some(member.id) && task.status == "in_progress")
-        {
-            return Err(RpcError::new(
-                CONFLICT,
-                "team member already has an in-progress task",
-            ));
-        }
-        Ok(())
-    }
-
-    /// CAS primitive used by claim_next_task and concurrency tests. The UPDATE
-    /// itself rechecks every eligibility invariant; the preceding reads only
-    /// produce useful caller errors and never authorize the write.
-    pub fn claim_task(
-        &mut self,
-        session: Uuid,
-        member_id: Uuid,
-        task_id: Uuid,
-        expected_revision: u64,
-    ) -> std::result::Result<TeamTask, RpcError> {
-        self.require_active(session)?;
-        let team = self.require_team(session)?;
-        let member = self
-            .member_in_team(team.id, member_id)?
-            .ok_or_else(|| RpcError::new(NOT_FOUND, "team member not found"))?;
-        self.ensure_claimable_member(session, &member)?;
-        let task = self
-            .task_in_team(team.id, task_id)?
-            .ok_or_else(|| RpcError::new(NOT_FOUND, "team task not found"))?;
-        if task.revision != expected_revision {
-            return Err(
-                RpcError::new(CONFLICT, "task revision mismatch").with_data(json!({
-                    "task_id": task_id,
-                    "current_revision": task.revision,
-                })),
-            );
-        }
-        if task.status != "pending" || task.owner_member_id.is_some() {
-            return Err(
-                RpcError::new(CONFLICT, "team task is not claimable").with_data(json!({
-                    "task_id": task_id,
-                    "current_revision": task.revision,
-                })),
-            );
-        }
-        // claim_next/claim_task are manual-queue entry points only. An auto task
-        // claimed here would become in_progress with no run or dispatch while the
-        // automatic dispatcher only admits pending unowned auto rows and manual
-        // invoke refuses non-manual tasks.
-        if task.assignment_mode != ASSIGNMENT_MODE_MANUAL {
-            return Err(
-                RpcError::new(CONFLICT, "team task assignment mode is not claimable").with_data(
-                    json!({
-                        "code": "team_task_not_claimable",
-                        "task_id": task_id,
-                        "current_revision": task.revision,
-                        "assignment_mode": task.assignment_mode,
-                    }),
-                ),
-            );
-        }
-        let expected_revision = i64::try_from(expected_revision)
-            .map_err(|_| RpcError::invalid_params("task revision is out of range"))?;
-        let now = now_timestamp();
-        let result = (|| {
-            let tx = self.transaction_immediate().map_err(storage_error)?;
-            let current = task_in_team_conn(&tx, team.id, task_id)?
-                .ok_or_else(|| RpcError::new(NOT_FOUND, "team task not found"))?;
-            if i64::try_from(current.revision).unwrap_or(i64::MAX) != expected_revision
-                || current.status != "pending"
-                || current.owner_member_id.is_some()
-                || current.assignment_mode != ASSIGNMENT_MODE_MANUAL
-            {
-                return Err(RpcError::new(CONFLICT, "team task claim lost the CAS race")
-                    .with_data(json!({
-                        "task_id": task_id,
-                    })));
-            }
-            if task_has_any_history(&tx, team.id, task_id)? {
-                return Err(push_redispatch_denied(vec!["manual_history_unsupported"]));
-            }
-            let changed = tx.execute(
-                "UPDATE team_tasks SET owner_member_id=?1,status='in_progress',revision=revision+1,updated_at=?2
-                 WHERE id=?3 AND team_id=?4 AND revision=?5 AND status='pending' AND owner_member_id IS NULL
-                   AND assignment_mode='manual'
-                   AND EXISTS(
-                       SELECT 1 FROM team_members member
-                       WHERE member.id=?1 AND member.team_id=?4 AND member.role='member' AND member.status='active'
-                   )
-                   AND NOT EXISTS(
-                       SELECT 1 FROM team_member_runs run
-                       WHERE run.team_id=?4 AND run.member_id=?1 AND run.status='running'
-                   )
-                   AND NOT EXISTS(
-                       SELECT 1 FROM team_tasks active
-                       WHERE active.team_id=?4 AND active.owner_member_id=?1 AND active.status='in_progress'
-                   )
-                   AND NOT EXISTS(
-                       SELECT 1 FROM team_task_dependencies edge
-                       LEFT JOIN team_tasks dependency
-                         ON dependency.id=edge.blocked_by_task_id AND dependency.team_id=?4
-                       WHERE edge.task_id=?3 AND (dependency.id IS NULL OR dependency.status<>'completed')
-                   )",
-                params![
-                    member_id.to_string(),
-                    now,
-                    task_id.to_string(),
-                    team.id.to_string(),
-                    expected_revision,
-                ],
-            ).map_err(storage_error)?;
-            if changed != 1 {
-                return Err(RpcError::new(CONFLICT, "team task claim lost the CAS race")
-                    .with_data(json!({
-                        "task_id": task_id,
-                    })));
-            }
-            // The marker is the durable proof that this in_progress+owner row
-            // came from the manual queue entry point. It is written in the same
-            // IMMEDIATE transaction as the CAS, so a crash can leave neither a
-            // claim without a marker nor a marker without a claim.
-            Self::record_task_claim(
-                &tx,
-                &task_id.to_string(),
-                &team.id.to_string(),
-                &member_id.to_string(),
-                &now,
-            )
-            .map_err(storage_error)?;
-            tx.execute(
-                "UPDATE teams SET revision=revision+1 WHERE id=?1",
-                [team.id.to_string()],
-            )
-            .map_err(storage_error)?;
-            tx.commit().map_err(storage_error)?;
-            self.task_in_team(team.id, task_id)?
                 .ok_or_else(|| storage_error(TEAM_SCHEMA))
         })();
         self.business_result(result)
@@ -5519,7 +5142,9 @@ impl Storage {
                 return Err(RpcError::new(NOT_FOUND, "member tool call not found"));
             };
             validate_member_tool_effect(&tool_name, effect, result_value)?;
-            if tool_name == MESSAGE_SEND_TOOL && effect == "confirmed" {
+            if (tool_name == MESSAGE_TOOL || tool_name == LEGACY_MESSAGE_SEND_TOOL)
+                && effect == "confirmed"
+            {
                 let id = call_id.to_string();
                 let has_message = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM team_messages m JOIN teams t ON t.id=m.team_id
@@ -7238,644 +6863,6 @@ impl Storage {
         Ok(changed == 1)
     }
 
-    pub fn auto_dispatch_candidate(
-        &self,
-        session: Uuid,
-        default_selection: Option<&ModelSelection>,
-    ) -> std::result::Result<Option<AutoDispatchCandidate>, RpcError> {
-        self.auto_dispatch_candidate_excluding(session, default_selection, &BTreeSet::new())
-    }
-
-    /// Same candidate selection as auto_dispatch_candidate, with an explicit
-    /// per-worker-loop exclusion set. Excluded ids only affect this selection;
-    /// they are not persisted, do not mutate tasks, and do not change the
-    /// dependency/readiness ranking of the remaining tasks.
-    pub fn auto_dispatch_candidate_excluding(
-        &self,
-        session: Uuid,
-        default_selection: Option<&ModelSelection>,
-        excluded_task_ids: &BTreeSet<Uuid>,
-    ) -> std::result::Result<Option<AutoDispatchCandidate>, RpcError> {
-        Ok(self
-            .auto_dispatch_candidate_excluding_checked(
-                session,
-                default_selection,
-                excluded_task_ids,
-                &|_| Ok(()),
-            )?
-            .candidate)
-    }
-
-    /// Same selection as auto_dispatch_candidate_excluding, but every idle
-    /// worker's frozen model selection must also pass `selection_supported`.
-    /// That callback is the runtime catalog check: storage owns neither the
-    /// catalog nor credentials, so a shape check alone cannot tell whether a
-    /// member model still exists. A rejected member is skipped (no dispatch,
-    /// run or attempt row is written), and the next idle worker is considered.
-    /// When no idle worker is usable the caller receives the ready task id and
-    /// the bounded rejection reasons, so the task can stay pending with a
-    /// recorded cause instead of failing through the provider path and
-    /// exhausting its retry budget.
-    pub fn auto_dispatch_candidate_excluding_checked(
-        &self,
-        session: Uuid,
-        default_selection: Option<&ModelSelection>,
-        excluded_task_ids: &BTreeSet<Uuid>,
-        selection_supported: &dyn Fn(&ModelSelection) -> std::result::Result<(), RpcError>,
-    ) -> std::result::Result<AutoDispatchDecision, RpcError> {
-        self.auto_dispatch_candidate_excluding_checked_for_task(
-            session,
-            default_selection,
-            excluded_task_ids,
-            &|selection, _tools| selection_supported(selection),
-        )
-    }
-
-    /// Check task-specific capabilities while scanning idle workers for the
-    /// same ready task. Callbacks used while holding storage must be pure.
-    pub fn auto_dispatch_candidate_excluding_checked_for_task(
-        &self,
-        session: Uuid,
-        default_selection: Option<&ModelSelection>,
-        excluded_task_ids: &BTreeSet<Uuid>,
-        selection_supported: &dyn Fn(&ModelSelection, bool) -> std::result::Result<(), RpcError>,
-    ) -> std::result::Result<AutoDispatchDecision, RpcError> {
-        let Some(choices) =
-            self.auto_dispatch_choices(session, default_selection, excluded_task_ids)?
-        else {
-            return Ok(AutoDispatchDecision::default());
-        };
-        choices.select(
-            &|selection, _thinking, tools| selection_supported(selection, tools),
-            |member| self.member_history(session, member),
-        )
-    }
-
-    /// Snapshot the next ready task and its ordered idle workers. This read
-    /// does not consult credentials, construct clients, or admit a dispatch.
-    pub(crate) fn auto_dispatch_choices(
-        &self,
-        session: Uuid,
-        default_selection: Option<&ModelSelection>,
-        excluded_task_ids: &BTreeSet<Uuid>,
-    ) -> std::result::Result<Option<AutoDispatchChoices>, RpcError> {
-        self.require_active(session)?;
-        // A workspace restore preserves explicit stop/review/budget pause controls.
-        // Stale coordinator notifications must not revive queued member work or
-        // burn task retries against guaranteed admission refusals.
-        let controls = self.controls(session)?;
-        if controls.user_stopped || controls.budget_exhausted || controls.needs_review {
-            return Ok(None);
-        }
-        let Some(team) = self.team(session)? else {
-            return Ok(None);
-        };
-        let tasks = self.tasks(session)?;
-        if tasks.is_empty() {
-            return Ok(None);
-        }
-        let members = self.members(session)?;
-        if members.is_empty() {
-            return Ok(None);
-        }
-        let mut unsafe_pending = BTreeSet::new();
-        for task in &tasks {
-            if task.status == "pending" && !excluded_task_ids.contains(&task.id) {
-                let reasons = pending_redispatch_reasons(
-                    &self.db,
-                    team.id,
-                    task,
-                    &TaskAdmission {
-                        subject: &task.subject,
-                        description: &task.description,
-                        assignment_mode: &task.assignment_mode,
-                        tools: task.tools,
-                        owner_member_id: task.owner_member_id,
-                        write_scopes: &task.write_scopes,
-                    },
-                )?;
-                if !reasons.is_empty() {
-                    unsafe_pending.insert(task.id);
-                }
-            }
-        }
-        let mut busy_runs = BTreeSet::new();
-        {
-            let mut stmt = self
-                .db
-                .prepare(
-                    "SELECT member_id FROM team_member_runs
-                     WHERE team_id=?1 AND status='running'",
-                )
-                .map_err(storage_error)?;
-            let rows = stmt
-                .query_map([team.id.to_string()], |row| row.get::<_, String>(0))
-                .map_err(storage_error)?;
-            for row in rows {
-                busy_runs.insert(row.map_err(storage_error)?);
-            }
-        }
-        // A worker that already owns an in_progress task cannot accept another
-        // one even when no run/dispatch row exists (for example a task claimed by
-        // a manual queue steal). The dispatch CAS below enforces the same
-        // invariant; filtering the worker out here is what lets the next idle
-        // worker receive the task instead of returning Ok(None) and starving the
-        // whole auto queue for this notify round (REPRO-P1-003).
-        let mut members_with_in_progress_task = BTreeSet::new();
-        for task in &tasks {
-            if task.status == "in_progress"
-                && let Some(owner) = task.owner_member_id
-            {
-                members_with_in_progress_task.insert(owner.to_string());
-            }
-        }
-        let mut active_dispatches = BTreeSet::new();
-        {
-            let mut stmt = self
-                .db
-                .prepare(
-                    "SELECT member_id FROM team_task_dispatches
-                     WHERE team_id=?1 AND status IN ('dispatched','running')",
-                )
-                .map_err(storage_error)?;
-            let rows = stmt
-                .query_map([team.id.to_string()], |row| row.get::<_, String>(0))
-                .map_err(storage_error)?;
-            for row in rows {
-                active_dispatches.insert(row.map_err(storage_error)?);
-            }
-        }
-        let task_ids: Vec<String> = tasks.iter().map(|task| task.id.to_string()).collect();
-        let owner_ids: Vec<Option<String>> = tasks
-            .iter()
-            .map(|task| task.owner_member_id.map(|id| id.to_string()))
-            .collect();
-        let preferred_member_ids: Vec<Option<String>> = tasks
-            .iter()
-            .map(|task| task.preferred_member_id.map(|id| id.to_string()))
-            .collect();
-        let dependency_ids: Vec<Vec<String>> = tasks
-            .iter()
-            .map(|task| task.blocked_by.iter().map(Uuid::to_string).collect())
-            .collect();
-        let dependency_refs: Vec<Vec<&str>> = dependency_ids
-            .iter()
-            .map(|ids| ids.iter().map(String::as_str).collect())
-            .collect();
-        let task_views: Vec<crate::team_dispatch::TeamTaskView<'_>> = tasks
-            .iter()
-            .enumerate()
-            .map(|(index, task)| {
-                let auto = task.assignment_mode == ASSIGNMENT_MODE_AUTO
-                    && task.owner_member_id.is_none()
-                    && task.status == "pending"
-                    && !excluded_task_ids.contains(&task.id)
-                    && !unsafe_pending.contains(&task.id);
-                let (assignment_mode, queue_state) = if auto {
-                    (
-                        crate::team_dispatch::AssignmentMode::Auto,
-                        crate::team_dispatch::QueueState::Queued,
-                    )
-                } else {
-                    (
-                        crate::team_dispatch::AssignmentMode::Manual,
-                        match task.status.as_str() {
-                            "pending" => crate::team_dispatch::QueueState::Assigned,
-                            "in_progress" => crate::team_dispatch::QueueState::InProgress,
-                            "completed" => crate::team_dispatch::QueueState::Done,
-                            _ => crate::team_dispatch::QueueState::Blocked,
-                        },
-                    )
-                };
-                crate::team_dispatch::TeamTaskView {
-                    id: &task_ids[index],
-                    status: match task.status.as_str() {
-                        "pending" => crate::team_dispatch::TaskStatus::Pending,
-                        "in_progress" => crate::team_dispatch::TaskStatus::InProgress,
-                        "completed" => crate::team_dispatch::TaskStatus::Completed,
-                        "blocked" => crate::team_dispatch::TaskStatus::Blocked,
-                        _ => crate::team_dispatch::TaskStatus::Cancelled,
-                    },
-                    assignment_mode,
-                    queue_state,
-                    priority: task.priority,
-                    created_at: &task.created_at,
-                    owner: owner_ids[index].as_deref(),
-                    preferred_member_id: preferred_member_ids[index].as_deref(),
-                    preferred_model: task
-                        .preferred_model
-                        .as_ref()
-                        .map(|m| (m.provider_id.as_str(), m.model_id.as_str())),
-                    blocked_by: &dependency_refs[index],
-                    external_lead_assigned: false,
-                    revision: task.revision,
-                }
-            })
-            .collect();
-        let session_selection = self.session_metadata(session)?.selection;
-        let resolved_selections: Vec<Option<ModelSelection>> = members
-            .iter()
-            .map(|member| {
-                member
-                    .model_selection
-                    .clone()
-                    .or_else(|| session_selection.clone())
-                    .or_else(|| default_selection.cloned())
-            })
-            .collect();
-        let member_keys: Vec<String> = members.iter().map(|m| m.id.to_string()).collect();
-        let active_run_ids: Vec<Option<String>> = member_keys
-            .iter()
-            .map(|id| busy_runs.contains(id).then(|| id.clone()))
-            .collect();
-        let member_views: Vec<crate::team_dispatch::TeamMemberView<'_>> = members
-            .iter()
-            .enumerate()
-            .map(|(index, member)| {
-                let busy = busy_runs.contains(&member_keys[index])
-                    || active_dispatches.contains(&member_keys[index])
-                    || members_with_in_progress_task.contains(&member_keys[index]);
-                let status = if member.status == MEMBER_STATUS_STOPPED {
-                    crate::team_dispatch::MemberStatus::Stopped
-                } else if busy {
-                    crate::team_dispatch::MemberStatus::Busy
-                } else {
-                    crate::team_dispatch::MemberStatus::Idle
-                };
-                crate::team_dispatch::TeamMemberView {
-                    id: &member_keys[index],
-                    role: if member.role == MEMBER_ROLE_LEADER {
-                        crate::team_dispatch::MemberRole::Leader
-                    } else {
-                        crate::team_dispatch::MemberRole::Worker
-                    },
-                    status,
-                    active_run_id: active_run_ids[index].as_deref(),
-                    model: resolved_selections[index]
-                        .as_ref()
-                        .map(|m| (m.provider_id.as_str(), m.model_id.as_str())),
-                    external_lead_assigned: false,
-                }
-            })
-            .collect();
-        let Some((task_view, eligible_views)) =
-            crate::team_dispatch::next_dispatch(&task_views, &member_views)
-        else {
-            return Ok(None);
-        };
-        let task_index = task_views
-            .iter()
-            .position(|view| view.id == task_view.id)
-            .ok_or_else(|| storage_error(TEAM_SCHEMA))?;
-        let task = tasks[task_index].clone();
-        let eligible_ids: BTreeSet<&str> = eligible_views.into_iter().map(|v| v.id).collect();
-        let workers = members
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, member)| {
-                if !eligible_ids.contains(member_keys[index].as_str()) {
-                    return None;
-                }
-                let selection = resolved_selections[index].clone()?;
-                Some((member, selection))
-            })
-            .collect();
-        Ok(Some(AutoDispatchChoices { task, workers }))
-    }
-
-    /// Legacy auto-dispatch entry point. It stays single-turn for legacy tasks;
-    /// a tools=true task fails closed here because no frozen limits were supplied.
-    #[allow(clippy::too_many_arguments)]
-    pub fn dispatch_auto_task(
-        &mut self,
-        session: Uuid,
-        run_id: Uuid,
-        dispatch_id: Uuid,
-        process_epoch: &str,
-        task_id: Uuid,
-        member_id: Uuid,
-        expected_revision: u64,
-        selection: &ModelSelection,
-        input: &str,
-    ) -> std::result::Result<Option<MemberRun>, RpcError> {
-        self.dispatch_auto_task_inner(
-            session,
-            run_id,
-            dispatch_id,
-            process_epoch,
-            task_id,
-            member_id,
-            expected_revision,
-            selection,
-            input,
-            None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn dispatch_auto_task_with_limits(
-        &mut self,
-        session: Uuid,
-        run_id: Uuid,
-        dispatch_id: Uuid,
-        process_epoch: &str,
-        task_id: Uuid,
-        member_id: Uuid,
-        expected_revision: u64,
-        selection: &ModelSelection,
-        input: &str,
-        limits: &Value,
-    ) -> std::result::Result<Option<MemberRun>, RpcError> {
-        self.dispatch_auto_task_inner(
-            session,
-            run_id,
-            dispatch_id,
-            process_epoch,
-            task_id,
-            member_id,
-            expected_revision,
-            selection,
-            input,
-            Some(limits),
-        )
-    }
-
-    /// Persists one automatic attempt. The caller must already have resolved
-    /// `selection` against the live runtime catalog: storage only enforces the
-    /// bounded identity shape here, because the catalog and credentials are
-    /// runtime-owned. The coordinator checks the owned choices off-lock and
-    /// rechecks the selected model before calling this admission path.
-    #[allow(clippy::too_many_arguments)]
-    fn dispatch_auto_task_inner(
-        &mut self,
-        session: Uuid,
-        run_id: Uuid,
-        dispatch_id: Uuid,
-        process_epoch: &str,
-        task_id: Uuid,
-        member_id: Uuid,
-        expected_revision: u64,
-        selection: &ModelSelection,
-        input: &str,
-        limits: Option<&Value>,
-    ) -> std::result::Result<Option<MemberRun>, RpcError> {
-        if run_id.is_nil() || dispatch_id.is_nil() || process_epoch.is_empty() {
-            return Err(RpcError::invalid_params("invalid dispatch identity"));
-        }
-        if !valid_message(input) {
-            return Err(RpcError::invalid_params("team task input is too large"));
-        }
-        validate_selection(selection)?;
-        self.require_active(session)?;
-        let team = self.require_team(session)?;
-        let member = self
-            .member_in_team(team.id, member_id)?
-            .ok_or_else(|| RpcError::new(NOT_FOUND, "team member not found"))?;
-        if member.role != MEMBER_ROLE_MEMBER || member.status != MEMBER_STATUS_ACTIVE {
-            return Err(RpcError::new(CONFLICT, "team member is unavailable"));
-        }
-        let task = self
-            .task_in_team(team.id, task_id)?
-            .ok_or_else(|| RpcError::new(NOT_FOUND, "team task not found"))?;
-        if task.assignment_mode != ASSIGNMENT_MODE_AUTO
-            || task.status != "pending"
-            || task.owner_member_id.is_some()
-        {
-            return Ok(None);
-        }
-        if task_input(&task.subject, &task.description) != input {
-            return Ok(None);
-        }
-        let run_tools = task.tools;
-        let limits_json = if run_tools {
-            let limits = limits.ok_or_else(member_limits_unavailable)?;
-            Some(validate_member_limits(limits)?)
-        } else {
-            if limits.is_some() {
-                return Err(RpcError::invalid_params(
-                    "agent limits are only valid for a tools=true task",
-                ));
-            }
-            None
-        };
-        let selection_json = serde_json::to_string(selection).map_err(storage_error)?;
-        let created_at = now_timestamp();
-        let result = (|| {
-            let tx = self.transaction_immediate().map_err(storage_error)?;
-            let stopped: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM session_controls WHERE session_id=?1 AND (user_stopped!=0 OR budget_exhausted!=0 OR needs_review!=0))",
-                [session.to_string()], |row| row.get(0),
-            ).map_err(storage_error)?;
-            if stopped {
-                return Ok(None);
-            }
-            let current = task_in_team_conn(&tx, team.id, task_id)?
-                .ok_or_else(|| RpcError::new(NOT_FOUND, "team task not found"))?;
-            if current.assignment_mode != ASSIGNMENT_MODE_AUTO
-                || current.status != "pending"
-                || current.owner_member_id.is_some()
-                || current.tools != run_tools
-                || task_input(&current.subject, &current.description) != input
-            {
-                return Ok(None);
-            }
-            let reasons = pending_redispatch_reasons(
-                &tx,
-                team.id,
-                &current,
-                &TaskAdmission {
-                    subject: &current.subject,
-                    description: &current.description,
-                    assignment_mode: &current.assignment_mode,
-                    tools: current.tools,
-                    owner_member_id: current.owner_member_id,
-                    write_scopes: &current.write_scopes,
-                },
-            )?;
-            if !reasons.is_empty() {
-                return Ok(None);
-            }
-            let prior_dispatches: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM team_task_dispatches WHERE team_id=?1 AND task_id=?2",
-                    params![team.id.to_string(), task_id.to_string()],
-                    |row| row.get(0),
-                )
-                .map_err(storage_error)?;
-            if prior_dispatches < 0
-                || u64::try_from(prior_dispatches).unwrap_or(u64::MAX) >= MAX_TASK_ATTEMPTS as u64
-            {
-                return Ok(None);
-            }
-            let attempt = u64::try_from(prior_dispatches).unwrap_or(0) + 1;
-            let changed = tx
-                .execute(
-                    "UPDATE team_tasks SET owner_member_id=?1,status='in_progress',
-                     revision=revision+1,updated_at=?2
-                     WHERE id=?3 AND team_id=?4 AND revision=?5
-                       AND status='pending' AND owner_member_id IS NULL
-                       AND assignment_mode='auto'
-                       AND EXISTS(SELECT 1 FROM team_members m
-                         WHERE m.id=?1 AND m.team_id=?4 AND m.role='member' AND m.status='active')
-                       AND NOT EXISTS(SELECT 1 FROM team_member_runs r
-                         WHERE r.team_id=?4 AND r.member_id=?1 AND r.status='running')
-                       AND NOT EXISTS(SELECT 1 FROM team_task_dispatches d
-                         WHERE d.team_id=?4 AND d.member_id=?1
-                           AND d.status IN ('dispatched','running'))
-                       AND NOT EXISTS(SELECT 1 FROM team_task_dispatches d
-                         WHERE d.team_id=?4 AND d.task_id=?3
-                           AND d.status IN ('dispatched','running'))
-                       AND NOT EXISTS(SELECT 1 FROM team_tasks t
-                         WHERE t.team_id=?4 AND t.owner_member_id=?1
-                           AND t.status='in_progress' AND t.id<>?3)
-                       AND NOT EXISTS(SELECT 1 FROM team_task_dependencies edge
-                         LEFT JOIN team_tasks dep
-                           ON dep.id=edge.blocked_by_task_id AND dep.team_id=?4
-                         WHERE edge.task_id=?3
-                           AND (dep.id IS NULL OR dep.status<>'completed'))",
-                    params![
-                        member_id.to_string(),
-                        created_at,
-                        task_id.to_string(),
-                        team.id.to_string(),
-                        i64::try_from(expected_revision).map_err(|_| RpcError::invalid_params(
-                            "task revision is out of range"
-                        ))?
-                    ],
-                )
-                .map_err(storage_error)?;
-            if changed != 1 {
-                return Ok(None);
-            }
-            let run = MemberRun {
-                id: run_id,
-                team_id: team.id,
-                member_id,
-                task_id: Some(task_id),
-                dispatch_id: Some(dispatch_id),
-                attempt,
-                status: "running".into(),
-                selection: Some(selection.clone()),
-                input: input.into(),
-                output: None,
-                finish_reason: None,
-                usage: None,
-                error_kind: None,
-                error_code: None,
-                http_status: None,
-                tools: run_tools,
-                steps_used: 0,
-                requests_used: 0,
-                tools_used: 0,
-                active_ms: 0,
-                created_at: created_at.clone(),
-                finished_at: None,
-            };
-            let message_id = Uuid::new_v4();
-            tx.execute(
-                "INSERT INTO team_messages(id,team_id,member_id,sender_member_id,recipient_member_id,role,content,status,created_at)
-                 VALUES (?1,?2,?3,NULL,?3,'user',?4,'pending',?5)",
-                params![
-                    message_id.to_string(),
-                    team.id.to_string(),
-                    member_id.to_string(),
-                    input,
-                    created_at
-                ],
-            )
-            .map_err(storage_error)?;
-            tx.execute(
-                "INSERT INTO team_member_runs(id,team_id,member_id,task_id,dispatch_id,attempt,
-                 status,selection_json,input,user_message_id,created_at,tools,limits_json)
-                 VALUES (?1,?2,?3,?4,?5,?6,'running',?7,?8,?9,?10,?11,?12)",
-                params![
-                    run_id.to_string(),
-                    team.id.to_string(),
-                    member_id.to_string(),
-                    task_id.to_string(),
-                    dispatch_id.to_string(),
-                    i64::try_from(attempt).unwrap_or(i64::MAX),
-                    selection_json,
-                    input,
-                    message_id.to_string(),
-                    created_at,
-                    i64::from(run_tools),
-                    limits_json
-                ],
-            )
-            .map_err(storage_error)?;
-            tx.execute(
-                "INSERT INTO team_task_dispatches(id,team_id,task_id,member_id,run_id,status,
-                 process_epoch,owner_generation,attempt,lease_deadline,heartbeat_at,checkpoint_ref,
-                 created_at,updated_at)
-                 VALUES (?1,?2,?3,?4,?5,'dispatched',?6,?7,?8,NULL,?9,NULL,?9,?9)",
-                params![
-                    dispatch_id.to_string(),
-                    team.id.to_string(),
-                    task_id.to_string(),
-                    member_id.to_string(),
-                    run_id.to_string(),
-                    process_epoch,
-                    i64::try_from(member.revision).unwrap_or(i64::MAX),
-                    i64::try_from(attempt).unwrap_or(i64::MAX),
-                    created_at
-                ],
-            )
-            .map_err(storage_error)?;
-            tx.execute(
-                "UPDATE teams SET revision=revision+1 WHERE id=?1",
-                [team.id.to_string()],
-            )
-            .map_err(storage_error)?;
-            tx.commit().map_err(storage_error)?;
-            Ok(Some(run))
-        })();
-        self.business_result(result)
-    }
-
-    pub fn dispatch_is_running(
-        &self,
-        dispatch_id: Uuid,
-        run_id: Uuid,
-        process_epoch: &str,
-    ) -> std::result::Result<bool, RpcError> {
-        self.db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM team_task_dispatches
-                 WHERE id=?1 AND run_id=?2 AND process_epoch=?3 AND status='running')",
-                params![dispatch_id.to_string(), run_id.to_string(), process_epoch],
-                |row| row.get::<_, i64>(0),
-            )
-            .map(|found| found != 0)
-            .map_err(storage_error)
-    }
-
-    pub fn mark_dispatch_running(
-        &mut self,
-        dispatch_id: Uuid,
-        run_id: Uuid,
-        process_epoch: &str,
-    ) -> std::result::Result<bool, RpcError> {
-        let tx = self.transaction_immediate().map_err(storage_error)?;
-        let now = now_timestamp();
-        let changed = tx
-            .execute(
-                "UPDATE team_task_dispatches
-                 SET status='running',heartbeat_at=?1,updated_at=?1
-                 WHERE id=?2 AND run_id=?3 AND process_epoch=?4 AND status='dispatched'",
-                params![
-                    now,
-                    dispatch_id.to_string(),
-                    run_id.to_string(),
-                    process_epoch
-                ],
-            )
-            .map_err(storage_error)?;
-        tx.commit().map_err(storage_error)?;
-        Ok(changed == 1)
-    }
-
-    #[allow(clippy::type_complexity)]
     pub fn recover_team_dispatches(
         &mut self,
         _process_epoch: &str,
@@ -8456,24 +7443,6 @@ impl Storage {
             .map_err(storage_error)
     }
 
-    pub fn sessions_with_pending_auto_tasks(&self) -> std::result::Result<Vec<Uuid>, RpcError> {
-        let mut stmt = self
-            .db
-            .prepare(
-                "SELECT DISTINCT team.root_session_id
-                 FROM team_tasks task JOIN teams team ON team.id=task.team_id
-                 WHERE task.assignment_mode='auto' AND task.status='pending'
-                   AND task.owner_member_id IS NULL
-                 ORDER BY team.root_session_id",
-            )
-            .map_err(storage_error)?;
-        let rows = stmt
-            .query_map([], |row| uuid_column(row, 0))
-            .map_err(storage_error)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(storage_error)
-    }
-
     pub fn team_activity(&self, session: Uuid) -> std::result::Result<TeamActivity, RpcError> {
         self.get_session(session)?;
         let Some(team) = self.team(session)? else {
@@ -8575,7 +7544,6 @@ impl Storage {
             active_runs,
             recent_completions: completion_views,
             recent_tools,
-            recent_dispatch_skips: Vec::new(),
         })
     }
 
@@ -8727,97 +7695,228 @@ impl Storage {
         self.archive_idle_member(session, member_id)
     }
 
-    pub fn create_task_from_main(
+    /// Atomically create a named active child member and queue its initial
+    /// task message for immediate wake by the TeamCoordinator. Idempotent on
+    /// `operation` (the leader tool call ID).
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_member_from_main(
         &mut self,
         session: Uuid,
-        save: &TaskSave,
-    ) -> std::result::Result<TeamTask, RpcError> {
+        name: &str,
+        model_selection: Option<&ModelSelection>,
+        thinking_level: Option<&str>,
+        context: &str,
+        task: &str,
+        max_active_workers: usize,
+        operation: Uuid,
+    ) -> std::result::Result<(TeamMember, TeamMessage, bool), RpcError> {
         if !self.team_mode(session)? {
             return Err(RpcError::new(CONFLICT, "team mode is disabled"));
         }
-        if save.id.is_some() {
+        if operation.is_nil() {
+            return Err(RpcError::invalid_params("operation_id must be non-nil"));
+        }
+        if !valid_member_name(name) {
             return Err(RpcError::invalid_params(
-                "new team task must not specify id",
+                "member name must be 1..64 trimmed printable bytes and may not be reserved",
             ));
         }
-        let queued = TaskSave {
-            id: None,
-            subject: save.subject.clone(),
-            description: save.description.clone(),
-            status: Some("pending".into()),
-            assignment_mode: Some(ASSIGNMENT_MODE_AUTO.into()),
-            tools: Some(true),
-            owner_member_id: None,
-            clear_owner: false,
-            preferred_member_id: save.preferred_member_id,
-            clear_preferred_member: false,
-            preferred_model: save.preferred_model.clone(),
-            clear_preferred_model: false,
-            blocked_by: save.blocked_by.clone(),
-            clear_blocked_by: false,
-            write_scopes: Vec::new(),
-            priority: save.priority,
-            revision: None,
-        };
-        self.save_task(session, &queued, None)
-    }
-
-    pub fn cancel_task_from_main(
-        &mut self,
-        session: Uuid,
-        task_id: Uuid,
-    ) -> std::result::Result<TeamTask, RpcError> {
-        if !self.team_mode(session)? {
-            return Err(RpcError::new(CONFLICT, "team mode is disabled"));
+        if !valid_member_context(context) {
+            return Err(RpcError::invalid_params(
+                "member context is too large or contains unsupported control characters",
+            ));
         }
+        if !valid_message(task) {
+            return Err(RpcError::invalid_params(
+                "task must be nonblank and at most 32 KiB",
+            ));
+        }
+        if let Some(selection) = model_selection {
+            validate_selection(selection)?;
+        }
+        if let Some(level) = thinking_level
+            && !crate::team::valid_thinking_level(level)
+        {
+            return Err(RpcError::invalid_params(
+                "member thinking_level must be 1..64 trimmed printable bytes",
+            ));
+        }
+        let limit = max_active_workers.clamp(1, MAX_TEAM_MEMBERS);
         self.require_active(session)?;
-        let team = self.require_team(session)?;
-        let now = now_timestamp();
+        let team = self.ensure_team(session)?;
+        let selection_json = model_selection
+            .map(|selection| serde_json::to_string(selection).map_err(storage_error))
+            .transpose()?;
         let result = (|| {
             let tx = self.transaction_immediate().map_err(storage_error)?;
-            let current = task_in_team_conn(&tx, team.id, task_id)?
-                .ok_or_else(|| RpcError::new(NOT_FOUND, "team task not found"))?;
-            if !matches!(current.status.as_str(), "pending" | "blocked") {
-                return Err(RpcError::new(
-                    CONFLICT,
-                    "only pending or blocked team tasks can be cancelled",
-                )
-                .with_data(json!({
-                    "code": "team_task_not_cancellable",
-                    "status": current.status,
-                })));
-            }
-            let active_dispatch: i64 = tx
+            let existing_message: Option<TeamMessage> = tx
                 .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM team_task_dispatches
-                     WHERE team_id=?1 AND task_id=?2 AND status IN ('dispatched','running'))",
-                    params![team.id.to_string(), task_id.to_string()],
+                    "SELECT id,team_id,member_id,sender_member_id,recipient_member_id,role,content,status,created_at
+                     FROM team_messages WHERE id=?1",
+                    [operation.to_string()],
+                    message_row,
+                )
+                .optional()
+                .map_err(storage_error)?;
+            if let Some(message) = existing_message {
+                let Some(member_id) = message.member_id else {
+                    return Err(team_message_operation_reused());
+                };
+                if message.team_id != team.id
+                    || message.sender_member_id != Some(team.leader_member_id)
+                    || message.recipient_member_id != Some(member_id)
+                    || message.role != "user"
+                    || message.content != task
+                {
+                    return Err(team_message_operation_reused());
+                }
+                let member = tx
+                    .query_row(
+                        "SELECT id,team_id,name,role,model_selection_json,status,context,revision,created_at,updated_at,thinking_level
+                         FROM team_members WHERE id=?1 AND team_id=?2",
+                        params![member_id.to_string(), team.id.to_string()],
+                        member_row,
+                    )
+                    .optional()
+                    .map_err(storage_error)?
+                    .ok_or_else(team_message_operation_reused)?;
+                if member.name != name
+                    || member.context != context
+                    || member.model_selection.as_ref() != model_selection
+                    || member.thinking_level.as_deref() != thinking_level
+                {
+                    return Err(team_message_operation_reused());
+                }
+                return Ok((member, message, false));
+            }
+            let used_elsewhere: i64 = tx
+                .query_row(
+                    "SELECT (
+                        EXISTS(SELECT 1 FROM inputs WHERE id=?1 OR operation_id=?1)
+                        OR EXISTS(SELECT 1 FROM background_jobs WHERE id=?1)
+                     )",
+                    [operation.to_string()],
                     |row| row.get(0),
                 )
                 .map_err(storage_error)?;
-            if active_dispatch != 0 {
-                return Err(RpcError::new(CONFLICT, "team task is executing")
-                    .with_data(json!({"code": "team_task_busy", "task_id": task_id})));
+            if used_elsewhere != 0 {
+                return Err(team_message_operation_reused());
             }
+            let active_workers: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM team_members
+                     WHERE team_id=?1 AND role='member' AND status='active'",
+                    [team.id.to_string()],
+                    |row| row.get(0),
+                )
+                .map_err(storage_error)?;
+            let active_workers_usize = usize::try_from(active_workers).unwrap_or(usize::MAX);
+            if active_workers_usize >= limit {
+                return Err(
+                    RpcError::new(CONFLICT, "team member limit reached").with_data(json!({
+                        "code": "team_member_limit_reached",
+                        "active_workers": active_workers_usize,
+                        "max_team_members": limit,
+                    })),
+                );
+            }
+            let name_exists: i64 = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM team_members
+                     WHERE team_id=?1 AND status='active' AND name=?2)",
+                    params![team.id.to_string(), name],
+                    |row| row.get(0),
+                )
+                .map_err(storage_error)?;
+            if name_exists != 0 {
+                return Err(RpcError::new(CONFLICT, "team member name already exists"));
+            }
+            let member_id = Uuid::new_v4();
+            let now = now_timestamp();
             tx.execute(
-                "UPDATE team_tasks SET status='cancelled',owner_member_id=NULL,
-                 revision=revision+1,updated_at=?1
-                 WHERE id=?2 AND team_id=?3",
-                params![now, task_id.to_string(), team.id.to_string()],
+                "INSERT INTO team_members(id,team_id,name,role,model_selection_json,thinking_level,status,context,revision,created_at,updated_at)
+                 VALUES (?1,?2,?3,'member',?4,?5,'active',?6,0,?7,?7)",
+                params![
+                    member_id.to_string(),
+                    team.id.to_string(),
+                    name,
+                    selection_json,
+                    thinking_level,
+                    context,
+                    now
+                ],
             )
             .map_err(storage_error)?;
-            Self::prune_task_claim(&tx, &task_id.to_string(), &team.id.to_string())
-                .map_err(storage_error)?;
+            let message = TeamMessage {
+                id: operation,
+                team_id: team.id,
+                member_id: Some(member_id),
+                sender_member_id: Some(team.leader_member_id),
+                recipient_member_id: Some(member_id),
+                role: "user".into(),
+                content: task.into(),
+                status: "delivered".into(),
+                created_at: now.clone(),
+            };
+            tx.execute(
+                "INSERT INTO team_messages(id,team_id,member_id,sender_member_id,recipient_member_id,role,content,status,created_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![
+                    message.id.to_string(),
+                    message.team_id.to_string(),
+                    member_id.to_string(),
+                    team.leader_member_id.to_string(),
+                    member_id.to_string(),
+                    message.role,
+                    message.content,
+                    message.status,
+                    message.created_at,
+                ],
+            )
+            .map_err(storage_error)?;
+            Self::queue_member_delivery(&tx, message.id).map_err(storage_error)?;
             tx.execute(
                 "UPDATE teams SET revision=revision+1 WHERE id=?1",
                 [team.id.to_string()],
             )
             .map_err(storage_error)?;
+            let member = tx
+                .query_row(
+                    "SELECT id,team_id,name,role,model_selection_json,status,context,revision,created_at,updated_at,thinking_level
+                     FROM team_members WHERE id=?1 AND team_id=?2",
+                    params![member_id.to_string(), team.id.to_string()],
+                    member_row,
+                )
+                .map_err(storage_error)?;
             tx.commit().map_err(storage_error)?;
-            self.task_in_team(team.id, task_id)?
-                .ok_or_else(|| storage_error(TEAM_SCHEMA))
+            Ok((member, message, true))
         })();
         self.business_result(result)
+    }
+
+    /// Compact roster of active child agents for tool responses so the lead
+    /// does not need a separate member-listing tool call.
+    pub fn team_roster_summary(
+        &self,
+        session: Uuid,
+    ) -> std::result::Result<(Vec<Value>, usize), RpcError> {
+        let members = self.members(session)?;
+        let busy = self.busy_member_ids(session)?;
+        let roster: Vec<Value> = members
+            .into_iter()
+            .filter(|m| m.role == MEMBER_ROLE_MEMBER && m.status == MEMBER_STATUS_ACTIVE)
+            .map(|m| {
+                json!({
+                    "member_id": m.id,
+                    "name": m.name,
+                    "busy": busy.contains(&m.id),
+                    "model_selection": m.model_selection,
+                    "thinking_level": m.thinking_level,
+                })
+            })
+            .collect();
+        let active = roster.len();
+        Ok((roster, active))
     }
 
     pub fn team_view(&self, session: Uuid) -> std::result::Result<TeamView, RpcError> {
@@ -8858,674 +7957,80 @@ impl Storage {
             activity: self.team_activity(session)?,
         })
     }
-}
 
-/// Owned selection inputs so the coordinator can probe models after releasing
-/// the storage mutex. The dispatch transaction still rechecks admission.
-pub(crate) struct AutoDispatchChoices {
-    task: TeamTask,
-    workers: Vec<(TeamMember, ModelSelection)>,
-}
-
-pub(crate) type MemberSelectionCheck<'a> =
-    dyn Fn(&ModelSelection, Option<&str>, bool) -> std::result::Result<(), RpcError> + 'a;
-
-impl AutoDispatchChoices {
-    pub(crate) fn select(
-        self,
-        selection_supported: &MemberSelectionCheck<'_>,
-        member_history: impl FnOnce(Uuid) -> std::result::Result<Vec<TeamMessage>, RpcError>,
-    ) -> std::result::Result<AutoDispatchDecision, RpcError> {
-        let Self { task, workers } = self;
-        let mut skipped = Vec::new();
-        for (member, selection) in workers {
-            // Shape and catalog/credential checks are separate. Either rejection
-            // skips this worker before any dispatch, run or attempt is written.
-            if let Err(error) = validate_selection(&selection).and_then(|()| {
-                selection_supported(&selection, member.thinking_level.as_deref(), task.tools)
-            }) {
-                skipped.push(AutoDispatchSkip {
-                    member_id: member.id,
-                    selection,
-                    reason: skipped_selection_reason(&error),
-                });
-                continue;
-            }
-            let input = task_input(&task.subject, &task.description);
-            if !valid_message(&input) {
-                return Err(RpcError::invalid_params("team task input is too large"));
-            }
-            let history = member_history(member.id)?;
-            return Ok(AutoDispatchDecision {
-                task_id: Some(task.id),
-                candidate: Some(AutoDispatchCandidate {
-                    tools: task.tools,
-                    task,
-                    member,
-                    selection,
-                    input,
-                    history,
-                }),
-                skipped,
-            });
-        }
-        Ok(AutoDispatchDecision {
-            task_id: Some(task.id),
-            candidate: None,
-            skipped,
-        })
-    }
-}
-
-#[cfg(test)]
-mod claim_mode_tests {
-    use super::*;
-    use crate::storage::Storage;
-    use crate::team::{ASSIGNMENT_MODE_AUTO, ASSIGNMENT_MODE_MANUAL, TaskSave, TeamTask};
-    use crate::wire::CONFLICT;
-    use serde_json::json;
-    use tempfile::TempDir;
-    use uuid::Uuid;
-
-    fn setup() -> (TempDir, std::path::PathBuf, std::path::PathBuf) {
-        let root = tempfile::tempdir().unwrap();
-        let data = root.path().join("data");
-        let workspace = root.path().join("workspace");
-        std::fs::create_dir(&workspace).unwrap();
-        (root, data, workspace)
-    }
-
-    fn selection() -> ModelSelection {
-        ModelSelection {
-            provider_id: "mock".into(),
-            model_id: "mock".into(),
-        }
-    }
-
-    fn fixture() -> (TempDir, Storage, Uuid) {
-        let (root, data, workspace) = setup();
-        let mut storage = Storage::open(&data, &workspace).unwrap();
-        let session = storage
-            .create_session(Uuid::new_v4(), "ta001 claim mode")
-            .unwrap()
-            .id;
-        storage.ensure_team(session).unwrap();
-        (root, storage, session)
-    }
-
-    fn mode_task(subject: &str, mode: &str) -> TaskSave {
-        TaskSave {
-            id: None,
-            subject: subject.into(),
-            description: String::new(),
-            status: None,
-            assignment_mode: Some(mode.into()),
-            tools: None,
-            owner_member_id: None,
-            clear_owner: false,
-            preferred_member_id: None,
-            clear_preferred_member: false,
-            preferred_model: None,
-            clear_preferred_model: false,
-            blocked_by: Vec::new(),
-            clear_blocked_by: false,
-            write_scopes: Vec::new(),
-            priority: None,
-            revision: None,
-        }
-    }
-
-    fn save_mode_task(storage: &mut Storage, session: Uuid, subject: &str, mode: &str) -> TeamTask {
-        storage
-            .save_task(session, &mode_task(subject, mode), None)
-            .unwrap()
-    }
-
-    fn stored_task(storage: &Storage, session: Uuid, task_id: Uuid) -> TeamTask {
-        storage
-            .tasks(session)
-            .unwrap()
-            .into_iter()
-            .find(|task| task.id == task_id)
-            .unwrap()
-    }
-
-    /// REPRO-P1-001 / TA-001: an auto task is owned by the automatic dispatcher
-    /// and must never be turned into a queue claim.
-    #[test]
-    fn claim_next_skips_auto_tasks_and_leaves_them_pending() {
-        let (_root, mut storage, session) = fixture();
-        let member = storage
-            .create_member(session, "alpha", Some(&selection()), "alpha")
-            .unwrap();
-        let auto = save_mode_task(&mut storage, session, "queued auto", ASSIGNMENT_MODE_AUTO);
-
-        assert!(
-            storage
-                .claim_next_task(session, member.id)
-                .unwrap()
-                .is_none(),
-            "claim_next must not claim an auto task"
-        );
-
-        let after = stored_task(&storage, session, auto.id);
-        assert_eq!(after.status, "pending");
-        assert_eq!(after.owner_member_id, None);
-        assert_eq!(after.revision, auto.revision);
-        assert_eq!(after.assignment_mode, ASSIGNMENT_MODE_AUTO);
-
-        // The automatic dispatcher still sees the untouched task.
-        let candidate = storage
-            .auto_dispatch_candidate(session, None)
-            .unwrap()
-            .expect("auto candidate remains available");
-        assert_eq!(candidate.task.id, auto.id);
-    }
-
-    /// The claim primitive itself must fail closed even when called directly,
-    /// and the refusal must be structured rather than a generic CAS error.
-    #[test]
-    fn claim_task_rejects_auto_assignment_mode_with_structured_conflict() {
-        let (_root, mut storage, session) = fixture();
-        let member = storage
-            .create_member(session, "alpha", Some(&selection()), "alpha")
-            .unwrap();
-        let auto = save_mode_task(&mut storage, session, "direct auto", ASSIGNMENT_MODE_AUTO);
-
-        let error = storage
-            .claim_task(session, member.id, auto.id, auto.revision)
-            .unwrap_err();
-        assert_eq!(error.code, CONFLICT);
-        let data = error.data.as_ref().expect("claim conflict carries data");
-        assert_eq!(data["code"], json!("team_task_not_claimable"));
-        assert_eq!(data["task_id"], json!(auto.id.to_string()));
-        assert_eq!(data["current_revision"], json!(auto.revision));
-        assert_eq!(data["assignment_mode"], json!(ASSIGNMENT_MODE_AUTO));
-
-        let after = stored_task(&storage, session, auto.id);
-        assert_eq!(after.status, "pending");
-        assert_eq!(after.owner_member_id, None);
-        assert_eq!(after.revision, auto.revision);
-    }
-
-    /// Manual queue stealing is unchanged: an unowned manual pending task is
-    /// still offered even when an auto task outranks it by priority.
-    #[test]
-    fn claim_next_still_claims_unowned_manual_tasks() {
-        let (_root, mut storage, session) = fixture();
-        let member = storage
-            .create_member(session, "alpha", Some(&selection()), "alpha")
-            .unwrap();
-        let mut auto_save = mode_task("auto head", ASSIGNMENT_MODE_AUTO);
-        auto_save.priority = Some(100);
-        let auto = storage.save_task(session, &auto_save, None).unwrap();
-        let manual = save_mode_task(
-            &mut storage,
-            session,
-            "manual steal",
-            ASSIGNMENT_MODE_MANUAL,
-        );
-
-        let claimed = storage
-            .claim_next_task(session, member.id)
-            .unwrap()
-            .expect("unowned manual pending remains claimable");
-        assert_eq!(claimed.id, manual.id);
-        assert_eq!(claimed.status, "in_progress");
-        assert_eq!(claimed.owner_member_id, Some(member.id));
-
-        let auto_after = stored_task(&storage, session, auto.id);
-        assert_eq!(auto_after.status, "pending");
-        assert_eq!(auto_after.owner_member_id, None);
-        assert_eq!(auto_after.revision, auto.revision);
-    }
-
-    /// The auto dispatch path is unchanged for an idle, free worker.
-    #[test]
-    fn auto_dispatch_still_dispatches_auto_tasks() {
-        let (_root, mut storage, session) = fixture();
-        let member = storage
-            .create_member(session, "alpha", Some(&selection()), "alpha")
-            .unwrap();
-        let auto = save_mode_task(&mut storage, session, "dispatch me", ASSIGNMENT_MODE_AUTO);
-
-        let candidate = storage
-            .auto_dispatch_candidate(session, None)
-            .unwrap()
-            .expect("auto candidate");
-        assert_eq!(candidate.task.id, auto.id);
-        assert_eq!(candidate.member.id, member.id);
-
-        let run = storage
-            .dispatch_auto_task(
-                session,
-                Uuid::new_v4(),
-                Uuid::new_v4(),
-                "test-epoch",
-                candidate.task.id,
-                candidate.member.id,
-                candidate.task.revision,
-                &candidate.selection,
-                &candidate.input,
-            )
-            .unwrap()
-            .expect("dispatch is admitted");
-        assert_eq!(run.member_id, member.id);
-        assert_eq!(run.task_id, Some(auto.id));
-
-        let after = stored_task(&storage, session, auto.id);
-        assert_eq!(after.status, "in_progress");
-        assert_eq!(after.owner_member_id, Some(member.id));
-        assert_eq!(after.revision, auto.revision + 1);
-    }
-
-    /// REPRO-P1-003: a worker already owning an in_progress task (even without a
-    /// run or dispatch row, the dead-claim shape) must be skipped so a later idle
-    /// worker still receives the pending auto task.
-    #[test]
-    fn auto_dispatch_skips_a_busy_first_idle_worker() {
-        let (_root, mut storage, session) = fixture();
-        let alpha = storage
-            .create_member(session, "alpha", Some(&selection()), "alpha")
-            .unwrap();
-        let beta = storage
-            .create_member(session, "beta", Some(&selection()), "beta")
-            .unwrap();
-        let workers: Vec<_> = storage
-            .members(session)
-            .unwrap()
-            .into_iter()
-            .filter(|member| member.role == "member")
-            .collect();
-        assert_eq!(workers.len(), 2);
-        // Member order is deterministic (created_at then rowid), so the first
-        // worker is alpha. Derive it from the actual projection to keep the
-        // assertion meaningful instead of assuming the order.
-        let first = workers[0].clone();
-        let second = workers[1].clone();
-        assert!(
-            (first.id == alpha.id && second.id == beta.id)
-                || (first.id == beta.id && second.id == alpha.id)
-        );
-
-        // Occupy the first worker with a real in_progress task but no run or
-        // dispatch row: exactly the shape a manual claim leaves behind.
-        let manual = save_mode_task(&mut storage, session, "busy worker", ASSIGNMENT_MODE_MANUAL);
-        let claimed = storage
-            .claim_next_task(session, first.id)
-            .unwrap()
-            .expect("manual task is claimable by the free first worker");
-        assert_eq!(claimed.id, manual.id);
-        assert_eq!(claimed.owner_member_id, Some(first.id));
-
-        let auto = save_mode_task(&mut storage, session, "starving auto", ASSIGNMENT_MODE_AUTO);
-        let candidate = storage
-            .auto_dispatch_candidate(session, None)
-            .unwrap()
-            .expect("a later idle worker must still be offered the auto task");
-        assert_eq!(candidate.task.id, auto.id);
-        assert_eq!(
-            candidate.member.id, second.id,
-            "the busy worker must be skipped as a dispatch target"
-        );
-
-        let run = storage
-            .dispatch_auto_task(
-                session,
-                Uuid::new_v4(),
-                Uuid::new_v4(),
-                "test-epoch",
-                candidate.task.id,
-                candidate.member.id,
-                candidate.task.revision,
-                &candidate.selection,
-                &candidate.input,
-            )
-            .unwrap()
-            .expect("dispatch reaches the second idle worker");
-        assert_eq!(run.member_id, second.id);
-
-        let after = stored_task(&storage, session, auto.id);
-        assert_eq!(after.status, "in_progress");
-        assert_eq!(after.owner_member_id, Some(second.id));
-        // The one-active-task invariant is untouched: the first worker keeps its
-        // own task and never receives the auto task.
-        let first_task = stored_task(&storage, session, manual.id);
-        assert_eq!(first_task.status, "in_progress");
-        assert_eq!(first_task.owner_member_id, Some(first.id));
-    }
-
-    /// The catalog is the runtime's authority; this fake mirrors the catalog
-    /// rejection shape without any credential or network access.
-    fn catalog_selection_supported(
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn seed_legacy_dispatch_run(
+        &mut self,
+        session: Uuid,
+        member_id: Uuid,
+        task_id: Uuid,
+        dispatch_id: Uuid,
+        run_id: Uuid,
+        process_epoch: &str,
         selection: &ModelSelection,
-    ) -> std::result::Result<(), RpcError> {
-        if selection.provider_id == "mock" && selection.model_id == "mock" {
-            Ok(())
-        } else {
-            Err(
-                RpcError::new(crate::wire::NOT_READY, "model selection is not supported")
-                    .with_data(json!({"kind":"provider","code":"model_not_found"})),
-            )
-        }
-    }
-
-    fn dispatch_count(storage: &Storage, task_id: Uuid) -> i64 {
-        storage
-            .db
-            .query_row(
-                "SELECT COUNT(*) FROM team_task_dispatches WHERE task_id=?1",
-                [task_id.to_string()],
-                |row| row.get(0),
-            )
-            .unwrap()
-    }
-
-    fn member_run_count(storage: &Storage, member_id: Uuid) -> i64 {
-        storage
-            .db
-            .query_row(
-                "SELECT COUNT(*) FROM team_member_runs WHERE member_id=?1",
-                [member_id.to_string()],
-                |row| row.get(0),
-            )
-            .unwrap()
-    }
-
-    fn dispatch_attempts(storage: &Storage, task_id: Uuid) -> Vec<i64> {
-        let mut stmt = storage
-            .db
-            .prepare("SELECT attempt FROM team_task_dispatches WHERE task_id=?1 ORDER BY attempt")
-            .unwrap();
-        stmt.query_map([task_id.to_string()], |row| row.get(0))
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap()
-    }
-
-    /// TA-002: a frozen member selection that the live catalog no longer
-    /// resolves must be skipped, not handed to a provider that would fail the
-    /// run and block the task. The next idle worker receives the task.
-    #[test]
-    fn auto_dispatch_skips_an_unsupported_frozen_selection_and_uses_the_next_idle_worker() {
-        let (_root, mut storage, session) = fixture();
-        let retired = ModelSelection {
-            provider_id: "retired".into(),
-            model_id: "removed".into(),
-        };
-        let alpha = storage
-            .create_member(session, "alpha", Some(&retired), "alpha")
-            .unwrap();
-        let beta = storage
-            .create_member(session, "beta", Some(&selection()), "beta")
-            .unwrap();
-        let auto = save_mode_task(&mut storage, session, "catalog drift", ASSIGNMENT_MODE_AUTO);
-
-        let decision = storage
-            .auto_dispatch_candidate_excluding_checked(
-                session,
-                None,
-                &BTreeSet::new(),
-                &catalog_selection_supported,
-            )
-            .unwrap();
-        assert_eq!(decision.task_id, Some(auto.id));
-        assert_eq!(decision.skipped.len(), 1);
-        assert_eq!(decision.skipped[0].member_id, alpha.id);
-        assert_eq!(decision.skipped[0].selection, retired);
-        assert_eq!(
-            decision.skipped[0].reason, "provider/model_not_found",
-            "the recorded reason must identify catalog drift, not a provider failure"
-        );
-        let candidate = decision
-            .candidate
-            .expect("the next idle worker with a supported selection is offered");
-        assert_eq!(candidate.member.id, beta.id);
-        assert_eq!(candidate.selection, selection());
-
-        let run = storage
-            .dispatch_auto_task(
-                session,
-                Uuid::new_v4(),
-                Uuid::new_v4(),
-                "test-epoch",
-                candidate.task.id,
-                candidate.member.id,
-                candidate.task.revision,
-                &candidate.selection,
-                &candidate.input,
-            )
-            .unwrap()
-            .expect("dispatch reaches the supported idle worker");
-        assert_eq!(run.member_id, beta.id);
-        assert_eq!(dispatch_count(&storage, auto.id), 1);
-        assert_eq!(dispatch_attempts(&storage, auto.id), vec![1]);
-        assert_eq!(
-            member_run_count(&storage, alpha.id),
-            0,
-            "the skipped worker never starts a run"
-        );
-        assert_eq!(member_run_count(&storage, beta.id), 1);
-        let after = stored_task(&storage, session, auto.id);
-        assert_eq!(after.status, "in_progress");
-        assert_eq!(after.owner_member_id, Some(beta.id));
-    }
-
-    /// TA-002: when every idle worker is stale the task must stay pending. No
-    /// dispatch row is written, so the first real attempt is still available
-    /// once the catalog (or the member selection) becomes usable again.
-    #[test]
-    fn auto_dispatch_all_unsupported_keeps_the_task_pending_and_spends_no_attempt() {
-        let (_root, mut storage, session) = fixture();
-        let retired = ModelSelection {
-            provider_id: "retired".into(),
-            model_id: "removed".into(),
-        };
-        let alpha = storage
-            .create_member(session, "alpha", Some(&retired), "alpha")
-            .unwrap();
-        let auto = save_mode_task(
-            &mut storage,
-            session,
-            "no usable worker",
-            ASSIGNMENT_MODE_AUTO,
-        );
-
-        let decision = storage
-            .auto_dispatch_candidate_excluding_checked(
-                session,
-                None,
-                &BTreeSet::new(),
-                &catalog_selection_supported,
-            )
-            .unwrap();
-        assert_eq!(decision.task_id, Some(auto.id));
-        assert!(decision.candidate.is_none());
-        assert_eq!(decision.skipped.len(), 1);
-        assert_eq!(decision.skipped[0].member_id, alpha.id);
-        assert_eq!(decision.skipped[0].reason, "provider/model_not_found");
-
-        let after = stored_task(&storage, session, auto.id);
-        assert_eq!(
-            after.status, "pending",
-            "a configuration drift is not a run failure"
-        );
-        assert_eq!(after.owner_member_id, None);
-        assert_eq!(after.revision, auto.revision);
-        assert_eq!(dispatch_count(&storage, auto.id), 0);
-        assert_eq!(member_run_count(&storage, alpha.id), 0);
-
-        // A later pass whose catalog accepts the selection still gets attempt 1;
-        // the skipped pass neither blocked the task nor consumed the budget.
-        let decision = storage
-            .auto_dispatch_candidate_excluding_checked(session, None, &BTreeSet::new(), &|_| {
-                Ok::<(), RpcError>(())
-            })
-            .unwrap();
-        assert!(decision.skipped.is_empty());
-        let candidate = decision
-            .candidate
-            .expect("the same worker is usable after the catalog recovers");
-        assert_eq!(candidate.member.id, alpha.id);
-        storage
-            .dispatch_auto_task(
-                session,
-                Uuid::new_v4(),
-                Uuid::new_v4(),
-                "test-epoch",
-                candidate.task.id,
-                candidate.member.id,
-                candidate.task.revision,
-                &candidate.selection,
-                &candidate.input,
-            )
-            .unwrap()
-            .expect("the first admitted attempt is still available");
-        assert_eq!(dispatch_attempts(&storage, auto.id), vec![1]);
-        let after = stored_task(&storage, session, auto.id);
-        assert_eq!(after.status, "in_progress");
-        assert_eq!(after.owner_member_id, Some(alpha.id));
-    }
-
-    /// A catalog-supported selection keeps the existing choice: the first idle
-    /// worker is selected, nothing is skipped and no behavior changes.
-    #[test]
-    fn auto_dispatch_with_a_supported_selection_keeps_the_existing_choice() {
-        let (_root, mut storage, session) = fixture();
-        let alpha = storage
-            .create_member(session, "alpha", Some(&selection()), "alpha")
-            .unwrap();
-        storage
-            .create_member(session, "beta", Some(&selection()), "beta")
-            .unwrap();
-        let auto = save_mode_task(&mut storage, session, "supported", ASSIGNMENT_MODE_AUTO);
-
-        let decision = storage
-            .auto_dispatch_candidate_excluding_checked(
-                session,
-                None,
-                &BTreeSet::new(),
-                &catalog_selection_supported,
-            )
-            .unwrap();
-        assert_eq!(decision.task_id, Some(auto.id));
-        assert!(decision.skipped.is_empty());
-        let candidate = decision.candidate.expect("supported candidate");
-        assert_eq!(candidate.member.id, alpha.id);
-        assert_eq!(candidate.selection, selection());
-    }
-
-    #[test]
-    fn auto_dispatch_skips_sessions_with_budget_exhausted_or_needs_review() {
-        for (budget_exhausted, needs_review) in [(true, false), (false, true)] {
-            let (_root, mut storage, session) = fixture();
-            let alpha = storage
-                .create_member(session, "alpha", Some(&selection()), "alpha")
-                .unwrap();
-            let auto = save_mode_task(
-                &mut storage,
-                session,
-                "paused session task",
-                ASSIGNMENT_MODE_AUTO,
-            );
-            storage
-                .commit_controls_if_newer(
-                    session,
-                    VersionedControls {
-                        revision: 1,
-                        controls: SessionControls {
-                            user_stopped: false,
-                            budget_exhausted,
-                            needs_review,
-                        },
-                    },
-                )
-                .unwrap();
-
-            let decision = storage
-                .auto_dispatch_candidate_excluding_checked(
-                    session,
-                    None,
-                    &BTreeSet::new(),
-                    &catalog_selection_supported,
-                )
-                .unwrap();
-            assert!(
-                decision.candidate.is_none() && decision.task_id.is_none(),
-                "auto dispatch must not pick work while budget_exhausted={budget_exhausted} needs_review={needs_review}"
-            );
-            let admitted = storage
-                .dispatch_auto_task(
-                    session,
-                    Uuid::new_v4(),
-                    Uuid::new_v4(),
-                    "test-epoch",
-                    auto.id,
-                    alpha.id,
-                    auto.revision,
-                    &selection(),
-                    &task_input(&auto.subject, &auto.description),
-                )
-                .unwrap();
-            assert!(
-                admitted.is_none(),
-                "dispatch CAS must also refuse paused session controls"
-            );
-            assert_eq!(dispatch_count(&storage, auto.id), 0);
-            assert_eq!(stored_task(&storage, session, auto.id).status, "pending");
-        }
-    }
-
-    #[test]
-    fn auto_dispatch_excluding_in_progress_task_still_treats_owner_as_busy() {
-        let (_root, mut storage, session) = fixture();
-        let alpha = storage
-            .create_member(session, "alpha", Some(&selection()), "alpha")
-            .unwrap();
-        let active = save_mode_task(
-            &mut storage,
-            session,
-            "already owned",
-            ASSIGNMENT_MODE_MANUAL,
-        );
-        // Manually claim task 1 into in_progress with no active run/dispatch row.
-        let claimed = storage
-            .claim_next_task(session, alpha.id)
-            .unwrap()
-            .expect("manual task is claimable by alpha");
-        assert_eq!(claimed.id, active.id);
-        assert_eq!(claimed.owner_member_id, Some(alpha.id));
-        let queued = save_mode_task(&mut storage, session, "queued auto", ASSIGNMENT_MODE_AUTO);
-        let excluded = BTreeSet::from([active.id]);
-
-        // With only alpha present, excluding alpha's in_progress task must NOT make alpha look idle.
-        let decision = storage
-            .auto_dispatch_candidate_excluding_checked(
-                session,
-                None,
-                &excluded,
-                &catalog_selection_supported,
-            )
-            .unwrap();
-        assert!(
-            decision.candidate.is_none(),
-            "alpha already owns an in_progress task and must stay busy even when that task is excluded"
-        );
-
-        // Adding idle beta should select beta rather than alpha.
-        let beta = storage
-            .create_member(session, "beta", Some(&selection()), "beta")
-            .unwrap();
-        let decision = storage
-            .auto_dispatch_candidate_excluding_checked(
-                session,
-                None,
-                &excluded,
-                &catalog_selection_supported,
-            )
-            .unwrap();
-        let candidate = decision.candidate.expect("idle beta should be selected");
-        assert_eq!(candidate.task.id, queued.id);
-        assert_eq!(candidate.member.id, beta.id);
+        input: &str,
+        limits: Option<&Value>,
+    ) -> std::result::Result<MemberRun, RpcError> {
+        let team = self.require_team(session)?;
+        let now = now_timestamp();
+        let selection_json = serde_json::to_string(selection).map_err(storage_error)?;
+        let limits_json = limits.map(validate_member_limits).transpose()?;
+        let tools = i64::from(limits.is_some());
+        let tx = self.transaction_immediate().map_err(storage_error)?;
+        tx.execute(
+            "UPDATE team_tasks SET status='in_progress',owner_member_id=?1,revision=revision+1,updated_at=?2
+             WHERE id=?3 AND team_id=?4",
+            params![member_id.to_string(), now, task_id.to_string(), team.id.to_string()],
+        )
+        .map_err(storage_error)?;
+        let message_id = Uuid::new_v4();
+        tx.execute(
+            "INSERT INTO team_messages(id,team_id,member_id,sender_member_id,recipient_member_id,role,content,status,created_at)
+             VALUES (?1,?2,?3,NULL,?3,'user',?4,'pending',?5)",
+            params![
+                message_id.to_string(),
+                team.id.to_string(),
+                member_id.to_string(),
+                input,
+                now,
+            ],
+        )
+        .map_err(storage_error)?;
+        tx.execute(
+            "INSERT INTO team_member_runs(id,team_id,member_id,task_id,dispatch_id,attempt,status,selection_json,input,output,finish_reason,usage_json,error_kind,error_code,http_status,user_message_id,tools,limits_json,steps_used,requests_used,tools_used,active_ms,created_at,finished_at)
+             VALUES (?1,?2,?3,?4,?5,1,'running',?6,?7,NULL,NULL,NULL,NULL,NULL,NULL,?8,?9,?10,0,0,0,0,?11,NULL)",
+            params![
+                run_id.to_string(),
+                team.id.to_string(),
+                member_id.to_string(),
+                task_id.to_string(),
+                dispatch_id.to_string(),
+                selection_json,
+                input,
+                message_id.to_string(),
+                tools,
+                limits_json,
+                now,
+            ],
+        )
+        .map_err(storage_error)?;
+        tx.execute(
+            "INSERT INTO team_task_dispatches(id,team_id,task_id,member_id,run_id,status,attempt,process_epoch,owner_generation,lease_deadline,created_at,updated_at,finished_at)
+             VALUES (?1,?2,?3,?4,?5,'dispatched',1,?6,1,NULL,?7,?7,NULL)",
+            params![
+                dispatch_id.to_string(),
+                team.id.to_string(),
+                task_id.to_string(),
+                member_id.to_string(),
+                run_id.to_string(),
+                process_epoch,
+                now,
+            ],
+        )
+        .map_err(storage_error)?;
+        tx.commit().map_err(storage_error)?;
+        self.run_by_id(session, run_id, member_id)?
+            .ok_or_else(|| storage_error(TEAM_SCHEMA))
     }
 }

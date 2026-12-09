@@ -69,6 +69,10 @@ const ADDITIONS: &[(i64, Added)] = &[
     (37, Added::Table("session_asset_grants")),
     (37, Added::Index("session_asset_grants_consumer")),
     (37, Added::Index("session_asset_grants_workspace")),
+    (38, Added::Index("team_members_active_name")),
+    (38, Added::Column("team_members", "thinking_level")),
+    (38, Added::Column("team_tasks", "preferred_member_id")),
+    (38, Added::Column("team_tasks", "preferred_model_json")),
 ];
 
 fn later(version: i64) -> impl DoubleEndedIterator<Item = &'static Added> {

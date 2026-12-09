@@ -347,7 +347,7 @@ fn workspace_lifecycle_schema20_maintenance_and_migration_preserve_identity() {
 }
 
 #[test]
-fn workspace_lifecycle_restored_team_queue_requires_explicit_resume_at_selection_and_commit() {
+fn workspace_lifecycle_restored_team_delivery_requires_explicit_resume_at_selection_and_commit() {
     let (_root, data, workspace, mut storage, session) = fixture();
     let selection = ModelSelection {
         provider_id: "fixture".into(),
@@ -356,45 +356,39 @@ fn workspace_lifecycle_restored_team_queue_requires_explicit_resume_at_selection
     let member = storage
         .create_member(session, "worker", Some(&selection), "")
         .unwrap();
-    let task: crate::team::TaskSave =
-        serde_json::from_value(json!({"subject":"retained queued work","assignment_mode":"auto"}))
-            .unwrap();
-    storage.save_task(session, &task, None).unwrap();
-    let candidate = storage
-        .auto_dispatch_candidate(session, None)
-        .unwrap()
+    let queued = storage
+        .send_message(session, None, Some(member.id), "retained queued work")
         .unwrap();
+    let empty = std::collections::BTreeSet::new();
+    assert!(
+        storage
+            .pending_member_delivery(session, &empty)
+            .unwrap()
+            .is_some()
+    );
     set(&mut storage, true);
-    assert!(storage.auto_dispatch_candidate(session, None).is_err());
+    assert!(storage.pending_member_delivery(session, &empty).is_err());
     set(&mut storage, false);
     assert!(
         storage
-            .auto_dispatch_candidate(session, None)
+            .pending_member_delivery(session, &empty)
             .unwrap()
             .is_none()
     );
+    let limits =
+        serde_json::to_value(crate::runtime::RuntimeSettings::default().unattended_limits())
+            .unwrap();
     let run_id = Uuid::new_v4();
-    let dispatch_id = Uuid::new_v4();
-    let dispatch = |storage: &mut Storage| {
-        storage.dispatch_auto_task(
-            session,
-            run_id,
-            dispatch_id,
-            "fixture",
-            candidate.task.id,
-            member.id,
-            candidate.task.revision,
-            &candidate.selection,
-            &candidate.input,
-        )
-    };
-    // A candidate prepared before archive cannot pass the commit-time check.
-    assert!(dispatch(&mut storage).unwrap().is_none());
+    assert!(
+        storage
+            .start_member_message_run(session, run_id, member.id, &selection, &limits, queued.id)
+            .is_err()
+    );
     drop(storage);
     let mut storage = Storage::open(&data, &workspace).unwrap();
     assert!(
         storage
-            .auto_dispatch_candidate(session, None)
+            .pending_member_delivery(session, &empty)
             .unwrap()
             .is_none()
     );
@@ -403,11 +397,15 @@ fn workspace_lifecycle_restored_team_queue_requires_explicit_resume_at_selection
         .unwrap();
     assert!(
         storage
-            .auto_dispatch_candidate(session, None)
+            .pending_member_delivery(session, &empty)
             .unwrap()
             .is_some()
     );
-    assert!(dispatch(&mut storage).unwrap().is_some());
+    assert!(
+        storage
+            .start_member_message_run(session, run_id, member.id, &selection, &limits, queued.id)
+            .is_ok()
+    );
 }
 
 #[test]

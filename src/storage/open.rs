@@ -1074,7 +1074,12 @@ pub(super) fn migrate_schema_to(
         db.pragma_update(None, "foreign_keys", false)?;
         let result = (|| -> Result<()> {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute_batch(
+            let thinking_expr = if table_has_column(&tx, "team_members", "thinking_level")? {
+                "thinking_level"
+            } else {
+                "NULL"
+            };
+            tx.execute_batch(&format!(
                 "CREATE TABLE team_members_v38 (
                     id TEXT PRIMARY KEY NOT NULL,
                     team_id TEXT NOT NULL REFERENCES teams(id),
@@ -1089,14 +1094,20 @@ pub(super) fn migrate_schema_to(
                     updated_at TEXT NOT NULL
                  );
                  INSERT INTO team_members_v38(rowid,id,team_id,name,role,model_selection_json,thinking_level,status,context,revision,created_at,updated_at)
-                    SELECT rowid,id,team_id,name,role,model_selection_json,NULL,status,context,revision,created_at,updated_at FROM team_members;
+                    SELECT rowid,id,team_id,name,role,model_selection_json,{thinking_expr},status,context,revision,created_at,updated_at FROM team_members;
                  DROP TABLE team_members;
                  ALTER TABLE team_members_v38 RENAME TO team_members;
                  CREATE INDEX team_members_team ON team_members(team_id, created_at, id);
-                 CREATE UNIQUE INDEX team_members_active_name ON team_members(team_id, name) WHERE status = 'active';
-                 ALTER TABLE team_tasks ADD COLUMN preferred_member_id TEXT REFERENCES team_members(id);
-                 ALTER TABLE team_tasks ADD COLUMN preferred_model_json TEXT;"
-            )?;
+                 CREATE UNIQUE INDEX team_members_active_name ON team_members(team_id, name) WHERE status = 'active';"
+            ))?;
+            if !table_has_column(&tx, "team_tasks", "preferred_member_id")? {
+                tx.execute_batch(
+                    "ALTER TABLE team_tasks ADD COLUMN preferred_member_id TEXT REFERENCES team_members(id);",
+                )?;
+            }
+            if !table_has_column(&tx, "team_tasks", "preferred_model_json")? {
+                tx.execute_batch("ALTER TABLE team_tasks ADD COLUMN preferred_model_json TEXT;")?;
+            }
             let violations: i64 =
                 tx.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
                     r.get(0)

@@ -1522,16 +1522,10 @@ impl RuntimeService {
             let version = self.tool_description_version(session).await?;
             let can_send =
                 model.capabilities.tools && self.db(move |store| store.team_mode(session)).await?;
-            if message_wake {
-                // A notification never grants the child's workspace tools.
-                let definitions = if can_send {
-                    vec![super::team_messaging::send_definition(false)]
-                } else {
-                    Vec::new()
-                };
-                Ok(wire_definitions_with_version(definitions, version))
-            } else {
+            if model.capabilities.tools {
                 member_tool_definitions_for(self, version, can_send)
+            } else {
+                Ok(Vec::new())
             }
         }
         .await

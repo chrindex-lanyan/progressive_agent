@@ -2841,6 +2841,10 @@ fn wire_tool_name(name: &str) -> &str {
         subagent::NAME => "subagent_run",
         blackboard_tools::GET => "blackboard_get",
         blackboard_tools::PUT => "blackboard_put",
+        "team.spawn" => "team_spawn",
+        "team.archive" => "team_archive",
+        "team.message" => "team_message",
+        "team.wait" => "team_wait",
         "team.member.create" => "team_member_create",
         "team.member.archive" => "team_member_archive",
         "team.member.list" => "team_member_list",
@@ -2907,6 +2911,10 @@ pub(crate) fn core_tool_name(name: &str) -> &str {
         "subagent_run" => subagent::NAME,
         "blackboard_get" => blackboard_tools::GET,
         "blackboard_put" => blackboard_tools::PUT,
+        "team_spawn" => "team.spawn",
+        "team_archive" => "team.archive",
+        "team_message" => "team.message",
+        "team_wait" => "team.wait",
         "team_member_create" => "team.member.create",
         "team_member_archive" => "team.member.archive",
         "team_member_list" => "team.member.list",
@@ -3032,6 +3040,10 @@ fn decode_wire_arguments(name: &str, mut arguments: Value) -> Result<Value, Tool
                         | "document_write"
                         | "task_plan_get"
                         | "task_plan_set"
+                        | "team_spawn"
+                        | "team_archive"
+                        | "team_message"
+                        | "team_wait"
                         | "team_message_send"
                         | "team_member_wait"
                         | "user_question"

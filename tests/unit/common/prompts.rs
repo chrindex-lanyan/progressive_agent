@@ -329,16 +329,16 @@ fn workflow_guidance_gates_on_current_tool_descriptions() {
     assert!(current.contains("delegate a standalone text-only sub-question"));
 
     let team_parallel_tools = vec![
-        json!({"type":"function","function":{"name":"team_member_create","description":"Create a named read-only child agent with optional provider_id, model_id, and thinking_level.","parameters":{"type":"object","properties":{}}}}),
-        json!({"type":"function","function":{"name":"team_task_create","description":"Enqueue a task.","parameters":{"type":"object","properties":{}}}}),
-        json!({"type":"function","function":{"name":"team_message_send","description":"Send message.","parameters":{"type":"object","properties":{}}}}),
+        json!({"type":"function","function":{"name":"team_spawn","description":"Spawn a named read-only child agent.","parameters":{"type":"object","properties":{}}}}),
+        json!({"type":"function","function":{"name":"team_message","description":"Send message.","parameters":{"type":"object","properties":{}}}}),
+        json!({"type":"function","function":{"name":"team_wait","description":"Wait.","parameters":{"type":"object","properties":{}}}}),
+        json!({"type":"function","function":{"name":"team_archive","description":"Archive.","parameters":{"type":"object","properties":{}}}}),
     ];
     let parallel = compose_system("fixture", &json!({}), &team_parallel_tools);
     assert!(parallel.contains("Team mode is enabled"));
-    assert!(parallel.contains("team_member_list"));
-    assert!(parallel.contains("team_task_create"));
-    assert!(parallel.contains("team_message_send"));
-    assert!(parallel.contains("team_member_wait"));
-    assert!(parallel.contains("team_member_archive"));
+    assert!(parallel.contains("team_spawn"));
+    assert!(parallel.contains("team_message"));
+    assert!(parallel.contains("team_wait"));
+    assert!(parallel.contains("team_archive"));
     assert!(!parallel.contains("subagent_run"));
 }

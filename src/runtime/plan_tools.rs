@@ -369,7 +369,7 @@ fn snapshot_help_index_uses_effective_tools_not_the_pinned_help_enum() {
         .into_iter()
         .find(|tool| tool["function"]["name"] == "help")
         .unwrap();
-    let team = super::team::creation_definition();
+    let team = super::team::spawn_definition(8, &[]);
     let enum_path = "/function/parameters/properties/names/items/enum";
     let offered = super::wire_definitions(vec![help.clone(), team]);
     assert!(
@@ -378,14 +378,14 @@ fn snapshot_help_index_uses_effective_tools_not_the_pinned_help_enum() {
             .unwrap()
             .as_array()
             .unwrap()
-            .contains(&json!("team_member_create"))
+            .contains(&json!("team_spawn"))
     );
     let mapping = RuntimeService::tool_name_mapping(&offered);
     let index = select_frozen_help(offered.clone(), &mapping, &json!({}), &host).unwrap();
     assert_eq!(index.outcome.result["tools"], json!(offered));
 
     let mut allowed = vec![help];
-    super::extend_help_names(&mut allowed, &[super::team::CREATION_TOOL]);
+    super::extend_help_names(&mut allowed, &[super::team::SPAWN_TOOL]);
     let allowed = super::wire_definitions(allowed);
     assert!(
         allowed[0]
@@ -393,18 +393,13 @@ fn snapshot_help_index_uses_effective_tools_not_the_pinned_help_enum() {
             .unwrap()
             .as_array()
             .unwrap()
-            .contains(&json!("team_member_create"))
+            .contains(&json!("team_spawn"))
     );
     let mapping = RuntimeService::tool_name_mapping(&allowed);
     let index = select_frozen_help(allowed.clone(), &mapping, &json!({}), &host).unwrap();
     assert_eq!(index.outcome.result["tools"], json!(allowed));
     assert!(matches!(
-        select_frozen_help(
-            allowed,
-            &mapping,
-            &json!({"names":["team_member_create"]}),
-            &host
-        ),
+        select_frozen_help(allowed, &mapping, &json!({"names":["team_spawn"]}), &host),
         Err("unknown_tool"),
     ));
 }

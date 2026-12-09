@@ -826,14 +826,34 @@ async fn team_observation_cold_backup_distinguishes_claim_from_explicit_assignme
             true,
         )
         .await["result"];
-    let claim = &f
-        .call(
-            "team.task.claim_next",
-            json!({"session_id":session,"member_id":claimant}),
-            true,
-        )
-        .await["result"];
-    assert_eq!(claim["id"], pending["id"]);
+    // Seed a legacy durable claim marker + claimed task state directly in SQL
+    // to verify cold backup/restore preserves claim vs explicit assignment rows.
+    let claimed_at = chrono::Utc::now().to_rfc3339();
+    f.db.execute(
+        "UPDATE team_tasks SET status='in_progress',owner_member_id=?1,revision=revision+1,updated_at=?2 WHERE id=?3",
+        params![claimant.to_string(), claimed_at, pending["id"].as_str().unwrap()],
+    )
+    .unwrap();
+    f.db.execute(
+        "INSERT INTO team_task_claims(task_id,team_id,member_id,claimed_at) VALUES (?1,?2,?3,?4)",
+        params![
+            pending["id"].as_str().unwrap(),
+            team.to_string(),
+            claimant.to_string(),
+            claimed_at
+        ],
+    )
+    .unwrap();
+    let listed = f
+        .call("team.task.list", json!({"session_id":session}), true)
+        .await["result"]
+        .clone();
+    let claim = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == pending["id"])
+        .unwrap();
     let unassigned = &f
         .call(
             "team.task.save",

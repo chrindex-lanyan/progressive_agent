@@ -11,9 +11,7 @@ const TEAM_COMPLETION_LIST = 'team.completion.list';
 const COMPLETION_LIMIT = 50;
 const COMPLETION_STATUSES = ['completed', 'failed', 'stopped', 'orphaned'];
 const MEMBER_ACTIVITY_STATES = ['idle', 'busy', 'stopped'];
-const ASSIGNMENT_MODES = ['auto', 'manual'];
 export const TEAM_MEMBER_TOOLS_CAPABILITY = 'team.member.tools';
-export const TEAM_TASK_REDISPATCH_CAPABILITY = 'team.task.redispatch';
 export const TEAM_MESSAGE_WAKE_CAPABILITY = 'team.message.wake';
 export const TEAM_COMPLETION_WAKE_CAPABILITY = 'team.completion.wake';
 export const TEAM_MANUAL_COMPLETION_WAKE_CAPABILITY = 'team.manual_completion.wake';
@@ -43,10 +41,6 @@ function teamCapabilityStatus(state, data, capability, field) {
   return enabled ? 'ready' : 'legacy';
 }
 
-export function taskRedispatchSupported(state) {
-  return state?.capabilities?.has?.(TEAM_TASK_REDISPATCH_CAPABILITY) === true;
-}
-
 export function teamCompletionWakeStatus(state, data) {
   return teamCapabilityStatus(state, data, TEAM_COMPLETION_WAKE_CAPABILITY, 'completion_wake');
 }
@@ -66,7 +60,6 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
   let completionGeneration = 0, completionLoaded = false, completionError = '', completionStale = false;
   const capabilitySignature = () => (state.capabilities?.has?.(TEAM_COMPLETION_LIST) ? '1' : '0')
     + ':' + (state.capabilities?.has?.(TEAM_MEMBER_TOOLS_CAPABILITY) ? '1' : '0')
-    + ':' + (taskRedispatchSupported(state) ? '1' : '0')
     + ':' + (state.capabilities?.has?.(TEAM_MESSAGE_WAKE_CAPABILITY) ? '1' : '0')
     + ':' + (state.capabilities?.has?.(TEAM_COMPLETION_WAKE_CAPABILITY) ? '1' : '0')
     + ':' + (state.capabilities?.has?.(TEAM_TASK_INVOKE_CAPABILITY) ? '1' : '0')
@@ -131,8 +124,6 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
   function memberName(id) { const found = members().find(m => m.id === id); return found ? found.name : shortId(id); }
   function boardPagesReady() { return state.capabilities?.has?.('team.board.pages') === true; }
   function completionReadReady() { return state.capabilities?.has?.(TEAM_COMPLETION_LIST) === true; }
-  function autoDispatchReady() { return data?.capabilities?.auto_dispatch === true; }
-  function assignmentUiAvailable() { return completionReadReady(); }
 
   function toolsEnabled() { return teamToolsEnabled(state, data); }
   function memberToolsLabel(enabled = toolsEnabled()) {
@@ -243,9 +234,6 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     if (!plain(row) || !Object.hasOwn(row, 'notice_input_id')) return {id:null, text:'通知：—'};
     if (row.notice_input_id === null || row.notice_input_id === undefined) return {id:null, text:'通知：未登记'};
     return {id:row.notice_input_id, text:'通知 ' + text(row.notice_input_id)};
-  }
-  function assignmentValueLabel(value) {
-    return value === 'auto' ? 'auto' : value === 'manual' ? 'manual' : '不可识别';
   }
   function renderMembers() {
     const list = $('settings-team-members'); if (!list) return;
@@ -373,21 +361,11 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     const ready = completionReadReady() || toolsEnabled();
     details.hidden = !ready;
     if (!ready) return;
-    setText('settings-team-activity-note', '自动派发：' + (autoDispatchReady() ? '已启用' : '未启用'));
+    setText('settings-team-activity-note', '');
     const activityStatus = activityError ? '活动数据格式异常，已隐藏' : activity ? '' : '未提供活动快照';
     setText('settings-team-activity-status', activityStatus);
     const event = $('settings-team-activity-event');
     if (event) { event.hidden = !activityEventNote; event.textContent = activityEventNote; }
-    const skipSection = $('settings-team-dispatch-skips');
-    const skipList = $('settings-team-dispatch-skip-list');
-    if (skipSection && skipList) {
-      const rows = !activityError && Array.isArray(activity?.recent_dispatch_skips)
-        ? activity.recent_dispatch_skips.slice(0, 32).filter(row => plain(row)
-          && identifier(row.task_id) && identifier(row.member_id) && typeof row.reason === 'string') : [];
-      skipSection.hidden = rows.length === 0;
-      skipList.replaceChildren(...rows.map(row => el(document, 'li', 'card',
-        '任务 ' + row.task_id + ' · 成员 ' + memberName(row.member_id) + ' · ' + clipped(row.reason, 160))));
-    }
     const dispatches = $('settings-team-activity-dispatches');
     const runs = $('settings-team-activity-runs');
     const recent = $('settings-team-activity-completions');
@@ -467,46 +445,6 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     if (completionRefresh) { completionRefresh.hidden = !completionReadReady(); completionRefresh.disabled = !!completionBusy || !completionReadReady(); }
     renderActivityTools();
   }
-  function renderTasks() {
-    const list = $('settings-team-tasks'); if (!list) return;
-    const tasks = Array.isArray(data?.tasks) ? data.tasks : [];
-    list.replaceChildren();
-    if (!tasks.length) list.append(el(document, 'li', 'empty', '[空]'));
-    for (const task of tasks) {
-      const li = el(document, 'li', 'card settings-team-task');
-      li.dataset.taskId = task.id;
-      const head = el(document, 'div', 'settings-team-task-head');
-      head.append(el(document, 'strong', '', task.subject));
-      head.append(el(document, 'span', 'badge', statusLabel(task.status)));
-      head.append(el(document, 'span', 'badge', 'priority ' + text(task.priority, '0')));
-      if (assignmentUiAvailable() && own(task, 'assignment_mode')) {
-        const mode = text(task.assignment_mode);
-        if (ASSIGNMENT_MODES.includes(mode)) {
-          head.append(el(document, 'span', 'badge settings-team-task-assignment', 'assignment ' + mode));
-        } else {
-          head.append(el(document, 'span', 'badge is-warn settings-team-task-assignment', 'assignment_mode 不可识别'));
-        }
-      }
-      if (toolsEnabled() && task.tools === true) {
-        head.append(el(document, 'span', 'badge settings-team-task-tools', '成员 ' + memberToolsLabel()));
-      }
-      li.append(head);
-      li.append(el(document, 'p', 'hint', 'id：' + task.id + ' · revision：' + task.revision + ' · owner：' + (task.owner_member_id ? memberName(task.owner_member_id) : '未指定')));
-      if (assignmentUiAvailable() && own(task, 'assignment_mode') && task.assignment_mode === 'auto' && !autoDispatchReady()) {
-        li.append(el(document, 'p', 'hint is-warn', 'auto 资格已保存，但当前 Core auto_dispatch=false（runtime/coordinator 未就绪），不会立即执行。'));
-      }
-      if (task.description) li.append(el(document, 'p', 'settings-team-task-description', task.description));
-      const affinity = [];
-      if (task.preferred_member_id) affinity.push('优先成员：' + memberName(task.preferred_member_id));
-      if (task.preferred_model?.provider_id && task.preferred_model?.model_id) {
-        affinity.push('优先模型：' + task.preferred_model.provider_id + '/' + task.preferred_model.model_id);
-      }
-      if (affinity.length) li.append(el(document, 'p', 'hint settings-team-task-affinity', affinity.join(' · ')));
-      if (Array.isArray(task.blocked_by) && task.blocked_by.length) li.append(el(document, 'p', 'hint', 'blocked_by：' + task.blocked_by.join(', ')));
-      if (Array.isArray(task.write_scopes) && task.write_scopes.length) li.append(el(document, 'p', 'hint', 'write_scopes：' + task.write_scopes.join(', ')));
-      list.append(li);
-    }
-  }
   function renderBoard() {
     const list = $('settings-team-board'); if (!list) return;
     list.replaceChildren();
@@ -547,17 +485,13 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
       setText('session-team-metrics', busy === 'load' ? '加载中…' : '');
       return;
     }
-    const tasks = list(data.tasks);
     const activeMembers = members().filter(member => member.role === 'member' && member.status === 'active').length;
-    const completedTasks = tasks.filter(task => task?.status === 'completed').length;
-    const taskWork = tasks.filter(task => task?.status === 'in_progress').length;
     const snapshot = completionReadReady() || toolsEnabled() ? activity : null;
     const recent = snapshot?.recent_completions ?? (completionLoaded ? completionRows : null);
     setText('session-team-metrics', '在用成员 ' + activeMembers
-      + ' · 任务 ' + tasks.length + '（进行中 ' + taskWork + '，已完成 ' + completedTasks + '）'
-      + ' · 正在运行 ' + (snapshot ? snapshot.active_runs.length : '—')
-      + ' · 最近执行结果 ' + (recent ? recent.length + ' 条' : '—')
-      + (activityStale || (!snapshot && completionStale) ? '（数据待刷新）' : ''));
+      + ' · 运行中 ' + (snapshot ? snapshot.active_runs.length : '—')
+      + ' · 最近结果 ' + (recent ? recent.length + ' 条' : '—')
+      + (activityStale || (!snapshot && completionStale) ? '（待刷新）' : ''));
   }
   function modeSupported() { return state.capabilities?.has?.(TEAM_MODE_SET) === true; }
   function modeKnown() { return modeSupported() && typeof data?.enabled === 'boolean' && data.session_id === state.session?.id && scopeCurrent(); }
@@ -621,7 +555,6 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     const enabled = [];
     if (caps.single_turn) enabled.push('单轮');
     if (caps.tools && toolLoop) enabled.push('工具');
-    if (caps.auto_dispatch) enabled.push('自动派发');
     if (caps.await) enabled.push('等待');
     if (caps.auto_wake) enabled.push('自动唤醒');
     if (completionWakeStatus === 'ready') enabled.push('完成通知唤醒');
@@ -638,7 +571,7 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     const id = state.session?.id ?? null;
     setText('settings-team-session', renderedReadOnly ? '只读' : '');
     setHidden('settings-team-session', !renderedReadOnly);
-    renderMode(); renderMembers(); renderMessages(); renderTasks(); renderActivity(); renderBoard();
+    renderMode(); renderMembers(); renderMessages(); renderActivity(); renderBoard();
     renderCapabilities();
     const historyPages = $('settings-team-board-history-pages');
     if (historyPages) {
@@ -683,7 +616,7 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     const observed = observer.noteActivity(payload);
     if ((!completionReadReady() && !toolsEnabled() && !modeSupported()) || !plain(payload) || !state.authenticated) return observed;
     if (payload.session_id !== state.session?.id || payload.session_id !== sessionId || !scopeCurrent()) return observed;
-    if (!['dispatch','dispatch_skip','run','completion','tool','recovery_required','member','mode','message'].includes(payload.kind)) return observed;
+    if (!['dispatch','run','completion','tool','recovery_required','member','mode','message'].includes(payload.kind)) return observed;
     activityStale = true;
     completionGeneration++;
     if (completionLoaded || completionBusy) completionStale = true;

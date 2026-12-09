@@ -289,9 +289,9 @@ async fn mock_chat(State(state): State<MockState>, Json(body): Json<Value>) -> R
             let sent = chat_tool_result(&body, "send-first");
             chat_frame(calls_message(vec![call(
                 "wait-next",
-                "team_member_wait",
+                "team_wait",
                 json!({
-                    "message_id":sent["result"]["message_id"], "timeout_ms":4000,
+                    "member_ids":[sent["result"]["member_id"]], "mode":"all", "timeout_ms":4000,
                 }),
             )]))
         }
@@ -551,28 +551,6 @@ impl Fixture {
         assert!(self.core.team_dispatch_ready());
     }
 
-    async fn save_task(
-        &self,
-        session: Uuid,
-        subject: &str,
-        auto: bool,
-        tools: bool,
-        priority: i64,
-    ) -> Value {
-        self.call(
-            "team.task.save",
-            json!({
-                "session_id": session,
-                "subject": subject,
-                "assignment_mode": if auto {"auto"} else {"manual"},
-                "tools": tools,
-                "priority": priority,
-            }),
-        )
-        .await
-        .unwrap()
-    }
-
     async fn task_view(&self, session: Uuid, id: Uuid) -> Value {
         let tasks = self
             .call("team.task.list", json!({"session_id":session}))
@@ -585,20 +563,6 @@ impl Fixture {
             .find(|task| task["id"] == json!(id))
             .cloned()
             .expect("task")
-    }
-
-    async fn wait_task_status(&self, session: Uuid, id: Uuid, expected: &str) -> Value {
-        for _ in 0..300 {
-            let task = self.task_view(session, id).await;
-            if task["status"] == expected {
-                return task;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!(
-            "task {id} did not reach {expected}: {}",
-            self.task_view(session, id).await
-        );
     }
 
     async fn wait_count(&self, expected: usize) {
@@ -1123,161 +1087,6 @@ async fn member_glob_and_search_execute_with_bounded_read_only_evidence() {
 }
 
 #[tokio::test]
-async fn auto_tools_task_completes_once_with_durable_run() {
-    let fixture = fixture().await;
-    fixture.start_team().await;
-    let session = fixture.session().await;
-    let member = fixture.member(session, "alpha", "tools", "alpha").await;
-    fixture.mock.push(calls_message(vec![call(
-        "auto-read-1",
-        "file_read",
-        json!({"path":"note.txt"}),
-    )]));
-    fixture.mock.push(text_message("auto done"));
-    let task = fixture.save_task(session, "auto read", true, true, 0).await;
-    assert_eq!(task["tools"], true);
-    let task_id: Uuid = serde_json::from_value(task["id"].clone()).unwrap();
-
-    fixture.wait_count(2).await;
-    let completed = fixture
-        .wait_task_status(session, task_id, "completed")
-        .await;
-    assert_eq!(completed["tools"], true);
-    assert_eq!(completed["owner_member_id"], Value::Null);
-    assert_eq!(
-        completed["revision"],
-        json!(task["revision"].as_u64().unwrap() + 2)
-    );
-
-    let completions = fixture
-        .call(
-            "team.completion.list",
-            json!({"session_id":session,"limit":10}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(completions.as_array().unwrap().len(), 1);
-    assert_eq!(completions[0]["status"], "completed");
-    assert_eq!(completions[0]["task_id"], json!(task_id));
-    assert_eq!(completions[0]["member_id"], json!(member));
-    let run_id: Uuid = serde_json::from_value(completions[0]["run_id"].clone()).unwrap();
-    let evidence = fixture.run_evidence(run_id);
-    assert_eq!(evidence["tools"], 1);
-    assert_eq!(evidence["steps"], 2);
-    assert_eq!(evidence["requests"], 2);
-    assert_eq!(evidence["tools_used"], 1);
-    assert_eq!(evidence["status"], "completed");
-    let limits: Value = serde_json::from_str(evidence["limits"].as_str().unwrap()).unwrap();
-    assert_eq!(limits, expected_unattended_limits(&fixture.settings));
-
-    // The leader notice is a separate cold-activation turn. Wait for its actual
-    // provider request rather than assuming a fixed wall-clock delay is enough
-    // on the musl target or a loaded shared host.
-    fixture.wait_count(3).await;
-    assert_eq!(
-        fixture.mock.count(),
-        3,
-        "two member requests plus one leader completion-notice request"
-    );
-    assert_eq!(
-        fixture.task_view(session, task_id).await["status"],
-        "completed"
-    );
-}
-
-#[tokio::test]
-async fn max_steps_one_fails_without_second_request_and_blocks_auto_task() {
-    let settings = RuntimeSettings {
-        max_steps: 1,
-        ..RuntimeSettings::default()
-    };
-    let fixture = fixture_with(settings).await;
-    let session = fixture.session().await;
-    let _member = fixture.member(session, "alpha", "tools", "alpha").await;
-    let task = fixture
-        .save_task(session, "one step only", true, true, 0)
-        .await;
-    let task_id: Uuid = serde_json::from_value(task["id"].clone()).unwrap();
-    fixture.mock.push(calls_message(vec![call(
-        "budget-list-1",
-        "file_list",
-        json!({}),
-    )]));
-
-    fixture.start_team().await;
-    fixture.wait_count(1).await;
-    let blocked = fixture.wait_task_status(session, task_id, "blocked").await;
-    assert_eq!(blocked["owner_member_id"], Value::Null);
-    assert_eq!(
-        blocked["revision"],
-        json!(task["revision"].as_u64().unwrap() + 2)
-    );
-
-    let completions = fixture
-        .call(
-            "team.completion.list",
-            json!({"session_id":session,"limit":10}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(completions.as_array().unwrap().len(), 1);
-    assert_eq!(completions[0]["status"], "failed");
-    assert_eq!(completions[0]["task_id"], json!(task_id));
-    let run_id: Uuid = serde_json::from_value(completions[0]["run_id"].clone()).unwrap();
-    let evidence = fixture.run_evidence(run_id);
-    assert_eq!(evidence["status"], "failed");
-    assert_eq!(evidence["steps"], 1);
-    assert_eq!(evidence["requests"], 1);
-    assert_eq!(evidence["tools_used"], 1);
-    assert_eq!(evidence["error_code"], "member_step_budget");
-    assert_eq!(fixture.steps(run_id).len(), 1);
-    let tools = fixture.tool_rows(run_id);
-    assert_eq!(tools.len(), 1);
-    assert_eq!(tools[0]["status"], "result");
-
-    fixture.wait_count(2).await;
-    assert_eq!(
-        fixture.mock.count(),
-        2,
-        "max_steps=1 allows no second member request; only the leader failure notice follows"
-    );
-    assert_eq!(
-        fixture.task_view(session, task_id).await["status"],
-        "blocked",
-        "a failed auto tool task is not redispatched"
-    );
-    let blocked_view = fixture.task_view(session, task_id).await;
-    let denied = fixture
-        .call(
-            "team.task.save",
-            json!({
-                "session_id":session,"id":task_id,
-                "expected_revision":blocked_view["revision"].as_u64().unwrap(),
-                "subject":"one step only","status":"pending",
-                "assignment_mode":"auto","tools":true
-            }),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(
-        denied.data.as_ref().unwrap()["code"],
-        "team_task_redispatch_denied"
-    );
-    assert!(
-        denied.data.as_ref().unwrap()["reasons"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|reason| reason == "tools_history")
-    );
-    assert_eq!(
-        fixture.mock.count(),
-        2,
-        "a denied tools requeue adds no request beyond the member and leader failure notice"
-    );
-}
-
-#[tokio::test]
 async fn tools_false_explicit_and_omitted_stay_single_turn() {
     let fixture = fixture().await;
     fixture.start_team().await;
@@ -1335,107 +1144,6 @@ async fn tools_false_explicit_and_omitted_stay_single_turn() {
         assert!(fixture.steps(run_id).is_empty());
         assert!(fixture.tool_rows(run_id).is_empty());
     }
-}
-
-#[tokio::test]
-async fn auto_tools_task_skips_plain_worker_and_uses_next_tool_worker() {
-    let fixture = fixture().await;
-    let session = fixture.session().await;
-    let plain = fixture
-        .member(session, "plain first", "plain", "plain")
-        .await;
-    let tools = fixture
-        .member(session, "tools next", "tools", "tools")
-        .await;
-    let task = fixture
-        .save_task(session, "only tools task", true, true, 0)
-        .await;
-    let task_id: Uuid = serde_json::from_value(task["id"].clone()).unwrap();
-    fixture.mock.push(text_message("tools worker done"));
-    fixture.start_team().await;
-    fixture
-        .wait_task_status(session, task_id, "completed")
-        .await;
-    let db = fixture.db();
-    let attempts: Vec<(String, i64)> = db
-        .prepare("SELECT member_id,attempt FROM team_task_dispatches WHERE task_id=?1")
-        .unwrap()
-        .query_map([task_id.to_string()], |row| Ok((row.get(0)?, row.get(1)?)))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
-    assert_eq!(attempts, vec![(tools.to_string(), 1)]);
-    let plain_runs: i64 = db
-        .query_row(
-            "SELECT COUNT(*) FROM team_member_runs WHERE member_id=?1",
-            [plain.to_string()],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(plain_runs, 0);
-    assert_eq!(fixture.mock.request(0)["model"], "team-tools-wire");
-}
-
-#[tokio::test]
-async fn unsupported_tool_model_task_is_skipped_without_starving_next_task() {
-    let fixture = fixture().await;
-    let session = fixture.session().await;
-    let _plain = fixture.member(session, "plain", "plain", "plain").await;
-    let head = fixture
-        .save_task(session, "needs tools", true, true, 10)
-        .await;
-    let next = fixture
-        .save_task(session, "plain task", true, false, 0)
-        .await;
-    let head_id: Uuid = serde_json::from_value(head["id"].clone()).unwrap();
-    let next_id: Uuid = serde_json::from_value(next["id"].clone()).unwrap();
-    assert_eq!(head["tools"], true);
-    assert_eq!(next["tools"], false);
-    fixture.mock.push(text_message("plain done"));
-
-    fixture.start_team().await;
-    fixture.wait_count(1).await;
-    let completed = fixture
-        .wait_task_status(session, next_id, "completed")
-        .await;
-    assert_eq!(completed["tools"], false);
-    assert_eq!(completed["owner_member_id"], Value::Null);
-    let pending = fixture.task_view(session, head_id).await;
-    assert_eq!(pending["status"], "pending");
-    assert_eq!(pending["owner_member_id"], Value::Null);
-    assert_eq!(pending["tools"], true);
-    let attempts: i64 = fixture
-        .db()
-        .query_row(
-            "SELECT COUNT(*) FROM team_task_dispatches WHERE task_id=?1",
-            [head_id.to_string()],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(attempts, 0, "unsupported workers must not spend an attempt");
-
-    let completions = fixture
-        .call(
-            "team.completion.list",
-            json!({"session_id":session,"limit":10}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(completions.as_array().unwrap().len(), 1);
-    assert_eq!(completions[0]["task_id"], json!(next_id));
-    assert_eq!(completions[0]["status"], "completed");
-
-    fixture.wait_count(2).await;
-    assert_eq!(
-        fixture.mock.count(),
-        2,
-        "the unsupported head sends nothing; the next member and its leader notice each send one"
-    );
-    assert_eq!(
-        fixture.task_view(session, head_id).await["status"],
-        "pending",
-        "the skipped task is not failed, blocked, or persisted as excluded"
-    );
 }
 
 fn responses_usage() -> Value {
@@ -2063,13 +1771,13 @@ async fn stop_during_second_provider_writes_one_stopped_completion_and_no_late_c
         text_message("late provider answer"),
         Duration::from_millis(500),
     );
-    let task = fixture
-        .save_task(session, "stop in flight", true, true, 0)
-        .await;
-    let task_id: Uuid = serde_json::from_value(task["id"].clone()).unwrap();
     fixture
-        .wait_task_status(session, task_id, "in_progress")
-        .await;
+        .call(
+            "team.message.send",
+            json!({"session_id":session,"recipient_member_id":member,"content":"stop in flight"}),
+        )
+        .await
+        .unwrap();
     fixture.wait_count(2).await;
 
     fixture
@@ -2099,13 +1807,10 @@ async fn stop_during_second_provider_writes_one_stopped_completion_and_no_late_c
     }
     assert_eq!(completions.len(), 1);
     assert_eq!(completions[0]["status"], "stopped");
-    assert_eq!(completions[0]["task_id"], json!(task_id));
     let run_id: Uuid = serde_json::from_value(completions[0]["run_id"].clone()).unwrap();
     let before_run = fixture.run_evidence(run_id);
     assert_eq!(before_run["status"], "failed");
     assert_eq!(before_run["error_kind"], "cancelled");
-    let before_task = fixture.task_view(session, task_id).await;
-    assert_eq!(before_task["status"], "blocked");
     assert_eq!(fixture.tool_rows(run_id).len(), 1);
 
     tokio::time::sleep(Duration::from_millis(700)).await;
@@ -2113,11 +1818,6 @@ async fn stop_during_second_provider_writes_one_stopped_completion_and_no_late_c
     assert_eq!(
         after_run, before_run,
         "a late provider result cannot mutate the run"
-    );
-    let after_task = fixture.task_view(session, task_id).await;
-    assert_eq!(
-        after_task, before_task,
-        "a late provider result cannot mutate the task"
     );
     let completions = fixture
         .call(
@@ -2648,7 +2348,7 @@ async fn session_team_mode_gates_frozen_main_tool_and_preserves_existing_members
             .as_array()
             .unwrap()
             .iter()
-            .any(|entry| entry["function"]["name"] == "team_member_create")
+            .any(|entry| entry["function"]["name"] == "team_spawn")
     };
     let f_ref = &f;
     let wait_done = |expected| async move {
@@ -2671,8 +2371,8 @@ async fn session_team_mode_gates_frozen_main_tool_and_preserves_existing_members
     f.mock.push_delayed(
         calls_message(vec![call(
             "not-offered",
-            "team_member_create",
-            json!({"name":"not created"}),
+            "team_spawn",
+            json!({"name":"not created","task":"blocked"}),
         )]),
         Duration::from_millis(400),
     );
@@ -2691,7 +2391,7 @@ async fn session_team_mode_gates_frozen_main_tool_and_preserves_existing_members
         !offered_name(0, "subagent_run"),
         "retired subagent_run must never be offered when team mode is off"
     );
-    assert!(!offered_name(0, "team_task_create"));
+    assert!(!offered_name(0, "team_archive"));
     set_mode(true);
     assert_eq!(view().await.unwrap()["enabled"], true);
     wait_done(2).await;
@@ -2699,22 +2399,27 @@ async fn session_team_mode_gates_frozen_main_tool_and_preserves_existing_members
 
     f.mock.push(calls_message(vec![call(
         "register",
-        "team_member_create",
-        json!({"name":"note reviewer","context":"Review a short note","provider_id":"mock","model_id":"tools"}),
+        "team_spawn",
+        json!({"name":"note reviewer","task":"Review note.txt","context":"Review a short note","provider_id":"mock","model_id":"tools"}),
     )]));
     f.mock.push(text_message("registered note reviewer"));
     submit("register a team reviewer").await.unwrap();
     wait_done(4).await;
     assert!(offered(2));
-    assert!(offered_name(2, "team_member_archive"));
-    assert!(offered_name(2, "team_member_list"));
-    assert!(offered_name(2, "team_task_create"));
-    assert!(offered_name(2, "team_task_list"));
-    assert!(offered_name(2, "team_task_cancel"));
-    assert!(
-        !offered_name(2, "subagent_run"),
-        "retired subagent_run must never be offered while team mode is active"
-    );
+    assert!(offered_name(2, "team_archive"));
+    for retired in [
+        "subagent_run",
+        "team_member_create",
+        "team_member_list",
+        "team_task_create",
+        "team_task_list",
+        "team_task_cancel",
+    ] {
+        assert!(
+            !offered_name(2, retired),
+            "retired tool {retired} must never be offered while team mode is active"
+        );
+    }
     let members = view().await.unwrap()["members"].clone();
     assert_eq!(members.as_array().unwrap().len(), 2);
     assert_eq!(members[1]["name"], "note reviewer");
@@ -2963,7 +2668,7 @@ async fn leader_sends_to_stopped_plain_member_and_blocks_until_its_reply() {
     let gate = f.mock.gate_plain_reply("Proofreading result.");
     f.mock.push(calls_message(vec![call(
         "send-first",
-        "team_message_send",
+        "team_message",
         json!({
             "member_id":member,"content":"Please proofread this note.",
             "description":"Ask the proofreader to check the note",
@@ -3029,7 +2734,7 @@ async fn leader_sends_to_stopped_plain_member_and_blocks_until_its_reply() {
             .await
             .unwrap();
         let text = events.to_string();
-        if text.contains("team.member.wait")
+        if text.contains("team.wait")
             && text.contains("bounded team communication")
             && text.matches("bounded team communication").count() >= 2
         {
@@ -3044,10 +2749,11 @@ async fn leader_sends_to_stopped_plain_member_and_blocks_until_its_reply() {
     f.wait_count(4).await;
     let resumed = f.mock.request(3);
     let result = chat_tool_result(&resumed, "wait-next");
-    assert_eq!(result["result"]["status"], "completed");
-    assert_eq!(result["result"]["untrusted_text"], "Proofreading result.");
-    assert_eq!(result["result"]["message_id"], message_id);
-    assert_eq!(result["result"]["member_id"], json!(member));
+    assert_eq!(result["result"]["status"], "settled");
+    let waited = &result["result"]["members"][0];
+    assert_eq!(waited["status"], "completed");
+    assert_eq!(waited["untrusted_text"], "Proofreading result.");
+    assert_eq!(waited["member_id"], json!(member));
     let list = f
         .call(
             "team.message.list",
@@ -3064,10 +2770,10 @@ async fn leader_sends_to_stopped_plain_member_and_blocks_until_its_reply() {
     assert_eq!(receipt["status"], "delivered");
     assert_eq!(receipt["recipient_member_id"], json!(member));
     assert_eq!(receipt["sender_member_id"], leader_id);
-    assert!(result["result"]["run_id"].is_string());
-    assert_eq!(receipt["run_id"], result["result"]["run_id"]);
+    assert!(waited["run_id"].is_string());
+    assert_eq!(receipt["run_id"], waited["run_id"]);
     let injected_at = receipt["injected_at"].as_str().unwrap();
-    assert_eq!(result["result"]["injected_at"], injected_at);
+    assert_eq!(waited["injected_at"], injected_at);
     assert!(header.contains(&format!("injected_at={injected_at};")));
 }
 
@@ -3097,7 +2803,7 @@ async fn running_member_can_reply_by_tool_to_a_stopped_leader() {
             "CREATE TABLE test_member_message_prepare (call_id TEXT, effect TEXT);
              CREATE TRIGGER test_observe_member_message_prepare
              AFTER UPDATE OF status ON team_member_tool_calls
-             WHEN NEW.tool_name='team.message.send' AND NEW.status='prepared'
+             WHEN NEW.tool_name='team.message' AND NEW.status='prepared'
              BEGIN
                  INSERT INTO test_member_message_prepare VALUES (NEW.id, NEW.effect);
              END;",
@@ -3112,7 +2818,7 @@ async fn running_member_can_reply_by_tool_to_a_stopped_leader() {
     let finding = "Member finding: the note is correct.";
     let gate = f.mock.push_gated(calls_message(vec![call(
         "member-reply",
-        "team_message_send",
+        "team_message",
         json!({"content":finding}),
     )]));
     f.call(
@@ -3124,9 +2830,25 @@ async fn running_member_can_reply_by_tool_to_a_stopped_leader() {
     .unwrap();
     f.wait_count(1).await;
     let request = f.mock.request(0);
-    assert_eq!(tool_names(&request["tools"]), vec!["team_message_send"]);
+    assert_eq!(
+        tool_names(&request["tools"]),
+        vec![
+            "file_read",
+            "file_list",
+            "file_glob",
+            "file_search",
+            "help",
+            "team_message"
+        ]
+    );
+    let msg_tool = request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["function"]["name"] == "team_message")
+        .unwrap();
     assert!(
-        request["tools"][0]["function"]["parameters"]["properties"]
+        msg_tool["function"]["parameters"]["properties"]
             .get("member_id")
             .is_none()
     );
@@ -3265,9 +2987,9 @@ async fn leader_wait_timeout_leaves_the_child_running_for_background_completion(
     let run_id: Uuid = serde_json::from_value(receipt["run_id"].clone()).unwrap();
     f.mock.push(calls_message(vec![call(
         "short-wait",
-        "team_member_wait",
+        "team_wait",
         json!({
-            "run_id":run_id,"timeout_ms":25,
+            "member_ids":[member],"mode":"all","timeout_ms":25,
         }),
     )]));
     f.mock.push(text_message("I will do other work now."));
@@ -3281,7 +3003,7 @@ async fn leader_wait_timeout_leaves_the_child_running_for_background_completion(
     f.wait_count(3).await;
     let result = chat_tool_result(&f.mock.request(2), "short-wait");
     assert_eq!(result["result"]["status"], "timed_out");
-    assert_eq!(result["result"]["target"]["run_id"], json!(run_id));
+    assert_eq!(result["result"]["members"][0]["run_id"], json!(run_id));
     assert_eq!(f.run_evidence(run_id)["status"], "running");
     assert_eq!(
         f.call("team.completion.list", json!({"session_id":session}))
@@ -3686,6 +3408,13 @@ async fn multi_model_team_fixture(max_team_members: u32) -> Fixture {
     spare.tools = true;
     provider.models.insert("spare".into(), spare);
 
+    let mut plain = ModelDefinition::default();
+    plain.wire_model = "team-plain-wire".into();
+    plain.max_output_tokens = 128;
+    plain.context_window = 32768;
+    plain.tools = false;
+    provider.models.insert("plain".into(), plain);
+
     let catalog = ProviderCatalog {
         default: Some(ModelSelection {
             provider_id: "mock".into(),
@@ -3723,7 +3452,7 @@ async fn multi_model_team_fixture(max_team_members: u32) -> Fixture {
 }
 
 #[tokio::test]
-async fn unified_team_queue_affinity_dependencies_thinking_and_idle_archive() {
+async fn minimal_four_tool_team_parallel_spawn_wait_message_and_archive() {
     let f = multi_model_team_fixture(2).await;
     f.start_team().await;
     let session = f.session().await;
@@ -3736,459 +3465,286 @@ async fn unified_team_queue_affinity_dependencies_thinking_and_idle_archive() {
         )
         .unwrap();
 
-    // Main agent calls team_member_list, creates two workers (deep+high, fast),
-    // hits the quota limit of 2 on a 3rd creation, then enqueues a deep task
-    // followed by a dependent fast task and a fallback task for an absent model.
-    f.mock.push(calls_message(vec![
-        call("list-0", "team_member_list", json!({})),
-        call(
-            "create-deep",
-            "team_member_create",
-            json!({"name":"deep-reviewer","provider_id":"mock","model_id":"deep","thinking_level":"high","context":"deep audit"}),
-        ),
-        call(
-            "create-fast",
-            "team_member_create",
-            json!({"name":"fast-scanner","provider_id":"mock","model_id":"fast","context":"quick scan"}),
-        ),
-        call(
-            "create-over",
-            "team_member_create",
-            json!({"name":"over-limit","provider_id":"mock","model_id":"fast"}),
-        ),
-    ]));
-    f.mock.push(text_message("team created"));
-    f.call(
-        "session.submit",
-        json!({"session_id":session,"operation_id":Uuid::new_v4(),"text":"set up team"}),
-    )
-    .await
-    .unwrap();
-    f.wait_count(2).await;
-    // Wait until turn finishes.
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let state = f
-                .call("session.state", json!({"session_id":session}))
-                .await
-                .unwrap();
-            if state["active_run_id"].is_null() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
-
-    let req1 = f.mock.request(1);
-    let list_res = chat_tool_result(&req1, "list-0");
-    assert_eq!(list_res["result"]["max_team_members"], 2);
-    assert!(
-        list_res["result"]["available_models"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|m| m["model_id"] == "deep" && m["thinking_levels"] == json!(["low", "high"]))
-    );
-    let deep_res = chat_tool_result(&req1, "create-deep");
-    assert_eq!(deep_res["status"], "completed");
-    assert_eq!(deep_res["result"]["member"]["thinking_level"], "high");
-    let deep_id = deep_res["result"]["member"]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let fast_res = chat_tool_result(&req1, "create-fast");
-    assert_eq!(fast_res["status"], "completed");
-    let fast_id = fast_res["result"]["member"]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let over_res = chat_tool_result(&req1, "create-over");
-    assert_eq!(over_res["status"], "failed");
-    assert_eq!(over_res["result"]["code"], "team_member_limit_reached");
-
-    // Main model enqueues Task A (preferred_model: deep) and a disposable Task D
-    // via team_task_create, lists tasks via team_task_list, and cancels Task D!
-    let pre_task_count = f.mock.count();
+    // 1) Lead spawns 2 children in parallel (deep+high with read-only tools,
+    //    and plain text-only) plus attempts a 3rd spawn that hits max=2 quota.
+    let plain_gate = f.mock.gate_plain_reply("plain child summary");
     f.mock.push(calls_message(vec![
         call(
-            "enq-a",
-            "team_task_create",
+            "spawn-deep",
+            "team_spawn",
             json!({
-                "subject":"Deep analysis",
-                "description":"Inspect note.txt deeply",
-                "priority":5,
-                "preferred_model":{"provider_id":"mock","model_id":"deep"}
+                "name": "deep-reader",
+                "task": "Read note.txt and report its content.",
+                "context": "Inspect workspace files carefully.",
+                "provider_id": "mock",
+                "model_id": "deep",
+                "thinking_level": "high",
             }),
         ),
-        call("list-tasks", "team_task_list", json!({})),
+        call(
+            "spawn-plain",
+            "team_spawn",
+            json!({
+                "name": "plain-reviewer",
+                "task": "Summarize architecture tradeoffs.",
+                "provider_id": "mock",
+                "model_id": "plain",
+            }),
+        ),
+        call(
+            "spawn-over-quota",
+            "team_spawn",
+            json!({
+                "name": "third-worker",
+                "task": "Should be rejected by active quota.",
+            }),
+        ),
     ]));
-    // Mock replies: one for Task A's child run, one for main continuation.
-    f.mock.push(text_message("deep analysis result"));
-    f.mock.push(text_message("task a queued and checked"));
+    f.mock.push(text_message("spawned two parallel workers"));
     f.call(
         "session.submit",
-        json!({"session_id":session,"operation_id":Uuid::new_v4(),"text":"queue deep task"}),
+        json!({"session_id":session,"operation_id":Uuid::new_v4(),"text":"Spawn two parallel workers."}),
     )
     .await
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let state = f
-                .call("session.state", json!({"session_id":session}))
-                .await
-                .unwrap();
-            let tasks = f
-                .call("team.task.list", json!({"session_id":session}))
-                .await
-                .unwrap();
-            let a_done = tasks
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|t| t["subject"] == "Deep analysis" && t["status"] == "completed");
-            if state["active_run_id"].is_null() && a_done && f.mock.count() >= pre_task_count + 3 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .unwrap();
-    let tasks_after_a = f
-        .call("team.task.list", json!({"session_id":session}))
-        .await
-        .unwrap();
-    let task_a = tasks_after_a
+    f.wait_count(4).await;
+
+    let first_lead = f.mock.request(0);
+    let names = tool_names(&first_lead["tools"]);
+    for expected in ["team_spawn", "team_message", "team_wait", "team_archive"] {
+        assert!(
+            names.iter().any(|n| n == expected),
+            "missing {expected} in {names:?}"
+        );
+    }
+    for retired in [
+        "team_member_create",
+        "team_member_list",
+        "team_member_archive",
+        "team_task_create",
+        "team_task_list",
+        "team_task_cancel",
+        "team_message_send",
+        "team_member_wait",
+        "subagent_run",
+    ] {
+        assert!(
+            !names.iter().any(|n| n == retired),
+            "retired {retired} still offered"
+        );
+    }
+    let spawn_def = first_lead["tools"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|t| t["subject"] == "Deep analysis")
-        .unwrap()
-        .clone();
-    let task_a_id = task_a["id"].as_str().unwrap().to_owned();
-    let task_b = f
-        .call(
-            "team.task.save",
-            json!({"session_id":session,"task":{
-                "subject":"Follow-up scan",
-                "assignment_mode":"auto",
-                "tools":true,
-                "blocked_by":[task_a_id],
-                "preferred_model":{"provider_id":"mock","model_id":"fast"}
-            }}),
-        )
-        .await
+        .find(|t| t["function"]["name"] == "team_spawn")
         .unwrap();
-    let task_b_id = task_b["id"].as_str().unwrap().to_owned();
+    let spawn_desc = spawn_def["function"]["description"].as_str().unwrap();
+    assert!(
+        spawn_desc.contains("up to 2 active members"),
+        "{spawn_desc}"
+    );
+    assert!(
+        spawn_desc.contains("mock/deep (thinking:low|high)"),
+        "{spawn_desc}"
+    );
+    assert!(
+        spawn_desc.contains("mock/plain (text-only)"),
+        "{spawn_desc}"
+    );
 
-    // Wait for both A and B to complete in dependency order.
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let tasks = f
-                .call("team.task.list", json!({"session_id":session}))
-                .await
-                .unwrap();
-            let b_done = tasks
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|t| t["id"] == task_b_id && t["status"] == "completed");
-            if b_done {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+    let second_lead = (1..f.mock.count())
+        .map(|i| f.mock.request(i))
+        .find(|r| r["model"] == "fast-wire")
+        .expect("lead follow-up request");
+    let deep_res = chat_tool_result(&second_lead, "spawn-deep");
+    let plain_res = chat_tool_result(&second_lead, "spawn-plain");
+    let over_res = chat_tool_result(&second_lead, "spawn-over-quota");
+    assert_eq!(deep_res["status"], "completed");
+    assert_eq!(plain_res["status"], "completed");
+    assert_eq!(over_res["status"], "failed");
+    assert_eq!(over_res["result"]["code"], "team_member_limit_reached");
+    let deep_id: Uuid = serde_json::from_value(deep_res["result"]["member_id"].clone()).unwrap();
+    let plain_id: Uuid = serde_json::from_value(plain_res["result"]["member_id"].clone()).unwrap();
+    assert_eq!(plain_res["result"]["quota"], json!({"active": 2, "max": 2}));
+
+    let deep_req = (1..f.mock.count())
+        .map(|i| f.mock.request(i))
+        .find(|r| r["model"] == "deep-wire")
+        .expect("deep child request");
+    assert_eq!(deep_req["reasoning_effort"], "high");
+    let deep_tools = tool_names(&deep_req["tools"]);
+    assert!(deep_tools.iter().any(|n| n == "file_read"));
+    assert!(deep_tools.iter().any(|n| n == "team_message"));
+
+    let plain_req = (1..f.mock.count())
+        .map(|i| f.mock.request(i))
+        .find(|r| r["model"] == "team-plain-wire")
+        .expect("plain child request");
+    assert!(plain_req["tools"].as_array().is_none_or(Vec::is_empty));
+
+    for _ in 0..200 {
+        let state = f
+            .call("session.state", json!({"session_id":session}))
+            .await
+            .unwrap();
+        if state["active_run_id"].is_null() {
+            break;
         }
-    })
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // 2) While plain-reviewer is still gated (running), lead calls:
+    //    - team_wait(timeout_ms: 0) -> instant roster snapshot showing plain running
+    //    - team_archive(plain_id) -> rejected because plain is busy
+    //    - team_wait(member_ids: [plain_id], mode: "all", timeout_ms: 4000) -> unblocked by gate!
+    f.mock.push(calls_message(vec![
+        call("peek-roster", "team_wait", json!({"timeout_ms": 0})),
+        call(
+            "archive-busy",
+            "team_archive",
+            json!({"member_id": plain_id}),
+        ),
+    ]));
+    f.mock.push(calls_message(vec![call(
+        "wait-plain",
+        "team_wait",
+        json!({"member_ids": [plain_id], "mode": "all", "timeout_ms": 4000}),
+    )]));
+    f.mock.push(text_message("plain settled"));
+    f.call(
+        "session.submit",
+        json!({"session_id":session,"operation_id":Uuid::new_v4(),"text":"Check roster and wait for plain."}),
+    )
     .await
     .unwrap();
 
-    // Verify Task A ran on deep-wire with reasoning_effort="high", and Task B ran on fast-wire.
-    let requests = f.mock.state.requests.lock().unwrap().clone();
-    let deep_req = requests
-        .iter()
-        .find(|r| r["model"] == "deep-wire")
-        .expect("Task A must run on deep-wire");
-    assert_eq!(deep_req["reasoning_effort"], "high");
-    assert!(deep_req["messages"].to_string().contains("Deep analysis"));
-    let fast_req = requests
-        .iter()
-        .find(|r| r["model"] == "fast-wire" && r["messages"].to_string().contains("Follow-up scan"))
-        .expect("Task B must run on fast-wire after Task A completes");
-    assert!(fast_req["tools"].as_array().is_some_and(|t| !t.is_empty()));
+    for _ in 0..200 {
+        let events = f
+            .call("session.events", json!({"session_id":session,"limit":200}))
+            .await
+            .unwrap();
+        if events.to_string().contains("wait-plain") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    plain_gate.add_permits(1);
 
-    // Task C prefers mock/spare (no active member has spare) -> defaults immediately to an idle worker.
-    let task_c = f
-        .call(
-            "team.task.save",
-            json!({"session_id":session,"task":{
-                "subject":"Fallback task",
-                "assignment_mode":"auto",
-                "tools":true,
-                "preferred_model":{"provider_id":"mock","model_id":"spare"}
-            }}),
-        )
-        .await
-        .unwrap();
-    let task_c_id = task_c["id"].as_str().unwrap().to_owned();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let tasks = f
-                .call("team.task.list", json!({"session_id":session}))
+    for _ in 0..300 {
+        let state = f
+            .call("session.state", json!({"session_id":session}))
+            .await
+            .unwrap();
+        if state["active_run_id"].is_null() {
+            let events = f
+                .call("session.events", json!({"session_id":session,"limit":200}))
                 .await
                 .unwrap();
-            if tasks
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|t| t["id"] == task_c_id && t["status"] == "completed")
+            if events.to_string().contains("plain settled") {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // 3) Next human turn archives idle plain-reviewer, reuses its quota + name
+    //    to respawn, and sends a follow-up team_message to deep-reader.
+    let round2_gate = f.mock.gate_plain_reply("round 2 done");
+    round2_gate.add_permits(1);
+    f.mock.push(calls_message(vec![
+        call("archive-idle", "team_archive", json!({"member_id": plain_id})),
+        call(
+            "respawn-slot",
+            "team_spawn",
+            json!({"name": "plain-reviewer", "task": "Round 2 check", "provider_id": "mock", "model_id": "plain"}),
+        ),
+        call(
+            "followup-deep",
+            "team_message",
+            json!({"member_id": deep_id, "content": "Follow-up check on note.txt"}),
+        ),
+    ]));
+    f.mock
+        .push(text_message("all team lifecycle operations verified"));
+    f.call(
+        "session.submit",
+        json!({"session_id":session,"operation_id":Uuid::new_v4(),"text":"Archive plain, respawn it, and message deep."}),
+    )
+    .await
+    .unwrap();
+
+    for _ in 0..300 {
+        let state = f
+            .call("session.state", json!({"session_id":session}))
+            .await
+            .unwrap();
+        if state["active_run_id"].is_null() {
+            let events = f
+                .call("session.events", json!({"session_id":session,"limit":200}))
+                .await
+                .unwrap();
+            if events
+                .to_string()
+                .contains("all team lifecycle operations verified")
             {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
         }
-    })
-    .await
-    .unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
-    // Wait until session is idle (completion wakes settled), then archive idle deep-reviewer
-    // via team_member_archive tool and reuse its name and quota slot!
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let state = f
-                .call("session.state", json!({"session_id":session}))
-                .await
-                .unwrap();
-            if state["active_run_id"].is_null() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .unwrap();
-    let count_before = f.mock.count();
-    f.mock.push(calls_message(vec![
-        call("arch", "team_member_archive", json!({"member_id":deep_id})),
-        call(
-            "recreate",
-            "team_member_create",
-            json!({"name":"deep-reviewer","provider_id":"mock","model_id":"fast"}),
-        ),
-    ]));
-    f.mock.push(text_message("archived and recreated"));
-    f.call(
-        "session.submit",
-        json!({"session_id":session,"operation_id":Uuid::new_v4(),"text":"replace deep reviewer"}),
-    )
-    .await
-    .unwrap();
-    f.wait_count(count_before + 2).await;
-    let followup = f.mock.request(count_before + 1);
-    assert_eq!(chat_tool_result(&followup, "arch")["status"], "completed");
-    assert_eq!(
-        chat_tool_result(&followup, "arch")["result"]["active_workers"],
-        1
-    );
-    let recreated = chat_tool_result(&followup, "recreate");
-    assert_eq!(recreated["status"], "completed");
-    assert_eq!(recreated["result"]["member"]["name"], "deep-reviewer");
-    assert_ne!(recreated["result"]["member"]["id"], deep_id);
-    assert_ne!(fast_id, deep_id);
-
-    // Exercise team_task_cancel on a dependency-blocked pending task and team_member_wait(task_id)
-    // on a completed task.
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let state = f
-                .call("session.state", json!({"session_id":session}))
-                .await
-                .unwrap();
-            if state["active_run_id"].is_null() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .unwrap();
-    let manual_blocker = f
-        .call(
-            "team.task.save",
-            json!({"session_id":session,"task":{"subject":"Hold blocker","assignment_mode":"manual"}}),
-        )
-        .await
-        .unwrap();
-    let cancel_target = f
-        .call(
-            "team.task.save",
-            json!({"session_id":session,"task":{
-                "subject":"Cancel me",
-                "assignment_mode":"auto",
-                "tools":true,
-                "blocked_by":[manual_blocker["id"]]
-            }}),
-        )
-        .await
-        .unwrap();
-    let pre_cancel = f.mock.count();
-    f.mock.push(calls_message(vec![
-        call(
-            "cancel-t",
-            "team_task_cancel",
-            json!({"task_id":cancel_target["id"]}),
-        ),
-        call(
-            "wait-b",
-            "team_member_wait",
-            json!({"task_id":task_b_id,"timeout_ms":1000}),
-        ),
-    ]));
-    f.mock.push(text_message("cancelled and waited"));
-    f.call(
-        "session.submit",
-        json!({"session_id":session,"operation_id":Uuid::new_v4(),"text":"cancel and wait"}),
-    )
-    .await
-    .unwrap();
-    f.wait_count(pre_cancel + 2).await;
-    let cancel_req = f.mock.request(pre_cancel + 1);
-    assert_eq!(
-        chat_tool_result(&cancel_req, "cancel-t")["status"],
-        "completed"
-    );
-    assert_eq!(
-        chat_tool_result(&cancel_req, "cancel-t")["result"]["task"]["status"],
-        "cancelled"
-    );
-    let wait_b = chat_tool_result(&cancel_req, "wait-b");
-    assert_eq!(wait_b["status"], "completed");
-    assert_eq!(wait_b["result"]["status"], "completed");
-    assert_eq!(wait_b["result"]["task_id"], task_b_id);
-}
-
-#[tokio::test]
-async fn team_affinity_waits_for_busy_matching_model_without_starving_other_worker() {
-    let f = multi_model_team_fixture(4).await;
-    f.start_team().await;
-    let session = f.session().await;
-    let deep_member = f.member(session, "deep-worker", "deep", "deep").await;
-    let fast_member = f.member(session, "fast-worker", "fast", "fast").await;
-
-    // Gate Task 1 so deep-worker stays busy.
-    let gate = f.mock.push_gated(text_message("task 1 finished"));
-    f.mock.push(text_message("task 3 finished on fast"));
-    f.mock.push(text_message("task 2 finished on deep"));
-
-    let t1 = f
-        .call(
-            "team.task.save",
-            json!({"session_id":session,"task":{
-                "subject":"Deep job 1",
-                "assignment_mode":"auto",
-                "tools":true,
-                "priority":10,
-                "preferred_model":{"provider_id":"mock","model_id":"deep"}
-            }}),
-        )
-        .await
-        .unwrap();
-    f.wait_count(1).await;
-    assert_eq!(f.mock.request(0)["model"], "deep-wire");
-
-    // Enqueue high-priority Task 2 (prefers deep) and lower-priority Task 3 (general).
-    // Task 2 MUST wait for busy deep-worker; Task 3 MUST run immediately on idle fast-worker.
-    let t2 = f
-        .call(
-            "team.task.save",
-            json!({"session_id":session,"task":{
-                "subject":"Deep job 2",
-                "assignment_mode":"auto",
-                "tools":true,
-                "priority":20,
-                "preferred_model":{"provider_id":"mock","model_id":"deep"}
-            }}),
-        )
-        .await
-        .unwrap();
-    let t3 = f
-        .call(
-            "team.task.save",
-            json!({"session_id":session,"task":{
-                "subject":"General job 3",
-                "assignment_mode":"auto",
-                "tools":true,
-                "priority":1
-            }}),
-        )
-        .await
-        .unwrap();
-
-    // Task 3 must dispatch to fast-worker even while Task 2 is pending!
-    f.wait_count(2).await;
-    let req1 = f.mock.request(1);
-    assert_eq!(req1["model"], "fast-wire");
-    assert!(req1["messages"].to_string().contains("General job 3"));
-    let tasks_mid = f
-        .call("team.task.list", json!({"session_id":session}))
-        .await
-        .unwrap();
-    let t2_mid = tasks_mid
-        .as_array()
-        .unwrap()
+    let reqs: Vec<Value> = (0..f.mock.count()).map(|i| f.mock.request(i)).collect();
+    let after_peek = reqs
         .iter()
-        .find(|t| t["id"] == t2["id"])
+        .find(|r| {
+            r["model"] == "fast-wire"
+                && r.to_string().contains("peek-roster")
+                && r.to_string().contains("archive-busy")
+        })
         .unwrap();
+    let peek = chat_tool_result(after_peek, "peek-roster");
+    assert_eq!(peek["status"], "completed");
+    assert_eq!(peek["result"]["status"], "running");
+    assert_eq!(peek["result"]["quota"], json!({"active": 2, "max": 2}));
+    let busy_arch = chat_tool_result(after_peek, "archive-busy");
+    assert_eq!(busy_arch["status"], "failed");
+    assert_eq!(busy_arch["result"]["code"], "team_member_busy");
+
+    let after_wait = reqs
+        .iter()
+        .find(|r| {
+            r["model"] == "fast-wire"
+                && r.to_string().contains("wait-plain")
+                && r.to_string().contains("plain child summary")
+        })
+        .unwrap();
+    let waited = chat_tool_result(after_wait, "wait-plain");
+    assert_eq!(waited["status"], "completed");
+    assert_eq!(waited["result"]["status"], "settled");
     assert_eq!(
-        t2_mid["status"], "pending",
-        "Task 2 must wait for busy deep-worker"
+        waited["result"]["members"][0]["untrusted_text"],
+        "plain child summary"
     );
 
-    // Release Task 1 -> deep-worker becomes idle and immediately picks up Task 2.
-    gate.add_permits(1);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let tasks = f
-                .call("team.task.list", json!({"session_id":session}))
-                .await
-                .unwrap();
-            let all_done = [
-                t1["id"].as_str().unwrap(),
-                t2["id"].as_str().unwrap(),
-                t3["id"].as_str().unwrap(),
-            ]
-            .iter()
-            .all(|id| {
-                tasks
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|t| t["id"] == *id && t["status"] == "completed")
-            });
-            if all_done {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .unwrap();
-    let deep_reqs: Vec<_> = f
-        .mock
-        .state
-        .requests
-        .lock()
-        .unwrap()
+    let after_archive = reqs
         .iter()
-        .filter(|r| r["model"] == "deep-wire")
-        .cloned()
-        .collect();
-    assert!(
-        deep_reqs
-            .iter()
-            .any(|r| r["messages"].to_string().contains("Deep job 2")),
-        "Task 2 must execute on deep-wire once deep-worker is idle"
-    );
-    assert_ne!(deep_member, fast_member);
+        .find(|r| {
+            r["model"] == "fast-wire"
+                && r.to_string().contains("archive-idle")
+                && r.to_string().contains("respawn-slot")
+        })
+        .unwrap();
+    let arch_ok = chat_tool_result(after_archive, "archive-idle");
+    assert_eq!(arch_ok["status"], "completed");
+    assert_eq!(arch_ok["result"]["status"], "archived");
+    assert_eq!(arch_ok["result"]["quota"], json!({"active": 1, "max": 2}));
+    let respawn = chat_tool_result(after_archive, "respawn-slot");
+    assert_eq!(respawn["status"], "completed");
+    assert_ne!(respawn["result"]["member_id"], json!(plain_id));
+    assert_ne!(respawn["result"]["member_id"], json!(deep_id));
+    assert_eq!(respawn["result"]["quota"], json!({"active": 2, "max": 2}));
+    let msg_ok = chat_tool_result(after_archive, "followup-deep");
+    assert_eq!(msg_ok["status"], "completed");
+    assert_eq!(msg_ok["result"]["status"], "queued");
 }

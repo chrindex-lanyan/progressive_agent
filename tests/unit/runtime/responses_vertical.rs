@@ -1341,14 +1341,8 @@ async fn team_mode_dynamic_responses_notices_match_tools_and_replay_after_reopen
         .filter(|event| event.kind == crate::team::MODE_EVENT)
         .collect();
     assert_eq!(notices.len(), 2);
-    assert_eq!(
-        notices[0].payload["added_tools"],
-        json!(["team.member.create"])
-    );
-    assert_eq!(
-        notices[1].payload["removed_tools"],
-        json!(["team.member.create"])
-    );
+    assert_eq!(notices[0].payload["added_tools"], json!(["team.spawn"]));
+    assert_eq!(notices[1].payload["removed_tools"], json!(["team.spawn"]));
     assert!(
         notices
             .iter()
@@ -1366,25 +1360,21 @@ async fn team_mode_dynamic_responses_notices_match_tools_and_replay_after_reopen
                     .as_array()
                     .unwrap()
                     .iter()
-                    .any(|tool| tool["name"] == "team_member_create")
+                    .any(|tool| tool["name"] == "team_spawn")
         })
         .unwrap();
     assert_eq!(added["tools"].as_array().unwrap().len(), 1);
     assert!(
         requests[1]["input"]
             .to_string()
-            .contains("Main tools added: team.member.create")
+            .contains("Main tools added: team.spawn")
     );
     let eligible = requests[2]["tool_choice"]["tools"].as_array().unwrap();
-    assert!(
-        !eligible
-            .iter()
-            .any(|tool| tool["name"] == "team_member_create")
-    );
+    assert!(!eligible.iter().any(|tool| tool["name"] == "team_spawn"));
     assert!(
         requests[2]["input"]
             .to_string()
-            .contains("Main tools removed: team.member.create")
+            .contains("Main tools removed: team.spawn")
     );
     let old_input = requests[1]["input"].as_array().unwrap();
     assert_eq!(
@@ -1499,7 +1489,7 @@ async fn team_mode_dynamic_keeps_legacy_help_across_toolless_anchor() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|name| name == "team_member_create")
+            .any(|name| name == "team_spawn")
     );
     assert!(
         !help["parameters"]["properties"]["names"]["items"]["enum"]
@@ -1512,7 +1502,7 @@ async fn team_mode_dynamic_keeps_legacy_help_across_toolless_anchor() {
     assert!(
         !restored
             .iter()
-            .any(|tool| tool["name"] == "team_member_create" || tool["name"] == "team_task_create")
+            .any(|tool| tool["name"] == "team_spawn" || tool["name"] == "team_archive")
     );
     assert!(!restored.iter().any(|tool| tool["name"] == "subagent_run"));
     for name in ["blackboard_get", "blackboard_put"] {
@@ -1585,8 +1575,8 @@ async fn live_team_disable_revokes_frozen_creation_without_rewriting_dynamic_pre
         vec![
             continuation_named_tool_reply(
                 "live_team",
-                "team_member_create",
-                json!({"name":"too-late"}),
+                "team_spawn",
+                json!({"name":"too-late","task":"never runs"}),
             ),
             continuation_reply("after_disable", false, "AFTER_DISABLE"),
         ],
@@ -1645,12 +1635,12 @@ async fn live_team_disable_revokes_frozen_creation_without_rewriting_dynamic_pre
         snapshots[1].payload["run_id"]
     );
     assert_eq!(
-        snapshots[0].payload["tool_name_mapping"]["team_member_create"],
-        "team.member.create"
+        snapshots[0].payload["tool_name_mapping"]["team_spawn"],
+        "team.spawn"
     );
     assert!(
         snapshots[1].payload["tool_name_mapping"]
-            .get("team_member_create")
+            .get("team_spawn")
             .is_none()
     );
     let result = events
@@ -1670,7 +1660,7 @@ async fn live_team_disable_revokes_frozen_creation_without_rewriting_dynamic_pre
             .as_array()
             .unwrap()
             .iter()
-            .any(|tool| tool["name"] == "team_member_create")
+            .any(|tool| tool["name"] == "team_spawn")
     );
     assert!(requests[1]["input"].as_array().unwrap().iter().any(|item| {
         item["type"] == "function_call_output"
@@ -1683,7 +1673,7 @@ async fn live_team_disable_revokes_frozen_creation_without_rewriting_dynamic_pre
     assert!(
         !requests[1]["input"]
             .to_string()
-            .contains("Main tools removed: team.member.create")
+            .contains("Main tools removed: team.spawn")
     );
     let members = f
         .runtime

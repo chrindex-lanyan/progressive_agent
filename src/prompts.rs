@@ -170,6 +170,9 @@ pub(crate) fn compose_system_with_command_example(
             "blackboard_put" if desc.contains("survive context compaction") => {
                 "In long tasks, record verified paths, constraints, and decisions with blackboard_put so they survive compaction; check blackboard_get when resuming.".into()
             }
+            "team_spawn" => {
+                "Team mode is enabled: spawn parallel read-only child agents with team_spawn (give each a name and task; optionally pick provider_id+model_id and thinking_level), send follow-ups with team_message, check or wait for results with team_wait (timeout_ms=0 inspects roster immediately), and archive idle members with team_archive when done.".into()
+            }
             "team_member_create" if desc.contains("thinking_level") => {
                 "Team mode is enabled: inspect members and available models/thinking levels with team_member_list; create read-only child agents with team_member_create (optionally specifying provider_id, model_id, and thinking_level); enqueue work with team_task_create (supports blocked_by dependencies and preferred_model/preferred_member_id affinity with automatic harness dispatch); exchange bidirectional messages at safe boundaries via team_message_send; wait with team_member_wait (task_id, message_id, or run_id) or rely on completion notices; archive idle members with team_member_archive when finished.".into()
             }

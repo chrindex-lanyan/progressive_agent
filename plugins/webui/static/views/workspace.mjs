@@ -179,11 +179,11 @@ export function createThinkingControls(state,{rpc,render,onError,refresh}){
 const PERMISSION_MODES=new Set(['read-only','workspace-write','danger-full-access']);
 const DANGEROUS_PERMISSION='danger-full-access';
 const PERMISSION_CONFIRM='将当前会话切换为「完全权限（本地）」？\n\n本地工具不再受工作区隔离限制，可能读取或修改工作区外的文件。远端和附加根授权不会扩大。';
-const PERMISSION_BLOCK_TEXT={
-  unsupported:'当前连接未声明会话权限切换能力。',loading:'正在读取会话状态。',
-  workspace:'当前工作区不可写，无法切换权限。',inactive:'只有活跃会话才能切换权限。',
-  running:'会话运行或等待审批期间不能切换权限。',needs_review:'先处理未确认的工具结果，再切换权限。',
-  busy:'请等待当前操作结束。',
+const PERMISSION_BLOCK_TITLE={
+  unsupported:'当前连接不支持切换权限',loading:'正在读取会话状态',
+  workspace:'当前工作区不可写',inactive:'仅活跃会话可切换权限',
+  running:'运行或等待审批期间不可切换权限',needs_review:'需先确认待核对结果',
+  busy:'请等待当前操作结束',
 };
 function permissionView(configuration){
   const {permission_mode:mode,revision}=configuration??{};
@@ -234,12 +234,14 @@ export function createPermissionControls(state,{rpc,render,refresh,onError,confi
     select.value=value;select.dataset.mode=value;
     select.disabled=!!block||waiting||checking||!!pending?.writing||!Number.isSafeInteger(known?.revision+1);
     warning.hidden=value!==DANGEROUS_PERMISSION;
-    const blockedNote=PERMISSION_BLOCK_TEXT[block];
-    note.textContent=checking?'正在等待更新后的权限状态；暂不能发送、重试附件或恢复运行。'
-      :pending?.writing?'正在切换权限；确认前不能发送、重试附件或恢复运行。'
-      :pending?'上次权限更新待确认；暂不能发送、重试附件或恢复运行。'+
-        (blockedNote??(select.disabled?'正在等待当前会话配置。':'可重新选择所需模式（也可选回原模式），不会自动重试。'))
-      :blockedNote??(!observed?'当前权限模式未确认，无法切换。':select.disabled?'无法使用当前配置修订切换权限。':'');
+    const blockedTitle=PERMISSION_BLOCK_TITLE[block]??(!observed?'当前权限模式未确认':select.disabled?'当前不可切换权限':'');
+    select.title=select.disabled?blockedTitle:'';
+    note.textContent=checking?'核对权限中…'
+      :pending?.writing?'切换中…'
+      :pending?'上次权限更新待确认，请重新选择'
+      :block==='needs_review'?'需先确认待核对结果'
+      :'';
+    note.hidden=!note.textContent;
   }
   async function change(){
     const mode=select.value,before=selection;

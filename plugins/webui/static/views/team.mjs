@@ -558,11 +558,10 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     node.checked = known && data.enabled;
     node.indeterminate = modeSupported() && !known;
     node.disabled = !known || !!busy || !!block;
-    const note = block === 'legacy_active' ? '运行期间不能切换团队模式，请等待本次运行结束。'
-      : block === 'loading' ? '正在读取会话状态。'
-      : block === 'inactive' || block === 'workspace' ? '当前会话或工作区不可写。'
-      : block === 'busy' ? '会话尚不可切换团队模式，请等待操作完成或检查服务状态。'
-      : !block && state.data?.active_run_id ? '从下一个推理步骤更新团队工具，已冻结的请求不变。' : '';
+    const note = block === 'legacy_active' ? '运行期间不可切换'
+      : block === 'inactive' || block === 'workspace' ? '当前不可写'
+      : block === 'busy' ? '请稍候'
+      : '';
     setText('settings-team-mode-note', note);
     setHidden('settings-team-mode-note', !modeSupported() || !note);
   }
@@ -594,9 +593,8 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     busy = null;
     const read = await load({preserveStatus:true});
     if (!currentAction(action)) return;
-    const savedMessage = '团队模式已保存。'
-      + (live ? '从下一个推理步骤更新团队工具，已冻结的请求不变。' : '关闭不会停止已有成员。')
-      + (noticeQueued ? '工具变化已记录，将随下一次新建的主模型请求发送。' : '');
+    const savedMessage = (enabled ? '已启用团队' : '已关闭团队')
+      + (noticeQueued ? '（下轮生效）' : '');
     setStatus(failure ? '设置团队模式失败：' + failure
       : savedMessage + (read ? '' : '团队快照刷新失败。'), failure || !read ? 'is-error' : 'is-ok');
     finishAction(action);
@@ -629,7 +627,8 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     renderedReadOnly = readOnly();
     renderMetrics();
     const id = state.session?.id ?? null;
-    setText('settings-team-session', id ? id + (renderedReadOnly ? ' · 只读' : '') : '—');
+    setText('settings-team-session', renderedReadOnly ? '只读' : '');
+    setHidden('settings-team-session', !renderedReadOnly);
     renderMode(); renderMembers(); renderMessages(); renderTasks(); renderActivity(); renderBoard();
     renderCapabilities();
     const historyPages = $('settings-team-board-history-pages');
@@ -683,8 +682,8 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
       ? '，tool=' + clipped(text(payload.tool_name, '无'), 80) + '，run=' + shortId(payload.run_id)
         + '，step=' + (Number.isSafeInteger(payload.step_index) ? payload.step_index : '不可得')
       : '';
-    activityEventNote = '最近收到 team.activity（kind=' + text(payload.kind) + '，status=' + text(payload.status, '无')
-      + toolDetail + '）；仅作失效通知，已请求只读刷新；不把事件内容当业务真源。';
+    activityEventNote = '活动更新（kind=' + text(payload.kind) + '，status=' + text(payload.status, '—')
+      + toolDetail + '）';
     if (busy) activityReloadPending = true;
     else if (active) scheduleActivityReload();
     renderMetrics(); renderActivity();
@@ -756,13 +755,11 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
       messages = list; messagesError = listError;
       renderMessages();
       if (!preserveStatus || listError) {
-        setStatus(listError
-          ? '团队已读取；团队消息列表读取失败：' + listError + '；不会自动重试，其他面板仍可用。'
-          : '已读取团队；团队任务与黑板为持久状态。', listError ? 'is-error' : 'is-ok');
+        setStatus(listError ? '团队消息列表读取失败：' + listError : '', listError ? 'is-error' : '');
       }
       return true;
     } catch (error) {
-      if (current(request, id)) setStatus(humanizeError(error).slice(0, 700) + '；没有自动重试。', 'is-error');
+      if (current(request, id)) setStatus(humanizeError(error).slice(0, 700), 'is-error');
       return false;
     } finally {
       if (current(request, id)) {

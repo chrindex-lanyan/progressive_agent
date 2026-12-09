@@ -90,9 +90,9 @@ test('plugin status renders read-only snapshots and never synthesizes lifecycle 
   assert.equal(pluginStatusSupported(f.state), true);
   const view = createPluginStatusView(f.state, {rpc:f.rpc, onStatus:(_text, _kind) => {}});
   assert.equal(await view.load(), true);
-  assert.match(f.node('settings-plugin-status-summary').textContent, /只读快照：是/);
+  assert.match(f.node('settings-plugin-status-summary').textContent, /运行中 · 容量/);
   assert.match(f.node('settings-plugin-list').textContent, /Demo/);
-  assert.match(f.node('settings-plugin-list').textContent, /已由 Core 脱敏/);
+  assert.match(f.node('settings-plugin-list').textContent, /\[redacted\]/);
   assert.equal(f.node('settings-plugin-status-refresh').disabled, false);
   assert.equal(f.calls.filter(call => call.method === 'plugin.status').length, 1);
 });
@@ -127,11 +127,11 @@ test('plugin failed state is terminal, shows restart_attempt and no old endpoint
   });
   const view = createPluginStatusView(f.state, {rpc:f.rpc, onStatus:(_text, _kind) => {}});
   assert.equal(await view.load(), true);
-  assert.match(f.node('settings-plugin-status-summary').textContent, /状态：失败/);
+  assert.match(f.node('settings-plugin-status-summary').textContent, /^失败/);
   assert.equal(view.response().state, 'failed');
   const details = descendants(f.node('settings-plugin-list')).find(node => node.tagName === 'DETAILS');
   assert.match(details.textContent, /state=failed/);
-  assert.match(f.node('settings-plugin-status-summary').textContent, /重启次数：3/);
+  assert.match(f.node('settings-plugin-status-summary').textContent, /重启 3 次/);
   assert.match(f.node('settings-plugin-list').textContent, /重启次数已耗尽/);
   assert.equal(descendants(f.node('settings-plugin-list')).some(node => node.className.includes('settings-plugin-item')), false);
   assert.doesNotMatch(f.node('settings-plugin-list').textContent, /接入地址：/);
@@ -4097,7 +4097,7 @@ test('accepted restart keeps the old snapshot and blocks refresh/restart until c
   const button = f.node('settings-plugin-status-restart');
   assert.equal(button.hidden, false);
   assert.equal(button.disabled, false);
-  assert.match(f.node('settings-plugin-status-restart-hint').textContent, /只重启当前托管/);
+  assert.match(f.node('settings-plugin-status-restart-hint').textContent, /断开当前连接/);
   button.onclick();
   for (let i = 0; i < 80 && !f.calls.some(call => call.method === 'plugin.restart'); i++) {
     await new Promise(resolve => setTimeout(resolve, 0));
@@ -4117,7 +4117,7 @@ test('accepted restart keeps the old snapshot and blocks refresh/restart until c
   assert.match(confirmText, /回收旧客户端/);
   assert.match(confirmText, /Core 已接纳的工作不会取消/);
   assert.equal(button.disabled, true);
-  assert.match(f.node('settings-plugin-status-summary').textContent, /状态：运行中/);
+  assert.match(f.node('settings-plugin-status-summary').textContent, /^运行中/);
   assert.match(f.node('settings-plugin-status-summary').textContent, /旧快照/);
   assert.match(f.node('settings-plugin-list').textContent, /Demo/);
   view.render(); view.render();
@@ -4164,11 +4164,11 @@ test('old Core without plugin.restart hides restart and never infers it from rea
   const view = createPluginStatusView(f.state, {rpc:f.rpc, onStatus:(value, kind) => events.push({value, kind})});
   assert.equal(pluginRestartSupported(f.state), false);
   assert.equal(await view.load(), true);
-  assert.match(f.node('settings-plugin-status-summary').textContent, /只读快照：是/);
+  assert.match(f.node('settings-plugin-status-summary').textContent, /运行中 · 容量/);
   const button = f.node('settings-plugin-status-restart');
   assert.equal(button.hidden, true);
   assert.equal(button.disabled, true);
-  assert.match(f.node('settings-plugin-status-restart-hint').textContent, /未提供状态读取和重启能力/);
+  assert.equal(f.node('settings-plugin-status-restart-hint').textContent, '');
   button.onclick();
   await pluginIdle(view);
   assert.equal(f.calls.filter(call => call.method === 'plugin.restart').length, 0);
@@ -4188,7 +4188,7 @@ test('partial restart support is explicitly unavailable until the latest status 
   const button = f.node('settings-plugin-status-restart');
   assert.equal(button.hidden, false, 'both capabilities make the entry visible');
   assert.equal(button.disabled, true, 'but no latest snapshot yet');
-  assert.match(f.node('settings-plugin-status-restart-hint').textContent, /尚未读取最新插件状态/);
+  assert.match(f.node('settings-plugin-status-restart-hint').textContent, /请先刷新状态/);
   button.onclick();
   await pluginIdle(view);
   assert.equal(await view.load(), true);
@@ -4308,7 +4308,7 @@ test('restart error preserves the snapshot, shows the real error and permits an 
   assert.equal(restartCalls, 2);
   assert.equal(view.isAccepted(), true);
   assert.equal(statusCalls, 1);
-  assert.match(f.node('settings-plugin-status-summary').textContent, /状态：启动中/);
+  assert.match(f.node('settings-plugin-status-summary').textContent, /^启动中/);
   assert.equal(f.node('settings-plugin-status-restart-note').hidden, false);
   assert.deepEqual(f.calls.filter(call => call.method === 'plugin.restart').map(call => call.params),
     [{confirm:true},{confirm:true}]);

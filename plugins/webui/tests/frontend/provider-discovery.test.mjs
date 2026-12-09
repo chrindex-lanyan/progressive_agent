@@ -236,7 +236,7 @@ test('exact saved target reuses the saved credential and sends provider_id only'
   assert.deepEqual(seen, {provider_id: 'legacy'});
   assert.equal(discoverCalls(f).length, 1);
   assert.equal(boxes(f).length, 1);
-  assert.match(ui.status.textContent, /发现 1 个模型候选/);
+  assert.match(ui.status.textContent, /发现 1 个候选模型/);
   assert.equal(ui.add.disabled, true);
   select(boxes(f)[0]);
   assert.equal(ui.add.disabled, false);
@@ -646,7 +646,7 @@ test('empty results and truncated pages are rendered explicitly and add stays ga
   await f.view.startDiscovery();
   const ui = discoveryNodes(f);
   assert.equal(ui.empty.hidden, false);
-  assert.match(ui.empty.textContent, /没有返回可加入的模型候选/);
+  assert.equal(ui.empty.textContent, '[空]');
   assert.equal(ui.add.disabled, true);
   assert.equal(ui.list.childNodes.length, 0);
   f.view.cancelDiscovery();
@@ -785,7 +785,7 @@ test('static HTML and CSS expose the explicit discovery surface without inline s
     'settings-discovery-status']) {
     assert.match(html, new RegExp('id="' + id + '"'), 'missing ' + id);
   }
-  for (const text of ['一次性 API 密钥', '不会保存', '管理 GET', '加入草稿', '不会自动保存']) {
+  for (const text of ['一次性 API 密钥', '不保存', '/models', '加入草稿', '不会自动保存']) {
     assert.ok(html.includes(text), 'missing discovery copy ' + text);
   }
   for (const id of ['settings-discovery-dialog', 'settings-discovery-key', 'settings-discovery-start',

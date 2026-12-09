@@ -15,9 +15,9 @@ test('adapter support renders bounded literal rows without deriving model capabi
   const value=matrix(),before=JSON.stringify(value);
   const node=renderAdapterCapabilities(doc,value,'anthropic_messages');
   assert.ok(node.textContent.includes('显式自适应或手动预算'));
-  assert.ok(node.textContent.includes('图片输入尚未接通，请求会被拒绝'));
+  assert.ok(node.textContent.includes('图片输入未支持'));
   assert.ok(node.textContent.includes('强制 JSON Schema 回复未启用；普通对话和函数工具不需要此能力'));
-  assert.ok(node.textContent.includes('实际使用还取决于模型声明和所选端点的支持'));
+  assert.ok(node.textContent.includes('实际能力以模型与端点为准'));
   assert.equal(descendants(node).filter(node=>node.tagName==='TR').length,12);
   assert.equal(descendants(node).filter(node=>['INPUT','SELECT','BUTTON'].includes(node.tagName)).length,0);
   assert.equal(JSON.stringify(value),before);

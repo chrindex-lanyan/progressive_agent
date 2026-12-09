@@ -366,7 +366,7 @@ test('runtime is read-only by default but still reads settings and session skill
   toggle.onclick();
   assert.equal(unlockedAlias.readOnly, true);
   assert.equal(node('settings-save').disabled, true);
-  assert.match(node('settings-runtime-edit-status').textContent, /未保存的草稿/);
+  assert.match(node('settings-runtime-edit-status').textContent, /含未保存草稿/);
 });
 
 test('known rejected Harness and ingress files retain their recovery save', async t => {
@@ -468,10 +468,10 @@ test('tab switch clears shared status but keeps the real dirty draft', async t =
   assert.doesNotMatch(f.node('settings-status').textContent, /已读取服务商/);
   f.node('settings-prompt-global-mode').value = 'empty';
   f.node('settings-prompt-global-mode').onchange();
-  assert.match(f.node('settings-dirty').textContent, /未保存的 Harness/);
+  assert.match(f.node('settings-dirty').textContent, /有未保存修改/);
   await f.view.selectTab('system');
   assert.doesNotMatch(f.node('settings-status').textContent, /已读取服务商/);
-  assert.match(f.node('settings-dirty').textContent, /未保存的 Harness/);
+  assert.match(f.node('settings-dirty').textContent, /有未保存修改/);
 });
 
 test('dirty line tracks the active tab and clear resets both drafts', async t => {
@@ -479,10 +479,10 @@ test('dirty line tracks the active tab and clear resets both drafts', async t =>
   f.view.open();
   await settle();
   await f.view.selectTab('prompts');
-  assert.match(f.node('settings-dirty').textContent, /Harness 设置与最近/);
+  assert.match(f.node('settings-dirty').textContent, /已同步/);
   f.node('settings-prompt-global-mode').value = 'empty';
   f.node('settings-prompt-global-mode').onchange();
-  assert.match(f.node('settings-dirty').textContent, /未保存的 Harness/);
+  assert.match(f.node('settings-dirty').textContent, /有未保存修改/);
   f.view.clear();
   assert.equal(f.node('settings-dirty').textContent, '');
   assert.equal(f.view.harnessDraft(), null);

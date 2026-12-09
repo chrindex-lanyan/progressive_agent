@@ -553,8 +553,8 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       runtimeToggle.textContent = runtimeUnlocked ? '锁定编辑' : '解锁编辑';
     }
     const hint = runtimeUnlocked ? '运行参数已解锁。离开此页后会自动锁定。'
-      : runtimeDirty ? '运行参数已锁定。当前显示未保存的草稿，解锁后可继续编辑或保存。'
-      : '运行参数已锁定，可查看。解锁后才能修改、保存或恢复配置。';
+      : runtimeDirty ? '已锁定（含未保存草稿）'
+      : '已锁定（解锁后可编辑）';
     const note = $('settings-runtime-edit-status');
     if (note && note.textContent !== hint) note.textContent = hint;
   }
@@ -690,7 +690,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     const host = $('settings-tools-executors'); if (!host || !draft) return;
     host.replaceChildren();
     if (!draft.tools.executors.length) {
-      host.append(el(doc, 'p', 'empty', '尚未配置执行器；工具仍可使用内置能力。'));
+      host.append(el(doc, 'p', 'empty', '[空]'));
       return;
     }
     for (const executor of draft.tools.executors) {
@@ -823,7 +823,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     skillExtraControls.length = 0;
     if (!note) return;
     if (!draft) {
-      note.textContent = '尚未读取 Harness 设置。';
+      note.textContent = '—';
       return;
     }
     if (!skills?.schema) {
@@ -842,7 +842,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     const host = $('settings-skills-extra-list');
     if (host) {
       host.replaceChildren();
-      if (!skills.extra.length) host.append(el(doc, 'p', 'empty', '尚未配置 附加技能目录。'));
+      if (!skills.extra.length) host.append(el(doc, 'p', 'empty', '[空]'));
       else for (const row of skills.extra) skillExtraRow(host, row);
     }
     const disabled = $('settings-skills-disabled');
@@ -1005,7 +1005,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     const ctx = context(state), connection = state.connectionEpoch, workspace = state.workspaceId;
     const here = () => currentSession(state, ctx) && state.connectionEpoch === connection && state.workspaceId === workspace;
     skillsScope = catalogRead = here;
-    renderLoadedSkills(); if (!quiet) setSkillStatus('正在读取技能快照… 不会自动重试。');
+    renderLoadedSkills(); if (!quiet) setSkillStatus('加载中…');
     try {
       const result = await rpc.call(SKILLS_CATALOG, {session_id: session});
       if (catalogRead !== here || !here() || !skillsSupported(SKILLS_CATALOG)) return;
@@ -1190,7 +1190,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
   }
   async function load() {
     if (!harnessSupported(state) || busy) return;
-    busy = 'load'; notify(); setStatus('正在读取 Harness 设置… 不会自动重试');
+    busy = 'load'; notify(); setStatus('加载中…');
     const request = ++requestSequence;
     try {
       const result = await callGlobalOrScoped('harness.settings.get', {});
@@ -1559,7 +1559,7 @@ export function createIngressView(state, {rpc, onError = fallbackOnError,
       const transportNote = mode ? ' Core 与插件通信：' + mode + '（仅由启动 TOML 决定）。' : '';
       sourceNode.textContent = loaded
         ? '当前编辑来源：' + sourceLabel(response.source) + ' · 版本 ' + (response.revision ?? '不可得') + '；重启后生效。' + transportNote
-        : '尚未读取插件设置。';
+        : '—';
     }
     if (!draft) {
       for (const id of Object.values(fieldIds)) setValue(id, '');

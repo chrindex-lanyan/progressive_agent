@@ -2373,7 +2373,7 @@ test('provider save and reset report the committed read-back wait before the aut
     assert.doesNotMatch(f.node('settings-status').textContent, /已提交/);
     post.resolve({catalog: clone(sanitized), revision: 'rev:receipt'});
     await settle();
-    assert.match(f.node('settings-status').textContent, /已提交，正在重新读取目录/);
+    assert.match(f.node('settings-status').textContent, /已提交，正在刷新目录/);
     assert.equal(f.node('settings-status').className, 'status is-ok');
     assert.equal(input.value, '', 'the one-time key is cleared on the receipt, before the read-back');
     assertNoPendingClaim(f, 'the pending write claim is dropped for the read-back phase');
@@ -2416,7 +2416,7 @@ test('provider read-back failures keep the committed state distinct and locked f
       const pending = f.view[action]();
       post.resolve({catalog: clone(sanitized), revision: 'rev:receipt'});
       await settle();
-      assert.match(f.node('settings-status').textContent, /已提交，正在重新读取目录/);
+      assert.match(f.node('settings-status').textContent, /已提交，正在刷新目录/);
       assertNoPendingClaim(f, 'reading back never keeps the pending claim');
       const result = outcome();
       if (result.reject) readBack.reject(result.reject); else readBack.resolve(result.value);
@@ -2498,7 +2498,7 @@ test('a late read-back GET after a generation switch neither succeeds nor unlock
     const pending = f.view[action]();
     post.resolve({catalog: clone(sanitized), revision: 'rev:receipt'});
     await settle();
-    assert.match(f.node('settings-status').textContent, /已提交，正在重新读取目录/);
+    assert.match(f.node('settings-status').textContent, /已提交，正在刷新目录/);
     f.state.connectionEpoch += 1;
     const late = clone(editable);
     late.providers.legacy.name = 'Stale read-back must not appear';

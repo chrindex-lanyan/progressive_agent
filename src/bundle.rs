@@ -1509,8 +1509,14 @@ fn dependencies(
                         "skills_asset",
                         "skills_sha256",
                         "skills",
+                        "continuation_reset",
                     ],
                 )?;
+                if let Some(reset) = p.get("continuation_reset")
+                    && reset != &json!(true)
+                {
+                    return Err(bad("invalid continuation_reset marker"));
+                }
                 let checkpoint =
                     crate::projection::context_checkpoint(read, &history[..index], event)?;
                 // The anchor stands for prior L2 text only where its declaring snapshot

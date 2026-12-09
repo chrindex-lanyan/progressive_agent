@@ -1485,8 +1485,18 @@ fn project_snapshot_inner(
             RootImageProjection::default()
         }
     };
-    let body = chat::build_request_with_root_images(&config, &messages, &tools, &images)
-        .map_err(|_| problem("frozen request projection failed"))?;
+    let continuation_reset = p.get("continuation_reset") == Some(&json!(true));
+    if continuation_reset {
+        crate::providers::continuation::strip_carriers(&mut messages, &config);
+    }
+    let body = chat::build_request_with_root_images_and_reset(
+        &config,
+        &messages,
+        &tools,
+        &images,
+        continuation_reset,
+    )
+    .map_err(|_| problem("frozen request projection failed"))?;
     check_root_image_snapshot(snapshot, &images, &body)?;
     if let Some(plan) = plan {
         let bytes = encode(&body)?;

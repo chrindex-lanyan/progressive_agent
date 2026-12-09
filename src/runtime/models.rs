@@ -758,11 +758,6 @@ impl RuntimeService {
                     .filter(|event| live_history(event))
                 {
                     let message = message_from(store, event)?;
-                    if target.config.profile != chat::Profile::DeepSeek
-                        && message.get("reasoning_content").is_some_and(|value| !value.is_null())
-                    {
-                        return Err(problem("target profile cannot preserve reasoning history; create a new session"));
-                    }
                     if message["role"] != "tool" {
                         current_tool_tail = running.is_some_and(|run| {
                             event.kind == "model.response" && event.payload["run_id"] == json!(run)
@@ -775,11 +770,6 @@ impl RuntimeService {
                     if current_tool_tail {
                         complete_trailing_tool_group_for_validation(&mut messages);
                     }
-                    // After a completed assistant reply (idle or during a live
-                    // step before the next user message is committed), probe
-                    // with a synthetic user turn boundary so legal Responses
-                    // effort updates and Anthropic effort/thinking changes are
-                    // not falsely rejected for lacking the next user message.
                     if messages.last().is_some_and(|message| {
                         message["role"] == "assistant"
                             && message.get("tool_calls").is_none_or(Value::is_null)
@@ -787,10 +777,28 @@ impl RuntimeService {
                         messages.push(json!({"role":"user","content":"probe"}));
                     }
                     let images = super::root_image_tools::load_projection(&image_authority, store, session, &history, &image_ids)?;
-                    chat::build_request_with_root_images(&target.config, &messages, &schemas, &images).map_err(|error| {
-                        problem("existing history is unsupported by this model or thinking configuration; create a new session")
-                            .with_data(json!({"code":error.code()}))
-                    })?;
+                    if let Err(error) = chat::build_request_with_root_images(&target.config, &messages, &schemas, &images) {
+                        if crate::providers::continuation::is_resettable_error(&error) {
+                            let mut stripped = messages.clone();
+                            crate::providers::continuation::strip_carriers(&mut stripped, &target.config);
+                            chat::build_request_with_root_images_and_reset(
+                                &target.config,
+                                &stripped,
+                                &schemas,
+                                &images,
+                                true,
+                            )
+                            .map_err(|fallback_error| {
+                                problem("existing history is unsupported by this model or thinking configuration; create a new session")
+                                    .with_data(json!({"code":fallback_error.code()}))
+                            })?;
+                        } else {
+                            return Err(
+                                problem("existing history is unsupported by this model or thinking configuration; create a new session")
+                                    .with_data(json!({"code":error.code()})),
+                            );
+                        }
+                    }
                 }
             }
             let record = if live {
@@ -828,15 +836,6 @@ impl RuntimeService {
 /// signs thinking blocks and binds the thinking mode, model and endpoint, but
 /// its reasoning effort is a per-request `output_config` parameter; changing
 /// only the effort keeps the frozen history usable on the next step.
-fn bound_config_digest(config: &ProviderConfig) -> Result<Vec<u8>, RpcError> {
-    if config.profile != chat::Profile::AnthropicMessages {
-        return encode(config);
-    }
-    let mut normalized = config.clone();
-    normalized.reasoning_effort = None;
-    encode(&normalized)
-}
-
 fn validate_frozen_model_change(
     current: Option<&crate::providers::catalog::ResolvedModel>,
     target: &crate::providers::catalog::ResolvedModel,
@@ -844,27 +843,11 @@ fn validate_frozen_model_change(
     let Some(current) = current else {
         return Ok(());
     };
-    // The current request may not have produced its signed/encrypted carrier yet.
-    // Even Responses effort updates can need a new user boundary, which a tool
-    // continuation has no obligation to supply. Keep the effective configuration
-    // until the step/run settles and the stored history can be checked directly.
-    if crate::providers::continuation::enabled(&current.config)
-        && (bound_config_digest(&current.config)? != bound_config_digest(&target.config)?
-            || current.capabilities.tools != target.capabilities.tools)
-    {
-        return Err(problem("the current request can still add protected continuation; wait for it to finish before changing models or thinking")
-            .with_data(json!({"code":"live_model_protected"})));
-    }
-    if (current.config.profile == chat::Profile::DeepSeek
-        && target.config.profile != chat::Profile::DeepSeek)
-        || (current.capabilities.vision && !target.capabilities.vision)
-        || (target.capabilities.tools
-            && target.config.thinking_enabled()
-            && !current.config.thinking_enabled())
-        || (!crate::providers::continuation::enabled(&current.config)
-            && crate::providers::continuation::enabled(&target.config))
-    {
-        return Err(problem("the current step could add history incompatible with the target reasoning or image requirements; wait for it to finish")
+    // Only vision loss still needs the in-flight request to settle so queued
+    // image inputs are not stranded on a non-vision model. Model, thinking,
+    // provider and tool switches fall back cleanly via continuation_reset.
+    if current.capabilities.vision && !target.capabilities.vision {
+        return Err(problem("the current step could add image history incompatible with a non-vision model; wait for it to finish")
             .with_data(json!({"code":"live_model_history"})));
     }
     Ok(())

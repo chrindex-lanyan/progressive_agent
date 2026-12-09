@@ -994,8 +994,18 @@ pub(crate) fn build_request_with_root_images(
     tools: &[Value],
     images: &crate::projection::RootImageProjection,
 ) -> Result<Value, ProviderError> {
+    build_request_with_root_images_and_reset(config, messages, tools, images, false)
+}
+
+pub(crate) fn build_request_with_root_images_and_reset(
+    config: &ProviderConfig,
+    messages: &[Value],
+    tools: &[Value],
+    images: &crate::projection::RootImageProjection,
+    allow_canonical_fallback: bool,
+) -> Result<Value, ProviderError> {
     if images.is_empty() {
-        return build_request(config, messages, tools);
+        return build_request_with_fallback(config, messages, tools, allow_canonical_fallback);
     }
     let expanded = images
         .expand(config, messages)
@@ -1016,7 +1026,7 @@ pub(crate) fn build_request_with_root_images(
     if bytes > crate::images::MAX_TOTAL_IMAGE_BYTES as u64 {
         return Err(fail("unsupported", "image_total_bytes_exceeded"));
     }
-    build_request(config, &expanded, tools)
+    build_request_with_fallback(config, &expanded, tools, allow_canonical_fallback)
 }
 
 pub fn build_request(
@@ -1024,8 +1034,22 @@ pub fn build_request(
     messages: &[Value],
     tools: &[Value],
 ) -> Result<Value, ProviderError> {
+    build_request_with_fallback(config, messages, tools, false)
+}
+
+pub(crate) fn build_request_with_fallback(
+    config: &ProviderConfig,
+    messages: &[Value],
+    tools: &[Value],
+    allow_canonical_fallback: bool,
+) -> Result<Value, ProviderError> {
     if config.profile == Profile::OpenAiResponses {
-        return super::responses::build_request(config, messages, tools);
+        return super::responses::build_request_with_fallback(
+            config,
+            messages,
+            tools,
+            allow_canonical_fallback,
+        );
     }
     if config.profile == Profile::AnthropicMessages {
         return super::anthropic::build_request(config, messages, tools);

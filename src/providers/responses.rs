@@ -59,16 +59,39 @@ const REQUEST_KEYS: [&str; 11] = [
 
 /// Pure, credential-free projection of internal Chat-shaped history into a
 /// Responses request body. The same frozen input always produces the same body.
+#[cfg(test)]
 pub(super) fn build_request(
     config: &ProviderConfig,
     messages: &[Value],
     tools: &[Value],
 ) -> Result<Value, ProviderError> {
+    build_request_with_fallback(config, messages, tools, false)
+}
+
+pub(super) fn build_request_with_fallback(
+    config: &ProviderConfig,
+    messages: &[Value],
+    tools: &[Value],
+    allow_canonical_fallback: bool,
+) -> Result<Value, ProviderError> {
     config.validate()?;
-    let history_config = continuation::base_config(messages, config)?;
+    let history_config = if allow_canonical_fallback {
+        config.clone()
+    } else {
+        continuation::base_config(messages, config)?
+    };
     let tools = flat_tools(tools)?;
-    let original_tools = continuation::base_tools(messages, &history_config, &tools)?;
-    let (instructions, input) = project_messages(messages, &history_config, &original_tools)?;
+    let original_tools = if allow_canonical_fallback {
+        tools.clone()
+    } else {
+        continuation::base_tools(messages, &history_config, &tools)?
+    };
+    let (instructions, input) = project_messages(
+        messages,
+        &history_config,
+        &original_tools,
+        allow_canonical_fallback,
+    )?;
     if input.is_empty() {
         return Err(fail("protocol", "empty_input"));
     }
@@ -153,6 +176,7 @@ fn project_messages(
     messages: &[Value],
     config: &ProviderConfig,
     tools: &[Value],
+    allow_canonical_fallback: bool,
 ) -> Result<(String, Vec<Value>), ProviderError> {
     let Some((system, rest)) = messages.split_first() else {
         return Err(fail("configuration", "empty_messages"));
@@ -171,7 +195,7 @@ fn project_messages(
         .ok_or_else(|| fail("protocol", "missing_system_content"))?
         .to_owned();
 
-    let instructions = if continuation::enabled(config) {
+    let instructions = if continuation::enabled(config) && !allow_canonical_fallback {
         continuation::base_instructions(rest, config, &current_instructions)?
     } else {
         current_instructions.clone()
@@ -210,7 +234,9 @@ fn project_messages(
                     message,
                     &["role", "content", "tool_calls", continuation::FIELD],
                 )?;
-                if continuation::enabled(config) || message.contains_key(continuation::FIELD) {
+                if (!allow_canonical_fallback && continuation::enabled(config))
+                    || message.contains_key(continuation::FIELD)
+                {
                     let mut prefix = request_body(config, &instructions, input.clone(), tools);
                     let output = continuation::project(
                         &Value::Object(message.clone()),
@@ -316,7 +342,7 @@ fn project_messages(
     if !pending.is_empty() {
         return Err(fail("protocol", "unresolved_tool_results"));
     }
-    if continuation::enabled(config) {
+    if continuation::enabled(config) && !allow_canonical_fallback {
         continuation::append_instructions(&instructions, &current_instructions, &mut input)?;
     }
     Ok((instructions, input))
@@ -485,9 +511,10 @@ fn validate_input<'a>(
             .ok_or_else(|| fail("protocol", "missing_input_item_type"))?;
         if reasoning
             && (kind == "reasoning"
-                || kind == "function_call"
-                || (kind == "message"
-                    && item.get("role").and_then(Value::as_str) == Some("assistant")))
+                || ((kind == "function_call"
+                    || (kind == "message"
+                        && item.get("role").and_then(Value::as_str) == Some("assistant")))
+                    && (item.contains_key("id") || item.contains_key("status"))))
         {
             // Input items are historical outputs. Apply the effort recorded at
             // each item, not the currently selected effort.

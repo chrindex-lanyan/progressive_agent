@@ -29,9 +29,6 @@ pub(super) struct PrefixLayout {
     /// Exact wire definitions owned by a validated protected response. These
     /// are compatibility data, never the current execution registry.
     frozen_tools: Option<Vec<Value>>,
-    /// A tool-less dynamic Responses turn does not drop earlier definitions.
-    /// Newly added built-ins may only be registered if this protected chain already offered them.
-    protected_tool_names: Option<HashSet<String>>,
     /// Exact raw prompt bytes (if recorded) and composed system string from the
     /// same validated protected snapshot, used only for compatibility probes.
     frozen_system: Option<(Option<Vec<u8>>, String)>,
@@ -42,7 +39,6 @@ impl PrefixLayout {
         Self {
             title_version: version,
             frozen_tools: None,
-            protected_tool_names: None,
             frozen_system: None,
             command_example: prompts::CommandExample::Policy,
             follow_user_language: version != TitleVersion::Legacy,
@@ -415,18 +411,10 @@ impl RuntimeService {
                 .into_iter()
                 .zip(super::history_tools::text_definitions())
             {
-                if layout
-                    .protected_tool_names
-                    .as_ref()
-                    .is_none_or(|tools| tools.contains(wire_tool_name(name)))
-                {
-                    registry.push(definition);
-                    super::extend_help_names(&mut registry, &[name]);
-                }
+                registry.push(definition);
+                super::extend_help_names(&mut registry, &[name]);
             }
         }
-        // Never add these tools (or their help entries) to a protected prefix
-        // that predates them. New chains freeze their own main registry.
         // Stateless `subagent.run` is retired; multi-agent work runs strictly
         // through session Team mode tools.
         let blackboard_enabled =
@@ -443,25 +431,15 @@ impl RuntimeService {
                 ),
                 (blackboard_tools::PUT, blackboard_tools::put_definition),
             ] {
-                if layout
-                    .protected_tool_names
-                    .as_ref()
-                    .is_none_or(|tools| tools.contains(wire_tool_name(name)))
-                {
-                    registry.push(definition());
-                    super::extend_help_names(&mut registry, &[name]);
-                }
+                registry.push(definition());
+                super::extend_help_names(&mut registry, &[name]);
             }
         }
         if !read_only && !step.approval_only && step.model.capabilities.tools {
-            let allowed = layout
-                .protected_tool_names
-                .as_ref()
-                .is_none_or(|tools| tools.contains(wire_tool_name(super::team::ARCHIVE_TOOL)));
-            if creation && allowed {
+            if creation {
                 registry.push(super::team::archive_definition());
             }
-            if help && allowed {
+            if help {
                 super::extend_help_names(&mut registry, &[super::team::ARCHIVE_TOOL]);
             }
         }
@@ -473,25 +451,13 @@ impl RuntimeService {
                 .get()
                 .is_some_and(|a| a.workbench_route.get().is_some())
         {
-            for (name, definition) in super::shared_context::definitions() {
-                if layout
-                    .protected_tool_names
-                    .as_ref()
-                    .is_none_or(|names| names.contains(wire_tool_name(name)))
-                {
-                    registry.push(definition);
-                }
+            for (_name, definition) in super::shared_context::definitions() {
+                registry.push(definition);
             }
         }
         if !read_only && !step.approval_only && step.model.capabilities.tools {
-            for (wire_name, definition) in super::plugin_tools::definitions(self) {
-                if layout
-                    .protected_tool_names
-                    .as_ref()
-                    .is_none_or(|names| names.contains(wire_name.as_str()))
-                {
-                    registry.push(definition);
-                }
+            for (_wire_name, definition) in super::plugin_tools::definitions(self) {
+                registry.push(definition);
             }
         }
         let tools = layout.wire_tools(registry.clone());
@@ -636,24 +602,9 @@ impl RuntimeService {
             }
         }
         if let Some(latest) = latest {
+            let _ = latest_with_tools;
             layout.title_version = TitleVersion::from_snapshot(store, latest)?;
             let tools = tool_description::frozen_tools(store, latest)?;
-            let earlier_tools = if tools.is_empty() {
-                latest_with_tools
-                    .filter(|snapshot| snapshot.event_id != latest.event_id)
-                    .map(|snapshot| tool_description::frozen_tools(store, snapshot))
-                    .transpose()?
-            } else {
-                None
-            };
-            layout.protected_tool_names = Some(
-                earlier_tools
-                    .as_deref()
-                    .unwrap_or(&tools)
-                    .iter()
-                    .filter_map(|tool| tool["function"]["name"].as_str().map(str::to_owned))
-                    .collect(),
-            );
             layout.frozen_tools = Some(tools);
             // An older snapshot may not record the boundary of the composed base.
             layout.follow_user_language = false;
@@ -813,37 +764,76 @@ impl RuntimeService {
         tools: &[Value],
         images: &crate::projection::RootImageProjection,
     ) -> Result<(Value, Vec<u8>, usize), RpcError> {
-        Self::build_body_with_config(&step.model.config, messages, tools, images)
+        let (body, bytes, estimate, _) =
+            Self::build_body_with_config(&step.model.config, messages, tools, images)?;
+        Ok((body, bytes, estimate))
     }
 
-    fn build_body_with_config(
+    pub(super) fn build_body_with_config(
         config: &ProviderConfig,
         messages: &[Value],
         tools: &[Value],
         images: &crate::projection::RootImageProjection,
-    ) -> Result<(Value, Vec<u8>, usize), RpcError> {
-        let body = chat::build_request_with_root_images(config, messages, tools, images).map_err(|error| {
-            // Only the provider's static code and kind are ever surfaced; the
-            // provider body, credentials and message text stay out of this error.
-            let provider_code = error.code();
-            let provider_kind = error.kind();
-            if provider_code.starts_with("continuation_") {
-                let message = if provider_code == "continuation_configuration_requires_user_boundary" {
-                    "reasoning effort change requires a new user message; send a message or restore the previous effort"
-                } else {
-                    "provider continuation cannot be preserved; start a new session after changing model, tools or instructions"
-                };
-                problem(message)
-                    .with_data(json!({"reason":"provider_continuation_incompatible","provider_code":provider_code,"provider_kind":provider_kind,"phase":"request_build"}))
-            } else if matches!(provider_code, "image_input_count" | "image_total_bytes_exceeded" | "image_bytes_exceeded") {
-                problem("image request limit exceeded").with_data(json!({"reason":"image_request_limit","provider_code":provider_code,"provider_kind":provider_kind,"phase":"request_build"}))
-            } else {
-                // The user-level reason stays stable and generic; the real,
-                // safe-to-display provider code is carried alongside it so
-                // run.finished and the RPC error can name the actual cause.
-                problem("context is not a legal provider request").with_data(json!({"reason":"invalid_model_request","provider_code":provider_code,"provider_kind":provider_kind,"phase":"request_build"}))
-            }
-        })?;
+    ) -> Result<(Value, Vec<u8>, usize, bool), RpcError> {
+        let (body, continuation_reset) =
+            match chat::build_request_with_root_images(config, messages, tools, images) {
+                Ok(body) => (body, false),
+                Err(error) if crate::providers::continuation::is_resettable_error(&error) => {
+                    let mut stripped = messages.to_vec();
+                    crate::providers::continuation::strip_carriers(&mut stripped, config);
+                    let body = chat::build_request_with_root_images_and_reset(
+                        config, &stripped, tools, images, true,
+                    )
+                    .map_err(|fallback_error| {
+                        let provider_code = fallback_error.code();
+                        let provider_kind = fallback_error.kind();
+                        if matches!(
+                            provider_code,
+                            "image_input_count"
+                                | "image_total_bytes_exceeded"
+                                | "image_bytes_exceeded"
+                        ) {
+                            problem("image request limit exceeded").with_data(json!({
+                                "reason": "image_request_limit",
+                                "provider_code": provider_code,
+                                "provider_kind": provider_kind,
+                                "phase": "request_build"
+                            }))
+                        } else {
+                            problem("context is not a legal provider request").with_data(json!({
+                                "reason": "invalid_model_request",
+                                "provider_code": provider_code,
+                                "provider_kind": provider_kind,
+                                "phase": "request_build"
+                            }))
+                        }
+                    })?;
+                    (body, true)
+                }
+                Err(error) => {
+                    let provider_code = error.code();
+                    let provider_kind = error.kind();
+                    if matches!(
+                        provider_code,
+                        "image_input_count" | "image_total_bytes_exceeded" | "image_bytes_exceeded"
+                    ) {
+                        return Err(problem("image request limit exceeded").with_data(json!({
+                            "reason": "image_request_limit",
+                            "provider_code": provider_code,
+                            "provider_kind": provider_kind,
+                            "phase": "request_build"
+                        })));
+                    }
+                    return Err(
+                        problem("context is not a legal provider request").with_data(json!({
+                            "reason": "invalid_model_request",
+                            "provider_code": provider_code,
+                            "provider_kind": provider_kind,
+                            "phase": "request_build"
+                        })),
+                    );
+                }
+            };
         let body_bytes = encode(&body)?;
         // Deterministic script-aware token estimate (CJK 1/char, ASCII 1/4 char,
         // other UTF-8 1/3 byte) plus explicit output reserve and 256-token margin.
@@ -854,7 +844,7 @@ impl RuntimeService {
                 .saturating_add(256),
         )
         .unwrap_or(usize::MAX);
-        Ok((body, body_bytes, estimate))
+        Ok((body, body_bytes, estimate, continuation_reset))
     }
 
     /// Auxiliary reminders count toward the request gate but have no history
@@ -1606,7 +1596,7 @@ impl RuntimeService {
     ) -> Option<L2Input> {
         let user = crate::compaction::l2_summary_user_message(input).ok()?;
         let config = crate::compaction::l2_summary_provider_config(&step.model.config);
-        let (_, bytes, estimate) = Self::build_body_with_config(
+        let (_, bytes, estimate, _) = Self::build_body_with_config(
             &config,
             &[
                 crate::projection::stable_system_message(crate::compaction::L2_SUMMARY_SYSTEM),
@@ -3319,7 +3309,7 @@ impl RuntimeService {
             drop(lease);
             crate::projection::RootImageProjection::default()
         };
-        let (body, body_bytes, estimate) =
+        let (body, body_bytes, estimate, continuation_reset) =
             Self::build_body_with_config(&config, &messages, &prefix.tools, &images)?;
         if let Some(pending) = compaction {
             if pending.plan.gate.after_body_bytes != body_bytes.len() as u64
@@ -3480,6 +3470,9 @@ impl RuntimeService {
         }
         if let Some(reminder) = reminder {
             payload["reminder"] = reminder;
+        }
+        if continuation_reset {
+            payload["continuation_reset"] = json!(true);
         }
         let snapshot = if purpose == "main" {
             self.append_main_snapshot(session, payload, step.skills.latest_selection_event_id)

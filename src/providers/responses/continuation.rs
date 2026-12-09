@@ -24,12 +24,6 @@ pub(crate) fn enabled(config: &ProviderConfig) -> bool {
     config.profile == Profile::OpenAiResponses && config.reasoning_effort.is_some()
 }
 
-/// Opting in does not change existing carriers. A response produced with the
-/// dynamic contract must first anchor the original tool definitions.
-pub(crate) fn has_dynamic_tool_anchor(message: &Value) -> bool {
-    dynamic_tools::has_anchor(message[FIELD]["contract"].as_str())
-}
-
 // Freeze the model's replay authorization even at explicit effort=none.
 // Missing ciphertext is allowed only for output produced with reasoning on.
 pub(super) fn unencrypted_replay_authorized(config: &ProviderConfig) -> bool {

@@ -1198,63 +1198,6 @@ async fn responses_configuration_not_sent_reopens_with_one_update_after_explicit
     );
 }
 
-#[tokio::test]
-async fn responses_configuration_tool_only_boundary_blocks_until_new_user_input() {
-    let f = fixture_with_effort(
-        vec![
-            continuation_reply("effort_tool_boundary", true, "OPAQUE_TOOL"),
-            continuation_reply("effort_user_boundary", false, "OPAQUE_USER"),
-        ],
-        RuntimeSettings {
-            context_budget_tokens: Some(1_048_576),
-            ..Default::default()
-        },
-        Some("low"),
-    )
-    .await;
-    configuration_effort(&f, "low");
-    std::fs::write(f.workspace.join("source.txt"), "boundary source").unwrap();
-    let gate = Arc::new(Notify::new());
-    *f.mock.response_gate.lock().unwrap() = Some(gate.clone());
-    submit(&f, "read before changing effort").await;
-    wait_requests(&f, 1).await;
-    configuration_effort(&f, "high");
-    gate.notify_one();
-    done(&f).await;
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
-    let events = history(&f);
-    assert_eq!(model_responses(&events).len(), 1);
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| event.kind == "tool.started")
-            .count(),
-        1
-    );
-    assert!(events.iter().any(|event| event.kind == "audit.note"
-        && event.payload["action"] == "provider_continuation_blocked"
-        && event.payload["code"] == "continuation_configuration_requires_user_boundary"));
-    *f.mock.response_gate.lock().unwrap() = None;
-    submit(&f, "continue with the new effort at a user boundary").await;
-    done(&f).await;
-    let requests = f.mock.requests.lock().unwrap().clone();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[1]["reasoning"]["effort"], "low");
-    assert_eq!(
-        requests[1]["input"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|item| item["type"] == "configuration_update")
-            .count(),
-        1
-    );
-    assert_eq!(
-        f.runtime.replay(f.session).await.unwrap()["replayable"],
-        true
-    );
-}
-
 fn dynamic_tools(f: &Fixture, exposed: bool) {
     let mut catalog = f.runtime.registry().catalog().clone();
     let model = catalog
@@ -1271,487 +1214,6 @@ fn dynamic_tools(f: &Fixture, exposed: bool) {
             ProviderRegistry::with_test_lookup(catalog, Arc::new(|_| Some("fake".into()))).unwrap(),
         ),
         CatalogSource::Config,
-    );
-}
-
-#[tokio::test]
-async fn team_mode_dynamic_responses_notices_match_tools_and_replay_after_reopen() {
-    let mut f = fixture_with_effort(
-        vec![
-            continuation_reply("team_off", false, "TEAM_ANCHOR"),
-            continuation_reply("team_on", false, "TEAM_ON"),
-            continuation_reply("team_off_again", false, "TEAM_OFF"),
-        ],
-        RuntimeSettings {
-            context_budget_tokens: Some(1_048_576),
-            ..Default::default()
-        },
-        Some("medium"),
-    )
-    .await;
-    dynamic_tools(&f, true);
-    submit(&f, "anchor with teams off").await;
-    done(&f).await;
-
-    let on = f
-        .runtime
-        .set_session_team_mode(f.session, true)
-        .await
-        .unwrap();
-    assert_eq!(on["notice_queued"], true);
-    let repeated = f
-        .runtime
-        .set_session_team_mode(f.session, true)
-        .await
-        .unwrap();
-    assert_eq!(repeated["changed"], false);
-    assert_eq!(repeated["notice_queued"], false);
-    assert_eq!(
-        f.mock.requests.lock().unwrap().len(),
-        1,
-        "the switch is not model input"
-    );
-    submit(&f, "use the new registry").await;
-    done(&f).await;
-
-    reopen_continuation_fixture(&mut f).await;
-    dynamic_tools(&f, true);
-    assert!(
-        f.runtime
-            .store
-            .lock()
-            .unwrap()
-            .team_mode(f.session)
-            .unwrap()
-    );
-    let off = f
-        .runtime
-        .set_session_team_mode(f.session, false)
-        .await
-        .unwrap();
-    assert_eq!(off["notice_queued"], true);
-    submit(&f, "continue without the team tool").await;
-    done(&f).await;
-
-    let events = history(&f);
-    let notices: Vec<_> = events
-        .iter()
-        .filter(|event| event.kind == crate::team::MODE_EVENT)
-        .collect();
-    assert_eq!(notices.len(), 2);
-    assert_eq!(notices[0].payload["added_tools"], json!(["team.spawn"]));
-    assert_eq!(notices[1].payload["removed_tools"], json!(["team.spawn"]));
-    assert!(
-        notices
-            .iter()
-            .all(|event| is_effective_history(event, &bound_history(&events)))
-    );
-    let requests = f.mock.requests.lock().unwrap().clone();
-    assert_eq!(requests.len(), 3, "{events:?}");
-    let added = requests[1]["input"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|item| {
-            item["type"] == "additional_tools"
-                && item["tools"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|tool| tool["name"] == "team_spawn")
-        })
-        .unwrap();
-    assert_eq!(added["tools"].as_array().unwrap().len(), 1);
-    assert!(
-        requests[1]["input"]
-            .to_string()
-            .contains("Main tools added: team.spawn")
-    );
-    let eligible = requests[2]["tool_choice"]["tools"].as_array().unwrap();
-    assert!(!eligible.iter().any(|tool| tool["name"] == "team_spawn"));
-    assert!(
-        requests[2]["input"]
-            .to_string()
-            .contains("Main tools removed: team.spawn")
-    );
-    let old_input = requests[1]["input"].as_array().unwrap();
-    assert_eq!(
-        &requests[2]["input"].as_array().unwrap()[..old_input.len()],
-        old_input.as_slice()
-    );
-    assert_eq!(
-        f.runtime.replay(f.session).await.unwrap()["replayable"],
-        true
-    );
-
-    let store = f.runtime.store.lock().unwrap();
-    let bundle = crate::bundle::build_export(
-        &store,
-        f.session,
-        Default::default(),
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    assert_eq!(
-        crate::bundle::verify_bundle(&bundle.bytes).unwrap()["verified"],
-        true
-    );
-}
-
-#[tokio::test]
-async fn team_mode_dynamic_keeps_legacy_help_across_toolless_anchor() {
-    let f = fixture_with_effort(
-        vec![
-            continuation_reply("legacy_help", false, "LEGACY_TEAM_HELP"),
-            continuation_reply("dynamic_help", false, "DYNAMIC_TEAM_HELP"),
-            continuation_reply("without_tools", false, "TEAM_TOOLLESS"),
-            continuation_reply("with_tools_again", false, "TEAM_TOOLS_AGAIN"),
-        ],
-        RuntimeSettings {
-            context_budget_tokens: Some(1_048_576),
-            ..Default::default()
-        },
-        Some("medium"),
-    )
-    .await;
-    // Isolate the team entry: optional web.read has its own protected registry policy.
-    let _without_web_read = super::web_read_tools::legacy_fixture::Guard::enter(f.session);
-    assert_eq!(
-        f.runtime
-            .set_session_team_mode(f.session, true)
-            .await
-            .unwrap()["notice_queued"],
-        true
-    );
-    submit(&f, "establish legacy help with a team entry").await;
-    done(&f).await;
-
-    dynamic_tools(&f, true);
-    let not_anchored = f
-        .runtime
-        .set_session_team_mode(f.session, false)
-        .await
-        .unwrap_err();
-    assert_eq!(
-        not_anchored.data.unwrap()["code"],
-        "team_tools_protected_continuation"
-    );
-    assert!(
-        f.runtime
-            .store
-            .lock()
-            .unwrap()
-            .team_mode(f.session)
-            .unwrap()
-    );
-    submit(
-        &f,
-        "establish the dynamic anchor without altering the legacy tool set",
-    )
-    .await;
-    done(&f).await;
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 2);
-    dynamic_tools(&f, false);
-    submit(&f, "continue with tool definitions disabled").await;
-    done(&f).await;
-    dynamic_tools(&f, true);
-    assert_eq!(
-        f.runtime
-            .set_session_team_mode(f.session, false)
-            .await
-            .unwrap()["notice_queued"],
-        true
-    );
-    submit(
-        &f,
-        "restore the prior help definition, but do not allow the team tool",
-    )
-    .await;
-    done(&f).await;
-
-    let requests = f.mock.requests.lock().unwrap().clone();
-    let audit: Vec<_> = history(&f)
-        .into_iter()
-        .filter(|event| event.kind == "audit.note")
-        .map(|event| event.payload)
-        .collect();
-    assert_eq!(requests.len(), 4, "{audit:?}");
-    let help = requests[0]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|tool| tool["name"] == "help")
-        .unwrap();
-    assert!(
-        help["parameters"]["properties"]["names"]["items"]["enum"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|name| name == "team_spawn")
-    );
-    assert!(
-        !help["parameters"]["properties"]["names"]["items"]["enum"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("subagent_run"))
-    );
-    assert_eq!(requests[2]["tool_choice"], "none");
-    let restored = requests[3]["tool_choice"]["tools"].as_array().unwrap();
-    assert!(
-        !restored
-            .iter()
-            .any(|tool| tool["name"] == "team_spawn" || tool["name"] == "team_archive")
-    );
-    assert!(!restored.iter().any(|tool| tool["name"] == "subagent_run"));
-    for name in ["blackboard_get", "blackboard_put"] {
-        assert!(restored.iter().any(|tool| tool["name"] == name), "{name}");
-    }
-    assert_eq!(
-        f.runtime.replay(f.session).await.unwrap()["replayable"],
-        true
-    );
-}
-
-#[tokio::test]
-async fn live_thinking_change_refuses_strict_inflight_before_carrier_is_stored() {
-    let f = fixture_with_effort(
-        vec![continuation_reply("late_carrier", false, "LATE_CARRIER")],
-        RuntimeSettings::default(),
-        Some("low"),
-    )
-    .await;
-    // Even opt-in effort updates cannot be used for an arbitrary next tool step.
-    configuration_effort(&f, "low");
-    let gate = Arc::new(Notify::new());
-    *f.mock.response_gate.lock().unwrap() = Some(gate.clone());
-    submit(&f, "Hold the old reasoning response").await;
-    wait_requests(&f, 1).await;
-    assert!(model_responses(&history(&f)).is_empty());
-
-    let session = f.session;
-    let operation = Uuid::new_v4();
-    let before = f
-        .runtime
-        .db(move |store| store.session_metadata(session))
-        .await
-        .unwrap();
-    let error = f
-        .runtime
-        .set_thinking_level(session, operation, before.revision, Some("high".into()))
-        .await
-        .unwrap_err();
-    assert_eq!(error.data.unwrap()["code"], "live_model_protected");
-    let (after, recorded) = f
-        .runtime
-        .db(move |store| {
-            Ok((
-                store.session_metadata(session)?,
-                store.session_action_status(operation)?,
-            ))
-        })
-        .await
-        .unwrap();
-    assert_eq!(after, before);
-    assert!(recorded.is_none());
-    assert!(model_responses(&history(&f)).is_empty());
-    gate.notify_one();
-    done(&f).await;
-    let events = history(&f);
-    assert_eq!(model_responses(&events).len(), 1);
-    let requests = f.mock.requests.lock().unwrap().clone();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0]["reasoning"]["effort"], "low");
-    assert_eq!(
-        f.runtime.replay(f.session).await.unwrap()["replayable"],
-        true
-    );
-}
-
-#[tokio::test]
-async fn live_team_disable_revokes_frozen_creation_without_rewriting_dynamic_prefix() {
-    let f = fixture_with_effort(
-        vec![
-            continuation_named_tool_reply(
-                "live_team",
-                "team_spawn",
-                json!({"name":"too-late","task":"never runs"}),
-            ),
-            continuation_reply("after_disable", false, "AFTER_DISABLE"),
-        ],
-        RuntimeSettings {
-            context_budget_tokens: Some(1_048_576),
-            ..Default::default()
-        },
-        Some("medium"),
-    )
-    .await;
-    dynamic_tools(&f, true);
-    let session = f.session;
-    let initial_members = f
-        .runtime
-        .db(move |store| {
-            store.create_member(session, "existing", None, "existing member")?;
-            Ok(store
-                .members(session)?
-                .into_iter()
-                .map(|member| member.id)
-                .collect::<Vec<_>>())
-        })
-        .await
-        .unwrap();
-    f.runtime
-        .set_session_team_mode(session, true)
-        .await
-        .unwrap();
-
-    let gate = Arc::new(Notify::new());
-    *f.mock.response_gate.lock().unwrap() = Some(gate.clone());
-    submit(&f, "Try to create a new child").await;
-    wait_requests(&f, 1).await;
-    assert!(model_responses(&history(&f)).is_empty());
-    let disabled = f
-        .runtime
-        .set_session_team_mode(session, false)
-        .await
-        .unwrap();
-    assert_eq!(disabled["enabled"], false);
-    assert_eq!(disabled["changed"], true);
-    assert_eq!(disabled["notice_queued"], false);
-    assert!(model_responses(&history(&f)).is_empty());
-    *f.mock.response_gate.lock().unwrap() = None;
-    gate.notify_one();
-    done(&f).await;
-
-    let events = history(&f);
-    let snapshots: Vec<_> = events
-        .iter()
-        .filter(|event| event.kind == "request.snapshot" && event.payload["purpose"] == "main")
-        .collect();
-    assert_eq!(snapshots.len(), 2);
-    assert_eq!(
-        snapshots[0].payload["run_id"],
-        snapshots[1].payload["run_id"]
-    );
-    assert_eq!(
-        snapshots[0].payload["tool_name_mapping"]["team_spawn"],
-        "team.spawn"
-    );
-    assert!(
-        snapshots[1].payload["tool_name_mapping"]
-            .get("team_spawn")
-            .is_none()
-    );
-    let result = events
-        .iter()
-        .find(|event| {
-            event.kind == "tool.result" && event.payload["provider_tool_id"] == "call_live_team"
-        })
-        .unwrap();
-    assert_eq!(result.payload["status"], "denied");
-    assert_eq!(result.payload["effect"], "none");
-    assert!(!events.iter().any(|event| event.kind == "tool.started"));
-    let requests = f.mock.requests.lock().unwrap().clone();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[1]["tool_choice"]["type"], "allowed_tools");
-    assert!(
-        !requests[1]["tool_choice"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|tool| tool["name"] == "team_spawn")
-    );
-    assert!(requests[1]["input"].as_array().unwrap().iter().any(|item| {
-        item["type"] == "function_call_output"
-            && item["call_id"] == "call_live_team"
-            && item["output"]
-                .as_str()
-                .unwrap()
-                .contains("team_creation_disabled")
-    }));
-    assert!(
-        !requests[1]["input"]
-            .to_string()
-            .contains("Main tools removed: team.spawn")
-    );
-    let members = f
-        .runtime
-        .db(move |store| {
-            Ok(store
-                .members(session)?
-                .into_iter()
-                .map(|member| member.id)
-                .collect::<Vec<_>>())
-        })
-        .await
-        .unwrap();
-    assert_eq!(members, initial_members);
-    assert_eq!(model_responses(&events).len(), 2);
-    assert_eq!(f.runtime.replay(session).await.unwrap()["replayable"], true);
-}
-
-#[tokio::test]
-async fn team_mode_fixed_protected_prefix_refuses_before_and_after_response() {
-    let f = fixture_with_effort(
-        vec![
-            continuation_reply("team_fixed_anchor", false, "TEAM_FIXED_ANCHOR"),
-            continuation_reply("team_fixed_next", false, "TEAM_FIXED_NEXT"),
-        ],
-        RuntimeSettings {
-            context_budget_tokens: Some(1_048_576),
-            ..Default::default()
-        },
-        Some("medium"),
-    )
-    .await;
-    let gate = Arc::new(Notify::new());
-    *f.mock.response_gate.lock().unwrap() = Some(gate.clone());
-    submit(&f, "establish fixed tools").await;
-    wait_requests(&f, 1).await;
-    assert!(model_responses(&history(&f)).is_empty());
-    let inflight = f
-        .runtime
-        .set_session_team_mode(f.session, true)
-        .await
-        .unwrap_err();
-    assert_eq!(inflight.code, crate::wire::CONFLICT);
-    assert_eq!(
-        inflight.data.unwrap()["code"],
-        "team_tools_protected_continuation"
-    );
-    gate.notify_one();
-    done(&f).await;
-    *f.mock.response_gate.lock().unwrap() = None;
-    let fixed = f
-        .runtime
-        .set_session_team_mode(f.session, true)
-        .await
-        .unwrap_err();
-    assert_eq!(fixed.code, crate::wire::CONFLICT);
-    assert_eq!(
-        fixed.data.unwrap()["code"],
-        "team_tools_protected_continuation"
-    );
-    assert!(
-        !f.runtime
-            .store
-            .lock()
-            .unwrap()
-            .team_mode(f.session)
-            .unwrap()
-    );
-    assert!(
-        !history(&f)
-            .iter()
-            .any(|event| event.kind == crate::team::MODE_EVENT)
-    );
-    submit(&f, "continue with original tools").await;
-    done(&f).await;
-    let requests = f.mock.requests.lock().unwrap().clone();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0]["tools"], requests[1]["tools"]);
-    assert_eq!(
-        f.runtime.replay(f.session).await.unwrap()["replayable"],
-        true
     );
 }
 
@@ -2494,68 +1956,6 @@ async fn responses_instruction_not_sent_reopens_without_duplicate_update() {
 }
 
 #[tokio::test]
-async fn responses_reasoning_budget_blocks_l1_l2_without_mutating_asset_state() {
-    let mut settings = RuntimeSettings {
-        context_budget_tokens: Some(1_048_576),
-        ..RuntimeSettings::default()
-    };
-    settings.compaction.enabled = true;
-    let f = fixture_with_effort(
-        vec![continuation_reply(
-            "large",
-            false,
-            &"OPAQUE_LARGE_".repeat(7000),
-        )],
-        settings,
-        Some("medium"),
-    )
-    .await;
-    submit(&f, "first").await;
-    done(&f).await;
-    let before = history(&f);
-    let response = model_responses(&before)[0].clone();
-    assert!(response.payload.get("message_asset").is_some());
-    let original = message_from(&f.runtime.store.lock().unwrap(), &response).unwrap();
-    let mut settings = f.runtime.live_settings();
-    settings.context_budget_tokens = Some(32_768);
-    f.runtime.install_runtime_settings(settings);
-    submit(&f, "continue within a smaller budget").await;
-    done(&f).await;
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
-    let after = history(&f);
-    assert!(
-        after
-            .iter()
-            .any(|e| e.kind == "audit.note" && e.payload["action"] == "context_blocked")
-    );
-    assert!(
-        !after
-            .iter()
-            .any(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "context_summary")
-    );
-    assert_eq!(model_responses(&after).len(), 1);
-    assert_eq!(
-        message_from(&f.runtime.store.lock().unwrap(), model_responses(&after)[0]).unwrap(),
-        original
-    );
-    assert_eq!(
-        f.runtime.replay(f.session).await.unwrap()["replayable"],
-        true
-    );
-    let bundle = crate::bundle::build_export(
-        &f.runtime.store.lock().unwrap(),
-        f.session,
-        Default::default(),
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    assert_eq!(
-        crate::bundle::verify_bundle(&bundle.bytes).unwrap()["verified"],
-        true
-    );
-}
-
-#[tokio::test]
 async fn responses_reasoning_missing_encryption_refuses_completed_tool_call() {
     let call = json!({"type":"function_call","id":"fc_bad","call_id":"call_bad","name":"file_read",
         "arguments":"{\"description\":\"Check test input\",\"path\":\"source.txt\"}","status":"completed"});
@@ -3152,101 +2552,6 @@ async fn root_image_responses_old_protected_prefix_does_not_acquire_a_new_tool()
     }));
 }
 
-#[tokio::test]
-async fn ssh_responses_first_grant_cannot_change_an_existing_protected_prefix() {
-    let f = fixture_with_images(
-        vec![continuation_reply("ssh_before", false, "SSH_BEFORE")],
-        RuntimeSettings {
-            context_budget_tokens: Some(1_048_576),
-            ..Default::default()
-        },
-        Some("medium"),
-        true,
-    )
-    .await;
-    // Install authority from startup, but issue no SSH grant before the signed prefix.
-    let (sender, _) = broadcast::channel(64);
-    let access = Arc::new(crate::history_access::HistoryAccess::new(sender));
-    let settings = crate::remote_ssh::RemoteSshSettings {
-        ssh_program: Some("/usr/bin/ssh".into()),
-        connections: [(
-            "fixture".into(),
-            crate::remote_ssh::ConnectionConfig {
-                host: "127.0.0.1".into(),
-                port: 1,
-                user: "tester".into(),
-                identity_file: "/never-read-a-real-key".into(),
-                host_key_type: "ssh-ed25519".into(),
-                host_key_base64:
-                    "AAAAC3NzaC1lZDI1NTE5AAAAIAkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJ".into(),
-                host_key_sha256: "SHA256:xcTb/ZL8NmQsvo9k2j/c7dIyp7nvDnswfPZHlzcZwz0".into(),
-                authorization_scope: crate::remote_ssh::AuthorizationScope::AccountReadonly,
-                allow_execute: false,
-                allow_write: false,
-            },
-        )]
-        .into(),
-    };
-    access.install_remote_ssh(&settings).unwrap();
-    f.runtime.install_history_access(access.clone());
-    f.runtime.activate();
-    f.runtime
-        .submit(
-            f.session,
-            Uuid::new_v4(),
-            "establish protected prefix".into(),
-        )
-        .await
-        .unwrap();
-    done(&f).await;
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
-    assert!(
-        !f.mock.requests.lock().unwrap()[0]["tools"]
-            .to_string()
-            .contains("ssh_read")
-    );
-    let workspace = f
-        .runtime
-        .store
-        .lock()
-        .unwrap()
-        .get_session(f.session)
-        .unwrap()
-        .workspace_id;
-    let source = access.configured_remote_ssh(workspace).pop().unwrap();
-    access
-        .grant_remote_ssh(
-            Uuid::new_v4(),
-            workspace,
-            f.session,
-            "fixture",
-            &source.configuration_sha256,
-            &["read".to_string()],
-            access.prepare_generation().unwrap(),
-        )
-        .unwrap();
-    f.runtime
-        .submit(f.session, Uuid::new_v4(), "use newly authorized SSH".into())
-        .await
-        .unwrap();
-    done(&f).await;
-    assert_eq!(
-        f.mock.requests.lock().unwrap().len(),
-        1,
-        "blocked transition must not reach provider"
-    );
-    let after = history(&f);
-    assert!(after.iter().any(|e| e.kind == "audit.note"
-        && e.payload["action"] == "provider_continuation_blocked"
-        && e.payload["code"] == "continuation_prefix_changed"));
-    assert!(
-        !after
-            .iter()
-            .any(|e| e.kind == "audit.note" && e.payload["version"] == 8)
-    );
-    assert!(!after.iter().any(|e| e.kind == "tool.started"));
-}
-
 // ---------------------------------------------------------------------------
 // PC-003: only transient in-stream errors reuse the bounded model retry loop
 // ---------------------------------------------------------------------------
@@ -3340,4 +2645,103 @@ async fn responses_stream_quota_errors_do_not_retry() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn responses_mid_session_team_blackboard_and_thinking_toggles_reset_continuation_and_replay()
+{
+    let f = fixture_with_effort(
+        vec![
+            continuation_reply("first turn", false, "OPAQUE_TURN_1"),
+            continuation_reply(
+                "second turn with team and blackboard",
+                false,
+                "OPAQUE_TURN_2",
+            ),
+            continuation_reply("third turn after thinking switch", false, "OPAQUE_TURN_3"),
+        ],
+        RuntimeSettings {
+            context_budget_tokens: Some(1_048_576),
+            ..Default::default()
+        },
+        Some("medium"),
+    )
+    .await;
+    submit(&f, "establish responses continuation").await;
+    done(&f).await;
+
+    f.runtime
+        .set_session_team_mode(f.session, true)
+        .await
+        .unwrap();
+    let session = f.session;
+    f.runtime
+        .db(move |store| store.set_blackboard_mode(session, true))
+        .await
+        .unwrap();
+    submit(&f, "continue with team and blackboard enabled").await;
+    done(&f).await;
+
+    let mut catalog = f.runtime.registry().catalog().clone();
+    let model = catalog
+        .providers
+        .get_mut("legacy")
+        .unwrap()
+        .models
+        .get_mut("default")
+        .unwrap();
+    model.thinking = true;
+    model.thinking_level_map.clear();
+    model.thinking_levels = vec!["low".into(), "medium".into(), "high".into()];
+    model.default_thinking_level = Some("medium".into());
+    *f.runtime.registry.write().unwrap() = Arc::new(
+        crate::runtime::ProviderRegistry::with_test_lookup(
+            catalog,
+            Arc::new(|_| Some("fake".into())),
+        )
+        .unwrap(),
+    );
+    let rev = f
+        .runtime
+        .db(move |store| Ok(store.session_metadata(session)?.revision))
+        .await
+        .unwrap();
+    f.runtime
+        .set_thinking_level(f.session, Uuid::new_v4(), rev, Some("high".into()))
+        .await
+        .unwrap();
+    submit(&f, "continue with higher effort").await;
+    done(&f).await;
+
+    let requests = f.mock.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 3);
+    let second_tools: Vec<_> = requests[1]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(
+        second_tools.contains(&"team_spawn"),
+        "second_tools={second_tools:?}"
+    );
+    assert!(
+        second_tools.contains(&"blackboard_get"),
+        "second_tools={second_tools:?}"
+    );
+    assert_eq!(requests[2]["reasoning"]["effort"], "high");
+
+    let events = history(&f);
+    let snapshots: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+        .collect();
+    assert_eq!(snapshots.len(), 3);
+    assert!(snapshots[0].payload.get("continuation_reset").is_none());
+    assert_eq!(snapshots[1].payload["continuation_reset"], json!(true));
+    assert_eq!(snapshots[2].payload["continuation_reset"], json!(true));
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
 }

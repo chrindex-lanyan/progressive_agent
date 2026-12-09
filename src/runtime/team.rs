@@ -6,61 +6,8 @@ pub(super) use crate::team::{ARCHIVE_TOOL, LEGACY_CREATION_TOOL, SPAWN_TOOL};
 
 pub(super) const TEAM_MGMT_NAMES: [&str; 2] = [SPAWN_TOOL, ARCHIVE_TOOL];
 
-const TEAM_HELP_ENUM: &str = "/function/parameters/properties/names/items/enum";
-
-fn protected_main_snapshot<'a>(
-    store: &Storage,
-    history: &'a [JournalEvent],
-    eligible: impl Fn(&JournalEvent) -> bool,
-) -> Result<Option<(&'a JournalEvent, Value)>, RpcError> {
-    let snapshots: std::collections::HashMap<_, _> = history
-        .iter()
-        .filter(|event| event.kind == "request.snapshot" && event.payload["purpose"] == "main")
-        .map(|event| (event.event_id, event))
-        .collect();
-    for response in history
-        .iter()
-        .rev()
-        .filter(|event| event.kind == "model.response" && event.payload["purpose"] == "main")
-    {
-        let message = message_from(store, response)?;
-        if message.get(crate::providers::continuation::FIELD).is_none() {
-            continue;
-        }
-        let snapshot_id: Uuid = parse(response.payload["snapshot_event_id"].clone())?;
-        let snapshot = snapshots
-            .get(&snapshot_id)
-            .ok_or_else(|| problem("missing protected main snapshot"))?;
-        if eligible(snapshot) {
-            return Ok(Some((*snapshot, message)));
-        }
-    }
-    Ok(None)
-}
-
-fn frozen_team_tool(tools: &[Value], name: &str) -> Option<usize> {
-    tools.iter().position(|entry| {
-        entry["function"]["name"]
-            .as_str()
-            .is_some_and(|wire| core_tool_name(wire) == name)
-    })
-}
-
-fn has_spawn_or_legacy_creation(tools: &[Value]) -> bool {
-    frozen_team_tool(tools, SPAWN_TOOL).is_some()
-        || frozen_team_tool(tools, LEGACY_CREATION_TOOL).is_some()
-}
-
 pub(super) fn dynamic_team_tools(config: &ProviderConfig) -> bool {
     config.responses_dynamic_tools && crate::providers::continuation::enabled(config)
-}
-
-fn protected_team_change() -> RpcError {
-    RpcError::new(
-        crate::wire::CONFLICT,
-        "This session cannot change team tools without invalidating protected continuation; create a new session.",
-    )
-    .with_data(json!({"code":"team_tools_protected_continuation"}))
 }
 
 fn format_available_models(models: &[Value]) -> String {
@@ -493,13 +440,6 @@ impl RuntimeService {
     ) -> Result<Value, RpcError> {
         let previous = store.team_mode(session)?;
         if previous != enabled {
-            let history = all_events(store, session)?;
-            if let Some((snapshot, _)) = protected_main_snapshot(store, &history, |_| true)? {
-                let tools = super::tool_description::frozen_tools(store, snapshot)?;
-                if has_spawn_or_legacy_creation(&tools) != enabled {
-                    return Err(protected_team_change());
-                }
-            }
             store.set_team_mode(session, enabled)?;
         }
         Ok(json!({"session_id":session,"enabled":enabled,
@@ -550,38 +490,10 @@ impl RuntimeService {
                                 )
                                 .ok()
                         });
-                let (running, frozen) = runtime.frozen_session_model(session);
-                if frozen.as_ref().is_some_and(|model| {
-                    model.capabilities.tools
-                        && crate::providers::continuation::enabled(&model.config)
-                        && !dynamic_team_tools(&model.config)
-                }) {
-                    return Err(protected_team_change());
-                }
-                let protected = protected_main_snapshot(store, &history, |_| true)?;
+                let (running, _frozen) = runtime.frozen_session_model(session);
                 let tool_changed = running.is_none()
                     && !runtime.session_team_read_only(session)
                     && model.as_ref().is_some_and(|model| model.capabilities.tools);
-                let may_expose_tools = model.as_ref().is_none_or(|model| model.capabilities.tools);
-                if may_expose_tools && let Some((snapshot, message)) = protected {
-                    let tools = super::tool_description::frozen_tools(store, snapshot)?;
-                    let offered = has_spawn_or_legacy_creation(&tools);
-                    if enabled != offered
-                        && !model.as_ref().is_some_and(|model| {
-                            dynamic_team_tools(&model.config)
-                            && crate::providers::responses::continuation::has_dynamic_tool_anchor(
-                                &message,
-                            )
-                            && crate::providers::continuation::validate_config(
-                                &message,
-                                &model.config,
-                            )
-                            .is_ok()
-                        })
-                    {
-                        return Err(protected_team_change());
-                    }
-                }
                 let at = now();
                 let payload =
                     crate::team::mode_change_payload(previous, enabled, tool_changed, &at)?;
@@ -638,54 +550,10 @@ impl RuntimeService {
             return Ok((false, false, false));
         }
 
-        if !crate::providers::continuation::enabled(config) {
-            let mode = self.db(move |store| store.team_mode(session)).await?;
-            let spawn = mode && !read_only;
-            return Ok((spawn, spawn, dispatch && mode));
-        }
-
-        let dynamic = dynamic_team_tools(config);
-        self.db(move |store| {
-            let history = all_events(store, session)?;
-            let mode = store.team_mode_from_history(session, &history)?;
-            let spawn = mode && !read_only;
-            let help = if dynamic && !read_only {
-                if let Some((snapshot, _)) = protected_main_snapshot(store, &history, |snapshot| {
-                    snapshot.payload["tool_name_mapping"]["help"] == "help"
-                })? {
-                    let tools = super::tool_description::frozen_tools(store, snapshot)?;
-                    frozen_team_tool(&tools, "help")
-                        .and_then(|index| tools[index].pointer(TEAM_HELP_ENUM))
-                        .and_then(Value::as_array)
-                        .is_some_and(|names| {
-                            names.iter().any(|wire| {
-                                wire.as_str().is_some_and(|name| {
-                                    matches!(
-                                        core_tool_name(name),
-                                        SPAWN_TOOL | LEGACY_CREATION_TOOL
-                                    )
-                                })
-                            })
-                        })
-                } else {
-                    false
-                }
-            } else {
-                spawn
-            };
-            let mut communication = dispatch && mode;
-            if communication
-                && !dynamic
-                && let Some((snapshot, _)) = protected_main_snapshot(store, &history, |_| true)?
-            {
-                let tools = super::tool_description::frozen_tools(store, snapshot)?;
-                communication = super::team_messaging::LEADER_NAMES
-                    .iter()
-                    .all(|name| frozen_team_tool(&tools, name).is_some());
-            }
-            Ok((spawn, help, communication))
-        })
-        .await
+        let _ = config;
+        let mode = self.db(move |store| store.team_mode(session)).await?;
+        let spawn = mode && !read_only;
+        Ok((spawn, spawn, dispatch && mode))
     }
 
     pub async fn member_turn_with_cancel(

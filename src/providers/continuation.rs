@@ -9,6 +9,40 @@ pub(crate) fn enabled(config: &ProviderConfig) -> bool {
     responses::continuation::enabled(config) || anthropic::continuation::enabled(config)
 }
 
+/// Errors caused purely by a changed model, thinking level, toolset or system
+/// prefix relative to an earlier provider continuation carrier. Dropping stale
+/// carriers and projecting canonical messages recovers cleanly without forcing
+/// the user to start a new session.
+pub(crate) fn is_resettable_error(error: &ProviderError) -> bool {
+    error.code().starts_with("continuation_")
+        || error.code() == "incompatible_history_missing_reasoning"
+}
+
+/// Deterministically strip stale provider continuation carriers (and adapt
+/// DeepSeek `reasoning_content`) so canonical message history can be projected
+/// cleanly after a mid-session model, thinking, team or blackboard change.
+pub(crate) fn strip_carriers(messages: &mut [Value], config: &ProviderConfig) {
+    let deepseek_thinking = config.profile == Profile::DeepSeek && config.thinking_enabled();
+    for message in messages {
+        let Some(object) = message.as_object_mut() else {
+            continue;
+        };
+        if object.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        object.remove(FIELD);
+        if config.profile != Profile::DeepSeek {
+            object.remove("reasoning_content");
+        } else if deepseek_thinking
+            && object
+                .get("reasoning_content")
+                .is_none_or(|value| !value.is_string())
+        {
+            object.insert("reasoning_content".into(), Value::String(String::new()));
+        }
+    }
+}
+
 fn is_anthropic(message: &Value) -> bool {
     anthropic::continuation::has_carrier(message)
 }

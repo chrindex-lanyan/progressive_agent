@@ -2,7 +2,7 @@
 
 Progressive Agent 是运行在自己电脑上的个人 AI 编程与资料助理（Agent Harness）。你在浏览器中管理本地项目目录，让模型读代码、改文件、跑命令、查文档和沉淀笔记；会话历史、审计记录与知识库全部保存在本地数据目录。使用远端模型时，Core 仅把当前请求选入的对话、指令、工具结果或图片发送到你配置的模型服务地址。
 
-**当前定位（2026-12-09）**：Linux x86_64 个人编码 RC。已交付多工作区工作台、Linux `bubblewrap` 沙箱命令、WebUI 原生文件空间与语法高亮编辑器、分语种词元估算 + 协议回传校准的上下文压缩（L1/L2）、两级知识库、多 Agent 团队观测、清单驱动的多插件进程托管与热重载、离线导出回放及停机备份。当前进展与实测边界见[可用性核查](docs/02-system-specification/harness-readiness-20261206.md)与[状态与待办](docs/01-functional-requirements/todo.md#goal-board)。
+**当前定位（2026-12-09）**：Linux x86_64 个人编码 RC。已交付多工作区工作台、Linux `bubblewrap` 沙箱命令、WebUI 原生文件空间与语法高亮编辑器、分语种词元估算 + 协议回传校准的上下文压缩（L1/L2）、两级知识库、多 Agent 团队观测、清单驱动的多插件进程托管与热重载、离线导出回放及停机备份。产品范围与验收口径见[功能需求清单](docs/01-功能需求清单/功能需求清单.md)，平台支持边界见[目标平台与验证矩阵](docs/02-系统规格需求/目标平台与验证矩阵.md)。
 
 ---
 
@@ -12,8 +12,8 @@ Progressive Agent 是运行在自己电脑上的个人 AI 编程与资料助理�
 | --- | --- | --- |
 | **日常写代码** | 读/写/编辑/搜索文件、`bwrap` 隔离 Bash 与后台命令、个人任务计划与会话大黑板、分语种词元门控 + 协议 `prompt_tokens` 校准的自动上下文压缩（L1/L2）、多工作区并行隔离 | Windows / OpenHarmony 后端尚未适配；无原生桌面客户端 |
 | **接模型** | 支持 DeepSeek、OpenAI Chat、OpenAI Responses、Anthropic Messages 四种协议；提供一键常用服务商模板（DeepSeek / OpenAI / Responses / Anthropic / OpenRouter / 本地 Ollama）、在线托管 Key、内联连通性测试、模型发现、思考挡位与 PNG/JPEG 读图 | 除 DeepSeek 实测外，其余模型协议目前主要靠本地模拟测试，尚未完成全量真实端点验收 |
-| **文件空间与文档** | 右侧独立「工作区文件」Space 纯 Rust/JS 内置：文件树筛选、25+ 语言代码高亮查看与实时高亮编辑（SHA-256 CAS 防冲突）、Markdown 渲染、常见图片（含 SVG）原生缩放预览（**零 Python 依赖**）；PDF/DOCX/XLSX/PPTX 原件可下载到本机打开，页内文本提取按需使用独立 WebUI Python 3 venv（默认不建不装） | 模型读写文档需按需启用随附 `python-documents` 工具插件；详参见[工作区工具](docs/03-detailed-design/workspace-tools.md#pdf-preview) |
-| **插件扩展** | 本地 `plugin.json` 清单安装预检、启停、更新、卸载、JSON Schema 自动配置表单（密钥脱敏）、`daemon` 进程托管/热重载与有界日志环；开放 `tool` / `provider` / `ingress` 三类适配接口，Core 与非 UI 插件保持展示解耦 | 外部工具隔离依赖独立进程组与工作区约束，尚无通用跨平台内核级沙箱；详参见[插件接口文档](docs/04-plugin-api/plugin-api-reference.md)与[插件适配指南](docs/05-plugin-adaptor-guide/plugin-adaptor-guide.md) |
+| **文件空间与文档** | 右侧独立「工作区文件」Space 纯 Rust/JS 内置：文件树筛选、25+ 语言代码高亮查看与实时高亮编辑（SHA-256 CAS 防冲突）、Markdown 渲染、常见图片（含 SVG）原生缩放预览（**零 Python 依赖**）；PDF/DOCX/XLSX/PPTX 原件可下载到本机打开，页内文本提取按需使用独立 WebUI Python 3 venv（默认不建不装） | 模型读写文档需按需启用随附 `python-documents` 工具插件；详参见[工作区工具与沙箱隔离设计](docs/03-详细设计/工作区工具与沙箱隔离设计.md#pdf-preview) |
+| **插件扩展** | 本地 `plugin.json` 清单安装预检、启停、更新、卸载、JSON Schema 自动配置表单（密钥脱敏）、`daemon` 进程托管/热重载与有界日志环；开放 `tool` / `provider` / `ingress` 三类适配接口，Core 与非 UI 插件保持展示解耦 | 外部工具隔离依赖独立进程组与工作区约束，尚无通用跨平台内核级沙箱；详参见[插件接口参考](docs/04-插件接口文档/插件接口参考.md)与[插件适配实战指南](docs/05-插件适配指南/插件适配实战指南.md) |
 | **知识库（KB）与团队** | 工作区 + 全局两级资料库（分类、标签、检索、关系图、修订历史、提案人工审核、跨工作区合并与导出）；多 Agent 团队成员派发、点对点消息、只读子会话观测与完成通知 | 团队成员仅限只读工具和提交 KB 待审提案；无云端同步与跨重启通用 `await/sleep` |
 
 ---
@@ -23,10 +23,10 @@ Progressive Agent 是运行在自己电脑上的个人 AI 编程与资料助理�
 | 你的目标 | 直接看这里 | 环境前提 |
 | --- | --- | --- |
 | 使用编译好的 `.tar.gz` 发布包 | [发布包安装与登录](#install) | Linux x86_64；跑 Bash/后台命令需系统 `bubblewrap`；DeepSeek / 文档插件另需 Python 3 |
-| 从源码编译与本地开发 | [开发、运维与发布指南](docs/03-detailed-design/development.md#source) | Rust 1.95.0、C 编译器（`build-essential`）、Python 3；跑沙箱命令需 `bubblewrap` |
-| 同时管理多个项目目录 | [多工作区工作台](docs/03-detailed-design/development.md#workbench-run) | 多工作区是 Linux 版的默认启动拓扑 |
-| 编写或接入外部插件 | [插件适配指南](docs/05-plugin-adaptor-guide/plugin-adaptor-guide.md) | 可用任意语言（Python / Rust / Node 等）实现 NDJSON JSON-RPC 2.0 |
-| 排查报错或查已知问题 | [常见问题](#troubleshooting) / [已知缺陷清单](docs/01-functional-requirements/defects.md) | — |
+| 从源码编译与本地开发 | [开发运维与发布指南](docs/03-详细设计/开发运维与发布指南.md#source) | Rust 1.95.0、C 编译器（`build-essential`）、Python 3；跑沙箱命令需 `bubblewrap` |
+| 同时管理多个项目目录 | [多工作区工作台](docs/03-详细设计/开发运维与发布指南.md#workbench-run) | 多工作区是 Linux 版的默认启动拓扑 |
+| 编写或接入外部插件 | [插件适配实战指南](docs/05-插件适配指南/插件适配实战指南.md) | 可用任意语言（Python / Rust / Node 等）实现 NDJSON JSON-RPC 2.0 |
+| 排查报错或执行本地校验 | [常见问题](#troubleshooting) / [本地验证与门禁](docs/03-详细设计/开发运维与发布指南.md#checks) | — |
 
 <a id="install"></a>
 
@@ -95,7 +95,7 @@ Linux 全新无配置启动默认把数据保存在 `$XDG_STATE_HOME/progressive
 | `open_ai_responses` | `POST base + /responses` | 支持文本、工具、视觉与加密推理续接（可选动态工具与挡位续接开关）；暂不启用 `previous_response_id` |
 | `anthropic_messages` | `POST base + /messages` | 使用 `x-api-key` 认证（不发 Bearer）；支持文本、工具、视觉与签名思考续接（自适应或手动预算 `>= 1024`） |
 
-> 协议之间**不会静默互相回退**；详细协议边界、兼容开关与思考续接规则见 [Provider 说明](docs/03-detailed-design/provider-notes.md)。
+> 协议之间**不会静默互相回退**；详细协议边界、兼容开关与思考续接规则见 [模型服务商协议适配说明](docs/03-详细设计/模型服务商协议适配说明.md)。
 
 ### 3.3 使用 TOML 配置文件（可选）
 
@@ -144,7 +144,7 @@ Linux 无参数启动默认写入当前账号状态目录（见[启动说明](#l
 
 ### 5.2 升级与卸载
 
-- **升级**：先 `Ctrl+C` 停止旧版并执行停机备份，解压新版到独立目录后沿用原工作台目录或原 TOML 启动（先跑 `--check-config` 校验）；降级需恢复升级前备份，详见[停机备份](docs/03-detailed-design/development.md#offline-backup)。
+- **升级**：先 `Ctrl+C` 停止旧版并执行停机备份，解压新版到独立目录后沿用原工作台目录或原 TOML 启动（先跑 `--check-config` 校验）；降级需恢复升级前备份，详见[停机备份](docs/03-详细设计/开发运维与发布指南.md#offline-backup)。
 - **卸载**：确认数据目录位置；若 `.progressive-agent` 位于旧解压目录内请先备份再删除程序目录，账号状态目录内的数据可按需保留。
 
 <a id="verify-export"></a>
@@ -174,7 +174,7 @@ Linux 无参数启动默认写入当前账号状态目录（见[启动说明](#l
 
 <a id="remote-access"></a>
 
-- **局域网或远程访问**：默认仅绑定 `127.0.0.1`。若改为 `0.0.0.0`，**程序本身不提供 HTTPS/TLS**，严禁裸露在公网或不受信网络——务必前置 Nginx/Caddy 等 TLS 反向代理并配好防火墙，或优先使用 SSH 端口转发（`ssh -L 8787:127.0.0.1:8787 ...`）。反代场景下若需按真实来源做登录限流，按[可信反代配置](docs/04-plugin-api/api-transports-20261031.md#webui-trusted-proxies)显式设置 `trusted_proxies`。
+- **局域网或远程访问**：默认仅绑定 `127.0.0.1`。若改为 `0.0.0.0`，**程序本身不提供 HTTPS/TLS**，严禁裸露在公网或不受信网络——务必前置 Nginx/Caddy 等 TLS 反向代理并配好防火墙，或优先使用 SSH 端口转发（`ssh -L 8787:127.0.0.1:8787 ...`）。反代场景下若需按真实来源做登录限流，按[可信反代配置](docs/04-插件接口文档/接入传输协议与客户端生命周期.md#webui-trusted-proxies)显式设置 `trusted_proxies`。
 
 ---
 
@@ -182,12 +182,12 @@ Linux 无参数启动默认写入当前账号状态目录（见[启动说明](#l
 
 文档库已按 5 大主题重新整理，总索引见 [docs/README.md](docs/README.md)：
 
-| 目录 | 主题 | 代表文档 |
+| 目录 | 主题 | 核心文档 |
 | --- | --- | --- |
-| `docs/01-functional-requirements/` | **功能需求清单** | [核心功能需求](docs/01-functional-requirements/harness-functional-requirements.md) · [状态与待办](docs/01-functional-requirements/todo.md) · [缺陷清单](docs/01-functional-requirements/defects.md) |
-| `docs/02-system-specification/` | **系统规格需求** | [系统需求规格](docs/02-system-specification/spec-20261031.md) · [接口与数据参考](docs/02-system-specification/requirements-reference.md) · [平台矩阵](docs/02-system-specification/platform-matrix-20261031.md) · [验证基线](docs/02-system-specification/validation.md) |
-| `docs/03-detailed-design/` | **详细设计** | [总体设计](docs/03-detailed-design/design-20261031.md) · [核心运行契约](docs/03-detailed-design/m1-contract.md) · [上下文压缩](docs/03-detailed-design/compaction.md) · [会话交互](docs/03-detailed-design/sessions.md) · [开发与运维](docs/03-detailed-design/development.md) |
-| `docs/04-plugin-api/` | **插件接口文档** | [插件接口参考](docs/04-plugin-api/plugin-api-reference.md) · [接入协议](docs/04-plugin-api/api-transports-20261031.md) · [托管回环握手](docs/04-plugin-api/managed-ingress-loopback.md) |
-| `docs/05-plugin-adaptor-guide/` | **插件适配指南** | [插件适配实战指南](docs/05-plugin-adaptor-guide/plugin-adaptor-guide.md) |
+| `docs/01-功能需求清单/` | **功能需求清单** | [功能需求清单](docs/01-功能需求清单/功能需求清单.md) |
+| `docs/02-系统规格需求/` | **系统规格需求** | [系统需求规格说明书](docs/02-系统规格需求/系统需求规格说明书.md) · [数据模型与业务接口参考](docs/02-系统规格需求/数据模型与业务接口参考.md) · [目标平台与验证矩阵](docs/02-系统规格需求/目标平台与验证矩阵.md) |
+| `docs/03-详细设计/` | **详细设计** | [总体架构与关键机制设计](docs/03-详细设计/总体架构与关键机制设计.md) · [核心运行契约与实现接线](docs/03-详细设计/核心运行契约与实现接线.md) · [上下文压缩设计](docs/03-详细设计/上下文压缩设计.md) · [会话交互与预算设计](docs/03-详细设计/会话交互与预算设计.md) · [开发运维与发布指南](docs/03-详细设计/开发运维与发布指南.md) |
+| `docs/04-插件接口文档/` | **插件接口文档** | [插件接口参考](docs/04-插件接口文档/插件接口参考.md) · [接入传输协议与客户端生命周期](docs/04-插件接口文档/接入传输协议与客户端生命周期.md) · [托管入口回环握手规范](docs/04-插件接口文档/托管入口回环握手规范.md) |
+| `docs/05-插件适配指南/` | **插件适配指南** | [插件适配实战指南](docs/05-插件适配指南/插件适配实战指南.md) |
 
 - **许可证**：项目采用 [MIT 许可证](LICENSE)，第三方组件与依赖许可声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

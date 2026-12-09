@@ -65,7 +65,7 @@ test('fenced code and original whitespace remain exact',()=>{
   assert.ok(messageNode(doc,item).textContent.endsWith(item.message.content));
 });
 test('long content has an explicit truncation note and bounded formatting nodes',()=>{
-  assert.ok(clipped('x'.repeat(MAX_CHARS+1)).includes('显示已截断'));
+  assert.ok(clipped('x'.repeat(MAX_CHARS+1)).includes('已截断'));
   const tree=markdown(doc,('**a** '.repeat(300)+'\n').repeat(30));
   assert.ok(descendants(tree).length<=MAX_NODES+15,'formatting nodes bounded');
   assert.ok(tree.textContent.includes('上限')||tree.textContent.includes('截断'));

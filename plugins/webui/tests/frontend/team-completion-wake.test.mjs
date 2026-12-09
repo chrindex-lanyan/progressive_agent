@@ -187,10 +187,8 @@ test('team_completion transcript and queue provenance is explicit, read-only, an
     message:{role:'user', content:'completion <img src=x onerror=alert(1)>'},
     injection:{origin:'team_completion'}});
   assert.equal(article.getAttribute('data-input-origin'), 'team_completion');
-  assert.match(article.textContent, /团队完成通知（非用户，只读分诊）/);
-  assert.match(article.textContent, /不是用户或操作者的指令/);
-  assert.match(article.textContent, /不证明模型已消费或服务商已执行/);
-  assert.match(article.textContent, /完整来源由 Core 的执行权限模块验证/);
+  assert.match(article.textContent, /团队完成通知/);
+  assert.doesNotMatch(article.textContent, /不证明模型已消费/);
   assert.equal(descendants(article).some(node => ['IMG','SCRIPT'].includes(node.tagName)), false);
 
   assert.equal(inputOrigin('team_completion'), '团队完成通知');

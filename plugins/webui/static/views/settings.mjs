@@ -907,7 +907,7 @@ function providerSaveError(error) {
   if (error?.status === 401 || error?.status === 403) return '工作台拒绝访问，请确认登录状态和工作台地址' + checkFirst;
   if (error?.status === 503 || error?.status === 429) return '工作台或 Core Bridge 暂不可用（HTTP ' + error.status + '）' + checkFirst;
   if (error?.name === 'TypeError' || error?.name === 'AbortError') return '网络请求失败或已超时' + checkFirst;
-  if (error?.message === '请求超时；结果可能已被接受，请先对账，不会自动重试') return '保存请求已超时' + checkFirst;
+  if (error?.code === 'timeout' || error?.message === '请求超时，请刷新核对结果') return '保存请求已超时' + checkFirst;
   return '未收到可确认的服务商保存结果' + checkFirst;
 }
 

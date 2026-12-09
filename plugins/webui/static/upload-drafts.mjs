@@ -246,7 +246,7 @@ export function createUploadDrafts(state,{rpc,onChange=()=>{},onError=()=>{},mak
         throw Error('未提交'+noun+'列表无效');
       }
       view.items=items;
-      view.message=items.length?'仅显示仍可核对的临时记录。':'没有未提交'+noun+'。';
+      view.message=items.length?'':'[空]';
     }catch(error){
       if(recoveryLive(view)){
         view.items=[];

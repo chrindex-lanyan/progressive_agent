@@ -3,7 +3,7 @@ export const MAX_CHARS=96000;
 export const MAX_NODES=1600;
 export function text(value) { return typeof value==='string'?value:JSON.stringify(value,null,2) ?? ''; }
 export function clipped(value,max=MAX_CHARS) {
-  const source=text(value); return source.length>max?source.slice(0,max)+'\n…（显示已截断，服务端原文未修改）':source;
+  const source=text(value); return source.length>max?source.slice(0,max)+'\n…（已截断）':source;
 }
 export function el(doc,tag,cls='',value) {
   const node=doc.createElement(tag); if(cls) node.className=cls;

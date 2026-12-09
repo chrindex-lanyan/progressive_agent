@@ -1190,7 +1190,7 @@ test('candidate diff clamps long active and candidate text', async t => {
   for (let i = 0; i < 40 && !f.calls.some(call => call.method === 'kb.proposal.get'); i++) await new Promise(resolve => setTimeout(resolve, 0));
   for (let i = 0; i < 40 && view.isReviewBusy(); i++) await new Promise(resolve => setTimeout(resolve, 0));
   const rendered = f.node('settings-kb-review-diff').textContent;
-  assert.match(rendered, /显示已截断/);
+  assert.match(rendered, /已截断/);
   assert.ok(rendered.length < 16000, 'diff must not materialize 10k+10k raw text');
 });
 
@@ -2724,7 +2724,7 @@ test('activity malformed only hides auto subarea; completion malformed preserves
   assert.equal(descendants(setup.f.node('settings-team-members')).some(node => node.tagName === 'SCRIPT'), false);
   const recent = setup.f.node('settings-team-activity-completions').textContent;
   assert.match(recent, /<img src=x onerror=alert\(1\)>/);
-  assert.match(recent, /显示已截断/);
+  assert.match(recent, /已截断/);
   assert.equal(setup.f.calls.some(call => call.method === 'team.task.save'), false);
   view.clear();
 });
@@ -2919,7 +2919,7 @@ test('evidence candidate diff is ID-based, order-insensitive, new rows always ad
   assert.match(diff, /unchanged/);
   assert.match(diff, /removed/);
   assert.match(diff, /<img src=x onerror=alert\(1\)>/);
-  assert.match(diff, /显示已截断/);
+  assert.match(diff, /已截断/);
   assert.equal(descendants(setup.f.node('settings-kb-review-diff')).some(node => node.tagName === 'IMG'), false);
   assert.equal(descendants(setup.f.node('settings-kb-review-diff')).some(node => node.tagName === 'SCRIPT'), false);
 
@@ -3291,7 +3291,7 @@ test('relation diff is ID/order-insensitive, excludes incoming edges, and render
   assert.match(diff, /added 2 · modified 0 · removed 1 · unchanged 1/);
   assert.match(diff, /端点 CAS 表：.*22222222.*5.*33333333.*7/);
   assert.match(diff, /<img src=x onerror=alert\(1\)>/);
-  assert.match(diff, /显示已截断/);
+  assert.match(diff, /已截断/);
   assert.equal(descendants(setup.f.node('settings-kb-review-diff')).some(node => node.tagName === 'IMG'), false);
   assert.equal(setup.calls.some(call => call.method === 'kb.relation.create' || call.method === 'kb.relation.delete'), false);
   assert.equal(setup.calls.some(call => call.method === 'kb.item.update'), false);

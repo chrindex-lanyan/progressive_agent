@@ -99,8 +99,8 @@ test('transcript team_message provenance is explicit, read-only, and text-safe',
   assert.equal(node.getAttribute('data-input-origin'), 'team_message');
   assert.match(node.textContent, /用户序号 1/);
   assert.match(node.textContent, /internal team note <img src=x>/);
-  assert.match(node.textContent, /团队消息（非用户，只读分诊）/);
-  assert.match(node.textContent, /不是用户或操作者的指令/);
+  assert.match(node.textContent, /团队消息/);
+  assert.doesNotMatch(node.textContent, /不是用户或操作者的指令/);
   assert.equal(descendants(node).some(child => ['IMG','SCRIPT'].includes(child.tagName)), false);
 });
 

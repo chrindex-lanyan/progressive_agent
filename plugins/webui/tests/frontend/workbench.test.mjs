@@ -394,7 +394,7 @@ test('settings and top bar contain no directory edit, while managed and legacy k
   assert.doesNotMatch(html,/id="workspace-entry"|id="settings-workspace-dir"|下次启动目录/);
   assert.match(html,/id="workbench-add"[^>]+aria-label="添加工作区"/);
   assert.match(html,/id="create-session-toggle"[^>]+>新建会话<[/]button>/);
-  assert.match(html,/id="workbench-legacy-note"[^>]+>当前配置沿用旧单目录/);
+  assert.match(html,/id="workbench-legacy-note"[^>]+>单目录模式/);
   assert.match(html,/<dialog id="workbench-management-dialog"[^>]+aria-labelledby="workbench-management-title"/);
   assert.match(html,/<details id="workbench-management"[^>]+hidden>/);
 });
@@ -495,7 +495,7 @@ test('workspace search hides non-matching branches without re-creating them', as
   search.value = 'nope'; search.oninput();
   assert.ok(branches.every(branch => branch.hidden));
   assert.equal(f.get('workbench-empty').hidden, false);
-  assert.match(f.get('workbench-empty').textContent, /没有匹配的工作区/);
+  assert.equal(f.get('workbench-empty').textContent, '无匹配');
   search.value = ''; search.oninput();
   assert.ok(branches.every(branch => !branch.hidden));
   assert.equal(f.get('workbench-empty').hidden, true);

@@ -26,7 +26,7 @@ export function createWorkspaceLifecycle(state, {rpc, onChange = () => {}, canOp
     generation++; reading = null; mutation = null; stale = true; rows = []; filter = 'active'; state.workspaceLifecycle = null; state.workspaceLifecycleLoading = loading;
     connection = state.connectionEpoch; workspaceId = state.workspaceId;
     const select = $('workspace-lifecycle-filter'); if (select) select.value = filter;
-    onStatus('尚未读取工作区状态。');placeholderStatus = true;
+    onStatus('—');placeholderStatus = true;
   }
   function sync() {
     if (workspaceId !== state.workspaceId) {
@@ -55,10 +55,10 @@ export function createWorkspaceLifecycle(state, {rpc, onChange = () => {}, canOp
     const section = $('workspace-lifecycle'); if (section) section.hidden = !canManage;
     const workspace = state.workspaceLifecycle;
     for (const [id,value] of Object.entries({
-      'workspace-lifecycle-id': workspace?.workspace_id ?? '尚未读取',
-      'workspace-lifecycle-path': workspace?.workspace_dir ?? '尚未读取',
-      'workspace-lifecycle-state': workspace ? label(workspace.lifecycle) + (stale ? '（待核对）' : '') : '尚未读取',
-      'workspace-lifecycle-revision': workspace?.revision ?? '尚未读取',
+      'workspace-lifecycle-id': workspace?.workspace_id ?? '—',
+      'workspace-lifecycle-path': workspace?.workspace_dir ?? '—',
+      'workspace-lifecycle-state': workspace ? label(workspace.lifecycle) + (stale ? '（待核对）' : '') : '—',
+      'workspace-lifecycle-revision': workspace?.revision ?? '—',
     })) { const node = $(id); if (node) node.textContent = String(value); }
     const disabled = !canManage || stale || !!reading || !!mutation || !workspace;
     const archive = $('workspace-lifecycle-archive'), restore = $('workspace-lifecycle-restore');
@@ -134,7 +134,7 @@ export function createWorkspaceLifecycle(state, {rpc, onChange = () => {}, canOp
         rows = parsed; stateRead = true;
       }
       if (!quiet) {
-        onStatus('已读取。这里只能归档或恢复当前身份；管理其他身份须先停机选择工作区 ID，核对目录后重启。','is-ok');
+        onStatus('已刷新','is-ok');
         placeholderStatus = false;
       } else if (placeholderStatus && state.workspaceLifecycle) {
         // Quiet reconciliation still must replace the initial placeholder,
@@ -213,7 +213,7 @@ export function createWorkspaceLifecycle(state, {rpc, onChange = () => {}, canOp
       mutation = null; stale = true;
       const read = await refresh({list:true,quiet:true});
       if (generation !== epoch || state.connectionEpoch !== socket || !supported()) return false;
-      onStatus(read ? '操作已完成。恢复后仍需手动恢复会话、重新授权。' : '操作已有回执，当前状态未核对成功，请刷新。',read ? 'is-ok' : 'is-error');
+      onStatus(read ? '已完成' : '状态待核对，请刷新',read ? 'is-ok' : 'is-error');
       return read;
     } catch (error) {
       if (valid()) { stale = true; rows = []; placeholderStatus = false; onStatus(humanizeError(error).slice(0,500) + '；请刷新状态后再决定，没有自动重试操作。','is-error'); }

@@ -44,7 +44,7 @@ test('workspace search filters the rendered list and explains an empty result', 
   view.search('no-match');
   assert.equal(node('session-list').childNodes.length, 0);
   assert.equal(node('sessions-empty').hidden, false);
-  assert.match(node('sessions-empty').textContent, /没有匹配/);
+  assert.equal(node('sessions-empty').textContent, '无匹配');
   view.search('');
   assert.equal(node('session-list').childNodes.length, 3);
 

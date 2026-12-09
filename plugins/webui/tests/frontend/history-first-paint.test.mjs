@@ -38,7 +38,7 @@ test('first history paints while workspace, grants, raw ring and session state a
     return method==='session.transcript'?transcript.promise:events.promise;
   },{readState:()=>status.promise,reconcileWorkspace:()=>{order.push('workspace');return workspace.promise;},reconcileGrants:()=>{order.push('grants');return grants.promise;}});
   f.select('a');const run=f.controller.reconcile();
-  assert.equal(f.status(),'正在加载会话历史…');
+  assert.equal(f.status(),'加载中…');
   assert.equal(f.node('transcript-list').getAttribute('aria-busy'),'true');
   assert.deepEqual(order,['session.transcript','workspace']);
   transcript.resolve(message('a','already visible'));await setImmediate();
@@ -129,10 +129,10 @@ test('first request failure persists through automatic rounds; manual retry is d
   assert.deepEqual(f.state.approvals,[approval]);assert.deepEqual(f.errors,[]);
   const poll=f.controller.reconcile();assert.equal(reads,1);
   globalThis.document.activeElement=f.retry();f.retry().onclick();f.retry().onclick();
-  assert.equal(reads,2);assert.equal(f.status(),'正在加载会话历史…');
+  assert.equal(reads,2);assert.equal(f.status(),'加载中…');
   assert.equal(f.retry().getAttribute('aria-disabled'),'true');
   retry.resolve(empty('a'));await setImmediate();
-  assert.equal(f.status(),'暂无消息。');assert.equal(f.retry().hidden,true);
+  assert.equal(f.status(),'[空]');assert.equal(f.retry().hidden,true);
   assert.equal(f.node('conversation-scroll').focused,true);
   assert.equal(f.node('transcript-list').getAttribute('aria-busy'),'false');
   assert.equal(f.state.data.session.id,'a');

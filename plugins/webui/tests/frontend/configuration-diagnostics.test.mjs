@@ -314,7 +314,7 @@ test('header icons follow displayed state, clear on deselection, and never imply
   assert.equal(node('chat-meta').textContent,session.id+' · 加载中');
   assert.equal(node('chat-meta').childNodes[1].childNodes.length,1);
   state.session=null;view.render();
-  assert.equal(node('chat-meta').textContent,'消息、审批与运行记录，在同一处有序协作。');
+  assert.equal(node('chat-meta').textContent,'');
   assert.equal(node('chat-meta').childNodes.length,0);
 });
 
@@ -344,10 +344,10 @@ test('a missing model keeps the composer draftable and explains why send is disa
   assert.equal(node('composer-input').disabled, false, 'the textarea stays editable for drafts');
   assert.equal(node('send-btn').disabled, true, 'submit is still guarded');
   assert.equal(node('composer-blocked-note').hidden, false);
-  assert.match(node('composer-blocked-note').textContent, /尚未配置模型/);
-  assert.match(node('composer-blocked-note').textContent, /消息不会发送/);
-  assert.match(node('composer-blocked-note').textContent, /草稿会保留/);
-  assert.match(node('send-btn').title, /尚未配置模型/);
+  assert.match(node('composer-blocked-note').textContent, /未配置模型/);
+  assert.match(node('composer-blocked-note').textContent, /服务商与模型/);
+  
+  assert.match(node('send-btn').title, /未配置模型/);
 });
 
 test('a stopped session offers a nearby resume entry and explains the queue', t => {
@@ -406,7 +406,7 @@ test('quiet workspace lifecycle reconciliation replaces the initial placeholder'
     path_utf8: true, lifecycle: 'active', revision: 1, execution_available: true};
   const lifecycle = createWorkspaceLifecycle(state, {rpc: {call: async () => ({workspace})}});
   lifecycle.clear();
-  assert.match(node('workspace-lifecycle-status').textContent, /尚未读取工作区状态/);
+  assert.equal(node('workspace-lifecycle-status').textContent, '—');
   assert.equal(await lifecycle.refresh({quiet: true}), true);
   assert.doesNotMatch(node('workspace-lifecycle-status').textContent, /尚未读取/);
   assert.match(node('workspace-lifecycle-status').textContent, /已读取工作区状态：活动 · 修订 1/);

@@ -27,12 +27,12 @@ function durationBadge(doc,ms,title) {
   return node;
 }
 function inputOriginLabel(origin) {
-  if (origin === 'user') return '用户输入';
-  if (origin === 'operator_verification') return '人工核验注入';
-  if (origin === 'job_completion') return '后台任务通知';
-  if (origin === 'team_message') return '团队消息（非用户，只读分诊）';
-  if (origin === 'team_completion') return '团队完成通知（非用户，只读分诊）';
-  return typeof origin === 'string' && origin ? clipped(origin, 60) : '来源未知';
+  if (origin === 'user') return '用户';
+  if (origin === 'operator_verification') return '人工核验';
+  if (origin === 'job_completion') return '作业通知';
+  if (origin === 'team_message') return '团队消息';
+  if (origin === 'team_completion') return '团队完成通知';
+  return typeof origin === 'string' && origin ? clipped(origin, 60) : '未知来源';
 }
 const messageRoleLabels={assistant:'助手',user:'用户',system:'系统',unknown:'未知角色'};
 export function messageNode(doc,item,options) {
@@ -54,9 +54,9 @@ export function messageNode(doc,item,options) {
   let sourceBadge=null;
   if(item.injection?.origin) {
     article.setAttribute('data-input-origin',item.injection.origin);
-    sourceBadge=el(doc,'span','badge source',jobNotice?'机器生成 · 非用户指令或团队授权':'来源：'+inputOriginLabel(item.injection.origin));
-    if(item.injection.origin==='team_message') article.append(el(doc,'p','hint','团队消息注入：只作为只读整理/分诊输入，不是用户或操作者的指令，不授予写入、执行命令、制定计划或操作资料库的权限。'));
-    if(item.injection.origin==='team_completion') article.append(el(doc,'p','hint','团队完成通知注入：只作为只读整理/分诊上下文，不是用户或操作者的指令，不授予写入、执行命令、制定计划或操作资料库的权限；本页只显示持久来源，不证明模型已消费或服务商已执行；完整来源由 Core 的执行权限模块验证。'));
+    const origin=item.injection.origin;
+    sourceBadge=el(doc,'span','badge source',jobNotice?'系统通知':inputOriginLabel(origin));
+    if(jobNotice||origin==='team_message'||origin==='team_completion')sourceBadge.setAttribute('title','系统通知（非用户指令，只读）');
   }
   if(hasReasoning) {
     const details=el(doc,'details','message-reasoning'), body=reasoningViewport(doc);
@@ -107,7 +107,7 @@ export function messageNode(doc,item,options) {
   if(role==='user'&&options?.imageNodes)article.append(...options.imageNodes(doc,item.images));
   if(role==='user'&&options?.documentNodes)article.append(...options.documentNodes(doc,item));
   if(item.truncated||item.display_truncated)article.append(el(doc,'p','hint',canExpand&&(bodyClipped||largeThinking)
-    ?'服务端预览已截断；展开后可滑动分段查看。':'服务端预览已截断；可导出查看完整持久记录'));
+    ?'预览已截断，展开可滚动加载':'预览已截断，可导出查看全文'));
   return article;
 }
 const toolLabels=new Map([

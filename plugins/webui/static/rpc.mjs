@@ -22,7 +22,7 @@ const NETWORK_UNREACHABLE='无法连接本地 Core（服务可能未运行或连
 // A stale "network unreachable" banner is only cleared when the text still
 // carries this exact failure copy; operator-facing messages stay untouched.
 export function isNetworkUnreachableText(text){return typeof text==='string'&&text.startsWith(NETWORK_UNREACHABLE);}
-const TIMEOUT_TEXT='请求超时；结果可能已被接受，请先对账，不会自动重试';
+const TIMEOUT_TEXT='请求超时，请刷新核对结果';
 const TRANSIENT_READ_503='HTTP 503：工作台后端暂不可用，读取重试未成功';
 const TRANSIENT_OBSERVATION_503='工作台暂繁忙（HTTP 503）';
 const TRANSIENT_CODES=new Set(['timeout','network_unreachable','network_error','core_bridge_unavailable','workspace_unavailable']);

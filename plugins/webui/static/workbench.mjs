@@ -587,7 +587,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     const empty=$('workbench-empty');
     if(empty){
       empty.hidden=matched>0;
-      if(!empty.hidden)empty.textContent=visible.length?'没有匹配的工作区。':'暂无活动工作区。可添加目录；已归档工作区可在设置中心恢复。';
+      if(!empty.hidden)empty.textContent=visible.length?'无匹配':'[空]';
     }
     markCurrent();tooltip.position();onListChange();
   }

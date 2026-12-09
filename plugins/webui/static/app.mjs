@@ -113,7 +113,7 @@ function syncWorkbenchChrome(){
   const main=$('workbench-main-empty'),meta=$('chat-meta');
   let text,empty;
   if(!chrome.total){
-    text='还没有工作区。点击左栏“工作区”旁的加号选择宿主机目录；不会自动以启动目录创建。';
+    text='点击左栏 ＋ 添加工作区。';
     empty=text;
   }else if(!chrome.current){
     const names=chrome.names.slice(0,2).join('、');
@@ -121,7 +121,7 @@ function syncWorkbenchChrome(){
     empty='从左栏工作区旁的 ＋ 打开或新建会话。';
   }else{
     const stateText=chrome.current.archived?'已归档':'活动';
-    text='当前工作区：'+chrome.current.name+'（'+stateText+'）。从左栏打开会话，或点工作区旁的 ＋ 新建会话。';
+    text=chrome.current.name+'（'+stateText+'）· 选择或新建会话';
     empty=text;
   }
   if(meta)meta.textContent=text;
@@ -784,7 +784,7 @@ const settingsOrientation = matchMedia('(max-width:700px)');
 const syncSettingsOrientation = () => document.querySelector('.settings-tabs')?.setAttribute('aria-orientation', settingsOrientation.matches ? 'horizontal' : 'vertical');
 settingsOrientation.addEventListener?.('change',syncSettingsOrientation);syncSettingsOrientation();
 for(const button of settingsTabButtons)button.addEventListener('keydown',event=>{if(!['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End'].includes(event.key))return;event.preventDefault();const tabs=settingsTabButtons.filter(tab=>!tab.hidden&&!tab.disabled);const index=tabs.indexOf(event.currentTarget);const next=tabs[event.key==='Home'?0:event.key==='End'?tabs.length-1:(index+(['ArrowRight','ArrowDown'].includes(event.key)?1:tabs.length-1))%tabs.length];next?.focus();next?.click();});
-const markPromptDirty=()=>{state.promptDirty=true;$('prompt-dirty').textContent='有未保存修改 · 自动对账不会覆盖正文或模式草稿';};
+const markPromptDirty=()=>{state.promptDirty=true;$('prompt-dirty').textContent='有未保存修改';};
 $('prompt-override').oninput=markPromptDirty;$('prompt-mode').onchange=markPromptDirty;
 $('prompt-save-btn').onclick=()=>actions.prompt(false);$('prompt-clear-btn').onclick=()=>actions.prompt(true);
 $('jobs-refresh-btn').onclick=()=>void jobs.refresh();$('export-btn').onclick=exports.load;$('export-start-btn').onclick=exports.start;$('export-cancel-btn').onclick=exports.cancel;$('export-status-btn').onclick=exports.inspect;$('replay-btn').onclick=actions.replay;

@@ -166,12 +166,12 @@ test('a persistent disconnect reports once without clearing the last confirmed s
   await f.flush(3000);
   assert.equal(f.state.preview,preview,'a transport loss keeps the last confirmed state while HTTP polling continues');
   assert.equal(f.state.connectionEpoch,generation);
-  assert.match(f.connection.at(-1),/实时通知连接中断.*正在重新连接.*同步状态/);
+  assert.match(f.connection.at(-1),/连接中断.*重连/);
   assert.doesNotMatch(f.connection.at(-1),/1005|代码/);
   await f.flush(500);assert.equal(f.sockets.length,2);
   f.sockets[1].onclose({code:1005});
   await f.flush(1000);
-  assert.equal(f.connection.filter(value=>value.includes('实时通知连接中断')).length,1,'a failing reconnect does not repaint the same warning');
+  assert.equal(f.connection.filter(value=>value.includes('连接中断')).length,1,'a failing reconnect does not repaint the same warning');
   // A deliberate manual reconnect announces connecting even after loss notice.
   f.controller.reconnect();
   assert.equal(f.connection.at(-1),'连接中');

@@ -140,7 +140,7 @@ export function createThinkingControls(state,{rpc,render,onError,refresh}){
     const ctx=context(state),scope=key(),level=draft||null,expected_revision=revision();
     const connection=state.connectionEpoch,live=state.capabilities.has(LIVE_SESSION_SETTINGS);
     const sameSession=()=>current(state,ctx)&&connection===state.connectionEpoch;
-    state.busy.add('action');render();status('thinking-status','正在保存… 不会自动重试');
+    state.busy.add('action');render();status('thinking-status','保存中…');
     try{
       const result=await rpc.call(THINKING_SET,{session_id:ctx.session_id,operation_id:operationId(),expected_revision,level});
       if(!sameSession())return;
@@ -262,7 +262,7 @@ export function createPermissionControls(state,{rpc,render,refresh,onError,confi
     try{operation_id=operationId();}catch(error){onError(error,target);return;}
     const attempt={revision:known.revision,writing:true};
     const selected=()=>state.authenticated&&permissionScope(state)===scope;
-    entry.pending=attempt;render();status(target,'正在切换权限… 不会自动重试');
+    entry.pending=attempt;render();status(target,'切换中…');
     try{
       const result=await rpc.call(SESSION_PERMISSION_SET,{session_id,operation_id,expected_revision:attempt.revision,mode,
         ...(dangerous?{confirm_dangerous:true}:{})});
@@ -658,10 +658,10 @@ export function createTitleControls(state,{rpc,refresh,render,onError,document})
     input.disabled=!!blocked||!!pending||needsRead;
     save.disabled=input.disabled||!valid()||draft.trim()===base||changed;
     reload.disabled=!readable();
-    note.textContent=blocked||(needsRead?'请先重读当前标题，核对上次保存结果；不会自动重试。'
+    note.textContent=blocked||(needsRead?'请先重读标题核对结果'
       :changed?'标题已更新。按 Escape 放弃草稿，或重读当前标题后重新编辑。'
       :draft!==undefined&&!valid()?'请输入 1–512 个字符的单行标题。'
-      :'保存后使用人工标题，模型不会覆盖。');
+      :'');
   }
   function updateTitle(ctx,title,before){
     // A more recent projection has priority over this request's response.
@@ -832,7 +832,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     transcript.setAttribute('aria-busy',String(!!session&&!messageReady&&!initialError));
     if(!initialNotice)return;
     const {box,notice,retry}=initialNotice;
-    const text=!session||rowsByKey.size>0||older?'':initialError?'无法加载会话历史，请重试。':messageReady?'暂无消息。':'正在加载会话历史…';
+    const text=!session||rowsByKey.size>0||older?'':initialError?'无法加载会话历史，请重试。':messageReady?'[空]':'加载中…';
     if(notice.textContent!==text)notice.textContent=text;
     // Keep keyboard focus on the retry control while it is busy; move it
     // to the conversation once a successful request removes that control.
@@ -1061,7 +1061,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         b.onclick=()=>onSelect(session);li.append(b);$('session-list').append(li);
       }
       $('sessions-empty').hidden=visible.length>0;
-      if(!visible.length)$('sessions-empty').textContent=sessionQuery||state.sessionQuery||(state.sessions?.length??0)>0?'没有匹配的会话；试试标题或会话 ID。':'暂无会话，新建一个开始工作。';
+      if(!visible.length)$('sessions-empty').textContent=sessionQuery||state.sessionQuery||(state.sessions?.length??0)>0?'无匹配':'[空]';
     }
     if(selectedListMeta&&state.session){
       const text=headerText(header)+' · '+state.session.id.slice(0,8);
@@ -1196,7 +1196,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         }
         headerLabel=el(document,'span');statusNode.append(headerLabel);
         meta.append(document.createTextNode(session.id+' · '),statusNode);
-      }else meta.textContent='消息、审批与运行记录，在同一处有序协作。';
+      }else meta.textContent='';
     }
     const statusLabel=headerText(header);
     if(headerLabel&&headerLabel.textContent!==statusLabel)headerLabel.textContent=statusLabel;
@@ -1309,7 +1309,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         else if(!workspaceWritable(state)||state.sessionStateStale||state.workspaceLifecycleLoading)noteText='';
         else if(!d)noteText='';
         else if(!e.active)noteText='当前会话不可写，消息不会发送。';
-        else if(!modelReady)noteText=(c?.configured===true?'模型尚未就绪，消息不会发送；草稿会保留。':'尚未配置模型，消息不会发送；草稿会保留。请到「设置 → 服务商与模型」配置。');
+        else if(!modelReady)noteText=(c?.configured===true?'模型未就绪（草稿已保留）':'未配置模型，请到「设置 → 服务商与模型」配置');
         else if(!e.send)noteText='权限确认尚未完成，消息暂不会发送。';
         else if(blocked)noteText='正在处理其他操作，消息暂不会发送。';
       }

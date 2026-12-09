@@ -56,7 +56,7 @@ data_dir = "../.progressive-agent"
 # Per-workspace decoded journal cache for appends and live session observation
 # (startup only). Both the four-journal LRU limit and this accounted-byte budget
 # apply. Zero disables caching; oversized journals always use full verification.
-# This is NOT a total heap/RSS limit; see docs/development.md, "Journal cache budget".
+# This is NOT a total heap/RSS limit; see docs/03-detailed-design/development.md, "Journal cache budget".
 # [storage]
 # journal_cache_max_bytes = 67108864  # 64 MiB, default
 #

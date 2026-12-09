@@ -2,7 +2,7 @@
 
 Progressive Agent 是运行在自己电脑上的个人 AI 编程与资料助理（Agent Harness）。你在浏览器里切换本地项目，让模型读代码、改文件、跑命令、查文档和记笔记。会话、文件变更审计和知识库保存在本地数据目录。使用远端模型时，Core 会把本次请求选入的对话、指令、工具结果或图片发送到配置的模型服务地址。
 
-**当前定位（2026-12-06）**为 Linux x86_64 个人编码 RC。实际 Core 已完成单文件和跨文件修改、运行项目测试并回读结果，适合由操作者审阅的开发任务。已交付工作区管理、沙箱命令、知识库、导出回放和停机备份。长会话的常驻增长、真实供应商试用及其他平台的进度见[可用性核查](docs/implementation/harness-readiness-20261206.md)和[待办](docs/implementation/todo.md#goal-board)。
+**当前定位（2026-12-06）**为 Linux x86_64 个人编码 RC。实际 Core 已完成单文件和跨文件修改、运行项目测试并回读结果，适合由操作者审阅的开发任务。已交付工作区管理、沙箱命令、知识库、导出回放和停机备份。长会话的常驻增长、真实供应商试用及其他平台的进度见[可用性核查](docs/02-system-specification/harness-readiness-20261206.md)和[待办](docs/01-functional-requirements/todo.md#goal-board)。
 
 ---
 
@@ -12,7 +12,7 @@ Progressive Agent 是运行在自己电脑上的个人 AI 编程与资料助理�
 | --- | --- | --- |
 | **日常写代码** | 读/写/编辑/搜索文件、`bwrap` 隔离跑 Bash 与后台命令、查看任务清单、上下文自动压缩（L1/L2）、按工作区管理多个项目 | Windows / OpenHarmony 后端尚未适配；无原生桌面客户端 |
 | **接模型** | 支持 DeepSeek、OpenAI Chat、OpenAI Responses、Anthropic Messages 四种协议；支持多服务商切换、在线填 Key、模型发现、思考挡位、PNG/JPEG 读图 | 除受限 DeepSeek 实测外，其余模型协议目前主要靠本地模拟测试，尚未完成全量真实端点验收 |
-| **文档与联网** | 可上传 PDF、DOCX、XLSX、PPTX 原件，点“下载到本机打开”即可交给操作者的系统应用；支持网页读取和 DeepSeek 搜索 | 内置页面预览和模型文档解析分别按需安装。[原件、查看与依赖](docs/implementation/workspace-tools.md#pdf-preview) |
+| **文档与联网** | 可上传 PDF、DOCX、XLSX、PPTX 原件，点“下载到本机打开”即可交给操作者的系统应用；支持网页读取和 DeepSeek 搜索 | 内置页面预览和模型文档解析分别按需安装。[原件、查看与依赖](docs/03-detailed-design/workspace-tools.md#pdf-preview) |
 | **知识库（KB）** | 工作区 + 全局两级资料库：分类、标签、全文检索、关系图、修订历史、提案人工审核、跨工作区整理合并与导出 | 团队成员对知识库的权限仍受限；无自动同步到云端 |
 | **多 Agent 团队** | 可在会话内启用团队、建成员、点对点发消息、等待成员结果、只读查看成员子会话 | 成员仅限只读工具和提交 KB 待审提案（不能改文件或跑命令）；无通用跨重启 `await/sleep` |
 
@@ -25,9 +25,9 @@ Progressive Agent 是运行在自己电脑上的个人 AI 编程与资料助理�
 | 你的情况 | 直接看哪里 | 需要准备什么 |
 | --- | --- | --- |
 | 拿到编译好的 `.tar.gz` 发布包 | [安装与登录](#install) | Linux x86_64。执行 Bash、后台命令或项目测试时需系统 `bubblewrap`。DeepSeek 插件另需 Python 3 |
-| 自己从源码编译运行 | [开发与打包指南](docs/development.md#source) | Rust 1.95.0、C 编译器（`build-essential`）、Python 3。运行上述编码命令时同样需 `bubblewrap` |
-| 想管多个项目目录 | [多工作区工作台](docs/development.md#workbench-run) | 多工作区是 Linux 版的默认启动方式 |
-| 遇到报错或想查已知 Bug | [常见问题](#troubleshooting) / [缺陷清单](docs/defects.md) | — |
+| 自己从源码编译运行 | [开发与打包指南](docs/03-detailed-design/development.md#source) | Rust 1.95.0、C 编译器（`build-essential`）、Python 3。运行上述编码命令时同样需 `bubblewrap` |
+| 想管多个项目目录 | [多工作区工作台](docs/03-detailed-design/development.md#workbench-run) | 多工作区是 Linux 版的默认启动方式 |
+| 遇到报错或想查已知 Bug | [常见问题](#troubleshooting) / [缺陷清单](docs/01-functional-requirements/defects.md) | — |
 
 <a id="install"></a>
 
@@ -101,7 +101,7 @@ Linux 全新无配置工作台保存在 `$XDG_STATE_HOME/progressive-agent`，�
 | `open_ai_responses` | `POST base + /responses` | 支持文本、工具、视觉与加密推理续接（可选动态工具与思考挡位续接开关）；暂不启用 `previous_response_id` |
 | `anthropic_messages` | `POST base + /messages` | 使用 `x-api-key` 认证（不发 Bearer）；支持文本、工具、视觉与签名思考续接（自适应或手动预算 `>=1024`） |
 
-> 协议之间**不会悄悄互相回退**；详细协议边界、兼容开关和思考续接规则见 [Provider 说明](docs/implementation/provider-notes.md)。
+> 协议之间**不会悄悄互相回退**；详细协议边界、兼容开关和思考续接规则见 [Provider 说明](docs/03-detailed-design/provider-notes.md)。
 
 ### 3.3 用配置文件启动（可选）
 
@@ -149,7 +149,7 @@ Linux 无参数启动使用当前账号的工作台，位置见[启动说明](#l
 
 ### 5.2 升级与卸载
 
-- 升级前按 `Ctrl+C` 停掉旧版并备份数据目录。在新目录解压后，按[启动说明](#login)使用原工作台。使用原 TOML 的安装可以运行 `./progressive-agent --config /原路径/配置.toml --check-config` 核对配置，再去掉最后一个参数启动。降级需要使用升级前的备份。参见[停机备份](docs/development.md#offline-backup)。
+- 升级前按 `Ctrl+C` 停掉旧版并备份数据目录。在新目录解压后，按[启动说明](#login)使用原工作台。使用原 TOML 的安装可以运行 `./progressive-agent --config /原路径/配置.toml --check-config` 核对配置，再去掉最后一个参数启动。降级需要使用升级前的备份。参见[停机备份](docs/03-detailed-design/development.md#offline-backup)。
 - 卸载前核对数据目录。若原工作台在解压目录下，先停机备份其中的 `.progressive-agent`，再移除程序目录。放在账号状态目录的工作台可以继续保留。
 
 <a id="verify-export"></a>
@@ -179,15 +179,15 @@ Linux 无参数启动使用当前账号的工作台，位置见[启动说明](#l
 
 <a id="remote-access"></a>
 
-- **想从局域网或另一台电脑访问**：默认只绑 `127.0.0.1`。如要远端访问，可以把 `[ingress.config].bind` 改为 `0.0.0.0`（浏览器用服务器实际 IP 访问），**但程序本身不带 HTTPS/TLS**，严禁裸露在公网或不受信网络！必须前置 Nginx/Caddy 等 TLS 反向代理并配好防火墙（或直接走 SSH 端口转发 `ssh -L 8787:127.0.0.1:8787 ...`）。若需区分反代后的登录限速来源，按[可信反代配置](docs/design/api-transports-20261031.md#webui-trusted-proxies)显式设置 `trusted_proxies`；默认不信任代理头。
+- **想从局域网或另一台电脑访问**：默认只绑 `127.0.0.1`。如要远端访问，可以把 `[ingress.config].bind` 改为 `0.0.0.0`（浏览器用服务器实际 IP 访问），**但程序本身不带 HTTPS/TLS**，严禁裸露在公网或不受信网络！必须前置 Nginx/Caddy 等 TLS 反向代理并配好防火墙（或直接走 SSH 端口转发 `ssh -L 8787:127.0.0.1:8787 ...`）。若需区分反代后的登录限速来源，按[可信反代配置](docs/04-plugin-api/api-transports-20261031.md#webui-trusted-proxies)显式设置 `trusted_proxies`；默认不信任代理头。
 
 ---
 
 ## 7. 深入文档导航
 
 - **文档总入口**：[docs/README.md](docs/README.md)
-- **已知缺陷清单（2026-11-30 全仓审计）**：[docs/defects.md](docs/defects.md)
-- **当前进度与待办**：[docs/implementation/todo.md](docs/implementation/todo.md)
-- **源码构建、测试、插件部署与打包**：[docs/development.md](docs/development.md)
-- **验证基线与测试口径**：[docs/implementation/validation.md](docs/implementation/validation.md)
+- **已知缺陷清单（2026-11-30 全仓审计）**：[docs/defects.md](docs/01-functional-requirements/defects.md)
+- **当前进度与待办**：[docs/implementation/todo.md](docs/01-functional-requirements/todo.md)
+- **源码构建、测试、插件部署与打包**：[docs/development.md](docs/03-detailed-design/development.md)
+- **验证基线与测试口径**：[docs/implementation/validation.md](docs/02-system-specification/validation.md)
 - **许可证**：项目本身采用 [MIT 许可证](LICENSE)，第三方组件说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

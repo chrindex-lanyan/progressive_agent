@@ -59,6 +59,6 @@ python3 scripts/license_inventory.py --output ./target/licenses-custom --export 
 
 以上为独立验收环境的元数据核对，不宣称逐项进入 Core 二进制，也不替代 wheel 所附许可与版权全文。更新版本须重新做格式/恶意输入/资源限制回归与许可核对；不能仅放宽握手版本检查。
 
-PDF 页面预览另使用操作者提供的系统 bubblewrap、Python、Poppler GLib、PyGObject、Cairo/pycairo 及字体环境。发布包仅含本项目的渲染 worker 源码，不包含这些系统二进制、库或字体；其版本与许可不由上述 Cargo 或 Python wheel 清单覆盖。已验证版本及部署边界见源码仓库的 `docs/development.md`（“可选 PDF 预览环境”一节），实际系统包的许可与版权声明须随其分发方式保留。
+PDF 页面预览另使用操作者提供的系统 bubblewrap、Python、Poppler GLib、PyGObject、Cairo/pycairo 及字体环境。发布包仅含本项目的渲染 worker 源码，不包含这些系统二进制、库或字体；其版本与许可不由上述 Cargo 或 Python wheel 清单覆盖。已验证版本及部署边界见源码仓库的 `docs/03-detailed-design/development.md`（“可选 PDF 预览环境”一节），实际系统包的许可与版权声明须随其分发方式保留。
 
-Office 页面预览另需部署方提供 LibreOffice 外部运行时，配置见源码仓库的 `docs/development.md`（“可选 Office 预览环境”一节）。发布包不内嵌或自动下载 LibreOffice、配套系统库及字体。部署分发应保留各组件的许可与版权声明。
+Office 页面预览另需部署方提供 LibreOffice 外部运行时，配置见源码仓库的 `docs/03-detailed-design/development.md`（“可选 Office 预览环境”一节）。发布包不内嵌或自动下载 LibreOffice、配套系统库及字体。部署分发应保留各组件的许可与版权声明。

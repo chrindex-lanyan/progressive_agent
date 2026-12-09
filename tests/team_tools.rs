@@ -4147,7 +4147,15 @@ async fn session_team_mode_gates_frozen_main_tool_and_preserves_existing_members
     f.mock.push(text_message("blocked stale tool"));
     submit("test frozen disabled state").await.unwrap();
     f.wait_count(1).await;
+    let offered_name = |index, name| {
+        f.mock.request(index)["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["function"]["name"] == name)
+    };
     assert!(!offered(0));
+    assert!(offered_name(0, "subagent_run"));
     set_mode(true);
     assert_eq!(view().await.unwrap()["enabled"], true);
     wait_done(2).await;
@@ -4178,6 +4186,10 @@ async fn session_team_mode_gates_frozen_main_tool_and_preserves_existing_members
         panic!("main model did not resume: {events}");
     }
     assert!(offered(2));
+    assert!(
+        !offered_name(2, "subagent_run"),
+        "subagent_run must be hidden while session team mode is active"
+    );
     let members = view().await.unwrap()["members"].clone();
     assert_eq!(members.as_array().unwrap().len(), 2);
     assert_eq!(members[1]["name"], "note reviewer");

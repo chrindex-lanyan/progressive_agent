@@ -444,12 +444,24 @@ impl RuntimeService {
         }
         // Never add these tools (or their help entries) to a protected prefix
         // that predates them. New chains freeze their own main registry.
+        // When session team mode is active, hide `subagent.run` unless an
+        // existing protected continuation prefix already froze it, so the
+        // model uses real team members instead of stateless text subagents.
+        let suppress_subagent = creation
+            && !crate::providers::responses::continuation::enabled(&step.model.config)
+            && layout
+                .protected_tool_names
+                .as_ref()
+                .is_none_or(|tools| !tools.contains(wire_tool_name(subagent::NAME)));
         if !read_only && !step.approval_only && step.model.capabilities.tools {
             for (name, definition) in [
                 (subagent::NAME, subagent::definition as fn() -> Value),
                 (blackboard_tools::GET, blackboard_tools::get_definition),
                 (blackboard_tools::PUT, blackboard_tools::put_definition),
             ] {
+                if name == subagent::NAME && suppress_subagent {
+                    continue;
+                }
                 if layout
                     .protected_tool_names
                     .as_ref()

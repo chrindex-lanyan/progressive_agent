@@ -331,4 +331,13 @@ fn workflow_guidance_gates_on_current_tool_descriptions() {
     assert!(current.contains("record verified paths, constraints, and decisions"));
     assert!(current.contains("delegate a standalone text-only sub-question"));
     assert!(current.contains("Check the workspace KB before deep exploration"));
+
+    let team_parallel_tools = vec![
+        json!({"type":"function","function":{"name":"team_member_create","description":"Register a named team member. For parallel work, omit task here and use team_message_send.","parameters":{"type":"object","properties":{}}}}),
+        json!({"type":"function","function":{"name":"team_message_send","description":"Send message.","parameters":{"type":"object","properties":{}}}}),
+    ];
+    let parallel = compose_system("fixture", &json!({}), &team_parallel_tools);
+    assert!(parallel.contains("Team mode is enabled"));
+    assert!(parallel.contains("team_message_send"));
+    assert!(parallel.contains("team_member_wait"));
 }

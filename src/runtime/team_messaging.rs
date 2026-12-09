@@ -17,7 +17,7 @@ pub(super) fn send_definition(leader: bool) -> Value {
             json!({"type":"string","description":"ID of a child in this session"});
     }
     let description = if leader {
-        "Send a durable message to a child. An idle child is scheduled; a running child receives it at a safe boundary. Use the returned message_id with team_member_wait to block, or keep working and receive a completion notice."
+        "Send a durable message to a registered team member. An idle member is woken concurrently with read-only workspace tools (file_read, file_list, file_glob, file_search, KB); a running member receives it at a safe boundary. Use the returned message_id with team_member_wait to block, or keep working and receive a completion notice."
     } else {
         "Send a durable message to your own team's lead. You cannot send to another child. Send only useful information, not acknowledgements."
     };

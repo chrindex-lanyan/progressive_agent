@@ -196,6 +196,13 @@ pub(crate) fn compose_system_with_command_example(
             "blackboard_put" if desc.contains("survive context compaction") => {
                 "In long tasks, record verified paths, constraints, and decisions with blackboard_put so they survive compaction; check blackboard_get when resuming.".into()
             }
+            "team_member_create" if desc.contains("omit task here") => {
+                if visible("team_message_send") {
+                    "Team mode is enabled: for parallel multi-agent work or code review, register named members with team_member_create (omit task so they run with read-only workspace tools), dispatch each via team_message_send to run concurrently, and collect results with team_member_wait or completion notices. Do not use subagent_run while team tools are available.".into()
+                } else {
+                    "When splitting independent review or analysis helps, delegate a standalone text-only sub-question with team_member_create.".into()
+                }
+            }
             "team_member_create" if desc.contains("standalone sub-question") => {
                 "When splitting independent review or analysis helps, delegate a standalone text-only sub-question with team_member_create.".into()
             }

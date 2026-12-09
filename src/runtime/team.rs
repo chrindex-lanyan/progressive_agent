@@ -61,11 +61,11 @@ fn protected_team_change() -> RpcError {
 pub(super) fn creation_definition() -> Value {
     json!({"type":"function","function":{
         "name":CREATION_TOOL,
-        "description":"Delegate a standalone sub-question or independent review/analysis to a child member (waits for one text-only response with no tools, history, or nesting) when splitting thought work helps. Register only for current user-requested work; does not dispatch or wake other members.",
+        "description":"Register a named team member in this session. For workspace inspection, code review, or parallel multi-agent work, omit task here and send instructions via team_message_send so each member runs concurrently with read-only workspace tools (file_read, file_list, file_glob, file_search, KB). Supplying task runs one synchronous text-only standalone sub-question with no tools.",
         "parameters":{"type":"object","additionalProperties":false,"required":["name"],"properties":{
             "name":{"type":"string","maxLength":64},
             "context":{"type":"string","maxLength":8192},
-            "task":{"type":"string","minLength":1,"maxLength":8192,"description":"Optional standalone task text. Do not include credentials, private history, or requests for harmful activity."}
+            "task":{"type":"string","minLength":1,"maxLength":8192,"description":"Optional synchronous text-only task (no tools). Omit task if you will dispatch work via team_message_send with workspace tools. Do not include credentials, private history, or requests for harmful activity."}
         }}
     }})
 }

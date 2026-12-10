@@ -137,6 +137,19 @@ function cells(line) {
   return value.split('|').map(cell=>cell.trim());
 }
 const listItem=/^([-+*]|(\d{1,9})[.)])(\s+)(.+)$/;
+function isThematicBreak(line) {
+  const trimmed=line.trim();
+  if(trimmed.length<3)return false;
+  const ch=trimmed[0];
+  if(ch!=='-'&&ch!=='*'&&ch!=='_')return false;
+  let count=0;
+  for(let k=0;k<trimmed.length;k++){
+    const c=trimmed[k];
+    if(c===ch)count++;
+    else if(c!==' '&&c!=='\t')return false;
+  }
+  return count>=3;
+}
 const openingFence=/^(`{3,}|~{3,})(.*)$/;
 const closingFence=/^(`{3,}|~{3,})\s*$/;
 function fenceAt(line) {
@@ -196,6 +209,13 @@ export function markdown(doc,value,{codeHighlight=true}={}) {
     if(fence) {
       lists.length=depth;
       i=appendFence(parent,i,fence,base,indent);
+      continue;
+    }
+    if(isThematicBreak(block)) {
+      lists.length=depth;
+      parent.append(el(doc,'hr'));
+      budget.count++;
+      i++;
       continue;
     }
     const line=stripIndent(raw,prefix,base);

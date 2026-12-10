@@ -262,3 +262,32 @@ test('lightweight session export downloads verified json or markdown archive',as
   assert.equal(created[0].download,'session-1.md');
   assert.match(document.getElementById('export-status').textContent,/已导出 session-1\.md/);
 });
+
+test('markdown renders thematic breaks as hr without affecting fences, tables, or indented text',()=>{
+  const tree=markdown(doc,[
+    '- 列表项',
+    '',
+    '---',
+    '',
+    '### 八、最终判断',
+    '***',
+    '  _ _ _  ',
+    '- - -',
+    '```text',
+    '---',
+    '```',
+    '    ---',
+    '--',
+    '--- text',
+    '| A | B |',
+    '| --- | --- |',
+    '| 1 | 2 |',
+  ].join('\n'));
+  const hrs=descendants(tree).filter(n=>n.tagName==='HR');
+  assert.equal(hrs.length,4,'---, ***, _ _ _, and - - - each render an hr');
+  const pres=descendants(tree).filter(n=>n.tagName==='PRE');
+  assert.deepEqual(pres.map(n=>n.textContent),['---'],'fenced --- stays literal code');
+  const paragraphs=descendants(tree).filter(n=>n.tagName==='P').map(n=>n.textContent);
+  assert.deepEqual(paragraphs,['    ---','--','--- text']);
+  assert.equal(descendants(tree).filter(n=>n.tagName==='TABLE').length,1);
+});

@@ -353,6 +353,10 @@ enum MarkdownEntry {
         seq: String,
         text: String,
     },
+    AutoContinue {
+        seq: String,
+        text: String,
+    },
     Assistant {
         seq: String,
         text: String,
@@ -457,6 +461,14 @@ fn collect_markdown_entries(store: &Storage, events: &[JournalEvent]) -> Vec<Mar
             "user.message" => {
                 if let Some(text) = extract_user_text(store, &event.payload, &mut budget) {
                     entries.push(MarkdownEntry::User {
+                        seq: event.seq.clone(),
+                        text,
+                    });
+                }
+            }
+            "goal.round" => {
+                if let Some(text) = extract_message_text(store, &event.payload, &mut budget) {
+                    entries.push(MarkdownEntry::AutoContinue {
                         seq: event.seq.clone(),
                         text,
                     });
@@ -610,6 +622,9 @@ fn render_markdown_into(
         match entry {
             MarkdownEntry::User { seq, text } => {
                 out.push_str(&format!("## User (#{seq})\n\n{text}\n\n"))?;
+            }
+            MarkdownEntry::AutoContinue { seq, text } => {
+                out.push_str(&format!("## Auto-continue (#{seq})\n\n{text}\n\n"))?;
             }
             MarkdownEntry::Assistant { seq, text } => {
                 out.push_str(&format!("## Assistant (#{seq})\n\n{text}\n\n"))?;

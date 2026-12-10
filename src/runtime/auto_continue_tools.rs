@@ -209,12 +209,16 @@ pub(super) async fn call(
                     )
                 } else {
                     if s.auto_continue.status == AutoContinueStatus::Active {
-                        if let Some(cap) = parsed.max_rounds {
-                            s.auto_continue.max_rounds =
-                                cap.max(s.auto_continue.rounds_used.max(1));
-                        }
-                        s.auto_continue.no_progress_streak = 0;
-                        s.auto_continue.reason = None;
+                        // Idempotent while already active: never reset no_progress_streak
+                        // or inflate max_rounds to defeat the circuit breaker.
+                        (
+                            json!({
+                                "ok": true,
+                                "already_active": true,
+                                "auto_continue": s.auto_continue,
+                            }),
+                            false,
+                        )
                     } else {
                         s.auto_continue = AutoContinueState {
                             status: AutoContinueStatus::Active,
@@ -223,10 +227,39 @@ pub(super) async fn call(
                             no_progress_streak: 0,
                             reason: None,
                         };
+                        if let Some(owner) = s.owner.as_mut().filter(|o| o.run == run) {
+                            owner.auto_continue_started_in_run = true;
+                        }
+                        (
+                            json!({
+                                "ok": true,
+                                "auto_continue": s.auto_continue,
+                            }),
+                            true,
+                        )
                     }
-                    if let Some(owner) = s.owner.as_mut().filter(|o| o.run == run) {
-                        owner.auto_continue_started_in_run = true;
-                    }
+                }
+            }
+            _ => {
+                if s.auto_continue.status == AutoContinueStatus::Idle {
+                    // Stopping when never started stays Idle so no phantom UI bar appears.
+                    (
+                        json!({
+                            "ok": true,
+                            "already_idle": true,
+                            "auto_continue": s.auto_continue,
+                        }),
+                        false,
+                    )
+                } else {
+                    let target_status = if parsed.status.as_deref() == Some("blocked") {
+                        AutoContinueStatus::Blocked
+                    } else {
+                        AutoContinueStatus::Completed
+                    };
+                    s.auto_continue.status = target_status;
+                    s.auto_continue.no_progress_streak = 0;
+                    s.auto_continue.reason = reason;
                     (
                         json!({
                             "ok": true,
@@ -235,24 +268,6 @@ pub(super) async fn call(
                         true,
                     )
                 }
-            }
-            _ => {
-                let target_status = if parsed.status.as_deref() == Some("blocked") {
-                    AutoContinueStatus::Blocked
-                } else {
-                    AutoContinueStatus::Completed
-                };
-                s.auto_continue.status = target_status;
-                s.auto_continue.no_progress_streak = 0;
-                s.auto_continue.reason = reason;
-                s.pending_auto_continue_round = None;
-                (
-                    json!({
-                        "ok": true,
-                        "auto_continue": s.auto_continue,
-                    }),
-                    true,
-                )
             }
         }
     };
@@ -277,11 +292,15 @@ impl RuntimeService {
         session: Uuid,
         action: ControlAction,
     ) -> Result<Value, RpcError> {
-        let _workspace = self.workspace_gate.observe()?;
+        let _workspace = if action == ControlAction::Resume {
+            self.workspace_gate.execute()?
+        } else {
+            self.workspace_gate.observe()?
+        };
         self.hydrate(session).await?;
 
         if action == ControlAction::Resume {
-            let needs_resume = {
+            let needs_stop_clear = {
                 let c = self.lock();
                 let Some(s) = c.sessions.get(&session) else {
                     return Err(RpcError::new(CONFLICT, "session unavailable"));
@@ -301,32 +320,42 @@ impl RuntimeService {
                         "session requires explicit recovery before resuming auto_continue",
                     ));
                 }
-                s.controls.user_stopped && s.owner.is_none()
+                if s.controls.user_stopped && (s.owner.is_some() || s.control_pending) {
+                    return Err(RpcError::new(
+                        BUSY,
+                        "wait for the current stopping run to finish",
+                    ));
+                }
+                s.controls.user_stopped
             };
-            if needs_resume {
-                let _ = self.resume(session, false).await?;
+            if needs_stop_clear {
+                self.clear_user_stop_for_auto_continue(session).await?;
             }
         }
 
-        let pending_inputs_empty = if action == ControlAction::Resume {
-            self.db(move |store| Ok(store.pending_inputs(session)?.is_empty()))
-                .await?
+        let (pending_inputs_empty, team_busy) = if action == ControlAction::Resume {
+            self.db(move |store| {
+                Ok((
+                    store.pending_inputs(session)?.is_empty(),
+                    !store.busy_member_ids(session)?.is_empty(),
+                ))
+            })
+            .await?
         } else {
-            false
+            (false, false)
         };
 
-        let (snapshot, should_kick) = {
+        let (snapshot, kick_mode) = {
             let mut c = self.lock();
             let s = c.sessions.entry(session).or_default();
             if !s.is_active() && action != ControlAction::Off {
                 return Err(RpcError::new(CONFLICT, "session is not active"));
             }
-            let mut kick = false;
+            let mut kick_mode = None;
             match action {
                 ControlAction::Pause => {
                     if s.auto_continue.status == AutoContinueStatus::Active {
                         s.auto_continue.status = AutoContinueStatus::Paused;
-                        s.pending_auto_continue_round = None;
                     }
                 }
                 ControlAction::Resume => {
@@ -336,37 +365,40 @@ impl RuntimeService {
                     if s.auto_continue.rounds_used >= s.auto_continue.max_rounds {
                         return Err(RpcError::new(CONFLICT, "auto_continue round limit reached"));
                     }
+                    if s.controls.user_stopped {
+                        return Err(RpcError::new(
+                            BUSY,
+                            "wait for the current stopping run to finish",
+                        ));
+                    }
                     s.auto_continue.status = AutoContinueStatus::Active;
                     s.auto_continue.no_progress_streak = 0;
                     s.auto_continue.reason = None;
                     if s.owner.is_none()
-                        && !s.controls.user_stopped
                         && !s.controls.budget_exhausted
                         && !s.controls.needs_review
                         && !s.control_pending
                         && s.management.is_none()
                     {
-                        if pending_inputs_empty {
-                            s.auto_continue.rounds_used += 1;
-                            s.pending_auto_continue_round =
-                                Some((s.auto_continue.rounds_used, s.auto_continue.max_rounds));
+                        if !pending_inputs_empty {
+                            kick_mode = Some(false);
+                        } else if !team_busy {
+                            kick_mode = Some(true);
                         }
-                        kick = true;
                     }
                 }
                 ControlAction::Off => {
                     s.auto_continue = AutoContinueState::default();
-                    s.pending_auto_continue_round = None;
                 }
             }
-            (s.auto_continue.clone(), kick)
+            (s.auto_continue.clone(), kick_mode)
         };
 
         if let Ok(state) = self.state_window(session).await {
             self.emit("session.state", state);
         }
-        if should_kick {
-            self.kick(session);
+        if let Some(as_auto_round) = kick_mode {
+            let _ = self.kick_with_auto_continue(session, as_auto_round);
         }
         Ok(json!({
             "session_id": session,

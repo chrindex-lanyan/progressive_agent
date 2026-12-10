@@ -336,18 +336,14 @@ impl RuntimeService {
                             let _ = std::fs::remove_file(&target);
                         }
                     } else if !target.exists() {
-                        let file = std::fs::OpenOptions::new()
-                            .write(true)
-                            .create_new(true)
-                            .open(&target);
-                        if let Ok(file) = file {
-                            #[cfg(unix)]
-                            {
-                                use std::os::unix::fs::PermissionsExt;
-                                let _ =
-                                    file.set_permissions(std::fs::Permissions::from_mode(0o600));
-                            }
+                        let mut opts = std::fs::OpenOptions::new();
+                        opts.write(true).create_new(true);
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::OpenOptionsExt;
+                            opts.mode(0o600);
                         }
+                        let _ = opts.open(&target);
                     }
                     crate::tools::ToolHost::blackboard_host(&bb_dir_for_host)
                 },

@@ -647,7 +647,7 @@ async fn admission_owner(f: &Fixture) -> (Uuid, Step) {
         attempted_inputs: HashSet::new(),
         successful_work_tools: 0,
         auto_continue_started_in_run: false,
-        auto_continue_round: None,
+        auto_continue_candidate: false,
     });
     let step = runtime.begin_step(session, run).await.unwrap();
     (run, step)
@@ -6674,7 +6674,7 @@ async fn pure_bad_only_returns_first_source_error_without_snapshot() {
         attempted_inputs: HashSet::new(),
         successful_work_tools: 0,
         auto_continue_started_in_run: false,
-        auto_continue_round: None,
+        auto_continue_candidate: false,
     });
     let error = f.runtime.turn(session, run).await.unwrap_err();
     assert_eq!(error.code, CONFLICT);
@@ -6906,7 +6906,7 @@ async fn pure_bad_only_returns_first_not_found_from_team_message() {
         attempted_inputs: HashSet::new(),
         successful_work_tools: 0,
         auto_continue_started_in_run: false,
-        auto_continue_round: None,
+        auto_continue_candidate: false,
     });
     let error = f.runtime.turn(session, run).await.unwrap_err();
     assert_eq!(error.code, crate::wire::NOT_FOUND);

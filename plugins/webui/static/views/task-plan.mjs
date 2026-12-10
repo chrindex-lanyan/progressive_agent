@@ -166,13 +166,13 @@ export function createBlackboardView(state,{rpc,onUnauthorized,document:doc=glob
   const available=()=>!!(state.authenticated && state.session?.id && state.capabilities.has(method) && !removed());
   const canEdit=()=>available() && state.capabilities.has(setMethod) && !archived();
   const key=()=>JSON.stringify([available(),canEdit(),state.workspaceId,state.session?.id,state.epoch,state.connectionEpoch]);
-  let scope, request, pending=false, enabled=false, content='', lineCount=0, saving=false, editing=false, dirtyRefresh=false;
+  let scope, request, pending=false, enabled=false, pendingEnabled=null, content='', lineCount=0, saving=false, editing=false, dirtyRefresh=false;
   function statusSummary() {
     if (!enabled) return lineCount ? '未启用 · 已有 ' + lineCount + ' 行' : '未启用';
     return lineCount ? '@blackboard.md · ' + lineCount + ' 行' : '[空] · @blackboard.md';
   }
   function syncControls() {
-    if (toggle) { toggle.checked=enabled; toggle.disabled=saving || !canEdit(); }
+    if (toggle) { toggle.checked=pendingEnabled??enabled; toggle.disabled=saving || !canEdit(); }
     const allowWrite=enabled && canEdit();
     if (editBtn) { editBtn.hidden=!allowWrite || editing; editBtn.disabled=saving; }
     if (saveBtn) { saveBtn.hidden=!editing; saveBtn.disabled=saving; }
@@ -220,7 +220,7 @@ export function createBlackboardView(state,{rpc,onUnauthorized,document:doc=glob
   async function changeMode() {
     if (!toggle || saving || !canEdit()) return;
     const id=state.session.id, captured=scope, target=!!toggle.checked;
-    saving=true; syncControls();
+    saving=true; pendingEnabled=target; syncControls();
     try {
       const result=await rpc.call(setMethod,{session_id:id,enabled:target});
       if (key()!==captured) return;
@@ -231,7 +231,7 @@ export function createBlackboardView(state,{rpc,onUnauthorized,document:doc=glob
       if (error?.status===401) onUnauthorized?.(error);
       status.textContent='切换大黑板状态失败。';
     } finally {
-      if (key()===captured) { saving=false; syncControls(); }
+      if (key()===captured) { saving=false; pendingEnabled=null; syncControls(); }
     }
   }
   function beginEdit() {
@@ -270,7 +270,7 @@ export function createBlackboardView(state,{rpc,onUnauthorized,document:doc=glob
   if (saveBtn) saveBtn.onclick=()=>void saveEdit();
   function sync() {
     const next=key(); if (next===scope) return;
-    scope=next; request?.abort(); request=null; pending=false; saving=false; enabled=false; content=''; lineCount=0; editing=false; dirtyRefresh=false;
+    scope=next; request?.abort(); request=null; pending=false; saving=false; enabled=false; pendingEnabled=null; content=''; lineCount=0; editing=false; dirtyRefresh=false;
     panel.hidden=!available();
     if (preview) preview.replaceChildren();
     if (editor) editor.value='';
@@ -292,7 +292,7 @@ const AUTO_CONTINUE_LABELS = new Map([
 ]);
 
 // Single pinned control row at the top of the Tasks tab; hidden whenever idle.
-export function createAutoContinueView(state, {rpc, onUnauthorized, onError, document: doc = globalThis.document}) {
+export function createAutoContinueView(state, {rpc, onUnauthorized, onError, onRefresh, document: doc = globalThis.document}) {
   const bar = doc.getElementById('auto-continue-bar');
   const badge = doc.getElementById('auto-continue-badge');
   const meta = doc.getElementById('auto-continue-meta');
@@ -365,7 +365,7 @@ export function createAutoContinueView(state, {rpc, onUnauthorized, onError, doc
     } catch (error) {
       if (state.session?.id !== sid || state.epoch !== epoch) return;
       if (error?.status === 401) onUnauthorized?.(error);
-      else onError?.(error);
+      else { onError?.(error); onRefresh?.(); }
     } finally {
       if (state.session?.id === sid && state.epoch === epoch) {
         busy = false;

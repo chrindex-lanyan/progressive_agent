@@ -169,4 +169,17 @@ test('pinned auto-continue bar stays hidden when idle and supports pause, resume
   await Promise.resolve(); await Promise.resolve();
   assert.deepEqual(calls.at(-1), ['session.auto_continue.set', {session_id: 'session-ac', action: 'off'}]);
   assert.equal($('auto-continue-bar').hidden, true);
+
+  let refreshed = 0, errored = 0;
+  state.data.auto_continue = {status: 'active', rounds_used: 4, max_rounds: 32};
+  const errView = createAutoContinueView(state, {
+    rpc: {async call() { throw Object.assign(new Error('conflict'), {status: 409}); }},
+    onError: () => { errored += 1; },
+    onRefresh: () => { refreshed += 1; },
+  });
+  errView.sync();
+  $('auto-continue-pause-btn').onclick();
+  await Promise.resolve(); await Promise.resolve();
+  assert.equal(errored, 1);
+  assert.equal(refreshed, 1);
 });

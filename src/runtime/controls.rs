@@ -18,6 +18,7 @@ enum ResumeSource {
     Operator,
     TeamMessage(Uuid),
     ContextInput(Uuid),
+    AutoContinue,
 }
 
 pub(super) fn context_gate_reason(reason: &str) -> bool {
@@ -384,7 +385,6 @@ impl RuntimeService {
             }
             if s.auto_continue.status == state::AutoContinueStatus::Active {
                 s.auto_continue.status = state::AutoContinueStatus::Paused;
-                s.pending_auto_continue_round = None;
             }
         }
         self.changed.notify_waiters();
@@ -621,6 +621,62 @@ impl RuntimeService {
         self.state_window(session).await
     }
 
+    /// Clear durable `user_stopped` so an operator auto-continue resume can
+    /// inject a fresh `goal.round` user-role boundary without triggering a bare
+    /// continuation or tripping the Anthropic user-boundary preflight.
+    pub(super) async fn clear_user_stop_for_auto_continue(
+        self: &Arc<Self>,
+        session: Uuid,
+    ) -> Result<(), RpcError> {
+        let _workspace = self.workspace_gate.execute()?;
+        self.finish_recorded_verifications(session).await?;
+        let (snapshot, previous) = {
+            let mut c = self.lock();
+            let s = c
+                .sessions
+                .get_mut(&session)
+                .ok_or_else(|| problem("missing session"))?;
+            if !s.is_active() {
+                return Err(problem("restore this session before resuming"));
+            }
+            if s.management.is_some() {
+                return Err(RpcError::new(BUSY, "session management is in progress"));
+            }
+            if s.controls.needs_review || s.controls.budget_exhausted {
+                return Err(RpcError::new(
+                    CONFLICT,
+                    "session requires explicit recovery before resuming auto_continue",
+                ));
+            }
+            if s.owner.is_some() || s.control_pending {
+                return Err(RpcError::new(
+                    BUSY,
+                    "wait for the current turn/control operation to finish",
+                ));
+            }
+            if !s.controls.user_stopped {
+                return Ok(());
+            }
+            let previous = s.control_state();
+            s.controls.user_stopped = false;
+            match s.control_snapshot() {
+                Ok(snapshot) => (snapshot, previous),
+                Err(error) => {
+                    s.restore_control_state(previous);
+                    return Err(error);
+                }
+            }
+        };
+        self.commit_resume(
+            session,
+            snapshot,
+            previous,
+            false,
+            ResumeSource::AutoContinue,
+        )
+        .await
+    }
+
     /// Complete the same journal-first control operation for operator resume
     /// and message-authorized wake. Only the operator can request a bare continuation.
     async fn commit_resume(
@@ -644,6 +700,7 @@ impl RuntimeService {
                 evidence["team_message_id"] = json!(message_id)
             }
             ResumeSource::ContextInput(input) => evidence["context_retry_input_id"] = json!(input),
+            ResumeSource::AutoContinue => evidence["auto_continue"] = json!(true),
         }
         self.append(session, "control.resume", evidence).await?;
         rollback.disarm();
@@ -660,7 +717,7 @@ impl RuntimeService {
             }
         }
         match source {
-            ResumeSource::Operator => {}
+            ResumeSource::Operator | ResumeSource::AutoContinue => {}
             // This resume did not come through the Core RPC that normally
             // rechecks members after the session stop gate clears.
             ResumeSource::TeamMessage(_) => self.notify_member_inbox(session),
@@ -674,7 +731,10 @@ impl RuntimeService {
             jobs.resume_session(session);
         }
         self.changed.notify_waiters();
-        if !matches!(source, ResumeSource::ContextInput(_)) {
+        if !matches!(
+            source,
+            ResumeSource::ContextInput(_) | ResumeSource::AutoContinue
+        ) {
             self.kick(session);
         }
         Ok(())

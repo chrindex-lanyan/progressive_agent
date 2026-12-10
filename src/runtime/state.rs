@@ -120,8 +120,8 @@ pub(super) struct Owner {
     pub(super) successful_work_tools: u32,
     /// True if this run called `auto_continue(action="start")`.
     pub(super) auto_continue_started_in_run: bool,
-    /// Active `(round, max_rounds)` scheduled for this auto-continue run.
-    pub(super) auto_continue_round: Option<(u32, u32)>,
+    /// True when this run was admitted specifically as an auto-continue round.
+    pub(super) auto_continue_candidate: bool,
 }
 impl Owner {
     pub(super) fn elapsed(&self) -> Duration {
@@ -169,8 +169,6 @@ pub(super) struct Session {
     pub(super) manual_compact: bool,
     /// Process-local automatic continuation state (disarmed across restarts).
     pub(super) auto_continue: AutoContinueState,
-    /// Next `(round, max_rounds)` queued to kick as an auto-continue run.
-    pub(super) pending_auto_continue_round: Option<(u32, u32)>,
 }
 impl Session {
     pub(super) fn is_active(&self) -> bool {

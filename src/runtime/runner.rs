@@ -14,11 +14,19 @@ impl RuntimeService {
     }
 
     pub(super) fn kick(self: &Arc<Self>, session: Uuid) {
+        let _ = self.kick_with_auto_continue(session, false);
+    }
+
+    pub(super) fn kick_with_auto_continue(
+        self: &Arc<Self>,
+        session: Uuid,
+        auto_continue: bool,
+    ) -> bool {
         if !self.available() {
-            return;
+            return false;
         }
         let Ok(workspace_lease) = self.workspace_gate.execute() else {
-            return;
+            return false;
         };
         let run = Uuid::new_v4();
         {
@@ -33,9 +41,16 @@ impl RuntimeService {
                 || s.controls.budget_exhausted
                 || s.controls.needs_review
             {
-                return;
+                return false;
             }
-            let auto_round = s.pending_auto_continue_round.take();
+            if auto_continue
+                && (s.auto_continue.status != state::AutoContinueStatus::Active
+                    || s.team_read_only
+                    || s.noninteractive
+                    || s.auto_continue.rounds_used >= s.auto_continue.max_rounds)
+            {
+                return false;
+            }
             s.owner = Some(Owner {
                 _workspace: workspace_lease,
                 run,
@@ -53,14 +68,15 @@ impl RuntimeService {
                 permits: HashMap::new(),
                 waiting: None,
                 question_waiting: None,
-                automatic_wake: auto_round.is_some(),
+                automatic_wake: auto_continue,
                 attempted_inputs: HashSet::new(),
                 successful_work_tools: 0,
                 auto_continue_started_in_run: false,
-                auto_continue_round: auto_round,
+                auto_continue_candidate: auto_continue,
             });
         }
         self.spawn_runner(session, run);
+        true
     }
 
     pub(super) fn spawn_runner(self: &Arc<Self>, session: Uuid, run: Uuid) {
@@ -321,7 +337,6 @@ impl RuntimeService {
                     && s.auto_continue.status == state::AutoContinueStatus::Active
                 {
                     s.auto_continue.status = state::AutoContinueStatus::Paused;
-                    s.pending_auto_continue_round = None;
                 }
             }
         }
@@ -372,58 +387,62 @@ impl RuntimeService {
             && status == "completed"
             && natural_outcome == Some(TurnOutcome::NaturalCompleted)
         {
-            let (should_kick, state_changed) = {
-                let mut c = self.lock();
-                if let Some(s) = c.sessions.get_mut(&session)
-                    && s.auto_continue.status == state::AutoContinueStatus::Active
-                    && s.owner.is_none()
-                    && s.is_active()
-                    && !s.team_read_only
-                    && !s.noninteractive
-                    && !s.control_pending
-                    && s.management.is_none()
-                    && !s.controls.user_stopped
-                    && !s.controls.budget_exhausted
-                    && !s.controls.needs_review
-                {
-                    if work_tools == 0 && !auto_started_here {
-                        s.auto_continue.no_progress_streak =
-                            s.auto_continue.no_progress_streak.saturating_add(1);
-                    } else {
-                        s.auto_continue.no_progress_streak = 0;
-                    }
-                    if s.auto_continue.no_progress_streak >= auto_continue_tools::NO_PROGRESS_LIMIT
+            // Yield while Team child agents are actively running so auto-continue
+            // does not busy-loop and trip the no-progress breaker before they report back.
+            let team_busy = self
+                .db(move |s| Ok(!s.busy_member_ids(session)?.is_empty()))
+                .await
+                .unwrap_or(false);
+            if !team_busy {
+                let (should_kick, state_changed) = {
+                    let mut c = self.lock();
+                    if let Some(s) = c.sessions.get_mut(&session)
+                        && s.auto_continue.status == state::AutoContinueStatus::Active
+                        && s.owner.is_none()
+                        && s.is_active()
+                        && !s.team_read_only
+                        && !s.noninteractive
+                        && !s.control_pending
+                        && s.management.is_none()
+                        && !s.controls.user_stopped
+                        && !s.controls.budget_exhausted
+                        && !s.controls.needs_review
                     {
-                        s.auto_continue.status = state::AutoContinueStatus::Blocked;
-                        s.auto_continue.reason = Some(format!(
-                            "连续 {} 轮无有效工具进展，已自动停止续跑",
-                            auto_continue_tools::NO_PROGRESS_LIMIT
-                        ));
-                        s.pending_auto_continue_round = None;
-                        (false, true)
-                    } else if s.auto_continue.rounds_used >= s.auto_continue.max_rounds {
-                        s.auto_continue.status = state::AutoContinueStatus::Exhausted;
-                        s.auto_continue.reason = Some(format!(
-                            "已达到自动续跑上限（{} 轮）",
-                            s.auto_continue.max_rounds
-                        ));
-                        s.pending_auto_continue_round = None;
-                        (false, true)
+                        if work_tools == 0 && !auto_started_here {
+                            s.auto_continue.no_progress_streak =
+                                s.auto_continue.no_progress_streak.saturating_add(1);
+                        } else {
+                            s.auto_continue.no_progress_streak = 0;
+                        }
+                        if s.auto_continue.no_progress_streak
+                            >= auto_continue_tools::NO_PROGRESS_LIMIT
+                        {
+                            s.auto_continue.status = state::AutoContinueStatus::Blocked;
+                            s.auto_continue.reason = Some(format!(
+                                "连续 {} 轮无有效工具进展，已自动停止续跑",
+                                auto_continue_tools::NO_PROGRESS_LIMIT
+                            ));
+                            (false, true)
+                        } else if s.auto_continue.rounds_used >= s.auto_continue.max_rounds {
+                            s.auto_continue.status = state::AutoContinueStatus::Exhausted;
+                            s.auto_continue.reason = Some(format!(
+                                "已达到自动续跑上限（{} 轮）",
+                                s.auto_continue.max_rounds
+                            ));
+                            (false, true)
+                        } else {
+                            (true, false)
+                        }
                     } else {
-                        s.auto_continue.rounds_used += 1;
-                        s.pending_auto_continue_round =
-                            Some((s.auto_continue.rounds_used, s.auto_continue.max_rounds));
-                        (true, true)
+                        (false, false)
                     }
-                } else {
-                    (false, false)
+                };
+                if state_changed && let Ok(state) = self.state_window(session).await {
+                    self.emit("session.state", state);
                 }
-            };
-            if state_changed && let Ok(state) = self.state_window(session).await {
-                self.emit("session.state", state);
-            }
-            if should_kick {
-                self.kick(session);
+                if should_kick {
+                    let _ = self.kick_with_auto_continue(session, true);
+                }
             }
         }
     }
@@ -563,19 +582,19 @@ impl RuntimeService {
                     .extend(pending.iter().map(|input| input.id));
             }
         }
-        let (continuation, mut auto_round) = {
+        let (continuation, mut auto_candidate) = {
             let mut c = self.lock();
             let s = c.sessions.get_mut(&session).unwrap();
             let v = s.continue_requested;
             s.continue_requested = false;
-            let round = s
+            let candidate = s
                 .owner
                 .as_ref()
                 .filter(|o| o.run == run)
-                .and_then(|o| o.auto_continue_round);
-            (v, round)
+                .is_some_and(|o| o.auto_continue_candidate);
+            (v, candidate)
         };
-        if pending.is_empty() && !continuation && auto_round.is_none() {
+        if pending.is_empty() && !continuation && !auto_candidate {
             return Ok(TurnOutcome::NoWork);
         }
         // Metadata migration must precede SQL active-run admission. The first
@@ -837,36 +856,65 @@ impl RuntimeService {
             {
                 return Err(error);
             }
-            if let Some((round, max_rounds)) = auto_round.take()
-                && input_ids.is_empty()
-            {
-                let blackboard_enabled = self
-                    .db(move |s| s.blackboard_mode(session))
-                    .await
-                    .unwrap_or(false);
-                let text =
-                    auto_continue_tools::continuation_prompt(round, max_rounds, blackboard_enabled);
-                let injected_at = now();
-                let message = crate::context::render_harness_message(
-                    crate::context::HarnessOrigin::SystemReminder,
-                    &injected_at,
-                    &injected_at,
-                    &text,
-                )?;
-                self.wait_control(session, run, step.id).await?;
-                self.append(
-                    session,
-                    "goal.round",
-                    json!({
-                        "run_id": run,
-                        "step_id": step.id,
-                        "round": round,
-                        "max_rounds": max_rounds,
-                        "injected_at": injected_at,
-                        "message": message,
-                    }),
-                )
-                .await?;
+            if auto_candidate {
+                auto_candidate = false;
+                if input_ids.is_empty() {
+                    let round_pair = {
+                        let c = self.lock();
+                        c.sessions.get(&session).and_then(|s| {
+                            (s.auto_continue.status == state::AutoContinueStatus::Active
+                                && s.auto_continue.rounds_used < s.auto_continue.max_rounds)
+                                .then_some((
+                                    s.auto_continue.rounds_used + 1,
+                                    s.auto_continue.max_rounds,
+                                ))
+                        })
+                    };
+                    let Some((round, max_rounds)) = round_pair else {
+                        return Ok(TurnOutcome::NoWork);
+                    };
+                    let blackboard_enabled = self
+                        .db(move |s| s.blackboard_mode(session))
+                        .await
+                        .unwrap_or(false);
+                    let text = auto_continue_tools::continuation_prompt(
+                        round,
+                        max_rounds,
+                        blackboard_enabled,
+                    );
+                    let injected_at = now();
+                    let message = crate::context::render_harness_message(
+                        crate::context::HarnessOrigin::SystemReminder,
+                        &injected_at,
+                        &injected_at,
+                        &text,
+                    )?;
+                    self.wait_control(session, run, step.id).await?;
+                    self.append(
+                        session,
+                        "goal.round",
+                        json!({
+                            "run_id": run,
+                            "step_id": step.id,
+                            "round": round,
+                            "max_rounds": max_rounds,
+                            "injected_at": injected_at,
+                            "message": message,
+                        }),
+                    )
+                    .await?;
+                    {
+                        let mut c = self.lock();
+                        if let Some(s) = c.sessions.get_mut(&session)
+                            && s.auto_continue.status == state::AutoContinueStatus::Active
+                        {
+                            s.auto_continue.rounds_used = s.auto_continue.rounds_used.max(round);
+                        }
+                    }
+                    if let Ok(state) = self.state_window(session).await {
+                        self.emit("session.state", state);
+                    }
+                }
             }
             let (auxiliary, reminder) = (None, None);
             let mut snapshot = self

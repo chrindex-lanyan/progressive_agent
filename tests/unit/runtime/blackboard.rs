@@ -388,14 +388,13 @@ async fn auto_continue_user_pause_cannot_be_overridden_by_model_and_user_resume_
     let mid_state = f.runtime.state_window(f.session).await.unwrap();
     assert_eq!(mid_state["auto_continue"]["status"], "paused");
 
-    // User clicks Resume -> kicks round 2/5 immediately.
+    // User clicks Resume -> kicks round 2/5 (rounds_used advances once goal.round commits).
     let resumed = f
         .runtime
         .set_auto_continue(f.session, ControlAction::Resume)
         .await
         .unwrap();
     assert_eq!(resumed["auto_continue"]["status"], "active");
-    assert_eq!(resumed["auto_continue"]["rounds_used"], 2);
     for _ in 0..200 {
         let state = f.runtime.state_window(f.session).await.unwrap();
         if state["active_run_id"].is_null() && state["auto_continue"]["status"] == "completed" {
@@ -406,4 +405,167 @@ async fn auto_continue_user_pause_cannot_be_overridden_by_model_and_user_resume_
     let end_state = f.runtime.state_window(f.session).await.unwrap();
     assert_eq!(end_state["auto_continue"]["status"], "completed");
     assert_eq!(end_state["auto_continue"]["rounds_used"], 2);
+}
+
+#[tokio::test]
+async fn auto_continue_resume_after_user_stop_clears_stop_and_injects_goal_round() {
+    let mut f = fixture(
+        vec![
+            text("initial assistant reply before stop"),
+            calls(&[(
+                "ac_stop",
+                "auto.continue",
+                json!({"action": "stop", "status": "completed", "reason": "done after stop", "description": "Finish"}),
+            )]),
+            text("finished cleanly after stop"),
+        ],
+        RuntimeSettings::default(),
+    )
+    .await;
+    f.session = tool_labels::unmarked_session(&f.runtime, f.session).await;
+    // Complete one normal turn so runtime is active and history ends on an assistant reply.
+    submit(&f).await;
+    done(&f).await;
+    {
+        let mut c = f.runtime.lock();
+        let s = c.sessions.entry(f.session).or_default();
+        s.auto_continue.status = AutoContinueStatus::Active;
+        s.auto_continue.rounds_used = 1;
+        s.auto_continue.max_rounds = 5;
+    }
+    let stopped = f
+        .runtime
+        .stop(f.session, StopMode::Immediate)
+        .await
+        .unwrap();
+    assert_eq!(stopped["controls"]["user_stopped"], true);
+    assert_eq!(stopped["auto_continue"]["status"], "paused");
+
+    let resumed = f
+        .runtime
+        .set_auto_continue(f.session, ControlAction::Resume)
+        .await
+        .unwrap();
+    assert_eq!(resumed["auto_continue"]["status"], "active");
+    for _ in 0..200 {
+        let state = f.runtime.state_window(f.session).await.unwrap();
+        if state["active_run_id"].is_null() && state["auto_continue"]["status"] == "completed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let end = f.runtime.state_window(f.session).await.unwrap();
+    assert_eq!(end["controls"]["user_stopped"], false);
+    assert_eq!(end["auto_continue"]["status"], "completed");
+    assert_eq!(end["auto_continue"]["rounds_used"], 2);
+    let sid = f.session;
+    let has_round_2 = f
+        .runtime
+        .db(move |s| {
+            Ok(s.verified_journal(sid)
+                .unwrap()
+                .iter()
+                .any(|e| e.kind == "goal.round" && e.payload["round"] == 2))
+        })
+        .await
+        .unwrap();
+    assert!(has_round_2, "resuming after stop must inject goal.round 2");
+}
+
+#[tokio::test]
+async fn auto_continue_repeated_start_cannot_defeat_breaker_and_idle_stop_stays_idle() {
+    let mut f = fixture(
+        vec![
+            calls(&[(
+                "idle_stop",
+                "auto.continue",
+                json!({"action": "stop", "status": "completed", "description": "No-op stop"}),
+            )]),
+            text("still idle"),
+        ],
+        RuntimeSettings::default(),
+    )
+    .await;
+    f.session = tool_labels::unmarked_session(&f.runtime, f.session).await;
+    submit(&f).await;
+    done(&f).await;
+    let reqs = f.mock.requests.lock().unwrap().clone();
+    assert_eq!(
+        receipt(&reqs[1], "idle_stop")["result"]["already_idle"],
+        true
+    );
+    let idle_state = f.runtime.state_window(f.session).await.unwrap();
+    assert_eq!(idle_state["auto_continue"]["status"], "idle");
+
+    let mut f2 = fixture(
+        vec![
+            calls(&[(
+                "s0",
+                "auto.continue",
+                json!({"action": "start", "max_rounds": 8, "description": "Start"}),
+            )]),
+            text("started"),
+            calls(&[(
+                "s1",
+                "auto.continue",
+                json!({"action": "start", "max_rounds": 256, "description": "Repeat start"}),
+            )]),
+            text("round 1"),
+            calls(&[(
+                "s2",
+                "auto.continue",
+                json!({"action": "start", "description": "Repeat start again"}),
+            )]),
+            text("round 2"),
+            text("round 3"),
+            text("should never run"),
+        ],
+        RuntimeSettings::default(),
+    )
+    .await;
+    f2.session = tool_labels::unmarked_session(&f2.runtime, f2.session).await;
+    submit(&f2).await;
+    for _ in 0..200 {
+        let state = f2.runtime.state_window(f2.session).await.unwrap();
+        if state["active_run_id"].is_null() && state["auto_continue"]["status"] == "blocked" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let state2 = f2.runtime.state_window(f2.session).await.unwrap();
+    assert_eq!(state2["auto_continue"]["status"], "blocked");
+    assert_eq!(state2["auto_continue"]["max_rounds"], 8);
+    assert_eq!(state2["auto_continue"]["no_progress_streak"], 3);
+}
+
+#[tokio::test]
+async fn blackboard_file_tools_reject_nul_bytes() {
+    let mut f = fixture(
+        vec![
+            calls(&[(
+                "nul_write",
+                "file.write",
+                json!({"path": "@blackboard.md", "content": "bad text", "create_new": true, "description": "Write NUL"}),
+            )]),
+            text("done"),
+        ],
+        RuntimeSettings::default(),
+    )
+    .await;
+    f.session = tool_labels::unmarked_session(&f.runtime, f.session).await;
+    let sid = f.session;
+    f.runtime
+        .db(move |s| {
+            s.set_blackboard_mode(sid, true)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    submit(&f).await;
+    done(&f).await;
+    let reqs = f.mock.requests.lock().unwrap().clone();
+    assert_eq!(
+        receipt(&reqs[1], "nul_write")["result"]["code"],
+        "invalid_content"
+    );
 }

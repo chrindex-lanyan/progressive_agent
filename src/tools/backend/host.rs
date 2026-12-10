@@ -442,6 +442,9 @@ impl ToolHost {
             }
             "file.edit" => {
                 let a: EditArgs = decode(&arguments)?;
+                if self.inner.blackboard_only && a.edits.iter().any(|e| e.new.contains(' ')) {
+                    return Err(format_err("invalid_edits"));
+                }
                 if a.expected_sha256.len() != 64
                     || !a
                         .expected_sha256
@@ -475,6 +478,9 @@ impl ToolHost {
                 let a: WriteArgs = decode(&arguments)?;
                 if a.content.len() > s.max_file_bytes {
                     return Err(format_err("content_too_large"));
+                }
+                if self.inner.blackboard_only && a.content.contains(' ') {
+                    return Err(format_err("invalid_content"));
                 }
                 if a.create_new {
                     if a.expected_sha256.is_some() {

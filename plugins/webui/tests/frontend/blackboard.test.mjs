@@ -93,6 +93,8 @@ test('blackboard toggles enabled and supports inline editing via session.blackbo
   assert.equal(toggle.checked,false); assert.equal(editBtn.hidden,true); assert.equal(status.textContent,'未启用');
 
   toggle.checked=true; toggle.onchange();
+  assert.equal(toggle.checked,true,'checkbox stays at target state while saving (no flicker)');
+  assert.equal(toggle.disabled,true);
   assert.deepEqual(reads[1].args,['session.blackboard.set',{session_id:'a',enabled:true}]);
   reads[1].resolve(board('a','',true)); await Promise.resolve(); await Promise.resolve();
   assert.equal(toggle.checked,true); assert.equal(editBtn.hidden,false); assert.match(status.textContent,/\[空\]/);

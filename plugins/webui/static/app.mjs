@@ -176,7 +176,7 @@ const settings=createSettingsView(state,{rpc,refreshCatalog:()=>{workspace.catal
     }
   }});
 let team,teamImportStarted=false;
-const autoContinue=createAutoContinueView(state,{rpc,onUnauthorized:onError,onError:e=>onError(e,'chat-status')});
+const autoContinue=createAutoContinueView(state,{rpc,onUnauthorized:onError,onError:e=>onError(e,'chat-status'),onRefresh:()=>events.schedule()});
 const blackboard=createBlackboardView(state,{rpc,onUnauthorized:onError});
 const plan=createTaskPlanView(state,{rpc,onUnauthorized:onError});
 const jobs=createJobsView(state,{rpc,onChange:render,onError});

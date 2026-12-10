@@ -155,7 +155,7 @@ function renderUploadSubmission(){
   if(pending||imageUploads.hasIncomplete())$('send-btn').disabled=true;
 }
 const artifactViews=createArtifactViews(state,{rpc});
-const workspace=createWorkspaceView(state,choose,imageViews,artifactViews,{loadOlder:()=>events.loadOlder(),showLatest:()=>events.showLatest(),retryHistory:()=>events.retryHistory(),
+const workspace=createWorkspaceView(state,choose,imageViews,artifactViews,{loadOlder:()=>events.loadOlder(),loadNewer:()=>events.loadNewer(),showLatest:()=>events.showLatest(),retryHistory:()=>events.retryHistory(),
   titleRpc:rpc,refreshTitle:()=>{events.schedule();void loadSessions();},onTitleError:onError,previewRpc:rpc,onPreviewUnauthorized:onError});
 const sessionList=createSessionList(state,{rpc,onError,onChange:query=>{workspace.search(query);workspace.sessions();},onLoaded:restoreRememberedSession});
 const sessionHistory=createSessionHistory(state,{rpc,onError});

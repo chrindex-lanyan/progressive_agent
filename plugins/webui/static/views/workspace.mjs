@@ -708,13 +708,13 @@ export function createTitleControls(state,{rpc,refresh,render,onError,document})
   return {form,sync};
 }
 
-export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews=null,{loadOlder,showLatest,retryHistory,titleRpc,refreshTitle,onTitleError,previewRpc,onPreviewUnauthorized}={}) {
+export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews=null,{loadOlder,loadNewer,showLatest,retryHistory,titleRpc,refreshTitle,onTitleError,previewRpc,onPreviewUnauthorized}={}) {
   let transcriptSignature='',sessionSignature='',activitySignature='',headerSignature='',sessionEpoch=-1,deletedNoticeEpoch=-1,sessionQuery='';
   let headerIcon,headerLabel,selectedListMeta;
   const runActivity=createRunActivityView(state);
   const activityScroller=()=>{const panel=$('activity-details');return panel?.dataset.tabActive==='true' ? $('inspector') : null;};
   const rowLimit=300;
-  let rowsByKey=new Map(),dividersByKey=new Map(),shownWindow,historyNavigation,initialNotice,earlierRowEnd=0;
+  let rowsByKey=new Map(),dividersByKey=new Map(),shownWindow,pendingLiveTop=false,historyNavigation,initialNotice,earlierRowEnd=0;
   const scroller=$('conversation-scroll');
   const lazyPreview=createTranscriptPreview(state,scroller,{rpc:previewRpc,onUnauthorized:onPreviewUnauthorized});
   const previewBox=$('preview-box'),previewReply=$('preview-text'),previewMeta=$('preview-meta');
@@ -833,56 +833,105 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     retry.setAttribute('aria-disabled',String(!initialError));
     box.hidden=!text;
   }
+  function navIcon(kind){
+    const ns='http://www.w3.org/2000/svg';
+    const svg=typeof document.createElementNS==='function'?document.createElementNS(ns,'svg'):document.createElement('svg');
+    for(const [k,v] of Object.entries({class:'history-nav-icon',viewBox:'0 0 16 16',width:16,height:16,fill:'none',stroke:'currentColor','stroke-width':1.8,'stroke-linecap':'round','stroke-linejoin':'round','aria-hidden':'true'}))svg.setAttribute(k,String(v));
+    const paths=kind==='older'
+      ?['M8 12.5V3.5','M4 7.5 8 3.5l4 4']
+      :kind==='newer'
+        ?['M8 3.5v9','M4 8.5 8 12.5l4-4']
+        :['M8 2.5v7.5','M4.5 6.8 8 10.3l3.5-3.5','M3.5 13h9'];
+    for(const d of paths){
+      const p=typeof document.createElementNS==='function'?document.createElementNS(ns,'path'):document.createElement('path');
+      p.setAttribute('d',d);svg.append(p);
+    }
+    return svg;
+  }
   function syncHistoryControls(){
     const transcript=$('transcript-list');
     if(!historyNavigation&&scroller.parentNode){
       const nav=el(document,'nav','transcript-navigation');nav.setAttribute('aria-label','聊天历史分页');
-      const older=el(document,'button','history-nav-button history-older'),latest=el(document,'button','history-nav-button history-latest');
-      const olderIcon=el(document,'span','history-nav-icon','↑'),latestIcon=el(document,'span','history-nav-icon','↓');
-      olderIcon.setAttribute('aria-hidden','true');latestIcon.setAttribute('aria-hidden','true');
-      older.append(olderIcon,el(document,'span','sr-only','更早消息'));
-      latest.append(latestIcon,el(document,'span','sr-only','返回实时'));
-      older.type=latest.type='button';older.setAttribute('aria-controls',transcript.id);latest.setAttribute('aria-controls',transcript.id);
-      older.setAttribute('aria-label','更早消息');older.setAttribute('title','更早消息');
-      latest.setAttribute('aria-label','返回实时');latest.setAttribute('title','返回实时');
+      const older=el(document,'button','history-nav-button history-older');
+      const newer=el(document,'button','history-nav-button history-newer');
+      const latest=el(document,'button','history-nav-button history-latest');
+      older.append(navIcon('older'),el(document,'span','sr-only','上一页'));
+      newer.append(navIcon('newer'),el(document,'span','sr-only','下一页'));
+      latest.append(navIcon('latest'),el(document,'span','sr-only','回到最新'));
+      older.type=newer.type=latest.type='button';
+      older.setAttribute('aria-controls',transcript.id);newer.setAttribute('aria-controls',transcript.id);latest.setAttribute('aria-controls',transcript.id);
+      older.setAttribute('aria-label','上一页（更早消息）');older.setAttribute('title','上一页（更早消息）');
+      newer.setAttribute('aria-label','下一页（较新消息）');newer.setAttribute('title','下一页（较新消息）');
+      latest.setAttribute('aria-label','回到最新');latest.setAttribute('title','回到最新');
       older.onclick=()=>{
         if(older.getAttribute('aria-disabled')==='true')return;
+        pendingLiveTop=false;
         if(!earlierRowEnd)return loadOlder?.();
         // Freeze the live records while paging their rows. Consume every
         // local batch before advancing the exclusive server cursor.
-        const timeline=state.timeline;
-        timeline.older={...(timeline.older??{messages:new Map(state.messages),before:timeline.liveBefore}),rowEnd:earlierRowEnd};
+        const timeline=state.timeline,trail=(timeline.olderTrail??=[]);
+        if(!timeline.older){
+          const msgs=new Map(state.messages);
+          const last=mergeRecords(msgs,[]).at(-1);
+          const fetchedBefore=last?.seq?String(decimal(last.seq)+1n):null;
+          if(trail.length>=512)trail.shift();
+          trail.push({kind:'live'});
+          timeline.older={messages:msgs,before:timeline.liveBefore,fetchedBefore,rowEnd:earlierRowEnd};
+        }else{
+          if(trail.length>=512)trail.shift();
+          trail.push({kind:'slice',rowEnd:timeline.older.rowEnd});
+          timeline.older={...timeline.older,rowEnd:earlierRowEnd};
+        }
         timeline.error='';renderConversation();
       };
+      newer.onclick=()=>{
+        if(newer.getAttribute('aria-disabled')==='true')return;
+        const top=state.timeline.olderTrail?.at(-1);
+        if(!top||top.kind==='live'){following=false;pendingLiveTop=true;}
+        else pendingLiveTop=false;
+        return loadNewer?.();
+      };
       latest.onclick=()=>{
-        follow();rememberScroll();
+        pendingLiveTop=false;follow();rememberScroll();
         if(state.timeline.older||state.timeline.request)showLatest?.();
         else {syncHistoryControls();scroller.scrollTop=bottom();rememberScroll();}
       };
       const notice=el(document,'span','muted');notice.setAttribute('role','status');
-      nav.append(older,latest,notice);scroller.parentNode.insertBefore(nav,scroller);
-      historyNavigation={nav,older,latest,notice};
+      nav.append(older,newer,latest,notice);scroller.parentNode.insertBefore(nav,scroller);
+      historyNavigation={nav,older,newer,latest,notice};
     }
     const olderPage=state.timeline.older;
     if(historyNavigation){
-      const {nav,older,latest,notice}=historyNavigation;
+      const {nav,older,newer,latest,notice}=historyNavigation;
+      const focusedNewer=document.activeElement===newer;
       const focusedLatest=document.activeElement===latest;
+      const loading=!!state.timeline.request;
+      const loadingNewer=loading&&state.timeline.requestDirection==='newer';
+      const loadingOlder=loading&&!loadingNewer;
       const hasOlder=!!loadOlder&&(earlierRowEnd>0||(olderPage?olderPage.before!==null:state.timeline.liveBefore!==null));
+      const hasNewer=!!loadNewer&&!!olderPage;
       const paging=state.capabilities.has(TRANSCRIPT_WINDOW);
-      older.hidden=!paging||!(hasOlder||olderPage||state.timeline.request);
-      latest.hidden=following&&!olderPage&&!state.timeline.request;
-      nav.hidden=!state.session||!(paging&&(hasOlder||state.timeline.error)||!latest.hidden);
-      older.setAttribute('aria-disabled',String(!hasOlder||!!state.timeline.request));
-      older.dataset.loading=state.timeline.request?'true':'false';
-      const olderLabel=state.timeline.request?'正在读取更早的消息…':!hasOlder&&olderPage?'已到最早一页':'更早消息';
+      older.hidden=!paging||!(hasOlder||olderPage||loading);
+      newer.hidden=!paging||!loadNewer||!(olderPage||loadingNewer);
+      latest.hidden=following&&!olderPage&&!loading;
+      nav.hidden=!state.session||!(paging&&(hasOlder||olderPage||state.timeline.error)||!latest.hidden);
+      older.setAttribute('aria-disabled',String(!hasOlder||loading));
+      older.dataset.loading=loadingOlder?'true':'false';
+      newer.setAttribute('aria-disabled',String(!hasNewer||loading));
+      newer.dataset.loading=loadingNewer?'true':'false';
+      const olderLabel=loadingOlder?'正在读取更早的消息…':!hasOlder&&olderPage?'已到最早一页':'上一页（更早消息）';
       older.setAttribute('aria-label',olderLabel);older.setAttribute('title',olderLabel);
-      const latestLabel=!following&&!olderPage&&!state.timeline.request?'返回实时（已暂停跟随实时消息）':'返回实时';
+      const newerLabel=loadingNewer?'正在读取较新的消息…':'下一页（较新消息）';
+      newer.setAttribute('aria-label',newerLabel);newer.setAttribute('title',newerLabel);
+      const latestLabel=!following&&!olderPage&&!loading?'回到最新（已暂停跟随实时消息）':'回到最新';
       latest.setAttribute('aria-label',latestLabel);latest.setAttribute('title',latestLabel);
-      const text=state.timeline.error||(state.timeline.request?'正在读取更早的消息…':olderPage?(hasOlder?'正在查看历史，实时消息继续更新。':'已到最早一页，实时消息继续更新。'):following?'':'已暂停跟随实时消息。');
+      const text=state.timeline.error||(loadingNewer?'正在读取较新的消息…':loading?'正在读取更早的消息…':olderPage?(hasOlder?'正在查看历史，实时消息继续更新。':'已到最早一页，实时消息继续更新。'):following?'':'已暂停跟随实时消息。');
       if(notice.textContent!==text)notice.textContent=text;
-      notice.dataset.level=state.timeline.error?'error':(state.timeline.request||olderPage)?'info':'quiet';
-      if((nav.hidden||latest.hidden)&&focusedLatest){
-        if(!nav.hidden&&!older.hidden)older.focus({preventScroll:true});else focusConversation();
+      notice.dataset.level=state.timeline.error?'error':(loading||olderPage)?'info':'quiet';
+      if((nav.hidden||latest.hidden)&&focusedLatest||(nav.hidden||newer.hidden)&&focusedNewer){
+        if(!nav.hidden&&!older.hidden)older.focus({preventScroll:true});
+        else if(!nav.hidden&&!latest.hidden)latest.focus({preventScroll:true});
+        else focusConversation();
       }
     }
   }
@@ -992,7 +1041,8 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       lazyPreview.sync();
       rowsByKey=new Map(ordered);shownWindow=older;transcriptSignature=signature;
       if(reader&&!scroller.contains(reader))reader=null;
-      if(older&&modeChanged)scroller.scrollTop=0;
+      if(older&&modeChanged){pendingLiveTop=false;scroller.scrollTop=0;}
+      else if(!older&&modeChanged&&pendingLiveTop){pendingLiveTop=false;scroller.scrollTop=0;if(atBottom())following=true;}
       else if(!modeChanged&&anchors.length){
         // Prefer the active inner viewport, then the first surviving visible
         // row when retention trims the prefix. If none survive, show the

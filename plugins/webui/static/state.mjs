@@ -2,7 +2,7 @@ export const TRANSCRIPT_WINDOW='session.transcript.window';
 export const LIVE_MESSAGES=Object.freeze({count:320,bytes:3*1024*1024});
 export const LIVE_EVENTS=Object.freeze({count:256,bytes:1024*1024});
 const timeline=()=>({eventReady:false,messageReady:false,legacyLimited:false,legacyNextRead:{},lateLimited:false,liveBefore:null,
-  initialRequest:null,initialError:false,older:null,request:null,error:''});
+  initialRequest:null,initialError:false,older:null,olderTrail:[],request:null,requestDirection:null,error:''});
 
 // The sole owner of the selected session and its generation.
 export function createState() {

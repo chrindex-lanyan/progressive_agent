@@ -2563,6 +2563,20 @@ fn wire_tool_name(name: &str) -> &str {
         "context.event.get" => "context_event_get",
         "progress.get" => "progress_get",
         "goal.get" => "goal_get",
+        // Retired historical tools kept for durable_slots journal replay compatibility.
+        "subagent.run" => "subagent_run",
+        "kb.search" => "kb_search",
+        "kb.item.get" => "kb_item_get",
+        "kb.proposal.create" => "kb_proposal_create",
+        "kb.category.list" => "kb_category_list",
+        "kb.proposal.create_new" => "kb_proposal_create_new",
+        "kb.item.delete" => "kb_item_delete",
+        "kb.global.search" => "kb_global_search",
+        "kb.global.item.get" => "kb_global_item_get",
+        "kb.global.category.list" => "kb_global_category_list",
+        "kb.global.proposal.create" => "kb_global_proposal_create",
+        "kb.global.proposal.create_new" => "kb_global_proposal_create_new",
+        "kb.global.item.delete" => "kb_global_item_delete",
         blackboard_tools::GET => "blackboard_get",
         blackboard_tools::PUT => "blackboard_put",
         "team.spawn" => "team_spawn",
@@ -2632,6 +2646,20 @@ pub(crate) fn core_tool_name(name: &str) -> &str {
         "context_event_get" => "context.event.get",
         "progress_get" => "progress.get",
         "goal_get" => "goal.get",
+        // Retired historical tools kept for durable_slots journal replay compatibility.
+        "subagent_run" => "subagent.run",
+        "kb_search" => "kb.search",
+        "kb_item_get" => "kb.item.get",
+        "kb_proposal_create" => "kb.proposal.create",
+        "kb_category_list" => "kb.category.list",
+        "kb_proposal_create_new" => "kb.proposal.create_new",
+        "kb_item_delete" => "kb.item.delete",
+        "kb_global_search" => "kb.global.search",
+        "kb_global_item_get" => "kb.global.item.get",
+        "kb_global_category_list" => "kb.global.category.list",
+        "kb_global_proposal_create" => "kb.global.proposal.create",
+        "kb_global_proposal_create_new" => "kb.global.proposal.create_new",
+        "kb_global_item_delete" => "kb.global.item.delete",
         "blackboard_get" => blackboard_tools::GET,
         "blackboard_put" => blackboard_tools::PUT,
         "team_spawn" => "team.spawn",
@@ -2795,5 +2823,31 @@ impl RuntimeService {
             })
         })
         .await
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn retired_historical_tool_names_round_trip_for_journal_replay() {
+    for (core, wire) in [
+        ("subagent.run", "subagent_run"),
+        ("kb.search", "kb_search"),
+        ("kb.item.get", "kb_item_get"),
+        ("kb.proposal.create", "kb_proposal_create"),
+        ("kb.category.list", "kb_category_list"),
+        ("kb.proposal.create_new", "kb_proposal_create_new"),
+        ("kb.item.delete", "kb_item_delete"),
+        ("kb.global.search", "kb_global_search"),
+        ("kb.global.item.get", "kb_global_item_get"),
+        ("kb.global.category.list", "kb_global_category_list"),
+        ("kb.global.proposal.create", "kb_global_proposal_create"),
+        (
+            "kb.global.proposal.create_new",
+            "kb_global_proposal_create_new",
+        ),
+        ("kb.global.item.delete", "kb_global_item_delete"),
+    ] {
+        assert_eq!(wire_tool_name(core), wire);
+        assert_eq!(core_tool_name(wire), core);
     }
 }

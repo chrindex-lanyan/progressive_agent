@@ -244,9 +244,16 @@ impl Ledger {
                 if !self.opened
                     || admission.request_id.is_nil()
                     || admission.run_id.is_nil()
+                    // Keep retired historical purposes ("auto_approval", "subagent", "kb_organization")
+                    // so existing session journals still reconcile cleanly after feature retirement.
                     || !matches!(
                         admission.purpose.as_str(),
-                        "main" | "context_summary" | "auto_approval" | "member" | "kb_organization"
+                        "main"
+                            | "context_summary"
+                            | "auto_approval"
+                            | "member"
+                            | "subagent"
+                            | "kb_organization"
                     )
                     || admission.request_bytes == 0
                     || admission.output_tokens == 0

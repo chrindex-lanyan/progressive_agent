@@ -272,3 +272,22 @@ fn reported_overrun_is_preserved_and_blocks_next_request() {
         Some(15)
     );
 }
+
+#[test]
+fn retired_historical_purposes_reconcile_cleanly() {
+    for purpose in ["subagent", "auto_approval", "kb_organization"] {
+        let mut a = admission();
+        a.purpose = purpose.into();
+        let history = vec![
+            opened(),
+            event("budget.admitted", json!(a)),
+            event(
+                "budget.settled",
+                json!({"request_id": a.request_id, "status": "completed", "usage": {"total_tokens": 12}}),
+            ),
+        ];
+        let ledger = Ledger::from_events(&history).unwrap();
+        assert_eq!(ledger.request_count(), 1);
+        assert_eq!(ledger.charged_tokens(), 12);
+    }
+}

@@ -163,3 +163,12 @@ test('minimal harness WebUI consolidates usage/run inspector tab and removes dea
   assert.doesNotMatch(theme, /settings-kb|--kb-/);
   assert.match(styles, /\[data-tab-panel="true"\]:not\(\[data-tab-group-member="true"\]\)>summary\{display:none!important\}/);
 });
+
+test('composer model selector gets wider budget while thinking selector stays compact', () => {
+  const styles = read('styles.css');
+  const app = read('app.mjs');
+  assert.match(styles, /#composer-form \.composer-model-bar select\{[^}]*field-sizing:content/);
+  assert.match(styles, /#composer-form \.composer-model-bar select#composer-model-select\{[^}]*min-width:min\(9rem,44vw\);[^}]*max-width:min\(22rem,58vw\)/);
+  assert.match(styles, /#composer-form \.composer-model-bar select#composer-thinking-select\{[^}]*max-width:5\.25rem/);
+  assert.match(app, /o\.value===''&&o\.textContent==='继承模型默认'\?'默认':o\.textContent/);
+});

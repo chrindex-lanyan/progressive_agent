@@ -695,11 +695,12 @@ function syncComposerModelBar(){
     if(thinkSel.dataset.sig!==tSig){
       thinkSel.dataset.sig=tSig;
       thinkSel.replaceChildren(...opts.map(o=>{
-        const c=document.createElement('option');c.value=o.value;c.textContent=o.textContent;c.disabled=o.disabled;return c;
+        const c=document.createElement('option');c.value=o.value;c.textContent=o.value===''&&o.textContent==='继承模型默认'?'默认':o.textContent;c.disabled=o.disabled;return c;
       }));
     }
     if(thinkSel.value!==srcThink.value)thinkSel.value=srcThink.value;
     thinkSel.disabled=srcThink.disabled||state.busy.has('action');
+    thinkSel.title=thinkSel.value===''?'切换思考档位（继承模型默认）':'切换思考档位';
   }
 }
 if($('composer-model-select'))$('composer-model-select').onchange=async()=>{

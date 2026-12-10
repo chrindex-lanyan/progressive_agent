@@ -2299,7 +2299,9 @@ details[open]>summary{margin-bottom:8px}
 }
 :root[data-style="material-design"] #composer-form .composer-model-bar select{
   width:auto;
-  max-width:min(14rem,42vw);
+  field-sizing:content;
+  min-width:0;
+  max-width:min(22rem,58vw);
   min-height:30px;
   height:30px;
   padding:2px 8px;
@@ -2313,8 +2315,15 @@ details[open]>summary{margin-bottom:8px}
   cursor:pointer;
   text-overflow:ellipsis;
 }
+:root[data-style="material-design"] #composer-form .composer-model-bar select#composer-model-select{
+  flex:0 1 auto;
+  min-width:min(9rem,44vw);
+  max-width:min(22rem,58vw);
+}
 :root[data-style="material-design"] #composer-form .composer-model-bar select#composer-thinking-select{
-  max-width:7.5rem;
+  flex:0 0 auto;
+  max-width:5.25rem;
+  padding:2px 6px;
   color:var(--muted-strong);
 }
 :root[data-style="material-design"] #composer-form .composer-model-bar select:hover:not(:disabled){

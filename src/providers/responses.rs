@@ -230,30 +230,58 @@ fn project_messages(
                 }));
             }
             "assistant" => {
-                only_message_keys(
-                    message,
-                    &["role", "content", "tool_calls", continuation::FIELD],
-                )?;
+                if !allow_canonical_fallback && message.contains_key("reasoning_content") {
+                    return Err(fail(
+                        "unsupported",
+                        "incompatible_history_reasoning_content",
+                    ));
+                }
+                if allow_canonical_fallback {
+                    only_message_keys(
+                        message,
+                        &[
+                            "role",
+                            "content",
+                            "tool_calls",
+                            continuation::FIELD,
+                            "reasoning_content",
+                        ],
+                    )?;
+                } else {
+                    only_message_keys(
+                        message,
+                        &["role", "content", "tool_calls", continuation::FIELD],
+                    )?;
+                }
                 if (!allow_canonical_fallback && continuation::enabled(config))
                     || message.contains_key(continuation::FIELD)
                 {
                     let mut prefix = request_body(config, &instructions, input.clone(), tools);
-                    let output = continuation::project(
+                    match continuation::project(
                         &Value::Object(message.clone()),
                         config,
                         &mut prefix,
-                    )?;
-                    input = prefix["input"].as_array().unwrap().clone();
-                    for item in &output {
-                        if item["type"] == "function_call" {
-                            let id = item["call_id"].as_str().unwrap();
-                            if !seen_calls.insert(id.to_owned()) || !pending.insert(id.to_owned()) {
-                                return Err(fail("protocol", "duplicate_tool_call_id"));
+                    ) {
+                        Ok(output) => {
+                            input = prefix["input"].as_array().unwrap().clone();
+                            for item in &output {
+                                if item["type"] == "function_call" {
+                                    let id = item["call_id"].as_str().unwrap();
+                                    if !seen_calls.insert(id.to_owned())
+                                        || !pending.insert(id.to_owned())
+                                    {
+                                        return Err(fail("protocol", "duplicate_tool_call_id"));
+                                    }
+                                }
                             }
+                            input.extend(output);
+                            continue;
                         }
+                        Err(error)
+                            if allow_canonical_fallback
+                                && super::continuation::is_resettable_error(&error) => {}
+                        Err(error) => return Err(error),
                     }
-                    input.extend(output);
-                    continue;
                 }
                 let content = message.get("content");
                 if content.is_some_and(|value| !value.is_null() && !value.is_string()) {

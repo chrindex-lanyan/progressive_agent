@@ -1376,6 +1376,15 @@ fn project_snapshot_inner(
             frozen_history.push(event);
         }
     }
+    let continuation_reset = p.get("continuation_reset") == Some(&json!(true));
+    if continuation_reset
+        && !crate::providers::continuation::enabled(&config)
+        && messages
+            .iter()
+            .any(|m| m.get(crate::providers::continuation::FIELD).is_some())
+    {
+        crate::providers::continuation::strip_carriers(&mut messages, &config);
+    }
     if checkpoint.is_some() && crate::compaction::has_provider_continuation(&messages) {
         return Err(problem(
             "context checkpoint cannot replace opaque model history",
@@ -1485,10 +1494,6 @@ fn project_snapshot_inner(
             RootImageProjection::default()
         }
     };
-    let continuation_reset = p.get("continuation_reset") == Some(&json!(true));
-    if continuation_reset {
-        crate::providers::continuation::strip_carriers(&mut messages, &config);
-    }
     let body = chat::build_request_with_root_images_and_reset(
         &config,
         &messages,

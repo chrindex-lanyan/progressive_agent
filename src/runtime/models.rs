@@ -779,11 +779,9 @@ impl RuntimeService {
                     let images = crate::projection::RootImageProjection::default();
                     if let Err(error) = chat::build_request_with_root_images(&target.config, &messages, &schemas, &images) {
                         if crate::providers::continuation::is_resettable_error(&error) {
-                            let mut stripped = messages.clone();
-                            crate::providers::continuation::strip_carriers(&mut stripped, &target.config);
                             chat::build_request_with_root_images_and_reset(
                                 &target.config,
-                                &stripped,
+                                &messages,
                                 &schemas,
                                 &images,
                                 true,
@@ -848,6 +846,18 @@ fn validate_frozen_model_change(
     // provider and tool switches fall back cleanly via continuation_reset.
     if current.capabilities.vision && !target.capabilities.vision {
         return Err(problem("the current step could add image history incompatible with a non-vision model; wait for it to finish")
+            .with_data(json!({"code":"live_model_history"})));
+    }
+    if target.config.profile == chat::Profile::AnthropicMessages
+        && target.config.anthropic_thinking.is_some()
+        && !(current.config.profile == chat::Profile::AnthropicMessages
+            && current.config.model == target.config.model
+            && current.config.base_url == target.config.base_url
+            && current.config.anthropic_thinking == target.config.anthropic_thinking
+            && current.config.anthropic_allow_empty_signature
+                == target.config.anthropic_allow_empty_signature)
+    {
+        return Err(problem("wait for the current step to finish before switching to Anthropic thinking so active tool loops keep signed thinking blocks")
             .with_data(json!({"code":"live_model_history"})));
     }
     Ok(())

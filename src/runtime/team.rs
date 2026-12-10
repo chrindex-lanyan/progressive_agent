@@ -237,12 +237,13 @@ async fn call_team_spawn(
             write: true,
         },
         async {
+            let pinned_selection = explicit_selection.unwrap_or_else(|| step.model.selection.clone());
             let (saved, message, inserted, roster, active_workers) = runtime
                 .db(move |store| {
                     let (saved, message, inserted) = store.spawn_member_from_main(
                         session,
                         &name,
-                        explicit_selection.as_ref(),
+                        Some(&pinned_selection),
                         thinking_level.as_deref(),
                         &context,
                         &task,

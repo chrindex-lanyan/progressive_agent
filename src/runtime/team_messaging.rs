@@ -317,6 +317,26 @@ impl RuntimeService {
             .get()
             .ok_or_else(|| problem("team run registry unavailable"))?;
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let mut initial_in_flight: Option<std::collections::HashSet<String>> = None;
+        let check_settled =
+            |list: &[Value], initial: &mut Option<std::collections::HashSet<String>>| -> bool {
+                let in_flight: std::collections::HashSet<String> = list
+                    .iter()
+                    .filter(|m| member_in_flight(m))
+                    .filter_map(|m| m["member_id"].as_str().map(str::to_owned))
+                    .collect();
+                if wait_all {
+                    return in_flight.is_empty();
+                }
+                if let Some(tracked) = initial.as_ref() {
+                    in_flight.is_empty() || tracked.iter().any(|id| !in_flight.contains(id))
+                } else if in_flight.is_empty() {
+                    true
+                } else {
+                    *initial = Some(in_flight);
+                    false
+                }
+            };
         loop {
             // Subscribe before reading: a terminal commit may land while reading.
             let changed = runs.changed().notified();
@@ -334,12 +354,7 @@ impl RuntimeService {
                 snapshot["status"] = json!("idle");
                 return Ok(snapshot);
             }
-            let settled = if wait_all {
-                list.iter().all(|m| !member_in_flight(m))
-            } else {
-                list.iter().any(|m| !member_in_flight(m))
-            };
-            if settled {
+            if check_settled(list, &mut initial_in_flight) {
                 snapshot["status"] = json!("settled");
                 return Ok(snapshot);
             }
@@ -348,7 +363,17 @@ impl RuntimeService {
                 let mut final_snapshot = self
                     .db(move |store| store.team_wait_snapshot(session, ids.as_deref(), max_members))
                     .await?;
-                final_snapshot["status"] = json!("timed_out");
+                let final_list = final_snapshot["members"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                final_snapshot["status"] = if final_list.is_empty() {
+                    json!("idle")
+                } else if check_settled(final_list, &mut initial_in_flight) {
+                    json!("settled")
+                } else {
+                    json!("timed_out")
+                };
                 return Ok(final_snapshot);
             }
         }

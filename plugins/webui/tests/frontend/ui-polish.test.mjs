@@ -161,4 +161,5 @@ test('minimal harness WebUI consolidates usage/run inspector tab and removes dea
   assert.doesNotMatch(html, /<details id="model-panel" open>/);
   assert.doesNotMatch(styles, /settings-kb|settings-panel-kb|--kb-/);
   assert.doesNotMatch(theme, /settings-kb|--kb-/);
+  assert.match(styles, /\[data-tab-panel="true"\]:not\(\[data-tab-group-member="true"\]\)>summary\{display:none!important\}/);
 });

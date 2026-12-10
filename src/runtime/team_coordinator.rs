@@ -178,22 +178,68 @@ impl TeamCoordinator {
                     .or(store.session_metadata(session)?.selection)
                     .or(default);
                 drop(store);
-                let model = selection.and_then(|selection| {
+                let model = selection.as_ref().and_then(|selection| {
                     catalog
-                        .resolve_with_thinking(&selection, member.thinking_level.as_deref())
+                        .resolve_with_thinking(selection, member.thinking_level.as_deref())
                         .ok()
                 });
-                Ok(Some((member, trigger, model)))
+                Ok(Some((member, trigger, selection, model)))
             })
             .await
             .map_err(|_| team_storage_unavailable())??;
-            let Some((member, trigger, model)) = candidate else {
+            let Some((member, trigger, selection, model)) = candidate else {
                 return Ok(false);
             };
             let member_id = member.id;
             let Some(model) = model else {
                 excluded.insert(member_id);
-                log::warn!("team message left queued: no supported model for member {member_id}");
+                log::warn!("team message failed: no supported model for member {member_id}");
+                let fallback_selection = selection.unwrap_or(crate::storage::ModelSelection {
+                    provider_id: "unavailable".into(),
+                    model_id: "unavailable".into(),
+                });
+                let run_limits = serde_json::to_value(runtime.live_settings().unattended_limits())
+                    .unwrap_or_else(|_| json!({}));
+                let failed_run_id = Uuid::new_v4();
+                let storage = self.storage.clone();
+                let runs = self.runs.clone();
+                let failed = tokio::task::spawn_blocking(move || {
+                    with_terminal_storage(&storage, &runs, |store| {
+                        let run = store.start_member_message_run(
+                            session,
+                            failed_run_id,
+                            member_id,
+                            &fallback_selection,
+                            &run_limits,
+                            trigger,
+                        )?;
+                        store.fail_member_run(
+                            session,
+                            run.id,
+                            member_id,
+                            "configuration",
+                            "member_model_unavailable",
+                            None,
+                        )
+                    })
+                })
+                .await;
+                if let Ok(Ok(_)) = failed {
+                    self.runs.notify_changed();
+                    if self.activity_ready.load(Ordering::SeqCst) {
+                        let _ = self.events.send(wire::notification(
+                            "team.activity",
+                            json!({
+                                "session_id": session,
+                                "kind": "run",
+                                "run_id": failed_run_id,
+                                "member_id": member_id,
+                                "status": "failed",
+                            }),
+                        ));
+                    }
+                    return Ok(true);
+                }
                 continue;
             };
             let settings = runtime.live_settings().unattended_limits();

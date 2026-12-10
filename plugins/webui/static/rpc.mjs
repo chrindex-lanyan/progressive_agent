@@ -153,7 +153,7 @@ export function humanizeError(error,{login=false}={}){
 // Only reads with no write, consumable grant, or execution side effects.
 const retryableReads = new Set([
   'workbench.list', 'workbench.info', 'workbench.sessions.page', 'workbench.settings.get',
-  'workbench.browse', 'workbench.context_grant.list',
+  'workbench.browse',
   'workbench.provider.settings.get', 'workbench.harness.settings.get',
   'workbench.plugin.list', 'workbench.plugin.get', 'workbench.plugin.config.get',
   'workbench.plugin.status', 'workbench.plugin.logs', 'workbench.capabilities.manifest',
@@ -168,7 +168,7 @@ const retryableReads = new Set([
   'session.export.options', 'session.export.status', 'session.input.documents.page',
   'question.list', 'approval.list', 'approval.window', 'approval.inspect',
   'job.list', 'job.output', 'automation.list', 'automation.runs',
-  'ssh.connections.list', 'tool.verification.list',
+  'tool.verification.list',
 ]);
 async function responseBody(response){
   if(!response||typeof response.text!=='function')return null;

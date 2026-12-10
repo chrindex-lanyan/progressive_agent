@@ -159,6 +159,7 @@ export function createBlackboardView(state,{rpc,onUnauthorized,document:doc=glob
   const removed=()=>state.data?.metadata?.lifecycle==='deleted' ||
     (state.sessionLifecycleRevocation?.lifecycle==='deleted' && currentSession(state,state.sessionLifecycleRevocation));
   const archived=()=>state.data?.metadata?.lifecycle==='archived' ||
+    state.workspaceLifecycle?.lifecycle==='archived' ||
     (state.sessionLifecycleRevocation?.lifecycle==='archived' && currentSession(state,state.sessionLifecycleRevocation));
   const available=()=>!!(state.authenticated && state.session?.id && state.capabilities.has(method) && !removed());
   const canToggle=()=>available() && state.capabilities.has(setMethod) && !archived();

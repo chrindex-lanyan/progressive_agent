@@ -189,6 +189,7 @@ async fn blackboard_read_rpc_is_scoped_and_has_no_write_companion() {
     let session = {
         let mut storage = a.storage.lock().unwrap();
         let id = storage.create_session(Uuid::new_v4(), "board").unwrap().id;
+        storage.set_blackboard_mode(id, true).unwrap();
         storage
             .put_blackboard_entry(id, Uuid::new_v4(), "same key", "only A", 0)
             .unwrap();
@@ -206,7 +207,7 @@ async fn blackboard_read_rpc_is_scoped_and_has_no_write_companion() {
     let args = json!({"session_id":session});
     assert_eq!(
         call(&a, owner, &ac, LIST, args.clone()).await["result"],
-        json!({"session_id":session,"enabled":false,"entries":[{"key":"same key","text":"only A","revision":1}]})
+        json!({"session_id":session,"enabled":true,"entries":[{"key":"same key","text":"only A","revision":1}]})
     );
     assert_eq!(
         call(&a, owner, &ac, "team.board.acquire", args.clone()).await["error"]["code"],

@@ -570,13 +570,17 @@ impl RuntimeService {
         &self,
         session: Uuid,
         boundary: Option<(Uuid, &Step)>,
-    ) -> Result<(Vec<Uuid>, Vec<Value>, Vec<JournalEvent>), RpcError> {
+    ) -> Result<(Vec<Uuid>, Vec<Value>, Vec<JournalEvent>, bool), RpcError> {
         let checkpoint_config = boundary.and_then(|(_, step)| {
             (step.settings.compaction.enabled && step.settings.compaction.l2_enabled)
                 .then(|| (json!(step.model.selection), step.model.config.clone()))
         });
         let protected_prefix = boundary
             .is_some_and(|(_, step)| crate::providers::continuation::enabled(&step.model.config));
+        let non_continuation_config = boundary.and_then(|(_, step)| {
+            (!crate::providers::continuation::enabled(&step.model.config))
+                .then(|| step.model.config.clone())
+        });
         let boundary = boundary.map(|(run, step)| (run, step.id, step.clock.clone()));
         let has_dependencies = false;
         self.db(move |s| {
@@ -623,12 +627,30 @@ impl RuntimeService {
                     }
                     Ok((ids, messages))
                 };
+            let mut pre_stripped_continuation = false;
+            let strip_for_non_continuation = |msgs: &mut [Value]| -> bool {
+                let Some(config) = &non_continuation_config else {
+                    return false;
+                };
+                if !msgs
+                    .iter()
+                    .any(|m| m.get(crate::providers::continuation::FIELD).is_some())
+                {
+                    return false;
+                }
+                crate::providers::continuation::strip_carriers(msgs, config);
+                true
+            };
             let (mut ids, mut messages) = collect(checkpoint.as_ref())?;
+            if strip_for_non_continuation(&mut messages) {
+                pre_stripped_continuation = true;
+            }
             if checkpoint.is_some() && crate::compaction::has_provider_continuation(&messages) {
                 (ids, messages) = collect(None)?;
+                pre_stripped_continuation = strip_for_non_continuation(&mut messages);
             }
             drop(live_history);
-            Ok((ids, messages, history))
+            Ok((ids, messages, history, pre_stripped_continuation))
         })
         .await
     }
@@ -667,10 +689,8 @@ impl RuntimeService {
             match chat::build_request_with_root_images(config, messages, tools, images) {
                 Ok(body) => (body, false),
                 Err(error) if crate::providers::continuation::is_resettable_error(&error) => {
-                    let mut stripped = messages.to_vec();
-                    crate::providers::continuation::strip_carriers(&mut stripped, config);
                     let body = chat::build_request_with_root_images_and_reset(
-                        config, &stripped, tools, images, true,
+                        config, messages, tools, images, true,
                     )
                     .map_err(|fallback_error| {
                         let provider_code = fallback_error.code();
@@ -1051,7 +1071,7 @@ impl RuntimeService {
                 .is_some_and(|state| std::mem::take(&mut state.manual_compact))
         };
         *manual_consumed = manual;
-        let Some((ids, context, history)) = main_view else {
+        let Some((ids, context, history, _)) = main_view else {
             if manual {
                 self.manual_compact_failed(session, "compaction_disabled", json!({}))
                     .await?;
@@ -3008,13 +3028,13 @@ impl RuntimeService {
         };
         // A validated root-image result carries its own immutable result event ID.
         // Frozen ordinary messages cannot gain an image from a later append.
-        let needs_image_history = main_view.as_ref().is_none_or(|(_, context, history)| {
+        let needs_image_history = main_view.as_ref().is_none_or(|(_, context, history, _)| {
             crate::projection::has_root_image_calls(context)
                 || history
                     .iter()
                     .any(|event| event.payload.get("root_image").is_some())
         });
-        let prefix = if let Some((_, _, history)) = &main_view {
+        let prefix = if let Some((_, _, history, _)) = &main_view {
             step.skills.verify_selection(history)?;
             match compaction {
                 Some(pending) => pending.prefix.clone(),
@@ -3101,7 +3121,7 @@ impl RuntimeService {
         // Build the same full view the planner measured: system at index 0,
         // then one message per frozen context event. apply_transforms maps a
         // target event to messages[index + 1], so it must run on the full view.
-        let checkpoint_id = main_view.as_ref().and_then(|(ids, _, history)| {
+        let checkpoint_id = main_view.as_ref().and_then(|(ids, _, history, _)| {
             let id = *ids.first()?;
             history
                 .iter()
@@ -3111,13 +3131,16 @@ impl RuntimeService {
         });
         let main_anchor = if compaction.is_none() && purpose == "main" {
             match main_view.as_ref() {
-                Some((_, _, history)) => self.resolve_protocol_anchor(history, step).await,
+                Some((_, _, history, _)) => self.resolve_protocol_anchor(history, step).await,
                 None => None,
             }
         } else {
             None
         };
-        let (context_ids, mut messages) = if let Some((ids, context, _history)) = main_view {
+        let pre_stripped_continuation = main_view
+            .as_ref()
+            .is_some_and(|(_, _, _, stripped)| *stripped);
+        let (context_ids, mut messages) = if let Some((ids, context, _history, _)) = main_view {
             let mut messages = vec![crate::projection::stable_system_message(&prefix.system)];
             messages.extend(context);
             if let Some(pending) = compaction {
@@ -3175,8 +3198,9 @@ impl RuntimeService {
         }
         let _ = needs_image_history;
         let images = crate::projection::RootImageProjection::default();
-        let (body, body_bytes, estimate, continuation_reset) =
+        let (body, body_bytes, estimate, body_reset) =
             Self::build_body_with_config(&config, &messages, &prefix.tools, &images)?;
+        let continuation_reset = body_reset || pre_stripped_continuation;
         if let Some(pending) = compaction {
             if pending.plan.gate.after_body_bytes != body_bytes.len() as u64
                 || pending.plan.gate.after_estimate_tokens != estimate as u64

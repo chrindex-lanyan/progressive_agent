@@ -511,7 +511,7 @@ impl RuntimeService {
         ) {
             return false;
         }
-        let Ok((_, messages, _)) = self.main_view(session, None).await else {
+        let Ok((_, messages, _, _)) = self.main_view(session, None).await else {
             return false;
         };
         messages.last().is_some_and(|last| {

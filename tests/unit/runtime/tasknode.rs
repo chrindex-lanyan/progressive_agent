@@ -1445,7 +1445,7 @@ async fn interval_auxiliary_alone_triggers_l1_compaction() {
         .unwrap();
     let auxiliary = vec![occurrence.message.clone()];
     let prefix = f.runtime.main_prefix(f.session, &step).await.unwrap();
-    let (_, context, _) = f.runtime.main_view(f.session, None).await.unwrap();
+    let (_, context, _, _) = f.runtime.main_view(f.session, None).await.unwrap();
     let mut raw = vec![system_message(&prefix.system, &step.clock)];
     raw.extend(context);
     let raw_body = chat::build_request(&step.model.config, &raw, &prefix.tools).unwrap();

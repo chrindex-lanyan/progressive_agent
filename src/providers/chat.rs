@@ -1052,12 +1052,30 @@ pub(crate) fn build_request_with_fallback(
         );
     }
     if config.profile == Profile::AnthropicMessages {
-        return super::anthropic::build_request(config, messages, tools);
+        return super::anthropic::build_request_with_fallback(
+            config,
+            messages,
+            tools,
+            allow_canonical_fallback,
+        );
     }
     config.validate()?;
     let tools = project_tools(tools)?;
-    let mut projected = Vec::with_capacity(messages.len());
-    project_messages(messages, config, !tools.is_empty(), Some(&mut projected))?;
+    let mut stripped;
+    let effective_messages = if allow_canonical_fallback {
+        stripped = messages.to_vec();
+        super::continuation::strip_carriers(&mut stripped, config);
+        stripped.as_slice()
+    } else {
+        messages
+    };
+    let mut projected = Vec::with_capacity(effective_messages.len());
+    project_messages(
+        effective_messages,
+        config,
+        !tools.is_empty(),
+        Some(&mut projected),
+    )?;
     chat_envelope(
         config,
         Value::Array(projected),

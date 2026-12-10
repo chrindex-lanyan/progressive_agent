@@ -15,7 +15,10 @@ pub(crate) fn enabled(config: &ProviderConfig) -> bool {
 /// the user to start a new session.
 pub(crate) fn is_resettable_error(error: &ProviderError) -> bool {
     error.code().starts_with("continuation_")
-        || error.code() == "incompatible_history_missing_reasoning"
+        || matches!(
+            error.code(),
+            "incompatible_history_missing_reasoning" | "incompatible_history_reasoning_content"
+        )
 }
 
 /// Deterministically strip stale provider continuation carriers (and adapt
@@ -233,5 +236,150 @@ pub(crate) fn validate_failure_reminder_source(
         anthropic::continuation::validate_input_source(message, body, selected, "failure_reminder")
     } else {
         responses::continuation::validate_failure_reminder_source(message, body, selected)
+    }
+}
+
+#[cfg(test)]
+mod reset_tests {
+    use super::*;
+    use crate::providers::chat::{self, AnthropicThinking, Profile, ProviderConfig};
+    use serde_json::json;
+
+    fn anthropic_thinking_config(model: &str) -> ProviderConfig {
+        ProviderConfig {
+            profile: Profile::AnthropicMessages,
+            base_url: "https://api.anthropic.com".into(),
+            model: model.into(),
+            api_key_env: "PA_TEST_KEY".into(),
+            max_output_tokens: 4096,
+            max_output_tokens_declared: true,
+            thinking: None,
+            reasoning_effort: None,
+            anthropic_thinking: Some(AnthropicThinking::Adaptive {}),
+            anthropic_allow_empty_signature: false,
+            responses_dynamic_tools: false,
+            responses_configuration_updates: false,
+            responses_unencrypted_reasoning_replay: false,
+            vision_enabled: false,
+            connect_timeout_ms: 5000,
+            idle_timeout_ms: 5000,
+            total_timeout_ms: 30000,
+        }
+    }
+
+    fn responses_reasoning_config(model: &str) -> ProviderConfig {
+        ProviderConfig {
+            profile: Profile::OpenAiResponses,
+            base_url: "https://api.openai.com/v1".into(),
+            model: model.into(),
+            api_key_env: "PA_TEST_KEY".into(),
+            max_output_tokens: 4096,
+            max_output_tokens_declared: true,
+            thinking: None,
+            reasoning_effort: Some("high".into()),
+            anthropic_thinking: None,
+            anthropic_allow_empty_signature: false,
+            responses_dynamic_tools: false,
+            responses_configuration_updates: false,
+            responses_unencrypted_reasoning_replay: false,
+            vision_enabled: false,
+            connect_timeout_ms: 5000,
+            idle_timeout_ms: 5000,
+            total_timeout_ms: 30000,
+        }
+    }
+
+    #[test]
+    fn deepseek_reasoning_content_is_resettable_on_anthropic_and_responses() {
+        let messages = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "hi"}),
+            json!({"role": "assistant", "content": "hello", "reasoning_content": "thought"}),
+            json!({"role": "user", "content": "next"}),
+        ];
+        for config in [
+            anthropic_thinking_config("claude-sonnet-4-5"),
+            responses_reasoning_config("gpt-5"),
+        ] {
+            let err = chat::build_request(&config, &messages, &[]).unwrap_err();
+            assert_eq!(err.code(), "incompatible_history_reasoning_content");
+            assert!(is_resettable_error(&err));
+            let body = chat::build_request_with_fallback(&config, &messages, &[], true).unwrap();
+            assert!(body.is_object());
+        }
+    }
+
+    #[test]
+    fn scoped_anthropic_reset_preserves_new_thinking_tool_carrier_after_switch() {
+        let old_cfg = anthropic_thinking_config("claude-old");
+        let new_cfg = anthropic_thinking_config("claude-new");
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "file_read",
+                "description": "read",
+                "parameters": {"type": "object", "properties": {}}
+            }
+        })];
+
+        // Turn 1 on old_cfg produces a signed carrier C1.
+        let turn1_msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "turn 1"}),
+        ];
+        let body1 = chat::build_request(&old_cfg, &turn1_msgs, &tools).unwrap();
+        let c1 = anthropic::continuation::finish(
+            anthropic::continuation::carrier_for_test(&old_cfg, &body1),
+            vec![
+                json!({"type": "thinking", "thinking": "old thought", "signature": "sig-old"}),
+                json!({"type": "text", "text": "old reply"}),
+            ],
+        )
+        .unwrap();
+
+        // Turn 2 Step 1 switches to new_cfg: C1 is incompatible -> canonical fallback.
+        let turn2_step1_msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "turn 1"}),
+            c1.clone(),
+            json!({"role": "user", "content": "turn 2"}),
+        ];
+        let err = chat::build_request(&new_cfg, &turn2_step1_msgs, &tools).unwrap_err();
+        assert!(is_resettable_error(&err));
+        let body2_step1 =
+            chat::build_request_with_fallback(&new_cfg, &turn2_step1_msgs, &tools, true).unwrap();
+
+        // Model B produces C2 with signed thinking + tool_use bound to body2_step1!
+        let c2 = anthropic::continuation::finish(
+            anthropic::continuation::carrier_for_test(&new_cfg, &body2_step1),
+            vec![
+                json!({"type": "thinking", "thinking": "new thought", "signature": "sig-new"}),
+                json!({"type": "tool_use", "id": "call_1", "name": "file_read", "input": {}}),
+            ],
+        )
+        .unwrap();
+
+        // Turn 2 Step 2 (tool result returned): C1 must fall back canonically while
+        // C2 MUST preserve its signed thinking block before tool_use!
+        let turn2_step2_msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "turn 1"}),
+            c1,
+            json!({"role": "user", "content": "turn 2"}),
+            c2,
+            json!({"role": "tool", "tool_call_id": "call_1", "content": "ok"}),
+        ];
+        let body2_step2 =
+            chat::build_request_with_fallback(&new_cfg, &turn2_step2_msgs, &tools, true).unwrap();
+        let wire_msgs = body2_step2["messages"].as_array().unwrap();
+        let new_assistant = wire_msgs
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "assistant")
+            .unwrap();
+        let blocks = new_assistant["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["type"], "thinking");
+        assert_eq!(blocks[0]["signature"], "sig-new");
+        assert_eq!(blocks[1]["type"], "tool_use");
     }
 }

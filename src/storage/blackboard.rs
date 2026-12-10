@@ -137,6 +137,9 @@ impl Storage {
         self.require_active(session)?;
         let history = self.verified_journal(session).map_err(storage_error)?;
         let enabled = self.blackboard_mode(session)?;
+        if !enabled {
+            return Err(RpcError::new(CONFLICT, "session blackboard is disabled"));
+        }
         let board = Blackboard::project(session, enabled, &history)?;
         if let Some(event) = history.iter().find(|e| e.event_id == operation) {
             if event.kind == UPDATED_EVENT
@@ -185,6 +188,12 @@ mod tests {
             .unwrap()
             .id;
         let op = Uuid::new_v4();
+        assert!(
+            store
+                .put_blackboard_entry(session, op, "z", "blocked", 0)
+                .is_err()
+        );
+        store.set_blackboard_mode(session, true).unwrap();
         let first = store
             .put_blackboard_entry(session, op, "z", "first", 0)
             .unwrap();

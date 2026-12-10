@@ -417,7 +417,7 @@ pub(super) fn carrier(
     )
 }
 
-pub(super) fn finish(mut carrier: Value, content: Vec<Value>) -> Result<Value, ProviderError> {
+pub(crate) fn finish(mut carrier: Value, content: Vec<Value>) -> Result<Value, ProviderError> {
     let contract = Contract::from_carrier(&carrier)
         .ok_or_else(|| fail("unsupported", "continuation_contract"))?;
     let mut message = normalized(&content, contract)?;
@@ -564,3 +564,8 @@ pub(crate) fn validate_source(
 #[cfg(test)]
 #[path = "../../../tests/unit/providers/anthropic_continuation.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(crate) fn carrier_for_test(config: &ProviderConfig, body: &Value) -> Value {
+    carrier(Contract::for_config(config).unwrap(), config, body).unwrap()
+}

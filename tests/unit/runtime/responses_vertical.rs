@@ -689,7 +689,7 @@ fn responses_text_l2_does_not_allow_reasoning_in_ordinary_history() {
             }),
         ];
         let error = crate::providers::chat::build_request(&config, &messages, &[]).unwrap_err();
-        assert_eq!(error.code(), "unknown_message_field");
+        assert_eq!(error.code(), "incompatible_history_reasoning_content");
     }
 }
 

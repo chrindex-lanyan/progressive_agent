@@ -40,25 +40,3 @@ python3 scripts/license_inventory.py --output ./target/licenses-custom --export 
 
 <a id="document-dependencies"></a>
 
-## 可选文档插件
-
-文档插件的 Python 环境独立于 Cargo 库存，精确版本由 [requirements.txt](plugins/python-documents/requirements.txt) 固定。发布包只包含插件源码和依赖清单；不内嵌或自动安装以下包。操作者提供的环境、分发 wheel 内附带的本地库及其许可须一并保留，不能用 Cargo 库存覆盖它们。
-
-| 包与已验证版本 | 包元数据的许可 | 直接/间接依赖 |
-| --- | --- | --- |
-| python-docx 1.2.0 | MIT | 直接 |
-| openpyxl 3.1.5 | MIT | 直接 |
-| python-pptx 1.0.2 | MIT | 直接 |
-| pypdf 7.0.0 | BSD-3-Clause | 直接 |
-| defusedxml 0.7.1 | PSFL（随包 PSF 许可文本） | 直接 |
-| lxml 6.1.3 | BSD-3-Clause；随 wheel 的 libxml2/libxslt 等原文另列 | 间接 |
-| Pillow 13.0.0 | MIT-CMU；随 wheel 的图像库原文另列 | 间接 |
-| typing_extensions 4.16.0 | PSF-2.0 | 间接 |
-| XlsxWriter 3.3.1 | BSD-2-Clause | 间接 |
-| et-xmlfile 2.0.0 | MIT | 间接 |
-
-以上为独立验收环境的元数据核对，不宣称逐项进入 Core 二进制，也不替代 wheel 所附许可与版权全文。更新版本须重新做格式/恶意输入/资源限制回归与许可核对；不能仅放宽握手版本检查。
-
-PDF 页面预览另使用操作者提供的系统 bubblewrap、Python、Poppler GLib、PyGObject、Cairo/pycairo 及字体环境。发布包仅含本项目的渲染 worker 源码，不包含这些系统二进制、库或字体；其版本与许可不由上述 Cargo 或 Python wheel 清单覆盖。已验证版本及部署边界见源码仓库的 `docs/03-详细设计/开发运维与发布指南.md`（“可选 PDF 预览环境”一节），实际系统包的许可与版权声明须随其分发方式保留。
-
-Office 页面预览另需部署方提供 LibreOffice 外部运行时，配置见源码仓库的 `docs/03-详细设计/开发运维与发布指南.md`（“可选 Office 预览环境”一节）。发布包不内嵌或自动下载 LibreOffice、配套系统库及字体。部署分发应保留各组件的许可与版权声明。

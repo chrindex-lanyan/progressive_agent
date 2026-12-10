@@ -423,7 +423,10 @@ async fn ctx04_strict_overflow_spends_one_extension_and_grows_coverage() {
         );
         let entries = data["messages"].as_array().unwrap();
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0]["message"]["content"], "乙".repeat(140_000));
+        assert_eq!(
+            entries[0]["message"]["content"],
+            "乙".repeat(cjk_chars_for_tokens(140_000))
+        );
         assert!(req_tokens(&requests[2]) + 256 <= DECLARED_WINDOW as usize);
     }
     check_frozen_export(&f);
@@ -594,10 +597,10 @@ async fn l2_plan_uses_the_same_adaptive_recent_keep_as_l1() {
 }
 
 const DECLARED_WINDOW: u32 = 300_000;
-// With a 300K token window (summary input budget ~893 KiB < 1 MiB journal line),
-// each CJK char is 3 UTF-8 bytes and 1 script_v2 token so a single protected tail
-// message reaches the exact 1% window fallback band without exceeding the 1 MiB line cap.
-const NEAR_TAIL: usize = 300_000;
+// With a 300K token window, each 3-byte hiragana char ('あ') estimates as 3/3.2 tokens
+// under script_v3 so 320_000 chars (960 KB < 1 MiB journal line) equals 300_000 tokens
+// and lands inside the exact 1% window fallback band.
+const NEAR_TAIL: usize = 320_000;
 const CJK_MARKERS: [char; 10] = ['甲', '乙', '丙', '丁', '戊', '己', '庚', '辛', '壬', '癸'];
 
 async fn install_declared_deepseek(f: &mut Fixture, output_tokens: u32) {
@@ -649,11 +652,15 @@ async fn deepseek_fixture(
         .append(
             f.session,
             "user.message",
-            old_user_payload("丙".repeat(tail)),
+            old_user_payload("あ".repeat(tail)),
         )
         .await
         .unwrap();
     f
+}
+
+fn cjk_chars_for_tokens(tokens: usize) -> usize {
+    tokens.saturating_mul(7).div_ceil(6)
 }
 
 async fn deepseek_fixture_cjk_tokens(
@@ -664,7 +671,7 @@ async fn deepseek_fixture_cjk_tokens(
     let f = deepseek_fixture_with_sizes(replies, cap, &[]).await;
     for (index, &size) in token_sizes.iter().enumerate() {
         let marker = CJK_MARKERS[index % CJK_MARKERS.len()];
-        let content: String = std::iter::repeat_n(marker, size).collect();
+        let content: String = std::iter::repeat_n(marker, cjk_chars_for_tokens(size)).collect();
         f.runtime
             .append(f.session, "user.message", old_user_payload(content))
             .await
@@ -1658,7 +1665,7 @@ async fn l1_pinning_falls_back_to_unpinned_when_parallel_tail_group_blocks_l2() 
     let mut cap175 = f.runtime.live_settings();
     cap175.context_budget_tokens = Some(32_000);
     f.runtime.install_runtime_settings(cap175);
-    for content in ["甲".repeat(14_500), "乙".repeat(13_500), "recent".into()] {
+    for content in ["甲".repeat(17_000), "乙".repeat(16_000), "recent".into()] {
         f.runtime
             .append(f.session, "user.message", old_user_payload(content))
             .await
@@ -1919,9 +1926,9 @@ async fn l1_pinning_preserves_pass1_l2_summary_insufficient_on_pass2_budget_cap(
         context_turn(&f, "list small", false).await;
         // Turn 2: pin `small` inside L2 covered prefix.
         for content in [
-            "甲".repeat(80_000),
-            "乙".repeat(80_000),
-            "戊".repeat(30_000),
+            "甲".repeat(95_000),
+            "乙".repeat(95_000),
+            "戊".repeat(35_000),
             "recent".into(),
         ] {
             f.runtime
@@ -1953,7 +1960,7 @@ async fn l1_pinning_preserves_pass1_l2_summary_insufficient_on_pass2_budget_cap(
             .append(
                 f.session,
                 "user.message",
-                old_user_payload("己".repeat(196_000)),
+                old_user_payload("己".repeat(230_000)),
             )
             .await
             .unwrap();
@@ -2018,7 +2025,7 @@ async fn script_v2_800kb_ascii_in_1m_window_does_not_trigger_compaction() {
         .expect("main snapshot");
     assert_eq!(
         snap.payload["context_estimator"],
-        crate::compaction::ESTIMATOR_SCRIPT_V2
+        crate::compaction::ESTIMATOR_SCRIPT_V3
     );
     let est_input = snap.payload["context_estimate_tokens"].as_u64().unwrap() - 131_072 - 256;
     assert!(

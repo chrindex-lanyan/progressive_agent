@@ -2460,7 +2460,7 @@ async fn operator_cap_above_model_window_cannot_expand_the_window() {
         .append(
             f.session,
             "user.message",
-            old_user_payload("中".repeat(130_000)),
+            old_user_payload("中".repeat(155_000)),
         )
         .await
         .unwrap();

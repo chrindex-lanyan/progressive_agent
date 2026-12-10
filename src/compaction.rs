@@ -70,15 +70,25 @@ pub const MAX_TOOL_NAME_BYTES: usize = 256;
 
 /// The legacy conservative byte estimator string kept for read-only replay of v1..=v4 plans.
 pub const ESTIMATOR: &str = "utf8_json_bytes_plus_output_plus_256_v1";
-/// Script-aware deterministic token estimator:
+/// Previous script-aware estimator kept for read-only replay of v2 plans and snapshots:
 /// CJK 1 char = 1 token, ASCII 4 chars = 1 token, other UTF-8 3 bytes = 1 token,
 /// invalid UTF-8 1 byte = 1 token, plus output reserve + 256.
 pub const ESTIMATOR_SCRIPT_V2: &str = "script_cjk1_ascii4_other3_plus_output_plus_256_v2";
+/// Active script-aware deterministic token estimator:
+/// CJK 3.5 UTF-8 bytes = 1 token, ASCII 4.0 bytes = 1 token,
+/// other valid UTF-8 3.2 bytes = 1 token, invalid UTF-8 1 byte = 1 token,
+/// plus output reserve + 256.
+pub const ESTIMATOR_SCRIPT_V3: &str = "script_cjk3_5b_ascii4b_other3_2b_plus_output_plus_256_v3";
 /// Hard serialized request-body ceiling (12 MiB, safely below `storage::MAX_ASSET_BYTES` = 16 MiB).
 pub const MAX_MAIN_REQUEST_WIRE_BYTES: u64 = 12 * 1024 * 1024;
 
+/// Returns `true` when `estimator` identifies a script-aware token estimator (`v2` or `v3`).
+pub fn is_script_estimator(estimator: &str) -> bool {
+    matches!(estimator, ESTIMATOR_SCRIPT_V2 | ESTIMATOR_SCRIPT_V3)
+}
+
 /// Returns `true` for Chinese / CJK Unified Ideographs, compatibility forms,
-/// CJK punctuation and fullwidth forms treated as 1 token per character.
+/// CJK punctuation and fullwidth forms.
 pub fn is_cjk_char(ch: char) -> bool {
     matches!(
         ch as u32,
@@ -93,12 +103,8 @@ pub fn is_cjk_char(ch: char) -> bool {
     )
 }
 
-/// Deterministic integer token estimate in exact twelfths (`ceil(sum / 12)`):
-/// * ASCII (English / code / JSON syntax): 4 chars = 1 token (`3/12` per char)
-/// * Chinese / CJK & fullwidth forms: 1 char = 1 token (`12/12` per char)
-/// * Other valid non-ASCII UTF-8: 3 bytes = 1 token (`4/12` per byte)
-/// * Invalid UTF-8 bytes: fail-closed 1 byte = 1 token (`12/12` per byte)
-pub fn estimate_script_tokens(bytes: &[u8]) -> u64 {
+/// Legacy v2 script token estimator kept strictly for read-only replay of frozen v2 plans.
+pub fn estimate_script_tokens_v2(bytes: &[u8]) -> u64 {
     let mut twelfths: u128 = 0;
     for chunk in bytes.utf8_chunks() {
         for ch in chunk.valid().chars() {
@@ -113,6 +119,30 @@ pub fn estimate_script_tokens(bytes: &[u8]) -> u64 {
         twelfths = twelfths.saturating_add(12 * (chunk.invalid().len() as u128));
     }
     u64::try_from(twelfths.div_ceil(12)).unwrap_or(u64::MAX)
+}
+
+/// Deterministic integer token estimate in exact 112ths (`ceil(sum / 112)`):
+/// * ASCII (English / code / JSON syntax): 4.0 bytes = 1 token (`28/112` per byte)
+/// * Chinese / CJK & fullwidth forms: 3.5 UTF-8 bytes = 1 token (`32/112` per byte,
+///   i.e. 3-byte BMP Hanzi = `6/7` token, 4-byte Ext-B = `8/7` token)
+/// * Other valid non-ASCII UTF-8 (Kana / Hangul / Cyrillic / Latin / Emoji):
+///   3.2 UTF-8 bytes = 1 token (`35/112` per byte)
+/// * Invalid UTF-8 bytes: fail-closed 1.0 byte = 1 token (`112/112` per byte)
+pub fn estimate_script_tokens(bytes: &[u8]) -> u64 {
+    let mut units: u128 = 0;
+    for chunk in bytes.utf8_chunks() {
+        for ch in chunk.valid().chars() {
+            units = units.saturating_add(if ch.is_ascii() {
+                28
+            } else if is_cjk_char(ch) {
+                32 * (ch.len_utf8() as u128)
+            } else {
+                35 * (ch.len_utf8() as u128)
+            });
+        }
+        units = units.saturating_add(112 * (chunk.invalid().len() as u128));
+    }
+    u64::try_from(units.div_ceil(112)).unwrap_or(u64::MAX)
 }
 
 /// Authoritative provider `usage.prompt_tokens` paired with the deterministic
@@ -1729,7 +1759,7 @@ impl L1Draft {
     }
 
     pub fn into_plan(self, contract: &Contract, meta: PlanMeta) -> Result<Plan, PlanError> {
-        let version = if meta.gate.estimator == ESTIMATOR_SCRIPT_V2 {
+        let version = if is_script_estimator(&meta.gate.estimator) {
             PLAN_FORMAT_VERSION_V5
         } else {
             PLAN_FORMAT_VERSION
@@ -1906,12 +1936,12 @@ pub fn validate_plan(plan: &Plan) -> Result<(), PlanError> {
     } else {
         strict_limit
     };
-    let expected_estimator = if is_script_v2 {
-        ESTIMATOR_SCRIPT_V2
+    let estimator_ok = if is_script_v2 {
+        is_script_estimator(&gate.estimator)
     } else {
-        ESTIMATOR
+        gate.estimator == ESTIMATOR
     };
-    if gate.estimator != expected_estimator
+    if !estimator_ok
         || gate.budget_tokens == 0
         || gate.window_tokens == 0
         || gate.input_limit_bytes == 0

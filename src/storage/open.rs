@@ -962,13 +962,13 @@ pub(super) fn migrate_schema_to(
     }
     if target_version >= 31 && version < 31 {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(super::history_access::SESSION_HISTORY_GRANTS_SCHEMA)?;
+        tx.execute_batch(SESSION_HISTORY_GRANTS_SCHEMA)?;
         tx.execute_batch("PRAGMA user_version=31;")?;
         tx.commit()?;
     }
     if target_version >= 32 && version < 32 {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(super::attachment_grants::SCHEMA)?;
+        tx.execute_batch(ATTACHMENT_GRANTS_SCHEMA)?;
         tx.execute_batch("PRAGMA user_version=32;")?;
         tx.commit()?;
     }
@@ -1058,7 +1058,7 @@ pub(super) fn migrate_schema_to(
     }
     if target_version >= 37 && version < 37 {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(super::asset_grants::SCHEMA)?;
+        tx.execute_batch(include_str!("asset_grants.sql"))?;
         tx.execute_batch("ALTER TABLE journal_heads ADD COLUMN asset_sources_ready INTEGER NOT NULL DEFAULT 0 CHECK(asset_sources_ready IN (0,1));")?;
         tx.execute_batch("INSERT INTO session_asset_sources(session_id,kind,source_id,ordinal,sha256,bytes,media_type)
             SELECT i.session_id,'input_image',i.id,j.key,j.value->>'$.asset.sha256',j.value->>'$.asset.bytes',j.value->>'$.media_type'
@@ -1324,9 +1324,6 @@ impl Storage {
         storage
             .recover_pending_assets()
             .context("recover pending assets")?;
-        storage
-            .recover_pending_root_images()
-            .context("recover pending private root images")?;
         storage.reconcile().context("reconcile session journals")?;
         Ok(storage)
     }
@@ -1352,8 +1349,6 @@ impl Storage {
             asset_pages: Default::default(),
             boundaries: HashMap::new(),
             recent: Default::default(),
-            #[cfg(test)]
-            archive_sweep: None,
             journal_cache: Vec::new(),
             journal_cache_max_bytes: settings.journal_cache_max_bytes,
             oversized_journal: None,
@@ -1401,3 +1396,58 @@ fn checked_db_path(data_dir: &Path) -> Result<PathBuf> {
     }
     Ok(db_path)
 }
+
+const SESSION_HISTORY_GRANTS_SCHEMA: &str = "
+    CREATE TABLE session_history_grants (
+        grant_id TEXT PRIMARY KEY NOT NULL,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        consumer_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        source_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        created_by TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        CHECK (consumer_id <> source_id),
+        UNIQUE (workspace_id, consumer_id, source_id)
+    );
+    CREATE INDEX session_history_grants_consumer ON session_history_grants(consumer_id);
+    CREATE INDEX session_history_grants_source ON session_history_grants(source_id);
+    CREATE TRIGGER session_history_grants_session_retired AFTER UPDATE OF lifecycle ON session_metadata
+        WHEN NEW.lifecycle <> 'active' BEGIN
+        DELETE FROM session_history_grants WHERE consumer_id=NEW.session_id OR source_id=NEW.session_id;
+    END;
+    CREATE TRIGGER session_history_grants_workspace_retired AFTER UPDATE OF lifecycle ON workspaces
+        WHEN NEW.lifecycle <> 'active' BEGIN
+        DELETE FROM session_history_grants WHERE workspace_id=NEW.id;
+    END;";
+
+const ATTACHMENT_GRANTS_SCHEMA: &str = "
+CREATE INDEX input_documents_sha256 ON input_documents(sha256,session_id);
+CREATE TABLE attachment_grants (
+    grant_id TEXT PRIMARY KEY NOT NULL,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    source_session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    consumer_session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    document_id TEXT NOT NULL,
+    input_id TEXT NOT NULL,
+    consumed_by TEXT NOT NULL,
+    format TEXT NOT NULL CHECK(format IN ('docx','xlsx','pptx','pdf')),
+    sha256 TEXT NOT NULL CHECK(length(sha256)=64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
+    bytes INTEGER NOT NULL CHECK(bytes BETWEEN 1 AND 8388608),
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    CHECK(source_session_id<>consumer_session_id),
+    UNIQUE(workspace_id,source_session_id,consumer_session_id,document_id),
+    FOREIGN KEY(source_session_id,document_id) REFERENCES input_documents(session_id,document_id) ON DELETE CASCADE
+);
+CREATE INDEX attachment_grants_source ON attachment_grants(source_session_id);
+CREATE INDEX attachment_grants_consumer ON attachment_grants(consumer_session_id);
+CREATE TRIGGER attachment_grants_session_inactive AFTER UPDATE OF lifecycle ON session_metadata
+    WHEN NEW.lifecycle<>'active' BEGIN
+    DELETE FROM attachment_grants WHERE source_session_id=NEW.session_id OR consumer_session_id=NEW.session_id;
+END;
+CREATE TRIGGER attachment_grants_session_retirement AFTER INSERT ON session_retirements BEGIN
+    DELETE FROM attachment_grants WHERE source_session_id=NEW.session_id OR consumer_session_id=NEW.session_id;
+END;
+CREATE TRIGGER attachment_grants_workspace_inactive AFTER UPDATE OF lifecycle ON workspaces
+    WHEN NEW.lifecycle<>'active' BEGIN
+    DELETE FROM attachment_grants WHERE workspace_id=NEW.id;
+END;";

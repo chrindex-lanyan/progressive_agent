@@ -4,10 +4,9 @@
 #[cfg(test)]
 use crate::journal::SessionControls;
 use crate::journal::{ModelSelection, SessionLifecycle, SessionMetadata};
-pub use crate::projection::replay_events;
 use crate::projection::{is_effective_history, is_history, message_from_reader, verified_asset};
 #[cfg(test)]
-use crate::projection::{project_snapshot, system_message};
+use crate::projection::{project_snapshot, replay_events, system_message};
 use crate::prompts::{self, PromptSettings, ResolvedPrompt};
 use crate::provider_settings::{CatalogSource, ProviderSettings};
 #[cfg(test)]
@@ -55,7 +54,6 @@ pub(crate) mod skills;
 #[cfg(test)]
 #[path = "../tests/unit/runtime/stop_matrix.rs"]
 mod stop_matrix_tests;
-mod subagent;
 mod team;
 mod team_messaging;
 mod team_runs;
@@ -1719,42 +1717,6 @@ impl RuntimeService {
         })
         .await;
     }
-    pub async fn replay(&self, session: Uuid) -> Result<Value, RpcError> {
-        let lease = self.workspace_gate.observe()?;
-        self.db(move |store| {
-            let _lease = lease;
-            let history = all_events(store, session)?;
-            let has_private = history.iter().any(|e| {
-                e.payload.get("root_image").is_some()
-                    || e.payload.get("root_image_projection").is_some()
-                    || e.payload
-                        .get(crate::projection::shared_images::MARKER)
-                        .is_some()
-            });
-            if has_private {
-                let workspace = store.get_session(session)?.workspace_id;
-                let read_private = |bound: &crate::root_images::BoundRootImage| {
-                    store.read_bound_root_image(bound, &|| Ok(()))
-                };
-                let read_shared = |_img: &crate::projection::shared_images::OriginalImage| {
-                    Err(problem("cross-session shared images are unsupported"))
-                };
-                crate::projection::replay_events_with_root_images(
-                    session,
-                    workspace,
-                    &history,
-                    &|reference| store.read_asset(reference),
-                    &read_private,
-                    &read_shared,
-                )
-            } else {
-                crate::projection::replay_events(session, &history, &|reference| {
-                    store.read_asset(reference)
-                })
-            }
-        })
-        .await
-    }
     pub async fn transcript(
         &self,
         session: Uuid,
@@ -2601,7 +2563,6 @@ fn wire_tool_name(name: &str) -> &str {
         "context.event.get" => "context_event_get",
         "progress.get" => "progress_get",
         "goal.get" => "goal_get",
-        subagent::NAME => "subagent_run",
         blackboard_tools::GET => "blackboard_get",
         blackboard_tools::PUT => "blackboard_put",
         "team.spawn" => "team_spawn",
@@ -2671,7 +2632,6 @@ pub(crate) fn core_tool_name(name: &str) -> &str {
         "context_event_get" => "context.event.get",
         "progress_get" => "progress.get",
         "goal_get" => "goal.get",
-        "subagent_run" => subagent::NAME,
         "blackboard_get" => blackboard_tools::GET,
         "blackboard_put" => blackboard_tools::PUT,
         "team_spawn" => "team.spawn",
@@ -2819,4 +2779,21 @@ fn decode_wire_arguments(name: &str, mut arguments: Value) -> Result<Value, Tool
         }
     }
     Ok(arguments)
+}
+
+#[cfg(test)]
+impl RuntimeService {
+    pub(crate) async fn replay(&self, session: Uuid) -> Result<Value, RpcError> {
+        let lease = self.workspace_gate.observe()?;
+        self.db(move |store| {
+            let _lease = lease;
+            let history = store
+                .verified_journal(session)
+                .map_err(|_| problem("journal read failed"))?;
+            crate::projection::replay_events(session, &history, &|reference| {
+                store.read_asset(reference)
+            })
+        })
+        .await
+    }
 }

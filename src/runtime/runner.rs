@@ -678,7 +678,6 @@ impl RuntimeService {
                                     &input.created_at,
                                     &injected_at,
                                     &input.content,
-                                    &input.documents,
                                 )
                             }
                         }
@@ -713,12 +712,6 @@ impl RuntimeService {
                     let mut payload = json!({"input_id":id,"operation_id":input.operation_id,"step_id":step.id,
                         "origin":injected.origin,"created_at":injected.created_at,"injected_at":injected.injected_at,
                         "timezone":injected.timezone,"rendering_version":injected.rendering_version});
-                    if !input.documents.is_empty() {
-                        if input.origin != crate::journal::InputOrigin::User {
-                            return Err(problem("documents require direct user input"));
-                        }
-                        payload["documents"] = json!(input.documents);
-                    }
                     if !input.images.is_empty() {
                         if input.origin != crate::journal::InputOrigin::User {
                             return Err(problem("images require direct user input"));
@@ -803,7 +796,7 @@ impl RuntimeService {
             if pending_input && !blocked {
                 return Ok(TurnOutcome::NoWork);
             }
-            let mut completion = match self.model(session, run, &step, &snapshot).await {
+            let completion = match self.model(session, run, &step, &snapshot).await {
                 Ok(completion) => completion,
                 Err(error)
                     if error
@@ -825,29 +818,6 @@ impl RuntimeService {
                 }
                 Err(error) => return Err(error),
             };
-            if crate::providers::continuation::enabled(&step.model.config)
-                && step.help_reminder.is_some()
-            {
-                let snapshot_id = snapshot.0;
-                let reminder = self
-                    .db(move |s| {
-                        let history = all_events(s, session)?;
-                        let snapshot = history
-                            .iter()
-                            .find(|event| {
-                                event.event_id == snapshot_id && event.kind == "request.snapshot"
-                            })
-                            .ok_or_else(|| problem("missing frozen failure reminder snapshot"))?;
-                        crate::failure_reminder::frozen_input(&snapshot.payload)
-                    })
-                    .await?;
-                if let Some(reminder) = reminder {
-                    crate::providers::continuation::bind_failure_reminder(
-                        &mut completion.message, &step.model.config, &snapshot.1, &reminder,
-                    ).map_err(|error| problem("provider continuation reminder cannot be preserved")
-                        .with_data(json!({"reason":"provider_continuation_incompatible","provider_code":error.code()})))?;
-                }
-            }
             self.check_exposed_tools(session, run, &step, snapshot.0, &completion)
                 .await?;
             let slots = call_slots(&completion.message)?;

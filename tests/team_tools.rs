@@ -379,17 +379,7 @@ async fn fixture_profile_effort(
     context_window: u32,
     effort: Option<&str>,
 ) -> Fixture {
-    fixture_profile_effort_with_ssh(profile, settings, context_window, effort, None).await
-}
-
-async fn fixture_profile_effort_with_ssh(
-    profile: Profile,
-    settings: RuntimeSettings,
-    context_window: u32,
-    effort: Option<&str>,
-    ssh: Option<progressive_agent::remote_ssh::RemoteSshSettings>,
-) -> Fixture {
-    fixture_profile_options(profile, settings, context_window, effort, ssh, false).await
+    fixture_profile_options(profile, settings, context_window, effort, false).await
 }
 
 async fn fixture_profile_options(
@@ -397,7 +387,6 @@ async fn fixture_profile_options(
     settings: RuntimeSettings,
     context_window: u32,
     effort: Option<&str>,
-    ssh: Option<progressive_agent::remote_ssh::RemoteSshSettings>,
     anthropic_allow_empty_signature: bool,
 ) -> Fixture {
     let temp = tempfile::tempdir().unwrap();
@@ -468,7 +457,6 @@ async fn fixture_profile_options(
     core.configure_catalog_runtime(tools, catalog, PromptSettings::default(), settings.clone())
         .await
         .unwrap();
-    let _ = ssh;
     core.initialized();
     let owner = Uuid::new_v4();
     let client = core
@@ -1498,7 +1486,6 @@ async fn check_anthropic_member_round_trip(compat: bool) {
         RuntimeSettings::default(),
         32768,
         Some("high"),
-        None,
         compat,
     )
     .await;

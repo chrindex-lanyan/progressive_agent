@@ -117,11 +117,6 @@ pub const ASSETS: &[StaticAsset] = &[
         body: include_str!("../static/renderers/messages.mjs"),
     },
     StaticAsset {
-        path: "/static/renderers/replay.mjs",
-        content_type: "text/javascript; charset=utf-8",
-        body: include_str!("../static/renderers/replay.mjs"),
-    },
-    StaticAsset {
         path: "/static/renderers/safe.mjs",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../static/renderers/safe.mjs"),

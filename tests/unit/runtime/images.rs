@@ -21,17 +21,6 @@ pub(crate) async fn assert_image_evidence(
         json!(crate::images::reference(bytes))
     );
     let store = runtime.store.lock().unwrap();
-    let bundle = crate::bundle::build_export(
-        &store,
-        session,
-        Default::default(),
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    assert_eq!(
-        crate::bundle::verify_bundle(&bundle.bytes).unwrap()["verified"],
-        true
-    );
     let events = all_events(&store, session).unwrap();
     let event = events
         .iter()

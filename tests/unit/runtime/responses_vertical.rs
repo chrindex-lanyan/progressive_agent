@@ -77,7 +77,7 @@ async fn mock_responses(State(mock): State<Mock>, request: Request) -> axum::res
             json!({
                 "expected_revision":view["revision"], "source_cutoff":view["source_cutoff"],
                 "source_digest":view["source_digest"], "enabled":true,
-                "document":crate::progress::Document { pending:vec!["MODEL_CHECKPOINT".into()], ..Default::default() },
+                "document":json!({"pending":["MODEL_CHECKPOINT"]}),
             }),
         );
     }
@@ -497,17 +497,6 @@ async fn responses_unsupported_continuation_blocks_tool_dispatch_without_retry_a
             .unwrap()
             .iter()
             .all(|r| r["matches"] == true)
-    );
-    let bundle = crate::bundle::build_export(
-        &f.runtime.store.lock().unwrap(),
-        f.session,
-        Default::default(),
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    assert_eq!(
-        crate::bundle::verify_bundle(&bundle.bytes).unwrap()["verified"],
-        true
     );
     assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
 }
@@ -1059,17 +1048,6 @@ async fn responses_configuration_effort_retry_reopen_revert_and_export() {
             .count(),
         1
     );
-    let bundle = crate::bundle::build_export(
-        &store,
-        f.session,
-        Default::default(),
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    assert_eq!(
-        crate::bundle::verify_bundle(&bundle.bytes).unwrap()["verified"],
-        true
-    );
     let final_index = events
         .iter()
         .rposition(|event| event.kind == "model.response")
@@ -1184,18 +1162,7 @@ async fn responses_configuration_not_sent_reopens_with_one_update_after_explicit
         f.runtime.replay(f.session).await.unwrap()["replayable"],
         true
     );
-    let store = f.runtime.store.lock().unwrap();
-    let bundle = crate::bundle::build_export(
-        &store,
-        f.session,
-        Default::default(),
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    assert_eq!(
-        crate::bundle::verify_bundle(&bundle.bytes).unwrap()["verified"],
-        true
-    );
+    let _store = f.runtime.store.lock().unwrap();
 }
 
 fn dynamic_tools(f: &Fixture, exposed: bool) {
@@ -1331,17 +1298,6 @@ async fn responses_dynamic_tools_retry_reopen_disable_reenable_and_export() {
             .filter(|event| event.kind == "tool.started")
             .count(),
         2
-    );
-    let bundle = crate::bundle::build_export(
-        &store,
-        f.session,
-        Default::default(),
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    assert_eq!(
-        crate::bundle::verify_bundle(&bundle.bytes).unwrap()["verified"],
-        true
     );
     let final_index = events
         .iter()
@@ -1494,18 +1450,7 @@ async fn responses_dynamic_tools_not_sent_reopens_without_duplicate_addition() {
         f.runtime.replay(f.session).await.unwrap()["replayable"],
         true
     );
-    let store = f.runtime.store.lock().unwrap();
-    let bundle = crate::bundle::build_export(
-        &store,
-        f.session,
-        Default::default(),
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    assert_eq!(
-        crate::bundle::verify_bundle(&bundle.bytes).unwrap()["verified"],
-        true
-    );
+    let _store = f.runtime.store.lock().unwrap();
 }
 
 #[tokio::test]
@@ -1604,17 +1549,6 @@ async fn responses_reasoning_tool_retry_storage_reopen_new_user_replay_and_expor
     assert_eq!(replay["network_called"], false);
     assert_eq!(replay["requests"].as_array().unwrap().len(), 3);
     let store = f.runtime.store.lock().unwrap();
-    let bundle = crate::bundle::build_export(
-        &store,
-        f.session,
-        Default::default(),
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    assert_eq!(
-        crate::bundle::verify_bundle(&bundle.bytes).unwrap()["verified"],
-        true
-    );
     let events = all_events(&store, f.session).unwrap();
     let first = events
         .iter()
@@ -1805,17 +1739,6 @@ async fn responses_instruction_changes_retry_reopen_revert_and_export() {
         true
     );
     let store = f.runtime.store.lock().unwrap();
-    let bundle = crate::bundle::build_export(
-        &store,
-        f.session,
-        Default::default(),
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    assert_eq!(
-        crate::bundle::verify_bundle(&bundle.bytes).unwrap()["verified"],
-        true
-    );
     assert_eq!(
         model_responses(&all_events(&store, f.session).unwrap()).len(),
         6
@@ -1943,17 +1866,6 @@ async fn responses_instruction_not_sent_reopens_without_duplicate_update() {
     assert_eq!(model_responses(&events).len(), 2);
     assert_eq!(
         replay_events(f.session, &events, &|r| store.read_asset(r)).unwrap()["replayable"],
-        true
-    );
-    let bundle = crate::bundle::build_export(
-        &store,
-        f.session,
-        Default::default(),
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    assert_eq!(
-        crate::bundle::verify_bundle(&bundle.bytes).unwrap()["verified"],
         true
     );
 }

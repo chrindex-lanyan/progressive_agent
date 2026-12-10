@@ -69,7 +69,7 @@ fn run_inner(
     if let Some((id, _)) = requested {
         ensure!(!id.is_nil(), "workspace identity must be non-nil");
     }
-    let mut storage = retention::open_for_relocation(data)?;
+    let mut storage = workspace_offline::open_for_relocation(data)?;
     let data = storage.data_dir.clone();
     let root_identity = Identity::of(&fs::metadata(&data)?);
     let Some((workspace, path)) = requested else {
@@ -103,7 +103,7 @@ fn run_inner(
     );
     let operation = Uuid::new_v4();
     let audit = audit_directory(&data, "workspace-relocation", operation)?;
-    retention::write_audit(
+    workspace_offline::write_audit(
         &audit.join("intent.json"),
         &json!({"version":1,"operation_id":operation,"created_at":now_timestamp(),"plan":report}),
     )?;
@@ -139,7 +139,7 @@ fn run_inner(
         !fail_after_commit,
         "simulated interruption after workspace binding commit"
     );
-    retention::write_audit(
+    workspace_offline::write_audit(
         &audit.join("completed.json"),
         &json!({"version":1,"operation_id":operation,"plan_id":expected,
         "workspace_id":workspace,"target_path":target.path,"completed_at":now_timestamp()}),

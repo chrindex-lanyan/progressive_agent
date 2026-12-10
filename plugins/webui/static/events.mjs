@@ -432,11 +432,6 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
       if(frame.method==='session.blackboard.changed') {onBlackboardChanged();return;}
       if(frame.method==='job.started'||frame.method==='job.finished') {onJob(p);schedule();return;}
       if(frame.method==='model.preview') {if(acceptPreview(state,p))onPreviewChange(); else schedule();return;}
-      if(frame.method==='session.export.status') {
-        const job=state.exportContext;
-        if(job&&current(state,job)&&p.operation_id===job.operation_id){job.serverStatus=p.state;onChange();}
-        return;
-      }
       if(frame.method==='session.event'||frame.method==='session.state'||frame.method==='tasknode.updated') {
         // The raw event cursor only advances on HTTP reads. A newer sequence
         // here is not proof of loss and must not blank the preview mid-handoff.

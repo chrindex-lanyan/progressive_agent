@@ -1206,13 +1206,6 @@ impl Storage {
         };
         let count = boundary.count;
         let owner = id.to_string();
-        let result_call = super::session_artifacts::artifact_result_call(
-            &draft.kind,
-            draft.event_id,
-            &draft.payload,
-            &|reference| self.read_asset(reference),
-        );
-        let mut witness = super::session_artifacts::CallEvidence::default();
         let mut latest = None;
         // data_version tracks commits by other connections, total_changes
         // tracks writes (including trigger effects) on this one. The deferred
@@ -1227,7 +1220,7 @@ impl Storage {
         let reuse = self.verified_large_append.as_ref().is_some_and(|proof| {
             proof.session == id && Some(&proof.file) == version
                 && Some(proof.data_version) == data_version && proof.changes == changes
-        }) && latest_kind.is_none() && result_call.is_none()
+        }) && latest_kind.is_none()
             // A replay needs its physical body even when SQLite is write-locked.
             && matches!(self.indexed_event_owner(draft.event_id), Ok(None));
         if !reuse {
@@ -1242,11 +1235,6 @@ impl Storage {
                 let event = &owned;
                 if latest_kind == Some(event.kind.as_str()) {
                     latest = Some(event.event_id);
-                }
-                if let Some(call) = result_call
-                    && super::session_artifacts::event_call(event) == Some(call)
-                {
-                    witness.observe(event, call, true);
                 }
                 if event.event_id == draft.event_id {
                     previous = Some(event.clone());
@@ -1308,13 +1296,6 @@ impl Storage {
                 "INSERT INTO event_index(event_id,session_id,seq) VALUES (?1,?2,?3)",
                 params![event_id, owner, event.seq],
             )?;
-            if let Some(call) = result_call
-                && let Some(tool) = witness.observe(&event, call, true)
-            {
-                super::asset_grants::record_tool(&tx, &event, tool, &|reference| {
-                    self.read_asset(reference)
-                })?;
-            }
             write_journal_projection(
                 &tx,
                 &owner,
@@ -1424,6 +1405,7 @@ impl Storage {
         Ok(resolved)
     }
 
+    #[cfg(test)]
     /// Same lookup restricted to one session; a foreign identity reads as absent.
     pub(super) fn committed_event_in(
         &self,
@@ -1544,6 +1526,7 @@ impl Storage {
             .retain(|cached| cached.session != session);
     }
 
+    #[cfg(test)]
     /// Invalidate every cached journal. Used where a maintenance path also drops
     /// the in-memory committed boundary.
     pub(super) fn clear_journal_caches(&mut self) {
@@ -1795,7 +1778,7 @@ impl Storage {
         }
     }
 
-    pub(super) fn verified_journal(&self, session_id: Uuid) -> Result<Vec<JournalEvent>> {
+    pub(crate) fn verified_journal(&self, session_id: Uuid) -> Result<Vec<JournalEvent>> {
         self.verified_journal_controlled(session_id, &|| Ok(()))
     }
     pub(super) fn verified_journal_controlled(
@@ -2058,22 +2041,6 @@ impl Storage {
         let digest = event_digest(last)?;
         let seq: u64 = last.seq.parse()?;
         let session_id = last.session_id.to_string();
-        let tool = super::session_artifacts::artifact_result_call(
-            &last.kind,
-            last.event_id,
-            &last.payload,
-            &|reference| self.read_asset(reference),
-        )
-        .and_then(|call| {
-            let mut witness = super::session_artifacts::CallEvidence::default();
-            for event in &journal[..journal.len() - 1] {
-                if super::session_artifacts::event_call(event) == Some(call) {
-                    witness.observe(event, call, true);
-                }
-            }
-            witness.observe(last, call, true)
-        });
-        let assets = self.workspace_assets();
         let tx = self.db.transaction()?;
         let to_index = if matches!(update, IndexUpdate::Append) {
             let prior: Option<u64> = tx
@@ -2104,9 +2071,6 @@ impl Storage {
             for event in to_index {
                 insert.execute(params![event.event_id.to_string(), session_id, event.seq])?;
             }
-        }
-        if let Some(tool) = tool {
-            super::asset_grants::record_tool(&tx, last, tool, &|reference| assets.read(reference))?;
         }
         write_journal_projection(
             &tx,

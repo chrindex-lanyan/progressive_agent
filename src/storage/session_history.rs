@@ -191,7 +191,7 @@ impl<'a> Reader<'a> {
             let automatic_read = match event.kind.as_str() {
                 // Admitted source audits were checked before constructing this reader.
                 "audit.note" => {
-                    payload["action"] == crate::history_access::AUDIT_ACTION
+                    payload["action"] == "session_history_read"
                         && payload["method"]
                             .as_str()
                             .is_some_and(|name| name.starts_with("history."))

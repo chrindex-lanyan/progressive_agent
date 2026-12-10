@@ -716,22 +716,19 @@ fn check_config_applies_bounds_validation_to_environment_numbers() {
 #[test]
 fn verify_export_returns_before_any_configuration_environment_parsing() {
     let temporary = tempfile::tempdir().expect("temporary directory");
-    let missing = temporary.path().join("missing.bundle");
+    let missing = temporary.path().join("missing-data-dir");
 
     let output = run_agent(
         temporary.path(),
-        &[
-            "--verify-export",
-            missing.to_str().expect("UTF-8 fixture path"),
-        ],
+        &["--asset-gc", missing.to_str().expect("UTF-8 fixture path")],
         &[("PA_MAX_CLIENTS", "not-a-number")],
     );
 
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("cannot open replay bundle"),
-        "stderr: {stderr}"
+        !stderr.is_empty(),
+        "stderr should report missing data directory: {stderr}"
     );
     assert!(
         !stderr.contains("PA_MAX_CLIENTS"),

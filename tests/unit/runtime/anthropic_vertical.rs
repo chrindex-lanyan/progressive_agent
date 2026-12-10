@@ -421,17 +421,10 @@ async fn reopen_thinking_fixture(f: &mut Fixture) {
 
 fn verify_thinking_bundle(f: &Fixture) {
     let store = f.runtime.store.lock().unwrap();
-    let bundle = crate::bundle::build_export(
-        &store,
-        f.session,
-        Default::default(),
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    assert_eq!(
-        crate::bundle::verify_bundle(&bundle.bytes).unwrap()["verified"],
-        true
-    );
+    let history = store.verified_journal(f.session).unwrap();
+    let report =
+        crate::projection::replay_events(f.session, &history, &|r| store.read_asset(r)).unwrap();
+    assert_eq!(report["replayable"], true, "{report}");
 }
 
 #[tokio::test]

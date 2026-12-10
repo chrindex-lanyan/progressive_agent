@@ -130,11 +130,6 @@ pub(super) fn event_call(event: &JournalEvent) -> Option<Uuid> {
     .then(|| id(&event.payload["call_id"]))
     .flatten()
 }
-fn result_call(kind: &str, event: Uuid, p: &Value) -> Option<Uuid> {
-    (kind == "tool.result" && id(&p["primary_result_event_id"]) == Some(event))
-        .then(|| id(&p["call_id"]))
-        .flatten()
-}
 #[derive(Default)]
 struct Origins {
     documents: bool,
@@ -263,31 +258,6 @@ fn artifact_envelope(event: &JournalEvent, message: &Value) -> Option<Value> {
     (event.kind == "tool.result")
         .then(|| normalized_envelope(&event.payload, message))
         .flatten()
-}
-/// Most tool results publish no separate object. Decide from this one result before
-/// walking even an in-memory journal to establish that the call was a primary one.
-pub(super) fn artifact_result_call(
-    kind: &str,
-    id: Uuid,
-    payload: &Value,
-    read: &dyn Fn(&AssetRef) -> std::result::Result<Vec<u8>, RpcError>,
-) -> Option<Uuid> {
-    let call = result_call(kind, id, payload)?;
-    let detached;
-    let message = match payload.get("message") {
-        Some(inline) => inline,
-        None => {
-            let reference: AssetRef =
-                serde_json::from_value(payload["message_asset"].clone()).ok()?;
-            detached = serde_json::from_slice(&read(&reference).ok()?).ok()?;
-            &detached
-        }
-    };
-    let envelope = normalized_envelope(payload, message)?;
-    envelope["artifacts"]
-        .as_array()
-        .filter(|items| !items.is_empty() && items.len() <= 128)
-        .map(|_| call)
 }
 pub(crate) fn transcript_artifacts(tool: &str, event: &JournalEvent, message: &Value) -> Value {
     artifact_envelope(event, message).map_or_else(

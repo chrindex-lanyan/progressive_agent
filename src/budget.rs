@@ -246,12 +246,7 @@ impl Ledger {
                     || admission.run_id.is_nil()
                     || !matches!(
                         admission.purpose.as_str(),
-                        "main"
-                            | "context_summary"
-                            | "auto_approval"
-                            | "member"
-                            | "subagent"
-                            | "kb_organization"
+                        "main" | "context_summary" | "auto_approval" | "member" | "kb_organization"
                     )
                     || admission.request_bytes == 0
                     || admission.output_tokens == 0

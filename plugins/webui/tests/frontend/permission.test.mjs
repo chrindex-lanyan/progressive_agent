@@ -31,7 +31,7 @@ function fixture(t) {
   t.after(() => { if(original) Object.defineProperty(globalThis, 'document', original); else delete globalThis.document; });
   const state = createState();
   state.authenticated = true;
-  state.capabilities = new Set([SESSION_PERMISSION_SET,'session.submit','session.resume','session.stop','session.replay']);
+  state.capabilities = new Set([SESSION_PERMISSION_SET,'session.submit','session.resume','session.stop']);
   selectSession(state, first);
   state.data = projection(first);
   const calls = [], confirms = [], errors = [];
@@ -331,8 +331,8 @@ test('permission uncertainty blocks send, attachment retry and resume, not draft
     await f.actions.send(); await f.actions.retrySubmission(); await f.actions.resume();
     assert.equal(f.calls.length, before);
   }
-  await f.actions.stop('boundary'); await f.actions.replay();
-  assert.deepEqual(f.calls.map(call=>call.name), [SESSION_PERMISSION_SET,'session.stop','session.replay']);
+  await f.actions.stop('boundary');
+  assert.deepEqual(f.calls.map(call=>call.name), [SESSION_PERMISSION_SET,'session.stop']);
   assert.equal(f.node('composer-input').value, 'unsent draft');
   assert.equal(f.node('composer-images').value, 'images/example.png');
   assert.equal(f.state.pendingSubmissions.get(first.id), upload);

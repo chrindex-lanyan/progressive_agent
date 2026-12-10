@@ -220,17 +220,6 @@ async fn assert_frozen(f: &Fixture, expected_requests: usize) {
         f.runtime.replay(f.session).await.unwrap()["replayable"],
         true
     );
-    let bundle = crate::bundle::build_export(
-        &f.runtime.store.lock().unwrap(),
-        f.session,
-        Default::default(),
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    assert_eq!(
-        crate::bundle::verify_bundle(&bundle.bytes).unwrap()["verified"],
-        true
-    );
     assert_eq!(f.mock.requests.lock().unwrap().len(), expected_requests);
 }
 

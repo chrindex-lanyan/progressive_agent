@@ -169,9 +169,6 @@ impl RuntimeService {
                     .await;
             }
         };
-        if slot.name == super::subagent::NAME {
-            return super::subagent::call(self, session, run, step, slot, snapshot, args).await;
-        }
         if matches!(
             slot.name.as_str(),
             blackboard_tools::GET | blackboard_tools::PUT

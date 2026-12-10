@@ -2,7 +2,6 @@
 use super::state::ControlRollback;
 use super::*;
 use crate::{
-    document_uploads::{self, DocumentUploadSource},
     image_uploads::{self, ClaimResult},
     images::{self, InputImageSource, LoadedImage},
     journal::InputRecord,
@@ -78,14 +77,12 @@ impl RuntimeService {
         operation: Uuid,
         text: &str,
         sources: &[InputImageSource],
-        documents: &[DocumentUploadSource],
     ) -> Result<Option<(InputRecord, bool)>, RpcError> {
         let text = text.to_owned();
         let sources = sources.to_vec();
-        let documents = documents.to_vec();
         self.db(move |store| {
             let Some(record) =
-                store.existing_attachment_input(session, operation, &text, &sources, &documents)?
+                store.existing_attachment_input(session, operation, &text, &sources)?
             else {
                 return Ok(None);
             };
@@ -125,7 +122,7 @@ impl RuntimeService {
         sources: Vec<InputImageSource>,
         owner: Option<image_uploads::Owner>,
     ) -> Result<Value, RpcError> {
-        self.submit_attachment_sources(session, operation, text, sources, Vec::new(), owner)
+        self.submit_attachment_sources(session, operation, text, sources, owner)
             .await
     }
 
@@ -135,14 +132,11 @@ impl RuntimeService {
         operation: Uuid,
         text: String,
         sources: Vec<InputImageSource>,
-        documents: Vec<DocumentUploadSource>,
         owner: Option<image_uploads::Owner>,
     ) -> Result<Value, RpcError> {
-        let has_documents = !documents.is_empty();
-        let has_uploads = has_documents
-            || sources
-                .iter()
-                .any(|source| matches!(source, InputImageSource::Upload(_)));
+        let has_uploads = sources
+            .iter()
+            .any(|source| matches!(source, InputImageSource::Upload(_)));
         let invalid = move |error: RpcError| {
             if has_uploads && error.code == -32602 {
                 image_uploads::submit_rejected(error)
@@ -153,9 +147,6 @@ impl RuntimeService {
         images::validate_input_sources(&sources)
             .map_err(RpcError::invalid_params)
             .map_err(invalid)?;
-        if !documents.is_empty() {
-            return Err(RpcError::invalid_params("document uploads are unsupported"));
-        }
 
         // A known storage failure is a readiness rejection at submission.
         // Reserve db()'s runtime poison transition for a new storage failure.
@@ -169,24 +160,18 @@ impl RuntimeService {
         // Accepted operations are independent of the ephemeral grant and the
         // current model or lifecycle. Check before touching either.
         if let Some((record, active)) = self
-            .existing_submitted_input(session, operation, &text, &sources, &documents)
+            .existing_submitted_input(session, operation, &text, &sources)
             .await
             .map_err(invalid)?
         {
             return self.submitted_input_reply(session, record, active).await;
         }
         let submit_lease = if has_uploads {
-            let owner = owner.as_ref().ok_or_else(|| {
-                if has_documents {
-                    document_uploads::unavailable()
-                } else {
-                    image_uploads::unavailable()
-                }
-            })?;
+            let owner = owner.as_ref().ok_or_else(image_uploads::unavailable)?;
             let lease = owner.reserve_submit(session, operation)?;
             // An earlier owner may have committed after the first lookup.
             if let Some((record, active)) = self
-                .existing_submitted_input(session, operation, &text, &sources, &documents)
+                .existing_submitted_input(session, operation, &text, &sources)
                 .await
                 .map_err(invalid)?
             {
@@ -208,7 +193,7 @@ impl RuntimeService {
         }
         self.hydrate(session).await?;
         let model = self.bind_session_model(session).await?;
-        if sources.is_empty() && !has_documents {
+        if sources.is_empty() {
             let record = self
                 .db(move |store| {
                     let _workspace = workspace;
@@ -281,7 +266,7 @@ impl RuntimeService {
                 #[cfg(test)]
                 image_submit_worker_pause::wait(session, image_submit_worker_pause::Stage::Commit);
                 if let Some(record) = store
-                    .existing_attachment_input(session, operation, &text, &sources, &documents)
+                    .existing_attachment_input(session, operation, &text, &sources)
                     .map_err(invalid)?
                 {
                     let active =
@@ -291,41 +276,18 @@ impl RuntimeService {
                 if store.session_metadata(session)?.selection.as_ref() != Some(&selected) {
                     let error =
                         RpcError::invalid_params("selected model changed before attachment input");
-                    return Err(if has_documents {
-                        document_uploads::submit_rejected(error)
-                    } else {
-                        invalid(error)
-                    });
-                }
-                if has_documents {
-                    store.check_first_document_contract(session)?;
+                    return Err(invalid(error));
                 }
 
-                let prepare =
-                    |images: &[LoadedImage], documents: &[document_uploads::LoadedDocument]| {
-                        store
-                            .prepare_loaded_attachment_input(
-                                session, operation, &text, images, documents,
-                            )
-                            .map_err(invalid)
-                    };
+                let prepare = |images: &[LoadedImage]| {
+                    store
+                        .prepare_loaded_attachment_input(session, operation, &text, images)
+                        .map_err(invalid)
+                };
                 let record = if let Some(owner) = owner {
-                    let (prepared, images, documents, mut claim) = owner
-                        .prepare_claim(session, operation, sources, paths, documents, prepare)
-                        .map_err(|error| {
-                            if has_documents
-                                && error.data.as_ref().is_some_and(|data| {
-                                    data["code"] == "document_upload_unavailable"
-                                })
-                            {
-                                // Store and this operation's reservation exclude
-                                // a concurrent acceptance of this submission.
-                                document_uploads::submit_rejected(error)
-                            } else {
-                                error
-                            }
-                        })?;
-                    match store.persist_loaded_attachment_input(prepared, &images, &documents) {
+                    let (prepared, images, mut claim) =
+                        owner.prepare_claim(session, operation, sources, paths, prepare)?;
+                    match store.persist_loaded_attachment_input(prepared, &images) {
                         Ok(record) => {
                             claim.settle(ClaimResult::Committed);
                             record
@@ -338,9 +300,9 @@ impl RuntimeService {
                     }
                 } else {
                     let images = paths.into_iter().flatten().collect::<Vec<_>>();
-                    let prepared = prepare(&images, &[])?;
+                    let prepared = prepare(&images)?;
                     store
-                        .persist_loaded_attachment_input(prepared, &images, &[])
+                        .persist_loaded_attachment_input(prepared, &images)
                         .map_err(AttachmentPersistError::into_rpc)?
                 };
                 Ok((record, true))

@@ -152,8 +152,6 @@ data_dir = "../.progressive-agent"
 # ToolHost; the real files, executor policy and sensitive environment policy
 # are rechecked when the ToolHost starts.
 [tools]
-# Optional absolute executable from an explicitly installed document plugin environment.
-# document_python = "/opt/progressive-agent/document-env/bin/python"
 # Tool byte/time limits are omitted unless this deployment needs tighter limits.
 
 # Linux example executor. Registering an executor does not spawn anything.

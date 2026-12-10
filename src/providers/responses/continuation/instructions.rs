@@ -131,6 +131,7 @@ pub(super) fn initialize(carrier: &mut Value, body: &Value) -> Result<(), Provid
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn validate_source(
     message: &Value,
     body: &Value,

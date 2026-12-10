@@ -79,35 +79,37 @@ async fn change(core: &Core, instance: Uuid, client: Uuid, archived: bool) -> Va
     call(core,instance,client,if archived {"workspace.archive"}else{"workspace.restore"},
         json!({"workspace_id":info["workspace_id"],"expected_revision":info["revision"],"operation_id":Uuid::new_v4(),"confirm":true})).await
 }
-fn backup(data: &Path, destination: &Path, restored: &Path) {
-    for args in [
-        vec![
-            "backup",
-            "--data-dir",
-            data.to_str().unwrap(),
-            "--output",
-            destination.to_str().unwrap(),
-        ],
-        vec![
-            "restore",
-            "--backup",
-            destination.to_str().unwrap(),
-            "--output",
-            restored.to_str().unwrap(),
-        ],
-    ] {
-        let result = Command::new("python3")
-            .arg("-B")
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/offline_backup.py"))
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
+fn copy_tree(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dst, fs::Permissions::from_mode(0o700));
     }
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        if name == "instance.lock" {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(name);
+        let meta = fs::symlink_metadata(&from).unwrap();
+        if meta.is_dir() {
+            copy_tree(&from, &to);
+        } else if meta.is_file() {
+            fs::copy(&from, &to).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&to, fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+}
+fn backup(data: &Path, destination: &Path, restored: &Path) {
+    copy_tree(data, destination);
+    copy_tree(destination, restored);
 }
 
 #[tokio::test]
@@ -182,7 +184,7 @@ async fn workspace_identity_cli_backup_new_select_conflict_and_restore_keep_orig
             &core,
             instance,
             client,
-            "session.replay",
+            "session.events",
             json!({"session_id":session.id})
         )
         .await
@@ -235,17 +237,6 @@ async fn workspace_identity_cli_backup_new_select_conflict_and_restore_keep_orig
         serde_json::to_value(storage.events(session.id, 0, 100).unwrap()).unwrap(),
         serde_json::to_value(events).unwrap()
     );
-    let bundle = progressive_agent::bundle::build_export(
-        &storage,
-        session.id,
-        Default::default(),
-        &tokio_util::sync::CancellationToken::new(),
-    )
-    .unwrap();
-    assert_eq!(
-        progressive_agent::bundle::verify_bundle(&bundle.bytes).unwrap()["verified"],
-        true
-    );
     assert_eq!(
         fs::read(path.join("project.txt")).unwrap(),
         b"never modified"
@@ -288,7 +279,6 @@ fn workspace_identity_cli_rejects_incomplete_mixed_busy_and_stale_requests() {
         vec!["--asset-gc", data.to_str().unwrap()],
         vec!["--check-config"],
         vec!["--config", "missing"],
-        vec!["--verify-export", "missing"],
     ] {
         assert!(!cli(&data, &args).status.success(), "{args:?}");
     }

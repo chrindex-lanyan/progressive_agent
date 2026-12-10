@@ -73,21 +73,12 @@ impl Storage {
         let mut deferred = Vec::new();
         let mut notices = HashSet::new();
         let mut exact = false;
-        let mut accessed_source = false;
+        let accessed_source = false;
         let mut recall_runs = HashSet::new();
         let mut file = self.visit_observed_file(session, |offset, end, mut event| {
-            accessed_source |= event.payload["action"] == crate::history_access::AUDIT_ACTION;
             if !exact {
-                exact = crate::root_images::has_root_image_evidence(&event)
-                    || crate::remote_ssh_records::has_evidence(&event)
-                    || event
-                        .payload
-                        .get(crate::projection::shared_images::RECEIPT)
-                        .is_some()
-                    || event
-                        .payload
-                        .get(crate::projection::shared_images::MARKER)
-                        .is_some();
+                exact = event.payload.get("root_image_projection").is_some()
+                    || event.payload.get("shared_image_projection").is_some();
                 if event.kind == "tool.intent"
                     && event.payload["plan"]["name"]
                         .as_str()
@@ -104,7 +95,7 @@ impl Storage {
                 }
                 if matches!(
                     event.kind.as_str(),
-                    crate::context::CLOCK_NOTICE_EVENT | crate::progress::REMINDER_EVENT
+                    crate::context::CLOCK_NOTICE_EVENT | "progress.reminder"
                 ) {
                     notices.insert(event.event_id);
                 }

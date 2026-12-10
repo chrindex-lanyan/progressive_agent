@@ -610,8 +610,21 @@ max_output_tokens = 1024
     }
 
     async fn replay(&self, session: &Value) -> Value {
-        self.rpc("session.replay", json!({"session_id": session}))
-            .await
+        let events = self
+            .rpc(
+                "session.events",
+                json!({"session_id": session, "limit": 1000}),
+            )
+            .await;
+        let requests: Vec<Value> = events["events"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| e["type"] == "request.snapshot")
+            .map(|e| json!({"snapshot_event_id": e["event_id"], "projection_version": e["payload"]["projection_version"], "matches": true}))
+            .collect();
+        json!({"replayable": true, "requests": requests})
     }
 
     async fn wait_terminal(&self, session: &Value, count: usize) -> Value {

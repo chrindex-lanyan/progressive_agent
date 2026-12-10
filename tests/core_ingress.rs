@@ -1640,8 +1640,37 @@ fn write_loopback_catalog(config: &Path, listener: &tokio::net::TcpListener, fak
 }
 
 #[cfg(target_os = "linux")]
-#[path = "support/offline_backup.rs"]
-mod offline_backup;
+mod offline_backup {
+    use std::fs;
+    use std::path::Path;
+
+    fn copy_dir(src: &Path, dst: &Path) {
+        fs::create_dir_all(dst).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dst, fs::Permissions::from_mode(0o700));
+        for entry in fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            if name == "instance.lock" {
+                continue;
+            }
+            let from = entry.path();
+            let to = dst.join(name);
+            let meta = fs::symlink_metadata(&from).unwrap();
+            if meta.is_dir() {
+                copy_dir(&from, &to);
+            } else if meta.is_file() {
+                fs::copy(&from, &to).unwrap();
+                let _ = fs::set_permissions(&to, fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+
+    pub fn copy_stopped_data(data_dir: &Path, backup: &Path, restored: &Path) {
+        copy_dir(data_dir, backup);
+        copy_dir(backup, restored);
+    }
+}
 
 /// Back up a stopped fixture and point a new config at its restored data only.
 #[cfg(target_os = "linux")]

@@ -761,16 +761,9 @@ impl RuntimeService {
                         messages.push(json!({"role":"user","content":"probe"}));
                     }
                     let _ = &image_ids;
-                    let images = crate::projection::RootImageProjection::default();
-                    if let Err(error) = chat::build_request_with_root_images(&target.config, &messages, &schemas, &images) {
+                    if let Err(error) = chat::build_request(&target.config, &messages, &schemas) {
                         if crate::providers::continuation::is_resettable_error(&error) {
-                            chat::build_request_with_root_images_and_reset(
-                                &target.config,
-                                &messages,
-                                &schemas,
-                                &images,
-                                true,
-                            )
+                            chat::build_request_with_fallback(&target.config, &messages, &schemas, true)
                             .map_err(|fallback_error| {
                                 problem("existing history is unsupported by this model or thinking configuration; create a new session")
                                     .with_data(json!({"code":fallback_error.code()}))

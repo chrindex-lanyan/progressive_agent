@@ -14,7 +14,6 @@ pub(super) struct MainPrefix {
     /// Byte offset of the independently validated H-02 suffix.
     pub(super) skills_offset: Option<usize>,
     pub(super) policy_offset: Option<usize>,
-    pub(super) failure_reminder: Option<crate::failure_reminder::Record>,
     pub(super) registry: Vec<Value>,
     pub(super) tools: Vec<Value>,
     title_version: TitleVersion,
@@ -387,29 +386,9 @@ impl RuntimeService {
         let composed = format!("{composed}{}", step.skills.prompt_suffix());
         let policy_offset = composed.len();
         let composed = format!("{composed}{}", step.settings.context_policy.suffix());
-        let append_failure = crate::providers::continuation::enabled(&step.model.config);
-        let failure_reminder = step
-            .help_reminder
-            .filter(|_| tools.iter().any(|tool| tool["function"]["name"] == "help"))
-            .map(
-                |(consecutive_failures, threshold)| crate::failure_reminder::Record {
-                    version: if append_failure { 2 } else { 1 },
-                    consecutive_failures,
-                    threshold,
-                    injected_at: step.clock["utc"].as_str().unwrap_or_default().into(),
-                    system_offset: if append_failure { 0 } else { composed.len() },
-                },
-            );
-        let system = if let Some(reminder) = &failure_reminder
-            && reminder.version == 1
-        {
-            format!("{composed}{}", reminder.suffix()?)
-        } else {
-            composed
-        };
+        let system = composed;
         Ok(MainPrefix {
             title_version: layout.title_version,
-            failure_reminder,
             raw_prompt,
             system,
             instruction_offset: Some(instruction_offset),
@@ -657,22 +636,8 @@ impl RuntimeService {
         messages: &[Value],
         tools: &[Value],
     ) -> Result<(Value, Vec<u8>, usize), RpcError> {
-        Self::build_body_with_root_images(
-            step,
-            messages,
-            tools,
-            &crate::projection::RootImageProjection::default(),
-        )
-    }
-
-    pub(super) fn build_body_with_root_images(
-        step: &Step,
-        messages: &[Value],
-        tools: &[Value],
-        images: &crate::projection::RootImageProjection,
-    ) -> Result<(Value, Vec<u8>, usize), RpcError> {
         let (body, bytes, estimate, _) =
-            Self::build_body_with_config(&step.model.config, messages, tools, images)?;
+            Self::build_body_with_config(&step.model.config, messages, tools)?;
         Ok((body, bytes, estimate))
     }
 
@@ -680,15 +645,11 @@ impl RuntimeService {
         config: &ProviderConfig,
         messages: &[Value],
         tools: &[Value],
-        images: &crate::projection::RootImageProjection,
     ) -> Result<(Value, Vec<u8>, usize, bool), RpcError> {
-        let (body, continuation_reset) =
-            match chat::build_request_with_root_images(config, messages, tools, images) {
-                Ok(body) => (body, false),
-                Err(error) if crate::providers::continuation::is_resettable_error(&error) => {
-                    let body = chat::build_request_with_root_images_and_reset(
-                        config, messages, tools, images, true,
-                    )
+        let (body, continuation_reset) = match chat::build_request(config, messages, tools) {
+            Ok(body) => (body, false),
+            Err(error) if crate::providers::continuation::is_resettable_error(&error) => {
+                let body = chat::build_request_with_fallback(config, messages, tools, true)
                     .map_err(|fallback_error| {
                         let provider_code = fallback_error.code();
                         let provider_kind = fallback_error.kind();
@@ -713,32 +674,32 @@ impl RuntimeService {
                             }))
                         }
                     })?;
-                    (body, true)
+                (body, true)
+            }
+            Err(error) => {
+                let provider_code = error.code();
+                let provider_kind = error.kind();
+                if matches!(
+                    provider_code,
+                    "image_input_count" | "image_total_bytes_exceeded" | "image_bytes_exceeded"
+                ) {
+                    return Err(problem("image request limit exceeded").with_data(json!({
+                        "reason": "image_request_limit",
+                        "provider_code": provider_code,
+                        "provider_kind": provider_kind,
+                        "phase": "request_build"
+                    })));
                 }
-                Err(error) => {
-                    let provider_code = error.code();
-                    let provider_kind = error.kind();
-                    if matches!(
-                        provider_code,
-                        "image_input_count" | "image_total_bytes_exceeded" | "image_bytes_exceeded"
-                    ) {
-                        return Err(problem("image request limit exceeded").with_data(json!({
-                            "reason": "image_request_limit",
-                            "provider_code": provider_code,
-                            "provider_kind": provider_kind,
-                            "phase": "request_build"
-                        })));
-                    }
-                    return Err(
-                        problem("context is not a legal provider request").with_data(json!({
-                            "reason": "invalid_model_request",
-                            "provider_code": provider_code,
-                            "provider_kind": provider_kind,
-                            "phase": "request_build"
-                        })),
-                    );
-                }
-            };
+                return Err(
+                    problem("context is not a legal provider request").with_data(json!({
+                        "reason": "invalid_model_request",
+                        "provider_code": provider_code,
+                        "provider_kind": provider_kind,
+                        "phase": "request_build"
+                    })),
+                );
+            }
+        };
         let body_bytes = encode(&body)?;
         // Deterministic script-aware token estimate (CJK 1/char, ASCII 1/4 char,
         // other UTF-8 1/3 byte) plus explicit output reserve and 256-token margin.
@@ -759,16 +720,10 @@ impl RuntimeService {
         messages: &mut Vec<Value>,
         tools: &[Value],
         auxiliary: &[Value],
-        failure_reminder: Option<&crate::failure_reminder::Record>,
     ) -> Result<(usize, usize), RpcError> {
-        let failure_input = failure_reminder
-            .map(|record| record.input_message())
-            .transpose()?
-            .flatten();
         // These request-only messages count towards the gate. Restore the history
         // before propagating an encoding error or planning a compression range.
         let history_len = messages.len();
-        messages.extend(failure_input);
         messages.extend_from_slice(auxiliary);
         let measured = Self::build_body(step, messages, tools)
             .map(|(_, bytes, estimate)| (bytes.len(), estimate));
@@ -1093,13 +1048,8 @@ impl RuntimeService {
         let mut view = Vec::with_capacity(context.len() + 1);
         view.push(crate::projection::stable_system_message(&prefix.system));
         view.extend(context);
-        let (body_bytes, estimate) = Self::measure_main_body(
-            step,
-            &mut view,
-            &prefix.tools,
-            auxiliary,
-            prefix.failure_reminder.as_ref(),
-        )?;
+        let (body_bytes, estimate) =
+            Self::measure_main_body(step, &mut view, &prefix.tools, auxiliary)?;
         let anchor = self.resolve_protocol_anchor(&history, step).await;
         let body_input_tokens = Self::body_input_tokens(&step.model.config, estimate);
         let gate = Self::gate_failure(step, body_bytes, body_input_tokens, anchor);
@@ -1285,17 +1235,13 @@ impl RuntimeService {
                 l1_apply_ok = false;
             }
             if l1_apply_ok {
-                let measured = match Self::measure_main_body(
-                    step,
-                    &mut transformed,
-                    &prefix.tools,
-                    auxiliary,
-                    prefix.failure_reminder.as_ref(),
-                ) {
-                    Ok(value) => Some(value),
-                    Err(_) if pass_non_blocking => None,
-                    Err(_) => return self.block_context(session, failure, base_detail).await,
-                };
+                let measured =
+                    match Self::measure_main_body(step, &mut transformed, &prefix.tools, auxiliary)
+                    {
+                        Ok(value) => Some(value),
+                        Err(_) if pass_non_blocking => None,
+                        Err(_) => return self.block_context(session, failure, base_detail).await,
+                    };
                 if let Some((after_bytes, after_estimate)) = measured {
                     let after_input_tokens =
                         Self::body_input_tokens(&step.model.config, after_estimate);
@@ -1503,7 +1449,6 @@ impl RuntimeService {
                 user.clone(),
             ],
             &[],
-            &crate::projection::RootImageProjection::default(),
         )
         .ok()?;
         let input_tokens = Self::body_input_tokens(&config, estimate);
@@ -1755,7 +1700,6 @@ impl RuntimeService {
                             &mut previous_view,
                             &prefix.tools,
                             auxiliary,
-                            prefix.failure_reminder.as_ref(),
                         )?;
                         let previous_input =
                             Self::body_input_tokens(&step.model.config, previous_estimate);
@@ -2232,30 +2176,25 @@ impl RuntimeService {
             blackboard_hint.as_deref(),
             &step.model.config,
         );
-        let (mut after_bytes, mut after_estimate) = match Self::measure_main_body(
-            step,
-            &mut applied_view,
-            &prefix.tools,
-            auxiliary,
-            prefix.failure_reminder.as_ref(),
-        ) {
-            Ok(value) => value,
-            Err(_) => {
-                let mut detail = base_detail.clone();
-                detail["l2"] = json!({"stage": "final_request"});
-                return self
-                    .l2_failure(
-                        session,
-                        failure,
-                        "l2_summary_request_invalid",
-                        detail,
-                        fail_non_blocking,
-                        fail_manual,
-                        deferred_failure.filter(|_| defer_block),
-                    )
-                    .await;
-            }
-        };
+        let (mut after_bytes, mut after_estimate) =
+            match Self::measure_main_body(step, &mut applied_view, &prefix.tools, auxiliary) {
+                Ok(value) => value,
+                Err(_) => {
+                    let mut detail = base_detail.clone();
+                    detail["l2"] = json!({"stage": "final_request"});
+                    return self
+                        .l2_failure(
+                            session,
+                            failure,
+                            "l2_summary_request_invalid",
+                            detail,
+                            fail_non_blocking,
+                            fail_manual,
+                            deferred_failure.filter(|_| defer_block),
+                        )
+                        .await;
+                }
+            };
         // C2: one bounded, append-only continuation. The first candidate is
         // still over the strict gate; use its rendered summary as prior data and
         // ask for one wider coverage. This cannot loop: only a first candidate
@@ -2342,7 +2281,6 @@ impl RuntimeService {
                                 &mut second_view,
                                 &prefix.tools,
                                 auxiliary,
-                                prefix.failure_reminder.as_ref(),
                             ) {
                                 Ok((second_bytes, second_estimate))
                                     if second_bytes < after_bytes
@@ -3023,13 +2961,6 @@ impl RuntimeService {
             None
         };
         // A validated root-image result carries its own immutable result event ID.
-        // Frozen ordinary messages cannot gain an image from a later append.
-        let needs_image_history = main_view.as_ref().is_none_or(|(_, context, history, _)| {
-            crate::projection::has_root_image_calls(context)
-                || history
-                    .iter()
-                    .any(|event| event.payload.get("root_image").is_some())
-        });
         let prefix = if let Some((_, _, history, _)) = &main_view {
             step.skills.verify_selection(history)?;
             match compaction {
@@ -3046,7 +2977,6 @@ impl RuntimeService {
                 system: crate::compaction::L2_SUMMARY_SYSTEM.to_owned(),
                 instruction_offset: None,
                 policy_offset: None,
-                failure_reminder: None,
                 skills_offset: None,
                 registry: Vec::new(),
                 tools: Vec::new(),
@@ -3169,19 +3099,11 @@ impl RuntimeService {
                 )],
             )
         };
-        if purpose == "main"
-            && let Some(reminder) = &prefix.failure_reminder
-            && let Some(message) = reminder.input_message()?
-        {
-            messages.push(message);
-        }
         if let Some(extra) = &auxiliary {
             messages.extend(extra.clone());
         }
-        let _ = needs_image_history;
-        let images = crate::projection::RootImageProjection::default();
         let (body, body_bytes, estimate, body_reset) =
-            Self::build_body_with_config(&config, &messages, &prefix.tools, &images)?;
+            Self::build_body_with_config(&config, &messages, &prefix.tools)?;
         let continuation_reset = body_reset || pre_stripped_continuation;
         if let Some(pending) = compaction {
             if pending.plan.gate.after_body_bytes != body_bytes.len() as u64
@@ -3215,19 +3137,7 @@ impl RuntimeService {
         let tools_asset = self.asset(encode(&prefix.tools)?).await?;
         let tool_registry_asset = self.asset(encode(&prefix.registry)?).await?;
         let request_sha256 = digest(&body_bytes);
-        let root_image_marker = if images.is_empty() {
-            None
-        } else {
-            Some(crate::projection::root_image_snapshot_marker(
-                &images,
-                body_bytes.len(),
-            )?)
-        };
-        let request_asset = if root_image_marker.is_none() {
-            Some(self.asset(body_bytes).await?)
-        } else {
-            None
-        };
+        let request_asset = self.asset(body_bytes).await?;
         let projection_version = match compaction {
             Some(pending) if pending.plan.l2.is_some() => 4,
             Some(_) => 3,
@@ -3246,17 +3156,10 @@ impl RuntimeService {
         if let Some(id) = checkpoint_id {
             payload[crate::projection::CHECKPOINT_FIELD] = json!(id);
         }
-        if let Some(marker) = root_image_marker {
-            payload[images.marker_name()] = marker;
-        } else if let Some(reference) = request_asset {
-            payload["request_body_asset"] = json!(reference);
-        }
+        payload["request_body_asset"] = json!(request_asset);
         if purpose == "main" {
             if prefix.title_version == TitleVersion::OptionalV2 {
                 payload[tool_description::VERSION_FIELD] = json!(prefix.title_version as u8);
-            }
-            if let Some(reminder) = &prefix.failure_reminder {
-                payload["tool_failure_reminder"] = json!(reminder);
             }
             if step.settings.context_policy.active() {
                 payload["context_policy"] = json!(crate::context_policy::FrozenPolicy {

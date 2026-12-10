@@ -325,27 +325,6 @@ impl Storage {
             .map(drop)
     }
 
-    /// Keeps an operation receipt visible even when the export has exhausted its bundle budget.
-    pub(crate) fn visit_export_journal(
-        &self,
-        session_id: Uuid,
-        operation: Option<Uuid>,
-        mut visit: impl FnMut(JournalEvent),
-    ) -> std::result::Result<Option<JournalEvent>, RpcError> {
-        let mut previous = None;
-        self.visit_observed_file(session_id, |_, _, event| {
-            if operation == Some(event.event_id) {
-                previous = Some(event.clone());
-            }
-            visit(event);
-            Ok(())
-        })?;
-        if let Some(operation) = operation {
-            self.check_event_owner(session_id, operation)?;
-        }
-        Ok(previous)
-    }
-
     pub(super) fn visit_observed_file(
         &self,
         session_id: Uuid,

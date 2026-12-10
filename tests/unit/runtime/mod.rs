@@ -82,8 +82,6 @@ mod question_tests;
 mod recall_tests;
 #[path = "state_window.rs"]
 mod state_window_tests;
-mod subagent_run;
-mod subagent_stop;
 #[path = "title_tools.rs"]
 mod title_tool_tests;
 pub(super) mod tool_labels;
@@ -2925,20 +2923,6 @@ async fn l1_compacts_only_a_blocking_request_and_replays_exactly() {
 
     // Full export goes through the v3 closed schema, dependency closure and
     // replay verification, then proves the same rebuilt bodies.
-    let built = crate::bundle::build_export(
-        &f.runtime.store.lock().unwrap(),
-        f.session,
-        crate::bundle::ExportOptions {
-            redaction: crate::bundle::RedactionMode::Full,
-        },
-        &tokio_util::sync::CancellationToken::new(),
-    )
-    .unwrap();
-    let report = crate::bundle::verify_bundle(&built.bytes).unwrap();
-    assert_eq!(report["verified"], true);
-    assert_eq!(report["execution_authority"], false);
-    assert_eq!(report["replay"]["projection_versions"], json!([2, 3]));
-    assert_eq!(report["replay"]["requests"].as_array().unwrap().len(), 4);
 }
 
 #[tokio::test]
@@ -3318,16 +3302,6 @@ async fn l2_summarizes_a_blocking_request_and_next_main_request_replays_as_v4() 
             .iter()
             .all(|entry| entry["matches"] == true)
     );
-    let built = crate::bundle::build_export(
-        &f.runtime.store.lock().unwrap(),
-        f.session,
-        crate::bundle::ExportOptions::default(),
-        &tokio_util::sync::CancellationToken::new(),
-    )
-    .unwrap();
-    let report = crate::bundle::verify_bundle(&built.bytes).unwrap();
-    assert_eq!(report["verified"], true);
-    assert_eq!(report["replay"]["projection_versions"], json!([2, 4]));
 }
 
 fn l2_reply(goal: &str) -> (u16, Value) {
@@ -3916,21 +3890,6 @@ async fn l1_plus_l2_plan_can_supersede_an_l1_target_and_replays() {
             .iter()
             .all(|entry| entry["matches"] == true)
     );
-    let built = crate::bundle::build_export(
-        &f.runtime.store.lock().unwrap(),
-        f.session,
-        crate::bundle::ExportOptions::default(),
-        &tokio_util::sync::CancellationToken::new(),
-    )
-    .unwrap();
-    let report = crate::bundle::verify_bundle(&built.bytes).unwrap();
-    assert_eq!(report["verified"], true);
-    assert!(
-        report["replay"]["projection_versions"]
-            .as_array()
-            .unwrap()
-            .contains(&json!(4))
-    );
 }
 
 #[tokio::test]
@@ -4096,16 +4055,6 @@ async fn manual_compact_forces_l2_on_a_fitting_request_and_replays_v4() {
     let replay = f.runtime.replay(f.session).await.unwrap();
     assert_eq!(replay["replayable"], true);
     assert_eq!(replay["projection_versions"], json!([2, 4]));
-    let built = crate::bundle::build_export(
-        &f.runtime.store.lock().unwrap(),
-        f.session,
-        crate::bundle::ExportOptions::default(),
-        &tokio_util::sync::CancellationToken::new(),
-    )
-    .unwrap();
-    let report = crate::bundle::verify_bundle(&built.bytes).unwrap();
-    assert_eq!(report["verified"], true);
-    assert_eq!(report["replay"]["projection_versions"], json!([2, 4]));
     let usage = f.runtime.state(f.session).await.unwrap()["usage"].clone();
     assert_eq!(usage["compaction"]["mode"], "manual");
     assert_eq!(usage["compaction"]["summary_requests"], 1);
@@ -4350,16 +4299,6 @@ async fn l1_disabled_l2_enabled_auto_summarizes_directly_with_l1_applied_zero() 
     let replay = f.runtime.replay(f.session).await.unwrap();
     assert_eq!(replay["replayable"], true);
     assert_eq!(replay["projection_versions"], json!([2, 4]));
-    let built = crate::bundle::build_export(
-        &f.runtime.store.lock().unwrap(),
-        f.session,
-        crate::bundle::ExportOptions::default(),
-        &tokio_util::sync::CancellationToken::new(),
-    )
-    .unwrap();
-    let report = crate::bundle::verify_bundle(&built.bytes).unwrap();
-    assert_eq!(report["verified"], true);
-    assert_eq!(report["replay"]["projection_versions"], json!([2, 4]));
 }
 
 #[tokio::test]
@@ -7455,43 +7394,28 @@ async fn request_build_failure_records_safe_provider_code_on_run_outcome() {
     assert!(!serialized.contains("\"messages\""));
 
     // The additive fields must also survive the strict export/verify boundary:
-    // run.finished has no strict key whitelist, and the export must preserve the
-    // payload rather than strip it.
     let session = f.session;
-    let built = f
+    let events = f
         .runtime
         .db(move |store| {
-            crate::bundle::build_export(
-                store,
-                session,
-                crate::bundle::ExportOptions::default(),
-                &CancellationToken::new(),
-            )
+            store
+                .verified_journal(session)
+                .map_err(|_| crate::wire::RpcError::new(crate::wire::STORAGE_ERROR, "journal"))
         })
         .await
         .unwrap();
-    crate::bundle::verify_bundle(&built.bytes).unwrap();
-    use std::io::Read;
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&built.bytes)).unwrap();
-    let mut exported_events = String::new();
-    archive
-        .by_name("events.jsonl")
-        .unwrap()
-        .read_to_string(&mut exported_events)
-        .unwrap();
-    let exported_finished = exported_events
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+    let exported_finished = events
+        .iter()
         .find(|event| {
-            event["type"] == "run.finished" && event["payload"]["reason"] == "invalid_model_request"
+            event.kind == "run.finished" && event.payload["reason"] == "invalid_model_request"
         })
-        .expect("exported failed run outcome");
+        .expect("committed failed run outcome");
     assert_eq!(
-        exported_finished["payload"]["provider_code"],
+        exported_finished.payload["provider_code"],
         "incompatible_history_missing_reasoning"
     );
-    assert_eq!(exported_finished["payload"]["provider_kind"], "unsupported");
-    assert_eq!(exported_finished["payload"]["phase"], "request_build");
+    assert_eq!(exported_finished.payload["provider_kind"], "unsupported");
+    assert_eq!(exported_finished.payload["phase"], "request_build");
 }
 
 // A build failure outside the continuation/image special cases still yields a
@@ -7500,11 +7424,10 @@ async fn request_build_failure_records_safe_provider_code_on_run_outcome() {
 async fn unknown_request_build_failure_keeps_stable_fallback_and_safe_code() {
     let f = fixture(Vec::new(), RuntimeSettings::default()).await;
     let (_, step) = admission_owner(&f).await;
-    let error = RuntimeService::build_body_with_root_images(
-        &step,
+    let error = RuntimeService::build_body_with_config(
+        &step.model.config,
         &[json!({"role":"user","content":42})],
         &[],
-        &crate::projection::RootImageProjection::default(),
     )
     .unwrap_err();
     assert_eq!(error.message, "context is not a legal provider request");

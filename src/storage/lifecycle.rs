@@ -220,18 +220,6 @@ impl Storage {
         operation: Uuid,
     ) -> std::result::Result<(), RpcError> {
         self.check_retired_operation(operation)?;
-        // Progress operation identities are committed journal facts. The verified
-        // cache is rebuilt on open, so later business operations cannot reuse them.
-        if self
-            .committed_event(operation)
-            .map_err(storage_error)?
-            .is_some_and(|event| event.kind == "progress.updated")
-        {
-            return Err(RpcError::new(
-                CONFLICT,
-                "operation_id belongs to a progress update",
-            ));
-        }
         let used: bool = self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM business_audits WHERE operation_id=?1 UNION ALL SELECT 1 FROM inputs WHERE operation_id=?1 UNION ALL SELECT 1 FROM verification_aliases WHERE operation_id=?1 UNION ALL SELECT 1 FROM team_messages WHERE id=?1 UNION ALL SELECT 1 FROM background_jobs WHERE id=?1 UNION ALL SELECT 1 FROM user_question_answer_operations WHERE operation_id=?1 UNION ALL SELECT 1 FROM workspace_actions WHERE operation_id=?1)",
             [operation.to_string()], |r| r.get(0),

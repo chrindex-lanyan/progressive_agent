@@ -147,17 +147,6 @@ async fn context_policy_candidate_keeps_reasoning_and_exports_without_new_reques
         f.runtime.replay(f.session).await.unwrap()["replayable"],
         true
     );
-    let bundle = crate::bundle::build_export(
-        &f.runtime.store.lock().unwrap(),
-        f.session,
-        Default::default(),
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    assert_eq!(
-        crate::bundle::verify_bundle(&bundle.bytes).unwrap()["verified"],
-        true
-    );
     assert_eq!(f.mock.requests.lock().unwrap().len(), 2);
     let mut forged_history = h.clone();
     let final_response = forged_history

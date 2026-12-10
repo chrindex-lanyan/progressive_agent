@@ -33,24 +33,24 @@ struct Arguments {
     #[arg(long)]
     check_config: bool,
     /// Run multi-workspace Core without starting its GUI/ingress.
-    #[arg(long, conflicts_with_all = ["check_config", "workbench_worker", "verify_export", "asset_gc", "workspace_relocate", "workspace_identities", "session_retention", "workspace_rpc"])]
+    #[arg(long, conflicts_with_all = ["check_config", "workbench_worker", "asset_gc", "workspace_relocate", "workspace_identities", "workspace_rpc"])]
     headless: bool,
     /// Run a standalone, single-workspace Core with a separate managed ingress.
     ///
     /// Its transport follows [ingress].transport (stdio by default; loopback if configured).
-    #[arg(long, conflicts_with_all = ["headless", "workspace_state", "workbench_worker", "workspace_rpc", "check_config", "verify_export", "asset_gc", "workspace_relocate", "workspace_identities", "session_retention"])]
+    #[arg(long, conflicts_with_all = ["headless", "workspace_state", "workbench_worker", "workspace_rpc", "check_config", "asset_gc", "workspace_relocate", "workspace_identities"])]
     legacy_single_workspace: bool,
     /// Private Core workspace state directory (alternative to the [workspaces] TOML section).
-    #[arg(long, value_name = "DIR", requires = "workspace_allow_root", conflicts_with_all = ["workbench_worker", "verify_export", "asset_gc", "workspace_relocate", "workspace_identities", "session_retention", "workspace_rpc"])]
+    #[arg(long, value_name = "DIR", requires = "workspace_allow_root", conflicts_with_all = ["workbench_worker", "asset_gc", "workspace_relocate", "workspace_identities", "workspace_rpc"])]
     workspace_state: Option<PathBuf>,
     /// Approved host directory for workspace selection; repeat for more roots.
     #[arg(long, value_name = "DIR", requires = "workspace_state")]
     workspace_allow_root: Vec<PathBuf>,
     /// Send one NDJSON request on stdin to a running local Core workspace socket.
-    #[arg(long, value_name = "SOCKET", conflicts_with_all = ["config", "check_config", "workbench_worker", "verify_export", "asset_gc", "workspace_relocate", "workspace_identities", "session_retention"])]
+    #[arg(long, value_name = "SOCKET", conflicts_with_all = ["config", "check_config", "workbench_worker", "asset_gc", "workspace_relocate", "workspace_identities"])]
     workspace_rpc: Option<PathBuf>,
     /// Run one fixed-workspace Core on a private stdin/stdout transport.
-    #[arg(long, value_name = "DATA_DIR", requires = "worker_workspace", conflicts_with_all = ["check_config", "verify_export", "asset_gc", "workspace_relocate", "workspace_identities", "session_retention"])]
+    #[arg(long, value_name = "DATA_DIR", requires = "worker_workspace", conflicts_with_all = ["check_config", "asset_gc", "workspace_relocate", "workspace_identities"])]
     workbench_worker: Option<PathBuf>,
     #[arg(long, value_name = "CANONICAL_ROOT", requires = "workbench_worker")]
     worker_workspace: Option<PathBuf>,
@@ -72,16 +72,12 @@ struct Arguments {
     /// Host-owned workbench settings directory (private worker protocol).
     #[arg(long, value_name = "PRIVATE_DIR", requires_all = ["workbench_worker", "worker_protect"])]
     worker_global_settings_dir: Option<PathBuf>,
-    #[arg(long, value_name = "BUNDLE", conflicts_with_all = ["config", "check_config"])]
-    verify_export: Option<PathBuf>,
-    #[arg(long, value_name = "DATA_DIR", conflicts_with_all = ["config", "check_config", "verify_export"])]
+    #[arg(long, value_name = "DATA_DIR", conflicts_with_all = ["config", "check_config"])]
     asset_gc: Option<PathBuf>,
-    #[arg(long, value_name = "PLAN_SHA256", requires = "asset_gc")]
-    asset_gc_apply: Option<String>,
-    /// Release optional request diagnostics older than this instant, after exact replay.
-    #[arg(long, value_name = "RFC3339", requires = "asset_gc")]
-    asset_gc_debug_before: Option<String>,
-    #[arg(long, value_name = "DATA_DIR", conflicts_with_all = ["config", "check_config", "verify_export", "asset_gc"])]
+    /// Delete unreferenced orphan assets reported by --asset-gc.
+    #[arg(long, requires = "asset_gc")]
+    asset_gc_apply: bool,
+    #[arg(long, value_name = "DATA_DIR", conflicts_with_all = ["config", "check_config", "asset_gc"])]
     workspace_relocate: Option<PathBuf>,
     #[arg(long = "workspace-id", requires_all = ["workspace_relocate", "relocate_path"])]
     relocate_id: Option<uuid::Uuid>,
@@ -89,7 +85,7 @@ struct Arguments {
     relocate_path: Option<PathBuf>,
     #[arg(long, value_name = "PLAN_SHA256", requires_all = ["workspace_relocate", "relocate_id", "relocate_path"])]
     workspace_relocate_apply: Option<String>,
-    #[arg(long, value_name = "DATA_DIR", conflicts_with_all = ["config","check_config","verify_export","asset_gc","workspace_relocate"])]
+    #[arg(long, value_name = "DATA_DIR", conflicts_with_all = ["config","check_config","asset_gc","workspace_relocate"])]
     workspace_identities: Option<PathBuf>,
     #[arg(
         long,
@@ -107,30 +103,6 @@ struct Arguments {
     workspace_select_id: Option<uuid::Uuid>,
     #[arg(long, value_name = "PLAN_SHA256", requires_all = ["workspace_identities","workspace_identity_action"])]
     workspace_identity_apply: Option<String>,
-    #[arg(long,value_name="DATA_DIR",requires="retention_session",conflicts_with_all=["config","check_config","verify_export","asset_gc","workspace_relocate","workspace_identities"])]
-    session_retention: Option<PathBuf>,
-    #[arg(
-        long = "session-id",
-        value_name = "UUID",
-        requires = "session_retention"
-    )]
-    retention_session: Vec<uuid::Uuid>,
-    #[arg(
-        long,
-        value_name = "FULL_RECORD_ZIP",
-        requires = "session_retention",
-        group = "retention_evidence"
-    )]
-    record_archive: Option<PathBuf>,
-    #[arg(
-        long,
-        value_name = "BACKUP_DIR",
-        requires = "session_retention",
-        group = "retention_evidence"
-    )]
-    full_backup: Option<PathBuf>,
-    #[arg(long,value_name="PLAN_SHA256",requires_all=["session_retention","retention_evidence"])]
-    session_retention_apply: Option<String>,
 }
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -146,33 +118,10 @@ async fn run(arguments: Arguments) -> Result<()> {
     if let Some(socket) = &arguments.workspace_rpc {
         return workspace_rpc(socket).await;
     }
-    if let Some(path) = arguments.verify_export {
-        return tokio::task::spawn_blocking(move || {
-            use std::io::Read;
-            let mut bytes = Vec::new();
-            std::fs::File::open(path)
-                .context("cannot open replay bundle")?
-                .take((progressive_agent::bundle::MAX_BUNDLE_BYTES + 1) as u64)
-                .read_to_end(&mut bytes)
-                .context("cannot read replay bundle")?;
-            anyhow::ensure!(
-                bytes.len() <= progressive_agent::bundle::MAX_BUNDLE_BYTES,
-                "replay bundle exceeds size limit"
-            );
-            let report = progressive_agent::bundle::verify_bundle(&bytes)?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
-            Ok::<_, anyhow::Error>(())
-        })
-        .await
-        .context("offline replay task failed")?;
-    }
     if let Some(data) = arguments.asset_gc {
         return tokio::task::spawn_blocking(move || {
-            let report = progressive_agent::storage::maintain_assets_with_debug_cutoff(
-                &data,
-                arguments.asset_gc_apply.as_deref(),
-                arguments.asset_gc_debug_before.as_deref(),
-            )?;
+            let report =
+                progressive_agent::storage::maintain_assets(&data, arguments.asset_gc_apply)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok::<_, anyhow::Error>(())
         })
@@ -217,21 +166,6 @@ async fn run(arguments: Arguments) -> Result<()> {
         })
         .await
         .context("offline workspace identity task failed")?;
-    }
-    if let Some(data) = arguments.session_retention {
-        return tokio::task::spawn_blocking(move || {
-            let report = progressive_agent::storage::retire_sessions(
-                &data,
-                &arguments.retention_session,
-                arguments.record_archive.as_deref(),
-                arguments.full_backup.as_deref(),
-                arguments.session_retention_apply.as_deref(),
-            )?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
-            Ok::<_, anyhow::Error>(())
-        })
-        .await
-        .context("offline session retention failed")?;
     }
     // The offline paths returned above, before this point: maintenance/replay
     // verification must never parse configuration or environment overrides.
@@ -368,19 +302,9 @@ async fn run(arguments: Arguments) -> Result<()> {
         (None, None)
     };
     let base_catalog = config.effective_catalog()?;
-    let ssh_credentials = || {
-        config
-            .ssh
-            .connections
-            .values()
-            .map(|c| c.identity_file.as_path())
-    };
     if let Some(worker) = &worker {
         worker.recheck()?;
-        for path in base_catalog
-            .credential_file_paths()
-            .chain(ssh_credentials())
-        {
+        for path in base_catalog.credential_file_paths() {
             worker.check_credential(path)?;
         }
         worker.pin_data_directory()?;
@@ -561,12 +485,7 @@ async fn run(arguments: Arguments) -> Result<()> {
         tool_host.protect(path)?;
     }
     tool_host.reserve_workbench_credentials(&credential_reservations)?;
-    tool_host.protect_credentials(
-        provider_settings
-            .base()
-            .credential_file_paths()
-            .chain(ssh_credentials()),
-    )?;
+    tool_host.protect_credentials(provider_settings.base().credential_file_paths())?;
     core.configure_catalog_runtime_with_provider_settings(
         Arc::new(tool_host),
         catalog,
@@ -831,13 +750,6 @@ async fn run_workspaces(
         catalog
             .credential_file_paths()
             .map(std::path::Path::to_path_buf),
-    );
-    protected_paths.extend(
-        config
-            .ssh
-            .connections
-            .values()
-            .map(|c| cwd.join(&c.identity_file)),
     );
     // Only pass environment names, not credential values. Non-GUI clients
     // authenticate as the local service owner and use no browser secret.

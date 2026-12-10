@@ -464,16 +464,6 @@ async fn workspace_lifecycle_live_model_busy_then_replay_restore_and_explicit_re
         .await
         .unwrap();
     assert!(replay.is_object());
-    let built = crate::bundle::build_export(
-        &f.core.storage.lock().unwrap(),
-        f.session,
-        Default::default(),
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    let verified = crate::bundle::verify_bundle(&built.bytes).unwrap();
-    assert_eq!(verified["verified"], true);
-    assert_eq!(verified["replay"]["replayable"], true);
     assert_eq!(gate.requests.load(Ordering::SeqCst), 1);
     f.set(false).await;
     f.rpc(

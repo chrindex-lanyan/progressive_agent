@@ -331,7 +331,6 @@ fn v4_database_migrates_to_v10_and_keeps_sessions() {
     assert_eq!(inputs[0].operation_id, operation);
     assert_eq!(inputs[0].content, "from v4");
     assert!(inputs[0].images.is_empty());
-    assert!(inputs[0].documents.is_empty());
     let db = rusqlite::Connection::open(fixture.data.join("storage.sqlite3")).unwrap();
     let violations: u32 = db
         .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {

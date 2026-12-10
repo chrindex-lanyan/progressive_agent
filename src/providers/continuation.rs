@@ -144,6 +144,7 @@ pub(crate) fn bind_progress(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn bind_failure_reminder(
     message: &mut Value,
     config: &ProviderConfig,
@@ -157,6 +158,7 @@ pub(crate) fn bind_failure_reminder(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn validate_input_count(message: &Value, body: &Value) -> Result<(), ProviderError> {
     let (count, items) = if is_anthropic(message) {
         ("message_count", "messages")
@@ -169,6 +171,7 @@ pub(crate) fn validate_input_count(message: &Value, body: &Value) -> Result<(), 
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn validate_tools_source(
     message: &Value,
     body: &Value,
@@ -187,6 +190,7 @@ pub(crate) fn validate_tools_source(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn validate_configuration_source(
     message: &Value,
     config: &ProviderConfig,
@@ -199,6 +203,7 @@ pub(crate) fn validate_configuration_source(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn validate_instruction_source(
     message: &Value,
     body: &Value,
@@ -215,6 +220,7 @@ pub(crate) fn validate_instruction_source(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn validate_progress_source(
     message: &Value,
     body: &Value,
@@ -227,6 +233,7 @@ pub(crate) fn validate_progress_source(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn validate_failure_reminder_source(
     message: &Value,
     body: &Value,

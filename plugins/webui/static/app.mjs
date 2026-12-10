@@ -445,7 +445,7 @@ function logoutLocal(){
   $('app-view').hidden=true;$('login-view').hidden=false;$('token-input').value='';$('composer-input').value='';$('prompt-override').value='';
   $('session-search').value='';workspace.search('');navigation.close();sidebar.reset();
   sessionList.clear();
-  $('session-list').replaceChildren();$('transcript-list').replaceChildren();$('questions-list').replaceChildren();$('pending-approval-list').replaceChildren();$('pending-approval-dock').hidden=true;$('approvals-status').textContent='';$('approvals-list').replaceChildren();$('tool-outcome-notice').hidden=true;$('tool-outcome-message').textContent='';$('replay-result').replaceChildren();$('model-probe-result').textContent='';$('token-input').focus();
+  $('session-list').replaceChildren();$('transcript-list').replaceChildren();$('questions-list').replaceChildren();$('pending-approval-list').replaceChildren();$('pending-approval-dock').hidden=true;$('approvals-status').textContent='';$('approvals-list').replaceChildren();$('tool-outcome-notice').hidden=true;$('tool-outcome-message').textContent='';$('model-probe-result').textContent='';$('token-input').focus();
 }
 $('login-form').addEventListener('submit',async event=>{
   event.preventDefault();if($('login-btn').disabled)return;let token=$('token-input').value;$('token-input').value='';
@@ -733,7 +733,7 @@ for(const button of settingsTabButtons)button.addEventListener('keydown',event=>
 const markPromptDirty=()=>{state.promptDirty=true;$('prompt-dirty').textContent='有未保存修改';};
 $('prompt-override').oninput=markPromptDirty;$('prompt-mode').onchange=markPromptDirty;
 $('prompt-save-btn').onclick=()=>actions.prompt(false);$('prompt-clear-btn').onclick=()=>actions.prompt(true);
-$('jobs-refresh-btn').onclick=()=>void jobs.refresh();$('export-btn').onclick=exports.load;$('export-start-btn').onclick=exports.start;$('export-cancel-btn').onclick=exports.cancel;$('export-status-btn').onclick=exports.inspect;$('replay-btn').onclick=actions.replay;
+$('jobs-refresh-btn').onclick=()=>void jobs.refresh();$('export-btn').onclick=exports.start;
 window.addEventListener('pagehide',()=>{try{saveWorkspaceDrafts();}catch{/* shutdown; no safe retry */}events.stop();imageUploads.clear();});
 window.addEventListener('pageshow',event=>{if(event.persisted)location.reload();});
 window.addEventListener('beforeunload',event=>{if(state.promptDirty||settings.hasDirty()||hasUnconfirmedUploadSubmit(state)||imageUploads.hasDraft()){event.preventDefault();event.returnValue='';}});

@@ -1121,11 +1121,10 @@ impl L2Coverage {
 }
 
 pub(crate) fn has_provider_continuation(messages: &[Value]) -> bool {
-    crate::projection::has_root_image_calls(messages)
-        || messages.iter().any(|message| {
-            message.get(crate::providers::continuation::FIELD).is_some()
-                || message.get(crate::images::MESSAGE_FIELD).is_some()
-        })
+    messages.iter().any(|message| {
+        message.get(crate::providers::continuation::FIELD).is_some()
+            || message.get(crate::images::MESSAGE_FIELD).is_some()
+    })
 }
 
 /// A known failure or a command that did not start is still a resolved result.

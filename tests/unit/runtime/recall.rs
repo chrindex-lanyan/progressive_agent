@@ -164,17 +164,6 @@ async fn recall_real_l2_search_get_loop_replays_and_exports_without_new_scan_or_
         f.runtime.replay(f.session).await.unwrap()["replayable"],
         true
     );
-    let bundle = crate::bundle::build_export(
-        &f.runtime.store.lock().unwrap(),
-        f.session,
-        Default::default(),
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    assert_eq!(
-        crate::bundle::verify_bundle(&bundle.bytes).unwrap()["verified"],
-        true
-    );
     assert_eq!(f.mock.requests.lock().unwrap().len(), 4);
     let h = events(&f).await;
     let request = h

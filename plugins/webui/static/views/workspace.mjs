@@ -1113,7 +1113,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
   function render({beforeTail}={}){
     capabilityControls(state);
     const d=state.data,c=d?.configuration??state.info?.model_runtime,e=eligibility(state),session=state.session;
-    if(sessionEpoch!==state.epoch){sessionEpoch=state.epoch;deletedNoticeEpoch=-1;clearTranscript();activitySignature='';const viewport=activityScroller();if(viewport)viewport.scrollTop=0;$('delete-confirm').hidden=true;$('prompt-override').value='';$('model-probe-result').hidden=true;$('export-options').hidden=true;$('replay-result').replaceChildren();$('model-workspace').textContent='—';$('model-context-note').hidden=true;$('model-context-note').textContent='';for(const id of ['chat-status','model-status','prompt-status','model-probe-status','management-status','export-status'])status(id,'');}
+    if(sessionEpoch!==state.epoch){sessionEpoch=state.epoch;deletedNoticeEpoch=-1;clearTranscript();activitySignature='';const viewport=activityScroller();if(viewport)viewport.scrollTop=0;$('delete-confirm').hidden=true;$('prompt-override').value='';$('model-probe-result').hidden=true;$('model-workspace').textContent='—';$('model-context-note').hidden=true;$('model-context-note').textContent='';for(const id of ['chat-status','model-status','prompt-status','model-probe-status','management-status','export-status'])status(id,'');}
     const title=d?.session?.title??session?.title??'选择或新建会话',titleNode=$('chat-title');
     if(titleNode.textContent!==title){titleNode.textContent=title;titleNode.title=title;}
     $('manage-lifecycle').textContent=session?lifecycleText(e.life):'—';
@@ -1278,7 +1278,6 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const switchNote=$('model-switch-note');
     if(switchNote)switchNote.textContent=modelSwitchNote||(d?.active_run_id?'保存从下一个推理步骤生效，不改变已冻结的请求。':'')
       +'保存时 Core 会检查模型能否保留现有历史；不兼容时请新建会话。';
-    $('export-status-btn').disabled=!state.capabilities.has('session.export.status')||!state.exportContext||state.busy.has('export-status');
     const modelReady=!!c&&c.configured===true&&c.ready===true&&c.storage_poisoned!==true;
     // The textarea stays editable so a draft survives a missing model; only
     // the submit action is disabled (WDA-007).
@@ -1320,10 +1319,8 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     $('archive-btn').disabled=!state.capabilities.has('session.archive')||!e.manage||!e.active||blocked;
     $('delete-btn').disabled=!state.capabilities.has('session.delete')||!e.manage||e.life==='deleted'||blocked;
     $('restore-btn').disabled=!state.capabilities.has('session.restore')||!e.manage||e.active||blocked;
-    for(const id of ['export-btn','replay-btn','export-start-btn'])$(id).disabled=$(id).disabled||!session||state.busy.has(id==='replay-btn'?'replay':'export');
-    $('export-cancel-btn').disabled=!state.capabilities.has('session.export.cancel')||!state.exportContext||!state.busy.has('export')||state.busy.has('cancel-export');
+    $('export-btn').disabled=$('export-btn').disabled||!session||state.busy.has('export');
     $('model-probe-btn').disabled=!state.capabilities.has('provider.test')||!binding||state.busy.has('probe');
-    if(state.exportContext?.serverStatus)$('export-status').textContent='服务端导出状态：'+labelFor(EXPORT_STATUS_LABELS,state.exportContext.serverStatus,'状态未知');
     renderConfiguration();
     sessions(header);
   }

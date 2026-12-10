@@ -1,7 +1,6 @@
 //! Single core business dispatcher. No network listener or ingress authentication.
 use crate::{
     clients::ClientRegistry,
-    document_uploads,
     harness_settings::{
         EditableSettings, HarnessReadOnly, HarnessSettings, HarnessSettingsFile, HarnessSource,
         HarnessStartup, SETTINGS_FILE, SETTINGS_VERSION, overridden_sections, same_tools, schema,
@@ -2149,16 +2148,12 @@ impl Core {
                     "tool.verification.list",
                     "tool.verification.submit",
                     "session.transcript",
-                    "session.replay",
                     "job.list",
                     "job.status",
                     "job.output",
                     "job.wait",
                     "job.cancel",
                     "session.export",
-                    "session.export.options",
-                    "session.export.cancel",
-                    "session.export.status",
                     "session.asset",
                     "approval.list",
                     "approval.window",
@@ -2744,11 +2739,10 @@ impl Core {
                         "control commands use session.command and are never enqueued",
                     ));
                 }
-                let owner = if !args.documents.is_empty()
-                    || args
-                        .images
-                        .iter()
-                        .any(|source| matches!(source, crate::images::InputImageSource::Upload(_)))
+                let owner = if args
+                    .images
+                    .iter()
+                    .any(|source| matches!(source, crate::images::InputImageSource::Upload(_)))
                 {
                     Some(self.image_upload_owner(subject)?)
                 } else {
@@ -2760,7 +2754,6 @@ impl Core {
                         args.operation_id,
                         args.text,
                         args.images,
-                        args.documents,
                         owner,
                     )
                     .await
@@ -2863,15 +2856,10 @@ impl Core {
                 let args: SessionId = object(params)?;
                 self.with_store(move |store| {
                     let metadata = store.session_metadata(args.session_id)?;
-                    let (archived_at, retention) = store.archive_fields(
-                        args.session_id,
-                        metadata.lifecycle,
-                        chrono::Utc::now(),
-                    )?;
+                    let archived_at = store.archive_fields(args.session_id, metadata.lifecycle)?;
                     let mut value = serde_json::to_value(metadata).map_err(|_| internal())?;
                     if let Some(at) = archived_at {
                         value["archived_at"] = json!(at);
-                        value["retention"] = json!(retention);
                     }
                     Ok(value)
                 })
@@ -2943,30 +2931,14 @@ impl Core {
                     .transcript_preview(args.session_id, args.event_id, section, cursor, operator)
                     .await
             }
-            "session.export.options" => {
-                object::<Empty>(params)?;
-                Ok(self.exports()?.options())
-            }
             "session.export" => {
                 let args: ExportSession = object(params)?;
                 self.exports()?
                     .export(
                         args.session_id,
                         args.operation_id.unwrap_or_else(Uuid::new_v4),
-                        crate::bundle::ExportOptions {
-                            redaction: args.redaction,
-                        },
+                        args.format,
                     )
-                    .await
-            }
-            "session.export.cancel" => {
-                let args: SessionOperation = object(params)?;
-                self.exports()?.cancel(args.session_id, args.operation_id)
-            }
-            "session.export.status" => {
-                let args: SessionOperation = object(params)?;
-                self.exports()?
-                    .status(args.session_id, args.operation_id)
                     .await
             }
             "session.asset" => {
@@ -2993,10 +2965,8 @@ impl Core {
                 }
                 let store = self.storage.clone();
                 tokio::task::spawn_blocking(move || {
-                    let authorize = |store: &Storage| {
-                        store.get_session(args.session_id)?;
-                        store.check_input_document_asset_scope(args.session_id, &args.reference)
-                    };
+                    let authorize =
+                        |store: &Storage| store.get_session(args.session_id).map(|_| ());
                     let assets = {
                         let store = store.lock().map_err(|_| internal())?;
                         authorize(&store)?;
@@ -3019,10 +2989,6 @@ impl Core {
                 })
                 .await
                 .map_err(|_| internal())?
-            }
-            "session.replay" => {
-                let args: SessionId = object(params)?;
-                self.runtime()?.replay(args.session_id).await
             }
             "approval.list" => {
                 let args: SessionId = object(params)?;
@@ -4310,8 +4276,6 @@ struct SubmitInput {
     text: String,
     #[serde(default)]
     images: Vec<crate::images::InputImageSource>,
-    #[serde(default)]
-    documents: Vec<document_uploads::DocumentUploadSource>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -4463,7 +4427,7 @@ struct ExportSession {
     session_id: Uuid,
     operation_id: Option<Uuid>,
     #[serde(default)]
-    redaction: crate::bundle::RedactionMode,
+    format: crate::exports::ExportFormat,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

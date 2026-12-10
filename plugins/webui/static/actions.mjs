@@ -1,7 +1,6 @@
 import {context,current,operationId,submission,eligibility,clearPreview,retainInterruptedPreview,hasUnconfirmedUploadSubmit,outcomeAcknowledgementEligible,approvalScope,approvalChecks,pendingApprovalId,isTerminalApprovalStatus,sessionSettingBlock,LIVE_SESSION_SETTINGS} from './state.mjs';
 import {clipped} from './renderers/safe.mjs';
 import {isNetworkUnreachableText,isTransientBannerText} from './rpc.mjs';
-import {replayNodes} from './renderers/replay.mjs';
 import {$,status} from './views/dom.mjs';
 import {questionOperationId} from './views/questions.mjs';
 import {imageInputAvailable,imageSources} from './images.mjs';
@@ -361,9 +360,6 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
     try{const r=await rpc.call('provider.test',binding);if(!current(state,ctx))return;$('model-probe-result').textContent=clipped(r,16000);$('model-probe-result').hidden=false;status('model-probe-status',`已完成连接探测，不代表推理可用。是否调用推理：${r.inference_called===false?'否':r.inference_called===true?'是':'不可得'}`,'is-ok');}
     catch(e){if(current(state,ctx))onError(e,'model-probe-status');}finally{if(current(state,ctx)){state.busy.delete('probe');render();}}
   }
-  function replay(){return action('session.replay',{}, {busy:'replay',target:'replay-status',message:'回放校验完成',accept(r){
-    $('replay-result').replaceChildren(...replayNodes(document,r));
-  }});}
   function reconcileLocalInput(){
     const session=state.session?.id,pending=state.pendingSubmissions.get(session);
     if(!pending||pending.hasUploads)return;
@@ -377,5 +373,5 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
       return;
     }
   }
-  return {send,retrySubmission,reconcileLocalInput,stop,resume,acknowledgeUnknown,lifecycle,model,prompt,answerQuestion,cancelQuestion,decide,probe,replay};
+  return {send,retrySubmission,reconcileLocalInput,stop,resume,acknowledgeUnknown,lifecycle,model,prompt,answerQuestion,cancelQuestion,decide,probe};
 }

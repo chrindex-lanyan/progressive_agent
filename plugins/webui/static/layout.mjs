@@ -2,8 +2,11 @@
 const LAYOUT_KEY = 'progressive-agent.layout.v1';
 export const PANE_LIMITS = {
   sidebar: {min: 208, max: 480, defaultWidth: 280},
-  inspector: {min: 280, max: 640, defaultWidth: 360},
+  inspector: {min: 280, max: 1280, defaultWidth: 360},
 };
+const MIN_CHAT_WIDTH = 400;
+const SIDEBAR_MAX_RATIO = 0.45;
+const INSPECTOR_MAX_RATIO = 0.72;
 
 export function normalizePaneWidth(value, limits) {
   const numeric = typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : NaN;
@@ -36,17 +39,52 @@ export function installPaneResizers({
 } = {}) {
   let layout = readLayout(bridge);
   const documentElement = root.documentElement;
+  let sidebarHandle = null;
+  let inspectorHandle = null;
+
+  const isSidebarVisible = () => {
+    const el = root.getElementById?.('session-sidebar');
+    return !!el && !el.hidden && !el.classList?.contains?.('collapsed');
+  };
+
+  const sidebarLimit = () => {
+    const limits = PANE_LIMITS.sidebar;
+    const width = available();
+    return width > 0 ? Math.min(limits.max, Math.max(limits.min, Math.floor(width * SIDEBAR_MAX_RATIO))) : limits.max;
+  };
+
+  const effectiveSidebar = () =>
+    normalizePaneWidth(layout.sidebar, {...PANE_LIMITS.sidebar, max: sidebarLimit()});
+
+  const inspectorLimit = () => {
+    const limits = PANE_LIMITS.inspector;
+    const width = available();
+    if (width <= 0) return limits.max;
+    const sidebarWidth = isSidebarVisible() ? effectiveSidebar() : 0;
+    const maxByRoom = Math.floor(width - sidebarWidth - MIN_CHAT_WIDTH);
+    const maxByRatio = Math.floor(width * INSPECTOR_MAX_RATIO);
+    return Math.min(limits.max, Math.max(limits.min, Math.min(maxByRoom, maxByRatio)));
+  };
+
+  const paneLimit = name => (name === 'inspector' ? inspectorLimit() : sidebarLimit());
+  const effectiveWidth = name =>
+    normalizePaneWidth(layout[name], {...PANE_LIMITS[name], max: paneLimit(name)});
+
+  const syncHandle = (handle, name) => {
+    if (!handle) return;
+    const width = effectiveWidth(name);
+    handle.setAttribute('aria-valuenow', String(width));
+    handle.setAttribute('aria-valuemax', String(paneLimit(name)));
+    handle.setAttribute('aria-valuetext', width + ' 像素');
+  };
+
   const apply = () => {
-    documentElement.style.setProperty('--sidebar-width', layout.sidebar + 'px');
-    documentElement.style.setProperty('--inspector-width', layout.inspector + 'px');
+    documentElement.style.setProperty('--sidebar-width', effectiveWidth('sidebar') + 'px');
+    documentElement.style.setProperty('--inspector-width', effectiveWidth('inspector') + 'px');
+    syncHandle(sidebarHandle, 'sidebar');
+    syncHandle(inspectorHandle, 'inspector');
   };
   apply();
-
-  const paneLimit = limits => {
-    const width = available();
-    // Keep at least half of the work area for the conversation.
-    return width > 0 ? Math.min(limits.max, Math.max(limits.min, Math.floor(width * 0.45))) : limits.max;
-  };
 
   function bind(handleId, name, side) {
     const handle = root.getElementById?.(handleId);
@@ -55,14 +93,11 @@ export function installPaneResizers({
     const direction = side === 'left' ? 1 : -1;
     let dragging = false, startX = 0, startWidth = 0, pointerId = null;
 
-    const currentLimit = () => paneLimit(limits);
+    const currentLimit = () => paneLimit(name);
     const commit = () => { try { bridge?.write(layout); } catch { /* Storage may be blocked. */ } };
     const setWidth = (value, {persist = false} = {}) => {
       layout = {...layout, [name]: normalizePaneWidth(value, {...limits, max: currentLimit()})};
       apply();
-      handle.setAttribute('aria-valuenow', String(layout[name]));
-      handle.setAttribute('aria-valuemax', String(currentLimit()));
-      handle.setAttribute('aria-valuetext', layout[name] + ' 像素');
       if (persist) commit();
     };
     const end = (event, persist = true) => {
@@ -75,13 +110,12 @@ export function installPaneResizers({
     };
 
     handle.setAttribute('aria-valuemin', String(limits.min));
-    handle.setAttribute('aria-valuemax', String(currentLimit()));
-    setWidth(layout[name]);
+    syncHandle(handle, name);
     handle.addEventListener('pointerdown', event => {
       if (event.button !== 0 || event.isPrimary === false) return;
       dragging = true;
       startX = event.clientX;
-      startWidth = layout[name];
+      startWidth = effectiveWidth(name);
       pointerId = event.pointerId;
       root.body?.setAttribute('data-resizing', 'true');
       handle.setAttribute('data-dragging', 'true');
@@ -100,7 +134,7 @@ export function installPaneResizers({
       const step = event.shiftKey ? 64 : 16;
       if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
         const delta = (event.key === 'ArrowLeft' ? -1 : 1) * direction * step;
-        setWidth(layout[name] + delta, {persist: true});
+        setWidth(effectiveWidth(name) + delta, {persist: true});
       } else if (event.key === 'Home') {
         setWidth(limits.min, {persist: true});
       } else if (event.key === 'End') {
@@ -113,11 +147,13 @@ export function installPaneResizers({
     return handle;
   }
 
-  const sidebarHandle = bind('sidebar-resizer', 'sidebar', 'left');
-  const inspectorHandle = bind('inspector-resizer', 'inspector', 'right');
+  sidebarHandle = bind('sidebar-resizer', 'sidebar', 'left');
+  inspectorHandle = bind('inspector-resizer', 'inspector', 'right');
+  apply();
   // The inspector is an overlay below 1150px; its handle follows visibility.
   const syncInspector = () => {
     if (inspectorHandle) inspectorHandle.hidden = !!root.getElementById?.('inspector')?.hidden;
+    apply();
   };
   syncInspector();
 
@@ -125,16 +161,9 @@ export function installPaneResizers({
     if (event.key !== LAYOUT_KEY) return;
     layout = readLayout(bridge);
     apply();
-    for (const [handle, name] of [[sidebarHandle, 'sidebar'], [inspectorHandle, 'inspector']]) {
-      handle?.setAttribute('aria-valuenow', String(layout[name]));
-      handle?.setAttribute('aria-valuetext', layout[name] + ' 像素');
-    }
   };
   view.addEventListener?.('storage', onStorage);
-  view.addEventListener?.('resize', () => {
-    sidebarHandle?.setAttribute('aria-valuemax', String(paneLimit(PANE_LIMITS.sidebar)));
-    inspectorHandle?.setAttribute('aria-valuemax', String(paneLimit(PANE_LIMITS.inspector)));
-  });
+  view.addEventListener?.('resize', apply);
 
-  return {layout: () => ({...layout}), syncInspector};
+  return {layout: () => ({...layout}), syncInspector, syncLayout: apply};
 }

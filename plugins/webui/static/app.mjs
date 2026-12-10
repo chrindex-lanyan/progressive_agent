@@ -28,7 +28,7 @@ import {createInspectorSpaceController,createWorkspaceFilesView} from './views/w
 import {bindDialogFocusTrap} from './dialog-focus.mjs';
 import {MISSING_WORKSPACE_ID,WORKSPACE_OPEN_FAILED} from './workspace-copy.mjs';
 installFieldHelp();
-installPaneResizers();
+const paneResizers=installPaneResizers();
 const state=createState(),rpc=createRpc(undefined,{workspace:()=>state.workbench?state.workspaceId:undefined});
 const diskUsagePanel=$('session-disk-usage');
 const diskUsageRefresh=$('session-disk-refresh');
@@ -161,7 +161,7 @@ const sessionList=createSessionList(state,{rpc,onError,onChange:query=>{workspac
 const sessionHistory=createSessionHistory(state,{rpc,onError});
 const usage=createUsageView(state);
 const navigation=createSessionNavigation();
-const sidebar=createSessionSidebar();
+const sidebar=createSessionSidebar({onToggle:()=>paneResizers.syncLayout()});
 const settings=createSettingsView(state,{rpc,refreshCatalog:()=>{workspace.catalog();events.schedule();},onChange:render,onError,canProbeProvider:()=>state.capabilities.has('provider.test'),probeProvider:binding=>rpc.call('provider.test',binding),
   listWorkbenchArchives:async ()=>(await workbenchClient.list()).filter(isArchivedWorkspace).map(row=>({...row,manageable:true})),
   openArchiveManagement:async row=>{

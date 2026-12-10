@@ -80,7 +80,7 @@ test('verbose workspace guidance moves into secondary help', () => {
 test('both sidebars expose keyboard-operable width separators', () => {
   for (const [id, panel, min, max] of [
     ['sidebar-resizer', 'session-sidebar', '208', '480'],
-    ['inspector-resizer', 'inspector', '280', '640'],
+    ['inspector-resizer', 'inspector', '280', '1280'],
   ]) {
     const tag = html.match(new RegExp(`<div id="${id}"[^>]*>`))?.[0];
     assert.ok(tag, 'missing ' + id);

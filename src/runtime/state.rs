@@ -42,7 +42,6 @@ pub(super) struct Step {
     pub(super) prompt: ResolvedPrompt,
     /// Frozen at admission: a save during this step applies to the next one.
     pub(super) settings: RuntimeSettings,
-    pub(super) approval_only: bool,
     pub(super) help_reminder: Option<(u32, u32)>,
     /// Instructions and observed scopes frozen for this exact model request.
     pub(super) instructions: crate::instructions::InstructionLoad,

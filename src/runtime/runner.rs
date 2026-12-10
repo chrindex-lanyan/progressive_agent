@@ -452,7 +452,6 @@ impl RuntimeService {
         };
         let step = Step {
             help_reminder: None,
-            approval_only: false,
             instructions,
             instruction_scope_dirs,
             skills,

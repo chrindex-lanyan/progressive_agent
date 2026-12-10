@@ -2975,8 +2975,7 @@ impl Core {
                     let offset = args.offset.unwrap_or(0);
                     let page = assets.requested_page(&args.reference, offset, limit);
                     {
-                        // While the lock was released the asset may have become
-                        // a registered document, or the session may have retired.
+                        // Re-verify session visibility after releasing the lock.
                         let store = store.lock().map_err(|_| internal())?;
                         authorize(&store)?;
                     }

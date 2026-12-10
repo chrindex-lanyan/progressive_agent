@@ -5,7 +5,7 @@ use super::{
 use crate::workbench_worker::{WorkerReloadSettings, WorkspaceForward, credential_frame};
 use serde::Deserialize;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     process::Stdio,
     sync::{Arc, Mutex, atomic::AtomicU64},
@@ -158,18 +158,21 @@ impl Worker {
         let stderr_tail = child.stderr.take().map(|mut stderr| {
             let (tx, rx) = oneshot::channel::<String>();
             tokio::spawn(async move {
-                let mut captured = Vec::new();
+                let mut captured: VecDeque<u8> = VecDeque::with_capacity(1024);
                 let mut chunk = [0u8; 256];
                 while let Ok(n) = stderr.read(&mut chunk).await {
                     if n == 0 {
                         break;
                     }
-                    if captured.len() < 1024 {
-                        let keep = (1024 - captured.len()).min(n);
-                        captured.extend_from_slice(&chunk[..keep]);
+                    for &byte in &chunk[..n] {
+                        if captured.len() == 1024 {
+                            captured.pop_front();
+                        }
+                        captured.push_back(byte);
                     }
                 }
-                let text = String::from_utf8_lossy(&captured)
+                let bytes: Vec<u8> = captured.into_iter().collect();
+                let text = String::from_utf8_lossy(&bytes)
                     .chars()
                     .map(|ch| if ch.is_control() { ' ' } else { ch })
                     .collect::<String>();

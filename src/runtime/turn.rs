@@ -342,12 +342,11 @@ impl RuntimeService {
         let layout = legacy_prefix_fixture::apply(session, layout);
         // Stateless `subagent.run` is retired; multi-agent work runs strictly
         // through session Team mode tools.
-        let blackboard_enabled =
-            if !read_only && !step.approval_only && step.model.capabilities.tools {
-                self.db(move |store| store.blackboard_mode(session)).await?
-            } else {
-                false
-            };
+        let blackboard_enabled = if !read_only && step.model.capabilities.tools {
+            self.db(move |store| store.blackboard_mode(session)).await?
+        } else {
+            false
+        };
         if blackboard_enabled {
             for (name, definition) in [
                 (
@@ -360,7 +359,7 @@ impl RuntimeService {
                 super::extend_help_names(&mut registry, &[name]);
             }
         }
-        if !read_only && !step.approval_only && step.model.capabilities.tools {
+        if !read_only && step.model.capabilities.tools {
             if creation {
                 registry.push(super::team::archive_definition());
             }
@@ -368,7 +367,7 @@ impl RuntimeService {
                 super::extend_help_names(&mut registry, &[super::team::ARCHIVE_TOOL]);
             }
         }
-        if !read_only && !step.approval_only && step.model.capabilities.tools {
+        if !read_only && step.model.capabilities.tools {
             for (_wire_name, definition) in super::plugin_tools::definitions(self) {
                 registry.push(definition);
             }
@@ -868,14 +867,10 @@ impl RuntimeService {
     async fn record_gate_failure(
         &self,
         session: Uuid,
-        step: &Step,
+        _step: &Step,
         failure: GateFailure,
     ) -> Result<(), RpcError> {
-        // A judge-local window limit permits human fallback, not a shared
-        // budget reset. Main-model window exhaustion still stops the owner.
-        if failure == GateFailure::Budget || !step.approval_only {
-            self.flag(session, ControlFlag::BudgetExhausted).await?;
-        }
+        self.flag(session, ControlFlag::BudgetExhausted).await?;
         Err(problem(
             "context budget exceeded; M1 never truncates or invents summaries",
         ).with_data(json!({"reason":match failure { GateFailure::Budget => "context_input_budget_exceeded", GateFailure::Window => "context_window_exceeded" }})))
@@ -3333,9 +3328,7 @@ impl RuntimeService {
                 );
             }
             let attempt_id = Uuid::new_v4();
-            let purpose = if step.approval_only {
-                "auto_approval"
-            } else if allow_preview {
+            let purpose = if allow_preview {
                 "main"
             } else {
                 "context_summary"
@@ -3384,11 +3377,7 @@ impl RuntimeService {
                 }
             };
             let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-            let preview_tx = if step.approval_only || !allow_preview {
-                None
-            } else {
-                Some(tx)
-            };
+            let preview_tx = if !allow_preview { None } else { Some(tx) };
             // This callback also runs after a preset plugin's asynchronous
             // handshake. Frozen snapshots and retries never carry authority.
             let admission = || {

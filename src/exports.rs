@@ -1,9 +1,10 @@
 //! Lightweight ephemeral session export (JSON / Markdown).
 //!
 //! Exports are read-only snapshots built on demand from committed session metadata,
-//! plan, blackboard, and journal events, cached briefly in memory with strict byte
-//! and entry bounds, and streamed to the caller via `session.asset` with `export_id`.
+//! plan, blackboard, and journal events, cached briefly in memory with strict byte,
+//! concurrency, timeout, and entry bounds, and streamed via `session.asset` with `export_id`.
 use std::collections::HashMap;
+use std::io;
 use std::path::Path;
 use std::sync::{
     Arc, Mutex,
@@ -16,15 +17,16 @@ use chrono::{SecondsFormat, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::broadcast;
+use tokio::sync::{Semaphore, broadcast};
 use uuid::Uuid;
 
 use crate::journal::AssetRef;
 use crate::storage::{JournalEvent, Storage};
-use crate::wire::{CONFLICT, NOT_FOUND, NOT_READY, RpcError, STORAGE_ERROR};
+use crate::wire::{BUSY, CONFLICT, NOT_FOUND, NOT_READY, RpcError, STORAGE_ERROR};
 
 const MIB: u64 = 1024 * 1024;
 pub const MAX_EXPORT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TOOL_SNIPPET_CHARS: usize = 2000;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -145,10 +147,57 @@ impl Cache {
     }
 }
 
+struct BoundedWriter {
+    buf: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl BoundedWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            limit,
+            exceeded: false,
+        }
+    }
+
+    fn push_str(&mut self, s: &str) -> Result<(), RpcError> {
+        if self.buf.len().saturating_add(s.len()) > self.limit {
+            self.exceeded = true;
+            return Err(RpcError::new(
+                CONFLICT,
+                "session export exceeds the 16 MiB limit",
+            ));
+        }
+        self.buf.extend_from_slice(s.as_bytes());
+        Ok(())
+    }
+}
+
+impl io::Write for BoundedWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.limit {
+            self.exceeded = true;
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "export size limit exceeded",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 pub struct ExportService {
     storage: Arc<Mutex<Storage>>,
     settings: ExportSettings,
     cache: Mutex<Cache>,
+    semaphore: Arc<Semaphore>,
     stopped: AtomicBool,
 }
 
@@ -161,10 +210,12 @@ impl ExportService {
         _failed: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Arc<Self>, RpcError> {
         settings.validate()?;
+        let permits = settings.max_concurrent;
         Ok(Arc::new(Self {
             storage,
             settings,
             cache: Mutex::new(Cache::default()),
+            semaphore: Arc::new(Semaphore::new(permits)),
             stopped: AtomicBool::new(false),
         }))
     }
@@ -193,16 +244,22 @@ impl ExportService {
         if self.stopped.load(Ordering::Acquire) {
             return Err(RpcError::new(NOT_READY, "export service is shutting down"));
         }
+        let _permit = self
+            .semaphore
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| RpcError::new(BUSY, "too many concurrent session exports"))?;
+
         let storage = self.storage.clone();
-        let bytes = tokio::task::spawn_blocking(move || build_export(&storage, session_id, format))
-            .await
-            .map_err(|_| RpcError::new(STORAGE_ERROR, "export worker failed"))??;
-        if bytes.len() > MAX_EXPORT_BYTES {
-            return Err(RpcError::new(
-                CONFLICT,
-                "session export exceeds 16 MiB size limit",
-            ));
-        }
+        let build_timeout = Duration::from_secs(self.settings.max_build_seconds);
+        let bytes = tokio::time::timeout(
+            build_timeout,
+            tokio::task::spawn_blocking(move || build_export(&storage, session_id, format)),
+        )
+        .await
+        .map_err(|_| RpcError::new(STORAGE_ERROR, "session export timed out"))?
+        .map_err(|_| RpcError::new(STORAGE_ERROR, "export worker failed"))??;
+
         let sha256 = format!("{:x}", Sha256::digest(&bytes));
         let reference = AssetRef {
             sha256,
@@ -219,6 +276,9 @@ impl ExportService {
                 .cache
                 .lock()
                 .map_err(|_| RpcError::new(STORAGE_ERROR, "export cache lock poisoned"))?;
+            if self.stopped.load(Ordering::Acquire) {
+                return Err(RpcError::new(NOT_READY, "export service is shutting down"));
+            }
             cache.insert(
                 export_id,
                 CachedExport {
@@ -233,11 +293,15 @@ impl ExportService {
                 now,
             );
         }
+
         let filename = format!("session-{session_id}.{}", format.extension());
         Ok(json!({
             "export_id": export_id,
             "session_id": session_id,
-            "format": match format { ExportFormat::Json => "json", ExportFormat::Markdown => "markdown" },
+            "format": match format {
+                ExportFormat::Json => "json",
+                ExportFormat::Markdown => "markdown",
+            },
             "media_type": format.media_type(),
             "filename": filename,
             "archive": reference,
@@ -284,78 +348,354 @@ impl ExportService {
     }
 }
 
+enum MarkdownEntry {
+    User {
+        seq: String,
+        text: String,
+    },
+    Assistant {
+        seq: String,
+        text: String,
+    },
+    Tool {
+        seq: String,
+        name: String,
+        content: Option<String>,
+    },
+}
+
+fn extract_content_text(value: &Value) -> Option<String> {
+    if let Some(s) = value.as_str() {
+        return (!s.is_empty()).then(|| s.to_owned());
+    }
+    if let Some(parts) = value.as_array() {
+        let mut out = String::new();
+        for part in parts {
+            let text = part.get("text").and_then(Value::as_str).or_else(|| {
+                (part.get("type").and_then(Value::as_str) == Some("text"))
+                    .then(|| part.get("content").and_then(Value::as_str))
+                    .flatten()
+            });
+            if let Some(t) = text
+                && !t.is_empty()
+            {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(t);
+            }
+        }
+        return (!out.is_empty()).then_some(out);
+    }
+    None
+}
+
+fn read_asset_bounded(
+    store: &Storage,
+    reference: &Value,
+    budget_remaining: &mut usize,
+) -> Option<Vec<u8>> {
+    let parsed: AssetRef = serde_json::from_value(reference.clone()).ok()?;
+    let need = usize::try_from(parsed.bytes).ok()?;
+    if need > *budget_remaining {
+        return None;
+    }
+    let raw = store.read_asset(&parsed).ok()?;
+    *budget_remaining = budget_remaining.saturating_sub(raw.len());
+    Some(raw)
+}
+
+fn extract_message_text(
+    store: &Storage,
+    payload: &Value,
+    budget_remaining: &mut usize,
+) -> Option<String> {
+    if let Some(text) = payload
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(extract_content_text)
+    {
+        return Some(text);
+    }
+    if let Some(asset) = payload.get("message_asset")
+        && let Some(raw) = read_asset_bounded(store, asset, budget_remaining)
+        && let Ok(msg) = serde_json::from_slice::<Value>(&raw)
+        && let Some(text) = msg.get("content").and_then(extract_content_text)
+    {
+        return Some(text);
+    }
+    None
+}
+
+fn extract_user_text(
+    store: &Storage,
+    payload: &Value,
+    budget_remaining: &mut usize,
+) -> Option<String> {
+    if let Some(text) = payload
+        .get("original_content")
+        .and_then(extract_content_text)
+        .or_else(|| payload.get("content").and_then(extract_content_text))
+    {
+        return Some(text);
+    }
+    if let Some(asset) = payload.get("original_content_asset")
+        && let Some(raw) = read_asset_bounded(store, asset, budget_remaining)
+        && let Ok(text) = String::from_utf8(raw)
+        && !text.is_empty()
+    {
+        return Some(text);
+    }
+    extract_message_text(store, payload, budget_remaining)
+}
+
+fn collect_markdown_entries(store: &Storage, events: &[JournalEvent]) -> Vec<MarkdownEntry> {
+    let mut entries = Vec::new();
+    let mut budget = MAX_EXPORT_BYTES;
+    for event in events {
+        match event.kind.as_str() {
+            "user.message" => {
+                if let Some(text) = extract_user_text(store, &event.payload, &mut budget) {
+                    entries.push(MarkdownEntry::User {
+                        seq: event.seq.clone(),
+                        text,
+                    });
+                }
+            }
+            "model.response" if event.payload["purpose"] == "main" => {
+                if let Some(text) = extract_message_text(store, &event.payload, &mut budget) {
+                    entries.push(MarkdownEntry::Assistant {
+                        seq: event.seq.clone(),
+                        text,
+                    });
+                }
+            }
+            "tool.result" => {
+                let name = event.payload["tool"].as_str().unwrap_or("tool").to_owned();
+                let content = extract_message_text(store, &event.payload, &mut budget);
+                entries.push(MarkdownEntry::Tool {
+                    seq: event.seq.clone(),
+                    name,
+                    content,
+                });
+            }
+            _ => {}
+        }
+    }
+    entries
+}
+
+fn fence_for(snippet: &str) -> String {
+    let mut max_run = 0usize;
+    let mut cur = 0usize;
+    for b in snippet.bytes() {
+        if b == b'`' {
+            cur += 1;
+            max_run = max_run.max(cur);
+        } else {
+            cur = 0;
+        }
+    }
+    "`".repeat(max_run.max(2) + 1)
+}
+
 fn build_export(
     storage: &Arc<Mutex<Storage>>,
     session_id: Uuid,
     format: ExportFormat,
 ) -> Result<Vec<u8>, RpcError> {
-    let store = storage
-        .lock()
-        .map_err(|_| RpcError::new(STORAGE_ERROR, "storage lock poisoned"))?;
-    let session = store.get_session(session_id)?;
-    let metadata = store.session_metadata(session_id)?;
-    let events = store
-        .verified_journal(session_id)
-        .map_err(|_| RpcError::new(STORAGE_ERROR, "failed to read session journal for export"))?;
-    let plan = store.plan(session_id).ok();
-    let blackboard = store.blackboard(session_id).ok();
-    match format {
-        ExportFormat::Json => {
-            let payload = json!({
-                "format": "pa-session-export/1",
-                "exported_at": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
-                "session": {
-                    "id": session.id,
-                    "workspace_id": session.workspace_id,
-                    "title": session.title,
-                    "created_at": session.created_at,
-                    "lifecycle": metadata.lifecycle,
-                },
-                "session_metadata": metadata,
-                "plan": plan,
-                "blackboard": blackboard,
-                "events": events,
-            });
-            serde_json::to_vec_pretty(&payload)
-                .map_err(|_| RpcError::new(STORAGE_ERROR, "failed to serialize session export"))
+    enum Snapshot {
+        Json(Value),
+        Markdown {
+            title: String,
+            session_id: Uuid,
+            entries: Vec<MarkdownEntry>,
+        },
+    }
+
+    // Hold storage lock only while reading committed state and assets; release
+    // before formatting/serializing so live sessions are never stalled.
+    let snapshot = {
+        let store = storage
+            .lock()
+            .map_err(|_| RpcError::new(STORAGE_ERROR, "storage lock poisoned"))?;
+        let session = store.get_session(session_id)?;
+        let metadata = store.session_metadata(session_id)?;
+        let events = store.verified_journal(session_id).map_err(|_| {
+            RpcError::new(STORAGE_ERROR, "failed to read session journal for export")
+        })?;
+        match format {
+            ExportFormat::Json => {
+                let plan = store.plan(session_id)?;
+                let blackboard = store.blackboard(session_id)?;
+                Snapshot::Json(json!({
+                    "format": "pa-session-export/1",
+                    "exported_at": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+                    "session": {
+                        "id": session.id,
+                        "workspace_id": session.workspace_id,
+                        "title": session.title,
+                        "created_at": session.created_at,
+                        "lifecycle": metadata.lifecycle,
+                    },
+                    "session_metadata": metadata,
+                    "plan": plan,
+                    "blackboard": blackboard,
+                    "events": events,
+                }))
+            }
+            ExportFormat::Markdown => {
+                let entries = collect_markdown_entries(&store, &events);
+                Snapshot::Markdown {
+                    title: session.title,
+                    session_id: session.id,
+                    entries,
+                }
+            }
         }
-        ExportFormat::Markdown => {
-            Ok(render_markdown(&session.title, session.id, &events).into_bytes())
+    };
+
+    let mut writer = BoundedWriter::new(MAX_EXPORT_BYTES);
+    match snapshot {
+        Snapshot::Json(payload) => {
+            serde_json::to_writer_pretty(&mut writer, &payload).map_err(|_| {
+                if writer.exceeded {
+                    RpcError::new(CONFLICT, "session export exceeds the 16 MiB limit")
+                } else {
+                    RpcError::new(STORAGE_ERROR, "failed to serialize session export")
+                }
+            })?;
+            Ok(writer.buf)
+        }
+        Snapshot::Markdown {
+            title,
+            session_id,
+            entries,
+        } => {
+            render_markdown_into(&mut writer, &title, session_id, &entries)?;
+            Ok(writer.buf)
         }
     }
 }
 
-fn render_markdown(title: &str, session_id: Uuid, events: &[JournalEvent]) -> String {
-    let mut out = format!("# {title}\n\n- Session ID: `{session_id}`\n\n---\n\n");
-    for event in events {
-        match event.kind.as_str() {
-            "user.message" => {
-                if let Some(text) = event.payload["content"]
-                    .as_str()
-                    .or_else(|| event.payload["message"]["content"].as_str())
-                {
-                    out.push_str(&format!("## User (#{})\n\n{text}\n\n", event.seq));
+fn render_markdown_into(
+    out: &mut BoundedWriter,
+    title: &str,
+    session_id: Uuid,
+    entries: &[MarkdownEntry],
+) -> Result<(), RpcError> {
+    out.push_str(&format!(
+        "# {title}\n\n- Session ID: `{session_id}`\n\n---\n\n"
+    ))?;
+    for entry in entries {
+        match entry {
+            MarkdownEntry::User { seq, text } => {
+                out.push_str(&format!("## User (#{seq})\n\n{text}\n\n"))?;
+            }
+            MarkdownEntry::Assistant { seq, text } => {
+                out.push_str(&format!("## Assistant (#{seq})\n\n{text}\n\n"))?;
+            }
+            MarkdownEntry::Tool { seq, name, content } => {
+                out.push_str(&format!("### Tool `{name}` (#{seq})\n\n"))?;
+                if let Some(text) = content {
+                    let mut chars = text.chars();
+                    let snippet: String = chars.by_ref().take(MAX_TOOL_SNIPPET_CHARS).collect();
+                    let truncated = chars.next().is_some();
+                    let fence = fence_for(&snippet);
+                    out.push_str(&fence)?;
+                    out.push_str("text\n")?;
+                    out.push_str(&snippet)?;
+                    if truncated {
+                        out.push_str("\n… (truncated)")?;
+                    }
+                    out.push_str("\n")?;
+                    out.push_str(&fence)?;
+                    out.push_str("\n\n")?;
                 }
             }
-            "model.response" if event.payload["purpose"] == "main" => {
-                if let Some(text) = event.payload["message"]["content"].as_str()
-                    && !text.is_empty()
-                {
-                    out.push_str(&format!("## Assistant (#{})\n\n{text}\n\n", event.seq));
-                }
-            }
-            "tool.result" => {
-                let name = event.payload["tool"].as_str().unwrap_or("tool");
-                out.push_str(&format!("### Tool `{name}` (#{})\n\n", event.seq));
-                if let Some(content) = event.payload["message"]["content"].as_str() {
-                    let snippet: String = content.chars().take(2000).collect();
-                    out.push_str("```text\n");
-                    out.push_str(&snippet);
-                    out.push_str("\n```\n\n");
-                }
-            }
-            _ => {}
         }
     }
-    out
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::journal::EventDraft;
+    use crate::storage::AppendOutcome;
+
+    #[test]
+    fn markdown_export_resolves_message_asset_and_widens_code_fences() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let ws = dir.path().join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let storage = Arc::new(Mutex::new(Storage::open(&data, &ws).unwrap()));
+        let session_id = {
+            let mut store = storage.lock().unwrap();
+            let session = store
+                .create_session(Uuid::new_v4(), "Thinking Export")
+                .unwrap();
+            let user_asset = store.put_asset(b"Prompt with image attachment").unwrap();
+            assert!(matches!(
+                store.append(EventDraft {
+                    event_id: Uuid::new_v4(),
+                    session_id: session.id,
+                    kind: "user.message".into(),
+                    created_at: Utc::now().to_rfc3339(),
+                    payload: json!({"original_content_asset": {"sha256": user_asset.sha256, "bytes": user_asset.bytes}}),
+                }),
+                AppendOutcome::Committed(_)
+            ));
+            let assistant_msg = json!({
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "private chain"},
+                    {"type": "text", "text": "Anthropic thinking final answer"}
+                ]
+            });
+            let assistant_asset = store
+                .put_asset(assistant_msg.to_string().as_bytes())
+                .unwrap();
+            assert!(matches!(
+                store.append(EventDraft {
+                    event_id: Uuid::new_v4(),
+                    session_id: session.id,
+                    kind: "model.response".into(),
+                    created_at: Utc::now().to_rfc3339(),
+                    payload: json!({"purpose": "main", "message_asset": {"sha256": assistant_asset.sha256, "bytes": assistant_asset.bytes}}),
+                }),
+                AppendOutcome::Committed(_)
+            ));
+            let tool_msg = json!({"role": "tool", "content": "output with ```fence``` inside"});
+            let tool_asset = store.put_asset(tool_msg.to_string().as_bytes()).unwrap();
+            assert!(matches!(
+                store.append(EventDraft {
+                    event_id: Uuid::new_v4(),
+                    session_id: session.id,
+                    kind: "tool.result".into(),
+                    created_at: Utc::now().to_rfc3339(),
+                    payload: json!({"tool": "file.read", "message_asset": {"sha256": tool_asset.sha256, "bytes": tool_asset.bytes}}),
+                }),
+                AppendOutcome::Committed(_)
+            ));
+            session.id
+        };
+
+        let bytes = build_export(&storage, session_id, ExportFormat::Markdown).unwrap();
+        let md = String::from_utf8(bytes).unwrap();
+        assert!(md.contains("Prompt with image attachment"));
+        assert!(md.contains("Anthropic thinking final answer"));
+        assert!(md.contains("````text\noutput with ```fence``` inside\n````"));
+    }
+
+    #[test]
+    fn bounded_writer_rejects_oversized_payload_without_unbounded_allocation() {
+        let mut writer = BoundedWriter::new(32);
+        let err = serde_json::to_writer(&mut writer, &json!({"a": "x".repeat(100)}));
+        assert!(err.is_err());
+        assert!(writer.exceeded);
+        assert!(writer.buf.len() <= 32);
+    }
 }

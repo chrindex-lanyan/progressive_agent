@@ -50,11 +50,9 @@ pub(super) async fn call(
     snapshot: Option<Uuid>,
     args: Value,
 ) -> Result<(), RpcError> {
-    let Some(snapshot) = snapshot.filter(|_| {
-        !step.approval_only
-            && step.model.capabilities.tools
-            && !runtime.session_team_read_only(session)
-    }) else {
+    let Some(snapshot) = snapshot
+        .filter(|_| step.model.capabilities.tools && !runtime.session_team_read_only(session))
+    else {
         return runtime
             .policy_rejection(session, slot, "blackboard_not_offered")
             .await;

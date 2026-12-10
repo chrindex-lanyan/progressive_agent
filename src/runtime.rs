@@ -1411,11 +1411,14 @@ impl RuntimeService {
                             "purpose",
                             "projection_version",
                             "context_plan_format_version",
+                            "context_estimator",
                             "context_estimate_before_tokens",
                             "context_estimate_tokens",
+                            "selection",
                         ],
                     );
                     view["request_body_asset"] = fields(&p["request_body_asset"], &["bytes"]);
+                    view["provider_config"] = fields(&p["provider_config"], &["max_output_tokens"]);
                     let plan = &p["context_plan_summary"];
                     let l2 = &plan["l2"];
                     view["context_plan_summary"] = json!({
@@ -2676,8 +2679,6 @@ fn decode_wire_arguments(name: &str, mut arguments: Value) -> Result<Value, Tool
                         | "job_start"
                         | "job_read"
                         | crate::tools::SYSTEM_TIME_TOOL
-                        | "document_capabilities"
-                        | "document_inspect"
                         | "task_plan_get"
                         | "task_plan_set"
                         | "team_spawn"

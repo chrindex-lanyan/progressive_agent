@@ -43,7 +43,7 @@ pub(super) async fn visible_for_prefix(
     session: Uuid,
     step: &Step,
 ) -> Result<bool, RpcError> {
-    if step.approval_only || !step.model.capabilities.tools {
+    if !step.model.capabilities.tools {
         return Ok(false);
     }
     #[cfg(test)]
@@ -78,10 +78,7 @@ pub(super) async fn visible_for_step(
     run: Uuid,
     step: &Step,
 ) -> Result<bool, RpcError> {
-    if step.approval_only
-        || !step.model.capabilities.tools
-        || runtime.session_team_read_only(session)
-    {
+    if !step.model.capabilities.tools || runtime.session_team_read_only(session) {
         return Ok(false);
     }
     let history = runtime.history(session).await?;

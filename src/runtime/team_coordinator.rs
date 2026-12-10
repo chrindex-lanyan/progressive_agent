@@ -213,32 +213,43 @@ impl TeamCoordinator {
                             &run_limits,
                             trigger,
                         )?;
-                        store.fail_member_run(
+                        store.fail_member_run_progress(
                             session,
                             run.id,
                             member_id,
                             "configuration",
                             "member_model_unavailable",
                             None,
+                            &crate::team::MemberRunProgress::default(),
                         )
                     })
                 })
                 .await;
-                if let Ok(Ok(_)) = failed {
-                    self.runs.notify_changed();
-                    if self.activity_ready.load(Ordering::SeqCst) {
-                        let _ = self.events.send(wire::notification(
-                            "team.activity",
-                            json!({
-                                "session_id": session,
-                                "kind": "run",
-                                "run_id": failed_run_id,
-                                "member_id": member_id,
-                                "status": "failed",
-                            }),
-                        ));
+                match failed {
+                    Ok(Ok(_)) => {
+                        self.runs.notify_changed();
+                        if self.activity_ready.load(Ordering::SeqCst) {
+                            let _ = self.events.send(wire::notification(
+                                "team.activity",
+                                json!({
+                                    "session_id": session,
+                                    "kind": "run",
+                                    "run_id": failed_run_id,
+                                    "member_id": member_id,
+                                    "status": "failed",
+                                }),
+                            ));
+                        }
+                        return Ok(true);
                     }
-                    return Ok(true);
+                    Ok(Err(err)) => {
+                        log::warn!(
+                            "failed to record unavailable member run {failed_run_id}: {err:?}"
+                        );
+                    }
+                    Err(err) => {
+                        log::warn!("member failure recorder task panicked: {err}");
+                    }
                 }
                 continue;
             };
@@ -830,7 +841,7 @@ mod tests {
                 .unwrap()
                 .id
         });
-        let queued = store
+        let _queued = store
             .send_message(session, None, Some(members[1]), "queued delivery")
             .unwrap();
         let store = Arc::new(Mutex::new(store));
@@ -874,10 +885,21 @@ mod tests {
         assert!(coordinator.shutdown(Duration::from_secs(1)).await);
         assert_eq!(call, ("PA_TEST_KEY_SECOND".into(), true));
         let store = store.lock().unwrap();
-        assert_eq!(store.message_receipt(queued.id).unwrap(), (None, None));
-        assert!(store.completion_list(session, 10).unwrap().is_empty());
+        // Model resolution occurred outside the storage lock, and the unavailable member
+        // run must settle cleanly as failed rather than leaving a zombie running row.
+        assert!(!store.completion_list(session, 10).unwrap().is_empty());
+        let mut failed_count = 0usize;
         for member in members {
-            assert!(store.member_runs(session, member).unwrap().is_empty());
+            for run in store.member_runs(session, member).unwrap() {
+                assert_ne!(
+                    run.status, "running",
+                    "zombie running row left for {member}"
+                );
+                if run.status == "failed" {
+                    failed_count += 1;
+                }
+            }
         }
+        assert!(failed_count >= 1);
     }
 }

@@ -305,8 +305,7 @@ impl RuntimeService {
         if slot.name == "job.read" {
             return super::job_tools::call(self, session, run, step, slot, args).await;
         }
-        let host = if !step.approval_only
-            && !self.session_team_read_only(session)
+        let host = if !self.session_team_read_only(session)
             && slot.name == "file.read"
             && let Some(path) = args["path"].as_str().map(std::path::PathBuf::from)
             && self.tools.outside_workspace(&path)

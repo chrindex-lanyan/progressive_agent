@@ -70,7 +70,6 @@ const CODE_MESSAGES=new Map([
   ['invalid_workspace_path','工作区相对路径格式无效。'],
   ['outside_workspace','路径超出当前工作区根目录。'],
   ['harness_path_protected','该路径属于受保护的 Harness 或凭据目录，已拒绝访问。'],
-  ['webui_python_unavailable','未检测到宿主 python3，可选文档预览不可用。'],
 ]);
 const MESSAGE_PATTERNS=[
   [/^invalid cookie$/i,'浏览器登录 cookie 已失效或格式异常；请清除本站数据后重新登录。'],
@@ -148,7 +147,7 @@ const retryableReads = new Set([
   'workbench.browse',
   'workbench.provider.settings.get', 'workbench.harness.settings.get',
   'workbench.plugin.list', 'workbench.plugin.get', 'workbench.plugin.config.get',
-  'workbench.plugin.status', 'workbench.plugin.logs', 'workbench.capabilities.manifest',
+  'workbench.plugin.logs', 'workbench.capabilities.manifest',
   'plugin.list', 'plugin.get', 'plugin.config.get', 'plugin.status', 'plugin.logs', 'capabilities.manifest',
   'workspace.get', 'workspace.list', 'workspace.settings.get', 'workspace.files.list', 'workspace.files.read',
   'system.info', 'provider.catalog', 'provider.settings.get',
@@ -228,9 +227,25 @@ export function createRpc(fetcher=globalThis.fetch,{workspace=()=>undefined}={})
   return {
     login:token=>request('/api/login',{token}),logout:()=>request('/api/logout',{},undefined,true),
     async version(){
-      const response=await fetcher('/version',{credentials:'same-origin',cache:'no-store',headers:{Accept:'application/json'}});
-      if(!response.ok)throw new RpcError('无法读取工作台版本（HTTP '+response.status+'）',response.status);
-      return await response.json();
+      const controller=new AbortController();
+      const timer=setTimeout(()=>controller.abort(),10000);
+      try {
+        const opts={credentials:'same-origin',cache:'no-store',headers:{Accept:'application/json'},signal:controller.signal};
+        let response=await fetcher('/version',opts);
+        if(response.status===503){
+          await new Promise(resolve=>setTimeout(resolve,250));
+          controller.signal.throwIfAborted();
+          response=await fetcher('/version',opts);
+        }
+        if(!response.ok)throw new RpcError('无法读取工作台版本（HTTP '+response.status+'）',response.status);
+        return await response.json();
+      } catch(error) {
+        if(error instanceof RpcError)throw error;
+        if(error?.name==='AbortError')throw new RpcError(TIMEOUT_TEXT,0,'timeout');
+        if(error?.name==='TypeError'||/NetworkError|Failed to fetch|Load failed|fetch resource/i.test(messageOf(error)))
+          throw new RpcError(NETWORK_UNREACHABLE,0,'network_unreachable');
+        throw error;
+      } finally { clearTimeout(timer); }
     },
     call:(method,params,timeout,signal)=>call(workspace(),method,params,timeout,signal),
     callAt:(scope,method,params,timeout)=>call(scope||null,method,params,timeout),

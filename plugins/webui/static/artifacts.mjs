@@ -13,8 +13,6 @@ const formats=new Map([
 export function artifactDeliveryAvailable(state){
   return state.capabilities.has('session.transcript.artifacts')&&state.capabilities.has('session.asset');
 }
-export function artifactPreviewAvailable(){return false;}
-export function inputDocumentPreviewFormats(){return Object.freeze([]);}
 
 function validArtifact(item){
   return item&&Number.isSafeInteger(item.artifact_index)&&item.artifact_index>=0&&item.artifact_index<128

@@ -487,6 +487,10 @@ fn dispatch_deadline_accounts_for_bounded_operations_and_sequential_batches() {
         DISCOVERY_REQUEST_TIMEOUT
     );
     assert_eq!(
+        dispatch_timeout(&json!({"method":"session.export"})),
+        EXPORT_REQUEST_TIMEOUT
+    );
+    assert_eq!(
         dispatch_timeout(&json!([{"method":"system.info"},{"method":"provider.models.discover"}])),
         REQUEST_TIMEOUT + DISCOVERY_REQUEST_TIMEOUT
     );

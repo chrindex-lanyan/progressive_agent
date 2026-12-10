@@ -76,12 +76,10 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
   }
   function submitDraft(pending,retry=false){
     const session=state.session.id;
-    const local=feedback?.start('input',pending.operation,{text:pending.text,attachments:(pending.params.images?.length??0)+(pending.params.documents?.length??0)});
+    const local=feedback?.start('input',pending.operation,{text:pending.text,attachments:pending.params.images?.length??0});
     const matches=result=>result?.session_id===session&&result.input?.session_id===session&&
       result.input.operation_id===pending.operation&&typeof result.input.id==='string';
-    const definitivelyRejected=error=>pending.params.documents?.length
-      ?error?.data?.code==='image_upload_submit_rejected'
-      :['image_upload_unavailable','image_upload_submit_rejected'].includes(error?.data?.code);
+    const definitivelyRejected=error=>['image_upload_unavailable','image_upload_submit_rejected'].includes(error?.data?.code);
     return action('session.submit',pending.params,{
       operation:pending.operation,project:!pending.hasUploads,
       observe(result,error){

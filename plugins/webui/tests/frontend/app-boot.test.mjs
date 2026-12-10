@@ -312,3 +312,17 @@ test('app.mjs loads cleanly and auto-reenters on refresh when cookie session is 
     }
   }
 });
+
+test('rpc.version retries once on transient HTTP 503 during page refresh', async () => {
+  const {createRpc} = await import('../../static/rpc.mjs');
+  let attempts = 0;
+  const rpc = createRpc(async url => {
+    assert.equal(url, '/version');
+    attempts += 1;
+    if (attempts === 1) return {ok: false, status: 503, async text() { return 'busy'; }};
+    return {ok: true, status: 200, async json() { return {workbench: true, version: '0.1.0'}; }};
+  });
+  const info = await rpc.version();
+  assert.equal(attempts, 2);
+  assert.equal(info.workbench, true);
+});

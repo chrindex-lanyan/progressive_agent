@@ -76,8 +76,11 @@ function onError(error,target='chat-status',{login=false,observation=false}={}){
     const wasAuthenticated=state.authenticated;
     window.__paAuthBoot?.clear();
     if(wasAuthenticated)logoutLocal();
+    const dest=wasAuthenticated?'login-message':target;
+    const destNode=$(dest);
+    if(destNode)destNode.title=errorDiagnostic(error);
     const text=loginFailureText(error,{login,authenticated:wasAuthenticated});
-    if(text)status(target,text,'is-error');
+    if(text)status(dest,text,'is-error');
     return;
   }
   if(observation&&target==='chat-status'&&isTransientError(error)){
@@ -450,7 +453,7 @@ function logoutLocal(){
 $('login-form').addEventListener('submit',async event=>{
   event.preventDefault();if($('login-btn').disabled)return;let token=$('token-input').value;$('token-input').value='';
   $('login-btn').disabled=true;status('login-message','正在安全登录…');
-  try{const result=await rpc.login(token);token='';if(result?.ok===false)throw new Error('登录失败');await bootstrap();status('login-message','');}
+  try{const result=await rpc.login(token);token='';if(result?.ok===false)throw new Error('登录失败');try{await bootstrap();status('login-message','');}catch(e){onError(e,'login-message');}}
   catch(e){token='';onError(e,'login-message',{login:true});}finally{$('login-btn').disabled=false;}
 });
 async function logout(){if(!confirmLogout(state,state.promptDirty||settings.hasDirty(),message=>window.confirm(message)))return;if(workspaceFiles.hasDirty()&&!window.confirm('当前工作区文件有未保存修改。退出并放弃修改？'))return;appMenu.close();logoutLocal();$('login-btn').disabled=true;try{await rpc.logout();status('login-message','已退出');}catch(e){onError(e,'login-message');}finally{$('login-btn').disabled=false;}}

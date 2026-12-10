@@ -13,7 +13,6 @@ const PROMPT_SOURCE_LABELS={builtin:'内置提示',global:'全局提示',workspa
 const LIFECYCLE_LABELS={active:'活跃',archived:'已归档',deleted:'已删除'};
 const RUN_STATUS_LABELS={active:'运行中',running:'运行中',waiting_approval:'等待审批',waiting_question:'等待回答',completed:'已完成',stopped:'已停止',failed:'失败',cancelled:'已取消',budget_exhausted:'预算耗尽'};
 const HEADER_STATUS_ICONS={running:'running',paused:'paused','waiting-approval':'paused','waiting-answer':'paused',waiting_approval:'paused',waiting_question:'paused',budget_exhausted:'paused',stopping:'paused',stopped:'stopped',cancelled:'stopped'};
-const EXPORT_STATUS_LABELS={building:'正在构建',cancellation_requested:'已请求取消',finishing:'正在收尾',ready:'已就绪',timed_out:'已超时',cancelled:'已取消',failed:'失败',expired:'已过期'};
 const labelFor=(labels,value,fallback)=>Object.hasOwn(labels,value)?labels[value]:fallback;
 const thinkingLevelText=value=>labelFor(THINKING_LEVEL_LABELS,value,clipped(String(value),60));
 const lifecycleText=value=>labelFor(LIFECYCLE_LABELS,value,'状态未知');

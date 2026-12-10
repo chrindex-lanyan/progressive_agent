@@ -429,19 +429,15 @@ pre{font-family:var(--font-mono);white-space:pre-wrap;overflow-wrap:anywhere;max
 .composer-attachment-panel,.composer-attachment-feedback{min-width:0;max-height:min(24dvh,15rem);overflow:auto;overscroll-behavior:contain;overflow-wrap:anywhere;padding-inline:4px}
 .composer-attachment-panel{padding:6px 8px;border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--soft)}
 .composer-attachment-panel:focus-visible{outline-offset:-3px}
-.composer-attachment-panel #session-documents{max-height:none;overflow:visible}
 .composer-attachment-panel input[type=file]{max-width:100%}
 .composer-attachment-feedback :is(.status,.image-upload-list){margin-block:2px}
 .composer-attachment-feedback .image-upload-list:empty{display:none}
 .composer-attachment-feedback button{min-height:32px;padding:4px 8px}
-#composer-image-options label,#composer-document-options label{display:block;margin:.5rem 0}
-#composer-document-files{max-width:100%}
-#session-documents{max-height:min(36vh,19rem);overflow:auto}
-#session-documents>.artifact-actions{position:sticky;top:0;z-index:1;background:var(--paper)}
+#composer-image-options label{display:block;margin:.5rem 0}
 .image-upload-list{list-style:none;margin:.4rem 0;padding:0}
-.image-upload-row,.document-upload-row,.image-upload-pending:not([hidden]){display:flex;align-items:center;flex-wrap:wrap;gap:.5rem}
-.image-upload-row,.document-upload-row{margin:.35rem 0;overflow-wrap:anywhere}
-.image-upload-row strong,.document-upload-row strong{min-width:0}
+.image-upload-row,.image-upload-pending:not([hidden]){display:flex;align-items:center;flex-wrap:wrap;gap:.5rem}
+.image-upload-row{margin:.35rem 0;overflow-wrap:anywhere}
+.image-upload-row strong{min-width:0}
 .image-upload-pending{padding:.45rem 0}
 
 /* Pending approval dock directly below composer */
@@ -3148,7 +3144,6 @@ details[open]>summary{margin-bottom:8px}
   border-radius:8px;
 }
 :root[data-style="material-design"] .wf-new-bar,
-:root[data-style="material-design"] .wf-venv-panel,
 :root[data-style="material-design"] .wf-optin-card{
   padding:9px 10px;
   border-radius:11px;
@@ -3158,8 +3153,7 @@ details[open]>summary{margin-bottom:8px}
   flex-direction:column;
   gap:7px;
 }
-:root[data-style="material-design"] .wf-new-bar[hidden],
-:root[data-style="material-design"] .wf-venv-panel[hidden]{
+:root[data-style="material-design"] .wf-new-bar[hidden]{
   display:none;
 }
 :root[data-style="material-design"] .wf-new-row{
@@ -3172,50 +3166,6 @@ details[open]>summary{margin-bottom:8px}
   min-width:0;
   font-size:12.5px;
   padding:5px 8px;
-}
-:root[data-style="material-design"] .wf-venv-head{
-  display:flex;
-  align-items:center;
-  justify-content:space-between;
-  gap:6px;
-}
-:root[data-style="material-design"] .wf-venv-head h3{
-  margin:0;
-  font-size:12.5px;
-  font-weight:600;
-  color:var(--text-strong);
-}
-:root[data-style="material-design"] .wf-venv-row{
-  display:flex;
-  align-items:center;
-  justify-content:space-between;
-  gap:8px;
-  padding:6px 0;
-  border-top:1px solid var(--line-soft);
-}
-:root[data-style="material-design"] .wf-venv-info{
-  display:flex;
-  flex-direction:column;
-  gap:2px;
-  min-width:0;
-}
-:root[data-style="material-design"] .wf-venv-title{
-  display:flex;
-  align-items:center;
-  gap:6px;
-  font-size:12.5px;
-}
-:root[data-style="material-design"] .wf-venv-log{
-  max-height:140px;
-  overflow:auto;
-  margin:0;
-  padding:7px 9px;
-  font-size:11.5px;
-  border-radius:8px;
-  background:var(--soft);
-  border:1px solid var(--line-soft);
-  white-space:pre-wrap;
-  word-break:break-word;
 }
 :root[data-style="material-design"] .wf-inline-actions{
   display:inline-flex;

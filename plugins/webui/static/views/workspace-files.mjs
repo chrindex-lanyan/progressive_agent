@@ -159,8 +159,7 @@ export function createInspectorSpaceController({
 }
 
 /**
- * Workspace-confined file browser, native viewer, CAS text editor,
- * and lazy opt-in WebUI Python venv panel for PDF/Office extraction.
+ * Workspace-confined file browser, native pure Rust/JS viewer, and CAS text editor.
  */
 export function createWorkspaceFilesView(state, {
   rpc,

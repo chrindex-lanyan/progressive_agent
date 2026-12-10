@@ -807,7 +807,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     if(event.target===scroller&&event.key==='End'&&atBottom()&&!state.timeline.older){follow();syncHistoryControls();rememberScroll();}
     else if(['Enter',' ','Home','End','ArrowUp','ArrowDown','PageUp','PageDown'].includes(event.key))holdCard(event);
   });
-  function clearTranscript(){runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();shownWindow=undefined;earlierRowEnd=0;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
+  function clearTranscript(){runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();shownWindow=undefined;pendingLiveTop=false;earlierRowEnd=0;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
   function initialHistory(scroller,transcript,session){
     const welcome=$('transcript-empty');
     welcome.hidden=!!session||rowsByKey.size>0;
@@ -872,11 +872,9 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         const timeline=state.timeline,trail=(timeline.olderTrail??=[]);
         if(!timeline.older){
           const msgs=new Map(state.messages);
-          const last=mergeRecords(msgs,[]).at(-1);
-          const fetchedBefore=last?.seq?String(decimal(last.seq)+1n):null;
           if(trail.length>=512)trail.shift();
           trail.push({kind:'live'});
-          timeline.older={messages:msgs,before:timeline.liveBefore,fetchedBefore,rowEnd:earlierRowEnd};
+          timeline.older={messages:msgs,before:timeline.liveBefore,fromLive:true,rowEnd:earlierRowEnd};
         }else{
           if(trail.length>=512)trail.shift();
           trail.push({kind:'slice',rowEnd:timeline.older.rowEnd});
@@ -975,7 +973,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         }
       }
       earlierRowEnd=0;
-      for(let i=(older?.rowEnd??rows.length)-1;i>=0;i--){
+      for(let i=Math.min(older?.rowEnd??rows.length,rows.length)-1;i>=0;i--){
         if(next.size===rowLimit){earlierRowEnd=i+1;break;}
         const row=rows[i],item=row.item??row.result??row.source;
         const key=JSON.stringify([row.item?'item':row.source?'call':'result',row.item?.event_id??row.source?.event_id??row.result?.event_id,row.index??null]);

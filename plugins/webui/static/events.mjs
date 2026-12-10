@@ -156,7 +156,7 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
       const next=olderCursor(result,boundary-1n);
       const messages=new Map();const retained=retainRecords(messages,records,LIVE_MESSAGES);
       const trail=(timeline.olderTrail??=[]);
-      const entry=previous?(previous.fetchedBefore?{kind:'page',beforeSeq:previous.fetchedBefore,rowEnd:previous.rowEnd}:null):{kind:'live'};
+      const entry=previous?(!previous.fromLive&&previous.fetchedBefore?{kind:'page',beforeSeq:previous.fetchedBefore,rowEnd:previous.rowEnd}:null):{kind:'live'};
       if(entry){
         if(trail.length>=MAX_HISTORY_TRAIL)trail.shift();
         trail.push(entry);

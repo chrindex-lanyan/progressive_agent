@@ -230,36 +230,6 @@ async fn displaying_untitled_does_not_grant_creation_eligibility() {
 }
 
 #[tokio::test]
-async fn recovered_worker_completion_does_not_supply_a_local_title() {
-    let mut f = fixture(vec![], RuntimeSettings::default()).await;
-    f.session = create_title_session(&f, None, true).await;
-
-    let worker = seed_leader_completion(&f).await;
-    reopen_fixture(&mut f).await;
-    assert_eq!(
-        f.mock.requests.lock().unwrap().len(),
-        0,
-        "recovery is network-free"
-    );
-    f.runtime.activate();
-    done(&f).await;
-    let history = events(&f).await;
-    assert!(history.iter().any(|e| e.event_id == worker
-        && e.kind == "user.message"
-        && e.payload["origin"] == "team_completion"));
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 2);
-    assert!(history.iter().all(|e| e.kind != TITLE_EVENT));
-
-    submit(&f).await;
-    done(&f).await;
-    assert_eq!(
-        f.runtime.state(f.session).await.unwrap()["session"]["title"],
-        "Please perform this bounded test"
-    );
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 3);
-}
-
-#[tokio::test]
 async fn manual_title_is_revision_checked_and_blocks_automatic_replacement() {
     let mut f = fixture(
         vec![

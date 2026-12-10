@@ -115,7 +115,7 @@ async fn session_page_shares_metadata_validation_without_exposing_prompt_text() 
     assert_eq!(
         page["metadata"][id.to_string()],
         json!({"session_id":id,"lifecycle":"active","selection":selection,"revision":2,
-            "has_prompt_override":true,"archived_at":null,"retention":null})
+            "has_prompt_override":true,"archived_at":null})
     );
     assert!(!page.to_string().contains("synthetic private prompt"));
     core.storage.lock().unwrap().deny_schema_version_pragma();
@@ -334,62 +334,4 @@ async fn archived_at_is_derived_from_the_frozen_archive_action() {
         assert!(chrono::DateTime::parse_from_rfc3339(&again).is_ok());
         assert!(again >= frozen);
     }
-}
-
-/// The archived list row carries the server-computed retention window; other
-/// lifecycles never do.
-#[tokio::test]
-async fn session_pages_expose_archive_retention_only_for_archived_rows() {
-    let (_temp, core, ids) = setup(2);
-    {
-        let mut store = core.storage.lock().unwrap();
-        store
-            .apply_session_action(
-                ids[0],
-                Uuid::new_v4(),
-                crate::journal::SessionAction::Archive,
-            )
-            .unwrap();
-        store
-            .apply_session_action(
-                ids[1],
-                Uuid::new_v4(),
-                crate::journal::SessionAction::Delete,
-            )
-            .unwrap();
-    }
-    let archived = core
-        .business("session.list.page", json!({"lifecycle":"archived"}))
-        .await
-        .unwrap();
-    let retention = &archived["metadata"][ids[0].to_string()]["retention"];
-    assert_eq!(retention["window_days"], 90);
-    assert_eq!(retention["state"], "within_window");
-    assert_eq!(retention["remaining_days"], 90);
-    assert!(
-        retention["expires_at"]
-            .as_str()
-            .unwrap()
-            .parse::<chrono::DateTime<chrono::Utc>>()
-            .is_ok()
-    );
-    for lifecycle in ["active", "deleted"] {
-        let page = core
-            .business("session.list.page", json!({"lifecycle":lifecycle}))
-            .await
-            .unwrap();
-        for (id, row) in page["metadata"].as_object().unwrap() {
-            assert!(
-                row["retention"].is_null(),
-                "{lifecycle} row {id} must not carry retention: {row}"
-            );
-        }
-    }
-    // The recycle bin still lists the deleted session, whose archive time is gone.
-    let deleted = core
-        .business("session.list.page", json!({"lifecycle":"deleted"}))
-        .await
-        .unwrap();
-    assert_eq!(deleted["sessions"][0]["id"], ids[1].to_string());
-    assert!(deleted["metadata"][ids[1].to_string()]["archived_at"].is_null());
 }

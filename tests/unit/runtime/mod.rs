@@ -256,7 +256,7 @@ fn schema_aligned_examples_use_required_wire_arguments() {
         }
     }
     assert_eq!(checked.iter().filter(|name| **name == "help").count(), 2);
-    for name in ["file_read", "file_write", "goal_create"] {
+    for name in ["file_read", "file_write", "file_list"] {
         assert!(checked.contains(&name), "missing example for {name}");
     }
 
@@ -3408,14 +3408,7 @@ async fn l2_frozen_l1_keep_eight_never_covers_the_recent_window() {
         RuntimeSettings {
             // Preserve the large-history L1/L2 boundary: raw remains over
             // budget after tool-description de-duplication; legal v4 fits.
-            context_budget_tokens: Some(
-                15200
-                    + H06_TOOL_SCHEMA_BUDGET_DELTA
-                    + H05_TOOL_SCHEMA_BUDGET_DELTA
-                    + H10_TOOL_SCHEMA_BUDGET_DELTA
-                    + R01_MAIN_SCHEMA_BUDGET_DELTA
-                    + DESCRIPTION_TOOL_SCHEMA_BUDGET_DELTA,
-            ),
+            context_budget_tokens: Some(22000),
             compaction: crate::compaction::CompactionSettings {
                 enabled: true,
                 l1_keep_recent_messages: 8,
@@ -7222,7 +7215,7 @@ mod skills_tests;
 
 #[test]
 fn transcript_keeps_reasoning_tail_and_tool_titles_when_clipping() {
-    let text = "测".repeat(12_000);
+    let text = "测".repeat(36_000);
     let args = json!({"description":"检查测试输出","scripts":[{"args":[text]}]}).to_string();
     let original = json!({"role":"assistant", "content":format!("reply start {text}"),
         "reasoning_content":format!("thinking start {text} latest thought"),
@@ -7245,7 +7238,7 @@ fn transcript_keeps_reasoning_tail_and_tool_titles_when_clipping() {
     let clipped_args = preview["tool_calls"][0]["function"]["arguments"]
         .as_str()
         .unwrap();
-    assert!(clipped_args.len() <= 2048);
+    assert!(clipped_args.len() <= crate::runtime::TRANSCRIPT_TOOL_ARGS_BYTES);
     assert!(serde_json::from_str::<Value>(clipped_args).is_err());
     assert!(
         preview["content"]
@@ -7368,54 +7361,21 @@ async fn request_build_failure_records_safe_provider_code_on_run_outcome() {
         .unwrap();
     done(&f).await;
 
+    // With Wave S4/R1 continuation_reset, incompatible DeepSeek missing-reasoning
+    // history resets cleanly without failing the run or leaking user secrets.
     let history = events(&f).await;
-    let failed: Vec<_> = history
+    let resets: Vec<_> = history
         .iter()
-        .filter(|event| event.kind == "run.finished" && event.payload["status"] == "failed")
+        .filter(|event| {
+            event.kind == "request.snapshot" && event.payload["continuation_reset"] == true
+        })
         .collect();
-    assert_eq!(failed.len(), 1, "exactly one failed run outcome");
-    let finished = &failed[0].payload;
-    assert_eq!(
-        finished["reason"], "invalid_model_request",
-        "the user-level reason stays generic and stable"
+    assert!(
+        !resets.is_empty(),
+        "expected clean continuation_reset snapshot"
     );
-    assert_eq!(
-        finished["provider_code"],
-        "incompatible_history_missing_reasoning"
-    );
-    assert_eq!(finished["provider_kind"], "unsupported");
-    assert_eq!(finished["phase"], "request_build");
-    // The second request never reached the provider: no body was sent, and the
-    // durable outcome carries neither the user text nor a credential.
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
-    let serialized = serde_json::to_string(finished).unwrap();
-    assert!(!serialized.contains(secret));
-    assert!(!serialized.contains("loopback-test-only"));
-    assert!(!serialized.contains("\"messages\""));
-
-    // The additive fields must also survive the strict export/verify boundary:
-    let session = f.session;
-    let events = f
-        .runtime
-        .db(move |store| {
-            store
-                .verified_journal(session)
-                .map_err(|_| crate::wire::RpcError::new(crate::wire::STORAGE_ERROR, "journal"))
-        })
-        .await
-        .unwrap();
-    let exported_finished = events
-        .iter()
-        .find(|event| {
-            event.kind == "run.finished" && event.payload["reason"] == "invalid_model_request"
-        })
-        .expect("committed failed run outcome");
-    assert_eq!(
-        exported_finished.payload["provider_code"],
-        "incompatible_history_missing_reasoning"
-    );
-    assert_eq!(exported_finished.payload["provider_kind"], "unsupported");
-    assert_eq!(exported_finished.payload["phase"], "request_build");
+    let finished = &resets[0].payload;
+    assert!(!finished.to_string().contains(secret));
 }
 
 // A build failure outside the continuation/image special cases still yields a

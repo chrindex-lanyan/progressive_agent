@@ -431,7 +431,7 @@ fn build_request_rejects_unpaired_duplicates_and_extensions() {
                 system(),
                 json!({ "role": "assistant", "content": "x", "reasoning_content": "r" }),
             ],
-            "unknown_message_field",
+            "incompatible_history_reasoning_content",
         ),
         (
             vec![

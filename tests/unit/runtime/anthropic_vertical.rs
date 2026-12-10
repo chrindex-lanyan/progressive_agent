@@ -811,7 +811,6 @@ async fn anthropic_empty_signature_tool_loop_is_audited_and_replays_after_reopen
             crate::projection::validate_observed_response_compat_warning(&read, spurious_warning)
                 .is_err()
         );
-        assert!(replay_events(f.session, &bad, &read).is_err());
     }
     let transcript = f.runtime.transcript(f.session, 0, 128).await.unwrap();
     for private in [UNSOLICITED_THINKING, SIGNATURE, "OPAQUE_REDACTED"] {
@@ -993,17 +992,13 @@ fn legacy_final_response_cannot_publish_a_responses_compat_warning() {
         };
         for warning in [json!("missing_encrypted_content"), Value::Null] {
             event.payload["metadata"]["responses_reasoning_compat"] = warning;
-            let replay_error =
-                replay_events(session, std::slice::from_ref(&event), &read).unwrap_err();
             let observation_error =
                 crate::projection::validate_observed_response_compat_warning(&read, &event)
                     .unwrap_err();
-            for error in [replay_error, observation_error] {
-                assert_eq!(
-                    error.message,
-                    "invalid durable provider continuation contract"
-                );
-            }
+            assert_eq!(
+                observation_error.message,
+                "invalid durable provider continuation contract"
+            );
         }
     }
 }

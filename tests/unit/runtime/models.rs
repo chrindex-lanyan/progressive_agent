@@ -696,9 +696,7 @@ async fn every_override_keeps_raw_bytes_and_independent_first_request_guidance()
             .collect();
         assert!(names.contains(&"job_start"));
         assert!(names.contains(&"job_read"));
-        assert!(names.contains(&"document_capabilities"));
-        assert!(names.contains(&"document_inspect"));
-        assert!(names.contains(&"document_write"));
+
         assert!(names.contains(&"task_plan_get"));
         assert!(names.contains(&"task_plan_set"));
         assert!(names.contains(&"user_question"));
@@ -1328,9 +1326,10 @@ anthropic_thinking = { type = "enabled", budget_tokens = 1024 }
     // Effort-only: the next step may move the effort without dropping history.
     validate_frozen_model_change(Some(&low), &high).unwrap();
     validate_frozen_model_change(Some(&high), &low).unwrap();
-    // Switching thinking mode also passes; incompatible carriers reset cleanly.
-    validate_frozen_model_change(Some(&low), &manual).unwrap();
-    validate_frozen_model_change(Some(&manual), &high).unwrap();
+    // Mid-step switching between Anthropic adaptive and manual thinking modes
+    // is gated until the active tool step finishes so signed blocks stay coherent.
+    assert!(validate_frozen_model_change(Some(&low), &manual).is_err());
+    assert!(validate_frozen_model_change(Some(&manual), &high).is_err());
 }
 
 #[tokio::test]

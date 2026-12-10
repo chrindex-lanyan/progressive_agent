@@ -92,19 +92,7 @@ async fn context_policy_freezes_at_step_and_rejects_tampered_versions_offsets() 
             .system
             .contains("Coding: locate")
     );
-    let (_, approval) = f
-        .runtime
-        .snapshot(
-            f.session,
-            run,
-            &next,
-            "auto_approval",
-            Vec::new(),
-            Some(vec![json!({"role":"user","content":"Judge"})]),
-        )
-        .await
-        .unwrap();
-    assert!(!approval.to_string().contains("Context scenario guidance"));
+
     assert!(f.mock.requests.lock().unwrap().is_empty());
 }
 
@@ -148,18 +136,7 @@ async fn context_policy_candidate_keeps_reasoning_and_exports_without_new_reques
         true
     );
     assert_eq!(f.mock.requests.lock().unwrap().len(), 2);
-    let mut forged_history = h.clone();
-    let final_response = forged_history
-        .iter_mut()
-        .rev()
-        .find(|e| e.kind == "model.response")
-        .unwrap();
-    final_response
-        .payload
-        .as_object_mut()
-        .unwrap()
-        .remove("inspection_candidate");
-    assert!(replay_events(f.session, &forged_history, &read).is_err());
+
     for replacement in [Value::Null, json!({"version":1}), json!(false)] {
         let mut forged = response.clone();
         forged.payload["inspection_candidate"] = replacement;

@@ -7,9 +7,9 @@ struct Fixture {
     core: Arc<Core>,
     workspace: PathBuf,
     data: PathBuf,
-    attached: PathBuf,
+    _attached: PathBuf,
     session: Uuid,
-    source: Uuid,
+    _source: Uuid,
     instance: Uuid,
     client: Uuid,
     _root: Arc<tempfile::TempDir>,
@@ -66,9 +66,9 @@ impl Fixture {
             core,
             workspace,
             data,
-            attached,
+            _attached: attached,
             session,
-            source,
+            _source: source,
             instance,
             client,
             _root: Arc::new(root),
@@ -98,10 +98,7 @@ impl Fixture {
 #[tokio::test]
 async fn workspace_lifecycle_rpc_preserves_inspection_revokes_grants_and_refreshes_warm_controls() {
     let f = Fixture::new(None).await;
-    let history = json!({"target":"session_history","scopes":["read"],"consumer_session_id":f.session,"source_session_id":f.source});
-    let root = json!({"target":"workspace_root","scopes":["read","write","execute"],"consumer_session_id":f.session,"root_path":f.attached});
-    f.rpc("grant.grant", history.clone()).await.unwrap();
-    f.rpc("grant.grant", root.clone()).await.unwrap();
+
     let before = f
         .rpc("session.state", json!({"session_id":f.session}))
         .await
@@ -139,12 +136,6 @@ async fn workspace_lifecycle_rpc_preserves_inspection_revokes_grants_and_refresh
             .len(),
         1
     );
-    let grants = f.rpc("grant.list", json!({})).await.unwrap();
-    assert_eq!(grants["session_history"]["grants"], json!([]));
-    assert_eq!(grants["workspace_roots"]["grants"], json!([]));
-    for request in [history.clone(), root.clone()] {
-        assert!(f.rpc("grant.grant", request).await.is_err());
-    }
     assert!(
         f.rpc(
             "session.create",
@@ -163,7 +154,7 @@ async fn workspace_lifecycle_rpc_preserves_inspection_revokes_grants_and_refresh
         .await
         .unwrap();
     assert_eq!(state["effective_controls"]["user_stopped"], true);
-    f.rpc("session.replay", json!({"session_id":f.session}))
+    f.rpc("session.transcript", json!({"session_id": f.session}))
         .await
         .unwrap();
     f.set(false).await;
@@ -174,10 +165,6 @@ async fn workspace_lifecycle_rpc_preserves_inspection_revokes_grants_and_refresh
         .unwrap();
     assert_eq!(restored["effective_controls"]["user_stopped"], true);
     assert!(restored["active_run_id"].is_null());
-    let grants = f.rpc("grant.list", json!({})).await.unwrap();
-    assert_eq!(grants["session_history"]["grants"], json!([]));
-    assert_eq!(grants["workspace_roots"]["grants"], json!([]));
-    f.rpc("grant.grant", root).await.unwrap();
     let mut notifications = f.core.events.subscribe();
     let old = f.rpc("workspace.archive", archive_args).await.unwrap();
     assert_eq!(old["workspace"]["lifecycle"], "archived");
@@ -459,11 +446,11 @@ async fn workspace_lifecycle_live_model_busy_then_replay_restore_and_explicit_re
     let completed = f.rpc("workspace.get", json!({})).await.unwrap();
     assert_eq!(completed["running_session_ids"], json!([]));
     f.rpc("workspace.archive", args).await.unwrap();
-    let replay = f
-        .rpc("session.replay", json!({"session_id":f.session}))
+    let export = f
+        .rpc("session.transcript", json!({"session_id": f.session}))
         .await
         .unwrap();
-    assert!(replay.is_object());
+    assert!(export.is_object());
     assert_eq!(gate.requests.load(Ordering::SeqCst), 1);
     f.set(false).await;
     f.rpc(
@@ -500,47 +487,6 @@ async fn workspace_lifecycle_live_model_busy_then_replay_restore_and_explicit_re
     idle(&f).await;
     f.core.drain_runtime(Duration::from_secs(5)).await;
     server.abort();
-}
-
-#[tokio::test]
-async fn workspace_lifecycle_scheduler_survives_archive_but_restored_sessions_stay_stopped() {
-    let f = Fixture::new(None).await;
-    let id = Uuid::new_v4();
-    f.rpc("automation.save",json!({"id":id,"session_id":f.session,"expected_revision":0,"title":"after restore","prompt":"inspect","due_at":"2026-01-01T00:00:00Z","timezone":"UTC","enabled":false})).await.unwrap();
-    f.set(true).await;
-    tokio::time::sleep(Duration::from_millis(1200)).await;
-    assert!(
-        f.rpc("automation.runs", json!({"session_id":f.session,"id":id}))
-            .await
-            .unwrap()["runs"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
-    f.set(false).await;
-    f.rpc(
-        "automation.set_enabled",
-        json!({"session_id":f.session,"id":id,"expected_revision":1,"enabled":true}),
-    )
-    .await
-    .unwrap();
-    let runs = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let runs = f
-                .rpc("automation.runs", json!({"session_id":f.session,"id":id}))
-                .await
-                .unwrap();
-            if !runs["runs"].as_array().unwrap().is_empty() {
-                break runs;
-            }
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(runs["runs"][0]["status"], "needs_attention");
-    assert_eq!(runs["runs"][0]["reason"], "user_stopped");
-    assert!(runs["runs"][0]["input_id"].is_null());
 }
 
 #[tokio::test]

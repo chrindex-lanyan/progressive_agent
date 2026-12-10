@@ -1,46 +1,106 @@
-//! Independent per-session PA text board. Only the text validators are shared with Team.
+//! Independent per-session Markdown scratchpad (`@blackboard.md`).
+//!
+//! Stored as a real session-private file under `<data_dir>/sessions/<id>/blackboard/blackboard.md`
+//! so models reuse `file_read` / `file_edit` / `file_write` / `file_search` with zero dedicated
+//! blackboard tool schemas and zero pollution of the user's workspace or Git tree.
 use crate::task_validation::nonempty_bounded;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+/// Legacy journal event kind retained only for journal event categorization.
 pub(crate) const UPDATED_EVENT: &str = "blackboard.updated";
 
-#[derive(Debug, Serialize)]
-pub(crate) struct Blackboard {
-    pub(crate) session_id: Uuid,
-    pub(crate) enabled: bool,
-    pub(crate) entries: Vec<Entry>,
-}
+/// Virtual path exposed to models via `file_read`, `file_edit`, `file_write`, and `file_search`.
+pub const VIRTUAL_PATH: &str = "@blackboard.md";
 
-/// Format the 1-line post-compaction pointer reminder for an enabled blackboard.
-/// Never dumps note contents; reminds the model to call `blackboard_get` if needed.
-pub(crate) fn l2_compaction_hint(enabled: bool, note_count: usize) -> Option<String> {
-    if !enabled {
-        return None;
-    }
-    if note_count > 0 {
-        Some(format!(
-            "Blackboard: Session blackboard is enabled ({note_count} notes). Call blackboard_get if you need pinned constraints or document paths."
-        ))
-    } else {
-        Some(
-            "Blackboard: Session blackboard is enabled (empty). Call blackboard_put to pin key constraints or document paths across compactions."
-                .into(),
-        )
-    }
-}
+/// Backing filename inside the session-private blackboard directory.
+pub const FILE_NAME: &str = "blackboard.md";
 
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Entry {
-    pub(crate) key: String,
-    pub(crate) text: String,
-    pub(crate) revision: u64,
-}
+/// SHA-256 of an empty (0-byte) blackboard file.
+pub const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 pub const MAX_BOARD_KEY_BYTES: usize = 128;
 pub const MAX_BOARD_TEXT_BYTES: usize = 64 * 1024;
 
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct Blackboard {
+    pub(crate) session_id: Uuid,
+    pub(crate) enabled: bool,
+    pub(crate) path: &'static str,
+    pub(crate) content: String,
+    pub(crate) sha256: String,
+    pub(crate) bytes: usize,
+    pub(crate) lines: usize,
+}
+
+impl Blackboard {
+    pub(crate) fn from_content(session_id: Uuid, enabled: bool, content: String) -> Self {
+        let bytes = content.len();
+        let lines = count_lines(&content);
+        let sha256 = if bytes == 0 {
+            EMPTY_SHA256.to_owned()
+        } else {
+            sha256_hex(content.as_bytes())
+        };
+        Self {
+            session_id,
+            enabled,
+            path: VIRTUAL_PATH,
+            content,
+            sha256,
+            bytes,
+            lines,
+        }
+    }
+}
+
+pub(crate) fn count_lines(content: &str) -> usize {
+    if content.is_empty() {
+        0
+    } else {
+        content.lines().count()
+    }
+}
+
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+pub(crate) fn is_virtual_path(path: &str) -> bool {
+    path.trim() == VIRTUAL_PATH
+}
+
+/// Concise system-context guidance injected only when session blackboard is enabled.
+pub(crate) fn prompt_guidance() -> &'static str {
+    "Session blackboard is enabled at @blackboard.md (<=64 KiB, session-private): use file_read, file_edit, file_write, or file_search with path \"@blackboard.md\" to keep key goals, constraints, and paths across compactions (not visible to bash)."
+}
+
+/// Format the 1-line post-compaction pointer reminder for an enabled blackboard.
+/// Never dumps note contents; reminds the model to inspect `@blackboard.md` via `file_read`.
+pub(crate) fn l2_compaction_hint(enabled: bool, lines: usize, bytes: usize) -> Option<String> {
+    if !enabled {
+        return None;
+    }
+    if bytes > 0 {
+        Some(format!(
+            "Blackboard: Session blackboard is enabled at {VIRTUAL_PATH} ({lines} lines, {bytes} bytes). Use file_read / file_edit / file_write / file_search on \"{VIRTUAL_PATH}\" if you need pinned constraints, goals, or document paths (not visible to bash)."
+        ))
+    } else {
+        Some(format!(
+            "Blackboard: Session blackboard is enabled at {VIRTUAL_PATH} (empty). Use file_write / file_edit on \"{VIRTUAL_PATH}\" to pin key goals, constraints, or document paths across compactions (not visible to bash)."
+        ))
+    }
+}
+
+/// Validator for single-file blackboard content (empty allowed to clear the board).
+pub fn valid_blackboard_content(text: &str) -> bool {
+    text.len() <= MAX_BOARD_TEXT_BYTES && !text.chars().any(|c| c == '\0')
+}
+
+/// Shared key/text validators kept for Team metadata validation.
 pub fn valid_board_key(key: &str) -> bool {
     nonempty_bounded(key, MAX_BOARD_KEY_BYTES)
         && key.trim() == key

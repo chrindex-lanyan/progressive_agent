@@ -2226,7 +2226,11 @@ impl Core {
                         "session.transcript.preview",
                     ]);
                     if operator {
-                        capabilities.extend(["session.title.set", "session.permission.set"]);
+                        capabilities.extend([
+                            "session.title.set",
+                            "session.permission.set",
+                            "session.auto_continue.set",
+                        ]);
                         #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
                         capabilities.extend(crate::workspace_files::CAPABILITIES);
                     }
@@ -3376,27 +3380,68 @@ impl Core {
                 }
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
-                struct SetBlackboardMode {
+                struct SetBlackboard {
                     session_id: Uuid,
-                    enabled: bool,
+                    #[serde(default)]
+                    enabled: Option<bool>,
+                    #[serde(default)]
+                    content: Option<String>,
                 }
-                let args: SetBlackboardMode = object(params)?;
-                let (previous, enabled) = self
-                    .with_store(move |store| {
-                        store.set_blackboard_mode(args.session_id, args.enabled)
-                    })
-                    .await?;
-                if previous != enabled {
-                    let _ = self.events.send(wire::notification(
-                        "session.blackboard.changed",
-                        json!({"session_id": args.session_id, "enabled": enabled}),
+                let args: SetBlackboard = object(params)?;
+                if args.enabled.is_none() && args.content.is_none() {
+                    return Err(RpcError::invalid_params(
+                        "session.blackboard.set requires enabled or content",
                     ));
                 }
-                Ok(json!({
-                    "session_id": args.session_id,
-                    "enabled": enabled,
-                    "changed": previous != enabled,
-                }))
+                let session_id = args.session_id;
+                let next_enabled = args.enabled;
+                let next_content = args.content;
+                let (board, changed) = self
+                    .with_store(move |store| {
+                        let mut changed = false;
+                        if let Some(enabled) = next_enabled {
+                            let (previous, current) =
+                                store.set_blackboard_mode(session_id, enabled)?;
+                            changed |= previous != current;
+                        }
+                        let board = if let Some(content) = next_content {
+                            changed = true;
+                            store.write_blackboard_file(session_id, &content)?
+                        } else {
+                            store.blackboard(session_id)?
+                        };
+                        Ok((board, changed))
+                    })
+                    .await?;
+                if changed {
+                    let _ = self.events.send(wire::notification(
+                        "session.blackboard.changed",
+                        json!({"session_id": session_id, "enabled": board.enabled}),
+                    ));
+                }
+                let mut value = serde_json::to_value(board).map_err(|_| internal())?;
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("changed".into(), json!(changed));
+                }
+                Ok(value)
+            }
+            "session.auto_continue.set" => {
+                if !operator {
+                    return Err(RpcError::new(
+                        wire::NOT_READY,
+                        "auto_continue control requires an operator ingress",
+                    ));
+                }
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct SetAutoContinue {
+                    session_id: Uuid,
+                    action: crate::runtime::auto_continue_tools::ControlAction,
+                }
+                let args: SetAutoContinue = object(params)?;
+                self.runtime()?
+                    .set_auto_continue(args.session_id, args.action)
+                    .await
             }
             "tasknode.list" | "session.plan.get" => {
                 let args: SessionId = object(params)?;

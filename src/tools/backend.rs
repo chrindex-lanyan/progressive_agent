@@ -145,6 +145,7 @@ async fn wait_deadline(not_after: Option<std::time::Instant>) {
 
 struct Inner {
     selected_read_file: Option<PathBuf>,
+    blackboard_only: bool,
     root: Dir,
     root_path: PathBuf,
     root_alias: PathBuf,

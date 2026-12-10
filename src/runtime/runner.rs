@@ -35,6 +35,7 @@ impl RuntimeService {
             {
                 return;
             }
+            let auto_round = s.pending_auto_continue_round.take();
             s.owner = Some(Owner {
                 _workspace: workspace_lease,
                 run,
@@ -52,8 +53,11 @@ impl RuntimeService {
                 permits: HashMap::new(),
                 waiting: None,
                 question_waiting: None,
-                automatic_wake: false,
+                automatic_wake: auto_round.is_some(),
                 attempted_inputs: HashSet::new(),
+                successful_work_tools: 0,
+                auto_continue_started_in_run: false,
+                auto_continue_round: auto_round,
             });
         }
         self.spawn_runner(session, run);
@@ -292,13 +296,19 @@ impl RuntimeService {
         {
             super::title_tools::finish_local(&self, session, run).await;
         }
-        let attempted_inputs = {
+        let (attempted_inputs, work_tools, auto_started_here) = {
             let c = self.lock();
             c.sessions
                 .get(&session)
                 .and_then(|s| s.owner.as_ref())
                 .filter(|owner| owner.run == run)
-                .map(|owner| owner.attempted_inputs.clone())
+                .map(|owner| {
+                    (
+                        owner.attempted_inputs.clone(),
+                        owner.successful_work_tools,
+                        owner.auto_continue_started_in_run,
+                    )
+                })
                 .unwrap_or_default()
         };
         {
@@ -307,6 +317,12 @@ impl RuntimeService {
                 && s.owner.as_ref().is_some_and(|o| o.run == run)
             {
                 s.owner = None;
+                if matches!(status, "needs_review" | "failed" | "stopped")
+                    && s.auto_continue.status == state::AutoContinueStatus::Active
+                {
+                    s.auto_continue.status = state::AutoContinueStatus::Paused;
+                    s.pending_auto_continue_round = None;
+                }
             }
         }
         self.changed.notify_waiters();
@@ -350,6 +366,65 @@ impl RuntimeService {
                 let _ = self.wake_context_blocked_by_input(session, id).await;
             }
             self.kick(session);
+        } else if pending_inputs.is_empty()
+            && finish_committed
+            && reconciliation_ok
+            && status == "completed"
+            && natural_outcome == Some(TurnOutcome::NaturalCompleted)
+        {
+            let (should_kick, state_changed) = {
+                let mut c = self.lock();
+                if let Some(s) = c.sessions.get_mut(&session)
+                    && s.auto_continue.status == state::AutoContinueStatus::Active
+                    && s.owner.is_none()
+                    && s.is_active()
+                    && !s.team_read_only
+                    && !s.noninteractive
+                    && !s.control_pending
+                    && s.management.is_none()
+                    && !s.controls.user_stopped
+                    && !s.controls.budget_exhausted
+                    && !s.controls.needs_review
+                {
+                    if work_tools == 0 && !auto_started_here {
+                        s.auto_continue.no_progress_streak =
+                            s.auto_continue.no_progress_streak.saturating_add(1);
+                    } else {
+                        s.auto_continue.no_progress_streak = 0;
+                    }
+                    if s.auto_continue.no_progress_streak >= auto_continue_tools::NO_PROGRESS_LIMIT
+                    {
+                        s.auto_continue.status = state::AutoContinueStatus::Blocked;
+                        s.auto_continue.reason = Some(format!(
+                            "连续 {} 轮无有效工具进展，已自动停止续跑",
+                            auto_continue_tools::NO_PROGRESS_LIMIT
+                        ));
+                        s.pending_auto_continue_round = None;
+                        (false, true)
+                    } else if s.auto_continue.rounds_used >= s.auto_continue.max_rounds {
+                        s.auto_continue.status = state::AutoContinueStatus::Exhausted;
+                        s.auto_continue.reason = Some(format!(
+                            "已达到自动续跑上限（{} 轮）",
+                            s.auto_continue.max_rounds
+                        ));
+                        s.pending_auto_continue_round = None;
+                        (false, true)
+                    } else {
+                        s.auto_continue.rounds_used += 1;
+                        s.pending_auto_continue_round =
+                            Some((s.auto_continue.rounds_used, s.auto_continue.max_rounds));
+                        (true, true)
+                    }
+                } else {
+                    (false, false)
+                }
+            };
+            if state_changed && let Ok(state) = self.state_window(session).await {
+                self.emit("session.state", state);
+            }
+            if should_kick {
+                self.kick(session);
+            }
         }
     }
 
@@ -488,14 +563,19 @@ impl RuntimeService {
                     .extend(pending.iter().map(|input| input.id));
             }
         }
-        let continuation = {
+        let (continuation, mut auto_round) = {
             let mut c = self.lock();
             let s = c.sessions.get_mut(&session).unwrap();
             let v = s.continue_requested;
             s.continue_requested = false;
-            v
+            let round = s
+                .owner
+                .as_ref()
+                .filter(|o| o.run == run)
+                .and_then(|o| o.auto_continue_round);
+            (v, round)
         };
-        if pending.is_empty() && !continuation {
+        if pending.is_empty() && !continuation && auto_round.is_none() {
             return Ok(TurnOutcome::NoWork);
         }
         // Metadata migration must precede SQL active-run admission. The first
@@ -756,6 +836,37 @@ impl RuntimeService {
                 && let Some(error) = first_deferred_error
             {
                 return Err(error);
+            }
+            if let Some((round, max_rounds)) = auto_round.take()
+                && input_ids.is_empty()
+            {
+                let blackboard_enabled = self
+                    .db(move |s| s.blackboard_mode(session))
+                    .await
+                    .unwrap_or(false);
+                let text =
+                    auto_continue_tools::continuation_prompt(round, max_rounds, blackboard_enabled);
+                let injected_at = now();
+                let message = crate::context::render_harness_message(
+                    crate::context::HarnessOrigin::SystemReminder,
+                    &injected_at,
+                    &injected_at,
+                    &text,
+                )?;
+                self.wait_control(session, run, step.id).await?;
+                self.append(
+                    session,
+                    "goal.round",
+                    json!({
+                        "run_id": run,
+                        "step_id": step.id,
+                        "round": round,
+                        "max_rounds": max_rounds,
+                        "injected_at": injected_at,
+                        "message": message,
+                    }),
+                )
+                .await?;
             }
             let (auxiliary, reminder) = (None, None);
             let mut snapshot = self

@@ -509,6 +509,7 @@ fn build_export(
         Markdown {
             title: String,
             session_id: Uuid,
+            blackboard: Option<String>,
             entries: Vec<MarkdownEntry>,
         },
     }
@@ -545,10 +546,14 @@ fn build_export(
                 }))
             }
             ExportFormat::Markdown => {
+                let board = store.blackboard(session_id)?;
+                let blackboard =
+                    (board.enabled && !board.content.trim().is_empty()).then_some(board.content);
                 let entries = collect_markdown_entries(&store, &events);
                 Snapshot::Markdown {
                     title: session.title,
                     session_id: session.id,
+                    blackboard,
                     entries,
                 }
             }
@@ -570,9 +575,16 @@ fn build_export(
         Snapshot::Markdown {
             title,
             session_id,
+            blackboard,
             entries,
         } => {
-            render_markdown_into(&mut writer, &title, session_id, &entries)?;
+            render_markdown_into(
+                &mut writer,
+                &title,
+                session_id,
+                blackboard.as_deref(),
+                &entries,
+            )?;
             Ok(writer.buf)
         }
     }
@@ -582,11 +594,18 @@ fn render_markdown_into(
     out: &mut BoundedWriter,
     title: &str,
     session_id: Uuid,
+    blackboard: Option<&str>,
     entries: &[MarkdownEntry],
 ) -> Result<(), RpcError> {
     out.push_str(&format!(
         "# {title}\n\n- Session ID: `{session_id}`\n\n---\n\n"
     ))?;
+    if let Some(board) = blackboard {
+        out.push_str(&format!(
+            "## Blackboard (`{}`)\n\n{board}\n\n---\n\n",
+            crate::blackboard::VIRTUAL_PATH
+        ))?;
+    }
     for entry in entries {
         match entry {
             MarkdownEntry::User { seq, text } => {

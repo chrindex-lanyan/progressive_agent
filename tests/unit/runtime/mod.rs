@@ -645,6 +645,9 @@ async fn admission_owner(f: &Fixture) -> (Uuid, Step) {
         question_waiting: None,
         automatic_wake: false,
         attempted_inputs: HashSet::new(),
+        successful_work_tools: 0,
+        auto_continue_started_in_run: false,
+        auto_continue_round: None,
     });
     let step = runtime.begin_step(session, run).await.unwrap();
     (run, step)
@@ -4706,10 +4709,11 @@ async fn read_only_tool_guard_denies_known_and_future_writes_without_side_effect
             "task.plan.set",
             json!({"explanation":"forged","plan":[]}),
         ),
+        ("auto_continue", "auto.continue", json!({"action":"start"})),
         (
-            "board",
-            "blackboard.put",
-            json!({"key":"forged","text":"forged","expected_revision":0}),
+            "board_write",
+            "file.write",
+            json!({"path":"@blackboard.md","content":"forged","create_new":true}),
         ),
         ("future", "future_write", json!({"path":"future.txt"})),
     ]);
@@ -4724,7 +4728,7 @@ async fn read_only_tool_guard_denies_known_and_future_writes_without_side_effect
         .iter()
         .filter(|event| event.kind == "tool.result")
         .collect();
-    assert_eq!(results.len(), 6);
+    assert_eq!(results.len(), 7);
     let assets = journal_asset_map(&f).await;
     for result in results {
         assert_eq!(result.payload["status"], "denied");
@@ -6668,6 +6672,9 @@ async fn pure_bad_only_returns_first_source_error_without_snapshot() {
         question_waiting: None,
         automatic_wake: false,
         attempted_inputs: HashSet::new(),
+        successful_work_tools: 0,
+        auto_continue_started_in_run: false,
+        auto_continue_round: None,
     });
     let error = f.runtime.turn(session, run).await.unwrap_err();
     assert_eq!(error.code, CONFLICT);
@@ -6897,6 +6904,9 @@ async fn pure_bad_only_returns_first_not_found_from_team_message() {
         question_waiting: None,
         automatic_wake: false,
         attempted_inputs: HashSet::new(),
+        successful_work_tools: 0,
+        auto_continue_started_in_run: false,
+        auto_continue_round: None,
     });
     let error = f.runtime.turn(session, run).await.unwrap_err();
     assert_eq!(error.code, crate::wire::NOT_FOUND);

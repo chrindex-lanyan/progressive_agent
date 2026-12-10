@@ -1913,9 +1913,12 @@ async fn anthropic_mid_session_team_and_blackboard_toggles_reset_continuation_an
         second_tools.contains(&"team_spawn"),
         "second_tools={second_tools:?}"
     );
+    assert!(!second_tools.contains(&"blackboard_get"));
     assert!(
-        second_tools.contains(&"blackboard_get"),
-        "second_tools={second_tools:?}"
+        requests[1]["system"]
+            .as_str()
+            .is_some_and(|s| s.contains("@blackboard.md")),
+        "expected @blackboard.md guidance in second Anthropic system prompt"
     );
 
     let events = history(&f);

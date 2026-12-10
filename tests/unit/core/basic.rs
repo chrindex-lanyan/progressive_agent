@@ -102,9 +102,7 @@ async fn blackboard_read_rpc_is_scoped_and_has_no_write_companion() {
         let mut storage = a.storage.lock().unwrap();
         let id = storage.create_session(Uuid::new_v4(), "board").unwrap().id;
         storage.set_blackboard_mode(id, true).unwrap();
-        storage
-            .put_blackboard_entry(id, Uuid::new_v4(), "same key", "only A", 0)
-            .unwrap();
+        storage.write_blackboard_file(id, "only A").unwrap();
         id
     };
     let owner = Uuid::new_v4();
@@ -117,10 +115,13 @@ async fn blackboard_read_rpc_is_scoped_and_has_no_write_companion() {
             .contains(&json!(LIST))
     );
     let args = json!({"session_id":session});
-    assert_eq!(
-        call(&a, owner, &ac, LIST, args.clone()).await["result"],
-        json!({"session_id":session,"enabled":true,"entries":[{"key":"same key","text":"only A","revision":1}]})
-    );
+    let listed = call(&a, owner, &ac, LIST, args.clone()).await["result"].clone();
+    assert_eq!(listed["session_id"], json!(session));
+    assert_eq!(listed["enabled"], json!(true));
+    assert_eq!(listed["path"], json!(crate::blackboard::VIRTUAL_PATH));
+    assert_eq!(listed["content"], json!("only A"));
+    assert_eq!(listed["bytes"], json!(6));
+    assert_eq!(listed["lines"], json!(1));
     assert_eq!(
         call(&a, owner, &ac, "team.board.acquire", args.clone()).await["error"]["code"],
         -32601
@@ -163,7 +164,7 @@ async fn blackboard_read_rpc_is_scoped_and_has_no_write_companion() {
             .unwrap();
         let reply = call(&a, owner, &ac, LIST, args.clone()).await;
         if readable {
-            assert_eq!(reply["result"]["entries"][0]["text"], "only A");
+            assert_eq!(reply["result"]["content"], "only A");
         } else {
             assert_eq!(reply["error"]["code"], wire::NOT_FOUND);
         }

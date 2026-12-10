@@ -120,6 +120,7 @@ impl ToolHost {
         };
         let inner = Arc::new(Inner {
             selected_read_file: None,
+            blackboard_only: false,
             root,
             root_path,
             root_alias,
@@ -203,6 +204,20 @@ impl ToolHost {
         inner.protection = self.inner.protection.clone();
         inner.selected_read_file = Some(path.to_path_buf());
         Ok(reader)
+    }
+
+    /// Bind a session-private blackboard directory strictly to `blackboard.md`.
+    /// Reuses `file.read`, `file.edit`, `file.write`, and `file.search` with a
+    /// 64 KiB ceiling, zero executors, and auto-allowed writes (no workspace touch).
+    pub(crate) fn blackboard_host(blackboard_dir: &Path) -> Result<Self, ToolError> {
+        let settings = ToolSettings {
+            max_file_bytes: crate::blackboard::MAX_BOARD_TEXT_BYTES,
+            ..ToolSettings::default()
+        };
+        let mut host = Self::with_root(blackboard_dir, settings, BTreeMap::new())?;
+        let inner = Arc::get_mut(&mut host.inner).expect("new host is not shared");
+        inner.blackboard_only = true;
+        Ok(host)
     }
 
     /// Explicit user image input uses the same confined handles, protected-path
@@ -319,6 +334,18 @@ impl ToolHost {
                 || arguments["path"].as_str().map(Path::new) != Some(path.as_path()))
         {
             return Err(err("outside_workspace"));
+        }
+        if self.inner.blackboard_only {
+            let allowed = match name {
+                "file.read" | "file.edit" | "file.write" => {
+                    arguments["path"].as_str() == Some(crate::blackboard::FILE_NAME)
+                }
+                "file.search" => arguments["path"].as_str() == Some("."),
+                _ => false,
+            };
+            if !allowed {
+                return Err(err("outside_workspace"));
+            }
         }
         let s = &self.inner.settings;
         let (plan, _risk, summary) = match name {
@@ -670,12 +697,17 @@ impl ToolHost {
         plan: Plan,
         summary: String,
     ) -> PreparedTool {
-        let (risk, risk_reasons) = plan_policy(&plan);
-        let instruction_scopes = if self.inner.selected_read_file.is_some() {
-            Vec::new()
+        let (risk, risk_reasons) = if self.inner.blackboard_only {
+            (Risk::Allow, vec!["session-local blackboard".into()])
         } else {
-            instruction_scopes(&plan)
+            plan_policy(&plan)
         };
+        let instruction_scopes =
+            if self.inner.selected_read_file.is_some() || self.inner.blackboard_only {
+                Vec::new()
+            } else {
+                instruction_scopes(&plan)
+            };
         let mut p = PreparedTool {
             call_id,
             name: name.into(),

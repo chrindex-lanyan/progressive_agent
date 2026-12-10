@@ -779,6 +779,9 @@ mod unsupported {
         pub(crate) fn selected_file_reader(&self, _: &Path) -> Result<Self, ToolError> {
             Err(err("unsupported_platform"))
         }
+        pub(crate) fn blackboard_host(_: &Path) -> Result<Self, ToolError> {
+            Err(err("unsupported_platform"))
+        }
         pub fn workspace_root(&self) -> &Path {
             Path::new("")
         }

@@ -1,68 +1,8 @@
-//! The verified session journal is the sole source for the independent board.
+//! Session blackboard mode (SQLite) and backing file (`<data_dir>/sessions/<id>/blackboard/blackboard.md`).
 use super::*;
-use crate::blackboard::{Blackboard, Entry, UPDATED_EVENT, valid_board_key, valid_board_text};
-
-const MAX_KEYS: usize = 64;
-const MAX_BYTES: usize = 64 * 1024;
-
-impl Blackboard {
-    fn position(&self, key: &str) -> Result<usize, usize> {
-        self.entries.binary_search_by(|e| e.key.as_str().cmp(key))
-    }
-
-    fn next_revision(&self, key: &str, text: &str, expected: u64) -> Result<u64, RpcError> {
-        if !valid_board_key(key) || !valid_board_text(text) {
-            return Err(RpcError::invalid_params("invalid blackboard key or text"));
-        }
-        let old = self.position(key).ok().map(|i| &self.entries[i]);
-        let current = old.map_or(0, |e| e.revision);
-        if current != expected {
-            return Err(RpcError::new(CONFLICT, "blackboard revision changed")
-                .with_data(json!({"key": key, "current_revision": current})));
-        }
-        let bytes: usize = self
-            .entries
-            .iter()
-            .map(|e| e.key.len() + e.text.len())
-            .sum();
-        if (old.is_none() && self.entries.len() == MAX_KEYS)
-            || bytes - old.map_or(0, |e| e.key.len() + e.text.len()) + key.len() + text.len()
-                > MAX_BYTES
-        {
-            return Err(RpcError::invalid_params("blackboard exceeds session quota"));
-        }
-        current
-            .checked_add(1)
-            .ok_or_else(|| storage_error("blackboard revision exhausted"))
-    }
-
-    fn project(
-        session_id: Uuid,
-        enabled: bool,
-        history: &[JournalEvent],
-    ) -> Result<Self, RpcError> {
-        let mut board = Self {
-            session_id,
-            enabled,
-            entries: Vec::new(),
-        };
-        for event in history.iter().filter(|e| e.kind == UPDATED_EVENT) {
-            let entry = Entry::deserialize(&event.payload).map_err(storage_error)?;
-            let previous = entry
-                .revision
-                .checked_sub(1)
-                .ok_or_else(|| storage_error("zero blackboard revision"))?;
-            board
-                .next_revision(&entry.key, &entry.text, previous)
-                .map_err(|_| storage_error("invalid blackboard journal transition"))?;
-            match board.position(&entry.key) {
-                Ok(i) => board.entries[i] = entry,
-                Err(i) => board.entries.insert(i, entry),
-            }
-        }
-        Ok(board)
-    }
-}
+use crate::blackboard::{Blackboard, FILE_NAME, MAX_BOARD_TEXT_BYTES, valid_blackboard_content};
+use std::io::Write;
+use std::path::PathBuf;
 
 impl Storage {
     pub fn blackboard_mode(&self, session: Uuid) -> Result<bool, RpcError> {
@@ -101,12 +41,86 @@ impl Storage {
         self.business_result(result)
     }
 
-    pub(crate) fn observe_blackboard(&mut self, session: Uuid) -> Result<Blackboard, RpcError> {
+    pub(crate) fn blackboard_dir(&self, session: Uuid) -> PathBuf {
+        self.data_dir
+            .join("sessions")
+            .join(session.to_string())
+            .join("blackboard")
+    }
+
+    pub(crate) fn prepare_blackboard_dir(&self, session: Uuid) -> Result<PathBuf, RpcError> {
         self.check_blackboard_visible(session)?;
+        let dir = self.blackboard_dir(session);
+        std::fs::create_dir_all(&dir).map_err(storage_error)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(storage_error)?;
+        }
+        Ok(dir)
+    }
+
+    pub(crate) fn read_blackboard_file(&self, session: Uuid) -> Result<String, RpcError> {
+        self.check_blackboard_visible(session)?;
+        let path = self.blackboard_dir(session).join(FILE_NAME);
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+            Err(error) => return Err(storage_error(error)),
+        };
+        if bytes.len() > MAX_BOARD_TEXT_BYTES {
+            return Err(storage_error(
+                "session blackboard file exceeds 64 KiB limit",
+            ));
+        }
+        String::from_utf8(bytes)
+            .map_err(|_| storage_error("session blackboard file is not valid UTF-8"))
+    }
+
+    pub(crate) fn write_blackboard_file(
+        &mut self,
+        session: Uuid,
+        content: &str,
+    ) -> Result<Blackboard, RpcError> {
+        self.require_active(session)?;
+        if !valid_blackboard_content(content) {
+            return Err(RpcError::invalid_params(
+                "blackboard content exceeds 64 KiB or contains NUL bytes",
+            ));
+        }
+        let dir = self.prepare_blackboard_dir(session)?;
+        let target = dir.join(FILE_NAME);
+        let tmp = dir.join(format!(".blackboard-tmp-{}", Uuid::new_v4()));
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+            file.write_all(content.as_bytes())?;
+            file.sync_all()?;
+            std::fs::rename(&tmp, &target)?;
+            Ok(())
+        })();
+        if let Err(error) = write_result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(storage_error(error));
+        }
         let enabled = self.blackboard_mode(session)?;
-        self.with_live_observation(session, |_, history| {
-            Blackboard::project(session, enabled, history)
-        })
+        Ok(Blackboard::from_content(
+            session,
+            enabled,
+            content.to_owned(),
+        ))
+    }
+
+    pub(crate) fn observe_blackboard(&mut self, session: Uuid) -> Result<Blackboard, RpcError> {
+        self.blackboard(session)
     }
 
     fn check_blackboard_visible(&self, session: Uuid) -> Result<(), RpcError> {
@@ -119,56 +133,8 @@ impl Storage {
     pub(crate) fn blackboard(&self, session: Uuid) -> Result<Blackboard, RpcError> {
         self.check_blackboard_visible(session)?;
         let enabled = self.blackboard_mode(session)?;
-        Blackboard::project(
-            session,
-            enabled,
-            &self.verified_journal(session).map_err(storage_error)?,
-        )
-    }
-
-    pub(crate) fn put_blackboard_entry(
-        &mut self,
-        session: Uuid,
-        operation: Uuid,
-        key: &str,
-        text: &str,
-        expected_revision: u64,
-    ) -> Result<JournalEvent, RpcError> {
-        self.require_active(session)?;
-        let history = self.verified_journal(session).map_err(storage_error)?;
-        let enabled = self.blackboard_mode(session)?;
-        if !enabled {
-            return Err(RpcError::new(CONFLICT, "session blackboard is disabled"));
-        }
-        let board = Blackboard::project(session, enabled, &history)?;
-        if let Some(event) = history.iter().find(|e| e.event_id == operation) {
-            if event.kind == UPDATED_EVENT
-                && event.payload["key"].as_str() == Some(key)
-                && event.payload["text"].as_str() == Some(text)
-                && event.payload["revision"].as_u64() == expected_revision.checked_add(1)
-            {
-                return Ok(event.clone());
-            }
-            return Err(RpcError::new(
-                CONFLICT,
-                "blackboard operation_id already used",
-            ));
-        }
-        self.check_new_operation(operation)?;
-        let revision = board.next_revision(key, text, expected_revision)?;
-        match self.append(EventDraft {
-            event_id: operation,
-            session_id: session,
-            kind: UPDATED_EVENT.into(),
-            created_at: now_timestamp(),
-            payload: json!({"key":key,"text":text,"revision":revision}),
-        }) {
-            AppendOutcome::Committed(event) => Ok(event),
-            AppendOutcome::RejectedBeforeWrite(error) => Err(error),
-            AppendOutcome::Indeterminate { event_id, error } => {
-                Err(error.with_data(json!({"event_id": event_id, "certainty":"unknown"})))
-            }
-        }
+        let content = self.read_blackboard_file(session)?;
+        Ok(Blackboard::from_content(session, enabled, content))
     }
 }
 
@@ -177,94 +143,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn independent_board_preserves_legacy_rows_and_replays_after_reopen() {
-        let root = tempfile::tempdir().unwrap();
-        let data = root.path().join("data");
-        let workspace = root.path().join("workspace");
-        fs::create_dir(&workspace).unwrap();
-        let mut store = Storage::open(&data, &workspace).unwrap();
-        let session = store
-            .create_session(Uuid::new_v4(), "synthetic board")
-            .unwrap()
-            .id;
-        let op = Uuid::new_v4();
-        assert!(
-            store
-                .put_blackboard_entry(session, op, "z", "blocked", 0)
-                .is_err()
-        );
-        store.set_blackboard_mode(session, true).unwrap();
-        let first = store
-            .put_blackboard_entry(session, op, "z", "first", 0)
-            .unwrap();
-        assert!(store.team(session).unwrap().is_none());
-        assert_eq!(store.blackboard(session).unwrap().entries.len(), 1);
-        store
-            .put_blackboard_entry(session, Uuid::new_v4(), "a", "independent", 0)
-            .unwrap();
-        store
-            .put_blackboard_entry(session, Uuid::new_v4(), "z", "second", 1)
-            .unwrap();
-        let count = store.event_count(session).unwrap();
-        assert_eq!(
-            store
-                .put_blackboard_entry(session, op, "z", "first", 0)
-                .unwrap()
-                .seq,
-            first.seq
-        );
-        assert!(
-            store
-                .put_blackboard_entry(session, op, "z", "different", 0)
-                .is_err()
-        );
-        let stale = store
-            .put_blackboard_entry(session, Uuid::new_v4(), "z", "stale", 0)
-            .unwrap_err();
-        assert_eq!(stale.data.unwrap()["current_revision"], 2);
-        assert_eq!(store.event_count(session).unwrap(), count);
-        drop(store);
-        let mut store = Storage::open(&data, &workspace).unwrap();
-        assert_eq!(
-            json!(store.observe_blackboard(session).unwrap().entries),
-            json!([{"key":"a","text":"independent","revision":1},{"key":"z","text":"second","revision":2}])
-        );
-        assert!(store.team(session).unwrap().is_none());
-        assert!(matches!(
-            store.append(EventDraft {
-                event_id: Uuid::new_v4(),
-                session_id: session,
-                kind: UPDATED_EVENT.into(),
-                created_at: now_timestamp(),
-                payload: json!({"key":"a","text":"bad revision","revision":3})
-            }),
-            AppendOutcome::Committed(_)
-        ));
-        assert_eq!(store.blackboard(session).unwrap_err().code, STORAGE_ERROR);
-        assert_eq!(
-            store.observe_blackboard(session).unwrap_err().code,
-            STORAGE_ERROR
-        );
-    }
+    fn blackboard_mode_and_file_roundtrip_and_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Storage::open(&dir.path().join("data"), dir.path()).unwrap();
+        let session = store.create_session(Uuid::new_v4(), "board").unwrap().id;
+        let initial = store.blackboard(session).unwrap();
+        assert!(!initial.enabled);
+        assert_eq!(initial.path, crate::blackboard::VIRTUAL_PATH);
+        assert!(initial.content.is_empty());
+        assert_eq!(initial.sha256, crate::blackboard::EMPTY_SHA256);
+        assert_eq!(initial.lines, 0);
 
-    #[test]
-    fn quotas_apply_to_current_utf8_bytes_and_unique_keys() {
-        let mut board = Blackboard {
-            session_id: Uuid::new_v4(),
-            enabled: true,
-            entries: Vec::new(),
-        };
-        let full = "é".repeat(MAX_BYTES / 2 - 1);
-        assert!(board.next_revision("ab", &full, 0).is_ok());
-        assert!(board.next_revision("abc", &full, 0).is_err());
-        board.entries = (0..MAX_KEYS)
-            .map(|i| Entry {
-                key: format!("{i:02}"),
-                text: "x".into(),
-                revision: 1,
-            })
-            .collect();
-        assert!(board.next_revision("another", "x", 0).is_err());
-        assert!(board.next_revision("00", "replacement", 1).is_ok());
+        assert_eq!(
+            store.set_blackboard_mode(session, true).unwrap(),
+            (false, true)
+        );
+        let saved = store
+            .write_blackboard_file(session, "# Goal\nKeep it minimal.\n")
+            .unwrap();
+        assert!(saved.enabled);
+        assert_eq!(saved.lines, 2);
+        assert_eq!(saved.bytes, "# Goal\nKeep it minimal.\n".len());
+        assert_eq!(
+            store.observe_blackboard(session).unwrap().content,
+            saved.content
+        );
+
+        // Clearing to empty is valid.
+        let cleared = store.write_blackboard_file(session, "").unwrap();
+        assert_eq!(cleared.bytes, 0);
+        assert_eq!(cleared.sha256, crate::blackboard::EMPTY_SHA256);
+
+        // Oversized content is rejected.
+        let too_big = "a".repeat(MAX_BOARD_TEXT_BYTES + 1);
+        assert_eq!(
+            store
+                .write_blackboard_file(session, &too_big)
+                .unwrap_err()
+                .code,
+            -32602
+        );
     }
 }

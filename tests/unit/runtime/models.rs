@@ -90,6 +90,9 @@ async fn owned_step(runtime: &Arc<RuntimeService>, session: Uuid) -> (Uuid, Step
         question_waiting: None,
         automatic_wake: false,
         attempted_inputs: HashSet::new(),
+        successful_work_tools: 0,
+        auto_continue_started_in_run: false,
+        auto_continue_round: None,
     });
     let step = runtime.begin_step(session, run).await.unwrap();
     (run, step)
@@ -1714,6 +1717,9 @@ anthropic_thinking = {{ type = "adaptive" }}
             question_waiting: None,
             automatic_wake: false,
             attempted_inputs: HashSet::new(),
+            successful_work_tools: 0,
+            auto_continue_started_in_run: false,
+            auto_continue_round: None,
         });
 
         let before = metadata(&runtime, session).await;
@@ -1876,6 +1882,9 @@ responses_configuration_updates = true
             question_waiting: None,
             automatic_wake: false,
             attempted_inputs: HashSet::new(),
+            successful_work_tools: 0,
+            auto_continue_started_in_run: false,
+            auto_continue_round: None,
         });
 
         let before = metadata(&runtime, session).await;

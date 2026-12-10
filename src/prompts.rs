@@ -159,8 +159,8 @@ pub(crate) fn compose_system_with_command_example(
             "task_plan_set" if desc.contains("multi-step (3+)") => {
                 "For multi-step (3+) work, maintain the plan with task_plan_get/task_plan_set as steps start, finish, or block.".into()
             }
-            "blackboard_put" if desc.contains("survive context compaction") => {
-                "In long tasks, record verified paths, constraints, and decisions with blackboard_put so they survive compaction; check blackboard_get when resuming.".into()
+            "auto_continue" => {
+                r#"For long multi-round tasks requiring iterative execution and verification, you may call auto_continue with {"action":"start"} (default 32 rounds); call auto_continue with {"action":"stop","status":"completed"|"blocked","reason":"..."} once verified complete or genuinely stuck."#.into()
             }
             "team_spawn" => {
                 "Team mode is enabled: spawn parallel read-only child agents with team_spawn (give each a name and task; optionally pick provider_id+model_id and thinking_level), send follow-ups with team_message, check or wait for results with team_wait (timeout_ms=0 inspects roster immediately), and archive idle members with team_archive when done.".into()
@@ -181,6 +181,12 @@ pub(crate) fn compose_system_with_command_example(
                 text.push_str(" For known long noninteractive work, choose job_start before execution and track that same ID.");
             }
         }
+        text.push('\n');
+    }
+    if environment.get("blackboard").and_then(|v| v.as_str())
+        == Some(crate::blackboard::VIRTUAL_PATH)
+    {
+        text.push_str(crate::blackboard::prompt_guidance());
         text.push('\n');
     }
     match layout {

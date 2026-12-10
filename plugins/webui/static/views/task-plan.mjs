@@ -1,5 +1,5 @@
 // Two read-only projections of one durable, session-scoped plan (not team tasks or jobs).
-import {el,patchChildren} from '../renderers/safe.mjs';
+import {el,markdown,patchChildren} from '../renderers/safe.mjs';
 import {formatLocalTime} from '../time.mjs';
 import {current as currentSession} from '../state.mjs';
 
@@ -151,81 +151,238 @@ export function createTaskPlanView(state, {rpc,onUnauthorized,document:doc = glo
   return {sync,reconcile};
 }
 
-// Independent of the personal plan and of optional Team functionality.
+// Independent per-session Markdown scratchpad (`@blackboard.md`).
 export function createBlackboardView(state,{rpc,onUnauthorized,document:doc=globalThis.document}) {
   const method='session.blackboard.list', setMethod='session.blackboard.set';
   const panel=doc.getElementById('blackboard-panel'), toggle=doc.getElementById('blackboard-enabled');
-  const list=doc.getElementById('blackboard-entries'), status=doc.getElementById('blackboard-status');
+  const preview=doc.getElementById('blackboard-preview'), editor=doc.getElementById('blackboard-editor');
+  const editBtn=doc.getElementById('blackboard-edit-btn'), saveBtn=doc.getElementById('blackboard-save-btn');
+  const cancelBtn=doc.getElementById('blackboard-cancel-btn'), status=doc.getElementById('blackboard-status');
   const removed=()=>state.data?.metadata?.lifecycle==='deleted' ||
     (state.sessionLifecycleRevocation?.lifecycle==='deleted' && currentSession(state,state.sessionLifecycleRevocation));
   const archived=()=>state.data?.metadata?.lifecycle==='archived' ||
     state.workspaceLifecycle?.lifecycle==='archived' ||
     (state.sessionLifecycleRevocation?.lifecycle==='archived' && currentSession(state,state.sessionLifecycleRevocation));
   const available=()=>!!(state.authenticated && state.session?.id && state.capabilities.has(method) && !removed());
-  const canToggle=()=>available() && state.capabilities.has(setMethod) && !archived();
-  const key=()=>JSON.stringify([available(),canToggle(),state.workspaceId,state.session?.id,state.epoch,state.connectionEpoch]);
-  let scope, request, pending=false, enabled=false, entryCount=0, saving=false;
+  const canEdit=()=>available() && state.capabilities.has(setMethod) && !archived();
+  const key=()=>JSON.stringify([available(),canEdit(),state.workspaceId,state.session?.id,state.epoch,state.connectionEpoch]);
+  let scope, request, pending=false, enabled=false, content='', lineCount=0, saving=false, editing=false, dirtyRefresh=false;
   function statusSummary() {
-    if (!enabled) return entryCount ? '未启用 · 已有 ' + entryCount + ' 项' : '未启用';
-    return entryCount ? '共 ' + entryCount + ' 项' : '[空]';
+    if (!enabled) return lineCount ? '未启用 · 已有 ' + lineCount + ' 行' : '未启用';
+    return lineCount ? '@blackboard.md · ' + lineCount + ' 行' : '[空] · @blackboard.md';
   }
-  function syncToggle() {
-    if (!toggle) return;
-    toggle.checked=enabled;
-    toggle.disabled=saving || !canToggle();
+  function syncControls() {
+    if (toggle) { toggle.checked=enabled; toggle.disabled=saving || !canEdit(); }
+    const allowWrite=enabled && canEdit();
+    if (editBtn) { editBtn.hidden=!allowWrite || editing; editBtn.disabled=saving; }
+    if (saveBtn) { saveBtn.hidden=!editing; saveBtn.disabled=saving; }
+    if (cancelBtn) { cancelBtn.hidden=!editing; cancelBtn.disabled=saving; }
+    if (editor) { editor.hidden=!editing; editor.disabled=saving; }
+    if (preview) { preview.hidden=editing || !content; }
+  }
+  function renderContent() {
+    if (preview) {
+      if (content) preview.replaceChildren(markdown(doc,content));
+      else preview.replaceChildren();
+    }
+    syncControls();
+    status.textContent=statusSummary();
+  }
+  function applyBoard(result) {
+    enabled=result.enabled===true;
+    content=typeof result.content==='string'?result.content:'';
+    lineCount=Number.isSafeInteger(result.lines)?result.lines:(content?content.split(/\r?\n/).length:0);
+    if (!enabled) editing=false;
+    renderContent();
   }
   async function read() {
-    if(request){pending=true;return;}
+    if (editing) { dirtyRefresh=true; return; }
+    if (request) { pending=true; return; }
     const id=state.session.id, controller=new AbortController(); request=controller;
     const current=()=>request===controller && key()===scope;
     try {
       const result=await rpc.call(method,{session_id:id},undefined,controller.signal);
-      if(!current())return;
-      if(result?.session_id!==id || !Array.isArray(result.entries) || result.entries.length>64 ||
-        !result.entries.every(e=>typeof e?.key==='string' && typeof e.text==='string' && Number.isSafeInteger(e.revision)))throw Error('invalid board');
-      enabled=result.enabled===true;
-      const entries=[...result.entries].sort((a,b)=>a.key<b.key?-1:a.key>b.key?1:0);
-      entryCount=entries.length;
-      list.replaceChildren(...entries.map(({key,text,revision})=>{
-        const card=el(doc,'li','card task-plan-item');
-        card.title='修订 '+revision;card.append(el(doc,'strong','',key),el(doc,'p','task-plan-detail',text));
-        return card;
-      }));
-      syncToggle();
-      status.textContent=statusSummary();
+      if (!current()) return;
+      if (result?.session_id!==id || typeof result.content!=='string') throw Error('invalid board');
+      applyBoard(result);
     } catch(error) {
-      if(!current())return;
-      list.replaceChildren();entryCount=0;syncToggle();status.textContent='当前无法读取会话大黑板。';
-      if([401,403,404].includes(error?.status))pending=false;
-      if(error?.status===401)onUnauthorized?.(error);
+      if (!current()) return;
+      content=''; lineCount=0; editing=false;
+      if (preview) preview.replaceChildren();
+      syncControls();
+      status.textContent='当前无法读取会话大黑板。';
+      if ([401,403,404].includes(error?.status)) pending=false;
+      if (error?.status===401) onUnauthorized?.(error);
     } finally {
-      if(current()){request=null;if(pending){pending=false;void read();}}
+      if (current()) { request=null; if (pending) { pending=false; void read(); } }
     }
   }
   async function changeMode() {
-    if (!toggle || saving || !canToggle()) return;
+    if (!toggle || saving || !canEdit()) return;
     const id=state.session.id, captured=scope, target=!!toggle.checked;
-    saving=true; syncToggle();
+    saving=true; syncControls();
     try {
       const result=await rpc.call(setMethod,{session_id:id,enabled:target});
       if (key()!==captured) return;
-      enabled=result?.enabled===true;
-      status.textContent=statusSummary();
+      if (typeof result?.content==='string') applyBoard(result);
+      else { enabled=result?.enabled===true; if (!enabled) editing=false; renderContent(); }
     } catch(error) {
       if (key()!==captured) return;
       if (error?.status===401) onUnauthorized?.(error);
       status.textContent='切换大黑板状态失败。';
     } finally {
-      if (key()===captured) { saving=false; syncToggle(); }
+      if (key()===captured) { saving=false; syncControls(); }
+    }
+  }
+  function beginEdit() {
+    if (!enabled || !canEdit() || saving || !editor) return;
+    editing=true; dirtyRefresh=false; editor.value=content;
+    syncControls();
+    editor.focus?.();
+  }
+  function cancelEdit() {
+    if (!editing || saving) return;
+    editing=false;
+    renderContent();
+    if (dirtyRefresh) { dirtyRefresh=false; void read(); }
+  }
+  async function saveEdit() {
+    if (!editing || saving || !canEdit() || !editor) return;
+    const id=state.session.id, captured=scope, nextText=editor.value;
+    saving=true; syncControls();
+    try {
+      const result=await rpc.call(setMethod,{session_id:id,content:nextText});
+      if (key()!==captured) return;
+      editing=false; dirtyRefresh=false;
+      if (typeof result?.content==='string') applyBoard(result);
+      else { content=nextText; lineCount=content?content.split(/\r?\n/).length:0; renderContent(); }
+    } catch(error) {
+      if (key()!==captured) return;
+      if (error?.status===401) onUnauthorized?.(error);
+      status.textContent='保存大黑板失败（内容需 ≤ 64 KiB）。';
+    } finally {
+      if (key()===captured) { saving=false; syncControls(); }
     }
   }
   if (toggle) toggle.onchange=()=>void changeMode();
+  if (editBtn) editBtn.onclick=()=>beginEdit();
+  if (cancelBtn) cancelBtn.onclick=()=>cancelEdit();
+  if (saveBtn) saveBtn.onclick=()=>void saveEdit();
   function sync() {
-    const next=key();if(next===scope)return;
-    scope=next;request?.abort();request=null;pending=false;saving=false;enabled=false;entryCount=0;
-    panel.hidden=!available();list.replaceChildren();syncToggle();status.textContent=panel.hidden?'':'正在读取会话大黑板…';
-    if(!panel.hidden)return read();
+    const next=key(); if (next===scope) return;
+    scope=next; request?.abort(); request=null; pending=false; saving=false; enabled=false; content=''; lineCount=0; editing=false; dirtyRefresh=false;
+    panel.hidden=!available();
+    if (preview) preview.replaceChildren();
+    if (editor) editor.value='';
+    syncControls();
+    status.textContent=panel.hidden?'':'正在读取会话大黑板…';
+    if (!panel.hidden) return read();
   }
-  function invalidate(){if(key()!==scope)return sync();if(available())return read();}
+  function invalidate(){ if (key()!==scope) return sync(); if (available()) return read(); }
   return {sync,invalidate};
+}
+
+const AUTO_CONTINUE_SET = 'session.auto_continue.set';
+const AUTO_CONTINUE_LABELS = new Map([
+  ['active', '自动续跑'],
+  ['paused', '已暂停'],
+  ['completed', '已完成'],
+  ['blocked', '已阻塞'],
+  ['exhausted', '已达上限'],
+]);
+
+// Single pinned control row at the top of the Tasks tab; hidden whenever idle.
+export function createAutoContinueView(state, {rpc, onUnauthorized, onError, document: doc = globalThis.document}) {
+  const bar = doc.getElementById('auto-continue-bar');
+  const badge = doc.getElementById('auto-continue-badge');
+  const meta = doc.getElementById('auto-continue-meta');
+  const pauseBtn = doc.getElementById('auto-continue-pause-btn');
+  const offBtn = doc.getElementById('auto-continue-off-btn');
+  let busy = false;
+  let lastSession = null;
+
+  const archived = () => state.data?.metadata?.lifecycle === 'archived'
+    || state.workspaceLifecycle?.lifecycle === 'archived'
+    || (state.sessionLifecycleRevocation?.lifecycle === 'archived' && currentSession(state, state.sessionLifecycleRevocation));
+  const removed = () => state.data?.metadata?.lifecycle === 'deleted'
+    || (state.sessionLifecycleRevocation?.lifecycle === 'deleted' && currentSession(state, state.sessionLifecycleRevocation));
+  const canControl = () => !!(state.authenticated && state.session?.id && state.capabilities.has(AUTO_CONTINUE_SET) && !archived() && !removed());
+
+  function sync() {
+    if (!bar) return;
+    const sid = state.session?.id ?? null;
+    if (sid !== lastSession) { lastSession = sid; busy = false; }
+    const ac = state.data?.auto_continue;
+    const status = typeof ac?.status === 'string' ? ac.status : 'idle';
+    if (!state.authenticated || !sid || removed() || status === 'idle' || !AUTO_CONTINUE_LABELS.has(status)) {
+      bar.hidden = true;
+      return;
+    }
+    bar.hidden = false;
+    const used = Number.isSafeInteger(ac.rounds_used) ? ac.rounds_used : 0;
+    const max = Number.isSafeInteger(ac.max_rounds) ? ac.max_rounds : 0;
+    const reason = typeof ac.reason === 'string' ? ac.reason : '';
+    if (badge) {
+      badge.textContent = AUTO_CONTINUE_LABELS.get(status);
+      badge.dataset.state = status;
+    }
+    if (meta) {
+      meta.textContent = max > 0 ? `${used}/${max} 轮` : '';
+    }
+    bar.title = reason;
+    const controllable = canControl();
+    if (pauseBtn) {
+      if (status === 'active') {
+        pauseBtn.hidden = false;
+        pauseBtn.textContent = '暂停';
+        pauseBtn.disabled = busy || !controllable;
+      } else if (status === 'paused') {
+        pauseBtn.hidden = false;
+        pauseBtn.textContent = '恢复';
+        pauseBtn.disabled = busy || !controllable || (max > 0 && used >= max);
+      } else {
+        pauseBtn.hidden = true;
+      }
+    }
+    if (offBtn) {
+      offBtn.hidden = false;
+      offBtn.disabled = busy || !controllable;
+    }
+  }
+
+  async function send(action) {
+    if (busy || !canControl()) return;
+    const sid = state.session.id;
+    const epoch = state.epoch;
+    busy = true;
+    sync();
+    try {
+      const result = await rpc.call(AUTO_CONTINUE_SET, {session_id: sid, action});
+      if (state.session?.id !== sid || state.epoch !== epoch) return;
+      if (state.data && result?.auto_continue) {
+        state.data.auto_continue = result.auto_continue;
+      }
+    } catch (error) {
+      if (state.session?.id !== sid || state.epoch !== epoch) return;
+      if (error?.status === 401) onUnauthorized?.(error);
+      else onError?.(error);
+    } finally {
+      if (state.session?.id === sid && state.epoch === epoch) {
+        busy = false;
+        sync();
+      }
+    }
+  }
+
+  if (pauseBtn) {
+    pauseBtn.onclick = () => {
+      const status = state.data?.auto_continue?.status;
+      if (status === 'active') void send('pause');
+      else if (status === 'paused') void send('resume');
+    };
+  }
+  if (offBtn) {
+    offBtn.onclick = () => void send('off');
+  }
+  return {sync};
 }

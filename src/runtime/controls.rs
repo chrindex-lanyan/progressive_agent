@@ -382,6 +382,10 @@ impl RuntimeService {
             if s.revision == revision {
                 s.control_pending = false;
             }
+            if s.auto_continue.status == state::AutoContinueStatus::Active {
+                s.auto_continue.status = state::AutoContinueStatus::Paused;
+                s.pending_auto_continue_round = None;
+            }
         }
         self.changed.notify_waiters();
         // Answer/cancel only needs the stopped control snapshot, not the

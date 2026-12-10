@@ -2360,9 +2360,12 @@ async fn responses_mid_session_team_blackboard_and_thinking_toggles_reset_contin
         second_tools.contains(&"team_spawn"),
         "second_tools={second_tools:?}"
     );
+    assert!(!second_tools.contains(&"blackboard_get"));
     assert!(
-        second_tools.contains(&"blackboard_get"),
-        "second_tools={second_tools:?}"
+        requests[1]["instructions"]
+            .as_str()
+            .is_some_and(|s| s.contains("@blackboard.md")),
+        "expected @blackboard.md guidance in second Responses instructions"
     );
     assert_eq!(requests[2]["reasoning"]["effort"], "high");
 

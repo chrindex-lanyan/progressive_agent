@@ -64,7 +64,10 @@ impl PrefixLayout {
             // normal prefix validator: never restore revoked authority.
             let clock = crate::tools::SYSTEM_TIME_TOOL;
             let defer_clock = !frozen_names.contains(clock) && current_names.remove(clock);
-            if frozen.len() + usize::from(defer_clock) == current.len()
+            let auto_continue = auto_continue_tools::WIRE_NAME;
+            let defer_auto =
+                !frozen_names.contains(auto_continue) && current_names.remove(auto_continue);
+            if frozen.len() + usize::from(defer_clock) + usize::from(defer_auto) == current.len()
                 && frozen_names == current_names
             {
                 return frozen.clone();
@@ -342,22 +345,19 @@ impl RuntimeService {
         let layout = legacy_prefix_fixture::apply(session, layout);
         // Stateless `subagent.run` is retired; multi-agent work runs strictly
         // through session Team mode tools.
-        let blackboard_enabled = if !read_only && step.model.capabilities.tools {
+        let blackboard_enabled = if step.model.capabilities.tools {
             self.db(move |store| store.blackboard_mode(session)).await?
         } else {
             false
         };
-        if blackboard_enabled {
-            for (name, definition) in [
-                (
-                    blackboard_tools::GET,
-                    blackboard_tools::get_definition as fn() -> Value,
-                ),
-                (blackboard_tools::PUT, blackboard_tools::put_definition),
-            ] {
-                registry.push(definition());
-                super::extend_help_names(&mut registry, &[name]);
-            }
+        let noninteractive = self
+            .lock()
+            .sessions
+            .get(&session)
+            .is_some_and(|s| s.noninteractive);
+        if !read_only && !noninteractive && step.model.capabilities.tools {
+            registry.push(auto_continue_tools::definition());
+            super::extend_help_names(&mut registry, &[auto_continue_tools::TOOL_NAME]);
         }
         if !read_only && step.model.capabilities.tools {
             if creation {
@@ -378,7 +378,11 @@ impl RuntimeService {
         let raw_prompt = step.prompt.content.clone();
         // Preserve the selected base prompt byte-for-byte; AGENTS content is an
         // additive suffix, never a fifth PromptSource or an override.
-        let base = layout.compose(&raw_prompt, &self.tools.context_info(), &tools);
+        let mut environment = self.tools.context_info();
+        if blackboard_enabled && let Some(object) = environment.as_object_mut() {
+            object.insert("blackboard".into(), json!(crate::blackboard::VIRTUAL_PATH));
+        }
+        let base = layout.compose(&raw_prompt, &environment, &tools);
         let instruction_offset = base.len();
         let composed = format!("{base}{}", step.instructions.prompt_suffix());
         let skills_offset = composed.len();
@@ -1993,8 +1997,12 @@ impl RuntimeService {
                 if !enabled {
                     return Ok(None);
                 }
-                let count = store.blackboard(session)?.entries.len();
-                Ok(crate::blackboard::l2_compaction_hint(true, count))
+                let board = store.blackboard(session)?;
+                Ok(crate::blackboard::l2_compaction_hint(
+                    true,
+                    board.lines,
+                    board.bytes,
+                ))
             })
             .await?;
         let advanced = self
@@ -3556,8 +3564,7 @@ pub(super) mod legacy_prefix_fixture {
         if matches!(version, Some(Version::BeforeSystemClock)) {
             let added_later = [
                 crate::tools::SYSTEM_TIME_TOOL,
-                super::wire_tool_name(super::blackboard_tools::GET),
-                super::wire_tool_name(super::blackboard_tools::PUT),
+                super::wire_tool_name(super::auto_continue_tools::TOOL_NAME),
             ];
             let prior = |name: &serde_json::Value| {
                 name.as_str()

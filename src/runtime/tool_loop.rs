@@ -169,14 +169,11 @@ impl RuntimeService {
                     .await;
             }
         };
-        if matches!(
-            slot.name.as_str(),
-            blackboard_tools::GET | blackboard_tools::PUT
-        ) {
-            return blackboard_tools::call(self, session, run, step, slot, snapshot, args).await;
-        }
         if slot.name == super::title_tools::NAME {
             return super::title_tools::call(self, session, run, step, slot, snapshot, args).await;
+        }
+        if slot.name == super::auto_continue_tools::TOOL_NAME {
+            return super::auto_continue_tools::call(self, session, run, step, slot, args).await;
         }
         if super::plugin_tools::is_plugin_tool(&slot.name) {
             return super::plugin_tools::call(self, session, run, step, slot, snapshot, args).await;
@@ -305,7 +302,82 @@ impl RuntimeService {
         if slot.name == "job.read" {
             return super::job_tools::call(self, session, run, step, slot, args).await;
         }
-        let host = if !self.session_team_read_only(session)
+        let mut args = args;
+        let is_blackboard = matches!(
+            slot.name.as_str(),
+            "file.read" | "file.edit" | "file.write" | "file.search"
+        ) && args["path"]
+            .as_str()
+            .is_some_and(crate::blackboard::is_virtual_path);
+        let host = if is_blackboard {
+            let enabled_dir = self
+                .db(move |store| {
+                    if !store.blackboard_mode(session)? {
+                        return Ok(None);
+                    }
+                    Ok(Some(store.prepare_blackboard_dir(session)?))
+                })
+                .await?;
+            let Some(bb_dir) = enabled_dir else {
+                return self
+                    .tool_rejection(session, slot, "blackboard_disabled", false)
+                    .await;
+            };
+            let create_new = slot.name == "file.write" && args["create_new"] == true;
+            let bb_dir_for_host = bb_dir.clone();
+            match tokio::task::spawn_blocking(
+                move || -> Result<crate::tools::ToolHost, crate::tools::ToolError> {
+                    let target = bb_dir_for_host.join(crate::blackboard::FILE_NAME);
+                    if create_new {
+                        if let Ok(meta) = std::fs::metadata(&target)
+                            && meta.is_file()
+                            && meta.len() == 0
+                        {
+                            let _ = std::fs::remove_file(&target);
+                        }
+                    } else if !target.exists() {
+                        let file = std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&target);
+                        if let Ok(file) = file {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                let _ =
+                                    file.set_permissions(std::fs::Permissions::from_mode(0o600));
+                            }
+                        }
+                    }
+                    crate::tools::ToolHost::blackboard_host(&bb_dir_for_host)
+                },
+            )
+            .await
+            .map_err(|_| problem("blackboard host preparation failed"))?
+            {
+                Ok(bb_host) => {
+                    if let Some(obj) = args.as_object_mut() {
+                        let mapped = if slot.name == "file.search" {
+                            "."
+                        } else {
+                            crate::blackboard::FILE_NAME
+                        };
+                        obj.insert("path".into(), json!(mapped));
+                    }
+                    Arc::new(bb_host)
+                }
+                Err(error) => {
+                    return self
+                        .settle_tool_rejection(
+                            session,
+                            slot,
+                            error.rejection_result(),
+                            error.format_error,
+                        )
+                        .await;
+                }
+            }
+        } else if !self.session_team_read_only(session)
             && slot.name == "file.read"
             && let Some(path) = args["path"].as_str().map(std::path::PathBuf::from)
             && self.tools.outside_workspace(&path)
@@ -368,8 +440,17 @@ impl RuntimeService {
                     .await;
             }
         };
-        self.execute_prepared(session, run, step, slot, host, prepared, help_result)
-            .await
+        self.execute_prepared(
+            session,
+            run,
+            step,
+            slot,
+            host,
+            prepared,
+            help_result,
+            is_blackboard,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -382,6 +463,7 @@ impl RuntimeService {
         host: Arc<ToolHost>,
         prepared: crate::tools::PreparedTool,
         help_result: Option<super::plan_tools::HelpResult>,
+        is_blackboard: bool,
     ) -> Result<(), RpcError> {
         let call_id = slot.call_id;
         let read_only = self.session_team_read_only(session);
@@ -391,7 +473,11 @@ impl RuntimeService {
             return self.settle(session, slot, outcome, false, false).await;
         }
         let hash = prepared.digest.clone();
-        let mut plan = json!({"call_id":call_id,"name":slot.name,"arguments":prepared.arguments,"risk":prepared.risk,"risk_reasons":prepared.risk_reasons,"summary":prepared.summary,"plan_hash":hash});
+        let mut display_args = prepared.arguments.clone();
+        if is_blackboard && let Some(obj) = display_args.as_object_mut() {
+            obj.insert("path".into(), json!(crate::blackboard::VIRTUAL_PATH));
+        }
+        let mut plan = json!({"call_id":call_id,"name":slot.name,"arguments":display_args,"risk":prepared.risk,"risk_reasons":prepared.risk_reasons,"summary":prepared.summary,"plan_hash":hash});
         let mut intent = json!({"run_id":run,"step_id":step.id,"call_id":call_id,"plan_hash":hash});
         intent["instruction_scopes"] = json!(instructions::durable_scopes(&prepared));
         // The prepared command seal already binds these resolved directories and execution boundaries.
@@ -581,6 +667,35 @@ impl RuntimeService {
                 web_read_available,
             );
             super::plan_tools::wire_legacy_help(&mut outcome);
+        }
+        if is_blackboard {
+            if let Some(obj) = outcome.result.as_object_mut() {
+                if obj.get("path").is_some_and(Value::is_string) {
+                    obj.insert("path".into(), json!(crate::blackboard::VIRTUAL_PATH));
+                }
+                if slot.name == "file.search" && obj.get("root").is_some_and(Value::is_string) {
+                    obj.insert("root".into(), json!(crate::blackboard::VIRTUAL_PATH));
+                }
+                if slot.name == "file.search"
+                    && let Some(matches) = obj.get_mut("matches").and_then(Value::as_array_mut)
+                {
+                    for item in matches {
+                        if let Some(m) = item.as_object_mut()
+                            && m.get("path").is_some_and(Value::is_string)
+                        {
+                            m.insert("path".into(), json!(crate::blackboard::VIRTUAL_PATH));
+                        }
+                    }
+                }
+            }
+            if matches!(slot.name.as_str(), "file.write" | "file.edit")
+                && outcome.status == "completed"
+            {
+                self.emit(
+                    "session.blackboard.changed",
+                    json!({"session_id": session, "enabled": true}),
+                );
+            }
         }
         let format_error = outcome.result["format_error"] == true;
         let layer_failure = outcome.status == "failed";
@@ -780,6 +895,11 @@ impl RuntimeService {
                 // Denials/cancellations are neutral, not successful execution.
                 s.failures = 0;
                 s.help_reminded_failures = 0;
+                if slot.name != super::auto_continue_tools::TOOL_NAME
+                    && let Some(owner) = s.owner.as_mut()
+                {
+                    owner.successful_work_tools = owner.successful_work_tools.saturating_add(1);
+                }
             }
             if format_error {
                 s.format_failures = s.format_failures.saturating_add(1);

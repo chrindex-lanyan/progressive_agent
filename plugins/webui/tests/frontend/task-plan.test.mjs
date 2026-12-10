@@ -122,3 +122,51 @@ test('job_completion is machine context in both transcript and activity, not a u
   assert.match(queue.textContent,/作业通知/);
   assert.doesNotMatch(queue.textContent,/团队完成通知|来源：用户输入|用户$/);
 });
+
+
+test('pinned auto-continue bar stays hidden when idle and supports pause, resume, and off', async t => {
+  const {createAutoContinueView} = await import('../../static/views/task-plan.mjs');
+  const $ = installFakeDocument(t);
+  const state = createState();
+  const calls = [];
+  state.authenticated = true;
+  state.capabilities.add('session.auto_continue.set');
+  selectSession(state, {id: 'session-ac'});
+  state.data = {metadata: {lifecycle: 'active'}, auto_continue: {status: 'idle', rounds_used: 0, max_rounds: 0}};
+  const rpc = {
+    async call(method, params) {
+      calls.push([method, params]);
+      if (params.action === 'pause') return {session_id: params.session_id, auto_continue: {status: 'paused', rounds_used: 3, max_rounds: 32}};
+      if (params.action === 'resume') return {session_id: params.session_id, auto_continue: {status: 'active', rounds_used: 4, max_rounds: 32}};
+      return {session_id: params.session_id, auto_continue: {status: 'idle', rounds_used: 0, max_rounds: 0}};
+    },
+  };
+  const acView = createAutoContinueView(state, {rpc});
+  acView.sync();
+  assert.equal($('auto-continue-bar').hidden, true);
+
+  state.data.auto_continue = {status: 'active', rounds_used: 3, max_rounds: 32};
+  acView.sync();
+  assert.equal($('auto-continue-bar').hidden, false);
+  assert.equal($('auto-continue-badge').textContent, '自动续跑');
+  assert.equal($('auto-continue-meta').textContent, '3/32 轮');
+  assert.equal($('auto-continue-pause-btn').textContent, '暂停');
+  assert.equal($('auto-continue-off-btn').hidden, false);
+
+  $('auto-continue-pause-btn').onclick();
+  await Promise.resolve(); await Promise.resolve();
+  assert.deepEqual(calls.at(-1), ['session.auto_continue.set', {session_id: 'session-ac', action: 'pause'}]);
+  assert.equal($('auto-continue-badge').textContent, '已暂停');
+  assert.equal($('auto-continue-pause-btn').textContent, '恢复');
+
+  $('auto-continue-pause-btn').onclick();
+  await Promise.resolve(); await Promise.resolve();
+  assert.deepEqual(calls.at(-1), ['session.auto_continue.set', {session_id: 'session-ac', action: 'resume'}]);
+  assert.equal($('auto-continue-badge').textContent, '自动续跑');
+  assert.equal($('auto-continue-meta').textContent, '4/32 轮');
+
+  $('auto-continue-off-btn').onclick();
+  await Promise.resolve(); await Promise.resolve();
+  assert.deepEqual(calls.at(-1), ['session.auto_continue.set', {session_id: 'session-ac', action: 'off'}]);
+  assert.equal($('auto-continue-bar').hidden, true);
+});

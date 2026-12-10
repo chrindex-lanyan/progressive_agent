@@ -26,7 +26,7 @@ use test_support::{
 #[path = "../tests/unit/runtime/anthropic_vertical.rs"]
 mod anthropic_vertical_tests;
 mod approval;
-mod blackboard_tools;
+pub(crate) mod auto_continue_tools;
 mod budget;
 mod controls;
 mod instructions;
@@ -1332,6 +1332,7 @@ impl RuntimeService {
             "pending_question":pending_question,
             "needs_input":pending_question.is_some(),
             "effective_controls":live.map(|s|s.controls.clone()),"control_persistence_pending":live.is_some_and(|s|s.control_pending),
+            "auto_continue":live.map(|s|s.auto_continue.clone()).unwrap_or_default(),
             "configuration":configuration,"approval_state":approval_state,"project_instructions":project_instructions,"skills":skills,"usage":usage});
         if let Some(window) = window {
             result["window"] = window;
@@ -2535,10 +2536,9 @@ fn wire_tool_name(name: &str) -> &str {
         "job.read" => "job_read",
         "task.plan.get" => "task_plan_get",
         "task.plan.set" => "task_plan_set",
+        auto_continue_tools::TOOL_NAME => auto_continue_tools::WIRE_NAME,
         "context.search" => "context_search",
         "context.event.get" => "context_event_get",
-        blackboard_tools::GET => "blackboard_get",
-        blackboard_tools::PUT => "blackboard_put",
         "team.spawn" => "team_spawn",
         "team.archive" => "team_archive",
         "team.message" => "team_message",
@@ -2563,10 +2563,9 @@ pub(crate) fn core_tool_name(name: &str) -> &str {
         "job_read" => "job.read",
         "task_plan_get" => "task.plan.get",
         "task_plan_set" => "task.plan.set",
+        auto_continue_tools::WIRE_NAME => auto_continue_tools::TOOL_NAME,
         "context_search" => "context.search",
         "context_event_get" => "context.event.get",
-        "blackboard_get" => blackboard_tools::GET,
-        "blackboard_put" => blackboard_tools::PUT,
         "team_spawn" => "team.spawn",
         "team_archive" => "team.archive",
         "team_message" => "team.message",

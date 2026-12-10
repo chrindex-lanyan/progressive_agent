@@ -24,6 +24,28 @@ pub(super) struct CallSlot {
     pub(super) provider_tool_name: String,
     pub(super) raw_arguments: String,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AutoContinueStatus {
+    #[default]
+    Idle,
+    Active,
+    Paused,
+    Completed,
+    Blocked,
+    Exhausted,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct AutoContinueState {
+    pub(crate) status: AutoContinueStatus,
+    pub(crate) rounds_used: u32,
+    pub(crate) max_rounds: u32,
+    pub(crate) no_progress_streak: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) reason: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TurnOutcome {
     /// No pending input, continuation request or wake existed for this owner.
@@ -94,6 +116,12 @@ pub(super) struct Owner {
     /// Inputs whose batch admission was attempted by this owner. Used only to
     /// distinguish a newly arrived input from a zero-request failed retry.
     pub(super) attempted_inputs: HashSet<Uuid>,
+    /// Successful non-auto_continue tool settlements in this run (no-progress detector).
+    pub(super) successful_work_tools: u32,
+    /// True if this run called `auto_continue(action="start")`.
+    pub(super) auto_continue_started_in_run: bool,
+    /// Active `(round, max_rounds)` scheduled for this auto-continue run.
+    pub(super) auto_continue_round: Option<(u32, u32)>,
 }
 impl Owner {
     pub(super) fn elapsed(&self) -> Duration {
@@ -139,6 +167,10 @@ pub(super) struct Session {
     pub(super) history_scans: u64,
     /// A /compact command waiting for the next prepare_main_request.
     pub(super) manual_compact: bool,
+    /// Process-local automatic continuation state (disarmed across restarts).
+    pub(super) auto_continue: AutoContinueState,
+    /// Next `(round, max_rounds)` queued to kick as an auto-continue run.
+    pub(super) pending_auto_continue_round: Option<(u32, u32)>,
 }
 impl Session {
     pub(super) fn is_active(&self) -> bool {

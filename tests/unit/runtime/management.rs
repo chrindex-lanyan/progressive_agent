@@ -519,6 +519,9 @@ async fn active_and_waiting_owners_reject_management_before_any_control_or_lifec
                     question_waiting: None,
                     automatic_wake: false,
                     attempted_inputs: HashSet::new(),
+                    successful_work_tools: 0,
+                    auto_continue_started_in_run: false,
+                    auto_continue_round: None,
                 });
             }
             let before = f.rt().state(session).await.unwrap();

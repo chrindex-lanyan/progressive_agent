@@ -1,4 +1,6 @@
 use super::*;
+use crate::runtime::auto_continue_tools::ControlAction;
+use crate::runtime::state::AutoContinueStatus;
 
 fn receipt(request: &Value, id: &str) -> Value {
     let content = request["messages"]
@@ -14,343 +16,394 @@ fn receipt(request: &Value, id: &str) -> Value {
 }
 
 #[tokio::test]
-async fn blackboard_model_put_get_cas_and_notification_use_one_session_board() {
-    const BODY: &str = "  Latest notes\n<literal> https://example.invalid/board\n";
+async fn blackboard_reuses_file_tools_in_read_only_mode_and_notifies() {
+    let body = "# Goal\nKeep changes minimal.\nPath: docs/README.md\n";
+    let empty_sha = crate::blackboard::EMPTY_SHA256;
+    let body_sha = crate::blackboard::sha256_hex(body.as_bytes());
     let mut f = fixture(
         vec![
-            calls(&[(
-                "put",
-                "blackboard.put",
-                json!({"key":"notes","text":BODY,"expected_revision":0,
-            "description":"Save notes"}),
-            )]),
             calls(&[
                 (
-                    "read",
-                    "blackboard.get",
-                    json!({"key":"notes", "description":"Read notes"}),
+                    "read_empty",
+                    "file.read",
+                    json!({"path": "@blackboard.md", "description": "Read empty blackboard"}),
                 ),
                 (
-                    "keys",
-                    "blackboard.get",
-                    json!({"description":"List notes"}),
-                ),
-                (
-                    "stale",
-                    "blackboard.put",
-                    json!({"key":"notes","text":"must not overwrite","expected_revision":0,
-                "description":"Check revision"}),
-                ),
-                (
-                    "override",
-                    "blackboard.get",
-                    json!({"session_id":Uuid::new_v4(),"description":"Reject wrong scope"}),
+                    "write_board",
+                    "file.write",
+                    json!({
+                        "path": "@blackboard.md",
+                        "content": body,
+                        "expected_sha256": empty_sha,
+                        "description": "Write blackboard"
+                    }),
                 ),
             ]),
-            text("board checked"),
+            calls(&[
+                (
+                    "edit_board",
+                    "file.edit",
+                    json!({
+                        "path": "@blackboard.md",
+                        "expected_sha256": body_sha,
+                        "edits": [{"old": "Keep changes minimal.", "new": "Keep changes minimal and verified."}],
+                        "description": "Update constraint"
+                    }),
+                ),
+                (
+                    "search_board",
+                    "file.search",
+                    json!({
+                        "path": "@blackboard.md",
+                        "query": "verified",
+                        "description": "Search blackboard"
+                    }),
+                ),
+                (
+                    "list_ws",
+                    "file.list",
+                    json!({"path": ".", "description": "Verify workspace stays clean"}),
+                ),
+            ]),
+            text("blackboard updated via file tools"),
         ],
         RuntimeSettings::default(),
     )
     .await;
     f.session = tool_labels::unmarked_session(&f.runtime, f.session).await;
-    let enabled_session = f.session;
+    let sid = f.session;
     f.runtime
         .db(move |s| {
-            s.set_blackboard_mode(enabled_session, true)?;
+            s.set_blackboard_mode(sid, true)?;
             Ok(())
         })
         .await
         .unwrap();
+    // Stay in default ReadOnly permission mode to prove @blackboard.md writes do NOT prompt.
     let mut notifications = f.runtime.events.subscribe();
     submit(&f).await;
     done(&f).await;
+
     let requests = f.mock.requests.lock().unwrap().clone();
     assert_eq!(requests.len(), 3);
-    for name in ["blackboard_get", "blackboard_put"] {
-        assert!(
-            requests[0]["tools"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|t| t["function"]["name"] == name)
-        );
-    }
-    assert_eq!(
-        receipt(&requests[1], "put")["result"],
-        json!({"key":"notes","revision":1})
-    );
-    let entry = json!({"key":"notes","text":BODY,"revision":1});
-    assert_eq!(
-        receipt(&requests[2], "read")["result"],
-        json!({"entry":entry})
-    );
-    assert_eq!(
-        receipt(&requests[2], "keys")["result"],
-        json!({"entries":[{"key":"notes","revision":1}]})
-    );
-    assert_eq!(
-        receipt(&requests[2], "stale")["result"],
-        json!({"code":"blackboard_revision_conflict","current_revision":1})
-    );
-    assert_eq!(receipt(&requests[2], "override")["status"], "failed");
-    let history = events(&f).await;
-    let updates: Vec<_> = history
+    // Dedicated blackboard_get / blackboard_put tools are retired.
+    let tool_names: Vec<&str> = requests[0]["tools"]
+        .as_array()
+        .unwrap()
         .iter()
-        .filter(|e| e.kind == crate::blackboard::UPDATED_EVENT)
+        .filter_map(|t| t["function"]["name"].as_str())
         .collect();
-    assert_eq!(updates.len(), 1);
-    assert_eq!(updates[0].payload, entry);
+    assert!(!tool_names.contains(&"blackboard_get"));
+    assert!(!tool_names.contains(&"blackboard_put"));
+    // System prompt mentions @blackboard.md when enabled.
     assert!(
-        std::iter::from_fn(|| notifications.try_recv().ok()).any(|n| {
-            n["method"] == "session.event"
-                && n["params"]["session_id"] == json!(f.session)
-                && n["params"]["event"]["event_id"] == json!(updates[0].event_id)
-        })
+        requests[0]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("@blackboard.md")
     );
-    let session = f.session;
-    f.runtime
-        .db(move |s| {
-            assert!(s.team(session)?.is_none());
-            Ok(())
-        })
-        .await
-        .unwrap();
-    reopen_fixture(&mut f).await;
-    let durable = f
-        .runtime
-        .db(move |s| Ok(json!(s.blackboard(session)?)))
-        .await
-        .unwrap();
-    assert_eq!(
-        durable,
-        json!({"session_id":session,"enabled":true,"entries":[entry]})
+
+    let r_empty = receipt(&requests[1], "read_empty");
+    assert_eq!(r_empty["status"], "completed");
+    assert_eq!(r_empty["result"]["sha256"], empty_sha);
+    assert_eq!(r_empty["result"]["preview"], "");
+
+    let r_write = receipt(&requests[1], "write_board");
+    assert_eq!(r_write["status"], "completed");
+    assert_eq!(r_write["result"]["sha256"], body_sha);
+
+    let r_edit = receipt(&requests[2], "edit_board");
+    assert_eq!(r_edit["status"], "completed");
+    assert_ne!(r_edit["result"]["sha256"], body_sha);
+
+    let r_search = receipt(&requests[2], "search_board");
+    assert_eq!(r_search["status"], "completed");
+    assert_eq!(r_search["result"]["matches"][0]["path"], "@blackboard.md");
+
+    // Workspace root must never contain a blackboard file.
+    let r_list = receipt(&requests[2], "list_ws");
+    assert_eq!(r_list["status"], "completed");
+    assert!(
+        !r_list["result"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"].as_str().is_some_and(|n| n.contains("blackboard")))
+    );
+
+    let board = f.runtime.db(move |s| s.blackboard(sid)).await.unwrap();
+    assert!(board.enabled);
+    assert!(board.content.contains("Keep changes minimal and verified."));
+    assert_eq!(board.lines, 3);
+
+    let mut saw_changed = false;
+    while let Ok(note) = notifications.try_recv() {
+        if note["method"] == "session.blackboard.changed"
+            && note["params"]["session_id"] == json!(sid)
+        {
+            saw_changed = true;
+        }
+    }
+    assert!(
+        saw_changed,
+        "expected live session.blackboard.changed event"
     );
 }
 
 #[tokio::test]
-async fn blackboard_index_failure_recovers_unknown_without_reexecuting_write() {
-    use crate::runtime::plan_tools::{PlanTestGate, install_plan_test_gate, remove_plan_test_gate};
-    use tokio::sync::Semaphore;
-
+async fn blackboard_virtual_path_rejected_when_disabled_and_create_new_works_on_empty() {
     let mut f = fixture(
-        vec![calls(&[(
-            "uncertain",
-            "blackboard.put",
-            json!({"key":"note","text":"preserve me","expected_revision":0,"description":"Save note"}),
-        )])],
+        vec![
+            calls(&[(
+                "blocked",
+                "file.read",
+                json!({"path": "@blackboard.md", "description": "Try reading disabled blackboard"}),
+            )]),
+            text("disabled confirmed"),
+        ],
         RuntimeSettings::default(),
     )
     .await;
     f.session = tool_labels::unmarked_session(&f.runtime, f.session).await;
-    let enabled_session = f.session;
+    submit(&f).await;
+    done(&f).await;
+    let requests = f.mock.requests.lock().unwrap().clone();
+    assert!(
+        !requests[0]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("@blackboard.md")
+    );
+    assert_eq!(
+        receipt(&requests[1], "blocked")["result"]["code"],
+        "blackboard_disabled"
+    );
+
+    // Enable blackboard and verify file_write(create_new=true) works even after an empty read.
+    let sid = f.session;
     f.runtime
         .db(move |s| {
-            s.set_blackboard_mode(enabled_session, true)?;
+            s.set_blackboard_mode(sid, true)?;
             Ok(())
         })
         .await
         .unwrap();
-    let gate = Arc::new(PlanTestGate {
-        session: f.session,
-        phase: 1,
-        entered: Semaphore::new(0),
-        release: Semaphore::new(0),
-    });
-    install_plan_test_gate(gate.clone());
-    submit(&f).await;
-    tokio::time::timeout(Duration::from_secs(5), gate.entered.acquire())
-        .await
-        .unwrap()
-        .unwrap()
-        .forget();
-    let call: Uuid = serde_json::from_value(
-        events(&f)
-            .await
-            .iter()
-            .find(|e| e.kind == "tool.started")
-            .unwrap()
-            .payload["call_id"]
-            .clone(),
-    )
-    .unwrap();
-    let sql = rusqlite::Connection::open(f._temp.path().join("data/storage.sqlite3")).unwrap();
-    // Fail only the board event's derived index write, after its journal line is synced.
-    sql.execute_batch(&format!(
-        "CREATE TRIGGER fail_board_index BEFORE INSERT ON event_index WHEN NEW.event_id='{call}'
-         BEGIN SELECT RAISE(ABORT, 'injected blackboard receipt failure'); END;"
-    ))
-    .unwrap();
-    gate.release.add_permits(1);
-    f.runtime.drain(Duration::from_secs(8)).await;
-    assert!(f.runtime.poisoned.load(Ordering::SeqCst));
-    remove_plan_test_gate(&gate);
-    sql.execute_batch("DROP TRIGGER fail_board_index").unwrap();
-    drop(sql);
-    f.runtime.shutdown();
-    reopen_drained_fixture(&mut f).await;
-
-    let history = events(&f).await;
-    let updates: Vec<_> = history
-        .iter()
-        .filter(|e| e.kind == crate::blackboard::UPDATED_EVENT)
-        .collect();
-    assert_eq!(updates.len(), 1);
-    assert_eq!(updates[0].event_id, call);
-    assert_eq!(
-        updates[0].payload,
-        json!({"key":"note","text":"preserve me","revision":1})
-    );
-    let results: Vec<_> = history
-        .iter()
-        .filter(|e| e.kind == "tool.result" && e.payload["call_id"] == json!(call))
-        .collect();
-    assert_eq!(results.len(), 1);
-    assert_eq!(results[0].payload["effect"], "unknown");
-    assert!(controls(&f).await.needs_review);
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
-}
-
-#[tokio::test]
-async fn blackboard_cannot_write_from_an_unsnapshotted_slot() {
-    let f = fixture(vec![], RuntimeSettings::default()).await;
-    let (run, step) = admission_owner(&f).await;
-    let slot = CallSlot {
-        index: 0,
-        provider_tool_id: "unoffered".into(),
-        call_id: Uuid::new_v4(),
-        primary_result_event_id: Uuid::new_v4(),
-        name: "blackboard.put".into(),
-        provider_tool_name: "blackboard_put".into(),
-        raw_arguments: json!({"key":"unoffered","text":"deny","expected_revision":0}).to_string(),
-    };
-    f.runtime.call(f.session, run, &step, &slot).await.unwrap();
-    let history = events(&f).await;
-    assert!(
-        history
-            .iter()
-            .any(|e| e.kind == "tool.result" && e.payload["status"] == "denied")
-    );
-    assert!(
-        !history
-            .iter()
-            .any(|e| e.kind == crate::blackboard::UPDATED_EVENT || e.kind == "tool.started")
-    );
-}
-
-#[tokio::test]
-async fn blackboard_defaults_off_and_denies_forged_calls() {
-    let f = fixture(
+    let mut f2 = fixture(
         vec![
-            calls(&[(
-                "forged",
-                "blackboard.put",
-                json!({"key":"k","text":"v","expected_revision":0,"description":"Forged write"}),
-            )]),
-            text("done"),
+            calls(&[
+                (
+                    "r",
+                    "file.read",
+                    json!({"path": "@blackboard.md", "description": "Read empty"}),
+                ),
+                (
+                    "w",
+                    "file.write",
+                    json!({"path": "@blackboard.md", "content": "fresh notes\n", "create_new": true, "description": "Create notes"}),
+                ),
+            ]),
+            text("created"),
         ],
         RuntimeSettings::default(),
     )
     .await;
-    submit(&f).await;
-    done(&f).await;
-    let requests = f.mock.requests.lock().unwrap().clone();
-    assert_eq!(requests.len(), 2);
-    for name in ["blackboard_get", "blackboard_put"] {
-        assert!(
-            !requests[0]["tools"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|t| t["function"]["name"] == name),
-            "blackboard tool {name} must not be offered when blackboard is off"
-        );
-    }
-    assert_eq!(
-        receipt(&requests[1], "forged")["result"]["code"],
-        "blackboard_not_offered"
-    );
-    let session = f.session;
-    let board = f.runtime.db(move |s| s.blackboard(session)).await.unwrap();
-    assert!(!board.enabled);
-    assert!(board.entries.is_empty());
-}
-
-#[tokio::test]
-async fn blackboard_enabled_appends_one_line_l2_pointer_hint_without_dumping_content() {
-    let settings = RuntimeSettings {
-        context_budget_tokens: Some(16_000),
-        compaction: crate::compaction::CompactionSettings {
-            enabled: true,
-            l1_enabled: false,
-            l2_enabled: true,
-            l1_keep_recent_messages: 2,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let f = fixture(
-        vec![
-            text(
-                &json!({
-                    "goal": "compact history",
-                    "constraints": ["keep paths"],
-                    "completed": [],
-                    "open": ["continue"],
-                    "risks": [],
-                    "next": ["check blackboard"]
-                })
-                .to_string(),
-            ),
-            text("resumed after compaction"),
-        ],
-        settings,
-    )
-    .await;
-    f.runtime.hydrate(f.session).await.unwrap();
-    f.runtime.bind_session_model(f.session).await.unwrap();
-    let session = f.session;
-    f.runtime
+    f2.session = tool_labels::unmarked_session(&f2.runtime, f2.session).await;
+    let sid2 = f2.session;
+    f2.runtime
         .db(move |s| {
-            s.set_blackboard_mode(session, true)?;
-            s.put_blackboard_entry(
-                session,
-                Uuid::new_v4(),
-                "constraints",
-                "SECRET_NOTE_CONTENT_DO_NOT_DUMP",
-                0,
-            )?;
+            s.set_blackboard_mode(sid2, true)?;
             Ok(())
         })
         .await
         .unwrap();
-    for i in 0..5 {
-        f.runtime
-            .append(
-                f.session,
-                "user.message",
-                old_user_payload(format!("old-{i} {}", "padding ".repeat(1_200))),
-            )
-            .await
-            .unwrap();
+    submit(&f2).await;
+    done(&f2).await;
+    let req2 = f2.mock.requests.lock().unwrap().clone();
+    assert_eq!(receipt(&req2[1], "w")["status"], "completed");
+    let saved = f2.runtime.db(move |s| s.blackboard(sid2)).await.unwrap();
+    assert_eq!(saved.content, "fresh notes\n");
+}
+
+#[test]
+fn l2_compaction_hint_names_virtual_file_and_skips_when_disabled() {
+    assert_eq!(crate::blackboard::l2_compaction_hint(false, 5, 100), None);
+    let empty = crate::blackboard::l2_compaction_hint(true, 0, 0).unwrap();
+    assert!(empty.contains("@blackboard.md"));
+    assert!(empty.contains("empty"));
+    let populated = crate::blackboard::l2_compaction_hint(true, 12, 340).unwrap();
+    assert!(populated.contains("@blackboard.md"));
+    assert!(populated.contains("12 lines"));
+    assert!(populated.contains("file_read"));
+}
+
+#[tokio::test]
+async fn auto_continue_loops_until_model_stops_and_enforces_user_pause_and_off() {
+    let mut f = fixture(
+        vec![
+            // Run 0: model starts auto_continue and completes its initial turn.
+            calls(&[(
+                "ac_start",
+                "auto.continue",
+                json!({"action": "start", "max_rounds": 4, "description": "Start auto-continue"}),
+            )]),
+            text("Round 0 summary"),
+            // Run 1 (auto-continue round 1/4): model does work and calls stop(completed).
+            calls(&[
+                (
+                    "work",
+                    "file.list",
+                    json!({"path": ".", "description": "Inspect workspace"}),
+                ),
+                (
+                    "ac_stop",
+                    "auto.continue",
+                    json!({"action": "stop", "status": "completed", "reason": "all verified", "description": "Stop auto-continue"}),
+                ),
+            ]),
+            text("All done and verified"),
+        ],
+        RuntimeSettings::default(),
+    )
+    .await;
+    f.session = tool_labels::unmarked_session(&f.runtime, f.session).await;
+    submit(&f).await;
+    // Wait until both the initial run and auto-continue round 1 settle.
+    for _ in 0..200 {
+        let state = f.runtime.state_window(f.session).await.unwrap();
+        if state["active_run_id"].is_null() && state["auto_continue"]["status"] == "completed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    f.runtime.activate();
-    f.runtime.request_compact(f.session).await.unwrap();
+    let state = f.runtime.state_window(f.session).await.unwrap();
+    assert_eq!(state["auto_continue"]["status"], "completed");
+    assert_eq!(state["auto_continue"]["rounds_used"], 1);
+    assert_eq!(state["auto_continue"]["max_rounds"], 4);
+    assert_eq!(state["auto_continue"]["reason"], "all verified");
+
+    // Verify a durable goal.round reminder was injected for round 1/4.
+    let sid = f.session;
+    let has_goal_round = f
+        .runtime
+        .db(move |s| {
+            Ok(s.verified_journal(sid)
+                .unwrap()
+                .iter()
+                .any(|e| e.kind == "goal.round" && e.payload["round"] == 1))
+        })
+        .await
+        .unwrap();
+    assert!(has_goal_round);
+
+    // Operator turning off resets status back to idle.
+    let off = f
+        .runtime
+        .set_auto_continue(f.session, ControlAction::Off)
+        .await
+        .unwrap();
+    assert_eq!(off["auto_continue"]["status"], "idle");
+    assert_eq!(off["auto_continue"]["rounds_used"], 0);
+}
+
+#[tokio::test]
+async fn auto_continue_no_progress_circuit_breaker_stops_after_three_empty_rounds() {
+    let mut f = fixture(
+        vec![
+            calls(&[(
+                "ac_start",
+                "auto.continue",
+                json!({"action": "start", "max_rounds": 10, "description": "Start auto-continue"}),
+            )]),
+            text("initial"),
+            text("round 1 no tools"),
+            text("round 2 no tools"),
+            text("round 3 no tools"),
+            text("should never run"),
+        ],
+        RuntimeSettings::default(),
+    )
+    .await;
+    f.session = tool_labels::unmarked_session(&f.runtime, f.session).await;
+    submit(&f).await;
+    for _ in 0..200 {
+        let state = f.runtime.state_window(f.session).await.unwrap();
+        if state["active_run_id"].is_null() && state["auto_continue"]["status"] == "blocked" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let state = f.runtime.state_window(f.session).await.unwrap();
+    assert_eq!(state["auto_continue"]["status"], "blocked");
+    assert_eq!(state["auto_continue"]["rounds_used"], 3);
+    assert_eq!(state["auto_continue"]["no_progress_streak"], 3);
+    // Initial turn (2 requests) + 3 empty auto-continue rounds (3 requests) = 5 total.
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn auto_continue_user_pause_cannot_be_overridden_by_model_and_user_resume_kicks_next_round() {
+    let mut f = fixture(
+        vec![
+            // User-triggered message after user already paused auto_continue: model tries to start again.
+            calls(&[(
+                "try_start",
+                "auto.continue",
+                json!({"action": "start", "description": "Try restarting while paused"}),
+            )]),
+            text("waiting for user"),
+            // After user clicks Resume, model gets round 2/5 and stops.
+            calls(&[(
+                "stop_now",
+                "auto.continue",
+                json!({"action": "stop", "status": "completed", "description": "Finish"}),
+            )]),
+            text("resumed and done"),
+        ],
+        RuntimeSettings::default(),
+    )
+    .await;
+    f.session = tool_labels::unmarked_session(&f.runtime, f.session).await;
+    {
+        let mut c = f.runtime.lock();
+        let s = c.sessions.entry(f.session).or_default();
+        s.auto_continue.status = AutoContinueStatus::Active;
+        s.auto_continue.rounds_used = 1;
+        s.auto_continue.max_rounds = 5;
+    }
+    let paused = f
+        .runtime
+        .set_auto_continue(f.session, ControlAction::Pause)
+        .await
+        .unwrap();
+    assert_eq!(paused["auto_continue"]["status"], "paused");
+
     submit(&f).await;
     done(&f).await;
     let requests = f.mock.requests.lock().unwrap().clone();
     assert_eq!(requests.len(), 2);
-    let main_messages = requests[1]["messages"].to_string();
-    assert!(
-        main_messages
-            .contains("Blackboard: Session blackboard is enabled (1 notes). Call blackboard_get"),
-        "L2 summary must include the 1-line blackboard pointer hint: {main_messages}"
-    );
-    assert!(
-        !main_messages.contains("SECRET_NOTE_CONTENT_DO_NOT_DUMP"),
-        "L2 compaction hint must never dump raw blackboard contents"
-    );
     assert_eq!(
-        f.runtime.replay(f.session).await.unwrap()["replayable"],
-        true
+        receipt(&requests[1], "try_start")["result"]["code"],
+        "auto_continue_paused_by_user"
     );
+    let mid_state = f.runtime.state_window(f.session).await.unwrap();
+    assert_eq!(mid_state["auto_continue"]["status"], "paused");
+
+    // User clicks Resume -> kicks round 2/5 immediately.
+    let resumed = f
+        .runtime
+        .set_auto_continue(f.session, ControlAction::Resume)
+        .await
+        .unwrap();
+    assert_eq!(resumed["auto_continue"]["status"], "active");
+    assert_eq!(resumed["auto_continue"]["rounds_used"], 2);
+    for _ in 0..200 {
+        let state = f.runtime.state_window(f.session).await.unwrap();
+        if state["active_run_id"].is_null() && state["auto_continue"]["status"] == "completed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let end_state = f.runtime.state_window(f.session).await.unwrap();
+    assert_eq!(end_state["auto_continue"]["status"], "completed");
+    assert_eq!(end_state["auto_continue"]["rounds_used"], 2);
 }

@@ -2,8 +2,6 @@
 //! Only commands explicitly bound to the Linux profile are OS-isolated.
 use super::*;
 use crate::permission::PermissionMode;
-mod document_write_args;
-mod documents;
 mod files;
 mod host;
 mod process;
@@ -198,26 +196,6 @@ impl Script {
 
 enum Plan {
     GetSystemTime,
-    DocumentCapabilities {
-        launch: documents::Launch,
-    },
-    DocumentInspect {
-        args: documents::InspectArgs,
-        target: Target,
-        launch: documents::Launch,
-    },
-    BoundDocumentInspect {
-        args: documents::InspectArgs,
-        bound: crate::document_uploads::BoundDocument,
-        read: ReadBoundDocument,
-        launch: documents::Launch,
-    },
-    DocumentWrite {
-        args: document_write_args::WriteArgs,
-        target: Target,
-        source: Option<Target>,
-        launch: documents::Launch,
-    },
     List {
         args: ListArgs,
         target: DirectoryTarget,
@@ -386,7 +364,6 @@ impl PreparedTool {
     pub(crate) fn confined_builtin_mutation_reason(&self) -> Option<&'static str> {
         match self.plan {
             Plan::Write { .. } | Plan::Edit { .. } => Some("confined_workspace_text_mutation"),
-            Plan::DocumentWrite { .. } => Some("confined_workspace_document_creation"),
             _ => None,
         }
     }
@@ -436,9 +413,7 @@ fn plan_policy(plan: &Plan) -> (Risk, Vec<String>) {
                 (Risk::Manual, reasons)
             }
         }
-        Plan::Write { .. } | Plan::Edit { .. } | Plan::DocumentWrite { .. } => {
-            (Risk::Ask, vec!["workspace_mutation".into()])
-        }
+        Plan::Write { .. } | Plan::Edit { .. } => (Risk::Ask, vec!["workspace_mutation".into()]),
         _ => (Risk::Allow, vec!["workspace_read_only".into()]),
     }
 }
@@ -453,21 +428,6 @@ fn target_binding(t: &Target) -> Value {
 }
 fn plan_binding(plan: &Plan) -> Value {
     match plan {
-        Plan::DocumentCapabilities { launch } => json!({"plugin":launch.binding()}),
-        Plan::DocumentInspect { target, launch, .. } => {
-            json!({"target":target_binding(target),"plugin":launch.binding()})
-        }
-        Plan::BoundDocumentInspect { bound, launch, .. } => {
-            json!({"attachment":bound,"plugin":launch.binding()})
-        }
-        Plan::DocumentWrite {
-            target,
-            source,
-            launch,
-            ..
-        } => {
-            json!({"target":target_binding(target),"source":source.as_ref().map(target_binding),"plugin":launch.binding()})
-        }
         Plan::Read { target, .. } | Plan::Write { target, .. } | Plan::Edit { target, .. } => {
             target_binding(target)
         }
@@ -499,7 +459,7 @@ fn instruction_scopes(plan: &Plan) -> Vec<InstructionScope> {
         dir: path.to_string_lossy().into_owned(),
     };
     match plan {
-        Plan::Read { target, .. } | Plan::DocumentInspect { target, .. } => {
+        Plan::Read { target, .. } => {
             scopes.insert(directory(InstructionScopeKind::Read, &target.parent));
         }
         Plan::List { target, .. } | Plan::Glob { target, .. } | Plan::Search { target, .. } => {
@@ -508,21 +468,12 @@ fn instruction_scopes(plan: &Plan) -> Vec<InstructionScope> {
         Plan::Write { target, .. } | Plan::Edit { target, .. } => {
             scopes.insert(directory(InstructionScopeKind::Write, &target.parent));
         }
-        Plan::DocumentWrite { target, source, .. } => {
-            scopes.insert(directory(InstructionScopeKind::Write, &target.parent));
-            if let Some(source) = source {
-                scopes.insert(directory(InstructionScopeKind::Read, &source.parent));
-            }
-        }
         Plan::Command { scripts, .. } => {
             for script in scripts {
                 scopes.insert(directory(InstructionScopeKind::Cwd, &script.cwd.resolved));
             }
         }
-        Plan::GetSystemTime
-        | Plan::Help { .. }
-        | Plan::DocumentCapabilities { .. }
-        | Plan::BoundDocumentInspect { .. } => {}
+        Plan::GetSystemTime | Plan::Help { .. } => {}
     }
     scopes.into_iter().collect()
 }

@@ -4,7 +4,7 @@ import {decimal,mergeRecords,TRANSCRIPT_WINDOW,eligibility,workspaceWritable,con
 import {$,status,option,capabilityControls} from './dom.mjs';
 import {formatLocalTime,formatTimeRange} from '../time.mjs';
 import {imageInputAvailable,imageMetadataNodes} from '../images.mjs';
-import {artifactDeliveryAvailable,artifactPreviewAvailable,inputDocumentPreviewFormats} from '../artifacts.mjs';
+import {artifactDeliveryAvailable} from '../artifacts.mjs';
 import {imageUploadSupported} from '../image-uploads.mjs';
 import {createTranscriptPreview} from './transcript-preview.mjs';
 const THINKING_SET='session.thinking.set';
@@ -898,14 +898,14 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       const effect=record.tool_effect??(record.truncated&&event?.type==='tool.result'&&event.session_id===session?.id?event.payload?.effect:undefined);
       if(effect!==undefined)effects.set(record.event_id,effect);
     }
-    const variant=JSON.stringify([imageInputAvailable(state),artifactDeliveryAvailable(state),state.capabilities.has('session.asset'),artifactPreviewAvailable(state),artifactPreviewAvailable(state,true),inputDocumentPreviewFormats(state)]);
+    const variant=JSON.stringify([imageInputAvailable(state),artifactDeliveryAvailable(state),state.capabilities.has('session.asset')]);
     const canExpand=lazyPreview.available();
     lazyPreview.sync();
     const signature=JSON.stringify([state.epoch,state.connectionEpoch,!!older,older?.rowEnd,variant,canExpand,records.map(record=>[record.event_id,effects.get(record.event_id),record.request_duration_ms??null,record.duration_ms??null])]);
     if(signature!==transcriptSignature){
       const modeChanged=older!==shownWindow;
       if(modeChanged)reader=null;
-      const options={imageNodes:imageViews?.nodes,artifactNodes:artifactViews?.nodes,documentNodes:artifactViews?.documentMessageNodes,toolEffect:id=>effects.get(id),expandTranscript:canExpand?lazyPreview.bind:null};
+      const options={imageNodes:imageViews?.nodes,artifactNodes:artifactViews?.nodes,toolEffect:id=>effects.get(id),expandTranscript:canExpand?lazyPreview.bind:null};
       const rows=transcriptRows(records),next=new Map();
       const active=document.activeElement,focusSelector='button,summary,a[href],[tabindex]';
       const pane=scroller.getBoundingClientRect?.();

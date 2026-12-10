@@ -86,9 +86,6 @@ fn add_file_help_tips(tools: &mut [Value]) {
             Some("file.read") => {
                 " The main session can read one ordinary file by its full local path, including a file outside this workspace. For source, request a small start_line/end_line window. If the preview is clipped and next_offset is present, resume with offset=next_offset and limit=end minus next_offset, without line parameters."
             }
-            Some("document.inspect") => {
-                " The main session can inspect an ordinary document at a known full local path."
-            }
             Some("file.list") => " Use this instead of ls to inspect one directory.",
             Some("file.glob") => " Use **/*.rs (not *.rs) to find Rust files recursively.",
             Some("file.search") => {
@@ -432,15 +429,6 @@ pub(super) async fn call_help_tool(
         step.settings.compaction.enabled,
         web_read_available,
     );
-    if !read_only
-        && step.document_sources
-        && let Some(tools) = outcome
-            .result
-            .get_mut("tools")
-            .and_then(Value::as_array_mut)
-    {
-        crate::tools::enable_document_inspect_attachment(tools);
-    }
     wire_legacy_help(&mut outcome);
     runtime
         .settle(session, slot, outcome, false, format_error)

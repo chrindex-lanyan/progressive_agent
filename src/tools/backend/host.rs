@@ -265,49 +265,6 @@ impl ToolHost {
     pub fn executor_info(&self) -> Vec<Value> {
         crate::tools::discovery::executor_view(&self.inner.settings, &self.inner.executor_sources)
     }
-    pub(crate) fn document_upload_limit(&self) -> Option<usize> {
-        Some(self.inner.settings.max_file_bytes.min(documents::MAX_INPUT))
-    }
-
-    pub(crate) fn document_inspect_id(&self, arguments: &Value) -> Result<Option<Uuid>, ToolError> {
-        let args: documents::InspectArgs = decode(arguments)?;
-        args.validate()?;
-        args.document_id()
-    }
-
-    pub(crate) fn prepare_bound_document_inspect(
-        &self,
-        call_id: Uuid,
-        arguments: Value,
-        bound: crate::document_uploads::BoundDocument,
-        read: ReadBoundDocument,
-    ) -> Result<PreparedTool, ToolError> {
-        let args: documents::InspectArgs = decode(&arguments)?;
-        args.validate()?;
-        if args.document_id()? != Some(bound.document.document_id)
-            || args.format() != bound.document.format.as_str()
-            || bound.document.asset.bytes
-                > self.inner.settings.max_file_bytes.min(documents::MAX_INPUT) as u64
-        {
-            return Err(err("document_attachment_unavailable"));
-        }
-        args.verify_digest(&bound.document.asset.sha256)?;
-        let launch = documents::Launch::freeze(&self.inner.settings)?;
-        let plan = Plan::BoundDocumentInspect {
-            args,
-            bound,
-            read,
-            launch,
-        };
-        Ok(self.seal_prepared(
-            call_id,
-            "document.inspect",
-            arguments,
-            plan,
-            "Read a bounded document attachment from this main session".into(),
-        ))
-    }
-
     pub fn prepare(
         &self,
         call_id: Uuid,
@@ -358,7 +315,7 @@ impl ToolHost {
         deadline: std::time::Instant,
     ) -> Result<PreparedTool, ToolError> {
         if let Some(path) = &self.inner.selected_read_file
-            && (!matches!(name, "file.read" | "document.inspect")
+            && (name != "file.read"
                 || arguments["path"].as_str().map(Path::new) != Some(path.as_path()))
         {
             return Err(err("outside_workspace"));
@@ -373,58 +330,6 @@ impl ToolHost {
                     Plan::GetSystemTime,
                     Risk::Allow,
                     "Read host system time".into(),
-                )
-            }
-            "document.capabilities" => {
-                let _: documents::EmptyArgs = decode(&arguments)?;
-                let launch = documents::Launch::freeze(s)?;
-                (
-                    Plan::DocumentCapabilities { launch },
-                    Risk::Allow,
-                    "Inspect local document plugin dependencies and operations".into(),
-                )
-            }
-            "document.inspect" => {
-                let args: documents::InspectArgs = decode(&arguments)?;
-                args.validate()?;
-                let path = args
-                    .path
-                    .as_deref()
-                    .ok_or_else(|| err("document_attachment_unavailable"))?;
-                let target = self.inner.resolve(self.inner.relative(path)?, false)?;
-                let launch = documents::Launch::freeze(s)?;
-                (
-                    Plan::DocumentInspect {
-                        args,
-                        target,
-                        launch,
-                    },
-                    Risk::Allow,
-                    "Read a bounded document snapshot with the local plugin".into(),
-                )
-            }
-            "document.write" => {
-                let args: document_write_args::WriteArgs = decode(&arguments)?;
-                args.validate()?;
-                let target = self.inner.resolve(self.inner.relative(&args.path)?, true)?;
-                if target.entry.is_some() {
-                    return Err(err("conflict"));
-                }
-                let source = args
-                    .source
-                    .as_ref()
-                    .map(|path| self.inner.resolve(self.inner.relative(path)?, false))
-                    .transpose()?;
-                let launch = documents::Launch::freeze(s)?;
-                (
-                    Plan::DocumentWrite {
-                        args,
-                        target,
-                        source,
-                        launch,
-                    },
-                    Risk::Ask,
-                    "Create a document or edited copy at a new workspace path".into(),
                 )
             }
             "file.read" => {
@@ -961,46 +866,6 @@ impl ToolHost {
                     effect: "none".into(),
                     artifacts: vec![],
                 }
-            }
-            Plan::DocumentCapabilities { launch } => {
-                if let Err(error) = start() {
-                    return failure(error, "none");
-                }
-                self.inner
-                    .document_capabilities(launch, cancel, not_after)
-                    .await
-            }
-            Plan::DocumentInspect {
-                args,
-                target,
-                launch,
-            } => {
-                self.inner
-                    .clone()
-                    .inspect_document(args, target, launch, cancel, start, not_after)
-                    .await
-            }
-            Plan::BoundDocumentInspect {
-                args,
-                bound,
-                read,
-                launch,
-            } => {
-                self.inner
-                    .clone()
-                    .inspect_bound_document(args, bound, read, launch, cancel, start, not_after)
-                    .await
-            }
-            Plan::DocumentWrite {
-                args,
-                target,
-                source,
-                launch,
-            } => {
-                self.inner
-                    .clone()
-                    .write_document(args, (target, source), launch, cancel, start, not_after)
-                    .await
             }
             Plan::Help { names } => {
                 if let Err(e) = check_start(&cancel, not_after) {

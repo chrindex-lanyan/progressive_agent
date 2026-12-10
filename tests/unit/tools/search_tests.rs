@@ -415,7 +415,7 @@ async fn search_without_a_replacement_reads_the_enumerated_file() {
 fn schemas_and_help_publish_exactly_fourteen_tools_and_validate_ranges() {
     let (_d, host) = fixture();
     let definitions = host.definitions();
-    assert_eq!(definitions.len(), 14);
+    assert_eq!(definitions.len(), 11);
     let names: Vec<&str> = definitions
         .iter()
         .map(|definition| definition["function"]["name"].as_str().unwrap())
@@ -424,9 +424,6 @@ fn schemas_and_help_publish_exactly_fourteen_tools_and_validate_ranges() {
         names,
         vec![
             "get_system_time",
-            "document.capabilities",
-            "document.inspect",
-            "document.write",
             "file.read",
             "file.write",
             "file.list",
@@ -445,7 +442,7 @@ fn schemas_and_help_publish_exactly_fourteen_tools_and_validate_ranges() {
         .unwrap();
     assert_eq!(
         help["function"]["parameters"]["properties"]["names"]["maxItems"],
-        14
+        11
     );
     let mut invalid = Vec::new();
     for (name, args) in [

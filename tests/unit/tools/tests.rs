@@ -299,16 +299,8 @@ async fn native_tools_apply_current_credential_protection() {
     assert_eq!(denied.result["code"], "harness_path_protected");
     assert_eq!(starts.load(Ordering::SeqCst), 0);
     assert_eq!(host.content_read_count(), 0);
-    for (tool, args) in [
-        ("file.read", path),
-        (
-            "document.inspect",
-            json!({"path":"report.pdf","format":"pdf"}),
-        ),
-    ] {
-        let error = host.prepare(Uuid::new_v4(), tool, args).unwrap_err();
-        assert_eq!(error.code, "harness_path_protected", "{tool}");
-    }
+    let error = host.prepare(Uuid::new_v4(), "file.read", path).unwrap_err();
+    assert_eq!(error.code, "harness_path_protected", "file.read");
     for (tool, args, field, key) in [
         ("file.list", json!({}), "entries", "name"),
         ("file.glob", json!({"pattern":"*"}), "entries", "path"),
@@ -1582,7 +1574,7 @@ fn settings_defaults_and_send_sync_contract() {
     assert!(executor.env_allowlist.is_empty());
     assert_eq!(serde_json::to_value(Risk::Manual).unwrap(), "manual");
     let (_, host) = fixture();
-    assert_eq!(host.definitions().len(), 14);
+    assert_eq!(host.definitions().len(), 11);
     for definition in host.definitions() {
         assert_eq!(definition["type"], "function");
         assert_eq!(

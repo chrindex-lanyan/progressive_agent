@@ -71,8 +71,6 @@ mod blackboard;
 mod budget_tests;
 #[path = "context_policy.rs"]
 mod context_policy_tests;
-#[path = "documents.rs"]
-mod document_tests;
 #[path = "images.rs"]
 pub(super) mod image_tests;
 mod l2_fallback;

@@ -4,19 +4,10 @@ use crate::{
     wire::{self, RpcError},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::sync::Arc;
 use uuid::Uuid;
 
-pub(crate) const CAPABILITY: &str = "session.input.document_uploads";
-pub(crate) const SOURCE: &str = "session.document.source";
-pub(crate) const PAGE: &str = "session.input.documents.page";
-pub(crate) const BEGIN: &str = "session.document_upload.begin";
-pub(crate) const CHUNK: &str = "session.document_upload.chunk";
-pub(crate) const FINISH: &str = "session.document_upload.finish";
-pub(crate) const STATUS: &str = "session.document_upload.status";
-pub(crate) const CANCEL: &str = "session.document_upload.cancel";
-pub(crate) const LIST: &str = "session.document_upload.list";
 pub(crate) const MAX_DOCUMENTS: usize = 2;
 pub(crate) const MAX_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_TOTAL_BYTES: usize = MAX_DOCUMENTS * MAX_BYTES;
@@ -105,15 +96,6 @@ fn closed_asset<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<AssetRef
     Ok(AssetRef { sha256, bytes })
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct BoundDocument {
-    pub workspace_id: Uuid,
-    pub session_id: Uuid,
-    pub input_id: Uuid,
-    pub consumed_by: Uuid,
-    pub document: InputDocument,
-}
-
 #[derive(Clone)]
 pub(crate) struct LoadedDocument {
     pub upload_id: Uuid,
@@ -139,16 +121,6 @@ impl LoadedDocument {
             },
         }
     }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct BeginArgs {
-    pub session_id: Uuid,
-    pub upload_id: Uuid,
-    pub format: DocumentFormat,
-    pub bytes: usize,
-    pub sha256: String,
 }
 
 pub(crate) fn sha256_valid(value: &str) -> bool {
@@ -188,14 +160,6 @@ pub(crate) fn validate_documents(documents: &[InputDocument]) -> Result<(), &'st
         return Err("invalid or repeated input document");
     }
     Ok(())
-}
-
-pub(crate) fn limits(max_bytes: usize) -> Value {
-    json!({
-        "version":1,"formats":["docx","xlsx","pptx","pdf"],"max_documents":MAX_DOCUMENTS,
-        "max_document_bytes":max_bytes,"max_total_bytes":MAX_TOTAL_BYTES,
-        "chunk_bytes":48 * 1024,"ttl_seconds":600,
-    })
 }
 
 pub(crate) fn unavailable() -> RpcError {

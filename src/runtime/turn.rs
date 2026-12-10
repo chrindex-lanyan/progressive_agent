@@ -228,9 +228,6 @@ impl RuntimeService {
             return Vec::new();
         }
         let mut registry = self.tools.definitions();
-        if step.document_sources {
-            crate::tools::enable_document_inspect_attachment(&mut registry);
-        }
         registry.extend(super::plan_tools::definitions());
         registry.extend(super::questions::definitions());
         if step.settings.compaction.enabled {

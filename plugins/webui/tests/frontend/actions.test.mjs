@@ -558,68 +558,8 @@ function documentDraft(accept=()=>{}){
   })]};
 }
 
-test('mixed image and document send freezes both source groups and retries the same operation',async()=>{
-  let attempts=0;
-  const accepted=[];
-  const f=fixture(async(_method,params)=>{
-    if(++attempts===1)throw Error('bridge reply lost');
-    const ack=uploadAck(params);
-    ack.input.documents=[structuredClone(DOCUMENT)];
-    if(attempts===2){ack.input.documents[0].asset.bytes++;ack.metadata={lifecycle:'archived'};}
-    return ack;
-  },{readySources:()=>[{upload_id:DOC_UPLOAD}],accept:sources=>accepted.push(['images',sources])},
-  documentDraft(sources=>accepted.push(['documents',sources])));
-  f.state.capabilities.add('session.input.images');
-  f.state.info.image_input_limits={version:1,source:'workspace_path',formats:['image/png','image/jpeg']};
-  f.node('composer-input').value='read both originals';
-  f.node('composer-images').value='original.png';
-  await f.actions.send();
-  const pending=f.state.pendingSubmissions.get('a');
-  assert.deepEqual(pending.params.images,[{path:'original.png'},{upload_id:DOC_UPLOAD}]);
-  assert.deepEqual(pending.params.documents,[{upload_id:DOC_UPLOAD}]);
-  assert.equal(Object.isFrozen(pending.params.documents[0]),true);
-  await f.actions.retrySubmission();
-  assert.equal(f.state.pendingSubmissions.get('a'),pending);
-  assert.equal(f.state.data.metadata.lifecycle,'active');
-  assert.deepEqual(accepted,[]);
-  await f.actions.retrySubmission();
-  assert.deepEqual(f.calls,[f.calls[0],f.calls[0],f.calls[0]]);
-  assert.deepEqual(accepted,[['images',pending.params.images],['documents',pending.params.documents]]);
-  assert.equal(f.state.pendingSubmissions.size,0);
-});
 
-test('document-only ACK rejects invalid or missing durable identities and never needs image metadata',async()=>{
-  for(const tamper of [
-    input=>{delete input.documents;},
-    input=>{input.documents[0].document_id='00000000-0000-0000-0000-000000000000';},
-    input=>{input.documents[0].upload_id=DOC_ID;},
-    input=>{input.documents[0].document_id=DOC_UPLOAD;},
-    input=>{input.documents[0].asset.sha256='a'.repeat(64);},
-    input=>{input.documents[0].format='docx';},
-    input=>{input.documents[0].path='pretended.pdf';},
-  ]){
-    const f=fixture(async(_method,params)=>{
-      const input={id:ACK_ID,session_id:params.session_id,operation_id:params.operation_id,content:params.text,
-        documents:[structuredClone(DOCUMENT)]};
-      tamper(input);
-      return {session_id:params.session_id,queued:true,input};
-    },null,documentDraft(()=>assert.fail('malformed ACK must not clear document')));
-    f.node('composer-input').value='original';
-    await f.actions.send();
-    assert.equal(Object.hasOwn(f.calls[0].params,'images'),false);
-    assert.equal(f.state.pendingSubmissions.get('a').hasUploads,true);
-    assert.equal(f.errors.length,1);
-  }
-});
 
-test('document submission keeps ambiguous errors pinned and releases only a definite first refusal',async()=>{
-  for(const code of ['document_upload_submit_rejected','document_upload_unavailable','image_upload_unavailable','document_upload_busy']){
-    const f=fixture(async()=>{throw Object.assign(Error(code),{data:{code}});},null,documentDraft());
-    f.node('composer-input').value='original';
-    await f.actions.send();
-    assert.equal(f.state.pendingSubmissions.size,code==='document_upload_submit_rejected'?0:1);
-  }
-});
 
 function pendingApproval(f){
   const record={id:'approval-1',status:'pending'};

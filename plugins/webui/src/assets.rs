@@ -37,16 +37,6 @@ pub const ASSETS: &[StaticAsset] = &[
         body: include_str!("../static/upload-drafts.mjs"),
     },
     StaticAsset {
-        path: "/static/document-uploads.mjs",
-        content_type: "text/javascript; charset=utf-8",
-        body: include_str!("../static/document-uploads.mjs"),
-    },
-    StaticAsset {
-        path: "/static/session-documents.mjs",
-        content_type: "text/javascript; charset=utf-8",
-        body: include_str!("../static/session-documents.mjs"),
-    },
-    StaticAsset {
         path: "/static/composer-attachments.mjs",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../static/composer-attachments.mjs"),

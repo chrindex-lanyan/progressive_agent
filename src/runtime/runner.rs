@@ -453,7 +453,6 @@ impl RuntimeService {
         let step = Step {
             help_reminder: None,
             approval_only: false,
-            document_sources: false,
             instructions,
             instruction_scope_dirs,
             skills,
@@ -519,17 +518,7 @@ impl RuntimeService {
                 Some(step) => step,
                 None => self.begin_step(session, run).await?,
             };
-            let (inputs, document_sources) = self
-                .db(move |s| {
-                    let inputs = s.pending_inputs(session)?;
-                    let document_sources = inputs.iter().any(|input| {
-                        input.origin == crate::journal::InputOrigin::User
-                            && !input.documents.is_empty()
-                    }) || s.has_consumed_input_documents(session)?;
-                    Ok((inputs, document_sources))
-                })
-                .await?;
-            step.document_sources = document_sources;
+            let inputs = self.db(move |s| s.pending_inputs(session)).await?;
             {
                 let mut c = self.lock();
                 if let Some(owner) = c

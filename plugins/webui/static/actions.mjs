@@ -5,23 +5,15 @@ import {replayNodes} from './renderers/replay.mjs';
 import {$,status} from './views/dom.mjs';
 import {questionOperationId} from './views/questions.mjs';
 import {imageInputAvailable,imageSources} from './images.mjs';
-import {validInputDocuments} from './document-uploads.mjs';
 
 const HASH=/^[0-9a-f]{64}$/;
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 function attachmentAckMatches(result,session,pending){
   const input=result?.input,expected=pending.params.images??[];
   const images=input?.images===undefined?[]:input.images;
-  const documents=input?.documents===undefined?[]:input.documents,expectedDocuments=pending.params.documents??[];
   if(result?.session_id!==session||input?.session_id!==session||input?.operation_id!==pending.operation
     ||typeof input.id!=='string'||!UUID.test(input.id)||typeof result.queued!=='boolean'
     ||input.content!==pending.text||!Array.isArray(images)||images.length!==expected.length)return false;
-  if(!validInputDocuments(documents)||documents.length!==expectedDocuments.length||!documents.every((doc,index)=>{
-    const source=expectedDocuments[index];
-    const ready=pending.documentMetadata.find(entry=>entry.upload_id===source.upload_id);
-    return doc.upload_id===source.upload_id&&!!ready&&ready.format===doc.format&&ready.media_type===doc.media_type
-      &&ready.sha256===doc.asset.sha256&&ready.bytes===doc.asset.bytes;
-  }))return false;
   return images.every((image,index)=>{
     const source=expected[index],actual=image?.source,asset=image?.asset;
     const key=Object.hasOwn(source,'upload_id')?'upload_id':'path';
@@ -46,7 +38,7 @@ export function confirmLogout(state,dirty,confirm){
   return confirm(messages.join('')+'继续退出？');
 }
 
-export function createActions({state,rpc,render,refresh,loadSessions,onError,imageUploads=null,documentUploads=null,feedback=null,confirm=message=>globalThis.confirm?.(message)===true}) {
+export function createActions({state,rpc,render,refresh,loadSessions,onError,imageUploads=null,feedback=null,confirm=message=>globalThis.confirm?.(message)===true}) {
   let inputTimeout=null;
   function clearInputBanner(node){
     const banner=$('chat-status');
@@ -89,7 +81,7 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
     const matches=result=>result?.session_id===session&&result.input?.session_id===session&&
       result.input.operation_id===pending.operation&&typeof result.input.id==='string';
     const definitivelyRejected=error=>pending.params.documents?.length
-      ?['image_upload_submit_rejected','document_upload_submit_rejected'].includes(error?.data?.code)
+      ?error?.data?.code==='image_upload_submit_rejected'
       :['image_upload_unavailable','image_upload_submit_rejected'].includes(error?.data?.code);
     return action('session.submit',pending.params,{
       operation:pending.operation,project:!pending.hasUploads,
@@ -110,8 +102,7 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
         if(feedback&&!matches(result))throw Error('发送响应身份不匹配，请核对上次发送');
         if(state.pendingSubmissions.get(session)===pending)state.pendingSubmissions.delete(session);
         imageUploads?.accept(pending.params.images);
-        documentUploads?.accept(pending.params.documents);
-        if($('composer-input').value===pending.text){$('composer-input').value='';state.drafts.set(session,'');}
+                if($('composer-input').value===pending.text){$('composer-input').value='';state.drafts.set(session,'');}
         if($('composer-images')?.value===pending.paths){$('composer-images').value='';state.imageDrafts.set(session,'');}
         // The send button is re-rendered after submit; keep the caret in the
         // composer instead of dropping focus to BODY (WDC-006).
@@ -124,8 +115,7 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
         if(!retry&&pending.hasUploads&&definite&&state.pendingSubmissions.get(session)===pending){
           state.pendingSubmissions.delete(session);
           imageUploads?.reject?.(session,pending.uploadMetadata);
-          documentUploads?.reject?.(session,pending.documentMetadata);
-        }
+                  }
         const timedOut=!pending.hasUploads&&error?.code==='timeout';
         // If timeline reconciliation already removed this send, do not paint an obsolete error.
         if(timedOut&&state.pendingSubmissions.get(session)!==pending){
@@ -144,11 +134,7 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
       if(previous?.hasUploads)throw Error('请先核对上次附件发送结果');
       const spec=submission(text);
       const pathSources=imageSources(paths),uploadSources=imageUploads?.readySources()??[];
-      const images=[...pathSources,...uploadSources],documents=documentUploads?.readySources()??[];
-      if(documents.length){
-        if(spec.method!=='session.submit')throw Error('控制命令不能携带文档');
-        spec.params.documents=Object.freeze(documents.map(source=>Object.freeze(source)));
-      }
+      const images=[...pathSources,...uploadSources];
       if(images.length){
         if(spec.method!=='session.submit')throw Error('控制命令不能携带图片');
         if(pathSources.length&&!imageInputAvailable(state))throw Error('当前 Core 未提供图片输入，请先移除图片路径');
@@ -168,9 +154,9 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
       const signature=JSON.stringify(spec.params);
       const operation=previous?.signature===signature?previous.operation:operationId();
       const uploadMetadata=Object.freeze(uploadSources.length?imageUploads.readyMetadata(uploadSources):[]);
-      const documentMetadata=Object.freeze(documents.length?documentUploads.readyMetadata(documents):[]);
+      const documentMetadata=Object.freeze([]);
       const pending=Object.freeze({signature,operation,params:Object.freeze(spec.params),text,paths,
-        hasUploads:uploadSources.length>0||documents.length>0,uploadMetadata,documentMetadata});
+        hasUploads:uploadSources.length>0,uploadMetadata,documentMetadata});
       state.pendingSubmissions.set(state.session.id,pending);
       return submitDraft(pending);
     }catch(error){return onError(error);}

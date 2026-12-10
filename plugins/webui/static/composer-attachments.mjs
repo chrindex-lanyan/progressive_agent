@@ -1,10 +1,9 @@
 import {imageSources} from './images.mjs';
 
-export function bindComposerAttachments($,{openDocuments}){
+export function bindComposerAttachments($){
   const form=$('composer-form'), toggle=$('composer-attachment-toggle'), area=$('composer-attachment-area');
   const pathInput=$('composer-images'), clearPaths=$('composer-clear-image-paths');
-  const choices=[['image','composer-image-options'],['document','composer-document-options'],
-    ['session-documents','session-documents']].map(([key,id])=>({key,content:$(id),
+  const choices=[['image','composer-image-options']].map(([key,id])=>({key,content:$(id),
       button:$('composer-attachment-'+key),panel:$('composer-attachment-'+key+'-panel')}));
   let selected=null, sessionKey;
   const expanded=(button,value)=>button.setAttribute('aria-expanded',String(value));
@@ -26,7 +25,6 @@ export function bindComposerAttachments($,{openDocuments}){
   for(const choice of choices)choice.button.onclick=()=>{
     if(selected===choice){setPanel(null);return;}
     setPanel(choice);choice.panel.focus();
-    if(choice.key==='session-documents')openDocuments();
   };
   form.addEventListener('keydown',event=>{
     if(event.key!=='Escape'||event.defaultPrevented||area.hidden)return;
@@ -55,7 +53,6 @@ export function bindComposerAttachments($,{openDocuments}){
     toggle.hidden=choices.every(choice=>choice.button.hidden);
     if(changed){
       $('image-upload-status').textContent='';
-      $('document-upload-status').textContent='';
     }
     if(changed||toggle.hidden||selected?.button.hidden){
       close(area.contains(focus)||(focus===toggle&&toggle.hidden));

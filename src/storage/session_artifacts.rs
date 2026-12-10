@@ -1,8 +1,5 @@
 //! Source-bound text artifacts from settled main-session tools, never arbitrary assets.
-use super::input_documents::source_unavailable;
-use super::session_history::Reader;
 use super::*;
-use crate::document_uploads::DocumentFormat;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -138,24 +135,6 @@ fn result_call(kind: &str, event: Uuid, p: &Value) -> Option<Uuid> {
         .then(|| id(&p["call_id"]))
         .flatten()
 }
-/// Only actual primary main results following matching intent and started
-/// records qualify. Member, late, user and model payloads cannot mint references.
-pub(super) fn origins(
-    history: &[JournalEvent],
-    check: &dyn Fn() -> std::result::Result<(), RpcError>,
-    documents: bool,
-) -> std::result::Result<HashMap<Uuid, &'static str>, RpcError> {
-    let mut projection = Origins {
-        documents,
-        ..Origins::default()
-    };
-    for event in history {
-        check()?;
-        projection.visit(event);
-    }
-    Ok(projection.results)
-}
-
 #[derive(Default)]
 struct Origins {
     documents: bool,
@@ -378,61 +357,4 @@ fn projected_artifacts(tool: &str, value: &Value) -> Value {
     json!({"version":1,"tool":tool,"items":items})
 }
 
-impl Storage {
-    pub(super) fn artifact_document_source(
-        &self,
-        session: Uuid,
-        event_id: Uuid,
-        index: usize,
-        expected_sha256: &str,
-    ) -> Result<(AssetRef, DocumentFormat), RpcError> {
-        let reader = Reader::new(self, &|| Ok(()));
-        let history = reader.history(session)?;
-        let proven = origins(&history, &|| reader.check(), true)?;
-        let tool = proven
-            .get(&event_id)
-            .copied()
-            .filter(|tool| matches!(*tool, "document.inspect" | "document.write"))
-            .ok_or_else(source_unavailable)?;
-        let event = history
-            .iter()
-            .find(|event| event.event_id == event_id)
-            .ok_or_else(source_unavailable)?;
-        let message =
-            crate::projection::message_from_reader(&|reference| reader.asset(reference), event)?;
-        let envelope = artifact_envelope(event, &message).ok_or_else(source_unavailable)?;
-        let projected = projected_artifacts(tool, &envelope);
-        let item = &projected["items"][index];
-        if item["artifact_index"].as_u64() != Some(index as u64)
-            || envelope["status"] != "completed"
-        {
-            return Err(source_unavailable());
-        }
-        let asset: AssetRef =
-            serde_json::from_value(item["asset"].clone()).map_err(|_| source_unavailable())?;
-        let result = &envelope["result"];
-        let media_type = item["media_type"].as_str().ok_or_else(source_unavailable)?;
-        let format = result["format"]
-            .as_str()
-            .and_then(DocumentFormat::parse)
-            .filter(|format| format.media_type() == media_type)
-            .ok_or_else(source_unavailable)?;
-        if asset.sha256 != expected_sha256 || asset.bytes == 0 {
-            return Err(source_unavailable());
-        }
-        if tool == "document.inspect" {
-            let source = &result["source"];
-            if envelope["effect"] != "none"
-                || source["media_type"] != media_type
-                || source["sha256"] != asset.sha256
-                || source["bytes"].as_u64() != Some(asset.bytes)
-                || projected["items"]
-                    .as_array()
-                    .is_none_or(|items| items.len() != 1)
-            {
-                return Err(source_unavailable());
-            }
-        }
-        Ok((asset, format))
-    }
-}
+impl Storage {}

@@ -129,13 +129,6 @@ impl RuntimeService {
             .await
     }
 
-    pub(crate) fn document_upload_limit(&self) -> Option<usize> {
-        self.tools
-            .document_upload_limit()
-            .map(|limit| limit.min(document_uploads::MAX_BYTES))
-            .filter(|limit| *limit > 0)
-    }
-
     pub(crate) async fn submit_attachment_sources(
         self: &Arc<Self>,
         session: Uuid,
@@ -160,7 +153,9 @@ impl RuntimeService {
         images::validate_input_sources(&sources)
             .map_err(RpcError::invalid_params)
             .map_err(invalid)?;
-        document_uploads::validate_sources(&documents).map_err(RpcError::invalid_params)?;
+        if !documents.is_empty() {
+            return Err(RpcError::invalid_params("document uploads are unsupported"));
+        }
 
         // A known storage failure is a readiness rejection at submission.
         // Reserve db()'s runtime poison transition for a new storage failure.

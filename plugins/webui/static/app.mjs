@@ -9,8 +9,6 @@ import {createActions,confirmLogout} from './actions.mjs';
 import {createExports} from './exports.mjs';
 import {createImageViews,imageSources} from './images.mjs';
 import {createImageUploads,canUploadImages,imageUploadSupported} from './image-uploads.mjs';
-import {createDocumentUploads,canUploadDocuments,documentUploadSupported} from './document-uploads.mjs';
-import {createSessionDocuments} from './session-documents.mjs';
 import {bindComposerAttachments} from './composer-attachments.mjs';
 import {createArtifactViews} from './artifacts.mjs';
 import {createPermissionControls,createThinkingControls,createWorkspaceView} from './views/workspace.mjs';
@@ -60,7 +58,7 @@ const workbench=createWorkbenchView({client:workbenchClient,live:()=>state.authe
   isSessionRunning:(wid,sid)=>state.workspaceId===wid&&state.session?.id===sid&&!!state.data?.active_run_id}).bind();
 let rendering=false;
 function renderTimelineAdjuncts({following}){actions.reconcileLocalInput();feedback.render();questions({autoScroll:following});}
-function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();documentUploads.sync();sessionDocuments.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});syncSessionManagement();auditExport.render();thinking.sync();renderImageUploads();renderDocumentUploads();renderUploadSubmission();sessionDocuments.render(document,$('session-documents'),$('transcript-list'));composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();jobs.render();plan.sync();blackboard.sync();usage.render();syncComposerModelBar();settings.sync();syncTeam();syncInspectorHint();if(inspectorSpace.current()==='files')$('inspector-more').hidden=true;workspaceFiles.syncCapabilities();reviews();navigation.sync();syncWorkbenchChrome();}finally{rendering=false;}}
+function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});syncSessionManagement();auditExport.render();thinking.sync();renderImageUploads();renderUploadSubmission();sessionDocuments.render(document,$('session-documents'),$('transcript-list'));composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();jobs.render();plan.sync();blackboard.sync();usage.render();syncComposerModelBar();settings.sync();syncTeam();syncInspectorHint();if(inspectorSpace.current()==='files')$('inspector-more').hidden=true;workspaceFiles.syncCapabilities();reviews();navigation.sync();syncWorkbenchChrome();}finally{rendering=false;}}
 function clearTransientChatError(){
   const node=$('chat-status');
   if(!node||!node.textContent)return;
@@ -127,7 +125,6 @@ function syncWorkbenchChrome(){
 }
 const imageViews=createImageViews(state,{rpc});
 const imageUploads=createImageUploads(state,{rpc,onChange:render,onError:message=>status('image-upload-status',message,'is-error')});
-const documentUploads=createDocumentUploads(state,{rpc,onChange:render,onError:message=>status('document-upload-status',message,'is-error')});
 function renderImageUploads(){
   const supported=imageUploadSupported(state),pending=state.pendingSubmissions.get(state.session?.id)?.hasUploads;
   const input=$('composer-image-files');
@@ -146,30 +143,15 @@ function renderImageUploads(){
     ()=>imageSources($('composer-images').value).length));
 }
 
-function renderDocumentUploads(){
-  const supported=documentUploadSupported(state),pending=state.pendingSubmissions.get(state.session?.id)?.hasUploads;
-  $('composer-document-options').hidden=!supported;
-  $('composer-document-files').disabled=!canUploadDocuments(state)||state.busy.has('action')||!!pending;
-  $('composer-document-upload-note').textContent=supported
-    ?'选择 DOCX、XLSX、PPTX 或 PDF 原件，最多 2 份，每份不超过 '+state.info.document_upload_limits.max_document_bytes+' 字节。':'';
-  $('composer-document-upload-list').replaceChildren(...documentUploads.rows(document));
-  const recovery=documentUploads.recoveryInfo();
-  $('composer-document-recovery').hidden=!recovery;
-  $('composer-document-recovery-list-btn').disabled=!activeSession(state)||!!recovery?.busy;
-  $('composer-document-recovery-list-btn').textContent=recovery?'刷新未提交文档':'查看未提交文档';
-  $('composer-document-recovery-status').textContent=recovery?.message??'';
-  $('composer-document-recovery-list').replaceChildren(...documentUploads.recoveryRows(document));
-}
 
 function renderUploadSubmission(){
   const pending=state.pendingSubmissions.get(state.session?.id)?.hasUploads;
   $('composer-upload-pending').hidden=!pending;
   $('composer-upload-retry').disabled=!state.capabilities.has('session.submit')||state.busy.has('action')
     ||!eligibility(state).retrySubmission;
-  if(pending||imageUploads.hasIncomplete()||documentUploads.hasIncomplete())$('send-btn').disabled=true;
+  if(pending||imageUploads.hasIncomplete())$('send-btn').disabled=true;
 }
 const artifactViews=createArtifactViews(state,{rpc});
-const sessionDocuments=createSessionDocuments(state,{rpc,documentNodes:artifactViews.documentNodes,onChange:render,onClose:()=>composerAttachments.close(true)});
 const workspace=createWorkspaceView(state,choose,imageViews,artifactViews,{loadOlder:()=>events.loadOlder(),showLatest:()=>events.showLatest(),retryHistory:()=>events.retryHistory(),
   titleRpc:rpc,refreshTitle:()=>{events.schedule();void loadSessions();},onTitleError:onError,previewRpc:rpc,onPreviewUnauthorized:onError});
 const sessionList=createSessionList(state,{rpc,onError,onChange:query=>{workspace.search(query);workspace.sessions();},onLoaded:restoreRememberedSession});
@@ -197,7 +179,7 @@ const jobs=createJobsView(state,{rpc,onChange:render,onError});
 const events=createEvents({state,rpc,onChange:render,onPreviewChange:workspace.renderPreviewFrame,onError:error=>onError(error,'chat-status',{observation:true}),onHealthy:clearTransientChatError,onConnection:value=>{$('connection-status').textContent=value;
     // Recovery clears a stale transient banner; explicit action errors stay visible.
     if(value.startsWith('已连接'))clearTransientChatError();},onConnectionReady:()=>{team?.reconnectObservation();void settings.workspaceLifecycle.refresh({quiet:true});void refreshConnectionLists();},onTeamActivity:payload=>team?.noteActivity(payload),onWorkspaceChanged:payload=>settings.workspaceLifecycle.note(payload),onHistoryState:payload=>sessionHistory.noteState(payload),onRunActivity:()=>workbench.refreshActivity(state.workspaceId),onTitleChange:()=>void loadSessions(),reconcileHistory:()=>sessionHistory.reconcile(),reconcileWorkspace:()=>settings.workspaceLifecycle.refresh({quiet:true}),onJob:payload=>jobs.note(payload),reconcileJobs:()=>jobs.reconcile(),onBlackboardChanged:blackboard.invalidate,reconcilePlan:plan.reconcile});
-const actions=createActions({state,rpc,render,refresh:events.schedule,loadSessions,onError,imageUploads,documentUploads,feedback});
+const actions=createActions({state,rpc,render,refresh:events.schedule,loadSessions,onError,imageUploads,feedback});
 const thinking=createThinkingControls(state,{rpc,render,onError,refresh:events.schedule});
 const permission=createPermissionControls(state,{rpc,render,onError,refresh:events.schedule});
 const questions=createQuestionsView(state,actions);
@@ -232,7 +214,7 @@ function linkedSessionId(){
 }
 function checkWorkspaceSwitch(){
   if(state.promptDirty||settings.hasDirty())throw new Error('请先保存或放弃当前提示词或设置草稿，再切换工作区。');
-  if(state.busy.has('create')||state.busy.has('action')||hasUnconfirmedUploadSubmit(state)||imageUploads.hasDraft()||documentUploads.hasDraft())throw new Error('请先确认发送结果，或处理当前未提交附件，再切换工作区。草稿仍在当前工作区。');
+  if(state.busy.has('create')||state.busy.has('action')||hasUnconfirmedUploadSubmit(state)||imageUploads.hasDraft())throw new Error('请先确认发送结果，或处理当前未提交附件，再切换工作区。草稿仍在当前工作区。');
 }
 function saveWorkspaceDrafts(){
   if(!state.workbench||!state.workspaceId)return;
@@ -458,7 +440,7 @@ async function bootstrap(){
 function logoutLocal(){
   hostInfoRequest++;
   window.__paAuthBoot?.clear();state.workspaceLifecycleLoading=false;
-  $('workbench-management-dialog').close();events.stop();state.authenticated=false;state.approvalChecks=new Map();workbench.reset();tabDrafts.clear();settings.clear();team?.clear();workspace.clearTranscript();imageUploads.clear();documentUploads.clear();sessionDocuments.clear();imageViews.clear();artifactViews.clear();selectSession(state,null);rememberSession(null);state.capabilities.clear();state.hostCapabilities.clear();state.info=null;state.catalog=null;state.sessions=[];state.workspaceId=null;syncSessionManagement();auditExport.render();state.drafts.clear();state.imageDrafts.clear();state.pendingSubmissions.clear();state.interruptedPreviews=[];$('composer-images').value='';$('composer-image-files').value='';$('composer-document-files').value='';
+  $('workbench-management-dialog').close();events.stop();state.authenticated=false;state.approvalChecks=new Map();workbench.reset();tabDrafts.clear();settings.clear();team?.clear();workspace.clearTranscript();imageUploads.clear();imageViews.clear();artifactViews.clear();selectSession(state,null);rememberSession(null);state.capabilities.clear();state.hostCapabilities.clear();state.info=null;state.catalog=null;state.sessions=[];state.workspaceId=null;syncSessionManagement();auditExport.render();state.drafts.clear();state.imageDrafts.clear();state.pendingSubmissions.clear();state.interruptedPreviews=[];$('composer-images').value='';$('composer-image-files').value='';$('composer-document-files').value='';
   permission.sync();plan.sync();blackboard.sync();sessionHistory.render();syncInspectorHint();workspaceFiles.reset();inspectorSpace.reset();
   $('app-view').hidden=true;$('login-view').hidden=false;$('token-input').value='';$('composer-input').value='';$('prompt-override').value='';
   $('session-search').value='';workspace.search('');navigation.close();sidebar.reset();
@@ -639,13 +621,6 @@ $('composer-image-files').onchange=event=>{
 $('composer-upload-retry').onclick=actions.retrySubmission;
 $('composer-upload-list-btn').onclick=imageUploads.refreshRecovery;
 $('composer-upload-recovery-close').onclick=imageUploads.closeRecovery;
-$('composer-document-files').onchange=event=>{
-  const input=event.currentTarget,files=Array.from(input.files??[]);input.value='';
-  status('document-upload-status','');
-  void documentUploads.select(files);
-};
-$('composer-document-recovery-list-btn').onclick=documentUploads.refreshRecovery;
-$('composer-document-recovery-close').onclick=documentUploads.closeRecovery;
 
 navigation.bind();sidebar.bind();
 $('composer-input').onkeydown=e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){e.preventDefault();actions.send();}};
@@ -759,9 +734,9 @@ const markPromptDirty=()=>{state.promptDirty=true;$('prompt-dirty').textContent=
 $('prompt-override').oninput=markPromptDirty;$('prompt-mode').onchange=markPromptDirty;
 $('prompt-save-btn').onclick=()=>actions.prompt(false);$('prompt-clear-btn').onclick=()=>actions.prompt(true);
 $('jobs-refresh-btn').onclick=()=>void jobs.refresh();$('export-btn').onclick=exports.load;$('export-start-btn').onclick=exports.start;$('export-cancel-btn').onclick=exports.cancel;$('export-status-btn').onclick=exports.inspect;$('replay-btn').onclick=actions.replay;
-window.addEventListener('pagehide',()=>{try{saveWorkspaceDrafts();}catch{/* shutdown; no safe retry */}events.stop();imageUploads.clear();documentUploads.clear();});
+window.addEventListener('pagehide',()=>{try{saveWorkspaceDrafts();}catch{/* shutdown; no safe retry */}events.stop();imageUploads.clear();});
 window.addEventListener('pageshow',event=>{if(event.persisted)location.reload();});
-window.addEventListener('beforeunload',event=>{if(state.promptDirty||settings.hasDirty()||hasUnconfirmedUploadSubmit(state)||imageUploads.hasDraft()||documentUploads.hasDraft()){event.preventDefault();event.returnValue='';}});
+window.addEventListener('beforeunload',event=>{if(state.promptDirty||settings.hasDirty()||hasUnconfirmedUploadSubmit(state)||imageUploads.hasDraft()){event.preventDefault();event.returnValue='';}});
 // Cookie re-entry checks the workbench list or standalone system.info; it never
 // probes a provider, creates a session, or submits inference.
 $('login-btn').disabled=true;

@@ -372,41 +372,6 @@ pub struct ToolOutcome {
 }
 pub type StartFn = Box<dyn FnOnce() -> Result<(), ToolError> + Send + 'static>;
 
-pub(crate) type ReadBoundDocument = Box<
-    dyn FnOnce(
-            &CancellationToken,
-            std::time::Instant,
-        ) -> Result<(Vec<u8>, crate::workspace_gate::WorkspaceLease), ToolError>
-        + Send
-        + Sync
-        + 'static,
->;
-
-/// Compare with the same property that is inserted into the main registry.
-pub(crate) fn document_inspect_has_attachment_source(tools: &[Value]) -> bool {
-    tools.iter().any(|tool| {
-        let function = tool.get("function").unwrap_or(tool);
-        matches!(
-            function["name"].as_str(),
-            Some("document.inspect" | "document_inspect")
-        ) && function.pointer("/parameters/properties/document_id/type") == Some(&json!("string"))
-    })
-}
-
-pub(crate) fn enable_document_inspect_attachment(registry: &mut [Value]) {
-    for tool in registry {
-        if tool["function"]["name"] != "document.inspect" {
-            continue;
-        }
-        let schema = &mut tool["function"]["parameters"];
-        schema["properties"]["document_id"] = json!({"type":"string","description":"ID of a consumed document attached to this main session."});
-        if let Some(required) = schema["required"].as_array_mut() {
-            required.retain(|field| field != "path");
-        }
-        schema["oneOf"] = json!([{"required":["path"]},{"required":["document_id"]}]);
-    }
-}
-
 /// Noninteractive background stdout/stderr chunks. `true` selects stdout.
 /// Returning an error requests normal supervised termination and reaping.
 pub type OutputFn = Box<dyn FnMut(bool, &[u8]) -> Result<(), ToolError> + Send + 'static>;
@@ -444,7 +409,7 @@ fn cancelled(effect: &str) -> ToolOutcome {
 
 pub(crate) const SYSTEM_TIME_TOOL: &str = "get_system_time";
 
-const NAMES: [&str; 14] = [
+const NAMES: [&str; 11] = [
     SYSTEM_TIME_TOOL,
     "file.read",
     "file.write",
@@ -455,9 +420,6 @@ const NAMES: [&str; 14] = [
     "command.execute",
     "job.start",
     "job.read",
-    "document.capabilities",
-    "document.inspect",
-    "document.write",
     "help",
 ];
 const MAX_LIST_ENTRIES: usize = 256;
@@ -625,44 +587,10 @@ fn definitions_for(s: &ToolSettings) -> Vec<Value> {
         .collect();
     executors.sort();
     executors.dedup();
-    let document_operations = concat!(
-        "Use op and the listed fields. At most 256 KiB encoded. Indices are 1-based. ",
-        "DOCX: append_paragraph(text, optional style: Normal/Title/Heading 1/Heading 2/Heading 3), append_table(rows: string[][]), ",
-        "replace_paragraph(index, text), set_table_cell(index, row, column, text). Index selects a main-body block. ",
-        "XLSX: add_sheet(name), rename_sheet(sheet, name), set_cell(sheet, row, column, value: string/number/boolean/null), set_formula(sheet, row, column, formula). ",
-        "PPTX: add_slide(title, text), replace_text(slide, shape, text). Shape is the actual shape ID. ",
-        "PDF: select_pages(pages) keeps listed order; rotate_pages(pages,degrees:90/180/270). Apply in order; pages are unique current indices, 1..10000."
-    );
     let mut definitions = vec![
         json!({"type":"function","function":{"name":SYSTEM_TIME_TOOL,
             "description":"Read the current system time on the harness host, in RFC3339 UTC and host-local time with its UTC offset. Takes no arguments.",
             "parameters":{"type":"object","additionalProperties":false,"properties":{}}}}),
-        json!({"type":"function","function":{"name":"document.capabilities",
-            "description":"Report document formats, dependencies and limits (Allow).",
-            "parameters":{"type":"object","additionalProperties":false,"properties":{}}}}),
-        json!({"type":"function","function":{"name":"document.inspect",
-            "description":"Inspect text and structure (Allow) and save original bytes. No macros, external links, OCR or rendering. Reuse sha256 for pagination. See document.capabilities.",
-            "parameters":{"type":"object","additionalProperties":false,"required":["path","format"],"properties":{
-                "path":path,"format":{"type":"string","enum":["docx","xlsx","pptx","pdf"]},
-                "start":{"type":"integer","minimum":1,"maximum":1048576,"default":1,"description":"1-based block/row/slide/page. Non-XLSX max 10000."},
-                "limit":{"type":"integer","minimum":1,"maximum":64,"default":10,"description":"PDF max 10."},
-                "sheet":{"type":"integer","minimum":1,"maximum":100,"default":1,"description":"XLSX sheet index."},
-                "column_start":{"type":"integer","minimum":1,"maximum":16384,"default":1,"description":"XLSX only."},
-                "column_limit":{"type":"integer","minimum":1,"maximum":64,"default":16,"description":"XLSX only."},
-                "expected_sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"}}}}}),
-        json!({"type":"function","function":{"name":"document.write",
-        "description":"Create an Office file or edit a copy (Ask). Output path must be new. Editing requires source and its inspect SHA-256. PDF is edit-only.",
-        "parameters":{"type":"object","additionalProperties":false,"required":["path","format","operations"],"properties":{
-            "path":path,"format":{"type":"string","enum":["docx","xlsx","pptx","pdf"]},
-            "source":path,"expected_sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"},
-            "operations":{"type":"array","minItems":1,"maxItems":128,
-                "description":document_operations,
-                "items":{"type":"object","required":["op"],"properties":{"op":{"type":"string","enum":[
-                    "append_paragraph","append_table","replace_paragraph","set_table_cell",
-                    "add_sheet","rename_sheet","set_cell","set_formula","add_slide","replace_text",
-                    "select_pages","rotate_pages"
-                ]}}}
-            }}}}}),
         json!({"type":"function","function":{"name":"file.read",
             "description":"Read UTF-8 text in the workspace (Allow). Prefer this to cat, nl, sed or wc. Select bytes or 1-based inclusive lines. Long selections return an asset reference.",
             "parameters":{"type":"object","additionalProperties":false,"required":["path"],"properties":{
@@ -859,21 +787,6 @@ mod unsupported {
             _: &crate::images::ImageSource,
         ) -> Result<Vec<u8>, ToolError> {
             Err(ToolError::new("unsupported_platform", false))
-        }
-        pub(crate) fn document_upload_limit(&self) -> Option<usize> {
-            None
-        }
-        pub(crate) fn document_inspect_id(&self, _: &Value) -> Result<Option<Uuid>, ToolError> {
-            Err(err("unsupported_platform"))
-        }
-        pub(crate) fn prepare_bound_document_inspect(
-            &self,
-            _: Uuid,
-            _: Value,
-            _: crate::document_uploads::BoundDocument,
-            _: ReadBoundDocument,
-        ) -> Result<PreparedTool, ToolError> {
-            Err(err("unsupported_platform"))
         }
         pub fn context_info(&self) -> Value {
             json!({"workspace_root":null,"display":null,"location":"local","os":std::env::consts::OS,

@@ -105,7 +105,6 @@ fn fixture_session(seen: Instant) -> Arc<Session> {
         last_seen: Mutex::new(seen),
         events,
         closed: CancellationToken::new(),
-        viewer: Arc::default(),
     })
 }
 
@@ -507,16 +506,6 @@ fn dispatch_deadline_accounts_for_bounded_operations_and_sequential_batches() {
         dispatch_timeout(&json!(vec![json!({"method":"system.info"}); 10])),
         Duration::from_secs(300)
     );
-    for method in [
-        "session.artifact.office_preview",
-        "session.artifact.preview.cancel",
-        "session.input.documents.preview",
-    ] {
-        assert_eq!(
-            dispatch_timeout(&json!({"method":method})),
-            PAGE_PREVIEW_REQUEST_TIMEOUT
-        );
-    }
     for request in [
         json!({"method":"job.wait"}),
         json!({"method":"job.cancel"}),

@@ -66,53 +66,6 @@ fn extra_skill_root_contains(path: &std::path::Path, roots: &[std::path::PathBuf
     })
 }
 
-fn document_read_state(cancel: &CancellationToken, deadline: Instant) -> Result<(), RpcError> {
-    if cancel.is_cancelled() {
-        return Err(problem("document read cancelled"));
-    }
-    if Instant::now() >= deadline {
-        return Err(problem("document read timed out"));
-    }
-    Ok(())
-}
-
-fn with_document_store<T>(
-    storage: &Mutex<Storage>,
-    cancel: &CancellationToken,
-    deadline: Instant,
-    read: impl FnOnce(&Storage, &dyn Fn() -> Result<(), RpcError>) -> Result<T, RpcError>,
-) -> Result<T, crate::tools::ToolError> {
-    let check = || document_read_state(cancel, deadline);
-    let result = loop {
-        if let Err(error) = check() {
-            break Err(error);
-        }
-        match storage.try_lock() {
-            Ok(store) => break read(&store, &check),
-            Err(std::sync::TryLockError::Poisoned(_)) => {
-                break Err(problem("storage is unavailable"));
-            }
-            Err(std::sync::TryLockError::WouldBlock) => {
-                std::thread::sleep(
-                    deadline
-                        .saturating_duration_since(Instant::now())
-                        .min(Duration::from_millis(3)),
-                );
-            }
-        }
-    };
-    result.map_err(|_| {
-        let code = if cancel.is_cancelled() {
-            "cancelled"
-        } else if Instant::now() >= deadline {
-            "timeout"
-        } else {
-            "document_attachment_unavailable"
-        };
-        crate::tools::ToolError::new(code, false)
-    })
-}
-
 // Await command preparation only while this turn is live. A blocked syscall
 // may finish later, but its worker retains the sandbox scan permit and cannot
 // authorize or launch anything after cancellation.
@@ -357,7 +310,7 @@ impl RuntimeService {
         }
         let host = if !step.approval_only
             && !self.session_team_read_only(session)
-            && matches!(slot.name.as_str(), "file.read" | "document.inspect")
+            && slot.name == "file.read"
             && let Some(path) = args["path"].as_str().map(std::path::PathBuf::from)
             && self.tools.outside_workspace(&path)
         {
@@ -396,37 +349,7 @@ impl RuntimeService {
         let tools = host.clone();
         let call_id = slot.call_id;
         let name = slot.name.clone();
-        let prepared = if name == "document.inspect" && args.get("document_id").is_some() {
-            if !step.document_sources || step.approval_only || !step.model.capabilities.tools {
-                return self
-                    .tool_rejection(session, slot, "document_attachment_unavailable", false)
-                    .await;
-            }
-            let cancel = self.token(session, run)?;
-            let deadline = Instant::now() + self.remaining(session, run)?;
-            let store = self.store.clone();
-            let workspace = self.workspace_gate.clone();
-            tokio::task::spawn_blocking(move || {
-                let document = tools.document_inspect_id(&args)?.ok_or_else(|| {
-                    crate::tools::ToolError::new("document_attachment_unavailable", false)
-                })?;
-                let bound = with_document_store(&store, &cancel, deadline, |store, check| {
-                    store.bind_consumed_input_document(session, document, check)
-                })?;
-                let source = bound.clone();
-                let read = Box::new(move |cancel: &CancellationToken, deadline| {
-                    let lease = workspace.execute().map_err(|_| {
-                        crate::tools::ToolError::new("document_attachment_unavailable", false)
-                    })?;
-                    let bytes = with_document_store(&store, cancel, deadline, |store, check| {
-                        store.read_bound_input_document(&source, check)
-                    })?;
-                    Ok((bytes, lease))
-                });
-                tools.prepare_bound_document_inspect(call_id, args, bound, read)
-            })
-            .await
-        } else {
+        let prepared = {
             // Preparation may inspect metadata but cannot create/truncate targets.
             if matches!(name.as_str(), "command.execute" | "job.start") {
                 let cancel = self.token(session, run)?;
@@ -661,15 +584,6 @@ impl RuntimeService {
                 step.settings.compaction.enabled,
                 web_read_available,
             );
-            if !read_only
-                && step.document_sources
-                && let Some(tools) = outcome
-                    .result
-                    .get_mut("tools")
-                    .and_then(Value::as_array_mut)
-            {
-                crate::tools::enable_document_inspect_attachment(tools);
-            }
             super::plan_tools::wire_legacy_help(&mut outcome);
         }
         let format_error = outcome.result["format_error"] == true;

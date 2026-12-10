@@ -4271,3 +4271,14 @@ details[open]>summary{margin-bottom:8px}
 #auto-continue-badge[data-state="paused"]{background:var(--warn-bg);color:var(--warn)}
 #auto-continue-badge[data-state="completed"]{background:var(--ok-bg);color:var(--ok)}
 #auto-continue-badge[data-state="blocked"],#auto-continue-badge[data-state="exhausted"]{background:var(--danger-bg);color:var(--danger)}
+/* One-click copy button on user and assistant message cards. */
+.msg-row.msg-user>.msg-head{align-items:center}
+.msg-row.msg-user>.msg-head .msg-copy-btn{margin-inline-start:auto}
+.msg-actions{display:flex;align-items:center;gap:6px;margin-top:6px}
+.msg-copy-btn,:root[data-style="material-design"] button.msg-copy-btn{display:inline-flex;align-items:center;gap:4px;min-height:24px;height:24px;padding:0 7px;border:1px solid transparent;border-radius:6px;background:transparent;color:var(--muted);font-size:var(--text-xs);font-weight:500;line-height:1;box-shadow:none;cursor:pointer;opacity:.78;white-space:nowrap;flex:none;transition:opacity var(--duration,140ms) var(--ease,ease),background-color var(--duration,140ms) var(--ease,ease),color var(--duration,140ms) var(--ease,ease),border-color var(--duration,140ms) var(--ease,ease)}
+.msg-copy-btn:hover:not(:disabled),:root[data-style="material-design"] button.msg-copy-btn:hover:not(:disabled){opacity:1;background:var(--state-hover);color:var(--text-strong);border-color:var(--line-soft);box-shadow:none}
+.msg-copy-btn:active:not(:disabled),:root[data-style="material-design"] button.msg-copy-btn:active:not(:disabled){background:var(--tint);color:var(--blue);box-shadow:none}
+.msg-copy-btn:focus-visible,:root[data-style="material-design"] button.msg-copy-btn:focus-visible{opacity:1;outline:2px solid var(--focus,var(--blue));outline-offset:1px}
+.msg-copy-btn[data-copy-state="copied"],:root[data-style="material-design"] button.msg-copy-btn[data-copy-state="copied"]{opacity:1;color:var(--ok)}
+.msg-copy-btn[data-copy-state="failed"],:root[data-style="material-design"] button.msg-copy-btn[data-copy-state="failed"]{opacity:1;color:var(--danger)}
+.msg-copy-icon{width:13px;height:13px;flex:none}

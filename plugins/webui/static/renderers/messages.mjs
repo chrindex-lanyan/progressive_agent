@@ -34,6 +34,88 @@ function inputOriginLabel(origin) {
   if (origin === 'team_completion') return '团队完成通知';
   return typeof origin === 'string' && origin ? clipped(origin, 60) : '未知来源';
 }
+const SVG_NS='http://www.w3.org/2000/svg';
+function svgEl(doc,tag,attrs) {
+  const node=typeof doc.createElementNS==='function'?doc.createElementNS(SVG_NS,tag):doc.createElement(tag);
+  for(const [k,v] of Object.entries(attrs))node.setAttribute(k,String(v));
+  return node;
+}
+function copyIcon(doc,copied) {
+  const svg=svgEl(doc,'svg',{class:'msg-copy-icon',viewBox:'0 0 16 16',width:14,height:14,fill:'none',stroke:'currentColor','stroke-width':1.5,'stroke-linecap':'round','stroke-linejoin':'round','aria-hidden':'true'});
+  if(copied)svg.append(svgEl(doc,'path',{d:'M3.2 8.4 6.5 11.7 12.8 4.8'}));
+  else svg.append(
+    svgEl(doc,'rect',{x:5.5,y:5.5,width:8,height:8,rx:1.5}),
+    svgEl(doc,'path',{d:'M10.5 5.5V3.75A1.25 1.25 0 0 0 9.25 2.5H3.75A1.25 1.25 0 0 0 2.5 3.75v5.5A1.25 1.25 0 0 0 3.75 10.5H5.5'}),
+  );
+  return svg;
+}
+export async function copyPlainText(doc,value) {
+  const text=typeof value==='string'?value:String(value??'');
+  const view=doc?.defaultView;
+  const clip=view?view.navigator?.clipboard:globalThis.navigator?.clipboard;
+  if(typeof clip?.writeText==='function') {
+    try{await clip.writeText(text);return true;}catch{}
+  }
+  try{
+    const host=doc?.body??doc?.documentElement;
+    if(!host)return false;
+    const active=doc.activeElement;
+    const area=doc.createElement('textarea');
+    area.value=text;
+    area.setAttribute('readonly','');
+    area.setAttribute('aria-hidden','true');
+    area.setAttribute('tabindex','-1');
+    if(area.style){
+      area.style.position='fixed';
+      area.style.top='0';
+      area.style.left='-9999px';
+      area.style.opacity='0';
+    }
+    host.append(area);
+    try{
+      area.focus?.({preventScroll:true});
+      area.select?.();
+      area.setSelectionRange?.(0,text.length);
+      return !!doc.execCommand?.('copy');
+    }finally{
+      area.remove?.();
+      active?.focus?.({preventScroll:true});
+    }
+  }catch{return false;}
+}
+function messageCopyButton(doc,text,{role,clippedBody}={}) {
+  const idleTitle=clippedBody?'复制当前预览正文':role==='assistant'?'复制回答':'复制消息';
+  const btn=el(doc,'button','msg-copy-btn');
+  btn.type='button';
+  btn.dataset.copyState='idle';
+  btn.setAttribute('aria-label',idleTitle);
+  btn.setAttribute('title',idleTitle);
+  const label=el(doc,'span','msg-copy-label','复制');
+  btn.append(copyIcon(doc,false),label);
+  let resetTimer=null,attempt=0;
+  const setState=(state,textLabel,ariaLabel,copied)=>{
+    btn.dataset.copyState=state;
+    label.textContent=textLabel;
+    btn.setAttribute('aria-label',ariaLabel);
+    btn.setAttribute('title',ariaLabel);
+    btn.replaceChildren(copyIcon(doc,copied),label);
+  };
+  btn.onclick=async event=>{
+    event?.stopPropagation?.();
+    const id=++attempt;
+    const ok=await copyPlainText(doc,text);
+    if(id!==attempt||btn.isConnected===false)return;
+    if(resetTimer)clearTimeout(resetTimer);
+    setState(ok?'copied':'failed',ok?'已复制':'复制失败',ok?'已复制到剪贴板':'复制失败',ok);
+    resetTimer=setTimeout(()=>{
+      resetTimer=null;
+      if(id!==attempt||btn.isConnected===false)return;
+      setState('idle','复制',idleTitle,false);
+    },ok?1600:2000);
+    resetTimer?.unref?.();
+  };
+  return btn;
+}
 const messageRoleLabels={assistant:'助手',user:'用户',system:'系统',unknown:'未知角色'};
 export function messageNode(doc,item,options) {
   const message=item.message??{};
@@ -48,6 +130,7 @@ export function messageNode(doc,item,options) {
   const bodyClipped=(message.role==='user'&&typeof item.display_content==='string'?item.display_truncated:item.body_truncated)===true;
   const largeThinking=canExpand&&item.thinking_truncated===true;
   const hasReasoning=!!(reasoning||largeThinking);
+  const copyableText=(role==='user'||role==='assistant')&&typeof value==='string'&&value.trim().length>0?value:null;
   const article=el(doc,'article','msg-row msg-'+role+(hasReasoning?' has-reasoning':'')); article.dataset.eventId=item.event_id;
   const roleLabel=jobNotice?inputOriginLabel(item.injection.origin):reminderLabel??messageRoleLabels[role];
   const stamp=transcriptStamp(doc,item);
@@ -94,6 +177,7 @@ export function messageNode(doc,item,options) {
     if(elapsed)head.append(elapsed);
     if(stamp)head.append(stamp);
     if(sourceBadge)head.append(sourceBadge);
+    if(role==='user'&&copyableText)head.append(messageCopyButton(doc,copyableText,{role,clippedBody:bodyClipped}));
     article.append(head);
   }
   if(canExpand&&bodyClipped){
@@ -104,6 +188,11 @@ export function messageNode(doc,item,options) {
     fold.append(el(doc,'summary','','展开正文（按需读取）'),body);
     options.expandTranscript(doc,fold,body,{event_id:item.event_id,section:'body'});article.append(fold);
   }else if(role!=='assistant'||value)article.append(role==='assistant'?markdown(doc,value,options):boundedPre(doc,value,'message-text'));
+  if(role==='assistant'&&copyableText){
+    const actions=el(doc,'div','msg-actions');
+    actions.append(messageCopyButton(doc,copyableText,{role,clippedBody:bodyClipped}));
+    article.append(actions);
+  }
   if(role==='user'&&options?.imageNodes)article.append(...options.imageNodes(doc,item.images));
   if(role==='user'&&options?.documentNodes)article.append(...options.documentNodes(doc,item));
   if(item.truncated||item.display_truncated)article.append(el(doc,'p','hint',canExpand&&(bodyClipped||largeThinking)

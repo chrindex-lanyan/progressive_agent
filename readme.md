@@ -1,105 +1,106 @@
 # Progressive Agent
 
-Progressive Agent 是运行在自己电脑上的极简个人 AI 编程 Harness。你在浏览器中管理本地项目目录，让模型通过精简原子工具读代码、改文件、跑沙箱命令和查文档；会话历史、工具回执与审计记录全部保存在本地数据目录。使用远端模型时，Core 仅把当前请求选入的对话、指令、工具结果或图片发送到你配置的模型服务地址。
+Progressive Agent 是运行在自己电脑上的极简个人 AI 编程工作台（Harness）。你在浏览器中管理多个本地代码项目，让大模型在受控沙箱里读代码、改文件、跑命令；对话历史、工具回执与审计日志全部留在本地，仅将当前请求选入的上下文发往你配置的模型服务。
 
-**当前定位（2026-12-10）**：Linux x86_64 个人编码极简 Harness。遵循「模型做规划、Harness 守边界、默认零噪声」原则，交付多工作区工作台（统一标明工作区 `本地/远端` 位置属性）、Linux `bubblewrap` 沙箱隔离、约 11 个核心原子工具、按需开启的 4 原语团队协作与只读子智能体观测页、按需开启的会话大黑板草稿纸（仅在 L2 压缩后注入 1 行指针提醒）、不锁死用户的会话中途模型/思考/模式平滑切换、纯 Rust/JS 的 WebUI 原生文件空间与语法高亮编辑器、清单驱动的多插件进程托管与热重载、轻量 JSON/Markdown 会话导出与离线孤儿资产回收。产品范围与验收口径见[功能需求清单](docs/01-功能需求清单/功能需求清单.md)，平台支持边界见[目标平台与验证矩阵](docs/02-系统规格需求/目标平台与验证矩阵.md)。
-
----
-
-## 能力与边界速览
-
-| 维度 | 当前已可用 | 当前边界 / 计划中 |
-| --- | --- | --- |
-| **日常写代码** | 统一工作区工具集（读/写/编辑/搜索文件、`bwrap` 隔离 Bash 与后台作业，约 11 个默认工具，工作区状态统一标注 `本地/远端`）、轻量 `task_plan` 任务清单、默认关闭的按需大黑板草稿纸（L2 压缩后仅注入 1 行指针提醒）、分语种词元估算 + 协议 `prompt_tokens` 校准的 L1/L2 自动压缩、多工作区并行隔离 | Windows / OpenHarmony 后端尚未适配；无原生桌面客户端 |
-| **接模型** | 支持 DeepSeek、OpenAI Chat、OpenAI Responses、Anthropic Messages 四种协议；支持会话中途自由切换模型/思考挡位/团队或黑板开关（不兼容的有状态续接游标自动重置并回退标准消息数组续跑）；提供一键服务商模板、在线托管 Key、内联连通性测试、模型发现与 PNG/JPEG 读图 | 除 DeepSeek 实测外，其余模型协议目前主要靠本地模拟测试，尚未完成全量真实端点验收 |
-| **文件空间与预览** | 右侧独立「工作区文件」Space **100% 纯 Rust/JS 内置（零 Python venv 依赖）**：文件树筛选、25+ 语言代码高亮查看与实时高亮编辑（SHA-256 CAS 防冲突）、Markdown 渲染、常见光栅图片与 SVG 原生缩放预览，以及单会话文本/图片产物下载 | 不再内置 Office/PDF 渲染转换器或 `document.*` 工具；如有领域文档需求可通过外部 `tool` 插件接入 |
-| **插件扩展** | 本地 `plugin.json` 清单安装预检、启停、更新、卸载、JSON Schema 自动配置表单（密钥脱敏）、`daemon` 进程托管/热重载与有界日志环；开放 `tool` / `provider` / `ingress` 三类适配接口，Core 与非 UI 插件保持展示解耦 | 外部工具隔离依赖独立进程组与工作区约束，尚无通用跨平台内核级沙箱；详参见[插件接口参考](docs/04-插件接口文档/插件接口参考.md)与[插件适配实战指南](docs/05-插件适配指南/插件适配实战指南.md) |
-| **极简团队与草稿纸** | 会话级按需开启（默认关闭，关闭即纯净单模型）：团队仅暴露 **4 个直接原语**（`team_spawn` / `team_message` / `team_wait` / `team_archive`）+ 紧凑活跃成员摘要注入，支持指定子智能体模型与思考深度、双向安全边界消息注入与 WebUI 只读子智能体会话页；大黑板草稿纸仅暴露 `blackboard_get` / `blackboard_put`。长期笔记直接回归工作区 Markdown，不再内置结构化知识库（KB）与跨会话授权矩阵（旧 SQLite 库仍保持只读兼容） | 团队子智能体仅限只读工作区工具与双向消息；无云端同步与跨重启通用 `await/sleep` |
+> **适用范围**：当前面向 **Linux x86_64** 个人开发（Windows / OpenHarmony 尚未适配）。默认以纯净单模型模式运行，团队协作与大黑板按需开启。完整范围见[功能需求清单](docs/01-功能需求清单/功能需求清单.md)与[目标平台与验证矩阵](docs/02-系统规格需求/目标平台与验证矩阵.md)。
 
 ---
 
-## 1. 快速开始入口
+## 核心特性
 
-| 你的目标 | 直接看这里 | 环境前提 |
-| --- | --- | --- |
-| 使用编译好的 `.tar.gz` 发布包 | [发布包安装与登录](#install) | Linux x86_64；跑 Bash/后台命令需系统 `bubblewrap`；DeepSeek 插件另需 Python 3 |
-| 从源码编译与本地开发 | [开发运维与发布指南](docs/03-详细设计/开发运维与发布指南.md#source) | Rust 1.95.0、C 编译器（`build-essential`）、Python 3；跑沙箱命令需 `bubblewrap` |
-| 同时管理多个项目目录 | [多工作区工作台](docs/03-详细设计/开发运维与发布指南.md#workbench-run) | 多工作区是 Linux 版的默认启动拓扑 |
-| 编写或接入外部插件 | [插件适配实战指南](docs/05-插件适配指南/插件适配实战指南.md) | 可用任意语言（Python / Rust / Node 等）实现 NDJSON JSON-RPC 2.0 |
-| 排查报错或执行本地校验 | [常见问题](#troubleshooting) / [本地验证与门禁](docs/03-详细设计/开发运维与发布指南.md#checks) | — |
+- **精简工具 + 沙箱隔离**：内置 11 个常用文件、搜索与命令工具；Bash 与后台作业默认在 Linux `bubblewrap`（`bwrap`）沙箱中执行，支持只读、工作区可写与完全访问三级权限。
+- **长会话自动压缩**：结合语种词元估算与模型返回的真实用量，自动触发分层上下文压缩并保留原文召回能力，降低长任务超窗中断风险。
+- **多工作区并行**：默认以多工作区工作台启动，不同项目的进程与数据相互隔离；会话中途可自由切换模型、思考挡位与工作模式。
+- **多协议模型接入**：原生支持 DeepSeek、OpenAI Chat、OpenAI Responses 与 Anthropic Messages 四种协议，内置一键服务商模板、模型发现、连通性测试与图片输入。
+- **原生 WebUI 与文件空间**：纯 Rust / JS 实现，零 Python 运行依赖；右侧内置 25+ 语言代码高亮查看/编辑、Markdown 与图片预览，支持深浅双主题。
+- **按需团队与插件扩展**：会话内可按需开启**多智能体团队**（派发多个子智能体并行协作，附只读观测页）与**大黑板草稿纸**；支持本地 `plugin.json` 清单驱动的插件托管、热重载与日志查看。
+
+---
+
+## 快速开始
+
+**环境前提**：Linux x86_64；运行沙箱命令需安装 `bubblewrap`；使用内置 DeepSeek 插件另需 Python 3。
 
 <a id="install"></a>
 
-## 2. 发布包：解压、启动、登录
-
-### 2.1 解压并校验
+### 方式 A：使用发布包
 
 将下面命令中的 `vX.Y.Z` 替换为实际版本号：
 
 ~~~bash
-# 1. 解压到独立目录（不要覆盖正在运行的旧版本目录）
+# 1. 解压到独立目录（不要覆盖运行中的旧版本）
 install -d "$HOME/.local/opt"
-tar -xzf /你的路径/release-vX.Y.Z-progressive_agent-x86_64-unknown-linux-musl.tar.gz \
-  -C "$HOME/.local/opt"
-
+tar -xzf /你的路径/release-vX.Y.Z-progressive_agent-x86_64-unknown-linux-musl.tar.gz   -C "$HOME/.local/opt"
 cd "$HOME/.local/opt/release-vX.Y.Z-progressive_agent"
 
-# 2. 校验文件完整性
+# 2. 校验完整性与配置
 sha256sum -c SHA256SUMS
-
-# 3. 离线检查配置（不联网、不启动服务）
 ./progressive-agent --check-config
+
+# 3. 启动服务
+./progressive-agent
+~~~
+
+### 方式 B：从源码运行
+
+需要 Rust `1.95.0`、C 编译器（`build-essential`）与 `bubblewrap`（完整开发、测试与打包说明见[开发运维与发布指南](docs/03-详细设计/开发运维与发布指南.md#source)）：
+
+~~~bash
+# 1. 编译 Core 与内置 WebUI 二进制
+cargo build --workspace --locked --bins
+
+# 2. 复制并校验本地配置
+cp -n config/example.toml config/local.toml
+./target/debug/progressive-agent --check-config --config config/local.toml
+
+# 3. 启动服务
+./target/debug/progressive-agent --config config/local.toml
 ~~~
 
 <a id="login"></a>
 
-### 2.2 启动并获取登录 Token
+### 登录 WebUI
 
-~~~bash
-./progressive-agent
-~~~
+启动后，用浏览器打开终端打印的地址（默认 `http://127.0.0.1:8787`）。系统**不提供免登录模式**，登录 Token 按启动方式获取：
 
-Linux 全新无配置启动默认把数据保存在 `$XDG_STATE_HOME/progressive-agent`（未设置时为 `$HOME/.local/state/progressive-agent`）。当前目录已存在 `.progressive-agent` 时沿用它。从旧版目录或自定义 TOML 升级前请先停掉旧进程，传入原配置绝对路径或设置 `PA_DATA_DIR`。
+1. **本机前台启动**：直接复制终端输出的 `WebUI login token: ...`（临时令牌不落盘，重启即换新）。
+2. **后台启动或非本机监听**：读取终端提示的 `token file` 路径（通常为 `<data_dir>/workspaces/ingress-token`，权限 `0600`）。
+3. **固定自定义 Token**：启动前导出环境变量 `PA_DEBUG_UI_TOKEN`（至少 **32 个可打印 ASCII 字符**，例如 `openssl rand -hex 32`）。
 
-启动后终端打印访问地址（默认 `http://127.0.0.1:8787`），用浏览器打开即可。系统**没有默认弱密码或免登录模式**，登录 Token 获取方式如下：
-
-1. **前台终端启动且仅监听本机（`127.0.0.1` / `::1`）**：直接复制终端输出的 `WebUI login token: ...`（临时令牌不落盘，重启即换新）。
-2. **后台运行、重定向输出或监听非本机地址**：终端仅打印 `token file: <路径>`（通常为 `<data_dir>/workspaces/ingress-token`，权限 `0600`），用 `cat` 读取即可。
-3. **固定自定义 Token**：启动前导出环境变量 `PA_DEBUG_UI_TOKEN`（至少 **32 个可打印 ASCII 字符**，如 `openssl rand -hex 32`）。
-
-登录后点左侧栏「工作区」旁 **＋** 选择项目目录，再在项目行点 **＋** 新建会话；按下一节配置模型后即可开始任务。终端按 `Ctrl+C` 优雅停止。
+登录后，在左侧栏点 **＋** 添加项目目录，再点击项目旁的 **＋** 新建会话；配好模型即可开始。终端按 `Ctrl+C` 优雅停止。
 
 ---
 
 <a id="models"></a>
 
-## 3. 配置模型
+## 配置模型
 
-### 3.1 在 WebUI 设置中心配置（推荐）
+### 在 WebUI 中配置（推荐）
 
-点击页面右上角 **⚙ → 设置 → 服务商与模型**：
+点击页面右上角 **⚙ → 服务商与模型**：
 
-1. 点击上方**一键服务商模板**（DeepSeek / OpenAI / OpenAI Responses / Anthropic / OpenRouter / 本地 Ollama）或「＋ 添加服务商」，确认 Base URL 并点「发现模型」或手动添加模型；
-2. 配置 API 密钥（三选一）：
-   - **直接粘贴**：保存到 `<data_dir>/provider-keys/` 下 `0600` 私有文件，页面和日志永不回显（注意磁盘为 `0600` 明文，需保护目录权限）；
-   - **环境变量引用**：仅填变量名（如 `PA_PROVIDER_API_KEY`）；
-   - **外部密钥文件**：填权限 `0600`、非符号链接的绝对路径。
-3. 选好「默认服务商」与「默认模型」并保存，点击卡片上的「测试连接」可即时验证管理接口连通性（配置写入 `<data_dir>/provider-catalog.json`，优先级高于 TOML；点「恢复服务端配置」可回退）。
+1. 点击上方**一键服务商模板**（DeepSeek / OpenAI / OpenAI Responses / Anthropic / OpenRouter / Ollama）或「＋ 添加服务商」，确认 Base URL 后点「发现模型」或手动填写模型名。
+2. 选择一种 API 密钥方式：
+   - **直接粘贴**：保存到 `<data_dir>/provider-keys/` 下 `0600` 私有文件（页面与日志永不回显）。
+   - **环境变量**：仅填写环境变量名（如 `PA_PROVIDER_API_KEY`）。
+   - **外部密钥文件**：填写权限 `0600`、非符号链接的绝对路径。
+3. 选定默认服务商与模型并保存，点击「测试连接」验证接口连通性（配置写入 `<data_dir>/provider-catalog.json`，优先级高于 TOML，可随时恢复服务端配置）。
 
-### 3.2 四种模型协议速查
+### 支持的模型协议
 
-| 协议 profile | 接口路径 | 能力与边界 |
+| 协议 `profile` | 接口路径 | 能力与说明 |
 | --- | --- | --- |
-| `deep_seek` | `POST base + /chat/completions` | 支持文本、工具、思考挡位；**不支持图片**。可开启内置 Python 3 DeepSeek 插件与网页搜索（`web.search`） |
-| `open_ai` | `POST base + /chat/completions` | 兼容 OpenAI Chat 格式（Base URL 通常带 `/v1`）；支持文本、工具、显式开启 PNG/JPEG 视觉与 `reasoning_effort` |
-| `open_ai_responses` | `POST base + /responses` | 支持文本、工具、视觉与加密推理续接（可选动态工具与挡位续接开关）；暂不启用 `previous_response_id` |
-| `anthropic_messages` | `POST base + /messages` | 使用 `x-api-key` 认证（不发 Bearer）；支持文本、工具、视觉与签名思考续接（自适应或手动预算 `>= 1024`） |
+| `deep_seek` | `POST base + /chat/completions` | 支持文本、工具与思考挡位；可启用内置 DeepSeek 插件与网页搜索（不支持图片） |
+| `open_ai` | `POST base + /chat/completions` | OpenAI Chat 兼容格式（Base URL 通常带 `/v1`）；支持视觉与 `reasoning_effort` |
+| `open_ai_responses` | `POST base + /responses` | 支持文本、工具、视觉与加密推理续接（暂不启用 `previous_response_id`） |
+| `anthropic_messages` | `POST base + /messages` | 使用 `x-api-key` 认证；支持视觉与签名思考续接 |
 
-> 协议之间**不会静默互相回退**；详细协议边界、兼容开关与思考续接规则见 [模型服务商协议适配说明](docs/03-详细设计/模型服务商协议适配说明.md)。
+> 协议之间不会静默互相回退；除 DeepSeek 外，其余协议目前主要经本地模拟测试验证。详参见[模型服务商协议适配说明](docs/03-详细设计/模型服务商协议适配说明.md)。
 
-### 3.3 使用 TOML 配置文件（可选）
+<details>
+<summary>使用 TOML 配置文件配置模型（可选）</summary>
 
-复制 [config/example.toml](config/example.toml) 为 `config/local.toml`，指定 `data_dir` 绝对路径，并取消注释 `[provider]`（单服务商）或 `[catalog]`（多服务商，二选一）：
+复制 [config/example.toml](config/example.toml) 为 `config/local.toml`，设置绝对路径 `data_dir`，取消注释 `[provider]`（单服务商）或 `[catalog]`（多服务商，二选一）：
 
 ~~~toml
 [provider]
@@ -107,10 +108,10 @@ profile = "deep_seek"
 base_url = "https://api.deepseek.com"
 model = "deepseek-flash"
 api_key_env = "PA_PROVIDER_API_KEY"
-max_output_tokens = 4096
+max_output_tokens = 128000
 ~~~
 
-在同一终端注入环境变量并启动：
+在同一终端注入密钥后启动：
 
 ~~~bash
 read -r -s -p 'Provider API key: ' PA_PROVIDER_API_KEY; echo
@@ -118,78 +119,80 @@ export PA_PROVIDER_API_KEY
 ./progressive-agent --config config/local.toml
 ~~~
 
+</details>
+
 ---
 
-## 4. WebUI 功能布局
+## WebUI 界面一览
 
-- **左侧栏（工作区树与会话导航）**：管理多个隔离的项目目录（支持点击展开/收拢会话列表，状态统一标明 `本地/远端`）、按状态筛选/搜索会话，会话行 `⋯` 菜单支持复制 ID、归档与停止。
-- **主对话区**：
-  - 清晰的轮次分割线、单行对齐的思考/工具卡片（右侧直接显示耗时，展开默认展示人可读命令/Diff 视图并支持一键切「原始 JSON」）；
-  - 已回答的历史提问自动按时间正序折叠收纳，待回答与待审批高亮置底；右下角提供浮动 `↑`/`↓` 历史导航；
-  - 底部为与正文等宽的居中卡片化任务条与一体化输入卡（底栏集成权限模式 `read-only` / `workspace-write` / `danger-full-access`、一键模型/思考挡位选择、单会话图片上传入口、圆形发送钮及底行紧凑遥测与环形上下文占比）。
-- **右侧独立双 Space**：
-  - **会话工具**：聚焦 4 个主标签 —— **用量与运行**（上下文用量、预计压缩触发、活动/作业与审批）、**任务**（轻量 `task_plan`）、**团队**（按需开关、成员列表与只读子智能体会话页）、**大黑板**（按需开关与草稿纸内容）；低频工具收在「更多」下：**会话**（会话管理、JSON/Markdown 导出、系统提示与诊断）/ **搜索**（当前会话历史检索）。
-  - **工作区文件**：纯 Rust/JS 文件树、搜索过滤、25+ 语言代码语法高亮查看与实时高亮编辑（带行号同步、Tab 缩进与 SHA-256 CAS 冲突保护）、Markdown 预览以及常见光栅图片/SVG 原生缩放预览（零 Python 依赖）。
-- **设置中心（右上角 ⚙）**：涵盖 **通用设置**（默认团队开关）、**服务商与模型**、**插件管理**（安装预检、启停、热重载、Schema 自动表单与运行日志）、**运行参数**、**提示词**、**工具**、**已归档工作区**、**系统**；支持浅色（Latte Indigo）与深色（Mocha Lavender）双主题。
+| 区域 | 主要功能 |
+| --- | --- |
+| **左侧栏** | 管理多工作区与会话树（点击展开/收拢、搜索筛选，会话行菜单支持复制 ID、归档与停止） |
+| **中间对话区** | 流式输出、可折叠思考/工具卡（带耗时与可读命令/Diff 视图，可切原始 JSON）、历史提问收纳、底部一体化输入栏（权限模式、模型与思考挡位、图片上传与用量遥测） |
+| **右侧 · 会话工具** | 用量与运行、任务清单、按需团队（含只读子智能体会话页）、大黑板草稿纸，以及会话导出与历史搜索 |
+| **右侧 · 工作区文件** | 文件树筛选、25+ 语言代码高亮查看与实时编辑、Markdown 渲染与常见图片缩放预览 |
+| **设置中心（⚙）** | 通用设置、服务商与模型、插件管理（安装预检、启停、热重载与运行日志）、运行参数、提示词、工具、已归档工作区与系统状态 |
 
 ---
 
 <a id="data"></a>
 
-## 5. 数据位置、升级、卸载与导出校验
+## 数据、维护与安全
 
-### 5.1 数据目录
+### 数据目录与升级
 
-Linux 无参数启动默认写入当前账号状态目录（见[启动说明](#login)）；在「设置 → 系统」中可随时核对当前运行 Core 的实际目录。自定义 TOML 中的相对路径基于配置文件所在目录解析。Linux 工作台 Unix socket 位于数据目录下，当前路径格式限制 `data_dir` 不超过 **80 字节**，权限须为当前用户私有 `0700`。
-
-### 5.2 升级与卸载
-
-- **升级**：先 `Ctrl+C` 停止旧版并执行停机备份，解压新版到独立目录后沿用原工作台目录或原 TOML 启动（先跑 `--check-config` 校验）；降级需恢复升级前备份，详见[停机备份](docs/03-详细设计/开发运维与发布指南.md#offline-backup)。
-- **卸载**：确认数据目录位置；若 `.progressive-agent` 位于旧解压目录内请先备份再删除程序目录，账号状态目录内的数据可按需保留。
+- Linux 无参数启动默认写入 `$XDG_STATE_HOME/progressive-agent`（未设置时回退 `$HOME/.local/state/progressive-agent`）；当前目录若已存在 `.progressive-agent` 则自动沿用。实际路径可在 **⚙ → 系统** 查看。
+- 因 Linux Unix Socket 路径格式限制，`data_dir` 不得超过 **80 字节**，且目录权限须为 `0700`。
+- 升级前先 `Ctrl+C` 停止旧进程并备份数据目录，再解压新版到独立目录启动；详见[停机备份与维护](docs/03-详细设计/开发运维与发布指南.md#offline-backup)。
 
 <a id="verify-export"></a>
 
-### 5.3 会话导出与离线孤儿资产清理
+### 会话导出与资产清理
 
-- **一键会话导出**：在 WebUI「会话工具 → 更多 → 会话 → 导出」直接导出可读的 **JSON**（含会话元数据、任务计划、大黑板与完整事件日志）或 **Markdown** 对话记录（上限 16 MiB，经 `session.asset` 分块下载并校验 SHA-256）。
-- **离线孤儿资产清理**：停止 Core 后可扫描并清理未被引用的孤儿资产文件：
+- 在 WebUI **会话工具 → 更多 → 会话 → 导出** 可一键导出可读的 **JSON** 或 **Markdown** 对话记录。
+- 停机后可通过以下命令扫描并回收未被引用的孤儿资产：
 
 ~~~bash
-# 预览孤儿资产与可回收字节数
-./progressive-agent --asset-gc /绝对路径/data
-
-# 确认无误后执行删除
-./progressive-agent --asset-gc /绝对路径/data --asset-gc-apply
+./progressive-agent --asset-gc /绝对路径/data                  # 仅预览
+./progressive-agent --asset-gc /绝对路径/data --asset-gc-apply # 确认删除
 ~~~
+
+<a id="remote-access"></a>
+
+### 远程访问安全
+
+默认仅绑定 `127.0.0.1`。**本程序不内置 HTTPS/TLS**，远程使用优先通过 SSH 端口转发：
+
+~~~bash
+ssh -L 8787:127.0.0.1:8787 user@your-host
+~~~
+
+如需绑定 `0.0.0.0`，严禁直接暴露公网，务必前置 Nginx/Caddy 等 TLS 反向代理并配好防火墙；反代场景下若需按真实来源 IP 做登录限流，按[可信反代配置](docs/04-插件接口文档/接入传输协议与客户端生命周期.md#webui-trusted-proxies)显式配置 `trusted_proxies`。
 
 ---
 
 <a id="troubleshooting"></a>
 
-## 6. 常见问题
+## 常见问题
 
-- **启动提示找不到 WebUI 插件**：发布包须保留完整目录结构（含 `plugins/webui/webui` 及可执行权限）；源码运行需先执行 `cargo build --workspace --bins`。若旧配置中保留了过期 `webui.sh`，删除 `[ingress].command` 覆盖即可。
-- **端口被占用或页面打不开**：查看终端输出的实际监听地址；如 `8787` 被占，可在 `config/local.toml` 的 `[ingress.config]` 修改 `port` 后重启（`--check-config` 不检测端口占用）。
-- **找不到登录 Token**：核对终端打印的是 `WebUI login token:` 还是 `token file:`；若设置了 `PA_DEBUG_UI_TOKEN` 则使用该值（不回显）。60 秒内输错 5 次会触发 429 限流。
-- **配置校验报“未知字段”**：用同一二进制执行 `--check-config` 确认未混用旧版二进制或已废除字段（如旧版 `runtime.auto_approve` / `runtime.approval_model` 已移至 WebUI 通用设置）。
-- **页面正常但无法发送消息**：默认示例配置未预置模型；前往 **⚙ → 设置 → 服务商与模型** 启用服务商与模型、填好可用 Key 并保存。注意「测试连接」只验证管理接口，不保证流式推理与工具调用完全兼容。
-
-<a id="remote-access"></a>
-
-- **局域网或远程访问**：默认仅绑定 `127.0.0.1`。若改为 `0.0.0.0`，**程序本身不提供 HTTPS/TLS**，严禁裸露在公网或不受信网络——务必前置 Nginx/Caddy 等 TLS 反向代理并配好防火墙，或优先使用 SSH 端口转发（`ssh -L 8787:127.0.0.1:8787 ...`）。反代场景下若需按真实来源做登录限流，按[可信反代配置](docs/04-插件接口文档/接入传输协议与客户端生命周期.md#webui-trusted-proxies)显式设置 `trusted_proxies`。
+- **提示找不到 WebUI 插件**：发布包请保留完整目录结构（确认 `plugins/webui/webui` 有可执行权限）；源码运行需先执行 `cargo build --workspace --bins`。若旧配置覆盖了失效的 `[ingress].command`，删除该覆盖即可。
+- **端口被占用或页面打不开**：核对终端打印的实际监听地址；若 `8787` 被占，在 `config/local.toml` 的 `[ingress.config]` 修改 `port` 后重启（`--check-config` 不检测端口占用）。
+- **找不到登录 Token 或提示 429**：核对终端输出的是 `WebUI login token:` 还是 `token file:`；若设置了 `PA_DEBUG_UI_TOKEN` 则直接使用该值（不回显）。60 秒内输错 5 次会触发 429 限流。
+- **配置校验报“未知字段”**：用当前版本二进制执行 `--check-config`，排查是否残留已废除配置项。
+- **页面正常但无法发送消息**：默认示例配置未启用模型，请前往 **⚙ → 服务商与模型** 填写有效 Key、启用模型并保存（注：「测试连接」仅验证管理接口连通性）。
 
 ---
 
-## 7. 文档目录导航
+## 文档导航与许可
 
-文档库已按 5 大主题重新整理，总索引见 [docs/README.md](docs/README.md)：
+文档总索引见 [docs/README.md](docs/README.md)：
 
-| 目录 | 主题 | 核心文档 |
+| 目录 | 主题 | 推荐入口 |
 | --- | --- | --- |
-| `docs/01-功能需求清单/` | **功能需求清单** | [功能需求清单](docs/01-功能需求清单/功能需求清单.md) |
-| `docs/02-系统规格需求/` | **系统规格需求** | [系统需求规格说明书](docs/02-系统规格需求/系统需求规格说明书.md) · [数据模型与业务接口参考](docs/02-系统规格需求/数据模型与业务接口参考.md) · [目标平台与验证矩阵](docs/02-系统规格需求/目标平台与验证矩阵.md) |
-| `docs/03-详细设计/` | **详细设计** | [总体架构与关键机制设计](docs/03-详细设计/总体架构与关键机制设计.md) · [核心运行契约与实现接线](docs/03-详细设计/核心运行契约与实现接线.md) · [上下文压缩设计](docs/03-详细设计/上下文压缩设计.md) · [会话交互与预算设计](docs/03-详细设计/会话交互与预算设计.md) · [开发运维与发布指南](docs/03-详细设计/开发运维与发布指南.md) |
-| `docs/04-插件接口文档/` | **插件接口文档** | [插件接口参考](docs/04-插件接口文档/插件接口参考.md) · [接入传输协议与客户端生命周期](docs/04-插件接口文档/接入传输协议与客户端生命周期.md) · [托管入口回环握手规范](docs/04-插件接口文档/托管入口回环握手规范.md) |
-| `docs/05-插件适配指南/` | **插件适配指南** | [插件适配实战指南](docs/05-插件适配指南/插件适配实战指南.md) |
+| `docs/01-功能需求清单/` | 功能需求 | [功能需求清单](docs/01-功能需求清单/功能需求清单.md) |
+| `docs/02-系统规格需求/` | 系统规格 | [系统需求规格说明书](docs/02-系统规格需求/系统需求规格说明书.md) · [数据模型与业务接口参考](docs/02-系统规格需求/数据模型与业务接口参考.md) · [目标平台与验证矩阵](docs/02-系统规格需求/目标平台与验证矩阵.md) |
+| `docs/03-详细设计/` | 架构与运维 | [总体架构与关键机制设计](docs/03-详细设计/总体架构与关键机制设计.md) · [上下文压缩设计](docs/03-详细设计/上下文压缩设计.md) · [开发运维与发布指南](docs/03-详细设计/开发运维与发布指南.md) |
+| `docs/04-插件接口文档/` | 插件协议 | [插件接口参考](docs/04-插件接口文档/插件接口参考.md) · [接入传输协议与客户端生命周期](docs/04-插件接口文档/接入传输协议与客户端生命周期.md) |
+| `docs/05-插件适配指南/` | 插件开发 | [插件适配实战指南](docs/05-插件适配指南/插件适配实战指南.md) |
 
-- **许可证**：项目采用 [MIT 许可证](LICENSE)，第三方组件与依赖许可声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+本项目采用 [MIT 许可证](LICENSE)，第三方组件许可声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

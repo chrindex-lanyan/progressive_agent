@@ -4,9 +4,6 @@
 // - Core supplies only display-agnostic bytes, SHA-256 digests, and extension/MIME hints.
 // - All native viewing & editing (tree, syntax highlight, Markdown, images, CAS editor)
 //   run in pure Rust + JS without requiring Python.
-// - Optional Python3 dedicated venv (`webui.venv.*`) is probed lazily ONLY when the user
-//   opens a PDF/Office document or explicitly expands the optional preview panel;
-//   absence of python3 degrades cleanly with zero startup subprocesses or errors.
 // - Space selection stays strictly in memory (no browser persistence per boundary policy).
 
 import {humanizeError} from '../rpc.mjs';
@@ -23,12 +20,6 @@ const IMAGE_MIME_BY_EXT = new Map([
   ['ico', 'image/x-icon'],
   ['avif', 'image/avif'],
   ['svg', 'image/svg+xml;charset=utf-8'],
-]);
-const DOC_GROUP_BY_EXT = new Map([
-  ['pdf', 'pdf'],
-  ['docx', 'office'],
-  ['xlsx', 'office'],
-  ['pptx', 'office'],
 ]);
 const IMAGE_CHUNK_BYTES = 384 * 1024;
 const IMAGE_MAX_BYTES = 8 * 1024 * 1024;
@@ -232,10 +223,6 @@ export function createWorkspaceFilesView(state, {
   let saving = false;
   let conflictActive = false;
   let activeObjectUrl = null;
-  let docPreview = null; // {path, data}
-
-  // Optional Python venv state — strictly lazy (never probed until user opens PDF/Office or venv panel).
-  let venvConfirmKey = null; // e.g. 'install:pdf' | 'uninstall:pdf' | 'uninstall:all'
 
   function revokeImageUrl() {
     if (activeObjectUrl && urlApi && typeof urlApi.revokeObjectURL === 'function') {
@@ -535,9 +522,6 @@ export function createWorkspaceFilesView(state, {
           currentFile = {...currentFile, _imageUrl: built.url};
           renderViewer();
         }
-      } else if (res?.encoding === 'omitted' && DOC_GROUP_BY_EXT.has(ext) && !venvStatus && !venvLoading) {
-        // Lazy probe ONLY when the user explicitly opens a PDF/Office document.
-        void refreshVenvStatus({quiet: true});
       }
       if (editing) refs.editor?.focus?.();
       return true;

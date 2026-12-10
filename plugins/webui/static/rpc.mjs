@@ -150,7 +150,7 @@ const retryableReads = new Set([
   'workbench.plugin.list', 'workbench.plugin.get', 'workbench.plugin.config.get',
   'workbench.plugin.status', 'workbench.plugin.logs', 'workbench.capabilities.manifest',
   'plugin.list', 'plugin.get', 'plugin.config.get', 'plugin.status', 'plugin.logs', 'capabilities.manifest',
-  'workspace.get', 'workspace.list', 'workspace.settings.get', 'workspace.files.list', 'workspace.files.read', 'webui.venv.status',
+  'workspace.get', 'workspace.list', 'workspace.settings.get', 'workspace.files.list', 'workspace.files.read',
   'system.info', 'provider.catalog', 'provider.settings.get',
   'harness.settings.get', 'ingress.settings.get',
   'session.list', 'session.list.page', 'session.get', 'session.metadata',

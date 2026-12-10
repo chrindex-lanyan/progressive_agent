@@ -4291,3 +4291,10 @@ details[open]>summary{margin-bottom:8px}
 .msg-copy-btn[data-copy-state="copied"],:root[data-style="material-design"] button.msg-copy-btn[data-copy-state="copied"]{opacity:1;color:var(--ok)}
 .msg-copy-btn[data-copy-state="failed"],:root[data-style="material-design"] button.msg-copy-btn[data-copy-state="failed"]{opacity:1;color:var(--danger)}
 .msg-copy-icon{width:13px;height:13px;flex:none}
+/* Compact session cumulative budget cards and metadata footer. */
+#usage-cumulative{margin-top:14px;padding-top:12px;border-top:1px solid var(--line-soft)}
+#usage-cumulative h3{margin:0 0 8px;font-size:13.5px;font-weight:600;color:var(--text-strong)}
+#usage-cumulative .usage-grid{margin:6px 0 0}
+.usage-cumulative-detail{margin:6px 0 0;font-size:var(--text-xs);line-height:1.5;color:var(--muted)}
+.usage-meta-footer{margin-top:12px;padding-top:8px;border-top:1px solid var(--line-soft);display:flex;flex-direction:column;gap:3px}
+.usage-meta-footer .hint{margin:0;font-size:var(--text-xs);color:var(--muted)}

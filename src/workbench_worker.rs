@@ -111,7 +111,6 @@ pub struct Binding {
     protected: Vec<Directory>,
     provider_data: Option<Directory>,
     harness_data: Option<Directory>,
-    global_settings_reader: Option<crate::runtime::WorkbenchSettingsReader>,
     default_store: bool,
 }
 
@@ -183,7 +182,6 @@ impl Binding {
             protected,
             provider_data: None,
             harness_data: None,
-            global_settings_reader: None,
             default_store,
         })
     }
@@ -221,46 +219,6 @@ impl Binding {
             self.harness_data = Some(self.capture_shared_data(path, "harness")?);
         }
         Ok(self)
-    }
-
-    pub fn with_global_settings_dir(self, path: Option<&Path>) -> Result<Self> {
-        let Some(path) = path else {
-            return Ok(self);
-        };
-        #[cfg(target_os = "linux")]
-        {
-            let mut binding = self;
-            let directory = binding
-                .protected
-                .iter()
-                .find(|directory| directory.path.as_os_str() == path.as_os_str())
-                .context("worker global settings directory must be protected host state")?;
-            ensure!(
-                !binding.default_store || directory.path == binding.data.path.join("workspaces"),
-                "default worker global settings must use its private workspaces registry"
-            );
-            let reader = crate::workspaces::worker_settings_reader(
-                &directory.path,
-                directory.device,
-                directory.inode,
-            )
-            .context("cannot pin private worker global settings directory")?;
-            binding.global_settings_reader = Some(reader);
-            Ok(binding)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = path;
-            anyhow::bail!("workbench worker is supported on Linux only");
-        }
-    }
-
-    pub fn install_global_settings_reader(&self, core: &Core) -> Result<()> {
-        if let Some(reader) = &self.global_settings_reader {
-            core.install_workbench_settings(Arc::clone(reader))
-                .context("cannot install worker global settings reader")?;
-        }
-        Ok(())
     }
 
     pub fn provider_data(&self) -> Option<&Path> {

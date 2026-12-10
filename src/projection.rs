@@ -639,7 +639,7 @@ fn bound_reminders_iter<'a>(
             continue;
         }
 
-        if reminder["rule_id"] == crate::storage::INTERVAL_RULE_ID {
+        if reminder["rule_id"] == "tasknode.interval" {
             let Some(target) = reminder["target_agent_id"].as_str() else {
                 continue;
             };

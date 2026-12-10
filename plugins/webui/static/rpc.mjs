@@ -167,7 +167,7 @@ const retryableReads = new Set([
   'session.plan.get', 'session.blackboard.list',
   'session.export.options', 'session.export.status', 'session.input.documents.page',
   'question.list', 'approval.list', 'approval.window', 'approval.inspect',
-  'job.list', 'job.output', 'automation.list', 'automation.runs',
+  'job.list', 'job.output',
   'tool.verification.list',
 ]);
 async function responseBody(response){

@@ -703,6 +703,7 @@ pub(crate) const CLOCK_NOTICE_EVENT: &str = "clock.notice";
 pub(crate) const DEFAULT_REMINDER_MINUTES: u64 = 30;
 pub(crate) const REMINDER_MINUTES_RANGE: std::ops::RangeInclusive<u64> = 10..=120;
 
+#[cfg(test)]
 pub(crate) fn elapsed_since_boundary(
     previous: Option<&str>,
     sampled_at: &str,
@@ -723,6 +724,7 @@ pub(crate) fn elapsed_since_boundary(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn clock_notice_due(
     previous: Option<&str>,
     sampled_at: &str,

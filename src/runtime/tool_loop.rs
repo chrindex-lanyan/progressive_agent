@@ -493,7 +493,7 @@ impl RuntimeService {
         };
         let local = !read_only;
         let route = prepared_approval_route(&prepared, mode, local, force_manual, || {
-            self.eligible_review(session, step)
+            self.eligible_review(session)
         });
         let ApprovalOutcome {
             allowed,

@@ -42,8 +42,6 @@ pub(super) struct Step {
     pub(super) prompt: ResolvedPrompt,
     /// Frozen at admission: a save during this step applies to the next one.
     pub(super) settings: RuntimeSettings,
-    /// Read only from the workbench host and frozen for this step.
-    pub(super) ai_approval: bool,
     pub(super) approval_only: bool,
     pub(super) document_sources: bool,
     pub(super) help_reminder: Option<(u32, u32)>,
@@ -95,9 +93,6 @@ pub(super) struct Owner {
     pub(super) question_waiting: Option<QuestionWaiting>,
     /// Keeps unattended budgets after the wake itself is delivered.
     pub(super) automatic_wake: bool,
-    /// Set only for a self_stop continuation owner; the wake must be delivered
-    /// or cancelled before this owner ends.
-    pub(super) wake: Option<Uuid>,
     /// Inputs whose batch admission was attempted by this owner. Used only to
     /// distinguish a newly arrived input from a zero-request failed retry.
     pub(super) attempted_inputs: HashSet<Uuid>,

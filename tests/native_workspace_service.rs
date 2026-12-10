@@ -118,7 +118,6 @@ max_output_tokens = 4096
             data: self.state.clone(),
             default_workspace: None,
             team_enabled_by_default: false,
-            startup_reminders: Default::default(),
             provider_data: None,
             provider_credential_paths: vec![self.config.with_extension("key")],
             roots: vec![self.allowed.clone()],
@@ -475,8 +474,6 @@ async fn global_team_default_initializes_only_new_sessions_in_every_workspace() 
     let mut expected = cli.success(None, "workbench.settings.get", json!({})).await;
     assert_eq!(expected["revision"], 0);
     assert_eq!(expected["team_enabled_by_default"], false);
-    assert_eq!(expected["ai_approval"], false);
-    assert_eq!(expected["reminders_source"], "runtime");
     let a = cli
         .success(None, "workbench.add", json!({"directory":f.a}))
         .await["workspace"]["id"]
@@ -514,7 +511,7 @@ async fn global_team_default_initializes_only_new_sessions_in_every_workspace() 
         .call(
             Some(&a),
             "workbench.settings.save",
-            json!({"expected_revision":1,"ai_approval":true}),
+            json!({"expected_revision":1,"team_enabled_by_default":false}),
         )
         .await;
     assert!(scoped.get("error").is_some(), "{scoped}");
@@ -554,27 +551,14 @@ async fn global_team_default_initializes_only_new_sessions_in_every_workspace() 
     let c_new = create_session(&mut cli, &c, Uuid::new_v4()).await;
     assert!(team_mode(&mut cli, &c, &c_new).await);
 
-    // Updating one Workbench preference must leave the others untouched.
     expected["revision"] = json!(2);
-    expected["ai_approval"] = json!(true);
-    assert_eq!(
-        second
-            .success(
-                None,
-                "workbench.settings.save",
-                json!({"expected_revision":1,"ai_approval":true}),
-            )
-            .await,
-        expected,
-    );
-    expected["revision"] = json!(3);
     expected["team_enabled_by_default"] = json!(false);
     assert_eq!(
         second
             .success(
                 None,
                 "workbench.settings.save",
-                json!({"expected_revision":2,"team_enabled_by_default":false}),
+                json!({"expected_revision":1,"team_enabled_by_default":false}),
             )
             .await,
         expected,
@@ -607,207 +591,6 @@ async fn global_team_default_initializes_only_new_sessions_in_every_workspace() 
     assert!(team_mode(&mut cli, &a, &a_new).await);
     drop(cli);
     native.close().await;
-}
-
-#[derive(Default)]
-struct ReminderModel {
-    requests: Mutex<Vec<(String, usize)>>,
-}
-
-async fn reminder_chat(
-    State(model): State<Arc<ReminderModel>>,
-    Json(body): Json<Value>,
-) -> ([(header::HeaderName, &'static str); 1], String) {
-    let messages = body["messages"].as_array().unwrap();
-    let (start, scenario) = messages
-        .iter()
-        .enumerate()
-        .rev()
-        .find_map(|(index, message)| {
-            if message["role"] != "user" {
-                return None;
-            }
-            message["content"]
-                .as_str()?
-                .lines()
-                .last()?
-                .strip_prefix("Fixture: ")
-                .map(|scenario| (index, scenario))
-        })
-        .unwrap();
-    let current = &messages[start..];
-    let notices = current
-        .iter()
-        .filter(|message| {
-            message["content"]
-                .as_str()
-                .is_some_and(|s| s.contains("Clock notice:"))
-        })
-        .count();
-    model
-        .requests
-        .lock()
-        .unwrap()
-        .push((scenario.to_owned(), notices));
-    let tools = body["tools"].as_array().unwrap();
-    assert!(
-        tools
-            .iter()
-            .any(|tool| tool["function"]["name"] == "get_system_time"),
-        "missing get_system_time"
-    );
-    assert!(
-        !tools.iter().any(|tool| matches!(
-            tool["function"]["name"].as_str(),
-            Some("progress_get" | "progress_update" | "goal_get" | "goal_create" | "goal_update")
-        )),
-        "removed progress/goal tools must not be offered"
-    );
-    chat_reply(
-        json!({"role":"assistant","content":"synthetic loopback done"}),
-        "stop",
-    )
-}
-
-async fn run_reminder_fixture(
-    client: &mut Client,
-    scope: &Value,
-    session: &Value,
-    round: usize,
-    scenario: &str,
-) {
-    client.success(Some(scope), "session.submit", json!({
-        "session_id":session, "operation_id":Uuid::new_v4(), "text":format!("Fixture: {scenario}")
-    })).await;
-    timeout(DEADLINE, async {
-        loop {
-            let state = client
-                .success(Some(scope), "session.state", json!({"session_id":session}))
-                .await;
-            if let Some(run) = state["runs"].as_array().unwrap().get(round - 1)
-                && matches!(
-                    run["status"].as_str(),
-                    Some("completed" | "failed" | "stopped")
-                )
-            {
-                assert_eq!(run["status"], "completed", "{scenario}: {run}");
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("fixture round not finished: {scenario}"));
-}
-
-#[tokio::test]
-async fn global_reminders_reach_existing_and_new_workers_and_preserve_model_authorship() {
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .unwrap();
-    let model = Arc::new(ReminderModel::default());
-    let router = Router::new()
-        .route("/chat/completions", post(reminder_chat))
-        .with_state(model.clone());
-    let f = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
-    let model_service = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let native = f.start().await;
-    let mut cli = Client::connect(&native).await;
-    let baseline = cli.success(None, "workbench.settings.get", json!({})).await;
-    assert_eq!(baseline["reminders_source"], "runtime");
-    assert_eq!(
-        cli.success(None, "workbench.list", json!({})).await["workspaces"],
-        json!([])
-    );
-    let a = cli
-        .success(None, "workbench.add", json!({"directory":f.a}))
-        .await["workspace"]["id"]
-        .clone();
-    let session = create_session(&mut cli, &a, Uuid::new_v4()).await;
-    let harness = cli
-        .success(Some(&a), "harness.settings.get", json!({}))
-        .await;
-    assert_eq!(harness["reminders_managed"], true);
-    run_reminder_fixture(&mut cli, &a, &session, 1, "baseline").await;
-
-    let mut reminders = baseline["reminders"].clone();
-    reminders["clock_notice_enabled"] = json!(false);
-    reminders["clock_notice_interval_minutes"] = json!(15);
-    let saved = cli
-        .success(
-            None,
-            "workbench.settings.save",
-            json!({
-                "expected_revision":baseline["revision"], "reminders":reminders
-            }),
-        )
-        .await;
-    assert_eq!(saved["reminders_source"], "global");
-    assert_eq!(saved["reminders"], reminders);
-    assert_eq!(
-        cli.success(Some(&a), "harness.settings.get", json!({}))
-            .await["reminders_managed"],
-        true
-    );
-    run_reminder_fixture(&mut cli, &a, &session, 2, "disabled A").await;
-
-    let b = cli
-        .success(None, "workbench.add", json!({"directory":f.b}))
-        .await["workspace"]["id"]
-        .clone();
-    let fresh_session = create_session(&mut cli, &b, Uuid::new_v4()).await;
-    assert_eq!(
-        cli.success(Some(&b), "harness.settings.get", json!({}))
-            .await["reminders_managed"],
-        true
-    );
-    run_reminder_fixture(&mut cli, &b, &fresh_session, 1, "disabled B").await;
-
-    reminders["clock_notice_enabled"] = json!(true);
-    let disabled = cli
-        .success(
-            None,
-            "workbench.settings.save",
-            json!({
-                "expected_revision":saved["revision"], "reminders":reminders
-            }),
-        )
-        .await;
-    assert_eq!(disabled["reminders_source"], "global");
-    assert_eq!(disabled["reminders"], reminders);
-    run_reminder_fixture(&mut cli, &a, &session, 3, "reenabled A").await;
-    assert_eq!(
-        model
-            .requests
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(scenario, notices)| (scenario.as_str(), *notices))
-            .collect::<Vec<_>>(),
-        [
-            ("baseline", 0),
-            ("disabled A", 0),
-            ("disabled B", 0),
-            ("reenabled A", 0),
-        ]
-    );
-    drop(cli);
-    native.close().await;
-    model_service.abort();
-    let _ = model_service.await;
-
-    let restarted = f.start().await;
-    let mut cli = Client::connect(&restarted).await;
-    assert_eq!(
-        cli.success(None, "workbench.settings.get", json!({})).await,
-        disabled
-    );
-    let workspaces = cli.success(None, "workbench.list", json!({})).await;
-    let rows = workspaces["workspaces"].as_array().unwrap();
-    assert_eq!(rows.len(), 2);
-    assert!(rows.iter().all(|row| row["status"] == "stopped"));
-    drop(cli);
-    restarted.close().await;
 }
 
 // Only inspect children of this fixture. A Tokio worker thread may own the child.
@@ -2245,7 +2028,6 @@ async fn host_global_settings_rpcs_work_with_zero_open_workspaces_and_persist_ac
     assert_eq!(harness_initial["source"], "config");
     assert_eq!(harness_initial["file"], "harness-settings.json");
     assert_eq!(harness_initial["revision"], 0);
-    assert_eq!(harness_initial["reminders_managed"], true);
     assert_eq!(
         harness_initial["read_only"]["data_dir"],
         json!(fixture.state)

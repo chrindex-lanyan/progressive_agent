@@ -95,25 +95,6 @@ fn captured_team_limits_reject_approval_configuration() {
     assert!(start_tool(&mut storage, session, member.id).tools);
 }
 
-fn start_auto_tool(storage: &mut Storage, session: Uuid, member_id: Uuid) -> MemberRun {
-    let mut create = task(None, "automatic tool notice", Some(true));
-    create.assignment_mode = Some(ASSIGNMENT_MODE_AUTO.into());
-    let saved = storage.save_task(session, &create, None).unwrap();
-    storage
-        .seed_legacy_dispatch_run(
-            session,
-            member_id,
-            saved.id,
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-            "auto-notice-tool",
-            &selection(),
-            "automatic tool notice",
-            Some(&tool_limits()),
-        )
-        .unwrap()
-}
-
 fn record_tool_response(
     storage: &mut Storage,
     session: Uuid,
@@ -171,28 +152,6 @@ fn tool_limits_with_max_tool_calls(max_tool_calls: u32) -> Value {
     let mut limits = tool_limits();
     limits["max_tool_calls"] = json!(max_tool_calls);
     limits
-}
-
-fn task(id: Option<Uuid>, subject: &str, tools: Option<bool>) -> TaskSave {
-    TaskSave {
-        id,
-        subject: subject.into(),
-        description: String::new(),
-        status: None,
-        assignment_mode: None,
-        tools,
-        owner_member_id: None,
-        clear_owner: false,
-        preferred_member_id: None,
-        clear_preferred_member: false,
-        preferred_model: None,
-        clear_preferred_model: false,
-        blocked_by: Vec::new(),
-        clear_blocked_by: false,
-        write_scopes: Vec::new(),
-        priority: None,
-        revision: None,
-    }
 }
 
 #[test]
@@ -840,10 +799,8 @@ fn tool_step_and_progress_fail_closed_without_limits() {
 #[test]
 fn v11_reopen_adds_v12_defaults_without_fabricating_rows() {
     let (_root, mut storage, session, member) = fixture();
-    let task = storage
-        .save_task(session, &task(None, "legacy", None), None)
-        .unwrap();
-    assert!(!task.tools);
+    let task_id = storage.seed_test_auto_task(session).unwrap();
+    let _ = task_id;
     let run = storage
         .start_member_run_with_id(
             session,
@@ -877,7 +834,7 @@ fn v11_reopen_adds_v12_defaults_without_fabricating_rows() {
         .tasks(session)
         .unwrap()
         .into_iter()
-        .find(|candidate| candidate.id == task.id)
+        .find(|candidate| candidate.id == task_id)
         .unwrap();
     assert!(!task.tools);
     let run = storage
@@ -2467,55 +2424,6 @@ fn startup_recovery_bounds_malformed_provider_evidence() {
             .len(),
         1
     );
-}
-
-#[test]
-fn v14_auto_progress_success_has_derived_notice() {
-    let (_root, mut storage, session, member) = fixture();
-    let run = start_auto_tool(&mut storage, session, member.id);
-    let finalized = storage
-        .complete_member_run_progress(
-            session,
-            run.id,
-            member.id,
-            "done",
-            "stop",
-            None,
-            &MemberRunProgress::default(),
-        )
-        .unwrap();
-    assert!(!finalized.late);
-    assert_eq!(finalized.notice_input_id, finalized.completion_id);
-    let source = storage
-        .team_completion_source(session, finalized.completion_id.unwrap())
-        .unwrap();
-    assert_eq!(source.status, "completed");
-    assert_eq!(source.summary, "done");
-}
-
-#[test]
-fn v14_auto_progress_failure_has_derived_notice() {
-    let (_root, mut storage, session, member) = fixture();
-    let run = start_auto_tool(&mut storage, session, member.id);
-    let finalized = storage
-        .fail_member_run_progress(
-            session,
-            run.id,
-            member.id,
-            "provider",
-            "member_provider_error",
-            Some(503),
-            &MemberRunProgress::default(),
-        )
-        .unwrap();
-    assert!(!finalized.late);
-    assert_eq!(finalized.notice_input_id, finalized.completion_id);
-    let source = storage
-        .team_completion_source(session, finalized.completion_id.unwrap())
-        .unwrap();
-    assert_eq!(source.status, "failed");
-    assert_eq!(source.error_kind.as_deref(), Some("provider"));
-    assert_eq!(source.error_code.as_deref(), Some("member_provider_error"));
 }
 
 #[test]

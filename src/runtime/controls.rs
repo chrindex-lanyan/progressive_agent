@@ -108,8 +108,6 @@ impl RuntimeService {
             && !self.closing.load(Ordering::SeqCst)
             && !self.is_poisoned()
         {
-            self.cancel_unsettled_wakes(session, "pending_user_input")
-                .await?;
             if record.origin == crate::journal::InputOrigin::User {
                 self.wake_context_blocked_by_input(session, record.id)
                     .await?;
@@ -429,10 +427,6 @@ impl RuntimeService {
             }
         }
         self.changed.notify_waiters();
-        // Durable stop first, then wake cancellation: the historical reason stays
-        // `user_stopped` so a wake claimed at this exact boundary is audited as a
-        // stop rather than a generic cancellation.
-        self.cancel_unsettled_wakes(session, "user_stopped").await?;
         // Answer/cancel only needs the stopped control snapshot, not the
         // potentially 30-second background-job drain below.
         drop(_question_guard);
@@ -478,37 +472,13 @@ impl RuntimeService {
         {
             return false;
         }
-        // One second of slack so a clock notice staged moments after this check
-        // still counts as a boundary instead of a rejected resume.
-        let sampled_at = (chrono::Utc::now() + chrono::Duration::seconds(1)).to_rfc3339();
-        let settings = self
-            .live_settings()
-            .with_reminders(self.sample_workbench_settings().await.reminders);
-        let Ok((pending_empty, injectable)) = self
-            .db(move |store| {
-                if store.has_pending_inputs(session)? {
-                    return Ok((false, false));
-                }
-                let plan = store.plan(session)?;
-                let actionable_plan = crate::plan::plan_actionable(&plan.items);
-                let clock_due = store.main_boundary_clock_due(session, &sampled_at, &settings)?;
-                Ok((true, actionable_plan || clock_due))
-            })
+        let Ok(pending_empty) = self
+            .db(move |store| Ok(!store.has_pending_inputs(session)?))
             .await
         else {
             return false;
         };
-        if !pending_empty || injectable {
-            return false;
-        }
-        let (failures, reminded) = self.lock().sessions.get(&session).map_or((0, 0), |state| {
-            (state.failures, state.help_reminded_failures)
-        });
-        if crate::failure_reminder::eligible(
-            failures,
-            reminded,
-            self.live_settings().tool_failure_help_threshold,
-        ) {
+        if !pending_empty {
             return false;
         }
         let Ok((_, messages, _, _)) = self.main_view(session, None).await else {
@@ -729,7 +699,7 @@ impl RuntimeService {
             }
         }
         match source {
-            ResumeSource::Operator => self.cancel_unsettled_wakes(session, "user_resume").await?,
+            ResumeSource::Operator => {}
             // This resume did not come through the Core RPC that normally
             // rechecks members after the session stop gate clears.
             ResumeSource::TeamMessage(_) => self.notify_member_inbox(session),

@@ -544,8 +544,6 @@ class Fixture(ThreadingHTTPServer):
                 results[message.get("tool_call_id")] = json.loads(content)
             except (TypeError, ValueError):
                 raise Failure("invalid fixture tool result JSON")
-        if os.environ.get("PA_SMOKE_PROGRESS") == "1":
-            return self.reply_progress(n, body, results)
         if os.environ.get("PA_SMOKE_AUTOMATIONS") == "1":
             require(n <= 2, "automation ran more than one missed occurrence")
             require(not results, "automation fixture unexpectedly executed tools")

@@ -287,7 +287,7 @@ fn zip_entry(bytes: &[u8], name: &str) -> Vec<u8> {
 
 #[tokio::test]
 async fn confined_document_creation_uses_workspace_policy_but_escape_is_rejected() {
-    let mut f = fixture_with_ai_review(
+    let mut f = fixture(
         vec![
             calls(&[
                 (

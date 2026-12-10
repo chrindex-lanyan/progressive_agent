@@ -15,7 +15,6 @@ import {bindComposerAttachments} from './composer-attachments.mjs';
 import {createArtifactViews} from './artifacts.mjs';
 import {createPermissionControls,createThinkingControls,createWorkspaceView} from './views/workspace.mjs';
 import {createJobsView} from './jobs.mjs';
-import {createAutomationsView} from './automations.mjs';
 import {createUsageView} from './views/usage.mjs';
 import {createSessionNavigation,createSessionSidebar} from './views/navigation.mjs';
 import {createSettingsView,createAppMenu} from './views/settings.mjs';
@@ -61,7 +60,7 @@ const workbench=createWorkbenchView({client:workbenchClient,live:()=>state.authe
   isSessionRunning:(wid,sid)=>state.workspaceId===wid&&state.session?.id===sid&&!!state.data?.active_run_id}).bind();
 let rendering=false;
 function renderTimelineAdjuncts({following}){actions.reconcileLocalInput();feedback.render();questions({autoScroll:following});}
-function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();documentUploads.sync();sessionDocuments.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});syncSessionManagement();auditExport.render();thinking.sync();renderImageUploads();renderDocumentUploads();renderUploadSubmission();sessionDocuments.render(document,$('session-documents'),$('transcript-list'));composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();jobs.render();automations.render();plan.sync();blackboard.sync();usage.render();syncComposerModelBar();settings.sync();syncTeam();syncInspectorHint();if(inspectorSpace.current()==='files')$('inspector-more').hidden=true;workspaceFiles.syncCapabilities();reviews();navigation.sync();syncWorkbenchChrome();}finally{rendering=false;}}
+function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();documentUploads.sync();sessionDocuments.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});syncSessionManagement();auditExport.render();thinking.sync();renderImageUploads();renderDocumentUploads();renderUploadSubmission();sessionDocuments.render(document,$('session-documents'),$('transcript-list'));composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();jobs.render();plan.sync();blackboard.sync();usage.render();syncComposerModelBar();settings.sync();syncTeam();syncInspectorHint();if(inspectorSpace.current()==='files')$('inspector-more').hidden=true;workspaceFiles.syncCapabilities();reviews();navigation.sync();syncWorkbenchChrome();}finally{rendering=false;}}
 function clearTransientChatError(){
   const node=$('chat-status');
   if(!node||!node.textContent)return;
@@ -195,7 +194,6 @@ let team,teamImportStarted=false;
 const blackboard=createBlackboardView(state,{rpc,onUnauthorized:onError});
 const plan=createTaskPlanView(state,{rpc,onUnauthorized:onError});
 const jobs=createJobsView(state,{rpc,onChange:render,onError});
-const automations=createAutomationsView(state,{rpc,onError});
 const events=createEvents({state,rpc,onChange:render,onPreviewChange:workspace.renderPreviewFrame,onError:error=>onError(error,'chat-status',{observation:true}),onHealthy:clearTransientChatError,onConnection:value=>{$('connection-status').textContent=value;
     // Recovery clears a stale transient banner; explicit action errors stay visible.
     if(value.startsWith('已连接'))clearTransientChatError();},onConnectionReady:()=>{team?.reconnectObservation();void settings.workspaceLifecycle.refresh({quiet:true});void refreshConnectionLists();},onTeamActivity:payload=>team?.noteActivity(payload),onWorkspaceChanged:payload=>settings.workspaceLifecycle.note(payload),onHistoryState:payload=>sessionHistory.noteState(payload),onRunActivity:()=>workbench.refreshActivity(state.workspaceId),onTitleChange:()=>void loadSessions(),reconcileHistory:()=>sessionHistory.reconcile(),reconcileWorkspace:()=>settings.workspaceLifecycle.refresh({quiet:true}),onJob:payload=>jobs.note(payload),reconcileJobs:()=>jobs.reconcile(),onBlackboardChanged:blackboard.invalidate,reconcilePlan:plan.reconcile});
@@ -518,7 +516,6 @@ const inspectorTabs=createPanelTabs($('inspector-nav'), [
   {id:'blackboard-panel',label:'大黑板'},
   {id:'management-panel',ids:['management-panel','export-panel','model-panel'],label:'会话',extra:true},
   {id:'history-panel',label:'搜索',extra:true},
-  {id:'automations-panel',label:'自动化',extra:true},
 ], {more:$('inspector-more'),fallback:$('inspector-close'),minPrimary:2});
 function syncInspectorHint(){
   const hint=$('inspector-session-hint');

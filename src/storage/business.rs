@@ -991,20 +991,6 @@ impl Storage {
             .map_err(storage_error)
     }
 
-    pub(crate) fn has_pending_approval(
-        &self,
-        session: Uuid,
-    ) -> std::result::Result<bool, RpcError> {
-        self.get_session(session)?;
-        self.db
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM approvals WHERE session_id=?1 AND status='pending')",
-            )
-            .map_err(storage_error)?
-            .query_row([session.to_string()], |row| row.get(0))
-            .map_err(storage_error)
-    }
-
     pub(crate) fn pending_approval_ids(
         &self,
         session: Uuid,

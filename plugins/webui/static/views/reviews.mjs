@@ -174,6 +174,7 @@ const fallbackLabels = new Map(Object.entries({
   core_policy_not_ask: '核心策略未将操作列为可评审',
   format_failure_escalation: '连续格式异常，已切换为人工审批',
   cross_workspace_policy: '跨工作区操作要求人工审批',
+  human_approval_required: '需要人工审批',
   ai_approval_disabled: 'AI 自动审批未开启',
   session_permission_policy: '当前会话权限模式要求人工审批',
   approval_snapshot_unavailable: '无法准备评审请求',

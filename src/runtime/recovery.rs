@@ -123,8 +123,6 @@ impl RuntimeService {
                 })
                 .await?;
             }
-            // Settle stale wake claims but never start a continuation here.
-            self.recover_tasknode_wakes(session).await?;
             let pending = self.db(move |s| s.pending_approval_ids(session)).await?;
             for id in pending {
                 self.db(move |s| s.decide_approval(id, false, "owner generation ended"))
@@ -179,7 +177,6 @@ impl RuntimeService {
                 .then(|| state.stop.unwrap_or(StopMode::Immediate));
             s.stop_after = None; // Never restore old finite step eligibility.
         }
-        self.recover_automations().await?;
         self.recovered.store(true, Ordering::SeqCst);
         Ok(())
     }

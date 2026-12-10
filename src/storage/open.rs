@@ -1352,6 +1352,7 @@ impl Storage {
             asset_pages: Default::default(),
             boundaries: HashMap::new(),
             recent: Default::default(),
+            #[cfg(test)]
             archive_sweep: None,
             journal_cache: Vec::new(),
             journal_cache_max_bytes: settings.journal_cache_max_bytes,

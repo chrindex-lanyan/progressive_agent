@@ -265,8 +265,7 @@ async fn run(arguments: Arguments) -> Result<()> {
                 arguments.worker_default_store,
             )?
             .with_provider_data(arguments.worker_provider_data.as_deref())?
-            .with_harness_data(arguments.worker_harness_data.as_deref())?
-            .with_global_settings_dir(arguments.worker_global_settings_dir.as_deref())?,
+            .with_harness_data(arguments.worker_harness_data.as_deref())?,
         )
     } else {
         None
@@ -577,9 +576,6 @@ async fn run(arguments: Arguments) -> Result<()> {
         harness_effective.runtime.clone(),
     )
     .await?;
-    if let Some(worker) = &worker {
-        worker.install_global_settings_reader(&core)?;
-    }
     core.configure_exports(config.data_dir.clone(), config.exports.clone())
         .await?;
     let cancellation = CancellationToken::new();
@@ -879,7 +875,6 @@ async fn run_workspaces(
             provider_credential_paths,
             default_workspace,
             team_enabled_by_default: config.runtime.team_enabled_by_default,
-            startup_reminders: config.runtime.reminder_settings(),
             protected_paths,
             remove_env,
             base_config: Some(config.clone()),

@@ -144,7 +144,7 @@ pub(super) async fn call(
     let route = if manual {
         ApprovalRoute::Human("format_failure_escalation")
     } else {
-        runtime.eligible_review(session, step)
+        runtime.eligible_review(session)
     };
     let ApprovalOutcome {
         allowed,

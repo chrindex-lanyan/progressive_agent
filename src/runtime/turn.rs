@@ -2986,6 +2986,7 @@ impl RuntimeService {
             .await
     }
 
+    #[cfg(test)]
     pub(super) async fn snapshot(
         &self,
         session: Uuid,
@@ -3016,8 +3017,6 @@ impl RuntimeService {
         self.wait_control(session, run, step.id).await?;
         let config = if purpose == "context_summary" {
             crate::compaction::l2_summary_provider_config(&step.model.config)
-        } else if purpose == "auto_approval" {
-            auto_approval_provider_config(&step.model)
         } else {
             step.model.config.clone()
         };
@@ -3056,21 +3055,7 @@ impl RuntimeService {
                 tools: Vec::new(),
             }
         } else {
-            let tools = Vec::new();
-            let raw_prompt = APPROVAL_SYSTEM.to_owned();
-            let system =
-                prompts::compose_system(APPROVAL_SYSTEM, &self.tools.context_info(), &tools);
-            MainPrefix {
-                title_version: TitleVersion::RequiredV1, // auxiliary; not persisted
-                raw_prompt,
-                system,
-                instruction_offset: None,
-                policy_offset: None,
-                failure_reminder: None,
-                skills_offset: None,
-                registry: Vec::new(),
-                tools,
-            }
+            return Err(problem("unsupported snapshot purpose"));
         };
         let auxiliary = if let Some(messages) = auxiliary {
             if purpose == "context_summary" {
@@ -3394,11 +3379,7 @@ impl RuntimeService {
         // The frozen body is built without reasoning, so its client must use
         // the exact same canonical generation config or the provider layer
         // rejects the frozen body as noncanonical.
-        let config = if step.approval_only {
-            auto_approval_provider_config(&step.model)
-        } else {
-            crate::compaction::l2_summary_provider_config(&step.model.config)
-        };
+        let config = crate::compaction::l2_summary_provider_config(&step.model.config);
         let client = step
             .model
             .client
@@ -3746,14 +3727,6 @@ pub(super) fn responses_supports_explicit_off(model: &ActiveModel) -> bool {
             .iter()
             .any(|level| level == "none")
             || model.capabilities.thinking_levels.is_empty())
-}
-
-fn auto_approval_provider_config(model: &ActiveModel) -> ProviderConfig {
-    let mut config = crate::compaction::l2_summary_provider_config(&model.config);
-    if responses_supports_explicit_off(model) {
-        config.thinking = Some(false);
-    }
-    config
 }
 
 #[cfg(test)]

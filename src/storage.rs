@@ -239,8 +239,6 @@ pub fn maintain_assets_with_debug_cutoff(
         anyhow::bail!("offline asset maintenance is currently supported on Linux only")
     }
 }
-mod automations;
-pub use automations::{Automation, AutomationRun, SaveAutomation};
 mod budget;
 mod business;
 pub(crate) use business::InputConsumption;
@@ -271,10 +269,8 @@ pub(crate) use session_artifacts::{transcript_artifact_origins, transcript_artif
 mod history_index;
 mod session_history;
 pub(crate) use session_history::{ReadSessionEvent, SearchSession, SearchWorkspace};
-mod tasknode;
 mod team;
 pub(crate) mod team_observation;
-pub use tasknode::{INTERVAL_RULE_ID, TasknodeOccurrence, TasknodeWake};
 
 fn default_interactive() -> bool {
     true
@@ -345,6 +341,7 @@ pub struct Storage {
     // Bounded recent bodies for identity lookups; never an authority.
     recent: std::cell::RefCell<journal::RecentEvents>,
     // Last archive-retention sweep attempt; throttles the list-path wheel.
+    #[cfg(test)]
     archive_sweep: Option<std::time::Instant>,
     // Entry-count and accounted-byte bounded journals that passed a
     // full physical verification. Entries are keyed by the file generation and

@@ -570,11 +570,6 @@ details[open]>summary{margin-bottom:8px}
 .job-output{white-space:pre-wrap;overflow-wrap:anywhere}
 
 
-#automation-form{display:grid;gap:8px;margin:14px 0}
-#automation-form input,#automation-form textarea{min-width:0;max-width:100%;box-sizing:border-box}
-#automations-panel,#automation-results,#automations-list li{min-width:0;overflow-wrap:anywhere}
-#automations-list .actions,#automation-results{display:flex;flex-wrap:wrap;gap:8px}
-#automation-results p{flex-basis:100%;margin:4px 0}
 
 .progress-header{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:.5rem}
 .progress-header h3{margin:.25rem 0}

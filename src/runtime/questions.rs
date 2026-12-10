@@ -10,9 +10,7 @@ use uuid::Uuid;
 
 use super::state::{CallSlot, QuestionWaitOutcome, QuestionWaiting, Step};
 use super::{RuntimeService, problem};
-use crate::storage::{
-    ControlFlag, QuestionAnswerOutcome, QuestionRecord, validate_question_request,
-};
+use crate::storage::{QuestionAnswerOutcome, QuestionRecord, validate_question_request};
 use crate::tools::ToolOutcome;
 use crate::wire::{NOT_FOUND, RpcError};
 
@@ -198,12 +196,6 @@ pub(super) async fn call(
         runtime
             .settle(session, slot, outcome_for_record(&record), false, false)
             .await?;
-        if runtime
-            .db(move |store| store.automation_run_active(session, run))
-            .await?
-        {
-            runtime.flag(session, ControlFlag::UserStopped).await?;
-        }
         return Ok(());
     }
     let installed = {

@@ -5,6 +5,7 @@
 //! is still exportable and restorable. Physical release remains the explicit
 //! offline `session_retention` / `session_retirement` path.
 use super::*;
+#[cfg(test)]
 use std::time::Instant;
 
 /// Product default: an archived session enters the recycle bin after 90 days.
@@ -12,11 +13,10 @@ pub const ARCHIVE_RETENTION_DAYS: u64 = 90;
 /// The read model warns this many days before expiry.
 pub const EXPIRING_SOON_DAYS: u64 = 7;
 /// At most one sweep attempt per interval, whether it succeeded or not.
-const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
-/// One background sweep converts at most this many expired archives per tick,
-/// advancing a rotating cursor so failures or large backlogs never starve later
-/// sessions.
+#[cfg(test)]
 const ARCHIVE_SWEEP_BATCH_LIMIT: usize = 32;
+#[cfg(test)]
+const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -106,6 +106,7 @@ pub fn retention_status(
 impl Storage {
     /// Records one hourly sweep slot in memory (no DB write). Returns `true`
     /// when a background sweep is due for an active workspace.
+    #[cfg(test)]
     pub(crate) fn take_archive_sweep_slot(&mut self) -> bool {
         let now = Instant::now();
         if let Some(last) = self.archive_sweep
@@ -115,20 +116,6 @@ impl Storage {
         }
         self.archive_sweep = Some(now);
         true
-    }
-
-    /// Hourly throttled read-only candidate finder for the active-workspace
-    /// background scheduler. Performs zero database writes.
-    pub(crate) fn due_archive_retention_sessions(
-        &mut self,
-        now: chrono::DateTime<chrono::Utc>,
-        after: Option<&(String, Uuid)>,
-    ) -> std::result::Result<Vec<(String, Uuid)>, RpcError> {
-        self.check_healthy()?;
-        if !self.take_archive_sweep_slot() {
-            return Ok(Vec::new());
-        }
-        self.expired_archived_sessions_after(now, after, ARCHIVE_SWEEP_BATCH_LIMIT)
     }
 
     /// Pure read-only candidate finder for expired archived sessions.

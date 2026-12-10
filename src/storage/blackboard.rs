@@ -198,13 +198,6 @@ mod tests {
             .put_blackboard_entry(session, op, "z", "first", 0)
             .unwrap();
         assert!(store.team(session).unwrap().is_none());
-        let lock = store.acquire_board_lock(session, "a", None, None).unwrap();
-        store
-            .put_board_entry(session, "a", 0, Some("legacy"), None, lock.lock_token, None)
-            .unwrap();
-        let legacy_team = json!(store.team(session).unwrap());
-        let legacy = json!(store.board(session).unwrap());
-        let history = json!(store.board_history(session, "a").unwrap());
         assert_eq!(store.blackboard(session).unwrap().entries.len(), 1);
         store
             .put_blackboard_entry(session, Uuid::new_v4(), "a", "independent", 0)
@@ -236,17 +229,7 @@ mod tests {
             json!(store.observe_blackboard(session).unwrap().entries),
             json!([{"key":"a","text":"independent","revision":1},{"key":"z","text":"second","revision":2}])
         );
-        assert_eq!(json!(store.team(session).unwrap()), legacy_team);
-        assert_eq!(json!(store.board(session).unwrap()), legacy);
-        assert_eq!(json!(store.board_history(session, "a").unwrap()), history);
-        assert_eq!(
-            json!(
-                store
-                    .release_board_lock(session, "a", lock.lock_token)
-                    .unwrap()
-            ),
-            json!(lock)
-        );
+        assert!(store.team(session).unwrap().is_none());
         assert!(matches!(
             store.append(EventDraft {
                 event_id: Uuid::new_v4(),

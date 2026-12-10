@@ -287,7 +287,6 @@ pub(crate) fn render_harness_view(
     prompts: crate::prompts::PromptSettings,
     effective_tools: &ToolSettings,
     warning: Option<&str>,
-    reminders_managed: bool,
     saved: bool,
 ) -> Value {
     let restart = !same_tools(effective_tools, live_tools);
@@ -344,9 +343,6 @@ pub(crate) fn render_harness_view(
         "read_only": read_only.to_value(),
         "warnings": warnings,
     });
-    if reminders_managed {
-        value["reminders_managed"] = json!(true);
-    }
     if saved {
         value["saved"] = json!(true);
     }
@@ -954,10 +950,6 @@ impl Core {
         prompts: crate::prompts::PromptSettings,
         saved: bool,
     ) -> Value {
-        let reminders_managed = self
-            .runtime
-            .get()
-            .is_some_and(|runtime| runtime.workbench_manages_reminders());
         render_harness_view(
             &state.base,
             &state.live_tools,
@@ -968,7 +960,6 @@ impl Core {
             prompts,
             &mutable.effective_tools,
             mutable.warning.as_deref(),
-            reminders_managed,
             saved,
         )
     }
@@ -1474,14 +1465,6 @@ impl Core {
             return Err(RpcError::invalid_params("worker workspace route changed"));
         }
         Ok(())
-    }
-
-    /// Install the host-owned settings source before a managed worker activates.
-    pub(crate) fn install_workbench_settings(
-        &self,
-        reader: crate::runtime::WorkbenchSettingsReader,
-    ) -> Result<(), RpcError> {
-        self.runtime()?.install_workbench_settings(reader)
     }
 
     fn runtime(&self) -> Result<&Arc<RuntimeService>, RpcError> {
@@ -2202,12 +2185,9 @@ impl Core {
                     "team.member.invoke",
                     "team.message.send",
                     "team.message.list",
-                    "team.task.save",
-                    "team.task.list",
                     "session.blackboard.list",
                     "session.plan.get",
                     "tasknode.list",
-                    "tasknode.reminder.configure",
                 ];
                 if operator {
                     capabilities.extend([
@@ -2256,7 +2236,6 @@ impl Core {
                         #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
                         capabilities.extend(crate::workspace_files::CAPABILITIES);
                     }
-                    capabilities.extend(crate::runtime::AUTOMATION_CAPABILITIES);
                     capabilities.push("session.thinking.set");
                     capabilities.push("session.settings.live");
                     capabilities.push("provider.models.discover");
@@ -3495,34 +3474,6 @@ impl Core {
                     .await?;
                 Ok(Value::Array(messages))
             }
-            "team.task.save" => {
-                let (session_id, task, expected_revision) = save_team_task_args(params)?;
-                let task = self
-                    .with_store(move |store| store.save_task(session_id, &task, expected_revision))
-                    .await?;
-                self.notify_team_session(session_id);
-                serde_json::to_value(task).map_err(|_| internal())
-            }
-            "team.task.list" => {
-                let args: SessionId = object(params)?;
-                let tasks = self
-                    .with_store(move |store| store.tasks(args.session_id))
-                    .await?;
-                serde_json::to_value(tasks).map_err(|_| internal())
-            }
-            "tasknode.reminder.configure" => {
-                let args: ConfigureReminder = object(params)?;
-                let plan = self
-                    .with_store(move |store| {
-                        store.configure_plan_reminder(
-                            args.session_id,
-                            args.interval_sec,
-                            args.expected_interval_sec,
-                        )
-                    })
-                    .await?;
-                serde_json::to_value(plan).map_err(|_| internal())
-            }
             "session.blackboard.list" => {
                 let args: SessionId = object(params)?;
                 let board = self
@@ -4049,52 +4000,6 @@ impl Core {
                     }
                 }
             }
-            "automation.list" => {
-                let args: SessionId = object(params)?;
-                self.runtime()?.automations(args.session_id).await
-            }
-            "automation.save" => {
-                let args: crate::storage::SaveAutomation = object(params)?;
-                self.runtime()?.save_automation(args).await
-            }
-            "automation.set_enabled" => {
-                let args: AutomationToggle = object(params)?;
-                self.runtime()?
-                    .control_automation(
-                        args.session_id,
-                        args.id,
-                        args.expected_revision,
-                        args.enabled,
-                        false,
-                    )
-                    .await
-            }
-            "automation.delete" => {
-                let args: AutomationDelete = object(params)?;
-                if !args.confirm {
-                    return Err(RpcError::invalid_params("confirm must be true"));
-                }
-                self.runtime()?
-                    .control_automation(
-                        args.session_id,
-                        args.id,
-                        args.expected_revision,
-                        false,
-                        true,
-                    )
-                    .await
-            }
-            "automation.runs" => {
-                let args: AutomationResults = object(params)?;
-                self.runtime()?
-                    .automation_results(
-                        args.session_id,
-                        args.id,
-                        args.offset.unwrap_or(0),
-                        args.limit.unwrap_or(20),
-                    )
-                    .await
-            }
             "session.create" => {
                 let args: CreateSession = object(params)?;
                 let store = self.storage.clone();
@@ -4357,31 +4262,6 @@ struct SkillRead {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct AutomationToggle {
-    session_id: Uuid,
-    id: Uuid,
-    expected_revision: u64,
-    enabled: bool,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AutomationDelete {
-    session_id: Uuid,
-    id: Uuid,
-    expected_revision: u64,
-    confirm: bool,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AutomationResults {
-    session_id: Uuid,
-    id: Uuid,
-    offset: Option<u64>,
-    limit: Option<u64>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct QuestionList {
     session_id: Uuid,
     limit: Option<usize>,
@@ -4402,13 +4282,6 @@ struct QuestionAnswer {
 struct QuestionCancel {
     session_id: Uuid,
     question_id: Uuid,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ConfigureReminder {
-    session_id: Uuid,
-    interval_sec: u64,
-    expected_interval_sec: u64,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -4737,33 +4610,6 @@ struct ListTeamMessages {
     #[serde(default)]
     limit: Option<usize>,
 }
-/// Accept either `{session_id, task:{...}, expected_revision?}` or a flat
-/// argument object. `expected_revision` at the RPC level is authoritative; a
-/// revision echoed inside the task is only a fallback.
-fn save_team_task_args(
-    mut params: Value,
-) -> Result<(Uuid, crate::team::TaskSave, Option<u64>), RpcError> {
-    let session_id = params
-        .get("session_id")
-        .and_then(Value::as_str)
-        .and_then(|value| Uuid::parse_str(value).ok())
-        .ok_or_else(|| RpcError::invalid_params("invalid method parameters"))?;
-    let expected_revision = params.get("expected_revision").and_then(Value::as_u64);
-    let task_value = if params.get("task").is_some() {
-        params.get("task").cloned().unwrap_or(Value::Null)
-    } else {
-        let object = params
-            .as_object_mut()
-            .ok_or_else(|| RpcError::invalid_params("invalid method parameters"))?;
-        object.remove("session_id");
-        object.remove("expected_revision");
-        Value::Object(object.clone())
-    };
-    let task: crate::team::TaskSave = serde_json::from_value(task_value)
-        .map_err(|_| RpcError::invalid_params("invalid method parameters"))?;
-    let expected_revision = expected_revision.or(task.revision);
-    Ok((session_id, task, expected_revision))
-}
 fn board_result_limit(request_id: Option<&Value>) -> Result<usize, RpcError> {
     // The saved payload must fit alongside the caller's original JSON-RPC ID.
     let id_bytes = serde_json::to_vec(request_id.unwrap_or(&Value::Null))
@@ -4811,9 +4657,6 @@ mod asset_request_tests;
 #[path = "../tests/unit/core/user_command.rs"]
 mod user_command_tests;
 
-#[cfg(test)]
-#[path = "../tests/unit/core/automations.rs"]
-mod automation_tests;
 #[cfg(test)]
 #[path = "../tests/unit/core/questions.rs"]
 mod question_tests;

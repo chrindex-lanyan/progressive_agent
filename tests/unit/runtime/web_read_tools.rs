@@ -70,7 +70,7 @@ async fn web_read_ask_preserves_exact_source_and_recovery_replays_without_networ
     let evaluations = approval::approval_evaluations(&history);
     assert_eq!(evaluations.len(), 1);
     assert_eq!(evaluations[0]["source"], "human");
-    assert_eq!(evaluations[0]["fallback_reason"], "ai_approval_disabled");
+    assert_eq!(evaluations[0]["fallback_reason"], "human_approval_required");
     assert_eq!(intent.payload["plan"]["risk"], "ask");
     assert_eq!(
         intent.payload["plan"]["arguments"],

@@ -7,8 +7,6 @@ use progressive_agent::storage::Storage;
 use progressive_agent::team::*;
 use progressive_agent::wire;
 use std::path::PathBuf;
-use std::thread::sleep;
-use std::time::Duration;
 use uuid::Uuid;
 #[path = "support/legacy_schema.rs"]
 mod legacy_schema;
@@ -44,28 +42,6 @@ fn session(storage: &mut Storage) -> Uuid {
         .id
 }
 
-fn task(id: Option<Uuid>, subject: &str) -> TaskSave {
-    TaskSave {
-        id,
-        subject: subject.into(),
-        description: String::new(),
-        status: None,
-        assignment_mode: None,
-        tools: None,
-        owner_member_id: None,
-        clear_owner: false,
-        preferred_member_id: None,
-        clear_preferred_member: false,
-        preferred_model: None,
-        clear_preferred_model: false,
-        blocked_by: Vec::new(),
-        clear_blocked_by: false,
-        write_scopes: Vec::new(),
-        priority: None,
-        revision: None,
-    }
-}
-
 #[test]
 fn team_task_blackboard_plan_and_messages_are_durable_and_guarded() {
     let fixture = Fixture::new();
@@ -92,219 +68,6 @@ fn team_task_blackboard_plan_and_messages_are_durable_and_guarded() {
     );
     let stopped = storage.stop_member(session, beta.id).unwrap();
     assert_eq!(stopped.status, "stopped");
-
-    // Task board: dependencies are a DAG, revisions are CAS, scopes are hints.
-    let mut one = task(None, "one");
-    one.owner_member_id = Some(alpha.id);
-    one.write_scopes = vec!["src/team.rs".into()];
-    one.priority = Some(5);
-    let one = storage.save_task(session, &one, None).unwrap();
-    assert_eq!(one.revision, 0);
-    let mut two = task(None, "two");
-    two.blocked_by = vec![one.id];
-    let two = storage.save_task(session, &two, None).unwrap();
-    let mut three = task(None, "three");
-    three.blocked_by = vec![two.id];
-    let three = storage.save_task(session, &three, None).unwrap();
-    assert_eq!(three.blocked_by, vec![two.id]);
-
-    let mut cycle = task(Some(one.id), "one");
-    cycle.blocked_by = vec![three.id];
-    assert_eq!(
-        storage
-            .save_task(session, &cycle, Some(one.revision))
-            .unwrap_err()
-            .code,
-        -32602
-    );
-    let mut update = task(Some(two.id), "two");
-    update.blocked_by = vec![one.id];
-    assert_eq!(
-        storage.save_task(session, &update, None).unwrap_err().code,
-        -32602
-    );
-    let stale = storage.save_task(session, &update, Some(999)).unwrap_err();
-    assert_eq!(stale.code, wire::CONFLICT);
-    assert_eq!(stale.data.unwrap()["current_revision"], 0);
-    update.status = Some("in_progress".into());
-    update.owner_member_id = Some(alpha.id);
-    assert!(
-        storage
-            .tasks(session)
-            .unwrap()
-            .iter()
-            .find(|task| task.id == one.id)
-            .unwrap()
-            .blocked_by
-            .is_empty(),
-        "a rejected cyclic update must not persist edges"
-    );
-    let updated = storage
-        .save_task(session, &update, Some(two.revision))
-        .unwrap();
-    assert_eq!(updated.revision, 1);
-    assert_eq!(updated.status, "in_progress");
-    assert_eq!(storage.tasks(session).unwrap().len(), 3);
-    let mut partial = task(Some(two.id), "two");
-    partial.status = Some("completed".into());
-    let partial = storage
-        .save_task(session, &partial, Some(updated.revision))
-        .unwrap();
-    assert_eq!(partial.status, "completed");
-    assert_eq!(partial.owner_member_id, Some(alpha.id));
-    assert_eq!(partial.blocked_by, vec![one.id]);
-    assert_eq!(partial.revision, 2);
-
-    // Blackboard: exclusive write lock, token check, CAS, history, expiry.
-    let lock = storage
-        .acquire_board_lock(session, "decision", Some(alpha.id), Some(60_000))
-        .unwrap();
-    assert_eq!(lock.mode, "write");
-    assert_eq!(
-        storage
-            .acquire_board_lock(session, "decision", Some(alpha.id), None)
-            .unwrap_err()
-            .code,
-        wire::CONFLICT
-    );
-    assert_eq!(
-        storage
-            .put_board_entry(
-                session,
-                "decision",
-                0,
-                Some("first"),
-                None,
-                Uuid::new_v4(),
-                Some(alpha.id)
-            )
-            .unwrap_err()
-            .code,
-        wire::CONFLICT
-    );
-    assert_eq!(
-        storage
-            .put_board_entry(
-                session,
-                "decision",
-                0,
-                Some("other owner"),
-                None,
-                lock.lock_token,
-                Some(beta.id)
-            )
-            .unwrap_err()
-            .code,
-        wire::CONFLICT
-    );
-    let first = storage
-        .put_board_entry(
-            session,
-            "decision",
-            0,
-            Some("first"),
-            None,
-            lock.lock_token,
-            Some(alpha.id),
-        )
-        .unwrap();
-    assert_eq!(first.revision, 1);
-    let stale_entry = storage
-        .put_board_entry(
-            session,
-            "decision",
-            0,
-            Some("stale"),
-            None,
-            lock.lock_token,
-            Some(alpha.id),
-        )
-        .unwrap_err();
-    assert_eq!(stale_entry.code, wire::CONFLICT);
-    assert_eq!(stale_entry.data.unwrap()["current_revision"], 1);
-    let second = storage
-        .put_board_entry(
-            session,
-            "decision",
-            1,
-            Some("second"),
-            None,
-            lock.lock_token,
-            Some(alpha.id),
-        )
-        .unwrap();
-    assert_eq!(second.revision, 2);
-    assert_eq!(storage.board_history(session, "decision").unwrap().len(), 2);
-    assert_eq!(
-        storage
-            .release_board_lock(session, "decision", Uuid::new_v4())
-            .unwrap_err()
-            .code,
-        wire::NOT_FOUND
-    );
-    storage
-        .release_board_lock(session, "decision", lock.lock_token)
-        .unwrap();
-
-    let short = storage
-        .acquire_board_lock(session, "short", None, Some(1))
-        .unwrap();
-    sleep(Duration::from_millis(20));
-    let relocked = storage
-        .acquire_board_lock(session, "short", None, Some(60_000))
-        .unwrap();
-    assert_eq!(
-        storage
-            .put_board_entry(
-                session,
-                "short",
-                0,
-                Some("late"),
-                None,
-                short.lock_token,
-                None
-            )
-            .unwrap_err()
-            .code,
-        wire::CONFLICT
-    );
-    storage
-        .release_board_lock(session, "short", relocked.lock_token)
-        .unwrap();
-
-    let rel = storage
-        .acquire_board_lock(session, "rel", None, None)
-        .unwrap();
-    storage
-        .put_board_entry(
-            session,
-            "rel",
-            0,
-            None,
-            Some("docs/design.md"),
-            rel.lock_token,
-            None,
-        )
-        .unwrap();
-    assert_eq!(
-        storage
-            .put_board_entry(
-                session,
-                "rel",
-                1,
-                None,
-                Some("/etc/passwd"),
-                rel.lock_token,
-                None
-            )
-            .unwrap_err()
-            .code,
-        -32602
-    );
-    storage
-        .release_board_lock(session, "rel", rel.lock_token)
-        .unwrap();
-    assert_eq!(storage.board(session).unwrap().entries.len(), 2);
 
     // Messages persist sender/recipient/content/time/status.
     storage
@@ -458,7 +221,6 @@ fn team_task_blackboard_plan_and_messages_are_durable_and_guarded() {
     let leader_id = team.leader_member_id;
     let task_count = storage.tasks(session).unwrap().len();
     let entry_count = storage.board(session).unwrap().entries.len();
-    let history = storage.board_history(session, "decision").unwrap().len();
     drop(storage);
     let storage = fixture.open();
     let restored_team = storage.team(session).unwrap().unwrap();
@@ -467,10 +229,6 @@ fn team_task_blackboard_plan_and_messages_are_durable_and_guarded() {
     assert_eq!(storage.members(session).unwrap().len(), 3);
     assert_eq!(storage.tasks(session).unwrap().len(), task_count);
     assert_eq!(storage.board(session).unwrap().entries.len(), entry_count);
-    assert_eq!(
-        storage.board_history(session, "decision").unwrap().len(),
-        history
-    );
     assert_eq!(storage.plan(session).unwrap().revision, 2);
     assert_eq!(storage.messages(session, None, 100).unwrap().len(), 2);
 }
@@ -585,11 +343,7 @@ fn v4_database_migrates_to_v10_and_keeps_sessions() {
     let member = storage
         .create_member(session, "after-migration", None, "")
         .unwrap();
-    let task = storage
-        .save_task(session, &task(None, "after-migration"), None)
-        .unwrap();
     assert_eq!(member.status, "active");
-    assert_eq!(task.status, "pending");
 }
 
 #[test]
@@ -626,7 +380,7 @@ fn team_mode_is_session_local_durable_and_does_not_change_legacy_members() {
     assert!(storage.team(root).unwrap().is_none());
     assert_eq!(
         storage
-            .create_member_from_main(root, "blocked", "")
+            .spawn_member_from_main(root, "blocked", None, None, "", "task", 8, Uuid::new_v4())
             .unwrap_err()
             .code,
         wire::CONFLICT
@@ -639,8 +393,9 @@ fn team_mode_is_session_local_durable_and_does_not_change_legacy_members() {
     let mut storage = fixture.open();
     assert!(storage.team_view(root).unwrap().enabled);
     let created = storage
-        .create_member_from_main(root, "reviewer", "")
-        .unwrap();
+        .spawn_member_from_main(root, "reviewer", None, None, "", "task", 8, Uuid::new_v4())
+        .unwrap()
+        .0;
     assert!(!storage.set_team_mode(root, false).unwrap());
     let view = storage.team_view(root).unwrap();
     assert!(!view.enabled);
@@ -649,7 +404,7 @@ fn team_mode_is_session_local_durable_and_does_not_change_legacy_members() {
     assert!(storage.team(other).unwrap().is_none());
     assert_eq!(
         storage
-            .create_member_from_main(root, "revoked", "")
+            .spawn_member_from_main(root, "revoked", None, None, "", "task", 8, Uuid::new_v4())
             .unwrap_err()
             .code,
         wire::CONFLICT

@@ -518,7 +518,6 @@ async fn active_and_waiting_owners_reject_management_before_any_control_or_lifec
                     }),
                     question_waiting: None,
                     automatic_wake: false,
-                    wake: None,
                     attempted_inputs: HashSet::new(),
                 });
             }

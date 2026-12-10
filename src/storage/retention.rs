@@ -346,6 +346,7 @@ fn open_offline_inner(data: &Path, require_settled: bool) -> Result<Storage> {
         asset_pages: Default::default(),
         boundaries: HashMap::new(),
         recent: Default::default(),
+        #[cfg(test)]
         archive_sweep: None,
         journal_cache: Vec::new(),
         journal_cache_max_bytes: 0,

@@ -28,7 +28,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use settings::Settings;
 #[cfg(target_os = "linux")]
-pub(crate) use settings::worker_settings_reader;
 use tokio::{
     io::{AsyncWriteExt, BufReader},
     net::UnixStream,
@@ -95,7 +94,6 @@ pub struct Options {
     /// Startup baseline used only when the workbench has no global settings file.
     pub team_enabled_by_default: bool,
     /// Display defaults until the operator publishes a host override.
-    pub startup_reminders: crate::runtime::ReminderSettings,
     /// Core-owned host settings directory (config.data_dir in implicit mode,
     /// or workspaces.data_dir when omitted / explicit `[workspaces]` mode).
     pub provider_data: Option<PathBuf>,
@@ -660,7 +658,6 @@ impl Host {
             mutable.effective.prompts.clone(),
             &mutable.effective.tools,
             mutable.warning.as_deref(),
-            true,
             saved,
         )
     }
@@ -1467,7 +1464,6 @@ pub async fn run(
     let settings = Arc::new(Settings::open(
         registry.clone(),
         options.team_enabled_by_default,
-        options.startup_reminders,
     ));
     let (listener, socket) = socket::bind(&registry).await?;
     let host = Arc::new(Host {

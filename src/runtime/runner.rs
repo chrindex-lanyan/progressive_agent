@@ -1,5 +1,4 @@
 //! One admitted run owns the model/tool loop; journal facts never grant execution.
-use super::tasknode::WakeInjection;
 use super::*;
 
 impl RuntimeService {
@@ -54,7 +53,6 @@ impl RuntimeService {
                 waiting: None,
                 question_waiting: None,
                 automatic_wake: false,
-                wake: None,
                 attempted_inputs: HashSet::new(),
             });
         }
@@ -107,37 +105,6 @@ impl RuntimeService {
         Ok(())
     }
 
-    pub(super) async fn freeze_main_boundary_context(
-        &self,
-        session: Uuid,
-        run: Uuid,
-        step: &mut Step,
-        _at: String,
-    ) -> Result<(), RpcError> {
-        let sampled_at = step.clock["utc"]
-            .as_str()
-            .ok_or_else(|| problem("missing step clock timestamp"))?
-            .to_owned();
-        let sampled = sampled_at.clone();
-        let settings = step.settings.clone();
-        let clock_due = self
-            .db(move |s| s.main_boundary_clock_due(session, &sampled, &settings))
-            .await?;
-        if clock_due {
-            // Stage at this exact history position for budgeting and replay.
-            // Only the bound successful main response makes it future history.
-            self.wait_control(session, run, step.id).await?;
-            self.append(
-                session,
-                crate::context::CLOCK_NOTICE_EVENT,
-                json!({"run_id":run,"step_id":step.id,"injected_at":sampled_at,
-                    "requires_binding":true,"message":crate::context::clock_notice_message(&sampled_at)?}),
-            )
-            .await?;
-        }
-        Ok(())
-    }
-
     pub(super) async fn wait_control(
         &self,
         session: Uuid,
@@ -184,15 +151,6 @@ impl RuntimeService {
             .filter(|o| o.run == run)
             .ok_or_else(|| problem("owner ended"))?;
         Ok(Duration::from_secs(o.settings.max_turn_seconds).saturating_sub(o.elapsed()))
-    }
-
-    pub(super) async fn run_completed(&self, session: Uuid, run: Uuid) -> Result<bool, RpcError> {
-        self.db(move |store| {
-            Ok(store
-                .run_in_session(session, run)?
-                .is_some_and(|record| record.status == "completed"))
-        })
-        .await
     }
 
     pub(super) async fn save_run(
@@ -284,16 +242,6 @@ impl RuntimeService {
                 ("completed", None)
             }
         };
-        // Failure/stop must not leave a claimed, undelivered wake behind. A
-        // committed auxiliary snapshot is authoritative and is finalized;
-        // otherwise cancel with the observed outcome reason.
-        if let Err(error) = self
-            .settle_undelivered_wake(session, run, reason.unwrap_or("not_delivered"))
-            .await
-        {
-            let _ = error;
-            self.poison();
-        }
         let requests = self
             .db(move |s| {
                 Ok(s.run_in_session(session, run)?
@@ -344,32 +292,6 @@ impl RuntimeService {
         {
             super::title_tools::finish_local(&self, session, run).await;
         }
-        if self
-            .finish_automation(session, run, status, reason)
-            .await
-            .is_err()
-        {
-            self.poison();
-        }
-        // Snapshot the owner counters before release, then release ownership
-        // before making the single scheduling decision below.
-        let wake = if exists && reconciliation_ok {
-            match natural_outcome {
-                Some(TurnOutcome::NaturalCompleted) => self
-                    .schedule_natural_wake(
-                        session,
-                        run,
-                        TurnOutcome::NaturalCompleted,
-                        status,
-                        true,
-                    )
-                    .await
-                    .unwrap_or(None),
-                _ => None,
-            }
-        } else {
-            None
-        };
         let attempted_inputs = {
             let c = self.lock();
             c.sessions
@@ -417,13 +339,9 @@ impl RuntimeService {
                 || (reason != Some(skills::SELECTION_CHANGED) && requests.unwrap_or(0) > 0)
                 || new_pending_input);
         if kick_pending {
-            let cancelled = self
-                .cancel_unsettled_wakes(session, "pending_user_input")
-                .await;
             // A human message can queue while the failed owner is unwinding;
             // it earns the same single recovery attempt as an idle submit.
-            if cancelled.is_ok()
-                && finish_committed
+            if finish_committed
                 && reason.is_some_and(super::controls::context_gate_reason)
                 && let Some(id) = pending_inputs.iter().find_map(|(id, origin)| {
                     (origin.is_user() && !attempted_inputs.contains(id)).then_some(*id)
@@ -432,8 +350,6 @@ impl RuntimeService {
                 let _ = self.wake_context_blocked_by_input(session, id).await;
             }
             self.kick(session);
-        } else if pending_inputs.is_empty() && wake.is_some() {
-            let _ = self.start_pending_wake(session).await;
         }
     }
 
@@ -447,7 +363,6 @@ impl RuntimeService {
         // both scopes together and applies to the next step, never mixing this
         // step's old runtime with new prompts.
         let configuration = self.live_configuration();
-        let host_settings = self.sample_workbench_settings().await;
         let (settings, limit_reason) = {
             let c = self.lock();
             let s = c
@@ -478,7 +393,7 @@ impl RuntimeService {
             } else {
                 None
             };
-            (settings.with_reminders(host_settings.reminders), reason)
+            (settings, reason)
         };
         if let Some(reason) = limit_reason {
             self.flag(session, ControlFlag::BudgetExhausted).await?;
@@ -535,16 +450,8 @@ impl RuntimeService {
                 "first_step"
             })
         };
-        let help_reminder = (model.capabilities.tools
-            && crate::failure_reminder::eligible(
-                s.failures,
-                s.help_reminded_failures,
-                settings.tool_failure_help_threshold,
-            ))
-        .then_some((s.failures, settings.tool_failure_help_threshold));
         let step = Step {
-            help_reminder,
-            ai_approval: host_settings.ai_approval,
+            help_reminder: None,
             approval_only: false,
             document_sources: false,
             instructions,
@@ -570,9 +477,6 @@ impl RuntimeService {
         run: Uuid,
     ) -> Result<TurnOutcome, RpcError> {
         let pending = self.db(move |s| s.pending_inputs(session)).await?;
-        let automation_inputs = pending.iter().map(|i| i.id).collect::<Vec<_>>();
-        self.db(move |s| s.automation_start_inputs(session, &automation_inputs, run))
-            .await?;
         {
             let mut c = self.lock();
             if let Some(owner) = c
@@ -586,14 +490,14 @@ impl RuntimeService {
                     .extend(pending.iter().map(|input| input.id));
             }
         }
-        let (continuation, wake) = {
+        let continuation = {
             let mut c = self.lock();
             let s = c.sessions.get_mut(&session).unwrap();
             let v = s.continue_requested;
             s.continue_requested = false;
-            (v, s.owner.as_ref().and_then(|owner| owner.wake))
+            v
         };
-        if pending.is_empty() && !continuation && wake.is_none() {
+        if pending.is_empty() && !continuation {
             return Ok(TurnOutcome::NoWork);
         }
         // Metadata migration must precede SQL active-run admission. The first
@@ -626,9 +530,6 @@ impl RuntimeService {
                 })
                 .await?;
             step.document_sources = document_sources;
-            let automation_inputs = inputs.iter().map(|i| i.id).collect::<Vec<_>>();
-            self.db(move |s| s.automation_start_inputs(session, &automation_inputs, run))
-                .await?;
             {
                 let mut c = self.lock();
                 if let Some(owner) = c
@@ -875,137 +776,10 @@ impl RuntimeService {
             {
                 return Err(error);
             }
-            // A pending self-stop wake is injected before prepare/snapshot so it
-            // is part of the authoritative request. It is never an input_id.
-            let injection = self.inject_pending_wake(session, run, &step).await?;
-            if matches!(injection, WakeInjection::Cancelled) {
-                // A user submit can cancel the wake after the final pending
-                // input fence and before this runner attaches. The already
-                // appended user input must still execute as an ordinary turn;
-                // controls remain fail-closed in current/model. Only an empty
-                // cancelled continuation is NoWork.
-                if input_ids.is_empty() {
-                    return Ok(TurnOutcome::NoWork);
-                }
-            }
-            #[cfg(test)]
-            if matches!(injection, WakeInjection::Ready(_)) {
-                let gate = self
-                    .post_injection_gate
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .clone();
-                if let Some(gate) = gate {
-                    gate.entered.notify_one();
-                    gate.release.notified().await;
-                    if gate.fail {
-                        return Err(problem("injected continuation failure"));
-                    }
-                }
-            }
-            #[cfg(test)]
-            let continuation = matches!(&injection, WakeInjection::Ready(_));
-            let mut occurrence = if matches!(&injection, WakeInjection::Ready(_)) {
-                None
-            } else {
-                self.inject_due_occurrence(session, run, &step).await?
-            };
-            if let Some(candidate) = occurrence.take() {
-                let allowed = {
-                    let c = self.lock();
-                    c.sessions.get(&session).is_some_and(|s| {
-                        !s.controls.user_stopped
-                            && !s.control_pending
-                            && s.management.is_none()
-                            && !s.controls.budget_exhausted
-                            && !s.controls.needs_review
-                    })
-                };
-                if allowed {
-                    occurrence = Some(candidate);
-                } else {
-                    let id = candidate.occurrence_id.clone();
-                    self.db(move |s| s.release_occurrence(session, &id)).await?;
-                }
-            }
-            #[cfg(test)]
-            if occurrence.is_some() {
-                let gate = self
-                    .occurrence_gate
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .clone();
-                if let Some(gate) = gate {
-                    gate.entered.notify_one();
-                    gate.release.notified().await;
-                }
-            }
-            if let Some(candidate) = occurrence.take() {
-                let allowed = {
-                    let c = self.lock();
-                    c.sessions.get(&session).is_some_and(|s| {
-                        !s.controls.user_stopped
-                            && !s.control_pending
-                            && s.management.is_none()
-                            && !s.controls.budget_exhausted
-                            && !s.controls.needs_review
-                    })
-                };
-                if allowed {
-                    occurrence = Some(candidate);
-                } else {
-                    let id = candidate.occurrence_id.clone();
-                    self.db(move |s| s.release_occurrence(session, &id)).await?;
-                }
-            }
-            let (auxiliary, reminder) = if let WakeInjection::Ready(reminder) = &injection {
-                (
-                    Some(vec![reminder.message.clone()]),
-                    Some(reminder.metadata.clone()),
-                )
-            } else if let Some(occurrence) = &occurrence {
-                (
-                    Some(vec![occurrence.message.clone()]),
-                    Some(occurrence.metadata.clone()),
-                )
-            } else {
-                (None, None)
-            };
-            self.freeze_main_boundary_context(session, run, &mut step, now())
-                .await?;
+            let (auxiliary, reminder) = (None, None);
             let mut snapshot = self
                 .snapshot_main(session, run, &mut step, input_ids, auxiliary, reminder)
                 .await?;
-            #[cfg(test)]
-            if continuation {
-                let gate = self
-                    .pre_delivery_gate
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .clone();
-                if let Some(gate) = gate {
-                    gate.entered.notify_one();
-                    gate.release.notified().await;
-                }
-            }
-            self.deliver_pending_wake(session, snapshot.0, injection)
-                .await?;
-            if let Some(occurrence) = &occurrence {
-                self.deliver_occurrence(session, &occurrence.occurrence_id, snapshot.0)
-                    .await?;
-            }
-            #[cfg(test)]
-            if continuation {
-                let gate = self
-                    .post_snapshot_gate
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .clone();
-                if let Some(gate) = gate {
-                    gate.entered.notify_one();
-                    gate.release.notified().await;
-                }
-            }
             #[cfg(test)]
             {
                 let gate = self

@@ -89,7 +89,6 @@ async fn owned_step(runtime: &Arc<RuntimeService>, session: Uuid) -> (Uuid, Step
         waiting: None,
         question_waiting: None,
         automatic_wake: false,
-        wake: None,
         attempted_inputs: HashSet::new(),
     });
     let step = runtime.begin_step(session, run).await.unwrap();
@@ -710,190 +709,6 @@ async fn every_override_keeps_raw_bytes_and_independent_first_request_guidance()
         assert_eq!(runtime.replay(session).await.unwrap()["replayable"], true);
         release(&runtime, session);
     }
-}
-
-async fn commit_clock_test_response(
-    runtime: &RuntimeService,
-    session: Uuid,
-    run: Uuid,
-    step: &Step,
-    snapshot: Uuid,
-) {
-    let mut payload = json!({"run_id":run,"step_id":step.id,"purpose":"main",
-        "snapshot_event_id":snapshot,"call_slots":[],"metadata":{},"finish_reason":"stop"});
-    runtime
-        .attach_message(&mut payload, json!({"role":"assistant","content":"done"}))
-        .await
-        .unwrap();
-    runtime
-        .append(session, "model.response", payload)
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn undelivered_periodic_notices_do_not_reset_cadence_after_reopening_storage() {
-    let (temp, runtime, session) = fixture(PromptSettings::default()).await;
-    let (run, mut baseline) = owned_step(&runtime, session).await;
-    baseline.clock["utc"] = json!("2030-01-01T00:00:00Z");
-    let (first, _) = runtime
-        .snapshot(session, run, &baseline, "main", Vec::new(), None)
-        .await
-        .unwrap();
-    commit_clock_test_response(&runtime, session, run, &baseline, first).await;
-
-    let mut failed = runtime.begin_step(session, run).await.unwrap();
-    failed.clock["utc"] = json!("2030-01-01T00:10:00Z");
-    failed.settings.clock_notice_interval_minutes = 10;
-    failed.settings.progress_reminder_minutes = 10;
-    runtime
-        .freeze_main_boundary_context(session, run, &mut failed, now())
-        .await
-        .unwrap();
-    let failed_snapshot = runtime
-        .snapshot(session, run, &failed, "main", Vec::new(), None)
-        .await
-        .unwrap();
-    failed.settings.max_requests = 1;
-    runtime
-        .lock()
-        .sessions
-        .get_mut(&session)
-        .unwrap()
-        .owner
-        .as_mut()
-        .unwrap()
-        .requests = 1;
-    let refusal = runtime
-        .model(session, run, &failed, &failed_snapshot)
-        .await
-        .err()
-        .expect("request budget rejects before sending");
-    assert_eq!(refusal.data.unwrap()["reason"], "turn_request_limit");
-    assert_eq!(runtime.replay(session).await.unwrap()["replayable"], true);
-
-    // The test owns the boundary rather than running the real turn loop: clear
-    // the independent budget latch before testing a newly admitted owner.
-    release(&runtime, session);
-    let tools = runtime.tools.clone();
-    let registry = runtime.registry.read().unwrap().clone();
-    drop(runtime);
-    let data = temp.path().join("data");
-    let workspace = temp.path().join("workspace");
-    let store = tokio::task::spawn_blocking(move || Storage::open(&data, &workspace).unwrap())
-        .await
-        .unwrap();
-    let (events, _) = broadcast::channel(64);
-    let runtime = RuntimeService::new_configured(
-        Arc::new(Mutex::new(store)),
-        tools,
-        registry,
-        PromptSettings::default(),
-        RuntimeSettings::default(),
-        events,
-    );
-    runtime.recover().await.unwrap();
-    runtime.hydrate(session).await.unwrap();
-    runtime
-        .lock()
-        .sessions
-        .get_mut(&session)
-        .unwrap()
-        .controls
-        .budget_exhausted = false;
-    let (run, mut successful) = owned_step(&runtime, session).await;
-    successful.clock["utc"] = json!("2030-01-01T00:11:00Z");
-    successful.settings.clock_notice_interval_minutes = 10;
-    successful.settings.progress_reminder_minutes = 10;
-    runtime
-        .freeze_main_boundary_context(session, run, &mut successful, now())
-        .await
-        .unwrap();
-    let (snapshot, body) = runtime
-        .snapshot(session, run, &successful, "main", Vec::new(), None)
-        .await
-        .unwrap();
-    commit_clock_test_response(&runtime, session, run, &successful, snapshot).await;
-    let accepted = crate::context::clock_notice_message("2030-01-01T00:11:00Z").unwrap();
-    let rejected = crate::context::clock_notice_message("2030-01-01T00:10:00Z").unwrap();
-    let messages = body["messages"].as_array().unwrap();
-    assert_eq!(messages.last(), Some(&accepted));
-    assert!(!messages.contains(&rejected));
-    assert_eq!(runtime.replay(session).await.unwrap()["replayable"], true);
-
-    runtime
-        .db(move |store| {
-            let history = all_events(store, session)?;
-            let mut replay = history
-                .iter()
-                .find(|event| event.event_id == snapshot)
-                .unwrap()
-                .clone();
-            for (field, value) in [
-                ("run_id", json!(Uuid::new_v4())),
-                ("step_id", json!(Uuid::new_v4())),
-                ("step_clock", json!({"utc":"2030-01-01T00:12:00Z"})),
-            ] {
-                let original = std::mem::replace(&mut replay.payload[field], value);
-                assert!(
-                    project_snapshot(&|asset| store.read_asset(asset), &replay, &history).is_err(),
-                    "{field}"
-                );
-                replay.payload[field] = original;
-            }
-            // Before the marker existed, a later successful request could already
-            // have sent the abandoned notice. Once adopted, keep that prefix too.
-            let mut legacy = history;
-            let orphan = legacy
-                .iter_mut()
-                .find(|event| {
-                    event.kind == crate::context::CLOCK_NOTICE_EVENT
-                        && event.payload["injected_at"] == "2030-01-01T00:10:00Z"
-                })
-                .unwrap();
-            orphan
-                .payload
-                .as_object_mut()
-                .unwrap()
-                .remove("requires_binding");
-            let orphan_id = orphan.event_id;
-            assert!(
-                !crate::projection::delivered_periodic_notices(&legacy).contains_key(&orphan_id)
-            );
-            let accepted_snapshot = legacy
-                .iter_mut()
-                .find(|event| event.event_id == snapshot)
-                .unwrap();
-            let ids = accepted_snapshot.payload["context_event_ids"]
-                .as_array_mut()
-                .unwrap();
-            let accepted_id = ids
-                .last()
-                .unwrap()
-                .as_str()
-                .unwrap()
-                .parse::<Uuid>()
-                .unwrap();
-            ids.insert(0, json!(orphan_id));
-            let bound = crate::projection::delivered_periodic_notices(&legacy);
-            assert!(bound.contains_key(&orphan_id) && bound.contains_key(&accepted_id));
-            let clock_due = store.main_boundary_clock_due(
-                session,
-                "2030-01-01T00:20:59Z",
-                &RuntimeSettings {
-                    clock_notice_interval_minutes: 10,
-                    ..Default::default()
-                },
-            )?;
-            assert!(
-                !clock_due,
-                "the successful notice advances the durable baseline"
-            );
-            Ok(())
-        })
-        .await
-        .unwrap();
-    release(&runtime, session);
 }
 
 #[tokio::test]
@@ -1899,7 +1714,6 @@ anthropic_thinking = {{ type = "adaptive" }}
             waiting: None,
             question_waiting: None,
             automatic_wake: false,
-            wake: None,
             attempted_inputs: HashSet::new(),
         });
 
@@ -2062,7 +1876,6 @@ responses_configuration_updates = true
             waiting: None,
             question_waiting: None,
             automatic_wake: false,
-            wake: None,
             attempted_inputs: HashSet::new(),
         });
 

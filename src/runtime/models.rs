@@ -64,7 +64,6 @@ impl RuntimeService {
             provider_settings,
             catalog_write: tokio::sync::Mutex::new(()),
             configuration: RwLock::new(Arc::new(LiveConfiguration { settings, prompts })),
-            workbench_settings: OnceLock::new(),
             events,
             // Retained only for old constructors/tests; never used for dispatch.
             #[cfg(test)]
@@ -93,20 +92,6 @@ impl RuntimeService {
             pending_input_fence_gate: Mutex::new(None),
             #[cfg(test)]
             snapshot_gate: Mutex::new(None),
-            #[cfg(test)]
-            wake_admission_gate: Mutex::new(None),
-            #[cfg(test)]
-            post_injection_gate: Mutex::new(None),
-            #[cfg(test)]
-            post_snapshot_gate: Mutex::new(None),
-            #[cfg(test)]
-            wake_final_gate: Mutex::new(None),
-            #[cfg(test)]
-            pre_delivery_gate: Mutex::new(None),
-            #[cfg(test)]
-            wake_spawn_gate: Mutex::new(None),
-            #[cfg(test)]
-            occurrence_gate: Mutex::new(None),
             #[cfg(all(test, target_os = "linux"))]
             notify_race_gates: Mutex::new(HashMap::new()),
             #[cfg(any(test, debug_assertions))]

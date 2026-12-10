@@ -306,27 +306,19 @@ fn compose_keeps_raw_prompt_and_visible_names_without_repeating_tool_description
 fn workflow_guidance_gates_on_current_tool_descriptions() {
     let legacy_tools = vec![
         json!({"type":"function","function":{"name":"task_plan_set","description":"Replace plan.","parameters":{"type":"object","properties":{}}}}),
-        json!({"type":"function","function":{"name":"progress_update","description":"Save checkpoint.","parameters":{"type":"object","properties":{}}}}),
         json!({"type":"function","function":{"name":"blackboard_put","description":"Save note.","parameters":{"type":"object","properties":{}}}}),
-        json!({"type":"function","function":{"name":"team_member_create","description":"Register member.","parameters":{"type":"object","properties":{}}}}),
     ];
     let legacy = compose_system("fixture", &json!({}), &legacy_tools);
     assert!(!legacy.contains("maintain the plan with task_plan_get/task_plan_set"));
-    assert!(!legacy.contains("save a checkpoint via progress_get/progress_update"));
     assert!(!legacy.contains("record verified paths, constraints, and decisions"));
-    assert!(!legacy.contains("delegate a standalone text-only sub-question"));
 
     let current_tools = vec![
         json!({"type":"function","function":{"name":"task_plan_set","description":"Use proactively for multi-step (3+) work.","parameters":{"type":"object","properties":{}}}}),
-        json!({"type":"function","function":{"name":"progress_update","description":"Record at key milestones.","parameters":{"type":"object","properties":{}}}}),
         json!({"type":"function","function":{"name":"blackboard_put","description":"Persist findings so they survive context compaction.","parameters":{"type":"object","properties":{}}}}),
-        json!({"type":"function","function":{"name":"team_member_create","description":"Delegate a standalone sub-question.","parameters":{"type":"object","properties":{}}}}),
     ];
     let current = compose_system("fixture", &json!({}), &current_tools);
     assert!(current.contains("maintain the plan with task_plan_get/task_plan_set"));
-    assert!(!current.contains("save a checkpoint via progress_get/progress_update"));
     assert!(current.contains("record verified paths, constraints, and decisions"));
-    assert!(current.contains("delegate a standalone text-only sub-question"));
 
     let team_parallel_tools = vec![
         json!({"type":"function","function":{"name":"team_spawn","description":"Spawn a named read-only child agent.","parameters":{"type":"object","properties":{}}}}),

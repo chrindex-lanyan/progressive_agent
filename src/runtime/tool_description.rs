@@ -188,12 +188,7 @@ pub(super) fn apply_schema(definition: &mut Value, version: Version) {
                 .unwrap_or("")
                 .to_owned();
             let optional = optional_title_tool(&name);
-            // Root commands clone the native command schema, but are not on
-            // the V2 override allowlist. Do not leave their old required title.
-            if optional
-                || core_tool_name(&name) == "root.command.execute"
-                || has_current_schema(definition)
-            {
+            if optional || has_current_schema(definition) {
                 let parameters = &mut definition["function"]["parameters"];
                 if let Some(properties) = parameters["properties"].as_object_mut() {
                     properties.remove(FIELD);
@@ -378,7 +373,7 @@ mod tests {
             v2["function"]["parameters"]["properties"]["scripts"],
             original["function"]["parameters"]["properties"]["scripts"]
         );
-        for name in ["file_read", "root_command_execute"] {
+        for name in ["file_read", "file_write"] {
             let mut definition = v1.clone();
             definition["function"]["name"] = json!(name);
             apply_schema(&mut definition, Version::OptionalV2);

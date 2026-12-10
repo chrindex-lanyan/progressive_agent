@@ -2521,9 +2521,6 @@ mod settings_tests;
 // messages and actual wire schemas are persisted unchanged for replay.
 fn wire_tool_name(name: &str) -> &str {
     match name {
-        "document.capabilities" => "document_capabilities",
-        "document.inspect" => "document_inspect",
-        "document.write" => "document_write",
         "file.read" => "file_read",
         "file.write" => "file_write",
         "file.list" => "file_list",
@@ -2534,67 +2531,15 @@ fn wire_tool_name(name: &str) -> &str {
         "job.start" => "job_start",
         "job.read" => "job_read",
         "task.plan.get" => "task_plan_get",
-        "root.sources" => "root_sources",
-        "root.file.read" => "root_file_read",
-        "root.document.inspect" => "root_document_inspect",
-        "root.image.read" => "root_image_read",
-        "ssh.sources" => "ssh_sources",
-        "ssh.read" => "ssh_read",
-        "ssh.list" => "ssh_list",
-        "ssh.exec" => "ssh_exec",
-        "ssh.write" => "ssh_write",
-        "root.file.list" => "root_file_list",
-        "root.file.glob" => "root_file_glob",
-        "root.file.write" => "root_file_write",
-        "root.file.edit" => "root_file_edit",
-        "root.command.execute" => "root_command_execute",
-        "root.file.search" => "root_file_search",
-        "history.sources" => "history_sources",
-        "history.search" => "history_search",
-        "history.event.get" => "history_event_get",
-        "history.shared_text.sources" => "history_shared_text_sources",
-        "history.shared_text.get" => "history_shared_text_get",
-        "history.shared_context.open" => "history_shared_context_open",
-        "history.shared_context.get" => "history_shared_context_get",
-        "history.artifact.sources" => "history_artifact_sources",
-        "history.artifact.list" => "history_artifact_list",
-        "history.artifact.get" => "history_artifact_get",
+        "task.plan.set" => "task_plan_set",
         "context.search" => "context_search",
         "context.event.get" => "context_event_get",
-        "progress.get" => "progress_get",
-        "goal.get" => "goal_get",
-        // Retired historical tools kept for durable_slots journal replay compatibility.
-        "subagent.run" => "subagent_run",
-        "kb.search" => "kb_search",
-        "kb.item.get" => "kb_item_get",
-        "kb.proposal.create" => "kb_proposal_create",
-        "kb.category.list" => "kb_category_list",
-        "kb.proposal.create_new" => "kb_proposal_create_new",
-        "kb.item.delete" => "kb_item_delete",
-        "kb.global.search" => "kb_global_search",
-        "kb.global.item.get" => "kb_global_item_get",
-        "kb.global.category.list" => "kb_global_category_list",
-        "kb.global.proposal.create" => "kb_global_proposal_create",
-        "kb.global.proposal.create_new" => "kb_global_proposal_create_new",
-        "kb.global.item.delete" => "kb_global_item_delete",
         blackboard_tools::GET => "blackboard_get",
         blackboard_tools::PUT => "blackboard_put",
         "team.spawn" => "team_spawn",
         "team.archive" => "team_archive",
         "team.message" => "team_message",
         "team.wait" => "team_wait",
-        "team.member.create" => "team_member_create",
-        "team.member.archive" => "team_member_archive",
-        "team.member.list" => "team_member_list",
-        "team.task.create" => "team_task_create",
-        "team.task.list" => "team_task_list",
-        "team.task.cancel" => "team_task_cancel",
-        "team.message.send" => "team_message_send",
-        "team.member.wait" => "team_member_wait",
-        "goal.create" => "goal_create",
-        "goal.update" => "goal_update",
-        "progress.update" => "progress_update",
-        "task.plan.set" => "task_plan_set",
         "skill.read" => "skill_read",
         "web.search" => "web_search",
         "web.read" => "web_read",
@@ -2604,9 +2549,6 @@ fn wire_tool_name(name: &str) -> &str {
 }
 pub(crate) fn core_tool_name(name: &str) -> &str {
     match name {
-        "document_capabilities" => "document.capabilities",
-        "document_inspect" => "document.inspect",
-        "document_write" => "document.write",
         "file_read" => "file.read",
         "file_write" => "file.write",
         "file_list" => "file.list",
@@ -2617,67 +2559,15 @@ pub(crate) fn core_tool_name(name: &str) -> &str {
         "job_start" => "job.start",
         "job_read" => "job.read",
         "task_plan_get" => "task.plan.get",
-        "root_sources" => "root.sources",
-        "root_file_read" => "root.file.read",
-        "root_document_inspect" => "root.document.inspect",
-        "root_image_read" => "root.image.read",
-        "ssh_sources" => "ssh.sources",
-        "ssh_read" => "ssh.read",
-        "ssh_list" => "ssh.list",
-        "ssh_exec" => "ssh.exec",
-        "ssh_write" => "ssh.write",
-        "root_file_list" => "root.file.list",
-        "root_file_glob" => "root.file.glob",
-        "root_file_write" => "root.file.write",
-        "root_file_edit" => "root.file.edit",
-        "root_command_execute" => "root.command.execute",
-        "root_file_search" => "root.file.search",
-        "history_sources" => "history.sources",
-        "history_search" => "history.search",
-        "history_event_get" => "history.event.get",
-        "history_shared_text_sources" => "history.shared_text.sources",
-        "history_shared_text_get" => "history.shared_text.get",
-        "history_shared_context_open" => "history.shared_context.open",
-        "history_shared_context_get" => "history.shared_context.get",
-        "history_artifact_sources" => "history.artifact.sources",
-        "history_artifact_list" => "history.artifact.list",
-        "history_artifact_get" => "history.artifact.get",
+        "task_plan_set" => "task.plan.set",
         "context_search" => "context.search",
         "context_event_get" => "context.event.get",
-        "progress_get" => "progress.get",
-        "goal_get" => "goal.get",
-        // Retired historical tools kept for durable_slots journal replay compatibility.
-        "subagent_run" => "subagent.run",
-        "kb_search" => "kb.search",
-        "kb_item_get" => "kb.item.get",
-        "kb_proposal_create" => "kb.proposal.create",
-        "kb_category_list" => "kb.category.list",
-        "kb_proposal_create_new" => "kb.proposal.create_new",
-        "kb_item_delete" => "kb.item.delete",
-        "kb_global_search" => "kb.global.search",
-        "kb_global_item_get" => "kb.global.item.get",
-        "kb_global_category_list" => "kb.global.category.list",
-        "kb_global_proposal_create" => "kb.global.proposal.create",
-        "kb_global_proposal_create_new" => "kb.global.proposal.create_new",
-        "kb_global_item_delete" => "kb.global.item.delete",
         "blackboard_get" => blackboard_tools::GET,
         "blackboard_put" => blackboard_tools::PUT,
         "team_spawn" => "team.spawn",
         "team_archive" => "team.archive",
         "team_message" => "team.message",
         "team_wait" => "team.wait",
-        "team_member_create" => "team.member.create",
-        "team_member_archive" => "team.member.archive",
-        "team_member_list" => "team.member.list",
-        "team_task_create" => "team.task.create",
-        "team_task_list" => "team.task.list",
-        "team_task_cancel" => "team.task.cancel",
-        "team_message_send" => "team.message.send",
-        "team_member_wait" => "team.member.wait",
-        "goal_create" => "goal.create",
-        "goal_update" => "goal.update",
-        "progress_update" => "progress.update",
-        "task_plan_set" => "task.plan.set",
         "skill_read" => "skill.read",
         "web_search" => "web.search",
         "web_read" => "web.read",
@@ -2788,15 +2678,12 @@ fn decode_wire_arguments(name: &str, mut arguments: Value) -> Result<Value, Tool
                         | crate::tools::SYSTEM_TIME_TOOL
                         | "document_capabilities"
                         | "document_inspect"
-                        | "document_write"
                         | "task_plan_get"
                         | "task_plan_set"
                         | "team_spawn"
                         | "team_archive"
                         | "team_message"
                         | "team_wait"
-                        | "team_message_send"
-                        | "team_member_wait"
                         | "user_question"
                         | "help"
                 ) {
@@ -2823,31 +2710,5 @@ impl RuntimeService {
             })
         })
         .await
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn retired_historical_tool_names_round_trip_for_journal_replay() {
-    for (core, wire) in [
-        ("subagent.run", "subagent_run"),
-        ("kb.search", "kb_search"),
-        ("kb.item.get", "kb_item_get"),
-        ("kb.proposal.create", "kb_proposal_create"),
-        ("kb.category.list", "kb_category_list"),
-        ("kb.proposal.create_new", "kb_proposal_create_new"),
-        ("kb.item.delete", "kb_item_delete"),
-        ("kb.global.search", "kb_global_search"),
-        ("kb.global.item.get", "kb_global_item_get"),
-        ("kb.global.category.list", "kb_global_category_list"),
-        ("kb.global.proposal.create", "kb_global_proposal_create"),
-        (
-            "kb.global.proposal.create_new",
-            "kb_global_proposal_create_new",
-        ),
-        ("kb.global.item.delete", "kb_global_item_delete"),
-    ] {
-        assert_eq!(wire_tool_name(core), wire);
-        assert_eq!(core_tool_name(wire), core);
     }
 }

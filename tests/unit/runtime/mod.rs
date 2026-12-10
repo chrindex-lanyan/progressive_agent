@@ -2068,14 +2068,14 @@ async fn recovery_settles_all_slots_without_reexecution_and_preserves_unknown() 
     let message = calls(&[
         (
             "a",
-            "subagent.run",
-            json!({"task":"Do not replay this fixture"}),
+            "team.spawn",
+            json!({"name":"scout","task":"Do not replay this fixture"}),
         ),
         ("b", "help", json!({})),
     ])
     .1;
     let slots = call_slots(&message).unwrap();
-    assert_eq!(slots[0].name, "subagent.run");
+    assert_eq!(slots[0].name, "team.spawn");
     f.runtime
         .append(
             f.session,

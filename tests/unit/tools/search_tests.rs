@@ -1048,3 +1048,53 @@ async fn search_files_and_count_modes_page_matching_files() {
         json!([{"path":"a.txt","count":2},{"path":"b.txt","count":1}])
     );
 }
+
+#[tokio::test]
+async fn search_regex_mode_compiles_once_and_rejects_invalid_patterns_before_admission() {
+    let (d, host) = fixture();
+    write_text(
+        d.path(),
+        "src/regex.txt",
+        "needle first\nneedle second\nother needle\n",
+    );
+
+    let found = execute(
+        &host,
+        "file.search",
+        json!({"query":"needle (first|second)","mode":"regex"}),
+    )
+    .await;
+    assert_eq!(found.status, "completed");
+    let matches = found.result["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 2);
+    assert_eq!(matches[0]["line"], 1);
+    assert_eq!(matches[0]["byte_length"], 12);
+    assert_eq!(matches[1]["line"], 2);
+
+    let insensitive = execute(
+        &host,
+        "file.search",
+        json!({"query":"NEEDLE (FIRST|SECOND)","mode":"regex","case_mode":"insensitive"}),
+    )
+    .await;
+    assert_eq!(insensitive.result["matches"].as_array().unwrap().len(), 2);
+
+    let invalid = host
+        .prepare(
+            Uuid::new_v4(),
+            "file.search",
+            json!({"query":"(", "mode":"regex"}),
+        )
+        .unwrap_err();
+    assert_eq!(invalid.code, "invalid_regex");
+    assert_eq!(invalid.format_error, true);
+
+    let escaped_too_large = host
+        .prepare(
+            Uuid::new_v4(),
+            "file.search",
+            json!({"query":"*".repeat(1024), "mode":"literal", "case_mode":"insensitive"}),
+        )
+        .unwrap_err();
+    assert_eq!(escaped_too_large.code, "regex_too_complex");
+}

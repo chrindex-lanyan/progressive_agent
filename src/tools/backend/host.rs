@@ -427,6 +427,11 @@ impl ToolHost {
                     return Err(format_err("invalid_range"));
                 }
                 validate_search_query(&a.query)?;
+                let matcher = SearchMatcher::new(
+                    &a.query,
+                    a.case_mode.unwrap_or(crate::tools::CaseMode::Sensitive),
+                    a.mode.unwrap_or(crate::tools::SearchMode::Literal),
+                )?;
                 let glob = a.glob.as_deref().map(compile_glob).transpose()?;
                 let exclude_globs = a
                     .exclude_globs
@@ -445,6 +450,7 @@ impl ToolHost {
                 (
                     Plan::Search {
                         args: a,
+                        matcher,
                         glob,
                         exclude_globs,
                         target,
@@ -995,6 +1001,7 @@ impl ToolHost {
             }
             Plan::Search {
                 args,
+                matcher,
                 glob,
                 exclude_globs,
                 target,
@@ -1004,7 +1011,16 @@ impl ToolHost {
                     if let Err(error) = check_read_preflight(before_read, &cancel, not_after) {
                         return before_start_failure(error);
                     }
-                    inner.search_files(args, glob, exclude_globs, target, &cancel, start, not_after)
+                    inner.search_files(
+                        args,
+                        matcher,
+                        glob,
+                        exclude_globs,
+                        target,
+                        &cancel,
+                        start,
+                        not_after,
+                    )
                 })
                 .await
                 {

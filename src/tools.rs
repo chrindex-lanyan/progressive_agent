@@ -530,6 +530,12 @@ pub(crate) enum SearchOutput {
     Files,
     Count,
 }
+#[derive(Clone, Copy, Deserialize, Serialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SearchMode {
+    Literal,
+    Regex,
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GlobArgs {
@@ -547,6 +553,8 @@ struct GlobArgs {
 #[serde(deny_unknown_fields)]
 struct SearchArgs {
     query: String,
+    #[serde(default, deserialize_with = "present")]
+    mode: Option<SearchMode>,
     #[serde(default, deserialize_with = "present")]
     path: Option<String>,
     #[serde(default, deserialize_with = "present")]
@@ -641,9 +649,10 @@ fn definitions_for(s: &ToolSettings) -> Vec<Value> {
                 "offset":{"type":"integer","minimum":0,"maximum":MAX_SEARCH_OFFSET,"default":0},
                 "limit":{"type":"integer","minimum":1,"maximum":MAX_GLOB_ENTRIES,"default":GLOB_DEFAULT_LIMIT}}}}}),
         json!({"type":"function","function":{"name":"file.search",
-            "description":"Search literal UTF-8 (Allow), case-sensitive by default. Returns paths, 1-based lines, byte ranges and untrusted context; optional case folding and excluded globs. files/count output pages matching files instead of lines. Uses file.glob exclusions and skips binary or oversized files. Check truncated before paging.",
+            "description":"Search workspace text (Allow). mode=literal (default) searches literal UTF-8; mode=regex uses a bounded Rust regex engine. case-sensitive by default; optional Unicode case folding, excluded globs, and matches/files/count output. Returns paths, 1-based lines, byte ranges and untrusted context; files/count page matching files instead of lines. Skips binary or oversized files; check truncated before paging.",
             "parameters":{"type":"object","additionalProperties":false,"required":["query"],"properties":{
-                "query":{"type":"string","minLength":1,"maxLength":MAX_SEARCH_QUERY_BYTES,"description":"No CR, LF or NUL."},
+                "query":{"type":"string","minLength":1,"maxLength":MAX_SEARCH_QUERY_BYTES,"description":"Literal text or regex source; no CR, LF or NUL."},
+                "mode":{"type":"string","enum":["literal","regex"],"default":"literal"},
                 "path":directory_path,
                 "glob":{"type":"string","minLength":1,"maxLength":MAX_SEARCH_PATTERN_BYTES,"description":"File filter relative to path. See file.glob syntax."},
                 "context_lines":{"type":"integer","minimum":0,"maximum":MAX_SEARCH_CONTEXT,"default":SEARCH_DEFAULT_CONTEXT},

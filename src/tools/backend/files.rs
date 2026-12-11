@@ -1,28 +1,42 @@
 //! Tool file operations: workspace-confined reads, writes, edits and directory listings.
 use super::*;
-use crate::tools::{CaseMode, SearchOutput};
+use crate::tools::{CaseMode, SearchMode, SearchOutput};
 use regex::{Regex, RegexBuilder};
 use std::collections::VecDeque;
 const SEARCH_REGEX_SIZE_LIMIT: usize = 4 * 1024 * 1024;
 const SEARCH_REGEX_DFA_SIZE_LIMIT: usize = 2 * 1024 * 1024;
 
-enum SearchMatcher {
+pub(super) enum SearchMatcher {
     Literal(String),
     Regex(Regex),
 }
 
 impl SearchMatcher {
-    fn new(query: &str, case_mode: CaseMode) -> Result<Self, ToolError> {
-        if case_mode == CaseMode::Sensitive {
+    pub(super) fn new(
+        query: &str,
+        case_mode: CaseMode,
+        mode: SearchMode,
+    ) -> Result<Self, ToolError> {
+        if mode == SearchMode::Literal && case_mode == CaseMode::Sensitive {
             return Ok(Self::Literal(query.to_owned()));
         }
-        let pattern = regex::escape(query);
+        let pattern = if mode == SearchMode::Literal {
+            regex::escape(query)
+        } else {
+            query.to_owned()
+        };
+        if pattern.len() > MAX_SEARCH_QUERY_BYTES {
+            return Err(format_err("regex_too_complex"));
+        }
         let regex = RegexBuilder::new(&pattern)
-            .case_insensitive(true)
+            .case_insensitive(case_mode == CaseMode::Insensitive)
             .size_limit(SEARCH_REGEX_SIZE_LIMIT)
             .dfa_size_limit(SEARCH_REGEX_DFA_SIZE_LIMIT)
             .build()
-            .map_err(|_| format_err("invalid_regex"))?;
+            .map_err(|error| match error {
+                regex::Error::CompiledTooBig(_) => format_err("regex_too_complex"),
+                _ => format_err("invalid_regex"),
+            })?;
         Ok(Self::Regex(regex))
     }
 
@@ -593,6 +607,7 @@ impl Inner {
     pub(super) fn search_files(
         &self,
         args: SearchArgs,
+        matcher: SearchMatcher,
         glob: Option<GlobPattern>,
         exclude_globs: Vec<GlobPattern>,
         target: DirectoryTarget,
@@ -633,8 +648,6 @@ impl Inner {
             let offset = args.offset.unwrap_or(0);
             let limit = args.limit.unwrap_or(SEARCH_DEFAULT_LIMIT);
             let context = args.context_lines.unwrap_or(SEARCH_DEFAULT_CONTEXT);
-            let matcher =
-                SearchMatcher::new(&args.query, args.case_mode.unwrap_or(CaseMode::Sensitive))?;
             let output = args.output.unwrap_or(SearchOutput::Matches);
             if output != SearchOutput::Matches {
                 let mut matched = Vec::new();
@@ -684,7 +697,7 @@ impl Inner {
                     .collect();
                 let mut has_more = end < matched.len();
                 loop {
-                    let value = json!({
+                    let mut value = json!({
                         "path": target.resolved.to_string_lossy(),
                         "query": args.query,
                         "glob": args.glob,
@@ -697,8 +710,10 @@ impl Inner {
                         "truncated": truncated,
                         "ordering": "path",
                         "snapshot": false,
-                        "total_matches": if output == SearchOutput::Count {Some(total_matches)} else {None},
                     });
+                    if output == SearchOutput::Count {
+                        value["total_matches"] = json!(total_matches);
+                    }
                     if serde_json::to_vec(&value).expect("JSON").len()
                         <= self.settings.max_output_bytes
                     {

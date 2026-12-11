@@ -274,7 +274,7 @@ export function toolTitle(call,args=callArguments(call)) {
   // stays in the title attribute for hover/accessibility.
   const filePath=['file_read','file_write','file_edit'].includes(key)?titlePart(args?.path,512):'';
   if(filePath)return (description?description+' · ':'')+label+'：'+filePath;
-  if(description)return description;
+  if(description)return opaque?label+'：'+description:description;
   // V2 can hide raw queries and command arguments, but safe workspace targets
   // (directories, skill ids and document paths) still make the card identifiable.
   const targetFields={

@@ -174,10 +174,14 @@ export function createWorkspaceFilesView(state, {
     shell: byId('wf-shell'),
     filter: byId('wf-filter'),
     refreshBtn: byId('wf-refresh'),
+    copyBtn: byId('wf-copy'),
+    downloadBtn: byId('wf-download'),
     newBtn: byId('wf-new-btn'),
     newBar: byId('wf-new-bar'),
     newForm: byId('wf-new-form'),
     newPath: byId('wf-new-path'),
+    newKind: byId('wf-new-kind'),
+    newSubmit: byId('wf-new-submit'),
     newCancel: byId('wf-new-cancel'),
     status: byId('wf-status'),
     tree: byId('wf-tree'),
@@ -218,6 +222,7 @@ export function createWorkspaceFilesView(state, {
   let imageLoadError = false;
   let copyTimer = null;
   let copiedPath = null;
+  let creating = false;
   let draftText = '';
   let saving = false;
   let conflictActive = false;
@@ -274,7 +279,8 @@ export function createWorkspaceFilesView(state, {
     if (refs.shell) refs.shell.hidden = !ready;
     if (refs.newBtn) {
       const canWrite = state?.capabilities?.has?.('workspace.files.write') === true;
-      refs.newBtn.hidden = !canWrite;
+      const canMkdir = state?.capabilities?.has?.('workspace.files.mkdir') === true;
+      refs.newBtn.hidden = !(canWrite || canMkdir);
     }
     return ready;
   }
@@ -629,16 +635,63 @@ export function createWorkspaceFilesView(state, {
     }
   }
 
-  async function createEntry(rawPath) {
+  function setNewBusy(busy) {
+    creating = busy;
+    if (refs.newSubmit) {
+      refs.newSubmit.disabled = busy;
+      refs.newSubmit.classList.toggle('is-busy', busy);
+      refs.newSubmit.setAttribute?.('aria-busy', String(busy));
+    }
+    if (refs.newKind) refs.newKind.disabled = busy;
+    if (refs.newCancel) refs.newCancel.disabled = busy;
+  }
+
+  function closeNewForm() {
+    if (refs.newBar) refs.newBar.hidden = true;
+    if (refs.newPath) refs.newPath.value = '';
+    if (refs.newKind) refs.newKind.value = 'file';
+    if (refs.newBtn) refs.newBtn.setAttribute?.('aria-expanded', 'false');
+    setNewBusy(false);
+  }
+
+  async function createEntry(rawPath, kind = 'file') {
     const clean = String(rawPath || '').trim();
+    const isFolder = kind === 'folder';
+    if (creating) return false;
     if (!clean) {
-      setStatus('请输入相对路径（如 notes/todo.md）。', 'is-error');
+      setStatus(isFolder ? '请输入文件夹相对路径（如 notes/archive）。' : '请输入相对路径（如 notes/todo.md）。', 'is-error');
       return false;
     }
-    if (!guardDirty('新建文件')) return false;
+    const canWrite = state?.capabilities?.has?.('workspace.files.write') === true;
+    const canMkdir = state?.capabilities?.has?.('workspace.files.mkdir') === true;
+    if (isFolder ? !canMkdir : !canWrite) {
+      setStatus('当前 Core 不支持该新建操作。', 'is-error');
+      return false;
+    }
+    if (!guardDirty(isFolder ? '新建文件夹' : '新建文件')) return false;
     const myEpoch = epoch;
+    setNewBusy(true);
     setStatus(`正在创建 ${clean}…`);
     try {
+      if (isFolder) {
+        const res = await rpc.call('workspace.files.mkdir', {path: clean});
+        if (myEpoch !== epoch) return false;
+        const createdPath = res?.path || clean;
+        closeNewForm();
+        const parts = createdPath.split('/');
+        let prefix = '';
+        for (let i = 0; i < parts.length - 1; i++) {
+          prefix = prefix ? `${prefix}/${parts[i]}` : parts[i];
+          expanded.add(prefix);
+        }
+        expanded.add(createdPath);
+        await fetchDirectory('', {force: true});
+        const parent = parentDirOf(createdPath);
+        if (parent) await fetchDirectory(parent, {force: true});
+        await fetchDirectory(createdPath, {force: true});
+        setStatus(`已创建文件夹 ${createdPath}`, 'is-ok');
+        return true;
+      }
       const res = await rpc.call('workspace.files.write', {
         path: clean,
         content: '',
@@ -646,8 +699,7 @@ export function createWorkspaceFilesView(state, {
       });
       if (myEpoch !== epoch) return false;
       const createdPath = res?.path || clean;
-      if (refs.newBar) refs.newBar.hidden = true;
-      if (refs.newPath) refs.newPath.value = '';
+      closeNewForm();
       // Expand ancestor directories so the new file is visible in the tree.
       const parts = createdPath.split('/');
       let prefix = '';
@@ -662,7 +714,80 @@ export function createWorkspaceFilesView(state, {
       setStatus(`已创建 ${createdPath}`, 'is-ok');
       return true;
     } catch (error) {
-      if (myEpoch === epoch) handleError(error, '创建文件失败');
+      if (myEpoch === epoch) handleError(error, isFolder ? '创建文件夹失败' : '创建文件失败');
+      return false;
+    } finally {
+      setNewBusy(false);
+    }
+  }
+
+  async function copyCurrentFile() {
+    if (!currentFile || currentFile.encoding !== 'utf8') return false;
+    if (!globalThis.navigator?.clipboard?.writeText) {
+      setStatus('浏览器不支持复制到剪贴板。', 'is-error');
+      return false;
+    }
+    try {
+      await globalThis.navigator.clipboard.writeText(String(currentFile.content ?? ''));
+      setStatus('已复制文件内容', 'is-ok');
+      if (copyTimer) clearTimeout(copyTimer);
+      copyTimer = setTimeout(() => {
+        copiedPath = null;
+        if (refs.viewerActions) renderViewer();
+        setStatus('');
+      }, 1500);
+      return true;
+    } catch (error) {
+      handleError(error, '复制失败');
+      return false;
+    }
+  }
+
+  function base64Bytes(value) {
+    const raw = globalThis.atob(String(value || ''));
+    const bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+    return bytes;
+  }
+
+  async function downloadCurrentFile() {
+    if (!currentFile) return false;
+    const path = currentFile.path;
+    try {
+      setStatus('正在准备下载…');
+      const chunks = [];
+      let offset = 0;
+      let name = path.split('/').pop() || 'download';
+      while (true) {
+        const res = await rpc.call('workspace.files.read', {
+          path,
+          encoding: 'base64',
+          offset,
+        });
+        if (res?.content) chunks.push(base64Bytes(res.content));
+        if (res?.has_more !== true) break;
+        const next = Number(res?.next_offset);
+        if (!Number.isFinite(next) || next <= offset) {
+          throw new Error('invalid workspace file pagination');
+        }
+        offset = next;
+      }
+      const blob = new Blob(chunks, {type: currentFile.media?.mime || 'application/octet-stream'});
+      const url = urlApi.createObjectURL(blob);
+      const anchor = doc.createElement('a');
+      anchor.href = url;
+      anchor.download = name;
+      anchor.rel = 'noopener';
+      doc.body.append(anchor);
+      anchor.click();
+      anchor.remove();
+      setTimeout(() => {
+        try { urlApi.revokeObjectURL(url); } catch { /* ignore */ }
+      }, 1000);
+      setStatus(`已下载 ${name}`, 'is-ok');
+      return true;
+    } catch (error) {
+      handleError(error, '下载失败');
       return false;
     }
   }
@@ -670,6 +795,8 @@ export function createWorkspaceFilesView(state, {
   function renderViewer() {
     if (!refs.viewer) return;
     const hasFile = !!currentFile;
+    if (refs.downloadBtn) refs.downloadBtn.disabled = !hasFile;
+    if (refs.copyBtn) refs.copyBtn.disabled = !hasFile || currentFile?.encoding !== 'utf8';
     if (refs.viewerEmpty) refs.viewerEmpty.hidden = hasFile;
     if (refs.viewerHead) refs.viewerHead.hidden = !hasFile;
     if (refs.conflictBanner) {
@@ -915,25 +1042,39 @@ export function createWorkspaceFilesView(state, {
         for (const d of openDirs) await fetchDirectory(d, {force: true});
       };
     }
+    const syncNewInput = () => {
+      if (!refs.newPath) return;
+      refs.newPath.placeholder = refs.newKind?.value === 'folder'
+        ? '文件夹路径，如 notes/archive'
+        : '相对路径，如 notes/todo.md';
+    };
+    if (refs.newKind) {
+      refs.newKind.onchange = syncNewInput;
+      syncNewInput();
+    }
     if (refs.newBtn) {
       refs.newBtn.onclick = () => {
-        if (!refs.newBar) return;
-        refs.newBar.hidden = !refs.newBar.hidden;
-        if (!refs.newBar.hidden) refs.newPath?.focus?.();
+        if (!refs.newBar || creating) return;
+        const open = refs.newBar.hidden;
+        refs.newBar.hidden = !open;
+        refs.newBtn.setAttribute?.('aria-expanded', String(open));
+        if (open) {
+          syncNewInput();
+          refs.newPath?.focus?.();
+        }
       };
     }
     if (refs.newCancel) {
-      refs.newCancel.onclick = () => {
-        if (refs.newBar) refs.newBar.hidden = true;
-        if (refs.newPath) refs.newPath.value = '';
-      };
+      refs.newCancel.onclick = () => closeNewForm();
     }
     if (refs.newForm) {
       refs.newForm.onsubmit = event => {
         event.preventDefault();
-        void createEntry(refs.newPath?.value || '');
+        void createEntry(refs.newPath?.value || '', refs.newKind?.value || 'file');
       };
     }
+    if (refs.copyBtn) refs.copyBtn.onclick = () => void copyCurrentFile();
+    if (refs.downloadBtn) refs.downloadBtn.onclick = () => void downloadCurrentFile();
     if (refs.conflictReload) {
       refs.conflictReload.onclick = () => {
         if (currentFile) void openEntry(currentFile.path, {force: true});
@@ -1033,6 +1174,7 @@ export function createWorkspaceFilesView(state, {
     openExternal,
     saveEntry,
     createEntry,
+    downloadCurrentFile,
     hasDirty,
     reset,
     state: () => ({

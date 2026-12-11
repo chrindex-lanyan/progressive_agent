@@ -59,12 +59,16 @@ function buildFixture(caps = ['workspace.files.list', 'workspace.files.read', 'w
     ['p', 'wf-unavailable'],
     ['div', 'wf-shell'],
     ['input', 'wf-filter'],
+    ['button', 'wf-copy'],
+    ['button', 'wf-download'],
     ['button', 'wf-refresh'],
     ['button', 'wf-new-btn'],
     ['button', 'wf-venv-toggle'],
     ['div', 'wf-new-bar'],
     ['form', 'wf-new-form'],
+    ['select', 'wf-new-kind'],
     ['input', 'wf-new-path'],
+    ['button', 'wf-new-submit'],
     ['button', 'wf-new-cancel'],
     ['section', 'wf-venv-panel'],
     ['p', 'wf-venv-summary'],
@@ -353,4 +357,58 @@ test('binary files can fall back to the host default application', async () => {
   const view = createWorkspaceFilesView(state, {document: doc, rpc, confirmDiscard: () => true});
   assert.equal(await view.openEntry('doc.pdf', {externalFallback: true}), true);
   assert.deepEqual(calls.map(call => call[0]), ['workspace.files.read', 'workspace.files.open_external']);
+});
+test('workspace files creates folders through the icon form', async () => {
+  const {doc, state} = buildFixture(['workspace.files.list', 'workspace.files.read', 'workspace.files.write', 'workspace.files.mkdir']);
+  const calls = [];
+  const rpc = {
+    async call(method, params) {
+      calls.push([method, params]);
+      if (method === 'workspace.files.list') return {path: '', entries: [], truncated: false, total_seen: 0};
+      if (method === 'workspace.files.mkdir') return {path: params.path, kind: 'directory', created: true};
+      throw new Error('unexpected rpc ' + method);
+    },
+    async host() { return {}; },
+  };
+  const view = createWorkspaceFilesView(state, {document: doc, rpc, confirmDiscard: () => true});
+  await view.fetchDirectory('');
+  assert.equal(doc.getElementById('wf-new-bar').hidden, true);
+  assert.equal(doc.getElementById('wf-copy').disabled, true);
+  assert.equal(doc.getElementById('wf-download').disabled, true);
+  doc.getElementById('wf-new-kind').value = 'folder';
+  assert.equal(await view.createEntry('notes/archive', 'folder'), true);
+  assert.deepEqual(calls.find(([method]) => method === 'workspace.files.mkdir'), ['workspace.files.mkdir', {path: 'notes/archive'}]);
+  assert.equal(doc.getElementById('wf-new-bar').hidden, true);
+  assert.equal(doc.getElementById('wf-new-kind').value, 'file');
+});
+test('workspace files downloads through base64 chunks and creates one object URL', async () => {
+  const {doc, state} = buildFixture(['workspace.files.list', 'workspace.files.read', 'workspace.files.write']);
+  const calls = [];
+  const blobs = [];
+  const rpc = {
+    async call(method, params) {
+      calls.push([method, params]);
+      if (method === 'workspace.files.list') {
+        return {path: '', entries: [{name: 'a.txt', path: 'a.txt', kind: 'file', bytes: 5, extension: 'txt', media_kind: 'text', mime: 'text/plain'}], truncated: false, total_seen: 1};
+      }
+      if (method === 'workspace.files.read') {
+        if (params.encoding === 'base64') return {content: 'aGVsbG8=', has_more: false, next_offset: 5};
+        return {path: 'a.txt', bytes: 5, offset: 0, chunk_bytes: 5, next_offset: 5, has_more: false, sha256: 'a'.repeat(64), encoding: 'utf8', content: 'hello', binary: false, truncated: false, writable: true, media: {extension: 'txt', kind: 'text', mime: 'text/plain'}};
+      }
+      throw new Error('unexpected rpc ' + method);
+    },
+    async host() { return {}; },
+  };
+  const urlApi = {
+    createObjectURL(blob) { blobs.push({size: blob.size, type: blob.type}); return 'blob:test/download'; },
+    revokeObjectURL() {},
+  };
+  const view = createWorkspaceFilesView(state, {document: doc, rpc, urlApi});
+  await view.fetchDirectory('');
+  await view.openEntry('a.txt');
+  assert.equal(doc.getElementById('wf-download').disabled, false);
+  assert.equal(await view.downloadCurrentFile(), true);
+  assert.deepEqual(blobs, [{size: 5, type: 'text/plain'}]);
+  assert.ok(calls.some(([method, params]) => method === 'workspace.files.read' && params.encoding === 'base64'));
+  assert.equal(doc.getElementById('wf-download').disabled, false);
 });

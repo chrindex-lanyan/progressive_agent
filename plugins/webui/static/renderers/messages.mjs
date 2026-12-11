@@ -476,6 +476,20 @@ export function toolCard(doc,{call,source,result,index},options,previous) {
     details=toolDisclosure(doc,{call,args,resultValue,hasResult:!!result,unknown,stamps,expand,key,open:oldDetails?.open,callParams,resultParams,callKey,resultKey});
   }
   patchChildren(controls,[details]);
+  header.setAttribute?.('role','button');
+  header.setAttribute?.('tabindex','0');
+  header.setAttribute?.('title','展开或收起工具调用详情');
+  header.setAttribute?.('aria-expanded',String(details.open));
+  header.onclick=event=>{
+    if(event?.target?.closest?.('button,a,input,select,textarea,summary'))return;
+    details.open=!details.open;
+  };
+  header.onkeydown=event=>{
+    if(event.key!=='Enter'&&event.key!==' ')return;
+    event.preventDefault?.();
+    details.open=!details.open;
+  };
+  details.ontoggle=()=>header.setAttribute?.('aria-expanded',String(details.open));
   const body=[header,controls];
   if(result?.type==='tool.result') {
     const fileReadPath=call?.function?.name==='file.read'||call?.function?.name==='file_read'?args?.path:undefined;

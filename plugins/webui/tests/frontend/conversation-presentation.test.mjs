@@ -233,6 +233,12 @@ test('collapsed tool and reasoning headers show titles and durations while defer
   assert.doesNotMatch(header.textContent,/序号 10/);
   const details=descendants(pending).find(node=>node.tagName==='DETAILS');
   assert.match(details.children[1].children[0].textContent,/调用记录 · 序号 10/);
+  assert.equal(header.getAttribute('role'),'button');
+  assert.equal(details.open,false);
+  header.onclick({target:{closest:()=>null}});
+  assert.equal(details.open,true);
+  header.onclick({target:{closest:()=>null}});
+  assert.equal(details.open,false);
 
   const res={...message('r1','tool',{tool_call_id:'c1',content:'ok'}),seq:'11',created_at:'2026-11-24T10:00:05Z',duration_ms:1240};
   const done=toolCard(doc,transcriptRows([src,res])[1],undefined,pending);

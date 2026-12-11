@@ -234,8 +234,12 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
   const menuStop=button('停止');menuStop.setAttribute('role','menuitem');menuStop.dataset.sessionAction='stop';
   sessionMenu.append(menuCopyId,menuArchive,menuStop);
   function sessionRunning(branch,id){
+    // Older workers do not publish workspace activity, so keep the local run
+    // signal as a fallback. Its owner must ask for a repaint when that local
+    // signal changes; otherwise a cleared run can leave a stale spinner.
     return branch.runningSessions.has(id)||!!isSessionRunning?.(branch.item.id,id);
   }
+  function refreshSessionStatus(){for(const branch of branches.values())mark(branch);}
   function closeSessionMenu({restoreFocus=false}={}){
     if(!menuState)return;
     const prev=menuState.trigger;
@@ -757,6 +761,6 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     const current=selected?{...selected,archived:isArchivedWorkspace(selected)}:null;
     return {total:visible.length,names:visible.map(row=>row.name),current};
   }
-  const api={initialize,setCurrent,open,reset,showLegacy,message,switchTo,manage:manageWorkspace,setSession,refresh,refreshCurrent,refreshActivity,noteCurrentLifecycle,resolveLink:hash=>resolveWorkbenchLink(hash,rows),bind,isOpen:()=>dialog.open,chrome};
+  const api={initialize,setCurrent,open,reset,showLegacy,message,switchTo,manage:manageWorkspace,setSession,refresh,refreshCurrent,refreshActivity,refreshSessionStatus,noteCurrentLifecycle,resolveLink:hash=>resolveWorkbenchLink(hash,rows),bind,isOpen:()=>dialog.open,chrome};
   return api;
 }

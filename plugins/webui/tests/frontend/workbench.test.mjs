@@ -623,3 +623,18 @@ test('clicking a workspace heading collapses and expands its sessions independen
   assert.equal(panelA.hidden, false);
   assert.equal(toggleA.getAttribute('aria-expanded'), 'true');
 });
+
+test('local run fallback repaints when active_run_id clears', async () => {
+  let active = true;
+  const f = picker({sessions:async()=>({sessions:[{id:S,title:'session'}],has_more:false,next_cursor:null})}, {}, {
+    isSessionRunning:(wid,sid)=>wid===A&&sid===S&&active,
+  });
+  f.view.initialize([row(A)], row(A));
+  f.view.setSession(S);
+  await settle();
+  const showing=()=>descendants(f.get('workbench-list')).filter(n=>n.getAttribute('aria-label')==='运行中'&&!n.hidden).length;
+  assert.equal(showing(),1,'the current run is visible before the activity snapshot');
+  active=false;
+  f.view.refreshSessionStatus();
+  assert.equal(showing(),0,'clearing the local run must repaint the session row');
+});

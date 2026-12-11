@@ -18,12 +18,14 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 use uuid::Uuid;
 
 pub const CAPABILITIES: &[&str] = &[
     "workspace.files.list",
     "workspace.files.read",
     "workspace.files.write",
+    "workspace.files.open_external",
 ];
 
 const MAX_REL_PATH_BYTES: usize = 1024;
@@ -58,6 +60,12 @@ enum ReadEncoding {
     Auto,
     Utf8,
     Base64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenExternalParams {
+    path: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -630,6 +638,57 @@ where
     Ok(canon)
 }
 
+fn system_open_command(path: &Path) -> Result<Command, RpcError> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut command = Command::new("xdg-open");
+        command.arg(path);
+        return Ok(command);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        Err(RpcError::new(
+            wire::NOT_READY,
+            "system default opening is unavailable on this platform",
+        ))
+    }
+}
+
+pub(crate) fn open_external<F>(
+    workspace_root: &Path,
+    params: Value,
+    is_protected: F,
+) -> Result<Value, RpcError>
+where
+    F: Fn(&Path) -> Result<bool, String>,
+{
+    let args: OpenExternalParams = parse_params(params)?;
+    let (rel, norm) = normalize_rel_path(&args.path, false)?;
+    let root_canon = canonical_root(workspace_root)?;
+    let file_canon = resolve_existing_confined(&root_canon, &rel, &is_protected)?;
+    let meta = fs::metadata(&file_canon)
+        .map_err(|_| RpcError::new(wire::NOT_READY, "unable to stat workspace file"))?;
+    if !meta.is_file() {
+        return Err(RpcError::invalid_params(
+            "target path is not a regular file",
+        ));
+    }
+    let mut command = system_open_command(&file_canon)?;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| {
+            RpcError::new(
+                wire::NOT_READY,
+                "unable to launch the system default application",
+            )
+        })?;
+    Ok(json!({"opened": true, "path": norm}))
+}
+
 pub(crate) fn write<F>(
     workspace_root: &Path,
     params: Value,
@@ -989,5 +1048,27 @@ mod tests {
                 "workspace_file_symlink_rejected"
             );
         }
+    }
+
+    #[test]
+    fn open_external_rejects_traversal_directory_and_protected_targets_before_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("subdir")).unwrap();
+        fs::write(dir.path().join("secret.txt"), "secret").unwrap();
+
+        let traversal = open_external(dir.path(), json!({"path": "../outside.pdf"}), unprotected)
+            .unwrap_err();
+        assert_eq!(traversal.data.unwrap()["code"], "outside_workspace");
+
+        let directory = open_external(dir.path(), json!({"path": "subdir"}), unprotected)
+            .unwrap_err();
+        assert_eq!(directory.code, -32602);
+
+        let protected = dir.path().join("secret.txt").canonicalize().unwrap();
+        let denied = open_external(dir.path(), json!({"path": "secret.txt"}), |path: &Path| {
+            Ok(path == protected)
+        })
+        .unwrap_err();
+        assert_eq!(denied.data.unwrap()["code"], "harness_path_protected");
     }
 }

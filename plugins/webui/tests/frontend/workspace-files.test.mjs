@@ -330,3 +330,27 @@ test('raster images stream in chunks into blob URLs and SVG toggles safe img pre
   srcBtn.onclick();
   assert.ok(doc.getElementById('wf-viewer-body').textContent.includes('<svg'));
 });
+
+test('binary files can fall back to the host default application', async () => {
+  const {doc, state} = buildFixture(['workspace.files.list', 'workspace.files.read', 'workspace.files.open_external']);
+  const calls = [];
+  const rpc = {
+    async call(method, params) {
+      calls.push([method, params]);
+      if (method === 'workspace.files.read') {
+        return {
+          path: params.path, bytes: 9, offset: 0, chunk_bytes: 0, next_offset: 0,
+          has_more: true, sha256: 'a'.repeat(64), encoding: 'omitted', content: null,
+          binary: true, truncated: false, writable: false,
+          media: {extension: 'pdf', kind: 'document', mime: 'application/pdf', display_aware: false},
+        };
+      }
+      if (method === 'workspace.files.open_external') return {opened: true, path: params.path};
+      throw new Error('unexpected rpc ' + method);
+    },
+    async host() { return {}; },
+  };
+  const view = createWorkspaceFilesView(state, {document: doc, rpc, confirmDiscard: () => true});
+  assert.equal(await view.openEntry('doc.pdf', {externalFallback: true}), true);
+  assert.deepEqual(calls.map(call => call[0]), ['workspace.files.read', 'workspace.files.open_external']);
+});

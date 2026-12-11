@@ -246,6 +246,9 @@ body[data-resizing="true"]{cursor:col-resize;user-select:none}
 .markdown blockquote{margin:.9em 0;padding:.2em 0 .2em 1em;border-inline-start:3px solid var(--line-strong);color:var(--muted-strong)}
 .markdown hr{border:0;border-top:1px solid var(--line);margin:1.35em 0}
 .markdown code{font-family:var(--font-mono);background:var(--soft);border:1px solid var(--line-soft);border-radius:5px;padding:.1em .4em;font-size:.87em}
+.markdown button.file-reference{display:inline-block;max-width:100%;padding:.1em .4em;border:1px solid var(--line-soft);border-radius:5px;background:var(--soft);color:var(--text-strong);font-family:var(--font-mono);font-size:.87em;line-height:inherit;text-align:start;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}
+.markdown button.file-reference:hover{background:var(--tint);border-color:var(--line)}
+.markdown button.file-reference:focus-visible{outline:2px solid var(--focus,var(--blue));outline-offset:2px}
 pre{font-family:var(--font-mono);white-space:pre-wrap;overflow-wrap:anywhere;max-width:100%;font-size:12.5px;background:var(--soft);padding:12px 14px;border:1px solid var(--line);border-radius:9px;line-height:1.6}
 .markdown pre{margin:.9em 0;padding:14px 16px;border-radius:10px;background:var(--code-bg);color:var(--code-text);border:1px solid var(--line);font-size:13px;line-height:1.6;overflow-x:auto}
 .markdown pre code{background:none;border:0;padding:0;color:inherit;font-size:inherit}
@@ -262,7 +265,7 @@ pre{font-family:var(--font-mono);white-space:pre-wrap;overflow-wrap:anywhere;max
 .markdown-table tr:last-child td{border-bottom:0}
 
 /* Compact execution trace rows & thinking blocks */
-.tool-card-title{flex:1 1 0;min-width:0;font-size:12.5px;font-weight:550;line-height:1.4;margin:0;color:var(--text-strong);overflow-wrap:anywhere}
+.tool-card-title{flex:1 1 0;min-width:0;font-size:12.5px;font-weight:550;line-height:1.4;margin:0;color:var(--text-strong);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;overflow-wrap:normal}
 .tool-card-meta{display:flex;align-items:baseline;flex-wrap:wrap;gap:2px 12px;margin:0 0 2px;line-height:1.4}
 .tool-card-controls{display:block;margin-top:0}
 .tool-card-fold{display:block;width:100%;min-width:0}

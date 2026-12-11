@@ -213,3 +213,14 @@ test('session ID is rendered as selectable text, not an input', () => {
   assert.doesNotMatch(html, /<input id="manage-session-id"/);
   assert.ok(html.indexOf('id="manage-session-id"') < html.indexOf('id="copy-session-id-status"'));
 });
+
+test('history search has a compact icon action and export groups format with its action', () => {
+  assert.match(html, /id="history-search"[^>]*aria-label="搜索正文"[^>]*><svg class="wf-icon"/);
+  const exportPanel = html.match(/<details id="export-panel">[\s\S]*?<\/details>/)[0];
+  assert.ok(exportPanel.indexOf('id="export-format"') < exportPanel.indexOf('id="audit-export-btn"'));
+  assert.match(exportPanel, /会话导出格式/);
+  assert.match(exportPanel, /审计日志固定导出 JSON/);
+  assert.match(exportPanel, /导出审计日志/);
+  assert.match(exportPanel, /导出会话/);
+  assert.doesNotMatch(exportPanel, /<div class="actions">/);
+});

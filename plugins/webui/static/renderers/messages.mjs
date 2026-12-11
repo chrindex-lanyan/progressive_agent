@@ -261,9 +261,14 @@ export function toolTitle(call,args=callArguments(call)) {
   const optional=call?.display_title_policy==='optional_v2';
   const opaque=['command_execute','job_start'].includes(key);
   const description=(!optional||opaque?titlePart(call?.display_description):'')||(!optional&&opaque?titlePart(args?.description):'');
-  if(description)return description;
   const label=toolLabels.get(key)??(name?'调用 '+name:'工具调用');
-  // V2 fallbacks never surface raw paths, queries, argv or environment values.
+  // File tools keep the path in the collapsed header so readers can identify
+  // the target without opening the call. CSS owns truncation; the full value
+  // stays in the title attribute for hover/accessibility.
+  const filePath=['file_read','file_write','file_edit'].includes(key)?titlePart(args?.path,512):'';
+  if(filePath)return (description?description+' · ':'')+label+'：'+filePath;
+  if(description)return description;
+  // V2 fallbacks never surface raw queries, argv or environment values.
   // Historical cards without the frozen presentation marker keep their labels.
   if(optional)return label;
   const query=titlePart(args?.query);
@@ -397,6 +402,7 @@ export function toolCard(doc,{call,source,result,index},options,previous) {
   const title=toolTitle(call,args);
   const label=header.children[0]??el(doc,'h3','tool-card-title');
   if(label.textContent!==title)label.textContent=title;
+  label.title=title;
   const controls=previous?.children[1]??el(doc,'div','tool-card-controls');
   controls.setAttribute('role','group');controls.setAttribute('aria-label','工具调用详情');
   // The call inherits the persisted response that contains it, not an inferred start time.

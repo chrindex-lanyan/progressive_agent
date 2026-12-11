@@ -481,7 +481,22 @@ export function createWorkspaceFilesView(state, {
     refs.editorFooter.textContent = `${label} · 行 ${row}, 列 ${col} · 共 ${total} 行 · UTF-8 · Ctrl/⌘+S 保存`;
   }
 
-  async function openEntry(path, {force = false, startEdit = false} = {}) {
+  async function openExternal(path) {
+    if (state?.capabilities?.has?.('workspace.files.open_external') !== true) {
+      setStatus('当前 Core 不支持用系统默认程序打开文件。', 'error');
+      return false;
+    }
+    try {
+      await rpc.call('workspace.files.open_external', {path});
+      setStatus('已请求系统默认程序打开 ' + path);
+      return true;
+    } catch (error) {
+      handleError(error, '系统打开失败');
+      return false;
+    }
+  }
+
+  async function openEntry(path, {force = false, startEdit = false, externalFallback = false} = {}) {
     if (!force && !guardDirty('切换文件')) return false;
     if (!syncCapabilities()) return false;
     const myEpoch = epoch;
@@ -509,6 +524,12 @@ export function createWorkspaceFilesView(state, {
       setStatus('');
       renderTree();
       renderViewer();
+
+      // A transcript click should still do something useful when the file has
+      // no in-page viewer. The Core RPC performs the same workspace confinement
+      // before handing the absolute path to the host's default application.
+      const unsupported = res?.encoding !== 'utf8' && !IMAGE_INLINE_EXTS.has(ext);
+      if (externalFallback && unsupported) await openExternal(path);
 
       if (res?.encoding === 'omitted' && IMAGE_INLINE_EXTS.has(ext) && Number(res.bytes) <= IMAGE_MAX_BYTES) {
         const chunks = await loadImageChunks(path, Number(res.bytes), myEpoch, myToken);
@@ -762,6 +783,12 @@ export function createWorkspaceFilesView(state, {
           };
           btns.push(wrapBtn);
         }
+        if (!showingImage && currentFile.encoding !== 'utf8' && state?.capabilities?.has?.('workspace.files.open_external') === true) {
+          const systemBtn = el(doc, 'button', '', '用系统默认程序打开');
+          systemBtn.type = 'button';
+          systemBtn.onclick = () => void openExternal(currentFile.path);
+          btns.push(systemBtn);
+        }
         if (currentFile.encoding === 'utf8' && globalThis.navigator?.clipboard?.writeText) {
           const isCopied = copiedPath === currentFile.path;
           const copyBtn = el(doc, 'button', '', isCopied ? '已复制' : '复制');
@@ -1003,6 +1030,7 @@ export function createWorkspaceFilesView(state, {
     fetchDirectory,
     toggleDir,
     openEntry,
+    openExternal,
     saveEntry,
     createEntry,
     hasDirty,

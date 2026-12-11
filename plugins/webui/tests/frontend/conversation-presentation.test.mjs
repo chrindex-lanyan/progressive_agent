@@ -150,9 +150,9 @@ test('any tool uses the projected model purpose even when arguments are clipped'
   assert.equal(descendants(cards[1]).some(node=>node.tagName==='B'),false);
 });
 
-test('V2 deterministic titles never promote raw sensitive arguments or undeclared labels',()=>{
+test('V2 deterministic titles show file paths but hide sensitive queries and labels',()=>{
   for(const [name,args,title] of [
-    ['file_read',{path:'private/customer-secret.txt'},'读取文件'],
+    ['file_read',{path:'private/customer-secret.txt'},'读取文件：private/customer-secret.txt'],
     ['file_search',{query:'secret-token'},'查找文件中的匹配项'],
     ['file_glob',{pattern:'**/private-*'},'按模式查找文件'],
     ['command_execute',{description:'raw-secret',scripts:[{args:['secret-command'],env:{TOKEN:'secret-env'}}]},'运行命令'],
@@ -170,6 +170,18 @@ test('V2 deterministic titles never promote raw sensitive arguments or undeclare
   }
   assert.equal(toolTitle(call('old','file_read',{path:'legacy.txt'})),'读取文件：legacy.txt');
   assert.equal(toolTitle(call('old','command_execute',{description:'旧用途'})),'旧用途');
+});
+
+test('inline file references become accessible workspace-open actions',()=>{
+  const row=message('refs','assistant',{content:'查看 `docs/功能迭代/第一次功能迭代.md` 与 `src/main.rs:12`，命令 `cargo test` 不是文件。'});
+  const opened=[];
+  const card=messageNode(doc,row,{fileLink:path=>opened.push(path)});
+  const buttons=descendants(card).filter(node=>node.tagName==='BUTTON'&&node.className==='file-reference');
+  assert.deepEqual(buttons.map(node=>node.textContent),['docs/功能迭代/第一次功能迭代.md','src/main.rs:12']);
+  buttons[0].onclick();
+  buttons[1].onclick();
+  assert.deepEqual(opened,['docs/功能迭代/第一次功能迭代.md','src/main.rs']);
+  assert.equal(descendants(card).some(node=>node.className==='file-reference'&&node.textContent==='cargo test'),false);
 });
 
 test('V2 command and job titles retain approved short Chinese and English text when clipped',()=>{

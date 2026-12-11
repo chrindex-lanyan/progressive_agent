@@ -2524,7 +2524,10 @@ impl Core {
                 }
                 Ok(response)
             }
-            "workspace.files.list" | "workspace.files.read" | "workspace.files.write" => {
+            "workspace.files.list"
+            | "workspace.files.read"
+            | "workspace.files.write"
+            | "workspace.files.open_external" => {
                 if !operator {
                     return Err(RpcError::new(
                         wire::NOT_FOUND,
@@ -2543,7 +2546,11 @@ impl Core {
                 {
                     let runtime = self.runtime()?;
                     let gate = Arc::clone(runtime.workspace_gate());
-                    let is_write = method == "workspace.files.write";
+                    // Opening a file in a native application can execute handlers
+                    // (macros/scripts), so it takes the same workspace-write lease as
+                    // an actual file mutation rather than a read-only observation.
+                    let is_write = method == "workspace.files.write"
+                        || method == "workspace.files.open_external";
                     let lease = if is_write {
                         gate.execute()?
                     } else {
@@ -2566,6 +2573,9 @@ impl Core {
                             }
                             "workspace.files.read" => {
                                 crate::workspace_files::read(root, writable, params, check)
+                            }
+                            "workspace.files.open_external" => {
+                                crate::workspace_files::open_external(root, params, check)
                             }
                             _ => crate::workspace_files::write(root, params, check),
                         }

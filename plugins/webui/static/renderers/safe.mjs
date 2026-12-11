@@ -1,6 +1,15 @@
 // Untrusted text is never parsed by an HTML parser. No browser globals at import time.
 export const MAX_CHARS=96000;
 export const MAX_NODES=1600;
+// A conservative file-reference shape for inline code. It only opts a token
+// into a click callback; callers still decide whether the path is in scope.
+const FILE_REFERENCE=/^(?![a-z][a-z0-9+.-]*:\/\/)(?:\.\/)?(?:[^\s/]+\/)*[^\s/]+\.[A-Za-z0-9][A-Za-z0-9._-]{0,15}(?::L?\d+(?:-L?\d+)?)?$/i;
+export function fileReferencePath(value){
+  if(typeof value!=='string'||value.length>512)return null;
+  const text=value.trim();
+  if(!FILE_REFERENCE.test(text))return null;
+  return text.replace(/:L?\d+(?:-L?\d+)?$/i,'');
+}
 export function text(value) { return typeof value==='string'?value:JSON.stringify(value,null,2) ?? ''; }
 export function clipped(value,max=MAX_CHARS) {
   const source=text(value); return source.length>max?source.slice(0,max)+'\n…（已截断）':source;
@@ -107,19 +116,24 @@ function inlineSpans(source) {
 }
 // Reserve an element and text node each for the remainder and its notice.
 const formatLimit=MAX_NODES-4;
-function appendInline(doc,node,source,spans,budget,reserve,offset=0,end=source.length) {
+function appendInline(doc,node,source,spans,budget,reserve,offset=0,end=source.length,fileLink=null) {
   for(const span of spans) {
     if(budget.count+4+reserve>formatLimit)break;
     if(span.start>offset){node.append(doc.createTextNode(source.slice(offset,span.start))); budget.count++;}
     if(span.children) {
       const strong=el(doc,'strong'); node.append(strong); budget.count++;
       // Retain enough room for the outer line's unformatted remainder too.
-      appendInline(doc,strong,source,span.children,budget,reserve+1,span.start+2,span.end-2);
+      appendInline(doc,strong,source,span.children,budget,reserve+1,span.start+2,span.end-2,fileLink);
     } else if(span.url!==undefined) {
       const url=safeUrl(span.url);
       if(url) {const a=el(doc,'a','',span.text); a.setAttribute('href',url); a.setAttribute('rel','noopener noreferrer'); a.setAttribute('target','_blank'); node.append(a);}
       else node.append(doc.createTextNode(source.slice(span.start,span.end)));
       budget.count+=2;
+    } else if(span.code&&fileLink&&fileReferencePath(span.text)) {
+      const path=fileReferencePath(span.text);
+      const button=el(doc,'button','file-reference',span.text);
+      button.type='button';button.title='在文件面板打开 '+path;button.onclick=()=>fileLink(path);
+      node.append(button);budget.count+=2;
     } else {
       node.append(span.code?el(doc,'code','',span.text):doc.createTextNode(span.text));
       budget.count+=span.code?2:1;
@@ -128,8 +142,8 @@ function appendInline(doc,node,source,spans,budget,reserve,offset=0,end=source.l
   }
   if(offset<end){node.append(doc.createTextNode(source.slice(offset,end))); budget.count++;}
 }
-function inline(doc,node,source,budget,reserve=0) {
-  appendInline(doc,node,source,inlineSpans(source),budget,reserve);
+function inline(doc,node,source,budget,reserve=0,fileLink=null) {
+  appendInline(doc,node,source,inlineSpans(source),budget,reserve,0,source.length,fileLink);
 }
 function cells(line) {
   if(!line?.includes('|'))return null;
@@ -169,7 +183,7 @@ function stripIndent(line,prefix,columns) {
   // Keep the unconsumed part of a Tab without expanding any later Tabs.
   return ' '.repeat(Math.max(0,column-columns))+line.slice(index);
 }
-export function markdown(doc,value,{codeHighlight=true}={}) {
+export function markdown(doc,value,{codeHighlight=true,fileLink=null}={}) {
   const root=el(doc,'div','markdown'); const source=clipped(value);
   const lines=source.split(/\r?\n/); const budget={count:1};
   const lists=[];
@@ -230,7 +244,7 @@ export function markdown(doc,value,{codeHighlight=true}={}) {
         const tr=el(doc,'tr');parent.append(tr);budget.count++;
         values.forEach((value,index)=>{
           const cell=el(doc,tag);tr.append(cell);budget.count++;
-          inline(doc,cell,value,budget,2*(values.length-index-1));
+          inline(doc,cell,value,budget,2*(values.length-index-1),fileLink);
         });
       }
       row(head,headers,'th');i+=2;
@@ -260,14 +274,14 @@ export function markdown(doc,value,{codeHighlight=true}={}) {
       lists.length=depth+1;
       lists[depth]={kind,list,item:li,contentIndent,nextNumber:renderedNumber===undefined?undefined:renderedNumber+1};
       if(itemFence)i=appendFence(li,i,itemFence,contentIndent);
-      else {inline(doc,li,label,budget);i++;}
+      else {inline(doc,li,label,budget,0,fileLink);i++;}
       continue;
     }
     lists.length=depth;
     i++;
     const heading=/^(#{1,6}) (.*)$/.exec(line);
     const p=el(doc,heading?'h'+Math.min(heading[1].length+3,6):'p');
-    budget.count++; inline(doc,p,heading?heading[2]:line,budget); parent.append(p);
+    budget.count++; inline(doc,p,heading?heading[2]:line,budget,0,fileLink); parent.append(p);
   }
   return root;
 }

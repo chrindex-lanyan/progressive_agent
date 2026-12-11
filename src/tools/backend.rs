@@ -209,6 +209,7 @@ enum Plan {
     Search {
         args: SearchArgs,
         glob: Option<GlobPattern>,
+        exclude_globs: Vec<GlobPattern>,
         target: DirectoryTarget,
     },
     Edit {

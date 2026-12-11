@@ -41,6 +41,7 @@ url = "2.5"
 uuid = { version = "1", features = ["v4", "serde"] }
 base64 = "0.22"
 png = "0.18"
+regex = "1"
 zune-core = "0.5"
 zune-jpeg = "0.5"
 

@@ -436,6 +436,7 @@ const MAX_SEARCH_QUERY_BYTES: usize = 1_024;
 const MAX_SEARCH_PATTERN_BYTES: usize = 1_024;
 const MAX_SEARCH_LINE_BYTES: usize = 1_024;
 const MAX_SEARCH_CONTEXT: usize = 3;
+const MAX_SEARCH_EXCLUDES: usize = 8;
 const SEARCH_LIMIT: usize = 100;
 const SEARCH_DEFAULT_LIMIT: usize = 20;
 const GLOB_DEFAULT_LIMIT: usize = 100;
@@ -516,6 +517,19 @@ enum GlobKind {
     File,
     Directory,
 }
+#[derive(Clone, Copy, Deserialize, Serialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CaseMode {
+    Sensitive,
+    Insensitive,
+}
+#[derive(Clone, Copy, Deserialize, Serialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SearchOutput {
+    Matches,
+    Files,
+    Count,
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GlobArgs {
@@ -539,6 +553,12 @@ struct SearchArgs {
     glob: Option<String>,
     #[serde(default, deserialize_with = "present")]
     context_lines: Option<usize>,
+    #[serde(default, deserialize_with = "present")]
+    case_mode: Option<CaseMode>,
+    #[serde(default, deserialize_with = "present")]
+    exclude_globs: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present")]
+    output: Option<SearchOutput>,
     #[serde(default, deserialize_with = "present")]
     offset: Option<usize>,
     #[serde(default, deserialize_with = "present")]
@@ -621,12 +641,15 @@ fn definitions_for(s: &ToolSettings) -> Vec<Value> {
                 "offset":{"type":"integer","minimum":0,"maximum":MAX_SEARCH_OFFSET,"default":0},
                 "limit":{"type":"integer","minimum":1,"maximum":MAX_GLOB_ENTRIES,"default":GLOB_DEFAULT_LIMIT}}}}}),
         json!({"type":"function","function":{"name":"file.search",
-            "description":"Search literal UTF-8 (Allow), case-sensitive. Returns paths, 1-based lines, byte ranges and untrusted context. Uses file.glob exclusions and skips binary or oversized files. Check truncated before paging.",
+            "description":"Search literal UTF-8 (Allow), case-sensitive by default. Returns paths, 1-based lines, byte ranges and untrusted context; optional case folding and excluded globs. files/count output pages matching files instead of lines. Uses file.glob exclusions and skips binary or oversized files. Check truncated before paging.",
             "parameters":{"type":"object","additionalProperties":false,"required":["query"],"properties":{
                 "query":{"type":"string","minLength":1,"maxLength":MAX_SEARCH_QUERY_BYTES,"description":"No CR, LF or NUL."},
                 "path":directory_path,
                 "glob":{"type":"string","minLength":1,"maxLength":MAX_SEARCH_PATTERN_BYTES,"description":"File filter relative to path. See file.glob syntax."},
                 "context_lines":{"type":"integer","minimum":0,"maximum":MAX_SEARCH_CONTEXT,"default":SEARCH_DEFAULT_CONTEXT},
+                "case_mode":{"type":"string","enum":["sensitive","insensitive"],"default":"sensitive"},
+                "exclude_globs":{"type":"array","maxItems":MAX_SEARCH_EXCLUDES,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":MAX_SEARCH_PATTERN_BYTES}},
+                "output":{"type":"string","enum":["matches","files","count"],"default":"matches"},
                 "offset":{"type":"integer","minimum":0,"maximum":MAX_SEARCH_OFFSET,"default":0},
                 "limit":{"type":"integer","minimum":1,"maximum":SEARCH_LIMIT,"default":SEARCH_DEFAULT_LIMIT}}}}}),
         json!({"type":"function","function":{"name":"file.edit",

@@ -1,6 +1,38 @@
 //! Tool file operations: workspace-confined reads, writes, edits and directory listings.
 use super::*;
+use crate::tools::{CaseMode, SearchOutput};
+use regex::{Regex, RegexBuilder};
 use std::collections::VecDeque;
+const SEARCH_REGEX_SIZE_LIMIT: usize = 4 * 1024 * 1024;
+const SEARCH_REGEX_DFA_SIZE_LIMIT: usize = 2 * 1024 * 1024;
+
+enum SearchMatcher {
+    Literal(String),
+    Regex(Regex),
+}
+
+impl SearchMatcher {
+    fn new(query: &str, case_mode: CaseMode) -> Result<Self, ToolError> {
+        if case_mode == CaseMode::Sensitive {
+            return Ok(Self::Literal(query.to_owned()));
+        }
+        let pattern = regex::escape(query);
+        let regex = RegexBuilder::new(&pattern)
+            .case_insensitive(true)
+            .size_limit(SEARCH_REGEX_SIZE_LIMIT)
+            .dfa_size_limit(SEARCH_REGEX_DFA_SIZE_LIMIT)
+            .build()
+            .map_err(|_| format_err("invalid_regex"))?;
+        Ok(Self::Regex(regex))
+    }
+
+    fn find(&self, line: &str) -> Option<(usize, usize)> {
+        match self {
+            Self::Literal(query) => line.find(query).map(|start| (start, query.len())),
+            Self::Regex(regex) => regex.find(line).map(|m| (m.start(), m.end() - m.start())),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WalkKind {
@@ -26,7 +58,7 @@ struct ContextLine {
 
 #[derive(Clone, Copy)]
 struct SearchRule<'a> {
-    query: &'a str,
+    matcher: &'a SearchMatcher,
     context: usize,
 }
 
@@ -82,7 +114,7 @@ impl SearchAccumulator {
     ) {
         let (line_text, line_truncated) = clipped(line, MAX_SEARCH_LINE_BYTES);
         self.flush_after(line_number, &line_text, line_truncated);
-        if let Some(position) = line.find(rule.query) {
+        if let Some((position, length)) = rule.matcher.find(line) {
             self.seen_matches += 1;
             if self.seen_matches > self.offset
                 && self.seen_matches <= self.offset.saturating_add(self.limit)
@@ -98,7 +130,7 @@ impl SearchAccumulator {
                     "path": path.to_string_lossy(),
                     "line": line_number,
                     "byte_offset": line_start + position,
-                    "byte_length": rule.query.len(),
+                    "byte_length": length,
                     "text": line_text,
                     "text_truncated": line_truncated,
                     "before": before_values,
@@ -132,10 +164,42 @@ impl SearchAccumulator {
     }
 }
 
+fn count_search_matches(
+    text: &str,
+    matcher: &SearchMatcher,
+    limit: usize,
+    cancel: &CancellationToken,
+    not_after: Option<std::time::Instant>,
+) -> Result<(usize, bool), ToolError> {
+    let mut count = 0usize;
+    let mut line_start = 0usize;
+    let mut checked = 0usize;
+    while line_start < text.len() {
+        if checked.is_multiple_of(256) {
+            check_start(cancel, not_after)?;
+        }
+        checked += 1;
+        let line_end = text[line_start..]
+            .find('\n')
+            .map(|relative| line_start + relative)
+            .unwrap_or(text.len());
+        let raw = &text[line_start..line_end];
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if matcher.find(line).is_some() {
+            count += 1;
+            if count >= limit {
+                return Ok((count, true));
+            }
+        }
+        line_start = line_end.saturating_add(1);
+    }
+    Ok((count, false))
+}
+
 fn search_text(
     text: &str,
     display: &Path,
-    query: &str,
+    matcher: &SearchMatcher,
     context: usize,
     accumulator: &mut SearchAccumulator,
     cancel: &CancellationToken,
@@ -165,7 +229,7 @@ fn search_text(
             line_number,
             line,
             line_start,
-            SearchRule { query, context },
+            SearchRule { matcher, context },
             &before,
             display,
         );
@@ -530,6 +594,7 @@ impl Inner {
         &self,
         args: SearchArgs,
         glob: Option<GlobPattern>,
+        exclude_globs: Vec<GlobPattern>,
         target: DirectoryTarget,
         cancel: &CancellationToken,
         start: StartFn,
@@ -549,6 +614,12 @@ impl Inner {
                 {
                     continue;
                 }
+                if exclude_globs
+                    .iter()
+                    .any(|pattern| pattern.matches(&entry.relative))
+                {
+                    continue;
+                }
                 if files.len() >= MAX_SEARCH_FILES {
                     truncated = true;
                     break;
@@ -562,6 +633,92 @@ impl Inner {
             let offset = args.offset.unwrap_or(0);
             let limit = args.limit.unwrap_or(SEARCH_DEFAULT_LIMIT);
             let context = args.context_lines.unwrap_or(SEARCH_DEFAULT_CONTEXT);
+            let matcher =
+                SearchMatcher::new(&args.query, args.case_mode.unwrap_or(CaseMode::Sensitive))?;
+            let output = args.output.unwrap_or(SearchOutput::Matches);
+            if output != SearchOutput::Matches {
+                let mut matched = Vec::new();
+                let mut total_matches = 0usize;
+                let mut total_bytes = 0usize;
+                for entry in files {
+                    check_start(cancel, not_after)?;
+                    let size = entry.size as usize;
+                    if total_bytes.saturating_add(size) > MAX_SEARCH_BYTES {
+                        truncated = true;
+                        break;
+                    }
+                    total_bytes = total_bytes.saturating_add(size);
+                    let text = match self.read_search_text(&entry, cancel, not_after) {
+                        Ok(Some(text)) => text,
+                        Ok(None) => continue,
+                        Err(error) => return Err(error),
+                    };
+                    let remaining = MAX_SEARCH_MATCHES.saturating_sub(total_matches);
+                    if remaining == 0 {
+                        truncated = true;
+                        break;
+                    }
+                    let (count, capped) =
+                        count_search_matches(&text, &matcher, remaining, cancel, not_after)?;
+                    if count == 0 {
+                        continue;
+                    }
+                    total_matches += count;
+                    matched.push((entry.display.to_string_lossy().into_owned(), count));
+                    if capped {
+                        truncated = true;
+                        break;
+                    }
+                }
+                let start = offset.min(matched.len());
+                let end = start.saturating_add(limit).min(matched.len());
+                let mut page: Vec<Value> = matched[start..end]
+                    .iter()
+                    .map(|(path, count)| {
+                        if output == SearchOutput::Files {
+                            json!(path)
+                        } else {
+                            json!({"path": path, "count": count})
+                        }
+                    })
+                    .collect();
+                let mut has_more = end < matched.len();
+                loop {
+                    let value = json!({
+                        "path": target.resolved.to_string_lossy(),
+                        "query": args.query,
+                        "glob": args.glob,
+                        "output": if output == SearchOutput::Files {"files"} else {"count"},
+                        "offset": offset,
+                        "limit": limit,
+                        "files": page,
+                        "next_offset": if has_more {Some(offset.saturating_add(page.len()))} else {None},
+                        "has_more": has_more,
+                        "truncated": truncated,
+                        "ordering": "path",
+                        "snapshot": false,
+                        "total_matches": if output == SearchOutput::Count {Some(total_matches)} else {None},
+                    });
+                    if serde_json::to_vec(&value).expect("JSON").len()
+                        <= self.settings.max_output_bytes
+                    {
+                        return Ok(ToolOutcome {
+                            status: "completed".into(),
+                            result: value,
+                            effect: "none".into(),
+                            artifacts: vec![],
+                        });
+                    }
+                    if page.pop().is_none() {
+                        return Err(err("output_limit"));
+                    }
+                    truncated = true;
+                    has_more = true;
+                    if page.is_empty() {
+                        return Err(err("output_limit"));
+                    }
+                }
+            }
             let mut accumulator = SearchAccumulator::new(offset, limit);
             let mut total_bytes = 0usize;
             for entry in files {
@@ -583,7 +740,7 @@ impl Inner {
                 search_text(
                     &text,
                     &entry.display,
-                    &args.query,
+                    &matcher,
                     context,
                     &mut accumulator,
                     cancel,

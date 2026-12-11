@@ -25,9 +25,6 @@ impl SearchMatcher {
         } else {
             query.to_owned()
         };
-        if pattern.len() > MAX_SEARCH_QUERY_BYTES {
-            return Err(format_err("regex_too_complex"));
-        }
         let regex = RegexBuilder::new(&pattern)
             .case_insensitive(case_mode == CaseMode::Insensitive)
             .size_limit(SEARCH_REGEX_SIZE_LIMIT)

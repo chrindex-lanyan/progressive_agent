@@ -433,18 +433,16 @@ impl ToolHost {
                     a.mode.unwrap_or(crate::tools::SearchMode::Literal),
                 )?;
                 let glob = a.glob.as_deref().map(compile_glob).transpose()?;
-                let exclude_globs = a
-                    .exclude_globs
-                    .as_deref()
-                    .unwrap_or_default()
+                let exclude_patterns = a.exclude_globs.as_deref().unwrap_or_default();
+                if exclude_patterns.len() > MAX_SEARCH_EXCLUDES {
+                    return Err(format_err("invalid_exclude_glob"));
+                }
+                let exclude_globs = exclude_patterns
                     .iter()
                     .map(|pattern| {
                         compile_glob(pattern).map_err(|_| format_err("invalid_exclude_glob"))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                if exclude_globs.len() > MAX_SEARCH_EXCLUDES {
-                    return Err(format_err("invalid_exclude_glob"));
-                }
                 let target = self.inner.directory(a.path.as_deref().unwrap_or("."))?;
                 check_search_start_path(&target.resolved)?;
                 (

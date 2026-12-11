@@ -1089,12 +1089,23 @@ async fn search_regex_mode_compiles_once_and_rejects_invalid_patterns_before_adm
     assert_eq!(invalid.code, "invalid_regex");
     assert_eq!(invalid.format_error, true);
 
-    let escaped_too_large = host
+    let large_literal = execute(
+        &host,
+        "file.search",
+        json!({"query":"*".repeat(1024), "mode":"literal", "case_mode":"insensitive"}),
+    )
+    .await;
+    assert_eq!(large_literal.status, "completed");
+
+    let too_many_excludes = (0..=MAX_SEARCH_EXCLUDES)
+        .map(|n| format!("part-{n}/**"))
+        .collect::<Vec<_>>();
+    let invalid_excludes = host
         .prepare(
             Uuid::new_v4(),
             "file.search",
-            json!({"query":"*".repeat(1024), "mode":"literal", "case_mode":"insensitive"}),
+            json!({"query":"needle", "exclude_globs": too_many_excludes}),
         )
         .unwrap_err();
-    assert_eq!(escaped_too_large.code, "regex_too_complex");
+    assert_eq!(invalid_excludes.code, "invalid_exclude_glob");
 }

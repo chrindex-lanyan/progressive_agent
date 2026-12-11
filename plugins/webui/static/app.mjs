@@ -2,10 +2,6 @@ import {createPanelTabs} from './views/tabs.mjs';
 import {createState,context,current,operationId,selectSession,activeSession,eligibility,hasUnconfirmedUploadSubmit,memberPageHash,memberPageFromHash,sessionHash,sessionFromHash,sessionIdFromHash,teamSupported} from './state.mjs';
 import {createSessionList} from './session-list.mjs';
 import {createSessionHistory} from './session-history.mjs';
-import {createHistoryGrants} from './history-grants.mjs';
-import {createSshGrants} from './ssh-grants.mjs';
-import {createRootGrants} from './root-grants.mjs';
-import {createKbModelGrants} from './kb-model-grants.mjs';
 import {createRpc,humanizeError,errorDiagnostic,loginFailureText,isTransientError,isTransientBannerText} from './rpc.mjs';
 import {createWorkbenchClient,createWorkbenchView,parseWorkspaceHash,workspaceHash,browserTabWorkspaceDrafts,isArchivedWorkspace} from './workbench.mjs';
 import {createEvents} from './events.mjs';
@@ -13,14 +9,10 @@ import {createActions,confirmLogout} from './actions.mjs';
 import {createExports} from './exports.mjs';
 import {createImageViews,imageSources} from './images.mjs';
 import {createImageUploads,canUploadImages,imageUploadSupported} from './image-uploads.mjs';
-import {createDocumentUploads,canUploadDocuments,documentUploadSupported} from './document-uploads.mjs';
-import {createSessionDocuments} from './session-documents.mjs';
 import {bindComposerAttachments} from './composer-attachments.mjs';
 import {createArtifactViews} from './artifacts.mjs';
 import {createPermissionControls,createThinkingControls,createWorkspaceView} from './views/workspace.mjs';
 import {createJobsView} from './jobs.mjs';
-import {createAutomationsView} from './automations.mjs';
-import {createGoalView} from './goal.mjs';
 import {createUsageView} from './views/usage.mjs';
 import {createSessionNavigation,createSessionSidebar} from './views/navigation.mjs';
 import {createSettingsView,createAppMenu} from './views/settings.mjs';
@@ -31,12 +23,12 @@ import {createQuestionsView} from './views/questions.mjs';
 import {$,status,toggleInspector} from './views/dom.mjs';
 import {installFieldHelp} from './views/field-help.mjs';
 import {installPaneResizers} from './layout.mjs';
-import {createTaskPlanView,createBlackboardView} from './views/task-plan.mjs';
+import {createAutoContinueView,createTaskPlanView,createBlackboardView} from './views/task-plan.mjs';
 import {createInspectorSpaceController,createWorkspaceFilesView} from './views/workspace-files.mjs';
 import {bindDialogFocusTrap} from './dialog-focus.mjs';
 import {MISSING_WORKSPACE_ID,WORKSPACE_OPEN_FAILED} from './workspace-copy.mjs';
 installFieldHelp();
-installPaneResizers();
+const paneResizers=installPaneResizers();
 const state=createState(),rpc=createRpc(undefined,{workspace:()=>state.workbench?state.workspaceId:undefined});
 const diskUsagePanel=$('session-disk-usage');
 const diskUsageRefresh=$('session-disk-refresh');
@@ -59,14 +51,14 @@ function defaultSessionTitle(){
 const workbench=createWorkbenchView({client:workbenchClient,live:()=>state.authenticated&&state.workbench,
   beforeSelect:checkWorkspaceSwitch,onSelect:switchWorkspace,onError:error=>{if(error.status===401)onError(error);},
   defaultTitle:defaultSessionTitle,onListChange:()=>syncWorkbenchChrome(),onSessionsChange:(workspaceId,sessions)=>{
-    if(state.authenticated&&state.workspaceId===workspaceId){state.sessions=sessions;historyGrants.render();}
+    if(state.authenticated&&state.workspaceId===workspaceId){state.sessions=sessions;}
   },
   onSessionArchive:()=>actions.lifecycle('archive'),
   onSessionStop:()=>actions.stop('immediate'),
   isSessionRunning:(wid,sid)=>state.workspaceId===wid&&state.session?.id===sid&&!!state.data?.active_run_id}).bind();
 let rendering=false;
 function renderTimelineAdjuncts({following}){actions.reconcileLocalInput();feedback.render();questions({autoScroll:following});}
-function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();documentUploads.sync();sessionDocuments.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});syncSessionManagement();auditExport.render();thinking.sync();renderImageUploads();renderDocumentUploads();renderUploadSubmission();sessionDocuments.render(document,$('session-documents'),$('transcript-list'));composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();historyGrants.render();rootGrants.render();sshGrants.render();syncSessionAuthorization();kbModelGrants.render();jobs.render();automations.render();goal.render();plan.sync();blackboard.sync();usage.render();syncComposerModelBar();settings.sync();syncTeam();syncInspectorHint();if(inspectorSpace.current()==='files')$('inspector-more').hidden=true;workspaceFiles.syncCapabilities();reviews();navigation.sync();syncWorkbenchChrome();}finally{rendering=false;}}
+function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});syncSessionManagement();auditExport.render();thinking.sync();renderImageUploads();renderUploadSubmission();composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();jobs.render();autoContinue.sync();plan.sync();blackboard.sync();usage.render();syncComposerModelBar();settings.sync();syncTeam();syncInspectorHint();if(inspectorSpace.current()==='files')$('inspector-more').hidden=true;workspaceFiles.syncCapabilities();reviews();navigation.sync();syncWorkbenchChrome();}finally{rendering=false;}}
 function clearTransientChatError(){
   const node=$('chat-status');
   if(!node||!node.textContent)return;
@@ -84,8 +76,11 @@ function onError(error,target='chat-status',{login=false,observation=false}={}){
     const wasAuthenticated=state.authenticated;
     window.__paAuthBoot?.clear();
     if(wasAuthenticated)logoutLocal();
+    const dest=wasAuthenticated?'login-message':target;
+    const destNode=$(dest);
+    if(destNode)destNode.title=errorDiagnostic(error);
     const text=loginFailureText(error,{login,authenticated:wasAuthenticated});
-    if(text)status(target,text,'is-error');
+    if(text)status(dest,text,'is-error');
     return;
   }
   if(observation&&target==='chat-status'&&isTransientError(error)){
@@ -133,7 +128,6 @@ function syncWorkbenchChrome(){
 }
 const imageViews=createImageViews(state,{rpc});
 const imageUploads=createImageUploads(state,{rpc,onChange:render,onError:message=>status('image-upload-status',message,'is-error')});
-const documentUploads=createDocumentUploads(state,{rpc,onChange:render,onError:message=>status('document-upload-status',message,'is-error')});
 function renderImageUploads(){
   const supported=imageUploadSupported(state),pending=state.pendingSubmissions.get(state.session?.id)?.hasUploads;
   const input=$('composer-image-files');
@@ -152,41 +146,22 @@ function renderImageUploads(){
     ()=>imageSources($('composer-images').value).length));
 }
 
-function renderDocumentUploads(){
-  const supported=documentUploadSupported(state),pending=state.pendingSubmissions.get(state.session?.id)?.hasUploads;
-  $('composer-document-options').hidden=!supported;
-  $('composer-document-files').disabled=!canUploadDocuments(state)||state.busy.has('action')||!!pending;
-  $('composer-document-upload-note').textContent=supported
-    ?'选择 DOCX、XLSX、PPTX 或 PDF 原件，最多 2 份，每份不超过 '+state.info.document_upload_limits.max_document_bytes+' 字节。':'';
-  $('composer-document-upload-list').replaceChildren(...documentUploads.rows(document));
-  const recovery=documentUploads.recoveryInfo();
-  $('composer-document-recovery').hidden=!recovery;
-  $('composer-document-recovery-list-btn').disabled=!activeSession(state)||!!recovery?.busy;
-  $('composer-document-recovery-list-btn').textContent=recovery?'刷新未提交文档':'查看未提交文档';
-  $('composer-document-recovery-status').textContent=recovery?.message??'';
-  $('composer-document-recovery-list').replaceChildren(...documentUploads.recoveryRows(document));
-}
 
 function renderUploadSubmission(){
   const pending=state.pendingSubmissions.get(state.session?.id)?.hasUploads;
   $('composer-upload-pending').hidden=!pending;
   $('composer-upload-retry').disabled=!state.capabilities.has('session.submit')||state.busy.has('action')
     ||!eligibility(state).retrySubmission;
-  if(pending||imageUploads.hasIncomplete()||documentUploads.hasIncomplete())$('send-btn').disabled=true;
+  if(pending||imageUploads.hasIncomplete())$('send-btn').disabled=true;
 }
 const artifactViews=createArtifactViews(state,{rpc});
-const sessionDocuments=createSessionDocuments(state,{rpc,documentNodes:artifactViews.documentNodes,onChange:render,onClose:()=>composerAttachments.close(true)});
-const workspace=createWorkspaceView(state,choose,imageViews,artifactViews,{loadOlder:()=>events.loadOlder(),showLatest:()=>events.showLatest(),retryHistory:()=>events.retryHistory(),
+const workspace=createWorkspaceView(state,choose,imageViews,artifactViews,{loadOlder:()=>events.loadOlder(),loadNewer:()=>events.loadNewer(),showLatest:()=>events.showLatest(),retryHistory:()=>events.retryHistory(),
   titleRpc:rpc,refreshTitle:()=>{events.schedule();void loadSessions();},onTitleError:onError,previewRpc:rpc,onPreviewUnauthorized:onError});
 const sessionList=createSessionList(state,{rpc,onError,onChange:query=>{workspace.search(query);workspace.sessions();},onLoaded:restoreRememberedSession});
 const sessionHistory=createSessionHistory(state,{rpc,onError});
-const historyGrants=createHistoryGrants(state,{rpc,onError});
-const rootGrants=createRootGrants(state,{rpc,onError});
-const sshGrants=createSshGrants(state,{rpc,onError});
-const kbModelGrants=createKbModelGrants(state,{rpc,onError});
 const usage=createUsageView(state);
 const navigation=createSessionNavigation();
-const sidebar=createSessionSidebar();
+const sidebar=createSessionSidebar({onToggle:()=>paneResizers.syncLayout()});
 const settings=createSettingsView(state,{rpc,refreshCatalog:()=>{workspace.catalog();events.schedule();},onChange:render,onError,canProbeProvider:()=>state.capabilities.has('provider.test'),probeProvider:binding=>rpc.call('provider.test',binding),
   listWorkbenchArchives:async ()=>(await workbenchClient.list()).filter(isArchivedWorkspace).map(row=>({...row,manageable:true})),
   openArchiveManagement:async row=>{
@@ -201,16 +176,14 @@ const settings=createSettingsView(state,{rpc,refreshCatalog:()=>{workspace.catal
     }
   }});
 let team,teamImportStarted=false;
+const autoContinue=createAutoContinueView(state,{rpc,onUnauthorized:onError,onError:e=>onError(e,'chat-status'),onRefresh:()=>events.schedule()});
 const blackboard=createBlackboardView(state,{rpc,onUnauthorized:onError});
 const plan=createTaskPlanView(state,{rpc,onUnauthorized:onError});
 const jobs=createJobsView(state,{rpc,onChange:render,onError});
-const automations=createAutomationsView(state,{rpc,onError});
-const goal=createGoalView(state,{rpc,onError,onWrite:()=>events.schedule()});
-const events=createEvents({state,rpc,onChange:render,onPreviewChange:workspace.renderPreviewFrame,onError:error=>onError(error,'chat-status',{observation:true}),onHealthy:clearTransientChatError,onConnection:value=>{state.sshConnectionReady=value.startsWith('已连接');$('connection-status').textContent=value;
+const events=createEvents({state,rpc,onChange:render,onPreviewChange:workspace.renderPreviewFrame,onError:error=>onError(error,'chat-status',{observation:true}),onHealthy:clearTransientChatError,onConnection:value=>{$('connection-status').textContent=value;
     // Recovery clears a stale transient banner; explicit action errors stay visible.
-    if(state.sshConnectionReady)clearTransientChatError();
-    sshGrants.render();syncSessionAuthorization();},onConnectionReady:()=>{team?.reconnectObservation();void settings.workspaceLifecycle.refresh({quiet:true});void refreshConnectionLists();},onTeamActivity:payload=>team?.noteActivity(payload),onWorkspaceChanged:payload=>settings.workspaceLifecycle.note(payload),onHistoryState:payload=>sessionHistory.noteState(payload),onRunActivity:()=>workbench.refreshActivity(state.workspaceId),onDocumentGrantChanged:(payload,options)=>sessionDocuments.noteChanged(payload,options),onTitleChange:()=>void loadSessions(),reconcileHistory:()=>sessionHistory.reconcile(),reconcileWorkspace:()=>settings.workspaceLifecycle.refresh({quiet:true}),onGrantRevoked:payload=>{settings.onGrantRevoked(payload);historyGrants.noteRevoked(payload);rootGrants.noteRevoked(payload);sshGrants.noteRevoked(payload);kbModelGrants.noteRevoked(payload);},reconcileGrants:async()=>{await settings.reconcileGrants();await historyGrants.refresh();await rootGrants.refresh();await sshGrants.refresh({automatic:true});await kbModelGrants.refresh({automatic:true});},onJob:payload=>jobs.note(payload),reconcileJobs:()=>jobs.reconcile(),onBlackboardChanged:blackboard.invalidate,reconcilePlan:plan.reconcile});
-const actions=createActions({state,rpc,render,refresh:events.schedule,loadSessions,onError,imageUploads,documentUploads,feedback});
+    if(value.startsWith('已连接'))clearTransientChatError();},onConnectionReady:()=>{team?.reconnectObservation();void settings.workspaceLifecycle.refresh({quiet:true});void refreshConnectionLists();},onTeamActivity:payload=>team?.noteActivity(payload),onWorkspaceChanged:payload=>settings.workspaceLifecycle.note(payload),onHistoryState:payload=>sessionHistory.noteState(payload),onRunActivity:()=>workbench.refreshActivity(state.workspaceId),onTitleChange:()=>void loadSessions(),reconcileHistory:()=>sessionHistory.reconcile(),reconcileWorkspace:()=>settings.workspaceLifecycle.refresh({quiet:true}),onJob:payload=>jobs.note(payload),reconcileJobs:()=>jobs.reconcile(),onBlackboardChanged:blackboard.invalidate,reconcilePlan:plan.reconcile});
+const actions=createActions({state,rpc,render,refresh:events.schedule,loadSessions,onError,imageUploads,feedback});
 const thinking=createThinkingControls(state,{rpc,render,onError,refresh:events.schedule});
 const permission=createPermissionControls(state,{rpc,render,onError,refresh:events.schedule});
 const questions=createQuestionsView(state,actions);
@@ -245,7 +218,7 @@ function linkedSessionId(){
 }
 function checkWorkspaceSwitch(){
   if(state.promptDirty||settings.hasDirty())throw new Error('请先保存或放弃当前提示词或设置草稿，再切换工作区。');
-  if(state.busy.has('create')||state.busy.has('action')||hasUnconfirmedUploadSubmit(state)||imageUploads.hasDraft()||documentUploads.hasDraft())throw new Error('请先确认发送结果，或处理当前未提交附件，再切换工作区。草稿仍在当前工作区。');
+  if(state.busy.has('create')||state.busy.has('action')||hasUnconfirmedUploadSubmit(state)||imageUploads.hasDraft())throw new Error('请先确认发送结果，或处理当前未提交附件，再切换工作区。草稿仍在当前工作区。');
 }
 function saveWorkspaceDrafts(){
   if(!state.workbench||!state.workspaceId)return;
@@ -285,7 +258,6 @@ function switchWorkspace(row,session,{manage=false,record=null,trigger=null}={})
     }
     return;
   }
-  if(goal.hasDraft()&&!window.confirm('当前目标尚未保存。切换工作区并放弃这份目标草稿？'))throw new Error('已取消切换工作区，目标草稿仍在。');
   if(workspaceFiles.hasDirty()&&!window.confirm('当前工作区文件有未保存修改。切换工作区并放弃修改？'))throw new Error('已取消切换工作区，文件草稿仍在。');
   try{saveWorkspaceDrafts();}catch{throw new Error('浏览器无法保存当前标签页的草稿；保留原工作区，请先保存草稿或清理浏览器储存空间。');}
   // Tree branches may read their own lists; chat stores and its event stream
@@ -297,7 +269,6 @@ function switchWorkspace(row,session,{manage=false,record=null,trigger=null}={})
   location.reload();
 }
 function choose(session){
-  if(goal.hasDraft()&&!window.confirm('当前目标尚未保存。切换会话并放弃这份目标草稿？'))return false;
   if(state.promptDirty&&!window.confirm('当前系统提示尚未保存。切换会话并放弃这份提示草稿？'))return false;
   navigation.close();
   if(state.session){state.drafts.set(state.session.id,$('composer-input').value);state.imageDrafts.set(state.session.id,$('composer-images').value);}
@@ -473,20 +444,20 @@ async function bootstrap(){
 function logoutLocal(){
   hostInfoRequest++;
   window.__paAuthBoot?.clear();state.workspaceLifecycleLoading=false;
-  $('workbench-management-dialog').close();events.stop();state.authenticated=false;state.approvalChecks=new Map();workbench.reset();tabDrafts.clear();settings.clear();team?.clear();workspace.clearTranscript();imageUploads.clear();documentUploads.clear();sessionDocuments.clear();imageViews.clear();artifactViews.clear();selectSession(state,null);rememberSession(null);state.capabilities.clear();state.hostCapabilities.clear();state.info=null;state.catalog=null;state.sessions=[];state.workspaceId=null;syncSessionManagement();auditExport.render();state.drafts.clear();state.imageDrafts.clear();state.pendingSubmissions.clear();state.interruptedPreviews=[];$('composer-images').value='';$('composer-image-files').value='';$('composer-document-files').value='';
-  permission.sync();goal.render();plan.sync();blackboard.sync();sessionHistory.render();historyGrants.render();rootGrants.render();sshGrants.render();syncSessionAuthorization();syncInspectorHint();kbModelGrants.render();workspaceFiles.reset();inspectorSpace.reset();
+  $('workbench-management-dialog').close();events.stop();state.authenticated=false;state.approvalChecks=new Map();workbench.reset();tabDrafts.clear();settings.clear();team?.clear();workspace.clearTranscript();imageUploads.clear();imageViews.clear();artifactViews.clear();selectSession(state,null);rememberSession(null);state.capabilities.clear();state.hostCapabilities.clear();state.info=null;state.catalog=null;state.sessions=[];state.workspaceId=null;syncSessionManagement();auditExport.render();state.drafts.clear();state.imageDrafts.clear();state.pendingSubmissions.clear();state.interruptedPreviews=[];$('composer-images').value='';$('composer-image-files').value='';
+  permission.sync();autoContinue.sync();plan.sync();blackboard.sync();sessionHistory.render();syncInspectorHint();workspaceFiles.reset();inspectorSpace.reset();
   $('app-view').hidden=true;$('login-view').hidden=false;$('token-input').value='';$('composer-input').value='';$('prompt-override').value='';
   $('session-search').value='';workspace.search('');navigation.close();sidebar.reset();
   sessionList.clear();
-  $('session-list').replaceChildren();$('transcript-list').replaceChildren();$('questions-list').replaceChildren();$('pending-approval-list').replaceChildren();$('pending-approval-dock').hidden=true;$('approvals-status').textContent='';$('approvals-list').replaceChildren();$('tool-outcome-notice').hidden=true;$('tool-outcome-message').textContent='';$('replay-result').replaceChildren();$('model-probe-result').textContent='';$('token-input').focus();
+  $('session-list').replaceChildren();$('transcript-list').replaceChildren();$('questions-list').replaceChildren();$('pending-approval-list').replaceChildren();$('pending-approval-dock').hidden=true;$('approvals-status').textContent='';$('approvals-list').replaceChildren();$('tool-outcome-notice').hidden=true;$('tool-outcome-message').textContent='';$('model-probe-result').textContent='';$('token-input').focus();
 }
 $('login-form').addEventListener('submit',async event=>{
   event.preventDefault();if($('login-btn').disabled)return;let token=$('token-input').value;$('token-input').value='';
   $('login-btn').disabled=true;status('login-message','正在安全登录…');
-  try{const result=await rpc.login(token);token='';if(result?.ok===false)throw new Error('登录失败');await bootstrap();status('login-message','');}
+  try{const result=await rpc.login(token);token='';if(result?.ok===false)throw new Error('登录失败');try{await bootstrap();status('login-message','');}catch(e){onError(e,'login-message');}}
   catch(e){token='';onError(e,'login-message',{login:true});}finally{$('login-btn').disabled=false;}
 });
-async function logout(){if(!confirmLogout(state,state.promptDirty||settings.hasDirty(),message=>window.confirm(message)))return;if(goal.hasDraft()&&!window.confirm('当前目标尚未保存。退出并放弃这份目标草稿？'))return;if(workspaceFiles.hasDirty()&&!window.confirm('当前工作区文件有未保存修改。退出并放弃修改？'))return;appMenu.close();logoutLocal();$('login-btn').disabled=true;try{await rpc.logout();status('login-message','已退出');}catch(e){onError(e,'login-message');}finally{$('login-btn').disabled=false;}}
+async function logout(){if(!confirmLogout(state,state.promptDirty||settings.hasDirty(),message=>window.confirm(message)))return;if(workspaceFiles.hasDirty()&&!window.confirm('当前工作区文件有未保存修改。退出并放弃修改？'))return;appMenu.close();logoutLocal();$('login-btn').disabled=true;try{await rpc.logout();status('login-message','已退出');}catch(e){onError(e,'login-message');}finally{$('login-btn').disabled=false;}}
 $('create-session-form').onsubmit=async event=>{
   event.preventDefault();if(!state.authenticated||$('create-session-btn').disabled)return;
   const title=$('session-title').value.trim();
@@ -525,16 +496,12 @@ $('inspector-toggle').onclick=()=>{
 };
 $('inspector-close').onclick=closeInspector;
 const inspectorTabs=createPanelTabs($('inspector-nav'), [
+  {id:'usage-panel',ids:['usage-panel','activity-details','approvals-panel'],label:'用量与运行'},
   {id:'task-panel',label:'任务'},
-  {id:'goal-panel',label:'目标'},
-  {id:'blackboard-panel',label:'大黑板'},
   {id:'session-team-panel',label:'团队'},
-  {id:'usage-panel',label:'用量'},
-  {id:'activity-details',ids:['activity-details','approvals-panel'],label:'运行',extra:true},
-  {id:'authorization-panel',label:'授权',extra:true},
-  {id:'history-panel',label:'搜索',extra:true},
-  {id:'automations-panel',label:'自动化',extra:true},
+  {id:'blackboard-panel',label:'大黑板'},
   {id:'management-panel',ids:['management-panel','export-panel','model-panel'],label:'会话',extra:true},
+  {id:'history-panel',label:'搜索',extra:true},
 ], {more:$('inspector-more'),fallback:$('inspector-close'),minPrimary:2});
 function syncInspectorHint(){
   const hint=$('inspector-session-hint');
@@ -572,16 +539,6 @@ function syncTeam(){
 $('session-team-panel').addEventListener('toggle',syncTeam);
 $('settings-dialog').addEventListener('close',syncTeam);
 $('settings-dialog').addEventListener('toggle',syncTeam);
-let sessionAuthorizationEpoch;
-function syncSessionAuthorization(){
-  const panel=$('authorization-panel');
-  if(sessionAuthorizationEpoch!==state.epoch){
-    sessionAuthorizationEpoch=state.epoch;
-    for(const details of panel.querySelectorAll('details[open]'))details.open=false;
-  }
-  const available=['root-grants','ssh-grants','history-grants'].some(id=>!$(id).hidden);
-  if(panel.hidden===available)panel.hidden=!available;
-}
 function syncSessionManagement(){
   const input=$('manage-session-id'),id=state.authenticated?(state.session?.id??''):'';
   if(input.value!==id){input.value=id;status('copy-session-id-status','');}
@@ -653,7 +610,7 @@ document.addEventListener('keydown',event=>{
   if((sidebar.isOpen()&&$('session-sidebar').contains(focused)&&navigation.escape())||sidebar.escape()){event.preventDefault();return;}
   if(!$('inspector').hidden){event.preventDefault();closeInspector();}
 });
-const composerAttachments=bindComposerAttachments($,{openDocuments:sessionDocuments.open});
+const composerAttachments=bindComposerAttachments($);
 $('composer-form').onsubmit=e=>{e.preventDefault();actions.send();};
 $('composer-permission-mode').onchange=permission.change;
 $('composer-input').oninput=()=>{if(state.session)state.drafts.set(state.session.id,$('composer-input').value);};
@@ -668,13 +625,6 @@ $('composer-image-files').onchange=event=>{
 $('composer-upload-retry').onclick=actions.retrySubmission;
 $('composer-upload-list-btn').onclick=imageUploads.refreshRecovery;
 $('composer-upload-recovery-close').onclick=imageUploads.closeRecovery;
-$('composer-document-files').onchange=event=>{
-  const input=event.currentTarget,files=Array.from(input.files??[]);input.value='';
-  status('document-upload-status','');
-  void documentUploads.select(files);
-};
-$('composer-document-recovery-list-btn').onclick=documentUploads.refreshRecovery;
-$('composer-document-recovery-close').onclick=documentUploads.closeRecovery;
 
 navigation.bind();sidebar.bind();
 $('composer-input').onkeydown=e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){e.preventDefault();actions.send();}};
@@ -745,11 +695,12 @@ function syncComposerModelBar(){
     if(thinkSel.dataset.sig!==tSig){
       thinkSel.dataset.sig=tSig;
       thinkSel.replaceChildren(...opts.map(o=>{
-        const c=document.createElement('option');c.value=o.value;c.textContent=o.textContent;c.disabled=o.disabled;return c;
+        const c=document.createElement('option');c.value=o.value;c.textContent=o.value===''&&o.textContent==='继承模型默认'?'默认':o.textContent;c.disabled=o.disabled;return c;
       }));
     }
     if(thinkSel.value!==srcThink.value)thinkSel.value=srcThink.value;
     thinkSel.disabled=srcThink.disabled||state.busy.has('action');
+    thinkSel.title=thinkSel.value===''?'切换思考档位（继承模型默认）':'切换思考档位';
   }
 }
 if($('composer-model-select'))$('composer-model-select').onchange=async()=>{
@@ -787,10 +738,10 @@ for(const button of settingsTabButtons)button.addEventListener('keydown',event=>
 const markPromptDirty=()=>{state.promptDirty=true;$('prompt-dirty').textContent='有未保存修改';};
 $('prompt-override').oninput=markPromptDirty;$('prompt-mode').onchange=markPromptDirty;
 $('prompt-save-btn').onclick=()=>actions.prompt(false);$('prompt-clear-btn').onclick=()=>actions.prompt(true);
-$('jobs-refresh-btn').onclick=()=>void jobs.refresh();$('export-btn').onclick=exports.load;$('export-start-btn').onclick=exports.start;$('export-cancel-btn').onclick=exports.cancel;$('export-status-btn').onclick=exports.inspect;$('replay-btn').onclick=actions.replay;
-window.addEventListener('pagehide',()=>{try{saveWorkspaceDrafts();}catch{/* shutdown; no safe retry */}events.stop();imageUploads.clear();documentUploads.clear();});
+$('jobs-refresh-btn').onclick=()=>void jobs.refresh();$('export-btn').onclick=exports.start;
+window.addEventListener('pagehide',()=>{try{saveWorkspaceDrafts();}catch{/* shutdown; no safe retry */}events.stop();imageUploads.clear();});
 window.addEventListener('pageshow',event=>{if(event.persisted)location.reload();});
-window.addEventListener('beforeunload',event=>{if(state.promptDirty||settings.hasDirty()||hasUnconfirmedUploadSubmit(state)||imageUploads.hasDraft()||documentUploads.hasDraft()){event.preventDefault();event.returnValue='';}});
+window.addEventListener('beforeunload',event=>{if(state.promptDirty||settings.hasDirty()||hasUnconfirmedUploadSubmit(state)||imageUploads.hasDraft()){event.preventDefault();event.returnValue='';}});
 // Cookie re-entry checks the workbench list or standalone system.info; it never
 // probes a provider, creates a session, or submits inference.
 $('login-btn').disabled=true;

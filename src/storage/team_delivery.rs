@@ -392,6 +392,159 @@ impl Storage {
         self.business_result(result)
     }
 
+    /// Multi-member snapshot for `team_wait` (including `timeout_ms = 0` live
+    /// roster inspection). Returns each watched child's execution state, latest
+    /// bounded untrusted output, error code, and active member quota.
+    pub fn team_wait_snapshot(
+        &self,
+        session: Uuid,
+        member_ids: Option<&[Uuid]>,
+        max_members: usize,
+    ) -> std::result::Result<Value, RpcError> {
+        self.check_healthy()?;
+        self.get_session(session)?;
+        let limit = max_members.clamp(1, MAX_TEAM_MEMBERS);
+        let Some(team) = self.team(session)? else {
+            if member_ids.is_some() {
+                return Err(RpcError::new(
+                    NOT_FOUND,
+                    "team is not created for this session",
+                ));
+            }
+            return Ok(json!({
+                "members": [],
+                "quota": {"active": 0, "max": limit},
+            }));
+        };
+        let all_members = self.members(session)?;
+        let workers: Vec<TeamMember> = all_members
+            .into_iter()
+            .filter(|m| m.role == MEMBER_ROLE_MEMBER)
+            .collect();
+        let active_workers = workers
+            .iter()
+            .filter(|m| m.status == MEMBER_STATUS_ACTIVE)
+            .count();
+        let watched: Vec<TeamMember> = match member_ids {
+            Some(ids) => {
+                let mut selected = Vec::with_capacity(ids.len());
+                let mut seen = BTreeSet::new();
+                for id in ids {
+                    if id.is_nil() {
+                        return Err(RpcError::invalid_params("member_id must not be nil"));
+                    }
+                    if !seen.insert(*id) {
+                        continue;
+                    }
+                    let Some(member) = workers.iter().find(|m| m.id == *id) else {
+                        return Err(RpcError::new(NOT_FOUND, "team member not found"));
+                    };
+                    selected.push(member.clone());
+                }
+                selected
+            }
+            None => workers
+                .into_iter()
+                .filter(|m| m.status == MEMBER_STATUS_ACTIVE)
+                .collect(),
+        };
+        let mut rows = Vec::with_capacity(watched.len());
+        for member in watched {
+            let queued: i64 = self
+                .db
+                .query_row(
+                    "SELECT EXISTS(
+                         SELECT 1 FROM team_member_deliveries delivery
+                         JOIN team_messages message ON message.id=delivery.message_id
+                         WHERE message.team_id=?1 AND message.member_id=?2
+                           AND message.recipient_member_id=message.member_id
+                           AND message.role='user' AND message.status='delivered'
+                           AND delivery.run_id IS NULL AND delivery.injected_at IS NULL
+                     )",
+                    params![team.id.to_string(), member.id.to_string()],
+                    |row| row.get(0),
+                )
+                .map_err(storage_error)?;
+            let latest_run = self
+                .db
+                .query_row(
+                    "SELECT run.id,run.status,run.output,run.error_code,
+                            completion.status,
+                            (SELECT MAX(delivery.injected_at)
+                             FROM team_member_deliveries delivery
+                             WHERE delivery.run_id=run.id)
+                     FROM team_member_runs run
+                     LEFT JOIN team_completions completion
+                            ON completion.member_id=run.member_id
+                           AND completion.run_id=run.id
+                     WHERE run.team_id=?1 AND run.member_id=?2
+                     ORDER BY run.created_at DESC, run.rowid DESC LIMIT 1",
+                    params![team.id.to_string(), member.id.to_string()],
+                    |row| {
+                        Ok((
+                            uuid_column(row, 0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                            row.get::<_, Option<String>>(4)?,
+                            row.get::<_, Option<String>>(5)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(storage_error)?;
+            let (status, run_id, injected_at, untrusted_text, error_code) = match latest_run {
+                Some((run_id, stored, output, error_code, completion, injected_at)) => {
+                    let st = if stored == "running" {
+                        "running".to_owned()
+                    } else if queued != 0 {
+                        "queued".to_owned()
+                    } else {
+                        wait_status(&stored, completion.as_deref())
+                    };
+                    let text = if st == "completed" {
+                        output.as_deref().map(bounded_wait_excerpt)
+                    } else {
+                        None
+                    };
+                    let err = if st == "queued" || st == "running" {
+                        None
+                    } else {
+                        error_code
+                    };
+                    (st, Some(run_id), injected_at, text, err)
+                }
+                None => (
+                    if queued != 0 {
+                        "queued".to_owned()
+                    } else {
+                        "idle".to_owned()
+                    },
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+            };
+            rows.push(json!({
+                "member_id": member.id,
+                "name": member.name,
+                "member_status": member.status,
+                "status": status,
+                "model_selection": member.model_selection,
+                "thinking_level": member.thinking_level,
+                "run_id": run_id,
+                "injected_at": injected_at,
+                "untrusted_text": untrusted_text,
+                "error_code": error_code,
+            }));
+        }
+        Ok(json!({
+            "members": rows,
+            "quota": {"active": active_workers, "max": limit},
+        }))
+    }
+
     /// Storage half of a leader wait. The target is resolved inside this
     /// session's own team; an id owned by another team is reported as not found
     /// so the caller cannot infer cross-team state. Stored status is running

@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createState,HARNESS_CAPABILITIES,harnessSupported,INGRESS_CAPABILITIES,ingressSupported,ingressOperationSupported} from '../../static/state.mjs';
 import {createSettingsView, settingsSupported, SETTINGS_CAPABILITIES} from '../../static/views/settings.mjs';
-import {KB_CAPABILITIES,KB_REVIEW_READ,KB_REVIEW_WRITE} from '../../static/views/kb.mjs';
 import {Node, descendants} from './fake-dom.mjs';
 
 const providerCatalog = {default: null, providers: {legacy: {name: 'Legacy', enabled: true,
@@ -584,64 +583,8 @@ test('dirty tab navigation preserves drafts without prompting or saving', async 
 
 
 
-test('closing settings during the first KB import does not mount an inactive view or issue a read', async t => {
-  const f=fixture(t,[...KB_CAPABILITIES]);
-  f.view.sync();
-  const pending=f.view.open('kb');
-  assert.equal(f.node('settings-panel-kb').hidden,true);
-  assert.match(f.node('settings-status').textContent,/正在加载资料库/);
-  f.view.close();
-  assert.equal(await pending,false);
-  assert.equal(f.view.kbView,undefined);
-  assert.deepEqual(f.calls,[]);
-  assert.equal(await f.view.open('kb'),true);
-  assert.equal(f.node('settings-panel-kb').hidden,false);
-  assert.equal(f.calls.filter(call=>call.method==='kb.observe.summary').length,1);
-});
 
-test('KB authorization readback is skipped until loaded and still reconciles and revokes while closed', async t => {
-  const grant={grant_id:'g-read',subject:'client',scope:'read',target:'global',created_at:'now'};
-  const f=fixture(t,[...KB_CAPABILITIES],method=>method==='grant.list'?{grants:[grant]}:undefined);
-  f.view.sync();
-  assert.equal(f.view.onGrantRevoked(grant),false);
-  assert.equal(await f.view.reconcileGrants(),false);
-  assert.equal(f.view.kbView,undefined);
-  assert.deepEqual(f.calls,[]);
-  assert.equal(await f.view.open('kb'),true);
-  f.view.close();
-  assert.equal(await f.view.reconcileGrants(),true);
-  assert.equal(f.calls.filter(call=>call.method==='grant.list').length,2);
-  assert.deepEqual(f.view.kbView.data().grants,[grant]);
-  assert.equal(f.view.onGrantRevoked(grant),true);
-  assert.deepEqual(f.view.kbView.data().grants,[]);
-});
 
-test('production settings tab switch reloads the KB queue after session change and never leaves an empty queue', async t => {
-  const f = fixture(t, [...SETTINGS_CAPABILITIES, ...KB_CAPABILITIES, KB_REVIEW_READ, KB_REVIEW_WRITE]);
-  const listCalls = () => f.calls.filter(call => call.method === 'kb.proposal.list').length;
-  f.view.sync();
-  await f.view.open('kb');
-  f.node('settings-kb-scope').value = 'workspace'; f.node('settings-kb-scope').onchange();
-  for (let i = 0; i < 60 && (f.view.kbView.isBusy() || !f.view.kbView.isLoaded()); i++) await settle();
-  for (let i = 0; i < 60 && (listCalls() < 1 || !f.node('settings-kb-review-list').textContent.includes('KB candidate')); i++) await settle();
-  assert.equal(listCalls(), 1);
-  assert.match(f.node('settings-kb-review-list').textContent, /KB candidate/);
-  f.view.selectTab('provider');
-  await settle();
-  f.view.sync();
-  await settle();
-  f.state.session = {id:'session-2'};
-  f.view.sync();
-  await settle();
-  assert.equal(f.node('settings-kb-review-list').textContent.includes('KB candidate'), false);
-  f.view.selectTab('kb');
-  for (let i = 0; i < 60 && (listCalls() < 2 || !f.node('settings-kb-review-list').textContent.includes('KB candidate')); i++) await settle();
-  assert.equal(listCalls(), 2, 'returning to KB must reload the new session queue');
-  assert.match(f.node('settings-kb-review-list').textContent, /KB candidate/);
-  f.view.sync();
-  for (let i = 0; i < 20; i++) await settle();
-  assert.equal(listCalls(), 2, 'already active KB must not keep reloading');
-});
 
 test('legacy workspace directory capability alone exposes no writable settings', t => {
   const f=fixture(t,['workspace.settings.get','workspace.settings.save','workspace.settings.reset']);
@@ -653,122 +596,11 @@ test('legacy workspace directory capability alone exposes no writable settings',
   assert.equal(f.calls.length,0);
 });
 
-test('discarding configuration drafts preserves a pending KB export and its late operation handle', async t => {
-  let resolveExport, params;
-  const f=fixture(t,[...HARNESS_CAPABILITIES,...KB_CAPABILITIES,'kb.export'],(method,value)=>{
-    if(method==='kb.export'){params=value;return new Promise(resolve=>resolveExport=resolve);}
-  });
-  const before=globalThis.confirm;globalThis.confirm=()=>true;t.after(()=>globalThis.confirm=before);
-  await f.view.open();
-  f.node('settings-runtime-edit-toggle').onclick();
-  f.node('settings-runtime-max-steps').value='33';f.node('settings-runtime-max-steps').oninput();
-  assert.equal(f.view.hasDirty(),true);
-  await f.view.selectTab('kb');
-  const pending=f.view.kbView.exportView().start();
-  assert.equal(f.view.kbView.exportView().isBusy(),true);
-  assert.equal(f.view.discardChanges(),true);
-  resolveExport({scope:params.scope,export_id:params.operation_id,operation_id:params.operation_id,state:'building',temporary:true,not_full_backup:true,sensitive:true});
-  assert.equal(await pending,true);
-  assert.equal(f.view.kbView.exportView().context().export_id,params.operation_id);
-  assert.equal(f.calls.some(call=>call.method==='kb.export.cancel'),false);
-  assert.equal(f.view.hasDirty(),false);
-});
 
-test('session authorization capabilities alone do not expose global settings', async t => {
-  const f=fixture(t,['grant.workspace_roots','grant.remote_ssh']);f.view.sync();f.view.open();await settle();
-  assert.equal(f.node('settings-btn').hidden,true);assert.equal(f.view.isOpen(),false);
-  await f.view.save();assert.equal(f.calls.length,0);
-});
 
-test('prearchive entry opens workspace merge choices without global access or creating a plan',async t=>{
-  const workspace={workspace_id:'00000000-0000-4000-8000-000000000010',workspace_dir:'/project',path_utf8:true,lifecycle:'active',revision:1,execution_available:true};
-  const caps=[...KB_CAPABILITIES,'kb.merge','workspace.get','workspace.list','workspace.archive','workspace.restore'];
-  const f=fixture(t,caps,method=>method==='workspace.get'?{workspace}:undefined);
-  f.view.sync();await f.view.workspaceLifecycle.refresh();
-  const before=f.calls.length;
-  assert.equal(f.view.workspaceLifecycle.openMerge(),true);
-  assert.equal(f.view.isOpen(),true,'left sidebar merge opens the visible settings dialog');
-  assert.equal(f.view.kbView,undefined);
-  for(let n=0;n<30&&!f.view.kbView?.isLoaded();n++)await settle();
-  assert.equal(f.node('settings-panel-kb').hidden,false);
-  assert.equal(f.node('settings-kb-merge-details').dataset.tabActive,'true');
-  assert.equal(f.calls.slice(before).some(c=>c.method.startsWith('kb.merge.')||c.method==='workspace.archive'||c.method==='grant.grant'||c.params?.scope==='global'),false);
-  assert.equal(f.state.workspaceLifecycle.lifecycle,'active');
-});
 
-test('prearchive entry preserves loaded KB drafts and never refreshes an existing global view',async t=>{
-  for(const scope of ['workspace','global'])await t.test(scope,async t=>{
-    const workspace={workspace_id:'00000000-0000-4000-8000-000000000010',workspace_dir:'/project',path_utf8:true,lifecycle:'active',revision:1,execution_available:true};
-    const caps=[...KB_CAPABILITIES,'kb.merge','workspace.get','workspace.list','workspace.archive','workspace.restore'];
-    const f=fixture(t,caps,method=>method==='workspace.get'?{workspace}:undefined);
-    f.view.sync();await f.view.workspaceLifecycle.refresh();await f.view.open('kb');
-    if(scope==='global') {
-      f.node('settings-kb-scope').value='global';f.node('settings-kb-scope').onchange();
-      for(let n=0;n<30&&f.view.kbView.isBusy();n++)await settle();
-    } else {
-      f.node('settings-kb-scope').value='workspace';f.node('settings-kb-scope').onchange();
-      for(let n=0;n<30&&f.view.kbView.isBusy();n++)await settle();
-    }
-    await f.view.kbView.selectItem('item-1');
-    f.node('settings-kb-item-body').value='unsaved '+scope;
-    f.node('settings-kb-proposal-reason').value='preserved reason';
-    const previous=JSON.stringify(f.view.kbView.data().merge),before=f.calls.length;
-    f.view.close();
-    assert.equal(f.view.workspaceLifecycle.openMerge(),true);await settle();
-    assert.equal(f.node('settings-kb-item-body').value,'unsaved '+scope);
-    assert.equal(f.node('settings-kb-proposal-reason').value,'preserved reason');
-    assert.equal(f.view.kbView.scope(),scope);assert.equal(f.calls.length,before);
-    assert.equal(JSON.stringify(f.view.kbView.data().merge),previous);
-    f.state.capabilities.delete('kb.merge');assert.equal(f.view.workspaceLifecycle.openMerge(),false);
-  });
-});
 
-test('settings KB opens global by default and preserves drafts across scope switches and reopen', async t => {
-  const f = fixture(t, KB_CAPABILITIES);
-  f.view.sync();
-  await f.view.open('kb');
-  assert.equal(f.view.activeTab(), 'kb');
-  assert.equal(f.view.kbView.scope(), 'global');
-  assert.equal(f.node('settings-kb-scope').value, 'global');
-  const entry = f.node('workspace-lifecycle-kb');
-  assert.equal(entry.hidden, false);
-  const scopeField = f.node('settings-kb-scope');
-  scopeField.value = 'workspace'; scopeField.onchange();
-  for (let n = 0; n < 30 && (f.view.kbView.isBusy() || !f.view.kbView.isLoaded()); n++) await settle();
-  assert.equal(f.view.kbView.scope(), 'workspace');
-  await f.view.kbView.selectItem('item-1');
-  f.node('settings-kb-item-body').value = 'unsaved edit';
-  f.view.close();
-  await entry.onclick();
-  assert.equal(f.view.kbView.scope(), 'workspace');
-  assert.equal(f.node('settings-kb-item-body').value, 'unsaved edit');
-  scopeField.value = 'global'; scopeField.onchange();
-  for (let n = 0; n < 30 && (f.view.kbView.isBusy() || !f.view.kbView.isLoaded()); n++) await settle();
-  assert.equal(f.view.kbView.scope(), 'global');
-  f.node('settings-kb-item-body').value = 'global draft';
-  f.view.close();
-  await f.view.open('kb');
-  assert.equal(f.view.kbView.scope(), 'global');
-  assert.equal(f.node('settings-kb-item-body').value, 'global draft');
-  f.view.close();
-  const previous = globalThis.confirm;
-  t.after(() => { if (previous) globalThis.confirm = previous; else delete globalThis.confirm; });
-  globalThis.confirm = () => false;
-  await entry.onclick();
-  assert.equal(f.view.kbView.scope(), 'global');
-  assert.equal(f.node('settings-kb-item-body').value, 'global draft');
-  assert.equal(f.view.isOpen(), false);
-  globalThis.confirm = () => true;
-  await entry.onclick();
-  assert.equal(f.view.kbView.scope(), 'workspace');
-  assert.equal(f.view.isOpen(), true);
-});
 
-test('settings body has no cross-page global KB entry', () => {
-  const html = readFileSync(new URL('../../static/index.html', import.meta.url), 'utf8');
-  assert.doesNotMatch(html, /id="settings-global-kb"/);
-  assert.doesNotMatch(html, />打开全局资料库</);
-});
 
 test('prompts and tools tabs cannot bypass the runtime lock via whole-file harness reset', async t => {
   const f = fixture(t, HARNESS_CAPABILITIES);
@@ -830,7 +662,6 @@ test('host capabilities route provider discovery and keep kb gated when no works
   };
   f.view.sync();
   assert.equal(f.node('settings-tab-provider').disabled, false);
-  assert.equal(f.node('settings-tab-kb').disabled, true);
   assert.equal(f.node('settings-no-workspace').textContent, '尚未选择工作区。当前可用的全局设置可直接修改；其余灰显页面需要先打开工作区。');
   assert.equal(f.view.discoverySupported(), true);
   f.view.open('provider');
@@ -842,43 +673,6 @@ test('host capabilities route provider discovery and keep kb gated when no works
   assert.equal(f.calls.length, 0);
 });
 
-test('an empty workbench opens the shared library through the host and a workspace defaults its KB tab to global', async t => {
-  const f = fixture(t, []);
-  f.state.workbench = true;
-  f.view.sync();
-  assert.equal(f.node('settings-tab-kb').disabled, true);
-  f.state.hostCapabilities.add('workbench.kb.global');
-  const hostCalls = [];
-  f.rpc.host = (method, params) => {
-    hostCalls.push({method, params});
-    return f.rpc.call(method.slice('workbench.'.length), params);
-  };
-  f.view.sync();
-  assert.equal(f.node('workspace-lifecycle-kb').hidden, true);
-  await f.view.open('kb');
-  assert.equal(f.view.kbView.scope(), 'global');
-  assert.equal(f.node('settings-kb-scope').disabled, true);
-  assert.equal(f.node('settings-kb-item-import-btn').disabled, true);
-  assert.ok(hostCalls.some(row => row.method === 'workbench.kb.item.list' && row.params.scope === 'global'));
-  assert.equal(hostCalls.some(row => row.method === 'workbench.grant.grant'), false);
-  f.state.workspaceId = 'worker-a';
-  f.state.capabilities = new Set(KB_CAPABILITIES);
-  f.state.connectionEpoch++;
-  f.view.clear();
-  f.view.sync();
-  await f.view.open('kb');
-  assert.equal(f.view.kbView.scope(), 'global', 'a selected workspace still opens the KB tab at global scope');
-  f.view.close();
-  const count = hostCalls.length;
-  const previous = globalThis.confirm;
-  t.after(() => { if (previous) globalThis.confirm = previous; else delete globalThis.confirm; });
-  globalThis.confirm = () => true;
-  await f.node('workspace-lifecycle-kb').onclick();
-  assert.equal(f.view.kbView.scope(), 'workspace');
-  assert.equal(f.node('settings-kb-scope').disabled, false);
-  assert.equal(hostCalls.length, count);
-  assert.ok(f.calls.some(row => row.method === 'kb.item.list' && row.params.scope === 'workspace'));
-});
 
 test('ingress status note never stays stuck when plugin.status is unavailable in standalone or workbench mode', async t => {
   const ingressResponse = {

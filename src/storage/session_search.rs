@@ -1,5 +1,5 @@
 //! User-facing workspace history pages. Cursors are positions, never grants.
-use super::{archive_retention::retention_status, *};
+use super::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
 #[derive(Deserialize)]
@@ -50,15 +50,8 @@ impl Storage {
         &self,
         id: Uuid,
         lifecycle: SessionLifecycle,
-        now: chrono::DateTime<Utc>,
-    ) -> std::result::Result<(Option<String>, Option<RetentionStatus>), RpcError> {
-        let archived_at = self.archived_at_for(id, lifecycle)?;
-        let retention = archived_at
-            .as_deref()
-            .map(|at| retention_status(at, ARCHIVE_RETENTION_DAYS, now))
-            .transpose()
-            .map_err(storage_error)?;
-        Ok((archived_at, retention))
+    ) -> std::result::Result<Option<String>, RpcError> {
+        self.archived_at_for(id, lifecycle)
     }
 
     fn read_session_page(
@@ -174,7 +167,6 @@ impl Storage {
             .map_err(storage_error)?;
         let mut sessions = Vec::new();
         let mut metadata = serde_json::Map::new();
-        let now = Utc::now();
         let mut has_more = false;
         while let Some(row) = rows.next().map_err(storage_error)? {
             let info = session_row(row).map_err(storage_error)?;
@@ -186,11 +178,10 @@ impl Storage {
                 // Validate settings with the same decoder as session.metadata, but
                 // never re-query the session or retain its prompt body in the list.
                 let value = Self::session_metadata_from_row(row, 7, info.id)?;
-                let (archived_at, retention) =
-                    store.archive_fields(info.id, value.lifecycle, now)?;
+                let archived_at = store.archive_fields(info.id, value.lifecycle)?;
                 metadata.insert(info.id.to_string(), json!({"session_id":info.id,"lifecycle":value.lifecycle,
                     "selection":value.selection,"revision":value.revision,"has_prompt_override":value.system_prompt.is_some(),
-                    "archived_at":archived_at,"retention":retention}));
+                    "archived_at":archived_at}));
             }
             sessions.push(info);
         }

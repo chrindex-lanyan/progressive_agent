@@ -46,12 +46,6 @@ const ADDITIONS: &[(i64, Added)] = &[
     (24, Added::Column("inputs", "images_json")),
     (25, Added::Index("inputs_session_id_identity")),
     (25, Added::Table("input_documents")),
-    (28, Added::Column("kb_items", "archived")),
-    (28, Added::Column("kb_change_proposals", "archived")),
-    (28, Added::Index("kb_change_proposals_one_pending")),
-    (28, Added::Table("kb_quota_totals")),
-    (28, Added::Table("kb_quota_limits")),
-    (28, Added::Table("kb_quota_entries")),
     (29, Added::Column("session_metadata", "thinking_level")),
     (30, Added::Table("session_team_modes")),
     (31, Added::Table("session_history_grants")),
@@ -75,6 +69,11 @@ const ADDITIONS: &[(i64, Added)] = &[
     (37, Added::Table("session_asset_grants")),
     (37, Added::Index("session_asset_grants_consumer")),
     (37, Added::Index("session_asset_grants_workspace")),
+    (38, Added::Index("team_members_active_name")),
+    (38, Added::Column("team_members", "thinking_level")),
+    (38, Added::Column("team_tasks", "preferred_member_id")),
+    (38, Added::Column("team_tasks", "preferred_model_json")),
+    (39, Added::Table("session_blackboard_modes")),
 ];
 
 fn later(version: i64) -> impl DoubleEndedIterator<Item = &'static Added> {

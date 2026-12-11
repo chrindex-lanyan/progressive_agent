@@ -67,8 +67,6 @@ pub struct AssetRef {
     pub bytes: u64,
 }
 
-pub use crate::document_uploads::{DocumentFormat, InputDocument};
-
 #[derive(Clone, Serialize, Deserialize)]
 pub struct InputRecord {
     pub id: Uuid,
@@ -81,8 +79,6 @@ pub struct InputRecord {
     pub origin: InputOrigin,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<crate::images::InputImage>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub documents: Vec<InputDocument>,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]

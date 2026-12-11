@@ -972,7 +972,7 @@ async fn m2_l2_summary_writes_a_replayable_v4_request_in_a_real_process() {
                 json!({
                     "session_id": session,
                     "operation_id": Uuid::new_v4(),
-                    "text": "old".repeat(1000),
+                    "text": "old".repeat(2500),
                 }),
             )
             .await;
@@ -987,7 +987,7 @@ async fn m2_l2_summary_writes_a_replayable_v4_request_in_a_real_process() {
         let mut next = initial["effective"].clone();
         // Keep the raw request gated (~54.4 KB), but allow the compacted v4
         // request (~41 KB), including the main tool schemas and gate overhead.
-        next["runtime"]["context_budget_tokens"] = json!(44_000);
+        next["runtime"]["context_budget_tokens"] = json!(14_000);
         next["runtime"]["compaction"]["enabled"] = json!(true);
         next["runtime"]["compaction"]["l1_enabled"] = json!(true);
         next["runtime"]["compaction"]["l2_enabled"] = json!(true);
@@ -1058,21 +1058,22 @@ async fn m2_l2_summary_writes_a_replayable_v4_request_in_a_real_process() {
             .expect("v4 summary assistant message");
         assert!(summary_message.get("tool_calls").is_none());
 
-        let replay = h
-            .rpc("session.replay", json!({"session_id": session}))
+        let events = h
+            .rpc(
+                "session.events",
+                json!({"session_id": session, "limit": 1000}),
+            )
             .await;
-        assert_eq!(replay["replayable"], true);
-        assert_eq!(replay["requests"].as_array().unwrap().len(), 6);
+        let snapshots: Vec<&Value> = events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["type"] == "request.snapshot")
+            .collect();
+        assert_eq!(snapshots.len(), 6);
         assert_eq!(
-            replay["projection_versions"].as_array().unwrap().last(),
-            Some(&json!(4))
-        );
-        assert!(
-            replay["requests"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|entry| entry["matches"] == true)
+            snapshots.last().unwrap()["payload"]["projection_version"],
+            json!(4)
         );
 
         let state = h.state(&session).await;
@@ -1102,7 +1103,7 @@ async fn m2_l2_invalid_summary_blocks_without_publishing_a_v4_request() {
                 json!({
                     "session_id": session,
                     "operation_id": Uuid::new_v4(),
-                    "text": "old".repeat(1000),
+                    "text": "old".repeat(2500),
                 }),
             )
             .await;
@@ -1137,24 +1138,24 @@ async fn m2_l2_invalid_summary_blocks_without_publishing_a_v4_request() {
             5,
             "only four seeded requests plus one invalid summary attempt"
         );
-        let replay = h
-            .rpc("session.replay", json!({"session_id": session}))
+        let events = h
+            .rpc(
+                "session.events",
+                json!({"session_id": session, "limit": 1000}),
+            )
             .await;
-        assert_eq!(replay["requests"].as_array().unwrap().len(), 5);
+        let snapshots: Vec<&Value> = events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["type"] == "request.snapshot")
+            .collect();
+        assert_eq!(snapshots.len(), 5);
         assert!(
-            replay["projection_versions"]
-                .as_array()
-                .unwrap()
+            snapshots
                 .iter()
-                .all(|version| version != &json!(4)),
+                .all(|s| s["payload"]["projection_version"] != json!(4)),
             "an invalid summary must not publish a v4 main request"
-        );
-        assert!(
-            replay["requests"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|entry| entry["matches"] == true)
         );
         h.stop();
     })

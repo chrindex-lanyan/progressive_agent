@@ -84,7 +84,7 @@ fn run_inner(
         requested.is_some() || expected.is_none(),
         "identity apply requires an explicit new root or existing UUID"
     );
-    let mut storage = retention::open_for_relocation(data)?;
+    let mut storage = workspace_offline::open_for_relocation(data)?;
     ensure!(
         (22..=DATABASE_SCHEMA_VERSION).contains(&storage.schema_version()),
         "workspace identities require schema 22; start the upgraded Core once before offline selection"
@@ -148,7 +148,7 @@ fn run_inner(
     };
     let operation = Uuid::new_v4();
     let audit = audit_directory(&data, "workspace-identities", operation)?;
-    retention::write_audit(
+    workspace_offline::write_audit(
         &audit.join("intent.json"),
         &json!({
             "version":1,"operation_id":operation,"workspace_id":id,"created_at":now_timestamp(),"plan":report
@@ -174,7 +174,7 @@ fn run_inner(
         !fail_after_commit,
         "simulated interruption after workspace identity commit"
     );
-    retention::write_audit(&audit.join("completed.json"),&json!({
+    workspace_offline::write_audit(&audit.join("completed.json"),&json!({
         "version":1,"operation_id":operation,"plan_id":expected,"workspace_id":id,"completed_at":now_timestamp()
     })).context("workspace identity committed but completion audit failed; inspect fresh inventory")?;
     report["action"] = json!("applied");

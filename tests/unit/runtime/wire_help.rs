@@ -34,12 +34,12 @@ async fn snapshot_help_lists_actual_tools_and_resolves_named_team_schema() {
                 (
                     "team",
                     "help",
-                    json!({"names":["team_member_create", "team.member.create", "file_read"]}),
+                    json!({"names":["team_spawn", "team.spawn", "file_read"]}),
                 ),
                 (
                     "unknown",
                     "help",
-                    json!({"names":["team_member_create", "unknown_name"]}),
+                    json!({"names":["team_spawn", "unknown_name"]}),
                 ),
             ]),
             text("done"),
@@ -96,7 +96,7 @@ async fn snapshot_help_lists_actual_tools_and_resolves_named_team_schema() {
     assert_eq!(team["effect"], "none");
     assert_eq!(
         team["result"]["tools"],
-        json!([definition(frozen, "team_member_create"), file_schema])
+        json!([definition(frozen, "team_spawn"), file_schema])
     );
     assert_eq!(unknown["status"], "failed");
     assert_eq!(unknown["result"]["code"], "unknown_tool");
@@ -108,7 +108,7 @@ async fn snapshot_help_keeps_owning_tools_while_awaiting_manual_approval() {
     let f = fixture(
         vec![
             calls(&[("before-off", "help", json!({}))]),
-            calls(&[("after-off", "help", json!({"names":["team_member_create"]}))]),
+            calls(&[("after-off", "help", json!({"names":["team_spawn"]}))]),
             text("done"),
         ],
         RuntimeSettings::default(),
@@ -152,15 +152,15 @@ async fn snapshot_help_keeps_owning_tools_while_awaiting_manual_approval() {
     let requests = f.mock.requests.lock().unwrap();
     assert_eq!(before["status"], "completed");
     assert_eq!(
-        definition(&before["result"]["tools"], "team_member_create"),
-        definition(&requests[0]["tools"], "team_member_create")
+        definition(&before["result"]["tools"], "team_spawn"),
+        definition(&requests[0]["tools"], "team_spawn")
     );
     assert!(
         requests[1]["tools"]
             .as_array()
             .unwrap()
             .iter()
-            .all(|tool| tool["function"]["name"] != "team_member_create")
+            .all(|tool| tool["function"]["name"] != "team_spawn")
     );
     assert_eq!(after["status"], "failed");
     assert_eq!(after["result"]["code"], "unknown_tool");

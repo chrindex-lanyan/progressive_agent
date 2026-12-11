@@ -96,7 +96,7 @@ fn canonical_task_input_is_shared_and_does_not_trim() {
 fn team_capabilities_message_wake_is_additive_and_defaults_off() {
     let capabilities = TeamCapabilities::default();
     assert!(capabilities.single_turn);
-    assert!(capabilities.queue_stealing);
+    assert!(!capabilities.queue_stealing);
     assert!(!capabilities.tools);
     assert!(!capabilities.auto_dispatch);
     assert!(!capabilities.await_support);

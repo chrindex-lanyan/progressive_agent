@@ -70,15 +70,6 @@ const CODE_MESSAGES=new Map([
   ['invalid_workspace_path','工作区相对路径格式无效。'],
   ['outside_workspace','路径超出当前工作区根目录。'],
   ['harness_path_protected','该路径属于受保护的 Harness 或凭据目录，已拒绝访问。'],
-  ['webui_venv_busy','已有 WebUI 可选依赖安装/卸载任务正在运行，请稍候。'],
-  ['webui_venv_missing_group','尚未安装该格式的可选 WebUI 预览依赖。'],
-  ['webui_python_unavailable','未检测到宿主 python3，可选文档预览不可用。'],
-  ['webui_venv_create_failed','创建 WebUI 专用 Python venv 失败，请确认已安装 python3-venv。'],
-  ['webui_venv_install_failed','安装 WebUI 可选预览依赖失败，请展开日志查看详情。'],
-  ['webui_venv_uninstall_failed','卸载 WebUI 可选预览依赖失败，请展开日志查看详情。'],
-  ['webui_venv_extract_failed','文档文本提取失败，文件可能已损坏或加密。'],
-  ['webui_venv_timeout','Python 可选预览操作超时。'],
-  ['unsupported_preview_format','仅支持 pdf / docx / xlsx / pptx 可选文本提取。'],
 ]);
 const MESSAGE_PATTERNS=[
   [/^invalid cookie$/i,'浏览器登录 cookie 已失效或格式异常；请清除本站数据后重新登录。'],
@@ -153,22 +144,21 @@ export function humanizeError(error,{login=false}={}){
 // Only reads with no write, consumable grant, or execution side effects.
 const retryableReads = new Set([
   'workbench.list', 'workbench.info', 'workbench.sessions.page', 'workbench.settings.get',
-  'workbench.browse', 'workbench.context_grant.list',
+  'workbench.browse',
   'workbench.provider.settings.get', 'workbench.harness.settings.get',
   'workbench.plugin.list', 'workbench.plugin.get', 'workbench.plugin.config.get',
-  'workbench.plugin.status', 'workbench.plugin.logs', 'workbench.capabilities.manifest',
+  'workbench.plugin.logs', 'workbench.capabilities.manifest',
   'plugin.list', 'plugin.get', 'plugin.config.get', 'plugin.status', 'plugin.logs', 'capabilities.manifest',
-  'workspace.get', 'workspace.list', 'workspace.settings.get', 'workspace.files.list', 'workspace.files.read', 'webui.venv.status',
+  'workspace.get', 'workspace.list', 'workspace.settings.get', 'workspace.files.list', 'workspace.files.read',
   'system.info', 'provider.catalog', 'provider.settings.get',
   'harness.settings.get', 'ingress.settings.get',
   'session.list', 'session.list.page', 'session.get', 'session.metadata',
   'session.state', 'session.events', 'session.transcript', 'session.event.get',
   'session.disk_usage', 'session.search', 'session.search.page',
-  'session.plan.get', 'session.blackboard.list', 'session.goal.get',
-  'session.export.options', 'session.export.status', 'session.input.documents.page',
+  'session.plan.get', 'session.blackboard.list',
   'question.list', 'approval.list', 'approval.window', 'approval.inspect',
-  'job.list', 'job.output', 'automation.list', 'automation.runs',
-  'ssh.connections.list', 'tool.verification.list',
+  'job.list', 'job.output',
+  'tool.verification.list',
 ]);
 async function responseBody(response){
   if(!response||typeof response.text!=='function')return null;
@@ -237,12 +227,28 @@ export function createRpc(fetcher=globalThis.fetch,{workspace=()=>undefined}={})
   return {
     login:token=>request('/api/login',{token}),logout:()=>request('/api/logout',{},undefined,true),
     async version(){
-      const response=await fetcher('/version',{credentials:'same-origin',cache:'no-store',headers:{Accept:'application/json'}});
-      if(!response.ok)throw new RpcError('无法读取工作台版本（HTTP '+response.status+'）',response.status);
-      return await response.json();
+      const controller=new AbortController();
+      const timer=setTimeout(()=>controller.abort(),10000);
+      try {
+        const opts={credentials:'same-origin',cache:'no-store',headers:{Accept:'application/json'},signal:controller.signal};
+        let response=await fetcher('/version',opts);
+        if(response.status===503){
+          await new Promise(resolve=>setTimeout(resolve,250));
+          controller.signal.throwIfAborted();
+          response=await fetcher('/version',opts);
+        }
+        if(!response.ok)throw new RpcError('无法读取工作台版本（HTTP '+response.status+'）',response.status);
+        return await response.json();
+      } catch(error) {
+        if(error instanceof RpcError)throw error;
+        if(error?.name==='AbortError')throw new RpcError(TIMEOUT_TEXT,0,'timeout');
+        if(error?.name==='TypeError'||/NetworkError|Failed to fetch|Load failed|fetch resource/i.test(messageOf(error)))
+          throw new RpcError(NETWORK_UNREACHABLE,0,'network_unreachable');
+        throw error;
+      } finally { clearTimeout(timer); }
     },
     call:(method,params,timeout,signal)=>call(workspace(),method,params,timeout,signal),
     callAt:(scope,method,params,timeout)=>call(scope||null,method,params,timeout),
-    host:(method,params,timeout)=>{if(!method.startsWith('workbench.')&&!method.startsWith('webui.venv.'))throw new RpcError('宿主接口方法无效');return call(undefined,method,params,timeout);},
+    host:(method,params,timeout)=>{if(!method.startsWith('workbench.'))throw new RpcError('宿主接口方法无效');return call(undefined,method,params,timeout);},
   };
 }

@@ -8,7 +8,6 @@ pub(super) enum ApprovalRoute {
         reason: &'static str,
     },
     Human(&'static str),
-    Ai,
 }
 
 pub(super) struct ApprovalOutcome {
@@ -164,12 +163,7 @@ fn inspection(plan: &Value) -> Option<Value> {
                 .collect::<Option<Vec<_>>>()?;
             display["arguments"] = json!({"queries":queries,"provider":text("provider_id")?});
         }
-        crate::history_access::shared_context::OPEN => {
-            display["arguments"] = json!(crate::history_access::shared_context::Source::from_plan(
-                plan
-            )?);
-        }
-        "help" | "document.capabilities" | "ssh.sources" => {}
+        "help" | "document.capabilities" => {}
         _ => return None,
     }
     // Check the combined encoded size, not only raw argv or individual fields.
@@ -308,6 +302,7 @@ fn direct_human_fallback(code: &str) -> bool {
             | "format_failure_escalation"
             | "cross_workspace_policy"
             | "session_permission_policy"
+            | "human_approval_required"
             | "ai_approval_disabled"
     )
 }
@@ -368,16 +363,12 @@ fn public_risks(value: &Value) -> Vec<&str> {
 
 fn approval_summary(record: &crate::journal::ApprovalRecord) -> Value {
     let request = &record.request;
-    let mut summary = json!({"id":record.id,"session_id":record.session_id,"call_id":record.call_id,
+    let summary = json!({"id":record.id,"session_id":record.session_id,"call_id":record.call_id,
         "status":record.status,"created_at":record.created_at,"updated_at":record.updated_at,
         "source":"human","request":{"tool":request["plan"]["name"].as_str().filter(|name| name.len() <= 120),
             "risk":request["plan"]["risk"].as_str().filter(|risk| risk.len() <= 16),"phase":"human",
             "fallback_reason":public_fallback(&request["fallback_reason"]), "risk_reasons":public_risks(&request["risk_reasons"]),
             "deadline_utc":request["deadline_utc"].as_str().filter(|deadline| deadline.len() <= 80)}});
-    if let Some(source) = crate::history_access::shared_context::Source::from_plan(&request["plan"])
-    {
-        summary["request"]["arguments"] = json!(source);
-    }
     summary
 }
 
@@ -558,17 +549,6 @@ impl RuntimeService {
             .await
     }
 
-    #[cfg(target_os = "linux")]
-    pub(crate) async fn approve_context(
-        self: &Arc<Self>,
-        session: Uuid,
-        approval_id: Uuid,
-        reason: String,
-    ) -> Result<Value, RpcError> {
-        self.decide_approval(session, approval_id, true, reason, true, true)
-            .await
-    }
-
     async fn decide_approval(
         self: &Arc<Self>,
         session: Uuid,
@@ -635,14 +615,8 @@ impl RuntimeService {
                     .approval_in_session(session, approval_id)?
                     .filter(|record| record.status == "pending")
                     .ok_or_else(|| problem("approval is not pending in this session"))?;
-                if approved
-                    && (pending.request["plan"]["name"]
-                        == crate::history_access::shared_context::OPEN)
-                        != context_choice
-                {
-                    return Err(problem(
-                        "choose once or ten minutes for the selected source session",
-                    ));
+                if approved && context_choice {
+                    return Err(problem("cross-session context approvals are unsupported"));
                 }
                 if approved && inspection(&pending.request["plan"]).is_none() {
                     return Err(problem(
@@ -681,42 +655,40 @@ impl RuntimeService {
         scope: (Uuid, Uuid),
         step: &Step,
         plan: &Value,
-        decision: Option<&ApprovalDecision>,
         fallback: Option<&str>,
         format_failure: bool,
     ) -> Result<(), RpcError> {
         let (session, run) = scope;
-        let (formats, manual, reset) = {
+        let (formats, manual) = {
             let c = self.lock();
             let state = c
                 .sessions
                 .get(&session)
                 .ok_or_else(|| problem("session ended"))?;
-            let reset =
-                !state.force_manual && !format_failure && fallback.is_none() && decision.is_some();
-            let formats = if reset {
-                0
-            } else {
-                state
-                    .format_failures
-                    .saturating_add(u32::from(format_failure))
-            };
-            (formats, state.force_manual || formats >= 3, reset)
+            let formats = state
+                .format_failures
+                .saturating_add(u32::from(format_failure));
+            (formats, state.force_manual || formats >= 3)
         };
-        self.append(session, "audit.note", json!({
-            "action":"approval_evaluation", "run_id":run, "step_id":step.id,
-            "call_id":plan["call_id"], "tool":plan["name"], "risk":plan["risk"],
-            "phase":if fallback.is_some() { "human" } else { "automatic_decided" },
-            "source":if fallback.is_some_and(direct_human_fallback) { "human" } else { "ai" },
-            "decision":decision.map(|d|d.decision.as_str()),
-            "reason":decision.map(|d|d.reason.as_str()).or(fallback),
-            "category":decision.map(|d|d.category.as_str()).unwrap_or(if format_failure { "format_error" } else { "uncertain" }),
-            "fallback_reason":fallback,"risk_reasons":plan["risk_reasons"],
-            "format_failure":format_failure,"format_failures":formats,"force_manual":manual,
-            "format_streak_reset":reset,
-            "selection":step.model.selection,"audit_only":true
-        })).await?;
-        if format_failure || reset {
+        self.append(
+            session,
+            "audit.note",
+            json!({
+                "action":"approval_evaluation", "run_id":run, "step_id":step.id,
+                "call_id":plan["call_id"], "tool":plan["name"], "risk":plan["risk"],
+                "phase":"human",
+                "source":"human",
+                "decision":Value::Null,
+                "reason":fallback,
+                "category":if format_failure { "format_error" } else { "uncertain" },
+                "fallback_reason":fallback,"risk_reasons":plan["risk_reasons"],
+                "format_failure":format_failure,"format_failures":formats,"force_manual":manual,
+                "format_streak_reset":false,
+                "selection":step.model.selection,"audit_only":true
+            }),
+        )
+        .await?;
+        if format_failure {
             let mut c = self.lock();
             let state = c
                 .sessions
@@ -730,15 +702,13 @@ impl RuntimeService {
 
     // Reaching this branch means the caller already validated that the Ask plan
     // is within standing authority and has no deterministic allow rule.
-    pub(super) fn eligible_review(&self, session: Uuid, step: &Step) -> ApprovalRoute {
+    pub(super) fn eligible_review(&self, session: Uuid) -> ApprovalRoute {
         if self.session_permission_mode(session)
             != crate::permission::PermissionMode::WorkspaceWrite
         {
             ApprovalRoute::Human("session_permission_policy")
-        } else if step.ai_approval {
-            ApprovalRoute::Ai
         } else {
-            ApprovalRoute::Human("ai_approval_disabled")
+            ApprovalRoute::Human("human_approval_required")
         }
     }
 
@@ -774,17 +744,10 @@ impl RuntimeService {
                 .await?;
             }
             ApprovalRoute::Human(reason) => {
-                self.record_approval((session, run), step, plan, None, Some(reason), false)
+                self.record_approval((session, run), step, plan, Some(reason), false)
                     .await?;
                 outcome.human = true;
             }
-            ApprovalRoute::Ai => match self.automatic_approval(session, run, step, plan).await? {
-                Some(decision) => {
-                    outcome.allowed = decision.decision == "allow";
-                    outcome.format_rejected = decision.category == "format_error";
-                }
-                None => outcome.human = true,
-            },
         }
         if outcome.human {
             outcome.allowed = self
@@ -792,158 +755,6 @@ impl RuntimeService {
                 .await?;
         }
         Ok(outcome)
-    }
-
-    pub(super) async fn automatic_approval(
-        &self,
-        session: Uuid,
-        run: Uuid,
-        step: &Step,
-        plan: &Value,
-    ) -> Result<Option<ApprovalDecision>, RpcError> {
-        self.wait_control(session, run, step.id).await?;
-        if plan["risk"] != "ask" {
-            self.record_approval(
-                (session, run),
-                step,
-                plan,
-                None,
-                Some("core_policy_not_ask"),
-                false,
-            )
-            .await?;
-            return Ok(None);
-        }
-        self.append(
-            session,
-            "audit.note",
-            json!({"action":"approval_started", "run_id":run,
-            "step_id":step.id,"call_id":plan["call_id"],"risk_reasons":plan["risk_reasons"],
-            "selection":step.model.selection,"source":"ai"}),
-        )
-        .await?;
-        let mut judge = step.clone();
-        judge.approval_only = true;
-        // Use the frozen main route, with no tools, retries or transcript reply.
-        let step = &judge;
-        let messages = vec![
-            json!({"role":"user","content":serde_json::to_string(plan).map_err(|_|problem("plan encoding"))?}),
-        ];
-        let snapshot = match self
-            .snapshot(
-                session,
-                run,
-                step,
-                "auto_approval",
-                Vec::new(),
-                Some(messages),
-            )
-            .await
-        {
-            Ok(value) => value,
-            Err(error) => {
-                if self.is_poisoned() {
-                    return Err(error);
-                }
-                self.record_approval(
-                    (session, run),
-                    step,
-                    plan,
-                    None,
-                    Some("approval_snapshot_unavailable"),
-                    false,
-                )
-                .await?;
-                return Ok(None);
-            }
-        };
-        let completion = match self.auxiliary_model(session, run, step, &snapshot).await {
-            Ok(value) => value,
-            Err(error) => {
-                if self.is_poisoned() {
-                    return Err(error);
-                }
-                self.record_approval(
-                    (session, run),
-                    step,
-                    plan,
-                    None,
-                    Some("approval_request_failed_or_admission_refused"),
-                    false,
-                )
-                .await?;
-                return Ok(None);
-            }
-        };
-        if completion.message.get("tool_calls").is_some_and(|calls| {
-            !matches!(calls, Value::Null) && calls.as_array().is_none_or(|calls| !calls.is_empty())
-        }) {
-            let partial = self.asset(encode(&completion)?).await?;
-            self.append(session, "model.failed", json!({
-                "purpose":"auto_approval","run_id":run,"step_id":step.id,
-                "snapshot_event_id":snapshot.0,"kind":"protocol",
-                "code":"auto_approval_tool_calls_forbidden","retryable":false,"partial_audit_asset":partial
-            })).await?;
-            self.record_approval(
-                (session, run),
-                step,
-                plan,
-                None,
-                Some("auto_approval_tool_calls_forbidden"),
-                true,
-            )
-            .await?;
-            return Ok(None);
-        }
-        // Provider output is an audit asset, never an assistant history message
-        // or executable manifest. Metadata remains uninterpreted evidence.
-        let audit = self.asset(encode(&completion)?).await?;
-        self.append(
-            session,
-            "audit.note",
-            json!({"action":"approval_response", "run_id":run,
-            "step_id":step.id,"snapshot_event_id":snapshot.0,"response_audit_asset":audit}),
-        )
-        .await?;
-        let Some(decision) = strict_decision(&completion.message) else {
-            self.record_approval(
-                (session, run),
-                step,
-                plan,
-                None,
-                Some("invalid_approval_output"),
-                true,
-            )
-            .await?;
-            return Ok(None);
-        };
-        // A risk/uncertainty classification asks for a human decision; it
-        // neither grants permission nor turns an eligible Ask into a hard deny.
-        let fallback = if matches!(decision.category.as_str(), "high_risk" | "uncertain") {
-            Some(if decision.category == "high_risk" {
-                "approval_high_risk"
-            } else {
-                "approval_uncertain"
-            })
-        } else if decision.decision == "allow" && plan["risk"] != "ask" {
-            Some("core_policy_not_ask")
-        } else {
-            None
-        };
-        self.record_approval(
-            (session, run),
-            step,
-            plan,
-            Some(&decision),
-            fallback,
-            decision.category == "format_error",
-        )
-        .await?;
-        Ok(if fallback.is_some() {
-            None
-        } else {
-            Some(decision)
-        })
     }
 
     pub(super) async fn human_approval(

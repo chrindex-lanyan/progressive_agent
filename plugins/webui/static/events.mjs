@@ -98,7 +98,7 @@ export function applyQuestionList(state,records,mutation) {
   }
   return true;
 }
-export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onError,onHealthy=()=>{},onConnection,onConnectionReady=()=>{},onTeamActivity=()=>{},onGrantRevoked=()=>{},onDocumentGrantChanged=()=>{},onWorkspaceChanged=()=>{},onHistoryState=()=>{},onTitleChange=()=>{},onRunActivity=()=>{},reconcileHistory=null,reconcileWorkspace=null,onJob=()=>{},reconcileGrants=null,reconcileJobs=async()=>false,reconcilePlan=null,onBlackboardChanged=()=>{},WebSocketClass=globalThis.WebSocket,location=globalThis.location,clock=globalThis,random=Math.random}) {
+export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onError,onHealthy=()=>{},onConnection,onConnectionReady=()=>{},onTeamActivity=()=>{},onWorkspaceChanged=()=>{},onHistoryState=()=>{},onTitleChange=()=>{},onRunActivity=()=>{},reconcileHistory=null,reconcileWorkspace=null,onJob=()=>{},reconcileJobs=async()=>false,reconcilePlan=null,onBlackboardChanged=()=>{},WebSocketClass=globalThis.WebSocket,location=globalThis.location,clock=globalThis,random=Math.random}) {
   let socket=null,connected=false,reconnect=null,tick=null,debounce=null,stopped=true,disconnectNotice=null,lossNotified=false,reconnectAttempt=0;
   let backgroundRead=null, statusRead=null, backgroundRetry=null, statusRetry=null, expired=null;
   let transcriptRead=null, previewHandoff=null, planHint=null;
@@ -139,12 +139,14 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
     }
     onError(error);
   }
+  const MAX_HISTORY_TRAIL=512;
   async function loadOlder(){
     const ctx=readingContext(), timeline=state.timeline;
     if(!ctx.session_id||!observing(ctx)||!state.capabilities.has(TRANSCRIPT_WINDOW)||timeline.request)return;
-    const before=timeline.older?timeline.older.before:timeline.liveBefore;
+    const previous=timeline.older;
+    const before=previous?previous.before:timeline.liveBefore;
     if(before===null)return;
-    const request={};timeline.request=request;timeline.error='';onChange();
+    const request={};timeline.request=request;timeline.requestDirection='older';timeline.error='';onChange();
     try{
       const result=await rpc.call('session.transcript',{session_id:ctx.session_id,before_seq:before,limit:PAGE_LIMIT});
       if(!observing(ctx)||timeline.request!==request)return;
@@ -153,19 +155,68 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
       const records=pageRecords(result,'messages',0n,boundary-1n);
       const next=olderCursor(result,boundary-1n);
       const messages=new Map();const retained=retainRecords(messages,records,LIVE_MESSAGES);
-      timeline.older={messages,before:retained.dropped?(retained.firstSeq??records[0].seq):next};
+      const trail=(timeline.olderTrail??=[]);
+      const entry=previous?(!previous.fromLive&&previous.fetchedBefore?{kind:'page',beforeSeq:previous.fetchedBefore,rowEnd:previous.rowEnd}:null):{kind:'live'};
+      if(entry){
+        if(trail.length>=MAX_HISTORY_TRAIL)trail.shift();
+        trail.push(entry);
+      }
+      timeline.older={messages,before:retained.dropped?(retained.firstSeq??records[0].seq):next,fetchedBefore:before};
     }catch(error){
       if(observing(ctx)&&timeline.request===request){
         timeline.error='无法加载更早的消息，请重试。';
         if(error?.status===401)readError(ctx,error);
       }
     }finally{
-      if(observing(ctx)&&timeline.request===request){timeline.request=null;onChange();}
+      if(observing(ctx)&&timeline.request===request){timeline.request=null;timeline.requestDirection=null;onChange();}
+    }
+  }
+  async function loadNewer(){
+    const ctx=readingContext(), timeline=state.timeline;
+    if(!ctx.session_id||!observing(ctx)||!state.capabilities.has(TRANSCRIPT_WINDOW)||timeline.request||!timeline.older)return;
+    const trail=(timeline.olderTrail??=[]);
+    const top=trail.at(-1);
+    if(!top||top.kind==='live'){
+      trail.length=0;
+      timeline.older=null;timeline.error='';onChange();
+      return;
+    }
+    if(top.kind==='slice'){
+      trail.pop();
+      const nextOlder={...timeline.older};
+      if(top.rowEnd===undefined)delete nextOlder.rowEnd;
+      else nextOlder.rowEnd=top.rowEnd;
+      timeline.older=nextOlder;timeline.error='';onChange();
+      return;
+    }
+    const before=top.beforeSeq;
+    const request={};timeline.request=request;timeline.requestDirection='newer';timeline.error='';onChange();
+    try{
+      const result=await rpc.call('session.transcript',{session_id:ctx.session_id,before_seq:before,limit:PAGE_LIMIT});
+      if(!observing(ctx)||timeline.request!==request)return;
+      if(result.session_id!==undefined&&result.session_id!==ctx.session_id)throw new Error('会话响应不匹配');
+      const boundary=decimal(before);
+      const records=pageRecords(result,'messages',0n,boundary-1n);
+      const next=olderCursor(result,boundary-1n);
+      const messages=new Map();const retained=retainRecords(messages,records,LIVE_MESSAGES);
+      trail.pop();
+      const nextOlder={messages,before:retained.dropped?(retained.firstSeq??records[0].seq):next,fetchedBefore:before};
+      if(top.rowEnd!==undefined)nextOlder.rowEnd=top.rowEnd;
+      timeline.older=nextOlder;
+    }catch(error){
+      if(observing(ctx)&&timeline.request===request){
+        timeline.error='无法加载较新的消息，请重试。';
+        if(error?.status===401)readError(ctx,error);
+      }
+    }finally{
+      if(observing(ctx)&&timeline.request===request){timeline.request=null;timeline.requestDirection=null;onChange();}
     }
   }
   function showLatest(){
     const timeline=state.timeline;
-    timeline.request=null;timeline.older=null;timeline.error='';onChange();
+    timeline.request=null;timeline.requestDirection=null;timeline.older=null;
+    if(Array.isArray(timeline.olderTrail))timeline.olderTrail.length=0;
+    timeline.error='';onChange();
   }
   const readTranscript=(ctx,maxPages)=>readPages({rpc,state,ctx,method:'session.transcript',field:'messages',map:'messages',cursor:'transcriptCursor',legacyBounded:true,now,maxPages,isCurrent:()=>observing(ctx)});
   function settlePreviewHandoff(){
@@ -260,7 +311,7 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
     }
     try {
       // These reads must not delay the run and approval projection above.
-      await read(reconcileWorkspace);await read(reconcileGrants);await read(reconcileHistory);
+      await read(reconcileWorkspace);await read(reconcileHistory);
       if(!ctx.session_id||!valid())return;
       const timeline=state.timeline;
       if(initial&&timeline.initialRequest)await timeline.initialRequest;
@@ -409,21 +460,12 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
       // A gap is an invalidation hint, not cursor progress or a disconnect.
       if(frame.method==='events.lagged'){onBlackboardChanged();schedule();return;}
       const p=frame.params??{};
-      if(frame.method==='grant.revoked') {onGrantRevoked(p);return;}
       if(frame.method==='workspace.changed') {onWorkspaceChanged(p);onChange();schedule();return;}
-      if(frame.method==='session.document_grant.changed'||frame.method==='session.asset_grant.changed'){
-        if(Object.keys(p).length===1&&Object.hasOwn(p,'session_id')&&p.session_id===state.session?.id)onDocumentGrantChanged(p);
-        return;
-      }
       // Run observations are workspace-scoped, even when the chat is on a
       // different session. Use frames only as hints to read the live snapshot.
       if(frame.method==='session.state'||(frame.method==='session.event'&&['run.started','run.finished'].includes(p.event?.type)))onRunActivity();
       if(frame.method==='session.state'){
         onHistoryState(p);
-        const session_id=p.session_id??p.session?.id;
-        if(session_id!==state.session?.id&&['archived','deleted'].includes(p.metadata?.lifecycle)){
-          onDocumentGrantChanged({session_id},{participant:true});
-        }
       }
       if((p.session_id??p.session?.id)!==state.session?.id){
         // The workspace-scoped socket may report a title for another sidebar row.
@@ -438,13 +480,9 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
         onChange?.();
       }
       if(frame.method==='team.activity') {onTeamActivity(p);return;}
+      if(frame.method==='session.blackboard.changed') {onBlackboardChanged();return;}
       if(frame.method==='job.started'||frame.method==='job.finished') {onJob(p);schedule();return;}
       if(frame.method==='model.preview') {if(acceptPreview(state,p))onPreviewChange(); else schedule();return;}
-      if(frame.method==='session.export.status') {
-        const job=state.exportContext;
-        if(job&&current(state,job)&&p.operation_id===job.operation_id){job.serverStatus=p.state;onChange();}
-        return;
-      }
       if(frame.method==='session.event'||frame.method==='session.state'||frame.method==='tasknode.updated') {
         // The raw event cursor only advances on HTTP reads. A newer sequence
         // here is not proof of loss and must not blank the preview mid-handoff.
@@ -467,7 +505,7 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
       scheduleReconnect();
     };
   }
-  return {reconcile,schedule,loadOlder,showLatest,retryHistory,start(){if(!stopped)return;stopped=false;connect();tick=clock.setInterval(reconcile,POLL_INTERVAL);},
+  return {reconcile,schedule,loadOlder,loadNewer,showLatest,retryHistory,start(){if(!stopped)return;stopped=false;connect();tick=clock.setInterval(reconcile,POLL_INTERVAL);},
     stop(){
       stopped=true;clock.clearInterval(tick);
       for(const timer of [reconnect,debounce,statusRetry,backgroundRetry,disconnectNotice])if(timer!==null)clock.clearTimeout(timer);

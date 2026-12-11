@@ -419,40 +419,12 @@ async fn reopen_thinking_fixture(f: &mut Fixture) {
     f.runtime = runtime;
 }
 
-async fn save_thinking_progress(f: &Fixture, enabled: bool, text: &str) {
-    let current = f.runtime.progress(f.session).await.unwrap();
-    f.runtime
-        .save_progress(
-            f.session,
-            Uuid::new_v4(),
-            crate::progress::Update {
-                expected_revision: current["revision"].as_u64().unwrap(),
-                source_cutoff: current["source_cutoff"].as_str().unwrap().into(),
-                source_digest: current["source_digest"].as_str().unwrap().into(),
-                enabled,
-                document: crate::progress::Document {
-                    pending: vec![text.into()],
-                    ..Default::default()
-                },
-            },
-        )
-        .await
-        .unwrap();
-}
-
 fn verify_thinking_bundle(f: &Fixture) {
     let store = f.runtime.store.lock().unwrap();
-    let bundle = crate::bundle::build_export(
-        &store,
-        f.session,
-        Default::default(),
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    assert_eq!(
-        crate::bundle::verify_bundle(&bundle.bytes).unwrap()["verified"],
-        true
-    );
+    let history = store.verified_journal(f.session).unwrap();
+    let report =
+        crate::projection::replay_events(f.session, &history, &|r| store.read_asset(r)).unwrap();
+    assert_eq!(report["replayable"], true, "{report}");
 }
 
 #[tokio::test]
@@ -478,7 +450,6 @@ async fn image_input_anthropic_signed_tools_retry_progress_reopen_preserve_origi
     std::fs::write(f.workspace.join("original.jpg"), &bytes).unwrap();
     std::fs::write(f.workspace.join("source.txt"), "tool source").unwrap();
     f.mock.fail_request.store(2, Ordering::SeqCst);
-    save_thinking_progress(&f, true, "IMAGE_PROGRESS").await;
     f.runtime.activate();
     f.runtime
         .submit_with_images(
@@ -502,7 +473,6 @@ async fn image_input_anthropic_signed_tools_retry_progress_reopen_preserve_origi
     assert!(requests[1].to_string().contains("IMAGE_SIGNATURE_ONE"));
     std::fs::remove_file(f.workspace.join("original.jpg")).unwrap();
     reopen_thinking_fixture(&mut f).await;
-    save_thinking_progress(&f, false, "IMAGE_PROGRESS").await;
     submit(&f, "continue after restart").await;
     done(&f).await;
     assert_eq!(f.mock.requests.lock().unwrap().len(), 4);
@@ -636,261 +606,6 @@ async fn anthropic_transcript_flags_only_visible_utf8_clipping() {
 }
 
 #[tokio::test]
-async fn anthropic_thinking_tool_retry_progress_reopen_new_user_and_final_source_replay() {
-    let mut f = fixture_with_thinking(
-        vec![
-            signed_reply(
-                tool_reply("signed_read", "file_read", r#"{"path":"source.txt"}"#),
-                "OPAQUE_ONE",
-            ),
-            signed_reply(text_reply("first done"), "OPAQUE_TWO"),
-            signed_reply(text_reply("second done"), "OPAQUE_THREE"),
-            signed_reply(text_reply("third done"), "OPAQUE_FOUR"),
-        ],
-        RuntimeSettings {
-            context_budget_tokens: Some(1_048_576),
-            ..Default::default()
-        },
-        true,
-    )
-    .await;
-    f.mock.fail_request.store(2, Ordering::SeqCst);
-    std::fs::write(f.workspace.join("source.txt"), "source content").unwrap();
-    std::fs::write(f.workspace.join("AGENTS.md"), "Keep fixed instructions.\n").unwrap();
-    let mut notifications = f.runtime.events.subscribe();
-    save_thinking_progress(&f, true, "INITIAL_PROGRESS").await;
-    submit(&f, "read source").await;
-    done(&f).await;
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 3);
-    let events = history(&f);
-    assert_eq!(model_responses(&events).len(), 2);
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| event.kind == "tool.started")
-            .count(),
-        1
-    );
-    let requests = f.mock.requests.lock().unwrap().clone();
-    assert_eq!(requests[1], requests[2]);
-    assert_eq!(
-        requests[1]["messages"][1]["content"][0],
-        json!({"type":"thinking","thinking":"","signature":"OPAQUE_ONE"})
-    );
-    assert_eq!(
-        requests[1]["messages"][1]["content"][1],
-        json!({"type":"redacted_thinking","data":"OPAQUE_REDACTED"})
-    );
-    assert_eq!(
-        requests[1]["messages"][2]["content"][0]["type"],
-        "tool_result"
-    );
-    assert!(
-        !requests[0]["system"]
-            .as_str()
-            .unwrap()
-            .contains("Frozen step clock")
-    );
-    let transcript = f.runtime.transcript(f.session, 0, 128).await.unwrap();
-    let live_history = f
-        .runtime
-        .transcript_after(f.session, 0, 128, true)
-        .await
-        .unwrap();
-    for (page, operator) in [(&transcript, false), (&live_history, true)] {
-        let row = page["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["message"]["content"] == "first done")
-            .unwrap();
-        assert_eq!(row["truncated"], false);
-        assert_eq!(
-            row["message"]["reasoning_content"].as_str(),
-            operator.then_some(VISIBLE_SIGNED_THINKING)
-        );
-        let encoded = page.to_string();
-        assert!(!encoded.contains("OPAQUE_") && !encoded.contains("provider_continuation"));
-    }
-    while let Ok(notification) = notifications.try_recv() {
-        assert!(!notification.to_string().contains("OPAQUE_"));
-    }
-    save_thinking_progress(&f, true, "REVISED_PROGRESS").await;
-    reopen_thinking_fixture(&mut f).await;
-    let reopened_history = f
-        .runtime
-        .transcript_older(f.session, None, 128, true)
-        .await
-        .unwrap()
-        .to_string();
-    assert!(reopened_history.contains(VISIBLE_SIGNED_THINKING));
-    assert!(
-        !reopened_history.contains("OPAQUE_")
-            && !reopened_history.contains("provider_continuation")
-    );
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 3);
-    submit(&f, "continue after restart").await;
-    done(&f).await;
-    save_thinking_progress(&f, false, "DISABLED_DOCUMENT").await;
-    submit(&f, "continue without active progress").await;
-    done(&f).await;
-    let requests = f.mock.requests.lock().unwrap().clone();
-    assert_eq!(requests.len(), 5);
-    for (previous, next) in [(&requests[1], &requests[3]), (&requests[3], &requests[4])] {
-        assert_eq!(previous["system"], next["system"]);
-        assert_eq!(previous["tools"], next["tools"]);
-        let prefix = previous["messages"].as_array().unwrap();
-        assert_eq!(
-            &next["messages"].as_array().unwrap()[..prefix.len()],
-            prefix.as_slice()
-        );
-    }
-    assert!(requests[3].to_string().contains("REVISED_PROGRESS"));
-    assert!(!requests[4].to_string().contains("DISABLED_DOCUMENT"));
-    assert!(
-        !history(&f)
-            .iter()
-            .any(|event| event.kind == crate::context::CLOCK_NOTICE_EVENT)
-    );
-    let replay = f.runtime.replay(f.session).await.unwrap();
-    assert_eq!(replay["replayable"], true);
-    assert_eq!(replay["network_called"], false);
-    assert_eq!(replay["requests"].as_array().unwrap().len(), 4);
-    verify_thinking_bundle(&f);
-    let store = f.runtime.store.lock().unwrap();
-    let events = all_events(&store, f.session).unwrap();
-    let last = events
-        .iter()
-        .rposition(|event| event.kind == "model.response")
-        .unwrap();
-    let original = message_from(&store, &events[last]).unwrap();
-    assert_eq!(events[last].payload["metadata"]["profile_version"], 2);
-    let mut warned = events.clone();
-    warned[last].payload["metadata"]["responses_reasoning_compat"] =
-        json!("missing_encrypted_content");
-    let read = |reference: &AssetRef| store.read_asset(reference);
-    let replay_error = replay_events(f.session, &warned, &read).unwrap_err();
-    let observation_error =
-        crate::projection::validate_observed_response_compat_warning(&read, &warned[last])
-            .unwrap_err();
-    for error in [replay_error, observation_error] {
-        assert_eq!(
-            error.message,
-            "invalid durable provider continuation contract"
-        );
-    }
-    for variant in 0..9 {
-        let mut changed = events.clone();
-        changed[last]
-            .payload
-            .as_object_mut()
-            .unwrap()
-            .remove("message_asset");
-        changed[last].payload["message"] = original.clone();
-        let message = &mut changed[last].payload["message"];
-        match variant {
-            0 => {
-                message["provider_continuation"]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("request_sha256");
-            }
-            1 => {
-                message["provider_continuation"]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("progress");
-            }
-            2 => message["provider_continuation"]["progress"]["item"]["text"] = json!("forged"),
-            3 => message["provider_continuation"]["content"][0]["signature"] = json!(""),
-            4 => message["provider_continuation"]["reasoning_effort"] = json!("low"),
-            5 => message["provider_continuation"]["message_count"] = json!(1),
-            6 => message["content"] = json!("forged visible answer"),
-            _ => {
-                message
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("provider_continuation");
-            }
-        }
-        if variant == 8 {
-            changed[last].payload["metadata"]["profile_version"] = json!(1);
-        }
-        assert!(
-            replay_events(f.session, &changed, &|reference| store
-                .read_asset(reference))
-            .is_err(),
-            "variant {variant}"
-        );
-    }
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 5);
-}
-
-#[tokio::test]
-async fn anthropic_thinking_failure_and_progress_reminders_keep_tool_result_order_after_restart() {
-    let mut f = fixture_with_thinking(
-        vec![
-            signed_reply(
-                tool_reply("missing", "file_read", r#"{"path":"missing.txt"}"#),
-                "OPAQUE_FAILURE",
-            ),
-            signed_reply(text_reply("failure observed"), "OPAQUE_OBSERVED"),
-            signed_reply(text_reply("restart observed"), "OPAQUE_RESTART"),
-        ],
-        RuntimeSettings {
-            context_budget_tokens: Some(1_048_576),
-            tool_failure_help_threshold: 1,
-            ..Default::default()
-        },
-        true,
-    )
-    .await;
-    save_thinking_progress(&f, true, "Check failures").await;
-    f.mock.fail_request.store(2, Ordering::SeqCst);
-    submit(&f, "read missing file").await;
-    done(&f).await;
-    assert_eq!(
-        crate::failure_reminder::state(&history(&f)).unwrap(),
-        (1, 1)
-    );
-    let requests = f.mock.requests.lock().unwrap().clone();
-    assert_eq!(requests.len(), 3);
-    assert_eq!(requests[1], requests[2]);
-    let content = requests[1]["messages"][2]["content"].as_array().unwrap();
-    assert_eq!(content[0]["type"], "tool_result");
-    assert!(
-        content[1]["text"]
-            .as_str()
-            .unwrap()
-            .contains(crate::progress::CONTINUATION_PREFIX)
-    );
-    assert!(
-        content[2]["text"]
-            .as_str()
-            .unwrap()
-            .contains("Consecutive tool-layer failures: 1")
-    );
-    reopen_thinking_fixture(&mut f).await;
-    submit(&f, "continue after failure").await;
-    done(&f).await;
-    assert_eq!(
-        crate::failure_reminder::state(&history(&f)).unwrap(),
-        (1, 1)
-    );
-    let requests = f.mock.requests.lock().unwrap().clone();
-    assert_eq!(requests.len(), 4);
-    assert_eq!(
-        &requests[3]["messages"].as_array().unwrap()[..3],
-        requests[1]["messages"].as_array().unwrap().as_slice()
-    );
-    assert_eq!(
-        f.runtime.replay(f.session).await.unwrap()["replayable"],
-        true
-    );
-    verify_thinking_bundle(&f);
-}
-
-#[tokio::test]
 async fn anthropic_thinking_not_sent_reopens_and_waits_for_explicit_resume() {
     let mut f = fixture_with_thinking(
         vec![
@@ -943,83 +658,6 @@ async fn anthropic_thinking_not_sent_reopens_and_waits_for_explicit_resume() {
         requests[1]["messages"][1]["content"][0]["signature"],
         "OPAQUE_ANCHOR"
     );
-    assert_eq!(
-        f.runtime.replay(f.session).await.unwrap()["replayable"],
-        true
-    );
-    verify_thinking_bundle(&f);
-}
-
-#[tokio::test]
-async fn anthropic_thinking_progress_failure_periodic_and_self_stop_reminders_compose() {
-    let f=fixture_with_thinking(vec![
-        signed_reply(tool_reply("combined_failure","file_read",r#"{"path":"missing.txt"}"#),"OPAQUE_FAILURE"),
-        signed_reply(text_reply("first done"),"OPAQUE_FIRST"),
-        signed_reply(tool_reply("combined_plan","task_plan_set",r#"{"expected_revision":1,"items":[{"title":"finish after failure","status":"done"}]}"#),"OPAQUE_PLAN"),
-        signed_reply(text_reply("finished"),"OPAQUE_FINAL"),
-    ],RuntimeSettings{max_steps:4,context_budget_tokens:Some(1_048_576),tool_failure_help_threshold:1,..Default::default()},true).await;
-    let session = f.session;
-    f.runtime
-        .db(move |store| {
-            store.set_plan(
-                session,
-                None,
-                &[crate::plan::PlanItemInput {
-                    id: None,
-                    title: "finish after failure".into(),
-                    detail: String::new(),
-                    status: Some("pending".into()),
-                    depends_on: Vec::new(),
-                    revision: None,
-                    blocked_reason: None,
-                    waiting_for: None,
-                    unblock_condition: None,
-                }],
-            )?;
-            let old = (chrono::Utc::now() - chrono::Duration::seconds(601))
-                .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
-            store.set_plan_last_reminded_for_test(session, Some(&old))?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-    save_thinking_progress(&f, true, "Review failures and finish the plan").await;
-    submit(&f, "start combined reminders").await;
-    done(&f).await;
-    let requests = f.mock.requests.lock().unwrap().clone();
-    assert_eq!(requests.len(), 4);
-    for pair in requests.windows(2) {
-        assert_eq!(pair[0]["system"], pair[1]["system"]);
-        let prefix = pair[0]["messages"].as_array().unwrap();
-        assert_eq!(
-            &pair[1]["messages"].as_array().unwrap()[..prefix.len()],
-            prefix.as_slice()
-        );
-    }
-    let events = history(&f);
-    assert!(events.iter().any(|event| event.kind == "request.snapshot"
-        && event.payload["reminder"]["rule_id"] == "tasknode.self_stop"));
-    assert!(
-        events
-            .iter()
-            .any(|event| event.kind == "injection.delivered")
-    );
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| event.kind == "request.snapshot"
-                && event.payload.get("tool_failure_reminder").is_some())
-            .count(),
-        1
-    );
-    assert_eq!(crate::failure_reminder::state(&events).unwrap(), (0, 0));
-    {
-        let store = f.runtime.store.lock().unwrap();
-        let runs = store.list_runs(f.session).unwrap();
-        assert_eq!(runs.len(), 2);
-        assert!(runs.iter().all(|run| run.status == "completed"));
-        assert_eq!(store.plan(f.session).unwrap().items[0].status, "done");
-    }
     assert_eq!(
         f.runtime.replay(f.session).await.unwrap()["replayable"],
         true
@@ -1173,7 +811,6 @@ async fn anthropic_empty_signature_tool_loop_is_audited_and_replays_after_reopen
             crate::projection::validate_observed_response_compat_warning(&read, spurious_warning)
                 .is_err()
         );
-        assert!(replay_events(f.session, &bad, &read).is_err());
     }
     let transcript = f.runtime.transcript(f.session, 0, 128).await.unwrap();
     for private in [UNSOLICITED_THINKING, SIGNATURE, "OPAQUE_REDACTED"] {
@@ -1229,72 +866,6 @@ async fn anthropic_empty_signature_tool_loop_is_audited_and_replays_after_reopen
     assert_eq!(results[0].payload["provider_tool_id"], UNSIGNED_TOOL_ID);
     verify_thinking_bundle(&f);
     assert_eq!(f.mock.requests.lock().unwrap().len(), 3);
-}
-
-#[tokio::test]
-async fn anthropic_thinking_budget_blocks_l1_l2_and_changed_instructions_preserve_history() {
-    let mut settings = RuntimeSettings {
-        context_budget_tokens: Some(1_048_576),
-        ..Default::default()
-    };
-    settings.compaction.enabled = true;
-    let f = fixture_with_thinking(
-        vec![signed_reply(
-            text_reply("large answer"),
-            &"OPAQUE_LARGE_".repeat(7000),
-        )],
-        settings,
-        true,
-    )
-    .await;
-    submit(&f, "first").await;
-    done(&f).await;
-    let before = history(&f);
-    let original = message_from(
-        &f.runtime.store.lock().unwrap(),
-        model_responses(&before)[0],
-    )
-    .unwrap();
-    let mut settings = f.runtime.live_settings();
-    settings.context_budget_tokens = Some(32768);
-    f.runtime.install_runtime_settings(settings);
-    submit(&f, "smaller budget").await;
-    done(&f).await;
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
-    let after = history(&f);
-    assert!(after.iter().any(|event|event.kind=="audit.note"&&event.payload["action"]=="context_blocked"));
-    assert!(
-        !after.iter().any(|event| event.kind == "request.snapshot"
-            && event.payload["purpose"] == "context_summary")
-    );
-    assert_eq!(
-        message_from(&f.runtime.store.lock().unwrap(), model_responses(&after)[0]).unwrap(),
-        original
-    );
-    assert_eq!(
-        f.runtime.replay(f.session).await.unwrap()["replayable"],
-        true
-    );
-    verify_thinking_bundle(&f);
-    let mut settings = f.runtime.live_settings();
-    settings.context_budget_tokens = Some(1_048_576);
-    f.runtime.install_runtime_settings(settings);
-    std::fs::write(f.workspace.join("AGENTS.md"), "Changed instructions.\n").unwrap();
-    submit(&f, "new instructions").await;
-    done(&f).await;
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
-    // Changing settings cannot clear the durable exhausted-budget control.
-    f.runtime.resume(f.session, true).await.unwrap();
-    done(&f).await;
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
-    assert!(history(&f).iter().any(|event| event.kind == "audit.note"
-        && event.payload["action"] == "provider_continuation_blocked"
-        && event.payload["code"] == "continuation_prefix_changed"));
-    assert_eq!(
-        f.runtime.replay(f.session).await.unwrap()["replayable"],
-        true
-    );
-    verify_thinking_bundle(&f);
 }
 
 #[tokio::test]
@@ -1421,17 +992,13 @@ fn legacy_final_response_cannot_publish_a_responses_compat_warning() {
         };
         for warning in [json!("missing_encrypted_content"), Value::Null] {
             event.payload["metadata"]["responses_reasoning_compat"] = warning;
-            let replay_error =
-                replay_events(session, std::slice::from_ref(&event), &read).unwrap_err();
             let observation_error =
                 crate::projection::validate_observed_response_compat_warning(&read, &event)
                     .unwrap_err();
-            for error in [replay_error, observation_error] {
-                assert_eq!(
-                    error.message,
-                    "invalid durable provider continuation contract"
-                );
-            }
+            assert_eq!(
+                observation_error.message,
+                "invalid durable provider continuation contract"
+            );
         }
     }
 }
@@ -1601,84 +1168,6 @@ async fn anthropic_cancellation_settles_without_provider_response() {
             .iter()
             .any(|event| { event.kind == "run.finished" && event.payload["status"] == "stopped" })
     );
-}
-
-#[tokio::test]
-async fn anthropic_protected_legacy_chain_continues_without_web_read_discovery() {
-    let mut f = fixture_with_thinking(
-        vec![
-            signed_reply(
-                text_reply("legacy web read fixture"),
-                "SIGNED_LEGACY_WEB_READ",
-            ),
-            signed_reply(
-                text_reply("continued web read fixture"),
-                "SIGNED_CONTINUED_WEB_READ",
-            ),
-        ],
-        RuntimeSettings {
-            context_budget_tokens: Some(1_048_576),
-            ..Default::default()
-        },
-        true,
-    )
-    .await;
-
-    let old_prefix = super::turn::legacy_prefix_fixture::Guard::before_system_clock(f.session);
-    let legacy = super::web_read_tools::legacy_fixture::Guard::enter(f.session);
-    submit(&f, "before web read rollout").await;
-    done(&f).await;
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
-    let before = history(&f);
-    let snapshot = before
-        .iter()
-        .find(|event| event.kind == "request.snapshot")
-        .unwrap();
-    assert_eq!(snapshot.payload["purpose"], "main");
-    assert!(
-        snapshot.payload["tool_name_mapping"]
-            .get("web_read")
-            .is_none()
-    );
-    assert_eq!(model_responses(&before).len(), 1);
-    drop(old_prefix);
-    drop(legacy);
-    assert!(!super::web_read_tools::legacy_fixture::active(f.session));
-
-    reopen_thinking_fixture(&mut f).await;
-    // A live catalog must also leave this admitted tool prefix intact.
-    f.runtime
-        .install_history_access(Arc::new(crate::history_access::HistoryAccess::default()));
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
-    submit(&f, "continue after web read rollout").await;
-    done(&f).await;
-    let requests = f.mock.requests.lock().unwrap().clone();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0]["tools"], requests[1]["tools"]);
-    let tools = requests[1]["tools"].as_array().unwrap();
-    let help = tools.iter().find(|tool| tool["name"] == "help").unwrap();
-    assert!(help.to_string().contains("file_read"));
-    assert!(!requests[1]["tools"].to_string().contains("web_read"));
-    assert!(!requests[1]["tools"].to_string().contains("history_sources"));
-    assert!(!requests[1]["tools"].to_string().contains("get_system_time"));
-    assert!(!requests[1]["tools"].to_string().contains("subagent_run"));
-    assert!(!requests[1]["tools"].to_string().contains("blackboard_"));
-    assert_eq!(requests[0]["system"], requests[1]["system"]);
-    assert!(
-        !requests[1]["system"]
-            .as_str()
-            .unwrap()
-            .contains(crate::prompts::RESPONSE_LANGUAGE_GUIDANCE)
-    );
-    assert_eq!(
-        requests[1]["messages"][1]["content"][0],
-        json!({"type":"thinking","thinking":"","signature":"SIGNED_LEGACY_WEB_READ"})
-    );
-    assert_eq!(model_responses(&history(&f)).len(), 2);
-    let replay = f.runtime.replay(f.session).await.unwrap();
-    assert_eq!(replay["replayable"], true);
-    assert_eq!(replay["network_called"], false);
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -1961,285 +1450,6 @@ async fn anthropic_unsent_legacy_snapshot_does_not_freeze_response_language() {
     );
 }
 
-#[tokio::test]
-async fn root_image_anthropic_signed_loopback_reopens_with_the_same_private_projection() {
-    use base64::Engine as _;
-    let mut f = fixture_with_images(
-        Vec::new(),
-        RuntimeSettings {
-            context_budget_tokens: Some(1_048_576),
-            ..Default::default()
-        },
-        true,
-        true,
-    )
-    .await;
-    let root = f._temp.path().join("root-image");
-    std::fs::create_dir(&root).unwrap();
-    let (access, grant) = super::tests::root_image_tests::attach(&f.runtime, f.session, &root);
-    let original = crate::images::tests::jpeg_bytes();
-    let (normalized, _) = crate::images::normalize_private(&original).unwrap();
-    std::fs::write(root.join("image.jpg"), &original).unwrap();
-    let args = json!({"root_id":grant.source.root_id,"path":"image.jpg"});
-
-    f.mock.replies.lock().unwrap().extend([
-        signed_reply(
-            tool_reply("root_image_one", "root_image_read", &args.to_string()),
-            "ROOT_IMAGE_ONE",
-        ),
-        signed_reply(text_reply("root image seen"), "ROOT_IMAGE_TWO"),
-    ]);
-    f.runtime.activate();
-    f.runtime
-        .submit(f.session, Uuid::new_v4(), "inspect root image".into())
-        .await
-        .unwrap();
-    done(&f).await;
-    let encoded = base64::engine::general_purpose::STANDARD.encode(&normalized);
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 2);
-    assert!(
-        f.mock.requests.lock().unwrap()[1]
-            .to_string()
-            .contains(&encoded)
-    );
-    super::tests::root_image_tests::assert_private_evidence(&f.runtime, f.session, &normalized);
-    assert_eq!(
-        f.runtime.replay(f.session).await.unwrap()["replayable"],
-        true
-    );
-    let count = super::root_image_tools::private_reads(f.session);
-    access
-        .revoke_root(grant.created_by, grant.grant_id)
-        .unwrap();
-    assert!(f.runtime.replay(f.session).await.is_err());
-    assert_eq!(super::root_image_tools::private_reads(f.session), count);
-    std::fs::remove_file(root.join("image.jpg")).unwrap();
-    reopen_thinking_fixture(&mut f).await;
-    assert!(f.runtime.replay(f.session).await.is_err());
-    assert_eq!(super::root_image_tools::private_reads(f.session), count);
-    super::tests::root_image_tests::attach(&f.runtime, f.session, &root);
-    assert_eq!(
-        f.runtime.replay(f.session).await.unwrap()["replayable"],
-        true
-    );
-
-    f.mock.replies.lock().unwrap().push_back(signed_reply(
-        text_reply("private copy resumed"),
-        "ROOT_IMAGE_REGRANT",
-    ));
-    f.runtime.activate();
-    f.runtime
-        .submit(
-            f.session,
-            Uuid::new_v4(),
-            "continue from private copy".into(),
-        )
-        .await
-        .unwrap();
-    done(&f).await;
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 3);
-    assert!(
-        f.mock.requests.lock().unwrap()[2]
-            .to_string()
-            .contains(&encoded)
-    );
-    let resumed = history(&f);
-    let store = f.runtime.store.lock().unwrap();
-    let last = model_responses(&resumed).last().copied().unwrap();
-    assert!(
-        message_from(&store, last).unwrap()["content"]
-            .as_str()
-            .unwrap()
-            .contains("private copy resumed")
-    );
-}
-
-#[tokio::test]
-async fn root_image_anthropic_old_protected_prefix_does_not_acquire_a_new_tool() {
-    let mut f = fixture_with_images(
-        vec![signed_reply(text_reply("before root"), "BEFORE_ROOT")],
-        RuntimeSettings {
-            context_budget_tokens: Some(1_048_576),
-            ..Default::default()
-        },
-        true,
-        false,
-    )
-    .await;
-    // Freeze a pre-image prefix. Switching to a visual model must not add
-    // an image tool to that protected prefix, even with an attached grant.
-    let root = f._temp.path().join("root-image");
-    std::fs::create_dir(&root).unwrap();
-    let (_, initial_grant) = super::tests::root_image_tests::attach_with_image_permission(
-        &f.runtime, f.session, &root, false,
-    );
-    assert!(!initial_grant.image_read);
-    f.runtime.activate();
-    f.runtime
-        .submit(f.session, Uuid::new_v4(), "establish prefix".into())
-        .await
-        .unwrap();
-    done(&f).await;
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
-    f.runtime = super::tests::root_image_tests::with_vision(&f.runtime);
-    f.runtime.recover().await.unwrap();
-    let (_, grant) = super::tests::root_image_tests::attach(&f.runtime, f.session, &root);
-    f.runtime.activate();
-    assert!(grant.image_read);
-    assert_eq!(grant.source, initial_grant.source);
-    f.mock.replies.lock().unwrap().extend([
-        signed_reply(
-            tool_reply(
-                "guess_root",
-                "root_image_read",
-                &json!({"root_id":grant.source.root_id,"path":"absent.png"}).to_string(),
-            ),
-            "GUESS_ROOT",
-        ),
-        signed_reply(text_reply("denied"), "DENIED_ROOT"),
-    ]);
-    f.runtime
-        .submit(f.session, Uuid::new_v4(), "continue".into())
-        .await
-        .unwrap();
-    done(&f).await;
-    let store = f.runtime.store.lock().unwrap();
-    let history = all_events(&store, f.session).unwrap();
-    assert!(
-        !history
-            .iter()
-            .any(|event| event.payload.get("root_image").is_some())
-    );
-    assert!(
-        history
-            .iter()
-            .filter(|event| event.kind == "request.snapshot" && event.payload["purpose"] == "main")
-            .all(|event| event.payload["tool_name_mapping"]
-                .get("root_image_read")
-                .is_none())
-    );
-
-    let requests = f.mock.requests.lock().unwrap();
-    assert_eq!(requests.len(), 3);
-    assert_eq!(requests[0]["tools"], requests[1]["tools"]);
-    assert_eq!(requests[1]["tools"], requests[2]["tools"]);
-    assert!(
-        history
-            .iter()
-            .filter(|event| event.kind == "request.snapshot")
-            .all(|event| event.payload["tool_name_mapping"]["root_file_read"] == "root.file.read")
-    );
-    drop(requests);
-    let last = model_responses(&history).last().copied().unwrap();
-    assert!(
-        message_from(&store, last).unwrap()["content"]
-            .as_str()
-            .unwrap()
-            .contains("denied")
-    );
-    assert!(history.iter().any(|event| {
-        event.kind == "tool.result"
-            && event.payload["message"]["content"]
-                .as_str()
-                .is_some_and(|content| content.contains("root_image_not_available"))
-    }));
-}
-
-#[tokio::test]
-async fn ssh_anthropic_first_grant_cannot_change_an_existing_protected_prefix() {
-    let f = fixture_with_images(
-        vec![signed_reply(text_reply("SSH_BEFORE"), "SSH_BEFORE")],
-        RuntimeSettings {
-            context_budget_tokens: Some(1_048_576),
-            ..Default::default()
-        },
-        true,
-        true,
-    )
-    .await;
-    // Install authority from startup, but issue no SSH grant before the signed prefix.
-    let (sender, _) = broadcast::channel(64);
-    let access = Arc::new(crate::history_access::HistoryAccess::new(sender));
-    let settings = crate::remote_ssh::RemoteSshSettings {
-        ssh_program: Some("/usr/bin/ssh".into()),
-        connections: [(
-            "fixture".into(),
-            crate::remote_ssh::ConnectionConfig {
-                host: "127.0.0.1".into(),
-                port: 1,
-                user: "tester".into(),
-                identity_file: "/never-read-a-real-key".into(),
-                host_key_type: "ssh-ed25519".into(),
-                host_key_base64:
-                    "AAAAC3NzaC1lZDI1NTE5AAAAIAkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJ".into(),
-                host_key_sha256: "SHA256:xcTb/ZL8NmQsvo9k2j/c7dIyp7nvDnswfPZHlzcZwz0".into(),
-                authorization_scope: crate::remote_ssh::AuthorizationScope::AccountReadonly,
-                allow_execute: false,
-                allow_write: false,
-            },
-        )]
-        .into(),
-    };
-    access.install_remote_ssh(&settings).unwrap();
-    f.runtime.install_history_access(access.clone());
-    f.runtime.activate();
-    f.runtime
-        .submit(
-            f.session,
-            Uuid::new_v4(),
-            "establish protected prefix".into(),
-        )
-        .await
-        .unwrap();
-    done(&f).await;
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
-    assert!(
-        !f.mock.requests.lock().unwrap()[0]["tools"]
-            .to_string()
-            .contains("ssh_read")
-    );
-    let workspace = f
-        .runtime
-        .store
-        .lock()
-        .unwrap()
-        .get_session(f.session)
-        .unwrap()
-        .workspace_id;
-    let source = access.configured_remote_ssh(workspace).pop().unwrap();
-    access
-        .grant_remote_ssh(
-            Uuid::new_v4(),
-            workspace,
-            f.session,
-            "fixture",
-            &source.configuration_sha256,
-            &["read".to_string()],
-            access.prepare_generation().unwrap(),
-        )
-        .unwrap();
-    f.runtime
-        .submit(f.session, Uuid::new_v4(), "use newly authorized SSH".into())
-        .await
-        .unwrap();
-    done(&f).await;
-    assert_eq!(
-        f.mock.requests.lock().unwrap().len(),
-        1,
-        "blocked transition must not reach provider"
-    );
-    let after = history(&f);
-    assert!(after.iter().any(|e| e.kind == "audit.note"
-        && e.payload["action"] == "provider_continuation_blocked"
-        && e.payload["code"] == "continuation_prefix_changed"));
-    assert!(
-        !after
-            .iter()
-            .any(|e| e.kind == "audit.note" && e.payload["version"] == 8)
-    );
-    assert!(!after.iter().any(|e| e.kind == "tool.started"));
-}
-
 // ---------------------------------------------------------------------------
 // Stop→resume without new input (PC-002) and in-stream transient retries (PC-003)
 // ---------------------------------------------------------------------------
@@ -2332,42 +1542,6 @@ async fn anthropic_thinking_resume_without_input_reports_the_real_boundary() {
         requests[1]["messages"].as_array().unwrap().last().unwrap()["role"],
         "user"
     );
-    assert_eq!(
-        f.runtime.replay(f.session).await.unwrap()["replayable"],
-        true
-    );
-    verify_thinking_bundle(&f);
-}
-
-#[tokio::test]
-async fn anthropic_thinking_resume_accepts_the_due_next_round_checkpoint() {
-    let f = fixture_with_thinking(
-        vec![
-            signed_reply(text_reply("anchor"), "OPAQUE_ANCHOR"),
-            signed_reply(text_reply("resumed"), "OPAQUE_RESUMED"),
-        ],
-        RuntimeSettings {
-            context_budget_tokens: Some(1_048_576),
-            progress_reminder_rounds: 2,
-            ..Default::default()
-        },
-        true,
-    )
-    .await;
-    submit(&f, "first").await;
-    done(&f).await;
-    f.runtime
-        .stop(f.session, StopMode::Immediate)
-        .await
-        .unwrap();
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
-    f.runtime.resume(f.session, false).await.unwrap();
-    done(&f).await;
-    let requests = f.mock.requests.lock().unwrap().clone();
-    assert_eq!(requests.len(), 2);
-    let last = requests[1]["messages"].as_array().unwrap().last().unwrap();
-    assert_eq!(last["role"], "user");
-    assert!(last.to_string().contains("2 main rounds started"));
     assert_eq!(
         f.runtime.replay(f.session).await.unwrap()["replayable"],
         true
@@ -2696,4 +1870,68 @@ async fn anthropic_streaming_overflow_never_rewrites_signed_thinking_history() {
     assert!(!events.iter().any(|e| {
         e.kind == "audit.note" && e.payload["action"] == "provider_overflow_recovery"
     }));
+}
+
+#[tokio::test]
+async fn anthropic_mid_session_team_and_blackboard_toggles_reset_continuation_and_replay() {
+    let f = fixture_with_thinking(
+        vec![
+            signed_reply(text_reply("first anthropic turn"), "OPAQUE_ANTH_1"),
+            signed_reply(text_reply("second anthropic turn"), "OPAQUE_ANTH_2"),
+        ],
+        RuntimeSettings {
+            context_budget_tokens: Some(1_048_576),
+            ..Default::default()
+        },
+        true,
+    )
+    .await;
+    submit(&f, "establish anthropic thinking continuation").await;
+    done(&f).await;
+
+    f.runtime
+        .set_session_team_mode(f.session, true)
+        .await
+        .unwrap();
+    let session = f.session;
+    f.runtime
+        .db(move |store| store.set_blackboard_mode(session, true))
+        .await
+        .unwrap();
+    submit(&f, "continue with team and blackboard enabled").await;
+    done(&f).await;
+
+    let requests = f.mock.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    let second_tools: Vec<_> = requests[1]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(
+        second_tools.contains(&"team_spawn"),
+        "second_tools={second_tools:?}"
+    );
+    assert!(!second_tools.contains(&"blackboard_get"));
+    assert!(
+        requests[1]["system"]
+            .as_str()
+            .is_some_and(|s| s.contains("@blackboard.md")),
+        "expected @blackboard.md guidance in second Anthropic system prompt"
+    );
+
+    let events = history(&f);
+    let snapshots: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+        .collect();
+    assert_eq!(snapshots.len(), 2);
+    assert!(snapshots[0].payload.get("continuation_reset").is_none());
+    assert_eq!(snapshots[1].payload["continuation_reset"], json!(true));
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+    verify_thinking_bundle(&f);
 }

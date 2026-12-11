@@ -4,7 +4,6 @@ import {webcrypto,createHash} from 'node:crypto';
 import {createState,context,current,selectSession,LIVE_EVENTS,operationId,decimal,mergeRecords,submission,acceptPreview,clearPreview,eligibility} from '../../static/state.mjs';
 import {markdown,highlight,safeUrl,clipped,MAX_CHARS,MAX_NODES} from '../../static/renderers/safe.mjs';
 import {messageNode} from '../../static/renderers/messages.mjs';
-import {replayNodes} from '../../static/renderers/replay.mjs';
 import {readPages} from '../../static/events.mjs';
 import {createRpc} from '../../static/rpc.mjs';
 import {collectArchive,createExports} from '../../static/exports.mjs';
@@ -226,40 +225,69 @@ test('preview of a durably completed step is rejected even if never seen before'
   const s=selected();s.data={active_run_id:'r',controls:{}};s.events.set('final',{event_id:'final',seq:'9',type:'model.response',payload:{run_id:'r',step_id:'step'}});
   assert.equal(acceptPreview(s,{session_id:'a',run_id:'r',step_id:'step',attempt_id:'late',preview:{message:{content:'late'}}}),false);
 });
-test('replay renderer uses actual projection_versions and request hash DTO',()=>{
-  const nodes=replayNodes(doc,{replayable:true,network_called:false,tools_called:false,projection_versions:[2,7],requests:[{snapshot_event_id:'snap',matches:true,rebuilt_sha256:'abc123'}]});
-  const combined=nodes.map(n=>n.textContent).join(' ');assert.ok(combined.includes('[2,7]'));assert.ok(combined.includes('一致'));assert.ok(combined.includes('SHA-256 abc123'));
-  assert.equal(nodes.filter(n=>n.className==='replay-item').length,1);
-});
-
 test('operation UUID has a cryptographic fallback where randomUUID is unavailable',()=>{
   const id=operationId({getRandomValues:bytes=>bytes.fill(171)});
   assert.match(id,/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   assert.throws(()=>operationId({}),/安全随机数/);
 });
 
-test('a restricted full export selects the offered metadata mode for a new click',async t=>{
+test('lightweight session export downloads verified json or markdown archive',async t=>{
   const nodes=new Map();
-  const old=globalThis.document;
-  globalThis.document={...doc,getElementById(id){
+  const oldDoc=globalThis.document;
+  const oldUrl=globalThis.URL;
+  const created=[];
+  globalThis.document={...doc,createElement(tag){const e=doc.createElement(tag);e.click=()=>{created.push({download:e.download,href:e.href});};return e;},body:{append(){}},getElementById(id){
     if(!nodes.has(id))nodes.set(id,doc.createElement('div'));
     return nodes.get(id);
   }};
-  t.after(()=>{globalThis.document=old;});
+  globalThis.URL={createObjectURL:()=>'blob:test',revokeObjectURL(){}};
+  t.after(()=>{globalThis.document=oldDoc;globalThis.URL=oldUrl;});
   const state=selected();
-  state.capabilities=new Set(['session.export','session.export.options']);
-  const modes=[];
+  state.capabilities=new Set(['session.export','session.asset']);
+  const payload=Buffer.from('# Session\n');
+  const crypto=await import('node:crypto');
+  const sha=crypto.createHash('sha256').update(payload).digest('hex');
+  const formats=[];
   const rpc={async call(method,params){
-    if(method==='session.export.options')return {redaction_modes:['full','metadata_only']};
-    modes.push(params.redaction);
-    throw Object.assign(new Error('restricted original'),{data:{metadata_only_available:true}});
+    if(method==='session.export'){formats.push(params.format);return {export_id:'e1',filename:'session-1.md',media_type:'text/markdown; charset=utf-8',archive:{sha256:sha,bytes:payload.length}};}
+    if(method==='session.asset')return {data_base64:payload.toString('base64'),next_offset:payload.length,eof:true,bytes:payload.length};
+    throw new Error('unexpected '+method);
   }};
+  const fmt=document.getElementById('export-format');
+  fmt.value='markdown';
   const exports=createExports({state,rpc,render(){},onError:assert.fail});
-  await exports.load();
-  const mode=document.getElementById('export-mode');
-  mode.value='full';
   await exports.start();
-  assert.deepEqual(modes,['full']);
-  assert.equal(mode.value,'metadata_only');
-  assert.match(document.getElementById('export-status').textContent,/原图.*停机备份/);
+  assert.deepEqual(formats,['markdown']);
+  assert.equal(created.length,1);
+  assert.equal(created[0].download,'session-1.md');
+  assert.match(document.getElementById('export-status').textContent,/已导出 session-1\.md/);
+});
+
+test('markdown renders thematic breaks as hr without affecting fences, tables, or indented text',()=>{
+  const tree=markdown(doc,[
+    '- 列表项',
+    '',
+    '---',
+    '',
+    '### 八、最终判断',
+    '***',
+    '  _ _ _  ',
+    '- - -',
+    '```text',
+    '---',
+    '```',
+    '    ---',
+    '--',
+    '--- text',
+    '| A | B |',
+    '| --- | --- |',
+    '| 1 | 2 |',
+  ].join('\n'));
+  const hrs=descendants(tree).filter(n=>n.tagName==='HR');
+  assert.equal(hrs.length,4,'---, ***, _ _ _, and - - - each render an hr');
+  const pres=descendants(tree).filter(n=>n.tagName==='PRE');
+  assert.deepEqual(pres.map(n=>n.textContent),['---'],'fenced --- stays literal code');
+  const paragraphs=descendants(tree).filter(n=>n.tagName==='P').map(n=>n.textContent);
+  assert.deepEqual(paragraphs,['    ---','--','--- text']);
+  assert.equal(descendants(tree).filter(n=>n.tagName==='TABLE').length,1);
 });

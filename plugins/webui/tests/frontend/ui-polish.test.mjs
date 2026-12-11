@@ -62,12 +62,8 @@ test('provider switches share one grouped, aligned control surface', () => {
   assert.match(styles, /\.settings-toggle-input\[type=checkbox\]:checked\{background:var\(--blue\)/);
 });
 
-test('verbose authorization and workspace guidance moves into secondary help', () => {
+test('verbose workspace guidance moves into secondary help', () => {
   for (const [trigger, panel] of [
-    ['authorization-help', 'authorization-help'],
-    ['root-grant-help', 'root-grant-help'],
-    ['ssh-grant-help', 'ssh-grant-help'],
-    ['history-grant-help', 'history-grant-help'],
     ['workspace-archive-help', 'workspace-archive-help'],
     ['workspace-identity-help', 'workspace-identity-help'],
     ['settings-plugin-status-help', 'settings-plugin-status-help'],
@@ -75,18 +71,16 @@ test('verbose authorization and workspace guidance moves into secondary help', (
     assert.match(html, new RegExp(`aria-controls="${trigger}"[^>]*>说明</button>`));
     const block = html.match(new RegExp(`<span id="${panel}" class="field-help-panel"[^>]*hidden>([\\s\\S]*?)</span>`));
     assert.ok(block, 'missing help panel ' + panel);
-    const visibleParagraphs = [...html.matchAll(/<p[^>]*class="[^"]*(?:hint|authorization-summary)[^"]*"[^>]*>([\s\S]*?)<\/p>/g)]
+    const visibleParagraphs = [...html.matchAll(/<p[^>]*class="[^"]*hint[^"]*"[^>]*>([\s\S]*?)<\/p>/g)]
       .map(m => m[1].replace(/<[^>]+>/g, ''));
     assert.ok(!visibleParagraphs.some(text => text === block[1]), 'long guidance must not duplicate as a visible paragraph');
   }
-  assert.match(html, /附加宿主机目录。/);
-  assert.match(html, /只读访问，调用仍需审批。/);
 });
 
 test('both sidebars expose keyboard-operable width separators', () => {
   for (const [id, panel, min, max] of [
     ['sidebar-resizer', 'session-sidebar', '208', '480'],
-    ['inspector-resizer', 'inspector', '280', '640'],
+    ['inspector-resizer', 'inspector', '280', '1280'],
   ]) {
     const tag = html.match(new RegExp(`<div id="${id}"[^>]*>`))?.[0];
     assert.ok(tag, 'missing ' + id);
@@ -156,4 +150,25 @@ test('task plan dock aligns to chat measure and major panes use layered seam tok
   for (const tok of ['--topbar-bg', '--rail-bg', '--dock-bg', '--tray-bg', '--seam-line', '--chat-elevation', '--card-edge-shadow', '--recess-shadow']) {
     assert.ok(theme.split(tok + ':').length === 3, `expected ${tok} in both light and dark themes`);
   }
+});
+
+test('minimal harness WebUI consolidates usage/run inspector tab and removes dead KB styling', () => {
+  const app = read('app.mjs');
+  const styles = read('styles.css');
+  const theme = read('theme.css');
+  assert.match(app, /id:'usage-panel',ids:\['usage-panel','activity-details','approvals-panel'\],label:'用量与运行'/);
+  assert.match(html, /<details id="usage-panel" open>/);
+  assert.doesNotMatch(html, /<details id="model-panel" open>/);
+  assert.doesNotMatch(styles, /settings-kb|settings-panel-kb|--kb-/);
+  assert.doesNotMatch(theme, /settings-kb|--kb-/);
+  assert.match(styles, /\[data-tab-panel="true"\]:not\(\[data-tab-group-member="true"\]\)>summary\{display:none!important\}/);
+});
+
+test('composer model selector gets wider budget while thinking selector stays compact', () => {
+  const styles = read('styles.css');
+  const app = read('app.mjs');
+  assert.match(styles, /#composer-form \.composer-model-bar select\{[^}]*field-sizing:content/);
+  assert.match(styles, /#composer-form \.composer-model-bar select#composer-model-select\{[^}]*min-width:min\(9rem,44vw\);[^}]*max-width:min\(22rem,58vw\)/);
+  assert.match(styles, /#composer-form \.composer-model-bar select#composer-thinking-select\{[^}]*max-width:5\.25rem/);
+  assert.match(app, /o\.value===''&&o\.textContent==='继承模型默认'\?'默认':o\.textContent/);
 });

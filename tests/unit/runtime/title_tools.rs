@@ -230,63 +230,6 @@ async fn displaying_untitled_does_not_grant_creation_eligibility() {
 }
 
 #[tokio::test]
-async fn automation_and_recovered_worker_completion_do_not_supply_a_local_title() {
-    let mut f = fixture(vec![], RuntimeSettings::default()).await;
-    f.session = create_title_session(&f, None, true).await;
-    let id = Uuid::new_v4();
-    f.runtime
-        .save_automation(crate::storage::SaveAutomation {
-            id,
-            session_id: f.session,
-            expected_revision: 0,
-            title: "scheduled".into(),
-            prompt: "Do not title from this scheduled input".into(),
-            due_at: (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339(),
-            interval_seconds: None,
-            timezone: "UTC".into(),
-            enabled: true,
-        })
-        .await
-        .unwrap();
-    f.runtime.ready.store(true, Ordering::SeqCst);
-    f.runtime.automation_tick(chrono::Utc::now()).await.unwrap();
-    done(&f).await;
-    assert_eq!(
-        f.runtime
-            .automation_results(f.session, id, 0, 20)
-            .await
-            .unwrap()["runs"][0]["status"],
-        "completed"
-    );
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
-    assert!(events(&f).await.iter().all(|e| e.kind != TITLE_EVENT));
-
-    let worker = seed_leader_completion(&f).await;
-    reopen_fixture(&mut f).await;
-    assert_eq!(
-        f.mock.requests.lock().unwrap().len(),
-        1,
-        "recovery is network-free"
-    );
-    f.runtime.activate();
-    done(&f).await;
-    let history = events(&f).await;
-    assert!(history.iter().any(|e| e.event_id == worker
-        && e.kind == "user.message"
-        && e.payload["origin"] == "team_completion"));
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 2);
-    assert!(history.iter().all(|e| e.kind != TITLE_EVENT));
-
-    submit(&f).await;
-    done(&f).await;
-    assert_eq!(
-        f.runtime.state(f.session).await.unwrap()["session"]["title"],
-        "Please perform this bounded test"
-    );
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 3);
-}
-
-#[tokio::test]
 async fn manual_title_is_revision_checked_and_blocks_automatic_replacement() {
     let mut f = fixture(
         vec![

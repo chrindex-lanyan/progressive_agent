@@ -282,6 +282,7 @@ pub(super) fn prepare_prefix(carrier: &Value, body: &mut Value) -> Result<(), Pr
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn validate_source(
     message: &Value,
     body: &Value,

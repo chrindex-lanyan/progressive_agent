@@ -74,18 +74,6 @@ fn default_configuration_validates() {
 }
 
 #[test]
-fn ssh_defaults_empty_and_validation_never_opens_the_credential_reference() {
-    let mut config = Config::default();
-    assert!(config.ssh.connections.is_empty());
-    config.ssh = crate::remote_ssh::test_settings();
-    config.validate().unwrap();
-    assert!(!format!("{config:?}").contains("private-credential-reference"));
-    assert!(toml::from_str::<Config>("[ssh]\nssh_options=[]\n").is_err());
-    assert!(toml::from_str::<Config>("[ssh]\npassword=\"forbidden\"\n").is_err());
-    assert!(toml::from_str::<Config>("[ssh]\nagent=true\n").is_err());
-}
-
-#[test]
 fn omitted_fields_fall_back_to_defaults() {
     let config = parse("data_dir = \"/srv/pa\"\n\n[ingress]\nname = \"webui\"\n");
     assert_eq!(config.data_dir, PathBuf::from("/srv/pa"));

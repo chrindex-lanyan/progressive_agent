@@ -186,14 +186,6 @@ impl EditableSettings {
             .context_policy
             .validate()
             .map_err(|_| range_error("runtime", "context_policy.inspection_reasoning_bytes"))?;
-        ranged!(
-            (1..=100).contains(&runtime.tool_failure_help_threshold),
-            "runtime",
-            "tool_failure_help_threshold"
-        );
-        if let Some(field) = runtime.reminder_settings().invalid_threshold() {
-            return Err(range_error("runtime", field));
-        }
         let compaction = &runtime.compaction;
         ranged!(
             (2..=64).contains(&compaction.l1_keep_recent_messages),
@@ -393,49 +385,6 @@ pub fn schema() -> Value {
         "Ask the model to explain the sufficiency of local reads or necessity of whole-document reads.",
     );
     schema["fields"]["runtime.context_policy.inspection_reasoning_bytes"] = serde_json::json!({"type":"integer","nullable":true,"min":1024,"max":16_777_216,"unit":"UTF-8 bytes","description":"Optional canonical reasoning_content byte threshold; advisory only, never truncates or infers task complexity. Null disables it."});
-    schema["fields"]["runtime.kb_wrapup_reminder"] = boolean(
-        "Opt in to an additional KB checkpoint after qualifying interactive turns; disabled by default.",
-    );
-    schema["fields"]["runtime.tool_failure_help_threshold"] = integer(
-        1,
-        100,
-        "failures",
-        "Consecutive tool-layer failures before a help reminder; another reminder requires this many additional failures. Completed tools reset the streak; denials/cancellations are neutral.",
-    );
-    schema["fields"]["runtime.clock_notice_enabled"] = boolean(
-        "Attach current time only at due main request boundaries; does not disable get_system_time.",
-    );
-    schema["fields"]["runtime.progress_reminder_enabled"] = boolean(
-        "Inject due progress checkpoints at main request boundaries; does not disable progress tools or change saved reports.",
-    );
-    for (field, range, unit, description) in [
-        (
-            "runtime.clock_notice_interval_minutes",
-            crate::context::REMINDER_MINUTES_RANGE,
-            "minutes",
-            "Minimum time between clock notices at main request boundaries. Never wakes a session.",
-        ),
-        (
-            "runtime.progress_reminder_rounds",
-            crate::progress::REMINDER_ROUNDS_RANGE,
-            "rounds",
-            "Started main runs since the last delivered progress reminder. Any threshold resets all three counts on delivery.",
-        ),
-        (
-            "runtime.progress_reminder_steps",
-            crate::progress::REMINDER_STEPS_RANGE,
-            "steps",
-            "Completed main model steps since the last delivered progress reminder, excluding progress-only maintenance.",
-        ),
-        (
-            "runtime.progress_reminder_minutes",
-            crate::context::REMINDER_MINUTES_RANGE,
-            "minutes",
-            "Elapsed time since the last delivered progress reminder. Checked at a main request boundary without waking the session.",
-        ),
-    ] {
-        schema["fields"][field] = integer(*range.start(), *range.end(), unit, description);
-    }
     schema
 }
 

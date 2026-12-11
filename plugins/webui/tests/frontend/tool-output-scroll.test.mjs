@@ -78,7 +78,7 @@ function fixture(t){
   }
   const end=()=>scroller.scrollHeight-scroller.clientHeight;
   render();
-  const latest=()=>chat.children[0].children[1];
+  const latest=()=>chat.children[0].children.find(child=>child.className.includes('history-latest'));
   return {state,scroller,transcript,card,controls,details,content,part,render,renderPreviewFrame:view.renderPreviewFrame,open,reply,call,result,end,latest,document,thinking,resize:height=>{clientHeight=height;}};
 }
 

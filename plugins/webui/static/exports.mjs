@@ -1,6 +1,7 @@
 import {context,current,operationId} from './state.mjs';
 import {sha256} from './sha256.mjs';
-import {$,status,option} from './views/dom.mjs';
+import {$,status} from './views/dom.mjs';
+
 export async function collectArchive({rpc,meta,ctx,isCurrent,onProgress=()=>{},decode=globalThis.atob,digest=globalThis.crypto?.subtle,strictPages=false}) {
   const ref=meta?.archive;
   if(!ref||!Number.isSafeInteger(ref.bytes)||ref.bytes<0||ref.bytes>128*1024*1024||!/^[0-9a-f]{64}$/i.test(ref.sha256))throw new Error('导出引用不合法或超过 128 MiB 浏览器上限');
@@ -24,53 +25,31 @@ export async function collectArchive({rpc,meta,ctx,isCurrent,onProgress=()=>{},d
   if(hash!==ref.sha256.toLowerCase())throw new Error('SHA-256 校验失败，下载已阻止');
   return isCurrent()&&!ctx.cancel_requested?bytes:null;
 }
+
 export function createExports({state,rpc,render,onError}){
-  let options=null;
   function valid(ctx){return current(state,ctx)&&state.exportContext===ctx;}
-  async function load(){
-    if(!state.session||!state.capabilities.has('session.export'))return;
-    if(!state.capabilities.has('session.export.options'))return start(true);
-    const ctx=context(state);status('export-status','正在读取导出选项…');
-    try{const result=await rpc.call('session.export.options',{});if(!current(state,ctx))return;options=result;
-      $('export-mode').replaceChildren(...(result.redaction_modes??[]).filter(x=>['full','metadata_only'].includes(x)).map(x=>option(x,x==='full'?'Full · 含敏感原文':'MetadataOnly · 脱敏元数据')));
-      $('export-options').hidden=false;status('export-status','');
-    }catch(e){if(current(state,ctx))onError(e,'export-status');}
-  }
-  async function start(legacy=false){
+  async function start(){
     if(!state.session||state.busy.has('export')||!state.capabilities.has('session.export'))return;
-    const mode=$('export-mode').value;
-    if(!legacy&&(!options?.redaction_modes?.includes(mode)||!['full','metadata_only'].includes(mode)))return status('export-status','请先读取并选择服务端导出模式','is-error');
-    const ctx={...context(state),operation_id:operationId(),export_id:null,cancel_requested:false,serverStatus:null};state.exportContext=ctx;state.busy.add('export');render();status('export-status','正在构建临时导出… 不会自动重试');
+    const rawFormat=$('export-format')?.value;
+    const format=rawFormat==='markdown'?'markdown':'json';
+    const ctx={...context(state),operation_id:operationId(),export_id:null,cancel_requested:false};
+    state.exportContext=ctx;state.busy.add('export');render();status('export-status','正在导出…');
     try{
-      const params=legacy?{session_id:ctx.session_id}:{session_id:ctx.session_id,operation_id:ctx.operation_id,redaction:mode};
-      const meta=await rpc.call('session.export',params,Math.min(610000,Math.max(75000,((options?.settings?.max_build_seconds??60)+15)*1000)));
-      if(!valid(ctx))return;ctx.export_id=meta.export_id;ctx.serverStatus=null;
-      const bytes=await collectArchive({rpc,meta,ctx,isCurrent:()=>valid(ctx),onProgress:(n,total)=>status('export-status','下载并校验：'+n+' / '+total+' 字节')});
-      if(!valid(ctx))return;if(!bytes){status('export-status','已停止下载');return;}
-      const filename=String(meta.filename??'session-export.zip').replace(/[^A-Za-z0-9._-]/g,'_').slice(0,120)||'session-export.zip';
-      const url=URL.createObjectURL(new Blob([bytes],{type:'application/zip'}));
-      try{if(!valid(ctx)||ctx.cancel_requested)return;const a=document.createElement('a');a.href=url;a.download=filename;document.body.append(a);a.click();a.remove();}finally{setTimeout(()=>URL.revokeObjectURL(url),1000);}
-      status('export-status','已导出 '+filename+'（'+bytes.length+' B）'+(mode==='metadata_only'?' · 脱敏':''),'is-ok');
-    }catch(e){
+      const meta=await rpc.call('session.export',{session_id:ctx.session_id,operation_id:ctx.operation_id,format},75000);
       if(!valid(ctx))return;
-      if(e.data?.metadata_only_available===true&&options?.redaction_modes?.includes('metadata_only')){
-        $('export-mode').value='metadata_only';
-        status('export-status','此会话读取过受限原图。已选中脱敏元数据，可再次点击导出。要保留完整历史，请使用停机备份。','is-error');
-      }else onError(e,'export-status');
-    }finally{if(valid(ctx)){ctx.serverStatus=null;state.busy.delete('export');render();}}
+      ctx.export_id=meta.export_id;
+      const bytes=await collectArchive({rpc,meta,ctx,isCurrent:()=>valid(ctx),onProgress:(n,total)=>status('export-status','下载并校验：'+n+' / '+total+' 字节')});
+      if(!valid(ctx))return;
+      if(!bytes){status('export-status','已停止下载');return;}
+      const fallback=format==='markdown'?'session-export.md':'session-export.json';
+      const filename=String(meta.filename??fallback).replace(/[^A-Za-z0-9._-]/g,'_').slice(0,120)||fallback;
+      const mediaType=typeof meta.media_type==='string'&&meta.media_type?meta.media_type:(format==='markdown'?'text/markdown; charset=utf-8':'application/json');
+      const url=URL.createObjectURL(new Blob([bytes],{type:mediaType}));
+      try{if(!valid(ctx)||ctx.cancel_requested)return;const a=document.createElement('a');a.href=url;a.download=filename;document.body.append(a);a.click();a.remove();}finally{setTimeout(()=>URL.revokeObjectURL(url),1000);}
+      status('export-status','已导出 '+filename+'（'+bytes.length+' B）','is-ok');
+    }catch(e){
+      if(valid(ctx))onError(e,'export-status');
+    }finally{if(valid(ctx)){state.busy.delete('export');render();}}
   }
-  async function cancel(){
-    const ctx=state.exportContext;if(!ctx||!valid(ctx)||!state.capabilities.has('session.export.cancel')||state.busy.has('cancel-export'))return;
-    state.busy.add('cancel-export');ctx.cancel_requested=true;ctx.serverStatus=null;render();
-    try{const result=await rpc.call('session.export.cancel',{session_id:ctx.session_id,operation_id:ctx.operation_id});if(!valid(ctx))return;
-      status('export-status',result.effective===true?'已请求取消':'已停止下载（服务端状态：'+String(result.state??result.export_state??'unknown')+'）');
-    }catch(e){if(valid(ctx))onError(e,'export-status');}finally{if(valid(ctx)){state.busy.delete('cancel-export');render();}}
-  }
-  async function inspect(){
-    const ctx=state.exportContext;if(!ctx||!valid(ctx)||!state.capabilities.has('session.export.status')||state.busy.has('export-status'))return;
-    state.busy.add('export-status');render();
-    try{const result=await rpc.call('session.export.status',{session_id:ctx.session_id,operation_id:ctx.operation_id});if(!valid(ctx))return;ctx.serverStatus=null;status('export-status','服务端导出状态：'+JSON.stringify(result).slice(0,2000));}
-    catch(e){if(valid(ctx))onError(e,'export-status');}finally{if(valid(ctx)){state.busy.delete('export-status');render();}}
-  }
-  return {load,start:()=>start(false),cancel,inspect};
+  return {load:start,start};
 }

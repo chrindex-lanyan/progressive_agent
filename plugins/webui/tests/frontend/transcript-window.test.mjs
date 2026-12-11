@@ -127,22 +127,29 @@ test('More history browses all 5×64 tool cards in an oversized transcript page 
     requests.push(args.before_seq);
     return args.before_seq==='7'?{messages:dense,prev_seq:'2',has_older:true}:{messages:[record(1)],has_older:false};
   }},onChange:()=>view.render(),onError:e=>assert.fail(e)});
-  view=createWorkspaceView(state,()=>{},null,null,{loadOlder:controller.loadOlder,showLatest:controller.showLatest});
+  view=createWorkspaceView(state,()=>{},null,null,{loadOlder:controller.loadOlder,loadNewer:controller.loadNewer,showLatest:controller.showLatest});
   await controller.reconcile();
-  const [older,latest]=nav.children,transcript=node('transcript-list');
+  const [older,newer,latest,notice]=nav.children,transcript=node('transcript-list');
   assert.match(older.className,/(^|\s)history-nav-button(\s|$)/);
   assert.match(older.className,/(^|\s)history-older(\s|$)/);
+  assert.match(newer.className,/(^|\s)history-nav-button(\s|$)/);
+  assert.match(newer.className,/(^|\s)history-newer(\s|$)/);
   assert.match(latest.className,/(^|\s)history-nav-button(\s|$)/);
   assert.match(latest.className,/(^|\s)history-latest(\s|$)/);
   assert.equal(older.getAttribute('aria-controls'),'transcript-list');
+  assert.equal(newer.getAttribute('aria-controls'),'transcript-list');
   assert.equal(latest.getAttribute('aria-controls'),'transcript-list');
-  assert.equal(older.getAttribute('aria-label'),'更早消息');
-  assert.equal(latest.getAttribute('aria-label'),'返回实时');
-  assert.ok(older.textContent.includes('↑')&&older.textContent.includes('更早消息'));
-  assert.ok(latest.textContent.includes('↓')&&latest.textContent.includes('返回实时'));
-  const notice=nav.children[2];
+  assert.equal(older.getAttribute('aria-label'),'上一页（更早消息）');
+  assert.equal(newer.getAttribute('aria-label'),'下一页（较新消息）');
+  assert.equal(latest.getAttribute('aria-label'),'回到最新');
+  assert.equal(older.children[0].tagName,'SVG');
+  assert.equal(newer.children[0].tagName,'SVG');
+  assert.equal(latest.children[0].tagName,'SVG');
+  assert.equal(newer.hidden,true,'next-page button stays hidden on the live window');
   assert.equal(notice.dataset.level,'quiet');
   assert.equal(nav.hidden,false);await older.onclick();assert.deepEqual(requests,['7']);
+  assert.equal(newer.hidden,false,'next-page button appears on historical pages');
+  assert.equal(newer.getAttribute('aria-disabled'),'false');
   assert.equal(transcript.children.length,300);
   const findCalls=()=>transcript.children.filter(row=>row.className.includes('tool-card')).map(row=>{
     const nodes=descendants(row);
@@ -153,7 +160,22 @@ test('More history browses all 5×64 tool cards in an oversized transcript page 
   const expected=dense.flatMap(row=>row.message.tool_calls.map(call=>[call.id,`调用记录 · 序号 ${row.seq} · ${formatLocalTime(row.created_at)}`]));
   assert.deepEqual([...findCalls(),...newerCalls],expected);
   await older.onclick();assert.deepEqual(requests,['7','2']);assert.match(transcript.textContent,/reply 1/);
-  assert.equal(older.getAttribute('aria-disabled'),'true');assert.equal(notice.dataset.level,'info');latest.onclick();assert.match(transcript.textContent,/reply 7/);assert.equal(notice.dataset.level,'quiet');
+  assert.equal(older.getAttribute('aria-disabled'),'true');assert.equal(newer.getAttribute('aria-disabled'),'false');assert.equal(notice.dataset.level,'info');
+  // Stepping forward one page at a time reverses both server pages and local slices without jumping straight to live.
+  await newer.onclick();assert.deepEqual(requests,['7','2','7']);assert.equal(transcript.children.length,25);
+  await newer.onclick();assert.deepEqual(requests,['7','2','7']);assert.equal(transcript.children.length,300);
+  assert.equal(older.getAttribute('aria-disabled'),'false');
+  // Stepping backward again and clicking latest jumps directly to the live tail.
+  await older.onclick();assert.equal(transcript.children.length,25);
+  latest.onclick();assert.match(transcript.textContent,/reply 7/);assert.equal(newer.hidden,true);assert.equal(notice.dataset.level,'quiet');
+  // Stepping forward from page 1 returns to live at the top of a tall viewport instead of snapping to bottom.
+  scroller.scrollHeight=2000;scroller.clientHeight=400;scroller.scrollTop=1600;
+  await older.onclick();assert.equal(transcript.children.length,300);
+  await newer.onclick();assert.match(transcript.textContent,/reply 7/);
+  assert.equal(scroller.scrollTop,0,'next page from page 1 opens live window from the top');
+  assert.equal(latest.hidden,false,'jump-to-latest stays available when live viewport is not at bottom');
+  latest.onclick();assert.equal(scroller.scrollTop,1600,'jump-to-latest scrolls directly to the live bottom');
+  assert.equal(latest.hidden,true);
 });
 
 test('completed model steps replace live thinking with a closed, reopenable transcript card',async t=>{
@@ -304,4 +326,33 @@ test('malformed or foreign historical results leave the current page and live cu
   assert.equal(f.state.transcriptCursor,seq(10_000));
   f.history.delete(first);await f.controller.loadOlder();
   assert.equal(f.state.timeline.older.before,seq(9992));assert.equal(f.state.timeline.error,'');
+});
+
+test('loadNewer preserves trail on failure for retry and discards stale responses after showLatest',async()=>{
+  const f=fixture();await f.controller.reconcile();
+  const first=f.state.messages.values().next().value.seq;
+  await f.controller.loadOlder();
+  const second=f.state.timeline.older.before;
+  await f.controller.loadOlder();
+  assert.deepEqual([...f.state.timeline.older.messages.values()].map(v=>index(v.seq)),[9988,9989,9990,9991]);
+  // Failure keeps the current older page and trail intact so retry succeeds.
+  const bad=deferred();f.history.set(first,bad);
+  const failedStep=f.controller.loadNewer();
+  bad.resolve({...f.oldPage(index(first)),session_id:'other-session'});await failedStep;
+  assert.match(f.state.timeline.error,/请重试/);
+  assert.deepEqual([...f.state.timeline.older.messages.values()].map(v=>index(v.seq)),[9988,9989,9990,9991]);
+  f.history.delete(first);
+  await f.controller.loadNewer();
+  assert.equal(f.state.timeline.error,'');
+  assert.deepEqual([...f.state.timeline.older.messages.values()].map(v=>index(v.seq)),[9992,9993,9994,9995]);
+  // Step back again, start loadNewer, then cancel via showLatest: stale resolution must be ignored.
+  await f.controller.loadOlder();
+  const stale=deferred();f.history.set(first,stale);
+  const inflight=f.controller.loadNewer();
+  f.controller.showLatest();
+  stale.resolve(f.oldPage(index(first)));await inflight;
+  assert.equal(f.state.timeline.older,null);
+  assert.equal(f.state.timeline.olderTrail.length,0);
+  assert.equal(f.state.timeline.request,null);
+  assert.equal(second,seq(9992));
 });

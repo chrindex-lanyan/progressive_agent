@@ -92,8 +92,7 @@ test('full usage renders actual, estimated, budget and aggregate values', t => {
   assert.equal(f.node('usage-reasoning').textContent, '7');
   assert.match(f.node('usage-requests').textContent, /3/);
   assert.match(f.node('usage-missing').textContent, /1/);
-  assert.match(f.node('usage-source').textContent, /来源 人工上限/);
-  assert.match(f.node('usage-source').textContent, /上限 1000/);
+  assert.match(f.node('usage-source').textContent, /人工上限 1000/);
   assert.match(f.node('usage-source').textContent, /窗口 模型声明/);
   assert.doesNotMatch(f.node('usage-source').textContent, /declared|operator_cap|model_window/);
   assert.equal(f.node('usage-warning').hidden, true);
@@ -391,9 +390,9 @@ test('usage source distinguishes model following, fallback and optional output c
   usage.budget.max_output_source = 'default_fallback';
   const f = fixture(t, {usage});
   const text = f.node('usage-source').textContent;
-  assert.match(text, /来源 跟随模型/);
   assert.match(text, /窗口 通用回退（非模型声明）/);
-  assert.match(text, /最大输出 12\.8万（128,000）（通用回退）/);
+  assert.match(text, /最大输出 12\.8万（128,000）/);
+  assert.doesNotMatch(text, /来源 跟随模型/);
   assert.doesNotMatch(text, /model_window|default_fallback/);
   delete usage.budget.max_output_tokens;
   delete usage.budget.max_output_source;
@@ -407,16 +406,21 @@ test('configured input cap distinguishes unset, numeric, absent and invalid audi
   const usage = clone(fullUsage);
   usage.budget.configured_context_budget_tokens = null;
   const f = fixture(t, {usage});
-  assert.match(f.node('usage-source').textContent, /上限 未设置/);
+  assert.match(f.node('usage-source').textContent, /人工上限 未设置/);
   assert.equal(f.node('usage-budget').textContent, '800');
   for (const [value, expected] of [[64000, '6.4万（64,000）'], [undefined, '不可用'], [-1, '不可用'], [1.5, '不可用'], ['64000', '不可用']]) {
     if (value === undefined) delete usage.budget.configured_context_budget_tokens;
     else usage.budget.configured_context_budget_tokens = value;
     f.state.data = {usage};
     f.view.render();
-    assert.ok(f.node('usage-source').textContent.includes('上限 ' + expected));
+    assert.ok(f.node('usage-source').textContent.includes('人工上限 ' + expected));
     assert.equal(f.node('usage-budget').textContent, '800', 'effective budget must remain unchanged');
   }
+  usage.budget.context_budget_source = 'model_window';
+  usage.budget.configured_context_budget_tokens = null;
+  f.state.data = {usage};
+  f.view.render();
+  assert.doesNotMatch(f.node('usage-source').textContent, /上限 未设置/, 'default model-following omits unset cap noise');
 });
 
 
@@ -460,15 +464,20 @@ test('large usage counts and cumulative budgets preserve all exact values and cu
   usage.budget.configured_context_budget_tokens=1000000;
   usage.cumulative={requests:12000,max_requests:20000,pending_requests:2,failed_requests:4,not_sent_requests:2,recorded_retry_requests:6,by_purpose:{main:8,member:3},legacy_requests:11989,legacy_reported_tokens:37,legacy_unknown_usage_requests:1,reported_tokens:39736008,estimated_tokens:12000,charged_tokens:39748008,max_tokens:100000000,unknown_usage_requests:1,cost_status:'estimated',cost_estimates:[{currency:'USD',total:12345.123456}]};
   const f=fixture(t,{usage});
-  assert.equal(f.node('usage-requests').textContent,'模型响应：1.2万（12,000）');
-  assert.equal(f.node('usage-missing').textContent,'缺少可用用量数据 的响应：1万（10,001）');
+  assert.equal(f.node('usage-requests').hidden,true,'hides duplicate request count when cumulative card matches');
+  assert.equal(f.node('usage-missing').hidden,false);
+  assert.equal(f.node('usage-missing').textContent,'缺用量响应 1万（10,001）');
   assert.equal(f.node('usage-summary-badge').textContent,'1.2万（12,000） 次');
-  assert.ok(f.node('usage-source').textContent.includes('上限 100万（1,000,000）'));
-  assert.ok(f.node('usage-cumulative-counts').textContent.includes('1.2万（12,000） / 2万（20,000）'));
-  assert.match(f.node('usage-cumulative-counts').textContent,/按请求 ID 登记 · 主模型 8、团队成员 3.*失败 4，未发出 2.*重试 6.*缺少可区分的重试序号/);
-  assert.match(f.node('usage-cumulative-tokens').textContent,/预算前记录已报告 37 词元，用量未知 1 个请求/);
-  for(const exact of ['39,736,008','12,000','39,748,008','100,000,000'])assert.ok(f.node('usage-cumulative-tokens').textContent.includes('（'+exact+'）'));
-  assert.equal(f.node('usage-cumulative-cost').textContent,'估算费用：USD 12345.123456（按请求时单价，非账单）');
+  assert.ok(f.node('usage-source').textContent.includes('人工上限 100万（1,000,000）'));
+  assert.equal(f.node('usage-cumulative-requests').textContent,'1.2万（12,000） / 2万（20,000）');
+  assert.equal(f.node('usage-cumulative-tokens-value').textContent,'3974.8万（39,748,008） / 1亿（100,000,000）');
+  assert.equal(f.node('usage-cumulative-counts').hidden,false);
+  assert.match(f.node('usage-cumulative-counts').textContent,/主模型 8 · 团队成员 3.*未结算 2.*失败 4.*未发出 2.*重试 6.*预算前结转 1\.2万（11,989）/);
+  assert.equal(f.node('usage-cumulative-tokens').hidden,false);
+  assert.match(f.node('usage-cumulative-tokens').textContent,/预算前：已报告 37，缺用量 1 次/);
+  for(const exact of ['39,736,008','12,000'])assert.ok(f.node('usage-cumulative-tokens').textContent.includes('（'+exact+'）'));
+  assert.equal(f.node('usage-cumulative-cost-value').textContent,'USD 12345.123456');
+  assert.equal(f.node('usage-cumulative-cost').hidden,true);
 });
 
 test('cache rate uses paired reported counts, not independent totals', () => {

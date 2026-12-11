@@ -55,7 +55,7 @@ export function createSessionNavigation() {
 }
 
 /** Own sidebar visibility and preserve the existing narrow-window collapse. */
-export function createSessionSidebar() {
+export function createSessionSidebar({onToggle} = {}) {
   const viewport = matchMedia('(max-width:700px)');
   const sidebar = $('session-sidebar'), toggle = $('sidebar-toggle');
   const close = $('sidebar-close'), resizer = $('sidebar-resizer');
@@ -67,6 +67,7 @@ export function createSessionSidebar() {
     toggle.setAttribute('aria-expanded', String(open));
     toggle.setAttribute('aria-label', open ? '收起工作区导航' : '展开工作区导航');
     toggle.title = open ? '收起工作区导航' : '展开工作区导航';
+    onToggle?.(open);
     if (restoreFocus) toggle.focus();
   }
   function reset() { setOpen(!viewport.matches); }

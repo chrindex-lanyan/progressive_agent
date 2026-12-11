@@ -4,7 +4,7 @@ import {decimal,mergeRecords,TRANSCRIPT_WINDOW,eligibility,workspaceWritable,con
 import {$,status,option,capabilityControls} from './dom.mjs';
 import {formatLocalTime,formatTimeRange} from '../time.mjs';
 import {imageInputAvailable,imageMetadataNodes} from '../images.mjs';
-import {artifactDeliveryAvailable,artifactPreviewAvailable,inputDocumentPreviewFormats} from '../artifacts.mjs';
+import {artifactDeliveryAvailable} from '../artifacts.mjs';
 import {imageUploadSupported} from '../image-uploads.mjs';
 import {createTranscriptPreview} from './transcript-preview.mjs';
 const THINKING_SET='session.thinking.set';
@@ -13,7 +13,6 @@ const PROMPT_SOURCE_LABELS={builtin:'内置提示',global:'全局提示',workspa
 const LIFECYCLE_LABELS={active:'活跃',archived:'已归档',deleted:'已删除'};
 const RUN_STATUS_LABELS={active:'运行中',running:'运行中',waiting_approval:'等待审批',waiting_question:'等待回答',completed:'已完成',stopped:'已停止',failed:'失败',cancelled:'已取消',budget_exhausted:'预算耗尽'};
 const HEADER_STATUS_ICONS={running:'running',paused:'paused','waiting-approval':'paused','waiting-answer':'paused',waiting_approval:'paused',waiting_question:'paused',budget_exhausted:'paused',stopping:'paused',stopped:'stopped',cancelled:'stopped'};
-const EXPORT_STATUS_LABELS={building:'正在构建',cancellation_requested:'已请求取消',finishing:'正在收尾',ready:'已就绪',timed_out:'已超时',cancelled:'已取消',failed:'失败',expired:'已过期'};
 const labelFor=(labels,value,fallback)=>Object.hasOwn(labels,value)?labels[value]:fallback;
 const thinkingLevelText=value=>labelFor(THINKING_LEVEL_LABELS,value,clipped(String(value),60));
 const lifecycleText=value=>labelFor(LIFECYCLE_LABELS,value,'状态未知');
@@ -500,16 +499,6 @@ export function explainRunFailure(run, events) {
   }
   return run?.requests===0 ? '运行在发出模型请求前失败。Core 没有记录更具体的原因。' : '运行未完成。Core 没有记录更具体的原因。';
 }
-export function goalStatus(data) {
-  const goal=data?.goal;
-  if(!goal||!Number.isInteger(goal.rounds_started)||!Number.isInteger(goal.max_rounds))return null;
-  const labels={active:data.goal_armed?'续跑已启用':'待明确恢复',paused:'已暂停',blocked:'已阻塞',completed:'已完成',exhausted:'轮次用完'};
-  if(!Object.hasOwn(labels,goal.phase))return null;
-  const label='目标：'+labels[goal.phase]+' · '+goal.rounds_started+'/'+goal.max_rounds+' 轮';
-  const hint=goal.phase==='active'&&!data.goal_armed?'如需继续，请直接告诉模型继续此目标。':'';
-  const title=[goal.objective,goal.blocked_reason,hint].filter(Boolean).join('\n');
-  return {label,title,warning:goal.phase==='blocked'||goal.phase==='exhausted'};
-}
 const zonedMillis = value => {
   const match=typeof value==='string'&&/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.(\d{1,9}))?(?:Z|[+-]\d{2}:\d{2})$/.exec(value);
   // Date.parse truncates to milliseconds; the Core's durable time has microseconds.
@@ -719,13 +708,13 @@ export function createTitleControls(state,{rpc,refresh,render,onError,document})
   return {form,sync};
 }
 
-export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews=null,{loadOlder,showLatest,retryHistory,titleRpc,refreshTitle,onTitleError,previewRpc,onPreviewUnauthorized}={}) {
+export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews=null,{loadOlder,loadNewer,showLatest,retryHistory,titleRpc,refreshTitle,onTitleError,previewRpc,onPreviewUnauthorized}={}) {
   let transcriptSignature='',sessionSignature='',activitySignature='',headerSignature='',sessionEpoch=-1,deletedNoticeEpoch=-1,sessionQuery='';
   let headerIcon,headerLabel,selectedListMeta;
   const runActivity=createRunActivityView(state);
   const activityScroller=()=>{const panel=$('activity-details');return panel?.dataset.tabActive==='true' ? $('inspector') : null;};
   const rowLimit=300;
-  let rowsByKey=new Map(),dividersByKey=new Map(),shownWindow,historyNavigation,initialNotice,earlierRowEnd=0;
+  let rowsByKey=new Map(),dividersByKey=new Map(),shownWindow,pendingLiveTop=false,historyNavigation,initialNotice,earlierRowEnd=0;
   const scroller=$('conversation-scroll');
   const lazyPreview=createTranscriptPreview(state,scroller,{rpc:previewRpc,onUnauthorized:onPreviewUnauthorized});
   const previewBox=$('preview-box'),previewReply=$('preview-text'),previewMeta=$('preview-meta');
@@ -818,7 +807,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     if(event.target===scroller&&event.key==='End'&&atBottom()&&!state.timeline.older){follow();syncHistoryControls();rememberScroll();}
     else if(['Enter',' ','Home','End','ArrowUp','ArrowDown','PageUp','PageDown'].includes(event.key))holdCard(event);
   });
-  function clearTranscript(){runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();shownWindow=undefined;earlierRowEnd=0;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
+  function clearTranscript(){runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();shownWindow=undefined;pendingLiveTop=false;earlierRowEnd=0;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
   function initialHistory(scroller,transcript,session){
     const welcome=$('transcript-empty');
     welcome.hidden=!!session||rowsByKey.size>0;
@@ -844,56 +833,103 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     retry.setAttribute('aria-disabled',String(!initialError));
     box.hidden=!text;
   }
+  function navIcon(kind){
+    const ns='http://www.w3.org/2000/svg';
+    const svg=typeof document.createElementNS==='function'?document.createElementNS(ns,'svg'):document.createElement('svg');
+    for(const [k,v] of Object.entries({class:'history-nav-icon',viewBox:'0 0 16 16',width:16,height:16,fill:'none',stroke:'currentColor','stroke-width':1.8,'stroke-linecap':'round','stroke-linejoin':'round','aria-hidden':'true'}))svg.setAttribute(k,String(v));
+    const paths=kind==='older'
+      ?['M8 12.5V3.5','M4 7.5 8 3.5l4 4']
+      :kind==='newer'
+        ?['M8 3.5v9','M4 8.5 8 12.5l4-4']
+        :['M8 2.5v7.5','M4.5 6.8 8 10.3l3.5-3.5','M3.5 13h9'];
+    for(const d of paths){
+      const p=typeof document.createElementNS==='function'?document.createElementNS(ns,'path'):document.createElement('path');
+      p.setAttribute('d',d);svg.append(p);
+    }
+    return svg;
+  }
   function syncHistoryControls(){
     const transcript=$('transcript-list');
     if(!historyNavigation&&scroller.parentNode){
       const nav=el(document,'nav','transcript-navigation');nav.setAttribute('aria-label','聊天历史分页');
-      const older=el(document,'button','history-nav-button history-older'),latest=el(document,'button','history-nav-button history-latest');
-      const olderIcon=el(document,'span','history-nav-icon','↑'),latestIcon=el(document,'span','history-nav-icon','↓');
-      olderIcon.setAttribute('aria-hidden','true');latestIcon.setAttribute('aria-hidden','true');
-      older.append(olderIcon,el(document,'span','sr-only','更早消息'));
-      latest.append(latestIcon,el(document,'span','sr-only','返回实时'));
-      older.type=latest.type='button';older.setAttribute('aria-controls',transcript.id);latest.setAttribute('aria-controls',transcript.id);
-      older.setAttribute('aria-label','更早消息');older.setAttribute('title','更早消息');
-      latest.setAttribute('aria-label','返回实时');latest.setAttribute('title','返回实时');
+      const older=el(document,'button','history-nav-button history-older');
+      const newer=el(document,'button','history-nav-button history-newer');
+      const latest=el(document,'button','history-nav-button history-latest');
+      older.append(navIcon('older'),el(document,'span','sr-only','上一页'));
+      newer.append(navIcon('newer'),el(document,'span','sr-only','下一页'));
+      latest.append(navIcon('latest'),el(document,'span','sr-only','回到最新'));
+      older.type=newer.type=latest.type='button';
+      older.setAttribute('aria-controls',transcript.id);newer.setAttribute('aria-controls',transcript.id);latest.setAttribute('aria-controls',transcript.id);
+      older.setAttribute('aria-label','上一页（更早消息）');older.setAttribute('title','上一页（更早消息）');
+      newer.setAttribute('aria-label','下一页（较新消息）');newer.setAttribute('title','下一页（较新消息）');
+      latest.setAttribute('aria-label','回到最新');latest.setAttribute('title','回到最新');
       older.onclick=()=>{
         if(older.getAttribute('aria-disabled')==='true')return;
+        pendingLiveTop=false;
         if(!earlierRowEnd)return loadOlder?.();
         // Freeze the live records while paging their rows. Consume every
         // local batch before advancing the exclusive server cursor.
-        const timeline=state.timeline;
-        timeline.older={...(timeline.older??{messages:new Map(state.messages),before:timeline.liveBefore}),rowEnd:earlierRowEnd};
+        const timeline=state.timeline,trail=(timeline.olderTrail??=[]);
+        if(!timeline.older){
+          const msgs=new Map(state.messages);
+          if(trail.length>=512)trail.shift();
+          trail.push({kind:'live'});
+          timeline.older={messages:msgs,before:timeline.liveBefore,fromLive:true,rowEnd:earlierRowEnd};
+        }else{
+          if(trail.length>=512)trail.shift();
+          trail.push({kind:'slice',rowEnd:timeline.older.rowEnd});
+          timeline.older={...timeline.older,rowEnd:earlierRowEnd};
+        }
         timeline.error='';renderConversation();
       };
+      newer.onclick=()=>{
+        if(newer.getAttribute('aria-disabled')==='true')return;
+        const top=state.timeline.olderTrail?.at(-1);
+        if(!top||top.kind==='live'){following=false;pendingLiveTop=true;}
+        else pendingLiveTop=false;
+        return loadNewer?.();
+      };
       latest.onclick=()=>{
-        follow();rememberScroll();
+        pendingLiveTop=false;follow();rememberScroll();
         if(state.timeline.older||state.timeline.request)showLatest?.();
         else {syncHistoryControls();scroller.scrollTop=bottom();rememberScroll();}
       };
       const notice=el(document,'span','muted');notice.setAttribute('role','status');
-      nav.append(older,latest,notice);scroller.parentNode.insertBefore(nav,scroller);
-      historyNavigation={nav,older,latest,notice};
+      nav.append(older,newer,latest,notice);scroller.parentNode.insertBefore(nav,scroller);
+      historyNavigation={nav,older,newer,latest,notice};
     }
     const olderPage=state.timeline.older;
     if(historyNavigation){
-      const {nav,older,latest,notice}=historyNavigation;
+      const {nav,older,newer,latest,notice}=historyNavigation;
+      const focusedNewer=document.activeElement===newer;
       const focusedLatest=document.activeElement===latest;
+      const loading=!!state.timeline.request;
+      const loadingNewer=loading&&state.timeline.requestDirection==='newer';
+      const loadingOlder=loading&&!loadingNewer;
       const hasOlder=!!loadOlder&&(earlierRowEnd>0||(olderPage?olderPage.before!==null:state.timeline.liveBefore!==null));
+      const hasNewer=!!loadNewer&&!!olderPage;
       const paging=state.capabilities.has(TRANSCRIPT_WINDOW);
-      older.hidden=!paging||!(hasOlder||olderPage||state.timeline.request);
-      latest.hidden=following&&!olderPage&&!state.timeline.request;
-      nav.hidden=!state.session||!(paging&&(hasOlder||state.timeline.error)||!latest.hidden);
-      older.setAttribute('aria-disabled',String(!hasOlder||!!state.timeline.request));
-      older.dataset.loading=state.timeline.request?'true':'false';
-      const olderLabel=state.timeline.request?'正在读取更早的消息…':!hasOlder&&olderPage?'已到最早一页':'更早消息';
+      older.hidden=!paging||!(hasOlder||olderPage||loading);
+      newer.hidden=!paging||!loadNewer||!(olderPage||loadingNewer);
+      latest.hidden=following&&!olderPage&&!loading;
+      nav.hidden=!state.session||!(paging&&(hasOlder||olderPage||state.timeline.error)||!latest.hidden);
+      older.setAttribute('aria-disabled',String(!hasOlder||loading));
+      older.dataset.loading=loadingOlder?'true':'false';
+      newer.setAttribute('aria-disabled',String(!hasNewer||loading));
+      newer.dataset.loading=loadingNewer?'true':'false';
+      const olderLabel=loadingOlder?'正在读取更早的消息…':!hasOlder&&olderPage?'已到最早一页':'上一页（更早消息）';
       older.setAttribute('aria-label',olderLabel);older.setAttribute('title',olderLabel);
-      const latestLabel=!following&&!olderPage&&!state.timeline.request?'返回实时（已暂停跟随实时消息）':'返回实时';
+      const newerLabel=loadingNewer?'正在读取较新的消息…':'下一页（较新消息）';
+      newer.setAttribute('aria-label',newerLabel);newer.setAttribute('title',newerLabel);
+      const latestLabel=!following&&!olderPage&&!loading?'回到最新（已暂停跟随实时消息）':'回到最新';
       latest.setAttribute('aria-label',latestLabel);latest.setAttribute('title',latestLabel);
-      const text=state.timeline.error||(state.timeline.request?'正在读取更早的消息…':olderPage?(hasOlder?'正在查看历史，实时消息继续更新。':'已到最早一页，实时消息继续更新。'):following?'':'已暂停跟随实时消息。');
+      const text=state.timeline.error||(loadingNewer?'正在读取较新的消息…':loading?'正在读取更早的消息…':olderPage?(hasOlder?'正在查看历史，实时消息继续更新。':'已到最早一页，实时消息继续更新。'):following?'':'已暂停跟随实时消息。');
       if(notice.textContent!==text)notice.textContent=text;
-      notice.dataset.level=state.timeline.error?'error':(state.timeline.request||olderPage)?'info':'quiet';
-      if((nav.hidden||latest.hidden)&&focusedLatest){
-        if(!nav.hidden&&!older.hidden)older.focus({preventScroll:true});else focusConversation();
+      notice.dataset.level=state.timeline.error?'error':(loading||olderPage)?'info':'quiet';
+      if((nav.hidden||latest.hidden)&&focusedLatest||(nav.hidden||newer.hidden)&&focusedNewer){
+        if(!nav.hidden&&!older.hidden)older.focus({preventScroll:true});
+        else if(!nav.hidden&&!latest.hidden)latest.focus({preventScroll:true});
+        else focusConversation();
       }
     }
   }
@@ -908,14 +944,14 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       const effect=record.tool_effect??(record.truncated&&event?.type==='tool.result'&&event.session_id===session?.id?event.payload?.effect:undefined);
       if(effect!==undefined)effects.set(record.event_id,effect);
     }
-    const variant=JSON.stringify([imageInputAvailable(state),artifactDeliveryAvailable(state),state.capabilities.has('session.asset'),artifactPreviewAvailable(state),artifactPreviewAvailable(state,true),inputDocumentPreviewFormats(state)]);
+    const variant=JSON.stringify([imageInputAvailable(state),artifactDeliveryAvailable(state),state.capabilities.has('session.asset')]);
     const canExpand=lazyPreview.available();
     lazyPreview.sync();
     const signature=JSON.stringify([state.epoch,state.connectionEpoch,!!older,older?.rowEnd,variant,canExpand,records.map(record=>[record.event_id,effects.get(record.event_id),record.request_duration_ms??null,record.duration_ms??null])]);
     if(signature!==transcriptSignature){
       const modeChanged=older!==shownWindow;
       if(modeChanged)reader=null;
-      const options={imageNodes:imageViews?.nodes,artifactNodes:artifactViews?.nodes,documentNodes:artifactViews?.documentMessageNodes,toolEffect:id=>effects.get(id),expandTranscript:canExpand?lazyPreview.bind:null};
+      const options={imageNodes:imageViews?.nodes,artifactNodes:artifactViews?.nodes,toolEffect:id=>effects.get(id),expandTranscript:canExpand?lazyPreview.bind:null};
       const rows=transcriptRows(records),next=new Map();
       const active=document.activeElement,focusSelector='button,summary,a[href],[tabindex]';
       const pane=scroller.getBoundingClientRect?.();
@@ -937,7 +973,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         }
       }
       earlierRowEnd=0;
-      for(let i=(older?.rowEnd??rows.length)-1;i>=0;i--){
+      for(let i=Math.min(older?.rowEnd??rows.length,rows.length)-1;i>=0;i--){
         if(next.size===rowLimit){earlierRowEnd=i+1;break;}
         const row=rows[i],item=row.item??row.result??row.source;
         const key=JSON.stringify([row.item?'item':row.source?'call':'result',row.item?.event_id??row.source?.event_id??row.result?.event_id,row.index??null]);
@@ -1003,7 +1039,8 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       lazyPreview.sync();
       rowsByKey=new Map(ordered);shownWindow=older;transcriptSignature=signature;
       if(reader&&!scroller.contains(reader))reader=null;
-      if(older&&modeChanged)scroller.scrollTop=0;
+      if(older&&modeChanged){pendingLiveTop=false;scroller.scrollTop=0;}
+      else if(!older&&modeChanged&&pendingLiveTop){pendingLiveTop=false;scroller.scrollTop=0;if(atBottom())following=true;}
       else if(!modeChanged&&anchors.length){
         // Prefer the active inner viewport, then the first surviving visible
         // row when retention trims the prefix. If none survive, show the
@@ -1123,7 +1160,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
   function render({beforeTail}={}){
     capabilityControls(state);
     const d=state.data,c=d?.configuration??state.info?.model_runtime,e=eligibility(state),session=state.session;
-    if(sessionEpoch!==state.epoch){sessionEpoch=state.epoch;deletedNoticeEpoch=-1;clearTranscript();activitySignature='';const viewport=activityScroller();if(viewport)viewport.scrollTop=0;$('delete-confirm').hidden=true;$('prompt-override').value='';$('model-probe-result').hidden=true;$('export-options').hidden=true;$('replay-result').replaceChildren();$('model-workspace').textContent='—';$('model-context-note').hidden=true;$('model-context-note').textContent='';for(const id of ['chat-status','model-status','prompt-status','model-probe-status','management-status','export-status'])status(id,'');}
+    if(sessionEpoch!==state.epoch){sessionEpoch=state.epoch;deletedNoticeEpoch=-1;clearTranscript();activitySignature='';const viewport=activityScroller();if(viewport)viewport.scrollTop=0;$('delete-confirm').hidden=true;$('prompt-override').value='';$('model-probe-result').hidden=true;$('model-workspace').textContent='—';$('model-context-note').hidden=true;$('model-context-note').textContent='';for(const id of ['chat-status','model-status','prompt-status','model-probe-status','management-status','export-status'])status(id,'');}
     const title=d?.session?.title??session?.title??'选择或新建会话',titleNode=$('chat-title');
     if(titleNode.textContent!==title){titleNode.textContent=title;titleNode.title=title;}
     $('manage-lifecycle').textContent=session?lifecycleText(e.life):'—';
@@ -1179,8 +1216,6 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       if(c.needs_review)chips.append(el(document,'span','badge is-warn','待确认结果'));
       if(e.life!=='active')chips.append(el(document,'span','badge'+(e.life==='deleted'?' is-error':''),lifecycleText(e.life)));
     }
-    const goal=goalStatus(d);
-    if(goal){const badge=el(document,'span','badge status-chip '+(goal.warning?'is-warn':''),goal.label);badge.title=goal.title;chips.append(badge);}
     chips.hidden=chips.children.length===0;
     const activity=selectedActivity(state),activityNode=$('activity-state');
     runActivity.render();
@@ -1290,7 +1325,6 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const switchNote=$('model-switch-note');
     if(switchNote)switchNote.textContent=modelSwitchNote||(d?.active_run_id?'保存从下一个推理步骤生效，不改变已冻结的请求。':'')
       +'保存时 Core 会检查模型能否保留现有历史；不兼容时请新建会话。';
-    $('export-status-btn').disabled=!state.capabilities.has('session.export.status')||!state.exportContext||state.busy.has('export-status');
     const modelReady=!!c&&c.configured===true&&c.ready===true&&c.storage_poisoned!==true;
     // The textarea stays editable so a draft survives a missing model; only
     // the submit action is disabled (WDA-007).
@@ -1332,10 +1366,8 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     $('archive-btn').disabled=!state.capabilities.has('session.archive')||!e.manage||!e.active||blocked;
     $('delete-btn').disabled=!state.capabilities.has('session.delete')||!e.manage||e.life==='deleted'||blocked;
     $('restore-btn').disabled=!state.capabilities.has('session.restore')||!e.manage||e.active||blocked;
-    for(const id of ['export-btn','replay-btn','export-start-btn'])$(id).disabled=$(id).disabled||!session||state.busy.has(id==='replay-btn'?'replay':'export');
-    $('export-cancel-btn').disabled=!state.capabilities.has('session.export.cancel')||!state.exportContext||!state.busy.has('export')||state.busy.has('cancel-export');
+    $('export-btn').disabled=$('export-btn').disabled||!session||state.busy.has('export');
     $('model-probe-btn').disabled=!state.capabilities.has('provider.test')||!binding||state.busy.has('probe');
-    if(state.exportContext?.serverStatus)$('export-status').textContent='服务端导出状态：'+labelFor(EXPORT_STATUS_LABELS,state.exportContext.serverStatus,'状态未知');
     renderConfiguration();
     sessions(header);
   }

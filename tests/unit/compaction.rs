@@ -166,6 +166,7 @@ fn l2_segment(gate: &PlanGate) -> PlanL2 {
         after_body_bytes: gate.after_body_bytes,
         before_estimate_tokens: gate.before_estimate_tokens,
         after_estimate_tokens: gate.after_estimate_tokens,
+        blackboard_hint: None,
     }
 }
 
@@ -1978,33 +1979,40 @@ fn plan_l1_with_pinned_preserves_l2_prefix_drops_stale_hash_and_yields_to_oversi
 #[test]
 fn script_token_estimator_weights_ascii_cjk_other_and_invalid_utf8() {
     assert_eq!(estimate_script_tokens(b""), 0);
-    // ASCII: 4 chars = 1 token (ceil).
+    // ASCII: 4.0 bytes = 1 token (ceil).
     assert_eq!(estimate_script_tokens(b"a"), 1);
     assert_eq!(estimate_script_tokens(b"abcd"), 1);
     assert_eq!(estimate_script_tokens(b"abcde"), 2);
     assert_eq!(estimate_script_tokens(&vec![b'x'; 800_000]), 200_000);
 
-    // Chinese / CJK & fullwidth punctuation: 1 char = 1 token (3 UTF-8 bytes each).
+    // Chinese / CJK & fullwidth punctuation: 3.5 UTF-8 bytes = 1 token (ceil).
+    // 7 BMP Hanzi = 21 bytes -> 21 / 3.5 = 6 tokens exactly; 700 Hanzi = 600 tokens.
     assert_eq!(estimate_script_tokens("你好世界".as_bytes()), 4);
     assert_eq!(estimate_script_tokens("你好，世界！".as_bytes()), 6);
+    assert_eq!(estimate_script_tokens("你好世界一二三".as_bytes()), 6);
+    assert_eq!(estimate_script_tokens("中".repeat(700).as_bytes()), 600);
 
-    // Other valid non-ASCII UTF-8: 3 bytes = 1 token (ceil).
-    // Cyrillic 'Д' is 2 bytes -> 8/12; 3 Cyrillic chars = 6 bytes -> 24/12 = 2 tokens.
-    assert_eq!(estimate_script_tokens("ДДД".as_bytes()), 2);
-    // Emoji '🚀' is 4 bytes -> 16/12 -> ceil = 2 tokens; 3 emojis = 12 bytes -> 4 tokens.
+    // Other valid non-ASCII UTF-8: 3.2 UTF-8 bytes = 1 token (ceil).
+    // 8 Cyrillic chars = 16 bytes -> 16 / 3.2 = 5 tokens.
+    assert_eq!(estimate_script_tokens("ДДДДДДДД".as_bytes()), 5);
+    // Emoji '🚀' is 4 bytes -> 4 / 3.2 = 1.25 -> ceil = 2; 4 emojis = 16 bytes -> 5 tokens.
     assert_eq!(estimate_script_tokens("🚀".as_bytes()), 2);
-    assert_eq!(estimate_script_tokens("🚀🚀🚀".as_bytes()), 4);
-    // Japanese hiragana 'あ' is 3 bytes -> 12/12 = 1 token.
-    assert_eq!(estimate_script_tokens("あいう".as_bytes()), 3);
+    assert_eq!(estimate_script_tokens("🚀🚀🚀🚀".as_bytes()), 5);
+    // Japanese hiragana: 16 chars = 48 bytes -> 48 / 3.2 = 15 tokens.
+    assert_eq!(estimate_script_tokens("あ".repeat(16).as_bytes()), 15);
 
-    // Mixed ASCII (4 = 1 tok) + Chinese (2 = 2 tok) = 3 tok.
-    assert_eq!(estimate_script_tokens("rust你好".as_bytes()), 3);
+    // Mixed ASCII (4 B = 1 tok) + 7 Chinese chars (21 B = 6 tok) = 7 tok exact.
+    assert_eq!(estimate_script_tokens("rust你好世界一二三".as_bytes()), 7);
 
     // Invalid UTF-8 bytes fail closed at 1 byte = 1 token.
     assert_eq!(
         estimate_script_tokens(&[0xff, 0xfe, b'a', b'b', b'c', b'd']),
         3
     );
+
+    // Legacy v2 estimator remains intact for read-only replay of frozen v2 plans.
+    assert_eq!(estimate_script_tokens_v2("你好世界一二三".as_bytes()), 7);
+    assert_eq!(estimate_script_tokens_v2("あ".repeat(16).as_bytes()), 16);
 }
 
 #[test]
@@ -2121,7 +2129,7 @@ fn validate_plan_accepts_script_v2_v5_v6_v7_and_rejects_wire_overrun() {
         after_body_bytes: 1_200_000,
         before_estimate_tokens: 900_000 + 131_072 + 256,
         after_estimate_tokens: 300_000 + 131_072 + 256,
-        estimator: ESTIMATOR_SCRIPT_V2.into(),
+        estimator: ESTIMATOR_SCRIPT_V3.into(),
         window_fallback: None,
     };
     let plan_v5 = build_draft()

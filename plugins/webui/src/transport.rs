@@ -1,5 +1,5 @@
 //! Token-authenticated HTTP and managed control transports owned by this preset plugin.
-use crate::{document_viewer, login_limiter::LoginLimiter};
+use crate::login_limiter::LoginLimiter;
 use axum::{
     Json, Router,
     body::Bytes,
@@ -56,7 +56,8 @@ const MAX_BATCH_WAIT: Duration = Duration::from_secs(300);
 // Core may wait 30s for a job or for cancellation to reap its process. Keep
 // the bridge open long enough to return that bounded result to the operator.
 const JOB_CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(40);
-const PAGE_PREVIEW_REQUEST_TIMEOUT: Duration = Duration::from_secs(40);
+// Core bounds synchronous session.export builds to 60s by default.
+const EXPORT_REQUEST_TIMEOUT: Duration = Duration::from_secs(70);
 // A discover call can probe several model candidates; Core bounds it to 150s.
 const DISCOVERY_REQUEST_TIMEOUT: Duration = Duration::from_secs(155);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -422,7 +423,6 @@ struct Session {
     last_seen: Mutex<Instant>,
     events: broadcast::Sender<Value>,
     closed: CancellationToken,
-    viewer: Arc<document_viewer::Client>,
 }
 struct App {
     bridge: Arc<Bridge>,
@@ -577,7 +577,6 @@ impl App {
             last_seen: Mutex::new(Instant::now()),
             events,
             closed: CancellationToken::new(),
-            viewer: Arc::default(),
         });
         self.sessions
             .lock()
@@ -938,20 +937,7 @@ fn parse_business_request(body: &[u8]) -> Result<Value, Value> {
     Ok(value)
 }
 async fn dispatch(app: Arc<App>, session: Arc<Session>, request: Value) -> Result<Value, RpcError> {
-    if crate::venv::is_venv_method(&request) {
-        return Ok(crate::venv::handle(request, true, move |req| {
-            forward(app.clone(), session.clone(), req)
-        })
-        .await);
-    }
-    document_viewer::dispatch(
-        session.viewer.clone(),
-        None,
-        session.closed.clone(),
-        request,
-        move |request| forward(app.clone(), session.clone(), request),
-    )
-    .await
+    forward(app, session, request).await
 }
 
 async fn forward(app: Arc<App>, session: Arc<Session>, request: Value) -> Result<Value, RpcError> {
@@ -979,11 +965,7 @@ async fn forward(app: Arc<App>, session: Arc<Session>, request: Value) -> Result
 fn dispatch_timeout(request: &Value) -> Duration {
     let timeout = |item: &Value| match item.get("method").and_then(Value::as_str) {
         Some("provider.models.discover") => DISCOVERY_REQUEST_TIMEOUT,
-        Some(
-            "session.artifact.office_preview"
-            | "session.artifact.preview.cancel"
-            | "session.input.documents.preview",
-        ) => PAGE_PREVIEW_REQUEST_TIMEOUT,
+        Some("session.export") => EXPORT_REQUEST_TIMEOUT,
         Some("job.wait" | "job.cancel" | "session.stop") => JOB_CONTROL_REQUEST_TIMEOUT,
         _ => REQUEST_TIMEOUT,
     };
@@ -1802,26 +1784,3 @@ mod asset_cache_tests;
 #[cfg(test)]
 #[path = "../tests/unit/mod.rs"]
 mod tests;
-
-#[cfg(test)]
-mod office_preview_timeout_tests {
-    use super::*;
-
-    #[test]
-    fn office_preview_extends_only_conversion_and_shared_cancel_transport_deadlines() {
-        for (method, seconds) in [
-            ("session.artifact.office_preview", 40),
-            ("session.artifact.preview", 30),
-            ("session.artifact.preview.cancel", 40),
-            ("session.artifact.office_preview.extra", 30),
-            ("session.input.documents.preview", 40),
-            ("session.input.documents.preview.extra", 30),
-            ("session.asset", 30),
-        ] {
-            assert_eq!(
-                dispatch_timeout(&json!({"method":method})),
-                Duration::from_secs(seconds)
-            );
-        }
-    }
-}

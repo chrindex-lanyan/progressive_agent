@@ -67,34 +67,6 @@ fn configure_policy(f: &Fixture, base: String, allow: bool) -> Arc<AtomicUsize> 
 }
 
 #[tokio::test]
-async fn search_format_denial_counts_once_without_dispatch() {
-    let f = fixture_with_ai_review(
-        vec![text(
-            r#"{"decision":"deny","reason":"bad plan","category":"format_error"}"#,
-        )],
-        RuntimeSettings::default(),
-    )
-    .await;
-    configure(&f, "http://127.0.0.1:1".into());
-    let (run, step) = admission_owner(&f).await;
-    let slot = slot(json!({"queries":["evidence"]}));
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        f.runtime.call(f.session, run, &step, &slot),
-    )
-    .await
-    .expect("format denial must not wait for a human decision")
-    .unwrap();
-    assert_eq!(f.runtime.lock().sessions[&f.session].failures, 1);
-    assert_eq!(f.runtime.lock().sessions[&f.session].format_failures, 1);
-    let history = events(&f).await;
-    assert!(!history.iter().any(|e| e.kind == "tool.started"));
-    assert_eq!(crate::failure_reminder::state(&history).unwrap(), (1, 0));
-    assert_eq!(approval_projection(&history)["format_failures"], 1);
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
-}
-
-#[tokio::test]
 async fn search_approval_freezes_supplier_and_deduplicates_queries() {
     let f = fixture(vec![], RuntimeSettings::default()).await;
     let (run, step) = admission_owner(&f).await;
@@ -194,7 +166,7 @@ async fn search_approval_freezes_supplier_and_deduplicates_queries() {
     let evaluations = approval::approval_evaluations(&history);
     assert_eq!(evaluations.len(), 1);
     assert_eq!(evaluations[0]["source"], "human");
-    assert_eq!(evaluations[0]["fallback_reason"], "ai_approval_disabled");
+    assert_eq!(evaluations[0]["fallback_reason"], "human_approval_required");
     assert_eq!(
         plan["summary"],
         "Search with the configured DeepSeek service"

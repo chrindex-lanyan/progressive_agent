@@ -1,9 +1,6 @@
 //! Bounded original image inputs. Validation never rewrites, resizes or OCRs bytes.
 
-use std::{
-    io::{self, Cursor, Write},
-    sync::Arc,
-};
+use std::{io::Cursor, sync::Arc};
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -196,6 +193,7 @@ pub fn inspect(bytes: &[u8]) -> Result<ImageInfo, &'static str> {
 }
 
 /// Decode once and encode a private, metadata-free 8-bit RGB/RGBA PNG.
+#[cfg(test)]
 pub(crate) fn normalize_private(bytes: &[u8]) -> Result<(Vec<u8>, ImageInfo), &'static str> {
     let DecodedImage {
         pixels,
@@ -208,8 +206,10 @@ pub(crate) fn normalize_private(bytes: &[u8]) -> Result<(Vec<u8>, ImageInfo), &'
 }
 
 struct DecodedImage {
+    #[cfg_attr(not(test), allow(dead_code))]
     pixels: Vec<u8>,
     info: ImageInfo,
+    #[cfg_attr(not(test), allow(dead_code))]
     color: png::ColorType,
 }
 
@@ -380,11 +380,16 @@ fn jpeg_coefficient_bytes(bytes: &[u8], width: usize, height: usize) -> Option<u
     }
 }
 
+#[cfg(test)]
+use std::io::{self, Write};
+
+#[cfg(test)]
 struct PrivatePngWriter {
     bytes: Vec<u8>,
     exceeded: bool,
 }
 
+#[cfg(test)]
 impl Write for PrivatePngWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if self.exceeded || bytes.len() > MAX_IMAGE_BYTES - self.bytes.len() {
@@ -400,6 +405,7 @@ impl Write for PrivatePngWriter {
     }
 }
 
+#[cfg(test)]
 fn encode_private_png(
     pixels: &[u8],
     info: &ImageInfo,

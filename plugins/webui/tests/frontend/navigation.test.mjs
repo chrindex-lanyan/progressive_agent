@@ -4,7 +4,7 @@ import {readFileSync} from 'node:fs';
 import {runInNewContext} from 'node:vm';
 import {context,current,createState,sessionHash,sessionIdFromHash,sessionFromHash} from '../../static/state.mjs';
 import {createSessionNavigation} from '../../static/views/navigation.mjs';
-import {activityStatus,goalStatus,explainRunFailure} from '../../static/views/workspace.mjs';
+import {activityStatus,explainRunFailure} from '../../static/views/workspace.mjs';
 import {Node} from './fake-dom.mjs';
 
 const IDS = ['create-session-toggle', 'session-search-toggle', 'create-session-form',
@@ -234,15 +234,6 @@ test('provider protocol diagnostics distinguish incomplete streams and continuat
     });
     assert.equal(explainRunFailure(run,events),note,code);
   }
-});
-
-test('goal status distinguishes cap exhaustion from completion and process disarm',()=>{
-  assert.equal(goalStatus(null),null);
-  const base={rounds_started:2,max_rounds:2,objective:'Verify release'};
-  assert.match(goalStatus({goal:{...base,phase:'exhausted'}}).label,/轮次用完.*2\/2/);
-  assert.match(goalStatus({goal:{...base,phase:'completed'}}).label,/已完成/);
-  assert.match(goalStatus({goal:{...base,phase:'active'},goal_armed:false}).title,/直接告诉模型/);
-  assert.match(goalStatus({goal:{...base,phase:'blocked',blocked_reason:'fixture missing'}}).title,/fixture missing/);
 });
 
 test('run.finished provider_code adds a safe diagnostic tag to request-build failures', () => {

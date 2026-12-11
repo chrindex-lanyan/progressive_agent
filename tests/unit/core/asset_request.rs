@@ -70,16 +70,12 @@ async fn caller_asset_errors_do_not_cancel_a_live_request_but_real_corruption_fa
 #[cfg(unix)]
 #[tokio::test]
 async fn ordinary_asset_pages_verify_once_and_fail_closed_on_same_size_damage() {
-    use crate::document_uploads::{DocumentFormat, LoadedDocument};
     use base64::Engine;
 
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     let mut store = Storage::open(&data, dir.path()).unwrap();
     let session = store.create_session(Uuid::new_v4(), "paged asset").unwrap();
-    let document_owner = store
-        .create_session(Uuid::new_v4(), "document owner")
-        .unwrap();
     let bytes: Vec<u8> = (0..(3 * 65_536 + 777)).map(|n| (n % 251) as u8).collect();
     let reference = store.put_asset(&bytes).unwrap();
     let reader = store.workspace_assets();
@@ -134,36 +130,6 @@ async fn ordinary_asset_pages_verify_once_and_fail_closed_on_same_size_damage() 
     assert_eq!(reader.page_full_reads(), 1);
     assert!(!core.storage.lock().unwrap().is_poisoned());
 
-    // A warm byte proof is not authorization. If the same content gets
-    // registered as a document, the ordinary hash reader applies its scope.
-    {
-        let mut store = core.storage.lock().unwrap();
-        let documents = [LoadedDocument {
-            upload_id: Uuid::new_v4(),
-            format: DocumentFormat::Pdf,
-            sha256: reference.sha256.clone(),
-            bytes: Arc::new(bytes.clone()),
-        }];
-        let input = store
-            .prepare_loaded_attachment_input(
-                document_owner.id,
-                Uuid::new_v4(),
-                "document",
-                &[],
-                &documents,
-            )
-            .unwrap();
-        store
-            .persist_loaded_attachment_input(input, &[], &documents)
-            .unwrap();
-    }
-    assert_eq!(read(session.id, 0).await["error"]["code"], wire::NOT_FOUND);
-    assert_eq!(
-        read(document_owner.id, 0).await["result"]["next_offset"],
-        49_151
-    );
-    assert_eq!(reader.page_full_reads(), 1);
-
     // Damage a later byte, not the returned page, without changing the length.
     // Distinct file metadata makes this independent of timestamp resolution.
     let path = data
@@ -177,7 +143,7 @@ async fn ordinary_asset_pages_verify_once_and_fail_closed_on_same_size_damage() 
         .unwrap()
         .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))
         .unwrap();
-    let response = read(document_owner.id, 0).await;
+    let response = read(session.id, 0).await;
     assert_eq!(response["error"]["code"], wire::STORAGE_ERROR);
     assert!(response.get("result").is_none());
     assert_eq!(reader.page_full_reads(), 2);

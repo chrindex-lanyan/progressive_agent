@@ -88,7 +88,7 @@ test('AI approval loads and saves via host with no selected workspace, preservin
   assert.equal(f.view.activeTab(), 'global');
   assert.equal(f.node('settings-panel-global').hidden, false);
   assert.equal(f.node('settings-no-workspace').hidden, false);
-  for (const tab of ['provider', 'runtime', 'prompts', 'tools', 'ingress', 'kb', 'system']) {
+  for (const tab of ['provider', 'runtime', 'prompts', 'tools', 'ingress', 'system']) {
     assert.equal(f.node('settings-tab-' + tab).disabled, true);
     assert.equal(f.node('settings-tab-' + tab).hidden, false);
     await f.view.selectTab(tab);
@@ -457,10 +457,8 @@ test('host global capabilities unlock provider, harness, ingress and system with
     assert.equal(f.node('settings-tab-' + tab).disabled, false, tab + ' must be enabled via hostCapabilities');
     assert.equal(f.node('settings-tab-' + tab).hidden, false, tab + ' must be visible');
   }
-  assert.equal(f.node('settings-tab-kb').hidden, false);
-  assert.equal(f.node('settings-tab-kb').disabled, true, 'only kb stays workspace-gated without a workspace');
   assert.equal(f.node('settings-no-workspace').hidden, false);
-  assert.match(f.node('settings-no-workspace').textContent, /除「资料库」需在打开工作区后管理外，其余设置均为全局配置，无需打开工作区即可修改。/);
+  assert.match(f.node('settings-no-workspace').textContent, /尚未选择工作区。全部全局设置均可直接修改。/);
   // Open settings on general tab and check "通用设置" title + save copy.
   await f.view.open('global');
   assert.equal(f.node('settings-title').textContent, '设置中心 · 通用设置');

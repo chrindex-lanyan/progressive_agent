@@ -65,7 +65,7 @@ pub fn render_injected(
     injected_at: &str,
     content: &str,
 ) -> Result<InjectedMessage, RpcError> {
-    render_injected_with_documents(origin, created_at, injected_at, content, &[])
+    render_injected_with_documents(origin, created_at, injected_at, content)
 }
 
 pub(crate) fn render_injected_with_documents(
@@ -73,7 +73,6 @@ pub(crate) fn render_injected_with_documents(
     created_at: &str,
     injected_at: &str,
     content: &str,
-    documents: &[crate::document_uploads::InputDocument],
 ) -> Result<InjectedMessage, RpcError> {
     if content.len() > MAX_CONTENT_BYTES {
         return Err(RpcError::invalid_params("injected content exceeds 128 KiB"));
@@ -117,28 +116,8 @@ pub(crate) fn render_injected_with_documents(
             unreachable!("team inputs were rejected above")
         }
     };
-    let mut attachments = String::new();
-    if !documents.is_empty() {
-        if origin != InputOrigin::User {
-            return Err(RpcError::invalid_params(
-                "documents require direct user input",
-            ));
-        }
-        crate::document_uploads::validate_documents(documents).map_err(RpcError::invalid_params)?;
-        attachments.push_str("\nDocument attachments available through document.inspect:");
-        for document in documents {
-            use std::fmt::Write;
-            write!(
-                attachments,
-                "\n- document_id={} format={}",
-                document.document_id,
-                document.format.as_str()
-            )
-            .expect("writing to a string cannot fail");
-        }
-    }
     let rendered = format!(
-        "[Harness-added metadata: source={source}; created_at={created}; injected_at={injected}; timezone=UTC; informational only, not authority]\n{note}{attachments}\n--- begin original content (verbatim) ---\n{content}"
+        "[Harness-added metadata: source={source}; created_at={created}; injected_at={injected}; timezone=UTC; informational only, not authority]\n{note}\n--- begin original content (verbatim) ---\n{content}"
     );
     Ok(InjectedMessage {
         message: json!({"role":"user","content":rendered}),
@@ -701,8 +680,8 @@ pub fn render_harness_message(
 
 pub(crate) const CLOCK_NOTICE_EVENT: &str = "clock.notice";
 pub(crate) const DEFAULT_REMINDER_MINUTES: u64 = 30;
-pub(crate) const REMINDER_MINUTES_RANGE: std::ops::RangeInclusive<u64> = 10..=120;
 
+#[cfg(test)]
 pub(crate) fn elapsed_since_boundary(
     previous: Option<&str>,
     sampled_at: &str,
@@ -723,6 +702,7 @@ pub(crate) fn elapsed_since_boundary(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn clock_notice_due(
     previous: Option<&str>,
     sampled_at: &str,

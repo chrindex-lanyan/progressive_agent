@@ -24,6 +24,28 @@ pub(super) struct CallSlot {
     pub(super) provider_tool_name: String,
     pub(super) raw_arguments: String,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AutoContinueStatus {
+    #[default]
+    Idle,
+    Active,
+    Paused,
+    Completed,
+    Blocked,
+    Exhausted,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct AutoContinueState {
+    pub(crate) status: AutoContinueStatus,
+    pub(crate) rounds_used: u32,
+    pub(crate) max_rounds: u32,
+    pub(crate) no_progress_streak: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) reason: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TurnOutcome {
     /// No pending input, continuation request or wake existed for this owner.
@@ -36,39 +58,18 @@ pub(super) enum TurnOutcome {
 
 #[derive(Clone)]
 pub(super) struct Step {
-    pub(super) ssh_read: bool,
-    pub(super) ssh_exec: bool,
-    pub(super) ssh_write: bool,
     pub(super) id: Uuid,
     pub(super) clock: Value,
     pub(super) model: ActiveModel,
     pub(super) prompt: ResolvedPrompt,
     /// Frozen at admission: a save during this step applies to the next one.
     pub(super) settings: RuntimeSettings,
-    /// Read only from the workbench host and frozen for this step.
-    pub(super) ai_approval: bool,
-    pub(super) approval_only: bool,
-    pub(super) goal_available: bool,
-    pub(super) document_sources: bool,
-    /// Index for schema/transport checks, derived from the exact frozen set.
-    pub(super) history_read: bool,
-    pub(super) frozen_history: Arc<crate::history_access::FrozenHistoryGrants>,
-    pub(super) artifact_read: bool,
-    pub(super) kb_global_read: bool,
-    pub(super) kb_global_write: bool,
-    pub(super) root_read: bool,
-    pub(super) root_document_read: bool,
-    pub(super) root_image_read: Option<bool>,
-    pub(super) root_write: bool,
-    pub(super) root_execute: bool,
-    pub(super) root_instructions: Option<crate::root_instructions::Frozen>,
     pub(super) help_reminder: Option<(u32, u32)>,
     /// Instructions and observed scopes frozen for this exact model request.
     pub(super) instructions: crate::instructions::InstructionLoad,
     /// Oldest-to-newest effective observations after deterministic budget pruning.
     pub(super) instruction_scope_dirs: Vec<std::path::PathBuf>,
     pub(super) skills: super::skills::StepSkills,
-    pub(super) progress: Option<crate::progress::Frozen>,
 }
 pub(super) struct Waiting {
     pub(super) id: Uuid,
@@ -112,16 +113,15 @@ pub(super) struct Owner {
     pub(super) question_waiting: Option<QuestionWaiting>,
     /// Keeps unattended budgets after the wake itself is delivered.
     pub(super) automatic_wake: bool,
-    pub(super) human_goal_authority: bool,
-    pub(super) goal_round: Option<crate::goal::Goal>,
-    pub(super) goal_admitted: bool,
-    pub(super) goal_touched: bool,
-    /// Set only for a self_stop continuation owner; the wake must be delivered
-    /// or cancelled before this owner ends.
-    pub(super) wake: Option<Uuid>,
     /// Inputs whose batch admission was attempted by this owner. Used only to
     /// distinguish a newly arrived input from a zero-request failed retry.
     pub(super) attempted_inputs: HashSet<Uuid>,
+    /// Successful non-auto_continue tool settlements in this run (no-progress detector).
+    pub(super) successful_work_tools: u32,
+    /// True if this run called `auto_continue(action="start")`.
+    pub(super) auto_continue_started_in_run: bool,
+    /// True when this run was admitted specifically as an auto-continue round.
+    pub(super) auto_continue_candidate: bool,
 }
 impl Owner {
     pub(super) fn elapsed(&self) -> Duration {
@@ -158,7 +158,6 @@ pub(super) struct Session {
     pub(super) team_read_only: bool,
     /// Creation-time noninteractive sessions never wait for a human answer.
     pub(super) noninteractive: bool,
-    pub(super) goal_armed: Option<Uuid>,
     /// Serializes question answer/cancel with stop fencing for this session only.
     pub(super) question_gate: Arc<tokio::sync::Mutex<()>>,
     /// Number of committed events last validated against history. Warm hydrate
@@ -168,6 +167,8 @@ pub(super) struct Session {
     pub(super) history_scans: u64,
     /// A /compact command waiting for the next prepare_main_request.
     pub(super) manual_compact: bool,
+    /// Process-local automatic continuation state (disarmed across restarts).
+    pub(super) auto_continue: AutoContinueState,
 }
 impl Session {
     pub(super) fn is_active(&self) -> bool {
@@ -209,7 +210,6 @@ impl Session {
             control_pending: self.control_pending,
             stop: self.stop,
             stop_after: self.stop_after,
-            goal_armed: self.goal_armed,
         }
     }
 
@@ -222,7 +222,6 @@ impl Session {
         self.control_pending = state.control_pending;
         self.stop = state.stop;
         self.stop_after = state.stop_after;
-        self.goal_armed = state.goal_armed;
     }
 }
 
@@ -235,7 +234,6 @@ pub(super) struct ControlState {
     control_pending: bool,
     stop: Option<StopMode>,
     stop_after: Option<Uuid>,
-    goal_armed: Option<Uuid>,
 }
 
 /// Restores an unsettled control reservation when the writing future returns

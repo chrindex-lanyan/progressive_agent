@@ -89,12 +89,10 @@ async fn owned_step(runtime: &Arc<RuntimeService>, session: Uuid) -> (Uuid, Step
         waiting: None,
         question_waiting: None,
         automatic_wake: false,
-        human_goal_authority: false,
-        goal_round: None,
-        goal_admitted: false,
-        goal_touched: false,
-        wake: None,
         attempted_inputs: HashSet::new(),
+        successful_work_tools: 0,
+        auto_continue_started_in_run: false,
+        auto_continue_candidate: false,
     });
     let step = runtime.begin_step(session, run).await.unwrap();
     (run, step)
@@ -701,9 +699,7 @@ async fn every_override_keeps_raw_bytes_and_independent_first_request_guidance()
             .collect();
         assert!(names.contains(&"job_start"));
         assert!(names.contains(&"job_read"));
-        assert!(names.contains(&"document_capabilities"));
-        assert!(names.contains(&"document_inspect"));
-        assert!(names.contains(&"document_write"));
+
         assert!(names.contains(&"task_plan_get"));
         assert!(names.contains(&"task_plan_set"));
         assert!(names.contains(&"user_question"));
@@ -714,367 +710,6 @@ async fn every_override_keeps_raw_bytes_and_independent_first_request_guidance()
         assert_eq!(runtime.replay(session).await.unwrap()["replayable"], true);
         release(&runtime, session);
     }
-}
-
-async fn commit_clock_test_response(
-    runtime: &RuntimeService,
-    session: Uuid,
-    run: Uuid,
-    step: &Step,
-    snapshot: Uuid,
-) {
-    let mut payload = json!({"run_id":run,"step_id":step.id,"purpose":"main",
-        "snapshot_event_id":snapshot,"call_slots":[],"metadata":{},"finish_reason":"stop"});
-    runtime
-        .attach_message(&mut payload, json!({"role":"assistant","content":"done"}))
-        .await
-        .unwrap();
-    runtime
-        .append(session, "model.response", payload)
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn independent_default_time_reminders_coexist_and_preserve_the_stateless_prefix() {
-    let (_temp, runtime, session) = fixture(PromptSettings::default()).await;
-    let (run, mut step) = owned_step(&runtime, session).await;
-    step.clock["utc"] = json!("2030-01-01T00:00:00Z");
-    runtime
-        .freeze_main_boundary_context(session, run, &mut step, now())
-        .await
-        .unwrap();
-    let (_, first) = runtime
-        .snapshot(session, run, &step, "main", Vec::new(), None)
-        .await
-        .unwrap();
-    let mut step = runtime.begin_step(session, run).await.unwrap();
-    step.clock = json!({"utc":"2030-01-01T00:30:00Z","elapsed_since_previous_step_ms":1800000});
-    runtime
-        .freeze_main_boundary_context(session, run, &mut step, now())
-        .await
-        .unwrap();
-    let (second_id, second) = runtime
-        .snapshot(session, run, &step, "main", Vec::new(), None)
-        .await
-        .unwrap();
-    commit_clock_test_response(&runtime, session, run, &step, second_id).await;
-    let mut next = runtime.begin_step(session, run).await.unwrap();
-    next.clock["utc"] = json!("2030-01-01T00:59:59.999Z");
-    runtime
-        .freeze_main_boundary_context(session, run, &mut next, now())
-        .await
-        .unwrap();
-    let (_, third) = runtime
-        .snapshot(session, run, &next, "main", Vec::new(), None)
-        .await
-        .unwrap();
-    let prefix = first["messages"].as_array().unwrap();
-    let appended = second["messages"].as_array().unwrap();
-    assert_eq!(&appended[..prefix.len()], prefix.as_slice());
-    assert_eq!(appended.len(), prefix.len() + 2);
-    assert!(
-        appended[prefix.len()]["content"]
-            .as_str()
-            .unwrap()
-            .contains("1800 seconds elapsed")
-    );
-    assert_eq!(
-        appended.last().unwrap(),
-        &crate::context::clock_notice_message("2030-01-01T00:30:00Z").unwrap()
-    );
-    let third_messages = third["messages"].as_array().unwrap();
-    assert_eq!(&third_messages[..appended.len()], appended.as_slice());
-    assert_eq!(third_messages.len(), appended.len() + 1);
-    assert_eq!(first["tools"], second["tools"]);
-    assert_eq!(runtime.replay(session).await.unwrap()["replayable"], true);
-    let frozen = runtime
-        .db(move |store| store.event_status(session, second_id))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(frozen.payload["step_clock"], step.clock);
-
-    // Old v2 snapshots still reconstruct the clock exactly as it was sent.
-    let legacy = runtime
-        .db(move |store| {
-            let mut frozen = frozen;
-            frozen.payload["system_context_version"] = json!(1);
-            let history = all_events(store, session)?;
-            project_snapshot(&|reference| store.read_asset(reference), &frozen, &history)
-        })
-        .await
-        .unwrap();
-    let original = second["messages"][0]["content"].as_str().unwrap();
-    assert_eq!(legacy["messages"][0], system_message(original, &step.clock));
-    release(&runtime, session);
-}
-
-#[tokio::test]
-async fn workbench_switches_freeze_per_step_and_gate_independent_due_notices() {
-    let (_temp, runtime, session) = fixture(PromptSettings::default()).await;
-    let policy = Arc::new(Mutex::new(ReminderSettings {
-        clock_notice_enabled: false,
-        clock_notice_interval_minutes: 10,
-        progress_reminder_minutes: 10,
-        ..Default::default()
-    }));
-    let shared = policy.clone();
-    runtime
-        .install_workbench_settings(Arc::new(move || {
-            Some(WorkbenchStepSettings {
-                ai_approval: false,
-                reminders: Some(*shared.lock().unwrap()),
-            })
-        }))
-        .unwrap();
-    let (run, mut baseline) = owned_step(&runtime, session).await;
-    baseline.clock["utc"] = json!("2030-01-01T00:00:00Z");
-    runtime
-        .freeze_main_boundary_context(session, run, &mut baseline, now())
-        .await
-        .unwrap();
-    let (first, _) = runtime
-        .snapshot(session, run, &baseline, "main", Vec::new(), None)
-        .await
-        .unwrap();
-    commit_clock_test_response(&runtime, session, run, &baseline, first).await;
-
-    let mut old = runtime.begin_step(session, run).await.unwrap();
-    old.clock["utc"] = json!("2030-01-01T00:10:00Z");
-    {
-        let mut saved = policy.lock().unwrap();
-        saved.clock_notice_enabled = true;
-        saved.progress_reminder_enabled = false;
-    }
-    runtime
-        .freeze_main_boundary_context(session, run, &mut old, now())
-        .await
-        .unwrap();
-    let (second, progress_only) = runtime
-        .snapshot(session, run, &old, "main", Vec::new(), None)
-        .await
-        .unwrap();
-    assert!(progress_only.to_string().contains("600 seconds elapsed"));
-    let old_clock = crate::context::clock_notice_message("2030-01-01T00:10:00Z").unwrap();
-    assert!(
-        !progress_only["messages"]
-            .as_array()
-            .unwrap()
-            .contains(&old_clock)
-    );
-    commit_clock_test_response(&runtime, session, run, &old, second).await;
-
-    let mut new = runtime.begin_step(session, run).await.unwrap();
-    new.clock["utc"] = json!("2030-01-01T00:20:00Z");
-    runtime
-        .freeze_main_boundary_context(session, run, &mut new, now())
-        .await
-        .unwrap();
-    let (third, clock_only) = runtime
-        .snapshot(session, run, &new, "main", Vec::new(), None)
-        .await
-        .unwrap();
-    assert_eq!(
-        clock_only
-            .to_string()
-            .matches("Periodic progress report.")
-            .count(),
-        1,
-        "the old report is replayed and a newly due report is suppressed"
-    );
-    assert_eq!(
-        clock_only["messages"].as_array().unwrap().last(),
-        Some(&crate::context::clock_notice_message("2030-01-01T00:20:00Z").unwrap())
-    );
-    assert_eq!(
-        progress_only["tools"], clock_only["tools"],
-        "switches affect notices, not tools"
-    );
-    commit_clock_test_response(&runtime, session, run, &new, third).await;
-    assert_eq!(runtime.replay(session).await.unwrap()["replayable"], true);
-    release(&runtime, session);
-}
-
-#[tokio::test]
-async fn undelivered_periodic_notices_do_not_reset_cadence_after_reopening_storage() {
-    let (temp, runtime, session) = fixture(PromptSettings::default()).await;
-    let (run, mut baseline) = owned_step(&runtime, session).await;
-    baseline.clock["utc"] = json!("2030-01-01T00:00:00Z");
-    let (first, _) = runtime
-        .snapshot(session, run, &baseline, "main", Vec::new(), None)
-        .await
-        .unwrap();
-    commit_clock_test_response(&runtime, session, run, &baseline, first).await;
-
-    let mut failed = runtime.begin_step(session, run).await.unwrap();
-    failed.clock["utc"] = json!("2030-01-01T00:10:00Z");
-    failed.settings.clock_notice_interval_minutes = 10;
-    failed.settings.progress_reminder_minutes = 10;
-    runtime
-        .freeze_main_boundary_context(session, run, &mut failed, now())
-        .await
-        .unwrap();
-    let failed_snapshot = runtime
-        .snapshot(session, run, &failed, "main", Vec::new(), None)
-        .await
-        .unwrap();
-    failed.settings.max_requests = 1;
-    runtime
-        .lock()
-        .sessions
-        .get_mut(&session)
-        .unwrap()
-        .owner
-        .as_mut()
-        .unwrap()
-        .requests = 1;
-    let refusal = runtime
-        .model(session, run, &failed, &failed_snapshot)
-        .await
-        .err()
-        .expect("request budget rejects before sending");
-    assert_eq!(refusal.data.unwrap()["reason"], "turn_request_limit");
-    assert_eq!(runtime.replay(session).await.unwrap()["replayable"], true);
-
-    // The test owns the boundary rather than running the real turn loop: clear
-    // the independent budget latch before testing a newly admitted owner.
-    release(&runtime, session);
-    let tools = runtime.tools.clone();
-    let registry = runtime.registry.read().unwrap().clone();
-    drop(runtime);
-    let data = temp.path().join("data");
-    let workspace = temp.path().join("workspace");
-    let store = tokio::task::spawn_blocking(move || Storage::open(&data, &workspace).unwrap())
-        .await
-        .unwrap();
-    let (events, _) = broadcast::channel(64);
-    let runtime = RuntimeService::new_configured(
-        Arc::new(Mutex::new(store)),
-        tools,
-        registry,
-        PromptSettings::default(),
-        RuntimeSettings::default(),
-        events,
-    );
-    runtime.recover().await.unwrap();
-    runtime.hydrate(session).await.unwrap();
-    runtime
-        .lock()
-        .sessions
-        .get_mut(&session)
-        .unwrap()
-        .controls
-        .budget_exhausted = false;
-    let (run, mut successful) = owned_step(&runtime, session).await;
-    successful.clock["utc"] = json!("2030-01-01T00:11:00Z");
-    successful.settings.clock_notice_interval_minutes = 10;
-    successful.settings.progress_reminder_minutes = 10;
-    runtime
-        .freeze_main_boundary_context(session, run, &mut successful, now())
-        .await
-        .unwrap();
-    let (snapshot, body) = runtime
-        .snapshot(session, run, &successful, "main", Vec::new(), None)
-        .await
-        .unwrap();
-    commit_clock_test_response(&runtime, session, run, &successful, snapshot).await;
-    let accepted = crate::context::clock_notice_message("2030-01-01T00:11:00Z").unwrap();
-    let rejected = crate::context::clock_notice_message("2030-01-01T00:10:00Z").unwrap();
-    let messages = body["messages"].as_array().unwrap();
-    assert_eq!(messages.last(), Some(&accepted));
-    assert!(!messages.contains(&rejected));
-    let reports: Vec<_> = messages
-        .iter()
-        .filter_map(|message| message["content"].as_str())
-        .filter(|text| text.contains("Periodic progress report."))
-        .collect();
-    assert_eq!(reports.len(), 1);
-    assert!(reports[0].contains("660 seconds elapsed"));
-    assert_eq!(runtime.replay(session).await.unwrap()["replayable"], true);
-
-    runtime
-        .db(move |store| {
-            let history = all_events(store, session)?;
-            let mut replay = history
-                .iter()
-                .find(|event| event.event_id == snapshot)
-                .unwrap()
-                .clone();
-            for (field, value) in [
-                ("run_id", json!(Uuid::new_v4())),
-                ("step_id", json!(Uuid::new_v4())),
-                ("step_clock", json!({"utc":"2030-01-01T00:12:00Z"})),
-            ] {
-                let original = std::mem::replace(&mut replay.payload[field], value);
-                assert!(
-                    project_snapshot(&|asset| store.read_asset(asset), &replay, &history).is_err(),
-                    "{field}"
-                );
-                replay.payload[field] = original;
-            }
-            // Before the marker existed, a later successful request could already
-            // have sent the abandoned notice. Once adopted, keep that prefix too.
-            let mut legacy = history;
-            let orphan = legacy
-                .iter_mut()
-                .find(|event| {
-                    event.kind == crate::context::CLOCK_NOTICE_EVENT
-                        && event.payload["injected_at"] == "2030-01-01T00:10:00Z"
-                })
-                .unwrap();
-            orphan
-                .payload
-                .as_object_mut()
-                .unwrap()
-                .remove("requires_binding");
-            let orphan_id = orphan.event_id;
-            assert!(
-                !crate::projection::delivered_periodic_notices(&legacy).contains_key(&orphan_id)
-            );
-            let accepted_snapshot = legacy
-                .iter_mut()
-                .find(|event| event.event_id == snapshot)
-                .unwrap();
-            let ids = accepted_snapshot.payload["context_event_ids"]
-                .as_array_mut()
-                .unwrap();
-            let accepted_id = ids
-                .last()
-                .unwrap()
-                .as_str()
-                .unwrap()
-                .parse::<Uuid>()
-                .unwrap();
-            ids.insert(0, json!(orphan_id));
-            let bound = crate::projection::delivered_periodic_notices(&legacy);
-            assert!(bound.contains_key(&orphan_id) && bound.contains_key(&accepted_id));
-            let boundary = store.main_boundary_progress_and_clock(
-                session,
-                now(),
-                false,
-                "2030-01-01T00:20:59Z",
-                &RuntimeSettings {
-                    clock_notice_interval_minutes: 10,
-                    progress_reminder_minutes: 10,
-                    progress_reminder_steps: 1,
-                    ..Default::default()
-                },
-                Some(crate::progress::CheckpointBoundary::Current),
-            )?;
-            assert!(
-                !boundary.clock_due,
-                "the successful notice advances the durable baseline"
-            );
-            assert!(
-                boundary.checkpoint.is_none(),
-                "elapsed time and steps reset together"
-            );
-            Ok(())
-        })
-        .await
-        .unwrap();
-    release(&runtime, session);
 }
 
 #[tokio::test]
@@ -1443,80 +1078,6 @@ async fn owner_blocks_prompt_but_live_settings_honor_control_and_admin_fences() 
 }
 
 #[tokio::test]
-async fn reasoning_and_unpaired_history_cannot_be_silently_switched() {
-    let (_temp, runtime, session) = fixture(PromptSettings::default()).await;
-    runtime.append(session, "model.response", json!({"purpose":"main","call_slots":[],
-        "message":{"role":"assistant","content":"answer","reasoning_content":"exact prior reasoning"}})).await.unwrap();
-    assert_eq!(
-        runtime
-            .select_model(session, Uuid::new_v4(), selection("default"))
-            .await
-            .unwrap_err()
-            .code,
-        CONFLICT
-    );
-    assert!(metadata(&runtime, session).await.selection.is_none());
-    let (_temp2, runtime2, session2) = fixture(PromptSettings::default()).await;
-    runtime2
-        .append(
-            session2,
-            "model.response",
-            json!({"purpose":"main",
-            "message":{"role":"assistant","content":null,"tool_calls":[
-                {"id":"unpaired","type":"function","function":{"name":"help","arguments":"{}"}}
-            ]}}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        runtime2
-            .select_model(session2, Uuid::new_v4(), selection("default"))
-            .await
-            .unwrap_err()
-            .code,
-        CONFLICT
-    );
-    assert!(metadata(&runtime2, session2).await.selection.is_none());
-}
-
-#[tokio::test]
-async fn thinking_profile_preflight_rejects_history_without_required_reasoning() {
-    let (_temp, original, session) = fixture(PromptSettings::default()).await;
-    original
-        .append(
-            session,
-            "model.response",
-            json!({"purpose":"main","call_slots":[],
-        "message":{"role":"assistant","content":"prior answer"}}),
-        )
-        .await
-        .unwrap();
-    let mut catalog = original.registry().catalog().clone();
-    let provider = catalog.providers.get_mut("legacy").unwrap();
-    provider.profile = Profile::DeepSeek;
-    let model = provider.models.get_mut("default").unwrap();
-    model.thinking = true;
-    model.thinking_levels = vec!["low".into()];
-    model.default_thinking_level = Some("low".into());
-    let runtime = RuntimeService::new_configured(
-        original.store.clone(),
-        original.tools.clone(),
-        Arc::new(ProviderRegistry::new(catalog).unwrap()),
-        PromptSettings::default(),
-        RuntimeSettings::default(),
-        original.events.clone(),
-    );
-    runtime.recover().await.unwrap();
-    let error = runtime
-        .select_model(session, Uuid::new_v4(), selection("default"))
-        .await
-        .unwrap_err();
-    assert_eq!(error.code, CONFLICT);
-    assert!(error.message.contains("new session"));
-    assert!(metadata(&runtime, session).await.selection.is_none());
-}
-
-#[tokio::test]
 async fn declared_input_window_refuses_snapshot_without_model_request() {
     let (_temp, runtime, session) = fixture(PromptSettings::default()).await;
     let (run, mut step) = owned_step(&runtime, session).await;
@@ -1719,74 +1280,6 @@ async fn closing_rejects_probe_without_entering_agent_loop() {
     );
 }
 
-/// Anthropic sends the reasoning effort as a per-request `output_config.effort`
-/// value and its prefix rules only compare system/tools/messages, so a frozen
-/// step may hand the next step a different effort. Every other profile keeps
-/// the effort bound, and the thinking mode always stays bound.
-#[test]
-fn frozen_configuration_binds_effort_only_where_the_protocol_requires_it() {
-    use crate::providers::chat::AnthropicThinking;
-    let anthropic = ProviderConfig {
-        profile: Profile::AnthropicMessages,
-        model: "explicit-model".into(),
-        anthropic_thinking: Some(AnthropicThinking::Adaptive {}),
-        reasoning_effort: Some("high".into()),
-        ..ProviderConfig::default()
-    };
-    let lower = ProviderConfig {
-        reasoning_effort: Some("low".into()),
-        ..anthropic.clone()
-    };
-    assert_eq!(
-        bound_config_digest(&anthropic).unwrap(),
-        bound_config_digest(&lower).unwrap()
-    );
-    // Dropping the effort is still only an effort change.
-    assert_eq!(
-        bound_config_digest(&anthropic).unwrap(),
-        bound_config_digest(&ProviderConfig {
-            reasoning_effort: None,
-            ..anthropic.clone()
-        })
-        .unwrap()
-    );
-    for changed in [
-        ProviderConfig {
-            anthropic_thinking: Some(AnthropicThinking::Enabled {
-                budget_tokens: 1024,
-            }),
-            ..anthropic.clone()
-        },
-        ProviderConfig {
-            model: "other-model".into(),
-            ..anthropic.clone()
-        },
-        ProviderConfig {
-            base_url: "https://other.invalid/v1".into(),
-            ..anthropic.clone()
-        },
-    ] {
-        assert_ne!(
-            bound_config_digest(&anthropic).unwrap(),
-            bound_config_digest(&changed).unwrap()
-        );
-    }
-    // Responses still binds the effort it froze.
-    let responses = ProviderConfig {
-        profile: Profile::OpenAiResponses,
-        reasoning_effort: Some("high".into()),
-        ..ProviderConfig::default()
-    };
-    let responses_lower = ProviderConfig {
-        reasoning_effort: Some("low".into()),
-        ..responses.clone()
-    };
-    assert_ne!(
-        bound_config_digest(&responses).unwrap(),
-        bound_config_digest(&responses_lower).unwrap()
-    );
-}
-
 /// The frozen-configuration gate must accept an Anthropic level change that only
 /// moves the per-request effort, while still refusing a change of thinking mode
 /// (adaptive ↔ explicit budget) that the signed history actually binds.
@@ -1836,164 +1329,10 @@ anthropic_thinking = { type = "enabled", budget_tokens = 1024 }
     // Effort-only: the next step may move the effort without dropping history.
     validate_frozen_model_change(Some(&low), &high).unwrap();
     validate_frozen_model_change(Some(&high), &low).unwrap();
-    // A different thinking mode still binds the signed blocks.
+    // Mid-step switching between Anthropic adaptive and manual thinking modes
+    // is gated until the active tool step finishes so signed blocks stay coherent.
     assert!(validate_frozen_model_change(Some(&low), &manual).is_err());
     assert!(validate_frozen_model_change(Some(&manual), &high).is_err());
-}
-
-#[tokio::test]
-async fn idle_thinking_switch_rejects_incompatible_deepseek_and_responses_history() {
-    // 1) Idle DeepSeek + tools with plain-text assistant history (missing reasoning_content)
-    // must reject switching thinking from off -> high before persisting.
-    {
-        let (_temp, runtime, session) =
-            fixture_with_profile(PromptSettings::default(), Profile::DeepSeek).await;
-        let sel = selection("default");
-        runtime
-            .select_model(session, Uuid::new_v4(), sel)
-            .await
-            .unwrap();
-        let rev = metadata(&runtime, session).await.revision;
-        runtime
-            .set_thinking_level(session, Uuid::new_v4(), rev, Some("none".into()))
-            .await
-            .unwrap();
-        runtime
-            .append(
-                session,
-                "user.message",
-                json!({"message":{"role":"user","content":"hello"},"input_id":Uuid::new_v4()}),
-            )
-            .await
-            .unwrap();
-        runtime
-            .append(
-                session,
-                "model.response",
-                json!({"purpose":"main","call_slots":[],
-                    "message":{"role":"assistant","content":"plain reply without reasoning"}}),
-            )
-            .await
-            .unwrap();
-        let before = metadata(&runtime, session).await;
-        let err = runtime
-            .set_thinking_level(
-                session,
-                Uuid::new_v4(),
-                before.revision,
-                Some("high".into()),
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(
-            err.data.unwrap()["code"],
-            "incompatible_history_missing_reasoning"
-        );
-        assert_eq!(metadata(&runtime, session).await, before);
-    }
-
-    // 2) Idle OpenAI Responses started with reasoning off and plain-text assistant history
-    // must reject switching reasoning off -> medium before persisting.
-    {
-        let (_temp, original, session) =
-            fixture_with_profile(PromptSettings::default(), Profile::OpenAiResponses).await;
-        let catalog: ProviderCatalog = toml::from_str(
-            r#"
-[default]
-provider_id = "resp"
-model_id = "gpt"
-[providers.resp]
-name = "Responses"
-profile = "open_ai_responses"
-base_url = "https://example.invalid/v1"
-api_key_env = "PA_TEST_RESP_IDLE_SWITCH_UNUSED"
-[providers.resp.models.gpt]
-wire_model = "gpt-5-wire"
-context_window = 128000
-max_output_tokens = 4096
-thinking = true
-thinking_levels = ["none", "medium", "high"]
-"#,
-        )
-        .unwrap();
-        let runtime = RuntimeService::new_configured(
-            original.store.clone(),
-            original.tools.clone(),
-            Arc::new(ProviderRegistry::new(catalog).unwrap()),
-            PromptSettings::default(),
-            RuntimeSettings::default(),
-            original.events.clone(),
-        );
-        runtime.recover().await.unwrap();
-        let sel = ModelSelection {
-            provider_id: "resp".into(),
-            model_id: "gpt".into(),
-        };
-        runtime
-            .select_model(session, Uuid::new_v4(), sel)
-            .await
-            .unwrap();
-        runtime
-            .append(
-                session,
-                "user.message",
-                json!({"message":{"role":"user","content":"hello"},"input_id":Uuid::new_v4()}),
-            )
-            .await
-            .unwrap();
-        runtime
-            .append(
-                session,
-                "model.response",
-                json!({"purpose":"main","call_slots":[],
-                    "message":{"role":"assistant","content":"plain responses reply"}}),
-            )
-            .await
-            .unwrap();
-        let before = metadata(&runtime, session).await;
-        let err = runtime
-            .set_thinking_level(
-                session,
-                Uuid::new_v4(),
-                before.revision,
-                Some("medium".into()),
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(err.data.unwrap()["code"], "continuation_missing");
-        assert_eq!(metadata(&runtime, session).await, before);
-    }
-}
-
-#[test]
-fn live_responses_off_to_on_thinking_switch_is_blocked_by_frozen_gate() {
-    const CATALOG: &str = r#"
-[default]
-provider_id = "resp"
-model_id = "gpt"
-[providers.resp]
-name = "Responses"
-profile = "open_ai_responses"
-base_url = "https://example.invalid/v1"
-api_key_env = "PA_TEST_RESP_LIVE_SWITCH_UNUSED"
-[providers.resp.models.gpt]
-wire_model = "gpt-5-wire"
-context_window = 128000
-max_output_tokens = 4096
-thinking = true
-thinking_levels = ["none", "medium", "high"]
-"#;
-    let catalog: ProviderCatalog = toml::from_str(CATALOG).unwrap();
-    let sel = ModelSelection {
-        provider_id: "resp".into(),
-        model_id: "gpt".into(),
-    };
-    let off = catalog.resolve_with_thinking(&sel, Some("none")).unwrap();
-    let medium = catalog.resolve_with_thinking(&sel, Some("medium")).unwrap();
-    assert!(!crate::providers::continuation::enabled(&off.config));
-    assert!(crate::providers::continuation::enabled(&medium.config));
-    let err = validate_frozen_model_change(Some(&off), &medium).unwrap_err();
-    assert_eq!(err.data.unwrap()["code"], "live_model_history");
 }
 
 #[tokio::test]
@@ -2377,12 +1716,10 @@ anthropic_thinking = {{ type = "adaptive" }}
             waiting: None,
             question_waiting: None,
             automatic_wake: false,
-            human_goal_authority: false,
-            goal_round: None,
-            goal_admitted: false,
-            goal_touched: false,
-            wake: None,
             attempted_inputs: HashSet::new(),
+            successful_work_tools: 0,
+            auto_continue_started_in_run: false,
+            auto_continue_candidate: false,
         });
 
         let before = metadata(&runtime, session).await;
@@ -2544,12 +1881,10 @@ responses_configuration_updates = true
             waiting: None,
             question_waiting: None,
             automatic_wake: false,
-            human_goal_authority: false,
-            goal_round: None,
-            goal_admitted: false,
-            goal_touched: false,
-            wake: None,
             attempted_inputs: HashSet::new(),
+            successful_work_tools: 0,
+            auto_continue_started_in_run: false,
+            auto_continue_candidate: false,
         });
 
         let before = metadata(&runtime, session).await;
@@ -2569,4 +1904,70 @@ responses_configuration_updates = true
         runtime.shutdown();
         server.abort();
     }
+}
+
+#[tokio::test]
+async fn mid_session_thinking_and_profile_switches_succeed_while_unpaired_history_still_rejects() {
+    let (_temp, runtime, session) = fixture(PromptSettings::default()).await;
+    runtime
+        .append(
+            session,
+            "user.message",
+            json!({"message":{"role":"user","content":"hello"},"input_id":Uuid::new_v4()}),
+        )
+        .await
+        .unwrap();
+    runtime
+        .append(
+            session,
+            "model.response",
+            json!({"purpose":"main","call_slots":[],
+                "message":{"role":"assistant","content":"answer","reasoning_content":"private"}}),
+        )
+        .await
+        .unwrap();
+    runtime
+        .select_model(session, Uuid::new_v4(), selection("default"))
+        .await
+        .unwrap();
+    assert_eq!(
+        metadata(&runtime, session).await.selection,
+        Some(selection("default"))
+    );
+
+    let (_temp2, runtime2, session2) = fixture(PromptSettings::default()).await;
+    runtime2
+        .append(
+            session2,
+            "user.message",
+            json!({"message":{"role":"user","content":"hello"},"input_id":Uuid::new_v4()}),
+        )
+        .await
+        .unwrap();
+    runtime2
+        .append(
+            session2,
+            "model.response",
+            json!({"purpose":"main","call_slots":[],
+                "message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"file_read","arguments":"{}"}}]}}),
+        )
+        .await
+        .unwrap();
+    runtime2
+        .append(
+            session2,
+            "user.message",
+            json!({"message":{"role":"user","content":"skip tool result"},"input_id":Uuid::new_v4()}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        runtime2
+            .select_model(session2, Uuid::new_v4(), selection("default"))
+            .await
+            .unwrap_err()
+            .code,
+        CONFLICT
+    );
+    assert!(metadata(&runtime2, session2).await.selection.is_none());
 }

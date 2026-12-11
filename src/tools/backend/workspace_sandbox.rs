@@ -164,12 +164,7 @@ impl BatchPreflight {
         cancel: &CancellationToken,
         deadline: std::time::Instant,
     ) -> Result<Scope, ToolError> {
-        // The legacy rule keeps the pre-existing writable mount for a main
-        // workspace whose session never chose a permission mode. An attached
-        // root is not that legacy workspace: widening its already verified
-        // read-only candidate would hand out a write capability the
-        // classification never approved, so the candidate stands as selected.
-        let legacy = legacy && inner.root_scope.is_none();
+        let _ = inner;
         let scope = if legacy && candidate == Scope::ReadOnlyWorkspace {
             Scope::Workspace
         } else {

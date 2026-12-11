@@ -1,7 +1,7 @@
 // Read-only context/usage projection. It never calls RPC, mutates controls,
 // compacts, stops or resumes anything; unavailable numbers stay "不可得".
 import {$} from './dom.mjs';
-import {formatLocalTime} from '../time.mjs';
+import {formatLocalTime, formatDuration} from '../time.mjs';
 
 export function tokenText(value) {
   return Number.isSafeInteger(value) && value >= 0 ? String(value) : '不可得';
@@ -413,14 +413,46 @@ export function createUsageView(state) {
     const dupCache = integer(totals.cache_hit_tokens) !== null && integer(totals.cached_tokens) === integer(totals.cache_hit_tokens);
     setHidden('usage-cache-hit-card', dupCache);
     setMetric('usage-reasoning', tokenText(totals.reasoning_tokens));
-    setMetric('usage-requests', '模型响应：' + tokenText(usage.requests));
-    setMetric('usage-missing', '缺少可用用量数据 的响应：' + tokenText(usage.missing_usage));
-    const maxOutput = Number.isSafeInteger(budget.max_output_tokens) && budget.max_output_tokens >= 0
-      && typeof budget.max_output_source === 'string'
-      ? '；最大输出 ' + tokenText(budget.max_output_tokens) + '（' + outputSourceText(budget.max_output_source) + '）' : '';
-    setMetric('usage-source', '来源 ' + budgetSourceText(budget.context_budget_source)
-      + ' · 上限 ' + configuredContextBudgetText(budget.configured_context_budget_tokens)
-      + ' · 窗口 ' + contextWindowSourceText(budget.source) + maxOutput);
+    const cumulative = cumulativeView(usage.cumulative);
+    setHidden('usage-cumulative', !cumulative.visible);
+    setMetric('usage-cumulative-requests', cumulative.requests);
+    setMetric('usage-cumulative-tokens-value', cumulative.tokensValue);
+    setHidden('usage-cumulative-duration-card', cumulative.duration === null);
+    set('usage-cumulative-duration', cumulative.duration ?? '—');
+    set('usage-cumulative-cost-value', cumulative.costValue);
+    const costValueNode = $('usage-cumulative-cost-value');
+    if (costValueNode) {
+      if (cumulative.costTitle) costValueNode.setAttribute('title', cumulative.costTitle);
+      else costValueNode.removeAttribute?.('title');
+    }
+    setHidden('usage-cumulative-counts', !cumulative.counts);
+    setMetric('usage-cumulative-counts', cumulative.counts);
+    setHidden('usage-cumulative-tokens', !cumulative.tokens);
+    setMetric('usage-cumulative-tokens', cumulative.tokens);
+    setHidden('usage-cumulative-cost', !cumulative.cost);
+    set('usage-cumulative-cost', cumulative.cost);
+
+    const sameReqCount = cumulative.visible && integer(usage.requests) !== null && usage.requests === usage.cumulative?.requests;
+    setHidden('usage-requests', sameReqCount || usage.requests == null);
+    setMetric('usage-requests', '模型响应 ' + tokenText(usage.requests));
+    const missingCount = integer(usage.missing_usage);
+    setHidden('usage-missing', missingCount === null || missingCount === 0);
+    setMetric('usage-missing', '缺用量响应 ' + tokenText(usage.missing_usage));
+
+    const sourceParts = [];
+    const capVal = budget.configured_context_budget_tokens;
+    if (budget.context_budget_source === 'operator_cap' || (capVal !== null && capVal !== undefined)) {
+      sourceParts.push((budget.context_budget_source === 'operator_cap' ? '人工上限 ' : '预算上限 ') + configuredContextBudgetText(capVal));
+    } else if (budget.context_budget_source && budget.context_budget_source !== 'model_window') {
+      sourceParts.push('来源 ' + budgetSourceText(budget.context_budget_source));
+    }
+    sourceParts.push('窗口 ' + contextWindowSourceText(budget.source));
+    if (Number.isSafeInteger(budget.max_output_tokens) && budget.max_output_tokens >= 0
+      && typeof budget.max_output_source === 'string') {
+      const sameSource = budget.max_output_source === budget.source;
+      sourceParts.push('最大输出 ' + tokenText(budget.max_output_tokens) + (sameSource ? '' : '（' + outputSourceText(budget.max_output_source) + '）'));
+    }
+    setMetric('usage-source', sourceParts.join(' · '));
     const candidate = [...(Array.isArray(usage.steps) ? usage.steps : [])].reverse().find(step =>
       step?.purpose === 'main' && step.inspection_candidate?.version === 1 && step.inspection_candidate.advisory_only === true
       && step.inspection_candidate.reason === 'canonical_reasoning_bytes_threshold'
@@ -431,11 +463,6 @@ export function createUsageView(state) {
       setHidden('usage-inspection', false);
       setMetric('usage-inspection', '推理文本达到检查阈值：' + candidate.reasoning_bytes + ' / ' + candidate.threshold_bytes + ' B');
     }
-    const cumulative = cumulativeView(usage.cumulative);
-    setHidden('usage-cumulative', !cumulative.visible);
-    setMetric('usage-cumulative-counts', cumulative.counts);
-    setMetric('usage-cumulative-tokens', cumulative.tokens);
-    set('usage-cumulative-cost', cumulative.cost);
     const compaction = compactionView(usage);
     setHidden('usage-compaction', !compaction.visible);
     set('usage-compaction-mode', compaction.mode);
@@ -561,55 +588,86 @@ function cumulativeCost(c) {
     if (typeof row?.currency !== 'string' || !/^[A-Z]{3}$/.test(row.currency) || !Number.isFinite(amount) || amount < 0) continue;
     amounts.push(row.currency + ' ' + (amount > 0 && amount < 0.000001 ? String(amount) : amount.toFixed(6)));
   }
-  let text = '费用未知：缺少完整用量数据或对应价格。';
-  if (amounts.length) {
-    text = (complete ? '估算费用：' : '已知估算小计：') + amounts.join('、') + '（按请求时单价，非账单）';
-    if (!complete) text += '。完整费用未知。';
-  }
   const requests = integer(c.requests), unsent = integer(c.not_sent_requests), unpriced = integer(c.unpriced_requests);
-  if (requests !== null && unsent !== null && unpriced !== null) {
-    const eligible = requests - unsent;
-    if (eligible > 0 && unpriced <= eligible) {
-      text += ' 有计价依据的请求 ' + (eligible - unpriced) + '/' + eligible + '（不含未发出）。';
-    }
+  const eligible = requests !== null && unsent !== null ? requests - unsent : null;
+  const pricedRatio = eligible !== null && eligible > 0 && unpriced !== null && unpriced <= eligible
+    ? (eligible - unpriced) + '/' + eligible
+    : null;
+  if (complete && amounts.length) {
+    return {value: amounts.join(' · '), title: '按请求时单价估算，非账单', detail: ''};
   }
-  return text;
+  if (!complete && amounts.length) {
+    return {
+      value: amounts.join(' · ') + '（部分）',
+      title: '部分请求缺少用量或单价，仅为已知小计，非完整账单',
+      detail: pricedRatio ? '部分已计价 ' + pricedRatio + '（完整费用未知）' : '部分请求缺单价，完整费用未知',
+    };
+  }
+  return {
+    value: '未计价',
+    title: pricedRatio ? '缺少完整用量或模型单价（已计价 ' + pricedRatio + '）' : '缺少完整用量或模型单价',
+    detail: '',
+  };
 }
 
 export function cumulativeView(value) {
   const c = objectValue(value);
-  if (!c) return {visible:false, counts:'', tokens:'', cost:''};
-  const limit = v => v === null ? '未设置' : tokenText(v);
-  const purposes = {main:'主模型',context_summary:'摘要',auto_approval:'自动审批',member:'团队成员',
-    subagent:'子代理',kb_organization:'资料库整理'};
+  if (!c) {
+    return {visible:false, requests:'—', tokensValue:'—', duration:null, costValue:'—', costTitle:'', counts:'', tokens:'', cost:''};
+  }
+  const hasLimit = v => Number.isSafeInteger(v) && v >= 0;
+  const requests = hasLimit(c.max_requests)
+    ? tokenText(c.requests) + ' / ' + tokenText(c.max_requests)
+    : tokenText(c.requests);
+  const tokensValue = hasLimit(c.max_tokens)
+    ? tokenText(c.charged_tokens) + ' / ' + tokenText(c.max_tokens)
+    : tokenText(c.charged_tokens);
+  const duration = formatDuration(c.observed_wall_ms);
+
+  const purposes = {main:'主模型', context_summary:'摘要', auto_approval:'自动审批', member:'团队成员', subagent:'子代理'};
+  const countDetails = [];
   const registered = objectValue(c.by_purpose);
-  const breakdown = registered && Object.entries(purposes)
-    .filter(([key]) => Number.isSafeInteger(registered[key]) && registered[key] > 0)
-    .map(([key, label]) => label + ' ' + tokenText(registered[key])).join('、');
-  const counts = ['累计请求 ' + tokenText(c.requests) + ' / ' + limit(c.max_requests),
-    '未结算 ' + tokenText(c.pending_requests)];
   if (registered) {
-    if (breakdown) counts.push('按请求 ID 登记 · ' + breakdown);
-    counts.push('失败 ' + tokenText(c.failed_requests) + '，未发出 ' + tokenText(c.not_sent_requests));
+    const active = Object.entries(purposes)
+      .filter(([key]) => Number.isSafeInteger(registered[key]) && registered[key] > 0);
+    const onlyMainSame = active.length === 1 && active[0][0] === 'main' && registered.main === c.requests;
+    if (active.length && !onlyMainSame) {
+      countDetails.push(active.map(([key, label]) => label + ' ' + tokenText(registered[key])).join(' · '));
+    }
   }
-  if (integer(c.observed_wall_ms) !== null) {
-    counts.push('首个运行或请求登记至末次结束或结算 ' + tokenText(c.observed_wall_ms) + ' ms（含空闲）');
+  if (integer(c.pending_requests) > 0) countDetails.push('未结算 ' + tokenText(c.pending_requests));
+  if (integer(c.failed_requests) > 0) countDetails.push('失败 ' + tokenText(c.failed_requests));
+  if (integer(c.not_sent_requests) > 0) countDetails.push('未发出 ' + tokenText(c.not_sent_requests));
+  if (integer(c.recorded_retry_requests) > 0) countDetails.push('重试 ' + tokenText(c.recorded_retry_requests));
+  if (integer(c.legacy_requests) > 0) countDetails.push('预算前结转 ' + tokenText(c.legacy_requests));
+
+  const tokenDetails = [];
+  const est = integer(c.estimated_tokens);
+  const unk = integer(c.unknown_usage_requests);
+  const legTok = integer(c.legacy_reported_tokens);
+  const legUnk = integer(c.legacy_unknown_usage_requests);
+  if (est > 0) {
+    tokenDetails.push('已报告 ' + tokenText(c.reported_tokens));
+    tokenDetails.push('预留估算 ' + tokenText(est));
   }
-  if (c.recorded_retry_requests != null) {
-    counts.push('已登记主模型/自动审批重试 ' + tokenText(c.recorded_retry_requests) + '（已计入请求）。其他用途和旧记录缺少可区分的重试序号。供应方内部传输重试未记录，任务重派见成员运行');
+  if (unk > 0) tokenDetails.push('缺用量 ' + tokenText(unk) + ' 次');
+  if (legTok > 0 || legUnk > 0) {
+    const parts = [];
+    if (legTok > 0) parts.push('已报告 ' + tokenText(legTok));
+    if (legUnk > 0) parts.push('缺用量 ' + tokenText(legUnk) + ' 次');
+    tokenDetails.push('预算前：' + parts.join('，'));
   }
-  const tokens = ['已报告词元 ' + tokenText(c.reported_tokens), '预留/估算 ' + tokenText(c.estimated_tokens),
-    '预算计量 ' + tokenText(c.charged_tokens) + ' / ' + limit(c.max_tokens),
-    '用量未知的请求 ' + tokenText(c.unknown_usage_requests)];
-  if (c.legacy_requests != null) {
-    counts.push('启用预算前结转 ' + tokenText(c.legacy_requests) + ' 个请求');
-    if (c.legacy_reported_tokens != null) tokens.push('预算前记录已报告 ' + tokenText(c.legacy_reported_tokens)
-      + ' 词元，用量未知 ' + tokenText(c.legacy_unknown_usage_requests) + ' 个请求');
-  }
+
+  const costInfo = cumulativeCost(c);
   return {
     visible:true,
-    counts:counts.join('；'),
-    tokens:tokens.join('；'),
-    cost:cumulativeCost(c),
+    requests,
+    tokensValue,
+    duration,
+    costValue:costInfo.value,
+    costTitle:costInfo.title,
+    counts:countDetails.join(' · '),
+    tokens:tokenDetails.join(' · '),
+    cost:costInfo.detail,
   };
 }

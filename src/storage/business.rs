@@ -1,9 +1,6 @@
 //! Storage business responsibilities.
 use super::*;
-use crate::{
-    document_uploads::{self, DocumentUploadSource, InputDocument, LoadedDocument},
-    images::{InputImageSource, LoadedImage},
-};
+use crate::images::{InputImageSource, LoadedImage};
 
 #[derive(Default)]
 pub(crate) struct InputConsumption {
@@ -80,7 +77,7 @@ impl Storage {
         content: &str,
         sources: &[InputImageSource],
     ) -> std::result::Result<Option<InputRecord>, RpcError> {
-        self.existing_attachment_input(session, operation, content, sources, &[])
+        self.existing_attachment_input(session, operation, content, sources)
     }
 
     pub(crate) fn existing_attachment_input(
@@ -89,7 +86,6 @@ impl Storage {
         operation: Uuid,
         content: &str,
         sources: &[InputImageSource],
-        documents: &[DocumentUploadSource],
     ) -> std::result::Result<Option<InputRecord>, RpcError> {
         self.get_session(session)?;
         if operation.is_nil() || content.trim().is_empty() || content.len() > MAX_INPUT_BYTES {
@@ -101,12 +97,7 @@ impl Storage {
         let old = self.db.query_row(
             "SELECT id,session_id,operation_id,content,created_at,consumed_by,origin,images_json FROM inputs WHERE operation_id=?1",
             [operation.to_string()], input_row).optional().map_err(storage_error)?;
-        if let Some(mut old) = old {
-            if old.session_id == session {
-                old.documents = input_documents::document_rows(&self.db, session, Some(old.id))?
-                    .remove(&old.id)
-                    .unwrap_or_default();
-            }
+        if let Some(old) = old {
             if old.session_id == session
                 && old.content == content
                 && old.origin == InputOrigin::User
@@ -115,11 +106,6 @@ impl Storage {
                     .iter()
                     .map(|image| &image.source)
                     .eq(sources.iter())
-                && old
-                    .documents
-                    .iter()
-                    .map(|document| document.upload_id)
-                    .eq(documents.iter().map(|source| source.upload_id))
             {
                 return Ok(Some(old));
             }
@@ -128,7 +114,6 @@ impl Storage {
                 "input operation_id has different parameters",
             ));
         }
-        document_uploads::validate_sources(documents).map_err(RpcError::invalid_params)?;
         self.require_active(session)?;
         self.check_new_operation(operation)?;
         Ok(None)
@@ -159,8 +144,7 @@ impl Storage {
                 RpcError::new(CONFLICT, "input image asset does not match its metadata")
             })?;
         }
-        let prepared =
-            self.prepare_attachment_input(session, operation, content, images, Vec::new())?;
+        let prepared = self.prepare_attachment_input(session, operation, content, images)?;
         self.insert_prepared_attachment_input(prepared)
     }
 
@@ -194,7 +178,7 @@ impl Storage {
         content: &str,
         loaded: &[LoadedImage],
     ) -> std::result::Result<PreparedAttachmentInput, RpcError> {
-        self.prepare_loaded_attachment_input(session, operation, content, loaded, &[])
+        self.prepare_loaded_attachment_input(session, operation, content, loaded)
     }
 
     pub(crate) fn prepare_loaded_attachment_input(
@@ -203,16 +187,10 @@ impl Storage {
         operation: Uuid,
         content: &str,
         images: &[LoadedImage],
-        documents: &[LoadedDocument],
     ) -> std::result::Result<PreparedAttachmentInput, RpcError> {
         let images = images.iter().map(LoadedImage::metadata).collect::<Vec<_>>();
         crate::images::validate_inputs(&images).map_err(RpcError::invalid_params)?;
-        let documents = documents
-            .iter()
-            .map(LoadedDocument::metadata)
-            .collect::<Vec<_>>();
-        document_uploads::validate_documents(&documents).map_err(RpcError::invalid_params)?;
-        self.prepare_attachment_input(session, operation, content, images, documents)
+        self.prepare_attachment_input(session, operation, content, images)
     }
 
     fn prepare_attachment_input(
@@ -221,7 +199,6 @@ impl Storage {
         operation: Uuid,
         content: &str,
         images: Vec<crate::images::InputImage>,
-        documents: Vec<InputDocument>,
     ) -> std::result::Result<PreparedAttachmentInput, RpcError> {
         let encoded = serde_json::to_string(&images).map_err(storage_error)?;
         if encoded.len() > 32768 {
@@ -238,7 +215,6 @@ impl Storage {
             created_at: now_timestamp(),
             consumed_by: None,
             images,
-            documents,
         };
         Ok(PreparedAttachmentInput { record, encoded })
     }
@@ -260,7 +236,6 @@ impl Storage {
                     VALUES (?1,'input_image',?2,?3,?4,?5,?6)",params![record.session_id.to_string(),record.id.to_string(),ordinal,
                     image.asset.sha256,image.asset.bytes,image.media_type]).map_err(storage_error)?;
             }
-            input_documents::insert(&tx, &record).map_err(storage_error)?;
             tx.commit().map_err(storage_error)?;
             Ok(record)
         })();
@@ -273,7 +248,7 @@ impl Storage {
         prepared: PreparedAttachmentInput,
         loaded: &[LoadedImage],
     ) -> std::result::Result<InputRecord, RpcError> {
-        self.persist_loaded_attachment_input(prepared, loaded, &[])
+        self.persist_loaded_attachment_input(prepared, loaded)
             .map_err(AttachmentPersistError::into_rpc)
     }
 
@@ -283,16 +258,11 @@ impl Storage {
         &mut self,
         prepared: PreparedAttachmentInput,
         images: &[LoadedImage],
-        documents: &[LoadedDocument],
     ) -> std::result::Result<InputRecord, AttachmentPersistError> {
         let operation = prepared.record.operation_id;
         let input_id = prepared.record.id;
         let mut created = Vec::new();
-        for bytes in images
-            .iter()
-            .map(|item| &item.bytes)
-            .chain(documents.iter().map(|item| &item.bytes))
-        {
+        for bytes in images.iter().map(|item| &item.bytes) {
             match self.put_asset_marked(bytes) {
                 Ok((asset, Some(identity))) => created.push((asset, identity)),
                 Ok((_, None)) => {}
@@ -344,27 +314,12 @@ impl Storage {
              FROM inputs WHERE session_id=?1 {filter} ORDER BY rowid"
         );
         let mut stmt = self.db.prepare_cached(&query).map_err(storage_error)?;
-        let mut inputs = stmt
+        let inputs = stmt
             .query_map([session.to_string()], input_row)
             .map_err(storage_error)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(storage_error)?;
-        if version >= 25 {
-            let mut documents = if pending_only {
-                input_documents::pending_document_rows(&self.db, session)?
-            } else {
-                input_documents::document_rows(&self.db, session, None)?
-            };
-            for input in &mut inputs {
-                input.documents = documents.remove(&input.id).unwrap_or_default();
-                if !input.documents.is_empty() && input.origin != InputOrigin::User {
-                    return Err(storage_error("documents outside direct user input"));
-                }
-            }
-            if !documents.is_empty() {
-                return Err(storage_error("input document references a missing input"));
-            }
-        }
+        let _ = (version, pending_only);
         Ok(inputs)
     }
 
@@ -462,9 +417,6 @@ impl Storage {
                 "snapshot does not contain every consumed input",
             ));
         }
-        for &id in ids {
-            self.verify_input_document_consumption(session, id, Some(&snapshot))?;
-        }
         let result = (|| -> std::result::Result<(), RpcError> {
             let tx = self.db.transaction().map_err(storage_error)?;
             for id in ids {
@@ -503,8 +455,6 @@ impl Storage {
         self.get_session(session)?;
         let mut expected = facts.expected;
         let mut pending = Vec::new();
-        let mut documents = input_documents::document_rows(&self.db, session, None)?;
-        let mut document_consumers = Vec::with_capacity(documents.len());
         {
             let mut query = self
                 .db
@@ -515,9 +465,6 @@ impl Storage {
                 let input = uuid_column(row, 0).map_err(storage_error)?;
                 let consumed = row.get::<_, Option<String>>(1).map_err(storage_error)?;
                 let snapshot = expected.remove(&input);
-                if documents.remove(&input).is_some() {
-                    document_consumers.push((input, snapshot));
-                }
                 match (consumed.as_deref(), snapshot) {
                     (None, None) => {}
                     (None, Some(snapshot)) => pending.push((input, snapshot)),
@@ -536,21 +483,6 @@ impl Storage {
                 CONFLICT,
                 "committed snapshot references a missing or foreign input",
             ));
-        }
-        if !documents.is_empty() {
-            return Err(storage_error("input document references a missing input"));
-        }
-        for (input, snapshot) in document_consumers {
-            let consumer = snapshot
-                .map(|id| {
-                    self.committed_event_in(session, id)
-                        .map_err(storage_error)?
-                        .ok_or_else(|| {
-                            RpcError::new(CONFLICT, "document consumer snapshot is unavailable")
-                        })
-                })
-                .transpose()?;
-            self.verify_input_document_consumption(session, input, consumer.as_ref())?;
         }
         if pending.is_empty() {
             return Ok(());
@@ -988,20 +920,6 @@ impl Storage {
             .query_map([session.to_string()], approval_row)
             .map_err(storage_error)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(storage_error)
-    }
-
-    pub(crate) fn has_pending_approval(
-        &self,
-        session: Uuid,
-    ) -> std::result::Result<bool, RpcError> {
-        self.get_session(session)?;
-        self.db
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM approvals WHERE session_id=?1 AND status='pending')",
-            )
-            .map_err(storage_error)?
-            .query_row([session.to_string()], |row| row.get(0))
             .map_err(storage_error)
     }
 

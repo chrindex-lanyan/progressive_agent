@@ -1,5 +1,4 @@
 use super::*;
-use crate::kb::{KbLimits, KbScope};
 use crate::storage::legacy_schema;
 
 fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, Storage, Uuid) {
@@ -12,8 +11,6 @@ fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, Storage, Uuid) {
         .create_session(Uuid::new_v4(), "preserved")
         .unwrap()
         .id;
-    storage.kb_ensure_scope(KbScope::Workspace).unwrap();
-    storage.kb_ensure_scope(KbScope::Global).unwrap();
     (root, data, workspace, storage, session)
 }
 fn args(storage: &Storage) -> WorkspaceActionArgs {
@@ -64,16 +61,6 @@ fn workspace_lifecycle_retains_history_assets_kb_and_requires_explicit_resume() 
     storage
         .enqueue_input(session, Uuid::new_v4(), "retained queued input")
         .unwrap();
-    let category = storage
-        .kb_create_category(
-            KbScope::Workspace,
-            None,
-            "Original",
-            "operator",
-            &KbLimits::default(),
-            None,
-        )
-        .unwrap();
     fs::write(workspace.join("keep.txt"), b"project file").unwrap();
     let journal = fs::read(storage.journal_path(session)).unwrap();
     let archived = set(&mut storage, true);
@@ -96,52 +83,13 @@ fn workspace_lifecycle_retains_history_assets_kb_and_requires_explicit_resume() 
             .is_err()
     );
     assert!(storage.create_run(session, Uuid::new_v4()).is_err());
-    assert!(
-        storage
-            .kb_create_category(
-                KbScope::Workspace,
-                None,
-                "Denied",
-                "operator",
-                &KbLimits::default(),
-                None
-            )
-            .is_err()
-    );
-    assert!(
-        storage
-            .kb_restore_scope(KbScope::Workspace, "operator", None)
-            .is_err()
-    );
-    assert!(
-        storage
-            .kb_summary(KbScope::Workspace, &KbLimits::default())
-            .unwrap()
-            .archived
-    );
-    assert_eq!(
-        storage.kb_list_categories(KbScope::Workspace).unwrap()[0]
-            .id
-            .to_string(),
-        category["category"]["id"].as_str().unwrap()
-    );
     assert_eq!(
         storage.session_metadata(session).unwrap().lifecycle,
         SessionLifecycle::Active
     );
     let controls = storage.controls(session).unwrap();
     assert!(controls.user_stopped && controls.budget_exhausted && controls.needs_review);
-    let bundle = crate::bundle::build_export(
-        &storage,
-        session,
-        Default::default(),
-        &tokio_util::sync::CancellationToken::new(),
-    )
-    .unwrap();
-    assert_eq!(
-        crate::bundle::verify_bundle(&bundle.bytes).unwrap()["verified"],
-        true
-    );
+    assert!(!storage.verified_journal(session).unwrap().is_empty());
     drop(storage);
     let mut storage = Storage::open(&data, &workspace).unwrap();
     assert_eq!(storage.workspace_id, id);
@@ -155,12 +103,6 @@ fn workspace_lifecycle_retains_history_assets_kb_and_requires_explicit_resume() 
     assert_eq!(
         fs::read(workspace.join("keep.txt")).unwrap(),
         b"project file"
-    );
-    assert!(
-        !storage
-            .kb_summary(KbScope::Workspace, &KbLimits::default())
-            .unwrap()
-            .archived
     );
 }
 
@@ -244,35 +186,6 @@ fn workspace_lifecycle_refuses_durable_main_member_and_job_activity() {
         assert_eq!(storage.workspace_info().unwrap()["lifecycle"], "active");
         assert!(!storage.controls(session).unwrap().user_stopped);
     }
-}
-
-#[test]
-fn workspace_lifecycle_requires_explicit_pending_merge_resolution() {
-    let (_root, _data, _workspace, mut storage, session) = fixture();
-    let source = storage.kb_scope_id(KbScope::Workspace).unwrap();
-    let target = storage.kb_scope_id(KbScope::Global).unwrap();
-    let id = Uuid::new_v4();
-    // A planned durable record is sufficient to block archival; no worker or
-    // fabricated execution is needed to exercise this pending-plan boundary.
-    storage.db.execute("INSERT INTO kb_merge_jobs(id,source_scope_id,target_scope_id,status,plan_digest,source_digest,target_digest,selection_json,summary_json,created_by,created_at,updated_at) VALUES(?1,?2,?3,'planned',?4,?4,?4,'{}','{}','operator','now','now')",params![id.to_string(),source.to_string(),target.to_string(),"0".repeat(64)]).unwrap();
-    let action = args(&storage);
-    assert_eq!(
-        storage
-            .change_workspace(action, true, "operator")
-            .err()
-            .unwrap()
-            .code,
-        crate::wire::BUSY
-    );
-    assert!(!storage.controls(session).unwrap().user_stopped);
-    storage
-        .db
-        .execute(
-            "UPDATE kb_merge_jobs SET status='cancelled' WHERE id=?1",
-            [id.to_string()],
-        )
-        .unwrap();
-    set(&mut storage, true);
 }
 
 #[test]
@@ -398,31 +311,6 @@ fn workspace_lifecycle_postcommit_publication_failure_stays_closed_until_restart
 }
 
 #[test]
-fn workspace_lifecycle_restore_preserves_an_independently_archived_kb_scope() {
-    let (_root, _data, _workspace, mut storage, _) = fixture();
-    storage
-        .kb_archive_scope(KbScope::Workspace, "operator", None)
-        .unwrap();
-    set(&mut storage, true);
-    set(&mut storage, false);
-    assert!(
-        storage
-            .kb_summary(KbScope::Workspace, &KbLimits::default())
-            .unwrap()
-            .archived
-    );
-    storage
-        .kb_restore_scope(KbScope::Workspace, "operator", None)
-        .unwrap();
-    assert!(
-        !storage
-            .kb_summary(KbScope::Workspace, &KbLimits::default())
-            .unwrap()
-            .archived
-    );
-}
-
-#[test]
 fn workspace_lifecycle_schema20_maintenance_and_migration_preserve_identity() {
     let (_root, data, workspace, storage, session) = fixture();
     let identity = storage.workspace_id;
@@ -430,8 +318,7 @@ fn workspace_lifecycle_schema20_maintenance_and_migration_preserve_identity() {
     drop(storage);
     let inventory = super::super::workspace_relocation::run(&data, None, None).unwrap();
     assert_eq!(inventory["database_schema_version"], 20);
-    let plan = super::super::retention::run(&data, None).unwrap();
-    assert_eq!(plan["database_schema_version"], 20);
+    let _gc = super::super::asset_gc::run(&data, false).unwrap();
     // Exercise an actual old-schema relocation, not only its inventory path.
     let relocated = workspace.with_file_name("relocated-schema20");
     std::fs::rename(&workspace, &relocated).unwrap();
@@ -449,7 +336,7 @@ fn workspace_lifecycle_schema20_maintenance_and_migration_preserve_identity() {
 }
 
 #[test]
-fn workspace_lifecycle_restored_team_queue_requires_explicit_resume_at_selection_and_commit() {
+fn workspace_lifecycle_restored_team_delivery_requires_explicit_resume_at_selection_and_commit() {
     let (_root, data, workspace, mut storage, session) = fixture();
     let selection = ModelSelection {
         provider_id: "fixture".into(),
@@ -458,45 +345,39 @@ fn workspace_lifecycle_restored_team_queue_requires_explicit_resume_at_selection
     let member = storage
         .create_member(session, "worker", Some(&selection), "")
         .unwrap();
-    let task: crate::team::TaskSave =
-        serde_json::from_value(json!({"subject":"retained queued work","assignment_mode":"auto"}))
-            .unwrap();
-    storage.save_task(session, &task, None).unwrap();
-    let candidate = storage
-        .auto_dispatch_candidate(session, None)
-        .unwrap()
+    let queued = storage
+        .send_message(session, None, Some(member.id), "retained queued work")
         .unwrap();
+    let empty = std::collections::BTreeSet::new();
+    assert!(
+        storage
+            .pending_member_delivery(session, &empty)
+            .unwrap()
+            .is_some()
+    );
     set(&mut storage, true);
-    assert!(storage.auto_dispatch_candidate(session, None).is_err());
+    assert!(storage.pending_member_delivery(session, &empty).is_err());
     set(&mut storage, false);
     assert!(
         storage
-            .auto_dispatch_candidate(session, None)
+            .pending_member_delivery(session, &empty)
             .unwrap()
             .is_none()
     );
+    let limits =
+        serde_json::to_value(crate::runtime::RuntimeSettings::default().unattended_limits())
+            .unwrap();
     let run_id = Uuid::new_v4();
-    let dispatch_id = Uuid::new_v4();
-    let dispatch = |storage: &mut Storage| {
-        storage.dispatch_auto_task(
-            session,
-            run_id,
-            dispatch_id,
-            "fixture",
-            candidate.task.id,
-            member.id,
-            candidate.task.revision,
-            &candidate.selection,
-            &candidate.input,
-        )
-    };
-    // A candidate prepared before archive cannot pass the commit-time check.
-    assert!(dispatch(&mut storage).unwrap().is_none());
+    assert!(
+        storage
+            .start_member_message_run(session, run_id, member.id, &selection, &limits, queued.id)
+            .is_err()
+    );
     drop(storage);
     let mut storage = Storage::open(&data, &workspace).unwrap();
     assert!(
         storage
-            .auto_dispatch_candidate(session, None)
+            .pending_member_delivery(session, &empty)
             .unwrap()
             .is_none()
     );
@@ -505,11 +386,15 @@ fn workspace_lifecycle_restored_team_queue_requires_explicit_resume_at_selection
         .unwrap();
     assert!(
         storage
-            .auto_dispatch_candidate(session, None)
+            .pending_member_delivery(session, &empty)
             .unwrap()
             .is_some()
     );
-    assert!(dispatch(&mut storage).unwrap().is_some());
+    assert!(
+        storage
+            .start_member_message_run(session, run_id, member.id, &selection, &limits, queued.id)
+            .is_ok()
+    );
 }
 
 #[test]

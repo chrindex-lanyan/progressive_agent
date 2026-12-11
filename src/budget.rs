@@ -246,12 +246,7 @@ impl Ledger {
                     || admission.run_id.is_nil()
                     || !matches!(
                         admission.purpose.as_str(),
-                        "main"
-                            | "context_summary"
-                            | "auto_approval"
-                            | "member"
-                            | "subagent"
-                            | "kb_organization"
+                        "main" | "context_summary" | "member"
                     )
                     || admission.request_bytes == 0
                     || admission.output_tokens == 0
@@ -393,8 +388,7 @@ impl Ledger {
             .filter_map(|event| retry_identity(&event.payload))
             .filter(|(id, run)| {
                 self.requests.get(id).is_some_and(|(admission, _)| {
-                    admission.run_id == *run
-                        && matches!(admission.purpose.as_str(), "main" | "auto_approval")
+                    admission.run_id == *run && admission.purpose == "main"
                 })
             })
             .map(|(id, _)| id)

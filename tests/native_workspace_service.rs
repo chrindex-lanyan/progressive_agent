@@ -11,7 +11,6 @@ use futures_util::{SinkExt, StreamExt};
 use progressive_agent::{
     config::Config,
     journal::{AppendOutcome, EventDraft},
-    progress::Document,
     provider_settings::{ProviderSettings, SETTINGS_FILE},
     storage::{Storage, StorageSettings},
     wire,
@@ -119,7 +118,6 @@ max_output_tokens = 4096
             data: self.state.clone(),
             default_workspace: None,
             team_enabled_by_default: false,
-            startup_reminders: Default::default(),
             provider_data: None,
             provider_credential_paths: vec![self.config.with_extension("key")],
             roots: vec![self.allowed.clone()],
@@ -249,8 +247,7 @@ async fn shared_workers_use_the_supervisors_initial_credential_reservations() {
     let owner = ProviderSettings::new(&shared, base.clone());
     let original_root = f.base.join("original-root");
     let registered_root = f.base.join("registered-root");
-    let ordinary_root = f.base.join("ordinary-root");
-    for root in [&original_root, &registered_root, &ordinary_root] {
+    for root in [&original_root, &registered_root] {
         fs::create_dir(root).unwrap();
     }
     let reserved = original_root.join("startup-reference");
@@ -360,29 +357,6 @@ async fn shared_workers_use_the_supervisors_initial_credential_reservations() {
         .clone();
     let current = client
         .success(Some(&b), "provider.settings.get", json!({}))
-        .await;
-    // B did not load the reference in its live catalog. Both names must
-    // still be excluded by the actual attached-root admission path.
-    let consumer = create_session(&mut client, &b, Uuid::new_v4()).await;
-    for root in [&original_root, &registered_root] {
-        let denied = client
-            .call(
-                Some(&b),
-                "grant.grant",
-                json!({"target":"workspace_root","scopes":["read"],
-                    "consumer_session_id":consumer,"root_path":root}),
-            )
-            .await;
-        assert_eq!(denied["error"]["data"]["code"], "root_overlap");
-        assert!(!denied.to_string().contains(root.to_str().unwrap()));
-    }
-    client
-        .success(
-            Some(&b),
-            "grant.grant",
-            json!({"target":"workspace_root","scopes":["read"],
-                "consumer_session_id":consumer,"root_path":ordinary_root}),
-        )
         .await;
     // B can reuse the original reference because the parent still reserves both names.
     let mut catalog = current["catalog"].clone();
@@ -500,8 +474,6 @@ async fn global_team_default_initializes_only_new_sessions_in_every_workspace() 
     let mut expected = cli.success(None, "workbench.settings.get", json!({})).await;
     assert_eq!(expected["revision"], 0);
     assert_eq!(expected["team_enabled_by_default"], false);
-    assert_eq!(expected["ai_approval"], false);
-    assert_eq!(expected["reminders_source"], "runtime");
     let a = cli
         .success(None, "workbench.add", json!({"directory":f.a}))
         .await["workspace"]["id"]
@@ -539,7 +511,7 @@ async fn global_team_default_initializes_only_new_sessions_in_every_workspace() 
         .call(
             Some(&a),
             "workbench.settings.save",
-            json!({"expected_revision":1,"ai_approval":true}),
+            json!({"expected_revision":1,"team_enabled_by_default":false}),
         )
         .await;
     assert!(scoped.get("error").is_some(), "{scoped}");
@@ -579,27 +551,14 @@ async fn global_team_default_initializes_only_new_sessions_in_every_workspace() 
     let c_new = create_session(&mut cli, &c, Uuid::new_v4()).await;
     assert!(team_mode(&mut cli, &c, &c_new).await);
 
-    // Updating one Workbench preference must leave the others untouched.
     expected["revision"] = json!(2);
-    expected["ai_approval"] = json!(true);
-    assert_eq!(
-        second
-            .success(
-                None,
-                "workbench.settings.save",
-                json!({"expected_revision":1,"ai_approval":true}),
-            )
-            .await,
-        expected,
-    );
-    expected["revision"] = json!(3);
     expected["team_enabled_by_default"] = json!(false);
     assert_eq!(
         second
             .success(
                 None,
                 "workbench.settings.save",
-                json!({"expected_revision":2,"team_enabled_by_default":false}),
+                json!({"expected_revision":1,"team_enabled_by_default":false}),
             )
             .await,
         expected,
@@ -632,406 +591,6 @@ async fn global_team_default_initializes_only_new_sessions_in_every_workspace() 
     assert!(team_mode(&mut cli, &a, &a_new).await);
     drop(cli);
     native.close().await;
-}
-
-#[derive(Default)]
-struct ReminderModel {
-    requests: Mutex<Vec<(String, usize)>>,
-}
-
-async fn reminder_chat(
-    State(model): State<Arc<ReminderModel>>,
-    Json(body): Json<Value>,
-) -> ([(header::HeaderName, &'static str); 1], String) {
-    let messages = body["messages"].as_array().unwrap();
-    let (start, scenario) = messages
-        .iter()
-        .enumerate()
-        .rev()
-        .find_map(|(index, message)| {
-            if message["role"] != "user" {
-                return None;
-            }
-            message["content"]
-                .as_str()?
-                .lines()
-                .last()?
-                .strip_prefix("Fixture: ")
-                .map(|scenario| (index, scenario))
-        })
-        .unwrap();
-    let current = &messages[start..];
-    let notices = current
-        .iter()
-        .filter(|message| {
-            message["content"]
-                .as_str()
-                .is_some_and(|s| s.contains("Periodic progress report."))
-        })
-        .count();
-    model
-        .requests
-        .lock()
-        .unwrap()
-        .push((scenario.to_owned(), notices));
-    let tools = body["tools"].as_array().unwrap();
-    for name in ["progress_get", "progress_update", "get_system_time"] {
-        assert!(
-            tools.iter().any(|tool| tool["function"]["name"] == name),
-            "missing {name}"
-        );
-    }
-    let result = |id: &str| -> Option<Value> {
-        let response = current
-            .iter()
-            .find(|m| m["role"] == "tool" && m["tool_call_id"] == id)?;
-        Some(serde_json::from_str(response["content"].as_str().unwrap()).unwrap())
-    };
-    let text = || {
-        chat_reply(
-            json!({"role":"assistant","content":"synthetic loopback done"}),
-            "stop",
-        )
-    };
-    // A reminder can receive a successful text response without a write.
-    if notices == 0 || !scenario.starts_with("act ") {
-        return text();
-    }
-    if let Some(updated) = result("fixture-progress-update") {
-        assert_eq!(updated["status"], "completed", "{updated}");
-        return text();
-    }
-    let (id, name, args) = if let Some(read) = result("fixture-progress-read") {
-        assert_eq!(read["status"], "completed", "{read}");
-        let view = &read["result"];
-        let document = Document {
-            next_actions: vec![format!("Synthetic report for {scenario}")],
-            ..Default::default()
-        };
-        (
-            "fixture-progress-update",
-            "progress_update",
-            json!({
-                "expected_revision":view["revision"], "source_digest":view["source_digest"],
-                "source_cutoff":view["source_cutoff"], "enabled":true, "document":document
-            }),
-        )
-    } else {
-        ("fixture-progress-read", "progress_get", json!({}))
-    };
-    chat_reply(
-        json!({"role":"assistant","tool_calls":[{"index":0,"id":id,"type":"function",
-        "function":{"name":name,"arguments":tool_arguments(name, args)}}]}),
-        "tool_calls",
-    )
-}
-
-async fn run_reminder_fixture(
-    client: &mut Client,
-    scope: &Value,
-    session: &Value,
-    round: usize,
-    scenario: &str,
-) -> Value {
-    client.success(Some(scope), "session.submit", json!({
-        "session_id":session, "operation_id":Uuid::new_v4(), "text":format!("Fixture: {scenario}")
-    })).await;
-    timeout(DEADLINE, async {
-        loop {
-            let state = client
-                .success(Some(scope), "session.state", json!({"session_id":session}))
-                .await;
-            if let Some(run) = state["runs"].as_array().unwrap().get(round - 1)
-                && matches!(
-                    run["status"].as_str(),
-                    Some("completed" | "failed" | "stopped")
-                )
-            {
-                assert_eq!(run["status"], "completed", "{scenario}: {run}");
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("fixture round not finished: {scenario}"));
-    client
-        .success(
-            Some(scope),
-            "session.progress.get",
-            json!({"session_id":session}),
-        )
-        .await
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn host_kb_shares_content_and_keeps_client_grants_separate() {
-    let f = Fixture::new("http://127.0.0.1:9");
-    let service = f.start().await;
-    let mut cli = Client::connect(&service).await;
-    let scope = json!({"scope":"global"});
-    let grant = json!({"target":"global","scopes":["read","write"]});
-    assert!(
-        cli.success(None, "workbench.list", json!({})).await["workspaces"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(
-        cli.call(None, "workbench.kb.category.list", scope.clone())
-            .await["error"]["data"]["code"],
-        "kb_grant_denied"
-    );
-    cli.success(None, "workbench.grant.grant", grant.clone())
-        .await;
-    cli.success(
-        None,
-        "workbench.kb.category.create",
-        json!({"scope":"global","name":"Host category"}),
-    )
-    .await;
-    let a = cli
-        .success(None, "workbench.add", json!({"directory":f.a}))
-        .await["workspace"]["id"]
-        .clone();
-    let b = cli
-        .success(None, "workbench.add", json!({"directory":f.b}))
-        .await["workspace"]["id"]
-        .clone();
-    for id in [&a, &b] {
-        assert_eq!(
-            cli.call(Some(id), "kb.category.list", scope.clone()).await["error"]["data"]["code"],
-            "kb_grant_denied"
-        );
-        cli.success(Some(id), "grant.grant", grant.clone()).await;
-    }
-    cli.success(
-        Some(&a),
-        "kb.category.create",
-        json!({"scope":"global","name":"Published from A"}),
-    )
-    .await;
-    let expected = cli
-        .success(None, "workbench.kb.category.list", scope.clone())
-        .await["categories"]
-        .clone();
-    assert_eq!(expected.as_array().unwrap().len(), 2);
-    for id in [&a, &b] {
-        assert_eq!(
-            cli.success(Some(id), "kb.category.list", scope.clone())
-                .await["categories"],
-            expected
-        );
-        assert_eq!(
-            cli.success(Some(id), "kb.category.list", json!({"scope":"workspace"}))
-                .await["categories"],
-            json!([])
-        );
-    }
-    let category = cli
-        .success(
-            Some(&a),
-            "kb.category.create",
-            json!({"scope":"workspace","name":"Only in A"}),
-        )
-        .await["category"]["id"]
-        .clone();
-    let original = cli.success(Some(&a), "kb.item.create", json!({"scope":"workspace","category_id":category,
-        "title":"Publish this item","body":"Explicitly shared","process":"p","structure":"s","relation_summary":"r","status":"active"})).await;
-    let preview = cli
-        .success(
-            Some(&a),
-            "kb.merge.preview",
-            json!({"source_scope":"workspace"}),
-        )
-        .await;
-    assert_eq!(preview["counts"]["items"], 1);
-    let usage = cli
-        .success(Some(&a), "kb.observe.summary", json!({"scope":"workspace"}))
-        .await;
-    let plan = cli.success(Some(&a), "kb.merge.plan", json!({"source_scope":"workspace","target_scope":"global","expected_source_digest":preview["source_digest"]})).await;
-    let after_plan = cli
-        .success(Some(&a), "kb.observe.summary", json!({"scope":"workspace"}))
-        .await;
-    assert!(
-        after_plan["storage"]["estimated_bytes"].as_u64().unwrap()
-            > usage["storage"]["estimated_bytes"].as_u64().unwrap()
-    );
-
-    let apply =
-        json!({"job_id":plan["job"]["id"],"plan_digest":plan["job"]["plan_digest"],"confirm":true});
-    let result = cli.success(Some(&a), "kb.merge.apply", apply.clone()).await;
-    assert_eq!(result["job"]["status"], "completed");
-    assert_eq!(
-        cli.success(Some(&a), "kb.merge.apply", apply).await["job"]["counts"]["applied"],
-        1
-    );
-    let records = cli.success(Some(&b), "kb.item.list", scope.clone()).await;
-    assert_eq!(records["items"][0]["title"], "Publish this item");
-    assert_ne!(records["items"][0]["id"], original["item"]["id"]);
-    assert_eq!(
-        cli.success(None, "workbench.kb.item.list", scope.clone())
-            .await,
-        records
-    );
-    let expected = cli
-        .success(None, "workbench.kb.category.list", scope.clone())
-        .await["categories"]
-        .clone();
-    let mut other = Client::connect(&service).await;
-    assert_eq!(
-        other
-            .call(None, "workbench.kb.category.list", scope.clone())
-            .await["error"]["data"]["code"],
-        "kb_grant_denied"
-    );
-    assert!(
-        cli.call(
-            None,
-            "workbench.kb.category.list",
-            json!({"scope":"workspace"})
-        )
-        .await
-        .get("error")
-        .is_some()
-    );
-    drop(other);
-    drop(cli);
-    service.close().await;
-    let service = f.start().await;
-    let mut cli = Client::connect(&service).await;
-    assert_eq!(
-        cli.call(None, "workbench.kb.category.list", scope.clone())
-            .await["error"]["data"]["code"],
-        "kb_grant_denied"
-    );
-    cli.success(None, "workbench.grant.grant", grant).await;
-    assert_eq!(
-        cli.success(None, "workbench.kb.category.list", scope).await["categories"],
-        expected
-    );
-    drop(cli);
-    service.close().await;
-}
-
-#[tokio::test]
-async fn global_reminders_reach_existing_and_new_workers_and_preserve_model_authorship() {
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .unwrap();
-    let model = Arc::new(ReminderModel::default());
-    let router = Router::new()
-        .route("/chat/completions", post(reminder_chat))
-        .with_state(model.clone());
-    let f = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
-    let model_service = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let native = f.start().await;
-    let mut cli = Client::connect(&native).await;
-    let baseline = cli.success(None, "workbench.settings.get", json!({})).await;
-    assert_eq!(baseline["reminders_source"], "runtime");
-    assert_eq!(
-        cli.success(None, "workbench.list", json!({})).await["workspaces"],
-        json!([])
-    );
-    let a = cli
-        .success(None, "workbench.add", json!({"directory":f.a}))
-        .await["workspace"]["id"]
-        .clone();
-    let session = create_session(&mut cli, &a, Uuid::new_v4()).await;
-    let harness = cli
-        .success(Some(&a), "harness.settings.get", json!({}))
-        .await;
-    assert_eq!(harness["reminders_managed"], true);
-    assert_eq!(
-        run_reminder_fixture(&mut cli, &a, &session, 1, "baseline").await["revision"],
-        0
-    );
-
-    let mut reminders = baseline["reminders"].clone();
-    reminders["clock_notice_enabled"] = json!(false);
-    reminders["progress_reminder_rounds"] = json!(1);
-    let saved = cli
-        .success(
-            None,
-            "workbench.settings.save",
-            json!({
-                "expected_revision":baseline["revision"], "reminders":reminders
-            }),
-        )
-        .await;
-    assert_eq!(saved["reminders_source"], "global");
-    assert_eq!(saved["reminders"], reminders);
-    let ignored = run_reminder_fixture(&mut cli, &a, &session, 2, "ignore").await;
-    assert_eq!(ignored["revision"], 0);
-    assert!(ignored["summary"].is_null());
-    let report = run_reminder_fixture(&mut cli, &a, &session, 3, "act A").await;
-    assert_eq!(report["revision"], 1);
-    assert_eq!(report["summary"]["generated_by"]["kind"], "model");
-    assert_eq!(
-        report["summary"]["document"]["next_actions"],
-        json!(["Synthetic report for act A"])
-    );
-
-    let b = cli
-        .success(None, "workbench.add", json!({"directory":f.b}))
-        .await["workspace"]["id"]
-        .clone();
-    let fresh_session = create_session(&mut cli, &b, Uuid::new_v4()).await;
-    let fresh = run_reminder_fixture(&mut cli, &b, &fresh_session, 1, "act B").await;
-    assert_eq!(fresh["revision"], 1);
-    assert_eq!(fresh["summary"]["generated_by"]["kind"], "model");
-
-    reminders["progress_reminder_enabled"] = json!(false);
-    let disabled = cli
-        .success(
-            None,
-            "workbench.settings.save",
-            json!({
-                "expected_revision":saved["revision"], "reminders":reminders
-            }),
-        )
-        .await;
-    let after = run_reminder_fixture(&mut cli, &a, &session, 4, "disabled").await;
-    assert_eq!(after["summary"], report["summary"]);
-    // On the two follow-ups carrying the get/update results, the original
-    // reminder stays in history; another copy must not be injected.
-    assert_eq!(
-        model
-            .requests
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(scenario, notices)| (scenario.as_str(), *notices))
-            .collect::<Vec<_>>(),
-        [
-            ("baseline", 0),
-            ("ignore", 1),
-            ("act A", 1),
-            ("act A", 1),
-            ("act A", 1),
-            ("act B", 1),
-            ("act B", 1),
-            ("act B", 1),
-            ("disabled", 0),
-        ]
-    );
-    drop(cli);
-    native.close().await;
-    model_service.abort();
-    let _ = model_service.await;
-
-    let restarted = f.start().await;
-    let mut cli = Client::connect(&restarted).await;
-    assert_eq!(
-        cli.success(None, "workbench.settings.get", json!({})).await,
-        disabled
-    );
-    let workspaces = cli.success(None, "workbench.list", json!({})).await;
-    let rows = workspaces["workspaces"].as_array().unwrap();
-    assert_eq!(rows.len(), 2);
-    assert!(rows.iter().all(|row| row["status"] == "stopped"));
-    drop(cli);
-    restarted.close().await;
 }
 
 // Only inspect children of this fixture. A Tokio worker thread may own the child.
@@ -2469,7 +2028,6 @@ async fn host_global_settings_rpcs_work_with_zero_open_workspaces_and_persist_ac
     assert_eq!(harness_initial["source"], "config");
     assert_eq!(harness_initial["file"], "harness-settings.json");
     assert_eq!(harness_initial["revision"], 0);
-    assert_eq!(harness_initial["reminders_managed"], true);
     assert_eq!(
         harness_initial["read_only"]["data_dir"],
         json!(fixture.state)

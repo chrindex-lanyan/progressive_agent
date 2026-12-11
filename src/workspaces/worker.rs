@@ -5,14 +5,14 @@ use super::{
 use crate::workbench_worker::{WorkerReloadSettings, WorkspaceForward, credential_frame};
 use serde::Deserialize;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     process::Stdio,
     sync::{Arc, Mutex, atomic::AtomicU64},
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::Command,
     sync::{broadcast, mpsc, oneshot},
 };
@@ -24,7 +24,6 @@ const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
 const RELOAD_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(super) struct Worker {
-    pub(super) pid: u32,
     pub instance_id: Uuid,
     pub bridge: Arc<Bridge>,
     pub reaped: CancellationToken,
@@ -143,7 +142,7 @@ impl Worker {
             .arg(&registry.data)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .process_group(0);
         if let Some(id) = record.core_id {
@@ -154,8 +153,33 @@ impl Worker {
         }
         let mut child = command.spawn().map_err(|_| invalid_ready())?;
         let mut writer = child.stdin.take().ok_or_else(invalid_ready)?;
-        let pid = child.id().ok_or_else(invalid_ready)?;
+        let _pid = child.id().ok_or_else(invalid_ready)?;
         let mut reader = BufReader::new(child.stdout.take().ok_or_else(invalid_ready)?);
+        let stderr_tail = child.stderr.take().map(|mut stderr| {
+            let (tx, rx) = oneshot::channel::<String>();
+            tokio::spawn(async move {
+                let mut captured: VecDeque<u8> = VecDeque::with_capacity(1024);
+                let mut chunk = [0u8; 256];
+                while let Ok(n) = stderr.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    for &byte in &chunk[..n] {
+                        if captured.len() == 1024 {
+                            captured.pop_front();
+                        }
+                        captured.push_back(byte);
+                    }
+                }
+                let bytes: Vec<u8> = captured.into_iter().collect();
+                let text = String::from_utf8_lossy(&bytes)
+                    .chars()
+                    .map(|ch| if ch.is_control() { ' ' } else { ch })
+                    .collect::<String>();
+                let _ = tx.send(text.trim().to_owned());
+            });
+            rx
+        });
         let (output, mut frames) = mpsc::channel::<OutputFrame>(QUEUE_LIMIT);
         let stop = host.stop.child_token();
         let reaped = CancellationToken::new();
@@ -253,12 +277,21 @@ impl Worker {
                 bridge.disconnect();
                 // Prevent a retry from opening the same Datadir before this child releases it.
                 reaped.cancelled().await;
+                if let Some(rx) = stderr_tail
+                    && let Ok(Ok(detail)) =
+                        tokio::time::timeout(Duration::from_millis(200), rx).await
+                    && !detail.is_empty()
+                {
+                    eprintln!(
+                        "progressive-agent: workbench worker {} failed to start: {}",
+                        record.id, detail
+                    );
+                }
                 return Err(error);
             }
         };
         let _ = startup_guard.disarm();
         let worker = Arc::new(Self {
-            pid,
             instance_id: Uuid::new_v4(),
             bridge,
             reaped,
@@ -420,16 +453,6 @@ impl Worker {
             return Err(offline());
         }
         Ok(result)
-    }
-    pub(super) async fn asset_download(
-        &self,
-        client: &WorkerClient,
-        session: Uuid,
-        prior: Option<&Value>,
-        action: Value,
-    ) -> Result<Value, RpcError> {
-        self.registry.verify(&self.registry.get(self.route_id)?)?;
-        self.bridge.request_with_timeout("workbench.worker.asset_download",json!({"client_ref":client.reference,"session_id":session,"prior":prior,"action":action}),super::REQUEST_TIMEOUT).await
     }
     pub async fn reload_settings(&self, provider: bool, harness: bool) -> Result<(), RpcError> {
         if self.bridge.stop.is_cancelled() {

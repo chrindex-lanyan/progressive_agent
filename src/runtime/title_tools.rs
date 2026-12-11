@@ -108,7 +108,7 @@ pub(super) async fn visible_for_prefix(
     session: Uuid,
     step: &Step,
 ) -> Result<bool, RpcError> {
-    if step.approval_only || !step.model.capabilities.tools {
+    if !step.model.capabilities.tools {
         return Ok(false);
     }
     let config = step.model.config.clone();
@@ -154,8 +154,7 @@ pub(super) async fn call(
     snapshot: Option<Uuid>,
     args: Value,
 ) -> Result<(), RpcError> {
-    let Some(snapshot) = snapshot.filter(|_| !step.approval_only && step.model.capabilities.tools)
-    else {
+    let Some(snapshot) = snapshot.filter(|_| step.model.capabilities.tools) else {
         return runtime
             .policy_rejection(session, slot, "title_tool_not_in_snapshot")
             .await;

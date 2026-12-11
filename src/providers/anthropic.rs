@@ -76,14 +76,24 @@ const REQUEST_KEYS: [&str; 8] = [
 /// Pure, credential-free projection of normalized OpenAI-shaped internal
 /// history into an Anthropic Messages request body. The same frozen input
 /// always produces the same body; no environment or transport value is read.
+#[cfg(test)]
 pub(super) fn build_request(
     config: &ProviderConfig,
     messages: &[Value],
     tools: &[Value],
 ) -> Result<Value, ProviderError> {
+    build_request_with_fallback(config, messages, tools, false)
+}
+
+pub(super) fn build_request_with_fallback(
+    config: &ProviderConfig,
+    messages: &[Value],
+    tools: &[Value],
+    allow_canonical_fallback: bool,
+) -> Result<Value, ProviderError> {
     config.validate()?;
     let tools = messages_tools(tools)?;
-    let (system, messages) = project_messages(messages, config, &tools)?;
+    let (system, messages) = project_messages(messages, config, &tools, allow_canonical_fallback)?;
     let body = request_body(config, &system, messages, &tools);
     if continuation::enabled(config) {
         validate_body(config, &body)?;
@@ -160,6 +170,7 @@ fn project_messages(
     messages: &[Value],
     config: &ProviderConfig,
     tools: &[Value],
+    allow_canonical_fallback: bool,
 ) -> Result<(String, Vec<Value>), ProviderError> {
     let Some((first, rest)) = messages.split_first() else {
         return Err(fail("configuration", "empty_messages"));
@@ -242,48 +253,66 @@ fn project_messages(
             }
             "assistant" => {
                 if message.contains_key(continuation::FIELD) {
+                    let mut prefix: Vec<Value> = Vec::with_capacity(turns.len() + 1);
                     if turns.first().is_some_and(|(role, _)| *role != "user") {
-                        turns.insert(
-                            0,
-                            (
-                                "user",
-                                vec![json!({"type":"text","text":LEADING_USER_PLACEHOLDER})],
-                            ),
-                        );
+                        prefix.push(json!({
+                            "role": "user",
+                            "content": [{"type":"text","text":LEADING_USER_PLACEHOLDER}],
+                        }));
                     }
-                    let prefix = turns
-                        .iter()
-                        .map(|(role, content)| json!({"role":role,"content":content}))
-                        .collect();
+                    prefix.extend(
+                        turns
+                            .iter()
+                            .map(|(role, content)| json!({"role":role,"content":content})),
+                    );
                     let mut body = request_body(config, &system, prefix, tools);
-                    let blocks =
-                        continuation::project(&Value::Object(message.clone()), config, &mut body)?;
-                    turns = body["messages"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|turn| {
-                            (
-                                if turn["role"] == "user" {
-                                    "user"
-                                } else {
-                                    "assistant"
-                                },
-                                turn["content"].as_array().unwrap().clone(),
-                            )
-                        })
-                        .collect();
-                    for block in blocks.iter().filter(|block| block["type"] == "tool_use") {
-                        let id = block["id"].as_str().unwrap().to_owned();
-                        if !seen_calls.insert(id.clone()) {
-                            return Err(fail("protocol", "duplicate_tool_call_id"));
+                    match continuation::project(&Value::Object(message.clone()), config, &mut body)
+                    {
+                        Ok(blocks) => {
+                            turns = body["messages"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .map(|turn| {
+                                    (
+                                        if turn["role"] == "user" {
+                                            "user"
+                                        } else {
+                                            "assistant"
+                                        },
+                                        turn["content"].as_array().unwrap().clone(),
+                                    )
+                                })
+                                .collect();
+                            for block in blocks.iter().filter(|block| block["type"] == "tool_use") {
+                                let id = block["id"].as_str().unwrap().to_owned();
+                                if !seen_calls.insert(id.clone()) {
+                                    return Err(fail("protocol", "duplicate_tool_call_id"));
+                                }
+                                pending.push(id);
+                            }
+                            push_blocks(&mut turns, "assistant", blocks)?;
+                            continue;
                         }
-                        pending.push(id);
+                        Err(error)
+                            if allow_canonical_fallback
+                                && super::continuation::is_resettable_error(&error) => {}
+                        Err(error) => return Err(error),
                     }
-                    push_blocks(&mut turns, "assistant", blocks)?;
-                    continue;
                 }
-                if is_l2_summary(message) {
+                if allow_canonical_fallback {
+                    only_keys(
+                        message,
+                        &[
+                            "role",
+                            "content",
+                            "tool_calls",
+                            continuation::FIELD,
+                            "reasoning_content",
+                        ],
+                        "unknown_message_field",
+                    )?;
+                } else if is_l2_summary(message) {
                     // Only the exact Harness v4 marker is discarded. This is
                     // static metadata, never arbitrary provider reasoning.
                     only_keys(
@@ -292,6 +321,12 @@ fn project_messages(
                         "unknown_message_field",
                     )?;
                 } else {
+                    if message.contains_key("reasoning_content") {
+                        return Err(fail(
+                            "unsupported",
+                            "incompatible_history_reasoning_content",
+                        ));
+                    }
                     only_keys(
                         message,
                         &["role", "content", "tool_calls"],

@@ -736,7 +736,7 @@ impl PluginRegistry {
             "core_display_agnostic": true,
             "builtins": {
                 "tool_domains": [
-                    "filesystem", "command", "documents", "kb", "plan",
+                    "filesystem", "command", "documents", "plan",
                     "blackboard", "goal", "team", "web", "questions",
                     "history", "skills", "ssh"
                 ],

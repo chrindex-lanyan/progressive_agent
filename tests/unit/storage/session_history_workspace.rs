@@ -248,58 +248,6 @@ fn workspace_history_search_rejects_invalid_changed_and_foreign_cursors_and_canc
         .unwrap_err();
     assert_eq!(error.message, "cancelled workspace query");
 }
-#[cfg(target_os = "linux")]
-#[test]
-fn workspace_history_search_old_cursor_does_not_resurrect_physically_retired_source() {
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut f = fixture();
-    let source = session(&mut f.store, "retire", "needle one needle two");
-    let keep = session(&mut f.store, "keep", "needle still readable");
-    let page = search(&f.store, json!({"query":"needle","limit":1}));
-    assert_eq!(matches(&page), [source].into());
-    f.store
-        .set_control(source, ControlFlag::UserStopped, true)
-        .unwrap();
-    f.store
-        .apply_session_action(source, Uuid::new_v4(), SessionAction::Delete)
-        .unwrap();
-    let archive = f.root.path().join("record.zip");
-    let record = crate::bundle::build_export(
-        &f.store,
-        source,
-        Default::default(),
-        &tokio_util::sync::CancellationToken::new(),
-    )
-    .unwrap();
-    let mut output = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&archive)
-        .unwrap();
-    output.write_all(&record.bytes).unwrap();
-    output.sync_all().unwrap();
-    drop(output);
-    drop(f.store);
-    let plan = crate::storage::retire_session(&f.data, source, Some(&archive), None, None).unwrap();
-    assert_eq!(plan["retirement_available"], true);
-    crate::storage::retire_session(
-        &f.data,
-        source,
-        Some(&archive),
-        None,
-        plan["plan_id"].as_str(),
-    )
-    .unwrap();
-    f.store = Storage::open(&f.data, &f.project).unwrap();
-    let remaining = search(
-        &f.store,
-        json!({"query":"needle","cursor":page["next_cursor"]}),
-    );
-    assert_eq!(matches(&remaining), [keep].into());
-    assert_eq!(remaining["has_more"], false);
-    assert!(!f.data.join("sessions").join(source.to_string()).exists());
-}
 
 #[test]
 fn workspace_history_search_shares_event_scan_budget_across_sources() {

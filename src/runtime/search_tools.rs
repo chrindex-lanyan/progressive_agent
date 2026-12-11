@@ -88,7 +88,7 @@ pub(super) async fn call(
     } else if allow.is_some() {
         ApprovalRoute::Allow
     } else {
-        runtime.eligible_review(session, step)
+        runtime.eligible_review(session)
     };
     let ApprovalOutcome {
         allowed,

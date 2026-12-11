@@ -161,22 +161,6 @@ env_allowlist = ["PATH"]
     async fn start_inner(&mut self, credential: bool, home: Option<PathBuf>) {
         self.start_process(credential, home, false).await;
     }
-    async fn start_workbench(&mut self) {
-        self.start_process(true, None, true).await;
-        let list = self.rpc("workbench.list", json!({})).await;
-        let default = list["workspaces"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["default"] == true)
-            .expect("managed launcher registers the fixture workspace");
-        let workspace_id = default["id"].as_str().unwrap().to_owned();
-        let opened = self
-            .rpc("workbench.open", json!({"workspace_id":workspace_id}))
-            .await;
-        assert_eq!(opened["workspace"]["id"], workspace_id);
-        self.workspace_scope = Some(workspace_id);
-    }
     async fn start_process(&mut self, credential: bool, home: Option<PathBuf>, managed: bool) {
         assert!(self.process.is_none());
         self.workspace_scope = None;
@@ -686,20 +670,20 @@ fn ended(state: &Value, status: &str, count: usize) -> bool {
 }
 async fn replay(h: &Harness, id: &Value, model: &Model, count: usize) {
     let before = model.count();
-    let replay = h.rpc("session.replay", json!({"session_id":id})).await;
-    assert_eq!(replay["network_called"], false);
-    assert_eq!(replay["tools_called"], false);
-    let requests = replay["requests"].as_array().unwrap();
-    assert_eq!(requests.len(), count);
-    assert!(requests.iter().all(|r| r["matches"] == true));
-    assert_eq!(model.count(), before, "replay contacted provider");
+    let events = h.pages(id, false).await;
+    let snapshots = events
+        .iter()
+        .filter(|e| e["type"] == "request.snapshot")
+        .count();
+    assert_eq!(snapshots, count);
+    assert_eq!(model.count(), before, "event read contacted provider");
 }
 
 async fn full_export(h: &Harness, id: &Value) -> Vec<u8> {
     let export = h
         .rpc(
             "session.export",
-            json!({"session_id":id,"operation_id":Uuid::new_v4(),"redaction":"full"}),
+            json!({"session_id":id,"operation_id":Uuid::new_v4(),"format":"json"}),
         )
         .await;
     let mut bytes = Vec::new();
@@ -757,7 +741,6 @@ async fn m1_read_write_approval_replay_and_restart() {
                 assert_eq!(written["result"]["sha256"], hash(NEW));
                 text("Updated doc.txt")
             }
-            4 => kb_wrapup(body, "Updated doc.txt"),
             _ => panic!("unexpected model request {n}"),
         }).await;
         let mut h = Harness::new(&model.url);
@@ -783,11 +766,11 @@ async fn m1_read_write_approval_replay_and_restart() {
         let transcript = h.pages(&id, true).await;
         identities(&before, &transcript, 2);
         assert_eq!(transcript.iter().map(|m| m["message"]["role"].as_str().unwrap()).collect::<Vec<_>>(),
-            ["user", "assistant", "tool", "assistant", "tool", "assistant", "user", "assistant"]);
+            ["user", "assistant", "tool", "assistant", "tool", "assistant"]);
         let retry = h.rpc("session.submit", submit.clone()).await;
         assert_eq!(retry["input"]["id"], first["input"]["id"]);
         assert_eq!(retry["queued"], false);
-        replay(&h, &id, &model, 4).await;
+        replay(&h, &id, &model, 3).await;
         assert_eq!(h.pages(&id, false).await, before);
         h.stop();
         h.start(true).await;
@@ -799,11 +782,11 @@ async fn m1_read_write_approval_replay_and_restart() {
         assert_eq!(h.pages(&id, true).await, transcript);
         assert_eq!(h.pages(&id, false).await, before);
         assert_eq!(h.rpc("session.submit", submit).await["input"]["id"], first["input"]["id"]);
-        replay(&h, &id, &model, 4).await;
+        replay(&h, &id, &model, 3).await;
         let state = h.state(&id).await;
         assert!(ended(&state, "completed", 1));
         assert_eq!(state["inputs"].as_array().unwrap().len(), 1);
-        assert_eq!(model.count(), 4);
+        assert_eq!(model.count(), 3);
         assert_eq!(fs::read_to_string(h.path("doc.txt")).unwrap(), NEW);
         let after = fs::metadata(h.path("doc.txt")).unwrap();
         assert_eq!(after.ino(), metadata.ino(), "idempotent operations republished the file");
@@ -1128,7 +1111,6 @@ async fn h06_glob_search_locate_read_edit_verify_and_export_through_real_core() 
                 assert_eq!(matches[0]["text"], "head after tail");
                 text("Located, read, edited and verified src/controlled/doc.txt")
             }
-            6 => kb_wrapup(body, "Located, read, edited and verified src/controlled/doc.txt"),
             _ => panic!("unexpected H-06 request {n}"),
         })
         .await;
@@ -1161,14 +1143,14 @@ async fn h06_glob_search_locate_read_edit_verify_and_export_through_real_core() 
         );
         h.wait_state(&id, |state| ended(state, "completed", 1)).await;
         assert_eq!(fs::read_to_string(h.path(TARGET)).unwrap(), AFTER);
-        assert_eq!(model.count(), 6);
+        assert_eq!(model.count(), 5);
         identities(&h.pages(&id, false).await, &h.pages(&id, true).await, 7);
-        replay(&h, &id, &model, 6).await;
+        replay(&h, &id, &model, 5).await;
 
         let export = h
             .rpc(
                 "session.export",
-                json!({"session_id":id,"operation_id":Uuid::new_v4(),"redaction":"full"}),
+                json!({"session_id":id,"operation_id":Uuid::new_v4(),"format":"json"}),
             )
             .await;
         let mut bytes = Vec::new();
@@ -1198,11 +1180,11 @@ async fn h06_glob_search_locate_read_edit_verify_and_export_through_real_core() 
             bytes.len() as u64,
             export["archive"]["bytes"].as_u64().unwrap()
         );
-        let report = progressive_agent::bundle::verify_bundle(&bytes).unwrap();
-        assert_eq!(report["verified"], true);
-        assert_eq!(report["execution_authority"], false);
-        assert_eq!(report["replay"]["requests"].as_array().unwrap().len(), 6);
-        assert_eq!(model.count(), 6);
+        let exported: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(exported["format"], "pa-session-export/1");
+        let snapshot_count = exported["events"].as_array().unwrap().iter().filter(|e| e["type"] == "request.snapshot").count();
+        assert_eq!(snapshot_count, 5);
+        assert_eq!(model.count(), 5);
         h.stop();
     })
     .await
@@ -1288,7 +1270,6 @@ async fn h01_instruction_scopes_gate_writes_and_freeze_replay_through_real_core(
                     assert!(system.contains(ROOT_V2));
                     text("instruction-scoped write completed and verified")
                 }
-                5 => kb_wrapup(body, "instruction-scoped write completed and verified"),
                 _ => panic!("unexpected H-01 request {n}"),
             }
         })
@@ -1328,7 +1309,7 @@ async fn h01_instruction_scopes_gate_writes_and_freeze_replay_through_real_core(
         )
         .await;
         h.wait_state(&id, |state| ended(state, "completed", 1)).await;
-        assert_eq!(model.count(), 5);
+        assert_eq!(model.count(), 4);
         assert_eq!(fs::read_to_string(h.path(TARGET)).unwrap(), CONTENT);
 
         let events = h.pages(&id, false).await;
@@ -1336,7 +1317,7 @@ async fn h01_instruction_scopes_gate_writes_and_freeze_replay_through_real_core(
             .iter()
             .filter(|event| event["type"] == "request.snapshot")
             .collect();
-        assert_eq!(snapshots.len(), 5);
+        assert_eq!(snapshots.len(), 4);
         assert!(snapshots.iter().all(|event| {
             event["payload"]["project_instructions_version"] == 1
                 && event["payload"]["prompt_source"] == "session"
@@ -1378,12 +1359,12 @@ async fn h01_instruction_scopes_gate_writes_and_freeze_replay_through_real_core(
         let after = h.state(&id).await["project_instructions"].clone();
         assert_eq!(after["rendered"], frozen["rendered"]);
         assert!(!after["rendered"].as_str().unwrap().contains(ROOT_V3));
-        replay(&h, &id, &model, 5).await;
+        replay(&h, &id, &model, 4).await;
 
         let export = h
             .rpc(
                 "session.export",
-                json!({"session_id":id,"operation_id":Uuid::new_v4(),"redaction":"full"}),
+                json!({"session_id":id,"operation_id":Uuid::new_v4(),"format":"json"}),
             )
             .await;
         let mut bytes = Vec::new();
@@ -1410,11 +1391,11 @@ async fn h01_instruction_scopes_gate_writes_and_freeze_replay_through_real_core(
             }
         }
         assert_eq!(bytes.len() as u64, export["archive"]["bytes"].as_u64().unwrap());
-        let report = progressive_agent::bundle::verify_bundle(&bytes).unwrap();
-        assert_eq!(report["verified"], true);
-        assert_eq!(report["execution_authority"], false);
-        assert_eq!(report["replay"]["requests"].as_array().unwrap().len(), 5);
-        assert_eq!(model.count(), 5);
+        let exported: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(exported["format"], "pa-session-export/1");
+        let snapshot_count = exported["events"].as_array().unwrap().iter().filter(|e| e["type"] == "request.snapshot").count();
+        assert_eq!(snapshot_count, 4);
+        assert_eq!(model.count(), 4);
         h.stop();
     })
     .await
@@ -1582,7 +1563,7 @@ async fn h02_skills_explicit_automatic_resources_and_frozen_replay_through_real_
         assert!(!serde_json::to_string(&events).unwrap().contains("USER-RESOURCE"));
         replay(&h, &id, &model, 5).await;
 
-        let export = h.rpc("session.export", json!({"session_id":id,"operation_id":Uuid::new_v4(),"redaction":"full"})).await;
+        let export = h.rpc("session.export", json!({"session_id":id,"operation_id":Uuid::new_v4(),"format":"json"})).await;
         let mut bytes = Vec::new();
         let mut offset = 0u64;
         for _ in 0..1024 {
@@ -1595,10 +1576,10 @@ async fn h02_skills_explicit_automatic_resources_and_frozen_replay_through_real_
             if page["eof"] == true { break; }
         }
         assert_eq!(bytes.len() as u64, export["archive"]["bytes"].as_u64().unwrap());
-        let report = progressive_agent::bundle::verify_bundle(&bytes).unwrap();
-        assert_eq!(report["verified"], true);
-        assert_eq!(report["execution_authority"], false);
-        assert_eq!(report["replay"]["requests"].as_array().unwrap().len(), 5);
+        let exported: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(exported["format"], "pa-session-export/1");
+        let snapshot_count = exported["events"].as_array().unwrap().iter().filter(|e| e["type"] == "request.snapshot").count();
+        assert_eq!(snapshot_count, 5);
         assert_eq!(model.count(), 5);
 
         let current = h.rpc("harness.settings.get", json!({})).await;
@@ -1619,7 +1600,7 @@ async fn h02_skills_explicit_automatic_resources_and_frozen_replay_through_real_
         assert_eq!(disabled["error"]["data"]["code"], "disabled");
         assert_eq!(h.state(&id).await["skills"]["rendered"], frozen["rendered"]);
         replay(&h, &id, &model, 5).await;
-        let export = h.rpc("session.export", json!({"session_id":id,"operation_id":Uuid::new_v4(),"redaction":"full"})).await;
+        let export = h.rpc("session.export", json!({"session_id":id,"operation_id":Uuid::new_v4(),"format":"json"})).await;
         let mut bytes = Vec::new();
         let mut offset = 0u64;
         for _ in 0..1024 {
@@ -1631,9 +1612,10 @@ async fn h02_skills_explicit_automatic_resources_and_frozen_replay_through_real_
             offset = next;
             if page["eof"] == true { break; }
         }
-        let report = progressive_agent::bundle::verify_bundle(&bytes).unwrap();
-        assert_eq!(report["verified"], true);
-        assert_eq!(report["replay"]["requests"].as_array().unwrap().len(), 5);
+        let exported: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(exported["format"], "pa-session-export/1");
+        let snapshot_count = exported["events"].as_array().unwrap().iter().filter(|e| e["type"] == "request.snapshot").count();
+        assert_eq!(snapshot_count, 5);
         h.stop();
     }).await.expect("H-02 process case deadline");
 }
@@ -1729,44 +1711,16 @@ async fn u04_prompt_append_freezes_replay_export_and_restart() {
         replay(&h, &id, &model, 1).await;
 
         let bytes = full_export(&h, &id).await;
-        let report = progressive_agent::bundle::verify_bundle(&bytes).unwrap();
-        assert_eq!(report["verified"], true);
-        assert_eq!(report["replay"]["requests"].as_array().unwrap().len(), 1);
-        assert!(
-            report["replay"]["requests"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|entry| entry["matches"] == true)
-        );
-        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
-        let exported_state = {
-            use std::io::Read;
-            let mut text = String::new();
-            archive
-                .by_name("state.json")
-                .unwrap()
-                .read_to_string(&mut text)
-                .unwrap();
-            serde_json::from_str::<Value>(&text).unwrap()
-        };
-        assert_eq!(exported_state["session_metadata"]["prompt_mode"], "append");
-        assert_eq!(exported_state["session_metadata"]["system_prompt"], suffix);
-        let exported_events = {
-            use std::io::Read;
-            let mut text = String::new();
-            archive
-                .by_name("events.jsonl")
-                .unwrap()
-                .read_to_string(&mut text)
-                .unwrap();
-            text
-        };
-        drop(archive);
-        let exported_snapshots: Vec<Value> = exported_events
-            .lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        let exported: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(exported["format"], "pa-session-export/1");
+        assert_eq!(exported["session_metadata"]["prompt_mode"], "append");
+        assert_eq!(exported["session_metadata"]["system_prompt"], suffix);
+        let exported_snapshots: Vec<Value> = exported["events"]
+            .as_array()
+            .unwrap()
+            .iter()
             .filter(|event| event["type"] == "request.snapshot")
+            .cloned()
             .collect();
         assert_eq!(exported_snapshots.len(), 1);
         assert_eq!(
@@ -1805,219 +1759,6 @@ async fn u04_prompt_append_freezes_replay_export_and_restart() {
     })
     .await
     .expect("U-04 append process case deadline");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn m1_workspace_write_distinguishes_rule_ai_and_human_review() {
-    tokio::time::timeout(CASE, async {
-        const QUERY: &str = "approval fixture evidence";
-        const WRITE_TEXT: &str = "workspace-owned fixture\n";
-        const AI_REASON: &str = "bounded search explicitly requested by the user";
-        let model = Model::new(|n, body| match n {
-            1 => calls(vec![
-                call(
-                    "write",
-                    "file_write",
-                    json!({
-                        "path":"rule.txt", "content":WRITE_TEXT, "create_new":true
-                    }),
-                ),
-                call("search", "web_search", json!({"queries":[QUERY],"count":2})),
-            ]),
-            2 => {
-                assert!(
-                    body.get("tools")
-                        .and_then(Value::as_array)
-                        .is_none_or(Vec::is_empty)
-                );
-                let messages = body["messages"].as_array().unwrap();
-                assert_eq!(messages.last().unwrap()["role"], "user");
-                let content = messages.last().unwrap()["content"].as_str().unwrap();
-                assert!(content.starts_with("[Harness-added metadata: source=approval_request;"));
-                let (_, plan_json) = content
-                    .split_once("\n--- begin original content (verbatim) ---\n")
-                    .unwrap();
-                let plan: Value = serde_json::from_str(plan_json).unwrap();
-                assert_eq!(plan["name"], "web.search");
-                assert_eq!(plan["risk"], "ask");
-                assert_eq!(
-                    plan["arguments"],
-                    json!({"queries":[QUERY],"count":2,"provider_id":"search"})
-                );
-                text(
-                    &json!({"decision":"allow","reason":AI_REASON,"category":"normal"}).to_string(),
-                )
-            }
-            3 => {
-                let write = tool(body, "write");
-                assert_eq!(write["status"], "completed");
-                assert_eq!(write["effect"], "confirmed");
-                let search = tool(body, "search");
-                assert_eq!(search["status"], "completed");
-                assert_eq!(search["result"]["queries"], json!([QUERY]));
-                assert_eq!(search["result"]["results"], json!([]));
-                text("workspace write and search complete")
-            }
-            4 => calls(vec![call(
-                "high",
-                "command_execute",
-                json!({
-                    "scripts":[{"executor":"sh","args":["-c","rm -f never-delete"]}]
-                }),
-            )]),
-            5 => {
-                let result = tool(body, "high");
-                assert_eq!(result["status"], "interrupted");
-                assert_eq!(result["effect"], "none");
-                assert_eq!(result["result"]["code"], "approval_denied");
-                assert_eq!(result["result"]["not_executed"], true);
-                text("high risk not executed")
-            }
-            _ => panic!("unexpected permission-policy request {n}"),
-        })
-        .await;
-        // Use the bounded Ask path; both provider transports are fixture-owned
-        // loopback and nothing depends on the availability of a Linux sandbox.
-        let provider_config = format!(
-            r#"
-[catalog]
-default = {{ provider_id = "main", model_id = "test" }}
-[catalog.providers.main]
-name = "Main fixture"
-profile = "open_ai"
-base_url = "{url}"
-api_key_env = "PA_PROVIDER_API_KEY"
-[catalog.providers.main.models.test]
-wire_model = "test"
-label = "Main fixture model"
-context_window = 131072
-max_output_tokens = 1024
-tools = true
-[catalog.providers.search]
-name = "Search-only fixture"
-profile = "deep_seek"
-base_url = "{url}"
-api_key_env = "PA_PROVIDER_API_KEY"
-web_search = true
-"#,
-            url = model.url
-        );
-        let mut h = Harness::with_config(false, &provider_config);
-        fs::write(h.path("never-delete"), "must remain").unwrap();
-        h.start_workbench().await;
-        let id = h.create().await;
-        // The worker and session already exist. Enable model review through the
-        // authenticated, unscoped Workbench RPC, not either workspace settings layer.
-        let defaults = h.rpc("workbench.settings.get", json!({})).await;
-        assert_eq!(defaults["ai_approval"], false);
-        assert_eq!(defaults["revision"], 0);
-        let saved = h
-            .rpc(
-                "workbench.settings.save",
-                json!({"expected_revision":defaults["revision"],"ai_approval":true}),
-            )
-            .await;
-        assert_eq!(saved["ai_approval"], true);
-        assert_eq!(saved["revision"], 1);
-        let stale = h
-            .raw(
-                "workbench.settings.save",
-                json!({"expected_revision":0,"ai_approval":false}),
-            )
-            .await;
-        assert_eq!(stale["error"]["code"], -32020);
-        assert_eq!(stale["error"]["data"]["current_revision"], 1);
-        assert_eq!(h.rpc("workbench.settings.get", json!({})).await, saved);
-        h.rpc(
-            "session.submit",
-            json!({"session_id":id,"operation_id":Uuid::new_v4(),
-            "text":"Write rule.txt, then search for fixture evidence"}),
-        )
-        .await;
-        h.wait_state(&id, |state| ended(state, "completed", 1))
-            .await;
-        assert_eq!(model.count(), 3, "there must be exactly one AI review");
-        assert_eq!(fs::read_to_string(h.path("rule.txt")).unwrap(), WRITE_TEXT);
-        let expected_search = vec![json!({"query":QUERY,"count":2,"need_content":false})];
-        assert_eq!(
-            *model.state.search_requests.lock().unwrap(),
-            expected_search
-        );
-        assert_eq!(
-            h.rpc("approval.list", json!({"session_id":id})).await["approvals"],
-            json!([])
-        );
-        let events = h.pages(&id, false).await;
-        let reviews: Vec<_> = events
-            .iter()
-            .filter(|event| {
-                event["type"] == "audit.note" && event["payload"]["action"] == "approval_evaluation"
-            })
-            .map(|event| &event["payload"])
-            .collect();
-        assert_eq!(reviews.len(), 2);
-        assert_eq!(reviews[0]["source"], "policy");
-        assert_eq!(reviews[0]["category"], "workspace_builtin_policy");
-        assert_eq!(reviews[0]["decision"], "allow");
-        assert_eq!(reviews[1]["source"], "ai");
-        assert_eq!(reviews[1]["tool"], "web.search");
-        assert_eq!(
-            reviews[1]["selection"],
-            json!({"provider_id":"main","model_id":"test"})
-        );
-        assert_eq!(reviews[1]["decision"], "allow");
-        assert_eq!(reviews[1]["category"], "normal");
-        assert_eq!(reviews[1]["reason"], AI_REASON);
-
-        h.rpc(
-            "session.submit",
-            json!({"session_id":id,"operation_id":Uuid::new_v4(),
-            "text":"Propose a high-risk deletion for human review"}),
-        )
-        .await;
-        let approval = h.approval(&id).await;
-        assert_eq!(
-            model.count(),
-            4,
-            "high risk must not query the main model for approval"
-        );
-        assert_eq!(approval["request"]["plan"]["name"], "command.execute");
-        assert!(
-            approval["request"]["plan"]["risk_reasons"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("command_deletion"))
-        );
-        assert_eq!(
-            h.state(&id).await["approval_state"]["fallback_reason"],
-            "core_manual_policy"
-        );
-        assert_eq!(
-            fs::read_to_string(h.path("never-delete")).unwrap(),
-            "must remain"
-        );
-        h.rpc(
-            "approval.decide",
-            json!({"session_id":id,"approval_id":approval["id"],
-            "approved":false,"reason":"deny destructive fixture"}),
-        )
-        .await;
-        h.wait_state(&id, |state| ended(state, "completed", 2))
-            .await;
-        assert_eq!(model.count(), 5);
-        assert_eq!(
-            fs::read_to_string(h.path("never-delete")).unwrap(),
-            "must remain"
-        );
-        replay(&h, &id, &model, 5).await;
-        assert_eq!(
-            *model.state.search_requests.lock().unwrap(),
-            expected_search
-        );
-        h.stop();
-    })
-    .await
-    .expect("permission-policy process case deadline");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2110,13 +1851,12 @@ async fn h05_background_job_incremental_output_wait_replay_and_export() {
                 assert!(matches!(result["result"]["job"]["status"].as_str(),Some("starting"|"running")));
                 text("background accepted and inspected; continue other work")
             }
-            4 => kb_wrapup(body, "background accepted and inspected; continue other work"),
-            5 => {
+            4 => {
                 let id=model_observed.lock().unwrap()[0];
                 assert!(body["messages"].as_array().unwrap().iter().any(|message| message["content"].as_str().is_some_and(|text| text.contains("source=job_completion"))));
                 calls(vec![call("background-final-read","job_read",json!({"job_id":id,"after_seq":0,"timeout_ms":10000,"inspect_process":true}))])
             }
-            6 => {
+            5 => {
                 let result=tool(body,"background-final-read");
                 assert_eq!(result["status"],"completed");
                 assert_eq!(result["effect"],"read");
@@ -2151,7 +1891,7 @@ timeout_ms = 10000
             "approved":true,"reason":"approve background fixture"})).await;
         let first_state = h.wait_state(&id, |state| ended(state,"completed",1)).await;
         assert!(first_state["runs"].as_array().unwrap().iter().all(|run|run["status"]=="completed"),"{first_state}");
-        assert_eq!(model.count(), 4);
+        assert_eq!(model.count(), 3);
         let job = observed.lock().unwrap()[0];
         let first = bounded(async {
             loop {
@@ -2182,7 +1922,7 @@ timeout_ms = 10000
                     .all(|run| run["status"] == "completed")
         })
         .await;
-        assert_eq!(model.count(),6);
+        assert_eq!(model.count(),5);
         let finished = h.rpc("job.wait",json!({"session_id":id,"job_id":job,"timeout_ms":0})).await;
         assert_eq!(finished["timed_out"], false);
         assert_eq!(finished["job"]["status"], "completed");
@@ -2220,11 +1960,12 @@ SECOND
         assert_eq!(events.iter().filter(|event|event["type"]=="job.started").count(),1);
         assert_eq!(events.iter().filter(|event|event["type"]=="job.finished").count(),1);
         assert!(!transcript.iter().any(|entry|entry["type"].as_str().is_some_and(|kind|kind.starts_with("job."))));
-        replay(&h,&id,&model,6).await;
+        replay(&h,&id,&model,5).await;
         let bytes = full_export(&h,&id).await;
-        let report = progressive_agent::bundle::verify_bundle(&bytes).unwrap();
-        assert_eq!(report["verified"],true);
-        assert_eq!(report["replay"]["requests"].as_array().unwrap().len(),6);
+        let exported: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(exported["format"], "pa-session-export/1");
+        let snapshot_count = exported["events"].as_array().unwrap().iter().filter(|e| e["type"] == "request.snapshot").count();
+        assert_eq!(snapshot_count, 5);
         h.stop();
     }).await.expect("H-05 output/replay/export case deadline");
 }
@@ -2309,12 +2050,10 @@ async fn h05_background_core_shutdown_and_crash_recovery_never_rerun() {
                 "executor":"sh","args":["-c","printf 'core\\n' >> core-job-runs; sleep 60"]
             }]}))]),
             2=>{let result=tool(body,"core-stop");model_observed.lock().unwrap().push(Uuid::parse_str(result["result"]["job"]["id"].as_str().unwrap()).unwrap());text("core stop fixture accepted")}
-            3 => kb_wrapup(body, "core stop fixture accepted"),
-            4=>calls(vec![call("crash","job_start",json!({"scripts":[{
+            3=>calls(vec![call("crash","job_start",json!({"scripts":[{
                 "executor":"sh","args":["-c","printf 'crash\\n' >> crash-job-runs; sleep 60"]
             }]}))]),
-            5=>{let result=tool(body,"crash");model_observed.lock().unwrap().push(Uuid::parse_str(result["result"]["job"]["id"].as_str().unwrap()).unwrap());text("crash fixture accepted")}
-            6 => kb_wrapup(body, "crash fixture accepted"),
+            4=>{let result=tool(body,"crash");model_observed.lock().unwrap().push(Uuid::parse_str(result["result"]["job"]["id"].as_str().unwrap()).unwrap());text("crash fixture accepted")}
             _=>panic!("unexpected shutdown/recovery model request"),
         }).await;
         let mut h=Harness::new(&model.url);
@@ -2337,7 +2076,7 @@ async fn h05_background_core_shutdown_and_crash_recovery_never_rerun() {
         let restarted_state=h.state(&id).await;
         assert!(ended(&restarted_state,"completed",1),"shutdown must not create a pending wake: {restarted_state}");
         assert!(restarted_state["inputs"].as_array().unwrap().iter().all(|input|input["origin"]!="job_completion"));
-        assert_eq!(model.count(),3,"graceful restart must not wake the model");
+        assert_eq!(model.count(),2,"graceful restart must not wake the model");
         assert_eq!(fs::read_to_string(h.path("core-job-runs")).unwrap(),"core
 ");
 
@@ -2363,8 +2102,8 @@ async fn h05_background_core_shutdown_and_crash_recovery_never_rerun() {
         assert!(recovered_state["inputs"].as_array().unwrap().iter().all(|input|input["origin"]!="job_completion"));
         assert_eq!(fs::read_to_string(h.path("crash-job-runs")).unwrap(),"crash
 ");
-        assert_eq!(model.count(),6,"restart/repeated wait reran the model or command");
-        replay(&h,&id,&model,6).await;
+        assert_eq!(model.count(),4,"restart/repeated wait reran the model or command");
+        replay(&h,&id,&model,4).await;
         assert_eq!(fs::read_to_string(h.path("crash-job-runs")).unwrap(),"crash
 ");
         h.stop();

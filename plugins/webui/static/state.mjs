@@ -2,7 +2,7 @@ export const TRANSCRIPT_WINDOW='session.transcript.window';
 export const LIVE_MESSAGES=Object.freeze({count:320,bytes:3*1024*1024});
 export const LIVE_EVENTS=Object.freeze({count:256,bytes:1024*1024});
 const timeline=()=>({eventReady:false,messageReady:false,legacyLimited:false,legacyNextRead:{},lateLimited:false,liveBefore:null,
-  initialRequest:null,initialError:false,older:null,request:null,error:''});
+  initialRequest:null,initialError:false,older:null,olderTrail:[],request:null,requestDirection:null,error:''});
 
 // The sole owner of the selected session and its generation.
 export function createState() {
@@ -18,19 +18,6 @@ export function current(s,c) { return s.authenticated && s.epoch===c.epoch && (s
 export const TEAM_CAPABILITIES = Object.freeze(['team.get', 'team.message.list']);
 export function teamSupported(state) {
   return !!state?.authenticated && TEAM_CAPABILITIES.every(cap => state.capabilities?.has(cap));
-}
-
-export const KB_CAPABILITIES = Object.freeze([
-  'kb.observe', 'kb.categories', 'kb.tags', 'kb.items', 'kb.evidence',
-  'kb.relations', 'kb.revisions', 'kb.search', 'grant.manage',
-]);
-export const KB_MERGE = 'kb.merge';
-export function hostKbOnly(state) {
-  return !!state?.workbench && !state.workspaceId && hasHostCapability(state, 'kb.global');
-}
-export function kbSupported(state) {
-  if (state?.workbench && !state.workspaceId) return hostKbOnly(state);
-  return !!state?.authenticated && KB_CAPABILITIES.every(cap => state.capabilities?.has(cap));
 }
 
 export function hasHostCapability(state, method) {

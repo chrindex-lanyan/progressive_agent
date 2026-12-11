@@ -4,9 +4,6 @@
 // - Core supplies only display-agnostic bytes, SHA-256 digests, and extension/MIME hints.
 // - All native viewing & editing (tree, syntax highlight, Markdown, images, CAS editor)
 //   run in pure Rust + JS without requiring Python.
-// - Optional Python3 dedicated venv (`webui.venv.*`) is probed lazily ONLY when the user
-//   opens a PDF/Office document or explicitly expands the optional preview panel;
-//   absence of python3 degrades cleanly with zero startup subprocesses or errors.
 // - Space selection stays strictly in memory (no browser persistence per boundary policy).
 
 import {humanizeError} from '../rpc.mjs';
@@ -24,17 +21,8 @@ const IMAGE_MIME_BY_EXT = new Map([
   ['avif', 'image/avif'],
   ['svg', 'image/svg+xml;charset=utf-8'],
 ]);
-const DOC_GROUP_BY_EXT = new Map([
-  ['pdf', 'pdf'],
-  ['docx', 'office'],
-  ['xlsx', 'office'],
-  ['pptx', 'office'],
-]);
 const IMAGE_CHUNK_BYTES = 384 * 1024;
 const IMAGE_MAX_BYTES = 8 * 1024 * 1024;
-const VENV_INSTALL_TIMEOUT_MS = 200_000;
-const VENV_UNINSTALL_TIMEOUT_MS = 70_000;
-const VENV_EXTRACT_TIMEOUT_MS = 25_000;
 
 export function formatFileBytes(bytes) {
   const n = Number(bytes);
@@ -171,8 +159,7 @@ export function createInspectorSpaceController({
 }
 
 /**
- * Workspace-confined file browser, native viewer, CAS text editor,
- * and lazy opt-in WebUI Python venv panel for PDF/Office extraction.
+ * Workspace-confined file browser, native pure Rust/JS viewer, and CAS text editor.
  */
 export function createWorkspaceFilesView(state, {
   rpc,
@@ -188,17 +175,10 @@ export function createWorkspaceFilesView(state, {
     filter: byId('wf-filter'),
     refreshBtn: byId('wf-refresh'),
     newBtn: byId('wf-new-btn'),
-    venvToggle: byId('wf-venv-toggle'),
     newBar: byId('wf-new-bar'),
     newForm: byId('wf-new-form'),
     newPath: byId('wf-new-path'),
     newCancel: byId('wf-new-cancel'),
-    venvPanel: byId('wf-venv-panel'),
-    venvSummary: byId('wf-venv-summary'),
-    venvGroups: byId('wf-venv-groups'),
-    venvLog: byId('wf-venv-log'),
-    venvRefresh: byId('wf-venv-refresh'),
-    venvRemoveAll: byId('wf-venv-remove-all'),
     status: byId('wf-status'),
     tree: byId('wf-tree'),
     viewer: byId('wf-viewer'),
@@ -242,16 +222,6 @@ export function createWorkspaceFilesView(state, {
   let saving = false;
   let conflictActive = false;
   let activeObjectUrl = null;
-  let docPreview = null; // {path, data}
-  let docExtracting = false;
-
-  // Optional Python venv state — strictly lazy (never probed until user opens PDF/Office or venv panel).
-  let venvStatus = null;
-  let venvLoading = false;
-  let venvBusy = false;
-  let venvLogText = '';
-  let venvConfirmKey = null; // e.g. 'install:pdf' | 'uninstall:pdf' | 'uninstall:all'
-  let venvError = '';
 
   function revokeImageUrl() {
     if (activeObjectUrl && urlApi && typeof urlApi.revokeObjectURL === 'function') {
@@ -518,8 +488,6 @@ export function createWorkspaceFilesView(state, {
     const myToken = ++openToken;
     setStatus(`正在读取 ${path}…`);
     conflictActive = false;
-    docPreview = null;
-    docExtracting = false;
     markdownRaw = false;
     svgRaw = false;
     imageActualSize = false;
@@ -553,9 +521,6 @@ export function createWorkspaceFilesView(state, {
           currentFile = {...currentFile, _imageUrl: built.url};
           renderViewer();
         }
-      } else if (res?.encoding === 'omitted' && DOC_GROUP_BY_EXT.has(ext) && !venvStatus && !venvLoading) {
-        // Lazy probe ONLY when the user explicitly opens a PDF/Office document.
-        void refreshVenvStatus({quiet: true});
       }
       if (editing) refs.editor?.focus?.();
       return true;
@@ -679,252 +644,6 @@ export function createWorkspaceFilesView(state, {
       if (myEpoch === epoch) handleError(error, '创建文件失败');
       return false;
     }
-  }
-
-  async function refreshVenvStatus({quiet = false} = {}) {
-    if (typeof rpc?.host !== 'function') return null;
-    if (venvLoading) return venvStatus;
-    const myEpoch = epoch;
-    venvLoading = true;
-    venvError = '';
-    renderVenvPanel();
-    if (currentFile) renderViewer();
-    try {
-      const res = await rpc.host('webui.venv.status', {});
-      if (myEpoch !== epoch) return null;
-      venvStatus = res;
-      venvError = '';
-      return res;
-    } catch (error) {
-      if (myEpoch === epoch) {
-        if (error?.status === 401) onUnauthorized(error);
-        venvError = quiet ? '' : (humanizeError(error) || '无法读取可选依赖状态');
-      }
-      return null;
-    } finally {
-      venvLoading = false;
-      if (myEpoch === epoch) {
-        renderVenvPanel();
-        if (currentFile) renderViewer();
-      }
-    }
-  }
-
-  async function mutateVenv(action, group) {
-    if (venvBusy || typeof rpc?.host !== 'function') return false;
-    const myEpoch = epoch;
-    venvBusy = true;
-    venvConfirmKey = null;
-    venvError = '';
-    const isInstall = action === 'install';
-    setStatus(isInstall ? `正在安装可选依赖 (${group}) 到 WebUI 专用 venv…` : `正在移除可选依赖 (${group})…`);
-    renderVenvPanel();
-    if (currentFile) renderViewer();
-    try {
-      const method = isInstall ? 'webui.venv.install' : 'webui.venv.uninstall';
-      const timeout = isInstall ? VENV_INSTALL_TIMEOUT_MS : VENV_UNINSTALL_TIMEOUT_MS;
-      const res = await rpc.host(method, {group, confirm: true}, timeout);
-      if (myEpoch !== epoch) return false;
-      if (res?.status) venvStatus = res.status;
-      venvLogText = String(res?.output || '');
-      setStatus(isInstall ? `已安装 ${group} 可选预览依赖` : `已移除 ${group} 可选依赖`, 'is-ok');
-      return true;
-    } catch (error) {
-      if (myEpoch !== epoch) return false;
-      if (error?.data?.output) venvLogText = String(error.data.output);
-      handleError(error, isInstall ? '安装可选依赖失败' : '移除可选依赖失败');
-      return false;
-    } finally {
-      venvBusy = false;
-      if (myEpoch === epoch) {
-        renderVenvPanel();
-        if (currentFile) renderViewer();
-      }
-    }
-  }
-
-  async function extractDocumentPreview(path) {
-    if (docExtracting) return false;
-    const myEpoch = epoch;
-    docExtracting = true;
-    setStatus('正在提取文档预览…');
-    renderViewer();
-    try {
-      const data = await rpc.call('webui.venv.extract_preview', {path}, VENV_EXTRACT_TIMEOUT_MS);
-      if (myEpoch !== epoch || currentFile?.path !== path) return false;
-      docPreview = {path, data};
-      setStatus('');
-      return true;
-    } catch (error) {
-      if (myEpoch !== epoch) return false;
-      if (error?.data?.code === 'webui_venv_missing_group') {
-        void refreshVenvStatus({quiet: true});
-      }
-      handleError(error, '文档预览提取失败');
-      return false;
-    } finally {
-      docExtracting = false;
-      if (myEpoch === epoch) renderViewer();
-    }
-  }
-
-  function makeConfirmButtons(key, idleLabel, confirmLabel, onConfirm, danger = false) {
-    const wrap = el(doc, 'div', 'wf-inline-actions');
-    if (venvConfirmKey === key) {
-      const yes = el(doc, 'button', danger ? 'danger' : 'primary', confirmLabel);
-      yes.type = 'button';
-      yes.disabled = venvBusy;
-      yes.onclick = () => void onConfirm();
-      const no = el(doc, 'button', '', '取消');
-      no.type = 'button';
-      no.disabled = venvBusy;
-      no.onclick = () => {
-        venvConfirmKey = null;
-        renderVenvPanel();
-        if (currentFile) renderViewer();
-      };
-      wrap.append(yes, no);
-    } else {
-      const btn = el(doc, 'button', danger ? 'danger' : '', idleLabel);
-      btn.type = 'button';
-      btn.disabled = venvBusy;
-      btn.onclick = () => {
-        venvConfirmKey = key;
-        renderVenvPanel();
-        if (currentFile) renderViewer();
-      };
-      wrap.append(btn);
-    }
-    return wrap;
-  }
-
-  function renderVenvPanel() {
-    if (!refs.venvPanel || refs.venvPanel.hidden) return;
-    if (refs.venvSummary) {
-      if (venvLoading && !venvStatus) {
-        refs.venvSummary.textContent = '正在检测宿主 python3 与专用 venv…';
-      } else if (venvError) {
-        refs.venvSummary.textContent = venvError;
-      } else if (!venvStatus) {
-        refs.venvSummary.textContent = '—';
-      } else if (!venvStatus.python3_available) {
-        refs.venvSummary.textContent = '未检测到 python3';
-      } else if (!venvStatus.venv_module_available) {
-        refs.venvSummary.textContent = `已检测到 ${venvStatus.python3_version || 'python3'}，但缺少 venv 模块（如 python3-venv）。`;
-      } else {
-        const stateText = venvStatus.exists ? `专用 venv 已就绪：${venvStatus.venv_dir}` : '专用 venv 未创建（启用任一扩展时按需创建）';
-        refs.venvSummary.textContent = `${venvStatus.python3_version || 'python3'} · ${stateText}`;
-      }
-    }
-    if (refs.venvGroups) {
-      const nodes = [];
-      const groups = Array.isArray(venvStatus?.groups) ? venvStatus.groups : [];
-      const canInstall = !!venvStatus?.python3_available && !!venvStatus?.venv_module_available;
-      for (const g of groups) {
-        const row = el(doc, 'div', 'wf-venv-row');
-        const info = el(doc, 'div', 'wf-venv-info');
-        const titleRow = el(doc, 'div', 'wf-venv-title');
-        titleRow.append(
-          el(doc, 'strong', '', g.label || g.id),
-          el(doc, 'span', g.installed ? 'badge is-ok' : 'badge', g.installed ? '已安装' : '未安装'),
-        );
-        const pkgs = Array.isArray(g.packages) ? g.packages.join(', ') : '';
-        info.append(titleRow, el(doc, 'span', 'hint', `${g.description || ''} (${pkgs})`));
-        row.append(info);
-        if (g.installed) {
-          row.append(makeConfirmButtons(`uninstall:${g.id}`, '卸载', '确认卸载', () => mutateVenv('uninstall', g.id), true));
-        } else if (canInstall) {
-          row.append(makeConfirmButtons(`install:${g.id}`, '安装', '确认安装到 venv', () => mutateVenv('install', g.id)));
-        }
-        nodes.push(row);
-      }
-      refs.venvGroups.replaceChildren(...nodes);
-    }
-    if (refs.venvRemoveAll) {
-      const showAll = !!venvStatus?.exists;
-      refs.venvRemoveAll.hidden = !showAll;
-      refs.venvRemoveAll.disabled = venvBusy;
-      refs.venvRemoveAll.textContent = venvConfirmKey === 'uninstall:all' ? '确认删除整个 venv' : '删除 venv';
-    }
-    if (refs.venvLog) {
-      refs.venvLog.hidden = !venvLogText;
-      refs.venvLog.textContent = venvLogText;
-    }
-  }
-
-  function renderDocPreviewBox(file, ext, groupId) {
-    const box = el(doc, 'div', 'wf-doc-box');
-    const groupInfo = Array.isArray(venvStatus?.groups)
-      ? venvStatus.groups.find(g => g.id === groupId)
-      : null;
-
-    if (docPreview && docPreview.path === file.path) {
-      const data = docPreview.data || {};
-      const header = el(doc, 'p', 'hint wf-doc-meta');
-      const parts = [`${ext.toUpperCase()} 文本提取`];
-      if (data.title) parts.push(data.title);
-      if (Number.isFinite(data.total_sections)) parts.push(`共 ${data.total_sections} 节`);
-      if (data.truncated) parts.push('已截断');
-      header.textContent = parts.join(' · ');
-      box.append(header);
-      const sections = Array.isArray(data.sections) ? data.sections : [];
-      for (const sec of sections) {
-        const card = el(doc, 'section', 'wf-doc-section');
-        card.append(el(doc, 'h4', 'wf-doc-section-title', sec.label || '内容'));
-        card.append(boundedPre(doc, String(sec.text ?? ''), 'wf-doc-section-text'));
-        box.append(card);
-      }
-      return box;
-    }
-
-    if (venvLoading && !venvStatus) {
-      box.append(el(doc, 'p', 'hint', '正在检查可选文档预览依赖…'));
-      return box;
-    }
-    if (venvStatus && !venvStatus.python3_available) {
-      box.append(el(doc, 'p', 'hint', `未检测到 python3，无法提取 ${ext.toUpperCase()} 文本。`));
-      return box;
-    }
-    if (venvStatus && !venvStatus.venv_module_available) {
-      box.append(el(doc, 'p', 'hint', `宿主 python3 缺少 venv 模块，无法安装可选 ${groupId} 预览依赖。`));
-      return box;
-    }
-    if (groupInfo?.installed) {
-      const bar = el(doc, 'div', 'wf-optin-card');
-      bar.append(el(doc, 'p', 'hint', `可选 ${groupInfo.label} 依赖已就绪，可按需提取文本/表格用于页内浏览。`));
-      const btn = el(doc, 'button', 'primary', docExtracting ? '提取中…' : '提取文本预览');
-      btn.type = 'button';
-      btn.disabled = docExtracting;
-      btn.onclick = () => void extractDocumentPreview(file.path);
-      bar.append(btn);
-      box.append(bar);
-      return box;
-    }
-
-    const card = el(doc, 'div', 'wf-optin-card');
-    const pkgs = Array.isArray(groupInfo?.packages) ? groupInfo.packages.join(', ') : (groupId === 'pdf' ? 'pypdf' : 'python-docx, openpyxl, python-pptx');
-    card.append(
-      el(doc, 'p', 'wf-optin-title', `${ext.toUpperCase()} 预览需要可选 Python 依赖`),
-      el(doc, 'p', 'hint', `纯 Rust/JS 不内置该格式解析；启用后仅安装 ${pkgs} 到 WebUI 专用 venv（默认未安装）。`),
-    );
-    if (venvStatus) {
-      card.append(makeConfirmButtons(
-        `install:${groupId}`,
-        `启用 ${groupInfo?.label || groupId}`,
-        '确认安装到 WebUI venv',
-        async () => {
-          const ok = await mutateVenv('install', groupId);
-          if (ok && currentFile?.path === file.path) void extractDocumentPreview(file.path);
-        },
-      ));
-    } else {
-      const checkBtn = el(doc, 'button', '', '检查可选依赖');
-      checkBtn.type = 'button';
-      checkBtn.onclick = () => void refreshVenvStatus();
-      card.append(checkBtn);
-    }
-    box.append(card);
-    return box;
   }
 
   function renderViewer() {
@@ -1149,8 +868,6 @@ export function createWorkspaceFilesView(state, {
         more.onclick = () => void loadMoreText();
         nodes.push(more);
       }
-    } else if (DOC_GROUP_BY_EXT.has(ext)) {
-      nodes.push(renderDocPreviewBox(currentFile, ext, DOC_GROUP_BY_EXT.get(ext)));
     } else {
       nodes.push(el(doc, 'p', 'hint wf-pad-note', `二进制或非 UTF-8 文件（${formatFileBytes(currentFile.bytes)}），暂不支持页内文本编辑。`));
     }
@@ -1188,31 +905,6 @@ export function createWorkspaceFilesView(state, {
       refs.newForm.onsubmit = event => {
         event.preventDefault();
         void createEntry(refs.newPath?.value || '');
-      };
-    }
-    if (refs.venvToggle) {
-      refs.venvToggle.onclick = () => {
-        if (!refs.venvPanel) return;
-        const willOpen = refs.venvPanel.hidden;
-        refs.venvPanel.hidden = !willOpen;
-        refs.venvToggle.setAttribute('aria-expanded', String(willOpen));
-        if (willOpen) {
-          renderVenvPanel();
-          if (!venvStatus && !venvLoading) void refreshVenvStatus();
-        }
-      };
-    }
-    if (refs.venvRefresh) {
-      refs.venvRefresh.onclick = () => void refreshVenvStatus();
-    }
-    if (refs.venvRemoveAll) {
-      refs.venvRemoveAll.onclick = () => {
-        if (venvConfirmKey === 'uninstall:all') {
-          void mutateVenv('uninstall', 'all');
-        } else {
-          venvConfirmKey = 'uninstall:all';
-          renderVenvPanel();
-        }
       };
     }
     if (refs.conflictReload) {
@@ -1293,19 +985,9 @@ export function createWorkspaceFilesView(state, {
     draftText = '';
     saving = false;
     conflictActive = false;
-    docPreview = null;
-    docExtracting = false;
-    venvStatus = null;
-    venvLoading = false;
-    venvBusy = false;
-    venvLogText = '';
-    venvConfirmKey = null;
-    venvError = '';
     if (refs.filter) refs.filter.value = '';
     if (refs.newBar) refs.newBar.hidden = true;
     if (refs.newPath) refs.newPath.value = '';
-    if (refs.venvPanel) refs.venvPanel.hidden = true;
-    if (refs.venvToggle) refs.venvToggle.setAttribute('aria-expanded', 'false');
     if (refs.tree) refs.tree.replaceChildren();
     setStatus('');
     renderViewer();
@@ -1323,8 +1005,6 @@ export function createWorkspaceFilesView(state, {
     openEntry,
     saveEntry,
     createEntry,
-    refreshVenvStatus,
-    extractDocumentPreview,
     hasDirty,
     reset,
     state: () => ({
@@ -1333,8 +1013,6 @@ export function createWorkspaceFilesView(state, {
       editing,
       draftText,
       conflictActive,
-      venvStatus,
-      docPreview,
     }),
   };
 }

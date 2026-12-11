@@ -477,7 +477,7 @@ fn build_request_merges_consecutive_roles_and_rejects_system_messages() {
                 user("x"),
                 json!({ "role": "assistant", "content": "y", "reasoning_content": "hidden" }),
             ],
-            "unknown_message_field",
+            "incompatible_history_reasoning_content",
         ),
     ];
     for (messages, code) in cases {

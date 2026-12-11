@@ -61,6 +61,7 @@ pub(super) struct Lifecycle {
 impl Record {
     pub fn row(&self, status: &str) -> Value {
         let mut row = json!({"id":self.id,"name":name(&self.path),"path":self.path,"status":status,
+            "location":"local",
             "archived":self.lifecycle.is_some_and(|l| l.archived)});
         if self.default {
             row["default"] = json!(true);

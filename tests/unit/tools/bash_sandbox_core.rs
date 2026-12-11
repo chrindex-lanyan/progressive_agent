@@ -1,5 +1,5 @@
-use super::history_access_tests::{record_artifact_call, result};
 use super::*;
+use super::{record_artifact_call, result};
 use crate::sandbox_launch_fds::{BASH_VIEW_MISSING_TARGET, BASH_VIEW_MISSING_TARGET_PATH};
 
 async fn install_bash_host(f: &mut Fixture, host: ToolHost) {

@@ -36,7 +36,7 @@ use crate::wire::{CONFLICT, NOT_FOUND, RpcError, STORAGE_ERROR};
 
 // Journal format is independent of SQLite migrations; v1/v2 events stay unchanged.
 pub const SCHEMA_VERSION: u32 = 2;
-pub const DATABASE_SCHEMA_VERSION: u32 = 38;
+pub const DATABASE_SCHEMA_VERSION: u32 = 39;
 /// v36 durable member delivery queue. A row exists only for an already persisted
 /// leader/operator message addressed to a worker; binding to a run and injection
 /// into a request are separate facts.
@@ -56,16 +56,6 @@ CREATE TABLE IF NOT EXISTS team_leader_message_wakes (
     stop_revision INTEGER NOT NULL CHECK (stop_revision > 0)
 );
 ";
-pub(crate) use attachment_grants::DocumentGrantRead;
-mod asset_grants;
-#[cfg(target_os = "linux")]
-pub(crate) use asset_grants::AssetParticipant;
-pub(crate) use asset_grants::{AssetGrant, AssetSource, AssetSourceKey, AssetSourceKind};
-#[cfg(target_os = "linux")]
-mod workbench_assets;
-#[cfg(target_os = "linux")]
-pub(crate) use workbench_assets::{WorkbenchAsset, WorkbenchSource};
-mod attachment_grants;
 mod blackboard;
 
 #[derive(Clone, Debug, Default)]
@@ -78,27 +68,10 @@ const MAX_INPUT_BYTES: usize = 128 * 1024;
 const MAX_LINE_BYTES: usize = 1_048_576;
 const MAX_EVENTS: usize = 1000;
 const DATABASE_NAME: &str = "storage.sqlite3";
-mod archive_retention;
-pub use archive_retention::{
-    ARCHIVE_RETENTION_DAYS, EXPIRING_SOON_DAYS, RetentionState, RetentionStatus,
-};
 mod assets;
-pub(crate) use assets::{ASSET_BLOCK_BYTES, read_verified_page};
-pub(crate) mod input_documents;
-mod root_images;
 pub(crate) use business::AttachmentPersistError;
 #[cfg(target_os = "linux")]
-mod backup_verification;
-#[cfg(target_os = "linux")]
-mod retention;
-#[cfg(target_os = "linux")]
-mod retirement_files;
-#[cfg(target_os = "linux")]
-mod session_dependencies;
-#[cfg(target_os = "linux")]
-mod session_retention;
-#[cfg(target_os = "linux")]
-mod session_retirement;
+mod asset_gc;
 mod workspace_identity;
 #[cfg(target_os = "linux")]
 mod workspace_offline;
@@ -106,83 +79,6 @@ mod workspace_offline;
 mod workspace_relocation;
 #[cfg(target_os = "linux")]
 mod workspace_selection;
-
-/// Read-only evidence inspection, without deletion, reference release or recovery.
-pub fn inspect_session_retention(
-    data_dir: &Path,
-    session: Uuid,
-    archive: Option<&Path>,
-) -> Result<Value> {
-    #[cfg(target_os = "linux")]
-    return session_retention::run(data_dir, session, archive);
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (data_dir, session, archive);
-        anyhow::bail!("offline session retention preflight is currently supported on Linux only")
-    }
-}
-
-/// Compare a verified offline-backup/1 or /2 snapshot with current data, without deleting it.
-pub fn inspect_session_retention_with_backup(
-    data_dir: &Path,
-    session: Uuid,
-    backup: &Path,
-) -> Result<Value> {
-    #[cfg(target_os = "linux")]
-    return session_retention::run_with_backup(data_dir, session, None, Some(backup));
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (data_dir, session, backup);
-        anyhow::bail!("offline session retention preflight is currently supported on Linux only")
-    }
-}
-
-/// Preview or explicitly apply release of an already-deleted, preserved session.
-/// The plan must come from a current preview. Shared assets use separate GC.
-pub fn retire_session(
-    data_dir: &Path,
-    session: Uuid,
-    archive: Option<&Path>,
-    backup: Option<&Path>,
-    expected_plan: Option<&str>,
-) -> Result<Value> {
-    #[cfg(target_os = "linux")]
-    return session_retirement::run(data_dir, session, archive, backup, expected_plan);
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (data_dir, session, archive, backup, expected_plan);
-        anyhow::bail!("offline session retirement is currently supported on Linux only")
-    }
-}
-
-/// Explicit bounded group retirement. A group requires one complete backup;
-/// a singleton preserves the existing full-record or full-backup workflow.
-pub fn retire_sessions(
-    data_dir: &Path,
-    sessions: &[Uuid],
-    archive: Option<&Path>,
-    backup: Option<&Path>,
-    expected_plan: Option<&str>,
-) -> Result<Value> {
-    ensure!(
-        !sessions.is_empty(),
-        "at least one retention session is required"
-    );
-    if let [session] = sessions {
-        return retire_session(data_dir, *session, archive, backup, expected_plan);
-    }
-    ensure!(
-        archive.is_none(),
-        "group retirement requires complete backup evidence"
-    );
-    #[cfg(target_os = "linux")]
-    return session_retirement::run_group(data_dir, sessions, backup, expected_plan);
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (data_dir, sessions, backup, expected_plan);
-        anyhow::bail!("offline group retirement is currently supported on Linux only")
-    }
-}
 
 /// Explicit offline selection; creating an identity never reuses archived history.
 #[derive(Clone, Copy)]
@@ -219,40 +115,19 @@ pub fn relocate_workspace(
     }
 }
 
-/// Explicit offline operator maintenance; never available on a running Store.
-/// Preview and apply both acquire the Core instance lock without migrations,
-/// recovery, configuration, Provider access or a workspace path dependency.
-pub fn maintain_assets(data_dir: &Path, expected_plan: Option<&str>) -> Result<Value> {
+/// Lightweight offline orphan asset garbage collector; never available on a running Store.
+pub fn maintain_assets(data_dir: &Path, apply: bool) -> Result<Value> {
     #[cfg(target_os = "linux")]
-    return retention::run(data_dir, expected_plan);
+    return asset_gc::run(data_dir, apply);
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (data_dir, expected_plan);
+        let _ = (data_dir, apply);
         anyhow::bail!("offline asset maintenance is currently supported on Linux only")
     }
 }
-/// Optional diagnostic expiration is opt-in and bound to the returned plan.
-/// Required evidence and all other durable owners remain strong references.
-pub fn maintain_assets_with_debug_cutoff(
-    data_dir: &Path,
-    expected_plan: Option<&str>,
-    debug_before: Option<&str>,
-) -> Result<Value> {
-    #[cfg(target_os = "linux")]
-    return retention::run_with_debug_cutoff(data_dir, expected_plan, debug_before);
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (data_dir, expected_plan, debug_before);
-        anyhow::bail!("offline asset maintenance is currently supported on Linux only")
-    }
-}
-mod automations;
-pub use automations::{Automation, AutomationRun, SaveAutomation};
 mod budget;
 mod business;
 pub(crate) use business::InputConsumption;
-mod history_access;
-pub(crate) use history_access::WorkspaceTextWitness;
 mod jobs;
 mod journal;
 pub(crate) use journal::RecoveryVersion;
@@ -263,17 +138,11 @@ pub(crate) enum TranscriptCursor {
 }
 
 pub(crate) type StateHistory = (Vec<JournalEvent>, Vec<JournalEvent>);
-mod kb;
-#[cfg(target_os = "linux")]
-mod kb_host;
 mod lifecycle;
 mod workspaces;
 pub(crate) use workspaces::WorkspaceActionArgs;
-mod goal;
 mod open;
 mod plan;
-mod progress;
-pub(crate) use goal::GoalChange;
 mod questions;
 mod recall;
 mod session_search;
@@ -281,16 +150,12 @@ pub(crate) use session_search::ListSessionPage;
 #[cfg(unix)]
 pub(crate) use session_search::read_workbench_session_page;
 mod session_artifacts;
-pub(crate) use session_artifacts::{
-    ListSessionArtifacts, ReadSessionArtifact, transcript_artifact_origins, transcript_artifacts,
-};
+pub(crate) use session_artifacts::{transcript_artifact_origins, transcript_artifacts};
 mod history_index;
 mod session_history;
 pub(crate) use session_history::{ReadSessionEvent, SearchSession, SearchWorkspace};
-mod tasknode;
 mod team;
 pub(crate) mod team_observation;
-pub use tasknode::{INTERVAL_RULE_ID, TasknodeOccurrence, TasknodeWake};
 
 fn default_interactive() -> bool {
     true
@@ -347,8 +212,6 @@ pub struct Storage {
     // Drop the connection before releasing the instance lock.
     db: Connection,
     _lock: InstanceLock,
-    /// Shared global KB identity accepted by new grants and session provenance.
-    pub(crate) host_global_scope_id: Option<Uuid>,
     data_dir: PathBuf,
     workspace_id: Uuid,
     workspace_gate: Arc<crate::workspace_gate::WorkspaceGate>,
@@ -362,8 +225,6 @@ pub struct Storage {
     boundaries: HashMap<Uuid, journal::CommittedBoundary>,
     // Bounded recent bodies for identity lookups; never an authority.
     recent: std::cell::RefCell<journal::RecentEvents>,
-    // Last archive-retention sweep attempt; throttles the list-path wheel.
-    archive_sweep: Option<std::time::Instant>,
     // Entry-count and accounted-byte bounded journals that passed a
     // full physical verification. Entries are keyed by the file generation and
     // the durable receipt, and are only extended by this Store's own appends.
@@ -423,14 +284,6 @@ impl Storage {
     fn try_schema_version(&self) -> rusqlite::Result<u32> {
         self.db
             .pragma_query_value(None, "user_version", |row| row.get(0))
-    }
-
-    /// Test-only readiness projection: changes user_version without rewriting
-    /// the already-open v16 table. Real legacy table preservation is covered by
-    /// the v15->v16 migration tests, not by this compatibility helper.
-    #[cfg(test)]
-    pub(crate) fn project_schema_version_for_readiness_test(&mut self, version: u32) -> Result<()> {
-        Ok(self.db.pragma_update(None, "user_version", version)?)
     }
 
     /// Test-only real SQLite error: deny reads of the schema header while
@@ -1582,7 +1435,6 @@ fn input_row(row: &Row<'_>) -> rusqlite::Result<InputRecord> {
         created_at: row.get(4)?,
         consumed_by: optional_uuid_column(row, 5)?,
         images,
-        documents: Vec::new(),
         origin: match row.get::<_, String>(6)?.as_str() {
             "user" => InputOrigin::User,
             "operator_verification" => InputOrigin::OperatorVerification,

@@ -1,27 +1,18 @@
 import {context,current,operationId,submission,eligibility,clearPreview,retainInterruptedPreview,hasUnconfirmedUploadSubmit,outcomeAcknowledgementEligible,approvalScope,approvalChecks,pendingApprovalId,isTerminalApprovalStatus,sessionSettingBlock,LIVE_SESSION_SETTINGS} from './state.mjs';
 import {clipped} from './renderers/safe.mjs';
 import {isNetworkUnreachableText,isTransientBannerText} from './rpc.mjs';
-import {replayNodes} from './renderers/replay.mjs';
 import {$,status} from './views/dom.mjs';
 import {questionOperationId} from './views/questions.mjs';
 import {imageInputAvailable,imageSources} from './images.mjs';
-import {validInputDocuments} from './document-uploads.mjs';
 
 const HASH=/^[0-9a-f]{64}$/;
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 function attachmentAckMatches(result,session,pending){
   const input=result?.input,expected=pending.params.images??[];
   const images=input?.images===undefined?[]:input.images;
-  const documents=input?.documents===undefined?[]:input.documents,expectedDocuments=pending.params.documents??[];
   if(result?.session_id!==session||input?.session_id!==session||input?.operation_id!==pending.operation
     ||typeof input.id!=='string'||!UUID.test(input.id)||typeof result.queued!=='boolean'
     ||input.content!==pending.text||!Array.isArray(images)||images.length!==expected.length)return false;
-  if(!validInputDocuments(documents)||documents.length!==expectedDocuments.length||!documents.every((doc,index)=>{
-    const source=expectedDocuments[index];
-    const ready=pending.documentMetadata.find(entry=>entry.upload_id===source.upload_id);
-    return doc.upload_id===source.upload_id&&!!ready&&ready.format===doc.format&&ready.media_type===doc.media_type
-      &&ready.sha256===doc.asset.sha256&&ready.bytes===doc.asset.bytes;
-  }))return false;
   return images.every((image,index)=>{
     const source=expected[index],actual=image?.source,asset=image?.asset;
     const key=Object.hasOwn(source,'upload_id')?'upload_id':'path';
@@ -46,7 +37,7 @@ export function confirmLogout(state,dirty,confirm){
   return confirm(messages.join('')+'继续退出？');
 }
 
-export function createActions({state,rpc,render,refresh,loadSessions,onError,imageUploads=null,documentUploads=null,feedback=null,confirm=message=>globalThis.confirm?.(message)===true}) {
+export function createActions({state,rpc,render,refresh,loadSessions,onError,imageUploads=null,feedback=null,confirm=message=>globalThis.confirm?.(message)===true}) {
   let inputTimeout=null;
   function clearInputBanner(node){
     const banner=$('chat-status');
@@ -85,12 +76,10 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
   }
   function submitDraft(pending,retry=false){
     const session=state.session.id;
-    const local=feedback?.start('input',pending.operation,{text:pending.text,attachments:(pending.params.images?.length??0)+(pending.params.documents?.length??0)});
+    const local=feedback?.start('input',pending.operation,{text:pending.text,attachments:pending.params.images?.length??0});
     const matches=result=>result?.session_id===session&&result.input?.session_id===session&&
       result.input.operation_id===pending.operation&&typeof result.input.id==='string';
-    const definitivelyRejected=error=>pending.params.documents?.length
-      ?['image_upload_submit_rejected','document_upload_submit_rejected'].includes(error?.data?.code)
-      :['image_upload_unavailable','image_upload_submit_rejected'].includes(error?.data?.code);
+    const definitivelyRejected=error=>['image_upload_unavailable','image_upload_submit_rejected'].includes(error?.data?.code);
     return action('session.submit',pending.params,{
       operation:pending.operation,project:!pending.hasUploads,
       observe(result,error){
@@ -110,8 +99,7 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
         if(feedback&&!matches(result))throw Error('发送响应身份不匹配，请核对上次发送');
         if(state.pendingSubmissions.get(session)===pending)state.pendingSubmissions.delete(session);
         imageUploads?.accept(pending.params.images);
-        documentUploads?.accept(pending.params.documents);
-        if($('composer-input').value===pending.text){$('composer-input').value='';state.drafts.set(session,'');}
+                if($('composer-input').value===pending.text){$('composer-input').value='';state.drafts.set(session,'');}
         if($('composer-images')?.value===pending.paths){$('composer-images').value='';state.imageDrafts.set(session,'');}
         // The send button is re-rendered after submit; keep the caret in the
         // composer instead of dropping focus to BODY (WDC-006).
@@ -124,8 +112,7 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
         if(!retry&&pending.hasUploads&&definite&&state.pendingSubmissions.get(session)===pending){
           state.pendingSubmissions.delete(session);
           imageUploads?.reject?.(session,pending.uploadMetadata);
-          documentUploads?.reject?.(session,pending.documentMetadata);
-        }
+                  }
         const timedOut=!pending.hasUploads&&error?.code==='timeout';
         // If timeline reconciliation already removed this send, do not paint an obsolete error.
         if(timedOut&&state.pendingSubmissions.get(session)!==pending){
@@ -144,11 +131,7 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
       if(previous?.hasUploads)throw Error('请先核对上次附件发送结果');
       const spec=submission(text);
       const pathSources=imageSources(paths),uploadSources=imageUploads?.readySources()??[];
-      const images=[...pathSources,...uploadSources],documents=documentUploads?.readySources()??[];
-      if(documents.length){
-        if(spec.method!=='session.submit')throw Error('控制命令不能携带文档');
-        spec.params.documents=Object.freeze(documents.map(source=>Object.freeze(source)));
-      }
+      const images=[...pathSources,...uploadSources];
       if(images.length){
         if(spec.method!=='session.submit')throw Error('控制命令不能携带图片');
         if(pathSources.length&&!imageInputAvailable(state))throw Error('当前 Core 未提供图片输入，请先移除图片路径');
@@ -168,9 +151,9 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
       const signature=JSON.stringify(spec.params);
       const operation=previous?.signature===signature?previous.operation:operationId();
       const uploadMetadata=Object.freeze(uploadSources.length?imageUploads.readyMetadata(uploadSources):[]);
-      const documentMetadata=Object.freeze(documents.length?documentUploads.readyMetadata(documents):[]);
+      const documentMetadata=Object.freeze([]);
       const pending=Object.freeze({signature,operation,params:Object.freeze(spec.params),text,paths,
-        hasUploads:uploadSources.length>0||documents.length>0,uploadMetadata,documentMetadata});
+        hasUploads:uploadSources.length>0,uploadMetadata,documentMetadata});
       state.pendingSubmissions.set(state.session.id,pending);
       return submitDraft(pending);
     }catch(error){return onError(error);}
@@ -343,9 +326,7 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
     const selected=()=>state.authenticated&&state.approvalChecks===lifetime&&approvalScope(state)===scope;
     try {
       const decision={session_id:ctx.session_id,approval_id:id,reason};
-      const result=contextLifetime&&approved
-        ? await rpc.host('workbench.context_grant.approve',{...decision,workspace_id:state.workspaceId,lifetime:contextLifetime})
-        : await rpc.call('approval.decide',{...decision,approved,...state.capabilities.has('approval.window')?{summary:true}:{}});
+      const result=await rpc.call('approval.decide',{...decision,approved,...state.capabilities.has('approval.window')?{summary:true}:{}});
       const record=result?.approval;
       if(record?.id!==id||record.status!==(approved?'approved':'denied'))throw Error('审批响应未确认决定');
       feedback?.update(local,result.effective===true?'effective':'recorded');
@@ -377,9 +358,6 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
     try{const r=await rpc.call('provider.test',binding);if(!current(state,ctx))return;$('model-probe-result').textContent=clipped(r,16000);$('model-probe-result').hidden=false;status('model-probe-status',`已完成连接探测，不代表推理可用。是否调用推理：${r.inference_called===false?'否':r.inference_called===true?'是':'不可得'}`,'is-ok');}
     catch(e){if(current(state,ctx))onError(e,'model-probe-status');}finally{if(current(state,ctx)){state.busy.delete('probe');render();}}
   }
-  function replay(){return action('session.replay',{}, {busy:'replay',target:'replay-status',message:'回放校验完成',accept(r){
-    $('replay-result').replaceChildren(...replayNodes(document,r));
-  }});}
   function reconcileLocalInput(){
     const session=state.session?.id,pending=state.pendingSubmissions.get(session);
     if(!pending||pending.hasUploads)return;
@@ -393,5 +371,5 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
       return;
     }
   }
-  return {send,retrySubmission,reconcileLocalInput,stop,resume,acknowledgeUnknown,lifecycle,model,prompt,answerQuestion,cancelQuestion,decide,probe,replay};
+  return {send,retrySubmission,reconcileLocalInput,stop,resume,acknowledgeUnknown,lifecycle,model,prompt,answerQuestion,cancelQuestion,decide,probe};
 }

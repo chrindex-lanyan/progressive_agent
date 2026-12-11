@@ -417,7 +417,7 @@ pub(super) fn carrier(
     )
 }
 
-pub(super) fn finish(mut carrier: Value, content: Vec<Value>) -> Result<Value, ProviderError> {
+pub(crate) fn finish(mut carrier: Value, content: Vec<Value>) -> Result<Value, ProviderError> {
     let contract = Contract::from_carrier(&carrier)
         .ok_or_else(|| fail("unsupported", "continuation_contract"))?;
     let mut message = normalized(&content, contract)?;
@@ -476,6 +476,7 @@ pub(super) fn project(
     Ok(carrier["content"].as_array().unwrap().clone())
 }
 
+#[cfg(test)]
 fn selected_block(selected: &Value) -> Result<Value, ProviderError> {
     keys(object(selected)?, &["role", "content"])?;
     if selected["role"] != "user" || selected["content"].as_str().is_none_or(str::is_empty) {
@@ -484,6 +485,7 @@ fn selected_block(selected: &Value) -> Result<Value, ProviderError> {
     Ok(json!({"type":"text","text":selected["content"]}))
 }
 
+#[cfg(test)]
 pub(crate) fn bind_input(
     message: &mut Value,
     config: &ProviderConfig,
@@ -527,6 +529,7 @@ pub(crate) fn bind_input(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn validate_input_source(
     message: &Value,
     body: &Value,
@@ -551,6 +554,7 @@ pub(crate) fn validate_input_source(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn validate_source(
     message: &Value,
     config: &ProviderConfig,
@@ -564,3 +568,8 @@ pub(crate) fn validate_source(
 #[cfg(test)]
 #[path = "../../../tests/unit/providers/anthropic_continuation.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(crate) fn carrier_for_test(config: &ProviderConfig, body: &Value) -> Value {
+    carrier(Contract::for_config(config).unwrap(), config, body).unwrap()
+}

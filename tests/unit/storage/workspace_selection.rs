@@ -1,5 +1,4 @@
 use super::*;
-use crate::kb::{KbLimits, KbScope};
 use crate::workspace_settings::WorkspaceSettings;
 use std::os::unix::fs::symlink;
 
@@ -41,17 +40,6 @@ fn create(data: &Path, path: &Path) -> Uuid {
 fn workspace_identity_new_keeps_old_history_assets_kb_and_project_separate() {
     let (_root, data, path, mut storage, session) = fixture();
     let old = storage.workspace_id;
-    storage.kb_ensure_scope(KbScope::Workspace).unwrap();
-    storage
-        .kb_create_category(
-            KbScope::Workspace,
-            None,
-            "Original",
-            "operator",
-            &KbLimits::default(),
-            None,
-        )
-        .unwrap();
     let asset = storage.put_asset(b"original asset").unwrap();
     assert!(matches!(
         storage.append(EventDraft {
@@ -88,21 +76,13 @@ fn workspace_identity_new_keeps_old_history_assets_kb_and_project_separate() {
     .unwrap();
     let fresh: Uuid = serde_json::from_value(report["workspace_id"].clone()).unwrap();
     assert_ne!(fresh, old);
-    let mut storage = Storage::open(&data, &path).unwrap();
+    let storage = Storage::open(&data, &path).unwrap();
     assert_eq!(storage.workspace_id, fresh);
     assert!(storage.list_all_sessions().unwrap().is_empty());
     assert!(storage.get_session(session).is_err());
     assert!(storage.read_asset(&asset).is_err());
-    storage.kb_ensure_scope(KbScope::Workspace).unwrap();
-    assert!(
-        storage
-            .kb_list_categories(KbScope::Workspace)
-            .unwrap()
-            .is_empty()
-    );
     drop(storage);
-    let gc = retention::run(&data, None).unwrap();
-    retention::run(&data, gc["plan_id"].as_str()).unwrap();
+    asset_gc::run(&data, true).unwrap();
     apply(&data, WorkspaceIdentityAction::Select(old));
     let storage = Storage::open(&data, &path).unwrap();
     assert_eq!(storage.workspace_id, old);
@@ -110,24 +90,8 @@ fn workspace_identity_new_keeps_old_history_assets_kb_and_project_separate() {
     assert_eq!(storage.get_session(session).unwrap().title, "original");
     assert_eq!(fs::read(storage.journal_path(session)).unwrap(), journal);
     assert_eq!(storage.read_asset(&asset).unwrap(), b"original asset");
-    assert_eq!(
-        storage
-            .kb_list_categories(KbScope::Workspace)
-            .unwrap()
-            .len(),
-        1
-    );
-    let export = crate::bundle::build_export(
-        &storage,
-        session,
-        Default::default(),
-        &tokio_util::sync::CancellationToken::new(),
-    )
-    .unwrap();
-    assert_eq!(
-        crate::bundle::verify_bundle(&export.bytes).unwrap()["verified"],
-        true
-    );
+    let events = storage.verified_journal(session).unwrap();
+    assert!(!events.is_empty());
     assert_eq!(fs::read(path.join("keep.txt")).unwrap(), b"project bytes");
     assert_eq!(fs::read(settings.path()).unwrap(), overlay);
 }
@@ -357,7 +321,7 @@ fn workspace_identity_relocation_of_unselected_archive_preserves_other_path_sele
     assert!(!storage.workspace_gate.is_active());
     assert_eq!(storage.get_session(session).unwrap().id, session);
     drop(storage);
-    assert!(retention::run(&data, None).is_ok());
+    assert!(asset_gc::run(&data, false).is_ok());
 }
 
 #[test]

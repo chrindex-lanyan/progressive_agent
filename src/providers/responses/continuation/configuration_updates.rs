@@ -235,6 +235,7 @@ pub(super) fn validate_prefix(message: &Value, body: &Value) -> Result<(), Provi
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn validate_source(
     message: &Value,
     config: &ProviderConfig,

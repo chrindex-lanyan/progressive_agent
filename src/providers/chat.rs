@@ -985,55 +985,53 @@ pub struct ChatClient {
     pub(super) x_api_key: Option<HeaderValue>,
 }
 
-/// Pure frozen-request projection for replay; no network, credentials, or environment.
-/// Build from an explicitly validated private sidecar. Ordinary callers use
-/// build_request and cannot supply private references through message JSON.
-pub(crate) fn build_request_with_root_images(
-    config: &ProviderConfig,
-    messages: &[Value],
-    tools: &[Value],
-    images: &crate::projection::RootImageProjection,
-) -> Result<Value, ProviderError> {
-    if images.is_empty() {
-        return build_request(config, messages, tools);
-    }
-    let expanded = images
-        .expand(config, messages)
-        .map_err(|_| fail("unsupported", "root_image_projection"))?;
-    let mut count = 0usize;
-    let mut bytes = 0u64;
-    for message in &expanded {
-        for image in
-            crate::images::message_images(message).map_err(|code| fail("unsupported", code))?
-        {
-            count += 1;
-            bytes = bytes.saturating_add(image.asset.bytes);
-        }
-    }
-    if count > crate::images::MAX_IMAGES {
-        return Err(fail("unsupported", "image_input_count"));
-    }
-    if bytes > crate::images::MAX_TOTAL_IMAGE_BYTES as u64 {
-        return Err(fail("unsupported", "image_total_bytes_exceeded"));
-    }
-    build_request(config, &expanded, tools)
-}
-
 pub fn build_request(
     config: &ProviderConfig,
     messages: &[Value],
     tools: &[Value],
 ) -> Result<Value, ProviderError> {
+    build_request_with_fallback(config, messages, tools, false)
+}
+
+pub(crate) fn build_request_with_fallback(
+    config: &ProviderConfig,
+    messages: &[Value],
+    tools: &[Value],
+    allow_canonical_fallback: bool,
+) -> Result<Value, ProviderError> {
     if config.profile == Profile::OpenAiResponses {
-        return super::responses::build_request(config, messages, tools);
+        return super::responses::build_request_with_fallback(
+            config,
+            messages,
+            tools,
+            allow_canonical_fallback,
+        );
     }
     if config.profile == Profile::AnthropicMessages {
-        return super::anthropic::build_request(config, messages, tools);
+        return super::anthropic::build_request_with_fallback(
+            config,
+            messages,
+            tools,
+            allow_canonical_fallback,
+        );
     }
     config.validate()?;
     let tools = project_tools(tools)?;
-    let mut projected = Vec::with_capacity(messages.len());
-    project_messages(messages, config, !tools.is_empty(), Some(&mut projected))?;
+    let mut stripped;
+    let effective_messages = if allow_canonical_fallback {
+        stripped = messages.to_vec();
+        super::continuation::strip_carriers(&mut stripped, config);
+        stripped.as_slice()
+    } else {
+        messages
+    };
+    let mut projected = Vec::with_capacity(effective_messages.len());
+    project_messages(
+        effective_messages,
+        config,
+        !tools.is_empty(),
+        Some(&mut projected),
+    )?;
     chat_envelope(
         config,
         Value::Array(projected),

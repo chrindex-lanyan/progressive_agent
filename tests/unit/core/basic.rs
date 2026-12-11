@@ -5,94 +5,6 @@ fn setup() -> (tempfile::TempDir, Arc<Core>) {
     (dir, Core::new(store, 1))
 }
 #[tokio::test]
-async fn document_source_reads_an_accepted_input_before_it_is_consumed() {
-    use crate::document_uploads::{DocumentFormat, LoadedDocument};
-    use base64::Engine as _;
-
-    let (_dir, core) = setup();
-    let original = b"%PDF-1.4 original";
-    let (session, other, document) = {
-        let mut store = core.storage.lock().unwrap();
-        let session = store.create_session(Uuid::new_v4(), "original").unwrap().id;
-        let other = store.create_session(Uuid::new_v4(), "other").unwrap().id;
-        let uploads = [LoadedDocument {
-            upload_id: Uuid::new_v4(),
-            format: DocumentFormat::Pdf,
-            sha256: crate::compaction::digest(original),
-            bytes: Arc::new(original.to_vec()),
-        }];
-        let prepared = store
-            .prepare_loaded_attachment_input(session, Uuid::new_v4(), "queued", &[], &uploads)
-            .unwrap();
-        let input = store
-            .persist_loaded_attachment_input(prepared, &[], &uploads)
-            .unwrap();
-        assert!(input.consumed_by.is_none());
-        (session, other, input.documents.into_iter().next().unwrap())
-    };
-    let args = json!({"session_id":session, "document_id":document.document_id, "expected_sha256":document.asset.sha256});
-    let result = core
-        .business(document_uploads::SOURCE, args.clone())
-        .await
-        .unwrap();
-    assert_eq!(
-        result,
-        json!({"sha256":document.asset.sha256,"bytes":original.len(),"media_type":"application/pdf"})
-    );
-    let page = core
-        .business(
-            "session.asset",
-            json!({"session_id":session,"reference":document.asset}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        base64::engine::general_purpose::STANDARD
-            .decode(page["data_base64"].as_str().unwrap())
-            .unwrap(),
-        original
-    );
-    for (field, value) in [
-        ("session_id", json!(other)),
-        ("document_id", json!(document.upload_id)),
-        ("expected_sha256", json!("0".repeat(64))),
-    ] {
-        let mut invalid = args.clone();
-        invalid[field] = value;
-        assert_eq!(
-            core.business(document_uploads::SOURCE, invalid)
-                .await
-                .unwrap_err()
-                .code,
-            wire::NOT_FOUND
-        );
-    }
-    assert_eq!(
-        core.business_with_access(document_uploads::SOURCE, args.clone(), "plugin", false)
-            .await
-            .unwrap_err()
-            .code,
-        wire::NOT_FOUND
-    );
-    core.storage
-        .lock()
-        .unwrap()
-        .apply_session_action(
-            session,
-            Uuid::new_v4(),
-            crate::journal::SessionAction::Archive,
-        )
-        .unwrap();
-    assert_eq!(
-        core.business(document_uploads::SOURCE, args)
-            .await
-            .unwrap_err()
-            .code,
-        wire::NOT_FOUND
-    );
-}
-
-#[tokio::test]
 async fn ready_and_client_boundary() {
     let (_dir, core) = setup();
     let owner = Uuid::new_v4();
@@ -189,9 +101,8 @@ async fn blackboard_read_rpc_is_scoped_and_has_no_write_companion() {
     let session = {
         let mut storage = a.storage.lock().unwrap();
         let id = storage.create_session(Uuid::new_v4(), "board").unwrap().id;
-        storage
-            .put_blackboard_entry(id, Uuid::new_v4(), "same key", "only A", 0)
-            .unwrap();
+        storage.set_blackboard_mode(id, true).unwrap();
+        storage.write_blackboard_file(id, "only A").unwrap();
         id
     };
     let owner = Uuid::new_v4();
@@ -204,9 +115,24 @@ async fn blackboard_read_rpc_is_scoped_and_has_no_write_companion() {
             .contains(&json!(LIST))
     );
     let args = json!({"session_id":session});
+    let listed = call(&a, owner, &ac, LIST, args.clone()).await["result"].clone();
+    assert_eq!(listed["session_id"], json!(session));
+    assert_eq!(listed["enabled"], json!(true));
+    assert_eq!(listed["path"], json!(crate::blackboard::VIRTUAL_PATH));
+    assert_eq!(listed["content"], json!("only A"));
+    assert_eq!(listed["bytes"], json!(6));
+    assert_eq!(listed["lines"], json!(1));
     assert_eq!(
-        call(&a, owner, &ac, LIST, args.clone()).await["result"],
-        json!({"session_id":session,"entries":[{"key":"same key","text":"only A","revision":1}]})
+        call(&a, owner, &ac, "team.board.acquire", args.clone()).await["error"]["code"],
+        -32601
+    );
+    assert_eq!(
+        call(&a, owner, &ac, "session.goal.get", args.clone()).await["error"]["code"],
+        -32601
+    );
+    assert_eq!(
+        call(&a, owner, &ac, "session.progress.get", args.clone()).await["error"]["code"],
+        -32601
     );
     assert_eq!(
         call(&b, owner, &bc, LIST, args.clone()).await["error"]["code"],
@@ -238,7 +164,7 @@ async fn blackboard_read_rpc_is_scoped_and_has_no_write_companion() {
             .unwrap();
         let reply = call(&a, owner, &ac, LIST, args.clone()).await;
         if readable {
-            assert_eq!(reply["result"]["entries"][0]["text"], "only A");
+            assert_eq!(reply["result"]["content"], "only A");
         } else {
             assert_eq!(reply["error"]["code"], wire::NOT_FOUND);
         }
@@ -327,7 +253,7 @@ async fn model_discovery_capability_requires_a_wired_runtime() {
     let (_dir, core) = setup();
     let info = core.business("system.info", json!({})).await.unwrap();
     let capabilities = info["capabilities"].as_array().unwrap();
-    assert!(capabilities.contains(&json!("team.task.redispatch")));
+    assert!(!capabilities.contains(&json!("team.task.redispatch")));
     assert!(!capabilities.contains(&json!("provider.models.discover")));
 }
 
@@ -881,32 +807,6 @@ async fn team_wake_capabilities_are_storage_bound_and_runtime_independent() {
     assert_eq!(recovered["team"]["completion_wake"], true);
     assert_eq!(recovered["team"]["manual_completion_wake"], true);
     assert_eq!(recovered["team"]["task_invoke"], false);
-    assert!(
-        recovered["capabilities"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("team.completion.wake"))
-    );
-    assert!(
-        recovered["capabilities"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("team.message.wake"))
-    );
-    assert!(core.runtime.get().is_none());
-    assert!(
-        recovered["capabilities"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("session.input.documents.page"))
-    );
-    assert!(recovered.get("document_upload_limits").is_none());
-    assert!(
-        recovered["capabilities"]
-            .as_array()
-            .unwrap()
-            .contains(&json!(document_uploads::SOURCE))
-    );
     let session = core
         .storage
         .lock()
@@ -914,14 +814,6 @@ async fn team_wake_capabilities_are_storage_bound_and_runtime_independent() {
         .create_session(Uuid::new_v4(), "wake capability")
         .unwrap()
         .id;
-    let documents = core
-        .business(
-            "session.input.documents.page",
-            json!({"session_id":session}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(documents, json!({"items":[],"next_cursor":null}));
     core.storage.lock().unwrap().ensure_team(session).unwrap();
     let view = core
         .business("team.get", json!({"session_id":session}))
@@ -1035,7 +927,6 @@ async fn team_wake_capabilities_are_storage_bound_and_runtime_independent() {
     assert_eq!(broken_view["capabilities"]["message_wake"], false);
     assert_eq!(broken_view["capabilities"]["completion_wake"], false);
     assert_eq!(broken_view["capabilities"]["manual_completion_wake"], false);
-    assert_eq!(crate::kb::CAPABILITIES.len(), 13);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1163,13 +1054,29 @@ fn member_prompts_do_not_claim_every_tool_is_read_only() {
             !source.contains("Use only the exposed read-only workspace tools"),
             "{name} still has the blanket read-only member prompt"
         );
-        assert!(
-            source.contains("KB search and item.get are read-only"),
-            "{name} lacks the conditional read-only clarification"
-        );
-        assert!(
-            source.contains("If kb.proposal.create is present"),
-            "{name} lacks the conditional pending proposal clarification"
-        );
     }
+}
+
+pub(super) async fn dispatch(
+    core: &Core,
+    instance: Uuid,
+    client_ref: Uuid,
+    method: &str,
+    params: Value,
+) -> Result<Value, RpcError> {
+    let forwarded = core
+        .handle(
+            instance,
+            "rpc.dispatch",
+            json!({
+                "client_ref": client_ref,
+                "request": wire::request("rpc-test", method, params),
+            }),
+        )
+        .await?;
+    let response = forwarded["response"].clone();
+    if let Some(error) = response.get("error") {
+        return Err(serde_json::from_value(error.clone()).unwrap());
+    }
+    Ok(response["result"].clone())
 }

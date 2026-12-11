@@ -918,273 +918,44 @@ async fn worker_harness_data_and_reload_control_update_live_runtime() {
     worker.close().await;
 }
 
-#[tokio::test]
-async fn worker_eof_preserves_confirmed_claim_but_drops_blocked_batch() {
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .unwrap();
-    let f = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
-    let (sent, mut requests) = tokio::sync::mpsc::unbounded_channel::<Value>();
-    let mock = Router::new().route(
-        "/chat/completions",
-        post(move |Json(request): Json<Value>| {
-            sent.send(request).unwrap();
-            // No response headers until the real worker has been stopped.
-            std::future::pending::<axum::http::StatusCode>()
-        }),
-    );
-    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
-    let mut worker = Worker::start(&f, &f.data_a, &f.root_a).await;
-    let workspace = worker.ready["workspace_id"].as_str().unwrap().to_owned();
-    let client = worker.open().await;
-    let session = worker
-        .result(
-            &client,
-            "session.create",
-            json!({"operation_id":Uuid::new_v4(),"title":"worker EOF"}),
-        )
-        .await["id"]
-        .clone();
-    let mut members = Vec::new();
-    for name in ["confirmed owner", "invoked member", "idle claimant"] {
-        members.push(
-            worker
-                .result(
-                    &client,
-                    "team.member.create",
-                    json!({"session_id":session,"name":name}),
-                )
-                .await["id"]
-                .clone(),
-        );
-    }
-    let [confirmed_owner, invoked, idle]: [Value; 3] = members.try_into().unwrap();
-    let first = worker
-        .result(
-            &client,
-            "team.task.save",
-            json!({"session_id":session,"subject":"already confirmed"}),
-        )
-        .await;
-    let confirmed = worker
-        .result(
-            &client,
-            "team.task.claim_next",
-            json!({"session_id":session,"member_id":confirmed_owner}),
-        )
-        .await;
-    assert_eq!(confirmed["id"], first["id"]);
-    assert_eq!(confirmed["owner_member_id"], confirmed_owner);
-    assert_eq!(confirmed["status"], "in_progress");
-    let pending = worker
-        .result(
-            &client,
-            "team.task.save",
-            json!({"session_id":session,"subject":"next unclaimed task"}),
-        )
-        .await;
-    assert_eq!(pending["status"], "pending");
-    assert_eq!(pending["assignment_mode"], "manual");
-    assert_eq!(pending["owner_member_id"], Value::Null);
+mod offline_backup {
+    use std::fs;
+    use std::path::Path;
 
-    let prompt = "hold the worker batch at its first request";
-    let request = {
-        let call = worker.call(
-            "workbench.forward",
-            json!({"client_ref":client,"team_enabled_by_default":false,"request":[
-                wire::request(1, "team.member.invoke", json!({
-                    "session_id":session,"member_id":invoked,"input":prompt
-                })),
-                wire::request(2, "team.task.claim_next", json!({
-                    "session_id":session,"member_id":idle
-                })),
-            ]}),
-        );
-        tokio::pin!(call);
-        tokio::select! {
-            reply = &mut call => panic!("the blocked batch returned before EOF: {reply}"),
-            arrived = timeout(DEADLINE, requests.recv()) => arrived.unwrap().unwrap(),
+    fn copy_dir(src: &Path, dst: &Path) {
+        fs::create_dir_all(dst).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(dst, fs::Permissions::from_mode(0o700));
         }
-    };
-    assert_eq!(
-        request["messages"].as_array().unwrap().last().unwrap()["content"],
-        prompt
-    );
-
-    let session_id = session.as_str().unwrap();
-    let preflight = |backup: Option<&Path>| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_progressive-agent"));
-        command
-            .env_clear()
-            .current_dir(&f.state)
-            .kill_on_drop(true)
-            .arg("--session-retention")
-            .arg(&f.data_a)
-            .arg("--session-id")
-            .arg(session_id);
-        if let Some(backup) = backup {
-            command.arg("--full-backup").arg(backup);
+        for entry in fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            if name == "instance.lock" {
+                continue;
+            }
+            let from = entry.path();
+            let to = dst.join(name);
+            let meta = fs::symlink_metadata(&from).unwrap();
+            if meta.is_dir() {
+                copy_dir(&from, &to);
+            } else if meta.is_file() {
+                fs::copy(&from, &to).unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&to, fs::Permissions::from_mode(0o600));
+                }
+            }
         }
-        command
-    };
-    let live = timeout(DEADLINE, preflight(None).output())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(!live.status.success() && live.stdout.is_empty(), "{live:?}");
-    assert!(
-        String::from_utf8_lossy(&live.stderr).contains("instance lock is held"),
-        "{live:?}"
-    );
-
-    let open = |data: &Path| {
-        rusqlite::Connection::open_with_flags(
-            data.join("storage.sqlite3"),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .unwrap()
-    };
-    let db = open(&f.data_a);
-    let team = confirmed["team_id"].as_str().unwrap();
-    let task = |db: &rusqlite::Connection, id: &Value| {
-        db.query_row(
-            "SELECT t.status,t.assignment_mode,t.owner_member_id,t.revision,t.updated_at,
-                    c.team_id,c.member_id,c.claimed_at,
-                    (SELECT count(*) FROM team_task_dispatches WHERE task_id=t.id),
-                    (SELECT count(*) FROM team_member_runs WHERE task_id=t.id),
-                    (SELECT count(*) FROM team_completions WHERE task_id=t.id)
-             FROM team_tasks t JOIN teams g ON g.id=t.team_id
-             JOIN sessions s ON s.id=g.root_session_id
-             LEFT JOIN team_task_claims c ON c.task_id=t.id
-             WHERE t.id=?1 AND t.team_id=?2 AND s.id=?3 AND s.workspace_id=?4",
-            rusqlite::params![id.as_str().unwrap(), team, session.as_str().unwrap(), workspace],
-            |r| Ok(json!({
-                "status": r.get::<_, String>(0)?, "assignment_mode": r.get::<_, String>(1)?,
-                "owner_member_id": r.get::<_, Option<String>>(2)?, "revision": r.get::<_, u64>(3)?,
-                "updated_at": r.get::<_, String>(4)?, "marker_team": r.get::<_, Option<String>>(5)?,
-                "marker_owner": r.get::<_, Option<String>>(6)?, "claimed_at": r.get::<_, Option<String>>(7)?,
-                "history": [r.get::<_, i64>(8)?, r.get::<_, i64>(9)?, r.get::<_, i64>(10)?],
-            })),
-        )
-        .unwrap()
-    };
-    let confirmed_before = task(&db, &confirmed["id"]);
-    let pending_before = task(&db, &pending["id"]);
-    for (before, receipt) in [(&confirmed_before, &confirmed), (&pending_before, &pending)] {
-        for key in [
-            "status",
-            "owner_member_id",
-            "assignment_mode",
-            "revision",
-            "updated_at",
-        ] {
-            assert_eq!(before[key], receipt[key]);
-        }
-        assert_eq!(before["history"], json!([0, 0, 0]));
     }
-    assert_eq!(confirmed_before["marker_team"], json!(team));
-    assert_eq!(confirmed_before["marker_owner"], confirmed_owner);
-    assert!(confirmed_before["claimed_at"].is_string());
-    assert!(pending_before["marker_owner"].is_null());
 
-    let run = |db: &rusqlite::Connection| -> (String, String, Option<String>, Option<String>, i64) {
-        db.query_row(
-            "SELECT r.id,r.status,r.task_id,r.output,
-                    (SELECT count(*) FROM team_completions WHERE run_id=r.id)
-             FROM team_member_runs r JOIN teams t ON t.id=r.team_id
-             JOIN sessions s ON s.id=t.root_session_id
-             WHERE r.team_id=?1 AND r.member_id=?2 AND r.input=?3 AND s.id=?4 AND s.workspace_id=?5",
-            rusqlite::params![team, invoked.as_str().unwrap(), prompt, session_id, workspace],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )
-        .unwrap()
-    };
-    let started = run(&db);
-    assert_eq!(
-        (&*started.1, &started.2, &started.3, started.4),
-        ("running", &None, &None, 0)
-    );
-    drop(db);
-
-    // Same graceful boundary as the supervisor: close the owned input pipe,
-    // keep reading output, and require a clean exit without a batch reply.
-    drop(worker.input.take());
-    let status = timeout(DEADLINE, async {
-        while let Some(line) = worker.output.next().await {
-            let frame: Value = serde_json::from_str(&line.unwrap()).unwrap();
-            assert_eq!(
-                frame["method"], "workbench.event",
-                "unexpected reply: {frame}"
-            );
-        }
-        worker.child.wait().await.unwrap()
-    })
-    .await
-    .expect("worker should exit after EOF without the model reply");
-    assert!(status.success(), "{status}");
-
-    // The stopped source now allows inspection; proving what the backup holds
-    // must not change or settle any of the old work.
-    let session_log = f
-        .data_a
-        .join("sessions")
-        .join(session_id)
-        .join("events.jsonl");
-    let persisted = || {
-        (
-            fs::read(f.data_a.join("storage.sqlite3")).unwrap(),
-            fs::read(&session_log).unwrap(),
-        )
-    };
-    let before = persisted();
-    let backup = f.state.join("pending-run-backup");
-    let restored = f.state.join("pending-run-restored");
-    offline_backup::copy_stopped_data(&f.data_a, &backup, &restored);
-    let checked = timeout(DEADLINE, preflight(Some(&backup)).output())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(checked.status.success(), "{checked:?}");
-    let report: Value = serde_json::from_slice(&checked.stdout).unwrap();
-    assert_eq!(report["action"], "inspect");
-    assert_eq!(report["workspace_id"], json!(workspace));
-    assert_eq!(report["session_id"], session);
-    assert_eq!(report["backup"]["full_database_backup"], true);
-    // The CLI verifies data equivalence. Its source inventory fingerprint
-    // also binds filesystem identity and is not the backup's database digest.
-    assert_eq!(report["backup"]["current_data_verified"], true);
-    assert_eq!(report["business_state"]["active_members"], 1);
-    for key in ["active_runs", "active_jobs", "active_dispatches"] {
-        assert_eq!(report["business_state"][key], 0, "{report}");
+    pub fn copy_stopped_data(data_dir: &Path, backup: &Path, restored: &Path) {
+        copy_dir(data_dir, backup);
+        copy_dir(backup, restored);
     }
-    assert!(
-        report["blockers"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("persisted_execution_requires_recovery")),
-        "{report}"
-    );
-    assert_eq!(report["checks_passed"], false);
-    assert_eq!(report["source_mutated"], false);
-    assert_eq!(report["deletion_authority"], false);
-    assert_eq!(persisted(), before);
-
-    // Neither the archive nor the restored copy enters normal startup.
-    for store in [&f.data_a, &restored] {
-        let db = open(store);
-        assert_eq!(task(&db, &confirmed["id"]), confirmed_before);
-        assert_eq!(task(&db, &pending["id"]), pending_before);
-        assert_eq!(run(&db), started);
-    }
-    assert!(
-        requests.try_recv().is_err(),
-        "unexpected second model request"
-    );
-    server.abort();
 }
-
-#[path = "support/offline_backup.rs"]
-mod offline_backup;
 
 #[tokio::test]
 async fn worker_cold_copy_keeps_completed_member_notice_pending_until_resume() {

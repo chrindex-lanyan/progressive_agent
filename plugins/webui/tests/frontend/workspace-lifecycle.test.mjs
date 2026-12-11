@@ -439,3 +439,20 @@ test('a transient reconnect keeps the composer note and run glyph stable until a
   assert.match(note().textContent,/会话已停止/);
   assert.equal(headerIcon().dataset.kind,'stopped');
 });
+
+test('workspace lifecycle renders unified local/remote location and rejects invalid location values', async t => {
+  const f = fixture(t);
+  f.set({...item('active', 1), location: 'local'});
+  assert.equal(await f.view.refresh({list: true}), true);
+  assert.equal(f.node('workspace-lifecycle-state').textContent, '活动 · 本地');
+  assert.match(f.node('workspace-lifecycle-list').textContent, /活动 · 本地 · 当前工作区/);
+
+  f.set({...item('active', 2), location: 'remote'});
+  assert.equal(await f.view.refresh({list: true}), true);
+  assert.equal(f.node('workspace-lifecycle-state').textContent, '活动 · 远端');
+  assert.match(f.node('workspace-lifecycle-list').textContent, /活动 · 远端 · 当前工作区/);
+
+  f.set({...item('active', 3), location: 'bogus'});
+  assert.equal(await f.view.refresh({list: false}), false);
+  assert.equal(f.state.workspaceLifecycle.execution_available, false);
+});

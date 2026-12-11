@@ -1,144 +1,6 @@
 //! S3 combinations: frozen context survives interactive waits, retries and stops.
 use super::*;
 
-fn read_slot(path: &str) -> CallSlot {
-    CallSlot {
-        index: 0,
-        provider_tool_id: format!("streak-{}", Uuid::new_v4()),
-        call_id: Uuid::new_v4(),
-        primary_result_event_id: Uuid::new_v4(),
-        name: "file.read".into(),
-        provider_tool_name: "file_read".into(),
-        raw_arguments: json!({"path":path}).to_string(),
-    }
-}
-
-#[tokio::test]
-async fn m3_failure_streak_resets_on_success_and_recovers_consecutive_count() {
-    let mut f = fixture(Vec::new(), RuntimeSettings::default()).await;
-    std::fs::write(f.workspace.join("existing.txt"), "ok").unwrap();
-    let (run, step) = admission_owner(&f).await;
-    for path in [
-        "missing-1",
-        "missing-2",
-        "missing-3",
-        "missing-4",
-        "existing.txt",
-        "missing-5",
-    ] {
-        f.runtime
-            .call(f.session, run, &step, &read_slot(path))
-            .await
-            .unwrap();
-    }
-    assert_eq!(f.runtime.lock().sessions[&f.session].failures, 1);
-    assert!(
-        !f.runtime
-            .main_prefix(f.session, &step)
-            .await
-            .unwrap()
-            .system
-            .contains("Consecutive tool-layer failures:")
-    );
-    f.runtime.shutdown();
-    let restarted = RuntimeService::new(
-        f.runtime.store.clone(),
-        f.runtime.tools.clone(),
-        f.runtime.provider.clone(),
-        f.runtime.provider_config.clone(),
-        RuntimeSettings::default(),
-        f.runtime.events.clone(),
-    );
-    restarted.recover().await.unwrap();
-    restarted.recover().await.unwrap();
-    f.runtime = restarted;
-    assert_eq!(f.runtime.lock().sessions[&f.session].failures, 1);
-    let (run, step) = admission_owner(&f).await;
-    for _ in 0..4 {
-        f.runtime
-            .call(f.session, run, &step, &read_slot("still-missing"))
-            .await
-            .unwrap();
-    }
-    assert_eq!(f.runtime.lock().sessions[&f.session].failures, 5);
-    let step = f.runtime.begin_step(f.session, run).await.unwrap();
-    assert!(
-        f.runtime
-            .main_prefix(f.session, &step)
-            .await
-            .unwrap()
-            .system
-            .contains("Consecutive tool-layer failures:")
-    );
-    for status in ["denied", "cancelled"] {
-        f.runtime
-            .settle(
-                f.session,
-                &read_slot("neutral"),
-                ToolOutcome {
-                    status: status.into(),
-                    effect: "none".into(),
-                    result: json!({}),
-                    artifacts: Vec::new(),
-                },
-                false,
-                false,
-            )
-            .await
-            .unwrap();
-        assert_eq!(f.runtime.lock().sessions[&f.session].failures, 5);
-    }
-    // ToolHost's real nonzero-exit test verifies this completed/confirmed
-    // classification. Runtime must treat its business result as layer success.
-    f.runtime
-        .settle(
-            f.session,
-            &read_slot("business-result"),
-            ToolOutcome {
-                status: "completed".into(),
-                effect: "confirmed".into(),
-                result: json!({"business_success":false,"scripts":[{"exit_code":7}]}),
-                artifacts: Vec::new(),
-            },
-            false,
-            false,
-        )
-        .await
-        .unwrap();
-    assert_eq!(f.runtime.lock().sessions[&f.session].failures, 0);
-    let step = f.runtime.begin_step(f.session, run).await.unwrap();
-    assert!(
-        !f.runtime
-            .main_prefix(f.session, &step)
-            .await
-            .unwrap()
-            .system
-            .contains("Consecutive tool-layer failures:")
-    );
-    assert!(f.mock.requests.lock().unwrap().is_empty());
-}
-
-pub(super) async fn checkpoint(f: &Fixture) {
-    let view = f.runtime.progress(f.session).await.unwrap();
-    f.runtime
-        .save_progress(
-            f.session,
-            Uuid::new_v4(),
-            crate::progress::Update {
-                expected_revision: view["revision"].as_u64().unwrap(),
-                source_cutoff: view["source_cutoff"].as_str().unwrap().into(),
-                source_digest: view["source_digest"].as_str().unwrap().into(),
-                enabled: true,
-                document: crate::progress::Document {
-                    pending: vec!["M3 independent checkpoint".into()],
-                    ..Default::default()
-                },
-            },
-        )
-        .await
-        .unwrap();
-}
-
 async fn pending(f: &Fixture) -> Uuid {
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {
@@ -198,7 +60,6 @@ async fn fixture_with_question() -> Fixture {
             .await
             .unwrap();
     }
-    checkpoint(&f).await;
     f.runtime
         .lock()
         .sessions
@@ -215,15 +76,8 @@ async fn assert_frozen(f: &Fixture, expected_requests: usize) {
         bodies[1], bodies[2],
         "retry must reuse complete request and clocks"
     );
-    assert!(!bodies[0].to_string().contains("M3 independent checkpoint"));
     assert!(!bodies[0].to_string().contains("Context scenario guidance"));
     for body in &bodies[1..] {
-        assert_eq!(
-            body.to_string()
-                .matches("M3 independent checkpoint")
-                .count(),
-            1
-        );
         assert_eq!(
             body.to_string()
                 .matches("Context scenario guidance")
@@ -247,17 +101,6 @@ async fn assert_frozen(f: &Fixture, expected_requests: usize) {
     );
     assert_eq!(
         f.runtime.replay(f.session).await.unwrap()["replayable"],
-        true
-    );
-    let bundle = crate::bundle::build_export(
-        &f.runtime.store.lock().unwrap(),
-        f.session,
-        Default::default(),
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    assert_eq!(
-        crate::bundle::verify_bundle(&bundle.bytes).unwrap()["verified"],
         true
     );
     assert_eq!(f.mock.requests.lock().unwrap().len(), expected_requests);

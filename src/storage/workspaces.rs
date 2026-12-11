@@ -1,4 +1,4 @@
-//! Workspace lifecycle is independent of session and KB-local lifecycle.
+//! Workspace lifecycle is independent of session lifecycle.
 use super::*;
 use crate::workspace_gate::WorkspaceChange;
 
@@ -104,6 +104,7 @@ impl Storage {
             .map_err(storage_error)?;
         Ok(
             json!({"workspace_id":self.workspace_id,"workspace_dir":String::from_utf8_lossy(&path),
+            "location":"local",
             "path_utf8":std::str::from_utf8(&path).is_ok(),"lifecycle":lifecycle,"revision":revision,
             "execution_available":self.workspace_gate.is_active()}),
         )
@@ -140,7 +141,7 @@ impl Storage {
 
     fn workspace_busy(&self) -> std::result::Result<Value, RpcError> {
         let id = self.workspace_id.to_string();
-        let mut result = json!({});
+        let mut result = json!({"merges": 0});
         for (key, sql) in [
             (
                 "runs",
@@ -157,10 +158,6 @@ impl Storage {
             (
                 "jobs",
                 "SELECT count(*) FROM background_jobs j JOIN sessions s ON s.id=j.session_id WHERE s.workspace_id=?1 AND j.status IN ('starting','running','cancelling')",
-            ),
-            (
-                "merges",
-                "SELECT count(*) FROM kb_merge_jobs j WHERE j.status IN ('planned','applying','partial') AND (j.source_scope_id IN (SELECT scope_id FROM kb_scopes WHERE workspace_id=?1) OR j.target_scope_id IN (SELECT scope_id FROM kb_scopes WHERE workspace_id=?1))",
             ),
             (
                 "pending_creations",

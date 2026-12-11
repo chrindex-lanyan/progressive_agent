@@ -372,88 +372,6 @@ pub struct ToolOutcome {
 }
 pub type StartFn = Box<dyn FnOnce() -> Result<(), ToolError> + Send + 'static>;
 
-pub(crate) type CheckRemoteSsh = std::sync::Arc<dyn Fn() -> Result<(), ToolError> + Send + Sync>;
-
-pub(crate) struct SshReadOnlyExecution {
-    pub(crate) cancel: CancellationToken,
-    pub(crate) start: StartFn,
-    pub(crate) check: CheckRemoteSsh,
-    pub(crate) run_not_after: std::time::Instant,
-    pub(crate) workspace: std::sync::Arc<crate::workspace_gate::WorkspaceLease>,
-}
-
-pub(crate) type CheckRootDocument = std::sync::Arc<dyn Fn() -> Result<(), ToolError> + Send + Sync>;
-
-pub(crate) struct RootDocumentSourceGate<'a> {
-    pub(crate) cancel: &'a CancellationToken,
-    pub(crate) check: &'a CheckRootDocument,
-    pub(crate) not_after: std::time::Instant,
-}
-
-pub(crate) struct RootDocumentExecution {
-    pub(crate) cancel: CancellationToken,
-    pub(crate) start: StartFn,
-    pub(crate) check: CheckRootDocument,
-    pub(crate) run_not_after: std::time::Instant,
-    pub(crate) workspace: std::sync::Arc<crate::workspace_gate::WorkspaceLease>,
-}
-
-pub(crate) type CheckRootImage = std::sync::Arc<dyn Fn() -> Result<(), ToolError> + Send + Sync>;
-
-pub(crate) struct RootImageSourceGate<'a> {
-    pub(crate) cancel: &'a CancellationToken,
-    pub(crate) check: &'a CheckRootImage,
-    pub(crate) not_after: std::time::Instant,
-}
-
-pub(crate) struct RootImageExecution {
-    pub(crate) cancel: CancellationToken,
-    pub(crate) start: StartFn,
-    pub(crate) check: CheckRootImage,
-    pub(crate) run_not_after: std::time::Instant,
-    pub(crate) workspace: std::sync::Arc<crate::workspace_gate::WorkspaceLease>,
-}
-
-pub(crate) struct RootDocumentInspection {
-    pub(crate) outcome: ToolOutcome,
-    pub(crate) publish_not_after: std::time::Instant,
-}
-
-pub(crate) type ReadBoundDocument = Box<
-    dyn FnOnce(
-            &CancellationToken,
-            std::time::Instant,
-        ) -> Result<(Vec<u8>, crate::workspace_gate::WorkspaceLease), ToolError>
-        + Send
-        + Sync
-        + 'static,
->;
-
-/// Compare with the same property that is inserted into the main registry.
-pub(crate) fn document_inspect_has_attachment_source(tools: &[Value]) -> bool {
-    tools.iter().any(|tool| {
-        let function = tool.get("function").unwrap_or(tool);
-        matches!(
-            function["name"].as_str(),
-            Some("document.inspect" | "document_inspect")
-        ) && function.pointer("/parameters/properties/document_id/type") == Some(&json!("string"))
-    })
-}
-
-pub(crate) fn enable_document_inspect_attachment(registry: &mut [Value]) {
-    for tool in registry {
-        if tool["function"]["name"] != "document.inspect" {
-            continue;
-        }
-        let schema = &mut tool["function"]["parameters"];
-        schema["properties"]["document_id"] = json!({"type":"string","description":"ID of a consumed document attached to this main session."});
-        if let Some(required) = schema["required"].as_array_mut() {
-            required.retain(|field| field != "path");
-        }
-        schema["oneOf"] = json!([{"required":["path"]},{"required":["document_id"]}]);
-    }
-}
-
 /// Noninteractive background stdout/stderr chunks. `true` selects stdout.
 /// Returning an error requests normal supervised termination and reaping.
 pub type OutputFn = Box<dyn FnMut(bool, &[u8]) -> Result<(), ToolError> + Send + 'static>;
@@ -491,7 +409,7 @@ fn cancelled(effect: &str) -> ToolOutcome {
 
 pub(crate) const SYSTEM_TIME_TOOL: &str = "get_system_time";
 
-const NAMES: [&str; 14] = [
+const NAMES: [&str; 11] = [
     SYSTEM_TIME_TOOL,
     "file.read",
     "file.write",
@@ -502,9 +420,6 @@ const NAMES: [&str; 14] = [
     "command.execute",
     "job.start",
     "job.read",
-    "document.capabilities",
-    "document.inspect",
-    "document.write",
     "help",
 ];
 const MAX_LIST_ENTRIES: usize = 256;
@@ -672,44 +587,10 @@ fn definitions_for(s: &ToolSettings) -> Vec<Value> {
         .collect();
     executors.sort();
     executors.dedup();
-    let document_operations = concat!(
-        "Use op and the listed fields. At most 256 KiB encoded. Indices are 1-based. ",
-        "DOCX: append_paragraph(text, optional style: Normal/Title/Heading 1/Heading 2/Heading 3), append_table(rows: string[][]), ",
-        "replace_paragraph(index, text), set_table_cell(index, row, column, text). Index selects a main-body block. ",
-        "XLSX: add_sheet(name), rename_sheet(sheet, name), set_cell(sheet, row, column, value: string/number/boolean/null), set_formula(sheet, row, column, formula). ",
-        "PPTX: add_slide(title, text), replace_text(slide, shape, text). Shape is the actual shape ID. ",
-        "PDF: select_pages(pages) keeps listed order; rotate_pages(pages,degrees:90/180/270). Apply in order; pages are unique current indices, 1..10000."
-    );
     let mut definitions = vec![
         json!({"type":"function","function":{"name":SYSTEM_TIME_TOOL,
             "description":"Read the current system time on the harness host, in RFC3339 UTC and host-local time with its UTC offset. Takes no arguments.",
             "parameters":{"type":"object","additionalProperties":false,"properties":{}}}}),
-        json!({"type":"function","function":{"name":"document.capabilities",
-            "description":"Report document formats, dependencies and limits (Allow).",
-            "parameters":{"type":"object","additionalProperties":false,"properties":{}}}}),
-        json!({"type":"function","function":{"name":"document.inspect",
-            "description":"Inspect text and structure (Allow) and save original bytes. No macros, external links, OCR or rendering. Reuse sha256 for pagination. See document.capabilities.",
-            "parameters":{"type":"object","additionalProperties":false,"required":["path","format"],"properties":{
-                "path":path,"format":{"type":"string","enum":["docx","xlsx","pptx","pdf"]},
-                "start":{"type":"integer","minimum":1,"maximum":1048576,"default":1,"description":"1-based block/row/slide/page. Non-XLSX max 10000."},
-                "limit":{"type":"integer","minimum":1,"maximum":64,"default":10,"description":"PDF max 10."},
-                "sheet":{"type":"integer","minimum":1,"maximum":100,"default":1,"description":"XLSX sheet index."},
-                "column_start":{"type":"integer","minimum":1,"maximum":16384,"default":1,"description":"XLSX only."},
-                "column_limit":{"type":"integer","minimum":1,"maximum":64,"default":16,"description":"XLSX only."},
-                "expected_sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"}}}}}),
-        json!({"type":"function","function":{"name":"document.write",
-        "description":"Create an Office file or edit a copy (Ask). Output path must be new. Editing requires source and its inspect SHA-256. PDF is edit-only.",
-        "parameters":{"type":"object","additionalProperties":false,"required":["path","format","operations"],"properties":{
-            "path":path,"format":{"type":"string","enum":["docx","xlsx","pptx","pdf"]},
-            "source":path,"expected_sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"},
-            "operations":{"type":"array","minItems":1,"maxItems":128,
-                "description":document_operations,
-                "items":{"type":"object","required":["op"],"properties":{"op":{"type":"string","enum":[
-                    "append_paragraph","append_table","replace_paragraph","set_table_cell",
-                    "add_sheet","rename_sheet","set_cell","set_formula","add_slide","replace_text",
-                    "select_pages","rotate_pages"
-                ]}}}
-            }}}}}),
         json!({"type":"function","function":{"name":"file.read",
             "description":"Read UTF-8 text in the workspace (Allow). Prefer this to cat, nl, sed or wc. Select bytes or 1-based inclusive lines. Long selections return an asset reference.",
             "parameters":{"type":"object","additionalProperties":false,"required":["path"],"properties":{
@@ -867,63 +748,6 @@ mod unsupported {
         ) -> Option<Vec<&'static str>> {
             None
         }
-        pub(crate) fn ssh_definitions(&self, _: bool, _: bool) -> Vec<Value> {
-            Vec::new()
-        }
-        pub(crate) fn prepare_ssh_readonly(
-            &self,
-            _: Uuid,
-            _: &str,
-            _: Value,
-            _: crate::remote_ssh::RemoteSshSource,
-            _: std::sync::Arc<crate::remote_ssh::ResolvedConnection>,
-        ) -> Result<PreparedTool, ToolError> {
-            Err(err("unsupported_platform"))
-        }
-        pub(crate) async fn execute_ssh_readonly(
-            &self,
-            _: PreparedTool,
-            _: SshReadOnlyExecution,
-        ) -> ToolOutcome {
-            failure(err("unsupported_platform"), "none")
-        }
-        pub(crate) fn prepare_ssh_exec(
-            &self,
-            _: Uuid,
-            _: &str,
-            _: Value,
-            _: crate::remote_ssh::RemoteSshSource,
-            _: std::sync::Arc<crate::remote_ssh::ResolvedConnection>,
-        ) -> Result<PreparedTool, ToolError> {
-            Err(err("unsupported_platform"))
-        }
-        pub(crate) async fn execute_ssh_exec(
-            &self,
-            _: PreparedTool,
-            _: SshReadOnlyExecution,
-        ) -> ToolOutcome {
-            failure(err("unsupported_platform"), "none")
-        }
-        pub(crate) fn prepare_ssh_write(
-            &self,
-            _: Uuid,
-            _: &str,
-            _: Value,
-            _: crate::remote_ssh::RemoteSshSource,
-            _: std::sync::Arc<crate::remote_ssh::ResolvedConnection>,
-        ) -> Result<PreparedTool, ToolError> {
-            Err(err("unsupported_platform"))
-        }
-        pub(crate) async fn execute_ssh_write(
-            &self,
-            _: PreparedTool,
-            _: SshReadOnlyExecution,
-        ) -> ToolOutcome {
-            failure(err("unsupported_platform"), "none")
-        }
-        pub fn new(_: &Path, _: ToolSettings) -> Result<Self, ToolError> {
-            Err(err("unsupported_platform"))
-        }
         pub fn protect(&mut self, _: &Path) -> Result<(), ToolError> {
             Err(err("unsupported_platform"))
         }
@@ -949,73 +773,13 @@ mod unsupported {
         }
         pub(crate) fn publish_credential_protection(&self, _: CredentialProtection) {}
         pub(crate) fn retain_uncertain_credential_protection(&self, _: CredentialProtection) {}
-        pub(crate) fn attached_root(
-            &self,
-            _: &Path,
-            _: crate::workspace_roots::RootScope,
-        ) -> Result<Self, ToolError> {
-            Err(err("unsupported_platform"))
-        }
-        pub(crate) fn attached_root_with_document_read(
-            &self,
-            _: &Path,
-            _: crate::workspace_roots::RootScope,
-        ) -> Result<Self, ToolError> {
-            Err(err("unsupported_platform"))
-        }
-        pub(crate) fn attached_root_with_image_read(
-            &self,
-            _: &Path,
-            _: crate::workspace_roots::RootScope,
-            _: bool,
-        ) -> Result<Self, ToolError> {
-            Err(err("unsupported_platform"))
-        }
-        pub(crate) fn prepare_root_image_read(
-            &self,
-            _: Uuid,
-            _: Uuid,
-            _: Value,
-            _: RootImageSourceGate<'_>,
-        ) -> Result<PreparedTool, ToolError> {
-            Err(err("unsupported_platform"))
-        }
-        pub(crate) async fn execute_root_image_read(
-            &self,
-            _: PreparedTool,
-            _: RootImageExecution,
-        ) -> Result<Vec<u8>, ToolError> {
-            Err(err("unsupported_platform"))
-        }
-        pub(crate) fn prepare_root_document_inspect(
-            &self,
-            _: Uuid,
-            _: Uuid,
-            _: Value,
-            _: RootDocumentSourceGate<'_>,
-        ) -> Result<PreparedTool, ToolError> {
-            Err(err("unsupported_platform"))
-        }
-        pub(crate) async fn execute_root_document_inspect(
-            &self,
-            _: PreparedTool,
-            _: RootDocumentExecution,
-        ) -> Result<RootDocumentInspection, ToolError> {
-            Err(err("unsupported_platform"))
-        }
-        pub(crate) fn root_definitions(&self, _: crate::workspace_roots::RootScope) -> Vec<Value> {
-            Vec::new()
-        }
-        pub(crate) fn root_instructions(
-            &self,
-            _: &std::collections::BTreeSet<std::path::PathBuf>,
-        ) -> Result<crate::instructions::InstructionLoad, ToolError> {
-            Err(ToolError::new("unsupported_platform", false))
-        }
         pub(crate) fn outside_workspace(&self, _: &Path) -> bool {
             false
         }
         pub(crate) fn selected_file_reader(&self, _: &Path) -> Result<Self, ToolError> {
+            Err(err("unsupported_platform"))
+        }
+        pub(crate) fn blackboard_host(_: &Path) -> Result<Self, ToolError> {
             Err(err("unsupported_platform"))
         }
         pub fn workspace_root(&self) -> &Path {
@@ -1027,23 +791,8 @@ mod unsupported {
         ) -> Result<Vec<u8>, ToolError> {
             Err(ToolError::new("unsupported_platform", false))
         }
-        pub(crate) fn document_upload_limit(&self) -> Option<usize> {
-            None
-        }
-        pub(crate) fn document_inspect_id(&self, _: &Value) -> Result<Option<Uuid>, ToolError> {
-            Err(err("unsupported_platform"))
-        }
-        pub(crate) fn prepare_bound_document_inspect(
-            &self,
-            _: Uuid,
-            _: Value,
-            _: crate::document_uploads::BoundDocument,
-            _: ReadBoundDocument,
-        ) -> Result<PreparedTool, ToolError> {
-            Err(err("unsupported_platform"))
-        }
         pub fn context_info(&self) -> Value {
-            json!({"workspace_root":null,"display":null,"os":std::env::consts::OS,
+            json!({"workspace_root":null,"display":null,"location":"local","os":std::env::consts::OS,
                 "arch":std::env::consts::ARCH,"backend":"unsupported","supported":false,
                 "executors":[],"os_sandbox":false,
                 "limitations":["ToolHost construction and all tool execution fail closed on this platform"]})
@@ -1133,17 +882,6 @@ mod unsupported {
             _: CancellationToken,
             _: StartFn,
             _: std::time::Instant,
-        ) -> ToolOutcome {
-            failure(err("unsupported_platform"), "none")
-        }
-        pub(crate) async fn execute_bound_root_read(
-            &self,
-            _: PreparedTool,
-            _: CancellationToken,
-            _: StartFn,
-            _: std::time::Instant,
-            _: std::sync::Arc<std::sync::atomic::AtomicBool>,
-            _: StartFn,
         ) -> ToolOutcome {
             failure(err("unsupported_platform"), "none")
         }

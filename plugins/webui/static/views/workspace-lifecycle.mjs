@@ -11,11 +11,14 @@ const identityError = message => Object.assign(Error(message), {identityConflict
 function parseWorkspace(value, current = false) {
   if (!value || !uuid(value.workspace_id) || !['active','archived'].includes(value.lifecycle)
       || !Number.isSafeInteger(value.revision) || value.revision < 1 || typeof value.workspace_dir !== 'string'
-      || typeof value.path_utf8 !== 'boolean' || (current && typeof value.execution_available !== 'boolean')) throw identityError('工作区状态格式无效，请刷新。');
+      || typeof value.path_utf8 !== 'boolean' || (current && typeof value.execution_available !== 'boolean')
+      || (value.location !== undefined && !['local','remote'].includes(value.location))) throw identityError('工作区状态格式无效，请刷新。');
   if (current && value.lifecycle === 'archived' && value.execution_available) throw identityError('工作区执行状态不一致，请刷新。');
   return {...value};
 }
 const label = value => value === 'archived' ? '已归档' : '活动';
+const locationLabel = value => value === 'remote' ? '远端' : value === 'local' ? '本地' : '';
+const stateLabel = workspace => label(workspace.lifecycle) + (workspace.location ? ' · ' + locationLabel(workspace.location) : '');
 
 export function createWorkspaceLifecycle(state, {rpc, onChange = () => {}, canOpenMerge = () => false, onOpenMerge = () => false, onStatus = (message, kind) => { if ($('workspace-lifecycle-status')) status('workspace-lifecycle-status',message,kind); }} = {}) {
   let generation = 0, connection = state.connectionEpoch, workspaceId = state.workspaceId, reading = null, mutation = null, stale = true, rows = [], filter = 'active', placeholderStatus = true;
@@ -57,7 +60,7 @@ export function createWorkspaceLifecycle(state, {rpc, onChange = () => {}, canOp
     for (const [id,value] of Object.entries({
       'workspace-lifecycle-id': workspace?.workspace_id ?? '—',
       'workspace-lifecycle-path': workspace?.workspace_dir ?? '—',
-      'workspace-lifecycle-state': workspace ? label(workspace.lifecycle) + (stale ? '（待核对）' : '') : '—',
+      'workspace-lifecycle-state': workspace ? stateLabel(workspace) + (stale ? '（待核对）' : '') : '—',
       'workspace-lifecycle-revision': workspace?.revision ?? '—',
     })) { const node = $(id); if (node) node.textContent = String(value); }
     const disabled = !canManage || stale || !!reading || !!mutation || !workspace;
@@ -79,7 +82,7 @@ export function createWorkspaceLifecycle(state, {rpc, onChange = () => {}, canOp
     if (renderedIdentities?.list === list && renderedIdentities.rows === rows && renderedIdentities.filter === filter) return;
     list.replaceChildren(...rows.filter(row=>filter==='all'||row.lifecycle===filter).map(row => {
       const item = el(document,'li','card');
-      item.append(el(document,'strong','',label(row.lifecycle) + (row.current ? ' · 当前工作区' : '')),
+      item.append(el(document,'strong','',stateLabel(row) + (row.current ? ' · 当前工作区' : '')),
         el(document,'p','history-reference',row.workspace_dir),el(document,'p','hint',`ID：${row.workspace_id} · 修订 ${row.revision}`));
       return item;
     }));
@@ -197,8 +200,8 @@ export function createWorkspaceLifecycle(state, {rpc, onChange = () => {}, canOp
     sync(); const workspace = state.workspaceLifecycle;
     if (!supported() || stale || reading || mutation || !workspace || !['active','archived'].includes(lifecycle) || workspace.lifecycle === lifecycle) return false;
     const message = lifecycle === 'archived'
-      ? '归档当前工作区？项目文件、会话历史和资料会保留。所有会话将停止，历史与附加目录授权会撤销。'
-      : '恢复当前工作区？会话仍保持停止，需要手动恢复运行；历史与附加目录权限需要重新授权。';
+      ? '归档当前工作区？项目文件与会话历史会保留，所有活动会话将停止。'
+      : '恢复当前工作区？会话仍保持停止，需要手动恢复运行。';
     if (typeof globalThis.confirm !== 'function' || !globalThis.confirm(message)) return false;
     const token = {}, epoch = generation, socket = state.connectionEpoch;
     const valid = () => supported() && generation === epoch && state.connectionEpoch === socket && mutation === token;

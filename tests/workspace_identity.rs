@@ -39,12 +39,6 @@ fn apply(data: &Path, args: &[&str]) -> Value {
 }
 async fn open(data: &Path, path: &Path) -> (Arc<Core>, Uuid, Uuid) {
     let core = Core::new(Storage::open(data, path).unwrap(), 4);
-    core.configure_kb(
-        path.to_path_buf(),
-        Default::default(),
-        vec![data.to_path_buf()],
-    )
-    .unwrap();
     let mut tools = ToolHost::new(path, Default::default()).unwrap();
     tools.protect(data).unwrap();
     core.configure_runtime(Arc::new(tools), None, None, Default::default())
@@ -85,35 +79,37 @@ async fn change(core: &Core, instance: Uuid, client: Uuid, archived: bool) -> Va
     call(core,instance,client,if archived {"workspace.archive"}else{"workspace.restore"},
         json!({"workspace_id":info["workspace_id"],"expected_revision":info["revision"],"operation_id":Uuid::new_v4(),"confirm":true})).await
 }
-fn backup(data: &Path, destination: &Path, restored: &Path) {
-    for args in [
-        vec![
-            "backup",
-            "--data-dir",
-            data.to_str().unwrap(),
-            "--output",
-            destination.to_str().unwrap(),
-        ],
-        vec![
-            "restore",
-            "--backup",
-            destination.to_str().unwrap(),
-            "--output",
-            restored.to_str().unwrap(),
-        ],
-    ] {
-        let result = Command::new("python3")
-            .arg("-B")
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/offline_backup.py"))
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
+fn copy_tree(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dst, fs::Permissions::from_mode(0o700));
     }
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        if name == "instance.lock" {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(name);
+        let meta = fs::symlink_metadata(&from).unwrap();
+        if meta.is_dir() {
+            copy_tree(&from, &to);
+        } else if meta.is_file() {
+            fs::copy(&from, &to).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&to, fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+}
+fn backup(data: &Path, destination: &Path, restored: &Path) {
+    copy_tree(data, destination);
+    copy_tree(destination, restored);
 }
 
 #[tokio::test]
@@ -131,22 +127,6 @@ async fn workspace_identity_cli_backup_new_select_conflict_and_restore_keep_orig
     let events = storage.events(session.id, 0, 100).unwrap();
     drop(storage);
     let (core, instance, client) = open(&data, &path).await;
-    let category = rpc(
-        &core,
-        instance,
-        client,
-        "kb.category.create",
-        json!({"scope":"workspace","name":"Original knowledge"}),
-    )
-    .await;
-    let item=rpc(&core,instance,client,"kb.item.create",json!({"scope":"workspace","category_id":category["category"]["id"],
-        "title":"Preserved","body":"original knowledge bytes","process":"p","structure":"s","relation_summary":"r","status":"active"})).await;
-    let item_id = item["item"]["id"].clone();
-    let proposal = rpc(&core,instance,client,"kb.proposal.create",json!({
-        "scope":"workspace","target_item_id":item_id,"base_revision":item["item"]["revision"],
-        "candidate":{"title":"Awaiting separate review"},"reason":"preserve through identity changes"
-    })).await;
-    let proposal_id = proposal["proposal"]["id"].clone();
     assert!(
         change(&core, instance, client, true)
             .await
@@ -182,33 +162,12 @@ async fn workspace_identity_cli_backup_new_select_conflict_and_restore_keep_orig
         .await["error"]["code"],
         wire::NOT_FOUND
     );
-    assert_eq!(
-        call(
-            &core,
-            instance,
-            client,
-            "kb.item.get",
-            json!({"scope":"workspace","id":item_id})
-        )
-        .await["error"]["code"],
-        wire::NOT_FOUND
-    );
     close(core).await;
     apply(&data, &["--workspace-select-id", &original]);
     let (core, instance, client) = open(&data, &path).await;
     let info = rpc(&core, instance, client, "workspace.get", json!({})).await;
     assert_eq!(info["workspace"]["workspace_id"], original);
     assert_eq!(info["workspace"]["lifecycle"], "archived");
-    let pending = rpc(
-        &core,
-        instance,
-        client,
-        "kb.proposal.get",
-        json!({"scope":"workspace","proposal_id":proposal_id}),
-    )
-    .await;
-    assert_eq!(pending["proposal"], proposal["proposal"]);
-    assert_eq!(pending["proposal"]["status"], "pending_review");
     assert_eq!(
         rpc(
             &core,
@@ -220,23 +179,12 @@ async fn workspace_identity_cli_backup_new_select_conflict_and_restore_keep_orig
         .await["title"],
         "original history"
     );
-    assert_eq!(
-        rpc(
-            &core,
-            instance,
-            client,
-            "kb.item.get",
-            json!({"scope":"workspace","id":item_id})
-        )
-        .await["item"]["body"],
-        "original knowledge bytes"
-    );
     assert!(
         rpc(
             &core,
             instance,
             client,
-            "session.replay",
+            "session.events",
             json!({"session_id":session.id})
         )
         .await
@@ -264,15 +212,6 @@ async fn workspace_identity_cli_backup_new_select_conflict_and_restore_keep_orig
             .get("error")
             .is_none()
     );
-    let pending = rpc(
-        &core,
-        instance,
-        client,
-        "kb.proposal.get",
-        json!({"scope":"workspace","proposal_id":proposal_id}),
-    )
-    .await;
-    assert_eq!(pending["proposal"], proposal["proposal"]);
     let state = rpc(
         &core,
         instance,
@@ -297,17 +236,6 @@ async fn workspace_identity_cli_backup_new_select_conflict_and_restore_keep_orig
     assert_eq!(
         serde_json::to_value(storage.events(session.id, 0, 100).unwrap()).unwrap(),
         serde_json::to_value(events).unwrap()
-    );
-    let bundle = progressive_agent::bundle::build_export(
-        &storage,
-        session.id,
-        Default::default(),
-        &tokio_util::sync::CancellationToken::new(),
-    )
-    .unwrap();
-    assert_eq!(
-        progressive_agent::bundle::verify_bundle(&bundle.bytes).unwrap()["verified"],
-        true
     );
     assert_eq!(
         fs::read(path.join("project.txt")).unwrap(),
@@ -351,7 +279,6 @@ fn workspace_identity_cli_rejects_incomplete_mixed_busy_and_stale_requests() {
         vec!["--asset-gc", data.to_str().unwrap()],
         vec!["--check-config"],
         vec!["--config", "missing"],
-        vec!["--verify-export", "missing"],
     ] {
         assert!(!cli(&data, &args).status.success(), "{args:?}");
     }

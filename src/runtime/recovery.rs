@@ -123,8 +123,6 @@ impl RuntimeService {
                 })
                 .await?;
             }
-            // Settle stale wake claims but never start a continuation here.
-            self.recover_tasknode_wakes(session).await?;
             let pending = self.db(move |s| s.pending_approval_ids(session)).await?;
             for id in pending {
                 self.db(move |s| s.decide_approval(id, false, "owner generation ended"))
@@ -139,26 +137,19 @@ impl RuntimeService {
             // Reconciliation can commit a successful tool result (for example
             // an already answered question). Rebuild counters from those new
             // facts too, on the first recovery pass.
-            let (controls, state, failures, reminded) = self
+            let (controls, state) = self
                 .db(move |store| {
-                    let mut state = if same_journal(store, session, &version)? {
+                    let state = if same_journal(store, session, &version)? {
                         initial
                     } else {
-                        drop(initial);
                         let mut current = RecoveryState::default();
                         store.visit_observed_journal(session, |event| current.observe(event))?;
                         current
                     };
-                    let (failures, reminded) = std::mem::take(&mut state.reminders)
-                        .finish(|visitor| store.visit_observed_journal(session, visitor))?;
-                    Ok((
-                        store.controls_versioned(session)?,
-                        state,
-                        failures,
-                        reminded,
-                    ))
+                    Ok((store.controls_versioned(session)?, state))
                 })
                 .await?;
+            let (failures, reminded) = (0u32, 0u32);
             let mut c = self.lock();
             let s = c.sessions.entry(session).or_default();
             s.revision = controls.revision;
@@ -179,7 +170,6 @@ impl RuntimeService {
                 .then(|| state.stop.unwrap_or(StopMode::Immediate));
             s.stop_after = None; // Never restore old finite step eligibility.
         }
-        self.recover_automations().await?;
         self.recovered.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -247,7 +237,6 @@ struct RecoveryState {
     previous_process: bool,
     stop: Option<StopMode>,
     streak: ApprovalStreak,
-    reminders: crate::failure_reminder::ReminderHistory,
 }
 
 impl RecoveryState {
@@ -259,7 +248,6 @@ impl RecoveryState {
             self.stop = serde_json::from_value(event.payload["mode"].clone()).ok();
         }
         self.streak.observe(event);
-        self.reminders.observe(event);
         Ok(())
     }
 }

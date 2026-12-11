@@ -755,67 +755,6 @@ async fn harness_get_exposes_baseline_schema_and_override_state() {
 }
 
 #[tokio::test]
-async fn harness_reminder_thresholds_validate_persist_and_reset_to_defaults() {
-    let (_dir, core, base, owner) = setup().await;
-    let get = core.harness_settings_get().await.unwrap();
-    let mut old = serde_json::to_value(&base).unwrap();
-    let mut changed = old.clone();
-    for field in ["clock_notice_enabled", "progress_reminder_enabled"] {
-        assert_eq!(get["effective"]["runtime"][field], true);
-        assert_eq!(
-            get["schema"]["fields"][format!("runtime.{field}")]["type"],
-            "boolean"
-        );
-        old["runtime"].as_object_mut().unwrap().remove(field);
-        changed["runtime"][field] = json!(false);
-    }
-    for (field, default, min, max, value) in [
-        ("clock_notice_interval_minutes", 30, 10, 120, 120),
-        ("progress_reminder_rounds", 5, 1, 10_000, 1),
-        ("progress_reminder_steps", 30, 1, 100_000, 61),
-        ("progress_reminder_minutes", 30, 10, 120, 10),
-    ] {
-        assert_eq!(get["effective"]["runtime"][field], default);
-        let schema = &get["schema"]["fields"][format!("runtime.{field}")];
-        assert_eq!(schema["min"], min);
-        assert_eq!(schema["max"], max);
-        for bad in [min - 1, max + 1] {
-            let mut invalid = serde_json::to_value(&base).unwrap();
-            invalid["runtime"][field] = json!(bad);
-            let invalid: EditableSettings = serde_json::from_value(invalid).unwrap();
-            assert!(invalid.runtime.validate().is_err());
-            let error = core
-                .harness_settings_save(invalid, Some(0))
-                .await
-                .unwrap_err();
-            assert_eq!(error.code, -32602);
-            assert_eq!(
-                error.data.unwrap(),
-                json!({"section":"runtime","field":field,"code":"out_of_range"})
-            );
-        }
-        old["runtime"].as_object_mut().unwrap().remove(field);
-        changed["runtime"][field] = json!(value);
-    }
-    let old: EditableSettings = serde_json::from_value(old).unwrap();
-    assert_eq!(
-        serde_json::to_value(&old.runtime).unwrap(),
-        get["baseline"]["runtime"]
-    );
-    assert!(!owner.path().exists(), "invalid settings are not persisted");
-    let next = serde_json::from_value(changed.clone()).unwrap();
-    let saved = core.harness_settings_save(next, Some(0)).await.unwrap();
-    assert_eq!(saved["effective"]["runtime"], changed["runtime"]);
-    assert_eq!(
-        serde_json::to_value(core.runtime().unwrap().runtime_settings()).unwrap(),
-        changed["runtime"]
-    );
-    assert!(owner.path().exists());
-    let reset = core.harness_settings_reset(Some(1)).await.unwrap();
-    assert_eq!(reset["effective"]["runtime"], get["baseline"]["runtime"]);
-}
-
-#[tokio::test]
 async fn harness_save_errors_are_field_level_and_never_persist() {
     let (_dir, core, base, owner) = setup().await;
 

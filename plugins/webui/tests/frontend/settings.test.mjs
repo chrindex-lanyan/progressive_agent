@@ -55,7 +55,7 @@ function defaultHandler(method) {
   if (method === 'provider.settings.reset') { providerSavedState = false; return {catalog: clone(sanitized), source: 'config', defaults: clone(providerDefaults), limits: clone(providerLimits)}; }
   throw new Error('Unexpected RPC ' + method);
 }
-function fixture(t, handler = defaultHandler, {capabilities = [...SETTINGS_CAPABILITIES], authenticated = true} = {}) {
+function fixture(t, handler = defaultHandler, {capabilities = [...SETTINGS_CAPABILITIES], authenticated = true, probeProvider = null} = {}) {
   if (handler === defaultHandler) providerSavedState = false;
   const nodes = new Map();
   const node = id => {
@@ -120,6 +120,8 @@ function fixture(t, handler = defaultHandler, {capabilities = [...SETTINGS_CAPAB
   const view = createSettingsView(state, {
     rpc,
     refreshCatalog: catalog => refreshed.push(catalog),
+    probeProvider,
+    canProbeProvider: () => Boolean(probeProvider),
     onError(error, target) {
       errors.push(error);
       const targetNode = node(target);
@@ -2679,4 +2681,23 @@ test('quick-add presets prefill provider templates and deleting a saved provider
   f.view.undoDeleteProvider();
   assert.equal(f.view.draft().providers[0].id, savedId);
   assert.equal(f.node('settings-provider-undo').hidden, true);
+});
+
+test('probeProvider failure renders humanized error without ReferenceError', async t => {
+  const f = fixture(t, defaultHandler, {
+    capabilities: [...SETTINGS_CAPABILITIES, 'model.probe'],
+    probeProvider: async () => {
+      const err = new Error('upstream connect failed');
+      err.status = 502;
+      throw err;
+    },
+  });
+  await f.view.load();
+  const buttons = descendants(f.node('settings-providers')).filter(
+    el => el.tagName === 'BUTTON' && el.textContent.includes('测试连接'),
+  );
+  assert.ok(buttons.length >= 1, 'saved provider should expose a connection test button');
+  buttons[0].onclick();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.match(f.node('settings-status').textContent, /连接测试失败/);
 });

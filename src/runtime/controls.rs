@@ -2,7 +2,6 @@
 use super::state::ControlRollback;
 use super::*;
 use crate::{
-    document_uploads::{self, DocumentUploadSource},
     image_uploads::{self, ClaimResult},
     images::{self, InputImageSource, LoadedImage},
     journal::InputRecord,
@@ -19,6 +18,7 @@ enum ResumeSource {
     Operator,
     TeamMessage(Uuid),
     ContextInput(Uuid),
+    AutoContinue,
 }
 
 pub(super) fn context_gate_reason(reason: &str) -> bool {
@@ -78,14 +78,12 @@ impl RuntimeService {
         operation: Uuid,
         text: &str,
         sources: &[InputImageSource],
-        documents: &[DocumentUploadSource],
     ) -> Result<Option<(InputRecord, bool)>, RpcError> {
         let text = text.to_owned();
         let sources = sources.to_vec();
-        let documents = documents.to_vec();
         self.db(move |store| {
             let Some(record) =
-                store.existing_attachment_input(session, operation, &text, &sources, &documents)?
+                store.existing_attachment_input(session, operation, &text, &sources)?
             else {
                 return Ok(None);
             };
@@ -108,8 +106,6 @@ impl RuntimeService {
             && !self.closing.load(Ordering::SeqCst)
             && !self.is_poisoned()
         {
-            self.cancel_unsettled_wakes(session, "pending_user_input")
-                .await?;
             if record.origin == crate::journal::InputOrigin::User {
                 self.wake_context_blocked_by_input(session, record.id)
                     .await?;
@@ -127,15 +123,8 @@ impl RuntimeService {
         sources: Vec<InputImageSource>,
         owner: Option<image_uploads::Owner>,
     ) -> Result<Value, RpcError> {
-        self.submit_attachment_sources(session, operation, text, sources, Vec::new(), owner)
+        self.submit_attachment_sources(session, operation, text, sources, owner)
             .await
-    }
-
-    pub(crate) fn document_upload_limit(&self) -> Option<usize> {
-        self.tools
-            .document_upload_limit()
-            .map(|limit| limit.min(document_uploads::MAX_BYTES))
-            .filter(|limit| *limit > 0)
     }
 
     pub(crate) async fn submit_attachment_sources(
@@ -144,14 +133,11 @@ impl RuntimeService {
         operation: Uuid,
         text: String,
         sources: Vec<InputImageSource>,
-        documents: Vec<DocumentUploadSource>,
         owner: Option<image_uploads::Owner>,
     ) -> Result<Value, RpcError> {
-        let has_documents = !documents.is_empty();
-        let has_uploads = has_documents
-            || sources
-                .iter()
-                .any(|source| matches!(source, InputImageSource::Upload(_)));
+        let has_uploads = sources
+            .iter()
+            .any(|source| matches!(source, InputImageSource::Upload(_)));
         let invalid = move |error: RpcError| {
             if has_uploads && error.code == -32602 {
                 image_uploads::submit_rejected(error)
@@ -162,7 +148,6 @@ impl RuntimeService {
         images::validate_input_sources(&sources)
             .map_err(RpcError::invalid_params)
             .map_err(invalid)?;
-        document_uploads::validate_sources(&documents).map_err(RpcError::invalid_params)?;
 
         // A known storage failure is a readiness rejection at submission.
         // Reserve db()'s runtime poison transition for a new storage failure.
@@ -176,24 +161,18 @@ impl RuntimeService {
         // Accepted operations are independent of the ephemeral grant and the
         // current model or lifecycle. Check before touching either.
         if let Some((record, active)) = self
-            .existing_submitted_input(session, operation, &text, &sources, &documents)
+            .existing_submitted_input(session, operation, &text, &sources)
             .await
             .map_err(invalid)?
         {
             return self.submitted_input_reply(session, record, active).await;
         }
         let submit_lease = if has_uploads {
-            let owner = owner.as_ref().ok_or_else(|| {
-                if has_documents {
-                    document_uploads::unavailable()
-                } else {
-                    image_uploads::unavailable()
-                }
-            })?;
+            let owner = owner.as_ref().ok_or_else(image_uploads::unavailable)?;
             let lease = owner.reserve_submit(session, operation)?;
             // An earlier owner may have committed after the first lookup.
             if let Some((record, active)) = self
-                .existing_submitted_input(session, operation, &text, &sources, &documents)
+                .existing_submitted_input(session, operation, &text, &sources)
                 .await
                 .map_err(invalid)?
             {
@@ -215,7 +194,7 @@ impl RuntimeService {
         }
         self.hydrate(session).await?;
         let model = self.bind_session_model(session).await?;
-        if sources.is_empty() && !has_documents {
+        if sources.is_empty() {
             let record = self
                 .db(move |store| {
                     let _workspace = workspace;
@@ -288,7 +267,7 @@ impl RuntimeService {
                 #[cfg(test)]
                 image_submit_worker_pause::wait(session, image_submit_worker_pause::Stage::Commit);
                 if let Some(record) = store
-                    .existing_attachment_input(session, operation, &text, &sources, &documents)
+                    .existing_attachment_input(session, operation, &text, &sources)
                     .map_err(invalid)?
                 {
                     let active =
@@ -298,41 +277,18 @@ impl RuntimeService {
                 if store.session_metadata(session)?.selection.as_ref() != Some(&selected) {
                     let error =
                         RpcError::invalid_params("selected model changed before attachment input");
-                    return Err(if has_documents {
-                        document_uploads::submit_rejected(error)
-                    } else {
-                        invalid(error)
-                    });
-                }
-                if has_documents {
-                    store.check_first_document_contract(session)?;
+                    return Err(invalid(error));
                 }
 
-                let prepare =
-                    |images: &[LoadedImage], documents: &[document_uploads::LoadedDocument]| {
-                        store
-                            .prepare_loaded_attachment_input(
-                                session, operation, &text, images, documents,
-                            )
-                            .map_err(invalid)
-                    };
+                let prepare = |images: &[LoadedImage]| {
+                    store
+                        .prepare_loaded_attachment_input(session, operation, &text, images)
+                        .map_err(invalid)
+                };
                 let record = if let Some(owner) = owner {
-                    let (prepared, images, documents, mut claim) = owner
-                        .prepare_claim(session, operation, sources, paths, documents, prepare)
-                        .map_err(|error| {
-                            if has_documents
-                                && error.data.as_ref().is_some_and(|data| {
-                                    data["code"] == "document_upload_unavailable"
-                                })
-                            {
-                                // Store and this operation's reservation exclude
-                                // a concurrent acceptance of this submission.
-                                document_uploads::submit_rejected(error)
-                            } else {
-                                error
-                            }
-                        })?;
-                    match store.persist_loaded_attachment_input(prepared, &images, &documents) {
+                    let (prepared, images, mut claim) =
+                        owner.prepare_claim(session, operation, sources, paths, prepare)?;
+                    match store.persist_loaded_attachment_input(prepared, &images) {
                         Ok(record) => {
                             claim.settle(ClaimResult::Committed);
                             record
@@ -345,9 +301,9 @@ impl RuntimeService {
                     }
                 } else {
                     let images = paths.into_iter().flatten().collect::<Vec<_>>();
-                    let prepared = prepare(&images, &[])?;
+                    let prepared = prepare(&images)?;
                     store
-                        .persist_loaded_attachment_input(prepared, &images, &[])
+                        .persist_loaded_attachment_input(prepared, &images)
                         .map_err(AttachmentPersistError::into_rpc)?
                 };
                 Ok((record, true))
@@ -365,7 +321,6 @@ impl RuntimeService {
             let s = c.sessions.entry(session).or_default();
             let previous = s.control_state();
             s.controls.user_stopped = true;
-            s.goal_armed = None;
             let mode = if s.stop == Some(StopMode::Immediate) {
                 StopMode::Immediate
             } else {
@@ -412,9 +367,6 @@ impl RuntimeService {
         // requires restart/recovery, so the reservation must not be undone.
         rollback.disarm();
         self.persist_controls(session, snapshot).await?;
-        if let Some(access) = self.history_access.get() {
-            access.stop_context_readings(session);
-        }
 
         let jobs = self.jobs();
         let job_drain = jobs.as_ref().map(|jobs| {
@@ -431,15 +383,11 @@ impl RuntimeService {
             if s.revision == revision {
                 s.control_pending = false;
             }
+            if s.auto_continue.status == state::AutoContinueStatus::Active {
+                s.auto_continue.status = state::AutoContinueStatus::Paused;
+            }
         }
         self.changed.notify_waiters();
-        // Durable stop first, then wake cancellation: the historical reason stays
-        // `user_stopped` so a wake claimed at this exact boundary is audited as a
-        // stop rather than a generic cancellation.
-        self.cancel_unsettled_wakes(session, "user_stopped").await?;
-        // Destructive side effects run only once the stop is durable: a rejected
-        // control write must not cancel background jobs or KB organization work.
-        self.cancel_kb_organizations(Some(session));
         // Answer/cancel only needs the stopped control snapshot, not the
         // potentially 30-second background-job drain below.
         drop(_question_guard);
@@ -467,14 +415,6 @@ impl RuntimeService {
     /// goal round, progress selection, due periodic notice, pending help
     /// reminder or unreadable/incompatible state keeps the existing resume behavior.
     async fn resume_requires_new_user_input(&self, session: Uuid) -> bool {
-        if self
-            .lock()
-            .sessions
-            .get(&session)
-            .is_some_and(|state| state.goal_armed.is_some())
-        {
-            return false;
-        }
         let Ok(metadata) = self.db(move |store| store.session_metadata(session)).await else {
             return false;
         };
@@ -493,60 +433,16 @@ impl RuntimeService {
         {
             return false;
         }
-        // One second of slack so a clock notice staged moments after this check
-        // still counts as a boundary instead of a rejected resume.
-        let sampled_at = (chrono::Utc::now() + chrono::Duration::seconds(1)).to_rfc3339();
-        let settings = self
-            .live_settings()
-            .with_reminders(self.sample_workbench_settings().await.reminders);
-        let checkpoint_boundary = (model.capabilities.tools
-            && !self.session_team_read_only(session))
-        .then_some(crate::progress::CheckpointBoundary::NextRound);
-        let Ok((pending_empty, injectable)) = self
-            .db(move |store| {
-                if store.has_pending_inputs(session)? {
-                    return Ok((false, false));
-                }
-                let plan = store.plan(session)?;
-                let actionable_plan = crate::plan::plan_actionable(&plan.items);
-                // Continuation freezes the progress selection at every main
-                // boundary; an existing selection injects a user message even
-                // when it is disabled. A due clock or progress notice also
-                // supplies a user boundary, including the run resume will start.
-                let boundary = store.main_boundary_progress_and_clock(
-                    session,
-                    sampled_at.clone(),
-                    true,
-                    &sampled_at,
-                    &settings,
-                    checkpoint_boundary,
-                )?;
-                Ok((
-                    true,
-                    actionable_plan
-                        || boundary.progress.is_some()
-                        || boundary.clock_due
-                        || boundary.checkpoint.is_some(),
-                ))
-            })
+        let Ok(pending_empty) = self
+            .db(move |store| Ok(!store.has_pending_inputs(session)?))
             .await
         else {
             return false;
         };
-        if !pending_empty || injectable {
+        if !pending_empty {
             return false;
         }
-        let (failures, reminded) = self.lock().sessions.get(&session).map_or((0, 0), |state| {
-            (state.failures, state.help_reminded_failures)
-        });
-        if crate::failure_reminder::eligible(
-            failures,
-            reminded,
-            self.live_settings().tool_failure_help_threshold,
-        ) {
-            return false;
-        }
-        let Ok((_, messages, _)) = self.main_view(session, None).await else {
+        let Ok((_, messages, _, _)) = self.main_view(session, None).await else {
             return false;
         };
         messages.last().is_some_and(|last| {
@@ -725,6 +621,62 @@ impl RuntimeService {
         self.state_window(session).await
     }
 
+    /// Clear durable `user_stopped` so an operator auto-continue resume can
+    /// inject a fresh `goal.round` user-role boundary without triggering a bare
+    /// continuation or tripping the Anthropic user-boundary preflight.
+    pub(super) async fn clear_user_stop_for_auto_continue(
+        self: &Arc<Self>,
+        session: Uuid,
+    ) -> Result<(), RpcError> {
+        let _workspace = self.workspace_gate.execute()?;
+        self.finish_recorded_verifications(session).await?;
+        let (snapshot, previous) = {
+            let mut c = self.lock();
+            let s = c
+                .sessions
+                .get_mut(&session)
+                .ok_or_else(|| problem("missing session"))?;
+            if !s.is_active() {
+                return Err(problem("restore this session before resuming"));
+            }
+            if s.management.is_some() {
+                return Err(RpcError::new(BUSY, "session management is in progress"));
+            }
+            if s.controls.needs_review || s.controls.budget_exhausted {
+                return Err(RpcError::new(
+                    CONFLICT,
+                    "session requires explicit recovery before resuming auto_continue",
+                ));
+            }
+            if s.owner.is_some() || s.control_pending {
+                return Err(RpcError::new(
+                    BUSY,
+                    "wait for the current turn/control operation to finish",
+                ));
+            }
+            if !s.controls.user_stopped {
+                return Ok(());
+            }
+            let previous = s.control_state();
+            s.controls.user_stopped = false;
+            match s.control_snapshot() {
+                Ok(snapshot) => (snapshot, previous),
+                Err(error) => {
+                    s.restore_control_state(previous);
+                    return Err(error);
+                }
+            }
+        };
+        self.commit_resume(
+            session,
+            snapshot,
+            previous,
+            false,
+            ResumeSource::AutoContinue,
+        )
+        .await
+    }
+
     /// Complete the same journal-first control operation for operator resume
     /// and message-authorized wake. Only the operator can request a bare continuation.
     async fn commit_resume(
@@ -748,6 +700,7 @@ impl RuntimeService {
                 evidence["team_message_id"] = json!(message_id)
             }
             ResumeSource::ContextInput(input) => evidence["context_retry_input_id"] = json!(input),
+            ResumeSource::AutoContinue => evidence["auto_continue"] = json!(true),
         }
         self.append(session, "control.resume", evidence).await?;
         rollback.disarm();
@@ -764,7 +717,7 @@ impl RuntimeService {
             }
         }
         match source {
-            ResumeSource::Operator => self.cancel_unsettled_wakes(session, "user_resume").await?,
+            ResumeSource::Operator | ResumeSource::AutoContinue => {}
             // This resume did not come through the Core RPC that normally
             // rechecks members after the session stop gate clears.
             ResumeSource::TeamMessage(_) => self.notify_member_inbox(session),
@@ -778,7 +731,10 @@ impl RuntimeService {
             jobs.resume_session(session);
         }
         self.changed.notify_waiters();
-        if !matches!(source, ResumeSource::ContextInput(_)) {
+        if !matches!(
+            source,
+            ResumeSource::ContextInput(_) | ResumeSource::AutoContinue
+        ) {
             self.kick(session);
         }
         Ok(())
@@ -934,7 +890,6 @@ impl RuntimeService {
                 ControlFlag::BudgetExhausted => s.controls.budget_exhausted = true,
                 ControlFlag::NeedsReview => s.controls.needs_review = true,
             }
-            s.goal_armed = None;
             if let Some(o) = &s.owner {
                 o.cancel.cancel();
             }

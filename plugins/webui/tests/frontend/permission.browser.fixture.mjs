@@ -11,7 +11,7 @@ const startupHistory = 'Previously committed answer';
 const shell = {inputs:[], runs:[], controls:{}, window:{rounds:0, steps:0, pending_inputs:0}};
 const read = 'read-only', write = 'workspace-write', full = 'danger-full-access';
 const capabilities = ['session.list.page','session.get','session.transcript.window','session.state.window','session.settings.live',
-  'session.permission.set','session.submit','session.resume','session.stop','session.plan.get','team.get','team.message.list','session.goal.get','grant.workspace_roots','job.list','job.wait','job.cancel','job.output','approval.window','approval.inspect','approval.decide',
+  'session.permission.set','session.submit','session.resume','session.stop','session.plan.get','team.get','team.message.list','job.list','job.wait','job.cancel','job.output','approval.window','approval.inspect','approval.decide',
   'harness.settings.get','harness.settings.save','harness.settings.reset',
   'workspace.get','workspace.list','workspace.archive','workspace.restore','provider.catalog'];
 const $ = id => document.getElementById(id);
@@ -100,7 +100,6 @@ async function rpc(method, params, headers) {
     case 'session.plan.get':
       check(Object.keys(params).join(',')==='session_id' && params.session_id===sessionId,'unexpected plan read scope');
       return {session_id:sessionId,revision:planRevision,items:planRows};
-    case 'session.goal.get': return {session_id:sessionId,goal:null,armed:false};
     case 'team.get': return {session_id:sessionId,enabled:true,leader:null,members:[],tasks:[],board:{entries:[],locks:[]}};
     case 'team.message.list': return {messages:[]};
     case 'grant.list': return {workspace_roots:{version:2,target:'workspace_root',scope:'explicit',grants:[],history:{retention:'current_client_memory',limit:128,truncated:false,events:[]}}};

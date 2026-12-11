@@ -2,19 +2,12 @@
 //! Team vertical-slice persistence and invariants without a provider:
 //! task DAG/revision CAS, blackboard locks/CAS/TTL/history, messages, plan
 //! separation, restart durability, and v4 -> v10 migration.
-use progressive_agent::kb::{KbLimits, KbService};
 use progressive_agent::plan::PlanItemInput;
 use progressive_agent::storage::Storage;
 use progressive_agent::team::*;
 use progressive_agent::wire;
-use serde_json::json;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::thread::sleep;
-use std::time::Duration;
 use uuid::Uuid;
-#[path = "support/team_board_measurement.rs"]
-mod board_measurement;
 #[path = "support/legacy_schema.rs"]
 mod legacy_schema;
 
@@ -49,32 +42,6 @@ fn session(storage: &mut Storage) -> Uuid {
         .id
 }
 
-fn another_session(storage: &mut Storage) -> Uuid {
-    session(storage)
-}
-
-fn task(id: Option<Uuid>, subject: &str) -> TaskSave {
-    TaskSave {
-        id,
-        subject: subject.into(),
-        description: String::new(),
-        status: None,
-        assignment_mode: None,
-        tools: None,
-        owner_member_id: None,
-        clear_owner: false,
-        preferred_member_id: None,
-        clear_preferred_member: false,
-        preferred_model: None,
-        clear_preferred_model: false,
-        blocked_by: Vec::new(),
-        clear_blocked_by: false,
-        write_scopes: Vec::new(),
-        priority: None,
-        revision: None,
-    }
-}
-
 #[test]
 fn team_task_blackboard_plan_and_messages_are_durable_and_guarded() {
     let fixture = Fixture::new();
@@ -101,219 +68,6 @@ fn team_task_blackboard_plan_and_messages_are_durable_and_guarded() {
     );
     let stopped = storage.stop_member(session, beta.id).unwrap();
     assert_eq!(stopped.status, "stopped");
-
-    // Task board: dependencies are a DAG, revisions are CAS, scopes are hints.
-    let mut one = task(None, "one");
-    one.owner_member_id = Some(alpha.id);
-    one.write_scopes = vec!["src/team.rs".into()];
-    one.priority = Some(5);
-    let one = storage.save_task(session, &one, None).unwrap();
-    assert_eq!(one.revision, 0);
-    let mut two = task(None, "two");
-    two.blocked_by = vec![one.id];
-    let two = storage.save_task(session, &two, None).unwrap();
-    let mut three = task(None, "three");
-    three.blocked_by = vec![two.id];
-    let three = storage.save_task(session, &three, None).unwrap();
-    assert_eq!(three.blocked_by, vec![two.id]);
-
-    let mut cycle = task(Some(one.id), "one");
-    cycle.blocked_by = vec![three.id];
-    assert_eq!(
-        storage
-            .save_task(session, &cycle, Some(one.revision))
-            .unwrap_err()
-            .code,
-        -32602
-    );
-    let mut update = task(Some(two.id), "two");
-    update.blocked_by = vec![one.id];
-    assert_eq!(
-        storage.save_task(session, &update, None).unwrap_err().code,
-        -32602
-    );
-    let stale = storage.save_task(session, &update, Some(999)).unwrap_err();
-    assert_eq!(stale.code, wire::CONFLICT);
-    assert_eq!(stale.data.unwrap()["current_revision"], 0);
-    update.status = Some("in_progress".into());
-    update.owner_member_id = Some(alpha.id);
-    assert!(
-        storage
-            .tasks(session)
-            .unwrap()
-            .iter()
-            .find(|task| task.id == one.id)
-            .unwrap()
-            .blocked_by
-            .is_empty(),
-        "a rejected cyclic update must not persist edges"
-    );
-    let updated = storage
-        .save_task(session, &update, Some(two.revision))
-        .unwrap();
-    assert_eq!(updated.revision, 1);
-    assert_eq!(updated.status, "in_progress");
-    assert_eq!(storage.tasks(session).unwrap().len(), 3);
-    let mut partial = task(Some(two.id), "two");
-    partial.status = Some("completed".into());
-    let partial = storage
-        .save_task(session, &partial, Some(updated.revision))
-        .unwrap();
-    assert_eq!(partial.status, "completed");
-    assert_eq!(partial.owner_member_id, Some(alpha.id));
-    assert_eq!(partial.blocked_by, vec![one.id]);
-    assert_eq!(partial.revision, 2);
-
-    // Blackboard: exclusive write lock, token check, CAS, history, expiry.
-    let lock = storage
-        .acquire_board_lock(session, "decision", Some(alpha.id), Some(60_000))
-        .unwrap();
-    assert_eq!(lock.mode, "write");
-    assert_eq!(
-        storage
-            .acquire_board_lock(session, "decision", Some(alpha.id), None)
-            .unwrap_err()
-            .code,
-        wire::CONFLICT
-    );
-    assert_eq!(
-        storage
-            .put_board_entry(
-                session,
-                "decision",
-                0,
-                Some("first"),
-                None,
-                Uuid::new_v4(),
-                Some(alpha.id)
-            )
-            .unwrap_err()
-            .code,
-        wire::CONFLICT
-    );
-    assert_eq!(
-        storage
-            .put_board_entry(
-                session,
-                "decision",
-                0,
-                Some("other owner"),
-                None,
-                lock.lock_token,
-                Some(beta.id)
-            )
-            .unwrap_err()
-            .code,
-        wire::CONFLICT
-    );
-    let first = storage
-        .put_board_entry(
-            session,
-            "decision",
-            0,
-            Some("first"),
-            None,
-            lock.lock_token,
-            Some(alpha.id),
-        )
-        .unwrap();
-    assert_eq!(first.revision, 1);
-    let stale_entry = storage
-        .put_board_entry(
-            session,
-            "decision",
-            0,
-            Some("stale"),
-            None,
-            lock.lock_token,
-            Some(alpha.id),
-        )
-        .unwrap_err();
-    assert_eq!(stale_entry.code, wire::CONFLICT);
-    assert_eq!(stale_entry.data.unwrap()["current_revision"], 1);
-    let second = storage
-        .put_board_entry(
-            session,
-            "decision",
-            1,
-            Some("second"),
-            None,
-            lock.lock_token,
-            Some(alpha.id),
-        )
-        .unwrap();
-    assert_eq!(second.revision, 2);
-    assert_eq!(storage.board_history(session, "decision").unwrap().len(), 2);
-    assert_eq!(
-        storage
-            .release_board_lock(session, "decision", Uuid::new_v4())
-            .unwrap_err()
-            .code,
-        wire::NOT_FOUND
-    );
-    storage
-        .release_board_lock(session, "decision", lock.lock_token)
-        .unwrap();
-
-    let short = storage
-        .acquire_board_lock(session, "short", None, Some(1))
-        .unwrap();
-    sleep(Duration::from_millis(20));
-    let relocked = storage
-        .acquire_board_lock(session, "short", None, Some(60_000))
-        .unwrap();
-    assert_eq!(
-        storage
-            .put_board_entry(
-                session,
-                "short",
-                0,
-                Some("late"),
-                None,
-                short.lock_token,
-                None
-            )
-            .unwrap_err()
-            .code,
-        wire::CONFLICT
-    );
-    storage
-        .release_board_lock(session, "short", relocked.lock_token)
-        .unwrap();
-
-    let rel = storage
-        .acquire_board_lock(session, "rel", None, None)
-        .unwrap();
-    storage
-        .put_board_entry(
-            session,
-            "rel",
-            0,
-            None,
-            Some("docs/design.md"),
-            rel.lock_token,
-            None,
-        )
-        .unwrap();
-    assert_eq!(
-        storage
-            .put_board_entry(
-                session,
-                "rel",
-                1,
-                None,
-                Some("/etc/passwd"),
-                rel.lock_token,
-                None
-            )
-            .unwrap_err()
-            .code,
-        -32602
-    );
-    storage
-        .release_board_lock(session, "rel", rel.lock_token)
-        .unwrap();
-    assert_eq!(storage.board(session).unwrap().entries.len(), 2);
 
     // Messages persist sender/recipient/content/time/status.
     storage
@@ -467,7 +221,6 @@ fn team_task_blackboard_plan_and_messages_are_durable_and_guarded() {
     let leader_id = team.leader_member_id;
     let task_count = storage.tasks(session).unwrap().len();
     let entry_count = storage.board(session).unwrap().entries.len();
-    let history = storage.board_history(session, "decision").unwrap().len();
     drop(storage);
     let storage = fixture.open();
     let restored_team = storage.team(session).unwrap().unwrap();
@@ -476,10 +229,6 @@ fn team_task_blackboard_plan_and_messages_are_durable_and_guarded() {
     assert_eq!(storage.members(session).unwrap().len(), 3);
     assert_eq!(storage.tasks(session).unwrap().len(), task_count);
     assert_eq!(storage.board(session).unwrap().entries.len(), entry_count);
-    assert_eq!(
-        storage.board_history(session, "decision").unwrap().len(),
-        history
-    );
     assert_eq!(storage.plan(session).unwrap().revision, 2);
     assert_eq!(storage.messages(session, None, 100).unwrap().len(), 2);
 }
@@ -582,7 +331,6 @@ fn v4_database_migrates_to_v10_and_keeps_sessions() {
     assert_eq!(inputs[0].operation_id, operation);
     assert_eq!(inputs[0].content, "from v4");
     assert!(inputs[0].images.is_empty());
-    assert!(inputs[0].documents.is_empty());
     let db = rusqlite::Connection::open(fixture.data.join("storage.sqlite3")).unwrap();
     let violations: u32 = db
         .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
@@ -594,261 +342,7 @@ fn v4_database_migrates_to_v10_and_keeps_sessions() {
     let member = storage
         .create_member(session, "after-migration", None, "")
         .unwrap();
-    let task = storage
-        .save_task(session, &task(None, "after-migration"), None)
-        .unwrap();
     assert_eq!(member.status, "active");
-    assert_eq!(task.status, "pending");
-}
-
-#[test]
-fn queue_claim_honours_priority_dependencies_owner_and_member_state() {
-    let fixture = Fixture::new();
-    let mut storage = fixture.open();
-    let session = session(&mut storage);
-    let alpha = storage.create_member(session, "alpha", None, "").unwrap();
-    let beta = storage.create_member(session, "beta", None, "").unwrap();
-
-    let mut low = task(None, "low");
-    low.priority = Some(-1);
-    let low = storage.save_task(session, &low, None).unwrap();
-    let mut high = task(None, "high");
-    high.priority = Some(10);
-    let high = storage.save_task(session, &high, None).unwrap();
-    let mut assigned = task(None, "lead assigned");
-    assigned.priority = Some(100);
-    assigned.owner_member_id = Some(beta.id);
-    let assigned = storage.save_task(session, &assigned, None).unwrap();
-
-    let claimed = storage.claim_next_task(session, alpha.id).unwrap().unwrap();
-    assert_eq!(claimed.id, high.id);
-    assert_eq!(claimed.owner_member_id, Some(alpha.id));
-    assert_eq!(claimed.status, "in_progress");
-    assert_eq!(claimed.revision, high.revision + 1);
-    let mut manual_second = task(None, "manual second active");
-    manual_second.status = Some("in_progress".into());
-    manual_second.owner_member_id = Some(alpha.id);
-    assert_eq!(
-        storage
-            .save_task(session, &manual_second, None)
-            .unwrap_err()
-            .code,
-        wire::CONFLICT,
-        "direct task writes cannot bypass the one-active-task invariant"
-    );
-    let stale = storage
-        .claim_task(session, beta.id, high.id, high.revision)
-        .unwrap_err();
-    assert_eq!(stale.code, wire::CONFLICT);
-    assert_eq!(stale.data.unwrap()["current_revision"], high.revision + 1);
-    let claimed_low = storage.claim_next_task(session, beta.id).unwrap().unwrap();
-    assert_eq!(claimed_low.id, low.id);
-    let stored_assigned = storage
-        .tasks(session)
-        .unwrap()
-        .into_iter()
-        .find(|task| task.id == assigned.id)
-        .unwrap();
-    assert_eq!(stored_assigned.status, "pending");
-    assert_eq!(stored_assigned.owner_member_id, Some(beta.id));
-    assert_eq!(
-        storage.claim_next_task(session, alpha.id).unwrap_err().code,
-        wire::CONFLICT,
-        "one worker cannot hold two in-progress tasks"
-    );
-    let observer = storage
-        .create_member(session, "observer", None, "")
-        .unwrap();
-    assert!(
-        storage
-            .claim_next_task(session, observer.id)
-            .unwrap()
-            .is_none()
-    );
-
-    let dependent_session = another_session(&mut storage);
-    let worker = storage
-        .create_member(dependent_session, "worker", None, "")
-        .unwrap();
-    let first = storage
-        .save_task(dependent_session, &task(None, "first"), None)
-        .unwrap();
-    let mut second = task(None, "second");
-    second.blocked_by = vec![first.id];
-    let second = storage.save_task(dependent_session, &second, None).unwrap();
-    let claimed_first = storage
-        .claim_next_task(dependent_session, worker.id)
-        .unwrap()
-        .unwrap();
-    assert_eq!(claimed_first.id, first.id);
-    let mut complete = task(Some(first.id), "first");
-    complete.status = Some("completed".into());
-    storage
-        .save_task(dependent_session, &complete, Some(claimed_first.revision))
-        .unwrap();
-    let claimed_second = storage
-        .claim_next_task(dependent_session, worker.id)
-        .unwrap()
-        .unwrap();
-    assert_eq!(claimed_second.id, second.id);
-    let mut invalid_release = task(Some(second.id), "second");
-    invalid_release.clear_owner = true;
-    assert_eq!(
-        storage
-            .save_task(
-                dependent_session,
-                &invalid_release,
-                Some(claimed_second.revision),
-            )
-            .unwrap_err()
-            .code,
-        -32602,
-        "clear_owner without explicit pending would strand the task"
-    );
-    let mut release = task(Some(second.id), "second");
-    release.status = Some("pending".into());
-    release.clear_owner = true;
-    release.clear_blocked_by = true;
-    let rejected_release = storage
-        .save_task(dependent_session, &release, Some(claimed_second.revision))
-        .unwrap_err();
-    assert_eq!(
-        rejected_release.data.as_ref().unwrap()["code"],
-        "team_task_redispatch_denied"
-    );
-    assert!(
-        rejected_release.data.as_ref().unwrap()["reasons"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|reason| reason == "status_not_blocked")
-    );
-    let mut park = task(Some(second.id), "second");
-    park.status = Some("blocked".into());
-    park.clear_owner = true;
-    park.clear_blocked_by = true;
-    let parked_denied = storage
-        .save_task(dependent_session, &park, Some(claimed_second.revision))
-        .unwrap_err();
-    assert_eq!(
-        parked_denied.data.as_ref().unwrap()["code"],
-        "team_task_redispatch_denied"
-    );
-    assert!(
-        parked_denied.data.as_ref().unwrap()["reasons"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|reason| reason == "status_not_blocked"),
-        "in_progress may not be parked as blocked"
-    );
-    let relief = storage
-        .create_member(dependent_session, "relief", None, "")
-        .unwrap();
-    let relief_task = storage
-        .save_task(dependent_session, &task(None, "relief task"), None)
-        .unwrap();
-    let reclaimed = storage
-        .claim_next_task(dependent_session, relief.id)
-        .unwrap()
-        .unwrap();
-    assert_eq!(reclaimed.id, relief_task.id);
-    assert_eq!(reclaimed.owner_member_id, Some(relief.id));
-
-    let guarded_session = another_session(&mut storage);
-    let active = storage
-        .create_member(guarded_session, "active", None, "")
-        .unwrap();
-    let stopped = storage
-        .create_member(guarded_session, "stopped", None, "")
-        .unwrap();
-    let stopped = storage.stop_member(guarded_session, stopped.id).unwrap();
-    let guarded_task = storage
-        .save_task(guarded_session, &task(None, "guarded"), None)
-        .unwrap();
-    let leader = storage
-        .team(guarded_session)
-        .unwrap()
-        .unwrap()
-        .leader_member_id;
-    for member in [leader, stopped.id] {
-        assert_eq!(
-            storage
-                .claim_task(guarded_session, member, guarded_task.id, 0)
-                .unwrap_err()
-                .code,
-            wire::CONFLICT
-        );
-    }
-    storage
-        .start_member_run(guarded_session, active.id, None, "busy")
-        .unwrap();
-    assert_eq!(
-        storage
-            .claim_task(guarded_session, active.id, guarded_task.id, 0)
-            .unwrap_err()
-            .code,
-        wire::CONFLICT
-    );
-    let stored = storage
-        .tasks(guarded_session)
-        .unwrap()
-        .into_iter()
-        .find(|task| task.id == guarded_task.id)
-        .unwrap();
-    assert_eq!(stored.status, "pending");
-    assert_eq!(stored.owner_member_id, None);
-    assert_eq!(stored.revision, 0);
-}
-
-#[test]
-fn concurrent_queue_stealing_has_exactly_one_winner() {
-    let fixture = Fixture::new();
-    let mut storage = fixture.open();
-    let session = session(&mut storage);
-    let members: Vec<Uuid> = (0..8)
-        .map(|index| {
-            storage
-                .create_member(session, &format!("worker-{index}"), None, "")
-                .unwrap()
-                .id
-        })
-        .collect();
-    let queued = storage
-        .save_task(session, &task(None, "only one"), None)
-        .unwrap();
-    let storage = std::sync::Arc::new(std::sync::Mutex::new(storage));
-    let barrier = std::sync::Arc::new(std::sync::Barrier::new(members.len()));
-    let mut threads = Vec::new();
-    for member in members {
-        let storage = storage.clone();
-        let barrier = barrier.clone();
-        threads.push(std::thread::spawn(move || {
-            barrier.wait();
-            storage
-                .lock()
-                .unwrap()
-                .claim_next_task(session, member)
-                .unwrap()
-                .is_some()
-        }));
-    }
-    let winners = threads
-        .into_iter()
-        .map(|thread| thread.join().unwrap())
-        .filter(|won| *won)
-        .count();
-    assert_eq!(winners, 1);
-    let storage = storage.lock().unwrap();
-    let stored = storage
-        .tasks(session)
-        .unwrap()
-        .into_iter()
-        .find(|task| task.id == queued.id)
-        .unwrap();
-    assert_eq!(stored.status, "in_progress");
-    assert!(stored.owner_member_id.is_some());
-    assert_eq!(stored.revision, 1);
 }
 
 #[test]
@@ -876,99 +370,6 @@ fn message_list_returns_latest_page_in_chronological_order() {
 }
 
 #[test]
-fn kb_proposal_pending_survives_v8_reopen_and_only_then_applies() {
-    let fixture = Fixture::new();
-    let workspace = fixture.workspace.clone();
-    let data = fixture.data.clone();
-    let storage = Arc::new(Mutex::new(fixture.open()));
-    let service = KbService::new(
-        storage.clone(),
-        &workspace,
-        KbLimits::default(),
-        vec![data.clone()],
-    )
-    .unwrap();
-    let category = service
-        .handle(
-            "kb.category.create",
-            json!({"scope":"workspace","name":"persisted proposal root"}),
-            "operator",
-        )
-        .unwrap()["category"]["id"]
-        .as_str()
-        .unwrap()
-        .parse::<Uuid>()
-        .unwrap();
-    let item = service
-        .handle(
-            "kb.item.create",
-            json!({
-                "scope":"workspace","category_id":category,"title":"before reopen",
-                "body":"body","process":"p","structure":"s","relation_summary":"r",
-                "status":"active"
-            }),
-            "operator",
-        )
-        .unwrap();
-    let item_id = item["item"]["id"]
-        .as_str()
-        .unwrap()
-        .parse::<Uuid>()
-        .unwrap();
-    let revision = item["item"]["revision"].as_u64().unwrap();
-    let proposal = service
-        .handle(
-            "kb.proposal.create",
-            json!({
-                "scope":"workspace","target_item_id":item_id,"base_revision":revision,
-                "candidate":{"title":"after reopen"},"reason":"durable review"
-            }),
-            "operator",
-        )
-        .unwrap();
-    assert_eq!(proposal["proposal"]["scope"], "workspace");
-    assert_eq!(proposal["proposal"]["status"], "pending_review");
-    let proposal_id = proposal["proposal"]["id"]
-        .as_str()
-        .unwrap()
-        .parse::<Uuid>()
-        .unwrap();
-    drop(service);
-    drop(storage);
-
-    let storage = Arc::new(Mutex::new(fixture.open()));
-    let service = KbService::new(storage, &workspace, KbLimits::default(), vec![data]).unwrap();
-    let pending = service
-        .handle(
-            "kb.proposal.get",
-            json!({"scope":"workspace","proposal_id":proposal_id}),
-            "operator",
-        )
-        .unwrap();
-    assert_eq!(pending["proposal"]["scope"], "workspace");
-    assert_eq!(pending["proposal"]["status"], "pending_review");
-    let active_before = service
-        .handle(
-            "kb.item.get",
-            json!({"scope":"workspace","id":item_id}),
-            "operator",
-        )
-        .unwrap();
-    assert_eq!(active_before["item"]["title"], "before reopen");
-    let approved = service
-        .handle(
-            "kb.proposal.approve",
-            json!({"scope":"workspace","proposal_id":proposal_id,"expected_revision":1}),
-            "operator",
-        )
-        .unwrap();
-    assert_eq!(approved["proposal"]["scope"], "workspace");
-    assert_eq!(approved["proposal"]["status"], "approved");
-    assert_eq!(approved["item"]["title"], "after reopen");
-    assert_eq!(approved["item"]["status"], "active");
-}
-
-#[test]
 fn team_mode_is_session_local_durable_and_does_not_change_legacy_members() {
     let fixture = Fixture::new();
     let mut storage = fixture.open();
@@ -978,7 +379,7 @@ fn team_mode_is_session_local_durable_and_does_not_change_legacy_members() {
     assert!(storage.team(root).unwrap().is_none());
     assert_eq!(
         storage
-            .create_member_from_main(root, "blocked", "")
+            .spawn_member_from_main(root, "blocked", None, None, "", "task", 8, Uuid::new_v4())
             .unwrap_err()
             .code,
         wire::CONFLICT
@@ -991,8 +392,9 @@ fn team_mode_is_session_local_durable_and_does_not_change_legacy_members() {
     let mut storage = fixture.open();
     assert!(storage.team_view(root).unwrap().enabled);
     let created = storage
-        .create_member_from_main(root, "reviewer", "")
-        .unwrap();
+        .spawn_member_from_main(root, "reviewer", None, None, "", "task", 8, Uuid::new_v4())
+        .unwrap()
+        .0;
     assert!(!storage.set_team_mode(root, false).unwrap());
     let view = storage.team_view(root).unwrap();
     assert!(!view.enabled);
@@ -1001,7 +403,7 @@ fn team_mode_is_session_local_durable_and_does_not_change_legacy_members() {
     assert!(storage.team(other).unwrap().is_none());
     assert_eq!(
         storage
-            .create_member_from_main(root, "revoked", "")
+            .spawn_member_from_main(root, "revoked", None, None, "", "task", 8, Uuid::new_v4())
             .unwrap_err()
             .code,
         wire::CONFLICT

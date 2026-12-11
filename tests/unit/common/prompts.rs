@@ -306,43 +306,36 @@ fn compose_keeps_raw_prompt_and_visible_names_without_repeating_tool_description
 fn workflow_guidance_gates_on_current_tool_descriptions() {
     let legacy_tools = vec![
         json!({"type":"function","function":{"name":"task_plan_set","description":"Replace plan.","parameters":{"type":"object","properties":{}}}}),
-        json!({"type":"function","function":{"name":"progress_update","description":"Save checkpoint.","parameters":{"type":"object","properties":{}}}}),
-        json!({"type":"function","function":{"name":"blackboard_put","description":"Save note.","parameters":{"type":"object","properties":{}}}}),
-        json!({"type":"function","function":{"name":"team_member_create","description":"Register member.","parameters":{"type":"object","properties":{}}}}),
-        json!({"type":"function","function":{"name":"kb_search","description":"Search ACTIVE knowledge.","parameters":{"type":"object","properties":{}}}}),
     ];
     let legacy = compose_system("fixture", &json!({}), &legacy_tools);
     assert!(!legacy.contains("maintain the plan with task_plan_get/task_plan_set"));
-    assert!(!legacy.contains("save a checkpoint via progress_get/progress_update"));
-    assert!(!legacy.contains("record verified paths, constraints, and decisions"));
-    assert!(!legacy.contains("delegate a standalone text-only sub-question"));
-    assert!(!legacy.contains("Check the workspace KB before deep exploration"));
+    assert!(!legacy.contains("@blackboard.md"));
+    assert!(!legacy.contains("auto_continue"));
 
     let current_tools = vec![
         json!({"type":"function","function":{"name":"task_plan_set","description":"Use proactively for multi-step (3+) work.","parameters":{"type":"object","properties":{}}}}),
-        json!({"type":"function","function":{"name":"progress_update","description":"Record at key milestones.","parameters":{"type":"object","properties":{}}}}),
-        json!({"type":"function","function":{"name":"blackboard_put","description":"Persist findings so they survive context compaction.","parameters":{"type":"object","properties":{}}}}),
-        json!({"type":"function","function":{"name":"team_member_create","description":"Delegate a standalone sub-question.","parameters":{"type":"object","properties":{}}}}),
-        json!({"type":"function","function":{"name":"kb_search","description":"Check before unfamiliar modules.","parameters":{"type":"object","properties":{}}}}),
+        json!({"type":"function","function":{"name":"auto_continue","description":"Start or stop automatic continuation.","parameters":{"type":"object","properties":{}}}}),
     ];
-    let current = compose_system("fixture", &json!({}), &current_tools);
+    let current = compose_system(
+        "fixture",
+        &json!({"blackboard": crate::blackboard::VIRTUAL_PATH}),
+        &current_tools,
+    );
     assert!(current.contains("maintain the plan with task_plan_get/task_plan_set"));
-    assert!(!current.contains("save a checkpoint via progress_get/progress_update"));
-    assert!(current.contains("record verified paths, constraints, and decisions"));
-    assert!(current.contains("delegate a standalone text-only sub-question"));
-    assert!(current.contains("Check the workspace KB before deep exploration"));
+    assert!(current.contains("@blackboard.md"));
+    assert!(current.contains("auto_continue"));
 
     let team_parallel_tools = vec![
-        json!({"type":"function","function":{"name":"team_member_create","description":"Create a named read-only child agent with optional provider_id, model_id, and thinking_level.","parameters":{"type":"object","properties":{}}}}),
-        json!({"type":"function","function":{"name":"team_task_create","description":"Enqueue a task.","parameters":{"type":"object","properties":{}}}}),
-        json!({"type":"function","function":{"name":"team_message_send","description":"Send message.","parameters":{"type":"object","properties":{}}}}),
+        json!({"type":"function","function":{"name":"team_spawn","description":"Spawn a named read-only child agent.","parameters":{"type":"object","properties":{}}}}),
+        json!({"type":"function","function":{"name":"team_message","description":"Send message.","parameters":{"type":"object","properties":{}}}}),
+        json!({"type":"function","function":{"name":"team_wait","description":"Wait.","parameters":{"type":"object","properties":{}}}}),
+        json!({"type":"function","function":{"name":"team_archive","description":"Archive.","parameters":{"type":"object","properties":{}}}}),
     ];
     let parallel = compose_system("fixture", &json!({}), &team_parallel_tools);
     assert!(parallel.contains("Team mode is enabled"));
-    assert!(parallel.contains("team_member_list"));
-    assert!(parallel.contains("team_task_create"));
-    assert!(parallel.contains("team_message_send"));
-    assert!(parallel.contains("team_member_wait"));
-    assert!(parallel.contains("team_member_archive"));
+    assert!(parallel.contains("team_spawn"));
+    assert!(parallel.contains("team_message"));
+    assert!(parallel.contains("team_wait"));
+    assert!(parallel.contains("team_archive"));
     assert!(!parallel.contains("subagent_run"));
 }

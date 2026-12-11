@@ -1,12 +1,11 @@
 //! Pure frozen-history reconstruction. No live runtime, execution or network access.
 mod checkpoint;
-pub(crate) use checkpoint::{
-    CHECKPOINT_FIELD, CHECKPOINT_KIND, ContextCheckpoint, context_checkpoint, live_checkpoint,
-};
-pub(crate) mod shared_images;
 use crate::journal::{AssetRef, JournalEvent};
 use crate::providers::chat::{self, ProviderConfig};
 use crate::wire::{CONFLICT, RpcError};
+pub(crate) use checkpoint::{
+    CHECKPOINT_FIELD, CHECKPOINT_KIND, ContextCheckpoint, context_checkpoint, live_checkpoint,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -136,24 +135,11 @@ pub(crate) fn message_and_original_from_reader(
     if event.kind == crate::team::MODE_EVENT {
         crate::team::validate_mode_change(&event.payload, &event.created_at)?;
     }
-    if event.kind == crate::progress::REMINDER_EVENT {
-        crate::progress::validate_periodic_reminder(event, &message)?;
-    }
     if event.kind == "kb.wrapup.reminder" {
-        let at = event.payload["injected_at"]
+        let _at = event.payload["injected_at"]
             .as_str()
+            .filter(|at| !at.is_empty())
             .ok_or_else(|| problem("KB wrap-up timestamp missing"))?;
-        if crate::kb::wrapup_message(at)? != message {
-            return Err(problem("frozen KB wrap-up rendering mismatch"));
-        }
-    }
-    if event.kind == "goal.round" {
-        let at = event.payload["injected_at"]
-            .as_str()
-            .ok_or_else(|| problem("goal round timestamp missing"))?;
-        if crate::goal::event_goal(event)?.round_message(at)? != message {
-            return Err(problem("frozen goal round rendering mismatch"));
-        }
     }
     // Legacy messages are not stamped again. A versioned new injection must
     // reconstruct from its original text and frozen timestamps exactly.
@@ -164,18 +150,6 @@ pub(crate) fn message_and_original_from_reader(
         let has_completion = p.get("team_completion").is_some();
         let has_manual_completion = p.get("team_manual_completion").is_some();
         let origin_marker = p.get("origin").and_then(Value::as_str);
-        let documents = if let Some(value) = p.get("documents") {
-            if !versioned || origin_marker != Some("user") {
-                return Err(problem("documents require a versioned direct user input"));
-            }
-            let documents: Vec<crate::document_uploads::InputDocument> = parse(value.clone())?;
-            if documents.is_empty() {
-                return Err(problem("explicit empty input documents"));
-            }
-            documents
-        } else {
-            Vec::new()
-        };
         if !images.is_empty() || p.get("images").is_some() {
             if !versioned || origin_marker != Some("user") || images.is_empty() {
                 return Err(problem("images require a versioned direct user input"));
@@ -423,7 +397,7 @@ pub(crate) fn message_and_original_from_reader(
                     }
                 }
                 let mut rebuilt = crate::context::render_injected_with_documents(
-                    origin, created, injected, &original, &documents,
+                    origin, created, injected, &original,
                 )?;
                 if !images.is_empty() {
                     rebuilt.message[crate::images::MESSAGE_FIELD] = serde_json::json!(images);
@@ -445,7 +419,7 @@ pub(crate) fn is_history(event: &JournalEvent) -> bool {
         event.kind.as_str(),
         "user.message"
             | "reminder.injected"
-            | crate::progress::REMINDER_EVENT
+            | "progress.reminder"
             | crate::context::CLOCK_NOTICE_EVENT
             | "kb.wrapup.reminder"
             | "goal.round"
@@ -492,10 +466,7 @@ pub(crate) fn interval_metadata_matches(
             .all(|field| snapshot_reminder[*field] == reminder_payload[*field])
 }
 
-const PERIODIC_NOTICE_KINDS: [&str; 2] = [
-    crate::context::CLOCK_NOTICE_EVENT,
-    crate::progress::REMINDER_EVENT,
-];
+const PERIODIC_NOTICE_KINDS: [&str; 2] = [crate::context::CLOCK_NOTICE_EVENT, "progress.reminder"];
 
 fn is_legacy_periodic_notice(event: &JournalEvent) -> bool {
     event.payload.get("requires_binding").is_none() && event.payload.get("checkpoint").is_none()
@@ -503,7 +474,7 @@ fn is_legacy_periodic_notice(event: &JournalEvent) -> bool {
 
 fn is_gated_periodic_notice(event: &JournalEvent) -> bool {
     event.kind == crate::context::CLOCK_NOTICE_EVENT
-        || (event.kind == crate::progress::REMINDER_EVENT && !is_legacy_periodic_notice(event))
+        || (event.kind == "progress.reminder" && !is_legacy_periodic_notice(event))
 }
 
 pub(crate) fn is_pending_periodic_notice(
@@ -641,7 +612,7 @@ fn bound_reminders_iter<'a>(
             continue;
         }
 
-        if reminder["rule_id"] == crate::storage::INTERVAL_RULE_ID {
+        if reminder["rule_id"] == "tasknode.interval" {
             let Some(target) = reminder["target_agent_id"].as_str() else {
                 continue;
             };
@@ -1110,88 +1081,6 @@ pub(crate) fn validate_project_instructions(
     Ok(())
 }
 
-pub(crate) fn validate_root_instructions(
-    read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
-    event: &JournalEvent,
-    system: &str,
-    history: &[JournalEvent],
-) -> Result<(), RpcError> {
-    let payload = &event.payload;
-    const FIELDS: [&str; 4] = [
-        "root_instructions_version",
-        "root_instructions_asset",
-        "root_instructions_sha256",
-        "root_instructions_offset",
-    ];
-    if FIELDS.iter().all(|key| payload.get(*key).is_none()) {
-        return Ok(());
-    }
-    if FIELDS.iter().any(|key| payload.get(*key).is_none())
-        || payload["root_instructions_version"] != 1
-        || payload["purpose"] != "main"
-        || payload["projection_version"].as_u64() < Some(2)
-    {
-        return Err(problem("invalid attached-root instruction snapshot"));
-    }
-    let reference: AssetRef = parse(payload["root_instructions_asset"].clone())?;
-    let bytes = verified_asset(read, &reference)?;
-    if payload["root_instructions_sha256"].as_str() != Some(digest(&bytes).as_str()) {
-        return Err(problem("attached-root instruction digest mismatch"));
-    }
-    let frozen: crate::root_instructions::Frozen = serde_json::from_slice(&bytes)
-        .map_err(|_| problem("invalid attached-root instruction encoding"))?;
-    frozen.validate().map_err(problem)?;
-    let workspace = history
-        .first()
-        .and_then(|e| e.payload.pointer("/session/workspace_id"))
-        .and_then(Value::as_str)
-        .and_then(|s| Uuid::parse_str(s).ok())
-        .ok_or_else(|| problem("missing attached-root workspace identity"))?;
-    if frozen.workspace_id != workspace {
-        return Err(problem("attached-root instruction workspace mismatch"));
-    }
-    let rendered = frozen.prompt_suffix();
-    let permissions = json!(
-        frozen
-            .roots
-            .iter()
-            .map(|r| crate::history_access::SourcePermission::Root(r.source.clone()))
-            .collect::<Vec<_>>()
-    );
-    let seq = event
-        .seq
-        .parse::<u64>()
-        .map_err(|_| problem("invalid root instruction sequence"))?;
-    if !history.iter().any(|audit| {
-        audit.kind == "audit.note"
-            && audit.payload["action"] == crate::history_access::AUDIT_ACTION
-            && audit.payload["method"] == "root.instructions"
-            && audit.payload["version"] == 3
-            && audit.payload["workspace_id"] == json!(workspace)
-            && audit.payload["consumer_session_id"] == json!(event.session_id)
-            && audit.payload["step_id"] == payload["step_id"]
-            && audit.payload["run_id"] == payload["run_id"]
-            && audit.payload["source_permissions"] == permissions
-            && audit.payload["source_session_ids"] == json!([])
-            && audit.payload["result_bytes"] == json!(rendered.len())
-            && audit.payload["result_sha256"] == json!(digest(rendered.as_bytes()))
-            && audit.seq.parse::<u64>().is_ok_and(|value| value < seq)
-    }) {
-        return Err(problem("attached-root instruction provenance mismatch"));
-    }
-    let offset = payload["root_instructions_offset"]
-        .as_u64()
-        .and_then(|n| usize::try_from(n).ok())
-        .ok_or_else(|| problem("invalid attached-root instruction offset"))?;
-    let end = offset
-        .checked_add(rendered.len())
-        .ok_or_else(|| problem("invalid attached-root instruction offset"))?;
-    if system.get(offset..end) != Some(rendered.as_str()) {
-        return Err(problem("attached-root instruction system mismatch"));
-    }
-    Ok(())
-}
-
 pub(crate) fn validate_skills(
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
     payload: &Value,
@@ -1232,7 +1121,7 @@ pub(crate) fn project_snapshot(
     history: &[JournalEvent],
 ) -> Result<Value, RpcError> {
     let checkpoint = context_checkpoint(read, history, snapshot)?;
-    project_snapshot_inner(read, snapshot, history, None, checkpoint.as_ref())
+    project_snapshot_inner(read, snapshot, history, checkpoint.as_ref())
 }
 
 fn checked_context_plan(
@@ -1274,11 +1163,6 @@ fn project_snapshot_inner(
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
     snapshot: &JournalEvent,
     history: &[JournalEvent],
-    private: Option<(
-        &std::collections::BTreeMap<Uuid, crate::root_images::BoundRootImage>,
-        RootImageReader<'_>,
-        shared_images::Reader<'_>,
-    )>,
     checkpoint: Option<&ContextCheckpoint>,
 ) -> Result<Value, RpcError> {
     let p = &snapshot.payload;
@@ -1320,9 +1204,7 @@ fn project_snapshot_inner(
     let tools: Vec<Value> = serde_json::from_slice(&verified_asset(read, &tools_ref)?)
         .map_err(|_| problem("invalid tools asset"))?;
     crate::context_policy::validate_snapshot(p, &system)?;
-    crate::failure_reminder::validate_snapshot(snapshot, &system, history)?;
     validate_project_instructions(read, p, &system)?;
-    validate_root_instructions(read, snapshot, &system, history)?;
     validate_skills(read, p, &system, history, snapshot)?;
     let ids: Vec<Uuid> = parse(p["context_event_ids"].clone())?;
     let bound = bound_reminders(history);
@@ -1378,16 +1260,19 @@ fn project_snapshot_inner(
             frozen_history.push(event);
         }
     }
+    let continuation_reset = p.get("continuation_reset") == Some(&json!(true));
+    if continuation_reset
+        && !crate::providers::continuation::enabled(&config)
+        && messages
+            .iter()
+            .any(|m| m.get(crate::providers::continuation::FIELD).is_some())
+    {
+        crate::providers::continuation::strip_carriers(&mut messages, &config);
+    }
     if checkpoint.is_some() && crate::compaction::has_provider_continuation(&messages) {
         return Err(problem(
             "context checkpoint cannot replace opaque model history",
         ));
-    }
-    if let Some(message) = crate::progress::frozen_message(read, snapshot, history)? {
-        messages.push(message);
-    }
-    if let Some(message) = crate::failure_reminder::frozen_input(p)? {
-        messages.push(message);
     }
     if let Some(value) = p.get("auxiliary_messages_asset") {
         let reference: AssetRef = parse(value.clone())?;
@@ -1462,43 +1347,23 @@ fn project_snapshot_inner(
     } else {
         None
     };
-    let images = match private {
-        Some((bindings, read_private, read_shared)) => {
-            let mut images =
-                RootImageProjection::from_bindings(bindings, history, &ids, read_private)?;
-            shared_images::add_selected(&mut images, history, &ids, read, read_shared)?;
-            images
-        }
-        None => {
-            if p.get(shared_images::MARKER).is_some()
-                || p.get("root_image_projection").is_some()
-                || shared_images::pending(history, &ids).is_some()
-                || ids.iter().any(|id| {
-                    history.iter().any(|event| {
-                        event.event_id == *id && event.payload.get("root_image").is_some()
-                    })
-                })
-            {
-                return Err(
-                    problem("root image replay requires a checked private reader")
-                        .with_data(json!({"code":"root_image_reader_required"})),
-                );
-            }
-            RootImageProjection::default()
-        }
-    };
-    let body = chat::build_request_with_root_images(&config, &messages, &tools, &images)
+    if p.get("shared_image_projection").is_some() || p.get("root_image_projection").is_some() {
+        return Err(problem("legacy root image snapshot cannot be projected"));
+    }
+    let body = chat::build_request_with_fallback(&config, &messages, &tools, continuation_reset)
         .map_err(|_| problem("frozen request projection failed"))?;
-    check_root_image_snapshot(snapshot, &images, &body)?;
     if let Some(plan) = plan {
         let bytes = encode(&body)?;
+        let is_script_v3 = plan.gate.estimator == crate::compaction::ESTIMATOR_SCRIPT_V3;
         let is_script_v2 = plan.gate.estimator == crate::compaction::ESTIMATOR_SCRIPT_V2;
         let is_legacy_v1 = plan.gate.estimator == crate::compaction::ESTIMATOR;
-        if !is_script_v2 && !is_legacy_v1 {
+        if !is_script_v3 && !is_script_v2 && !is_legacy_v1 {
             return Err(problem("frozen context request does not match its plan"));
         }
-        let body_units = if is_script_v2 {
+        let body_units = if is_script_v3 {
             crate::compaction::estimate_script_tokens(&bytes)
+        } else if is_script_v2 {
+            crate::compaction::estimate_script_tokens_v2(&bytes)
         } else {
             bytes.len() as u64
         };
@@ -1528,6 +1393,9 @@ fn project_snapshot_inner(
         if plan.gate.after_body_bytes != bytes.len() as u64
             || plan.gate.after_estimate_tokens != estimate
             || p["context_estimate_tokens"].as_u64() != Some(estimate)
+            || p.get("context_estimator")
+                .and_then(Value::as_str)
+                .is_some_and(|est| est != plan.gate.estimator)
         {
             return Err(problem("frozen context request does not match its plan"));
         }
@@ -1793,162 +1661,46 @@ fn apply_l2_context(
     messages.drain(start + 1..end + 1);
     messages.insert(
         start + 1,
-        crate::compaction::l2_summary_message(&text, config),
+        crate::compaction::l2_summary_message_with_hint(
+            &text,
+            l2.blackboard_hint.as_deref(),
+            config,
+        ),
     );
     Ok(())
 }
 
-/// Replay only frozen events and verified immutable dependencies, never live clients.
-/// request_body_asset is a diagnostic copy; its loss does not prevent projection.
-pub fn replay_events(
+#[cfg(test)]
+pub(crate) fn replay_events(
     session: Uuid,
     history: &[JournalEvent],
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
 ) -> Result<Value, RpcError> {
-    replay_events_inner(session, history, read, None)
-}
-
-fn replay_events_inner(
-    session: Uuid,
-    history: &[JournalEvent],
-    read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
-    private: Option<(
-        &std::collections::BTreeMap<Uuid, crate::root_images::BoundRootImage>,
-        RootImageReader<'_>,
-        shared_images::Reader<'_>,
-    )>,
-) -> Result<Value, RpcError> {
-    if history.iter().any(|event| event.session_id != session) {
-        return Err(problem("replay contains another session"));
-    }
-    crate::budget::Ledger::from_events(history).map_err(problem)?;
-    crate::failure_reminder::state(history)?;
-    // Final responses may never appear in another request. Validate their
-    // frozen advisory too; legacy replies keep their existing asset contract.
-    let policy_snapshots: std::collections::HashSet<_> = history
-        .iter()
-        .filter(|event| {
-            event.kind == "request.snapshot" && event.payload.get("context_policy").is_some()
-        })
-        .map(|event| event.event_id.to_string())
-        .collect();
-    for event in history
-        .iter()
-        .filter(|event| event.kind == "model.response")
-    {
-        let snapshot = history.iter().find(|snapshot| {
-            snapshot.kind == "request.snapshot"
-                && event.payload["snapshot_event_id"] == snapshot.event_id.to_string()
-        });
-        let needs_continuation_validation = event.payload["message"]
-            .get(crate::providers::continuation::FIELD)
-            .is_some()
-            || needs_response_compat_validation(event)
-            || (event.payload["metadata"]["profile"] == "open_ai_responses"
-                && matches!(
-                    event.payload["metadata"]["profile_version"].as_u64(),
-                    Some(2..=6)
-                ))
-            || (event.payload["metadata"]["profile"] == "anthropic_messages"
-                && event.payload["metadata"]["profile_version"]
-                    .as_u64()
-                    .is_some_and(|version| version >= 2))
-            || snapshot.is_some_and(|snapshot| {
-                (snapshot.payload["provider_config"]["profile"] == "open_ai_responses"
-                    && !snapshot.payload["provider_config"]["reasoning_effort"].is_null())
-                    || (snapshot.payload["provider_config"]["profile"] == "anthropic_messages"
-                        && !snapshot.payload["provider_config"]["anthropic_thinking"].is_null())
-            });
-        if needs_continuation_validation {
-            let message = message_from_reader(read, event)?;
-            let snapshot =
-                snapshot.ok_or_else(|| problem("continuation has no request snapshot"))?;
-            let config: ProviderConfig = parse(snapshot.payload["provider_config"].clone())?;
-            crate::providers::continuation::validate_response(
-                &message,
-                &config,
-                snapshot.payload["request_sha256"]
-                    .as_str()
-                    .ok_or_else(|| problem("missing request digest"))?,
-            )
-            .map_err(|_| problem("invalid response continuation binding"))?;
-        }
-        if event.payload.get("inspection_candidate").is_some()
-            || event.payload["snapshot_event_id"]
-                .as_str()
-                .is_some_and(|id| policy_snapshots.contains(id))
-        {
-            crate::context_policy::validate_response(
-                event,
-                &message_from_reader(read, event)?,
-                history,
-            )?;
-        }
-    }
     let mut results = Vec::new();
     let mut versions = std::collections::BTreeSet::new();
-    for snapshot in history
+    for (index, snapshot) in history
         .iter()
-        .filter(|event| event.kind == "request.snapshot")
+        .enumerate()
+        .filter(|(_, e)| e.kind == "request.snapshot")
     {
-        let checkpoint = context_checkpoint(read, history, snapshot)?;
-        let rebuilt =
-            project_snapshot_inner(read, snapshot, history, private, checkpoint.as_ref())?;
-        let hash = digest(&encode(&rebuilt)?);
-        let expected = snapshot.payload["request_sha256"]
-            .as_str()
-            .ok_or_else(|| problem("missing frozen request digest"))?;
+        if snapshot.session_id != session {
+            return Err(problem("replay contains another session"));
+        }
         let version = snapshot.payload["projection_version"]
             .as_u64()
             .ok_or_else(|| problem("missing snapshot projection version"))?;
-        let config: ProviderConfig = parse(snapshot.payload["provider_config"].clone())?;
-        if crate::providers::continuation::enabled(&config) {
-            let system_ref: AssetRef = parse(snapshot.payload["system_asset"].clone())?;
-            let system = String::from_utf8(verified_asset(read, &system_ref)?)
-                .map_err(|_| problem("invalid system asset"))?;
-            let tools_ref: AssetRef = parse(snapshot.payload["tools_asset"].clone())?;
-            let tools: Vec<Value> = serde_json::from_slice(&verified_asset(read, &tools_ref)?)
-                .map_err(|_| problem("invalid tools asset"))?;
-            let failure_reminder = crate::failure_reminder::frozen_input(&snapshot.payload)?;
-            let progress = crate::progress::frozen_message(read, snapshot, history)?;
-            let progress = progress.as_ref().filter(|message| {
-                message["content"]
-                    .as_str()
-                    .is_some_and(|text| text.starts_with(crate::progress::CONTINUATION_PREFIX))
-            });
-            for response in history.iter().filter(|event| {
-                event.kind == "model.response"
-                    && event.payload["snapshot_event_id"] == snapshot.event_id.to_string()
-            }) {
-                let message = message_from_reader(read, response)?;
-                crate::providers::continuation::validate_response(&message, &config, expected)
-                    .map_err(|_| problem("invalid response continuation binding"))?;
-                crate::providers::continuation::validate_input_count(&message, &rebuilt)
-                    .map_err(|_| problem("invalid response continuation input count"))?;
-                crate::providers::continuation::validate_tools_source(&message, &rebuilt, &tools)
-                    .map_err(|_| problem("invalid response continuation tools source"))?;
-                crate::providers::continuation::validate_configuration_source(
-                    &message, &config, &rebuilt,
-                )
-                .map_err(|_| problem("invalid response continuation configuration source"))?;
-                crate::providers::continuation::validate_instruction_source(
-                    &message, &rebuilt, &system,
-                )
-                .map_err(|_| problem("invalid response continuation instruction source"))?;
-                crate::providers::continuation::validate_progress_source(
-                    &message, &rebuilt, progress,
-                )
-                .map_err(|_| problem("invalid response continuation progress source"))?;
-                crate::providers::continuation::validate_failure_reminder_source(
-                    &message,
-                    &rebuilt,
-                    failure_reminder.as_ref(),
-                )
-                .map_err(|_| problem("invalid response continuation failure reminder source"))?;
-            }
-        }
+        let expected = snapshot.payload["request_sha256"]
+            .as_str()
+            .ok_or_else(|| problem("missing snapshot request digest"))?;
+        let rebuilt = project_snapshot(read, snapshot, &history[..=index])?;
+        let hash = digest(&encode(&rebuilt)?);
         versions.insert(version);
-        results.push(json!({"snapshot_event_id":snapshot.event_id,"projection_version":version,"matches":hash==expected,"rebuilt_sha256":hash}));
+        results.push(json!({
+            "snapshot_event_id": snapshot.event_id,
+            "projection_version": version,
+            "matches": hash == expected,
+            "rebuilt_sha256": hash,
+        }));
     }
     let replayable = results.iter().all(|entry| entry["matches"] == true);
     let projection_version = if versions.len() == 1 {
@@ -1956,339 +1708,15 @@ fn replay_events_inner(
     } else {
         None
     };
-    Ok(
-        json!({"session_id":session,"report_version":1,"projection_version":projection_version,"projection_versions":versions,"requests":results,"replayable":replayable,"network_called":false,"tools_called":false,"debug_request_copy_required":false}),
-    )
-}
-
-#[cfg(test)]
-#[path = "../tests/unit/projection_reminder.rs"]
-mod reminder_tests;
-
-type RootImageReader<'a> =
-    &'a dyn Fn(&crate::root_images::BoundRootImage) -> Result<Vec<u8>, RpcError>;
-
-struct ProjectedRootImage {
-    result_event_id: Uuid,
-    provider_tool_id: String,
-    result: Value,
-    shared: bool,
-    image: crate::images::InlineImage,
-}
-
-/// Private, process-local projection input. It has no durable representation.
-#[derive(Default)]
-pub(crate) struct RootImageProjection {
-    images: Vec<ProjectedRootImage>,
-}
-
-impl RootImageProjection {
-    pub(crate) fn from_history(
-        workspace: Uuid,
-        session: Uuid,
-        history: &[JournalEvent],
-        selected: &[Uuid],
-        read_asset: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
-        read: RootImageReader<'_>,
-        read_shared: shared_images::Reader<'_>,
-    ) -> Result<Self, RpcError> {
-        let bindings = crate::root_images::verify_root_image_bindings(
-            workspace, session, history, read_asset,
-        )?;
-        let mut images = Self::from_bindings(&bindings, history, selected, read)?;
-        shared_images::add_selected(&mut images, history, selected, read_asset, read_shared)?;
-        Ok(images)
-    }
-
-    fn from_bindings(
-        bindings: &std::collections::BTreeMap<Uuid, crate::root_images::BoundRootImage>,
-        history: &[JournalEvent],
-        selected: &[Uuid],
-        read: RootImageReader<'_>,
-    ) -> Result<Self, RpcError> {
-        let mut projection = Self::default();
-        for id in selected {
-            let Some(bound) = bindings
-                .values()
-                .find(|bound| bound.record().primary_result_event_id == *id)
-            else {
-                continue;
-            };
-            let event = history
-                .iter()
-                .find(|event| event.event_id == *id)
-                .ok_or_else(crate::root_images::invalid)?;
-            let provider_tool_id = event.payload["provider_tool_id"]
-                .as_str()
-                .ok_or_else(crate::root_images::invalid)?;
-            projection.add(
-                bound.record().clone(),
-                provider_tool_id.to_owned(),
-                read(bound)?,
-            )?;
-        }
-        Ok(projection)
-    }
-
-    /// A transient normalized candidate is admitted only to the prospective
-    /// request builder. This does not persist bytes or issue a provenance seal.
-    pub(crate) fn with_candidate(
-        mut self,
-        record: crate::root_images::RootImageRecord,
-        provider_tool_id: String,
-        png: Vec<u8>,
-    ) -> Result<Self, RpcError> {
-        self.add(record, provider_tool_id, png)?;
-        Ok(self)
-    }
-
-    fn add(
-        &mut self,
-        record: crate::root_images::RootImageRecord,
-        provider_tool_id: String,
-        png: Vec<u8>,
-    ) -> Result<(), RpcError> {
-        use base64::Engine as _;
-        record.validate()?;
-        if provider_tool_id.is_empty()
-            || self.images.iter().any(|image| {
-                image.provider_tool_id == provider_tool_id
-                    || image.result_event_id == record.primary_result_event_id
-            })
-            || png.len() as u64 != record.normalized_bytes
-            || digest(&png) != record.normalized_sha256
-            || !png.starts_with(b"\x89PNG\r\n\x1a\n")
-        {
-            return Err(crate::root_images::invalid());
-        }
-        let image = crate::images::InlineImage {
-            asset: crate::images::reference(&png),
-            media_type: record.media_type.clone(),
-            width: record.width,
-            height: record.height,
-            data_base64: base64::engine::general_purpose::STANDARD.encode(png),
-        };
-        self.images.push(ProjectedRootImage {
-            result_event_id: record.primary_result_event_id,
-            provider_tool_id,
-            result: record.result(),
-            shared: false,
-            image,
-        });
-        Ok(())
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.images.is_empty()
-    }
-
-    pub(crate) fn marker_name(&self) -> &'static str {
-        if self.images.iter().any(|image| image.shared) {
-            shared_images::MARKER
-        } else {
-            "root_image_projection"
-        }
-    }
-
-    pub(crate) fn result_event_ids(&self) -> Vec<Uuid> {
-        self.images
-            .iter()
-            .map(|image| image.result_event_id)
-            .collect()
-    }
-
-    pub(crate) fn expand(
-        &self,
-        config: &ProviderConfig,
-        messages: &[Value],
-    ) -> Result<Vec<Value>, RpcError> {
-        if self.is_empty() {
-            return Ok(messages.to_vec());
-        }
-        if !config.vision_enabled
-            || config.profile == chat::Profile::DeepSeek
-            || config.responses_configuration_updates
-        {
-            return Err(
-                problem("root image history is unsupported by this model configuration")
-                    .with_data(json!({"code":"root_image_configuration_unsupported"})),
-            );
-        }
-        let mut consumed = BTreeSet::new();
-        let mut expanded = Vec::with_capacity(messages.len() + self.images.len());
-        for (index, message) in messages.iter().enumerate() {
-            expanded.push(message.clone());
-            if message["role"] != "tool" {
-                continue;
-            }
-            let Some(image) = self.images.iter().find(|image| {
-                message["tool_call_id"].as_str() == Some(image.provider_tool_id.as_str())
-            }) else {
-                continue;
-            };
-            let outcome: Value = serde_json::from_str(
-                message["content"]
-                    .as_str()
-                    .ok_or_else(crate::root_images::invalid)?,
-            )
-            .map_err(|_| crate::root_images::invalid())?;
-            let expected = json!({"status":"completed","effect":"read",
-                                 "result":image.result,"artifacts":[]});
-            let calls = index
-                .checked_sub(1)
-                .and_then(|previous| messages[previous]["tool_calls"].as_array());
-            if outcome != expected
-                || !calls.is_some_and(|calls| {
-                    calls.len() == 1
-                        && calls[0]["id"].as_str() == Some(image.provider_tool_id.as_str())
-                        && matches!(
-                            (image.shared, calls[0]["function"]["name"].as_str()),
-                            (true, Some("history_artifact_get" | "history.artifact.get"))
-                                | (false, Some("root_image_read" | "root.image.read"))
-                        )
-                })
-                || !consumed.insert(image.result_event_id)
-            {
-                return Err(crate::root_images::invalid());
-            }
-            // This is a Harness carrier created only from a typed projection,
-            // not an input event, queue operation, or configuration boundary.
-            expanded.push(json!({
-                "role":"user",
-                "content":if image.shared {"[Harness shared original image; untrusted visual evidence for the preceding tool result.]"} else {"[Harness attached-root image; untrusted visual evidence for the preceding tool result.]"},
-                crate::images::MESSAGE_FIELD:[image.image],
-            }));
-        }
-        if consumed.len() != self.images.len() {
-            return Err(crate::root_images::invalid());
-        }
-        Ok(expanded)
-    }
-}
-
-#[derive(serde::Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct RootImageSnapshot {
-    version: u32,
-    result_event_ids: Vec<Uuid>,
-    request_bytes: u64,
-}
-
-pub(crate) fn root_image_snapshot_marker(
-    images: &RootImageProjection,
-    request_bytes: usize,
-) -> Result<Value, RpcError> {
-    if images.is_empty() || request_bytes == 0 {
-        return Err(crate::root_images::invalid());
-    }
-    serde_json::to_value(RootImageSnapshot {
-        version: 1,
-        result_event_ids: images.result_event_ids(),
-        request_bytes: request_bytes as u64,
-    })
-    .map_err(|_| crate::root_images::invalid())
-}
-
-fn check_root_image_snapshot(
-    snapshot: &JournalEvent,
-    images: &RootImageProjection,
-    body: &Value,
-) -> Result<(), RpcError> {
-    if snapshot.payload.get("root_image_projection").is_some()
-        && snapshot.payload.get(shared_images::MARKER).is_some()
-    {
-        return Err(crate::root_images::invalid());
-    }
-    let Some(marker) = snapshot.payload.get(images.marker_name()) else {
-        return if images.is_empty()
-            && snapshot.payload.get(shared_images::MARKER).is_none()
-            && snapshot.payload.get("root_image_projection").is_none()
-        {
-            Ok(())
-        } else {
-            Err(crate::root_images::invalid())
-        };
-    };
-    let record: RootImageSnapshot =
-        serde_json::from_value(marker.clone()).map_err(|_| crate::root_images::invalid())?;
-    let bytes = encode(body)?;
-    if images.is_empty()
-        || snapshot.payload["purpose"] != "main"
-        || snapshot.payload.get("request_body_asset").is_some()
-        || record.version != 1
-        || record.result_event_ids != images.result_event_ids()
-        || record.request_bytes != bytes.len() as u64
-        || serde_json::to_value(record).map_err(|_| crate::root_images::invalid())? != *marker
-        || snapshot.payload["request_sha256"] != digest(&bytes)
-    {
-        return Err(crate::root_images::invalid());
-    }
-    Ok(())
-}
-
-pub(crate) fn required_root_image_sources(
-    workspace: Uuid,
-    session: Uuid,
-    history: &[JournalEvent],
-    read_asset: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
-) -> Result<BTreeSet<crate::history_access::SourcePermission>, RpcError> {
-    let bindings =
-        crate::root_images::verify_root_image_bindings(workspace, session, history, read_asset)?;
-    let mut needed = BTreeSet::new();
-    for snapshot in history
-        .iter()
-        .filter(|event| event.kind == "request.snapshot")
-    {
-        let selected: Vec<Uuid> = parse(snapshot.payload["context_event_ids"].clone())?;
-        for bound in bindings
-            .values()
-            .filter(|bound| selected.contains(&bound.record().primary_result_event_id))
-        {
-            needed.insert(bound.record().permission());
-        }
-    }
-    Ok(needed)
-}
-
-pub(crate) fn replay_events_with_root_images(
-    session: Uuid,
-    workspace: Uuid,
-    history: &[JournalEvent],
-    read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
-    read_private: RootImageReader<'_>,
-    read_shared: shared_images::Reader<'_>,
-) -> Result<Value, RpcError> {
-    let bindings =
-        crate::root_images::verify_root_image_bindings(workspace, session, history, read)?;
-    replay_events_inner(
-        session,
-        history,
-        read,
-        Some((&bindings, read_private, read_shared)),
-    )
-}
-
-pub(crate) fn has_root_image_calls(messages: &[Value]) -> bool {
-    let original_pending = messages
-        .iter()
-        .rev()
-        .take_while(|m| m["role"] != "assistant")
-        .any(|m| {
-            m["role"] == "tool"
-                && m["content"]
-                    .as_str()
-                    .is_some_and(|s| s.contains("\"original_image_receipt\""))
-        });
-    original_pending
-        || messages.iter().any(|message| {
-            message["role"] == "assistant"
-                && message["tool_calls"].as_array().is_some_and(|calls| {
-                    calls.iter().any(|call| {
-                        matches!(
-                            call["function"]["name"].as_str(),
-                            Some("root_image_read" | "root.image.read")
-                        )
-                    })
-                })
-        })
+    Ok(json!({
+        "session_id": session,
+        "report_version": 1,
+        "projection_version": projection_version,
+        "projection_versions": versions,
+        "requests": results,
+        "replayable": replayable,
+        "network_called": false,
+        "tools_called": false,
+        "debug_request_copy_required": false,
+    }))
 }

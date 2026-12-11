@@ -52,32 +52,15 @@ async fn capability_refusal_from_real_provider_remains_full_exportable() {
         "model.response" | "tool.intent" | "tool.started" | "tool.result"
     )));
     assert!(!f.workspace.join("forbidden.txt").exists());
-    let session = f.session;
-    let built = f
-        .runtime
-        .db(move |store| {
-            crate::bundle::build_export(
-                store,
-                session,
-                crate::bundle::ExportOptions::default(),
-                &CancellationToken::new(),
-            )
-        })
-        .await
-        .unwrap();
-    let report = crate::bundle::verify_bundle(&built.bytes).unwrap();
-    assert_eq!(report["replay"]["replayable"], true);
-    assert_eq!(report["replay"]["projection_versions"], json!([2]));
     let live_replay = f.runtime.replay(f.session).await.unwrap();
     assert_eq!(live_replay["projection_version"], 2);
     assert_eq!(live_replay["projection_versions"], json!([2]));
-    assert_eq!(report["execution_authority"], false);
     assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
 async fn builtin_workspace_write_records_the_frozen_policy_without_a_judge() {
-    let f = fixture_with_ai_review(
+    let f = fixture(
         vec![
             calls(&[(
                 "write",
@@ -122,7 +105,7 @@ async fn builtin_workspace_write_records_the_frozen_policy_without_a_judge() {
 
 #[tokio::test]
 async fn read_only_writes_each_need_human_even_when_ai_is_enabled() {
-    let f = fixture_with_ai_review(
+    let f = fixture(
         vec![
             calls(&[
                 (
@@ -176,79 +159,4 @@ async fn read_only_writes_each_need_human_even_when_ai_is_enabled() {
             .iter()
             .all(|e| e.payload["purpose"] != "auto_approval")
     );
-}
-
-#[tokio::test]
-async fn ai_denial_stops_without_creating_manual_request() {
-    let f = fixture_with_ai_review(
-        vec![
-            calls(&[review_call("web")]),
-            text(r#"{"decision":"deny","reason":"policy denied","category":"policy_denied"}"#),
-            text("done"),
-        ],
-        RuntimeSettings::default(),
-    )
-    .await;
-    submit(&f).await;
-    done(&f).await;
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 3);
-    let h = events(&f).await;
-    assert!(
-        h.iter()
-            .all(|e| !matches!(e.kind.as_str(), "tool.started" | "approval.requested"))
-    );
-    let state = f.runtime.state(f.session).await.unwrap();
-    assert_eq!(state["approval_state"]["evaluations"][0]["source"], "ai");
-    assert_eq!(
-        state["approval_state"]["evaluations"][0]["outcome"],
-        "denied"
-    );
-}
-
-#[tokio::test]
-async fn workbench_ai_switch_applies_to_next_step_of_running_turn() {
-    let approval_off = Arc::new(AtomicBool::new(false));
-    let setting = approval_off.clone();
-    let f = fixture(
-        vec![
-            calls(&[review_call("first")]),
-            calls(&[review_call("second")]),
-            text(r#"{"decision":"deny","reason":"policy denied","category":"policy_denied"}"#),
-            text("done"),
-        ],
-        RuntimeSettings::default(),
-    )
-    .await;
-    f.runtime
-        .install_workbench_settings(Arc::new(move || {
-            Some(WorkbenchStepSettings {
-                ai_approval: setting.load(Ordering::SeqCst),
-                reminders: None,
-            })
-        }))
-        .unwrap();
-    submit(&f).await;
-    let pending = waiting(&f, None).await;
-    approval_off.store(true, Ordering::SeqCst);
-    f.runtime
-        .approve(f.session, pending, false, "deny initial request".into())
-        .await
-        .unwrap();
-    done(&f).await;
-    let history = events(&f).await;
-    assert_eq!(
-        history
-            .iter()
-            .filter(|e| e.kind == "approval.requested")
-            .count(),
-        1
-    );
-    assert_eq!(
-        history
-            .iter()
-            .filter(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "auto_approval")
-            .count(),
-        1
-    );
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 4);
 }

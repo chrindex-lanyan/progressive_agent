@@ -1,7 +1,6 @@
 //! Operator-owned, process-local attachment staging. No asset is published here.
 use crate::{
     clients::ClientRegistry,
-    document_uploads::{self, DocumentFormat, DocumentUploadSource, LoadedDocument},
     history_access::HistoryAccess,
     images::{self, InputImageSource, LoadedImage},
     wire::{self, RpcError},
@@ -82,11 +81,17 @@ fn offset_conflict(received: usize) -> RpcError {
         .with_data(json!({"code":"image_upload_offset_conflict","received":received}))
 }
 
+fn sha256_valid(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Kind {
     #[default]
     Image,
-    Document,
 }
 type Key = (Kind, Uuid);
 
@@ -94,34 +99,21 @@ impl Kind {
     fn unavailable(self) -> RpcError {
         match self {
             Self::Image => unavailable(),
-            Self::Document => document_uploads::unavailable(),
         }
     }
     fn busy(self) -> RpcError {
         match self {
             Self::Image => busy(),
-            Self::Document => error(
-                wire::BUSY,
-                "document_upload_busy",
-                "document upload capacity is busy",
-            ),
         }
     }
     fn invalid(self) -> RpcError {
         match self {
             Self::Image => invalid(),
-            Self::Document => error(
-                -32602,
-                "document_upload_invalid",
-                "invalid document upload or bytes",
-            ),
         }
     }
     fn offset_conflict(self, received: usize) -> RpcError {
         match self {
             Self::Image => offset_conflict(received),
-            Self::Document => RpcError::new(wire::CONFLICT, "document upload offset differs")
-                .with_data(json!({"code":"document_upload_offset_conflict","received":received})),
         }
     }
     fn limits(self) -> (usize, usize, usize) {
@@ -130,11 +122,6 @@ impl Kind {
                 images::MAX_IMAGES,
                 images::MAX_TOTAL_IMAGE_BYTES,
                 images::MAX_IMAGE_BYTES,
-            ),
-            Self::Document => (
-                document_uploads::MAX_DOCUMENTS,
-                document_uploads::MAX_TOTAL_BYTES,
-                document_uploads::MAX_BYTES,
             ),
         }
     }
@@ -156,12 +143,6 @@ impl Request {
         }
         Ok(self)
     }
-    pub(crate) fn document(self) -> Self {
-        Self {
-            kind: Kind::Document,
-            ..self
-        }
-    }
     fn key(self) -> Key {
         (self.kind, self.upload_id)
     }
@@ -177,9 +158,7 @@ pub(crate) struct BeginArgs {
 }
 impl BeginArgs {
     pub(crate) fn request(&self) -> Result<Request, RpcError> {
-        if !(1..=images::MAX_IMAGE_BYTES).contains(&self.bytes)
-            || !document_uploads::sha256_valid(&self.sha256)
-        {
+        if !(1..=images::MAX_IMAGE_BYTES).contains(&self.bytes) || !sha256_valid(&self.sha256) {
             return Err(invalid());
         }
         Request {
@@ -226,13 +205,11 @@ impl ChunkArgs {
 #[derive(Clone)]
 enum ReadyUpload {
     Image(LoadedImage),
-    Document(LoadedDocument),
 }
 impl ReadyUpload {
     fn bytes(&self) -> &Arc<Vec<u8>> {
         match self {
             Self::Image(image) => &image.bytes,
-            Self::Document(document) => &document.bytes,
         }
     }
 }
@@ -256,7 +233,6 @@ struct Entry {
     session: Uuid,
     bytes: usize,
     sha256: String,
-    format: Option<DocumentFormat>,
     expires: Instant,
     cancelled_until: Option<Instant>,
     state: State,
@@ -285,17 +261,11 @@ impl Entry {
             "received":received,"bytes":self.bytes,"sha256":self.sha256,
             "expires_in_ms":self.expires.saturating_duration_since(now).as_millis()
         });
-        if let Some(format) = self.format {
-            status["format"] = json!(format);
-        }
         match ready {
             Some(ReadyUpload::Image(image)) => {
                 status["media_type"] = json!(image.info.media_type);
                 status["width"] = json!(image.info.width);
                 status["height"] = json!(image.info.height);
-            }
-            Some(ReadyUpload::Document(document)) => {
-                status["media_type"] = json!(document.format.media_type());
             }
             None => {}
         }
@@ -378,7 +348,6 @@ impl Registry {
         request: Request,
         bytes: usize,
         sha256: &str,
-        format: Option<DocumentFormat>,
         now: Instant,
     ) -> Result<Option<Value>, RpcError> {
         self.prune(now);
@@ -394,7 +363,7 @@ impl Registry {
             if entry.owner != owner || entry.session != request.session_id || !entry.available() {
                 return Err(request.kind.unavailable());
             }
-            if entry.bytes != bytes || entry.sha256 != sha256 || entry.format != format {
+            if entry.bytes != bytes || entry.sha256 != sha256 {
                 return Err(RpcError::new(
                     wire::CONFLICT,
                     "upload id has different parameters",
@@ -431,10 +400,9 @@ impl Registry {
         request: Request,
         bytes: usize,
         sha256: String,
-        format: Option<DocumentFormat>,
         now: Instant,
     ) -> Result<Value, RpcError> {
-        if let Some(status) = self.preflight_begin(owner, request, bytes, &sha256, format, now)? {
+        if let Some(status) = self.preflight_begin(owner, request, bytes, &sha256, now)? {
             return Ok(status);
         }
         let entry = Entry {
@@ -442,7 +410,6 @@ impl Registry {
             session: request.session_id,
             bytes,
             sha256,
-            format,
             expires: now + TTL,
             cancelled_until: None,
             state: State::Receiving(Vec::with_capacity(bytes)),
@@ -518,7 +485,6 @@ impl Registry {
             bytes: data,
             digest: entry.sha256.clone(),
             decode_id,
-            format: entry.format,
         }))
     }
 
@@ -765,7 +731,6 @@ struct DecodeWork {
     bytes: Vec<u8>,
     digest: String,
     decode_id: Uuid,
-    format: Option<DocumentFormat>,
 }
 
 #[derive(Clone)]
@@ -813,31 +778,7 @@ impl Owner {
         args: BeginArgs,
         check_new: impl FnOnce() -> Result<(), RpcError>,
     ) -> Result<Value, RpcError> {
-        self.begin_bound(request, args.bytes, args.sha256, None, check_new)
-    }
-
-    pub(crate) fn begin_document(
-        &self,
-        args: document_uploads::BeginArgs,
-        max_bytes: usize,
-        check_new: impl FnOnce() -> Result<(), RpcError>,
-    ) -> Result<Value, RpcError> {
-        let request = Request {
-            session_id: args.session_id,
-            upload_id: args.upload_id,
-            kind: Kind::Document,
-        }
-        .validate()?;
-        if !(1..=max_bytes).contains(&args.bytes) || !document_uploads::sha256_valid(&args.sha256) {
-            return Err(Kind::Document.invalid());
-        }
-        self.begin_bound(
-            request,
-            args.bytes,
-            args.sha256,
-            Some(args.format),
-            check_new,
-        )
+        self.begin_bound(request, args.bytes, args.sha256, check_new)
     }
 
     fn begin_bound(
@@ -845,18 +786,17 @@ impl Owner {
         request: Request,
         bytes: usize,
         digest: String,
-        format: Option<DocumentFormat>,
         check_new: impl FnOnce() -> Result<(), RpcError>,
     ) -> Result<Value, RpcError> {
         if let Some(status) = self.with(request.session_id, |registry| {
-            registry.preflight_begin(self.client, request, bytes, &digest, format, Instant::now())
+            registry.preflight_begin(self.client, request, bytes, &digest, Instant::now())
         })? {
             return Ok(status);
         }
         // Core keeps Store across this durable uniqueness check and final admission.
         check_new()?;
         self.with(request.session_id, |registry| {
-            registry.begin(self.client, request, bytes, digest, format, Instant::now())
+            registry.begin(self.client, request, bytes, digest, Instant::now())
         })
     }
 
@@ -925,17 +865,6 @@ impl Owner {
                 if crate::compaction::digest(&work.bytes) != work.digest {
                     return Err(request.kind.invalid());
                 }
-                if let Some(format) = work.format {
-                    if !format.matches_container(&work.bytes) {
-                        return Err(Kind::Document.invalid());
-                    }
-                    return Ok(ReadyUpload::Document(LoadedDocument {
-                        upload_id: request.upload_id,
-                        format,
-                        bytes: Arc::new(work.bytes),
-                        sha256: work.digest,
-                    }));
-                }
                 let info = images::inspect(&work.bytes).map_err(|_| invalid())?;
                 Ok(ReadyUpload::Image(LoadedImage {
                     source: InputImageSource::upload(request.upload_id),
@@ -972,9 +901,8 @@ impl Owner {
         operation: Uuid,
         sources: Vec<InputImageSource>,
         paths: Vec<Option<LoadedImage>>,
-        documents: Vec<DocumentUploadSource>,
-        prepare: impl FnOnce(&[LoadedImage], &[LoadedDocument]) -> Result<T, RpcError>,
-    ) -> Result<(T, Vec<LoadedImage>, Vec<LoadedDocument>, Claim), RpcError> {
+        prepare: impl FnOnce(&[LoadedImage]) -> Result<T, RpcError>,
+    ) -> Result<(T, Vec<LoadedImage>, Claim), RpcError> {
         if sources.len() != paths.len() {
             return Err(RpcError::new(-32603, "upload source preparation mismatch"));
         }
@@ -993,9 +921,7 @@ impl Owner {
                             kind: Kind::Image,
                         };
                         let upload = registry.ready(self.client, request, now)?;
-                        let ReadyUpload::Image(image) = &upload else {
-                            return Err(unavailable());
-                        };
+                        let ReadyUpload::Image(image) = &upload;
                         let image = image.clone();
                         uploads.push((request.key(), upload));
                         image
@@ -1003,26 +929,11 @@ impl Owner {
                 };
                 images.push(image);
             }
-            let mut loaded_documents = Vec::with_capacity(documents.len());
-            for source in documents {
-                let request = Request {
-                    session_id: session,
-                    upload_id: source.upload_id,
-                    kind: Kind::Document,
-                };
-                let upload = registry.ready(self.client, request, now)?;
-                let ReadyUpload::Document(document) = &upload else {
-                    return Err(document_uploads::unavailable());
-                };
-                loaded_documents.push(document.clone());
-                uploads.push((request.key(), upload));
-            }
-            let prepared = prepare(&images, &loaded_documents)?;
+            let prepared = prepare(&images)?;
             let ids = registry.claim(self.client, session, operation, &uploads, Instant::now())?;
             Ok((
                 prepared,
                 images,
-                loaded_documents,
                 Claim {
                     history: self.history.clone(),
                     ids,
@@ -1125,7 +1036,7 @@ mod tests {
         args: BeginArgs,
         now: Instant,
     ) -> Result<Value, RpcError> {
-        registry.begin(owner, request, args.bytes, args.sha256, None, now)
+        registry.begin(owner, request, args.bytes, args.sha256, now)
     }
 
     #[tokio::test(start_paused = true)]
@@ -1170,14 +1081,13 @@ mod tests {
             completed: false,
         };
         let reservation = owner.reserve_submit(session, operation).unwrap();
-        let (_, loaded, _, claim) = owner
+        let (_, loaded, claim) = owner
             .prepare_claim(
                 session,
                 operation,
                 vec![InputImageSource::upload(ready.upload_id)],
                 vec![None],
-                Vec::new(),
-                |_, _| Ok(()),
+                |_| Ok(()),
             )
             .unwrap();
         drop(loaded);
@@ -1488,169 +1398,6 @@ mod tests {
         registry.clear_session(request.session_id);
         assert!(registry.entries.contains_key(&request.key()));
         registry.release_claim(&ids, operation, ClaimResult::Committed, now);
-        assert!(registry.entries.is_empty());
-    }
-
-    #[test]
-    fn typed_upload_ids_share_bytes_and_decoders_without_sharing_drafts() {
-        let mut registry = Registry::default();
-        let client = Uuid::new_v4();
-        let now = Instant::now();
-        let image = request(Uuid::new_v4());
-        let document = image.document();
-        let format = Some(DocumentFormat::Pdf);
-        let max = document_uploads::MAX_BYTES;
-        let digest = "a".repeat(64);
-        registry
-            .begin(client, document, max, digest.clone(), format, now)
-            .unwrap();
-        registry_begin(&mut registry, client, image, begin(image, b"x"), now).unwrap();
-        assert_eq!(
-            registry.list(client, Kind::Document, now)["uploads"][0]["format"],
-            "pdf"
-        );
-        assert!(
-            registry.list(client, Kind::Image, now)["uploads"][0]
-                .get("format")
-                .is_none()
-        );
-        for owner in [client, Uuid::new_v4()] {
-            let req = request(image.session_id).document();
-            registry
-                .begin(owner, req, max, digest.clone(), format, now)
-                .unwrap();
-        }
-        assert!(
-            registry
-                .begin(
-                    Uuid::new_v4(),
-                    request(image.session_id).document(),
-                    max,
-                    digest,
-                    format,
-                    now
-                )
-                .is_err()
-        );
-
-        registry.cancel(client, document, now).unwrap();
-        registry.chunk(client, image, 0, b"x", now).unwrap();
-        let other = request(image.session_id).document();
-        registry
-            .begin(client, other, 1, "b".repeat(64), format, now)
-            .unwrap();
-        registry.chunk(client, other, 0, b"y", now).unwrap();
-        assert!(matches!(
-            registry.start_decode(client, image, now).unwrap(),
-            Finish::Decode(_)
-        ));
-        let Finish::Decode(doc_work) = registry.start_decode(client, other, now).unwrap() else {
-            panic!("document not admitted");
-        };
-        assert_eq!(registry.decoders_in_use(), 2);
-        registry.cancel(client, other, now).unwrap();
-        assert_eq!(
-            registry.decoders_in_use(),
-            2,
-            "cancel cannot release a worker that is still running"
-        );
-        assert!(
-            registry
-                .finish_decode(
-                    other,
-                    doc_work.decode_id,
-                    Err(Kind::Document.invalid()),
-                    now
-                )
-                .is_err()
-        );
-        assert_eq!(registry.decoders_in_use(), 1);
-    }
-
-    #[test]
-    fn mixed_batch_claim_is_atomic_and_indeterminate_never_restores_drafts() {
-        let mut registry = Registry::default();
-        let client = Uuid::new_v4();
-        let session = Uuid::new_v4();
-        let now = Instant::now();
-        let image = request(session);
-        let document = image.document();
-        let raw = images::tests::png_bytes(2, 3, false);
-        registry_begin(&mut registry, client, image, begin(image, &raw), now).unwrap();
-        registry
-            .begin(
-                client,
-                document,
-                1,
-                "a".repeat(64),
-                Some(DocumentFormat::Pdf),
-                now,
-            )
-            .unwrap();
-        let loaded = [
-            (
-                image,
-                raw.clone(),
-                ReadyUpload::Image(LoadedImage {
-                    source: InputImageSource::upload(image.upload_id),
-                    info: images::inspect(&raw).unwrap(),
-                    bytes: Arc::new(raw),
-                }),
-            ),
-            (
-                document,
-                vec![1],
-                ReadyUpload::Document(LoadedDocument {
-                    upload_id: document.upload_id,
-                    format: DocumentFormat::Pdf,
-                    bytes: Arc::new(vec![1]),
-                    sha256: "a".repeat(64),
-                }),
-            ),
-        ];
-        for (request, bytes, upload) in &loaded {
-            registry.chunk(client, *request, 0, bytes, now).unwrap();
-            let Finish::Decode(work) = registry.start_decode(client, *request, now).unwrap() else {
-                panic!("not admitted");
-            };
-            registry
-                .finish_decode(*request, work.decode_id, Ok(upload.clone()), now)
-                .unwrap();
-        }
-        let mut uploads = loaded
-            .iter()
-            .map(|(request, _, upload)| (request.key(), upload.clone()))
-            .collect::<Vec<_>>();
-        let operation = Uuid::new_v4();
-        let prior = uploads[1].0;
-        uploads[1].0 = (Kind::Document, Uuid::new_v4());
-        assert!(
-            registry
-                .claim(client, session, operation, &uploads, now)
-                .is_err()
-        );
-        assert!(registry.ready(client, image, now).is_ok());
-        assert!(registry.ready(client, document, now).is_ok());
-        uploads[1].0 = prior;
-        let ids = registry
-            .claim(client, session, operation, &uploads, now)
-            .unwrap();
-        assert_eq!(ids.len(), 2);
-        assert_eq!(
-            registry.cancel(client, image, now).unwrap()["state"],
-            "submitting"
-        );
-        assert_eq!(
-            registry.cancel(client, document, now).unwrap()["state"],
-            "submitting"
-        );
-        registry.release_claim(&ids, operation, ClaimResult::DefiniteRejected, now);
-        assert!(registry.ready(client, image, now).is_ok());
-        assert!(registry.ready(client, document, now).is_ok());
-        let ids = registry
-            .claim(client, session, operation, &uploads, now)
-            .unwrap();
-        registry.release_claim(&ids, operation, ClaimResult::Indeterminate, now);
         assert!(registry.entries.is_empty());
     }
 }

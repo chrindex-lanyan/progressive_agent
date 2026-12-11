@@ -1,6 +1,5 @@
 use super::*;
 use std::os::unix::fs::symlink;
-use tokio_util::sync::CancellationToken;
 
 fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, Storage, Uuid, Uuid) {
     let root = tempfile::tempdir().unwrap();
@@ -41,16 +40,10 @@ fn frozen(storage: &mut Storage, session: Uuid) -> AssetRef {
     system
 }
 fn verify(storage: &Storage, session: Uuid) {
-    let built = crate::bundle::build_export(
-        storage,
-        session,
-        Default::default(),
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    let report = crate::bundle::verify_bundle(&built.bytes).unwrap();
-    assert_eq!(report["verified"], true);
-    assert_eq!(report["replay"]["replayable"], true);
+    let events = storage.verified_journal(session).unwrap();
+    let report =
+        crate::projection::replay_events(session, &events, &|r| storage.read_asset(r)).unwrap();
+    assert_eq!(report["replayable"], true);
 }
 fn binding(data: &Path, workspace: Uuid) -> Vec<u8> {
     let db = Connection::open_with_flags(
@@ -281,21 +274,14 @@ fn workspace_relocation_enables_missing_root_recovery_without_weakening_gc() {
     fs::remove_dir(&old).unwrap();
     let new = root.path().join("target");
     fs::create_dir(&new).unwrap();
-    assert!(
-        retention::run(&data, None)
-            .unwrap_err()
-            .to_string()
-            .contains("recovery")
-    );
     let plan = run(&data, Some((workspace, &new)), None).unwrap();
     assert_eq!(plan["workspaces"][0]["prepared_creations"], 1);
     run(&data, Some((workspace, &new)), plan["plan_id"].as_str()).unwrap();
-    assert!(retention::run(&data, None).is_err());
     let storage = Storage::open(&data, &new).unwrap();
     assert_eq!(storage.workspace_id, workspace);
     assert_eq!(storage.get_session(session).unwrap().id, session);
     drop(storage);
-    assert!(retention::run(&data, None).is_ok());
+    assert!(asset_gc::run(&data, false).is_ok());
 }
 
 #[test]
@@ -304,7 +290,6 @@ fn workspace_relocation_lock_bootstrap_requires_existing_database_and_rejects_li
     drop(storage);
     let lock = data.join("instance.lock");
     fs::remove_file(&lock).unwrap();
-    assert!(retention::run(&data, None).is_err());
     assert!(!lock.exists());
     assert_eq!(run(&data, None, None).unwrap()["action"], "inventory");
     check_private_file(&lock).unwrap();

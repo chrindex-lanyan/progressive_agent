@@ -485,12 +485,12 @@ test('index.html mounts subagent session page inside chat-section without compos
   assert.match(styles,/\.workspace:has\(#team-member-observer\[open\]\)\s+#inspector\{[\s\S]*?display:none/);
 });
 
-test('team cards show member model/thinking and task dispatch affinity, and settings HTML exposes max_team_members', ()=>{
+test('team cards show member model/thinking, drop legacy task queue UI, and settings HTML exposes max_team_members', ()=>{
   const html=readFileSync(new URL('../../static/index.html',import.meta.url),'utf8');
   const teamJs=readFileSync(new URL('../../static/views/team.mjs',import.meta.url),'utf8');
   const hsJs=readFileSync(new URL('../../static/views/harness-settings.mjs',import.meta.url),'utf8');
   assert.match(html,/id="settings-runtime-max-team-members"/);
+  assert.doesNotMatch(html,/id="settings-team-tasks"/);
   assert.match(hsJs,/runtime\.max_team_members/);
   assert.match(teamJs,/settings-team-member-model/);
-  assert.match(teamJs,/settings-team-task-affinity/);
 });

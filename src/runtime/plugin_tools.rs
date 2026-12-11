@@ -81,11 +81,6 @@ pub(super) async fn call(
             .tool_rejection(session, slot, "invalid_plugin_tool_arguments", true)
             .await;
     }
-    if !meta.read_only && step.approval_only {
-        return runtime
-            .policy_rejection(session, slot, "plugin_tool_write_blocked_read_only")
-            .await;
-    }
     runtime.wait_control(session, run, step_id).await?;
     let call_id = slot.call_id;
     let hash = plan_hash(&slot.name, &args);

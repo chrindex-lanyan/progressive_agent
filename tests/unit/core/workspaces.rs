@@ -1,4 +1,4 @@
-use super::kb_tests::dispatch;
+use super::tests::dispatch;
 use super::*;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -7,9 +7,9 @@ struct Fixture {
     core: Arc<Core>,
     workspace: PathBuf,
     data: PathBuf,
-    attached: PathBuf,
+    _attached: PathBuf,
     session: Uuid,
-    source: Uuid,
+    _source: Uuid,
     instance: Uuid,
     client: Uuid,
     _root: Arc<tempfile::TempDir>,
@@ -31,8 +31,6 @@ impl Fixture {
         let session = store.create_session(Uuid::new_v4(), "consumer").unwrap().id;
         let source = store.create_session(Uuid::new_v4(), "source").unwrap().id;
         let core = Core::new(store, 4);
-        core.configure_kb(workspace.clone(), Default::default(), vec![data.clone()])
-            .unwrap();
         let mut tools = ToolHost::new(&workspace, Default::default()).unwrap();
         tools.protect(&data).unwrap();
         let (client, config) = provider.map_or((None, None), |(client, config)| {
@@ -68,9 +66,9 @@ impl Fixture {
             core,
             workspace,
             data,
-            attached,
+            _attached: attached,
             session,
-            source,
+            _source: source,
             instance,
             client,
             _root: Arc::new(root),
@@ -100,22 +98,12 @@ impl Fixture {
 #[tokio::test]
 async fn workspace_lifecycle_rpc_preserves_inspection_revokes_grants_and_refreshes_warm_controls() {
     let f = Fixture::new(None).await;
-    let history = json!({"target":"session_history","scopes":["read"],"consumer_session_id":f.session,"source_session_id":f.source});
-    let root = json!({"target":"workspace_root","scopes":["read","write","execute"],"consumer_session_id":f.session,"root_path":f.attached});
-    f.rpc("grant.grant", history.clone()).await.unwrap();
-    f.rpc("grant.grant", root.clone()).await.unwrap();
+
     let before = f
         .rpc("session.state", json!({"session_id":f.session}))
         .await
         .unwrap();
     assert_eq!(before["effective_controls"]["user_stopped"], false);
-    let category = f
-        .rpc(
-            "kb.category.create",
-            json!({"scope":"workspace","name":"original"}),
-        )
-        .await
-        .unwrap();
     let mut events = f.core.events.subscribe();
     let archive_args = f.action_args().await;
     let archived = f
@@ -148,12 +136,6 @@ async fn workspace_lifecycle_rpc_preserves_inspection_revokes_grants_and_refresh
             .len(),
         1
     );
-    let grants = f.rpc("grant.list", json!({})).await.unwrap();
-    assert_eq!(grants["session_history"]["grants"], json!([]));
-    assert_eq!(grants["workspace_roots"]["grants"], json!([]));
-    for request in [history.clone(), root.clone()] {
-        assert!(f.rpc("grant.grant", request).await.is_err());
-    }
     assert!(
         f.rpc(
             "session.create",
@@ -167,36 +149,12 @@ async fn workspace_lifecycle_rpc_preserves_inspection_revokes_grants_and_refresh
             .await
             .is_err()
     );
-    assert!(
-        f.rpc(
-            "kb.category.create",
-            json!({"scope":"workspace","name":"denied"})
-        )
-        .await
-        .is_err()
-    );
-    assert!(
-        f.rpc(
-            "kb.scope.restore",
-            json!({"scope":"workspace","confirm":true})
-        )
-        .await
-        .is_err()
-    );
-    let categories = f
-        .rpc("kb.category.list", json!({"scope":"workspace"}))
-        .await
-        .unwrap();
-    assert_eq!(
-        categories["categories"][0]["id"],
-        category["category"]["id"]
-    );
     let state = f
         .rpc("session.state", json!({"session_id":f.session}))
         .await
         .unwrap();
     assert_eq!(state["effective_controls"]["user_stopped"], true);
-    f.rpc("session.replay", json!({"session_id":f.session}))
+    f.rpc("session.transcript", json!({"session_id": f.session}))
         .await
         .unwrap();
     f.set(false).await;
@@ -207,10 +165,6 @@ async fn workspace_lifecycle_rpc_preserves_inspection_revokes_grants_and_refresh
         .unwrap();
     assert_eq!(restored["effective_controls"]["user_stopped"], true);
     assert!(restored["active_run_id"].is_null());
-    let grants = f.rpc("grant.list", json!({})).await.unwrap();
-    assert_eq!(grants["session_history"]["grants"], json!([]));
-    assert_eq!(grants["workspace_roots"]["grants"], json!([]));
-    f.rpc("grant.grant", root).await.unwrap();
     let mut notifications = f.core.events.subscribe();
     let old = f.rpc("workspace.archive", archive_args).await.unwrap();
     assert_eq!(old["workspace"]["lifecycle"], "archived");
@@ -492,21 +446,11 @@ async fn workspace_lifecycle_live_model_busy_then_replay_restore_and_explicit_re
     let completed = f.rpc("workspace.get", json!({})).await.unwrap();
     assert_eq!(completed["running_session_ids"], json!([]));
     f.rpc("workspace.archive", args).await.unwrap();
-    let replay = f
-        .rpc("session.replay", json!({"session_id":f.session}))
+    let export = f
+        .rpc("session.transcript", json!({"session_id": f.session}))
         .await
         .unwrap();
-    assert!(replay.is_object());
-    let built = crate::bundle::build_export(
-        &f.core.storage.lock().unwrap(),
-        f.session,
-        Default::default(),
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    let verified = crate::bundle::verify_bundle(&built.bytes).unwrap();
-    assert_eq!(verified["verified"], true);
-    assert_eq!(verified["replay"]["replayable"], true);
+    assert!(export.is_object());
     assert_eq!(gate.requests.load(Ordering::SeqCst), 1);
     f.set(false).await;
     f.rpc(
@@ -546,42 +490,57 @@ async fn workspace_lifecycle_live_model_busy_then_replay_restore_and_explicit_re
 }
 
 #[tokio::test]
-async fn workspace_lifecycle_scheduler_survives_archive_but_restored_sessions_stay_stopped() {
-    let f = Fixture::new(None).await;
-    let id = Uuid::new_v4();
-    f.rpc("automation.save",json!({"id":id,"session_id":f.session,"expected_revision":0,"title":"after restore","prompt":"inspect","due_at":"2026-01-01T00:00:00Z","timezone":"UTC","enabled":false})).await.unwrap();
-    f.set(true).await;
-    tokio::time::sleep(Duration::from_millis(1200)).await;
-    assert!(
-        f.rpc("automation.runs", json!({"session_id":f.session,"id":id}))
-            .await
-            .unwrap()["runs"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
-    f.set(false).await;
-    f.rpc(
-        "automation.set_enabled",
-        json!({"session_id":f.session,"id":id,"expected_revision":1,"enabled":true}),
-    )
-    .await
-    .unwrap();
-    let runs = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let runs = f
-                .rpc("automation.runs", json!({"session_id":f.session,"id":id}))
-                .await
-                .unwrap();
-            if !runs["runs"].as_array().unwrap().is_empty() {
-                break runs;
-            }
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(runs["runs"][0]["status"], "needs_attention");
-    assert_eq!(runs["runs"][0]["reason"], "user_stopped");
-    assert!(runs["runs"][0]["input_id"].is_null());
+async fn workspace_get_and_tool_context_report_unified_local_location() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let store = Storage::open(&temp.path().join("data"), &workspace).unwrap();
+    let tools = Arc::new(ToolHost::new(&workspace, ToolSettings::default()).unwrap());
+    assert_eq!(tools.context_info()["location"], "local");
+    let core = Core::new(store, 2);
+    core.configure_runtime(tools, None, None, RuntimeSettings::default())
+        .await
+        .unwrap();
+    core.initialized();
+    let instance = Uuid::new_v4();
+    let client = core
+        .handle(instance, "client.open", json!({"key":"location"}))
+        .await
+        .unwrap()["client_ref"]
+        .clone();
+    let got = core
+        .handle(
+            instance,
+            "rpc.dispatch",
+            json!({"client_ref":client,"request":wire::request(1,"workspace.get",json!({}))}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(got["response"]["result"]["workspace"]["location"], "local");
+    let info = core
+        .handle(
+            instance,
+            "rpc.dispatch",
+            json!({"client_ref":client,"request":wire::request(2,"system.info",json!({}))}),
+        )
+        .await
+        .unwrap();
+    let caps = info["response"]["result"]["capabilities"]
+        .as_array()
+        .unwrap();
+    for removed in [
+        "grant.session_history",
+        "grant.session_artifacts",
+        "grant.workspace_roots",
+        "grant.remote_ssh",
+        "ssh.connections.list",
+        "session.document_grant",
+        "session.asset_grant",
+    ] {
+        assert!(
+            !caps.iter().any(|c| c == removed),
+            "unexpected capability {removed}"
+        );
+    }
+    core.drain_runtime(std::time::Duration::from_secs(1)).await;
 }

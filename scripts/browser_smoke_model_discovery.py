@@ -11,7 +11,8 @@ import threading
 import time
 
 import browser_smoke as base
-from browser_smoke_kb_layout import snapshot_settings_438
+def snapshot_settings_438(ui, output, name):
+    ui.snapshot(output, name, 438, 1000, follow_bottom=False)
 
 
 def exercise_model_discovery(ui, workspace, output, fixture, discovery_server):

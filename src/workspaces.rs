@@ -1,7 +1,5 @@
 //! Core-owned registration and private, same-UID access to fixed-workspace workers.
-mod asset_download;
 mod bridge;
-mod context_grant;
 mod registry;
 mod settings;
 mod socket;
@@ -30,7 +28,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use settings::Settings;
 #[cfg(target_os = "linux")]
-pub(crate) use settings::worker_settings_reader;
 use tokio::{
     io::{AsyncWriteExt, BufReader},
     net::UnixStream,
@@ -40,8 +37,6 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use worker::{Worker, WorkerClient, read_frame};
-
-pub(crate) const HOST_KB_DIRECTORY: &str = "global-kb";
 
 const QUEUE_LIMIT: usize = 128;
 const EVENT_LIMIT: usize = 64;
@@ -99,7 +94,6 @@ pub struct Options {
     /// Startup baseline used only when the workbench has no global settings file.
     pub team_enabled_by_default: bool,
     /// Display defaults until the operator publishes a host override.
-    pub startup_reminders: crate::runtime::ReminderSettings,
     /// Core-owned host settings directory (config.data_dir in implicit mode,
     /// or workspaces.data_dir when omitted / explicit `[workspaces]` mode).
     pub provider_data: Option<PathBuf>,
@@ -156,25 +150,19 @@ impl Drop for StartingGuard<'_> {
 
 struct Client {
     id: Uuid,
-    global_kb: Arc<crate::kb::KbService>,
     closed: CancellationToken,
     // More than one generation can have a client while a worker is replaced.
     // Use generation identity so cleanup cannot discard a different binding.
     workers: Mutex<HashMap<Uuid, Arc<Worker>>>,
     subscriptions: Mutex<HashMap<Uuid, Arc<Worker>>>,
-    asset_downloads: Mutex<HashMap<Uuid, asset_download::Entry>>,
-    context_grants: Mutex<HashMap<Uuid, context_grant::Entry>>,
 }
 impl Client {
-    fn new(closed: CancellationToken, global_kb: &crate::kb::KbService) -> Self {
+    fn new(closed: CancellationToken) -> Self {
         Self {
             id: Uuid::new_v4(),
-            global_kb: Arc::new(global_kb.host_client()),
             closed,
             workers: Mutex::default(),
             subscriptions: Mutex::default(),
-            asset_downloads: Mutex::default(),
-            context_grants: Mutex::default(),
         }
     }
     async fn connect(&self, worker: Arc<Worker>) -> Result<Arc<WorkerClient>, RpcError> {
@@ -296,7 +284,6 @@ fn discover_host_executors(live_tools: &crate::tools::ToolSettings) -> Value {
 
 struct Host {
     clients: Mutex<HashMap<Uuid, std::sync::Weak<Client>>>,
-    global_kb: crate::kb::KbService,
     registry: Arc<Registry>,
     settings: Arc<Settings>,
     core: PathBuf,
@@ -517,11 +504,6 @@ impl Host {
     fn workbench_info(&self) -> Value {
         let mut capabilities = vec![
             "workbench.info",
-            "workbench.kb.global",
-            "workbench.asset_grant",
-            "workbench.asset_grant.download_status",
-            "workbench.asset_grant.model_text",
-            "workbench.context_grant",
             "workbench.settings.get",
             "workbench.settings.save",
             "workbench.provider.settings.get",
@@ -676,7 +658,6 @@ impl Host {
             mutable.effective.prompts.clone(),
             &mutable.effective.tools,
             mutable.warning.as_deref(),
-            true,
             saved,
         )
     }
@@ -931,23 +912,6 @@ impl Host {
         if client.closed.is_cancelled() || self.stop.is_cancelled() {
             return Err(offline());
         }
-        if let Some(method) = name
-            .strip_prefix("workbench.")
-            .filter(|method| method.starts_with("kb.") || method.starts_with("grant."))
-        {
-            let kb = client.global_kb.clone();
-            let closed = client.closed.clone();
-            let id = client.id.to_string();
-            let method = method.to_owned();
-            return tokio::task::spawn_blocking(move || {
-                if closed.is_cancelled() {
-                    return Err(offline());
-                }
-                kb.handle_host(&method, params, &id)
-            })
-            .await
-            .map_err(|_| storage_unavailable())?;
-        }
         if let Some(shared) = name
             .strip_prefix("workbench.")
             .filter(|method| is_shared_settings_method(method))
@@ -955,12 +919,6 @@ impl Host {
             return self
                 .shared_settings_method(client, shared, params, None)
                 .await;
-        }
-        if let Some(action) = name.strip_prefix("workbench.context_grant.") {
-            return self.context_grant_method(client, action, params).await;
-        }
-        if let Some(action) = name.strip_prefix("workbench.asset_grant.") {
-            return self.asset_download_method(client, action, params).await;
         }
         match name {
             "workbench.info" => {
@@ -1506,21 +1464,10 @@ pub async fn run(
     let settings = Arc::new(Settings::open(
         registry.clone(),
         options.team_enabled_by_default,
-        options.startup_reminders,
     ));
     let (listener, socket) = socket::bind(&registry).await?;
-    let host_data = registry.data.join(HOST_KB_DIRECTORY);
-    let global_store = crate::storage::Storage::open(&host_data, &registry.data)?;
-    global_store.allow_host_kb_clients()?;
-    let global_kb = crate::kb::KbService::new(
-        Arc::new(Mutex::new(global_store)),
-        &registry.data,
-        crate::kb::KbLimits::default(),
-        vec![registry.data.clone()],
-    )?;
     let host = Arc::new(Host {
         clients: Mutex::default(),
-        global_kb,
         registry,
         settings,
         core,
@@ -1596,7 +1543,7 @@ async fn serve(stream: UnixStream, host: Arc<Host>) {
         .and_then(|p| u32::try_from(p).ok());
     let (input, mut writer) = stream.into_split();
     let closed = host.stop.child_token();
-    let client = Arc::new(Client::new(closed.clone(), &host.global_kb));
+    let client = Arc::new(Client::new(closed.clone()));
     host.clients
         .lock()
         .unwrap()
@@ -1695,12 +1642,10 @@ async fn handle(
     output: &Output,
     id: Value,
     mut value: Value,
-    peer_pid: Option<u32>,
+    _peer_pid: Option<u32>,
 ) {
     let params = value["params"].take();
     let result = match value["method"].as_str() {
-        Some("workbench.worker.model_text") => host.managed_model_page(peer_pid, params).await,
-        Some("workbench.worker.context") => host.managed_context_read(peer_pid, params).await,
         Some("workbench.request") => match parse::<Request>(params) {
             Ok(args) => match args.workspace_id.as_deref().map(uuid).transpose() {
                 Ok(scope) => Ok(host.business(client, scope, args.request).await),

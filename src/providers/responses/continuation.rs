@@ -24,12 +24,6 @@ pub(crate) fn enabled(config: &ProviderConfig) -> bool {
     config.profile == Profile::OpenAiResponses && config.reasoning_effort.is_some()
 }
 
-/// Opting in does not change existing carriers. A response produced with the
-/// dynamic contract must first anchor the original tool definitions.
-pub(crate) fn has_dynamic_tool_anchor(message: &Value) -> bool {
-    dynamic_tools::has_anchor(message[FIELD]["contract"].as_str())
-}
-
 // Freeze the model's replay authorization even at explicit effort=none.
 // Missing ciphertext is allowed only for output produced with reasoning on.
 pub(super) fn unencrypted_replay_authorized(config: &ProviderConfig) -> bool {
@@ -532,6 +526,7 @@ pub(super) fn validate_configuration_body(
     configuration_updates::validate_body(config, body)
 }
 
+#[cfg(test)]
 pub(crate) fn validate_configuration_source(
     message: &Value,
     config: &ProviderConfig,
@@ -552,6 +547,7 @@ pub(super) fn validate_dynamic_tools_body(body: &Value) -> Result<(), ProviderEr
     dynamic_tools::validate_body(body)
 }
 
+#[cfg(test)]
 pub(crate) fn validate_tools_source(
     message: &Value,
     body: &Value,
@@ -580,6 +576,7 @@ pub(super) fn validate_instruction_item(item: &Value) -> Result<(), ProviderErro
     instructions::content(item).map(|_| ())
 }
 
+#[cfg(test)]
 pub(crate) fn validate_instruction_source(
     message: &Value,
     body: &Value,
@@ -694,6 +691,7 @@ fn injected_input<'a>(
     Ok((index, item))
 }
 
+#[cfg(test)]
 fn progress_wire(message: &Value) -> Result<Value, ProviderError> {
     let message = object(message)?;
     keys(message, &["role", "content"])?;
@@ -704,8 +702,8 @@ fn progress_wire(message: &Value) -> Result<Value, ProviderError> {
     Ok(json!({"type":"message","role":"user","content":[{"type":"input_text","text":content}]}))
 }
 
-/// Called only with the main step's immutable progress selection. Model output
-/// cannot create an insertion. Source authority is checked again during replay.
+/// Test-only helper covering historical replay validation of progress insertions.
+#[cfg(test)]
 pub(crate) fn bind_progress(
     message: &mut Value,
     config: &ProviderConfig,
@@ -728,6 +726,7 @@ pub(crate) fn bind_progress(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn bind_failure_reminder(
     message: &mut Value,
     config: &ProviderConfig,
@@ -751,6 +750,7 @@ pub(crate) fn bind_failure_reminder(
     )
 }
 
+#[cfg(test)]
 fn bind_input(
     message: &mut Value,
     config: &ProviderConfig,
@@ -784,6 +784,7 @@ fn bind_input(
     Ok(())
 }
 
+#[cfg(test)]
 /// A final response has no later projection to check its insertion. Validate
 /// against the original request and independently reconstructed progress source.
 pub(crate) fn validate_progress_source(
@@ -794,6 +795,7 @@ pub(crate) fn validate_progress_source(
     validate_input_source(message, body, progress, "progress", MAX_PROGRESS_BYTES)
 }
 
+#[cfg(test)]
 pub(crate) fn validate_failure_reminder_source(
     message: &Value,
     body: &Value,
@@ -808,6 +810,7 @@ pub(crate) fn validate_failure_reminder_source(
     )
 }
 
+#[cfg(test)]
 fn validate_input_source(
     message: &Value,
     body: &Value,

@@ -174,7 +174,6 @@ pub struct Config {
     pub runtime: crate::runtime::RuntimeSettings,
     /// Tool limits and the explicitly registered executors.
     pub tools: crate::tools::ToolSettings,
-    pub ssh: crate::remote_ssh::RemoteSshSettings,
 }
 
 /// A Core-owned workspace catalog and operator-approved local directory roots.
@@ -264,7 +263,6 @@ impl Default for Config {
             storage: crate::storage::StorageSettings::default(),
             runtime: crate::runtime::RuntimeSettings::default(),
             tools: crate::tools::ToolSettings::default(),
-            ssh: crate::remote_ssh::RemoteSshSettings::default(),
         }
     }
 }
@@ -429,7 +427,6 @@ impl Config {
             bail!("log_level must be one of: trace, debug, info, warn, error, off");
         }
         self.ingress.validate()?;
-        self.ssh.validate()?;
         if let Some(provider) = self.provider.as_ref() {
             // ProviderConfig::validate is pure: it never reads an environment
             // variable or resolves a host. Its error text is mapped to a

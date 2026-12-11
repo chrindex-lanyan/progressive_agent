@@ -17,7 +17,7 @@ function walk(directory) {
 // while the rest of the suite stayed green.
 test('every static browser module parses as an ES module', () => {
   const files = walk(root).filter(file => file.endsWith('.mjs'));
-  assert.ok(files.length >= 60, 'expected the compiled module set');
+  assert.ok(files.length >= 40, 'expected the compiled module set');
   for (const file of files) {
     assert.doesNotThrow(() => {
       execFileSync(process.execPath, ['--check', file], {stdio: 'pipe'});

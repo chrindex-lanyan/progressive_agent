@@ -24,7 +24,7 @@ fn locate(directory: &Path) -> Option<PathBuf> {
     if packaged.is_file() {
         return Some(packaged);
     }
-    directory.ancestors().take(5).find_map(|root| {
+    directory.ancestors().take(8).find_map(|root| {
         let script = root.join("plugins/python-deepseek/run.py");
         (root.join("Cargo.toml").is_file() && script.is_file()).then_some(script)
     })

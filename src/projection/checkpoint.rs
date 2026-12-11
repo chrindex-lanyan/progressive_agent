@@ -77,7 +77,7 @@ pub(crate) fn context_checkpoint(
     if p["purpose"] != "main"
         || p["context_event_ids"].get(0) != Some(value)
         || p.get("root_image_projection").is_some()
-        || p.get(shared_images::MARKER).is_some()
+        || p.get("shared_image_projection").is_some()
     {
         return Err(problem("invalid context checkpoint binding"));
     }
@@ -222,8 +222,7 @@ fn resolve(
             None
         };
         if saved.is_none() {
-            let body =
-                project_snapshot_inner(read, row, &history[..=index], None, checkpoint.as_ref())?;
+            let body = project_snapshot_inner(read, row, &history[..=index], checkpoint.as_ref())?;
             if p["request_sha256"] != digest(&encode(&body)?) {
                 return Err(problem("context checkpoint request digest mismatch"));
             }

@@ -111,7 +111,6 @@ pub struct Binding {
     protected: Vec<Directory>,
     provider_data: Option<Directory>,
     harness_data: Option<Directory>,
-    global_settings_reader: Option<crate::runtime::WorkbenchSettingsReader>,
     default_store: bool,
 }
 
@@ -183,7 +182,6 @@ impl Binding {
             protected,
             provider_data: None,
             harness_data: None,
-            global_settings_reader: None,
             default_store,
         })
     }
@@ -221,61 +219,6 @@ impl Binding {
             self.harness_data = Some(self.capture_shared_data(path, "harness")?);
         }
         Ok(self)
-    }
-
-    pub fn with_global_settings_dir(self, path: Option<&Path>) -> Result<Self> {
-        let Some(path) = path else {
-            return Ok(self);
-        };
-        #[cfg(target_os = "linux")]
-        {
-            let mut binding = self;
-            let directory = binding
-                .protected
-                .iter()
-                .find(|directory| directory.path.as_os_str() == path.as_os_str())
-                .context("worker global settings directory must be protected host state")?;
-            ensure!(
-                !binding.default_store || directory.path == binding.data.path.join("workspaces"),
-                "default worker global settings must use its private workspaces registry"
-            );
-            let reader = crate::workspaces::worker_settings_reader(
-                &directory.path,
-                directory.device,
-                directory.inode,
-            )
-            .context("cannot pin private worker global settings directory")?;
-            binding.global_settings_reader = Some(reader);
-            Ok(binding)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = path;
-            anyhow::bail!("workbench worker is supported on Linux only");
-        }
-    }
-
-    pub fn open_host_kb(&self, root: Option<&Path>) -> Result<Option<Storage>> {
-        #[cfg(target_os = "linux")]
-        if let Some(root) = root {
-            let directory = self
-                .protected
-                .iter()
-                .find(|d| d.path == root)
-                .context("worker KB requires a protected workbench root")?;
-            directory.recheck(true)?;
-            return Storage::open_shared_kb(&root.join(crate::workspaces::HOST_KB_DIRECTORY))
-                .map(Some);
-        }
-        Ok(None)
-    }
-
-    pub fn install_global_settings_reader(&self, core: &Core) -> Result<()> {
-        if let Some(reader) = &self.global_settings_reader {
-            core.install_workbench_settings(Arc::clone(reader))
-                .context("cannot install worker global settings reader")?;
-        }
-        Ok(())
     }
 
     pub fn provider_data(&self) -> Option<&Path> {
@@ -483,8 +426,6 @@ impl Binding {
         #[cfg(target_os = "linux")]
         {
             let (input, output) = (pipes.input, pipes.output);
-            core.configure_remote_ssh(&config.ssh)
-                .map_err(|_| anyhow::anyhow!("worker SSH configuration installation failed"))?;
             core.recover_team_dispatches().await?;
             core.activate_services()?;
             core.start_team_coordinator().await?;
@@ -767,13 +708,10 @@ async fn serve(
                 let value = if let Err(error) = validation { wire::failure(id, error) } else {
                     let method = packet["method"].as_str().expect("validated worker request");
                     let value = packet.get("params").cloned().unwrap_or_else(|| json!({}));
-                    if method == "workbench.forward" || method == "workbench.worker.asset_download" {
-                        let asset_download = method == "workbench.worker.asset_download";
+                    if method == "workbench.forward" {
                         if pending.len() < WORK_LIMIT {
                             let core = Arc::clone(core);
                             pending.spawn(async move {
-                                #[cfg(target_os="linux")]
-                                if asset_download{return response(id,core.workbench_asset_download(instance,value).await);}
                                 response(id,forward(&core,instance,value).await)
                             });
                             continue;

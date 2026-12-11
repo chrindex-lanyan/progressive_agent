@@ -56,8 +56,11 @@ impl DiskUsage {
         )?;
         let mut referenced_assets_complete = true;
         {
-            let mut sources = self.db.prepare("SELECT sha256, bytes FROM input_documents WHERE session_id=?1
-                        UNION ALL SELECT sha256, bytes FROM session_asset_sources WHERE session_id=?1")?;
+            let mut sources = self.db.prepare(
+                "SELECT j.value->>'$.asset.sha256', j.value->>'$.asset.bytes'
+                 FROM inputs i, json_each(i.images_json) j
+                 WHERE i.session_id=?1 AND i.origin='user'",
+            )?;
             let mut rows = sources.query([&id])?;
             let mut register = self.db.prepare(
                 "INSERT INTO temp.disk_usage_seen VALUES(?1,?2)
@@ -68,7 +71,9 @@ impl DiskUsage {
                     referenced_assets_complete = false;
                     break;
                 }
-                register.execute(params![row.get_ref(0)?.as_str()?, row.get::<_, u64>(1)?])?;
+                if let (Ok(sha), Ok(size)) = (row.get::<_, String>(0), row.get::<_, u64>(1)) {
+                    register.execute(params![sha, size])?;
+                }
             }
         }
         let (attachment_count, attachment_bytes): (u64, u64) = self.db.query_row(

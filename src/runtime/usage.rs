@@ -37,12 +37,14 @@ pub(super) fn project(
     // never read and a missing reference simply yields an unknown estimate.
     let mut request_sizes: HashMap<Uuid, u64> = HashMap::new();
     let mut request_input_estimates: HashMap<Uuid, u64> = HashMap::new();
+    let mut request_estimators: HashMap<Uuid, &str> = HashMap::new();
     let mut request_selections: HashMap<Uuid, &Value> = HashMap::new();
     let mut request_timestamps: HashMap<Uuid, i64> = HashMap::new();
     let mut last_main_request_bytes: Option<u64> = None;
     let mut last_main_output_reserve: Option<u64> = None;
     let mut last_main_snapshot_id: Option<Uuid> = None;
     let mut last_main_input_estimate: Option<u64> = None;
+    let mut last_main_estimator: Option<&str> = None;
     let mut last_main_selection: Option<&Value> = None;
     for event in history {
         if event.kind != "request.snapshot" {
@@ -66,19 +68,23 @@ pub(super) fn project(
                 last_main_selection = None;
             }
         }
-        if event.payload["context_estimator"].as_str()
-            == Some(crate::compaction::ESTIMATOR_SCRIPT_V2)
+        if let Some(estimator) = event.payload["context_estimator"]
+            .as_str()
+            .filter(|e| crate::compaction::is_script_estimator(e))
             && let Some(total_est) = event.payload["context_estimate_tokens"].as_u64()
         {
             let input_est = total_est
                 .saturating_sub(reserve.unwrap_or(0))
                 .saturating_sub(256);
             request_input_estimates.insert(event.event_id, input_est);
+            request_estimators.insert(event.event_id, estimator);
             if is_main {
                 last_main_input_estimate = Some(input_est);
+                last_main_estimator = Some(estimator);
             }
         } else if is_main {
             last_main_input_estimate = None;
+            last_main_estimator = None;
         }
         if let Some(bytes) = event.payload["request_body_asset"]["bytes"].as_u64() {
             request_sizes.insert(event.event_id, bytes);
@@ -96,7 +102,7 @@ pub(super) fn project(
     let mut totals = Totals::default();
     let mut last_prompt_tokens: Option<u64> = None;
     let mut last_main_response_snapshot_id: Option<Uuid> = None;
-    let mut last_main_anchor: Option<(&Value, crate::compaction::ProtocolTokenAnchor)> = None;
+    let mut last_main_anchor: Option<(&Value, &str, crate::compaction::ProtocolTokenAnchor)> = None;
     let mut steps: Vec<Value> = Vec::new();
     let mut last_usage: Option<Value> = None;
 
@@ -135,13 +141,15 @@ pub(super) fn project(
                     .and_then(|raw| Uuid::parse_str(raw).ok())
             {
                 last_main_response_snapshot_id = Some(snap_id);
-                if let (Some(&selection), Some(&body_est)) = (
+                if let (Some(&selection), Some(&estimator), Some(&body_est)) = (
                     request_selections.get(&snap_id),
+                    request_estimators.get(&snap_id),
                     request_input_estimates.get(&snap_id),
                 ) && body_est > 0
                 {
                     last_main_anchor = Some((
                         selection,
+                        estimator,
                         crate::compaction::ProtocolTokenAnchor {
                             prompt_tokens: prompt,
                             body_estimate_tokens: body_est,
@@ -232,6 +240,7 @@ pub(super) fn project(
                     last_main_snapshot_id,
                     last_main_response_snapshot_id,
                     last_main_input_estimate,
+                    last_main_estimator,
                     last_main_selection,
                     last_main_anchor,
                     last_main_request_bytes,
@@ -253,13 +262,15 @@ fn capability_source(source: Option<&str>) -> &'static str {
 
 /// Read-only compaction projection. It uses only frozen event payloads, never
 /// reads a summary/plan asset body and never repeats summary text.
+#[allow(clippy::too_many_arguments)]
 fn resolve_current_input_tokens(
     last_prompt_tokens: Option<u64>,
     last_main_snapshot_id: Option<Uuid>,
     last_main_response_snapshot_id: Option<Uuid>,
     last_main_input_estimate: Option<u64>,
+    last_main_estimator: Option<&str>,
     last_main_selection: Option<&Value>,
-    last_main_anchor: Option<(&Value, crate::compaction::ProtocolTokenAnchor)>,
+    last_main_anchor: Option<(&Value, &str, crate::compaction::ProtocolTokenAnchor)>,
     last_main_request_bytes: Option<u64>,
 ) -> (Option<u64>, Option<&'static str>) {
     if let Some(prompt) = last_prompt_tokens.filter(|&v| v > 0)
@@ -279,10 +290,9 @@ fn resolve_current_input_tokens(
         return (Some(prompt), Some("protocol"));
     }
     if let Some(est) = last_main_input_estimate {
-        let matching_anchor = last_main_anchor.and_then(|(sel, anchor)| {
-            last_main_selection
-                .filter(|&current| current == sel)
-                .map(|_| anchor)
+        let matching_anchor = last_main_anchor.and_then(|(sel, est_name, anchor)| {
+            (last_main_selection == Some(sel) && last_main_estimator == Some(est_name))
+                .then_some(anchor)
         });
         let (calibrated, source) = crate::compaction::calibrate_input_tokens(est, matching_anchor);
         return (Some(calibrated), Some(source));
@@ -444,8 +454,9 @@ fn compaction_projection(history: &[JournalEvent], predicted: Option<(u64, Value
             .as_array()
             .map(|items| items.len() as u64)
             .or_else(|| summary["l1"]["transforms"].as_u64());
-        let row_unit = if event.payload["context_estimator"].as_str()
-            == Some(crate::compaction::ESTIMATOR_SCRIPT_V2)
+        let row_unit = if event.payload["context_estimator"]
+            .as_str()
+            .is_some_and(crate::compaction::is_script_estimator)
         {
             "tokens"
         } else {

@@ -92,17 +92,6 @@ async fn cumulative_main_resume_and_process_recovery_cannot_reset_limit() {
     assert_eq!(state["usage"]["cumulative"]["requests"], 1);
     assert_eq!(state["usage"]["cumulative"]["reported_tokens"], 2);
     assert_eq!(state["controls"]["budget_exhausted"], true);
-    let built = crate::bundle::build_export(
-        &f.runtime.store.lock().unwrap(),
-        f.session,
-        crate::bundle::ExportOptions::default(),
-        &CancellationToken::new(),
-    )
-    .unwrap();
-    assert_eq!(
-        crate::bundle::verify_bundle(&built.bytes).unwrap()["verified"],
-        true
-    );
 }
 
 #[tokio::test]

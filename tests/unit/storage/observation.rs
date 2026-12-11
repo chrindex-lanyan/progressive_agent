@@ -474,7 +474,7 @@ fn live_main_history_restores_anchor_ancestry_and_private_proof_records() {
     );
     let notice = append(
         &mut store,
-        crate::progress::REMINDER_EVENT,
+        "progress.reminder",
         json!({"requires_binding":true}),
     );
     let ids = json!([user.event_id, notice.event_id]);

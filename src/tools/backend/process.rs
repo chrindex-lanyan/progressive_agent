@@ -11,9 +11,6 @@ pub(super) struct OwnedProcess {
     observation: Option<ObservationLease>,
 }
 impl OwnedProcess {
-    pub(super) fn new(child: Child) -> Result<Self, ToolError> {
-        Self::with_observation(child, None)
-    }
     fn with_observation(
         child: Child,
         observation: Option<Arc<ScriptObservation>>,
@@ -40,49 +37,6 @@ impl OwnedProcess {
         self.ownership_lost = true;
         if let Some(slot) = self.observation.take() {
             slot.ownership_lost();
-        }
-    }
-    pub(super) fn take_pipes(
-        &mut self,
-    ) -> Result<
-        (
-            tokio::process::ChildStdin,
-            tokio::process::ChildStdout,
-            tokio::process::ChildStderr,
-        ),
-        ToolError,
-    > {
-        Ok((
-            self.child
-                .stdin
-                .take()
-                .ok_or_else(|| err("pipe_unavailable"))?,
-            self.child
-                .stdout
-                .take()
-                .ok_or_else(|| err("pipe_unavailable"))?,
-            self.child
-                .stderr
-                .take()
-                .ok_or_else(|| err("pipe_unavailable"))?,
-        ))
-    }
-    pub(super) async fn wait_reaped(&mut self) -> Result<(), ToolError> {
-        if self.reaped {
-            return Ok(());
-        }
-        if self.ownership_lost {
-            return Err(err("process_ownership_lost"));
-        }
-        match self.child.wait().await {
-            Ok(_) => {
-                self.mark_reaped();
-                Ok(())
-            }
-            Err(_) => {
-                self.lose_ownership();
-                Err(err("process_reap_failed"))
-            }
         }
     }
     fn signal(&self, signal: Signal) -> Result<(), ToolError> {

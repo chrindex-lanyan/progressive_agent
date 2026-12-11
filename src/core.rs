@@ -1,7 +1,6 @@
 //! Single core business dispatcher. No network listener or ingress authentication.
 use crate::{
     clients::ClientRegistry,
-    document_uploads,
     harness_settings::{
         EditableSettings, HarnessReadOnly, HarnessSettings, HarnessSettingsFile, HarnessSource,
         HarnessStartup, SETTINGS_FILE, SETTINGS_VERSION, overridden_sections, same_tools, schema,
@@ -26,10 +25,6 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-mod attachment_grants;
-#[cfg(target_os = "linux")]
-mod workbench_asset_download;
-
 pub struct Core {
     clients: Arc<Mutex<ClientRegistry>>,
     storage: Arc<Mutex<Storage>>,
@@ -49,7 +44,6 @@ pub struct Core {
     team_coordinator: OnceLock<Arc<TeamCoordinator>>,
     process_epoch: String,
     runtime: OnceLock<Arc<RuntimeService>>,
-    kb: OnceLock<Arc<crate::kb::KbService>>,
     exports: OnceLock<Arc<crate::exports::ExportService>>,
     /// Durable harness overlay plus the exact ToolSettings used to build the
     /// live ToolHost. save/reset are serialized by §harness_write§.
@@ -292,7 +286,6 @@ pub(crate) fn render_harness_view(
     prompts: crate::prompts::PromptSettings,
     effective_tools: &ToolSettings,
     warning: Option<&str>,
-    reminders_managed: bool,
     saved: bool,
 ) -> Value {
     let restart = !same_tools(effective_tools, live_tools);
@@ -349,9 +342,6 @@ pub(crate) fn render_harness_view(
         "read_only": read_only.to_value(),
         "warnings": warnings,
     });
-    if reminders_managed {
-        value["reminders_managed"] = json!(true);
-    }
     if saved {
         value["saved"] = json!(true);
     }
@@ -460,16 +450,6 @@ pub(crate) fn map_ingress_reset_error(error: crate::ingress_settings::ResetError
     }
 }
 impl Core {
-    /// Startup-only pure installation; no credential or SSH configuration I/O.
-    pub fn configure_remote_ssh(
-        &self,
-        settings: &crate::remote_ssh::RemoteSshSettings,
-    ) -> Result<(), RpcError> {
-        if self.initialized.load(Ordering::Acquire) {
-            return Err(RpcError::new(wire::CONFLICT, "Core is already initialized"));
-        }
-        self.history_access.install_remote_ssh(settings)
-    }
     pub fn new(storage: Storage, max_clients: usize) -> Arc<Self> {
         Self::new_with_session_defaults(storage, max_clients, false)
     }
@@ -504,7 +484,6 @@ impl Core {
             team_coordinator: OnceLock::new(),
             process_epoch: Uuid::new_v4().to_string(),
             runtime: OnceLock::new(),
-            kb: OnceLock::new(),
             exports: OnceLock::new(),
             harness: OnceLock::new(),
             ingress: OnceLock::new(),
@@ -731,56 +710,6 @@ impl Core {
         }))
     }
 
-    /// Wires the workspace-scoped and global KB services. Their state lives in
-    /// Core SQLite; global grants stay in memory only.
-    pub fn configure_kb(
-        &self,
-        workspace_dir: std::path::PathBuf,
-        limits: crate::kb::KbLimits,
-        protected_roots: Vec<std::path::PathBuf>,
-    ) -> Result<(), RpcError> {
-        self.configure_kb_with_host(workspace_dir, limits, protected_roots, None)
-    }
-
-    pub fn configure_kb_with_host(
-        &self,
-        workspace_dir: std::path::PathBuf,
-        limits: crate::kb::KbLimits,
-        protected_roots: Vec<std::path::PathBuf>,
-        host: Option<Storage>,
-    ) -> Result<(), RpcError> {
-        let kb = crate::kb::KbService::with_host_global(
-            self.storage.clone(),
-            workspace_dir,
-            limits,
-            protected_roots,
-            host,
-        )?;
-        let kb = Arc::new(kb);
-        self.kb
-            .set(kb.clone())
-            .map_err(|_| RpcError::new(wire::CONFLICT, "kb is already configured"))?;
-        if let Some(exports) = self.exports.get() {
-            kb.install_exports(exports.clone())?;
-        }
-        // The two startup paths may run in either order. Publishing Core's KB
-        // first and then re-checking the runtime slot closes both interleavings.
-        if let Some(runtime) = self.runtime.get() {
-            self.install_kb_into(runtime);
-        }
-        Ok(())
-    }
-
-    /// Installs Core's KB service into an already constructed runtime. Both
-    /// configure_runtime paths call this before and after publishing the
-    /// runtime slot, so KB-before-runtime and runtime-before-KB both converge.
-    fn install_kb_into(&self, runtime: &RuntimeService) {
-        runtime.install_history_access(self.history_access.clone());
-        if let Some(kb) = self.kb.get() {
-            runtime.install_kb(kb.clone());
-        }
-    }
-
     fn install_jobs_into(&self, runtime: &Arc<RuntimeService>, tools: Arc<ToolHost>) {
         if runtime.jobs().is_some() {
             return;
@@ -853,7 +782,7 @@ impl Core {
             self.events.clone(),
         );
         self.install_jobs_into(&runtime, tools.clone());
-        self.install_kb_into(&runtime);
+        runtime.install_history_access(self.history_access.clone());
         runtime.install_team_member_runs(self.team_runs.clone());
         runtime.recover().await?;
         if let Some(sup) = self.plugin_supervisor.get() {
@@ -862,10 +791,6 @@ impl Core {
         self.runtime
             .set(runtime)
             .map_err(|_| RpcError::new(wire::CONFLICT, "runtime is already configured"))?;
-        self.history_access.install_roots(tools);
-        if let Some(runtime) = self.runtime.get() {
-            self.install_kb_into(runtime);
-        }
         Ok(())
     }
     pub async fn configure_catalog_runtime(
@@ -936,16 +861,12 @@ impl Core {
             self.events.clone(),
         );
         self.install_jobs_into(&runtime, tools.clone());
-        self.install_kb_into(&runtime);
+        runtime.install_history_access(self.history_access.clone());
         runtime.install_team_member_runs(self.team_runs.clone());
         runtime.recover().await?;
         self.runtime
             .set(runtime)
             .map_err(|_| RpcError::new(wire::CONFLICT, "runtime is already configured"))?;
-        self.history_access.install_roots(tools);
-        if let Some(runtime) = self.runtime.get() {
-            self.install_kb_into(runtime);
-        }
         Ok(())
     }
 
@@ -983,9 +904,6 @@ impl Core {
         self.exports
             .set(service.clone())
             .map_err(|_| RpcError::new(wire::CONFLICT, "exports are already configured"))?;
-        if let Some(kb) = self.kb.get() {
-            kb.install_exports(service)?;
-        }
         Ok(())
     }
     /// Startup wiring for the durable harness overlay. Called before the
@@ -1031,10 +949,6 @@ impl Core {
         prompts: crate::prompts::PromptSettings,
         saved: bool,
     ) -> Value {
-        let reminders_managed = self
-            .runtime
-            .get()
-            .is_some_and(|runtime| runtime.workbench_manages_reminders());
         render_harness_view(
             &state.base,
             &state.live_tools,
@@ -1045,7 +959,6 @@ impl Core {
             prompts,
             &mutable.effective_tools,
             mutable.warning.as_deref(),
-            reminders_managed,
             saved,
         )
     }
@@ -1234,8 +1147,6 @@ impl Core {
         })
     }
     pub fn activate_services(&self) -> Result<(), RpcError> {
-        self.history_access
-            .load_session_grants(&*self.storage.lock().map_err(|_| internal())?)?;
         if let Some(exports) = self.exports.get() {
             exports.start();
         }
@@ -1312,10 +1223,7 @@ impl Core {
                     .lock()
                     .ok()
                     .map(|store| {
-                        let mut pending =
-                            store.sessions_with_pending_auto_tasks().unwrap_or_default();
-                        pending
-                            .extend(store.pending_member_delivery_sessions().unwrap_or_default());
+                        let pending = store.pending_member_delivery_sessions().unwrap_or_default();
                         (
                             pending,
                             store
@@ -1427,17 +1335,6 @@ impl Core {
                 .is_some_and(|store| store.schema_version() >= 12)
     }
 
-    /// The pending-proposal member tool has its own capability and schema
-    /// gate. It never raises the base member_tools_ready schema floor, so v15
-    /// keeps the five-tool read surface.
-    pub fn member_kb_proposal_ready(&self) -> bool {
-        self.member_tools_ready()
-            && self
-                .runtime
-                .get()
-                .is_some_and(|runtime| runtime.member_kb_proposal_available())
-    }
-
     /// Task-linked manual invocation has its own opt-in contract. It needs the
     /// active runtime and recovered v14 storage, but not member tools unless
     /// the selected task itself requests the tool loop.
@@ -1458,14 +1355,6 @@ impl Core {
     pub fn notify_team_session(&self, session: Uuid) {
         if let Some(coordinator) = self.team_coordinator.get() {
             coordinator.notify(session);
-        }
-    }
-
-    #[cfg(debug_assertions)]
-    #[doc(hidden)]
-    pub fn set_team_dispatch_error_for_test(&self, enabled: bool) {
-        if let Some(coordinator) = self.team_coordinator.get() {
-            coordinator.set_test_dispatch_error(enabled);
         }
     }
 
@@ -1547,9 +1436,6 @@ impl Core {
                 .clients
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            if let Some(kb) = self.kb.get() {
-                kb.grants().clear();
-            }
             self.history_access.clear();
         }
         if let Some(exports) = self.exports.get() {
@@ -1578,14 +1464,6 @@ impl Core {
             return Err(RpcError::invalid_params("worker workspace route changed"));
         }
         Ok(())
-    }
-
-    /// Install the host-owned settings source before a managed worker activates.
-    pub(crate) fn install_workbench_settings(
-        &self,
-        reader: crate::runtime::WorkbenchSettingsReader,
-    ) -> Result<(), RpcError> {
-        self.runtime()?.install_workbench_settings(reader)
     }
 
     fn runtime(&self) -> Result<&Arc<RuntimeService>, RpcError> {
@@ -1826,9 +1704,6 @@ impl Core {
         let references = clients.references(instance);
         let released = clients.clear_instance(instance);
         for client_ref in references {
-            if let Some(kb) = self.kb.get() {
-                kb.grants().clear_subject(&client_ref.to_string());
-            }
             self.history_access.clear_client(client_ref);
         }
         released
@@ -2036,9 +1911,6 @@ impl Core {
                     .lock()
                     .map_err(|_| internal())?
                     .close(instance, value.client_ref)?;
-                if let Some(kb) = self.kb.get() {
-                    kb.grants().clear_subject(&value.client_ref.to_string());
-                }
                 self.history_access.clear_client(value.client_ref);
                 Ok(json!({"released":released}))
             }
@@ -2163,281 +2035,6 @@ impl Core {
         self.business_with_subject(method, params, "operator").await
     }
 
-    #[cfg(test)]
-    async fn grant_rpc(
-        &self,
-        method: &str,
-        params: Value,
-        subject: &str,
-    ) -> Result<Value, RpcError> {
-        self.grant_rpc_with_access(method, params, subject, false)
-            .await
-    }
-
-    async fn grant_rpc_with_access(
-        &self,
-        method: &str,
-        params: Value,
-        subject: &str,
-        operator: bool,
-    ) -> Result<Value, RpcError> {
-        if !params.is_object() {
-            return Err(RpcError::invalid_params(
-                "grant parameters must be an object",
-            ));
-        }
-        let method = method.to_owned();
-        let subject = subject.to_owned();
-        let kb = self.kb.get().cloned();
-        let history = self.history_access.clone();
-        let history_ready = self.runtime.get().is_some();
-        let storage = self.storage.clone();
-        let clients = self.clients.clone();
-        let stopping = self.stopping.clone();
-        let notifications = self.client_events.clone();
-        // Bind a persistent grant to the ingress generation before it can wait
-        // in the blocking pool or for Storage. An archive/restore in between
-        // is not fresh operator consent, even if both endpoints are active again.
-        let session_generation = if operator
-            && history_ready
-            && method == "grant.grant"
-            && params.get("lifetime").is_some()
-        {
-            Some(history.prepare_generation()?)
-        } else {
-            None
-        };
-        tokio::task::spawn_blocking(move || {
-            let client = Uuid::parse_str(&subject).ok();
-            if matches!(method.as_str(), "grant.grant" | "grant.revoke") && params.get("lifetime").is_some() {
-                if !operator || !history_ready {
-                    return Err(RpcError::new(wire::NOT_READY, "session-lifetime grant management requires an operator ingress"));
-                }
-                let creator = client.ok_or_else(|| RpcError::invalid_params("session history requires an authenticated operator"))?;
-                let store = storage.lock().map_err(|_| internal())?;
-                let registry = clients.lock().map_err(|_| internal())?;
-                if stopping.load(Ordering::Acquire) { return Err(RpcError::new(wire::NOT_READY, "core is stopping")); }
-                if registry.owner_of(creator).is_none() { return Err(RpcError::new(wire::CLIENT_CLOSED, "client reference is closed")); }
-                if method == "grant.revoke" {
-                    let request: HistoryRevokeArgs = object(params)?;
-                    if request.lifetime.as_deref() != Some("session") { return Err(RpcError::invalid_params("invalid grant lifetime")); }
-                    let grant = history.revoke_session_grant(&store, creator, request.grant_id)?;
-                    return Ok(json!({"revoked":true,"grant":grant,"target":grant.target}));
-                }
-                let request: HistoryGrantArgs = object(params)?;
-                if request.selected.is_some() || request.lifetime.as_deref() != Some("session") || request.target != "session_history"
-                    || request.scopes != ["read"] || request.source_workspace_id.is_some() || request.operation_id.is_some() || request.confirm.is_some()
-                { return Err(RpcError::invalid_params("session lifetime permits only same-workspace session_history read")); }
-                let workspace = store.get_session(request.consumer_session_id)?.workspace_id;
-                let permission = crate::history_access::SourcePermission::in_workspace(request.source_session_id, crate::history_access::ReadTarget::SessionHistory, workspace, workspace);
-                let generation = session_generation.ok_or_else(internal)?;
-                let grant = history.grant_session_for(&store, creator, workspace, request.consumer_session_id, permission, generation)?;
-                return Ok(json!({"grants":[grant],"target":"session_history"}));
-            }
-            // Preflight may perform DB I/O; it must precede the short registry
-            // guard. A lifecycle fence invalidates this prepared generation.
-            let prepared = if method == "grant.grant" && matches!(params["target"].as_str(), Some("session_history" | "session_artifacts")) {
-                if !history_ready { return Err(RpcError::new(wire::NOT_READY, "runtime is unavailable")); }
-                if params.get("selected").is_some_and(Value::is_null) {
-                    return Err(RpcError::invalid_params("selected must identify one asset"));
-                }
-                let mut args: HistoryGrantArgs = object(params.clone())?;
-                if !matches!(args.target.as_str(), "session_history" | "session_artifacts") || args.scopes.is_empty()
-                    || args.scopes.iter().any(|scope| scope != "read")
-                    || args.consumer_session_id == args.source_session_id {
-                    return Err(RpcError::invalid_params("session history only grants another session's read scope"));
-                }
-                if args.source_workspace_id.is_some() {
-                    if args.confirm != Some(true) || args.operation_id.is_none_or(|id| id.is_nil()) {
-                        return Err(RpcError::invalid_params("cross-workspace reads require explicit confirmation and operation_id"));
-                    }
-                } else if args.operation_id.is_some() || args.confirm.is_some() {
-                    return Err(RpcError::invalid_params("cross-workspace confirmation requires source_workspace_id"));
-                }
-                let creator = client.ok_or_else(|| RpcError::invalid_params("session history requires an authenticated client"))?;
-                let generation = history.prepare_generation()?;
-                let store = storage.lock().map_err(|_| internal())?;
-                store.require_workspace_active()?;
-                let workspace = store.get_session(args.consumer_session_id)?.workspace_id;
-                let source_workspace = args.source_workspace_id.unwrap_or(workspace);
-                if args.source_workspace_id.is_some_and(|id| id.is_nil() || id == workspace) {
-                    return Err(RpcError::invalid_params("source_workspace_id must name another workspace"));
-                }
-                store.validate_history_grant_source(args.consumer_session_id, workspace)?;
-                store.validate_history_grant_source(args.source_session_id, source_workspace)?;
-                if let Some(item) = &mut args.selected {
-                    if args.target != "session_artifacts" || args.source_workspace_id.is_some() {
-                        return Err(RpcError::invalid_params("selected assets require a same-workspace model artifact grant"));
-                    }
-                    item.verify(&store, args.source_session_id, &|| history.check_document_grant_generation(generation, &[args.consumer_session_id,args.source_session_id]))?;
-                }
-                Some((args,creator,workspace,generation))
-            } else { None };
-            let prepared_root = if method == "grant.grant" && params["target"] == "workspace_root" {
-                if !history_ready { return Err(RpcError::new(wire::NOT_READY, "runtime is unavailable")); }
-                let args: RootGrantArgs = object(params.clone())?;
-                if args.target != "workspace_root" { return Err(RpcError::invalid_params("invalid root target")); }
-                let scope = crate::workspace_roots::RootScope::parse(&args.scopes)?;
-                let creator = client.ok_or_else(|| RpcError::invalid_params("root grants require an authenticated client"))?;
-                let generation = history.prepare_generation()?;
-                let workspace = {
-                    let store = storage.lock().map_err(|_| internal())?;
-                    store.require_workspace_active()?;
-                    let info = store.get_session(args.consumer_session_id)?;
-                    if store.session_metadata(args.consumer_session_id)?.lifecycle != crate::journal::SessionLifecycle::Active {
-                        return Err(RpcError::new(wire::CONFLICT, "root grants require an active session"));
-                    }
-                    info.workspace_id
-                };
-                let roots = history.roots()?;
-                let root = if args.image_read {
-                    roots.prepare_scoped_with_reads(workspace, &args.root_path, scope, args.document_read, true)?
-                } else if args.document_read {
-                    roots.prepare_scoped_with_document_read(workspace, &args.root_path, scope, true)?
-                } else {
-                    roots.prepare_scoped(workspace, &args.root_path, scope)?
-                };
-                Some((creator, workspace, args.consumer_session_id, root, generation))
-            } else { None };
-            let prepared_ssh = if method == "ssh.connections.list" || (method == "grant.grant" && params["target"] == "remote_ssh") {
-                if !cfg!(target_os="linux") || !history_ready {return Err(RpcError::new(wire::NOT_READY,"SSH is unavailable"));}
-                let creator=client.ok_or_else(||RpcError::invalid_params("SSH grants require an authenticated client"))?;
-                let (consumer,args)=if method == "ssh.connections.list" {
-                    let request: SshConnectionsArgs=object(params.clone())?;
-                    (request.consumer_session_id,None)
-                } else {
-                    let args:SshGrantArgs=object(params.clone())?;
-                    let mut seen=std::collections::BTreeSet::new();
-                    if args.target!="remote_ssh" || !args.confirm || args.scopes.is_empty() || args.scopes.len()>3
-                        || args.scopes.iter().any(|s| !matches!(s.as_str(),"read"|"execute"|"write"))
-                        || !args.scopes.iter().all(|s| seen.insert(s)) {
-                        return Err(RpcError::invalid_params("SSH requires explicit account read/execute/write confirmation"));
-                    }
-                    (args.consumer_session_id,Some(args))
-                };
-                let generation=history.prepare_generation()?;
-                let store=storage.lock().map_err(|_|internal())?;
-                store.require_workspace_active()?;
-                let workspace=store.get_session(consumer)?.workspace_id;
-                store.validate_history_grant_source(consumer,workspace)?;
-                Some((creator,workspace,consumer,generation,args))
-            } else {None};
-            let prepared_kb_source = if method=="grant.grant" && params["target"]=="workspace_kb" {
-                client.ok_or_else(||RpcError::invalid_params("workspace KB grants require an authenticated client"))?;
-                Some(kb.as_ref().ok_or_else(||RpcError::new(wire::NOT_READY,"kb is unavailable"))?.prepare_source_grant(params.clone())?)
-            } else {None};
-            let prepared_model_kb = if method == "grant.grant" && params["target"] == crate::history_access::MODEL_KB_TARGET {
-                if !history_ready || kb.is_none() {
-                    return Err(RpcError::new(wire::NOT_READY, "model KB is unavailable"));
-                }
-                let args: ModelKbGrantArgs = object(params.clone())?;
-                if args.target != crate::history_access::MODEL_KB_TARGET || args.scopes != ["write"] {
-                    return Err(RpcError::invalid_params("model global KB read is implicit; proposal grants require scopes [\"write\"]"));
-                }
-                let creator = client.ok_or_else(|| RpcError::invalid_params("model KB grants require an authenticated client"))?;
-                let generation = history.prepare_generation()?;
-                let store = storage.lock().map_err(|_| internal())?;
-                store.require_workspace_active()?;
-                let workspace = store.get_session(args.consumer_session_id)?.workspace_id;
-                store.validate_history_grant_source(args.consumer_session_id, workspace)?;
-                let source = crate::history_access::GlobalKbSource {
-                    global_scope_id: store.effective_global_kb_id()?,
-                };
-                Some((creator, workspace, args.consumer_session_id, source, generation))
-            } else { None };
-            let registry = clients.lock().map_err(|_| internal())?;
-            if stopping.load(Ordering::Acquire) { return Err(RpcError::new(wire::NOT_READY, "core is stopping")); }
-            if client.is_some_and(|client| registry.owner_of(client).is_none()) {
-                return Err(RpcError::new(wire::CLIENT_CLOSED, "client reference is closed"));
-            }
-            if let Some((creator,workspace,consumer,generation,args))=prepared_ssh {
-                if let Some(args)=args {
-                    let grant=history.grant_remote_ssh(creator,workspace,consumer,&args.connection_id,&args.expected_configuration_sha256,&args.scopes,generation)?;
-                    return Ok(json!({"target":"remote_ssh","grants":[grant]}));
-                }
-                // Reject a lifecycle change between DB validation and the short
-                // authenticated-client commit boundary for user metadata too.
-                if history.prepare_generation()? != generation {return Err(crate::remote_ssh::denied("ssh_lifecycle_changed"));}
-                return Ok(json!({"connections":history.configured_remote_ssh(workspace)}));
-            }
-            if let Some((binding,operation))=prepared_kb_source {
-                return kb.as_ref().ok_or_else(internal)?.issue_source_grant(&subject,binding,operation);
-            }
-            if let Some((creator, workspace, consumer, source, generation)) = prepared_model_kb {
-                let grant = history.grant_model_global_kb_write(creator, workspace, consumer, source, generation)?;
-                return Ok(json!({"grants":[grant],"target":crate::history_access::MODEL_KB_TARGET}));
-            }
-            if let Some((creator,workspace,consumer,root,generation)) = prepared_root {
-                let grant = history.grant_root(creator,workspace,consumer,root,generation)?;
-                return Ok(json!({"grants":[grant],"target":"workspace_root"}));
-            }
-            if let Some((args,creator,workspace,generation)) = prepared {
-                let target = if args.target == "session_artifacts" { crate::history_access::ReadTarget::SessionArtifacts } else { crate::history_access::ReadTarget::SessionHistory };
-                let mut permission = crate::history_access::SourcePermission::in_workspace(args.source_session_id,target,args.source_workspace_id.unwrap_or(workspace),workspace);
-                if let crate::history_access::SourcePermission::Session(source) = &mut permission {
-                    source.selected = args.selected;
-                }
-                let grant = if let Some(operation_id) = args.operation_id {
-                    history.grant_cross_for(creator,workspace,args.consumer_session_id,permission,operation_id,generation)?
-                } else {
-                    history.grant_for(creator,workspace,args.consumer_session_id,permission,generation)?
-                };
-                return Ok(json!({"grants":[grant],"target":target}));
-            }
-            if method == "grant.revoke" && let Some(creator) = client {
-                let args: HistoryRevokeArgs = object(params.clone())?;
-                match history.revoke(creator,args.grant_id) {
-                    Ok(grant) => return Ok(json!({"revoked":true,"grant":grant,"target":grant.target})),
-                    Err(error) if error.data.as_ref().and_then(|v| v["code"].as_str()) == Some("session_history_grant_not_found") => {},
-                    Err(error) => return Err(error),
-                }
-            }
-            if method == "grant.revoke" && let Some(creator) = client {
-                let args:HistoryRevokeArgs=object(params.clone())?;
-                match history.revoke_remote_ssh(creator,args.grant_id) {
-                    Ok(grant)=>return Ok(json!({"revoked":true,"grant":grant,"target":"remote_ssh"})),
-                    Err(error) if error.data.as_ref().and_then(|v|v["code"].as_str())==Some("ssh_grant_not_found")=>{},
-                    Err(error)=>return Err(error),
-                }
-            }
-            if method == "grant.revoke" && let Some(creator) = client && history.roots().is_ok() {
-                let args: HistoryRevokeArgs = object(params.clone())?;
-                match history.revoke_root(creator,args.grant_id) {
-                    Ok(grant) => return Ok(json!({"revoked":true,"grant":grant,"target":"workspace_root"})),
-                    Err(error) if error.data.as_ref().and_then(|v| v["code"].as_str()) == Some("root_grant_not_found") => {},
-                    Err(error) => return Err(error),
-                }
-            }
-            if method == "grant.revoke" && let Some(creator) = client {
-                let args: HistoryRevokeArgs = object(params.clone())?;
-                match history.revoke_model_global_kb(creator, args.grant_id) {
-                    Ok(grant) => return Ok(json!({"revoked":true,"grant":grant,"target":crate::history_access::MODEL_KB_TARGET})),
-                    Err(error) if error.data.as_ref().and_then(|v| v["code"].as_str()) == Some("kb_model_grant_not_found") => {},
-                    Err(error) => return Err(error),
-                }
-            }
-            let mut result = if let Some(kb) = &kb {
-                kb.handle(&method,params,&subject)?
-            } else if method == "grant.list" && history_ready {
-                let _: Empty = object(params)?;
-                json!({"grants":[]})
-            } else { return Err(RpcError::new(wire::NOT_READY,"kb is unavailable")); };
-            if method == "grant.list" && history_ready && let Some(creator) = client {
-                result["session_history"] = if operator { history.snapshot_with_session_grants(creator)? } else { history.snapshot(creator)? };
-                result["model_global_kb"] = history.snapshot_model_global_kb(creator)?;
-                result["remote_ssh"] = history.snapshot_remote_ssh(creator)?;
-                result["session_artifacts"] = history.snapshot_for(creator,crate::history_access::ReadTarget::SessionArtifacts)?;
-                if let Ok(roots) = history.roots() { result["workspace_roots"] = roots.snapshot(creator)?; }
-            }
-            if method == "grant.revoke" && result["revoked"] == true && let Some(client_ref) = client {
-                let grant = &result["grant"];
-                let _ = notifications.send(wire::CoreEvent { client_ref,
-                    event:wire::notification("grant.revoked",json!({"grant_id":grant["grant_id"],"scope":grant["scope"],"target":grant["target"]})) });
-            }
-            Ok(result)
-        }).await.map_err(|_| internal())?
-    }
-
     fn image_upload_owner(&self, subject: &str) -> Result<image_uploads::Owner, RpcError> {
         if !cfg!(target_os = "linux") || self.runtime.get().is_none() {
             return Err(RpcError::new(
@@ -2513,29 +2110,6 @@ impl Core {
         team_enabled_by_default: bool,
         request_id: Option<&Value>,
     ) -> Result<Value, RpcError> {
-        if method.starts_with("grant.") || method == "ssh.connections.list" {
-            return self
-                .grant_rpc_with_access(method, params, subject, operator)
-                .await;
-        }
-        if crate::kb::ORGANIZATION_CAPABILITIES.contains(&method) {
-            return self
-                .runtime()?
-                .kb_organization_rpc(method, params, subject.to_owned())
-                .await;
-        }
-        if method.starts_with("kb.") {
-            let kb = self
-                .kb
-                .get()
-                .cloned()
-                .ok_or_else(|| RpcError::new(wire::NOT_READY, "kb is unavailable"))?;
-            let kb_method = method.to_owned();
-            let kb_subject = subject.to_owned();
-            return tokio::task::spawn_blocking(move || kb.handle(&kb_method, params, &kb_subject))
-                .await
-                .map_err(|_| internal())?;
-        }
         if method.starts_with("job.") {
             let jobs = self
                 .runtime()?
@@ -2574,16 +2148,12 @@ impl Core {
                     "tool.verification.list",
                     "tool.verification.submit",
                     "session.transcript",
-                    "session.replay",
                     "job.list",
                     "job.status",
                     "job.output",
                     "job.wait",
                     "job.cancel",
                     "session.export",
-                    "session.export.options",
-                    "session.export.cancel",
-                    "session.export.status",
                     "session.asset",
                     "approval.list",
                     "approval.window",
@@ -2610,34 +2180,21 @@ impl Core {
                     "team.member.invoke",
                     "team.message.send",
                     "team.message.list",
-                    "team.task.save",
-                    "team.task.list",
-                    "team.task.claim_next",
-                    "team.board.list",
-                    "team.board.pages",
-                    "team.board.acquire",
-                    "team.board.put",
-                    "team.board.release",
-                    "team.board.history",
                     "session.blackboard.list",
                     "session.plan.get",
                     "tasknode.list",
-                    "tasknode.reminder.configure",
                 ];
                 if operator {
                     capabilities.extend([
                         "team.mode.set",
+                        "session.blackboard.set",
                         "tool.verification.acknowledge",
                         "session.disk_usage",
-                        document_uploads::SOURCE,
                     ]);
                 }
                 if operator && Self::observation_client(&self.clients, subject).is_ok() {
                     capabilities.extend([team_observation::METHOD, "team.member.observe.steps"]);
                 }
-                // System.info-only admission capability; the base team
-                // capability set and schema remain unchanged.
-                capabilities.push(crate::team::TASK_REDISPATCH_CAPABILITY);
                 if self.message_wake_ready() {
                     capabilities.push("team.message.wake");
                 }
@@ -2659,9 +2216,6 @@ impl Core {
                 if self.member_tools_ready() {
                     capabilities.push("team.member.tools");
                 }
-                if self.member_kb_proposal_ready() {
-                    capabilities.push("team.member.kb_proposal");
-                }
                 if self.task_invoke_ready() {
                     capabilities.push("team.member.task_invoke");
                 }
@@ -2671,39 +2225,15 @@ impl Core {
                         "session.transcript.window",
                         "session.transcript.preview",
                     ]);
-                    capabilities.push("grant.session_history");
                     if operator {
-                        capabilities.extend(["session.title.set", "session.permission.set"]);
-                        capabilities.push("grant.session_history.session_lifetime");
-                        capabilities.push(attachment_grants::CAPABILITY);
-                        capabilities.push(attachment_grants::ASSETS);
+                        capabilities.extend([
+                            "session.title.set",
+                            "session.permission.set",
+                            "session.auto_continue.set",
+                        ]);
                         #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
                         capabilities.extend(crate::workspace_files::CAPABILITIES);
                     }
-                    capabilities.push("grant.session_artifacts");
-                    capabilities.push("grant.session_artifacts.selected");
-                    capabilities.push("grant.cross_workspace");
-                    if self.kb.get().is_some() {
-                        capabilities.push("grant.model_global_kb");
-                        capabilities.push("grant.model_global_kb.write");
-                        capabilities.push("kb.model_global.implicit_read");
-                    }
-                    if cfg!(target_os = "linux") && self.history_access.roots().is_ok() {
-                        capabilities.push("grant.workspace_roots");
-                    }
-                    if cfg!(target_os = "linux") {
-                        capabilities.push("grant.remote_ssh");
-                        capabilities.push("ssh.connections.list");
-                        if self.history_access.remote_ssh_exec_configured() {
-                            capabilities.push("ssh.exec");
-                        }
-                        if self.history_access.remote_ssh_write_configured() {
-                            capabilities.push("ssh.write");
-                        }
-                    }
-                    capabilities.extend(crate::runtime::AUTOMATION_CAPABILITIES);
-                    capabilities.extend(crate::runtime::PROGRESS_CAPABILITIES);
-                    capabilities.extend(crate::runtime::goal_management::CAPABILITIES);
                     capabilities.push("session.thinking.set");
                     capabilities.push("session.settings.live");
                     capabilities.push("provider.models.discover");
@@ -2742,23 +2272,6 @@ impl Core {
                     ]);
                     result["image_upload_limits"] = image_uploads::limits();
                 }
-                capabilities.push(document_uploads::PAGE);
-                if let Some(max_bytes) = self
-                    .runtime
-                    .get()
-                    .and_then(|runtime| runtime.document_upload_limit())
-                {
-                    capabilities.extend([
-                        document_uploads::CAPABILITY,
-                        document_uploads::BEGIN,
-                        document_uploads::CHUNK,
-                        document_uploads::FINISH,
-                        document_uploads::STATUS,
-                        document_uploads::CANCEL,
-                        document_uploads::LIST,
-                    ]);
-                    result["document_upload_limits"] = document_uploads::limits(max_bytes);
-                }
                 if self.completion_read_ready() {
                     capabilities.push("team.completion.list");
                 }
@@ -2789,43 +2302,6 @@ impl Core {
                         "workspace.restore",
                     ]);
                 }
-                if self.kb.get().is_some() {
-                    capabilities.extend(crate::kb::CAPABILITIES);
-                    // System.info-only optional capabilities: the base KB group
-                    // (and kb.observe.summary) must not grow just because these
-                    // read-only paged queries are available.
-                    capabilities.push(crate::kb::RELATION_INCIDENTS_CAPABILITY);
-                    capabilities.push(crate::kb::RELATION_QUERY_CAPABILITY);
-                    capabilities.push(crate::kb::REVISION_QUERY_CAPABILITY);
-                    capabilities.push(crate::kb::REVISION_GET_CAPABILITY);
-                    capabilities.push(crate::kb::REVISION_CONTENT_CAPABILITY);
-                    capabilities.push(crate::kb::GRAPH_CAPABILITY);
-                    capabilities.push(crate::kb::MERGE_SOURCES_CAPABILITY);
-                    capabilities.push(crate::kb::MERGE_SOURCE_ITEMS_CAPABILITY);
-                    capabilities.push(crate::kb::MERGE_COLLECTION_CAPABILITY);
-                    capabilities.push(crate::kb::MERGE_CANDIDATE_LIST_CAPABILITY);
-                    capabilities.push(crate::kb::MERGE_CANDIDATE_PREVIEW_CAPABILITY);
-                    capabilities.push(crate::kb::MERGE_CANDIDATE_CONTENT_CAPABILITY);
-                    capabilities.push(crate::kb::MERGE_CANDIDATE_PLAN_CAPABILITY);
-                    capabilities.push(crate::kb::MERGE_CANDIDATE_REVIEW_CAPABILITY);
-                    capabilities.push(crate::kb::MERGE_CANDIDATE_REVIEW_CONTENT_CAPABILITY);
-                    capabilities.push(crate::kb::MERGE_CANDIDATE_APPLY_CAPABILITY);
-                    capabilities.push(crate::kb::MERGE_CANDIDATE_ACTIVE_CAPABILITY);
-                    capabilities.push(crate::kb::MERGE_CANDIDATE_EDITS_CAPABILITY);
-                    if self.runtime.get().is_some() {
-                        capabilities.extend(crate::kb::ORGANIZATION_CAPABILITIES);
-                    }
-                    capabilities.push(crate::kb::AUDIT_LIST_CAPABILITY);
-                    capabilities.push(crate::kb::AUDIT_GET_CAPABILITY);
-                    capabilities.push(crate::kb::AUDIT_ACTOR_FILTER_CAPABILITY);
-                    capabilities.push(crate::kb::SCOPE_ARCHIVE_CAPABILITY);
-                }
-                // KB export is a separate cross-wiring capability: only this
-                // process's shared temporary export service can serve it.
-                if self.kb.get().is_some_and(|kb| kb.has_exports()) && self.exports.get().is_some()
-                {
-                    capabilities.push("kb.export");
-                }
                 // Harness settings are advertised only when this process
                 // actually wired the overlay owner and runtime, so an older or
                 // partial Core keeps the settings UI hidden.
@@ -2843,7 +2319,6 @@ impl Core {
                     .map(|runtime| runtime.configuration_status())
                     .unwrap_or_else(|| json!({"configured":false,"ready":false}));
                 let member_tools = self.member_tools_ready();
-                let kb_proposal = self.member_kb_proposal_ready();
                 let persistence_schema = self
                     .storage
                     .lock()
@@ -2853,11 +2328,9 @@ impl Core {
                     "single_turn": true,
                     "tools": member_tools,
                     "no_tools": !member_tools,
-                    // A proposal-ready member surface is a pending-write
-                    // subset, not read-only. tools/no_tools stay unchanged.
-                    "read_only_tools": member_tools && !kb_proposal,
-                    "auto_dispatch": self.team_dispatch_ready(),
-                    "queue_stealing": true,
+                    "read_only_tools": member_tools,
+                    "auto_dispatch": false,
+                    "queue_stealing": false,
                     "await": false,
                     "auto_wake": false,
                     "message_wake": self.message_wake_ready(),
@@ -3270,11 +2743,10 @@ impl Core {
                         "control commands use session.command and are never enqueued",
                     ));
                 }
-                let owner = if !args.documents.is_empty()
-                    || args
-                        .images
-                        .iter()
-                        .any(|source| matches!(source, crate::images::InputImageSource::Upload(_)))
+                let owner = if args
+                    .images
+                    .iter()
+                    .any(|source| matches!(source, crate::images::InputImageSource::Upload(_)))
                 {
                     Some(self.image_upload_owner(subject)?)
                 } else {
@@ -3286,7 +2758,6 @@ impl Core {
                         args.operation_id,
                         args.text,
                         args.images,
-                        args.documents,
                         owner,
                     )
                     .await
@@ -3323,79 +2794,6 @@ impl Core {
                 match method {
                     image_uploads::FINISH => owner.finish(request).await,
                     image_uploads::STATUS => owner.status(request),
-                    _ => owner.cancel(request),
-                }
-            }
-            document_uploads::SOURCE => {
-                if !operator {
-                    return Err(RpcError::new(
-                        wire::NOT_FOUND,
-                        "document source unavailable",
-                    ));
-                }
-                let source = object(params)?;
-                self.with_store(move |store| store.session_document_source(source))
-                    .await
-            }
-            document_uploads::PAGE => {
-                let args = object::<crate::storage::input_documents::DocumentsPage>(params)?;
-                self.with_store(move |store| store.input_documents_page(args))
-                    .await
-            }
-            attachment_grants::CREATE
-            | attachment_grants::LIST
-            | attachment_grants::REVOKE
-            | attachment_grants::READ
-            | attachment_grants::ASSET_CREATE
-            | attachment_grants::ASSET_LIST
-            | attachment_grants::ASSET_REVOKE
-            | attachment_grants::ASSET_READ
-            | attachment_grants::SOURCES => {
-                self.document_grant_rpc(method, params, subject, operator)
-                    .await
-            }
-            document_uploads::BEGIN => {
-                let owner = self.image_upload_owner(subject)?;
-                let args = object::<document_uploads::BeginArgs>(params)?;
-                let max_bytes = self
-                    .runtime()?
-                    .document_upload_limit()
-                    .ok_or_else(document_uploads::unavailable)?;
-                if args.session_id.is_nil() || args.upload_id.is_nil() {
-                    return Err(RpcError::invalid_params(
-                        "document upload IDs must be non-nil",
-                    ));
-                }
-                self.history_access
-                    .start_image_upload_sweeper(self.stopping.clone());
-                self.with_store(move |store| {
-                    let (session, upload) = (args.session_id, args.upload_id);
-                    store.require_image_upload_session(session)?;
-                    owner.begin_document(args, max_bytes, || {
-                        if store.document_upload_was_used(upload)? {
-                            return Err(document_uploads::unavailable());
-                        }
-                        Ok(())
-                    })
-                })
-                .await
-            }
-            document_uploads::LIST => {
-                let _: Empty = object(params)?;
-                self.image_upload_owner(subject)?
-                    .list_kind(image_uploads::Kind::Document)
-            }
-            document_uploads::CHUNK => self
-                .image_upload_owner(subject)?
-                .chunk_kind(object(params)?, image_uploads::Kind::Document),
-            document_uploads::FINISH | document_uploads::STATUS | document_uploads::CANCEL => {
-                let owner = self.image_upload_owner(subject)?;
-                let request = object::<image_uploads::Request>(params)?
-                    .document()
-                    .validate()?;
-                match method {
-                    document_uploads::FINISH => owner.finish(request).await,
-                    document_uploads::STATUS => owner.status(request),
                     _ => owner.cancel(request),
                 }
             }
@@ -3462,15 +2860,10 @@ impl Core {
                 let args: SessionId = object(params)?;
                 self.with_store(move |store| {
                     let metadata = store.session_metadata(args.session_id)?;
-                    let (archived_at, retention) = store.archive_fields(
-                        args.session_id,
-                        metadata.lifecycle,
-                        chrono::Utc::now(),
-                    )?;
+                    let archived_at = store.archive_fields(args.session_id, metadata.lifecycle)?;
                     let mut value = serde_json::to_value(metadata).map_err(|_| internal())?;
                     if let Some(at) = archived_at {
                         value["archived_at"] = json!(at);
-                        value["retention"] = json!(retention);
                     }
                     Ok(value)
                 })
@@ -3542,30 +2935,14 @@ impl Core {
                     .transcript_preview(args.session_id, args.event_id, section, cursor, operator)
                     .await
             }
-            "session.export.options" => {
-                object::<Empty>(params)?;
-                Ok(self.exports()?.options())
-            }
             "session.export" => {
                 let args: ExportSession = object(params)?;
                 self.exports()?
                     .export(
                         args.session_id,
                         args.operation_id.unwrap_or_else(Uuid::new_v4),
-                        crate::bundle::ExportOptions {
-                            redaction: args.redaction,
-                        },
+                        args.format,
                     )
-                    .await
-            }
-            "session.export.cancel" => {
-                let args: SessionOperation = object(params)?;
-                self.exports()?.cancel(args.session_id, args.operation_id)
-            }
-            "session.export.status" => {
-                let args: SessionOperation = object(params)?;
-                self.exports()?
-                    .status(args.session_id, args.operation_id)
                     .await
             }
             "session.asset" => {
@@ -3592,10 +2969,8 @@ impl Core {
                 }
                 let store = self.storage.clone();
                 tokio::task::spawn_blocking(move || {
-                    let authorize = |store: &Storage| {
-                        store.get_session(args.session_id)?;
-                        store.check_input_document_asset_scope(args.session_id, &args.reference)
-                    };
+                    let authorize =
+                        |store: &Storage| store.get_session(args.session_id).map(|_| ());
                     let assets = {
                         let store = store.lock().map_err(|_| internal())?;
                         authorize(&store)?;
@@ -3604,8 +2979,7 @@ impl Core {
                     let offset = args.offset.unwrap_or(0);
                     let page = assets.requested_page(&args.reference, offset, limit);
                     {
-                        // While the lock was released the asset may have become
-                        // a registered document, or the session may have retired.
+                        // Re-verify session visibility after releasing the lock.
                         let store = store.lock().map_err(|_| internal())?;
                         authorize(&store)?;
                     }
@@ -3618,10 +2992,6 @@ impl Core {
                 })
                 .await
                 .map_err(|_| internal())?
-            }
-            "session.replay" => {
-                let args: SessionId = object(params)?;
-                self.runtime()?.replay(args.session_id).await
             }
             "approval.list" => {
                 let args: SessionId = object(params)?;
@@ -3806,19 +3176,12 @@ impl Core {
                         store.team_view_with_board_window(args.session_id, args.board_window)
                     })
                     .await?;
-                if view.team.is_some()
-                    && let Some(coordinator) = self.team_coordinator.get()
-                {
-                    view.activity.recent_dispatch_skips =
-                        coordinator.recent_dispatch_skips(args.session_id);
-                }
-                view.capabilities.auto_dispatch = self.team_dispatch_ready();
+                view.capabilities.auto_dispatch = false;
                 view.capabilities.tools = self.member_tools_ready();
                 view.capabilities.message_wake = self.message_wake_ready();
                 view.capabilities.completion_wake = self.completion_wake_ready();
                 view.capabilities.manual_completion_wake = self.manual_completion_wake_ready();
                 view.capabilities.task_invoke = self.task_invoke_ready();
-                view.capabilities.kb_proposal = self.member_kb_proposal_ready();
                 let budget = board_result_limit(request_id)?;
                 if serde_json::to_vec(&view).map_err(|_| internal())?.len() > budget {
                     // Other team fields can leave less than a normal board page.
@@ -3929,6 +3292,7 @@ impl Core {
                         Some(member_id),
                         "stopped",
                     );
+                    self.team_runs.notify_changed();
                     self.notify_team_session(session_id);
                 }
                 serde_json::to_value(member).map_err(|_| internal())
@@ -4000,122 +3364,84 @@ impl Core {
                     .await?;
                 Ok(Value::Array(messages))
             }
-            "team.task.save" => {
-                let (session_id, task, expected_revision) = save_team_task_args(params)?;
-                let task = self
-                    .with_store(move |store| store.save_task(session_id, &task, expected_revision))
-                    .await?;
-                self.notify_team_session(session_id);
-                serde_json::to_value(task).map_err(|_| internal())
-            }
-            "team.task.list" => {
-                let args: SessionId = object(params)?;
-                let tasks = self
-                    .with_store(move |store| store.tasks(args.session_id))
-                    .await?;
-                serde_json::to_value(tasks).map_err(|_| internal())
-            }
-            "team.task.claim_next" => {
-                let args: TeamMemberRef = object(params)?;
-                let task = self
-                    .with_store(move |store| store.claim_next_task(args.session_id, args.member_id))
-                    .await?;
-                serde_json::to_value(task).map_err(|_| internal())
-            }
-            "team.board.list" => {
-                let args: BoardList = object(params)?;
-                let legacy_bytes = board_result_limit(request_id)?;
-                let board = self
-                    .with_store(move |store| {
-                        store.board_page_with_limit(
-                            args.session_id,
-                            args.after_key.as_deref(),
-                            legacy_bytes,
-                        )
-                    })
-                    .await?;
-                serde_json::to_value(board).map_err(|_| internal())
-            }
-            "team.board.acquire" => {
-                let args: AcquireBoardLock = object(params)?;
-                let lock = self
-                    .with_store(move |store| {
-                        store.acquire_board_lock(
-                            args.session_id,
-                            &args.key,
-                            args.owner_member_id,
-                            args.ttl_ms,
-                        )
-                    })
-                    .await?;
-                serde_json::to_value(lock).map_err(|_| internal())
-            }
-            "team.board.put" => {
-                let args: PutBoardEntry = object(params)?;
-                let entry = self
-                    .with_store(move |store| {
-                        store.put_board_entry(
-                            args.session_id,
-                            &args.key,
-                            args.expected_revision,
-                            args.text.as_deref(),
-                            args.relative_link.as_deref(),
-                            args.lock_token,
-                            args.member_id,
-                        )
-                    })
-                    .await?;
-                serde_json::to_value(entry).map_err(|_| internal())
-            }
-            "team.board.release" => {
-                let args: ReleaseBoardLock = object(params)?;
-                let lock = self
-                    .with_store(move |store| {
-                        store.release_board_lock(args.session_id, &args.key, args.lock_token)
-                    })
-                    .await?;
-                serde_json::to_value(lock).map_err(|_| internal())
-            }
-            "team.board.history" => {
-                let args: BoardHistoryRef = object(params)?;
-                let legacy_bytes = board_result_limit(request_id)?;
-                self.with_store(move |store| {
-                    let page = store.board_history_with_limit(
-                        args.session_id,
-                        &args.key,
-                        args.after_revision,
-                        args.after_id,
-                        legacy_bytes,
-                    )?;
-                    if args.after_revision.is_some() || page.next_revision.is_some() {
-                        serde_json::to_value(page)
-                    } else {
-                        // Keep the original array response for a complete first page.
-                        serde_json::to_value(page.revisions)
-                    }
-                    .map_err(|_| internal())
-                })
-                .await
-            }
-            "tasknode.reminder.configure" => {
-                let args: ConfigureReminder = object(params)?;
-                let plan = self
-                    .with_store(move |store| {
-                        store.configure_plan_reminder(
-                            args.session_id,
-                            args.interval_sec,
-                            args.expected_interval_sec,
-                        )
-                    })
-                    .await?;
-                serde_json::to_value(plan).map_err(|_| internal())
-            }
             "session.blackboard.list" => {
                 let args: SessionId = object(params)?;
                 let board = self
                     .with_store(move |store| store.observe_blackboard(args.session_id))
                     .await?;
                 serde_json::to_value(board).map_err(|_| internal())
+            }
+            "session.blackboard.set" => {
+                if !operator {
+                    return Err(RpcError::new(
+                        wire::NOT_READY,
+                        "blackboard mode requires an operator ingress",
+                    ));
+                }
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct SetBlackboard {
+                    session_id: Uuid,
+                    #[serde(default)]
+                    enabled: Option<bool>,
+                    #[serde(default)]
+                    content: Option<String>,
+                }
+                let args: SetBlackboard = object(params)?;
+                if args.enabled.is_none() && args.content.is_none() {
+                    return Err(RpcError::invalid_params(
+                        "session.blackboard.set requires enabled or content",
+                    ));
+                }
+                let session_id = args.session_id;
+                let next_enabled = args.enabled;
+                let next_content = args.content;
+                let (board, changed) = self
+                    .with_store(move |store| {
+                        let mut changed = false;
+                        if let Some(enabled) = next_enabled {
+                            let (previous, current) =
+                                store.set_blackboard_mode(session_id, enabled)?;
+                            changed |= previous != current;
+                        }
+                        let board = if let Some(content) = next_content {
+                            changed = true;
+                            store.write_blackboard_file(session_id, &content)?
+                        } else {
+                            store.blackboard(session_id)?
+                        };
+                        Ok((board, changed))
+                    })
+                    .await?;
+                if changed {
+                    let _ = self.events.send(wire::notification(
+                        "session.blackboard.changed",
+                        json!({"session_id": session_id, "enabled": board.enabled}),
+                    ));
+                }
+                let mut value = serde_json::to_value(board).map_err(|_| internal())?;
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("changed".into(), json!(changed));
+                }
+                Ok(value)
+            }
+            "session.auto_continue.set" => {
+                if !operator {
+                    return Err(RpcError::new(
+                        wire::NOT_READY,
+                        "auto_continue control requires an operator ingress",
+                    ));
+                }
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct SetAutoContinue {
+                    session_id: Uuid,
+                    action: crate::runtime::auto_continue_tools::ControlAction,
+                }
+                let args: SetAutoContinue = object(params)?;
+                self.runtime()?
+                    .set_auto_continue(args.session_id, args.action)
+                    .await
             }
             "tasknode.list" | "session.plan.get" => {
                 let args: SessionId = object(params)?;
@@ -4198,7 +3524,7 @@ impl Core {
                 let persona = if member.context.trim().is_empty() {
                     if tools {
                         format!(
-                            "You are the team member {}. Use only the exposed member tools when useful, then reply with text. KB search and item.get are read-only. If kb.proposal.create is present, it records only a pending review candidate and never changes active knowledge.",
+                            "You are the team member {}. Use only the exposed member tools when useful, then reply with text.",
                             member.name
                         )
                     } else {
@@ -4605,135 +3931,6 @@ impl Core {
                     }
                 }
             }
-            "session.goal.get" => {
-                let args: SessionId = object(params)?;
-                self.runtime()?.session_goal(args.session_id).await
-            }
-            "session.goal.create" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct CreateGoal {
-                    session_id: Uuid,
-                    objective: String,
-                    max_rounds: Option<u32>,
-                }
-                let args: CreateGoal = object(params)?;
-                self.runtime()?
-                    .manage_session_goal(
-                        args.session_id,
-                        crate::storage::GoalChange::Create(crate::goal::Create {
-                            objective: args.objective,
-                            max_rounds: args.max_rounds,
-                        }),
-                    )
-                    .await
-            }
-            "session.goal.update" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct UpdateGoal {
-                    session_id: Uuid,
-                    goal_id: Uuid,
-                    revision: u64,
-                    action: crate::goal::Action,
-                    objective: Option<String>,
-                    max_rounds: Option<u32>,
-                }
-                let args: UpdateGoal = object(params)?;
-                self.runtime()?
-                    .manage_session_goal(
-                        args.session_id,
-                        crate::storage::GoalChange::Update(crate::goal::Update {
-                            goal_id: args.goal_id,
-                            revision: args.revision,
-                            action: args.action,
-                            objective: args.objective,
-                            max_rounds: args.max_rounds,
-                            blocked_reason: None,
-                        }),
-                    )
-                    .await
-            }
-            "session.progress.get" => {
-                let args: SessionId = object(params)?;
-                self.runtime()?.progress(args.session_id).await
-            }
-            "session.progress.history" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Page {
-                    session_id: Uuid,
-                    before_revision: Option<u64>,
-                    limit: Option<usize>,
-                }
-                let args: Page = object(params)?;
-                self.runtime()?
-                    .progress_history(
-                        args.session_id,
-                        args.before_revision,
-                        args.limit.unwrap_or(8),
-                    )
-                    .await
-            }
-            "session.progress.save" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Save {
-                    session_id: Uuid,
-                    operation_id: Uuid,
-                    update: crate::progress::Update,
-                }
-                let args: Save = object(params)?;
-                self.runtime()?
-                    .save_progress(args.session_id, args.operation_id, args.update)
-                    .await
-            }
-            "automation.list" => {
-                let args: SessionId = object(params)?;
-                self.runtime()?.automations(args.session_id).await
-            }
-            "automation.save" => {
-                let args: crate::storage::SaveAutomation = object(params)?;
-                self.runtime()?.save_automation(args).await
-            }
-            "automation.set_enabled" => {
-                let args: AutomationToggle = object(params)?;
-                self.runtime()?
-                    .control_automation(
-                        args.session_id,
-                        args.id,
-                        args.expected_revision,
-                        args.enabled,
-                        false,
-                    )
-                    .await
-            }
-            "automation.delete" => {
-                let args: AutomationDelete = object(params)?;
-                if !args.confirm {
-                    return Err(RpcError::invalid_params("confirm must be true"));
-                }
-                self.runtime()?
-                    .control_automation(
-                        args.session_id,
-                        args.id,
-                        args.expected_revision,
-                        false,
-                        true,
-                    )
-                    .await
-            }
-            "automation.runs" => {
-                let args: AutomationResults = object(params)?;
-                self.runtime()?
-                    .automation_results(
-                        args.session_id,
-                        args.id,
-                        args.offset.unwrap_or(0),
-                        args.limit.unwrap_or(20),
-                    )
-                    .await
-            }
             "session.create" => {
                 let args: CreateSession = object(params)?;
                 let store = self.storage.clone();
@@ -4958,61 +4155,6 @@ fn bounded_limit(limit: Option<usize>) -> Result<usize, RpcError> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Empty {}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RootGrantArgs {
-    target: String,
-    consumer_session_id: Uuid,
-    root_path: String,
-    scopes: Vec<String>,
-    #[serde(default)]
-    document_read: bool,
-    #[serde(default)]
-    image_read: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SshConnectionsArgs {
-    consumer_session_id: Uuid,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SshGrantArgs {
-    target: String,
-    consumer_session_id: Uuid,
-    connection_id: String,
-    scopes: Vec<String>,
-    expected_configuration_sha256: String,
-    confirm: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ModelKbGrantArgs {
-    target: String,
-    scopes: Vec<String>,
-    consumer_session_id: Uuid,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HistoryGrantArgs {
-    scopes: Vec<String>,
-    target: String,
-    consumer_session_id: Uuid,
-    source_session_id: Uuid,
-    selected: Option<crate::history_access::SelectedAsset>,
-    source_workspace_id: Option<Uuid>,
-    operation_id: Option<Uuid>,
-    confirm: Option<bool>,
-    lifetime: Option<String>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct HistoryRevokeArgs {
-    grant_id: Uuid,
-    lifetime: Option<String>,
-}
 /// The only accepted explicit-restart payload: exactly confirm=true. Any
 /// other field, a false value, a missing field, or a non-boolean is rejected
 /// before readiness is even considered.
@@ -5051,31 +4193,6 @@ struct SkillRead {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct AutomationToggle {
-    session_id: Uuid,
-    id: Uuid,
-    expected_revision: u64,
-    enabled: bool,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AutomationDelete {
-    session_id: Uuid,
-    id: Uuid,
-    expected_revision: u64,
-    confirm: bool,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AutomationResults {
-    session_id: Uuid,
-    id: Uuid,
-    offset: Option<u64>,
-    limit: Option<u64>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct QuestionList {
     session_id: Uuid,
     limit: Option<usize>,
@@ -5096,13 +4213,6 @@ struct QuestionAnswer {
 struct QuestionCancel {
     session_id: Uuid,
     question_id: Uuid,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ConfigureReminder {
-    session_id: Uuid,
-    interval_sec: u64,
-    expected_interval_sec: u64,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -5210,8 +4320,6 @@ struct SubmitInput {
     text: String,
     #[serde(default)]
     images: Vec<crate::images::InputImageSource>,
-    #[serde(default)]
-    documents: Vec<document_uploads::DocumentUploadSource>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -5363,7 +4471,7 @@ struct ExportSession {
     session_id: Uuid,
     operation_id: Option<Uuid>,
     #[serde(default)]
-    redaction: crate::bundle::RedactionMode,
+    format: crate::exports::ExportFormat,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -5431,68 +4539,6 @@ struct ListTeamMessages {
     #[serde(default)]
     limit: Option<usize>,
 }
-/// Accept either `{session_id, task:{...}, expected_revision?}` or a flat
-/// argument object. `expected_revision` at the RPC level is authoritative; a
-/// revision echoed inside the task is only a fallback.
-fn save_team_task_args(
-    mut params: Value,
-) -> Result<(Uuid, crate::team::TaskSave, Option<u64>), RpcError> {
-    let session_id = params
-        .get("session_id")
-        .and_then(Value::as_str)
-        .and_then(|value| Uuid::parse_str(value).ok())
-        .ok_or_else(|| RpcError::invalid_params("invalid method parameters"))?;
-    let expected_revision = params.get("expected_revision").and_then(Value::as_u64);
-    let task_value = if params.get("task").is_some() {
-        params.get("task").cloned().unwrap_or(Value::Null)
-    } else {
-        let object = params
-            .as_object_mut()
-            .ok_or_else(|| RpcError::invalid_params("invalid method parameters"))?;
-        object.remove("session_id");
-        object.remove("expected_revision");
-        Value::Object(object.clone())
-    };
-    let task: crate::team::TaskSave = serde_json::from_value(task_value)
-        .map_err(|_| RpcError::invalid_params("invalid method parameters"))?;
-    let expected_revision = expected_revision.or(task.revision);
-    Ok((session_id, task, expected_revision))
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AcquireBoardLock {
-    session_id: Uuid,
-    #[serde(alias = "entry")]
-    key: String,
-    #[serde(default, alias = "member_id")]
-    owner_member_id: Option<Uuid>,
-    #[serde(default)]
-    ttl_ms: Option<u64>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PutBoardEntry {
-    session_id: Uuid,
-    #[serde(alias = "entry")]
-    key: String,
-    #[serde(default)]
-    expected_revision: u64,
-    #[serde(default, alias = "value")]
-    text: Option<String>,
-    #[serde(default, alias = "link")]
-    relative_link: Option<String>,
-    lock_token: Uuid,
-    #[serde(default, alias = "owner_member_id")]
-    member_id: Option<Uuid>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReleaseBoardLock {
-    session_id: Uuid,
-    #[serde(alias = "entry")]
-    key: String,
-    lock_token: Uuid,
-}
 fn board_result_limit(request_id: Option<&Value>) -> Result<usize, RpcError> {
     // The saved payload must fit alongside the caller's original JSON-RPC ID.
     let id_bytes = serde_json::to_vec(request_id.unwrap_or(&Value::Null))
@@ -5508,21 +4554,6 @@ struct TeamGet {
     session_id: Uuid,
     #[serde(default)]
     board_window: bool,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BoardList {
-    session_id: Uuid,
-    after_key: Option<String>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BoardHistoryRef {
-    session_id: Uuid,
-    #[serde(alias = "entry")]
-    key: String,
-    after_revision: Option<u64>,
-    after_id: Option<Uuid>,
 }
 #[cfg(test)]
 #[path = "../tests/unit/core/basic.rs"]
@@ -5556,12 +4587,6 @@ mod asset_request_tests;
 mod user_command_tests;
 
 #[cfg(test)]
-#[path = "../tests/unit/core/automations.rs"]
-mod automation_tests;
-#[cfg(test)]
-#[path = "../tests/unit/core/progress.rs"]
-mod progress_tests;
-#[cfg(test)]
 #[path = "../tests/unit/core/questions.rs"]
 mod question_tests;
 
@@ -5576,13 +4601,6 @@ mod workspace_settings_tests;
 #[cfg(test)]
 #[path = "../tests/unit/core/plugin_status.rs"]
 mod plugin_status_tests;
-
-#[cfg(test)]
-#[path = "../tests/unit/core/kb.rs"]
-mod kb_tests;
-#[cfg(all(test, target_os = "linux"))]
-#[path = "../tests/unit/core/root_access.rs"]
-mod root_access_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../tests/unit/core/workspaces.rs"]
@@ -5795,196 +4813,3 @@ mod image_upload_rpc_tests {
         core.drain_runtime(std::time::Duration::from_secs(1)).await;
     }
 }
-
-#[cfg(all(test, target_os = "linux"))]
-mod document_upload_rpc_tests {
-    use super::*;
-    use base64::Engine as _;
-
-    #[tokio::test]
-    async fn document_upload_real_finish_only_stages_and_queue_survives_core_restart() {
-        let bytes: &[u8] = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
-            2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
-            3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 72 72] >>\nendobj\n\
-            xref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \n\
-            trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n184\n%%EOF\n";
-        let sha = crate::compaction::digest(bytes);
-        let root = tempfile::tempdir().unwrap();
-        let data = root.path().join("data");
-        let workspace = root.path().join("workspace");
-        std::fs::create_dir(&workspace).unwrap();
-        let mut store = Storage::open(&data, &workspace).unwrap();
-        let session = store
-            .create_session(Uuid::new_v4(), "upload without provider")
-            .unwrap();
-        store
-            .set_control(session.id, crate::journal::ControlFlag::UserStopped, true)
-            .unwrap();
-        let settings = ToolSettings {
-            document_python: Some(root.path().join("missing-document-python")),
-            ..Default::default()
-        };
-        let tools = Arc::new(ToolHost::new(&workspace, settings).unwrap());
-        let asset_path = data
-            .join("assets")
-            .join(session.workspace_id.to_string())
-            .join(&sha);
-        let operation = Uuid::new_v4();
-        let upload = Uuid::new_v4();
-        let submit = json!({"session_id":session.id,"operation_id":operation,
-                           "text":"Retain this original","documents":[{"upload_id":upload}]});
-        let mut original = None;
-        for phase in 0..3 {
-            let core = Core::new(store, 4);
-            let config = (phase == 1).then(|| ProviderConfig {
-                base_url: "http://127.0.0.1:9".into(),
-                model: "document-upload-fixture".into(),
-                ..Default::default()
-            });
-            let provider = config.as_ref().map(|config| {
-                Arc::new(ChatClient::new(config.clone(), "fixture-only".into()).unwrap())
-            });
-            core.configure_runtime(tools.clone(), provider, config, RuntimeSettings::default())
-                .await
-                .unwrap();
-            core.initialized();
-            let ingress = Uuid::new_v4();
-            let client = core
-                .handle(
-                    ingress,
-                    "client.open",
-                    json!({"key":"document-upload-test"}),
-                )
-                .await
-                .unwrap();
-            let call = |method: &str, params| {
-                let args = json!({"client_ref":client["client_ref"],"request":wire::request(1,method,params)});
-                core.handle(ingress, "rpc.dispatch", args)
-            };
-            if phase < 2 {
-                let begin = call(
-                    document_uploads::BEGIN,
-                    json!({"session_id":session.id,"upload_id":upload,
-                    "format":"pdf","bytes":bytes.len(),"sha256":sha}),
-                )
-                .await
-                .unwrap();
-                assert_eq!(begin["response"]["result"]["state"], "receiving", "{begin}");
-                for (chunk_no, chunk) in bytes.chunks(48 * 1024).enumerate() {
-                    let sent = call(document_uploads::CHUNK,json!({"session_id":session.id,"upload_id":upload,
-                        "offset":chunk_no*48*1024,"data_base64":base64::engine::general_purpose::STANDARD.encode(chunk)}))
-                        .await.unwrap();
-                    assert!(sent["response"].get("error").is_none(), "{sent}");
-                }
-                let finished = call(
-                    document_uploads::FINISH,
-                    json!({"session_id":session.id,"upload_id":upload}),
-                )
-                .await
-                .unwrap();
-                assert_eq!(
-                    finished["response"]["result"]["state"], "ready",
-                    "{finished}"
-                );
-                assert_eq!(
-                    finished["response"]["result"]["media_type"],
-                    "application/pdf"
-                );
-                assert!(!asset_path.exists());
-                assert!(
-                    core.storage
-                        .lock()
-                        .unwrap()
-                        .list_inputs(session.id)
-                        .unwrap()
-                        .is_empty()
-                );
-                if phase == 1 {
-                    // A real run has its model selection before publishing the active run.
-                    let selection = core.runtime().unwrap().default_selection().unwrap();
-                    let selected = call(
-                        "session.model.select",
-                        json!({"session_id":session.id,"operation_id":Uuid::new_v4(),
-                               "selection":selection}),
-                    )
-                    .await
-                    .unwrap();
-                    assert!(selected["response"].get("error").is_none(), "{selected}");
-                    let run = Uuid::new_v4();
-                    core.storage
-                        .lock()
-                        .unwrap()
-                        .create_run(session.id, run)
-                        .unwrap();
-                    let rejected = call("session.submit", submit.clone()).await.unwrap();
-                    assert_eq!(
-                        rejected["response"]["error"]["data"]["code"],
-                        "document_upload_submit_rejected",
-                        "{rejected}"
-                    );
-                    assert_eq!(
-                        rejected["response"]["error"]["data"]["reason"], "active_run",
-                        "{rejected}"
-                    );
-                    let status = call(
-                        document_uploads::STATUS,
-                        json!({"session_id":session.id,"upload_id":upload}),
-                    )
-                    .await
-                    .unwrap();
-                    assert_eq!(status["response"]["result"]["state"], "ready");
-                    assert!(!asset_path.exists());
-                    core.storage
-                        .lock()
-                        .unwrap()
-                        .update_run(run, "completed", 0, 0, None)
-                        .unwrap();
-                }
-            }
-            let submitted = call("session.submit", submit.clone()).await.unwrap();
-            if phase == 0 {
-                assert!(submitted["response"].get("error").is_some(), "{submitted}");
-                let status = call(
-                    document_uploads::STATUS,
-                    json!({"session_id":session.id,"upload_id":upload}),
-                )
-                .await
-                .unwrap();
-                assert_eq!(status["response"]["result"]["state"], "ready", "{status}");
-                assert!(
-                    core.storage
-                        .lock()
-                        .unwrap()
-                        .list_inputs(session.id)
-                        .unwrap()
-                        .is_empty()
-                );
-                assert!(!asset_path.exists());
-            } else {
-                let input = &submitted["response"]["result"]["input"];
-                assert_eq!(input["operation_id"], json!(operation), "{submitted}");
-                assert_eq!(input["documents"][0]["upload_id"], json!(upload));
-                if let Some(prior) = &original {
-                    assert_eq!(input, prior);
-                } else {
-                    original = Some(input.clone());
-                }
-                let page = call(document_uploads::PAGE, json!({"session_id":session.id}))
-                    .await
-                    .unwrap();
-                assert_eq!(
-                    page["response"]["result"]["items"][0]["document"], input["documents"][0],
-                    "{page}"
-                );
-                assert_eq!(std::fs::read(&asset_path).unwrap(), bytes);
-            }
-            core.drain_runtime(std::time::Duration::from_secs(2)).await;
-            drop(core);
-            store = Storage::open(&data, &workspace).unwrap();
-        }
-    }
-}
-
-#[cfg(test)]
-#[path = "../tests/unit/core/remote_ssh.rs"]
-mod remote_ssh_tests;

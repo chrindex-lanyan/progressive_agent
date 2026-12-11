@@ -197,3 +197,13 @@ test('inspector uses an icon toggle and workspace files precede session tools', 
   assert.match(styles, /workbench-project-name::before\{[^}]*mask:url\("data:image\/svg\+xml/);
   assert.match(styles, /workbench-branch-actions:not\(:has\(> button:not\(\[hidden\]\)\)\)\{display:none\}/);
 });
+
+test('file toolbar icons share fixed SVG geometry instead of font glyphs', () => {
+  const toolbar = html.match(/<div class="wf-toolbar">[\s\S]*?<\/div>/)[0];
+  for (const id of ['wf-copy', 'wf-download', 'wf-refresh', 'wf-new-btn']) {
+    const button = toolbar.match(new RegExp('<button id="' + id + '"[\\s\\S]*?<\\/button>'))[0];
+    assert.match(button, /<svg class="wf-icon" viewBox="0 0 16 16" aria-hidden="true">/);
+    assert.doesNotMatch(button, /[⧉↓↻＋]/);
+  }
+  assert.match(styles, /\.wf-icon\{[\s\S]*?width:14px;[\s\S]*?height:14px;[\s\S]*?stroke-width:1\.6;/);
+});

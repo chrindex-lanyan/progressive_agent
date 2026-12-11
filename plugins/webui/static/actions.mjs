@@ -97,7 +97,6 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
           throw Error('发送响应与原来的附件草稿不匹配，请核对上次发送');
         }
         if(feedback&&!matches(result))throw Error('发送响应身份不匹配，请核对上次发送');
-        if(state.restoredAwaitingResume===session)state.restoredAwaitingResume=null;
         if(state.pendingSubmissions.get(session)===pending)state.pendingSubmissions.delete(session);
         imageUploads?.accept(pending.params.images);
                 if($('composer-input').value===pending.text){$('composer-input').value='';state.drafts.set(session,'');}
@@ -165,7 +164,7 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
     if(pending?.hasUploads)return submitDraft(pending,true);
   }
   function stop(mode){const e=eligibility(state);if(!e.active||!e.settled)return;return action('session.stop',{mode},{busy:'stop',accept:()=>{retainInterruptedPreview(state);clearPreview(state);},message:'停止请求已记录 · '+mode});}
-  function resume(){if(!eligibility(state).resume)return;return action('session.resume',{reset_budget:$('reset-budget').checked},{accept(){state.restoredAwaitingResume=null;clearPreview(state);$('reset-budget').checked=false;},message:'恢复请求已记录'});}
+  function resume(){if(!eligibility(state).resume)return;return action('session.resume',{reset_budget:$('reset-budget').checked},{accept(){clearPreview(state);$('reset-budget').checked=false;},message:'恢复请求已记录'});}
   function acknowledgeUnknown(){
     if(!outcomeAcknowledgementEligible(state)||state.busy.has('action'))return;
     let request, receipt;
@@ -233,15 +232,7 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
       reject(error,target){refresh();onError(error,target);}});
   }
   async function lifecycle(kind){const e=eligibility(state);if(!e.manage||!['archive','restore','delete'].includes(kind)||(kind==='archive'&&!e.active)||(kind==='restore'&&e.active)||(kind==='delete'&&e.life==='deleted'))return;if(kind==='delete'&&$('delete-confirm').hidden)return;
-    return action('session.'+kind,{}, {operation:true,lifecycleChange:true,target:'management-status',accept(){
-      $('delete-confirm').hidden=true;
-      // Restoring for inspection must not keep a proactive “resume required”
-      // notice in the composer. The stopped state remains in Core; once the
-      // operator sends and the input is queued, the normal queue message and
-      // explicit Resume control take over again.
-      state.restoredAwaitingResume=kind==='restore'?(state.session?.id??null):null;
-      loadSessions();
-    },message:kind==='restore'?'会话已恢复；仍需显式 Resume，停止、预算与 unknown 不会自动清除':'生命周期操作已记录'});
+    return action('session.'+kind,{}, {operation:true,lifecycleChange:true,target:'management-status',accept(){ $('delete-confirm').hidden=true;loadSessions();},message:result=>kind==='restore'?(result?.requires_resume?'会话已恢复；仍需显式 Resume，停止、预算与 unknown 不会自动清除':'会话已恢复'):'生命周期操作已记录'});
   }
   function model(){
     const method='session.model.select';

@@ -313,6 +313,26 @@ impl RuntimeService {
     }
 
     pub async fn stop(self: &Arc<Self>, session: Uuid, mode: StopMode) -> Result<Value, RpcError> {
+        self.stop_impl(session, mode, true).await
+    }
+
+    /// Lifecycle transitions stop queued work without claiming the operator
+    /// stopped the run. Archiving a session that already completed must not
+    /// leave a durable user_stopped flag for a later restore.
+    pub(super) async fn stop_for_lifecycle(
+        self: &Arc<Self>,
+        session: Uuid,
+        mode: StopMode,
+    ) -> Result<Value, RpcError> {
+        self.stop_impl(session, mode, false).await
+    }
+
+    async fn stop_impl(
+        self: &Arc<Self>,
+        session: Uuid,
+        mode: StopMode,
+        user_stopped: bool,
+    ) -> Result<Value, RpcError> {
         let _workspace = self.workspace_gate.observe()?;
         let question_gate = self.question_gate(session).await?;
         let _question_guard = question_gate.lock().await;
@@ -320,7 +340,9 @@ impl RuntimeService {
             let mut c = self.lock();
             let s = c.sessions.entry(session).or_default();
             let previous = s.control_state();
-            s.controls.user_stopped = true;
+            if user_stopped {
+                s.controls.user_stopped = true;
+            }
             let mode = if s.stop == Some(StopMode::Immediate) {
                 StopMode::Immediate
             } else {

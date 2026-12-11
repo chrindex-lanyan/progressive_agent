@@ -366,7 +366,7 @@ async fn lifecycle_without_provider_gates_writes_filters_lists_and_preserves_fla
                 .lifecycle(f.session, operation, action.clone())
                 .await
                 .unwrap();
-            assert_eq!(result["requires_resume"], true);
+            assert_eq!(result["requires_resume"], false);
             assert_eq!(result["state"]["management_pending"], false);
             assert_eq!(result["state"]["stop_mode"], "immediate");
             let session = f.session;
@@ -420,7 +420,7 @@ async fn lifecycle_without_provider_gates_writes_filters_lists_and_preserves_fla
                 .unwrap();
             assert_eq!(
                 f.controls().await,
-                json!({"user_stopped":true,"budget_exhausted":true,"needs_review":true})
+                json!({"user_stopped":false,"budget_exhausted":true,"needs_review":true})
             );
             let before = f.rt().state(f.session).await.unwrap();
             let history = encode(&f.rt().history(f.session).await.unwrap()).unwrap();
@@ -453,10 +453,20 @@ async fn old_archive_retry_after_restore_and_resume_does_not_pause_again() {
             .lifecycle(f.session, operation, SessionAction::Archive)
             .await
             .unwrap();
+        assert_eq!(
+            f.controls().await["user_stopped"],
+            false,
+            "archiving a completed session must not create a user stop"
+        );
         f.rt()
             .lifecycle(f.session, Uuid::new_v4(), SessionAction::Restore)
             .await
             .unwrap();
+        assert_eq!(
+            f.controls().await["user_stopped"],
+            false,
+            "restoring a completed session must not require a resume"
+        );
         f.rt().resume(f.session, false).await.unwrap();
         assert_eq!(f.controls().await["user_stopped"], false);
         let before = f.rt().state(f.session).await.unwrap();

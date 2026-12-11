@@ -2081,6 +2081,7 @@ fn bounded_transcript_row(item: &Value, budget: usize, operator: bool) -> Result
         "input_operation_id",
         "request_duration_ms",
         "duration_ms",
+        "turn_index",
     ] {
         if let Some(value) = item.get(key) {
             row[key] = value.clone();

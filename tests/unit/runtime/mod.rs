@@ -7713,3 +7713,19 @@ async fn manual_compact_without_l2_request_recovers_on_concurrent_skill_switch()
     );
     assert!(f.mock.requests.lock().unwrap().is_empty());
 }
+
+#[test]
+fn bounded_transcript_row_preserves_global_turn_index() {
+    let row = json!({
+        "event_id": Uuid::new_v4(),
+        "seq": "1",
+        "type": "user.message",
+        "created_at": "2026-12-11T01:36:00+00:00",
+        "turn_index": 7,
+        "message": {"role": "user", "content": "x".repeat(1024)},
+        "display_content": "x".repeat(1024),
+    });
+    let bounded = super::bounded_transcript_row(&row, 4096, false).unwrap();
+    assert_eq!(bounded["turn_index"], 7);
+    assert_eq!(bounded["row_truncated"], true);
+}

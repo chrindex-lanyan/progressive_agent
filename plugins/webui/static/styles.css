@@ -219,7 +219,7 @@ body[data-resizing="true"]{cursor:col-resize;user-select:none}
 .msg-row.msg-tool+.msg-row.msg-assistant.has-reasoning,.msg-row.tool-card+.msg-row.msg-assistant.has-reasoning{margin-top:0}
 .msg-row.msg-user{width:fit-content;max-width:min(82%,38rem);margin:0 0 18px auto;padding:11px 16px;border-radius:16px 16px 4px 16px;background:var(--user-bubble);border:1px solid var(--line-soft);box-shadow:none;font-size:var(--text-body);line-height:1.62;text-align:start}
 .msg-row.msg-system{width:100%;max-width:var(--measure-chat);margin:0 auto 12px;padding:10px 14px;border:1px solid var(--line-soft);border-radius:8px;background:var(--soft);box-shadow:inset 3px 0 0 var(--blue);font-size:13px}
-.msg-row.msg-tool,.msg-row.tool-card{position:relative;width:100%;max-width:var(--measure-chat);margin:0 auto 7px;padding:7px 14px;border:1px solid var(--line-soft);border-radius:9px;background:var(--soft);font-size:12.5px;text-align:start}
+.msg-row.msg-tool,.msg-row.tool-card{position:relative;width:100%;max-width:var(--measure-chat);margin:0 auto 7px;padding:7px 14px;border:1px solid var(--line-soft);border-radius:9px;background:var(--soft);box-shadow:inset 3px 0 0 var(--tool-accent);font-size:12.5px;text-align:start}
 .msg-row.msg-tool>header,.msg-row.tool-card>header{display:flex;align-items:baseline;align-content:center;flex-wrap:wrap;gap:3px 10px;min-height:24px;padding-inline-end:36px}
 .msg-head{display:flex;gap:4px 10px;align-items:baseline;margin-bottom:6px;font-size:12.5px;line-height:1.4;color:var(--muted);flex-wrap:wrap}
 .msg-head strong,.reasoning-summary .msg-role{text-transform:capitalize;font-size:12.5px;font-weight:600;line-height:1.4;color:var(--text-strong);flex:none;cursor:text;user-select:text}
@@ -1419,7 +1419,7 @@ details[open]>summary{margin-bottom:8px}
   border:1px solid var(--line-soft);
   border-radius:var(--radius-md);
   background:var(--card-bg);
-  box-shadow:var(--shadow-sm);
+  box-shadow:inset 3px 0 0 var(--tool-accent),var(--shadow-sm);
   font-size:12.5px;
   text-align:start;
   transition:border-color var(--duration) var(--ease),box-shadow var(--duration) var(--ease);

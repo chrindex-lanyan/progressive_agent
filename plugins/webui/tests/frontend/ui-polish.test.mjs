@@ -172,3 +172,14 @@ test('composer model selector gets wider budget while thinking selector stays co
   assert.match(styles, /#composer-form \.composer-model-bar select#composer-thinking-select\{[^}]*max-width:5\.25rem/);
   assert.match(app, /o\.value===''&&o\.textContent==='继承模型默认'\?'默认':o\.textContent/);
 });
+
+test('tool cards use a lighter teal rail distinct from reasoning accents', () => {
+  const light = tokens(':root {');
+  const dark = tokens(':root[data-theme="dark"] {');
+  for (const [name, t] of [['light', light], ['dark', dark]]) {
+    assert.ok(t['tool-accent'], name + ' tool accent');
+    assert.notEqual(t['tool-accent'], t['accent-rail'], name + ' tool and reasoning rails differ');
+  }
+  assert.match(styles, /\.msg-row\.msg-tool,\.msg-row\.tool-card\{[^}]*box-shadow:inset 3px 0 0 var\(--tool-accent\)/);
+  assert.match(styles, /box-shadow:inset 3px 0 0 var\(--tool-accent\),var\(--shadow-sm\)/);
+});

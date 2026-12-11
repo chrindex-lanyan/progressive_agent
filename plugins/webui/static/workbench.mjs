@@ -389,7 +389,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     $('workbench-add').disabled=selecting;
     for(const branch of branches.values())mark(branch);
   }
-  function button(text,label){const b=doc.createElement('button');b.type='button';b.textContent=text;if(label)b.setAttribute('aria-label',label);return b;}
+  function button(text,label){const b=doc.createElement('button');b.type='button';b.textContent=text;if(label){b.setAttribute('aria-label',label);b.title=label;}return b;}
   function nameLabel(className='',trigger){
     const node=doc.createElement('span'),label=doc.createElement('span'),spinner=doc.createElement('span');
     node.className='workbench-name'+(className?' '+className:'');label.className='workbench-name-text';
@@ -439,6 +439,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     branch.status.textContent=labels[item.status]??'';
     add.disabled=selecting;manage.disabled=selecting;
     add.setAttribute('aria-label','在 '+item.name+' 新建会话');manage.setAttribute('aria-label','管理 '+item.name);
+    add.title='在 '+item.name+' 新建会话';manage.title='管理 '+item.name;
     for(const [id,{open,name,menu}] of branch.sessionButtons){
       const title=branch.sessions.get(id).title||'未命名会话';
       name.set(title,sessionRunning(branch,id));

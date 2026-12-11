@@ -233,3 +233,10 @@ test('session storage and lifecycle actions use labelled icon buttons', () => {
     assert.match(html, new RegExp('<button id="' + id + '"[\\s\\S]*?<svg class="wf-icon"'));
   }
 });
+
+test('every static icon button has a hover title', () => {
+  for (const match of html.matchAll(/<button\b[^>]*>/g)) {
+    const tag = match[0];
+    if (tag.includes('icon-button')) assert.match(tag, /title="[^"]+"/);
+  }
+});

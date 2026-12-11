@@ -342,7 +342,7 @@ test('approval action refuses historical or non-current approvals',async()=>{
   await f.actions.decide('pending',false,'  raw reason  ');assert.equal(f.calls.length,1);assert.equal(f.calls[0].params.reason,'  raw reason  ');
 });
 test('restore does not auto resume and unsupported actions do not send RPC',async()=>{
-  const f=fixture();f.state.data.metadata.lifecycle='archived';await f.actions.lifecycle('restore');assert.deepEqual(f.calls.map(c=>c.method),['session.restore']);
+  const f=fixture();f.state.data.metadata.lifecycle='archived';await f.actions.lifecycle('restore');assert.deepEqual(f.calls.map(c=>c.method),['session.restore']);assert.equal(f.state.restoredAwaitingResume,'a');
   f.state.capabilities.delete('session.restore');await f.actions.lifecycle('restore');assert.equal(f.calls.length,1);
 });
 test('stop remains a separate request while a submit action is pending',async()=>{

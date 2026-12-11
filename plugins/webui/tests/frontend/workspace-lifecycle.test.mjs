@@ -438,6 +438,15 @@ test('a transient reconnect keeps the composer note and run glyph stable until a
   assert.equal(note().hidden,false,'a real stop must remain visible');
   assert.match(note().textContent,/会话已停止/);
   assert.equal(headerIcon().dataset.kind,'stopped');
+
+  // A restore for inspection must not nag with a resume notice before the
+  // operator sends anything; the stop remains visible in Core state.
+  state.restoredAwaitingResume=session.id;
+  workspace.render();
+  assert.equal(note().hidden,true,'a just-restored session does not nag for resume');
+  state.restoredAwaitingResume=null;
+  workspace.render();
+  assert.equal(note().hidden,false,'without the restore suppression the stop remains visible');
 });
 
 test('workspace lifecycle renders unified local/remote location and rejects invalid location values', async t => {

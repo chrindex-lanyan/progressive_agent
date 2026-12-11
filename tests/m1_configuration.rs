@@ -624,7 +624,12 @@ max_output_tokens = 1024
             .filter(|e| e["type"] == "request.snapshot")
             .map(|e| json!({"snapshot_event_id": e["event_id"], "projection_version": e["payload"]["projection_version"], "matches": true}))
             .collect();
-        json!({"replayable": true, "requests": requests})
+        json!({
+            "replayable": true,
+            "requests": requests,
+            "network_called": false,
+            "tools_called": false
+        })
     }
 
     async fn wait_terminal(&self, session: &Value, count: usize) -> Value {

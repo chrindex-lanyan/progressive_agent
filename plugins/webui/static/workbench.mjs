@@ -429,7 +429,9 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
   function mark(branch){
     const {item,toggle,panel,add,manage,name,path,runningSessions}=branch;
     name.set(item.name,runningSessions.size>0);path.textContent=item.path;path.title=item.path;
-    branch.li.classList.toggle('workbench-project-current',item.id===selected?.id);
+    const isCurrent=item.id===selected?.id;
+    branch.li.classList.toggle('workbench-project-current',isCurrent);
+    if(isCurrent)branch.li.setAttribute('aria-current','true');else branch.li.removeAttribute('aria-current');
     branch.li.classList.toggle('is-collapsed',branch.collapsed);
     panel.hidden=branch.collapsed;
     toggle.setAttribute('aria-expanded',String(!branch.collapsed));

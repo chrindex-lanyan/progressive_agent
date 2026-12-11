@@ -436,6 +436,8 @@ test('current-workspace chrome reflects the registry and a not-yet-opened worksp
   assert.match(f.get('workbench-current').textContent, /当前工作区：alpha/);
   assert.match(f.get('workbench-current').textContent, /活动/);
   assert.equal(f.get('workbench-current').dataset.workspaceId, A);
+  const currentRow = descendants(f.get('workbench-list')).find(node => node.dataset.workspaceId === A);
+  assert.equal(currentRow.getAttribute('aria-current'), 'true');
   assert.deepEqual(f.view.chrome(), {total: 1, names: ['alpha'], current: {...alpha, archived: false}});
 
   f.view.initialize([alpha, beta], null);

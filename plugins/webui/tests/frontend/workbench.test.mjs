@@ -526,6 +526,7 @@ test('session row menu exposes fix-title, copy-id, archive, and stop disabled wh
   assert.equal(menu.style.right, 'auto', 'floating session menu must reset inherited .app-menu right:0');
   const [fixItem, copyItem, archiveItem, stopItem] = menu.childNodes;
   assert.equal(fixItem.dataset.sessionAction, 'fix-title');
+  assert.equal(fixItem.textContent, '修改标题');
   assert.equal(fixItem.disabled, false);
   assert.equal(copyItem.dataset.sessionAction, 'copy-id');
   assert.equal(copyItem.title, S);

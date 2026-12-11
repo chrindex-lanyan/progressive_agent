@@ -226,7 +226,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
   sessionMenu.setAttribute('role','menu');
   sessionMenu.setAttribute('aria-label','会话操作');
   sessionMenu.hidden=true;
-  const menuFixTitle=button('修复标题');menuFixTitle.setAttribute('role','menuitem');menuFixTitle.dataset.sessionAction='fix-title';
+  const menuFixTitle=button('修改标题');menuFixTitle.setAttribute('role','menuitem');menuFixTitle.dataset.sessionAction='fix-title';
   const menuCopyId=button('','复制会话 ID');menuCopyId.setAttribute('role','menuitem');menuCopyId.dataset.sessionAction='copy-id';
   const menuCopyLabel=doc.createElement('span');menuCopyLabel.textContent='复制会话 ID';
   const menuCopyHint=doc.createElement('span');menuCopyHint.className='workbench-session-id-hint';

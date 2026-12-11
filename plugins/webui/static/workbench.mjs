@@ -211,7 +211,7 @@ function createNameTooltip(doc,clock){
   return {bind,close,position};
 }
 
-export function createWorkbenchView({document:doc=globalThis.document,client,onSelect,beforeSelect=()=>{},onError=()=>{},live,newOperation=operationId,defaultTitle=()=>'',onListChange=()=>{},onSessionsChange=()=>{},onSessionArchive=null,onSessionStop=null,isSessionRunning=null,clock=globalThis}){
+export function createWorkbenchView({document:doc=globalThis.document,client,onSelect,beforeSelect=()=>{},onError=()=>{},live,newOperation=operationId,defaultTitle=()=>'',onListChange=()=>{},onSessionsChange=()=>{},onSessionArchive=null,onSessionStop=null,onSessionFixTitle=null,isSessionRunning=null,clock=globalThis}){
   const $=id=>doc.getElementById(id);
   const dialog=$('workbench-directory-dialog'),pathInput=$('workbench-directory-path');
   const currentLabel=$('workbench-current'),tooltip=createNameTooltip(doc,clock);
@@ -226,13 +226,14 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
   sessionMenu.setAttribute('role','menu');
   sessionMenu.setAttribute('aria-label','会话操作');
   sessionMenu.hidden=true;
+  const menuFixTitle=button('修复标题');menuFixTitle.setAttribute('role','menuitem');menuFixTitle.dataset.sessionAction='fix-title';
   const menuCopyId=button('','复制会话 ID');menuCopyId.setAttribute('role','menuitem');menuCopyId.dataset.sessionAction='copy-id';
   const menuCopyLabel=doc.createElement('span');menuCopyLabel.textContent='复制会话 ID';
   const menuCopyHint=doc.createElement('span');menuCopyHint.className='workbench-session-id-hint';
   menuCopyId.append(menuCopyLabel,menuCopyHint);
   const menuArchive=button('归档');menuArchive.setAttribute('role','menuitem');menuArchive.dataset.sessionAction='archive';
   const menuStop=button('停止');menuStop.setAttribute('role','menuitem');menuStop.dataset.sessionAction='stop';
-  sessionMenu.append(menuCopyId,menuArchive,menuStop);
+  sessionMenu.append(menuFixTitle,menuCopyId,menuArchive,menuStop);
   function sessionRunning(branch,id){
     // Older workers do not publish workspace activity, so keep the local run
     // signal as a fallback. Its owner must ask for a repaint when that local
@@ -253,6 +254,8 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     if(!branch.sessions.has(id)){closeSessionMenu();return;}
     menuCopyId.title=id;menuCopyHint.textContent=id.slice(0,8)+'…';
     const archived=branch.lifecycle==='archived'||isArchivedWorkspace(branch.item);
+    menuFixTitle.disabled=archived||selecting||menuState.busy||!onSessionFixTitle;
+    menuFixTitle.title=archived?'会话已归档':'修复会话标题';
     menuArchive.textContent=archived?'已归档':'归档';
     menuArchive.disabled=archived||selecting||menuState.busy;
     menuArchive.title=archived?'会话已归档':'归档此会话';
@@ -298,6 +301,12 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     trigger.setAttribute('aria-expanded','true');
     syncSessionMenu();sessionMenu.hidden=false;positionSessionMenu();
   }
+  menuFixTitle.onclick=()=>{
+    if(!menuState||menuFixTitle.disabled)return;
+    const {branch,id}=menuState, session=branch.sessions.get(id);
+    closeSessionMenu({restoreFocus:true});
+    onSessionFixTitle?.(branch.item.id,id,session);
+  };
   menuCopyId.onclick=()=>{
     if(!menuState)return;
     const id=menuState.id;

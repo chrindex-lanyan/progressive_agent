@@ -615,7 +615,7 @@ const TITLE_SET='session.title.set';
 const TITLE_INACCESSIBLE=/[\p{Cc}\u2028-\u202e\u2066-\u2069]/u;
 
 export function createTitleControls(state,{rpc,refresh,render,onError,document}) {
-  const form=el(document,'form'), row=el(document,'div','actions');
+  const form=el(document,'form','title-editor'), row=el(document,'div','actions');
   const label=el(document,'label','','会话标题'),input=el(document,'input');
   input.id='manage-session-title';input.autocomplete='off';input.maxLength=1024;
   label.htmlFor=input.id;
@@ -705,7 +705,12 @@ export function createTitleControls(state,{rpc,refresh,render,onError,document})
     if(draft!==undefined&&!needsRead&&!pending){event.preventDefault();event.stopPropagation();draft=undefined;inform('已放弃标题修改。');sync();}
   });
   reload.addEventListener('click',read);
-  return {form,sync};
+  function focus(){
+    input.focus();
+    input.select?.();
+    input.scrollIntoView?.({block:'nearest'});
+  }
+  return {form,sync,focus};
 }
 
 export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews=null,{loadOlder,loadNewer,showLatest,retryHistory,titleRpc,refreshTitle,onTitleError,previewRpc,onPreviewUnauthorized,openFile=null}={}) {
@@ -1364,5 +1369,5 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     renderConfiguration();
     sessions(header);
   }
-  return {render,renderPreviewFrame,sessions,search,catalog,models,clearTranscript};
+  return {render,renderPreviewFrame,sessions,search,catalog,models,clearTranscript,focusTitle:()=>titles?.focus()};
 }

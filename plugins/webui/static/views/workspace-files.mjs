@@ -804,7 +804,7 @@ export function createWorkspaceFilesView(state, {
       ? ['m3 13 1-3 7.6-7.6a1.4 1.4 0 0 1 2 2L6 12l-3 1Z', 'm10.6 3.4 2 2']
       : kind === 'reload'
         ? ['M13.2 8a5.2 5.2 0 1 1-1.7-3.9', 'M13.2 3v3.2H10']
-        : ['M4 3.5h9M4 8h9M4 12.5h9', 'M1.8 3.5h.01M1.8 8h.01M1.8 12.5h.01'];
+        : ['M3 4h10M3 8h7a2.5 2.5 0 0 1 0 5H8', 'm9.8 10.8-1.8 2.2 1.8 2.2'];
     for (const d of paths) {
       const path = make('path');
       path.setAttribute('d', d);
@@ -879,7 +879,7 @@ export function createWorkspaceFilesView(state, {
     if (refs.viewerActions) {
       const btns = [];
       if (editing) {
-        const wrapBtn = viewerAction('line-numbers', '切换行号', '切换行号（自动换行）');
+        const wrapBtn = viewerAction('wrap', '自动换行', '自动换行（开启时隐藏行号）');
         wrapBtn.classList.toggle('is-active', wordWrap);
         wrapBtn.onclick = () => {
           wordWrap = !wordWrap;
@@ -932,7 +932,7 @@ export function createWorkspaceFilesView(state, {
           btns.push(zoomBtn);
         }
         if (showingCode) {
-          const wrapBtn = viewerAction('line-numbers', '切换行号', '切换行号（自动换行）');
+          const wrapBtn = viewerAction('wrap', '自动换行', '自动换行（开启时隐藏行号）');
           wrapBtn.classList.toggle('is-active', wordWrap);
           wrapBtn.onclick = () => {
             wordWrap = !wordWrap;

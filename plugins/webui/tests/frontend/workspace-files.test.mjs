@@ -245,11 +245,11 @@ test('workspace files lists, filters, edits with SHA-256 CAS, handles conflict, 
   await view.openEntry('src/main.rs');
   assert.equal(hostCalls.length, 0, 'opening code files must never probe python venv');
   const viewerActions = doc.getElementById('wf-viewer-actions').children;
-  const lineNumbers = viewerActions.find(node => node.getAttribute?.('aria-label') === '切换行号');
-  assert.ok(lineNumbers);
-  assert.equal(lineNumbers.title, '切换行号（自动换行）');
-  assert.match(lineNumbers.className, /(^|\s)icon-button(\s|$)/);
-  assert.equal(lineNumbers.children[0].tagName, 'SVG');
+  const autoWrap = viewerActions.find(node => node.getAttribute?.('aria-label') === '自动换行');
+  assert.ok(autoWrap);
+  assert.equal(autoWrap.title, '自动换行（开启时隐藏行号）');
+  assert.match(autoWrap.className, /(^|\s)icon-button(\s|$)/);
+  assert.equal(autoWrap.children[0].tagName, 'SVG');
   const editBtn = doc.getElementById('wf-edit-btn');
   assert.ok(editBtn);
   assert.equal(editBtn.title, '编辑文件');

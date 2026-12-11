@@ -1419,6 +1419,11 @@ async fn transcript_original_display_and_origin_are_bounded_immutable_observatio
     assert!(items[3].get("injection").is_none());
     assert!(items[3].get("display_content").is_none());
     assert_eq!(items[3]["message"], legacy);
+    // Direct user messages receive a global ordinal; operator injections do not.
+    assert_eq!(items[0]["turn_index"], 1);
+    assert!(items[1].get("turn_index").is_none());
+    assert!(items[2].get("turn_index").is_none());
+    assert_eq!(items[3]["turn_index"], 2);
     let tail = f
         .runtime
         .transcript_older(f.session, None, 2, false)

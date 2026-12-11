@@ -135,6 +135,12 @@ test('inspector space controller switches in memory and hides inspector-more on 
     moreBtn: doc.getElementById('inspector-more'),
     onChange: space => seen.push(space),
   });
+  assert.equal(ctrl.current(), 'files');
+  assert.equal(doc.getElementById('inspector-session-space').hidden, true);
+  assert.equal(doc.getElementById('inspector-files-space').hidden, false);
+  assert.equal(doc.getElementById('inspector-more').hidden, true);
+
+  ctrl.select('session');
   assert.equal(ctrl.current(), 'session');
   assert.equal(doc.getElementById('inspector-session-space').hidden, false);
   assert.equal(doc.getElementById('inspector-files-space').hidden, true);
@@ -142,10 +148,8 @@ test('inspector space controller switches in memory and hides inspector-more on 
 
   ctrl.select('files');
   assert.equal(ctrl.current(), 'files');
-  assert.equal(doc.getElementById('inspector-session-space').hidden, true);
-  assert.equal(doc.getElementById('inspector-files-space').hidden, false);
   assert.equal(doc.getElementById('inspector-more').hidden, true);
-  assert.deepEqual(seen, ['files']);
+  assert.deepEqual(seen, ['session', 'files']);
 
   // Keyboard ArrowLeft returns to session space and restores inspector-more.
   let prevented = false;

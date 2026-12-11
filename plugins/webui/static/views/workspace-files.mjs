@@ -87,7 +87,7 @@ export function createInspectorSpaceController({
   moreBtn = null,
   onChange = () => {},
 } = {}) {
-  let active = 'session';
+  let active = 'files';
   let rememberedMoreHidden = false;
 
   function apply({focus = false, notify = true} = {}) {
@@ -131,10 +131,10 @@ export function createInspectorSpaceController({
         select(active === 'session' ? 'files' : 'session', {focus: true});
       } else if (event.key === 'Home') {
         event.preventDefault();
-        select('session', {focus: true});
+        select('files', {focus: true});
       } else if (event.key === 'End') {
         event.preventDefault();
-        select('files', {focus: true});
+        select('session', {focus: true});
       }
     });
   }
@@ -153,7 +153,7 @@ export function createInspectorSpaceController({
       if (moreBtn && active === 'session') moreBtn.hidden = rememberedMoreHidden;
     },
     reset() {
-      select('session', {notify: false, force: true});
+      select('files', {notify: false, force: true});
     },
   };
 }

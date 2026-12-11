@@ -161,7 +161,13 @@ impl RuntimeService {
             );
         }
         let guard = self.begin_management(session, operation).await?;
-        self.stop(session, StopMode::Immediate).await?;
+        // Management already excludes a foreground owner. Archiving or deleting
+        // can still fence background work, but must not manufacture a user stop
+        // for an already completed session. Restore has nothing to stop.
+        if !matches!(&action, SessionAction::Restore) {
+            self.stop_for_lifecycle(session, StopMode::Immediate)
+                .await?;
+        }
         let fence = self
             .history_access
             .get()
@@ -192,9 +198,10 @@ impl RuntimeService {
             .await?;
         drop(guard);
         let state = self.state_window(session).await?;
+        let requires_resume = state["controls"]["user_stopped"].as_bool().unwrap_or(false);
         self.emit("session.state", state.clone());
         Ok(
-            json!({"session_id":session,"operation":record,"metadata":metadata,"state":state,"requires_resume":true}),
+            json!({"session_id":session,"operation":record,"metadata":metadata,"state":state,"requires_resume":requires_resume}),
         )
     }
     async fn unknown_calls(

@@ -232,7 +232,7 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
       reject(error,target){refresh();onError(error,target);}});
   }
   async function lifecycle(kind){const e=eligibility(state);if(!e.manage||!['archive','restore','delete'].includes(kind)||(kind==='archive'&&!e.active)||(kind==='restore'&&e.active)||(kind==='delete'&&e.life==='deleted'))return;if(kind==='delete'&&$('delete-confirm').hidden)return;
-    return action('session.'+kind,{}, {operation:true,lifecycleChange:true,target:'management-status',accept(){ $('delete-confirm').hidden=true;loadSessions();},message:kind==='restore'?'会话已恢复；仍需显式 Resume，停止、预算与 unknown 不会自动清除':'生命周期操作已记录'});
+    return action('session.'+kind,{}, {operation:true,lifecycleChange:true,target:'management-status',accept(){ $('delete-confirm').hidden=true;loadSessions();},message:result=>kind==='restore'?(result?.requires_resume?'会话已恢复；仍需显式 Resume，停止、预算与 unknown 不会自动清除':'会话已恢复'):'生命周期操作已记录'});
   }
   function model(){
     const method='session.model.select';

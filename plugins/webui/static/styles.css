@@ -544,6 +544,20 @@ details[open]>summary{margin-bottom:8px}
 .inspector .actions{gap:7px}
 .inspector #model-state,.inspector #model-context-note{font-size:var(--text-xs)}
 .actions{display:flex;gap:7px;flex-wrap:wrap;margin-top:10px}
+#history-form{display:flex;flex-direction:column;gap:10px}
+#history-form>label{margin:0}
+#history-form>input{width:100%}
+#history-form>.history-actions{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:2px}
+#history-form>.history-actions .check{display:inline-flex;align-items:center;gap:6px;margin:0;min-height:36px;font-size:12px;color:var(--muted-strong)}
+#history-form>.history-actions .check input{margin:0}
+:root[data-style="material-design"] button.history-search-button{width:36px;min-width:36px;height:36px;min-height:36px;padding:0;border-radius:7px}
+.history-search-button .wf-icon{width:15px;height:15px}
+#export-panel .export-format-row{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:8px;margin-top:10px}
+#export-panel .export-format-row>label{margin:0;font-size:12px;color:var(--muted);white-space:nowrap}
+#export-panel .export-format-row>select{height:36px;min-height:36px}
+#export-panel .export-format-hint{margin:6px 0 0}
+#export-panel .export-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+#export-panel .export-actions>button{flex:1 1 0;min-width:0;height:36px;min-height:36px}
 .cards>li{padding:11px 13px;margin-bottom:10px;border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--card-bg);overflow-wrap:anywhere}
 .cards textarea{margin:8px 0}
 .cards pre{font-size:11.5px;max-height:260px;overflow:auto}
@@ -725,15 +739,24 @@ details[open]>summary{margin-bottom:8px}
 .settings-toggle-row+.settings-toggle-row{border-top:1px solid var(--line-soft)}
 .settings-toggle-row>input[type=checkbox]{flex:none}
 .settings-toggle-copy{display:flex;flex-direction:column;gap:2px;min-width:0}
-#management-panel .title-editor{margin:8px 0 10px}
-#management-panel .title-editor>.actions{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:end;gap:8px 7px;margin:0}
+#management-panel .title-editor{margin:8px 0 12px}
+#management-panel .title-editor>.actions{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:end;gap:8px 8px;margin:0}
 #management-panel .title-editor>.actions>label{grid-column:1/-1;margin:0}
-#management-panel .title-editor>.actions>input{width:100%;min-width:0}
-.session-id-row{display:flex;align-items:center;gap:6px;margin-top:10px}
-.session-id-row>label{flex:none;margin:0;font-size:12px;color:var(--muted)}
-.session-id-value{flex:1;min-width:0;min-height:30px;padding:4px 8px;font-family:var(--font-mono);font-size:11px;color:var(--muted-strong);background:var(--soft);border-color:var(--line-soft)}
-.session-id-copy{flex:none;width:30px;min-width:30px;height:30px;min-height:30px;padding:0;display:inline-flex;align-items:center;justify-content:center}
-.session-id-copy-icon{width:14px;height:14px}
+#management-panel .title-editor>.actions>input,
+#management-panel .title-editor>.actions>button{height:36px;min-height:36px;box-sizing:border-box}
+#management-panel .title-editor>.actions>input{width:100%;min-width:0;padding:6px 10px}
+#management-panel .title-editor>.actions>button{display:inline-flex;align-items:center;justify-content:center;padding:0 14px;font-size:12.5px;line-height:1;white-space:nowrap;border-radius:7px}
+#management-panel .title-editor>.actions>button.icon-button{width:36px;min-width:36px;padding:0;border-radius:7px}
+.session-id-row{display:flex;align-items:center;gap:8px;margin-top:10px}
+.session-id-label{flex:none;margin:0;font-size:12px;color:var(--muted);line-height:34px}
+.session-id-value{flex:1;min-width:0;height:34px;min-height:34px;padding:0 2px;display:flex;align-items:center;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--font-mono);font-size:11px;color:var(--muted-strong);background:transparent;border:0;border-radius:0;box-sizing:border-box;cursor:text}
+.session-id-copy{flex:none;width:34px;min-width:34px;height:34px;min-height:34px;padding:0;display:inline-flex;align-items:center;justify-content:center;border-radius:7px}
+:root[data-style="material-design"] button.session-id-copy{width:34px;min-width:34px;height:34px;min-height:34px;padding:0}
+:root[data-style="material-design"] button.session-management-action{width:32px;min-width:32px;height:32px;min-height:32px;padding:0;display:inline-grid;place-items:center;border-radius:7px;position:relative}
+.session-management-action .wf-icon{width:15px;height:15px}
+.session-management-action[data-tooltip]::after{content:attr(data-tooltip);position:absolute;z-index:30;left:50%;top:calc(100% + 6px);transform:translateX(-50%);padding:4px 7px;border-radius:5px;background:var(--text-strong);color:var(--paper);box-shadow:var(--shadow-md);font-size:11px;font-weight:500;line-height:1.2;white-space:nowrap;opacity:0;pointer-events:none;transition:opacity .12s ease}
+.session-management-action[data-tooltip]:hover::after,.session-management-action[data-tooltip]:focus-visible::after{opacity:1}
+.session-id-copy-icon{width:15px;height:15px}
 .settings-toggle-label{font-size:12.5px;font-weight:600;line-height:1.4;overflow-wrap:anywhere}
 .settings-toggle-hint{font-size:var(--text-xs);line-height:1.45;color:var(--muted);font-weight:400;overflow-wrap:anywhere}
 .settings-toggle-input[type=checkbox]{appearance:none;-webkit-appearance:none;flex:none;width:38px;height:22px;min-height:0;margin:0;padding:0;border:1px solid var(--field-line);border-radius:999px;background:var(--field-bg);position:relative;cursor:pointer;transition:background .15s,border-color .15s}
@@ -3170,7 +3193,19 @@ details[open]>summary{margin-bottom:8px}
   height:28px;
   min-height:28px;
   flex:none;
-  font-size:15px;
+  padding:0;
+  line-height:0;
+}
+.wf-icon{
+  display:block;
+  width:14px;
+  height:14px;
+  fill:none;
+  stroke:currentColor;
+  stroke-width:1.6;
+  stroke-linecap:round;
+  stroke-linejoin:round;
+  pointer-events:none;
 }
 :root[data-style="material-design"] .wf-toolbar button{
   padding:4px 8px;
@@ -3366,6 +3401,18 @@ details[open]>summary{margin-bottom:8px}
   padding:3px 8px;
   font-size:11.5px;
   border-radius:7px;
+}
+:root[data-style="material-design"] .wf-viewer-actions button.icon-button{
+  width:26px;
+  height:26px;
+  min-height:26px;
+  padding:0;
+  line-height:0;
+  border-radius:7px;
+}
+:root[data-style="material-design"] .wf-viewer-actions .wf-icon{
+  width:13px;
+  height:13px;
 }
 @media (max-width:560px){
   :root[data-style="material-design"] .wf-viewer-head{

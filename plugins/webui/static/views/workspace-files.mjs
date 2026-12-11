@@ -87,7 +87,7 @@ export function createInspectorSpaceController({
   moreBtn = null,
   onChange = () => {},
 } = {}) {
-  let active = 'session';
+  let active = 'files';
   let rememberedMoreHidden = false;
 
   function apply({focus = false, notify = true} = {}) {
@@ -131,10 +131,10 @@ export function createInspectorSpaceController({
         select(active === 'session' ? 'files' : 'session', {focus: true});
       } else if (event.key === 'Home') {
         event.preventDefault();
-        select('session', {focus: true});
+        select('files', {focus: true});
       } else if (event.key === 'End') {
         event.preventDefault();
-        select('files', {focus: true});
+        select('session', {focus: true});
       }
     });
   }
@@ -153,7 +153,7 @@ export function createInspectorSpaceController({
       if (moreBtn && active === 'session') moreBtn.hidden = rememberedMoreHidden;
     },
     reset() {
-      select('session', {notify: false, force: true});
+      select('files', {notify: false, force: true});
     },
   };
 }
@@ -792,6 +792,36 @@ export function createWorkspaceFilesView(state, {
     }
   }
 
+  function viewerIcon(kind) {
+    const make = tag => typeof doc.createElementNS === 'function'
+      ? doc.createElementNS('http://www.w3.org/2000/svg', tag)
+      : doc.createElement(tag);
+    const svg = make('svg');
+    svg.setAttribute('class', 'wf-icon');
+    svg.setAttribute('viewBox', '0 0 16 16');
+    svg.setAttribute('aria-hidden', 'true');
+    const paths = kind === 'edit'
+      ? ['m3 13 1-3 7.6-7.6a1.4 1.4 0 0 1 2 2L6 12l-3 1Z', 'm10.6 3.4 2 2']
+      : kind === 'reload'
+        ? ['M13.2 8a5.2 5.2 0 1 1-1.7-3.9', 'M13.2 3v3.2H10']
+        : ['M3 4h10M3 8h7a2.5 2.5 0 0 1 0 5H8', 'm9.8 10.8-1.8 2.2 1.8 2.2'];
+    for (const d of paths) {
+      const path = make('path');
+      path.setAttribute('d', d);
+      svg.append(path);
+    }
+    return svg;
+  }
+
+  function viewerAction(kind, label, title) {
+    const button = el(doc, 'button', 'icon-button wf-viewer-icon');
+    button.type = 'button';
+    button.setAttribute('aria-label', label);
+    button.title = title;
+    button.append(viewerIcon(kind));
+    return button;
+  }
+
   function renderViewer() {
     if (!refs.viewer) return;
     const hasFile = !!currentFile;
@@ -849,8 +879,8 @@ export function createWorkspaceFilesView(state, {
     if (refs.viewerActions) {
       const btns = [];
       if (editing) {
-        const wrapBtn = el(doc, 'button', wordWrap ? 'is-active' : '', wordWrap ? '不换行' : '换行');
-        wrapBtn.type = 'button';
+        const wrapBtn = viewerAction('wrap', '自动换行', '自动换行（开启时隐藏行号）');
+        wrapBtn.classList.toggle('is-active', wordWrap);
         wrapBtn.onclick = () => {
           wordWrap = !wordWrap;
           renderViewer();
@@ -902,8 +932,8 @@ export function createWorkspaceFilesView(state, {
           btns.push(zoomBtn);
         }
         if (showingCode) {
-          const wrapBtn = el(doc, 'button', wordWrap ? 'is-active' : '', wordWrap ? '不换行' : '换行');
-          wrapBtn.type = 'button';
+          const wrapBtn = viewerAction('wrap', '自动换行', '自动换行（开启时隐藏行号）');
+          wrapBtn.classList.toggle('is-active', wordWrap);
           wrapBtn.onclick = () => {
             wordWrap = !wordWrap;
             renderViewer();
@@ -932,8 +962,7 @@ export function createWorkspaceFilesView(state, {
           btns.push(copyBtn);
         }
         if (currentFile.writable && currentFile.encoding === 'utf8' && state?.capabilities?.has?.('workspace.files.write') === true) {
-          const editBtn = el(doc, 'button', '', '编辑');
-          editBtn.type = 'button';
+          const editBtn = viewerAction('edit', '编辑', '编辑文件');
           editBtn.id = 'wf-edit-btn';
           editBtn.onclick = () => {
             draftText = String(currentFile.content ?? '');
@@ -944,8 +973,7 @@ export function createWorkspaceFilesView(state, {
           };
           btns.push(editBtn);
         }
-        const reloadBtn = el(doc, 'button', '', '重读');
-        reloadBtn.type = 'button';
+        const reloadBtn = viewerAction('reload', '重读', '重新读取磁盘文件');
         reloadBtn.onclick = () => void openEntry(currentFile.path, {force: true});
         btns.push(reloadBtn);
       }

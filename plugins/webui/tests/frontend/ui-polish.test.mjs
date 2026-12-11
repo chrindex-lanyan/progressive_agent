@@ -197,3 +197,55 @@ test('inspector uses an icon toggle and workspace files precede session tools', 
   assert.match(styles, /workbench-project-name::before\{[^}]*mask:url\("data:image\/svg\+xml/);
   assert.match(styles, /workbench-branch-actions:not\(:has\(> button:not\(\[hidden\]\)\)\)\{display:none\}/);
 });
+
+test('file toolbar icons share fixed SVG geometry instead of font glyphs', () => {
+  const toolbar = html.match(/<div class="wf-toolbar">[\s\S]*?<\/div>/)[0];
+  for (const id of ['wf-copy', 'wf-download', 'wf-refresh', 'wf-new-btn']) {
+    const button = toolbar.match(new RegExp('<button id="' + id + '"[\\s\\S]*?<\\/button>'))[0];
+    assert.match(button, /<svg class="wf-icon" viewBox="0 0 16 16" aria-hidden="true">/);
+    assert.doesNotMatch(button, /[⧉↓↻＋]/);
+  }
+  assert.match(styles, /\.wf-icon\{[\s\S]*?width:14px;[\s\S]*?height:14px;[\s\S]*?stroke-width:1\.6;/);
+});
+
+test('session ID is rendered as selectable text, not an input', () => {
+  assert.match(html, /<code id="manage-session-id" class="session-id-value" tabindex="0"/);
+  assert.doesNotMatch(html, /<input id="manage-session-id"/);
+  assert.ok(html.indexOf('id="manage-session-id"') < html.indexOf('id="copy-session-id-status"'));
+});
+
+test('history search has a compact icon action and export groups format with its action', () => {
+  assert.match(html, /id="history-search"[^>]*aria-label="搜索正文"[^>]*><svg class="wf-icon"/);
+  const exportPanel = html.match(/<details id="export-panel">[\s\S]*?<\/details>/)[0];
+  assert.ok(exportPanel.indexOf('id="export-format"') < exportPanel.indexOf('id="audit-export-btn"'));
+  assert.match(exportPanel, /会话导出格式/);
+  assert.match(exportPanel, /审计日志固定导出 JSON/);
+  assert.match(exportPanel, /导出审计日志/);
+  assert.match(exportPanel, /导出会话/);
+  assert.doesNotMatch(exportPanel, /<div class="actions">/);
+});
+
+test('session storage and lifecycle actions use labelled icon buttons', () => {
+  for (const [id, label] of [['session-disk-refresh','刷新统计'],['archive-btn','归档会话'],['restore-btn','恢复会话'],['delete-btn','移入回收站']]) {
+    const tag = html.match(new RegExp('<button id="' + id + '"[^>]*>'))[0];
+    assert.match(tag, new RegExp('aria-label="' + label + '"'));
+    assert.match(tag, /class="[^"]*icon-button[^"]*"/);
+    assert.match(html, new RegExp('<button id="' + id + '"[\\s\\S]*?<svg class="wf-icon"'));
+  }
+});
+
+test('every static icon button has a hover title', () => {
+  for (const match of html.matchAll(/<button\b[^>]*>/g)) {
+    const tag = match[0];
+    if (tag.includes('icon-button')) assert.match(tag, /title="[^"]+"/);
+  }
+});
+
+test('disabled lifecycle icon buttons have CSS tooltips', () => {
+  for (const [id, label] of [['archive-btn','归档会话'],['restore-btn','恢复会话'],['delete-btn','移入回收站']]) {
+    const tag = html.match(new RegExp('<button id="' + id + '"[^>]*>'))[0];
+    assert.match(tag, new RegExp('data-tooltip="' + label + '"'));
+    assert.match(tag, new RegExp('title="' + label + '"'));
+  }
+  assert.match(styles, /session-management-action\[data-tooltip\]:hover::after/);
+});

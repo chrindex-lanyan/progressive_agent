@@ -293,14 +293,14 @@ dialog::backdrop, .settings-dialog::backdrop,
 .msg-row.msg-system { border-color: var(--line-soft); border-inline-start-color: var(--blue); color: var(--text); }
 
 /* Ghost controls, navigation & segmented tabs */
-.topbar #sidebar-toggle, .app-menu-root .app-menu-btn,
+#sidebar-toggle, .app-menu-root .app-menu-btn,
 .session-item, .app-menu button, .settings-tab, .settings-collapse-all,
 .settings-provider-actions button, .workbench-project-row button,
 .workbench-branch-actions button, [data-workspace-sessions] li button {
   background: transparent;
   border-color: transparent;
 }
-.topbar #sidebar-toggle:hover:not(:disabled),
+#sidebar-toggle:hover:not(:disabled),
 .app-menu-root .app-menu-btn:hover:not(:disabled),
 .app-menu button:hover:not(:disabled),
 .settings-tab:hover:not(:disabled),

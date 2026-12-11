@@ -98,10 +98,12 @@ test('both sidebars expose keyboard-operable width separators', () => {
   assert.match(styles, /@media\(max-width:1150px\)\{[\s\S]*?#inspector-resizer\{display:none\}/);
 });
 
-test('topbar navigation is a compact peer of the settings menu button', () => {
-  assert.match(html, /id="sidebar-toggle"[^>]*title="收起工作区导航"[^>]*><span aria-hidden="true">☰<\/span><\/button>/);
-  assert.doesNotMatch(html.match(/id="sidebar-toggle"[^>]*>[\s\S]*?<\/button>/)?.[0] ?? '', />\s*导航\s*</);
-  assert.match(styles, /\.topbar #sidebar-toggle\{display:inline-flex;align-items:center;justify-content:center;gap:0;flex:none;width:34px;height:34px;min-height:34px;padding:0;font-size:19px/);
+test('sidebar and inspector toggles share the chat header and ghost style', () => {
+  const header = html.match(/<header class="chat-header">[\s\S]*?<\/header>/)?.[0] ?? '';
+  assert.match(header, /<button id="sidebar-toggle"[^>]*title="收起工作区导航"[^>]*><svg class="sidebar-toggle-icon"/);
+  assert.ok(header.indexOf('id="sidebar-toggle"') < header.indexOf('id="chat-title"'));
+  assert.ok(header.indexOf('id="inspector-toggle"') > header.indexOf('id="chat-title"'));
+  assert.match(styles, /#sidebar-toggle,#inspector-toggle\{[^}]*width:34px;height:34px;min-height:34px/);
   assert.match(styles, /\.app-menu-root \.app-menu-btn\{width:34px;height:34px;min-height:34px;padding:0;font-size:19px/);
 });
 
@@ -143,6 +145,7 @@ test('task plan dock aligns to chat measure and major panes use layered seam tok
   const styles = read('styles.css');
   const theme = read('theme.css');
   assert.match(styles, /:root\[data-style="material-design"\] \.task-plan-bar\{[^}]*width:min\(var\(--measure-chat\),calc\(100% - var\(--pad-x\) \* 2\)\)/);
+  assert.match(styles, /--measure-chat:56rem/);
   assert.match(styles, /:root\[data-style="material-design"\] #task-plan-rows\{[^}]*scrollbar-width:thin/);
   assert.match(styles, /:root\[data-style="material-design"\] \.topbar\{[^}]*background:var\(--topbar-bg\)[^}]*border-bottom:1px solid var\(--seam-line\)/);
   assert.match(styles, /:root\[data-style="material-design"\] #chat-section\.chat\{[^}]*box-shadow:var\(--chat-elevation\)/);
@@ -182,4 +185,15 @@ test('tool cards use a lighter teal rail distinct from reasoning accents', () =>
   }
   assert.match(styles, /\.msg-row\.msg-tool,\.msg-row\.tool-card\{[^}]*box-shadow:inset 3px 0 0 var\(--tool-accent\)/);
   assert.match(styles, /box-shadow:inset 3px 0 0 var\(--tool-accent\),var\(--shadow-sm\)/);
+});
+
+test('inspector uses an icon toggle and workspace files precede session tools', () => {
+  const toggle = html.match(/<button id="inspector-toggle"[\s\S]*?<\/button>/)?.[0] ?? '';
+  assert.match(toggle, /inspector-toggle-icon/);
+  assert.doesNotMatch(toggle, />会话工具/);
+  assert.ok(html.indexOf('id="inspector-space-files"') < html.indexOf('id="inspector-space-session"'));
+  assert.match(styles, /#inspector-toggle\{[^}]*width:34px;height:34px;min-height:34px;/);
+  assert.match(styles, /#inspector-toggle #attention-count\{[^}]*position:absolute/);
+  assert.match(styles, /workbench-project-name::before\{[^}]*mask:url\("data:image\/svg\+xml/);
+  assert.match(styles, /workbench-branch-actions:not\(:has\(> button:not\(\[hidden\]\)\)\)\{display:none\}/);
 });

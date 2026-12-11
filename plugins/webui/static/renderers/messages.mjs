@@ -9,6 +9,13 @@ function transcriptTime(doc,raw) {
   time.setAttribute('datetime',raw);time.setAttribute('title',raw);
   return time;
 }
+function answerTime(doc,raw) {
+  const label=formatLocalTime(raw);
+  if(label===null)return null;
+  const time=el(doc,'time','msg-answer-time',label.slice(11,16));
+  time.setAttribute('datetime',raw);time.setAttribute('title',label);
+  return time;
+}
 function transcriptStamp(doc,item,kind) {
   const seq=item?.seq;
   const hasSeq=typeof seq==='string'?/^[1-9]\d*$/.test(seq):Number.isSafeInteger(seq)&&seq>0;
@@ -90,15 +97,13 @@ function messageCopyButton(doc,text,{role,clippedBody}={}) {
   btn.dataset.copyState='idle';
   btn.setAttribute('aria-label',idleTitle);
   btn.setAttribute('title',idleTitle);
-  const label=el(doc,'span','msg-copy-label','复制');
-  btn.append(copyIcon(doc,false),label);
+  btn.append(copyIcon(doc,false));
   let resetTimer=null,attempt=0;
-  const setState=(state,textLabel,ariaLabel,copied)=>{
+  const setState=(state,ariaLabel,copied)=>{
     btn.dataset.copyState=state;
-    label.textContent=textLabel;
     btn.setAttribute('aria-label',ariaLabel);
     btn.setAttribute('title',ariaLabel);
-    btn.replaceChildren(copyIcon(doc,copied),label);
+    btn.replaceChildren(copyIcon(doc,copied));
   };
   btn.onclick=async event=>{
     event?.stopPropagation?.();
@@ -106,11 +111,11 @@ function messageCopyButton(doc,text,{role,clippedBody}={}) {
     const ok=await copyPlainText(doc,text);
     if(id!==attempt||btn.isConnected===false)return;
     if(resetTimer)clearTimeout(resetTimer);
-    setState(ok?'copied':'failed',ok?'已复制':'复制失败',ok?'已复制到剪贴板':'复制失败',ok);
+    setState(ok?'copied':'failed',ok?'已复制到剪贴板':'复制失败',ok);
     resetTimer=setTimeout(()=>{
       resetTimer=null;
       if(id!==attempt||btn.isConnected===false)return;
-      setState('idle','复制',idleTitle,false);
+      setState('idle',idleTitle,false);
     },ok?1600:2000);
     resetTimer?.unref?.();
   };
@@ -191,6 +196,8 @@ export function messageNode(doc,item,options) {
   if(role==='assistant'&&copyableText){
     const actions=el(doc,'div','msg-actions');
     actions.append(messageCopyButton(doc,copyableText,{role,clippedBody:bodyClipped}));
+    const time=answerTime(doc,item.created_at);
+    if(time)actions.append(time);
     article.append(actions);
   }
   if(role==='user'&&options?.imageNodes)article.append(...options.imageNodes(doc,item.images));

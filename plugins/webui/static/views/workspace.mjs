@@ -994,28 +994,22 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
           for(const fold of node.querySelectorAll?.('details[data-fold-key]')??[])if(fold.dataset.lazyPreview!=='true'&&open.has(fold.dataset.foldKey))fold.open=true;
         }
         if(activeKey===oldKey)replacementFocus=node.contains(active)?active:node.querySelectorAll?.(focusSelector)?.[activeIndex];
-        next.set(key,{node,token,resultId,turnMeta:{userTurn:!!(row.item?.type==='user.message'&&(!row.item.injection?.origin||row.item.injection.origin==='user')),runId:typeof item?.run_id==='string'&&item.run_id?item.run_id:null,createdAt:item?.created_at??null}});
+        next.set(key,{node,token,resultId,turnMeta:{userTurn:!!(row.item?.type==='user.message'&&(!row.item.injection?.origin||row.item.injection.origin==='user')),createdAt:item?.created_at??null,turnIndex:Number.isSafeInteger(item?.turn_index)&&item.turn_index>0?item.turn_index:null}});
       }
       const ordered=[...next].reverse();
-      const isUserTurn=item=>item?.type==='user.message'&&(!item.injection?.origin||item.injection.origin==='user');
       const shortClock=raw=>{
         const label=formatLocalTime(raw);
         const m=label&&label.match(/\b(\d{2}:\d{2})(?::\d{2})?\b/);
         return m?m[1]:'';
       };
-      const exactNumbering=!older&&state.timeline.liveBefore===null&&earlierRowEnd===0;
-      let turnIndex=0,lastRunId=null;
       const nextDividers=new Map(),painted=[];
       for(let idx=0;idx<ordered.length;idx++){
         const [rowKey,entry]=ordered[idx];
         const meta=entry.turnMeta;
         const userStart=!!meta?.userTurn;
-        const runId=meta?.runId??null;
-        if(userStart)turnIndex++;
-        const showUserDivider=userStart&&idx>0;
-        const showRunDivider=!userStart&&idx>0&&runId&&lastRunId&&runId!==lastRunId;
-        if(showUserDivider||showRunDivider){
-          const labelBase=showUserDivider?(exactNumbering?`第 ${turnIndex} 轮`:'新一轮对话'):'续跑轮次';
+        const backendTurn=Number.isSafeInteger(meta?.turnIndex)&&meta.turnIndex>0?meta.turnIndex:null;
+        if(userStart){
+          const labelBase=backendTurn?`第 ${backendTurn} 轮开始`:'新一轮对话';
           const clock=shortClock(meta?.createdAt);
           const label=clock?`${labelBase} · ${clock}`:labelBase;
           const divKey='div:'+rowKey;
@@ -1031,7 +1025,6 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
           nextDividers.set(divKey,div);
           painted.push(div);
         }
-        if(runId)lastRunId=runId;
         painted.push(entry.node);
       }
       dividersByKey=nextDividers;

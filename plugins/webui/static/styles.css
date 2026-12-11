@@ -544,15 +544,12 @@ details[open]>summary{margin-bottom:8px}
 .inspector .actions{gap:7px}
 .inspector #model-state,.inspector #model-context-note{font-size:var(--text-xs)}
 .actions{display:flex;gap:7px;flex-wrap:wrap;margin-top:10px}
-#history-form{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:8px}
-#history-form>label[for="history-query"],
-#history-form>#history-query,
-#history-form>label[for="history-lifecycle"],
-#history-form>#history-lifecycle{grid-column:1/-1}
+#history-form{display:flex;flex-direction:column;gap:10px}
 #history-form>label{margin:0}
-#history-form>label.check{grid-column:1;display:inline-flex;align-items:center;gap:6px;min-height:36px;font-size:12px;color:var(--muted-strong)}
-#history-form>label.check input{margin:0}
-#history-form>#history-search{grid-column:2;justify-self:end;margin:0}
+#history-form>input{width:100%}
+#history-form>.history-actions{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:2px}
+#history-form>.history-actions .check{display:inline-flex;align-items:center;gap:6px;margin:0;min-height:36px;font-size:12px;color:var(--muted-strong)}
+#history-form>.history-actions .check input{margin:0}
 :root[data-style="material-design"] button.history-search-button{width:36px;min-width:36px;height:36px;min-height:36px;padding:0;border-radius:7px}
 .history-search-button .wf-icon{width:15px;height:15px}
 #export-panel .export-format-row{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:8px;margin-top:10px}

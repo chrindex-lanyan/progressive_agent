@@ -244,8 +244,18 @@ test('workspace files lists, filters, edits with SHA-256 CAS, handles conflict, 
   // Open file and enter edit mode.
   await view.openEntry('src/main.rs');
   assert.equal(hostCalls.length, 0, 'opening code files must never probe python venv');
+  const viewerActions = doc.getElementById('wf-viewer-actions').children;
+  const lineNumbers = viewerActions.find(node => node.getAttribute?.('aria-label') === '切换行号');
+  assert.ok(lineNumbers);
+  assert.equal(lineNumbers.title, '切换行号（自动换行）');
+  assert.match(lineNumbers.className, /(^|\s)icon-button(\s|$)/);
+  assert.equal(lineNumbers.children[0].tagName, 'SVG');
   const editBtn = doc.getElementById('wf-edit-btn');
   assert.ok(editBtn);
+  assert.equal(editBtn.title, '编辑文件');
+  assert.match(editBtn.className, /(^|\s)icon-button(\s|$)/);
+  const reload = viewerActions.find(node => node.getAttribute?.('aria-label') === '重读');
+  assert.equal(reload.title, '重新读取磁盘文件');
   editBtn.onclick();
 
   // Modify draft -> dirty guard blocks switching files when confirmDiscard returns false.

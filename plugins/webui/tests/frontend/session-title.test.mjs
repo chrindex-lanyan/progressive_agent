@@ -17,6 +17,10 @@ function fixture(call){
   }}});
   const all=descendants(form), input=all.find(n=>n.id==='manage-session-title');
   const save=all.find(n=>n.type==='submit'),reload=all.find(n=>n.type==='button');
+  assert.equal(save.getAttribute('aria-label'),'保存标题');
+  assert.equal(reload.getAttribute('aria-label'),'重读标题');
+  assert.ok(descendants(save).some(n=>n.tagName==='SVG'));
+  assert.ok(descendants(reload).some(n=>n.tagName==='SVG'));
   const status=all.find(n=>n.id==='manage-title-status'),note=all.find(n=>n.id==='manage-title-note');
   const type=text=>{input.value=text;input.dispatch('input');};
   const submit=()=>form.dispatch('submit',{preventDefault(){}});

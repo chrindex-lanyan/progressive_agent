@@ -565,8 +565,9 @@ $('session-team-panel').addEventListener('toggle',syncTeam);
 $('settings-dialog').addEventListener('close',syncTeam);
 $('settings-dialog').addEventListener('toggle',syncTeam);
 function syncSessionManagement(){
-  const input=$('manage-session-id'),id=state.authenticated?(state.session?.id??''):'';
-  if(input.value!==id){input.value=id;status('copy-session-id-status','');}
+  const node=$('manage-session-id'),id=state.authenticated?(state.session?.id??''):'';
+  const shown=id||'—';
+  if(node.textContent!==shown){node.textContent=shown;status('copy-session-id-status','');}
   $('copy-session-id').disabled=!id;
   const hidden=!id||!state.capabilities.has('session.disk_usage');
   if(diskUsageEpoch!==state.epoch||diskUsagePanel.hidden!==hidden){
@@ -613,14 +614,21 @@ async function readSessionDiskUsage(){
 diskUsagePanel.ontoggle=readSessionDiskUsage;
 diskUsageRefresh.onclick=readSessionDiskUsage;
 $('copy-session-id').onclick=async()=>{
-  const input=$('manage-session-id'),id=input.value,ctx=context(state);
+  const node=$('manage-session-id'),id=node.textContent==='—'?'':node.textContent,ctx=context(state);
   if(!id||!current(state,ctx)||ctx.session_id!==id)return;
   try{
     await navigator.clipboard.writeText(id);
     if(current(state,ctx))status('copy-session-id-status','已复制会话 ID。','is-ok');
   }catch{
     if(!current(state,ctx))return;
-    input.focus();input.select();
+    try{
+      node.focus?.();
+      const range=document.createRange();
+      range.selectNodeContents(node);
+      const selection=window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }catch{/* text remains manually selectable */}
     status('copy-session-id-status','已选中会话 ID，请按 Ctrl+C（Mac：⌘C）复制。');
   }
 };

@@ -615,12 +615,29 @@ const TITLE_SET='session.title.set';
 const TITLE_INACCESSIBLE=/[\p{Cc}\u2028-\u202e\u2066-\u2069]/u;
 
 export function createTitleControls(state,{rpc,refresh,render,onError,document}) {
+  const icon=kind=>{
+    const make=tag=>typeof document.createElementNS==='function'
+      ? document.createElementNS('http://www.w3.org/2000/svg',tag)
+      : document.createElement(tag);
+    const svg=make('svg');svg.setAttribute('class','wf-icon');svg.setAttribute('viewBox','0 0 16 16');svg.setAttribute('aria-hidden','true');
+    const paths=kind==='reload'
+      ?['M13.2 8a5.2 5.2 0 1 1-1.7-3.9','M13.2 3v3.2H10']
+      :['m3 13 1-3 7.6-7.6a1.4 1.4 0 0 1 2 2L6 12l-3 1Z','m10.6 3.4 2 2'];
+    for(const d of paths){const path=make('path');path.setAttribute('d',d);svg.append(path);}
+    return svg;
+  };
+  const action=(kind,label)=>{
+    const button=el(document,'button','icon-button title-editor-action');
+    button.type=kind==='reload'?'button':'submit';
+    button.setAttribute('aria-label',label);button.title=label;button.append(icon(kind));
+    return button;
+  };
   const form=el(document,'form','title-editor'), row=el(document,'div','actions');
   const label=el(document,'label','','会话标题'),input=el(document,'input');
   input.id='manage-session-title';input.autocomplete='off';input.maxLength=1024;
   label.htmlFor=input.id;
-  const save=el(document,'button','','保存标题');save.type='submit';
-  const reload=el(document,'button','','重读标题');reload.type='button';
+  const save=action('edit','保存标题');
+  const reload=action('reload','重读标题');
   const note=el(document,'p','hint'),status=el(document,'p','status');
   note.id='manage-title-note';status.id='manage-title-status';status.setAttribute('role','status');
   input.setAttribute('aria-describedby',note.id+' '+status.id);
@@ -750,7 +767,10 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     if(text&&text.textContent!==value)text.textContent=clipped(value);
   }
   const titles=titleRpc&&createTitleControls(state,{document,rpc:titleRpc,refresh:refreshTitle,render,onError:onTitleError});
-  if(titles){const panel=$('management-panel');panel.insertBefore(titles.form,panel.children[1]);}
+  if(titles){
+    const panel=$('management-panel'),copyStatus=panel.querySelector('#copy-session-id-status');
+    if(copyStatus)copyStatus.after(titles.form);else panel.append(titles.form);
+  }
   const bottom=()=>Math.max(0,(scroller.scrollHeight??0)-(scroller.clientHeight??0));
   const atBottom=()=>bottom()-scroller.scrollTop<=1; // scrollTop can be fractional
   let following=true,reader,lastTop,lastBottom,liveThinkingTop,restoringFocus=false;

@@ -207,3 +207,9 @@ test('file toolbar icons share fixed SVG geometry instead of font glyphs', () =>
   }
   assert.match(styles, /\.wf-icon\{[\s\S]*?width:14px;[\s\S]*?height:14px;[\s\S]*?stroke-width:1\.6;/);
 });
+
+test('session ID is rendered as selectable text, not an input', () => {
+  assert.match(html, /<code id="manage-session-id" class="session-id-value" tabindex="0"/);
+  assert.doesNotMatch(html, /<input id="manage-session-id"/);
+  assert.ok(html.indexOf('id="manage-session-id"') < html.indexOf('id="copy-session-id-status"'));
+});

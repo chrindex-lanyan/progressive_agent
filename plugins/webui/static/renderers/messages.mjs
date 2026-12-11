@@ -9,6 +9,13 @@ function transcriptTime(doc,raw) {
   time.setAttribute('datetime',raw);time.setAttribute('title',raw);
   return time;
 }
+function answerTime(doc,raw) {
+  const label=formatLocalTime(raw);
+  if(label===null)return null;
+  const time=el(doc,'time','msg-answer-time',label.slice(11,16));
+  time.setAttribute('datetime',raw);time.setAttribute('title',label);
+  return time;
+}
 function transcriptStamp(doc,item,kind) {
   const seq=item?.seq;
   const hasSeq=typeof seq==='string'?/^[1-9]\d*$/.test(seq):Number.isSafeInteger(seq)&&seq>0;
@@ -90,15 +97,13 @@ function messageCopyButton(doc,text,{role,clippedBody}={}) {
   btn.dataset.copyState='idle';
   btn.setAttribute('aria-label',idleTitle);
   btn.setAttribute('title',idleTitle);
-  const label=el(doc,'span','msg-copy-label','复制');
-  btn.append(copyIcon(doc,false),label);
+  btn.append(copyIcon(doc,false));
   let resetTimer=null,attempt=0;
-  const setState=(state,textLabel,ariaLabel,copied)=>{
+  const setState=(state,ariaLabel,copied)=>{
     btn.dataset.copyState=state;
-    label.textContent=textLabel;
     btn.setAttribute('aria-label',ariaLabel);
     btn.setAttribute('title',ariaLabel);
-    btn.replaceChildren(copyIcon(doc,copied),label);
+    btn.replaceChildren(copyIcon(doc,copied));
   };
   btn.onclick=async event=>{
     event?.stopPropagation?.();
@@ -106,11 +111,11 @@ function messageCopyButton(doc,text,{role,clippedBody}={}) {
     const ok=await copyPlainText(doc,text);
     if(id!==attempt||btn.isConnected===false)return;
     if(resetTimer)clearTimeout(resetTimer);
-    setState(ok?'copied':'failed',ok?'已复制':'复制失败',ok?'已复制到剪贴板':'复制失败',ok);
+    setState(ok?'copied':'failed',ok?'已复制到剪贴板':'复制失败',ok);
     resetTimer=setTimeout(()=>{
       resetTimer=null;
       if(id!==attempt||btn.isConnected===false)return;
-      setState('idle','复制',idleTitle,false);
+      setState('idle',idleTitle,false);
     },ok?1600:2000);
     resetTimer?.unref?.();
   };
@@ -191,6 +196,8 @@ export function messageNode(doc,item,options) {
   if(role==='assistant'&&copyableText){
     const actions=el(doc,'div','msg-actions');
     actions.append(messageCopyButton(doc,copyableText,{role,clippedBody:bodyClipped}));
+    const time=answerTime(doc,item.created_at);
+    if(time)actions.append(time);
     article.append(actions);
   }
   if(role==='user'&&options?.imageNodes)article.append(...options.imageNodes(doc,item.images));
@@ -267,9 +274,19 @@ export function toolTitle(call,args=callArguments(call)) {
   // stays in the title attribute for hover/accessibility.
   const filePath=['file_read','file_write','file_edit'].includes(key)?titlePart(args?.path,512):'';
   if(filePath)return (description?description+' · ':'')+label+'：'+filePath;
-  if(description)return description;
-  // V2 fallbacks never surface raw queries, argv or environment values.
-  // Historical cards without the frozen presentation marker keep their labels.
+  if(description)return opaque?label+'：'+description:description;
+  // V2 can hide raw queries and command arguments, but safe workspace targets
+  // (directories, skill ids and document paths) still make the card identifiable.
+  const targetFields={
+    file_list:'path',root_file_list:'path',ssh_list:'path',
+    root_file_read:'path',root_file_write:'path',root_file_edit:'path',
+    ssh_read:'path',ssh_write:'path',
+    document_inspect:'path',document_write:'path',root_document_inspect:'path',
+    image_read:'path',root_image_read:'path',skill_read:'id',
+  };
+  const targetField=targetFields[key];
+  const target=targetField?titlePart(args?.[targetField],512):'';
+  if(target)return label+'：'+target;
   if(optional)return label;
   const query=titlePart(args?.query);
   if(key==='file_search'&&query)return '查找文件中的「'+query+'」匹配项';
@@ -459,6 +476,20 @@ export function toolCard(doc,{call,source,result,index},options,previous) {
     details=toolDisclosure(doc,{call,args,resultValue,hasResult:!!result,unknown,stamps,expand,key,open:oldDetails?.open,callParams,resultParams,callKey,resultKey});
   }
   patchChildren(controls,[details]);
+  header.setAttribute?.('role','button');
+  header.setAttribute?.('tabindex','0');
+  header.setAttribute?.('title','展开或收起工具调用详情');
+  header.setAttribute?.('aria-expanded',String(details.open));
+  header.onclick=event=>{
+    if(event?.target?.closest?.('button,a,input,select,textarea,summary'))return;
+    details.open=!details.open;
+  };
+  header.onkeydown=event=>{
+    if(event.key!=='Enter'&&event.key!==' ')return;
+    event.preventDefault?.();
+    details.open=!details.open;
+  };
+  details.ontoggle=()=>header.setAttribute?.('aria-expanded',String(details.open));
   const body=[header,controls];
   if(result?.type==='tool.result') {
     const fileReadPath=call?.function?.name==='file.read'||call?.function?.name==='file_read'?args?.path:undefined;

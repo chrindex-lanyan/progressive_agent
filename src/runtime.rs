@@ -1902,6 +1902,20 @@ impl RuntimeService {
                 |id| journal.iter().find(|event| event.event_id == id),
             );
             let artifact_origins = crate::storage::transcript_artifact_origins(journal, &events);
+            // Global user-turn ordinals are stable across transcript pages. Count
+            // only effective direct user messages so injections and legacy
+            // operator/team inputs do not consume a round number.
+            let mut turn_indexes: HashMap<Uuid, u64> = HashMap::new();
+            let mut turn_count = 0u64;
+            for event in journal.iter() {
+                if event.kind == "user.message"
+                    && is_effective_history(event, &bound)
+                    && event.payload.get("origin").and_then(Value::as_str).is_none_or(|origin| origin == "user")
+                {
+                    turn_count += 1;
+                    turn_indexes.insert(event.event_id, turn_count);
+                }
+            }
             let (mut scanned, backwards) = match cursor {
                 TranscriptCursor::After(after) => (after.min(size), false),
                 TranscriptCursor::Earlier(before) => (before.unwrap_or(size + 1).min(size + 1).max(1), true),
@@ -1925,6 +1939,9 @@ impl RuntimeService {
                         tool_description::restrict_display(&mut message, version);
                     }
                     let mut item = json!({"event_id":event.event_id,"seq":event.seq,"type":event.kind,"created_at":event.created_at,"message":message,"truncated":truncated,"message_asset":event.payload.get("message_asset")});
+                    if let Some(turn) = turn_indexes.get(&event.event_id) {
+                        item["turn_index"] = json!(turn);
+                    }
                     if event.kind == "user.message" {
                         for (source, target) in [("input_id", "input_id"), ("operation_id", "input_operation_id")] {
                             if let Some(id) = event.payload[source].as_str().and_then(|id| Uuid::parse_str(id).ok()) {
@@ -2064,10 +2081,14 @@ fn bounded_transcript_row(item: &Value, budget: usize, operator: bool) -> Result
         "input_operation_id",
         "request_duration_ms",
         "duration_ms",
+        "turn_index",
     ] {
         if let Some(value) = item.get(key) {
             row[key] = value.clone();
         }
+    }
+    if let Some(injection) = item.get("injection") {
+        row["injection"] = injection.clone();
     }
     let source = &item["message"];
     if let Some(id) = source["tool_call_id"].as_str() {

@@ -121,7 +121,7 @@ test('calls have useful titles and are paired with only their own result in one 
     message('r3','tool',{tool_call_id:'missing',content:'orphan'}),
   ]);
   assert.equal(messageNode(doc,rows[0].item),null);
-  const titles=['查找文件中的「AAAA」匹配项','运行定向测试','工具调用'];
+  const titles=['查找文件中的「AAAA」匹配项','运行命令：运行定向测试','工具调用'];
   const cards=rows.slice(1).map(row=>toolCard(doc,row));
   assert.deepEqual(cards.map(card=>descendants(card).find(node=>node.tagName==='H3').textContent),titles);
   const sections=descendants(cards[0]).filter(node=>node.tagName==='DETAILS');
@@ -153,6 +153,9 @@ test('any tool uses the projected model purpose even when arguments are clipped'
 test('V2 deterministic titles show file paths but hide sensitive queries and labels',()=>{
   for(const [name,args,title] of [
     ['file_read',{path:'private/customer-secret.txt'},'读取文件：private/customer-secret.txt'],
+    ['file_list',{path:'docs/功能迭代'},'列出目录：docs/功能迭代'],
+    ['skill_read',{id:'design-rules'},'读取技能：design-rules'],
+    ['document_inspect',{path:'docs/方案.docx'},'检查文档：docs/方案.docx'],
     ['file_search',{query:'secret-token'},'查找文件中的匹配项'],
     ['file_glob',{pattern:'**/private-*'},'按模式查找文件'],
     ['command_execute',{description:'raw-secret',scripts:[{args:['secret-command'],env:{TOKEN:'secret-env'}}]},'运行命令'],
@@ -169,7 +172,7 @@ test('V2 deterministic titles show file paths but hide sensitive queries and lab
     assert.deepEqual(item,before,'title rendering never rewrites persisted arguments');
   }
   assert.equal(toolTitle(call('old','file_read',{path:'legacy.txt'})),'读取文件：legacy.txt');
-  assert.equal(toolTitle(call('old','command_execute',{description:'旧用途'})),'旧用途');
+  assert.equal(toolTitle(call('old','command_execute',{description:'旧用途'})),'运行命令：旧用途');
 });
 
 test('inline file references become accessible workspace-open actions',()=>{
@@ -190,7 +193,7 @@ test('V2 command and job titles retain approved short Chinese and English text w
     item.function.arguments='{"scripts":['+'x'.repeat(2048);
     item.display_title_policy='optional_v2';
     item.display_description=label;
-    assert.equal(toolTitle(item),label);
+    assert.equal(toolTitle(item),name==='command.execute'?'运行命令：'+label:'启动后台作业：'+label);
   }
 });
 
@@ -225,15 +228,21 @@ test('collapsed tool and reasoning headers show titles and durations while defer
   const src={...message('m1','assistant',{tool_calls:[inv]}),seq:'10',created_at:'2026-11-24T10:00:00Z'};
   const pending=toolCard(doc,transcriptRows([src])[1]);
   const header=pending.children[0];
-  assert.equal(header.children[0].textContent,'运行定向测试');
+  assert.equal(header.children[0].textContent,'运行命令：运行定向测试');
   assert.equal(header.children[1].textContent,'等待结果');
   assert.doesNotMatch(header.textContent,/序号 10/);
   const details=descendants(pending).find(node=>node.tagName==='DETAILS');
   assert.match(details.children[1].children[0].textContent,/调用记录 · 序号 10/);
+  assert.equal(header.getAttribute('role'),'button');
+  assert.equal(details.open,false);
+  header.onclick({target:{closest:()=>null}});
+  assert.equal(details.open,true);
+  header.onclick({target:{closest:()=>null}});
+  assert.equal(details.open,false);
 
   const res={...message('r1','tool',{tool_call_id:'c1',content:'ok'}),seq:'11',created_at:'2026-11-24T10:00:05Z',duration_ms:1240};
   const done=toolCard(doc,transcriptRows([src,res])[1],undefined,pending);
-  assert.equal(done.children[0].children[0].textContent,'运行定向测试');
+  assert.equal(done.children[0].children[0].textContent,'运行命令：运行定向测试');
   assert.equal(done.children[0].children[1].textContent,'1.2 s');
   assert.doesNotMatch(done.children[0].textContent,/序号/);
   assert.match(details.children[1].children[0].textContent,/结果记录 · 序号 11/);
@@ -305,7 +314,7 @@ test('human-readable tool view renders by default for commands and edits and tog
     message: {role: 'tool', tool_call_id: 'c1', content: JSON.stringify({ok: true, result: {exit_code: 0, stdout: 'line1\nline2', stderr: ''}})}};
   const card = toolCard(doc, {call: cmdCall, source: {event_id: 's1', seq: '11', type: 'model.response'}, result: cmdResult, index: 0});
   // Collapsed title still obeys optional_v2 without leaking argv or cwd.
-  assert.equal(card.children[0].children[0].textContent, '运行测试');
+  assert.equal(card.children[0].children[0].textContent, '运行命令：运行测试');
   const content = card.children[1].children[0].children[1];
   assert.equal(content.dataset.viewMode, 'pretty');
   const pretty = content.children.find(n => n.className === 'tool-card-pretty');

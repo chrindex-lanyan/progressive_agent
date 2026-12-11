@@ -79,16 +79,28 @@
 
   document.addEventListener('DOMContentLoaded', () => {
     const select = document.getElementById('theme-preference');
-    if (!select) return;
-    select.value = root.dataset.theme;
-    select.addEventListener('change', () => {
-      apply(select.value, true);
+    const toggle = document.getElementById('theme-toggle');
+    const syncControls = () => {
+      const dark = root.dataset.theme === 'dark';
+      if (select) select.value = root.dataset.theme;
+      if (!toggle) return;
+      toggle.textContent = dark ? '☀' : '☾';
+      toggle.setAttribute('aria-pressed', String(dark));
+      toggle.setAttribute('aria-label', dark ? '切换到浅色主题' : '切换到深色主题');
+      toggle.title = dark ? '切换到浅色主题' : '切换到深色主题';
+    };
+    const setTheme = (value) => {
+      apply(value, true);
       try { window.localStorage.setItem(key, root.dataset.theme); } catch { /* Keep the in-page choice. */ }
-    });
+      syncControls();
+    };
+    if (select) select.addEventListener('change', () => setTheme(select.value));
+    if (toggle) toggle.addEventListener('click', () => setTheme(root.dataset.theme === 'dark' ? 'light' : 'dark'));
     window.addEventListener('storage', (event) => {
       if (event.key !== key && event.key !== null) return;
       apply(event.newValue, true);
-      select.value = root.dataset.theme;
+      syncControls();
     });
+    syncControls();
   });
 })();

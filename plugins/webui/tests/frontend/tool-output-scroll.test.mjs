@@ -290,16 +290,33 @@ test('local preview shares live follow and does not pull away from pending quest
 test('inserts turn dividers between user turns and reuses cached divider nodes', t => {
   const f = fixture(t);
   f.state.messages.clear();
-  f.state.messages.set('u1', {seq: '1', event_id: 'u1', type: 'user.message', message: {role: 'user', content: 'first'}});
+  f.state.messages.set('u1', {seq: '1', event_id: 'u1', type: 'user.message', turn_index: 1, message: {role: 'user', content: 'first'}});
   f.state.messages.set('a1', {seq: '2', event_id: 'a1', type: 'model.response', message: {role: 'assistant', content: 'reply 1'}});
-  f.state.messages.set('u2', {seq: '3', event_id: 'u2', type: 'user.message', message: {role: 'user', content: 'second'}});
+  f.state.messages.set('u2', {seq: '3', event_id: 'u2', type: 'user.message', turn_index: 2, message: {role: 'user', content: 'second'}});
   f.state.messages.set('a2', {seq: '4', event_id: 'a2', type: 'model.response', message: {role: 'assistant', content: 'reply 2'}});
   f.render();
   const divs = f.transcript.children.filter(n => n.className === 'turn-divider');
-  assert.equal(divs.length, 1);
+  assert.equal(divs.length, 2);
   assert.equal(divs[0].getAttribute('role'), 'separator');
-  assert.match(divs[0].textContent, /第 2 轮/);
+  assert.match(divs[0].textContent, /第 1 轮开始/);
+  assert.match(divs[1].textContent, /第 2 轮开始/);
   f.state.messages.set('a3', {seq: '5', event_id: 'a3', type: 'model.response', message: {role: 'assistant', content: 'more'}});
   f.render();
   assert.equal(f.transcript.children.find(n => n.className === 'turn-divider'), divs[0], 'divider node reused');
+});
+
+test('history page dividers use backend global turn indexes', t => {
+  const f = fixture(t);
+  f.state.messages.clear();
+  const user = (seq, turn) => ({seq:String(seq),event_id:'u'+seq,type:'user.message',turn_index:turn,message:{role:'user',content:'turn '+turn}});
+  const reply = seq => ({seq:String(seq),event_id:'a'+seq,type:'model.response',message:{role:'assistant',content:'reply '+seq}});
+  f.state.timeline.older = {messages:new Map([
+    ['u1',user(1,7)],['a1',reply(2)],['u2',user(3,8)],['a2',reply(4)],['u3',user(5,9)],['a3',reply(6)],
+  ]),before:null};
+  f.render();
+  const divs = f.transcript.children.filter(n => n.className === 'turn-divider');
+  assert.equal(divs.length, 3);
+  assert.match(divs[0].textContent, /第 7 轮开始/);
+  assert.match(divs[1].textContent, /第 8 轮开始/);
+  assert.match(divs[2].textContent, /第 9 轮开始/);
 });

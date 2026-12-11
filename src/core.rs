@@ -2527,6 +2527,7 @@ impl Core {
             "workspace.files.list"
             | "workspace.files.read"
             | "workspace.files.write"
+            | "workspace.files.mkdir"
             | "workspace.files.open_external" => {
                 if !operator {
                     return Err(RpcError::new(
@@ -2550,6 +2551,7 @@ impl Core {
                     // (macros/scripts), so it takes the same workspace-write lease as
                     // an actual file mutation rather than a read-only observation.
                     let is_write = method == "workspace.files.write"
+                        || method == "workspace.files.mkdir"
                         || method == "workspace.files.open_external";
                     let lease = if is_write {
                         gate.execute()?
@@ -2576,6 +2578,9 @@ impl Core {
                             }
                             "workspace.files.open_external" => {
                                 crate::workspace_files::open_external(root, params, check)
+                            }
+                            "workspace.files.mkdir" => {
+                                crate::workspace_files::mkdir(root, params, check)
                             }
                             _ => crate::workspace_files::write(root, params, check),
                         }

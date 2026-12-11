@@ -1419,6 +1419,11 @@ async fn transcript_original_display_and_origin_are_bounded_immutable_observatio
     assert!(items[3].get("injection").is_none());
     assert!(items[3].get("display_content").is_none());
     assert_eq!(items[3]["message"], legacy);
+    // Direct user messages receive a global ordinal; operator injections do not.
+    assert_eq!(items[0]["turn_index"], 1);
+    assert!(items[1].get("turn_index").is_none());
+    assert!(items[2].get("turn_index").is_none());
+    assert_eq!(items[3]["turn_index"], 2);
     let tail = f
         .runtime
         .transcript_older(f.session, None, 2, false)
@@ -7707,4 +7712,22 @@ async fn manual_compact_without_l2_request_recovers_on_concurrent_skill_switch()
         "Ok(None) retry must not restore manual_compact or duplicate manual_compact_failed"
     );
     assert!(f.mock.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn bounded_transcript_row_preserves_global_turn_index() {
+    let row = json!({
+        "event_id": Uuid::new_v4(),
+        "seq": "1",
+        "type": "user.message",
+        "created_at": "2026-12-11T01:36:00+00:00",
+        "turn_index": 7,
+        "injection": {"origin": "operator_verification"},
+        "message": {"role": "user", "content": "x".repeat(1024)},
+        "display_content": "x".repeat(1024),
+    });
+    let bounded = super::bounded_transcript_row(&row, 4096, false).unwrap();
+    assert_eq!(bounded["turn_index"], 7);
+    assert_eq!(bounded["injection"]["origin"], "operator_verification");
+    assert_eq!(bounded["row_truncated"], true);
 }

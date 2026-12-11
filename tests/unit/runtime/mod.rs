@@ -7722,10 +7722,12 @@ fn bounded_transcript_row_preserves_global_turn_index() {
         "type": "user.message",
         "created_at": "2026-12-11T01:36:00+00:00",
         "turn_index": 7,
+        "injection": {"origin": "operator_verification"},
         "message": {"role": "user", "content": "x".repeat(1024)},
         "display_content": "x".repeat(1024),
     });
     let bounded = super::bounded_transcript_row(&row, 4096, false).unwrap();
     assert_eq!(bounded["turn_index"], 7);
+    assert_eq!(bounded["injection"]["origin"], "operator_verification");
     assert_eq!(bounded["row_truncated"], true);
 }

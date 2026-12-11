@@ -2087,6 +2087,9 @@ fn bounded_transcript_row(item: &Value, budget: usize, operator: bool) -> Result
             row[key] = value.clone();
         }
     }
+    if let Some(injection) = item.get("injection") {
+        row["injection"] = injection.clone();
+    }
     let source = &item["message"];
     if let Some(id) = source["tool_call_id"].as_str() {
         if id.len() <= 4096 {

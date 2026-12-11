@@ -240,3 +240,12 @@ test('every static icon button has a hover title', () => {
     if (tag.includes('icon-button')) assert.match(tag, /title="[^"]+"/);
   }
 });
+
+test('disabled lifecycle icon buttons have CSS tooltips', () => {
+  for (const [id, label] of [['archive-btn','归档会话'],['restore-btn','恢复会话'],['delete-btn','移入回收站']]) {
+    const tag = html.match(new RegExp('<button id="' + id + '"[^>]*>'))[0];
+    assert.match(tag, new RegExp('data-tooltip="' + label + '"'));
+    assert.match(tag, new RegExp('title="' + label + '"'));
+  }
+  assert.match(styles, /session-management-action\[data-tooltip\]:hover::after/);
+});

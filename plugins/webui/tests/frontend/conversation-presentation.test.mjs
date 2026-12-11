@@ -153,6 +153,9 @@ test('any tool uses the projected model purpose even when arguments are clipped'
 test('V2 deterministic titles show file paths but hide sensitive queries and labels',()=>{
   for(const [name,args,title] of [
     ['file_read',{path:'private/customer-secret.txt'},'读取文件：private/customer-secret.txt'],
+    ['file_list',{path:'docs/功能迭代'},'列出目录：docs/功能迭代'],
+    ['skill_read',{id:'design-rules'},'读取技能：design-rules'],
+    ['document_inspect',{path:'docs/方案.docx'},'检查文档：docs/方案.docx'],
     ['file_search',{query:'secret-token'},'查找文件中的匹配项'],
     ['file_glob',{pattern:'**/private-*'},'按模式查找文件'],
     ['command_execute',{description:'raw-secret',scripts:[{args:['secret-command'],env:{TOKEN:'secret-env'}}]},'运行命令'],

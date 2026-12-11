@@ -275,8 +275,18 @@ export function toolTitle(call,args=callArguments(call)) {
   const filePath=['file_read','file_write','file_edit'].includes(key)?titlePart(args?.path,512):'';
   if(filePath)return (description?description+' · ':'')+label+'：'+filePath;
   if(description)return description;
-  // V2 fallbacks never surface raw queries, argv or environment values.
-  // Historical cards without the frozen presentation marker keep their labels.
+  // V2 can hide raw queries and command arguments, but safe workspace targets
+  // (directories, skill ids and document paths) still make the card identifiable.
+  const targetFields={
+    file_list:'path',root_file_list:'path',ssh_list:'path',
+    root_file_read:'path',root_file_write:'path',root_file_edit:'path',
+    ssh_read:'path',ssh_write:'path',
+    document_inspect:'path',document_write:'path',root_document_inspect:'path',
+    image_read:'path',root_image_read:'path',skill_read:'id',
+  };
+  const targetField=targetFields[key];
+  const target=targetField?titlePart(args?.[targetField],512):'';
+  if(target)return label+'：'+target;
   if(optional)return label;
   const query=titlePart(args?.query);
   if(key==='file_search'&&query)return '查找文件中的「'+query+'」匹配项';

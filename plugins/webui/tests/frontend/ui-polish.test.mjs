@@ -224,3 +224,12 @@ test('history search has a compact icon action and export groups format with its
   assert.match(exportPanel, /导出会话/);
   assert.doesNotMatch(exportPanel, /<div class="actions">/);
 });
+
+test('session storage and lifecycle actions use labelled icon buttons', () => {
+  for (const [id, label] of [['session-disk-refresh','刷新统计'],['archive-btn','归档会话'],['restore-btn','恢复会话'],['delete-btn','移入回收站']]) {
+    const tag = html.match(new RegExp('<button id="' + id + '"[^>]*>'))[0];
+    assert.match(tag, new RegExp('aria-label="' + label + '"'));
+    assert.match(tag, /class="[^"]*icon-button[^"]*"/);
+    assert.match(html, new RegExp('<button id="' + id + '"[\\s\\S]*?<svg class="wf-icon"'));
+  }
+});

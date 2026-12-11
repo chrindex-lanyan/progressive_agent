@@ -436,6 +436,8 @@ test('current-workspace chrome reflects the registry and a not-yet-opened worksp
   assert.match(f.get('workbench-current').textContent, /当前工作区：alpha/);
   assert.match(f.get('workbench-current').textContent, /活动/);
   assert.equal(f.get('workbench-current').dataset.workspaceId, A);
+  const currentRow = descendants(f.get('workbench-list')).find(node => node.dataset.workspaceId === A);
+  assert.equal(currentRow.getAttribute('aria-current'), 'true');
   assert.deepEqual(f.view.chrome(), {total: 1, names: ['alpha'], current: {...alpha, archived: false}});
 
   f.view.initialize([alpha, beta], null);
@@ -504,8 +506,8 @@ test('workspace search hides non-matching branches without re-creating them', as
   assert.equal(f.get('workbench-list').children, branches);
 });
 
-test('session row menu exposes copy-id, archive, and stop disabled when stopped', async () => {
-  const archived = [], stopped = [];
+test('session row menu exposes fix-title, copy-id, archive, and stop disabled when stopped', async () => {
+  const archived = [], stopped = [], fixed = [];
   let running = new Set();
   const f = picker({
     list: async () => [row(A)],
@@ -514,7 +516,7 @@ test('session row menu exposes copy-id, archive, and stop disabled when stopped'
     activity: async () => running,
     archiveSession: async (wid, sid, op) => { archived.push({wid, sid, op}); return {}; },
     stopSession: async (wid, sid, mode) => { stopped.push({wid, sid, mode}); return {}; },
-  });
+  }, {}, {onSessionFixTitle: (wid, sid, session) => fixed.push({wid, sid, title: session?.title})});
   f.view.initialize([row(A)], row(A)); await settle();
   const menuBtn = descendants(f.get('workbench-list')).find(node => node.dataset.sessionMenu === S);
   assert.ok(menuBtn, 'session row must expose a menu trigger');
@@ -524,7 +526,10 @@ test('session row menu exposes copy-id, archive, and stop disabled when stopped'
   const menu = descendants(f.doc.body).find(node => node.className.includes('workbench-session-menu'));
   assert.ok(menu && !menu.hidden);
   assert.equal(menu.style.right, 'auto', 'floating session menu must reset inherited .app-menu right:0');
-  const [copyItem, archiveItem, stopItem] = menu.childNodes;
+  const [fixItem, copyItem, archiveItem, stopItem] = menu.childNodes;
+  assert.equal(fixItem.dataset.sessionAction, 'fix-title');
+  assert.equal(fixItem.textContent, '修改标题');
+  assert.equal(fixItem.disabled, false);
   assert.equal(copyItem.dataset.sessionAction, 'copy-id');
   assert.equal(copyItem.title, S);
   assert.equal(archiveItem.dataset.sessionAction, 'archive');
@@ -532,6 +537,10 @@ test('session row menu exposes copy-id, archive, and stop disabled when stopped'
   assert.equal(stopItem.dataset.sessionAction, 'stop');
   assert.equal(stopItem.disabled, true, 'stop must be disabled when session is not running');
 
+  await fixItem.onclick();
+  assert.deepEqual(fixed, [{wid: A, sid: S, title: 'demo'}]);
+  assert.equal(menu.hidden, true);
+  menuBtn.onclick();
   running = new Set([S]);
   await f.view.refreshActivity();
   assert.equal(stopItem.disabled, false, 'stop becomes enabled when session is running');

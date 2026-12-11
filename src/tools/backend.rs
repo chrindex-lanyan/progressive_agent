@@ -4,6 +4,7 @@ use super::*;
 use crate::permission::PermissionMode;
 mod files;
 mod host;
+use self::files::SearchMatcher;
 mod process;
 mod protection;
 mod workspace_sandbox;
@@ -208,7 +209,9 @@ enum Plan {
     },
     Search {
         args: SearchArgs,
+        matcher: SearchMatcher,
         glob: Option<GlobPattern>,
+        exclude_globs: Vec<GlobPattern>,
         target: DirectoryTarget,
     },
     Edit {

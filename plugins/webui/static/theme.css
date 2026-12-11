@@ -1,4 +1,4 @@
-/* Catppuccin-inspired Latte Indigo (Light default) & Mocha Lavender (Dark) tokens.
+/* Catppuccin-inspired Latte Indigo (Light default) & neutral graphite (Dark) tokens.
  * Layout, spacing, typography and responsive rules live in styles.css. */
 :root {
   color-scheme: light;
@@ -42,6 +42,7 @@
   --on-fill: #fafbff;
   --brand-gradient: linear-gradient(135deg, #5158cc 0%, #7060d6 100%);
   --accent-rail: #a6ace4;
+  --tool-accent: #66b3a6;
   --focus: #5158cc;
   --focus-ring: rgba(81, 88, 204, 0.22);
 
@@ -97,42 +98,44 @@
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  /* Soft Catppuccin Mocha surfaces (avoids pure-black halation during long sessions). */
-  --canvas: #141420;
-  --paper: #1f1f30;
-  --soft: #262639;
-  --card-bg: #26263a;
-  --user-bubble: #2c2e48;
-  --tint: #2d3050;
-  --panel: #26263a;
-  --topbar-bg: linear-gradient(180deg, #1b1b2b 0%, #141420 100%);
-  --rail-bg: #171725;
-  --dock-bg: linear-gradient(180deg, #1b1b2a 0%, #181826 100%);
-  --tray-bg: #222234;
+  /* Neutral graphite surfaces: low glare without the blue/violet cast of the
+     former Catppuccin Mocha palette. Accent colours stay intentional. */
+  --canvas: #121212;
+  --paper: #1b1b1b;
+  --soft: #232323;
+  --card-bg: #252525;
+  --user-bubble: #292929;
+  --tint: #303030;
+  --panel: #242424;
+  --topbar-bg: linear-gradient(180deg, #191919 0%, #131313 100%);
+  --rail-bg: #161616;
+  --dock-bg: linear-gradient(180deg, #1a1a1a 0%, #171717 100%);
+  --tray-bg: #202020;
 
-  --text-strong: #edf0fc;
-  --text: #d6dcf5;
-  --muted-strong: #b5bde0;
-  --muted: #9ea6ca;
+  --text-strong: #f2f2f2;
+  --text: #dedede;
+  --muted-strong: #b8b8b8;
+  --muted: #a3a3a3;
 
-  --line-soft: rgba(205, 214, 244, 0.085);
-  --line: rgba(205, 214, 244, 0.145);
-  --line-strong: #484d6b;
-  --seam-line: rgba(198, 208, 245, 0.165);
-  --seam-line-soft: rgba(198, 208, 245, 0.105);
-  --surface-sheen: rgba(226, 232, 255, 0.065);
-  --resizer-grip: rgba(186, 194, 222, 0.30);
-  --field-bg: #161623;
-  --field-line: #747a9e;
-  --control-bg: #28293d;
+  --line-soft: rgba(235, 235, 235, 0.09);
+  --line: rgba(235, 235, 235, 0.15);
+  --line-strong: #4c4c4c;
+  --seam-line: rgba(235, 235, 235, 0.14);
+  --seam-line-soft: rgba(235, 235, 235, 0.09);
+  --surface-sheen: rgba(255, 255, 255, 0.06);
+  --resizer-grip: rgba(220, 220, 220, 0.28);
+  --field-bg: #151515;
+  --field-line: #7a7a7a;
+  --control-bg: #272727;
 
   --blue: #a8b1ff;
-  --on-accent: #161728;
+  --on-accent: #171717;
   --blue-fill: #545bcc;
   --fill-hover: #5f66dc;
   --on-fill: #fafbff;
   --brand-gradient: linear-gradient(135deg, #585fd4 0%, #7c6ae0 100%);
   --accent-rail: #5e65a8;
+  --tool-accent: #79c7ba;
   --focus: #a8b1ff;
   --focus-ring: rgba(168, 177, 255, 0.28);
 
@@ -148,30 +151,30 @@
   --warn-bg: #322b1e;
   --warn-line: #856b38;
 
-  --state-hover: rgba(205, 214, 244, 0.07);
-  --state-pressed: rgba(205, 214, 244, 0.14);
+  --state-hover: rgba(235, 235, 235, 0.07);
+  --state-pressed: rgba(235, 235, 235, 0.14);
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
   --duration: 170ms;
 
-  --backdrop: rgba(11, 11, 20, 0.62);
-  --shadow-sm: 0 1px 2px rgba(6, 6, 14, 0.34), 0 2px 8px -2px rgba(6, 6, 14, 0.26);
-  --shadow-md: 0 6px 18px -4px rgba(6, 6, 14, 0.44), 0 2px 8px -2px rgba(6, 6, 14, 0.28);
-  --shadow-lg: 0 18px 44px -8px rgba(4, 4, 12, 0.62), 0 6px 18px -4px rgba(6, 6, 14, 0.38);
-  --seam-shadow-down: inset 0 1px 0 rgba(226, 232, 255, 0.06), 0 3px 12px -3px rgba(4, 4, 12, 0.48);
-  --header-shadow: 0 2px 10px -4px rgba(4, 4, 12, 0.42);
-  --chat-elevation: -4px 0 18px -8px rgba(4, 4, 12, 0.50), 4px 0 18px -8px rgba(4, 4, 12, 0.50);
-  --dock-shadow: inset 0 1px 0 rgba(226, 232, 255, 0.055);
-  --recess-shadow: inset 0 1px 3px rgba(4, 4, 12, 0.34);
-  --card-edge-shadow: inset 0 1px 0 rgba(226, 232, 255, 0.065), 0 1px 3px rgba(4, 4, 12, 0.34), 0 2px 8px -2px rgba(4, 4, 12, 0.24);
+  --backdrop: rgba(0, 0, 0, 0.62);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.34), 0 2px 8px -2px rgba(0, 0, 0, 0.26);
+  --shadow-md: 0 6px 18px -4px rgba(0, 0, 0, 0.44), 0 2px 8px -2px rgba(0, 0, 0, 0.28);
+  --shadow-lg: 0 18px 44px -8px rgba(0, 0, 0, 0.62), 0 6px 18px -4px rgba(0, 0, 0, 0.38);
+  --seam-shadow-down: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 3px 12px -3px rgba(0, 0, 0, 0.48);
+  --header-shadow: 0 2px 10px -4px rgba(0, 0, 0, 0.42);
+  --chat-elevation: -4px 0 18px -8px rgba(0, 0, 0, 0.50), 4px 0 18px -8px rgba(0, 0, 0, 0.50);
+  --dock-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.055);
+  --recess-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.34);
+  --card-edge-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.065), 0 1px 3px rgba(0, 0, 0, 0.34), 0 2px 8px -2px rgba(0, 0, 0, 0.24);
 
-  --code-bg: #141420;
-  --code-text: #cdd6f4;
+  --code-bg: #111111;
+  --code-text: #d4d4d4;
   --code-key: #cba6f7;
   --code-string: #a6e3a1;
-  --code-comment: #9399b2;
+  --code-comment: #9a9a9a;
   --preview-key: #cba6f7;
   --preview-string: #a6e3a1;
-  --preview-comment: #9399b2;
+  --preview-comment: #9a9a9a;
   --preview-type: #f9e2af;
   --preview-number: #fab387;
   --preview-fn: #89b4fa;
@@ -290,14 +293,14 @@ dialog::backdrop, .settings-dialog::backdrop,
 .msg-row.msg-system { border-color: var(--line-soft); border-inline-start-color: var(--blue); color: var(--text); }
 
 /* Ghost controls, navigation & segmented tabs */
-.topbar #sidebar-toggle, .app-menu-root .app-menu-btn,
+#sidebar-toggle, .app-menu-root .app-menu-btn,
 .session-item, .app-menu button, .settings-tab, .settings-collapse-all,
 .settings-provider-actions button, .workbench-project-row button,
 .workbench-branch-actions button, [data-workspace-sessions] li button {
   background: transparent;
   border-color: transparent;
 }
-.topbar #sidebar-toggle:hover:not(:disabled),
+#sidebar-toggle:hover:not(:disabled),
 .app-menu-root .app-menu-btn:hover:not(:disabled),
 .app-menu button:hover:not(:disabled),
 .settings-tab:hover:not(:disabled),

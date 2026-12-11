@@ -4,6 +4,7 @@ use progressive_agent::{core::Core, storage::Storage, wire};
 use serde_json::{Value, json};
 use std::{
     fs,
+    os::unix::fs::PermissionsExt,
     path::Path,
     process::{Command, Output},
 };
@@ -39,6 +40,27 @@ async fn open_client(core: &Core, instance: Uuid) -> Uuid {
         .parse()
         .unwrap()
 }
+
+fn copy_data_dir(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    fs::set_permissions(dst, fs::Permissions::from_mode(0o700)).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name() == "instance.lock" {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let file_type = entry.file_type().unwrap();
+        if file_type.is_dir() {
+            copy_data_dir(&from, &to);
+        } else if file_type.is_file() {
+            fs::copy(&from, &to).unwrap();
+        }
+        // Sockets and other special entries are not part of an offline data copy.
+    }
+}
+
 async fn rpc(core: &Core, instance: Uuid, client: Uuid, method: &str, params: Value) -> Value {
     let forwarded = core
         .handle(
@@ -73,35 +95,10 @@ async fn workspace_relocation_cli_preserves_core_session_and_kb_at_the_new_root(
     drop(core);
     let backup = root.path().join("backup");
     let restored = root.path().join("restored-data");
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/offline_backup.py");
-    for args in [
-        vec![
-            "backup",
-            "--data-dir",
-            data.to_str().unwrap(),
-            "--output",
-            backup.to_str().unwrap(),
-        ],
-        vec![
-            "restore",
-            "--backup",
-            backup.to_str().unwrap(),
-            "--output",
-            restored.to_str().unwrap(),
-        ],
-    ] {
-        let output = Command::new("python3")
-            .arg("-B")
-            .arg(&script)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+    // ADR-090 removed offline_backup.py: an offline copy is a direct data-dir
+    // copy that omits the process lock (and any special files).
+    copy_data_dir(&data, &backup);
+    copy_data_dir(&backup, &restored);
     let data = restored;
     assert!(!data.join("instance.lock").exists());
     fs::rename(&old, &new).unwrap();

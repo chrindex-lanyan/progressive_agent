@@ -55,6 +55,7 @@ const workbench=createWorkbenchView({client:workbenchClient,live:()=>state.authe
   },
   onSessionArchive:()=>actions.lifecycle('archive'),
   onSessionStop:()=>actions.stop('immediate'),
+  onSessionFixTitle:openSessionTitleEditor,
   isSessionRunning:(wid,sid)=>state.workspaceId===wid&&state.session?.id===sid&&!!state.data?.active_run_id}).bind();
 let rendering=false,lastWorkbenchRunId;
 function renderTimelineAdjuncts({following}){actions.reconcileLocalInput();feedback.render();questions({autoScroll:following});}
@@ -514,6 +515,19 @@ const inspectorTabs=createPanelTabs($('inspector-nav'), [
   {id:'management-panel',ids:['management-panel','export-panel','model-panel'],label:'会话',extra:true},
   {id:'history-panel',label:'搜索',extra:true},
 ], {more:$('inspector-more'),fallback:$('inspector-close'),minPrimary:2});
+function openSessionTitleEditor(workspaceId,sessionId,session){
+  if(state.workspaceId!==workspaceId)return;
+  if(state.session?.id!==sessionId){
+    if(!session||!choose(session))return;
+  }
+  if(settings.isOpen())settings.close();
+  if($('inspector').hidden)toggleInspector(true);
+  inspectorSpace.select('session');
+  inspectorTabs.select('management-panel');
+  const panel=$('management-panel');
+  if(panel)panel.open=true;
+  workspace.focusTitle?.();
+}
 function syncInspectorHint(){
   const hint=$('inspector-session-hint');
   if(hint)hint.hidden=!!state.session;

@@ -952,3 +952,160 @@ async fn search_marks_truncated_before_and_after_context() {
     assert_eq!(matches[0]["after"][0]["text"].as_str().unwrap().len(), 1024);
     assert_eq!(matches[0]["after"][0]["text_truncated"], true);
 }
+
+#[tokio::test]
+async fn search_case_mode_and_exclude_globs_are_bounded_and_explicit() {
+    let (d, host) = fixture();
+    write_text(d.path(), "src/keep.txt", "Café\ncafé\nCAFÉ\nneedle\n");
+    write_text(d.path(), "src/other.txt", "needle\n");
+    write_text(d.path(), "target/skip.txt", "needle\n");
+
+    let sensitive = execute(&host, "file.search", json!({"query":"CAFÉ"})).await;
+    assert_eq!(sensitive.status, "completed");
+    assert_eq!(sensitive.result["matches"].as_array().unwrap().len(), 1);
+
+    let insensitive = execute(
+        &host,
+        "file.search",
+        json!({"query":"CAFÉ","case_mode":"insensitive"}),
+    )
+    .await;
+    assert_eq!(insensitive.status, "completed");
+    let matches = insensitive.result["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 3);
+    assert_eq!(matches[0]["byte_length"], 5);
+    assert_eq!(matches[0]["byte_offset"], 0);
+
+    let excluded = execute(
+        &host,
+        "file.search",
+        json!({"query":"needle","exclude_globs":["target/**"]}),
+    )
+    .await;
+    assert_eq!(excluded.status, "completed");
+    assert_eq!(
+        result_names(&excluded, "matches"),
+        vec!["src/keep.txt", "src/other.txt"]
+    );
+
+    let invalid = host
+        .prepare(
+            Uuid::new_v4(),
+            "file.search",
+            json!({"query":"needle","exclude_globs":["../outside"]}),
+        )
+        .unwrap_err();
+    assert_eq!(invalid.code, "invalid_exclude_glob");
+    assert_eq!(invalid.format_error, true);
+}
+
+#[tokio::test]
+async fn search_files_and_count_modes_page_matching_files() {
+    let (d, host) = fixture();
+    write_text(d.path(), "a.txt", "needle\nneedle\n");
+    write_text(d.path(), "b.txt", "needle\n");
+    write_text(d.path(), "empty.txt", "nothing\n");
+
+    let files = execute(
+        &host,
+        "file.search",
+        json!({"query":"needle","output":"files"}),
+    )
+    .await;
+    assert_eq!(files.status, "completed");
+    assert_eq!(files.result["files"], json!(["a.txt", "b.txt"]));
+    assert_eq!(files.result["has_more"], false);
+    assert_eq!(files.result["ordering"], "path");
+
+    let first = execute(
+        &host,
+        "file.search",
+        json!({"query":"needle","output":"files","limit":1}),
+    )
+    .await;
+    assert_eq!(first.result["files"], json!(["a.txt"]));
+    assert_eq!(first.result["has_more"], true);
+    assert_eq!(first.result["next_offset"], 1);
+    let second = execute(
+        &host,
+        "file.search",
+        json!({"query":"needle","output":"files","offset":1,"limit":1}),
+    )
+    .await;
+    assert_eq!(second.result["files"], json!(["b.txt"]));
+    assert_eq!(second.result["has_more"], false);
+
+    let count = execute(
+        &host,
+        "file.search",
+        json!({"query":"needle","output":"count"}),
+    )
+    .await;
+    assert_eq!(count.status, "completed");
+    assert_eq!(count.result["total_matches"], 3);
+    assert_eq!(
+        count.result["files"],
+        json!([{"path":"a.txt","count":2},{"path":"b.txt","count":1}])
+    );
+}
+
+#[tokio::test]
+async fn search_regex_mode_compiles_once_and_rejects_invalid_patterns_before_admission() {
+    let (d, host) = fixture();
+    write_text(
+        d.path(),
+        "src/regex.txt",
+        "needle first\nneedle second\nother needle\n",
+    );
+
+    let found = execute(
+        &host,
+        "file.search",
+        json!({"query":"needle (first|second)","mode":"regex"}),
+    )
+    .await;
+    assert_eq!(found.status, "completed");
+    let matches = found.result["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 2);
+    assert_eq!(matches[0]["line"], 1);
+    assert_eq!(matches[0]["byte_length"], 12);
+    assert_eq!(matches[1]["line"], 2);
+
+    let insensitive = execute(
+        &host,
+        "file.search",
+        json!({"query":"NEEDLE (FIRST|SECOND)","mode":"regex","case_mode":"insensitive"}),
+    )
+    .await;
+    assert_eq!(insensitive.result["matches"].as_array().unwrap().len(), 2);
+
+    let invalid = host
+        .prepare(
+            Uuid::new_v4(),
+            "file.search",
+            json!({"query":"(", "mode":"regex"}),
+        )
+        .unwrap_err();
+    assert_eq!(invalid.code, "invalid_regex");
+    assert_eq!(invalid.format_error, true);
+
+    let large_literal = execute(
+        &host,
+        "file.search",
+        json!({"query":"*".repeat(1024), "mode":"literal", "case_mode":"insensitive"}),
+    )
+    .await;
+    assert_eq!(large_literal.status, "completed");
+
+    let too_many_excludes = (0..=MAX_SEARCH_EXCLUDES)
+        .map(|n| format!("part-{n}/**"))
+        .collect::<Vec<_>>();
+    let invalid_excludes = host
+        .prepare(
+            Uuid::new_v4(),
+            "file.search",
+            json!({"query":"needle", "exclude_globs": too_many_excludes}),
+        )
+        .unwrap_err();
+    assert_eq!(invalid_excludes.code, "invalid_exclude_glob");
+}

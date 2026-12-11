@@ -8,6 +8,7 @@
 //! - Forbids writes inside `.git` directories and forbids overwriting symlinks.
 //! - Bounds text/binary payloads strictly below `wire::MAX_FRAME_BYTES` (1 MiB).
 //! - Requires SHA-256 compare-and-swap (`expected_sha256`) on overwrites and atomic creation on `create`.
+//! - Directory creation uses the same path confinement and protected-path checks as writes.
 
 use crate::plugin_registry::classify_media_by_extension;
 use crate::wire::{self, RpcError};
@@ -25,6 +26,7 @@ pub const CAPABILITIES: &[&str] = &[
     "workspace.files.list",
     "workspace.files.read",
     "workspace.files.write",
+    "workspace.files.mkdir",
     "workspace.files.open_external",
 ];
 
@@ -77,6 +79,12 @@ struct WriteParams {
     expected_sha256: Option<String>,
     #[serde(default)]
     create: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MkdirParams {
+    path: String,
 }
 
 struct TempFileGuard {
@@ -859,6 +867,68 @@ where
     }))
 }
 
+pub(crate) fn mkdir<F>(
+    workspace_root: &Path,
+    params: Value,
+    is_protected: F,
+) -> Result<Value, RpcError>
+where
+    F: Fn(&Path) -> Result<bool, String>,
+{
+    let args: MkdirParams = parse_params(params)?;
+    let (rel, norm) = normalize_rel_path(&args.path, false)?;
+    if touches_git_dir(&rel) {
+        return Err(coded_error(
+            wire::CONFLICT,
+            "workspace_file_protected",
+            "creating directories inside .git is forbidden",
+        ));
+    }
+    let name = rel
+        .file_name()
+        .ok_or_else(|| RpcError::invalid_params("invalid target directory name"))?;
+    let parent_rel = rel.parent().unwrap_or_else(|| Path::new(""));
+    let root_canon = canonical_root(workspace_root)?;
+    let parent_canon = ensure_parent_dir_confined(&root_canon, parent_rel, true, &is_protected)?;
+    let target = parent_canon.join(name);
+    ensure_not_protected(&target, &is_protected)?;
+    match fs::symlink_metadata(&target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(coded_error(
+                    wire::CONFLICT,
+                    "workspace_file_symlink_rejected",
+                    "creating through symlinks is not allowed",
+                ));
+            }
+            return Err(coded_error(
+                wire::CONFLICT,
+                "workspace_file_exists",
+                "path already exists",
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            return Err(RpcError::new(
+                wire::NOT_READY,
+                "unable to inspect target workspace path",
+            ));
+        }
+    }
+    fs::create_dir(&target).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            coded_error(
+                wire::CONFLICT,
+                "workspace_file_exists",
+                "path already exists",
+            )
+        } else {
+            RpcError::new(wire::NOT_READY, "unable to create workspace directory")
+        }
+    })?;
+    Ok(json!({"path": norm, "kind": "directory", "created": true}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -941,6 +1011,24 @@ mod tests {
         assert_eq!(b64["encoding"], "base64");
         assert_eq!(b64["content"], BASE64.encode(b"%PDF"));
         assert_eq!(b64["has_more"], true);
+    }
+
+    #[test]
+    fn mkdir_creates_confined_directories_and_rejects_existing_or_protected_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let created = mkdir(dir.path(), json!({"path": "notes/today"}), unprotected).unwrap();
+        assert_eq!(created["kind"], "directory");
+        assert_eq!(created["path"], "notes/today");
+        assert!(dir.path().join("notes/today").is_dir());
+
+        let duplicate = mkdir(dir.path(), json!({"path": "notes/today"}), unprotected).unwrap_err();
+        assert_eq!(duplicate.data.unwrap()["code"], "workspace_file_exists");
+
+        let traversal = mkdir(dir.path(), json!({"path": "../outside"}), unprotected).unwrap_err();
+        assert_eq!(traversal.data.unwrap()["code"], "outside_workspace");
+
+        let git = mkdir(dir.path(), json!({"path": ".git/hooks"}), unprotected).unwrap_err();
+        assert_eq!(git.data.unwrap()["code"], "workspace_file_protected");
     }
 
     #[test]
@@ -1056,12 +1144,12 @@ mod tests {
         fs::create_dir(dir.path().join("subdir")).unwrap();
         fs::write(dir.path().join("secret.txt"), "secret").unwrap();
 
-        let traversal = open_external(dir.path(), json!({"path": "../outside.pdf"}), unprotected)
-            .unwrap_err();
+        let traversal =
+            open_external(dir.path(), json!({"path": "../outside.pdf"}), unprotected).unwrap_err();
         assert_eq!(traversal.data.unwrap()["code"], "outside_workspace");
 
-        let directory = open_external(dir.path(), json!({"path": "subdir"}), unprotected)
-            .unwrap_err();
+        let directory =
+            open_external(dir.path(), json!({"path": "subdir"}), unprotected).unwrap_err();
         assert_eq!(directory.code, -32602);
 
         let protected = dir.path().join("secret.txt").canonicalize().unwrap();

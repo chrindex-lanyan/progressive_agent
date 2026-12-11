@@ -26,6 +26,8 @@ function fixture({bytes=data,handler,media}={}){
 }
 test('download is explicit, paged, hash verified and text preview cannot execute content',async()=>{
   const f=fixture();assert.equal(f.calls.length,0);assert.match(f.root.textContent,/<unsafe>/);
+  assert.equal(f.root.tagName,'DETAILS');assert.equal(f.root.open,false);
+  assert.equal(f.root.children[0].className,'tool-artifact-summary');
   await f.button.onclick();assert.ok(f.calls.length>1);assert.ok(f.calls.every(call=>call.method==='session.asset'&&call.params.session_id==='one'));
   assert.deepEqual(f.calls[0].params.reference,f.row.artifact_display.items[0].asset);
   assert.equal(f.created[0].type,'application/octet-stream');assert.deepEqual(Buffer.from(await f.created[0].arrayBuffer()),data);

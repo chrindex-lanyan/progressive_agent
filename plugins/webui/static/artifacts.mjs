@@ -37,10 +37,10 @@ export function createArtifactViews(state,{rpc,urlApi=globalThis.URL}={}){
   }
   function clear(){if(active)release(active);}
   function sync(){if(active&&!live(active))release(active);}
-  function addDownload(doc,root,ctx,connection,item,available,previewPath){
+  function addDownload(doc,root,container,ctx,connection,item,available,previewPath){
     const format=documentFormat(item.media_type);
     const button=el(doc,'button','',format?'下载到本机打开':'准备下载'),status=el(doc,'p','hint'),actions=el(doc,'div','artifact-actions'),preview=el(doc,'div');
-    button.type='button';root.append(button,status,actions,preview);
+    button.type='button';container.append(button,status,actions,preview);
     button.onclick=async()=>{
       if(button.disabled)return;
       const entry={ctx,connection,root,button,status,actions,preview,available,url:null,cancelled:false};
@@ -80,12 +80,17 @@ export function createArtifactViews(state,{rpc,urlApi=globalThis.URL}={}){
       ||!Array.isArray(display.items)||display.items.length>128)return [];
     const ctx=context(state),connection=state.connectionEpoch;
     return display.items.filter(validArtifact).map(item=>{
-      const root=el(doc,'section','tool-artifact');root.dataset.artifactIndex=String(item.artifact_index);
-      root.append(el(doc,'strong','',`${tools.get(display.tool)} · ${formats.get(item.media_type)}`));
-      if(typeof item.source_path==='string')root.append(el(doc,'p','artifact-source',clipped(item.source_path,1000)));
-      root.append(el(doc,'p','hint',`${item.filename} · ${item.asset.bytes} 字节`));
-      if(artifactDeliveryAvailable(state))addDownload(doc,root,ctx,connection,item,()=>artifactDeliveryAvailable(state),
+      const root=el(doc,'details','tool-artifact');root.dataset.artifactIndex=String(item.artifact_index);root.open=false;
+      const summary=el(doc,'summary','tool-artifact-summary');
+      summary.append(el(doc,'strong','',`${tools.get(display.tool)} · ${formats.get(item.media_type)}`));
+      summary.append(el(doc,'span','artifact-summary-meta',`${item.filename} · ${item.asset.bytes} 字节`));
+      root.append(summary);
+      const body=el(doc,'div','tool-artifact-body');
+      if(typeof item.source_path==='string')body.append(el(doc,'p','artifact-source',clipped(item.source_path,1000)));
+      body.append(el(doc,'p','hint',`${item.filename} · ${item.asset.bytes} 字节`));
+      if(artifactDeliveryAvailable(state))addDownload(doc,root,body,ctx,connection,item,()=>artifactDeliveryAvailable(state),
         display.tool==='file.read'?fileReadPath:undefined);
+      root.append(body);
       return root;
     });
   }

@@ -1397,6 +1397,7 @@ dependencies = [
  "nix",
  "pa-plugin-protocol",
  "png",
+ "regex",
  "reqwest",
  "rusqlite",
  "scraper",

@@ -11,8 +11,12 @@ function page(saved, blocked = false) {
   const dataset = {};
   const listeners = {};
   const select = {value: '', addEventListener: (name, fn) => { listeners[name] = fn; }};
+  const toggle = {textContent: '', title: '', attrs: {}, handlers: {},
+    setAttribute(name, value) { this.attrs[name] = value; },
+    addEventListener(name, fn) { this.handlers[name] = fn; }};
   const document = {
-    documentElement: {dataset}, getElementById: id => id === 'theme-preference' ? select : null,
+    documentElement: {dataset},
+    getElementById: id => id === 'theme-preference' ? select : id === 'theme-toggle' ? toggle : null,
     addEventListener: (name, fn) => { listeners[name] = fn; },
   };
   const window = {
@@ -26,7 +30,7 @@ function page(saved, blocked = false) {
     addEventListener: (name, fn) => { listeners[name] = fn; },
   };
   vm.runInNewContext(bootstrap, {document, window});
-  return {dataset, select, listeners, saved: () => saved};
+  return {dataset, select, toggle, listeners, saved: () => saved};
 }
 
 test('same-origin parser-blocking bootstrap and both styles precede the app', () => {
@@ -167,4 +171,27 @@ test('interactive theme switching sets transient data-theme-switching and clears
   frames.shift()();
   assert.equal(dataset.themeSwitching, undefined);
   assert.equal(timers.size, 0);
+});
+
+test('topbar theme toggle switches directly and stays in sync with settings', () => {
+  const html = asset('index.html');
+  const menu = html.indexOf('id="app-menu-root"');
+  const toggleIndex = html.indexOf('id="theme-toggle"');
+  assert.ok(menu > 0 && toggleIndex > menu, 'theme toggle sits to the right of the settings menu button');
+  assert.match(asset('styles.css'), /\.topbar #theme-toggle\{[^}]*width:34px;height:34px;min-height:34px;[^}]*font-size:19px;/);
+  assert.match(asset('styles.css'), /:root\[data-style="material-design"\] \.topbar #theme-toggle,/);
+  const {dataset, select, toggle, listeners, saved} = page('light');
+  listeners.DOMContentLoaded();
+  assert.equal(toggle.textContent, '☾');
+  assert.equal(toggle.attrs['aria-label'], '切换到深色主题');
+  toggle.handlers.click();
+  assert.equal(dataset.theme, 'dark');
+  assert.equal(select.value, 'dark');
+  assert.equal(toggle.textContent, '☀');
+  assert.equal(toggle.attrs['aria-label'], '切换到浅色主题');
+  assert.equal(saved(), 'dark');
+  toggle.handlers.click();
+  assert.equal(dataset.theme, 'light');
+  assert.equal(select.value, 'light');
+  assert.equal(saved(), 'light');
 });

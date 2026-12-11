@@ -54,7 +54,8 @@ test('user message card places a one-click copy button in its header and copies 
   assert.equal(stopped,true);
   assert.deepEqual(written,['  原始用户提示\n第二行  ']);
   assert.equal(btn.dataset.copyState,'copied');
-  assert.equal(btn.textContent,'已复制');
+  assert.equal(btn.textContent,'');
+  assert.equal(btn.getAttribute('title'),'已复制到剪贴板');
 });
 
 test('assistant reply card copies raw Markdown (excluding reasoning) and falls back to execCommand on plain HTTP LAN',async()=>{
@@ -63,6 +64,7 @@ test('assistant reply card copies raw Markdown (excluding reasoning) and falls b
   const card=messageNode(doc,{
     event_id:'a1',
     seq:'2',
+    created_at:'2026-11-01T01:00:00+00:00',
     message:{role:'assistant',reasoning_content:'内部思考，不应被复制',content:reply},
   });
   const details=descendants(card).find(n=>n.tagName==='DETAILS');
@@ -73,6 +75,10 @@ test('assistant reply card copies raw Markdown (excluding reasoning) and falls b
   assert.equal(btn.getAttribute('aria-label'),'复制回答');
   const actions=descendants(card).find(n=>n.className==='msg-actions');
   assert.ok(actions?.contains(btn));
+  const time=descendants(card).find(n=>n.className==='msg-answer-time');
+  assert.ok(time,'assistant footer includes a timestamp');
+  assert.equal(time.getAttribute('datetime'),'2026-11-01T01:00:00+00:00');
+  assert.match(time.textContent,/^\d{2}:\d{2}$/);
 
   doc.activeElement=btn;
   let restoredFocus=false;
@@ -101,7 +107,8 @@ test('copy button shows failure state when both clipboard API and execCommand fa
   const [btn]=findCopyButtons(card);
   await btn.onclick({stopPropagation(){}});
   assert.equal(btn.dataset.copyState,'failed');
-  assert.equal(btn.textContent,'复制失败');
+  assert.equal(btn.textContent,'');
+  assert.equal(btn.getAttribute('title'),'复制失败');
 });
 
 test('non-copyable rows omit the copy button (thinking-only assistant, empty user, system/reminders)',()=>{

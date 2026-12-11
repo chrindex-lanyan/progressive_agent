@@ -427,13 +427,30 @@ impl ToolHost {
                     return Err(format_err("invalid_range"));
                 }
                 validate_search_query(&a.query)?;
+                let matcher = SearchMatcher::new(
+                    &a.query,
+                    a.case_mode.unwrap_or(crate::tools::CaseMode::Sensitive),
+                    a.mode.unwrap_or(crate::tools::SearchMode::Literal),
+                )?;
                 let glob = a.glob.as_deref().map(compile_glob).transpose()?;
+                let exclude_patterns = a.exclude_globs.as_deref().unwrap_or_default();
+                if exclude_patterns.len() > MAX_SEARCH_EXCLUDES {
+                    return Err(format_err("invalid_exclude_glob"));
+                }
+                let exclude_globs = exclude_patterns
+                    .iter()
+                    .map(|pattern| {
+                        compile_glob(pattern).map_err(|_| format_err("invalid_exclude_glob"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
                 let target = self.inner.directory(a.path.as_deref().unwrap_or("."))?;
                 check_search_start_path(&target.resolved)?;
                 (
                     Plan::Search {
                         args: a,
+                        matcher,
                         glob,
+                        exclude_globs,
                         target,
                     },
                     Risk::Allow,
@@ -980,13 +997,28 @@ impl ToolHost {
                     Err(_) => failure(err("worker_lost"), "unknown"),
                 }
             }
-            Plan::Search { args, glob, target } => {
+            Plan::Search {
+                args,
+                matcher,
+                glob,
+                exclude_globs,
+                target,
+            } => {
                 let inner = self.inner.clone();
                 match tokio::task::spawn_blocking(move || {
                     if let Err(error) = check_read_preflight(before_read, &cancel, not_after) {
                         return before_start_failure(error);
                     }
-                    inner.search_files(args, glob, target, &cancel, start, not_after)
+                    inner.search_files(
+                        args,
+                        matcher,
+                        glob,
+                        exclude_globs,
+                        target,
+                        &cancel,
+                        start,
+                        not_after,
+                    )
                 })
                 .await
                 {

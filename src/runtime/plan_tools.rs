@@ -89,7 +89,7 @@ fn add_file_help_tips(tools: &mut [Value]) {
             Some("file.list") => " Use this instead of ls to inspect one directory.",
             Some("file.glob") => " Use **/*.rs (not *.rs) to find Rust files recursively.",
             Some("file.search") => {
-                " Use literal text, not a regex. Omit path to search from the workspace root; use a glob such as **/*.rs to restrict the search to Rust files recursively."
+                " Use literal text by default; mode=regex uses a bounded Rust regex engine. Omit path to search from the workspace root; use a glob such as **/*.rs to restrict the search to Rust files recursively; exclude_globs and files/count output are optional."
             }
             _ => continue,
         };

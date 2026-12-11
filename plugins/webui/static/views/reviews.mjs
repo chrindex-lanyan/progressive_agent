@@ -341,14 +341,16 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
     const evaluations=d?.approval_state?.evaluations??[];
     $('approvals-note').textContent=pending?'待审批 '+pending:'';
     $('approvals-count').textContent=pending?'1':'0';
-    $('attention-count').textContent=pending?'1':'0';
+    const attention=$('attention-count');
+    attention.textContent=pending?'1':'0';attention.hidden=!pending;
     const realPending=pending?state.approvals.find(a=>a.id===pending&&a.status==='pending')??null:null;
     const activeApproval=realPending??(pending?{id:pending,status:'pending'}:null);
     syncTimer(!!(activeApproval&&approvalDeadline(activeApproval)));
     const newPendingApproval=!!activeApproval&&previousPending!==pending;
     $('pending-approval-dock').hidden=!activeApproval;
     $('handle-approval').hidden=!activeApproval;
-    $('inspector-toggle').setAttribute('aria-label','会话工具，待审批 '+(pending?1:0));
+    $('inspector-toggle').setAttribute('aria-label',pending?'会话工具，待审批 1':'会话工具');
+    $('inspector-toggle').title=pending?'会话工具，待审批 1':'会话工具';
     const approvalsList=$('approvals-list'),pendingList=$('pending-approval-list');
     const key=scope(), sameApprovalEpoch=approvalEpoch===key;
     approvalEpoch=key;

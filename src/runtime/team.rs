@@ -729,7 +729,15 @@ mod tests {
         let limits = serde_json::to_value(RuntimeSettings::default().unattended_limits()).unwrap();
         let run = Uuid::new_v4();
         store
-            .start_member_message_run(session, run, first.id, &selection, &limits, msg.id)
+            .start_member_message_run(
+                session,
+                run,
+                first.id,
+                &selection,
+                &limits,
+                msg.id,
+                crate::team::MAX_TEAM_MEMBERS,
+            )
             .unwrap();
         store
             .complete_member_run_progress(

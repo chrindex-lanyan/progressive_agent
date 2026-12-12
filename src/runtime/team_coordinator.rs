@@ -211,6 +211,7 @@ impl TeamCoordinator {
                 });
                 let run_limits = serde_json::to_value(runtime.live_settings().unattended_limits())
                     .unwrap_or_else(|_| json!({}));
+                let max_active_workers = runtime.live_settings().max_team_members as usize;
                 let failed_run_id = Uuid::new_v4();
                 let storage = self.storage.clone();
                 let runs = self.runs.clone();
@@ -223,6 +224,7 @@ impl TeamCoordinator {
                             &fallback_selection,
                             &run_limits,
                             trigger,
+                            max_active_workers,
                         )?;
                         store.fail_member_run_progress(
                             session,
@@ -280,6 +282,7 @@ impl TeamCoordinator {
             let runs = self.runs.clone();
             let admit_token = token.clone();
             let run_selection = model.selection.clone();
+            let max_active_workers = runtime.live_settings().max_team_members as usize;
             let admitted = tokio::task::spawn_blocking(move || {
                 with_terminal_storage(&storage, &runs, |store| {
                     if admit_token.is_cancelled() {
@@ -293,6 +296,7 @@ impl TeamCoordinator {
                         &run_selection,
                         &run_limits,
                         trigger,
+                        max_active_workers,
                     )?;
                     Ok((run, history))
                 })
@@ -865,7 +869,15 @@ mod tests {
         let limits = serde_json::to_value(RuntimeSettings::default().unattended_limits()).unwrap();
         let run_id = Uuid::new_v4();
         storage
-            .start_member_message_run(session, run_id, member.id, &selection, &limits, message.id)
+            .start_member_message_run(
+                session,
+                run_id,
+                member.id,
+                &selection,
+                &limits,
+                message.id,
+                crate::team::MAX_TEAM_MEMBERS,
+            )
             .unwrap();
 
         let (sender, _receiver) = mpsc::unbounded_channel();

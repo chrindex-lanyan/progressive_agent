@@ -2846,9 +2846,11 @@ impl Storage {
             dispatch_id,
             limits,
             None,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_member_message_run(
         &mut self,
         session: Uuid,
@@ -2857,6 +2859,7 @@ impl Storage {
         selection: &ModelSelection,
         limits: &Value,
         trigger: Uuid,
+        max_active_workers: usize,
     ) -> std::result::Result<MemberRun, RpcError> {
         let controls = self.controls(session)?;
         if controls.user_stopped || controls.needs_review || controls.budget_exhausted {
@@ -2872,6 +2875,7 @@ impl Storage {
             None,
             limits,
             Some(trigger),
+            Some(max_active_workers),
         )
     }
 
@@ -2887,6 +2891,7 @@ impl Storage {
         dispatch_id: Option<Uuid>,
         limits: &Value,
         trigger: Option<Uuid>,
+        max_active_workers: Option<usize>,
     ) -> std::result::Result<MemberRun, RpcError> {
         if run_id.is_nil() {
             return Err(RpcError::invalid_params("member run id must be non-nil"));
@@ -2955,6 +2960,25 @@ impl Storage {
             if active == 0 {
                 if trigger.is_none() {
                     return Err(RpcError::new(CONFLICT, "team member is unavailable"));
+                }
+                if let Some(max_active_workers) = max_active_workers {
+                    let limit = max_active_workers.clamp(1, MAX_TEAM_MEMBERS);
+                    let active_workers: i64 = tx
+                        .query_row(
+                            "SELECT COUNT(*) FROM team_members
+                             WHERE team_id=?1 AND role='member' AND status='active'",
+                            [team.id.to_string()],
+                            |row| row.get(0),
+                        )
+                        .map_err(storage_error)?;
+                    if active_workers >= i64::try_from(limit).unwrap_or(i64::MAX) {
+                        return Err(RpcError::new(CONFLICT, "team member limit reached")
+                            .with_data(json!({
+                                "code": "team_member_limit_reached",
+                                "active_workers": active_workers,
+                                "max_team_members": limit,
+                            })));
+                    }
                 }
                 // The wake binding below must succeed or this reactivation is rolled back.
                 tx.execute(

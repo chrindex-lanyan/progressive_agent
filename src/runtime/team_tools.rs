@@ -1766,7 +1766,13 @@ mod tests {
                 );
                 let next_run = Uuid::new_v4();
                 store.start_member_message_run(
-                    session, next_run, member, &selection, &limits, second,
+                    session,
+                    next_run,
+                    member,
+                    &selection,
+                    &limits,
+                    second,
+                    crate::team::MAX_TEAM_MEMBERS,
                 )?;
                 let pending = store.member_step_deliveries(session, member, next_run)?;
                 assert_eq!(

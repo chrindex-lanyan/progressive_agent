@@ -87,6 +87,34 @@ fn stopped_member_releases_active_quota() {
 }
 
 #[test]
+fn stopped_member_wake_respects_active_quota() {
+    let (_temp, mut storage, session, alpha) = fixture();
+    let leader = storage.team(session).unwrap().unwrap().leader_member_id;
+    storage.stop_member(session, alpha.id).unwrap();
+    storage
+        .create_member_with_options(session, "beta", Some(&selection()), None, "beta", 1)
+        .unwrap();
+    let message = storage
+        .send_message(session, Some(leader), Some(alpha.id), "wake")
+        .unwrap();
+    let error = storage
+        .start_member_message_run(
+            session,
+            Uuid::new_v4(),
+            alpha.id,
+            &selection(),
+            &tool_limits(),
+            message.id,
+            1,
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.data.as_ref().and_then(|data| data["code"].as_str()),
+        Some("team_member_limit_reached")
+    );
+}
+
+#[test]
 fn recovery_notice_is_visible_to_the_leader() {
     let (_temp, mut storage, session, member) = fixture();
     let leader = storage.team(session).unwrap().unwrap().leader_member_id;
@@ -2478,6 +2506,7 @@ fn startup_recovery_preserves_bound_uninjected_delivery_without_requeueing_it() 
             &selection(),
             &tool_limits(),
             message.id,
+            MAX_TEAM_MEMBERS,
         )
         .unwrap();
     // Stop after durable admission, with no request or injection recorded.

@@ -4692,6 +4692,142 @@ async fn read_only_registry_and_help_are_synced_before_any_tool_call() {
 }
 
 #[tokio::test]
+async fn failed_slot_does_not_strand_later_slots() {
+    let f = fixture(
+        vec![
+            calls(&[
+                ("bad", "file.read", json!({})),
+                ("good", "file.read", json!({"path":"source.txt"})),
+            ]),
+            text("done"),
+        ],
+        RuntimeSettings::default(),
+    )
+    .await;
+    std::fs::write(f.workspace.join("source.txt"), "read me").unwrap();
+    submit(&f).await;
+    done(&f).await;
+
+    let history = events(&f).await;
+    let results: Vec<_> = history
+        .iter()
+        .filter(|event| event.kind == "tool.result")
+        .collect();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].payload["status"], "failed");
+    assert_eq!(results[0].payload["effect"], "none");
+    assert_eq!(results[1].payload["status"], "completed");
+    assert!(results[0].seq < results[1].seq);
+}
+
+fn auto_continue_slot(args: Value) -> CallSlot {
+    CallSlot {
+        index: 0,
+        provider_tool_id: format!("provider-{}", Uuid::new_v4()),
+        call_id: Uuid::new_v4(),
+        primary_result_event_id: Uuid::new_v4(),
+        name: "auto.continue".into(),
+        provider_tool_name: "auto_continue".into(),
+        raw_arguments: args.to_string(),
+    }
+}
+
+#[tokio::test]
+async fn auto_continue_tracks_start_stop_and_operator_controls() {
+    let f = fixture(Vec::new(), RuntimeSettings::default()).await;
+    let (run, step) = admission_owner(&f).await;
+
+    let start = auto_continue_slot(json!({"action":"start","max_rounds":2}));
+    crate::runtime::auto_continue_tools::call(
+        &f.runtime,
+        f.session,
+        run,
+        &step,
+        &start,
+        json!({"action":"start","max_rounds":2}),
+    )
+    .await
+    .unwrap();
+    let state = f.runtime.state_window(f.session).await.unwrap();
+    assert_eq!(state["auto_continue"]["status"], "active");
+    assert_eq!(state["auto_continue"]["max_rounds"], 2);
+    assert_eq!(state["auto_continue"]["rounds_used"], 0);
+
+    let repeat = auto_continue_slot(json!({"action":"start","max_rounds":256}));
+    crate::runtime::auto_continue_tools::call(
+        &f.runtime,
+        f.session,
+        run,
+        &step,
+        &repeat,
+        json!({"action":"start","max_rounds":256}),
+    )
+    .await
+    .unwrap();
+    let state = f.runtime.state_window(f.session).await.unwrap();
+    assert_eq!(state["auto_continue"]["status"], "active");
+    assert_eq!(
+        state["auto_continue"]["max_rounds"], 2,
+        "repeat start must not inflate the cap"
+    );
+
+    let stop =
+        auto_continue_slot(json!({"action":"stop","status":"blocked","reason":"needs input"}));
+    crate::runtime::auto_continue_tools::call(
+        &f.runtime,
+        f.session,
+        run,
+        &step,
+        &stop,
+        json!({"action":"stop","status":"blocked","reason":"needs input"}),
+    )
+    .await
+    .unwrap();
+    let state = f.runtime.state_window(f.session).await.unwrap();
+    assert_eq!(state["auto_continue"]["status"], "blocked");
+    assert_eq!(state["auto_continue"]["reason"], "needs input");
+
+    let restart = auto_continue_slot(json!({"action":"start","max_rounds":3}));
+    crate::runtime::auto_continue_tools::call(
+        &f.runtime,
+        f.session,
+        run,
+        &step,
+        &restart,
+        json!({"action":"start","max_rounds":3}),
+    )
+    .await
+    .unwrap();
+    let paused = f
+        .runtime
+        .set_auto_continue(
+            f.session,
+            crate::runtime::auto_continue_tools::ControlAction::Pause,
+        )
+        .await
+        .unwrap();
+    assert_eq!(paused["auto_continue"]["status"], "paused");
+    let resumed = f
+        .runtime
+        .set_auto_continue(
+            f.session,
+            crate::runtime::auto_continue_tools::ControlAction::Resume,
+        )
+        .await
+        .unwrap();
+    assert_eq!(resumed["auto_continue"]["status"], "active");
+    let off = f
+        .runtime
+        .set_auto_continue(
+            f.session,
+            crate::runtime::auto_continue_tools::ControlAction::Off,
+        )
+        .await
+        .unwrap();
+    assert_eq!(off["auto_continue"]["status"], "idle");
+}
+
+#[tokio::test]
 async fn read_only_tool_guard_denies_known_and_future_writes_without_side_effects() {
     let forged = calls(&[
         (

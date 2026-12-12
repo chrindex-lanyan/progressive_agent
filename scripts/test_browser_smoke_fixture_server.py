@@ -14,6 +14,11 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+try:
+    import marionette_driver  # noqa: F401
+except ModuleNotFoundError as exc:
+    raise unittest.SkipTest(f"browser smoke dependency unavailable: {exc}")
+
 import browser_smoke as base
 import browser_smoke_default_journey as journey
 import browser_smoke_workbench as workbench

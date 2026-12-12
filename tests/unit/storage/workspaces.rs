@@ -370,7 +370,15 @@ fn workspace_lifecycle_restored_team_delivery_requires_explicit_resume_at_select
     let run_id = Uuid::new_v4();
     assert!(
         storage
-            .start_member_message_run(session, run_id, member.id, &selection, &limits, queued.id)
+            .start_member_message_run(
+                session,
+                run_id,
+                member.id,
+                &selection,
+                &limits,
+                queued.id,
+                crate::team::MAX_TEAM_MEMBERS,
+            )
             .is_err()
     );
     drop(storage);
@@ -392,7 +400,15 @@ fn workspace_lifecycle_restored_team_delivery_requires_explicit_resume_at_select
     );
     assert!(
         storage
-            .start_member_message_run(session, run_id, member.id, &selection, &limits, queued.id)
+            .start_member_message_run(
+                session,
+                run_id,
+                member.id,
+                &selection,
+                &limits,
+                queued.id,
+                crate::team::MAX_TEAM_MEMBERS,
+            )
             .is_ok()
     );
 }

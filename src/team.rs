@@ -122,6 +122,10 @@ pub const MAX_INBOX_BYTES_PER_STEP: usize = 32 * 1024;
 
 pub const MEMBER_ROLE_LEADER: &str = "leader";
 pub const MEMBER_ROLE_MEMBER: &str = "member";
+/// Tools whose durable `started` evidence has no external side effect.
+/// Shared by the member tool loop and storage terminal/recovery paths.
+pub(crate) const MEMBER_READ_ONLY_TOOL_NAMES: [&str; 5] =
+    ["file.read", "file.list", "file.glob", "file.search", "help"];
 pub const MEMBER_STATUS_ACTIVE: &str = "active";
 pub const MEMBER_STATUS_STOPPED: &str = "stopped";
 pub const ASSIGNMENT_MODE_AUTO: &str = "auto";

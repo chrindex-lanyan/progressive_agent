@@ -3418,7 +3418,7 @@ impl RuntimeService {
                     _=&mut deadline=>{
                         self.settle_budget(session,attempt_id,"failed",None).await?;
                         self.flag(session,ControlFlag::BudgetExhausted).await?;
-                        self.append(session,"model.failed",json!({"run_id":run,"step_id":step.id,"attempt_id":attempt_id,
+                        self.append(session,"model.failed",json!({"run_id":run,"step_id":step.id,"purpose":purpose,"attempt_id":attempt_id,
                             "snapshot_event_id":snapshot.0,"kind":"budget","code":"active_time_budget","retryable":false})).await?;
                         return Err(problem("active time budget exhausted").with_data(json!({"reason":"active_time_budget"})));
                     }
@@ -3446,7 +3446,15 @@ impl RuntimeService {
                         return Err(problem("model request authority revoked")
                             .with_data(json!({"reason":"transport_admission_refused"})));
                     }
-                    self.settle_budget(session, attempt_id, "failed", None)
+                    // A failed stream can still carry the provider's reported
+                    // usage in its partial audit. Charge that actual usage
+                    // instead of silently settling the request as unknown.
+                    let usage = error
+                        .partial()
+                        .and_then(|value| value.get("usage"))
+                        .filter(|value| value.is_object())
+                        .cloned();
+                    self.settle_budget(session, attempt_id, "failed", usage.clone())
                         .await?;
                     // One classification for both the HTTP status and the
                     // in-stream SSE error channels; see ProviderError::is_retryable.
@@ -3455,9 +3463,9 @@ impl RuntimeService {
                         Some(value) => Some(self.asset(encode(value)?).await?),
                         None => None,
                     };
-                    self.append(session,"model.failed",json!({"run_id":run,"step_id":step.id,"attempt_id":attempt_id,
+                    self.append(session,"model.failed",json!({"run_id":run,"step_id":step.id,"purpose":purpose,"attempt_id":attempt_id,
                         "snapshot_event_id":snapshot.0,"kind":error.kind(),"code":error.code(),"http_status":error.http_status(),
-                        "partial_audit_asset":partial,"retryable":retryable})).await?;
+                        "usage":usage,"partial_audit_asset":partial,"retryable":retryable})).await?;
                     if !retryable || attempt + 1 == attempts {
                         let mut data = json!({"model_failure_attempt_id": attempt_id});
                         if error.code() == "context_window_exceeded" {

@@ -1266,6 +1266,13 @@ impl Core {
         let _ = self.activate_services();
     }
 
+    #[cfg(debug_assertions)]
+    pub fn fail_next_member_finalizer_for_test(&self, member_id: Uuid) -> Result<(), RpcError> {
+        self.runtime()?
+            .fail_next_member_finalizer_for_test(member_id);
+        Ok(())
+    }
+
     pub fn completion_read_ready(&self) -> bool {
         self.completion_read_ready.load(Ordering::Acquire)
     }
@@ -3309,6 +3316,12 @@ impl Core {
                     );
                     self.team_runs.notify_changed();
                     self.notify_team_session(session_id);
+                    // The settlement input is already committed with the stop.
+                    // Waking is best-effort so an unavailable runtime cannot make
+                    // the stop itself fail.
+                    if let Ok(runtime) = self.runtime() {
+                        let _ = runtime.notify_team_input(session_id).await;
+                    }
                 }
                 serde_json::to_value(member).map_err(|_| internal())
             }

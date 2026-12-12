@@ -651,7 +651,7 @@ fn system_open_command(path: &Path) -> Result<Command, RpcError> {
     {
         let mut command = Command::new("xdg-open");
         command.arg(path);
-        return Ok(command);
+        Ok(command)
     }
     #[cfg(not(target_os = "linux"))]
     {

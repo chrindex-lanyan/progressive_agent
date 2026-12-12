@@ -913,9 +913,9 @@ async fn done(f: &Fixture) {
         "runtime unexpectedly poisoned"
     );
 }
-async fn waiting(f: &Fixture, previous: Option<Uuid>) -> Uuid {
+async fn maybe_waiting(f: &Fixture, previous: Option<Uuid>, wait: Duration) -> Option<Uuid> {
     let mut events = f.runtime.events.subscribe();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(wait, async {
         loop {
             let id = {
                 let c = f.runtime.lock();
@@ -927,13 +927,19 @@ async fn waiting(f: &Fixture, previous: Option<Uuid>) -> Uuid {
                     .map(|w| w.id)
             };
             if let Some(id) = id {
-                return id;
+                return Some(id);
             }
             let _ = events.recv().await;
         }
     })
     .await
-    .expect("no manual approval arrived")
+    .ok()
+    .flatten()
+}
+async fn waiting(f: &Fixture, previous: Option<Uuid>) -> Uuid {
+    maybe_waiting(f, previous, Duration::from_secs(5))
+        .await
+        .expect("no manual approval arrived")
 }
 async fn events(f: &Fixture) -> Vec<JournalEvent> {
     f.runtime.history(f.session).await.unwrap()
@@ -1549,6 +1555,13 @@ async fn fixture_with_printf(replies: Vec<(u16, Value)>, settings: RuntimeSettin
         "printf".into(),
         crate::tools::ExecutorSpec {
             program: "/usr/bin/printf".into(),
+            env_allowlist: Vec::new(),
+        },
+    );
+    tools.executors.insert(
+        "sleep".into(),
+        crate::tools::ExecutorSpec {
+            program: "/bin/sleep".into(),
             env_allowlist: Vec::new(),
         },
     );
@@ -4563,6 +4576,56 @@ fn team_read_only_history_matrix_is_fail_closed() {
     }
 }
 
+#[test]
+fn team_read_only_history_uses_consumed_snapshot_not_event_step() {
+    fn event(payload: Value) -> JournalEvent {
+        JournalEvent {
+            schema_version: 2,
+            event_id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            seq: "2".into(),
+            kind: "user.message".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            payload,
+            checksum: None,
+        }
+    }
+    let session = Uuid::new_v4();
+    let direct_id = Uuid::new_v4();
+    let team_id = Uuid::new_v4();
+    let direct_step = Uuid::new_v4();
+    let team_step = Uuid::new_v4();
+    let leader = Uuid::new_v4();
+    let mut direct = event(json!({
+        "rendering_version":1,"origin":"user","step_id":direct_step
+    }));
+    direct.event_id = direct_id;
+    direct.session_id = session;
+    let mut team = event(json!({
+        "rendering_version":1,"origin":"team_message","step_id":team_step,
+        "team_message":{
+            "message_id":Uuid::new_v4(),"team_id":Uuid::new_v4(),"member_id":leader,
+            "sender_member_id":Uuid::new_v4(),"recipient_member_id":leader,
+            "role":"assistant","source_sha256":"a".repeat(64)
+        }
+    }));
+    team.event_id = team_id;
+    team.session_id = session;
+    let mut snapshot = event(json!({
+        "purpose":"main","input_ids":[direct_id,team_id]
+    }));
+    snapshot.kind = "request.snapshot".into();
+    snapshot.event_id = Uuid::new_v4();
+    snapshot.session_id = session;
+
+    assert!(
+        !team_read_only_from_history(&[direct.clone(), team.clone(), snapshot]).unwrap(),
+        "the consumed mixed batch must unlock even though the team event has the later step id"
+    );
+    // Histories without a usable main snapshot keep the legacy step grouping.
+    assert!(team_read_only_from_history(&[direct, team]).unwrap());
+}
+
 async fn seed_leader_message(f: &Fixture) -> Uuid {
     let session = f.session;
     let operation = Uuid::new_v4();
@@ -4692,6 +4755,233 @@ async fn read_only_registry_and_help_are_synced_before_any_tool_call() {
 }
 
 #[tokio::test]
+async fn oversized_tool_batch_is_audited_without_executable_slots() {
+    let calls: Vec<Value> = (0..=128)
+        .map(|index| {
+            json!({
+                "id": format!("batch_{index}"),
+                "type": "function",
+                "function": {"name": "file_read", "arguments": "{\"path\":\"x\"}"},
+            })
+        })
+        .collect();
+    let batch = (
+        200,
+        json!({"role":"assistant","content":null,"tool_calls":calls}),
+    );
+    let f = fixture(vec![batch, text("done")], RuntimeSettings::default()).await;
+    submit(&f).await;
+    done(&f).await;
+
+    let history = events(&f).await;
+    let audit = history
+        .iter()
+        .find(|event| {
+            event.kind == "audit.note" && event.payload["action"] == "model_tool_batch_rejected"
+        })
+        .expect("rejected batch must leave a bounded audit note");
+    assert_eq!(audit.payload["reason"], "tool_call_batch_limit");
+    assert_eq!(audit.payload["tool_call_count"], 129);
+    assert_eq!(audit.payload["limit"], 128);
+    assert!(
+        history
+            .iter()
+            .all(|event| event.kind != "model.response" || event.payload["purpose"] != "main"),
+        "a rejected batch must not become an executable model.response"
+    );
+    assert!(history.iter().all(|event| event.kind != "tool.intent"));
+    let finished = history
+        .iter()
+        .find(|event| event.kind == "run.finished")
+        .expect("rejected batch must finish the run");
+    assert_eq!(finished.payload["reason"], "tool_call_batch_limit");
+    let state = f.runtime.state_window(f.session).await.unwrap();
+    assert_eq!(state["usage"]["requests"], 1);
+}
+
+#[tokio::test]
+async fn failed_slot_does_not_strand_later_slots() {
+    let f = fixture(
+        vec![
+            calls(&[
+                ("bad", "file.read", json!({})),
+                ("good", "file.read", json!({"path":"source.txt"})),
+            ]),
+            text("done"),
+        ],
+        RuntimeSettings::default(),
+    )
+    .await;
+    std::fs::write(f.workspace.join("source.txt"), "read me").unwrap();
+    submit(&f).await;
+    done(&f).await;
+
+    let history = events(&f).await;
+    let results: Vec<_> = history
+        .iter()
+        .filter(|event| event.kind == "tool.result")
+        .collect();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].payload["status"], "failed");
+    assert_eq!(results[0].payload["effect"], "none");
+    assert_eq!(results[1].payload["status"], "completed");
+    assert!(results[0].seq < results[1].seq);
+}
+
+fn auto_continue_slot(args: Value) -> CallSlot {
+    CallSlot {
+        index: 0,
+        provider_tool_id: format!("provider-{}", Uuid::new_v4()),
+        call_id: Uuid::new_v4(),
+        primary_result_event_id: Uuid::new_v4(),
+        name: "auto.continue".into(),
+        provider_tool_name: "auto_continue".into(),
+        raw_arguments: args.to_string(),
+    }
+}
+
+#[tokio::test]
+async fn timeout_settles_later_slot_without_executing_it() {
+    let f = fixture_with_printf(
+        vec![
+            calls(&[
+                (
+                    "slow",
+                    "command.execute",
+                    json!({
+                        "description": "Run a command past its timeout",
+                        "scripts": [{"executor":"sleep","args":["1"]}],
+                        "timeout_ms": 50,
+                    }),
+                ),
+                ("good", "file.read", json!({"path":"source.txt"})),
+            ]),
+            text("done"),
+        ],
+        RuntimeSettings::default(),
+    )
+    .await;
+    std::fs::write(f.workspace.join("source.txt"), "read after timeout").unwrap();
+    submit(&f).await;
+    if let Some(approval) = maybe_waiting(&f, None, Duration::from_secs(5)).await {
+        f.runtime
+            .approve(f.session, approval, true, "approve timeout fixture".into())
+            .await
+            .unwrap();
+    }
+    done(&f).await;
+
+    let history = events(&f).await;
+    let results: Vec<_> = history
+        .iter()
+        .filter(|event| event.kind == "tool.result")
+        .collect();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].payload["status"], "unknown");
+    assert_eq!(results[0].payload["effect"], "unknown");
+    // A timed-out command may have executed; its effect is unknown, so the
+    // later slot is settled as interrupted rather than executed.
+    assert_eq!(results[1].payload["status"], "interrupted");
+    assert_eq!(results[1].payload["effect"], "none");
+    assert!(results[0].seq < results[1].seq);
+}
+
+#[tokio::test]
+async fn auto_continue_tracks_start_stop_and_operator_controls() {
+    let f = fixture(Vec::new(), RuntimeSettings::default()).await;
+    let (run, step) = admission_owner(&f).await;
+
+    let start = auto_continue_slot(json!({"action":"start","max_rounds":2}));
+    crate::runtime::auto_continue_tools::call(
+        &f.runtime,
+        f.session,
+        run,
+        &step,
+        &start,
+        json!({"action":"start","max_rounds":2}),
+    )
+    .await
+    .unwrap();
+    let state = f.runtime.state_window(f.session).await.unwrap();
+    assert_eq!(state["auto_continue"]["status"], "active");
+    assert_eq!(state["auto_continue"]["max_rounds"], 2);
+    assert_eq!(state["auto_continue"]["rounds_used"], 0);
+
+    let repeat = auto_continue_slot(json!({"action":"start","max_rounds":256}));
+    crate::runtime::auto_continue_tools::call(
+        &f.runtime,
+        f.session,
+        run,
+        &step,
+        &repeat,
+        json!({"action":"start","max_rounds":256}),
+    )
+    .await
+    .unwrap();
+    let state = f.runtime.state_window(f.session).await.unwrap();
+    assert_eq!(state["auto_continue"]["status"], "active");
+    assert_eq!(
+        state["auto_continue"]["max_rounds"], 2,
+        "repeat start must not inflate the cap"
+    );
+
+    let stop =
+        auto_continue_slot(json!({"action":"stop","status":"blocked","reason":"needs input"}));
+    crate::runtime::auto_continue_tools::call(
+        &f.runtime,
+        f.session,
+        run,
+        &step,
+        &stop,
+        json!({"action":"stop","status":"blocked","reason":"needs input"}),
+    )
+    .await
+    .unwrap();
+    let state = f.runtime.state_window(f.session).await.unwrap();
+    assert_eq!(state["auto_continue"]["status"], "blocked");
+    assert_eq!(state["auto_continue"]["reason"], "needs input");
+
+    let restart = auto_continue_slot(json!({"action":"start","max_rounds":3}));
+    crate::runtime::auto_continue_tools::call(
+        &f.runtime,
+        f.session,
+        run,
+        &step,
+        &restart,
+        json!({"action":"start","max_rounds":3}),
+    )
+    .await
+    .unwrap();
+    let paused = f
+        .runtime
+        .set_auto_continue(
+            f.session,
+            crate::runtime::auto_continue_tools::ControlAction::Pause,
+        )
+        .await
+        .unwrap();
+    assert_eq!(paused["auto_continue"]["status"], "paused");
+    let resumed = f
+        .runtime
+        .set_auto_continue(
+            f.session,
+            crate::runtime::auto_continue_tools::ControlAction::Resume,
+        )
+        .await
+        .unwrap();
+    assert_eq!(resumed["auto_continue"]["status"], "active");
+    let off = f
+        .runtime
+        .set_auto_continue(
+            f.session,
+            crate::runtime::auto_continue_tools::ControlAction::Off,
+        )
+        .await
+        .unwrap();
+    assert_eq!(off["auto_continue"]["status"], "idle");
+}
+
+#[tokio::test]
 async fn read_only_tool_guard_denies_known_and_future_writes_without_side_effects() {
     let forged = calls(&[
         (
@@ -4807,6 +5097,17 @@ async fn read_only_help_results_hide_write_definitions_and_sync_max_items() {
         let message = event_message(result, &assets);
         let normalized: Value = serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
         let tools = normalized["result"]["tools"].as_array().unwrap();
+        if normalized["result"]["index"] == true {
+            for card in tools {
+                assert!(card.get("function").is_none());
+                let name = card["name"].as_str().unwrap();
+                assert!(
+                    allowed.contains(&name),
+                    "unexpected exposed help tool {name}"
+                );
+            }
+            continue;
+        }
         for definition in tools {
             let name = definition["function"]["name"].as_str().unwrap();
             assert!(

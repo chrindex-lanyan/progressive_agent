@@ -22,6 +22,11 @@ from unittest.mock import ANY, Mock, call, patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
+try:
+    import marionette_driver  # noqa: F401
+except ModuleNotFoundError as exc:
+    raise unittest.SkipTest(f"browser smoke dependency unavailable: {exc}")
+
 import browser_smoke_artifacts as artifacts  # noqa: E402
 import browser_smoke_capabilities as capability_checks  # noqa: E402
 import browser_smoke_catalog_settings as catalog_settings  # noqa: E402

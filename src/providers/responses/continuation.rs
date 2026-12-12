@@ -125,6 +125,32 @@ pub(super) fn validate_item(item: &Value, accept_unencrypted: bool) -> Result<()
     validate_item_shape(item, !accept_unencrypted)
 }
 
+fn validate_message_parts(parts: &[Value]) -> Result<(), ProviderError> {
+    for part in parts {
+        let part = object(part)?;
+        match part.get("type").and_then(Value::as_str) {
+            Some("output_text") => {
+                keys(part, &["type", "text", "annotations", "logprobs"])?;
+                if !part.get("text").is_some_and(Value::is_string)
+                    || ["annotations", "logprobs"]
+                        .iter()
+                        .any(|field| part.get(*field).is_some_and(|v| !v.is_array()))
+                {
+                    return Err(fail("unsupported", "continuation_content_part"));
+                }
+            }
+            Some("refusal") => {
+                keys(part, &["type", "refusal"])?;
+                if !part.get("refusal").is_some_and(Value::is_string) {
+                    return Err(fail("unsupported", "continuation_content_part"));
+                }
+            }
+            _ => return Err(fail("unsupported", "continuation_content_part")),
+        }
+    }
+    Ok(())
+}
+
 fn validate_item_shape(item: &Value, require_encryption: bool) -> Result<(), ProviderError> {
     let item = object(item)?;
     let kind = supported_output_kind(item, true)?;
@@ -188,18 +214,7 @@ fn validate_item_shape(item: &Value, require_encryption: bool) -> Result<(), Pro
                 .and_then(Value::as_array)
                 .filter(|p| !p.is_empty() && p.len() <= MAX_ITEMS)
                 .ok_or_else(|| fail("protocol", "continuation_message_content"))?;
-            for part in parts {
-                let part = object(part)?;
-                keys(part, &["type", "text", "annotations", "logprobs"])?;
-                if part.get("type").and_then(Value::as_str) != Some("output_text")
-                    || !part.get("text").is_some_and(Value::is_string)
-                    || ["annotations", "logprobs"]
-                        .iter()
-                        .any(|field| part.get(*field).is_some_and(|v| !v.is_array()))
-                {
-                    return Err(fail("unsupported", "continuation_content_part"));
-                }
-            }
+            validate_message_parts(parts)?;
         }
         "function_call" => {
             keys(
@@ -249,7 +264,9 @@ fn project_output(output: &[Value], accept_unencrypted: bool) -> Result<Value, P
             return Err(fail("protocol", "duplicate_output_item"));
         }
         match item["type"].as_str().unwrap() {
-            "message" => append_message_text(&mut text, item.as_object().unwrap())?,
+            "message" if append_message_text(&mut text, item.as_object().unwrap())? => {
+                return Err(fail("incomplete", "restricted_output"));
+            }
             "function_call" => {
                 if !call_ids.insert(item["call_id"].as_str().unwrap()) {
                     return Err(fail("protocol", "duplicate_tool_call_id"));
@@ -1075,14 +1092,20 @@ impl Stream {
                         validate_reasoning_preview_part(root, part)?;
                         "reasoning"
                     }
+                    // A refusal part is a terminal semantic outcome. The
+                    // collector marks it and fails the completion; the stream
+                    // validator must not reject the real event before that.
+                    Some("refusal") => return Ok(()),
                     _ => return Err(fail("unsupported", "continuation_content_part")),
                 }
             }
             "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
                 "function_call"
             }
-            kind if kind.starts_with("response.refusal")
-                || kind.starts_with("response.content_part")
+            // Refusal is a terminal semantic outcome handled by the collector,
+            // not an unsupported continuation content event.
+            kind if kind.starts_with("response.refusal") => return Ok(()),
+            kind if kind.starts_with("response.content_part")
                 || kind.starts_with("response.output_text")
                 || kind.starts_with("response.function_call_arguments") =>
             {

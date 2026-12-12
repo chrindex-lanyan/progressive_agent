@@ -1008,6 +1008,43 @@ fn continuation_carrier_and_body_have_closed_bounded_contracts() {
 }
 
 #[test]
+fn continuation_refusal_is_reported_as_restricted_output() {
+    let body = build_request(&config(), &history(), &tools()).unwrap();
+    let error = failed(collect(
+        &body,
+        vec![
+            json!({"type":"response.refusal.delta","item_id":"msg_1","output_index":1,"delta":"PRIVATE"}),
+            terminal(vec![text("msg_1", "answer")]),
+        ],
+    ));
+    assert_eq!(error.code(), "restricted_output");
+}
+
+#[test]
+fn continuation_real_refusal_events_are_restricted_output() {
+    let body = build_request(&config(), &history(), &tools()).unwrap();
+    let refusal = json!({
+        "type":"message",
+        "id":"msg_1",
+        "role":"assistant",
+        "status":"completed",
+        "content":[{"type":"refusal","refusal":"no"}],
+    });
+    let error = failed(collect(
+        &body,
+        vec![
+            json!({"type":"response.content_part.added","item_id":"msg_1","output_index":1,
+                "content_index":0,"part":{"type":"refusal","refusal":""}}),
+            json!({"type":"response.refusal.delta","item_id":"msg_1","output_index":1,
+                "content_index":0,"delta":"no"}),
+            json!({"type":"response.output_item.done","output_index":1,"item":refusal.clone()}),
+            terminal(vec![refusal]),
+        ],
+    ));
+    assert_eq!(error.code(), "restricted_output");
+}
+
+#[test]
 fn continuation_tracks_semantic_delta_identity_and_rejects_unknown_content() {
     let body = build_request(&config(), &history(), &tools()).unwrap();
     for event in [

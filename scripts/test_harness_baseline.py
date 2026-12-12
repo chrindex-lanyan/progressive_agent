@@ -1501,7 +1501,6 @@ class LoopbackTests(unittest.TestCase):
                     })
                     self.assertTrue(task_report["quality"]["usage_fixture_validation"]["ok"])
                     self.assertTrue(task_report["quality"]["event_validation"]["ok"])
-                    self.assertTrue(task_report["quality"]["replay_validation"]["ok"])
                     self.assertTrue(task_report["quality"]["approval_validation"]["ok"])
                     self.assertEqual(task_report["approvals"], approvals)
                     self.assertEqual(len(task_report["approval_records"]), approvals)
@@ -1531,7 +1530,7 @@ class LoopbackTests(unittest.TestCase):
                     self.assertIsNone(task_report["cost"]["estimated"])
                     self.assertIsNone(task_report["cost"]["actual"])
                     self.assertIsNone(task_report["cost"]["success_cost_per_pass"])
-                    for key in ("events_sha256", "replay_sha256", "transcript_sha256"):
+                    for key in ("events_sha256", "transcript_sha256"):
                         self.assertRegex(task_report["evidence"][key], r"^[0-9a-f]{64}$")
                     aggregate = baseline._aggregate(
                         task_report["started_at"], manifest, [task_report],

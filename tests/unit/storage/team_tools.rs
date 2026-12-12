@@ -69,6 +69,174 @@ fn start_tool_with_limits(
 }
 
 #[test]
+fn stopped_member_releases_active_quota() {
+    let (_temp, mut storage, session, member) = fixture();
+    let error = storage
+        .create_member_with_options(session, "beta", Some(&selection()), None, "beta", 1)
+        .unwrap_err();
+    assert_eq!(
+        error.data.as_ref().and_then(|data| data["code"].as_str()),
+        Some("team_member_limit_reached")
+    );
+
+    storage.stop_member(session, member.id).unwrap();
+    let new_member = storage
+        .create_member_with_options(session, "beta", Some(&selection()), None, "beta", 1)
+        .unwrap();
+    assert_eq!(new_member.status, MEMBER_STATUS_ACTIVE);
+}
+
+#[test]
+fn stopped_member_wake_respects_active_quota() {
+    let (_temp, mut storage, session, alpha) = fixture();
+    let leader = storage.team(session).unwrap().unwrap().leader_member_id;
+    storage.stop_member(session, alpha.id).unwrap();
+    storage
+        .create_member_with_options(session, "beta", Some(&selection()), None, "beta", 1)
+        .unwrap();
+    let message = storage
+        .send_message(session, Some(leader), Some(alpha.id), "wake")
+        .unwrap();
+    let error = storage
+        .start_member_message_run(
+            session,
+            Uuid::new_v4(),
+            alpha.id,
+            &selection(),
+            &tool_limits(),
+            message.id,
+            1,
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.data.as_ref().and_then(|data| data["code"].as_str()),
+        Some("team_member_limit_reached")
+    );
+}
+
+#[test]
+fn stopped_member_wake_rejects_active_duplicate_name_without_poisoning() {
+    let (_temp, mut storage, session, alpha) = fixture();
+    let leader = storage.team(session).unwrap().unwrap().leader_member_id;
+    storage.stop_member(session, alpha.id).unwrap();
+    storage
+        .create_member_with_options(session, "alpha", Some(&selection()), None, "replacement", 8)
+        .unwrap();
+    let message = storage
+        .send_message(session, Some(leader), Some(alpha.id), "wake")
+        .unwrap();
+    let error = storage
+        .start_member_message_run(
+            session,
+            Uuid::new_v4(),
+            alpha.id,
+            &selection(),
+            &tool_limits(),
+            message.id,
+            8,
+        )
+        .unwrap_err();
+    assert_eq!(error.code, crate::wire::CONFLICT);
+    assert_eq!(
+        error.data.as_ref().and_then(|data| data["code"].as_str()),
+        Some("team_member_name_conflict")
+    );
+    assert!(!storage.is_poisoned());
+    assert!(storage.members(session).is_ok());
+}
+
+#[test]
+fn stop_member_notifies_leader_in_the_same_transaction() {
+    let (_temp, mut storage, session, member) = fixture();
+    let team = storage.team(session).unwrap().unwrap();
+    let leader = team.leader_member_id;
+    let run = start_tool(&mut storage, session, member.id);
+    storage
+        .db
+        .execute(
+            "INSERT INTO team_messages(id,team_id,member_id,sender_member_id,recipient_member_id,role,content,status,created_at)
+             VALUES (?1,?2,?3,?3,NULL,'assistant','last words','delivered',?4)",
+            rusqlite::params![
+                Uuid::new_v4().to_string(),
+                team.id.to_string(),
+                member.id.to_string(),
+                run.created_at
+            ],
+        )
+        .unwrap();
+    storage.stop_member(session, member.id).unwrap();
+    let history = storage.messages(session, Some(leader), 10).unwrap();
+    let notice = history
+        .iter()
+        .find(|message| message.content.contains(r#""kind":"member_stopped""#))
+        .expect("stop must leave a parent-visible settlement notice");
+    assert!(notice.content.contains(&run.id.to_string()));
+    assert!(notice.content.contains(r#""reason":"member_stopped""#));
+    assert!(notice.content.contains(r#""closing_text":"last words""#));
+}
+
+#[test]
+fn stop_member_uses_latest_step_text_as_closing_text() {
+    let (_temp, mut storage, session, member) = fixture();
+    let leader = storage.team(session).unwrap().unwrap().leader_member_id;
+    let run = start_tool(&mut storage, session, member.id);
+    storage
+        .prepare_member_step(
+            session,
+            run.id,
+            member.id,
+            1,
+            &json!({"model":"mock"}),
+            &selection(),
+            &json!([]),
+            None,
+        )
+        .unwrap();
+    storage
+        .record_member_step_response(
+            session,
+            run.id,
+            member.id,
+            1,
+            Some(&json!({
+                "message":{"role":"assistant","content":"last words from the step","tool_calls":[]},
+                "finish_reason":"tool_calls",
+                "metadata":{}
+            })),
+            Some("tool_calls"),
+            None,
+            None,
+        )
+        .unwrap();
+
+    storage.stop_member(session, member.id).unwrap();
+    let history = storage.messages(session, Some(leader), 10).unwrap();
+    let notice = history
+        .iter()
+        .find(|message| message.content.contains(r#""kind":"member_stopped""#))
+        .expect("stop must leave a parent-visible settlement notice");
+    let notice: Value = serde_json::from_str(&notice.content).unwrap();
+    assert_eq!(notice["closing_text"], "last words from the step");
+}
+
+#[test]
+fn quarantine_member_writes_finalizer_reason() {
+    let (_temp, mut storage, session, member) = fixture();
+    let leader = storage.team(session).unwrap().unwrap().leader_member_id;
+    let run = start_tool(&mut storage, session, member.id);
+    storage
+        .quarantine_member_with_change(session, member.id)
+        .unwrap();
+    let history = storage.messages(session, Some(leader), 10).unwrap();
+    let notice = history
+        .iter()
+        .find(|message| message.content.contains(r#""kind":"member_stopped""#))
+        .expect("quarantine must leave a parent-visible notice");
+    assert!(notice.content.contains(&run.id.to_string()));
+    assert!(notice.content.contains(r#""reason":"finalizer_failed""#));
+}
+
+#[test]
 fn captured_team_limits_reject_approval_configuration() {
     let (_temp, mut storage, session, member) = fixture();
     for (field, value) in [
@@ -640,7 +808,7 @@ fn replay_rejects_unsettled_tools_and_request_tampering() {
             .member_tool_calls(session, run.id, member.id)
             .unwrap()[0]
             .status,
-        "unknown"
+        "interrupted"
     );
     storage
         .db
@@ -695,7 +863,8 @@ fn recovery_settles_open_tools_idempotently() {
             None,
         )
         .unwrap();
-    let ids: Vec<Uuid> = (0..3).map(|_| Uuid::new_v4()).collect();
+    let ids: Vec<Uuid> = (0..4).map(|_| Uuid::new_v4()).collect();
+    let names = ["file.read", "file.read", "file.read", "team.message"];
     for (index, id) in ids.iter().enumerate() {
         storage
             .record_member_tool_intent(
@@ -705,7 +874,7 @@ fn recovery_settles_open_tools_idempotently() {
                 1,
                 *id,
                 &format!("call-{index}"),
-                "file.read",
+                names[index],
                 "{}",
                 None,
             )
@@ -722,11 +891,19 @@ fn recovery_settles_open_tools_idempotently() {
         )
         .unwrap();
     storage
+        .record_member_tool_prepared(
+            session, run.id, member.id, 1, ids[3], "p3", "allow", "unknown", None,
+        )
+        .unwrap();
+    storage
         .record_member_tool_started(session, run.id, member.id, 1, ids[2], None)
+        .unwrap();
+    storage
+        .record_member_tool_started(session, run.id, member.id, 1, ids[3], None)
         .unwrap();
     let first = storage.recover_team_dispatches("epoch").unwrap();
     assert_eq!(first.orphaned_runs, 1);
-    assert_eq!(first.interrupted_tools, 2);
+    assert_eq!(first.interrupted_tools, 3);
     assert_eq!(first.unknown_tools, 1);
     let calls = storage
         .member_tool_calls(session, run.id, member.id)
@@ -736,7 +913,7 @@ fn recovery_settles_open_tools_idempotently() {
             .iter()
             .filter(|call| call.status == "interrupted")
             .count(),
-        2
+        3
     );
     assert_eq!(
         calls.iter().filter(|call| call.status == "unknown").count(),
@@ -2347,18 +2524,54 @@ fn stop_member_inserts_missing_and_settles_started_evidence_immediately() {
     storage
         .record_member_tool_started(session, run.id, member.id, 1, started_id, None)
         .unwrap();
+    let effectful_id = Uuid::new_v4();
+    storage
+        .record_member_tool_intent(
+            session,
+            run.id,
+            member.id,
+            1,
+            effectful_id,
+            "effectful",
+            "team.message",
+            "{}",
+            None,
+        )
+        .unwrap();
+    storage
+        .record_member_tool_prepared(
+            session,
+            run.id,
+            member.id,
+            1,
+            effectful_id,
+            "plan-effectful",
+            "allow",
+            "unknown",
+            None,
+        )
+        .unwrap();
+    storage
+        .record_member_tool_started(session, run.id, member.id, 1, effectful_id, None)
+        .unwrap();
 
     storage.stop_member(session, member.id).unwrap();
     let calls = storage
         .member_tool_calls(session, run.id, member.id)
         .unwrap();
-    assert_eq!(calls.len(), 2);
+    assert_eq!(calls.len(), 3);
     let started = calls
         .iter()
         .find(|call| call.provider_tool_id == "started")
         .unwrap();
-    assert_eq!(started.status, "unknown");
-    assert_eq!(started.effect.as_deref(), Some("unknown"));
+    assert_eq!(started.status, "interrupted");
+    assert_eq!(started.effect.as_deref(), Some("none"));
+    let effectful = calls
+        .iter()
+        .find(|call| call.provider_tool_id == "effectful")
+        .unwrap();
+    assert_eq!(effectful.status, "unknown");
+    assert_eq!(effectful.effect.as_deref(), Some("unknown"));
     let missing = calls
         .iter()
         .find(|call| call.provider_tool_id == "missing")
@@ -2445,6 +2658,7 @@ fn startup_recovery_preserves_bound_uninjected_delivery_without_requeueing_it() 
             &selection(),
             &tool_limits(),
             message.id,
+            MAX_TEAM_MEMBERS,
         )
         .unwrap();
     // Stop after durable admission, with no request or injection recorded.

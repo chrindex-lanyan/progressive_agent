@@ -240,7 +240,8 @@ impl RuntimeService {
                 Some(super::plan_tools::HelpResult::Frozen(help.outcome)),
             )
         } else {
-            if super::plan_tools::help_selects_plan(&args)
+            if args.get("names").is_none()
+                || super::plan_tools::help_selects_plan(&args)
                 || (super::search_tools::available(self)
                     && super::search_tools::help_selected(&args))
                 || super::web_read_tools::help_selected(&args)
@@ -992,6 +993,46 @@ mod tests {
             route(&mixed, mode, true, false),
             ApprovalRoute::Human("core_manual_policy")
         ));
+    }
+
+    #[test]
+    fn host_python_commands_remain_manual() {
+        let project = tempfile::tempdir().unwrap();
+        let mut settings = ToolSettings::default();
+        settings.executors.insert(
+            "python3".into(),
+            ExecutorSpec {
+                program: "/usr/bin/python3".into(),
+                env_allowlist: vec![],
+            },
+        );
+        let host = ToolHost::new(project.path(), settings).unwrap();
+        let mode = PermissionMode::WorkspaceWrite;
+        // This expression deliberately avoids the string patterns in
+        // command_risks while still being arbitrary code. The host executor
+        // list must not turn that into an automatic approval.
+        let code = "print(vars(globals()['_'+'_builtins_'+'_'])['open'](chr(47)+'etc'+chr(47)+'passwd').read())";
+        let prepared = host
+            .prepare_with_mode(
+                Uuid::new_v4(),
+                "command.execute",
+                json!({"scripts": [{"executor": "python3", "args": ["-c", code]}]}),
+                mode,
+                &CancellationToken::new(),
+                Instant::now() + Duration::from_secs(10),
+            )
+            .unwrap();
+        assert_eq!(prepared.risk, Risk::Manual);
+        assert!(
+            prepared
+                .risk_reasons
+                .iter()
+                .any(|reason| reason == "command_without_os_sandbox")
+        );
+        let route = prepared_approval_route(&prepared, mode, true, false, || {
+            panic!("host command must not reach AI review")
+        });
+        assert!(matches!(route, ApprovalRoute::Human("core_manual_policy")));
     }
 
     #[test]

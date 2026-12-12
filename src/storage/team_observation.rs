@@ -142,6 +142,7 @@ fn observed_failure(
                     | "member_no_text"
                     | "output_length"
                     | "restricted_output"
+                    | "tool_call_batch_limit"
             )
         }),
         http_status: status

@@ -284,6 +284,12 @@ fn skip_walk_name(name: &str) -> bool {
     name.starts_with('.') || name.len() > 255 || secret_component(name)
 }
 
+pub(super) struct SearchControl<'a> {
+    pub(super) cancel: &'a CancellationToken,
+    pub(super) start: StartFn,
+    pub(super) not_after: Option<std::time::Instant>,
+}
+
 impl Inner {
     #[cfg(test)]
     fn take_search_snapshot_hook(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
@@ -608,10 +614,13 @@ impl Inner {
         glob: Option<GlobPattern>,
         exclude_globs: Vec<GlobPattern>,
         target: DirectoryTarget,
-        cancel: &CancellationToken,
-        start: StartFn,
-        not_after: Option<std::time::Instant>,
+        control: SearchControl<'_>,
     ) -> ToolOutcome {
+        let SearchControl {
+            cancel,
+            start,
+            not_after,
+        } = control;
         let result = (|| {
             let protection = self.begin_directory_scan(&target, cancel, start, not_after)?;
             let (walked, mut truncated) =

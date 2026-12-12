@@ -709,6 +709,45 @@ fn definitions_for(s: &ToolSettings) -> Vec<Value> {
     definitions
 }
 
+fn brief_help_description(text: &str) -> String {
+    let mut out: String = text.chars().take(240).collect();
+    if text.chars().nth(240).is_some() {
+        out.push_str("...");
+    }
+    out
+}
+
+/// A bounded no-argument help index. Full schemas remain available through
+/// named help so the index does not repeat every tool's parameters.
+pub(crate) fn help_index(definitions: &[Value]) -> Value {
+    let tools = definitions
+        .iter()
+        .filter_map(|definition| {
+            let function = definition.get("function")?;
+            let name = function.get("name")?.as_str()?;
+            let description = function
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let required = function
+                .pointer("/parameters/required")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            Some(json!({
+                "name": name,
+                "description": brief_help_description(description),
+                "required": required,
+            }))
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "index": true,
+        "tools": tools,
+        "hint": "Call help with names to read a complete schema.",
+    })
+}
+
 #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
 mod backend;
 mod process_observation;

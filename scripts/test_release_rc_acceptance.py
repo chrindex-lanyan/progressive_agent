@@ -44,10 +44,6 @@ def _base_files() -> dict[str, tuple[bytes, int]]:
         "Cargo.lock": (b"# lock\n", 0o644),
         "plugins/webui/webui": (b"#!/bin/sh\n", 0o755),
         "plugins/python-deepseek/run.py": (b"# stdlib plugin\n", 0o644),
-        "plugins/python-documents/run.py": (b"# document plugin\n", 0o644),
-        "plugins/python-documents/requirements.txt": (b"pypdf==7.0.0\n", 0o644),
-        "scripts/setup_documents.py": (b"# optional setup\n", 0o644),
-        "plugins/python-pdf-preview/run.py": (b"# pdf preview worker\n", 0o644),
     }
 
 
@@ -293,18 +289,14 @@ class ArchiveAcceptanceTests(unittest.TestCase):
         with self.assertRaisesRegex(acceptance.AcceptanceError, "required package file"):
             acceptance.verify_archive(archive, self._output(), HEAD, VERSION)
 
-    def test_missing_required_python_plugin_files_are_rejected(self) -> None:
-        required_plugins = (
+    def test_retired_python_plugins_are_not_required(self) -> None:
+        for rel in (
             "plugins/python-documents/run.py",
             "plugins/python-documents/requirements.txt",
+            "scripts/setup_documents.py",
             "plugins/python-pdf-preview/run.py",
-        )
-        for index, rel in enumerate(required_plugins):
-            with self.subTest(missing=rel):
-                self.assertIn(rel, acceptance.REQUIRED_FILES)
-                archive = make_archive(self.root / f"missing-plugin-{index}.tar.gz", omit={rel})
-                with self.assertRaisesRegex(acceptance.AcceptanceError, "required package file"):
-                    acceptance.verify_archive(archive, self._output(f"out-plugin-{index}"), HEAD, VERSION)
+        ):
+            self.assertNotIn(rel, acceptance.REQUIRED_FILES)
 
     def test_wrong_package_root_is_rejected_even_with_matching_manifest(self) -> None:
         archive = self._archive()

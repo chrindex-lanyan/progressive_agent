@@ -122,7 +122,7 @@ fn request_body(
     if !tools.is_empty() {
         body["tools"] = json!(tools);
         body["tool_choice"] = json!("auto");
-        body["parallel_tool_calls"] = json!(true);
+        body["parallel_tool_calls"] = json!(false);
     }
     if continuation::enabled(config) {
         body["reasoning"] = json!({"effort":config.reasoning_effort});
@@ -510,7 +510,7 @@ pub(super) fn validate_body(config: &ProviderConfig, body: &Value) -> Result<(),
             }
             validate_flat_tools(tools)?;
             if object.get("tool_choice").and_then(Value::as_str) != Some("auto")
-                || object.get("parallel_tool_calls") != Some(&Value::Bool(true))
+                || object.get("parallel_tool_calls") != Some(&Value::Bool(false))
             {
                 return Err(fail("unsupported", "noncanonical_request_body"));
             }
@@ -793,6 +793,7 @@ struct Collector {
     item_done_ids: HashSet<String>,
     item_done_output_indices: HashSet<u64>,
     weak_text_events: usize,
+    refused: bool,
     calls: Vec<Call>,
     by_item: HashMap<String, usize>,
     by_output: HashMap<u64, usize>,
@@ -814,6 +815,7 @@ impl Collector {
             item_done_ids: HashSet::new(),
             item_done_output_indices: HashSet::new(),
             weak_text_events: 0,
+            refused: false,
             calls: Vec::new(),
             by_item: HashMap::new(),
             by_output: HashMap::new(),
@@ -1011,9 +1013,10 @@ impl Collector {
                 Ok(())
             }
             "response.refusal.delta" => {
-                // MVP has no refusal channel; the delta is tolerated and
-                // validated but never converted into assistant text.
+                // A refusal is a terminal outcome, not an empty answer. Mark it
+                // here and turn it into a stable provider error on completion.
                 let _ = optional_string(root, "delta")?;
+                self.refused = true;
                 Ok(())
             }
             "response.function_call_arguments.delta" => {
@@ -1058,7 +1061,9 @@ impl Collector {
                         if optional_string(item, "id")?.is_none() && output_index.is_none() {
                             self.weak_text_events += 1;
                         }
-                        append_message_text(&mut self.text_item, item)?;
+                        if append_message_text(&mut self.text_item, item)? {
+                            self.refused = true;
+                        }
                         Ok(())
                     }
                     _ => Ok(()),
@@ -1342,7 +1347,9 @@ impl Collector {
                             return Err(fail("protocol", "duplicate_output_item"));
                         }
                     }
-                    append_message_text(&mut self.text_completed, item)?;
+                    if append_message_text(&mut self.text_completed, item)? {
+                        self.refused = true;
+                    }
                 }
                 "function_call" => {
                     let call_id = optional_string(item, "call_id")?;
@@ -1384,6 +1391,9 @@ impl Collector {
     fn complete(self) -> Result<Completion, ProviderError> {
         if !self.terminal {
             return Err(self.attach(fail("incomplete", "missing_terminal")));
+        }
+        if self.refused {
+            return Err(self.attach(fail("incomplete", "restricted_output")));
         }
         if self.weak_text_events > 1 && self.text_completed.is_empty() {
             // Multiple weakly identified full-text events are ambiguous without
@@ -1481,13 +1491,14 @@ fn optional_string<'a>(
 fn append_message_text(
     target: &mut String,
     item: &Map<String, Value>,
-) -> Result<(), ProviderError> {
+) -> Result<bool, ProviderError> {
     let content = item
         .get("content")
         .ok_or_else(|| fail("protocol", "missing_message_content"))?;
     let parts = content
         .as_array()
         .ok_or_else(|| fail("unsupported", "message_content_type"))?;
+    let mut refused = false;
     for part in parts {
         let part = object(part)?;
         match part.get("type").and_then(Value::as_str) {
@@ -1496,11 +1507,11 @@ fn append_message_text(
                     target.push_str(text);
                 }
             }
-            Some("refusal") => {}
+            Some("refusal") => refused = true,
             _ => return Err(fail("unsupported", "content_part_type")),
         }
     }
-    Ok(())
+    Ok(refused)
 }
 
 fn normalize_usage(usage: &Map<String, Value>) -> Value {

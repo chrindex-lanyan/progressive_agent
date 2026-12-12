@@ -65,7 +65,15 @@ async fn snapshot_help_lists_actual_tools_and_resolves_named_team_schema() {
     let requests = f.mock.requests.lock().unwrap();
     let frozen = &requests[0]["tools"];
     let visible = &index["result"]["tools"];
-    let names = |tools: &Value| -> Vec<Value> {
+    let index_names = |tools: &Value| -> Vec<Value> {
+        tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].clone())
+            .collect()
+    };
+    let full_names = |tools: &Value| -> Vec<Value> {
         tools
             .as_array()
             .unwrap()
@@ -75,16 +83,16 @@ async fn snapshot_help_lists_actual_tools_and_resolves_named_team_schema() {
     };
 
     assert_eq!(index["status"], "completed");
-    assert_eq!(names(visible), names(frozen));
-    for schema in visible.as_array().unwrap() {
-        let name = schema["function"]["name"].as_str().unwrap();
-        let requested = definition(frozen, name);
-        assert_eq!(
-            schema["function"]["parameters"], requested["function"]["parameters"],
-            "{name}"
-        );
+    assert_eq!(index["result"]["index"], true);
+    assert_eq!(index_names(visible), full_names(frozen));
+    for card in visible.as_array().unwrap() {
+        assert!(card.get("function").is_none(), "index must stay a summary");
+        let name = card["name"].as_str().unwrap();
+        definition(frozen, name);
+        assert!(card["description"].as_str().is_some());
+        assert!(card["required"].is_array());
     }
-    let file_schema = definition(visible, "file_read");
+    let file_schema = definition(&file["result"]["tools"], "file_read");
     assert_eq!(file["result"]["tools"], json!([file_schema]));
     assert!(
         file_schema["function"]["description"]
@@ -151,9 +159,20 @@ async fn snapshot_help_keeps_owning_tools_while_awaiting_manual_approval() {
     let after = result_for(&history, &assets, "after-off");
     let requests = f.mock.requests.lock().unwrap();
     assert_eq!(before["status"], "completed");
-    assert_eq!(
-        definition(&before["result"]["tools"], "team_spawn"),
-        definition(&requests[0]["tools"], "team_spawn")
+    assert_eq!(before["result"]["index"], true);
+    assert!(
+        before["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|card| card["name"] == "team_spawn")
+    );
+    assert!(
+        before["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|card| card.get("function").is_none())
     );
     assert!(
         requests[1]["tools"]

@@ -1,10 +1,24 @@
 """Smoke checks for the advertised Core schema and operator capabilities."""
 
 import os
+import re
+from pathlib import Path
 from typing import Any
 
 import browser_smoke as base
-from offline_backup import MAX_SUPPORTED_USER_VERSION as FULL_WIRING_STORAGE_SCHEMA
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _current_storage_schema() -> int:
+    source = (ROOT / "src/storage.rs").read_text(encoding="utf-8")
+    match = re.search(r"pub const DATABASE_SCHEMA_VERSION:\s*u32\s*=\s*(\d+);", source)
+    if match is None:
+        raise RuntimeError("cannot read DATABASE_SCHEMA_VERSION from src/storage.rs")
+    return int(match.group(1))
+
+
+FULL_WIRING_STORAGE_SCHEMA = _current_storage_schema()
 
 
 # Required operator capabilities for this fixture; unrelated additions are allowed.

@@ -904,6 +904,52 @@ async fn unsupported_write_and_command_are_denied_without_side_effects() {
 }
 
 #[tokio::test]
+async fn member_generic_help_is_a_bounded_index() {
+    let fixture = fixture().await;
+    fixture.start_team().await;
+    let session = fixture.session().await;
+    let member = fixture.member(session, "alpha", "tools", "alpha").await;
+    fixture
+        .mock
+        .push(calls_message(vec![call("help-1", "help", json!({}))]));
+    fixture.mock.push(text_message("indexed"));
+
+    let invocation = fixture
+        .call(
+            "team.member.invoke",
+            json!({
+                "session_id": session,
+                "member_id": member,
+                "input": "help",
+                "tools": true,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invocation["content"], "indexed");
+
+    let second = fixture.mock.request(1);
+    let help_message = second["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool" && message["tool_call_id"] == "help-1")
+        .unwrap();
+    let help_result: Value =
+        serde_json::from_str(help_message["content"].as_str().unwrap()).unwrap();
+    assert_eq!(help_result["result"]["index"], true);
+    let cards = help_result["result"]["tools"].as_array().unwrap();
+    assert_eq!(
+        cards
+            .iter()
+            .map(|card| card["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["file_read", "file_list", "file_glob", "file_search", "help"]
+    );
+    assert!(cards.iter().all(|card| card.get("function").is_none()));
+}
+
+#[tokio::test]
 async fn help_and_file_list_keep_allowlist_order_and_filter_help() {
     let fixture = fixture().await;
     fixture.start_team().await;
@@ -1728,6 +1774,60 @@ async fn provider_failure_after_one_tool_keeps_evidence_and_stops_requests() {
 }
 
 #[tokio::test]
+#[cfg(debug_assertions)]
+async fn finalizer_failure_quarantines_member_and_notifies_leader() {
+    let fixture = fixture().await;
+    fixture.start_team().await;
+    let session = fixture.session().await;
+    let member = fixture.member(session, "alpha", "tools", "alpha").await;
+    fixture
+        .core
+        .fail_next_member_finalizer_for_test(member)
+        .unwrap();
+    fixture.mock.push(text_message("member done"));
+    fixture
+        .call(
+            "team.message.send",
+            json!({"session_id":session,"recipient_member_id":member,"content":"finish"}),
+        )
+        .await
+        .unwrap();
+
+    let mut status = String::new();
+    for _ in 0..300 {
+        let members = fixture
+            .call("team.member.list", json!({"session_id":session}))
+            .await
+            .unwrap();
+        status = members
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == json!(member))
+            .and_then(|row| row["status"].as_str())
+            .unwrap_or("")
+            .to_owned();
+        if status == "stopped" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(status, "stopped");
+    assert!(fixture.core.team_dispatch_ready());
+    let conn = fixture.db();
+    let notices: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM team_messages
+             WHERE content LIKE '%member_stopped%'
+               AND content LIKE '%finalizer_failed%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(notices, 1);
+}
+
+#[tokio::test]
 async fn stop_during_second_provider_writes_one_stopped_completion_and_no_late_change() {
     let fixture = fixture().await;
     fixture.start_team().await;
@@ -1802,11 +1902,9 @@ async fn stop_during_second_provider_writes_one_stopped_completion_and_no_late_c
         1,
         "stop writes one completion and a late result writes none"
     );
-    assert_eq!(
-        fixture.mock.count(),
-        2,
-        "a stopped in-flight second request never sends a third request"
-    );
+    // The stop notice may wake the leader and add one parent request. The
+    // member request count is checked by the unchanged run evidence above.
+    assert_eq!(after_run["requests"], 2);
 }
 
 #[tokio::test]

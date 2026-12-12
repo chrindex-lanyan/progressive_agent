@@ -1735,29 +1735,6 @@ def event_validation(events: Sequence[Mapping[str, Any]], tool_calls: int) -> tu
     return ok, {"ok": ok, "counts": dict(counts), "expected": expected}
 
 
-def replay_validation(replay: Any, session_id: str, tool_calls: int) -> tuple[bool, dict[str, Any]]:
-    requests = replay.get("requests") if isinstance(replay, dict) else None
-    ok = (
-        isinstance(replay, dict)
-        and replay.get("report_version") == 1
-        and replay.get("session_id") == session_id
-        and replay.get("replayable") is True
-        and replay.get("network_called") is False
-        and replay.get("tools_called") is False
-        and isinstance(requests, list)
-        and len(requests) == tool_calls + 1
-        and all(isinstance(item, dict) and item.get("matches") is True for item in requests)
-    )
-    return ok, {
-        "ok": ok,
-        "report_version": replay.get("report_version") if isinstance(replay, dict) else None,
-        "request_count": len(requests) if isinstance(requests, list) else None,
-        "replayable": replay.get("replayable") if isinstance(replay, dict) else None,
-        "network_called": replay.get("network_called") if isinstance(replay, dict) else None,
-        "tools_called": replay.get("tools_called") if isinstance(replay, dict) else None,
-    }
-
-
 def approval_records(events: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     for event in events:
@@ -1974,7 +1951,6 @@ def run_task(
         wait_returned = time.monotonic()
         events = _read_events(client, session_id)
         approvals = approval_records(events)
-        replay = client.rpc("session.replay", {"session_id": session_id})
         transcript = client.rpc("session.transcript", {"session_id": session_id, "after_seq": "0", "limit": 128})
         quality, changed = _run_quality(task, workspace, {**base_env, "PYTHONDONTWRITEBYTECODE": "1"})
         budget_exhausted = state["controls"]["budget_exhausted"] is True
@@ -1997,8 +1973,6 @@ def run_task(
             execution = _real_execution_validation(events, real_plan, task["id"], usage)
             quality["event_validation"] = execution
             approval_ok, approval_details = approval_validation(approvals, human_denials, None)
-            request_count = sum((e.get("type") or e.get("kind")) == "request.snapshot" for e in events)
-            replay_ok, replay_details = replay_validation(replay, session_id, request_count - 1)
             validations = (("event", execution["ok"]),)
         else:
             tool_calls = len(loopback.tool_names)
@@ -2011,12 +1985,10 @@ def run_task(
             approval_ok, approval_details = approval_validation(approvals, human_denials, categories)
             usage_ok, usage_details = usage_fixture_validation(usage, tool_calls)
             event_ok, event_details = event_validation(events, tool_calls)
-            replay_ok, replay_details = replay_validation(replay, session_id, tool_calls)
             quality["usage_fixture_validation"] = usage_details
             quality["event_validation"] = event_details
             validations = (("usage_fixture", usage_ok), ("event", event_ok))
         quality["approval_validation"] = approval_details
-        quality["replay_validation"] = replay_details
         quality["webui_validation"] = {
             "ok": webui_ok,
             "health_ready": bool(isinstance(webui_health, dict) and webui_health.get("ready") is True),
@@ -2027,7 +1999,6 @@ def run_task(
         for label, ok in (
             ("approval", approval_ok),
             *validations,
-            ("replay", replay_ok),
             ("webui", webui_ok),
         ):
             if not ok:
@@ -2086,8 +2057,6 @@ def run_task(
                 "last_seq": events[-1].get("seq") if events else None,
                 "event_types": dict(Counter((event.get("type") or event.get("kind") or "unknown") for event in events)),
                 "events_sha256": canonical_hash(events),
-                "replay_sha256": canonical_hash(replay),
-                "replay": replay_details,
                 "transcript_sha256": canonical_hash(transcript),
                 "webui": {
                     "health": webui_health,
@@ -2153,7 +2122,7 @@ def run_task(
             "quality": {"status": "failed", "error": message, "human_review": {"status": "not_measured"}},
             "usage": usage_report(None, []),
             "cost": {"currency": "USD", "price_version": None, "estimated": None, "actual": None, "unknown": True, "success_cost_per_pass": None, "reason": "run failed before evidence collection"},
-            "evidence": {"session_id": None, "event_count": 0, "last_seq": None, "events_sha256": None, "replay_sha256": None, "transcript_sha256": None},
+            "evidence": {"session_id": None, "event_count": 0, "last_seq": None, "events_sha256": None, "transcript_sha256": None},
             "limitations": [
                 "loopback run failed; no real model/cost claim",
                 "no browser UI screenshot or UI acceptance was performed",

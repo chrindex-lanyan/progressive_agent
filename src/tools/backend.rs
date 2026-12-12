@@ -414,6 +414,10 @@ fn plan_policy(plan: &Plan) -> (Risk, Vec<String>) {
                     .collect();
                 (Risk::Ask, reasons.into_iter().map(str::to_owned).collect())
             } else {
+                // A host execution plan has no OS sandbox. Do not infer
+                // safety from the absence of a string heuristic match: the
+                // command still runs with the service account's permissions
+                // and must remain subject to human review.
                 (Risk::Manual, reasons)
             }
         }

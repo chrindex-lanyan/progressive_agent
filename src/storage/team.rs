@@ -202,10 +202,56 @@ fn insert_missing_tool_evidence(
     Ok(inserted)
 }
 
+const MAX_CLOSING_TEXT_BYTES: usize = MAX_MESSAGE_BYTES.saturating_sub(512);
+
+fn bounded_closing_text(content: &str) -> Option<String> {
+    if content.trim().is_empty() {
+        return None;
+    }
+    if content.len() <= MAX_CLOSING_TEXT_BYTES {
+        return Some(content.to_owned());
+    }
+    let mut end = MAX_CLOSING_TEXT_BYTES;
+    while end > 0 && !content.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(content[..end].to_owned())
+}
+
+fn last_member_assistant_text(
+    tx: &Transaction<'_>,
+    run_id: &str,
+    member_id: &str,
+) -> rusqlite::Result<Option<String>> {
+    let mut stmt = tx.prepare(
+        "SELECT response_json FROM team_member_steps
+         WHERE run_id=?1 AND member_id=?2 AND response_json IS NOT NULL
+         ORDER BY step_index DESC",
+    )?;
+    let rows = stmt.query_map(params![run_id, member_id], |row| row.get::<_, String>(0))?;
+    for row in rows {
+        let response_json = row?;
+        let Ok(value) = serde_json::from_str::<Value>(&response_json) else {
+            continue;
+        };
+        let content = value
+            .pointer("/message/content")
+            .or_else(|| value.get("content"))
+            .and_then(Value::as_str);
+        if let Some(content) = content
+            && let Some(text) = bounded_closing_text(content)
+        {
+            return Ok(Some(text));
+        }
+    }
+    Ok(None)
+}
+
 fn settle_unfinished_tool_evidence(
     tx: &Transaction<'_>,
     run_id: &str,
     now: &str,
+    settle_started_reads: bool,
 ) -> rusqlite::Result<usize> {
     let interrupted = tx.execute(
         "UPDATE team_member_tool_calls
@@ -213,13 +259,54 @@ fn settle_unfinished_tool_evidence(
          WHERE run_id=?2 AND status IN ('intent','prepared')",
         params![now, run_id],
     )?;
-    let unknown = tx.execute(
-        "UPDATE team_member_tool_calls
-         SET status='unknown',effect='unknown',finished_at=?1
-         WHERE run_id=?2 AND status='started'",
-        params![now, run_id],
-    )?;
-    Ok(interrupted.saturating_add(unknown))
+    let read_only_started = if settle_started_reads {
+        tx.execute(
+            "UPDATE team_member_tool_calls
+             SET status='interrupted',effect='none',finished_at=?1
+             WHERE run_id=?2 AND status='started'
+               AND tool_name IN (?3,?4,?5,?6,?7)",
+            params![
+                now,
+                run_id,
+                MEMBER_READ_ONLY_TOOL_NAMES[0],
+                MEMBER_READ_ONLY_TOOL_NAMES[1],
+                MEMBER_READ_ONLY_TOOL_NAMES[2],
+                MEMBER_READ_ONLY_TOOL_NAMES[3],
+                MEMBER_READ_ONLY_TOOL_NAMES[4],
+            ],
+        )?
+    } else {
+        0
+    };
+    let unknown = if settle_started_reads {
+        tx.execute(
+            "UPDATE team_member_tool_calls
+             SET status='unknown',effect='unknown',finished_at=?1
+             WHERE run_id=?2 AND status='started'
+               AND tool_name NOT IN (?3,?4,?5,?6,?7)",
+            params![
+                now,
+                run_id,
+                MEMBER_READ_ONLY_TOOL_NAMES[0],
+                MEMBER_READ_ONLY_TOOL_NAMES[1],
+                MEMBER_READ_ONLY_TOOL_NAMES[2],
+                MEMBER_READ_ONLY_TOOL_NAMES[3],
+                MEMBER_READ_ONLY_TOOL_NAMES[4],
+            ],
+        )?
+    } else {
+        // A failed finalizer may still receive a late tool result. Keep every
+        // started call unknown so that result can resolve the evidence.
+        tx.execute(
+            "UPDATE team_member_tool_calls
+             SET status='unknown',effect='unknown',finished_at=?1
+             WHERE run_id=?2 AND status='started'",
+            params![now, run_id],
+        )?
+    };
+    Ok(interrupted
+        .saturating_add(read_only_started)
+        .saturating_add(unknown))
 }
 
 fn validate_member_tool_effect(
@@ -1414,6 +1501,24 @@ impl Storage {
         session: Uuid,
         member_id: Uuid,
     ) -> std::result::Result<(TeamMember, bool), RpcError> {
+        self.stop_member_with_change_reason(session, member_id, "member_stopped")
+    }
+
+    /// Quarantine a member after a failed finalizer with a distinct durable reason.
+    pub(crate) fn quarantine_member_with_change(
+        &mut self,
+        session: Uuid,
+        member_id: Uuid,
+    ) -> std::result::Result<(TeamMember, bool), RpcError> {
+        self.stop_member_with_change_reason(session, member_id, "finalizer_failed")
+    }
+
+    fn stop_member_with_change_reason(
+        &mut self,
+        session: Uuid,
+        member_id: Uuid,
+        reason: &str,
+    ) -> std::result::Result<(TeamMember, bool), RpcError> {
         self.require_active(session)?;
         let team = self.require_team(session)?;
         let member = self
@@ -1611,7 +1716,8 @@ impl Storage {
                         &now,
                     )
                     .map_err(storage_error)?;
-                    settle_unfinished_tool_evidence(&tx, run_id, &now).map_err(storage_error)?;
+                    settle_unfinished_tool_evidence(&tx, run_id, &now, true)
+                        .map_err(storage_error)?;
                 }
                 tx.execute(
                     "INSERT INTO team_completions(id,team_id,member_id,run_id,task_id,status,summary,error_kind,error_code,created_at)
@@ -1625,6 +1731,73 @@ impl Storage {
                         task_id,
                         now
                     ],
+                )
+                .map_err(storage_error)?;
+                // The parent receives one durable settlement notice in the same
+                // transaction that stops the member, mirroring the subagent
+                // settlement path. A crash after commit still leaves the notice.
+                let notice_id = Uuid::new_v4();
+                // Match the subagent settlement notice: include the last
+                // assistant text produced after this run started, when one
+                // exists. A member message already addressed to the leader is
+                // not repeated as closing text.
+                let closing_text: Option<String> = tx
+                    .query_row(
+                        "SELECT content FROM team_messages
+                         WHERE team_id=?1 AND member_id=?2 AND role='assistant'
+                           AND created_at>=?3
+                           AND (recipient_member_id IS NULL OR recipient_member_id!=?4)
+                         ORDER BY created_at DESC,rowid DESC LIMIT 1",
+                        params![
+                            team.id.to_string(),
+                            member_id.to_string(),
+                            created_at,
+                            team.leader_member_id.to_string()
+                        ],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(storage_error)?;
+                let closing_text = match closing_text.and_then(|text| bounded_closing_text(&text)) {
+                    Some(text) => Some(text),
+                    None => last_member_assistant_text(&tx, run_id, &member_id.to_string())
+                        .map_err(storage_error)?,
+                };
+                let mut notice_value = json!({
+                    "kind":"member_stopped",
+                    "run_id":run_id,
+                    "task_id":task_id,
+                    "member_id":member_id,
+                    "status":"stopped",
+                    "error_kind":"cancelled",
+                    "error_code":"member_stopped",
+                    "reason":reason,
+                    "closing_text":closing_text,
+                });
+                let mut notice = notice_value.to_string();
+                if notice.len() > MAX_MESSAGE_BYTES {
+                    // JSON escaping can expand a bounded text. The closing
+                    // text is optional; the settlement notice is not.
+                    notice_value["closing_text"] = Value::Null;
+                    notice = notice_value.to_string();
+                }
+                tx.execute(
+                    "INSERT INTO team_messages(id,team_id,member_id,sender_member_id,recipient_member_id,role,content,status,created_at)
+                     VALUES (?1,?2,?3,?4,?3,'assistant',?5,'delivered',?6)",
+                    params![
+                        notice_id.to_string(),
+                        team.id.to_string(),
+                        team.leader_member_id.to_string(),
+                        member_id.to_string(),
+                        notice,
+                        now
+                    ],
+                )
+                .map_err(storage_error)?;
+                tx.execute(
+                    "INSERT INTO inputs(id,session_id,operation_id,content,created_at,consumed_by,origin)
+                     VALUES (?1,?2,?1,?3,?4,NULL,'team_message')",
+                    params![notice_id.to_string(), session.to_string(), notice, now],
                 )
                 .map_err(storage_error)?;
             }
@@ -2792,9 +2965,11 @@ impl Storage {
             dispatch_id,
             limits,
             None,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_member_message_run(
         &mut self,
         session: Uuid,
@@ -2803,6 +2978,7 @@ impl Storage {
         selection: &ModelSelection,
         limits: &Value,
         trigger: Uuid,
+        max_active_workers: usize,
     ) -> std::result::Result<MemberRun, RpcError> {
         let controls = self.controls(session)?;
         if controls.user_stopped || controls.needs_review || controls.budget_exhausted {
@@ -2818,6 +2994,7 @@ impl Storage {
             None,
             limits,
             Some(trigger),
+            Some(max_active_workers),
         )
     }
 
@@ -2833,6 +3010,7 @@ impl Storage {
         dispatch_id: Option<Uuid>,
         limits: &Value,
         trigger: Option<Uuid>,
+        max_active_workers: Option<usize>,
     ) -> std::result::Result<MemberRun, RpcError> {
         if run_id.is_nil() {
             return Err(RpcError::invalid_params("member run id must be non-nil"));
@@ -2901,6 +3079,53 @@ impl Storage {
             if active == 0 {
                 if trigger.is_none() {
                     return Err(RpcError::new(CONFLICT, "team member is unavailable"));
+                }
+                if let Some(max_active_workers) = max_active_workers {
+                    let limit = max_active_workers.clamp(1, MAX_TEAM_MEMBERS);
+                    let active_workers: i64 = tx
+                        .query_row(
+                            "SELECT COUNT(*) FROM team_members
+                             WHERE team_id=?1 AND role='member' AND status='active'",
+                            [team.id.to_string()],
+                            |row| row.get(0),
+                        )
+                        .map_err(storage_error)?;
+                    if active_workers >= i64::try_from(limit).unwrap_or(i64::MAX) {
+                        return Err(RpcError::new(CONFLICT, "team member limit reached")
+                            .with_data(json!({
+                                "code": "team_member_limit_reached",
+                                "active_workers": active_workers,
+                                "max_team_members": limit,
+                            })));
+                    }
+                }
+                // A stopped member may keep its name while a replacement is
+                // active. Reactivating it would violate the partial unique
+                // index on active names; return a clean conflict instead of
+                // letting a constraint error poison all storage.
+                let name_conflict: i64 = tx
+                    .query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM team_members other
+                            WHERE other.team_id=?1 AND other.role='member' AND other.status='active'
+                              AND other.id<>?2
+                              AND other.name=(
+                                  SELECT name FROM team_members WHERE id=?2 AND team_id=?1
+                              )
+                         )",
+                        params![team.id.to_string(), member_id.to_string()],
+                        |row| row.get(0),
+                    )
+                    .map_err(storage_error)?;
+                if name_conflict != 0 {
+                    return Err(
+                        RpcError::new(CONFLICT, "team member name is already active").with_data(
+                            json!({
+                                "code": "team_member_name_conflict",
+                                "member_id": member_id,
+                            }),
+                        ),
+                    );
                 }
                 // The wake binding below must succeed or this reactivation is rolled back.
                 tx.execute(
@@ -5479,7 +5704,7 @@ impl Storage {
                 &now,
             )
             .map_err(storage_error)?;
-            settle_unfinished_tool_evidence(&tx, &run_id.to_string(), &now)
+            settle_unfinished_tool_evidence(&tx, &run_id.to_string(), &now, true)
                 .map_err(storage_error)?;
             if let Some(dispatch_id) = run.dispatch_id {
                 let changed = tx
@@ -5657,7 +5882,7 @@ impl Storage {
                 &now,
             )
             .map_err(storage_error)?;
-            settle_unfinished_tool_evidence(&tx, &run_id.to_string(), &now)
+            settle_unfinished_tool_evidence(&tx, &run_id.to_string(), &now, false)
                 .map_err(storage_error)?;
             if let Some(dispatch_id) = run.dispatch_id {
                 let changed = tx
@@ -6323,15 +6548,42 @@ impl Storage {
                     [now.as_str()],
                 )
                 .map_err(storage_error)?;
+            let read_only_started = tx
+                .execute(
+                    "UPDATE team_member_tool_calls
+                     SET status='interrupted',effect='none',finished_at=?1
+                     WHERE status='started'
+                       AND tool_name IN (?2,?3,?4,?5,?6)",
+                    params![
+                        now.as_str(),
+                        MEMBER_READ_ONLY_TOOL_NAMES[0],
+                        MEMBER_READ_ONLY_TOOL_NAMES[1],
+                        MEMBER_READ_ONLY_TOOL_NAMES[2],
+                        MEMBER_READ_ONLY_TOOL_NAMES[3],
+                        MEMBER_READ_ONLY_TOOL_NAMES[4],
+                    ],
+                )
+                .map_err(storage_error)?;
             let unknown = tx
                 .execute(
                     "UPDATE team_member_tool_calls
                      SET status='unknown',effect='unknown',finished_at=?1
-                     WHERE status='started'",
-                    [now.as_str()],
+                     WHERE status='started'
+                       AND tool_name NOT IN (?2,?3,?4,?5,?6)",
+                    params![
+                        now.as_str(),
+                        MEMBER_READ_ONLY_TOOL_NAMES[0],
+                        MEMBER_READ_ONLY_TOOL_NAMES[1],
+                        MEMBER_READ_ONLY_TOOL_NAMES[2],
+                        MEMBER_READ_ONLY_TOOL_NAMES[3],
+                        MEMBER_READ_ONLY_TOOL_NAMES[4],
+                    ],
                 )
                 .map_err(storage_error)?;
-            report.interrupted_tools = report.interrupted_tools.saturating_add(interrupted);
+            report.interrupted_tools = report
+                .interrupted_tools
+                .saturating_add(interrupted)
+                .saturating_add(read_only_started);
             report.unknown_tools = report.unknown_tools.saturating_add(unknown);
             if let Some(hook) = after_cleanup.as_mut() {
                 hook(&tx);

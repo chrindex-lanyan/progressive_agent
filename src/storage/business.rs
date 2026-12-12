@@ -903,9 +903,24 @@ impl Storage {
         record.status = status.into();
         record.reason = Some(reason.into());
         record.updated_at = now_timestamp();
-        let result = self.db.execute("UPDATE approvals SET status=?1,reason=?2,updated_at=?3 WHERE id=?4 AND status='pending'",
-            params![status,reason,record.updated_at,id.to_string()]).map(|_| record).map_err(storage_error);
-        self.business_result(result)
+        let changed = self
+            .db
+            .execute(
+                "UPDATE approvals SET status=?1,reason=?2,updated_at=?3 WHERE id=?4 AND status='pending'",
+                params![status, reason, record.updated_at, id.to_string()],
+            )
+            .map_err(storage_error)?;
+        if changed == 0 {
+            let current = self
+                .find_approval(id)
+                .map_err(storage_error)?
+                .ok_or_else(|| RpcError::new(NOT_FOUND, "approval not found"))?;
+            if current.status == status {
+                return Ok(current);
+            }
+            return Err(RpcError::new(CONFLICT, "approval decision is irreversible"));
+        }
+        Ok(record)
     }
 
     pub fn list_approvals(

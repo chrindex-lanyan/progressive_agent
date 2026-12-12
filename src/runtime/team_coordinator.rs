@@ -17,8 +17,22 @@ use uuid::Uuid;
 use super::{ActiveRunRegistry, RuntimeService, RuntimeSettings};
 use crate::providers::registry::ActiveModel;
 use crate::storage::Storage;
-use crate::team::TeamMessage;
+use crate::team::{FinalizedRun, MemberRunProgress, TeamMessage};
 use crate::wire::{self, RpcError};
+
+#[cfg(debug_assertions)]
+pub(super) static FAIL_NEXT_FINALIZER: Mutex<Vec<Uuid>> = Mutex::new(Vec::new());
+
+struct RunGuard {
+    runs: Arc<ActiveRunRegistry>,
+    run_id: Uuid,
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        self.runs.unregister(self.run_id);
+    }
+}
 
 pub struct TeamCoordinator {
     storage: Arc<Mutex<Storage>>,
@@ -200,6 +214,7 @@ impl TeamCoordinator {
                 });
                 let run_limits = serde_json::to_value(runtime.live_settings().unattended_limits())
                     .unwrap_or_else(|_| json!({}));
+                let max_active_workers = runtime.live_settings().max_team_members as usize;
                 let failed_run_id = Uuid::new_v4();
                 let storage = self.storage.clone();
                 let runs = self.runs.clone();
@@ -212,6 +227,7 @@ impl TeamCoordinator {
                             &fallback_selection,
                             &run_limits,
                             trigger,
+                            max_active_workers,
                         )?;
                         store.fail_member_run_progress(
                             session,
@@ -269,6 +285,7 @@ impl TeamCoordinator {
             let runs = self.runs.clone();
             let admit_token = token.clone();
             let run_selection = model.selection.clone();
+            let max_active_workers = runtime.live_settings().max_team_members as usize;
             let admitted = tokio::task::spawn_blocking(move || {
                 with_terminal_storage(&storage, &runs, |store| {
                     if admit_token.is_cancelled() {
@@ -282,6 +299,7 @@ impl TeamCoordinator {
                         &run_selection,
                         &run_limits,
                         trigger,
+                        max_active_workers,
                     )?;
                     Ok((run, history))
                 })
@@ -351,12 +369,15 @@ impl TeamCoordinator {
         let process_epoch = self.process_epoch.clone();
         let mut providers = self.providers.lock().await;
         providers.spawn(async move {
+            let _run_guard = RunGuard {
+                runs: runs.clone(),
+                run_id,
+            };
             if stopping.load(Ordering::SeqCst)
                 || !dispatch_ready.load(Ordering::SeqCst)
                 || !runs.is_accepting()
                 || token.is_cancelled()
             {
-                runs.unregister(run_id);
                 return;
             }
             let result = Box::pin(runtime.member_loop(
@@ -375,7 +396,6 @@ impl TeamCoordinator {
             .map(|success| (success.resolved, success.completion, success.progress))
             .map_err(|failure| (failure.error, failure.progress));
             if !runs.is_accepting() {
-                runs.unregister(run_id);
                 return;
             }
             let final_result = match result {
@@ -387,26 +407,22 @@ impl TeamCoordinator {
                         .unwrap_or("")
                         .to_owned();
                     if content.trim().is_empty() {
-                        let storage = storage.clone();
-                        let runs = runs.clone();
                         let storage_for_late = storage.clone();
                         let runs_for_late = runs.clone();
-                        let failed = tokio::task::spawn_blocking(move || {
-                            with_terminal_storage(&storage, &runs, |store| {
-                                store.fail_member_run_progress(
-                                    session,
-                                    run_id,
-                                    member_id,
-                                    "protocol",
-                                    "member_no_text",
-                                    None,
-                                    &progress,
-                                )
-                            })
-                        })
-                        .await
-                        .ok()
-                        .and_then(Result::ok);
+                        let failed = finalize_member_run(
+                            storage.clone(),
+                            runs.clone(),
+                            session,
+                            run_id,
+                            member_id,
+                            FinalizeAction::Fail {
+                                kind: "protocol".into(),
+                                code: "member_no_text".into(),
+                                http_status: None,
+                            },
+                            progress,
+                        )
+                        .await;
                         if failed.as_ref().is_some_and(|value| value.late) {
                             record_late_failure(
                                 storage_for_late,
@@ -427,26 +443,22 @@ impl TeamCoordinator {
                         let usage = completion.usage.clone();
                         let output_for_late = output.clone();
                         let finish_for_late = finish_reason.clone();
-                        let storage = storage.clone();
-                        let runs = runs.clone();
                         let storage_for_late = storage.clone();
                         let runs_for_late = runs.clone();
-                        let finalized = tokio::task::spawn_blocking(move || {
-                            with_terminal_storage(&storage, &runs, |store| {
-                                store.complete_member_run_progress(
-                                    session,
-                                    run_id,
-                                    member_id,
-                                    &output,
-                                    &finish_reason,
-                                    usage.as_ref(),
-                                    &progress,
-                                )
-                            })
-                        })
-                        .await
-                        .ok()
-                        .and_then(Result::ok);
+                        let finalized = finalize_member_run(
+                            storage.clone(),
+                            runs.clone(),
+                            session,
+                            run_id,
+                            member_id,
+                            FinalizeAction::Complete {
+                                output,
+                                finish_reason,
+                                usage,
+                            },
+                            progress,
+                        )
+                        .await;
                         if finalized.as_ref().is_some_and(|value| value.late) {
                             record_late_success(
                                 storage_for_late,
@@ -480,26 +492,22 @@ impl TeamCoordinator {
                         .and_then(|value| u16::try_from(value).ok());
                     let kind_for_late = kind.clone();
                     let code_for_late = code.clone();
-                    let storage = storage.clone();
-                    let runs = runs.clone();
                     let storage_for_late = storage.clone();
                     let runs_for_late = runs.clone();
-                    let finalized = tokio::task::spawn_blocking(move || {
-                        with_terminal_storage(&storage, &runs, |store| {
-                            store.fail_member_run_progress(
-                                session,
-                                run_id,
-                                member_id,
-                                &kind,
-                                &code,
-                                http_status,
-                                &progress,
-                            )
-                        })
-                    })
-                    .await
-                    .ok()
-                    .and_then(Result::ok);
+                    let finalized = finalize_member_run(
+                        storage.clone(),
+                        runs.clone(),
+                        session,
+                        run_id,
+                        member_id,
+                        FinalizeAction::Fail {
+                            kind,
+                            code,
+                            http_status,
+                        },
+                        progress,
+                    )
+                    .await;
                     if finalized.as_ref().is_some_and(|value| value.late) {
                         record_late_failure(
                             storage_for_late,
@@ -516,6 +524,55 @@ impl TeamCoordinator {
                 }
             };
             if final_result.is_none() {
+                // The durable finalizer failed. First try to quarantine only
+                // this member through the existing stop path:
+                // this marks the run failed, cancels undelivered work and marks
+                // the member stopped in a fresh transaction. If that also fails,
+                // storage-wide consistency is unknown and dispatch must stop.
+                let storage_for_quarantine = storage.clone();
+                let runs_for_quarantine = runs.clone();
+                let quarantined = tokio::task::spawn_blocking(move || {
+                    with_terminal_storage(&storage_for_quarantine, &runs_for_quarantine, |store| {
+                        store.quarantine_member_with_change(session, member_id)
+                    })
+                })
+                .await;
+                if matches!(quarantined, Ok(Ok(_))) {
+                    log::warn!(
+                        "team member finalizer failed; member {member_id} quarantined for run {run_id}"
+                    );
+                    // Stopping sets the member to stopped and commits the
+                    // leader-visible settlement notice in the same transaction.
+                    // The leader decides whether and how to spawn a replacement.
+                    if let Err(error) = runtime.notify_team_input(session).await {
+                        log::warn!(
+                            "member {member_id} quarantined but leader notify failed: {error}"
+                        );
+                    }
+                    if activity_ready.load(Ordering::SeqCst) {
+                        let _ = events.send(wire::notification(
+                            "team.activity",
+                            json!({
+                                "session_id": session,
+                                "kind": "recovery_required",
+                                "dispatch_id": null,
+                                "run_id": run_id,
+                                "task_id": null,
+                                "member_id": member_id,
+                                "status": "member_disabled",
+                            }),
+                        ));
+                    }
+                    // Quarantine released this member's active-worker slot.
+                    // Re-enter the coordinator so pending deliveries can use
+                    // the freed capacity instead of waiting for an unrelated
+                    // notification.
+                    let _ = sender.send(Some(session));
+                    return;
+                }
+                // The durable finalizer and the fresh quarantine transaction
+                // both failed; stop new dispatch until restart rather than
+                // queueing work against uncertain storage.
                 dispatch_ready.store(false, Ordering::SeqCst);
                 log::warn!("team member finalizer failed; recovery required for run {run_id}");
                 if activity_ready.load(Ordering::SeqCst) {
@@ -556,7 +613,6 @@ impl TeamCoordinator {
                     }),
                 ));
             }
-            runs.unregister(run_id);
             if let Some(finalized) = &final_result
                 && !finalized.late
                 && finalized.notice_input_id.is_some()
@@ -584,6 +640,101 @@ fn with_terminal_storage<T>(
 ) -> Result<T, RpcError> {
     let mut store = storage.lock().map_err(|_| team_storage_unavailable())?;
     runs.with_terminal_gate(|| work(&mut store))
+}
+
+#[derive(Clone)]
+enum FinalizeAction {
+    Complete {
+        output: String,
+        finish_reason: String,
+        usage: Option<serde_json::Value>,
+    },
+    Fail {
+        kind: String,
+        code: String,
+        http_status: Option<u16>,
+    },
+}
+
+/// Retry the idempotent terminal transaction once when it reports a storage
+/// error. Deterministic validation/conflict errors are not retried; a
+/// persistent storage failure still falls back to fail-closed dispatch.
+async fn finalize_member_run(
+    storage: Arc<Mutex<Storage>>,
+    runs: Arc<ActiveRunRegistry>,
+    session: Uuid,
+    run_id: Uuid,
+    member_id: Uuid,
+    action: FinalizeAction,
+    progress: MemberRunProgress,
+) -> Option<FinalizedRun> {
+    #[cfg(debug_assertions)]
+    {
+        let mut pending = FAIL_NEXT_FINALIZER
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(index) = pending.iter().position(|id| *id == member_id) {
+            pending.remove(index);
+            return None;
+        }
+    }
+    for attempt in 0..2 {
+        let storage = storage.clone();
+        let runs_for_write = runs.clone();
+        let action = action.clone();
+        let progress = progress.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            with_terminal_storage(&storage, &runs_for_write, |store| match action {
+                FinalizeAction::Complete {
+                    output,
+                    finish_reason,
+                    usage,
+                } => store.complete_member_run_progress(
+                    session,
+                    run_id,
+                    member_id,
+                    &output,
+                    &finish_reason,
+                    usage.as_ref(),
+                    &progress,
+                ),
+                FinalizeAction::Fail {
+                    kind,
+                    code,
+                    http_status,
+                } => store.fail_member_run_progress(
+                    session,
+                    run_id,
+                    member_id,
+                    &kind,
+                    &code,
+                    http_status,
+                    &progress,
+                ),
+            })
+        })
+        .await;
+        match result {
+            Ok(Ok(value)) => return Some(value),
+            Ok(Err(error)) => {
+                log::warn!("member finalizer attempt {} failed: {error:?}", attempt + 1);
+                if error.code != wire::STORAGE_ERROR || !runs.is_accepting() {
+                    break;
+                }
+            }
+            Err(error) => {
+                log::warn!(
+                    "member finalizer task attempt {} failed: {error}",
+                    attempt + 1
+                );
+                break;
+            }
+        }
+        if attempt == 0 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+    None
 }
 
 async fn worker(
@@ -722,7 +873,15 @@ mod tests {
         let limits = serde_json::to_value(RuntimeSettings::default().unattended_limits()).unwrap();
         let run_id = Uuid::new_v4();
         storage
-            .start_member_message_run(session, run_id, member.id, &selection, &limits, message.id)
+            .start_member_message_run(
+                session,
+                run_id,
+                member.id,
+                &selection,
+                &limits,
+                message.id,
+                crate::team::MAX_TEAM_MEMBERS,
+            )
             .unwrap();
 
         let (sender, _receiver) = mpsc::unbounded_channel();

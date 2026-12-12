@@ -4,16 +4,16 @@
 //! untouched. Manual and automatic tool runs share this driver, its durable
 //! evidence boundaries, frozen budgets, cancellation and final progress.
 use super::*;
-use crate::team::{MAX_INBOX_BYTES_PER_STEP, MemberRunProgress, MemberStepError, MemberToolCall};
-
-pub(super) const MEMBER_BASE_TOOL_NAMES: [&str; 5] =
-    ["file.read", "file.list", "file.glob", "file.search", "help"];
+use crate::team::{
+    MAX_INBOX_BYTES_PER_STEP, MEMBER_READ_ONLY_TOOL_NAMES, MemberRunProgress, MemberStepError,
+    MemberToolCall,
+};
 
 /// One authoritative dynamic registry for definitions, help validation and
 /// execution admission. KB presence is a per-runtime registry condition, not
 /// a capability or durable grant.
 pub(super) fn member_tool_names(_runtime: &RuntimeService) -> Vec<&'static str> {
-    MEMBER_BASE_TOOL_NAMES.to_vec()
+    MEMBER_READ_ONLY_TOOL_NAMES.to_vec()
 }
 pub(super) const MAX_MEMBER_REQUEST_BYTES: usize = 1024 * 1024;
 pub(super) const MAX_MEMBER_TOOL_RESULT_BYTES: usize = 1024 * 1024;
@@ -248,11 +248,17 @@ struct InboxBatch {
 /// unknown/unknown target.
 pub(super) fn unfinished_target(
     status: &str,
-    _durable_tool_name: &str,
-    _slot_name: &str,
+    durable_tool_name: &str,
+    slot_name: &str,
 ) -> Option<&'static str> {
     match status {
         "intent" | "prepared" => Some("interrupted"),
+        "started"
+            if MEMBER_READ_ONLY_TOOL_NAMES.contains(&durable_tool_name)
+                && MEMBER_READ_ONLY_TOOL_NAMES.contains(&slot_name) =>
+        {
+            Some("interrupted")
+        }
         "started" => Some("unknown"),
         _ => None,
     }
@@ -1074,13 +1080,17 @@ impl Engine {
                 Ok(()) => ToolOutcome {
                     status: "completed".into(),
                     effect: "none".into(),
-                    result: json!({"tools":self.definitions.iter().filter(|definition| {
-                        help_names.as_ref().is_none_or(|names| {
-                            names.iter().any(|name| {
-                                definition["function"]["name"].as_str() == Some(name.as_str())
+                    result: if help_names.is_none() {
+                        crate::tools::help_index(&self.definitions)
+                    } else {
+                        json!({"tools":self.definitions.iter().filter(|definition| {
+                            help_names.as_ref().is_none_or(|names| {
+                                names.iter().any(|name| {
+                                    definition["function"]["name"].as_str() == Some(name.as_str())
+                                })
                             })
-                        })
-                    }).collect::<Vec<_>>()}),
+                        }).collect::<Vec<_>>()})
+                    },
                     artifacts: Vec::new(),
                 },
                 Err(error) => ToolOutcome {
@@ -1568,6 +1578,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unfinished_tool_target_distinguishes_read_only_from_effectful() {
+        for name in MEMBER_READ_ONLY_TOOL_NAMES {
+            assert_eq!(
+                unfinished_target("started", name, name),
+                Some("interrupted"),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            unfinished_target("started", "team.message", "team.message"),
+            Some("unknown")
+        );
+        assert_eq!(
+            unfinished_target("started", "file.read", "team.message"),
+            Some("unknown")
+        );
+        assert_eq!(
+            unfinished_target("started", "team.message", "file.read"),
+            Some("unknown")
+        );
+        assert_eq!(
+            unfinished_target("intent", "team.message", "team.message"),
+            Some("interrupted")
+        );
+        assert_eq!(
+            unfinished_target("prepared", "file.read", "file.read"),
+            Some("interrupted")
+        );
+        assert_eq!(
+            unfinished_target("completed", "file.read", "file.read"),
+            None
+        );
+    }
+
+    #[test]
     fn member_tool_identities_are_nonempty_and_unique_per_step() {
         let message = json!({"role":"assistant","tool_calls":[
             {"id":"same","type":"function","function":{"name":"file_read","arguments":"{}"}},
@@ -1721,7 +1766,13 @@ mod tests {
                 );
                 let next_run = Uuid::new_v4();
                 store.start_member_message_run(
-                    session, next_run, member, &selection, &limits, second,
+                    session,
+                    next_run,
+                    member,
+                    &selection,
+                    &limits,
+                    second,
+                    crate::team::MAX_TEAM_MEMBERS,
                 )?;
                 let pending = store.member_step_deliveries(session, member, next_run)?;
                 assert_eq!(

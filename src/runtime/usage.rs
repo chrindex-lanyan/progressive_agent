@@ -107,7 +107,9 @@ pub(super) fn project(
     let mut last_usage: Option<Value> = None;
 
     for event in history {
-        if event.kind != "model.response" {
+        let rejected_batch =
+            event.kind == "audit.note" && event.payload["action"] == "model_tool_batch_rejected";
+        if event.kind != "model.response" && !rejected_batch {
             continue;
         }
         requests = requests.saturating_add(1);
@@ -117,11 +119,12 @@ pub(super) fn project(
         let request_duration_ms =
             request_duration_ms(&event.payload, &request_timestamps, &event.created_at);
         let usage = event.payload.get("usage").and_then(Value::as_object);
-        let is_main = event
-            .payload
-            .get("purpose")
-            .and_then(Value::as_str)
-            .is_none_or(|purpose| purpose == "main");
+        let is_main = rejected_batch
+            || event
+                .payload
+                .get("purpose")
+                .and_then(Value::as_str)
+                .is_none_or(|purpose| purpose == "main");
         totals.begin_event();
         if let Some(usage) = usage {
             let mut ignored = None;

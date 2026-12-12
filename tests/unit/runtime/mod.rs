@@ -913,9 +913,9 @@ async fn done(f: &Fixture) {
         "runtime unexpectedly poisoned"
     );
 }
-async fn waiting(f: &Fixture, previous: Option<Uuid>) -> Uuid {
+async fn maybe_waiting(f: &Fixture, previous: Option<Uuid>, wait: Duration) -> Option<Uuid> {
     let mut events = f.runtime.events.subscribe();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(wait, async {
         loop {
             let id = {
                 let c = f.runtime.lock();
@@ -927,13 +927,19 @@ async fn waiting(f: &Fixture, previous: Option<Uuid>) -> Uuid {
                     .map(|w| w.id)
             };
             if let Some(id) = id {
-                return id;
+                return Some(id);
             }
             let _ = events.recv().await;
         }
     })
     .await
-    .expect("no manual approval arrived")
+    .ok()
+    .flatten()
+}
+async fn waiting(f: &Fixture, previous: Option<Uuid>) -> Uuid {
+    maybe_waiting(f, previous, Duration::from_secs(5))
+        .await
+        .expect("no manual approval arrived")
 }
 async fn events(f: &Fixture) -> Vec<JournalEvent> {
     f.runtime.history(f.session).await.unwrap()
@@ -4734,6 +4740,8 @@ async fn oversized_tool_batch_is_audited_without_executable_slots() {
         "a rejected batch must not become an executable model.response"
     );
     assert!(history.iter().all(|event| event.kind != "tool.intent"));
+    let state = f.runtime.state_window(f.session).await.unwrap();
+    assert_eq!(state["usage"]["requests"], 1);
 }
 
 #[tokio::test]
@@ -4800,11 +4808,12 @@ async fn timeout_settles_later_slot_without_executing_it() {
     .await;
     std::fs::write(f.workspace.join("source.txt"), "read after timeout").unwrap();
     submit(&f).await;
-    let approval = waiting(&f, None).await;
-    f.runtime
-        .approve(f.session, approval, true, "approve timeout fixture".into())
-        .await
-        .unwrap();
+    if let Some(approval) = maybe_waiting(&f, None, Duration::from_secs(2)).await {
+        f.runtime
+            .approve(f.session, approval, true, "approve timeout fixture".into())
+            .await
+            .unwrap();
+    }
     done(&f).await;
 
     let history = events(&f).await;

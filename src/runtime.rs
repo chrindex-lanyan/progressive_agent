@@ -1477,6 +1477,18 @@ impl RuntimeService {
                     last_selection = Some((seq, fact(event, p.clone())));
                     return;
                 }
+                "audit.note" if p["action"] == "model_tool_batch_rejected" => fields(
+                    p,
+                    &[
+                        "action",
+                        "run_id",
+                        "step_id",
+                        "snapshot_event_id",
+                        "usage",
+                        "reason",
+                        "tool_call_count",
+                    ],
+                ),
                 "audit.note" if p["action"] == "project_instructions_unavailable" => {
                     last_instruction_error = Some((
                         seq,

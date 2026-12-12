@@ -2399,6 +2399,8 @@ fn call_slots(message: &Value) -> Result<Vec<CallSlot>, RpcError> {
             return Err(
                 problem("too many tool calls in one assistant message").with_data(json!({
                     "reason": "tool_call_batch_limit",
+                    "kind": "protocol",
+                    "code": "tool_call_batch_limit",
                     "limit": MAX_TOOL_CALLS_PER_MESSAGE,
                 })),
             );
@@ -2594,6 +2596,8 @@ mod batch_limit_tests {
         );
         let data = error.data.unwrap();
         assert_eq!(data["reason"], "tool_call_batch_limit");
+        assert_eq!(data["kind"], "protocol");
+        assert_eq!(data["code"], "tool_call_batch_limit");
         assert_eq!(data["limit"], MAX_TOOL_CALLS_PER_MESSAGE);
     }
 }

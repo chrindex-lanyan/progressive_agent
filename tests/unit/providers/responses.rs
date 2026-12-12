@@ -771,8 +771,24 @@ fn stream_text_deltas_done_and_item_fallbacks_do_not_double_count() {
         ),
         completed(json!([message_output("")]), usage()),
     ])
-    .unwrap();
-    assert_eq!(refusal.message["content"], Value::Null);
+    .err()
+    .expect("refusal delta must fail the completion");
+    assert_eq!(refusal.kind(), "incomplete");
+    assert_eq!(refusal.code(), "restricted_output");
+
+    let refusal_part = collect(vec![completed(
+        json!([{
+            "type": "message",
+            "id": "msg_refusal",
+            "role": "assistant",
+            "content": [{ "type": "refusal", "refusal": "no" }],
+        }]),
+        usage(),
+    )])
+    .err()
+    .expect("refusal content part must fail the completion");
+    assert_eq!(refusal_part.kind(), "incomplete");
+    assert_eq!(refusal_part.code(), "restricted_output");
 }
 
 #[test]

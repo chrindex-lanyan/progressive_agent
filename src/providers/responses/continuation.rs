@@ -240,6 +240,7 @@ fn project_output(output: &[Value], accept_unencrypted: bool) -> Result<Value, P
     let mut ids = HashSet::new();
     let mut call_ids = HashSet::new();
     let mut text = String::new();
+    let mut refused = false;
     let mut calls = Vec::new();
     for item in output {
         validate_item(item, accept_unencrypted)?;
@@ -249,7 +250,7 @@ fn project_output(output: &[Value], accept_unencrypted: bool) -> Result<Value, P
             return Err(fail("protocol", "duplicate_output_item"));
         }
         match item["type"].as_str().unwrap() {
-            "message" => append_message_text(&mut text, item.as_object().unwrap())?,
+            "message" => append_message_text(&mut text, &mut refused, item.as_object().unwrap())?,
             "function_call" => {
                 if !call_ids.insert(item["call_id"].as_str().unwrap()) {
                     return Err(fail("protocol", "duplicate_tool_call_id"));
@@ -260,6 +261,9 @@ fn project_output(output: &[Value], accept_unencrypted: bool) -> Result<Value, P
             }
             _ => {}
         }
+    }
+    if refused {
+        return Err(fail("incomplete", "restricted_output"));
     }
     if text.is_empty() && calls.is_empty() {
         return Err(fail("protocol", "continuation_missing_visible_output"));

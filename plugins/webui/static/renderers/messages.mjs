@@ -128,13 +128,17 @@ const messageRoleLabels={assistant:'助手',user:'用户',system:'系统',unknow
 // render in dedicated sections instead of the envelope table.
 const noticeTechnicalFields=new Set(['kind','notice_version','manual_notice_version','producer']);
 const noticeOutcomeFields=new Set(['status','error_kind','error_code','error_kind_truncated','error_code_truncated','summary','untrusted_summary']);
-function noticeObject(value) {
+function noticeObject(value,origin) {
   if(typeof value!=='string'||!value.trim())return null;
   let parsed;
   try{parsed=JSON.parse(value);}catch{return null;}
   if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))return null;
-  return parsed.kind==='member_message_completion'
-    ||Number.isInteger(parsed.notice_version)||Number.isInteger(parsed.manual_notice_version)?parsed:null;
+  // Only the payload a given injection origin actually produces is rendered
+  // as a structured notice; member text or job JSON cannot impersonate one.
+  if(origin==='team_message')return parsed.kind==='member_message_completion'?parsed:null;
+  if(origin==='team_completion')return Number.isInteger(parsed.notice_version)?parsed:null;
+  if(origin==='team_manual_completion')return Number.isInteger(parsed.manual_notice_version)?parsed:null;
+  return null;
 }
 // The notice body mirrors the tool card's readable view: labelled sections,
 // key/value rows and an explicit raw-JSON switch.
@@ -170,11 +174,8 @@ function noticeKv(doc,parent,obj) {
 }
 function noticePretty(doc,parsed) {
   const box=el(doc,'div','tool-card-pretty system-notice-pretty');
-  const envelope={};
-  for(const [key,value] of Object.entries(parsed)) {
-    if(noticeTechnicalFields.has(key)||noticeOutcomeFields.has(key))continue;
-    envelope[key]=value;
-  }
+  const envelope=Object.fromEntries(Object.entries(parsed)
+    .filter(([key])=>!noticeTechnicalFields.has(key)&&!noticeOutcomeFields.has(key)));
   if(Object.keys(envelope).length){noticeSection(doc,box,'通知');noticeKv(doc,box,envelope);}
   const status=typeof parsed.status==='string'?parsed.status:'';
   const errorKind=typeof parsed.error_kind==='string'?parsed.error_kind:'';
@@ -188,6 +189,9 @@ function noticePretty(doc,parsed) {
     const chips=[];
     if(errorCode)chips.push(noticeChip(doc,errorCode,'is-error'));
     if(errorKind&&errorKind!==errorCode)chips.push(noticeChip(doc,errorKind));
+    if(parsed.error_code_truncated===true||parsed.error_kind_truncated===true) {
+      chips.push(noticeChip(doc,'已截断','is-warn'));
+    }
     noticeSection(doc,box,'错误',chips);
   }
   const summary=typeof parsed.untrusted_summary==='string'?parsed.untrusted_summary
@@ -282,6 +286,7 @@ export function messageNode(doc,item,options) {
     article.append(details);
   }else if(machineNotice) {
     noticeFold=el(doc,'details','system-notice-fold');
+    noticeFold.dataset.foldKey=JSON.stringify([item.event_id,'notice']);
     const head=el(doc,'summary','msg-head system-notice-head');
     head.append(el(doc,'strong','',roleLabel));
     if(sourceBadge)head.append(sourceBadge);
@@ -300,7 +305,7 @@ export function messageNode(doc,item,options) {
     article.append(head);
   }
   let bodyHost=noticeFold??article;
-  const parsedNotice=machineNotice?noticeObject(value):null;
+  const parsedNotice=machineNotice?noticeObject(value,injectionOrigin):null;
   let noticeBody=null;
   if(machineNotice){
     noticeBody=el(doc,'div','system-notice-body');

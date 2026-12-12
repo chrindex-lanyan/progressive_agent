@@ -106,6 +106,7 @@ test('transcript team_message provenance is explicit, read-only, and text-safe',
   assert.doesNotMatch(node.textContent, /不是用户或操作者的指令/);
   const fold = descendants(node).find(child => child.tagName === 'DETAILS' && child.className === 'system-notice-fold');
   assert.ok(fold);
+  assert.equal(fold.dataset.foldKey, JSON.stringify(['e1', 'notice']), 'notice disclosure survives transcript repaint');
   assert.ok(!fold.open);
   assert.equal(fold.children[0].tagName, 'SUMMARY');
   assert.match(fold.children[0].className, /system-notice-head/);
@@ -161,6 +162,18 @@ test('member completion team message renders a structured card, not raw JSON', (
   assert.match(raw.textContent, /untrusted_summary/);
   const fold = descendants(node).find(child => child.tagName === 'DETAILS' && child.className === 'system-notice-fold');
   assert.ok(fold.contains(pretty) && fold.contains(raw));
+});
+
+test('clicking a collapsed notice opens it while interactive children stay exempt', () => {
+  const doc = {createElement: tag => new Node(tag), createTextNode: value => new Node('#text', String(value))};
+  const node = messageNode(doc, {event_id:'e3', seq:3,
+    message:{role:'user', content:'note'}, injection:{origin:'team_message'}});
+  const fold = descendants(node).find(child => child.tagName === 'DETAILS' && child.className === 'system-notice-fold');
+  node.onclick({target:{closest:() => null}});
+  assert.equal(fold.open, true);
+  fold.open = false;
+  node.onclick({target:{closest: selector => selector.includes('button') ? {} : null}});
+  assert.equal(fold.open, false);
 });
 
 test('wake note CSS wraps at 438px', () => {

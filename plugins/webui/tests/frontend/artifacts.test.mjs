@@ -120,6 +120,20 @@ test('only versioned Core tool metadata is rendered, never user assistant or nes
   assert.ok(toolFold.contains(artifact));
   assert.equal(node.children.some(child=>child.className==='tool-artifact'),false);
 });
+test('a late result keeps one artifact host inside the reused tool disclosure',()=>{
+  const f=fixture();
+  const call={id:'call-late',function:{name:'file_read',arguments:JSON.stringify({path:'a.txt'})}};
+  const source={event_id:'source-late',seq:'7',created_at:'2026-11-24T10:00:00Z',
+    message:{role:'assistant',tool_calls:[call]}};
+  const pending=toolCard(doc,{call,source,index:0},{artifactNodes:f.view.nodes});
+  const done=toolCard(doc,{call,source,result:f.row,index:0},{artifactNodes:f.view.nodes},pending);
+  assert.equal(done,pending,'late result reuses the persisted card');
+  const hosts=descendants(done).filter(node=>node.className==='tool-card-extras');
+  assert.equal(hosts.length,1);
+  assert.equal(hosts[0].hidden,false);
+  assert.equal(descendants(hosts[0]).filter(node=>node.className==='tool-artifact').length,1);
+  assert.equal(done.children.some(child=>child.className==='tool-artifact'),false);
+});
 test('capability downgrade releases bytes and leaves only inert metadata',async()=>{
   const f=fixture({bytes:Buffer.from('text')});await f.button.onclick();f.state.capabilities.delete('session.transcript.artifacts');f.view.sync();
   assert.deepEqual(f.revoked,['blob:artifact-1']);assert.equal(descendants(f.view.nodes(doc,f.row)[0]).some(n=>n.tagName==='BUTTON'),false);

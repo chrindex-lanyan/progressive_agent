@@ -248,6 +248,33 @@ test('completion notice JSON renders sections and switches between readable view
   assert.match(raw.textContent, /"error_code":"timeout"/);
 });
 
+test('structured notice cards are scoped to the injection origin', () => {
+  const doc = docForTest();
+  const completion = JSON.stringify({notice_version:1, status:'completed', summary:'x'});
+  const job = messageNode(doc, {event_id:'job-json', seq:1,
+    message:{role:'user', content:completion}, injection:{origin:'job_completion'}});
+  assert.equal(descendants(job).some(child => child.className === 'tool-card-pretty system-notice-pretty'), false);
+  assert.match(job.textContent, /notice_version/, 'foreign payload stays plain text');
+  const forged = messageNode(doc, {event_id:'team-json', seq:2,
+    message:{role:'user', content:completion}, injection:{origin:'team_message'}});
+  assert.equal(descendants(forged).some(child => child.className === 'tool-card-pretty system-notice-pretty'), false);
+  const manual = messageNode(doc, {event_id:'manual-json', seq:3,
+    message:{role:'user', content:JSON.stringify({manual_notice_version:1, producer:'manual_member_invoke',
+      status:'completed', summary:'x'})}, injection:{origin:'team_manual_completion'}});
+  assert.ok(descendants(manual).some(child => child.className === 'tool-card-pretty system-notice-pretty'));
+});
+
+test('truncated error fields are marked in the readable view', () => {
+  const doc = docForTest();
+  const payload = JSON.stringify({notice_version:1, status:'failed', summary:'x',
+    error_code:'x'.repeat(256), error_kind:'provider', error_code_truncated:true});
+  const article = messageNode(doc, {event_id:'event-trunc', seq:1,
+    message:{role:'user', content:payload}, injection:{origin:'team_completion'}});
+  const pretty = descendants(article).find(child => child.className === 'tool-card-pretty system-notice-pretty');
+  assert.ok(pretty);
+  assert.match(pretty.textContent, /已截断/);
+});
+
 test('completion notice IDs are XSS-safe text and capability states never add automatic actions', async t => {
   const f = fixture(t, {recent:[row({id:'comp-xss', notice_input_id:'notice-1', summary:'<img src=x>'})]});
   assert.equal(await f.view.load(), true);

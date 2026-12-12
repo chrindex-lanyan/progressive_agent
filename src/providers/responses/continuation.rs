@@ -1083,8 +1083,10 @@ impl Stream {
             "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
                 "function_call"
             }
-            kind if kind.starts_with("response.refusal")
-                || kind.starts_with("response.content_part")
+            // Refusal is a terminal semantic outcome handled by the collector,
+            // not an unsupported continuation content event.
+            kind if kind.starts_with("response.refusal") => return Ok(()),
+            kind if kind.starts_with("response.content_part")
                 || kind.starts_with("response.output_text")
                 || kind.starts_with("response.function_call_arguments") =>
             {

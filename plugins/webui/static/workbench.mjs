@@ -211,7 +211,7 @@ function createNameTooltip(doc,clock){
   return {bind,close,position};
 }
 
-export function createWorkbenchView({document:doc=globalThis.document,client,onSelect,beforeSelect=()=>{},onError=()=>{},live,newOperation=operationId,defaultTitle=()=>'',onListChange=()=>{},onSessionsChange=()=>{},onSessionArchive=null,onSessionStop=null,onSessionFixTitle=null,isSessionRunning=null,clock=globalThis}){
+export function createWorkbenchView({document:doc=globalThis.document,client,onSelect,beforeSelect=()=>{},onError=()=>{},live,newOperation=operationId,defaultTitle=()=>'',onListChange=()=>{},onSessionsChange=()=>{},onSessionArchive=null,onSessionStop=null,onSessionFixTitle=null,isSessionRunning=null,clock=globalThis,storage=browserTabStorage()}){
   const $=id=>doc.getElementById(id);
   const dialog=$('workbench-directory-dialog'),pathInput=$('workbench-directory-path');
   const currentLabel=$('workbench-current'),tooltip=createNameTooltip(doc,clock);
@@ -221,6 +221,22 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
   bindDialogFocusTrap(dialog,{document:doc});
   let folder=null,origin=null,manageTrigger=null,browseGeneration=0,scopeGeneration=0,browsing=false,selecting=false,selectionPass=0,pickerSelecting=false,selected=null,sessionId=null,rows=[];
   let inFlightLoads=0,listPass=0,menuState=null;
+  // Per-tab expand state: a fresh browser session starts with every workspace
+  // collapsed, while a refresh keeps whatever the operator left open.
+  const COLLAPSED_KEY='pa.workbench.collapsed.v1';
+  function readCollapsed(){
+    try{
+      const data=JSON.parse(storage.getItem(COLLAPSED_KEY));
+      if(!data||data.version!==1||!data.workspaces||typeof data.workspaces!=='object'||Array.isArray(data.workspaces))return {};
+      const out={};
+      for(const [id,value] of Object.entries(data.workspaces))if(workspaceId(id)&&typeof value==='boolean')out[id]=value;
+      return out;
+    }catch{return {};}
+  }
+  const collapsedByWorkspace=readCollapsed();
+  function persistCollapsed(){
+    try{storage.setItem(COLLAPSED_KEY,JSON.stringify({version:1,workspaces:collapsedByWorkspace}));}catch{/* storage disabled */}
+  }
   const sessionMenu=doc.createElement('div');
   sessionMenu.className='app-menu workbench-session-menu';
   sessionMenu.setAttribute('role','menu');
@@ -419,6 +435,8 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     const next=!!collapsed;
     if(branch.collapsed===next)return;
     branch.collapsed=next;
+    collapsedByWorkspace[branch.item.id]=next;
+    persistCollapsed();
     branch.panel.hidden=next;
     branch.li.classList.toggle('is-collapsed',next);
     branch.toggle.setAttribute('aria-expanded',String(!next));
@@ -590,7 +608,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     const actions=doc.createElement('div');actions.className='workbench-branch-actions';
     const more=button('加载更多'),retry=button('重试'),filter=button('已归档会话');more.hidden=retry.hidden=filter.hidden=true;
     actions.append(retry,more,filter);panel.append(items,notice,actions);head.append(toggle,status,tools);li.append(head,panel);
-    const branch={item,li,toggle,panel,add,manage,name,path,status,items,notice,more,retry,filter,pass:0,ready:false,loading:false,inFlight:false,loaded:false,error:null,collapsed:false,
+    const branch={item,li,toggle,panel,add,manage,name,path,status,items,notice,more,retry,filter,pass:0,ready:false,loading:false,inFlight:false,loaded:false,error:null,collapsed:collapsedByWorkspace[item.id]??true,
       lifecycle:'active',cursor:null,opened:null,sessions:new Map(),activeSessions:[],sessionButtons:new Map(),runningSessions:new Set()};
     toggle.onclick=()=>setCollapsed(branch,!branch.collapsed);
     add.onclick=()=>void run(()=>open(item.id),null,{create:true});
@@ -643,11 +661,9 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
   }
   function setCurrent(row){
     // Preserve branch results (including archivals) received during the open.
-    const switched=selected?.id!==row.id;
     selected=row;
     rows=rows.some(item=>item.id===row.id)?rows.map(item=>item.id===row.id?row:item):[...rows,row];
     renderList();
-    if(switched){const branch=branches.get(row.id);if(branch)setCollapsed(branch,false);}
     bindCurrentBranch();
   }
   function reset(){
@@ -716,7 +732,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
         message(known?'该目录已登记为「'+row.name+'」；未重复添加。':'已登记工作区「'+row.name+'」。');
         report(known?'该目录已登记为「'+row.name+'」；未重复添加。':'');
         dialog.close();
-        const branch=branches.get(row.id);if(branch){branch.opened=row;void load(branch,{force:true});}return true;
+        const branch=branches.get(row.id);if(branch){setCollapsed(branch,false);branch.opened=row;void load(branch,{force:true});}return true;
       }
       let created=null,record=null;
       if(create){

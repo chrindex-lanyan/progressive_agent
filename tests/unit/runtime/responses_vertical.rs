@@ -1250,7 +1250,7 @@ async fn responses_dynamic_tools_retry_reopen_disable_reenable_and_export() {
     assert_eq!(requests[1], requests[2]);
     for (index, request) in requests.iter().enumerate() {
         assert!(request.get("tools").is_none());
-        assert_eq!(request["parallel_tool_calls"], true);
+        assert_eq!(request["parallel_tool_calls"], false);
         assert_eq!(request["instructions"], requests[0]["instructions"]);
         assert_eq!(
             request["tool_choice"],

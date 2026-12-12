@@ -366,7 +366,7 @@ fn build_request_tools_are_flat_ordered_and_conditional() {
         ])
     );
     assert_eq!(body["tool_choice"], "auto");
-    assert_eq!(body["parallel_tool_calls"], true);
+    assert_eq!(body["parallel_tool_calls"], false);
     assert!(body["tools"][0].get("function").is_none());
 
     let without = build_request(&responses_config(), &[system(), user("hi")], &[]).unwrap();

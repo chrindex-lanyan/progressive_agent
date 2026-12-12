@@ -122,7 +122,7 @@ fn request_body(
     if !tools.is_empty() {
         body["tools"] = json!(tools);
         body["tool_choice"] = json!("auto");
-        body["parallel_tool_calls"] = json!(true);
+        body["parallel_tool_calls"] = json!(false);
     }
     if continuation::enabled(config) {
         body["reasoning"] = json!({"effort":config.reasoning_effort});
@@ -510,7 +510,7 @@ pub(super) fn validate_body(config: &ProviderConfig, body: &Value) -> Result<(),
             }
             validate_flat_tools(tools)?;
             if object.get("tool_choice").and_then(Value::as_str) != Some("auto")
-                || object.get("parallel_tool_calls") != Some(&Value::Bool(true))
+                || object.get("parallel_tool_calls") != Some(&Value::Bool(false))
             {
                 return Err(fail("unsupported", "noncanonical_request_body"));
             }

@@ -182,7 +182,7 @@ fn known(body: &Value) -> Result<BTreeMap<String, Value>, ProviderError> {
 
 fn available(body: &Value) -> Result<BTreeMap<String, Value>, ProviderError> {
     let mut tools = known(body)?;
-    if body["parallel_tool_calls"] != true {
+    if body["parallel_tool_calls"] != Value::Bool(false) {
         return Err(fail("protocol", "continuation_tool_choice"));
     }
     if let Some(names) = choice_names(&body["tool_choice"])? {
@@ -232,7 +232,7 @@ pub(super) fn append(body: &mut Value, current: &[Value]) -> Result<(), Provider
     } else {
         json!({"type":"allowed_tools","mode":"auto","tools":current.iter().map(|tool| json!({"type":"function","name":tool["name"]})).collect::<Vec<_>>()})
     };
-    body["parallel_tool_calls"] = json!(true);
+    body["parallel_tool_calls"] = json!(false);
     validate_body(body)
 }
 
@@ -278,7 +278,7 @@ pub(super) fn prepare_prefix(carrier: &Value, body: &mut Value) -> Result<(), Pr
         return Err(fail("unsupported", "continuation_prefix_changed"));
     }
     body["tool_choice"] = carrier["request_tool_choice"].clone();
-    body["parallel_tool_calls"] = json!(true);
+    body["parallel_tool_calls"] = json!(false);
     Ok(())
 }
 

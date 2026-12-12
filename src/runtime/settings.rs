@@ -237,24 +237,17 @@ fn credential_state(provider: &ProviderDefinition) -> &'static str {
 }
 
 fn file_credential_state(path: &str) -> &'static str {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
+    match std::fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return "missing",
         Err(_) => return "unreadable",
-    };
-    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() == 0 {
-        return "unreadable";
+        Ok(_) => {}
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if metadata.nlink() != 1 || metadata.mode() & 0o077 != 0 {
-            return "unreadable";
-        }
-    }
-    match std::fs::File::open(path) {
-        Ok(_) => "configured",
-        Err(_) => "unreadable",
+    // Keep the settings projection on the same rules as actual credential
+    // resolution: owner-only 0600, one link, regular file and the size bound.
+    if crate::providers::credentials::key_file_is_usable(std::path::Path::new(path)) {
+        "configured"
+    } else {
+        "unreadable"
     }
 }
 

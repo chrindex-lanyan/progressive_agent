@@ -707,6 +707,12 @@ async fn provider_get_reports_static_file_warnings_and_credential_state() {
     let insecure_key = temp.path().join("insecure.key");
     std::fs::write(&insecure_key, b"not-a-real-secret").unwrap();
     std::fs::set_permissions(&insecure_key, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let readonly_key = temp.path().join("readonly.key");
+    std::fs::write(&readonly_key, b"not-a-real-secret").unwrap();
+    std::fs::set_permissions(&readonly_key, std::fs::Permissions::from_mode(0o400)).unwrap();
+    let oversized_key = temp.path().join("oversized.key");
+    std::fs::write(&oversized_key, vec![b'x'; 8193]).unwrap();
+    std::fs::set_permissions(&oversized_key, std::fs::Permissions::from_mode(0o600)).unwrap();
 
     let mut catalog = fixture.base.clone();
     let alpha = catalog.providers.get_mut("alpha").unwrap();
@@ -725,6 +731,14 @@ async fn provider_get_reports_static_file_warnings_and_credential_state() {
     insecure.api_key_env.clear();
     insecure.api_key_file = insecure_key.to_str().unwrap().into();
     catalog.providers.insert("insecure_file".into(), insecure);
+    let mut readonly = provider("readonly_file", "Read-only file", ENDPOINT);
+    readonly.api_key_env.clear();
+    readonly.api_key_file = readonly_key.to_str().unwrap().into();
+    catalog.providers.insert("readonly_file".into(), readonly);
+    let mut oversized = provider("oversized_file", "Oversized file", ENDPOINT);
+    oversized.api_key_env.clear();
+    oversized.api_key_file = oversized_key.to_str().unwrap().into();
+    catalog.providers.insert("oversized_file".into(), oversized);
     let mut unreferenced = provider("no_reference", "No reference", ENDPOINT);
     unreferenced.api_key_env.clear();
     unreferenced.api_key_file.clear();
@@ -743,6 +757,8 @@ async fn provider_get_reports_static_file_warnings_and_credential_state() {
     assert_eq!(get["credential_state"]["configured_file"], "configured");
     assert_eq!(get["credential_state"]["missing_file"], "missing");
     assert_eq!(get["credential_state"]["insecure_file"], "unreadable");
+    assert_eq!(get["credential_state"]["readonly_file"], "unreadable");
+    assert_eq!(get["credential_state"]["oversized_file"], "unreadable");
     assert_eq!(get["credential_state"]["no_reference"], "not_referenced");
     let serialized = get.to_string();
     assert!(!serialized.contains("not-a-real-secret"));

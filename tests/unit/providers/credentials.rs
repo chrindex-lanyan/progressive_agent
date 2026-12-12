@@ -107,6 +107,11 @@ fn file_reference_requires_a_private_regular_file() {
             .value,
         "file-secret"
     );
+
+    let hardlink = dir.path().join("provider.hardlink");
+    std::fs::hard_link(&path, &hardlink).unwrap();
+    assert!(CredentialSource::select("", hardlink.to_str().unwrap(), &none).is_err());
+    std::fs::remove_file(&hardlink).unwrap();
 }
 
 #[test]

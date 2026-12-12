@@ -199,12 +199,21 @@ fn open_key_file(path: &Path) -> Result<(File, Metadata), RpcError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        // Exactly 0600: any group/other access is wider and refused.
-        if metadata.mode() & 0o777 != 0o600 {
+        // Exactly 0600: any group/other access is wider and refused. A
+        // hard-linked key is also rejected so its permissions cannot be
+        // changed through another directory entry.
+        if metadata.mode() & 0o777 != 0o600 || metadata.nlink() != 1 {
             return Err(unavailable());
         }
     }
     Ok((file, metadata))
+}
+
+/// Metadata-only availability check shared by the settings projection. The
+/// secret file is opened but never read; all size, type, link and permission
+/// rules stay identical to materialize.
+pub(crate) fn key_file_is_usable(path: &Path) -> bool {
+    open_key_file(path).is_ok()
 }
 
 fn identity(metadata: &Metadata) -> FileIdentity {

@@ -33,6 +33,11 @@ fn prepared_approval_route(
             category: "workspace_sandbox_policy",
             reason,
         }
+    } else if let Some(reason) = prepared.host_executor_rule_reason() {
+        ApprovalRoute::Rule {
+            category: "host_executor_policy",
+            reason,
+        }
     } else if matches!(
         mode,
         PermissionMode::WorkspaceWrite | PermissionMode::DangerFullAccess
@@ -991,6 +996,57 @@ mod tests {
         );
         assert!(matches!(
             route(&mixed, mode, true, false),
+            ApprovalRoute::Human("core_manual_policy")
+        ));
+    }
+
+    #[test]
+    fn allowlisted_host_command_uses_host_executor_policy() {
+        let project = tempfile::tempdir().unwrap();
+        let mut settings = ToolSettings::default();
+        settings.executors.insert(
+            "printf".into(),
+            ExecutorSpec {
+                program: "/usr/bin/printf".into(),
+                env_allowlist: vec![],
+            },
+        );
+        settings.executors.insert(
+            "sleep".into(),
+            ExecutorSpec {
+                program: "/bin/sleep".into(),
+                env_allowlist: vec![],
+            },
+        );
+        let host = ToolHost::new(project.path(), settings).unwrap();
+        let mode = PermissionMode::WorkspaceWrite;
+        let prepare = |executor: &str, arg: &str| {
+            host.prepare_with_mode(
+                Uuid::new_v4(),
+                "command.execute",
+                json!({"scripts": [{"executor": executor, "args": [arg]}]}),
+                mode,
+                &CancellationToken::new(),
+                Instant::now() + Duration::from_secs(10),
+            )
+            .unwrap()
+        };
+        let route = |plan: &PreparedTool| {
+            prepared_approval_route(plan, mode, true, false, || {
+                panic!("host executor policy must decide without AI review")
+            })
+        };
+        let ordinary = prepare("sleep", "0");
+        assert_eq!(ordinary.risk, Risk::Ask);
+        assert!(matches!(
+            route(&ordinary),
+            ApprovalRoute::Rule {
+                category: "host_executor_policy",
+                reason: "allowlisted_host_executor"
+            }
+        ));
+        assert!(matches!(
+            route(&prepare("printf", "delete")),
             ApprovalRoute::Human("core_manual_policy")
         ));
     }

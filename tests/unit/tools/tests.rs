@@ -705,7 +705,7 @@ fn ordinary_registered_commands_ask_and_high_risk_batches_are_manual() {
                 json!({"scripts":[{"executor":name,"args":[]}]}),
             )
             .unwrap();
-        assert_eq!(plan.risk, isolated_command_risk(), "{name}");
+        assert_eq!(plan.risk, Risk::Ask, "{name}");
     }
     let p = host
         .prepare(
@@ -714,11 +714,11 @@ fn ordinary_registered_commands_ask_and_high_risk_batches_are_manual() {
             json!({"scripts":[{"executor":"printf","args":["%s","hello"]}]}),
         )
         .unwrap();
-    assert_eq!(p.risk, isolated_command_risk());
+    assert_eq!(p.risk, Risk::Ask);
     let builtin = host
         .prepare(Uuid::new_v4(), "command.execute", shell("printf hello"))
         .unwrap();
-    assert_eq!(builtin.risk, isolated_command_risk());
+    assert_eq!(builtin.risk, Risk::Ask);
     for code in [
         "printf hello > report",
         "echo $HOME",
@@ -728,7 +728,12 @@ fn ordinary_registered_commands_ask_and_high_risk_batches_are_manual() {
         let plan = host
             .prepare(Uuid::new_v4(), "command.execute", shell(code))
             .unwrap();
-        assert_eq!(plan.risk, Risk::Manual, "{code}");
+        let expected = if code == "git status" {
+            Risk::Ask
+        } else {
+            Risk::Manual
+        };
+        assert_eq!(plan.risk, expected, "{code}");
         assert!(
             plan.risk_reasons
                 .iter()
@@ -803,7 +808,7 @@ async fn workspace_sandbox_git_build_and_process_boundaries() {
             json!({"scripts":[{"executor":"git","args":["status","--short"]}]}),
         )
         .unwrap();
-    assert_eq!(git.risk, isolated_command_risk());
+    assert_eq!(git.risk, Risk::Ask);
     // A synthetic checkout carries protected repository metadata; do not
     // run Git on the host just because isolation cannot expose that metadata.
     fs::create_dir(project.path().join(".git")).unwrap();
@@ -1169,7 +1174,7 @@ fn absolute_registered_programs_and_ambiguous_policies_are_checked() {
         host.prepare(Uuid::new_v4(), "command.execute", args.clone())
             .unwrap()
             .risk,
-        isolated_command_risk()
+        Risk::Ask
     );
     assert!(
         host.prepare(
@@ -1510,18 +1515,13 @@ fn cwd_env_timeout_and_real_policy_are_bound_into_plan_digest() {
                 json!({"scripts":[{"executor":"ordinary","args":argv}]}),
             )
             .unwrap();
-        let expected = if program == "/usr/bin/git" {
-            isolated_command_risk()
-        } else {
-            Risk::Manual
-        };
-        assert_eq!(p.risk, expected);
-        let reason = if expected == Risk::Ask {
-            "os_sandboxed_workspace_command"
-        } else {
-            "command_without_os_sandbox"
-        };
-        assert!(p.risk_reasons.contains(&reason.into()));
+        assert_eq!(p.risk, Risk::Ask);
+        assert!(
+            p.risk_reasons
+                .iter()
+                .any(|reason| reason == "command_without_os_sandbox"
+                    || reason == "os_sandboxed_workspace_command")
+        );
     }
 }
 

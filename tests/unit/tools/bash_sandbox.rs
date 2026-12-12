@@ -135,7 +135,7 @@ fn bash_view_exact_shape_and_local_explicit_modes() {
         json!([item]),
     )
     .unwrap();
-    assert_eq!(plan.risk, Risk::Manual);
+    assert_eq!(plan.risk, Risk::Ask);
     assert_eq!(single_command_scope(&plan), None);
 
 }

@@ -2373,9 +2373,19 @@ fn synthetic(code: &str, effect: &str) -> ToolOutcome {
         artifacts: Vec::new(),
     }
 }
+const MAX_TOOL_CALLS_PER_MESSAGE: usize = 128;
+
 fn call_slots(message: &Value) -> Result<Vec<CallSlot>, RpcError> {
     let mut slots = Vec::new();
     if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+        if calls.len() > MAX_TOOL_CALLS_PER_MESSAGE {
+            return Err(
+                problem("too many tool calls in one assistant message").with_data(json!({
+                    "reason": "tool_call_batch_limit",
+                    "limit": MAX_TOOL_CALLS_PER_MESSAGE,
+                })),
+            );
+        }
         for (index, call) in calls.iter().enumerate() {
             slots.push(CallSlot {
                 index,
@@ -2531,6 +2541,44 @@ fn durable_slots(store: &Storage, response: &JournalEvent) -> Result<Vec<CallSlo
         }
     }
     Ok(slots)
+}
+
+#[cfg(test)]
+mod batch_limit_tests {
+    use super::*;
+
+    fn call(index: usize) -> Value {
+        json!({
+            "id": format!("call_{index}"),
+            "type": "function",
+            "function": {"name": "file.read", "arguments": "{}"},
+        })
+    }
+
+    #[test]
+    fn assistant_message_tool_batch_is_bounded() {
+        let at_limit = json!({
+            "tool_calls": (0..MAX_TOOL_CALLS_PER_MESSAGE).map(call).collect::<Vec<_>>(),
+        });
+        assert_eq!(
+            call_slots(&at_limit).unwrap().len(),
+            MAX_TOOL_CALLS_PER_MESSAGE
+        );
+
+        let over_limit = json!({
+            "tool_calls": (0..=MAX_TOOL_CALLS_PER_MESSAGE).map(call).collect::<Vec<_>>(),
+        });
+        let error = call_slots(&over_limit)
+            .err()
+            .expect("over-limit batch must be rejected");
+        assert_eq!(
+            error.message,
+            "too many tool calls in one assistant message"
+        );
+        let data = error.data.unwrap();
+        assert_eq!(data["reason"], "tool_call_batch_limit");
+        assert_eq!(data["limit"], MAX_TOOL_CALLS_PER_MESSAGE);
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

@@ -308,8 +308,9 @@ export function messageNode(doc,item,options) {
   const parsedNotice=machineNotice?noticeObject(value,injectionOrigin):null;
   let noticeBody=null;
   if(machineNotice){
-    noticeBody=el(doc,'div','system-notice-body');
-    const bar=el(doc,'div','system-notice-toolbar');
+    noticeBody=el(doc,'div','tool-card-content system-notice-body');
+    // Same meta row as the tool card: plain record text plus the JSON switch.
+    const bar=el(doc,'div','msg-head tool-card-meta system-notice-toolbar');
     if(stamp)bar.append(stamp);
     if(stamp||parsedNotice)noticeBody.append(bar);
     if(parsedNotice)noticeView(doc,value,parsedNotice,noticeBody,bar);

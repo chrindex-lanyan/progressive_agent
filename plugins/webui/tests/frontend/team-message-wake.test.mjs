@@ -113,9 +113,9 @@ test('transcript team_message provenance is explicit, read-only, and text-safe',
   assert.equal(fold.children[0].children.at(-1).className, 'system-notice-chevron');
   assert.doesNotMatch(fold.children[0].textContent, /字符/);
   assert.doesNotMatch(fold.children[0].textContent, /序号 1|通知记录/, 'collapsed notice hides seq/time');
-  const noticeBody = fold.children.find(child => child.className === 'system-notice-body');
+  const noticeBody = fold.children.find(child => child.className.includes('system-notice-body'));
   assert.ok(noticeBody);
-  const toolbar = noticeBody.children.find(child => child.className === 'system-notice-toolbar');
+  const toolbar = noticeBody.children.find(child => child.className.includes('system-notice-toolbar'));
   assert.match(toolbar.textContent, /通知记录 · 序号 1/);
   assert.ok(fold.contains(descendants(fold).find(child => child.className === 'message-text')));
   assert.equal(descendants(node).some(child => ['IMG','SCRIPT'].includes(child.tagName)), false);
@@ -133,7 +133,7 @@ test('member completion team message renders a structured card, not raw JSON', (
   assert.match(node.className, /msg-system/);
   const head = descendants(node).find(child => child.className === 'msg-head system-notice-head');
   assert.doesNotMatch(head.textContent, /序号 2/, 'collapsed notice hides seq/time');
-  const toolbar = descendants(node).find(child => child.className === 'system-notice-toolbar');
+  const toolbar = descendants(node).find(child => child.className.includes('system-notice-toolbar'));
   assert.match(toolbar.textContent, /通知记录 · 序号 2/);
   const pretty = descendants(node).find(child => child.className === 'tool-card-pretty system-notice-pretty');
   assert.ok(pretty);

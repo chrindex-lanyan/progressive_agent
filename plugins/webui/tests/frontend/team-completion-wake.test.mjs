@@ -226,7 +226,7 @@ test('completion notice JSON renders sections and switches between readable view
     message:{role:'user', content:payload}, injection:{origin:'team_completion'}});
   const head = descendants(article).find(child => child.className === 'msg-head system-notice-head');
   assert.doesNotMatch(head.textContent, /序号 3/, 'collapsed notice hides seq/time');
-  const toolbar = descendants(article).find(child => child.className === 'system-notice-toolbar');
+  const toolbar = descendants(article).find(child => child.className.includes('system-notice-toolbar'));
   assert.match(toolbar.textContent, /通知记录 · 序号 3/);
   const pretty = descendants(article).find(child => child.className === 'tool-card-pretty system-notice-pretty');
   assert.ok(pretty);

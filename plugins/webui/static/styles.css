@@ -237,9 +237,6 @@ body[data-resizing="true"]{cursor:col-resize;user-select:none}
 .system-notice-chevron::before{content:"▾";font-size:14px;line-height:1;transition:transform var(--duration,140ms) var(--ease,ease)}
 .system-notice-fold[open] .system-notice-chevron::before{transform:rotate(180deg)}
 .system-notice-fold[open] .system-notice-chevron{background:var(--tint);border-color:var(--line)}
-.system-notice-body{display:grid;gap:8px;min-width:0}
-.system-notice-toolbar{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 10px;min-width:0}
-.system-notice-toolbar .tool-raw-toggle{margin-left:auto}
 .system-notice-summary{font-size:12.5px;line-height:1.55;color:var(--text)}
 .system-notice-summary>:last-child{margin-bottom:0}
 .msg-row.msg-tool,.msg-row.tool-card{position:relative;width:100%;max-width:var(--measure-chat);margin:0 auto 7px;padding:7px 14px;border:1px solid var(--line-soft);border-radius:9px;background:var(--soft);box-shadow:inset 3px 0 0 var(--tool-accent);font-size:12.5px;text-align:start}

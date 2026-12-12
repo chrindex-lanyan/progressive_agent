@@ -1061,7 +1061,9 @@ impl Collector {
                         if optional_string(item, "id")?.is_none() && output_index.is_none() {
                             self.weak_text_events += 1;
                         }
-                        append_message_text(&mut self.text_item, &mut self.refused, item)?;
+                        if append_message_text(&mut self.text_item, item)? {
+                            self.refused = true;
+                        }
                         Ok(())
                     }
                     _ => Ok(()),
@@ -1345,7 +1347,9 @@ impl Collector {
                             return Err(fail("protocol", "duplicate_output_item"));
                         }
                     }
-                    append_message_text(&mut self.text_completed, &mut self.refused, item)?;
+                    if append_message_text(&mut self.text_completed, item)? {
+                        self.refused = true;
+                    }
                 }
                 "function_call" => {
                     let call_id = optional_string(item, "call_id")?;
@@ -1486,15 +1490,15 @@ fn optional_string<'a>(
 
 fn append_message_text(
     target: &mut String,
-    refused: &mut bool,
     item: &Map<String, Value>,
-) -> Result<(), ProviderError> {
+) -> Result<bool, ProviderError> {
     let content = item
         .get("content")
         .ok_or_else(|| fail("protocol", "missing_message_content"))?;
     let parts = content
         .as_array()
         .ok_or_else(|| fail("unsupported", "message_content_type"))?;
+    let mut refused = false;
     for part in parts {
         let part = object(part)?;
         match part.get("type").and_then(Value::as_str) {
@@ -1503,13 +1507,11 @@ fn append_message_text(
                     target.push_str(text);
                 }
             }
-            Some("refusal") => {
-                *refused = true;
-            }
+            Some("refusal") => refused = true,
             _ => return Err(fail("unsupported", "content_part_type")),
         }
     }
-    Ok(())
+    Ok(refused)
 }
 
 fn normalize_usage(usage: &Map<String, Value>) -> Value {

@@ -1763,7 +1763,7 @@ impl Storage {
                     None => last_member_assistant_text(&tx, run_id, &member_id.to_string())
                         .map_err(storage_error)?,
                 };
-                let notice = json!({
+                let mut notice_value = json!({
                     "kind":"member_stopped",
                     "run_id":run_id,
                     "task_id":task_id,
@@ -1773,8 +1773,14 @@ impl Storage {
                     "error_code":"member_stopped",
                     "reason":reason,
                     "closing_text":closing_text,
-                })
-                .to_string();
+                });
+                let mut notice = notice_value.to_string();
+                if notice.len() > MAX_MESSAGE_BYTES {
+                    // JSON escaping can expand a bounded text. The closing
+                    // text is optional; the settlement notice is not.
+                    notice_value["closing_text"] = Value::Null;
+                    notice = notice_value.to_string();
+                }
                 tx.execute(
                     "INSERT INTO team_messages(id,team_id,member_id,sender_member_id,recipient_member_id,role,content,status,created_at)
                      VALUES (?1,?2,?3,?4,?3,'assistant',?5,'delivered',?6)",

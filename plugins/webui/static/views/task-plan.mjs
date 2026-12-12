@@ -155,6 +155,7 @@ export function createTaskPlanView(state, {rpc,onUnauthorized,document:doc = glo
 export function createBlackboardView(state,{rpc,onUnauthorized,document:doc=globalThis.document}) {
   const method='session.blackboard.list', setMethod='session.blackboard.set';
   const panel=doc.getElementById('blackboard-panel'), toggle=doc.getElementById('blackboard-enabled');
+  const inspector=doc.getElementById?.('inspector');
   const preview=doc.getElementById('blackboard-preview'), editor=doc.getElementById('blackboard-editor');
   const editBtn=doc.getElementById('blackboard-edit-btn'), saveBtn=doc.getElementById('blackboard-save-btn');
   const cancelBtn=doc.getElementById('blackboard-cancel-btn'), status=doc.getElementById('blackboard-status');
@@ -171,6 +172,32 @@ export function createBlackboardView(state,{rpc,onUnauthorized,document:doc=glob
     if (!enabled) return lineCount ? '未启用 · 已有 ' + lineCount + ' 行' : '未启用';
     return lineCount ? '@blackboard.md · ' + lineCount + ' 行' : '[空] · @blackboard.md';
   }
+  function resetPreviewFit() {
+    if (!preview?.style) return;
+    preview.style.height='';
+    preview.style.maxHeight='';
+  }
+  function fitPreview() {
+    if (!preview || !panel || panel.hidden || !panel.open || preview.hidden || editing) return;
+    if (!inspector || !preview.style || typeof preview.getBoundingClientRect!=='function'
+      || typeof inspector.getBoundingClientRect!=='function') return;
+    const rect=preview.getBoundingClientRect(), frame=inspector.getBoundingClientRect();
+    // A hidden inspector space reports a zero rect; clear the previous inline
+    // fit instead of measuring against the viewport origin.
+    if (!rect || !frame || rect.width===0 || rect.height===0
+      || !Number.isFinite(rect.top) || !Number.isFinite(frame.bottom) || frame.bottom<=0) {
+      resetPreviewFit();
+      return;
+    }
+    const top=Math.max(rect.top,frame.top);
+    preview.style.maxHeight='none';
+    preview.style.height=Math.max(240, Math.floor(frame.bottom-top-24))+'px';
+  }
+  function scheduleFit() {
+    const raf=doc.defaultView?.requestAnimationFrame;
+    if (typeof raf==='function') raf(()=>fitPreview());
+    else fitPreview();
+  }
   function syncControls() {
     if (toggle) { toggle.checked=pendingEnabled??enabled; toggle.disabled=saving || !canEdit(); }
     const allowWrite=enabled && canEdit();
@@ -179,6 +206,7 @@ export function createBlackboardView(state,{rpc,onUnauthorized,document:doc=glob
     if (cancelBtn) { cancelBtn.hidden=!editing; cancelBtn.disabled=saving; }
     if (editor) { editor.hidden=!editing; editor.disabled=saving; }
     if (preview) { preview.hidden=editing || !content; }
+    scheduleFit();
   }
   function renderContent() {
     if (preview) {
@@ -268,6 +296,16 @@ export function createBlackboardView(state,{rpc,onUnauthorized,document:doc=glob
   if (editBtn) editBtn.onclick=()=>beginEdit();
   if (cancelBtn) cancelBtn.onclick=()=>cancelEdit();
   if (saveBtn) saveBtn.onclick=()=>void saveEdit();
+  panel?.addEventListener?.('toggle',()=>{ if (panel.open) scheduleFit(); });
+  doc.defaultView?.addEventListener?.('resize',scheduleFit);
+  const Observer=doc.defaultView?.ResizeObserver;
+  if (typeof Observer==='function') {
+    const observer=new Observer(scheduleFit);
+    if (inspector) observer.observe(inspector);
+    // The panel's box changes when its inspector space/tab becomes visible, so
+    // a fit deferred while hidden is recomputed when it returns.
+    if (panel) observer.observe(panel);
+  }
   function sync() {
     const next=key(); if (next===scope) return;
     scope=next; request?.abort(); request=null; pending=false; saving=false; enabled=false; pendingEnabled=null; content=''; lineCount=0; editing=false; dirtyRefresh=false;

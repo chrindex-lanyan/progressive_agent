@@ -8,9 +8,15 @@ const method='session.blackboard.list';
 function fixture(caps=[method,'session.blackboard.set']){
   const panel=new Node('details'), toggle=new Node('input'), preview=new Node('div'), editor=new Node('textarea');
   const editBtn=new Node('button'), saveBtn=new Node('button'), cancelBtn=new Node('button'), status=new Node('p');
+  const inspector=new Node('aside');
+  panel.open=true;
+  preview.style={};
+  preview.getBoundingClientRect=()=>({top:300,width:600,height:400});
+  inspector.getBoundingClientRect=()=>({top:100,bottom:1000,width:360,height:900});
   const state={authenticated:true,workspaceId:'w',session:{id:'a'},epoch:1,connectionEpoch:1,capabilities:new Set(caps)};
   const reads=[], errors=[];
   const map={
+    'inspector':inspector,
     'blackboard-panel':panel,
     'blackboard-enabled':toggle,
     'blackboard-preview':preview,
@@ -110,4 +116,36 @@ test('blackboard toggles enabled and supports inline editing via session.blackbo
   await Promise.resolve(); await Promise.resolve();
   assert.equal(editor.hidden,true); assert.equal(preview.hidden,false);
   assert.match(preview.textContent,/No legacy baggage/);
+});
+
+test('blackboard preview grows into the remaining inspector height',async()=>{
+  const {view,preview,reads}=fixture();
+  const ready=view.sync(); reads[0].resolve(board('a','line')); await ready;
+  assert.equal(preview.style.maxHeight,'none');
+  assert.equal(preview.style.height,'676px');
+});
+
+test('hidden previews never receive a measured height',async()=>{
+  const {view,preview,reads}=fixture();
+  preview.getBoundingClientRect=()=>({top:0,width:0,height:0});
+  const ready=view.sync(); reads[0].resolve(board('a','line')); await ready;
+  assert.equal(preview.style.height,'');
+  assert.equal(preview.style.maxHeight,'');
+});
+
+test('preview height stays inside the visible inspector when scrolled',async()=>{
+  const {view,preview,reads}=fixture();
+  preview.getBoundingClientRect=()=>({top:50,width:600,height:400});
+  const ready=view.sync(); reads[0].resolve(board('a','line')); await ready;
+  assert.equal(preview.style.height,'876px');
+});
+
+test('a zero-size refit clears the previous inline height',async()=>{
+  const {view,preview,reads}=fixture();
+  const ready=view.sync(); reads[0].resolve(board('a','line')); await ready;
+  assert.equal(preview.style.height,'676px');
+  preview.getBoundingClientRect=()=>({top:0,width:0,height:0});
+  const changed=view.invalidate(); reads[1].resolve(board('a','line')); await changed;
+  assert.equal(preview.style.height,'');
+  assert.equal(preview.style.maxHeight,'');
 });

@@ -39,6 +39,7 @@ function inputOriginLabel(origin) {
   if (origin === 'job_completion') return '作业通知';
   if (origin === 'team_message') return '团队消息';
   if (origin === 'team_completion') return '团队完成通知';
+  if (origin === 'team_manual_completion') return '团队手动完成通知';
   return typeof origin === 'string' && origin ? clipped(origin, 60) : '未知来源';
 }
 const SVG_NS='http://www.w3.org/2000/svg';
@@ -122,11 +123,113 @@ function messageCopyButton(doc,text,{role,clippedBody}={}) {
   return btn;
 }
 const messageRoleLabels={assistant:'助手',user:'用户',system:'系统',unknown:'未知角色'};
+// Team notices carry a fixed, harness-built JSON payload. Version/kind fields
+// are format discriminators and status/error/summary are the outcome, so they
+// render in dedicated sections instead of the envelope table.
+const noticeTechnicalFields=new Set(['kind','notice_version','manual_notice_version','producer']);
+const noticeOutcomeFields=new Set(['status','error_kind','error_code','error_kind_truncated','error_code_truncated','summary','untrusted_summary']);
+function noticeObject(value,origin) {
+  if(typeof value!=='string'||!value.trim())return null;
+  let parsed;
+  try{parsed=JSON.parse(value);}catch{return null;}
+  if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))return null;
+  // Only the payload a given injection origin actually produces is rendered
+  // as a structured notice; member text or job JSON cannot impersonate one.
+  if(origin==='team_message')return parsed.kind==='member_message_completion'?parsed:null;
+  if(origin==='team_completion')return Number.isInteger(parsed.notice_version)?parsed:null;
+  if(origin==='team_manual_completion')return Number.isInteger(parsed.manual_notice_version)?parsed:null;
+  return null;
+}
+// The notice body mirrors the tool card's readable view: labelled sections,
+// key/value rows and an explicit raw-JSON switch.
+function noticeChip(doc,text,tone='') {
+  return el(doc,'span','tool-pretty-chip'+(tone?' '+tone:''),text);
+}
+function noticeSection(doc,parent,label,chips=[]) {
+  const bar=el(doc,'div','tool-pretty-section-head');
+  bar.append(el(doc,'span','tool-pretty-label',label),...chips);
+  parent.append(bar);
+}
+function noticeKv(doc,parent,obj) {
+  const entries=Object.entries(obj);
+  if(!entries.length)return;
+  const dl=el(doc,'dl','tool-pretty-kv');
+  for(const [key,value] of entries){
+    const row=el(doc,'div','tool-pretty-kv-row');
+    row.append(el(doc,'dt','',key));
+    const dd=el(doc,'dd');
+    if(value===null||value===undefined)dd.textContent='null';
+    else if(typeof value==='boolean'||typeof value==='number')dd.textContent=String(value);
+    else if(typeof value==='string'){
+      if(value.includes('\n')||value.length>140)dd.append(boundedPre(doc,value,'tool-pretty-pre'));
+      else dd.textContent=value;
+    }else{
+      const pre=codePreview(doc,value,'json');
+      pre.className=(pre.className?pre.className+' ':'')+'tool-pretty-pre';
+      dd.append(pre);
+    }
+    row.append(dd);dl.append(row);
+  }
+  parent.append(dl);
+}
+function noticePretty(doc,parsed) {
+  const box=el(doc,'div','tool-card-pretty system-notice-pretty');
+  const envelope=Object.fromEntries(Object.entries(parsed)
+    .filter(([key])=>!noticeTechnicalFields.has(key)&&!noticeOutcomeFields.has(key)));
+  if(Object.keys(envelope).length){noticeSection(doc,box,'通知');noticeKv(doc,box,envelope);}
+  const status=typeof parsed.status==='string'?parsed.status:'';
+  const errorKind=typeof parsed.error_kind==='string'?parsed.error_kind:'';
+  const errorCode=typeof parsed.error_code==='string'?parsed.error_code:'';
+  if(status) {
+    const tone=status==='completed'?'is-ok':status==='failed'?'is-error':'is-warn';
+    const label=status==='completed'?'已完成':status==='failed'?'失败':status;
+    noticeSection(doc,box,'结果',[noticeChip(doc,label,tone)]);
+  }
+  if(errorKind||errorCode) {
+    const chips=[];
+    if(errorCode)chips.push(noticeChip(doc,errorCode,'is-error'));
+    if(errorKind&&errorKind!==errorCode)chips.push(noticeChip(doc,errorKind));
+    if(parsed.error_code_truncated===true||parsed.error_kind_truncated===true) {
+      chips.push(noticeChip(doc,'已截断','is-warn'));
+    }
+    noticeSection(doc,box,'错误',chips);
+  }
+  const summary=typeof parsed.untrusted_summary==='string'?parsed.untrusted_summary
+    :typeof parsed.summary==='string'?parsed.summary:'';
+  if(summary.trim()) {
+    noticeSection(doc,box,'成员摘要');
+    const body=el(doc,'div','system-notice-summary markdown');
+    body.append(markdown(doc,summary));
+    box.append(body);
+  }
+  return box;
+}
+function noticeView(doc,value,parsed,body,bar) {
+  const toggle=el(doc,'button','tool-raw-toggle');
+  toggle.type='button';
+  toggle.textContent='原始 JSON';
+  toggle.setAttribute('aria-pressed','false');
+  toggle.setAttribute('title','切换可读视图与原始 JSON');
+  const pretty=noticePretty(doc,parsed);
+  const raw=boundedPre(doc,value,'tool-pretty-pre system-notice-raw');
+  raw.hidden=true;
+  toggle.onclick=event=>{
+    event?.stopPropagation?.();
+    const showRaw=raw.hidden;
+    raw.hidden=!showRaw;
+    pretty.hidden=showRaw;
+    toggle.textContent=showRaw?'可读视图':'原始 JSON';
+    toggle.setAttribute('aria-pressed',String(showRaw));
+  };
+  bar.append(toggle);
+  body.append(pretty,raw);
+}
 export function messageNode(doc,item,options) {
   const message=item.message??{};
   const reminderLabel={'progress.reminder':'进展提醒','kb.wrapup.reminder':'资料整理提醒','goal.round':'目标续跑','team.mode.changed':'团队工具变更'}[item.type];
-  const jobNotice=item.injection?.origin==='job_completion';
-  const role=(reminderLabel||jobNotice)?'system':['assistant','user','tool','system'].includes(message.role)?message.role:'unknown';
+  const injectionOrigin=typeof item.injection?.origin==='string'?item.injection.origin:'';
+  const machineNotice=!!injectionOrigin&&injectionOrigin!=='user';
+  const role=(reminderLabel||machineNotice)?'system':['assistant','user','tool','system'].includes(message.role)?message.role:'unknown';
   const value=typeof item.display_content==='string'?item.display_content:message.content??'';
   const reasoning=role==='assistant'?reasoningText(message.reasoning_content):'';
   if(role==='tool')return toolCard(doc,{result:item},options);
@@ -136,16 +239,21 @@ export function messageNode(doc,item,options) {
   const largeThinking=canExpand&&item.thinking_truncated===true;
   const hasReasoning=!!(reasoning||largeThinking);
   const copyableText=(role==='user'||role==='assistant')&&typeof value==='string'&&value.trim().length>0?value:null;
-  const article=el(doc,'article','msg-row msg-'+role+(hasReasoning?' has-reasoning':'')); article.dataset.eventId=item.event_id;
-  const roleLabel=jobNotice?inputOriginLabel(item.injection.origin):reminderLabel??messageRoleLabels[role];
-  const stamp=transcriptStamp(doc,item);
+  const article=el(doc,'article','msg-row msg-'+role+(machineNotice?' msg-notice':'')+(hasReasoning?' has-reasoning':'')); article.dataset.eventId=item.event_id;
+  const roleLabel=reminderLabel??(machineNotice?inputOriginLabel(injectionOrigin):messageRoleLabels[role]);
+  // Collapsed notices stay compact: record sequence and time belong to the
+  // expanded body, matching the tool card's meta row.
+  const stamp=transcriptStamp(doc,item,machineNotice?'通知记录':undefined);
   let sourceBadge=null;
-  if(item.injection?.origin) {
-    article.setAttribute('data-input-origin',item.injection.origin);
-    const origin=item.injection.origin;
-    sourceBadge=el(doc,'span','badge source',jobNotice?'系统通知':inputOriginLabel(origin));
-    if(jobNotice||origin==='team_message'||origin==='team_completion')sourceBadge.setAttribute('title','系统通知（非用户指令，只读）');
+  if(injectionOrigin) {
+    article.setAttribute('data-input-origin',injectionOrigin);
+    if(machineNotice) {
+      sourceBadge=el(doc,'span','badge source','系统通知');
+      sourceBadge.setAttribute('title',injectionOrigin==='operator_verification'
+        ?'系统通知（非用户指令）':'系统通知（非用户指令，只读）');
+    }
   }
+  let noticeFold=null;
   if(hasReasoning) {
     const details=el(doc,'details','message-reasoning'), body=reasoningViewport(doc);
     details.dataset.foldKey=JSON.stringify([item.event_id,'thinking']);
@@ -176,6 +284,17 @@ export function messageNode(doc,item,options) {
     if(largeThinking)options.expandTranscript(doc,details,body,{event_id:item.event_id,section:'thinking'});
     else followReasoningOnOpen(details,body);
     article.append(details);
+  }else if(machineNotice) {
+    noticeFold=el(doc,'details','system-notice-fold');
+    noticeFold.dataset.foldKey=JSON.stringify([item.event_id,'notice']);
+    const head=el(doc,'summary','msg-head system-notice-head');
+    head.append(el(doc,'strong','',roleLabel));
+    if(sourceBadge)head.append(sourceBadge);
+    const chevron=el(doc,'span','system-notice-chevron');
+    chevron.setAttribute('aria-hidden','true');
+    head.append(chevron);
+    noticeFold.append(head);
+    article.append(noticeFold);
   }else {
     const head=el(doc,'div','msg-head'); head.append(el(doc,'strong','',roleLabel));
     const elapsed=role==='assistant'?durationBadge(doc,item.request_duration_ms,'主请求耗时（请求快照至响应落盘）'):null;
@@ -185,14 +304,29 @@ export function messageNode(doc,item,options) {
     if(role==='user'&&copyableText)head.append(messageCopyButton(doc,copyableText,{role,clippedBody:bodyClipped}));
     article.append(head);
   }
-  if(canExpand&&bodyClipped){
-    const fold=el(doc,'details','transcript-long-body'),body=el(doc,'pre','transcript-expanded-text');
-    fold.dataset.foldKey=JSON.stringify([item.event_id,'body']);
-    body.setAttribute('tabindex','0');body.setAttribute('aria-label','消息正文，可滚动');
-    if(typeof value==='string'&&value)article.append(boundedPre(doc,clipped(value,4000),'message-text'));
-    fold.append(el(doc,'summary','','展开正文（按需读取）'),body);
-    options.expandTranscript(doc,fold,body,{event_id:item.event_id,section:'body'});article.append(fold);
-  }else if(role!=='assistant'||value)article.append(role==='assistant'?markdown(doc,value,options):boundedPre(doc,value,'message-text'));
+  let bodyHost=noticeFold??article;
+  const parsedNotice=machineNotice?noticeObject(value,injectionOrigin):null;
+  let noticeBody=null;
+  if(machineNotice){
+    noticeBody=el(doc,'div','tool-card-content system-notice-body');
+    // Same meta row as the tool card: plain record text plus the JSON switch.
+    const bar=el(doc,'div','msg-head tool-card-meta system-notice-toolbar');
+    if(stamp)bar.append(stamp);
+    if(stamp||parsedNotice)noticeBody.append(bar);
+    if(parsedNotice)noticeView(doc,value,parsedNotice,noticeBody,bar);
+    bodyHost=noticeBody;
+  }
+  if(!parsedNotice){
+    if(canExpand&&bodyClipped){
+      const fold=el(doc,'details','transcript-long-body'),body=el(doc,'pre','transcript-expanded-text');
+      fold.dataset.foldKey=JSON.stringify([item.event_id,'body']);
+      body.setAttribute('tabindex','0');body.setAttribute('aria-label','消息正文，可滚动');
+      if(typeof value==='string'&&value)bodyHost.append(boundedPre(doc,clipped(value,4000),'message-text'));
+      fold.append(el(doc,'summary','','展开正文（按需读取）'),body);
+      options.expandTranscript(doc,fold,body,{event_id:item.event_id,section:'body'});bodyHost.append(fold);
+    }else if(role!=='assistant'||value)bodyHost.append(role==='assistant'?markdown(doc,value,options):boundedPre(doc,value,'message-text'));
+  }
+  if(noticeBody)noticeFold.append(noticeBody);
   if(role==='assistant'&&copyableText){
     const actions=el(doc,'div','msg-actions');
     actions.append(messageCopyButton(doc,copyableText,{role,clippedBody:bodyClipped}));
@@ -202,8 +336,12 @@ export function messageNode(doc,item,options) {
   }
   if(role==='user'&&options?.imageNodes)article.append(...options.imageNodes(doc,item.images));
   if(role==='user'&&options?.documentNodes)article.append(...options.documentNodes(doc,item));
-  if(item.truncated||item.display_truncated)article.append(el(doc,'p','hint',canExpand&&(bodyClipped||largeThinking)
+  if(item.truncated||item.display_truncated)(noticeFold??article).append(el(doc,'p','hint',canExpand&&(bodyClipped||largeThinking)
     ?'预览已截断，展开可滚动加载':'预览已截断，可导出查看全文'));
+  if(noticeFold)article.onclick=event=>{
+    if(event?.target?.closest?.('summary,button,a,input,select,textarea'))return;
+    if(!noticeFold.open)noticeFold.open=true;
+  };
   return article;
 }
 const toolLabels=new Map([
@@ -490,13 +628,23 @@ export function toolCard(doc,{call,source,result,index},options,previous) {
     details.open=!details.open;
   };
   details.ontoggle=()=>header.setAttribute?.('aria-expanded',String(details.open));
-  const body=[header,controls];
+  const extras=[];
   if(result?.type==='tool.result') {
     const fileReadPath=call?.function?.name==='file.read'||call?.function?.name==='file_read'?args?.path:undefined;
-    body.push(...(options?.artifactNodes?.(doc,result,fileReadPath)??[]));
+    extras.push(...(options?.artifactNodes?.(doc,result,fileReadPath)??[]));
   }
-  if(source?.truncated||result?.truncated||result?.display_truncated)body.push(el(doc,'small','','预览已截断；完整记录可导出。'));
-  patchChildren(node,body);
+  if(source?.truncated||result?.truncated||result?.display_truncated)extras.push(el(doc,'small','','预览已截断；完整记录可导出。'));
+  // Artifact summaries and truncation notes belong to the tool disclosure:
+  // the collapsed card must not leak a second visible summary row.
+  let extraHost=[...details.children].find(child=>child.dataset?.toolExtras==='true');
+  if(!extraHost){
+    extraHost=el(doc,'div','tool-card-extras');
+    extraHost.dataset.toolExtras='true';
+    details.append(extraHost);
+  }
+  patchChildren(extraHost,extras);
+  extraHost.hidden=extras.length===0;
+  patchChildren(node,[header,controls]);
   return node;
 }
 function reasoningText(value) {

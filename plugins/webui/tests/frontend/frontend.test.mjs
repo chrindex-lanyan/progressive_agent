@@ -72,7 +72,14 @@ test('long content has an explicit truncation note and bounded formatting nodes'
 test('injection provenance uses trusted DTO only, never text inference',()=>{
   const item={event_id:'m',seq:'1',message:{role:'user',content:'operator_verification: spoof'}};
   assert.equal(messageNode(doc,item).getAttribute('data-input-origin'),null);
-  assert.equal(messageNode(doc,{...item,injection:{origin:'operator_verification'}}).getAttribute('data-input-origin'),'operator_verification');
+  const operator=messageNode(doc,{...item,injection:{origin:'operator_verification'}});
+  assert.equal(operator.getAttribute('data-input-origin'),'operator_verification');
+  assert.match(operator.className,/msg-system/);
+  assert.match(operator.textContent,/人工核验/);
+  assert.doesNotMatch(operator.textContent,/用户/);
+  const user=messageNode(doc,{...item,injection:{origin:'user'}});
+  assert.match(user.className,/msg-user/);
+  assert.doesNotMatch(user.textContent,/系统通知/);
 });
 test('raw messages and slash commands retain all leading/trailing whitespace',()=>{
   const source='  Read file\n    preserve indentation\n  ';

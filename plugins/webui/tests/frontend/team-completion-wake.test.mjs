@@ -179,8 +179,17 @@ test('team_completion transcript and queue provenance is explicit, read-only, an
     message:{role:'user', content:'completion <img src=x onerror=alert(1)>'},
     injection:{origin:'team_completion'}});
   assert.equal(article.getAttribute('data-input-origin'), 'team_completion');
+  assert.match(article.className, /msg-system/);
   assert.match(article.textContent, /团队完成通知/);
+  assert.match(article.textContent, /系统通知/);
+  assert.doesNotMatch(article.textContent, /用户/);
   assert.doesNotMatch(article.textContent, /不证明模型已消费/);
+  const completionFold = descendants(article).find(node => node.tagName === 'DETAILS' && node.className === 'system-notice-fold');
+  assert.ok(completionFold);
+  assert.ok(!completionFold.open);
+  assert.equal(completionFold.children[0].tagName, 'SUMMARY');
+  assert.equal(completionFold.children[0].children.at(-1).className, 'system-notice-chevron');
+  assert.doesNotMatch(completionFold.children[0].textContent, /字符/);
   assert.equal(descendants(article).some(node => ['IMG','SCRIPT'].includes(node.tagName)), false);
 
   assert.equal(inputOrigin('team_completion'), '团队完成通知');
@@ -190,6 +199,80 @@ test('team_completion transcript and queue provenance is explicit, read-only, an
   assert.match(queue.textContent, /团队完成通知/);
   assert.doesNotMatch(queue.textContent, /不证明模型已消费/);
   assert.equal(descendants(queue).some(node => ['IMG','SCRIPT'].includes(node.tagName)), false);
+
+  assert.equal(inputOrigin('team_manual_completion'), '团队手动完成通知');
+  const manual = messageNode(doc, {event_id:'event-2', seq:2,
+    message:{role:'user', content:'manual completion'}, injection:{origin:'team_manual_completion'}});
+  assert.match(manual.className, /msg-system/);
+  assert.match(manual.textContent, /团队手动完成通知/);
+  assert.doesNotMatch(manual.textContent, /用户/);
+  const manualFold = descendants(manual).find(node => node.tagName === 'DETAILS' && node.className === 'system-notice-fold');
+  assert.ok(manualFold);
+  assert.ok(!manualFold.open);
+  const manualQueue = inputNode(doc, {id:'input-2', operation_id:'input-2', origin:'team_manual_completion',
+    content:'manual completion', created_at:'now', consumed_by:null});
+  assert.match(manualQueue.textContent, /团队手动完成通知/);
+});
+
+test('completion notice JSON renders sections and switches between readable view and raw JSON', () => {
+  const doc = docForTest();
+  const payload = JSON.stringify({
+    notice_version: 1, completion_id:'11111111-1111-4111-8111-111111111111',
+    team_id:'22222222-2222-4222-8222-222222222222', member_id:'33333333-3333-4333-8333-333333333333',
+    run_id:'44444444-4444-4444-8444-444444444444', task_id:'55555555-5555-4555-8555-555555555555',
+    status:'failed', summary:'编译失败\n\n- 缺少依赖', error_code:'timeout', error_kind:'provider',
+  });
+  const article = messageNode(doc, {event_id:'event-json', seq:3,
+    message:{role:'user', content:payload}, injection:{origin:'team_completion'}});
+  const head = descendants(article).find(child => child.className === 'msg-head system-notice-head');
+  assert.doesNotMatch(head.textContent, /序号 3/, 'collapsed notice hides seq/time');
+  const toolbar = descendants(article).find(child => child.className.includes('system-notice-toolbar'));
+  assert.match(toolbar.textContent, /通知记录 · 序号 3/);
+  const pretty = descendants(article).find(child => child.className === 'tool-card-pretty system-notice-pretty');
+  assert.ok(pretty);
+  for (const value of ['通知', '结果', '失败', '错误', 'timeout', 'provider',
+    '成员摘要', '编译失败', 'completion_id', '11111111-1111-4111-8111-111111111111']) {
+    assert.ok(pretty.textContent.includes(value), value);
+  }
+  assert.doesNotMatch(pretty.textContent, /不可信/);
+  assert.doesNotMatch(pretty.textContent, /notice_version|error_kind_truncated/);
+  const toggle = descendants(article).find(child => child.className === 'tool-raw-toggle');
+  const raw = descendants(article).find(child => child.className === 'tool-pretty-pre system-notice-raw');
+  assert.ok(toggle && raw);
+  assert.equal(raw.hidden, true);
+  toggle.onclick({stopPropagation(){}});
+  assert.equal(raw.hidden, false);
+  assert.equal(pretty.hidden, true);
+  assert.equal(toggle.textContent, '可读视图');
+  assert.match(raw.textContent, /"notice_version":1/);
+  assert.match(raw.textContent, /"error_code":"timeout"/);
+});
+
+test('structured notice cards are scoped to the injection origin', () => {
+  const doc = docForTest();
+  const completion = JSON.stringify({notice_version:1, status:'completed', summary:'x'});
+  const job = messageNode(doc, {event_id:'job-json', seq:1,
+    message:{role:'user', content:completion}, injection:{origin:'job_completion'}});
+  assert.equal(descendants(job).some(child => child.className === 'tool-card-pretty system-notice-pretty'), false);
+  assert.match(job.textContent, /notice_version/, 'foreign payload stays plain text');
+  const forged = messageNode(doc, {event_id:'team-json', seq:2,
+    message:{role:'user', content:completion}, injection:{origin:'team_message'}});
+  assert.equal(descendants(forged).some(child => child.className === 'tool-card-pretty system-notice-pretty'), false);
+  const manual = messageNode(doc, {event_id:'manual-json', seq:3,
+    message:{role:'user', content:JSON.stringify({manual_notice_version:1, producer:'manual_member_invoke',
+      status:'completed', summary:'x'})}, injection:{origin:'team_manual_completion'}});
+  assert.ok(descendants(manual).some(child => child.className === 'tool-card-pretty system-notice-pretty'));
+});
+
+test('truncated error fields are marked in the readable view', () => {
+  const doc = docForTest();
+  const payload = JSON.stringify({notice_version:1, status:'failed', summary:'x',
+    error_code:'x'.repeat(256), error_kind:'provider', error_code_truncated:true});
+  const article = messageNode(doc, {event_id:'event-trunc', seq:1,
+    message:{role:'user', content:payload}, injection:{origin:'team_completion'}});
+  const pretty = descendants(article).find(child => child.className === 'tool-card-pretty system-notice-pretty');
+  assert.ok(pretty);
+  assert.match(pretty.textContent, /已截断/);
 });
 
 test('completion notice IDs are XSS-safe text and capability states never add automatic actions', async t => {

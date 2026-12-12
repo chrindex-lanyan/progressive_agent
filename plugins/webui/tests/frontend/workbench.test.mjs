@@ -11,6 +11,7 @@ const A='00000000-0000-4000-8000-000000000001', B=A.slice(0,-1)+'2', S=A.slice(0
 const row=(id,path='/host/project')=>({id,path,name:path.split('/').at(-1),status:'ready'});
 const defer=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return {promise,resolve,reject};};
 const settle=()=>new Promise(resolve=>setImmediate(resolve));
+const memoryStorage=()=>{const data=new Map();return {data,getItem:key=>data.get(key)??null,setItem:(key,value)=>data.set(key,value),removeItem:key=>data.delete(key)};};
 
 test('version, cookie auth and workbench host portal are unscoped; worker requests snapshot the header',async()=>{
   const seen=[],hold=defer();let workspace=null;
@@ -123,10 +124,11 @@ function picker(client,{beforeSelect=()=>{},newOperation=()=>S}={},viewOptions={
   }};
   doc.body=doc.createElement('body');
   const get=id=>doc.getElementById(id);const dialog=get('workbench-directory-dialog');dialog.showModal=()=>{dialog.open=true;};dialog.close=()=>{dialog.open=false;dialog.dispatch('close');};
-  const view=createWorkbenchView({document:doc,clock,newOperation,client:{open:async id=>row(id),directorySessions:async()=>null,activity:async()=>new Set(),
+  const storage=viewOptions.storage??memoryStorage();
+  const view=createWorkbenchView({document:doc,clock,newOperation,storage,client:{open:async id=>row(id),directorySessions:async()=>null,activity:async()=>new Set(),
     sessions:async()=>({sessions:[],has_more:false,next_cursor:null}),...client},live:()=>state.live,beforeSelect,onSelect:(row,sid,options)=>selected.push(options.manage?[row.id,sid,'manage']:[row.id,sid]),...viewOptions}).bind();
   const tick=()=>{for(const timer of timers)timer();};
-  return {doc,get,dialog,state,view,selected,tick,timers};
+  return {doc,get,dialog,state,view,selected,tick,timers,storage};
 }
 
 test('host directory picker: cancel invalidates late reads, protected roots cannot be registered, fail then retry',async()=>{
@@ -157,6 +159,34 @@ test('host directory picker: cancel invalidates late reads, protected roots cann
   const toggle=descendants(branch).find(n=>n.dataset.workspaceToggle!==undefined);
   assert.ok(toggle&&toggle.getAttribute('aria-expanded')==='true');
   assert.equal(f.dialog.open,false);
+});
+
+test('workspaces start collapsed and a refresh keeps the per-tab expand state',async()=>{
+  const storage=memoryStorage();
+  const branchOf=(f,id)=>f.get('workbench-list').children.find(node=>node.dataset.workspaceId===id);
+  const toggleOf=branch=>descendants(branch).find(node=>node.dataset.workspaceToggle!==undefined);
+  const first=picker({}, {}, {storage});
+  first.view.initialize([row(A),row(B)],null);await settle();
+  assert.equal(toggleOf(branchOf(first,A)).getAttribute('aria-expanded'),'false');
+  assert.equal(toggleOf(branchOf(first,B)).getAttribute('aria-expanded'),'false');
+  toggleOf(branchOf(first,A)).onclick();
+  assert.equal(toggleOf(branchOf(first,A)).getAttribute('aria-expanded'),'true');
+
+  const refreshed=picker({}, {}, {storage});
+  refreshed.view.initialize([row(A),row(B)],null);await settle();
+  assert.equal(toggleOf(branchOf(refreshed,A)).getAttribute('aria-expanded'),'true');
+  assert.equal(toggleOf(branchOf(refreshed,B)).getAttribute('aria-expanded'),'false');
+});
+
+test('restoring the current workspace does not force its branch open',async()=>{
+  const f=picker({});
+  f.view.initialize([row(A)],null);await settle();
+  f.view.setCurrent(row(A));await settle();
+  const branch=f.get('workbench-list').children[0];
+  const toggle=descendants(branch).find(node=>node.dataset.workspaceToggle!==undefined);
+  const panel=descendants(branch).find(node=>node.dataset.workspaceSessions!==undefined);
+  assert.equal(toggle.getAttribute('aria-expanded'),'false');
+  assert.equal(panel.hidden,true);
 });
 
 test('absolute host path jumps only browse; rejected paths cannot add the last directory',async()=>{
@@ -195,7 +225,7 @@ test('invalid cross-workspace session, late previous navigation and unsaved edit
   state.workspaceId=B;state.workbenchArchived=true;assert.equal(workspaceWritable(state),false);
 });
 
-test('same-name workspace branches show their own sessions expanded by default; create and manage by row UUID',async()=>{
+test('same-name workspace branches keep their own sessions; create and manage by row UUID',async()=>{
   const calls=[];
   const rows=[row(A,'/a/project'),row(B,'/b/project')];let attempts=0;
   const f=picker({open:async id=>rows.find(x=>x.id===id),
@@ -205,8 +235,9 @@ test('same-name workspace branches show their own sessions expanded by default; 
   f.view.initialize(rows,null);
   const [a,b]=f.get('workbench-list').children;
   const control=(branch,key)=>descendants(branch).find(n=>key in n.dataset);
-  assert.equal(control(a,'workspaceToggle')?.getAttribute('aria-expanded'),'true');
-  assert.equal(control(b,'workspaceToggle')?.getAttribute('aria-expanded'),'true');
+  assert.equal(control(a,'workspaceToggle')?.getAttribute('aria-expanded'),'false');
+  assert.equal(control(b,'workspaceToggle')?.getAttribute('aria-expanded'),'false');
+  control(a,'workspaceToggle').onclick();control(b,'workspaceToggle').onclick();
   await settle();
   assert.deepEqual(f.selected,[]);assert.ok(!control(a,'workspaceSessions').hidden&&!control(b,'workspaceSessions').hidden);
   assert.ok(descendants(a).some(n=>n.title==='/a/project'&&n.textContent==='/a/project'));
@@ -576,8 +607,14 @@ test('clicking a workspace heading collapses and expands its sessions independen
   const toggleA = control(a, 'workspaceToggle'), panelA = control(a, 'workspaceSessions');
   const toggleB = control(b, 'workspaceToggle'), panelB = control(b, 'workspaceSessions');
 
-  assert.equal(toggleA.getAttribute('aria-expanded'), 'true');
+  assert.equal(toggleA.getAttribute('aria-expanded'), 'false');
+  assert.equal(toggleB.getAttribute('aria-expanded'), 'false');
   assert.equal(toggleA.getAttribute('aria-controls'), panelA.id);
+  assert.equal(panelA.hidden, true);
+  assert.equal(panelB.hidden, true);
+  toggleA.onclick();
+  toggleB.onclick();
+  assert.equal(toggleA.getAttribute('aria-expanded'), 'true');
   assert.equal(panelA.hidden, false);
   assert.equal(panelB.hidden, false);
 

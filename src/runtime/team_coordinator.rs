@@ -563,6 +563,11 @@ impl TeamCoordinator {
                             }),
                         ));
                     }
+                    // Quarantine released this member's active-worker slot.
+                    // Re-enter the coordinator so pending deliveries can use
+                    // the freed capacity instead of waiting for an unrelated
+                    // notification.
+                    let _ = sender.send(Some(session));
                     return;
                 }
                 // The durable finalizer and the fresh quarantine transaction

@@ -728,12 +728,7 @@ fn ordinary_registered_commands_ask_and_high_risk_batches_are_manual() {
         let plan = host
             .prepare(Uuid::new_v4(), "command.execute", shell(code))
             .unwrap();
-        let expected = if code == "git status" {
-            Risk::Ask
-        } else {
-            Risk::Manual
-        };
-        assert_eq!(plan.risk, expected, "{code}");
+        assert_eq!(plan.risk, Risk::Manual, "{code}");
         assert!(
             plan.risk_reasons
                 .iter()
@@ -1515,7 +1510,12 @@ fn cwd_env_timeout_and_real_policy_are_bound_into_plan_digest() {
                 json!({"scripts":[{"executor":"ordinary","args":argv}]}),
             )
             .unwrap();
-        assert_eq!(p.risk, Risk::Ask);
+        let expected = if program.ends_with("python3") {
+            Risk::Manual
+        } else {
+            Risk::Ask
+        };
+        assert_eq!(p.risk, expected, "{program}");
         assert!(
             p.risk_reasons
                 .iter()

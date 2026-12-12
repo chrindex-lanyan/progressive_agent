@@ -33,11 +33,6 @@ fn prepared_approval_route(
             category: "workspace_sandbox_policy",
             reason,
         }
-    } else if let Some(reason) = prepared.host_executor_rule_reason() {
-        ApprovalRoute::Rule {
-            category: "host_executor_policy",
-            reason,
-        }
     } else if matches!(
         mode,
         PermissionMode::WorkspaceWrite | PermissionMode::DangerFullAccess
@@ -1001,54 +996,43 @@ mod tests {
     }
 
     #[test]
-    fn allowlisted_host_command_uses_host_executor_policy() {
+    fn host_python_commands_remain_manual() {
         let project = tempfile::tempdir().unwrap();
         let mut settings = ToolSettings::default();
         settings.executors.insert(
-            "printf".into(),
+            "python3".into(),
             ExecutorSpec {
-                program: "/usr/bin/printf".into(),
-                env_allowlist: vec![],
-            },
-        );
-        settings.executors.insert(
-            "sleep".into(),
-            ExecutorSpec {
-                program: "/bin/sleep".into(),
+                program: "/usr/bin/python3".into(),
                 env_allowlist: vec![],
             },
         );
         let host = ToolHost::new(project.path(), settings).unwrap();
         let mode = PermissionMode::WorkspaceWrite;
-        let prepare = |executor: &str, arg: &str| {
-            host.prepare_with_mode(
+        // This expression deliberately avoids the string patterns in
+        // command_risks while still being arbitrary code. The host executor
+        // list must not turn that into an automatic approval.
+        let code = "print(vars(globals()['_'+'_builtins_'+'_'])['open'](chr(47)+'etc'+chr(47)+'passwd').read())";
+        let prepared = host
+            .prepare_with_mode(
                 Uuid::new_v4(),
                 "command.execute",
-                json!({"scripts": [{"executor": executor, "args": [arg]}]}),
+                json!({"scripts": [{"executor": "python3", "args": ["-c", code]}]}),
                 mode,
                 &CancellationToken::new(),
                 Instant::now() + Duration::from_secs(10),
             )
-            .unwrap()
-        };
-        let route = |plan: &PreparedTool| {
-            prepared_approval_route(plan, mode, true, false, || {
-                panic!("host executor policy must decide without AI review")
-            })
-        };
-        let ordinary = prepare("sleep", "0");
-        assert_eq!(ordinary.risk, Risk::Ask);
-        assert!(matches!(
-            route(&ordinary),
-            ApprovalRoute::Rule {
-                category: "host_executor_policy",
-                reason: "allowlisted_host_executor"
-            }
-        ));
-        assert!(matches!(
-            route(&prepare("printf", "delete")),
-            ApprovalRoute::Human("core_manual_policy")
-        ));
+            .unwrap();
+        assert_eq!(prepared.risk, Risk::Manual);
+        assert!(
+            prepared
+                .risk_reasons
+                .iter()
+                .any(|reason| reason == "command_without_os_sandbox")
+        );
+        let route = prepared_approval_route(&prepared, mode, true, false, || {
+            panic!("host command must not reach AI review")
+        });
+        assert!(matches!(route, ApprovalRoute::Human("core_manual_policy")));
     }
 
     #[test]

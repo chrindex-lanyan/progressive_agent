@@ -365,31 +365,6 @@ impl PreparedTool {
         .map(Scope::rule_reason)
     }
 
-    /// An allowlisted local executor with no concrete command risk. The
-    /// absence of an OS sandbox alone is not a danger signal; the configured
-    /// executor list is the trust boundary.
-    pub(crate) fn host_executor_rule_reason(&self) -> Option<&'static str> {
-        let Plan::Command { scripts, .. } = &self.plan else {
-            return None;
-        };
-        if self.risk != Risk::Ask
-            || scripts.is_empty()
-            || scripts.iter().any(|script| script.sandbox_scope.is_some())
-        {
-            return None;
-        }
-        if self.risk_reasons.iter().all(|reason| {
-            matches!(
-                reason.as_str(),
-                "command_without_os_sandbox" | "workspace_sandbox_command_not_supported"
-            )
-        }) {
-            Some("allowlisted_host_executor")
-        } else {
-            None
-        }
-    }
-
     pub(crate) fn confined_builtin_mutation_reason(&self) -> Option<&'static str> {
         match self.plan {
             Plan::Write { .. } | Plan::Edit { .. } => Some("confined_workspace_text_mutation"),
@@ -428,13 +403,6 @@ fn plan_policy(plan: &Plan) -> (Risk, Vec<String>) {
             }
             reasons.sort();
             reasons.dedup();
-            let host_only = !reasons.is_empty()
-                && reasons.iter().all(|reason| {
-                    matches!(
-                        reason.as_str(),
-                        "command_without_os_sandbox" | "workspace_sandbox_command_not_supported"
-                    )
-                });
             if reasons.is_empty() {
                 let reasons: BTreeSet<_> = scripts
                     .iter()
@@ -445,12 +413,11 @@ fn plan_policy(plan: &Plan) -> (Risk, Vec<String>) {
                     })
                     .collect();
                 (Risk::Ask, reasons.into_iter().map(str::to_owned).collect())
-            } else if host_only {
-                // No OS sandbox is an execution-environment fact, not a
-                // dangerous command. An operator-allowlisted executor with no
-                // concrete risk reason uses the host executor rule.
-                (Risk::Ask, reasons)
             } else {
+                // A host execution plan has no OS sandbox. Do not infer
+                // safety from the absence of a string heuristic match: the
+                // command still runs with the service account's permissions
+                // and must remain subject to human review.
                 (Risk::Manual, reasons)
             }
         }

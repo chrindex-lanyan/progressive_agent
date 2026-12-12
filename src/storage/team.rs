@@ -206,6 +206,7 @@ fn settle_unfinished_tool_evidence(
     tx: &Transaction<'_>,
     run_id: &str,
     now: &str,
+    settle_started_reads: bool,
 ) -> rusqlite::Result<usize> {
     let interrupted = tx.execute(
         "UPDATE team_member_tool_calls
@@ -213,13 +214,54 @@ fn settle_unfinished_tool_evidence(
          WHERE run_id=?2 AND status IN ('intent','prepared')",
         params![now, run_id],
     )?;
-    let unknown = tx.execute(
-        "UPDATE team_member_tool_calls
-         SET status='unknown',effect='unknown',finished_at=?1
-         WHERE run_id=?2 AND status='started'",
-        params![now, run_id],
-    )?;
-    Ok(interrupted.saturating_add(unknown))
+    let read_only_started = if settle_started_reads {
+        tx.execute(
+            "UPDATE team_member_tool_calls
+             SET status='interrupted',effect='none',finished_at=?1
+             WHERE run_id=?2 AND status='started'
+               AND tool_name IN (?3,?4,?5,?6,?7)",
+            params![
+                now,
+                run_id,
+                MEMBER_READ_ONLY_TOOL_NAMES[0],
+                MEMBER_READ_ONLY_TOOL_NAMES[1],
+                MEMBER_READ_ONLY_TOOL_NAMES[2],
+                MEMBER_READ_ONLY_TOOL_NAMES[3],
+                MEMBER_READ_ONLY_TOOL_NAMES[4],
+            ],
+        )?
+    } else {
+        0
+    };
+    let unknown = if settle_started_reads {
+        tx.execute(
+            "UPDATE team_member_tool_calls
+             SET status='unknown',effect='unknown',finished_at=?1
+             WHERE run_id=?2 AND status='started'
+               AND tool_name NOT IN (?3,?4,?5,?6,?7)",
+            params![
+                now,
+                run_id,
+                MEMBER_READ_ONLY_TOOL_NAMES[0],
+                MEMBER_READ_ONLY_TOOL_NAMES[1],
+                MEMBER_READ_ONLY_TOOL_NAMES[2],
+                MEMBER_READ_ONLY_TOOL_NAMES[3],
+                MEMBER_READ_ONLY_TOOL_NAMES[4],
+            ],
+        )?
+    } else {
+        // A failed finalizer may still receive a late tool result. Keep every
+        // started call unknown so that result can resolve the evidence.
+        tx.execute(
+            "UPDATE team_member_tool_calls
+             SET status='unknown',effect='unknown',finished_at=?1
+             WHERE run_id=?2 AND status='started'",
+            params![now, run_id],
+        )?
+    };
+    Ok(interrupted
+        .saturating_add(read_only_started)
+        .saturating_add(unknown))
 }
 
 fn validate_member_tool_effect(
@@ -1629,7 +1671,8 @@ impl Storage {
                         &now,
                     )
                     .map_err(storage_error)?;
-                    settle_unfinished_tool_evidence(&tx, run_id, &now).map_err(storage_error)?;
+                    settle_unfinished_tool_evidence(&tx, run_id, &now, true)
+                        .map_err(storage_error)?;
                 }
                 tx.execute(
                     "INSERT INTO team_completions(id,team_id,member_id,run_id,task_id,status,summary,error_kind,error_code,created_at)
@@ -5577,7 +5620,7 @@ impl Storage {
                 &now,
             )
             .map_err(storage_error)?;
-            settle_unfinished_tool_evidence(&tx, &run_id.to_string(), &now)
+            settle_unfinished_tool_evidence(&tx, &run_id.to_string(), &now, true)
                 .map_err(storage_error)?;
             if let Some(dispatch_id) = run.dispatch_id {
                 let changed = tx
@@ -5755,7 +5798,7 @@ impl Storage {
                 &now,
             )
             .map_err(storage_error)?;
-            settle_unfinished_tool_evidence(&tx, &run_id.to_string(), &now)
+            settle_unfinished_tool_evidence(&tx, &run_id.to_string(), &now, false)
                 .map_err(storage_error)?;
             if let Some(dispatch_id) = run.dispatch_id {
                 let changed = tx
@@ -6421,15 +6464,42 @@ impl Storage {
                     [now.as_str()],
                 )
                 .map_err(storage_error)?;
+            let read_only_started = tx
+                .execute(
+                    "UPDATE team_member_tool_calls
+                     SET status='interrupted',effect='none',finished_at=?1
+                     WHERE status='started'
+                       AND tool_name IN (?2,?3,?4,?5,?6)",
+                    params![
+                        now.as_str(),
+                        MEMBER_READ_ONLY_TOOL_NAMES[0],
+                        MEMBER_READ_ONLY_TOOL_NAMES[1],
+                        MEMBER_READ_ONLY_TOOL_NAMES[2],
+                        MEMBER_READ_ONLY_TOOL_NAMES[3],
+                        MEMBER_READ_ONLY_TOOL_NAMES[4],
+                    ],
+                )
+                .map_err(storage_error)?;
             let unknown = tx
                 .execute(
                     "UPDATE team_member_tool_calls
                      SET status='unknown',effect='unknown',finished_at=?1
-                     WHERE status='started'",
-                    [now.as_str()],
+                     WHERE status='started'
+                       AND tool_name NOT IN (?2,?3,?4,?5,?6)",
+                    params![
+                        now.as_str(),
+                        MEMBER_READ_ONLY_TOOL_NAMES[0],
+                        MEMBER_READ_ONLY_TOOL_NAMES[1],
+                        MEMBER_READ_ONLY_TOOL_NAMES[2],
+                        MEMBER_READ_ONLY_TOOL_NAMES[3],
+                        MEMBER_READ_ONLY_TOOL_NAMES[4],
+                    ],
                 )
                 .map_err(storage_error)?;
-            report.interrupted_tools = report.interrupted_tools.saturating_add(interrupted);
+            report.interrupted_tools = report
+                .interrupted_tools
+                .saturating_add(interrupted)
+                .saturating_add(read_only_started);
             report.unknown_tools = report.unknown_tools.saturating_add(unknown);
             if let Some(hook) = after_cleanup.as_mut() {
                 hook(&tx);

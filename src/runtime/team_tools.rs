@@ -4,16 +4,16 @@
 //! untouched. Manual and automatic tool runs share this driver, its durable
 //! evidence boundaries, frozen budgets, cancellation and final progress.
 use super::*;
-use crate::team::{MAX_INBOX_BYTES_PER_STEP, MemberRunProgress, MemberStepError, MemberToolCall};
-
-pub(super) const MEMBER_BASE_TOOL_NAMES: [&str; 5] =
-    ["file.read", "file.list", "file.glob", "file.search", "help"];
+use crate::team::{
+    MAX_INBOX_BYTES_PER_STEP, MEMBER_READ_ONLY_TOOL_NAMES, MemberRunProgress, MemberStepError,
+    MemberToolCall,
+};
 
 /// One authoritative dynamic registry for definitions, help validation and
 /// execution admission. KB presence is a per-runtime registry condition, not
 /// a capability or durable grant.
 pub(super) fn member_tool_names(_runtime: &RuntimeService) -> Vec<&'static str> {
-    MEMBER_BASE_TOOL_NAMES.to_vec()
+    MEMBER_READ_ONLY_TOOL_NAMES.to_vec()
 }
 pub(super) const MAX_MEMBER_REQUEST_BYTES: usize = 1024 * 1024;
 pub(super) const MAX_MEMBER_TOOL_RESULT_BYTES: usize = 1024 * 1024;
@@ -254,8 +254,8 @@ pub(super) fn unfinished_target(
     match status {
         "intent" | "prepared" => Some("interrupted"),
         "started"
-            if MEMBER_BASE_TOOL_NAMES.contains(&durable_tool_name)
-                && MEMBER_BASE_TOOL_NAMES.contains(&slot_name) =>
+            if MEMBER_READ_ONLY_TOOL_NAMES.contains(&durable_tool_name)
+                && MEMBER_READ_ONLY_TOOL_NAMES.contains(&slot_name) =>
         {
             Some("interrupted")
         }
@@ -1579,7 +1579,7 @@ mod tests {
 
     #[test]
     fn unfinished_tool_target_distinguishes_read_only_from_effectful() {
-        for name in MEMBER_BASE_TOOL_NAMES {
+        for name in MEMBER_READ_ONLY_TOOL_NAMES {
             assert_eq!(
                 unfinished_target("started", name, name),
                 Some("interrupted"),

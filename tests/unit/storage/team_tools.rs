@@ -733,7 +733,7 @@ fn replay_rejects_unsettled_tools_and_request_tampering() {
             .member_tool_calls(session, run.id, member.id)
             .unwrap()[0]
             .status,
-        "unknown"
+        "interrupted"
     );
     storage
         .db
@@ -788,7 +788,8 @@ fn recovery_settles_open_tools_idempotently() {
             None,
         )
         .unwrap();
-    let ids: Vec<Uuid> = (0..3).map(|_| Uuid::new_v4()).collect();
+    let ids: Vec<Uuid> = (0..4).map(|_| Uuid::new_v4()).collect();
+    let names = ["file.read", "file.read", "file.read", "team.message"];
     for (index, id) in ids.iter().enumerate() {
         storage
             .record_member_tool_intent(
@@ -798,7 +799,7 @@ fn recovery_settles_open_tools_idempotently() {
                 1,
                 *id,
                 &format!("call-{index}"),
-                "file.read",
+                names[index],
                 "{}",
                 None,
             )
@@ -815,11 +816,19 @@ fn recovery_settles_open_tools_idempotently() {
         )
         .unwrap();
     storage
+        .record_member_tool_prepared(
+            session, run.id, member.id, 1, ids[3], "p3", "allow", "unknown", None,
+        )
+        .unwrap();
+    storage
         .record_member_tool_started(session, run.id, member.id, 1, ids[2], None)
+        .unwrap();
+    storage
+        .record_member_tool_started(session, run.id, member.id, 1, ids[3], None)
         .unwrap();
     let first = storage.recover_team_dispatches("epoch").unwrap();
     assert_eq!(first.orphaned_runs, 1);
-    assert_eq!(first.interrupted_tools, 2);
+    assert_eq!(first.interrupted_tools, 3);
     assert_eq!(first.unknown_tools, 1);
     let calls = storage
         .member_tool_calls(session, run.id, member.id)
@@ -829,7 +838,7 @@ fn recovery_settles_open_tools_idempotently() {
             .iter()
             .filter(|call| call.status == "interrupted")
             .count(),
-        2
+        3
     );
     assert_eq!(
         calls.iter().filter(|call| call.status == "unknown").count(),
@@ -2440,18 +2449,54 @@ fn stop_member_inserts_missing_and_settles_started_evidence_immediately() {
     storage
         .record_member_tool_started(session, run.id, member.id, 1, started_id, None)
         .unwrap();
+    let effectful_id = Uuid::new_v4();
+    storage
+        .record_member_tool_intent(
+            session,
+            run.id,
+            member.id,
+            1,
+            effectful_id,
+            "effectful",
+            "team.message",
+            "{}",
+            None,
+        )
+        .unwrap();
+    storage
+        .record_member_tool_prepared(
+            session,
+            run.id,
+            member.id,
+            1,
+            effectful_id,
+            "plan-effectful",
+            "allow",
+            "unknown",
+            None,
+        )
+        .unwrap();
+    storage
+        .record_member_tool_started(session, run.id, member.id, 1, effectful_id, None)
+        .unwrap();
 
     storage.stop_member(session, member.id).unwrap();
     let calls = storage
         .member_tool_calls(session, run.id, member.id)
         .unwrap();
-    assert_eq!(calls.len(), 2);
+    assert_eq!(calls.len(), 3);
     let started = calls
         .iter()
         .find(|call| call.provider_tool_id == "started")
         .unwrap();
-    assert_eq!(started.status, "unknown");
-    assert_eq!(started.effect.as_deref(), Some("unknown"));
+    assert_eq!(started.status, "interrupted");
+    assert_eq!(started.effect.as_deref(), Some("none"));
+    let effectful = calls
+        .iter()
+        .find(|call| call.provider_tool_id == "effectful")
+        .unwrap();
+    assert_eq!(effectful.status, "unknown");
+    assert_eq!(effectful.effect.as_deref(), Some("unknown"));
     let missing = calls
         .iter()
         .find(|call| call.provider_tool_id == "missing")

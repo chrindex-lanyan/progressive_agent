@@ -15,7 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 STANDARD_PROFILES = ("fast", "unit", "browser", "optional")
-PROFILES = (*STANDARD_PROFILES, "portable", "optional-docs", "optional-office")
+PROFILES = (*STANDARD_PROFILES, "portable")
 
 
 def _node_tests() -> list[str]:
@@ -78,12 +78,7 @@ def profile_commands(profile: str, *, rust_ignored_only: bool = False) -> list[t
                     "--test-threads=2",
                 ],
             ),
-            ("pdf preview worker", [*python, str(ROOT / "plugins/python-pdf-preview/test_plugin.py")]),
         ]
-    if profile == "optional-docs":
-        return [("document plugin", [*python, str(ROOT / "plugins/python-documents/test_plugin.py")])]
-    if profile == "optional-office":
-        return [("office preview worker", [*python, str(ROOT / "plugins/python-office-preview/test_plugin.py")])]
     raise ValueError(f"unknown profile: {profile}")
 
 

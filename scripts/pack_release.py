@@ -750,14 +750,6 @@ def _collect_package_sources(
         raise PackError("internal error: Cargo.lock digest was not recorded")
     deepseek = _regular_source(root, "plugins/python-deepseek/run.py", root, "DeepSeek preset plugin")
     _record_source(files, "plugins/python-deepseek/run.py", deepseek, _sha256_file(deepseek))
-    for relative, label in (
-        ("scripts/setup_documents.py", "Optional document setup"),
-        ("plugins/python-documents/run.py", "Document preset plugin"),
-        ("plugins/python-documents/requirements.txt", "Document preset dependencies"),
-        ("plugins/python-pdf-preview/run.py", "PDF preview renderer"),
-    ):
-        source = _regular_source(root, relative, root, label)
-        _record_source(files, relative, source, _sha256_file(source))
     return PackageSources(files=files, cargo_lock_sha256=cargo_lock_sha256)
 
 def _record_source(
@@ -1010,8 +1002,7 @@ def _readme_text(ctx: BuildContext) -> str:
 - progressive-agent：核心宿主进程。
 - plugins/python-deepseek/：Python 3 DeepSeek 预置插件，标准库实现模型传输与 Search，使用已有官方 API Key。
 - PDF、DOCX、XLSX、PPTX 可在 WebUI 点“下载到本机打开”，由浏览器下载到当前设备，用本机默认应用打开。
-- 内置单页预览按需安装。在运行预览插件的 Linux 主机上执行 `python3 scripts/setup_documents.py pdf` 或 `python3 scripts/setup_documents.py office`，检查命令并确认。PDF 使用 Poppler、GI/Cairo 和 bubblewrap，Office 另外使用 LibreOffice。如需使用自备 LibreOffice，部署者可设置 `PA_OFFICE_PREVIEW_HOME`，并在受管 WebUI 的 `[ingress].env_allowlist` 中加入同名变量。
-- 模型读取和编辑文档可用 `python3 scripts/setup_documents.py tools` 安装包内清单中的 Python 库。Core 会使用当前账号的插件虚拟环境，`tools.document_python` 可指定其他解释器。
+- 包内不包含文档解析/预览插件或 Python 虚拟环境；需要领域文档处理时，通过清单式外部 tool 插件按需接入。
 - plugins/webui/webui：Rust 正式 WebUI 预置插件，静态资源已嵌入可执行文件；这是唯一的预置 UI。
 - config/example.toml：示例配置。
 - LICENSE、THIRD_PARTY_NOTICES.md：项目 MIT 许可与第三方许可生成说明。

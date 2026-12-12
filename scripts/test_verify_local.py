@@ -24,15 +24,16 @@ class VerifyLocalPlanTests(unittest.TestCase):
             [sys.executable, "-B", str(verify_local.ROOT / "plugins/python-deepseek/test_plugin.py")],
         )
 
-    def test_optional_keeps_its_rust_and_pdf_steps(self) -> None:
+    def test_optional_keeps_its_rust_steps(self) -> None:
         labels = [label for label, _ in verify_local.profile_commands("optional")]
-        self.assertEqual(labels, ["rust include-ignored", "pdf preview worker"])
+        self.assertEqual(labels, ["rust include-ignored"])
 
-    def test_opt_in_plugin_profiles_use_current_python(self) -> None:
-        for profile, plugin in (("optional-docs", "python-documents"), ("optional-office", "python-office-preview")):
+    def test_retired_plugin_profiles_are_rejected(self) -> None:
+        for profile in ("optional-docs", "optional-office"):
             with self.subTest(profile=profile):
-                commands = [command for _, command in verify_local.profile_commands(profile)]
-                self.assertEqual(commands, [[sys.executable, "-B", str(verify_local.ROOT / "plugins" / plugin / "test_plugin.py")]])
+                self.assertNotIn(profile, verify_local.PROFILES)
+                with self.assertRaises(ValueError):
+                    verify_local.profile_commands(profile)
 
     def test_browser_profile_is_harness_only_and_not_empty(self):
         commands = verify_local.profile_commands("browser")
@@ -44,8 +45,8 @@ class VerifyLocalPlanTests(unittest.TestCase):
         standard = ["fast", "unit", "browser", "optional"]
         self.assertEqual(verify_local.selected_profiles(["all"]), standard)
         self.assertEqual(
-            verify_local.selected_profiles(["optional-office", "all", "unit", "optional-docs", "optional-office"]),
-            [*standard, "optional-office", "optional-docs"],
+            verify_local.selected_profiles(["portable", "all", "unit", "portable"]),
+            [*standard, "portable"],
         )
         self.assertEqual(
             verify_local.selected_profiles(["unit", "fast", "unit"]),
@@ -64,9 +65,7 @@ class VerifyLocalPlanTests(unittest.TestCase):
         self.assertIn("[optional] rust ignored only:", plan)
         self.assertIn("-- --ignored --test-threads=2", plan)
         self.assertNotIn("--include-ignored", plan)
-        self.assertIn("[optional] pdf preview worker:", plan)
-        self.assertNotIn("[optional-office]", plan)
-        self.assertIn("dry run: 10 steps in 3 profile(s)", plan)
+        self.assertIn("dry run: 9 steps in 3 profile(s)", plan)
 
     def test_mixed_run_filters_overlap_even_when_unit_is_last_and_reports_failure(self):
         def launch(command, **_kwargs):
@@ -83,7 +82,7 @@ class VerifyLocalPlanTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in run.call_args_list], expected)
         self.assertEqual(status, 1)
         self.assertIn("rust ignored only: FAILED (7)", stderr.getvalue())
-        self.assertIn("1 of 7 steps failed", stderr.getvalue())
+        self.assertIn("1 of 6 steps failed", stderr.getvalue())
 
     def test_without_unit_retains_browser_and_inclusive_rust(self):
         stdout = StringIO()
@@ -94,7 +93,7 @@ class VerifyLocalPlanTests(unittest.TestCase):
         self.assertIn("[browser] browser harness unit:", plan)
         self.assertIn("[optional] rust include-ignored:", plan)
         self.assertIn("-- --include-ignored --test-threads=2", plan)
-        self.assertIn("dry run: 3 steps in 2 profile(s)", plan)
+        self.assertIn("dry run: 2 steps in 2 profile(s)", plan)
 
     def test_unknown_profile_is_rejected(self):
         with self.assertRaises(ValueError):

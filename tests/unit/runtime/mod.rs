@@ -4699,6 +4699,44 @@ async fn read_only_registry_and_help_are_synced_before_any_tool_call() {
 }
 
 #[tokio::test]
+async fn oversized_tool_batch_is_audited_without_executable_slots() {
+    let calls: Vec<Value> = (0..=128)
+        .map(|index| {
+            json!({
+                "id": format!("batch_{index}"),
+                "type": "function",
+                "function": {"name": "file_read", "arguments": "{\"path\":\"x\"}"},
+            })
+        })
+        .collect();
+    let batch = (
+        200,
+        json!({"role":"assistant","content":null,"tool_calls":calls}),
+    );
+    let f = fixture(vec![batch, text("done")], RuntimeSettings::default()).await;
+    submit(&f).await;
+    done(&f).await;
+
+    let history = events(&f).await;
+    let audit = history
+        .iter()
+        .find(|event| {
+            event.kind == "audit.note" && event.payload["action"] == "model_tool_batch_rejected"
+        })
+        .expect("rejected batch must leave a bounded audit note");
+    assert_eq!(audit.payload["reason"], "tool_call_batch_limit");
+    assert_eq!(audit.payload["tool_call_count"], 129);
+    assert_eq!(audit.payload["limit"], 128);
+    assert!(
+        history
+            .iter()
+            .all(|event| event.kind != "model.response" || event.payload["purpose"] != "main"),
+        "a rejected batch must not become an executable model.response"
+    );
+    assert!(history.iter().all(|event| event.kind != "tool.intent"));
+}
+
+#[tokio::test]
 async fn failed_slot_does_not_strand_later_slots() {
     let f = fixture(
         vec![

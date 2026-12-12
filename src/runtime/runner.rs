@@ -985,7 +985,39 @@ impl RuntimeService {
             };
             self.check_exposed_tools(session, run, &step, snapshot.0, &completion)
                 .await?;
-            let slots = call_slots(&completion.message)?;
+            let slots = match call_slots(&completion.message) {
+                Ok(slots) => slots,
+                Err(error) => {
+                    // The cap is a runtime policy applied after the model has
+                    // answered. Keep a bounded rejection fact so the refused
+                    // response is still auditable without storing its full call
+                    // payload or pretending the turn produced executable slots.
+                    let reason = error
+                        .data
+                        .as_ref()
+                        .and_then(|data| data["reason"].as_str())
+                        .unwrap_or("invalid_tool_manifest");
+                    let tool_call_count = completion.message["tool_calls"]
+                        .as_array()
+                        .map_or(0, Vec::len);
+                    self.append(
+                        session,
+                        "audit.note",
+                        json!({
+                            "action": "model_tool_batch_rejected",
+                            "run_id": run,
+                            "step_id": step.id,
+                            "snapshot_event_id": snapshot.0,
+                            "reason": reason,
+                            "tool_call_count": tool_call_count,
+                            "limit": super::MAX_TOOL_CALLS_PER_MESSAGE,
+                            "usage": completion.usage,
+                        }),
+                    )
+                    .await?;
+                    return Err(error);
+                }
+            };
             let mut payload = json!({"run_id":run,"step_id":step.id,"purpose":"main","snapshot_event_id":snapshot.0,
                 "usage":completion.usage,"metadata":completion.metadata,"finish_reason":completion.finish_reason,"call_slots":slots});
             if completion.usage.is_none() {

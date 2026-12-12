@@ -3309,6 +3309,12 @@ impl Core {
                     );
                     self.team_runs.notify_changed();
                     self.notify_team_session(session_id);
+                    // The settlement input is already committed with the stop.
+                    // Waking is best-effort so an unavailable runtime cannot make
+                    // the stop itself fail.
+                    if let Ok(runtime) = self.runtime() {
+                        let _ = runtime.notify_team_input(session_id).await;
+                    }
                 }
                 serde_json::to_value(member).map_err(|_| internal())
             }

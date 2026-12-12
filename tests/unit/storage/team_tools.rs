@@ -115,18 +115,50 @@ fn stopped_member_wake_respects_active_quota() {
 }
 
 #[test]
-fn recovery_notice_is_visible_to_the_leader() {
+fn stop_member_notifies_leader_in_the_same_transaction() {
+    let (_temp, mut storage, session, member) = fixture();
+    let team = storage.team(session).unwrap().unwrap();
+    let leader = team.leader_member_id;
+    let run = start_tool(&mut storage, session, member.id);
+    storage
+        .db
+        .execute(
+            "INSERT INTO team_messages(id,team_id,member_id,sender_member_id,recipient_member_id,role,content,status,created_at)
+             VALUES (?1,?2,?3,?3,NULL,'assistant','last words','delivered',?4)",
+            rusqlite::params![
+                Uuid::new_v4().to_string(),
+                team.id.to_string(),
+                member.id.to_string(),
+                run.created_at
+            ],
+        )
+        .unwrap();
+    storage.stop_member(session, member.id).unwrap();
+    let history = storage.messages(session, Some(leader), 10).unwrap();
+    let notice = history
+        .iter()
+        .find(|message| message.content.contains(r#""kind":"member_stopped""#))
+        .expect("stop must leave a parent-visible settlement notice");
+    assert!(notice.content.contains(&run.id.to_string()));
+    assert!(notice.content.contains(r#""reason":"member_stopped""#));
+    assert!(notice.content.contains(r#""closing_text":"last words""#));
+}
+
+#[test]
+fn quarantine_member_writes_finalizer_reason() {
     let (_temp, mut storage, session, member) = fixture();
     let leader = storage.team(session).unwrap().unwrap().leader_member_id;
-    let run = Uuid::new_v4();
-    let notice = storage
-        .record_member_recovery_notice(session, member.id, run)
+    let run = start_tool(&mut storage, session, member.id);
+    storage
+        .quarantine_member_with_change(session, member.id)
         .unwrap();
     let history = storage.messages(session, Some(leader), 10).unwrap();
-    let message = history.iter().find(|message| message.id == notice).unwrap();
-    assert!(message.content.contains(r#""kind":"member_recovery""#));
-    assert!(message.content.contains(r#""quota_released":true"#));
-    assert!(message.content.contains(&run.to_string()));
+    let notice = history
+        .iter()
+        .find(|message| message.content.contains(r#""kind":"member_stopped""#))
+        .expect("quarantine must leave a parent-visible notice");
+    assert!(notice.content.contains(&run.id.to_string()));
+    assert!(notice.content.contains(r#""reason":"finalizer_failed""#));
 }
 
 #[test]

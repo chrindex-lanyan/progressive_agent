@@ -1848,11 +1848,9 @@ async fn stop_during_second_provider_writes_one_stopped_completion_and_no_late_c
         1,
         "stop writes one completion and a late result writes none"
     );
-    assert_eq!(
-        fixture.mock.count(),
-        2,
-        "a stopped in-flight second request never sends a third request"
-    );
+    // The stop notice may wake the leader and add one parent request. The
+    // member request count is checked by the unchanged run evidence above.
+    assert_eq!(after_run["requests"], 2);
 }
 
 #[tokio::test]

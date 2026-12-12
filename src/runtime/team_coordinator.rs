@@ -528,11 +528,9 @@ impl TeamCoordinator {
                 // storage-wide consistency is unknown and dispatch must stop.
                 let storage_for_quarantine = storage.clone();
                 let runs_for_quarantine = runs.clone();
-                let storage_for_notice = storage.clone();
-                let runs_for_notice = runs.clone();
                 let quarantined = tokio::task::spawn_blocking(move || {
                     with_terminal_storage(&storage_for_quarantine, &runs_for_quarantine, |store| {
-                        store.stop_member_with_change(session, member_id)
+                        store.quarantine_member_with_change(session, member_id)
                     })
                 })
                 .await;
@@ -540,24 +538,12 @@ impl TeamCoordinator {
                     log::warn!(
                         "team member finalizer failed; member {member_id} quarantined for run {run_id}"
                     );
-                    // Stopping sets the member to stopped, which is excluded
-                    // from the active-worker quota. Do not create a replacement
-                    // here: the leader decides whether and how to spawn one.
-                    let notice = tokio::task::spawn_blocking(move || {
-                        with_terminal_storage(&storage_for_notice, &runs_for_notice, |store| {
-                            store.record_member_recovery_notice(session, member_id, run_id)
-                        })
-                    })
-                    .await;
-                    if matches!(notice, Ok(Ok(_))) {
-                        if let Err(error) = runtime.notify_team_input(session).await {
-                            log::warn!(
-                                "member {member_id} quarantined but leader notify failed: {error}"
-                            );
-                        }
-                    } else {
+                    // Stopping sets the member to stopped and commits the
+                    // leader-visible settlement notice in the same transaction.
+                    // The leader decides whether and how to spawn a replacement.
+                    if let Err(error) = runtime.notify_team_input(session).await {
                         log::warn!(
-                            "member {member_id} quarantined but recovery notice failed"
+                            "member {member_id} quarantined but leader notify failed: {error}"
                         );
                     }
                     if activity_ready.load(Ordering::SeqCst) {

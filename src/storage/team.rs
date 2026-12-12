@@ -1414,6 +1414,24 @@ impl Storage {
         session: Uuid,
         member_id: Uuid,
     ) -> std::result::Result<(TeamMember, bool), RpcError> {
+        self.stop_member_with_change_reason(session, member_id, "member_stopped")
+    }
+
+    /// Quarantine a member after a failed finalizer with a distinct durable reason.
+    pub(crate) fn quarantine_member_with_change(
+        &mut self,
+        session: Uuid,
+        member_id: Uuid,
+    ) -> std::result::Result<(TeamMember, bool), RpcError> {
+        self.stop_member_with_change_reason(session, member_id, "finalizer_failed")
+    }
+
+    fn stop_member_with_change_reason(
+        &mut self,
+        session: Uuid,
+        member_id: Uuid,
+        reason: &str,
+    ) -> std::result::Result<(TeamMember, bool), RpcError> {
         self.require_active(session)?;
         let team = self.require_team(session)?;
         let member = self
@@ -1627,6 +1645,62 @@ impl Storage {
                     ],
                 )
                 .map_err(storage_error)?;
+                // The parent receives one durable settlement notice in the same
+                // transaction that stops the member, mirroring the subagent
+                // settlement path. A crash after commit still leaves the notice.
+                let notice_id = Uuid::new_v4();
+                // Match the subagent settlement notice: include the last
+                // assistant text produced after this run started, when one
+                // exists. A member message already addressed to the leader is
+                // not repeated as closing text.
+                let closing_text: Option<String> = tx
+                    .query_row(
+                        "SELECT content FROM team_messages
+                         WHERE team_id=?1 AND member_id=?2 AND role='assistant'
+                           AND created_at>=?3
+                           AND (recipient_member_id IS NULL OR recipient_member_id!=?4)
+                         ORDER BY created_at DESC,rowid DESC LIMIT 1",
+                        params![
+                            team.id.to_string(),
+                            member_id.to_string(),
+                            created_at,
+                            team.leader_member_id.to_string()
+                        ],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(storage_error)?;
+                let notice = json!({
+                    "kind":"member_stopped",
+                    "run_id":run_id,
+                    "task_id":task_id,
+                    "member_id":member_id,
+                    "status":"stopped",
+                    "error_kind":"cancelled",
+                    "error_code":"member_stopped",
+                    "reason":reason,
+                    "closing_text":closing_text,
+                })
+                .to_string();
+                tx.execute(
+                    "INSERT INTO team_messages(id,team_id,member_id,sender_member_id,recipient_member_id,role,content,status,created_at)
+                     VALUES (?1,?2,?3,?4,?3,'assistant',?5,'delivered',?6)",
+                    params![
+                        notice_id.to_string(),
+                        team.id.to_string(),
+                        team.leader_member_id.to_string(),
+                        member_id.to_string(),
+                        notice,
+                        now
+                    ],
+                )
+                .map_err(storage_error)?;
+                tx.execute(
+                    "INSERT INTO inputs(id,session_id,operation_id,content,created_at,consumed_by,origin)
+                     VALUES (?1,?2,?1,?3,?4,NULL,'team_message')",
+                    params![notice_id.to_string(), session.to_string(), notice, now],
+                )
+                .map_err(storage_error)?;
             }
             let mut claim_report = TeamRecoveryReport::default();
             Self::release_claim_only_tasks(
@@ -1674,60 +1748,6 @@ impl Storage {
             self.member_in_team(team.id, member_id)?
                 .map(|member| (member, changed))
                 .ok_or_else(|| storage_error(TEAM_SCHEMA))
-        })();
-        self.business_result(result)
-    }
-
-    /// Insert one leader-visible recovery notice after a member was quarantined.
-    /// This is deliberately separate from normal completion notices so a
-    /// recovery never re-arms a stopped leader or pretends the run succeeded.
-    pub fn record_member_recovery_notice(
-        &mut self,
-        session: Uuid,
-        member_id: Uuid,
-        run_id: Uuid,
-    ) -> std::result::Result<Uuid, RpcError> {
-        self.require_active(session)?;
-        let team = self.require_team(session)?;
-        self.member_in_team(team.id, member_id)?
-            .ok_or_else(|| RpcError::new(NOT_FOUND, "team member not found"))?;
-        let leader = self
-            .member_in_team(team.id, team.leader_member_id)?
-            .ok_or_else(|| RpcError::new(NOT_FOUND, "team leader not found"))?;
-        let id = Uuid::new_v4();
-        let now = now_timestamp();
-        let content = json!({
-            "kind": "member_recovery",
-            "run_id": run_id,
-            "member_id": member_id,
-            "status": "disabled",
-            "reason": "finalizer_failed",
-            "quota_released": true,
-        })
-        .to_string();
-        let result = (|| {
-            let tx = self.transaction_immediate().map_err(storage_error)?;
-            tx.execute(
-                "INSERT INTO team_messages(id,team_id,member_id,sender_member_id,recipient_member_id,role,content,status,created_at)
-                 VALUES (?1,?2,?3,?4,?3,'assistant',?5,'delivered',?6)",
-                params![
-                    id.to_string(),
-                    team.id.to_string(),
-                    leader.id.to_string(),
-                    member_id.to_string(),
-                    content,
-                    now
-                ],
-            )
-            .map_err(storage_error)?;
-            tx.execute(
-                "INSERT INTO inputs(id,session_id,operation_id,content,created_at,consumed_by,origin)
-                 VALUES (?1,?2,?1,?3,?4,NULL,'team_message')",
-                params![id.to_string(), session.to_string(), content, now],
-            )
-            .map_err(storage_error)?;
-            tx.commit().map_err(storage_error)?;
-            Ok(id)
         })();
         self.business_result(result)
     }

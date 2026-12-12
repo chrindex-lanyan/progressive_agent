@@ -248,11 +248,17 @@ struct InboxBatch {
 /// unknown/unknown target.
 pub(super) fn unfinished_target(
     status: &str,
-    _durable_tool_name: &str,
-    _slot_name: &str,
+    durable_tool_name: &str,
+    slot_name: &str,
 ) -> Option<&'static str> {
     match status {
         "intent" | "prepared" => Some("interrupted"),
+        "started"
+            if MEMBER_BASE_TOOL_NAMES.contains(&durable_tool_name)
+                && MEMBER_BASE_TOOL_NAMES.contains(&slot_name) =>
+        {
+            Some("interrupted")
+        }
         "started" => Some("unknown"),
         _ => None,
     }
@@ -1570,6 +1576,41 @@ impl RuntimeService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unfinished_tool_target_distinguishes_read_only_from_effectful() {
+        for name in MEMBER_BASE_TOOL_NAMES {
+            assert_eq!(
+                unfinished_target("started", name, name),
+                Some("interrupted"),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            unfinished_target("started", "team.message", "team.message"),
+            Some("unknown")
+        );
+        assert_eq!(
+            unfinished_target("started", "file.read", "team.message"),
+            Some("unknown")
+        );
+        assert_eq!(
+            unfinished_target("started", "team.message", "file.read"),
+            Some("unknown")
+        );
+        assert_eq!(
+            unfinished_target("intent", "team.message", "team.message"),
+            Some("interrupted")
+        );
+        assert_eq!(
+            unfinished_target("prepared", "file.read", "file.read"),
+            Some("interrupted")
+        );
+        assert_eq!(
+            unfinished_target("completed", "file.read", "file.read"),
+            None
+        );
+    }
 
     #[test]
     fn member_tool_identities_are_nonempty_and_unique_per_step() {

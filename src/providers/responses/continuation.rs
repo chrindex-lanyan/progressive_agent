@@ -249,10 +249,8 @@ fn project_output(output: &[Value], accept_unencrypted: bool) -> Result<Value, P
             return Err(fail("protocol", "duplicate_output_item"));
         }
         match item["type"].as_str().unwrap() {
-            "message" => {
-                if append_message_text(&mut text, item.as_object().unwrap())? {
-                    return Err(fail("incomplete", "restricted_output"));
-                }
+            "message" if append_message_text(&mut text, item.as_object().unwrap())? => {
+                return Err(fail("incomplete", "restricted_output"));
             }
             "function_call" => {
                 if !call_ids.insert(item["call_id"].as_str().unwrap()) {

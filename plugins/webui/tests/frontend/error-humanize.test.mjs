@@ -50,6 +50,8 @@ test('structured Core codes are translated before any raw message is shown', asy
 test('team and workspace JSON-RPC messages are localized, unknown English is not displayed', () => {
   assert.match(humanizeError({code: -32030, message: 'team is not created for this session'}), /尚未创建团队/);
   assert.match(humanizeError({code: -32004, message: 'workspace not found'}), /工作区不存在/);
+  assert.match(humanizeError({data: {code: 'desktop_session_unavailable'}, message: 'no graphical desktop session is available'}), /没有可用的图形桌面会话/);
+  assert.match(humanizeError({data: {code: 'system_open_failed'}, message: 'could not open the file'}), /系统默认程序未能打开/);
   const unknown = humanizeError({code: -32000, message: 'provider exploded with secret detail'});
   assert.doesNotMatch(unknown, /provider exploded|secret detail/);
   assert.match(unknown, /操作未完成/);

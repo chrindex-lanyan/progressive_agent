@@ -20,6 +20,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 pub const CAPABILITIES: &[&str] = &[
@@ -646,9 +647,30 @@ where
     Ok(canon)
 }
 
+#[cfg(target_os = "linux")]
+fn desktop_session_available() -> bool {
+    desktop_session_available_in(|key| std::env::var_os(key))
+}
+
+#[cfg(target_os = "linux")]
+fn desktop_session_available_in(
+    mut lookup: impl FnMut(&str) -> Option<std::ffi::OsString>,
+) -> bool {
+    ["WAYLAND_DISPLAY", "DISPLAY"]
+        .iter()
+        .any(|key| lookup(key).is_some_and(|value| !value.is_empty()))
+}
+
 fn system_open_command(path: &Path) -> Result<Command, RpcError> {
     #[cfg(target_os = "linux")]
     {
+        if !desktop_session_available() {
+            return Err(coded_error(
+                wire::NOT_READY,
+                "desktop_session_unavailable",
+                "no graphical desktop session is available to open the file",
+            ));
+        }
         let mut command = Command::new("xdg-open");
         command.arg(path);
         Ok(command)
@@ -686,14 +708,52 @@ where
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| {
-            RpcError::new(
-                wire::NOT_READY,
-                "unable to launch the system default application",
-            )
-        })?;
+        .stderr(Stdio::null());
+    let mut child = command.spawn().map_err(|_| {
+        coded_error(
+            wire::NOT_READY,
+            "system_open_unavailable",
+            "unable to launch the system default application",
+        )
+    })?;
+    // `xdg-open` exits once the desktop handler receives the file, and exits
+    // non-zero when no handler can be used. Wait briefly so the RPC reports the
+    // real outcome; if a launcher outlives the grace window (for example, it
+    // hands off to a registered application that stays in the foreground),
+    // detach a reaper so the worker does not accumulate zombie children.
+    let deadline = Instant::now() + Duration::from_millis(1000);
+    let mut reaped = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return Err(coded_error(
+                        wire::NOT_READY,
+                        "system_open_failed",
+                        "the system default application could not open the file",
+                    ));
+                }
+                reaped = true;
+                break;
+            }
+            Ok(None) if Instant::now() >= deadline => break,
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return Err(RpcError::new(
+                    wire::NOT_READY,
+                    "unable to confirm the system default application launch",
+                ));
+            }
+        }
+    }
+    if !reaped {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
     Ok(json!({"opened": true, "path": norm}))
 }
 
@@ -935,6 +995,36 @@ mod tests {
 
     fn unprotected(_: &Path) -> Result<bool, String> {
         Ok(false)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn desktop_session_detection_requires_a_wayland_or_x11_display() {
+        use std::ffi::OsString;
+
+        assert!(!desktop_session_available_in(|_| None));
+        assert!(!desktop_session_available_in(|_| Some(OsString::new())));
+        assert!(desktop_session_available_in(
+            |key| (key == "DISPLAY").then(|| OsString::from(":0"))
+        ));
+        assert!(desktop_session_available_in(|key| {
+            (key == "WAYLAND_DISPLAY").then(|| OsString::from("wayland-0"))
+        }));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn open_external_refuses_without_a_graphical_session() {
+        if desktop_session_available() {
+            // A graphical host would launch the real handler; this test only
+            // covers the headless branch.
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("doc.pdf"), b"%PDF-1.4\n").unwrap();
+        let err = open_external(dir.path(), json!({"path": "doc.pdf"}), unprotected).unwrap_err();
+        assert_eq!(err.code, wire::NOT_READY);
+        assert_eq!(err.data.unwrap()["code"], "desktop_session_unavailable");
     }
 
     #[test]

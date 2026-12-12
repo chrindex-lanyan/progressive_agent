@@ -220,9 +220,16 @@ impl RuntimeService {
             .and_then(|error| error.data.as_ref())
             .and_then(|data| data["reason"].as_str());
         let natural_outcome = result.as_ref().ok().copied();
-        // Always settle the entire committed manifest, including calls for which
-        // no intent was ever written. On storage uncertainty this fails closed.
-        let reconciliation = self.reconcile_calls(session).await;
+        // Successful turns settle every committed slot inline. Only an error
+        // can leave an unfinished call or an unvalidated manifest, so keep the
+        // full journal reconciliation on that path instead of scanning every
+        // successful text turn. Startup recovery still reconciles
+        // unconditionally.
+        let reconciliation = if result.is_err() {
+            self.reconcile_calls(session).await
+        } else {
+            Ok(())
+        };
         let reconciliation_ok = reconciliation.is_ok();
         if !reconciliation_ok {
             self.poison();

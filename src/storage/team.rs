@@ -1678,6 +1678,60 @@ impl Storage {
         self.business_result(result)
     }
 
+    /// Insert one leader-visible recovery notice after a member was quarantined.
+    /// This is deliberately separate from normal completion notices so a
+    /// recovery never re-arms a stopped leader or pretends the run succeeded.
+    pub fn record_member_recovery_notice(
+        &mut self,
+        session: Uuid,
+        member_id: Uuid,
+        run_id: Uuid,
+    ) -> std::result::Result<Uuid, RpcError> {
+        self.require_active(session)?;
+        let team = self.require_team(session)?;
+        self.member_in_team(team.id, member_id)?
+            .ok_or_else(|| RpcError::new(NOT_FOUND, "team member not found"))?;
+        let leader = self
+            .member_in_team(team.id, team.leader_member_id)?
+            .ok_or_else(|| RpcError::new(NOT_FOUND, "team leader not found"))?;
+        let id = Uuid::new_v4();
+        let now = now_timestamp();
+        let content = json!({
+            "kind": "member_recovery",
+            "run_id": run_id,
+            "member_id": member_id,
+            "status": "disabled",
+            "reason": "finalizer_failed",
+            "quota_released": true,
+        })
+        .to_string();
+        let result = (|| {
+            let tx = self.transaction_immediate().map_err(storage_error)?;
+            tx.execute(
+                "INSERT INTO team_messages(id,team_id,member_id,sender_member_id,recipient_member_id,role,content,status,created_at)
+                 VALUES (?1,?2,?3,?4,?3,'assistant',?5,'delivered',?6)",
+                params![
+                    id.to_string(),
+                    team.id.to_string(),
+                    leader.id.to_string(),
+                    member_id.to_string(),
+                    content,
+                    now
+                ],
+            )
+            .map_err(storage_error)?;
+            tx.execute(
+                "INSERT INTO inputs(id,session_id,operation_id,content,created_at,consumed_by,origin)
+                 VALUES (?1,?2,?1,?3,?4,NULL,'team_message')",
+                params![id.to_string(), session.to_string(), content, now],
+            )
+            .map_err(storage_error)?;
+            tx.commit().map_err(storage_error)?;
+            Ok(id)
+        })();
+        self.business_result(result)
+    }
+
     /// Best-effort task CAS for an interrupted task-linked auto dispatch. Only
     /// the row still owned by the member in `in_progress` moves to
     /// blocked-for-review; an externally changed row keeps its status, owner,

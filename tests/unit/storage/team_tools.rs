@@ -69,6 +69,39 @@ fn start_tool_with_limits(
 }
 
 #[test]
+fn stopped_member_releases_active_quota() {
+    let (_temp, mut storage, session, member) = fixture();
+    let error = storage
+        .create_member_with_options(session, "beta", Some(&selection()), None, "beta", 1)
+        .unwrap_err();
+    assert_eq!(
+        error.data.as_ref().and_then(|data| data["code"].as_str()),
+        Some("team_member_limit_reached")
+    );
+
+    storage.stop_member(session, member.id).unwrap();
+    let new_member = storage
+        .create_member_with_options(session, "beta", Some(&selection()), None, "beta", 1)
+        .unwrap();
+    assert_eq!(new_member.status, MEMBER_STATUS_ACTIVE);
+}
+
+#[test]
+fn recovery_notice_is_visible_to_the_leader() {
+    let (_temp, mut storage, session, member) = fixture();
+    let leader = storage.team(session).unwrap().unwrap().leader_member_id;
+    let run = Uuid::new_v4();
+    let notice = storage
+        .record_member_recovery_notice(session, member.id, run)
+        .unwrap();
+    let history = storage.messages(session, Some(leader), 10).unwrap();
+    let message = history.iter().find(|message| message.id == notice).unwrap();
+    assert!(message.content.contains(r#""kind":"member_recovery""#));
+    assert!(message.content.contains(r#""quota_released":true"#));
+    assert!(message.content.contains(&run.to_string()));
+}
+
+#[test]
 fn captured_team_limits_reject_approval_configuration() {
     let (_temp, mut storage, session, member) = fixture();
     for (field, value) in [

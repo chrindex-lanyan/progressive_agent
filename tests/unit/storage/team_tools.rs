@@ -145,6 +145,50 @@ fn stop_member_notifies_leader_in_the_same_transaction() {
 }
 
 #[test]
+fn stop_member_uses_latest_step_text_as_closing_text() {
+    let (_temp, mut storage, session, member) = fixture();
+    let leader = storage.team(session).unwrap().unwrap().leader_member_id;
+    let run = start_tool(&mut storage, session, member.id);
+    storage
+        .prepare_member_step(
+            session,
+            run.id,
+            member.id,
+            1,
+            &json!({"model":"mock"}),
+            &selection(),
+            &json!([]),
+            None,
+        )
+        .unwrap();
+    storage
+        .record_member_step_response(
+            session,
+            run.id,
+            member.id,
+            1,
+            Some(&json!({
+                "message":{"role":"assistant","content":"last words from the step","tool_calls":[]},
+                "finish_reason":"tool_calls",
+                "metadata":{}
+            })),
+            Some("tool_calls"),
+            None,
+            None,
+        )
+        .unwrap();
+
+    storage.stop_member(session, member.id).unwrap();
+    let history = storage.messages(session, Some(leader), 10).unwrap();
+    let notice = history
+        .iter()
+        .find(|message| message.content.contains(r#""kind":"member_stopped""#))
+        .expect("stop must leave a parent-visible settlement notice");
+    let notice: Value = serde_json::from_str(&notice.content).unwrap();
+    assert_eq!(notice["closing_text"], "last words from the step");
+}
+
+#[test]
 fn quarantine_member_writes_finalizer_reason() {
     let (_temp, mut storage, session, member) = fixture();
     let leader = storage.team(session).unwrap().unwrap().leader_member_id;

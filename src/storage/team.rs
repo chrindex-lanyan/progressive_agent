@@ -202,6 +202,51 @@ fn insert_missing_tool_evidence(
     Ok(inserted)
 }
 
+const MAX_CLOSING_TEXT_BYTES: usize = MAX_MESSAGE_BYTES.saturating_sub(512);
+
+fn bounded_closing_text(content: &str) -> Option<String> {
+    if content.trim().is_empty() {
+        return None;
+    }
+    if content.len() <= MAX_CLOSING_TEXT_BYTES {
+        return Some(content.to_owned());
+    }
+    let mut end = MAX_CLOSING_TEXT_BYTES;
+    while end > 0 && !content.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(content[..end].to_owned())
+}
+
+fn last_member_assistant_text(
+    tx: &Transaction<'_>,
+    run_id: &str,
+    member_id: &str,
+) -> rusqlite::Result<Option<String>> {
+    let mut stmt = tx.prepare(
+        "SELECT response_json FROM team_member_steps
+         WHERE run_id=?1 AND member_id=?2 AND response_json IS NOT NULL
+         ORDER BY step_index DESC",
+    )?;
+    let rows = stmt.query_map(params![run_id, member_id], |row| row.get::<_, String>(0))?;
+    for row in rows {
+        let response_json = row?;
+        let Ok(value) = serde_json::from_str::<Value>(&response_json) else {
+            continue;
+        };
+        let content = value
+            .pointer("/message/content")
+            .or_else(|| value.get("content"))
+            .and_then(Value::as_str);
+        if let Some(content) = content
+            && let Some(text) = bounded_closing_text(content)
+        {
+            return Ok(Some(text));
+        }
+    }
+    Ok(None)
+}
+
 fn settle_unfinished_tool_evidence(
     tx: &Transaction<'_>,
     run_id: &str,
@@ -1713,6 +1758,11 @@ impl Storage {
                     )
                     .optional()
                     .map_err(storage_error)?;
+                let closing_text = match closing_text.and_then(|text| bounded_closing_text(&text)) {
+                    Some(text) => Some(text),
+                    None => last_member_assistant_text(&tx, run_id, &member_id.to_string())
+                        .map_err(storage_error)?,
+                };
                 let notice = json!({
                     "kind":"member_stopped",
                     "run_id":run_id,

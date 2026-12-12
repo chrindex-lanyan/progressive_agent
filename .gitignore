@@ -21,3 +21,4 @@ __pycache__/
 # Remote editor temporary snapshots
 *.dsh-remote-edit-*.tmp
 reference/
+.zcode/

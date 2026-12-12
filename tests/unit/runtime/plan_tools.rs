@@ -485,10 +485,11 @@ async fn generic_help_index_includes_the_leader_plan_tools() {
     assert_eq!(kinds, json!(["tool.intent", "tool.started", "tool.result"]));
     assert_eq!(result["status"], "completed");
     assert_eq!(result["effect"], "none");
+    assert_eq!(result["result"]["index"], true);
     let tools = result["result"]["tools"].as_array().unwrap();
     let names: Vec<_> = tools
         .iter()
-        .filter_map(|tool| tool["function"]["name"].as_str())
+        .filter_map(|tool| tool["name"].as_str())
         .collect();
     assert_eq!(names.len(), 14);
     assert!(names.contains(&"get_system_time"));

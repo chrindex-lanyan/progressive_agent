@@ -240,7 +240,8 @@ impl RuntimeService {
                 Some(super::plan_tools::HelpResult::Frozen(help.outcome)),
             )
         } else {
-            if super::plan_tools::help_selects_plan(&args)
+            if args.get("names").is_none()
+                || super::plan_tools::help_selects_plan(&args)
                 || (super::search_tools::available(self)
                     && super::search_tools::help_selected(&args))
                 || super::web_read_tools::help_selected(&args)

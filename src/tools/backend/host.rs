@@ -938,9 +938,14 @@ impl ToolHost {
                             .is_none_or(|ns| ns.iter().any(|n| d["function"]["name"] == n.as_str()))
                     })
                     .collect();
+                let result = if names.is_none() {
+                    crate::tools::help_index(&tools)
+                } else {
+                    json!({"tools":tools})
+                };
                 ToolOutcome {
                     status: "completed".into(),
-                    result: json!({"tools":tools}),
+                    result,
                     effect: "none".into(),
                     artifacts: vec![],
                 }

@@ -904,6 +904,52 @@ async fn unsupported_write_and_command_are_denied_without_side_effects() {
 }
 
 #[tokio::test]
+async fn member_generic_help_is_a_bounded_index() {
+    let fixture = fixture().await;
+    fixture.start_team().await;
+    let session = fixture.session().await;
+    let member = fixture.member(session, "alpha", "tools", "alpha").await;
+    fixture
+        .mock
+        .push(calls_message(vec![call("help-1", "help", json!({}))]));
+    fixture.mock.push(text_message("indexed"));
+
+    let invocation = fixture
+        .call(
+            "team.member.invoke",
+            json!({
+                "session_id": session,
+                "member_id": member,
+                "input": "help",
+                "tools": true,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invocation["content"], "indexed");
+
+    let second = fixture.mock.request(1);
+    let help_message = second["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool" && message["tool_call_id"] == "help-1")
+        .unwrap();
+    let help_result: Value =
+        serde_json::from_str(help_message["content"].as_str().unwrap()).unwrap();
+    assert_eq!(help_result["result"]["index"], true);
+    let cards = help_result["result"]["tools"].as_array().unwrap();
+    assert_eq!(
+        cards
+            .iter()
+            .map(|card| card["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["file_read", "file_list", "file_glob", "file_search", "help"]
+    );
+    assert!(cards.iter().all(|card| card.get("function").is_none()));
+}
+
+#[tokio::test]
 async fn help_and_file_list_keep_allowlist_order_and_filter_help() {
     let fixture = fixture().await;
     fixture.start_team().await;

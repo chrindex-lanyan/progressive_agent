@@ -4807,6 +4807,17 @@ async fn read_only_help_results_hide_write_definitions_and_sync_max_items() {
         let message = event_message(result, &assets);
         let normalized: Value = serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
         let tools = normalized["result"]["tools"].as_array().unwrap();
+        if normalized["result"]["index"] == true {
+            for card in tools {
+                assert!(card.get("function").is_none());
+                let name = card["name"].as_str().unwrap();
+                assert!(
+                    allowed.contains(&name),
+                    "unexpected exposed help tool {name}"
+                );
+            }
+            continue;
+        }
         for definition in tools {
             let name = definition["function"]["name"].as_str().unwrap();
             assert!(

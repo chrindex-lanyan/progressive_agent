@@ -1074,13 +1074,17 @@ impl Engine {
                 Ok(()) => ToolOutcome {
                     status: "completed".into(),
                     effect: "none".into(),
-                    result: json!({"tools":self.definitions.iter().filter(|definition| {
-                        help_names.as_ref().is_none_or(|names| {
-                            names.iter().any(|name| {
-                                definition["function"]["name"].as_str() == Some(name.as_str())
+                    result: if help_names.is_none() {
+                        crate::tools::help_index(&self.definitions)
+                    } else {
+                        json!({"tools":self.definitions.iter().filter(|definition| {
+                            help_names.as_ref().is_none_or(|names| {
+                                names.iter().any(|name| {
+                                    definition["function"]["name"].as_str() == Some(name.as_str())
+                                })
                             })
-                        })
-                    }).collect::<Vec<_>>()}),
+                        }).collect::<Vec<_>>()})
+                    },
                     artifacts: Vec::new(),
                 },
                 Err(error) => ToolOutcome {

@@ -263,6 +263,7 @@ fn select_frozen_help(
     }
     let HelpArgs { names } =
         serde_json::from_value(args.clone()).map_err(|_| "invalid_arguments")?;
+    let index = names.is_none();
     let host_args = if let Some(names) = names {
         if names.len() > tools.len() {
             return Err("unknown_tool");
@@ -303,15 +304,19 @@ fn select_frozen_help(
         }
         builtin_only.then(|| json!({"names": canonical_names}))
     } else {
+        // Keep the ToolHost admission/approval path for the index as well. The
+        // frozen short result replaces the host's placeholder output afterward.
         Some(args.clone())
     };
     // Already in wire form. In particular, never inject the current generic
     // description field into a legacy snapshot's parameter schemas.
     add_file_help_tips(&mut tools);
-    Ok(FrozenHelp {
-        outcome: completed_help(tools),
-        host_args,
-    })
+    let outcome = if index {
+        completed_help_index(&tools)
+    } else {
+        completed_help(tools)
+    };
+    Ok(FrozenHelp { outcome, host_args })
 }
 
 #[test]
@@ -337,7 +342,11 @@ fn snapshot_help_index_uses_effective_tools_not_the_pinned_help_enum() {
     );
     let mapping = RuntimeService::tool_name_mapping(&offered);
     let index = select_frozen_help(offered.clone(), &mapping, &json!({}), &host).unwrap();
-    assert_eq!(index.outcome.result["tools"], json!(offered));
+    assert_eq!(index.outcome.result["index"], true);
+    let cards = index.outcome.result["tools"].as_array().unwrap();
+    assert_eq!(cards.len(), offered.len());
+    assert!(cards.iter().all(|card| card.get("function").is_none()));
+    assert!(cards.iter().any(|card| card["name"] == "help"));
 
     let mut allowed = vec![help];
     super::extend_help_names(&mut allowed, &[super::team::SPAWN_TOOL]);
@@ -352,7 +361,9 @@ fn snapshot_help_index_uses_effective_tools_not_the_pinned_help_enum() {
     );
     let mapping = RuntimeService::tool_name_mapping(&allowed);
     let index = select_frozen_help(allowed.clone(), &mapping, &json!({}), &host).unwrap();
-    assert_eq!(index.outcome.result["tools"], json!(allowed));
+    let cards = index.outcome.result["tools"].as_array().unwrap();
+    assert_eq!(cards.len(), allowed.len());
+    assert!(cards.iter().all(|card| card.get("function").is_none()));
     assert!(matches!(
         select_frozen_help(allowed, &mapping, &json!({"names":["team_spawn"]}), &host),
         Err("unknown_tool"),
@@ -363,6 +374,15 @@ fn completed_help(tools: Vec<Value>) -> ToolOutcome {
     ToolOutcome {
         status: "completed".into(),
         result: json!({"tools": tools}),
+        effect: "none".into(),
+        artifacts: Vec::new(),
+    }
+}
+
+fn completed_help_index(tools: &[Value]) -> ToolOutcome {
+    ToolOutcome {
+        status: "completed".into(),
+        result: crate::tools::help_index(tools),
         effect: "none".into(),
         artifacts: Vec::new(),
     }
@@ -437,6 +457,20 @@ pub(super) async fn call_help_tool(
 
 // Snapshot-less help retains its former presentation and fallback behavior.
 pub(super) fn wire_legacy_help(outcome: &mut ToolOutcome) {
+    if outcome.result.get("index") == Some(&Value::Bool(true)) {
+        if let Some(tools) = outcome
+            .result
+            .get_mut("tools")
+            .and_then(Value::as_array_mut)
+        {
+            for tool in tools {
+                if let Some(name) = tool.get("name").and_then(Value::as_str) {
+                    tool["name"] = json!(super::wire_tool_name(name));
+                }
+            }
+        }
+        return;
+    }
     if let Some(tools) = outcome
         .result
         .get_mut("tools")
@@ -458,6 +492,7 @@ fn help_outcome(
         Ok(args) => args.names,
         Err(_) => return (invalid_help(), true),
     };
+    let index = requested.is_none();
     let mut all = runtime.tools.definitions();
     all.extend(definitions());
     all.extend(super::questions::definitions());
@@ -525,7 +560,11 @@ fn help_outcome(
         }
     };
     add_file_help_tips(&mut selected);
-    (completed_help(selected), false)
+    if index {
+        (completed_help_index(&selected), false)
+    } else {
+        (completed_help(selected), false)
+    }
 }
 
 fn canonical_help_name(name: &str) -> Option<String> {

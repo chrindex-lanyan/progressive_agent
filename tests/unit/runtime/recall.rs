@@ -430,7 +430,12 @@ async fn recall_registry_is_opt_in_and_matches_named_and_generic_help() {
             assert!(
                 result["result"]["tools"]
                     .to_string()
-                    .contains("context.search")
+                    .contains("context_search")
+            );
+            assert!(
+                result["result"]["tools"]
+                    .to_string()
+                    .contains("context_event_get")
             );
         }
     }

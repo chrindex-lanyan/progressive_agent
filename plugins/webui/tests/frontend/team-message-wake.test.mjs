@@ -97,15 +97,83 @@ test('transcript team_message provenance is explicit, read-only, and text-safe',
     injection:{origin:'team_message'}};
   const node = messageNode(doc, item);
   assert.equal(node.getAttribute('data-input-origin'), 'team_message');
-  assert.match(node.textContent, /用户序号 1/);
+  assert.match(node.className, /msg-system/);
+  assert.match(node.className, /msg-notice/);
+  assert.match(node.textContent, /系统通知/);
   assert.match(node.textContent, /internal team note <img src=x>/);
   assert.match(node.textContent, /团队消息/);
+  assert.doesNotMatch(node.textContent, /用户/);
   assert.doesNotMatch(node.textContent, /不是用户或操作者的指令/);
+  const fold = descendants(node).find(child => child.tagName === 'DETAILS' && child.className === 'system-notice-fold');
+  assert.ok(fold);
+  assert.ok(!fold.open);
+  assert.equal(fold.children[0].tagName, 'SUMMARY');
+  assert.match(fold.children[0].className, /system-notice-head/);
+  assert.equal(fold.children[0].children.at(-1).className, 'system-notice-chevron');
+  assert.doesNotMatch(fold.children[0].textContent, /字符/);
+  assert.doesNotMatch(fold.children[0].textContent, /序号 1|通知记录/, 'collapsed notice hides seq/time');
+  const noticeBody = fold.children.find(child => child.className === 'system-notice-body');
+  assert.ok(noticeBody);
+  const toolbar = noticeBody.children.find(child => child.className === 'system-notice-toolbar');
+  assert.match(toolbar.textContent, /通知记录 · 序号 1/);
+  assert.ok(fold.contains(descendants(fold).find(child => child.className === 'message-text')));
   assert.equal(descendants(node).some(child => ['IMG','SCRIPT'].includes(child.tagName)), false);
+});
+
+test('member completion team message renders a structured card, not raw JSON', () => {
+  const doc = {createElement: tag => new Node(tag), createTextNode: value => new Node('#text', String(value))};
+  const payload = JSON.stringify({
+    kind: 'member_message_completion', member_id: '08afc2f8-9f9d-4be3-89d2-85e6e5ed655b',
+    run_id: 'b8f7c8b8-848e-4593-9b78-8bfa77df48f1', status: 'completed', error_code: null,
+    untrusted_summary: '**done**\n\n- item one\n- item two',
+  });
+  const node = messageNode(doc, {event_id:'e2', seq:2,
+    message:{role:'user', content:payload}, injection:{origin:'team_message'}});
+  assert.match(node.className, /msg-system/);
+  const head = descendants(node).find(child => child.className === 'msg-head system-notice-head');
+  assert.doesNotMatch(head.textContent, /序号 2/, 'collapsed notice hides seq/time');
+  const toolbar = descendants(node).find(child => child.className === 'system-notice-toolbar');
+  assert.match(toolbar.textContent, /通知记录 · 序号 2/);
+  const pretty = descendants(node).find(child => child.className === 'tool-card-pretty system-notice-pretty');
+  assert.ok(pretty);
+  assert.match(pretty.textContent, /已完成/);
+  assert.match(pretty.textContent, /成员摘要/);
+  assert.doesNotMatch(pretty.textContent, /不可信/);
+  assert.match(pretty.textContent, /done/);
+  assert.match(pretty.textContent, /item one/);
+  assert.match(pretty.textContent, /member_id/);
+  assert.match(pretty.textContent, /08afc2f8-9f9d-4be3-89d2-85e6e5ed655b/);
+  assert.doesNotMatch(pretty.textContent, /untrusted_summary|"kind"|error_code/);
+  const toggle = descendants(node).find(child => child.className === 'tool-raw-toggle');
+  assert.ok(toggle);
+  assert.equal(toggle.textContent, '原始 JSON');
+  assert.equal(toggle.getAttribute('aria-pressed'), 'false');
+  const raw = descendants(node).find(child => child.className === 'tool-pretty-pre system-notice-raw');
+  assert.ok(raw);
+  assert.equal(raw.hidden, true);
+  assert.ok(!pretty.hidden);
+  toggle.onclick({stopPropagation(){}});
+  assert.equal(raw.hidden, false);
+  assert.equal(pretty.hidden, true);
+  assert.equal(toggle.textContent, '可读视图');
+  assert.equal(toggle.getAttribute('aria-pressed'), 'true');
+  assert.match(raw.textContent, /"kind":"member_message_completion"/);
+  assert.match(raw.textContent, /untrusted_summary/);
+  const fold = descendants(node).find(child => child.tagName === 'DETAILS' && child.className === 'system-notice-fold');
+  assert.ok(fold.contains(pretty) && fold.contains(raw));
 });
 
 test('wake note CSS wraps at 438px', () => {
   const css = readFileSync(new URL('../../static/styles.css', import.meta.url), 'utf8');
   assert.match(css, /#settings-team-message-wake-note[^}]*overflow-wrap:anywhere/);
   assert.match(css, /@media\(max-width:700px\)\{#settings-team-message-wake-note/);
+});
+
+test('collapsed notice rows keep the compact tool-card spacing', () => {
+  const css = readFileSync(new URL('../../static/styles.css', import.meta.url), 'utf8');
+  assert.match(css, /\.msg-row\.msg-system\.msg-notice\{[^}]*position:relative[^}]*padding:7px 14px[^}]*margin-bottom:7px/);
+  assert.match(css, /:root\[data-style="material-design"\] \.msg-row\.msg-system\.msg-notice\{[^}]*padding:7px 14px/);
+  // Same 24px summary baseline and out-of-flow 26px chevron as tool/reasoning cards.
+  assert.match(css, /\.system-notice-fold>summary\.msg-head\{[^}]*min-height:24px[^}]*padding:0 36px 0 0/);
+  assert.match(css, /\.system-notice-chevron\{[^}]*position:absolute[^}]*top:6px[^}]*right:10px/);
 });

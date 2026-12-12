@@ -8,9 +8,15 @@ const method='session.blackboard.list';
 function fixture(caps=[method,'session.blackboard.set']){
   const panel=new Node('details'), toggle=new Node('input'), preview=new Node('div'), editor=new Node('textarea');
   const editBtn=new Node('button'), saveBtn=new Node('button'), cancelBtn=new Node('button'), status=new Node('p');
+  const inspector=new Node('aside');
+  panel.open=true;
+  preview.style={};
+  preview.getBoundingClientRect=()=>({top:300});
+  inspector.getBoundingClientRect=()=>({bottom:1000});
   const state={authenticated:true,workspaceId:'w',session:{id:'a'},epoch:1,connectionEpoch:1,capabilities:new Set(caps)};
   const reads=[], errors=[];
   const map={
+    'inspector':inspector,
     'blackboard-panel':panel,
     'blackboard-enabled':toggle,
     'blackboard-preview':preview,
@@ -110,4 +116,11 @@ test('blackboard toggles enabled and supports inline editing via session.blackbo
   await Promise.resolve(); await Promise.resolve();
   assert.equal(editor.hidden,true); assert.equal(preview.hidden,false);
   assert.match(preview.textContent,/No legacy baggage/);
+});
+
+test('blackboard preview grows into the remaining inspector height',async()=>{
+  const {view,preview,reads}=fixture();
+  const ready=view.sync(); reads[0].resolve(board('a','line')); await ready;
+  assert.equal(preview.style.maxHeight,'none');
+  assert.equal(preview.style.height,'676px');
 });

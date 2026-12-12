@@ -115,6 +115,10 @@ test('only versioned Core tool metadata is rendered, never user assistant or nes
     assert.equal(descendants(node).some(n=>n.className==='tool-artifact'),false);
   }
   const node=messageNode(doc,f.row,{artifactNodes:f.view.nodes});assert.equal(descendants(node).filter(n=>n.className==='tool-artifact').length,1);
+  const toolFold=descendants(node).find(n=>n.tagName==='DETAILS'&&n.className.includes('tool-fold'));
+  const artifact=descendants(node).find(n=>n.className==='tool-artifact');
+  assert.ok(toolFold.contains(artifact));
+  assert.equal(node.children.some(child=>child.className==='tool-artifact'),false);
 });
 test('capability downgrade releases bytes and leaves only inert metadata',async()=>{
   const f=fixture({bytes:Buffer.from('text')});await f.button.onclick();f.state.capabilities.delete('session.transcript.artifacts');f.view.sync();

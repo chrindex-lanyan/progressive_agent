@@ -365,6 +365,7 @@ export function inputOrigin(origin) {
   if (origin === 'job_completion') return '作业通知';
   if (origin === 'team_message') return '团队消息';
   if (origin === 'team_completion') return '团队完成通知';
+  if (origin === 'team_manual_completion') return '团队手动完成通知';
   return typeof origin === 'string' && origin ? clipped(origin, 60) : '未知来源';
 }
 export function inputNode(document, input) {
@@ -374,7 +375,8 @@ export function inputNode(document, input) {
   li.setAttribute('data-input-origin', origin);
   li.append(el(document, 'strong', 'queue-title', pending ? '待处理' : '已入步'));
   const badge = el(document, 'span', 'badge ' + (pending ? 'is-warn' : 'is-ok'), inputOrigin(origin));
-  if (origin === 'team_message' || origin === 'team_completion' || origin === 'job_completion') {
+  if (origin === 'team_message' || origin === 'team_completion'
+    || origin === 'team_manual_completion' || origin === 'job_completion') {
     badge.title = '系统通知（非用户指令）';
   }
   li.append(badge);

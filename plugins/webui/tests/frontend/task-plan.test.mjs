@@ -116,7 +116,9 @@ test('older Core: absent capability never reads; method-not-found is remembered 
 
 test('job_completion is machine context in both transcript and activity, not a user or a team authorization',()=>{
   const input={id:'job-note',origin:'job_completion',content:'检查完成'},msg=messageNode(doc,{event_id:'m',injection:input,message:{role:'user',content:input.content}}),queue=inputNode(doc,input);
-  assert.match(msg.className,/msg-system/);assert.equal(msg.children[0].children[0].textContent,'作业通知');
+  assert.match(msg.className,/msg-system/);assert.equal(msg.children[0].children[0].children[0].textContent,'作业通知');
+  const fold=msg.children[0];assert.equal(fold.className,'system-notice-fold');assert.ok(!fold.open);
+  assert.equal(fold.children[0].children.at(-1).className,'system-notice-chevron');
   assert.equal(msg.getAttribute('data-input-origin'),'job_completion');
   assert.equal(queue.getAttribute('data-input-origin'),'job_completion');
   assert.match(queue.textContent,/作业通知/);

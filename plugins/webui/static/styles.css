@@ -227,6 +227,22 @@ body[data-resizing="true"]{cursor:col-resize;user-select:none}
 .msg-row.msg-tool+.msg-row.msg-assistant.has-reasoning,.msg-row.tool-card+.msg-row.msg-assistant.has-reasoning{margin-top:0}
 .msg-row.msg-user{width:fit-content;max-width:min(82%,38rem);margin:0 0 18px auto;padding:11px 16px;border-radius:16px 16px 4px 16px;background:var(--user-bubble);border:1px solid var(--line-soft);box-shadow:none;font-size:var(--text-body);line-height:1.62;text-align:start}
 .msg-row.msg-system{width:100%;max-width:var(--measure-chat);margin:0 auto 12px;padding:10px 14px;border:1px solid var(--line-soft);border-radius:8px;background:var(--soft);box-shadow:inset 3px 0 0 var(--blue);font-size:13px}
+.msg-row.msg-system.msg-notice{position:relative;padding:7px 14px;margin-bottom:7px;border-radius:9px;font-size:12.5px}
+.system-notice-fold{margin-top:0}
+.system-notice-fold>summary.msg-head{display:flex;align-items:center;width:100%;min-height:24px;margin:0;padding:0 36px 0 0;list-style:none;cursor:pointer}
+.system-notice-fold>summary.msg-head::-webkit-details-marker{display:none}
+.system-notice-fold>summary.msg-head::marker{content:""}
+.system-notice-fold[open]>summary.msg-head{margin-bottom:8px}
+.system-notice-chevron{position:absolute;top:6px;right:10px;z-index:1;display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;min-height:26px;padding:0;border:1px solid var(--line-soft);border-radius:999px;background:var(--paper);color:var(--muted-strong);flex:none;list-style:none}
+.system-notice-chevron::before{content:"▾";font-size:14px;line-height:1;transition:transform var(--duration,140ms) var(--ease,ease)}
+.system-notice-fold[open] .system-notice-chevron::before{transform:rotate(180deg)}
+.system-notice-fold[open] .system-notice-chevron{background:var(--tint);border-color:var(--line)}
+.system-notice-body{display:grid;gap:8px;min-width:0}
+.system-notice-toolbar{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 10px;min-width:0}
+.system-notice-toolbar .tool-raw-toggle{margin-left:auto}
+.system-notice-summary{font-size:12.5px;line-height:1.55;color:var(--text)}
+.system-notice-summary>:last-child{margin-bottom:0}
+.system-notice-raw{max-height:min(50dvh,28rem)}
 .msg-row.msg-tool,.msg-row.tool-card{position:relative;width:100%;max-width:var(--measure-chat);margin:0 auto 7px;padding:7px 14px;border:1px solid var(--line-soft);border-radius:9px;background:var(--soft);box-shadow:inset 3px 0 0 var(--tool-accent);font-size:12.5px;text-align:start}
 .msg-row.msg-tool>header,.msg-row.tool-card>header{display:flex;align-items:baseline;align-content:center;flex-wrap:wrap;gap:3px 10px;min-height:24px;padding-inline-end:36px;cursor:pointer;border-radius:5px}
 .msg-row.msg-tool>header:focus-visible,.msg-row.tool-card>header:focus-visible{outline:2px solid var(--focus-ring);outline-offset:2px}
@@ -1444,6 +1460,13 @@ details[open]>summary{margin-bottom:8px}
   border-radius:var(--radius-md);
   background:var(--soft);
   box-shadow:inset 3px 0 0 var(--blue);
+}
+/* Injected notices share the tool card's row metrics so collapsed rows line up. */
+:root[data-style="material-design"] .msg-row.msg-system.msg-notice{
+  margin:0 auto 7px;
+  padding:7px 14px;
+  border-radius:var(--radius-md);
+  font-size:12.5px;
 }
 :root[data-style="material-design"] .msg-row.tool-card,
 :root[data-style="material-design"] .msg-row.msg-tool{
@@ -4391,7 +4414,7 @@ details[open]>summary{margin-bottom:8px}
 /* Single-file session blackboard (@blackboard.md) preview and inline editor. */
 .blackboard-head-actions{align-items:center;gap:6px;flex-wrap:wrap}
 .blackboard-head-actions .check{margin:0 auto 0 0}
-.blackboard-preview{padding:10px 12px;border:1px solid var(--line-soft);border-radius:var(--radius-sm);background:var(--card-bg);max-height:min(56dvh,520px);overflow:auto;font-size:12.5px;line-height:1.55}
+.blackboard-preview{padding:10px 12px;border:1px solid var(--line-soft);border-radius:var(--radius-sm);background:var(--card-bg);max-height:min(56dvh,520px);max-height:max(240px,calc(100vh - 400px));max-height:max(240px,calc(100dvh - 400px));overflow:auto;font-size:12.5px;line-height:1.55}
 .blackboard-editor{width:100%;min-height:220px;font-family:var(--mono);font-size:12px;line-height:1.55;resize:vertical}
 /* Pinned single-row auto-continue control bar at the top of the Tasks tab. */
 .auto-continue-bar{display:flex;align-items:center;gap:6px;padding:6px 8px;margin:0 0 10px;border:1px solid var(--line-soft);border-radius:var(--radius-sm);background:var(--card-bg)}

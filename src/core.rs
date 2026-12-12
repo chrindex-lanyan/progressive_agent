@@ -1266,6 +1266,12 @@ impl Core {
         let _ = self.activate_services();
     }
 
+    #[cfg(debug_assertions)]
+    pub fn fail_next_member_finalizer_for_test(&self) -> Result<(), RpcError> {
+        self.runtime()?.fail_next_member_finalizer_for_test();
+        Ok(())
+    }
+
     pub fn completion_read_ready(&self) -> bool {
         self.completion_read_ready.load(Ordering::Acquire)
     }

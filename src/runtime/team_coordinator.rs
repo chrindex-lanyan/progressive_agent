@@ -20,6 +20,9 @@ use crate::storage::Storage;
 use crate::team::{FinalizedRun, MemberRunProgress, TeamMessage};
 use crate::wire::{self, RpcError};
 
+#[cfg(debug_assertions)]
+pub(super) static FAIL_NEXT_FINALIZER: AtomicBool = AtomicBool::new(false);
+
 struct RunGuard {
     runs: Arc<ActiveRunRegistry>,
     run_id: Uuid,
@@ -660,6 +663,10 @@ async fn finalize_member_run(
     action: FinalizeAction,
     progress: MemberRunProgress,
 ) -> Option<FinalizedRun> {
+    #[cfg(debug_assertions)]
+    if FAIL_NEXT_FINALIZER.swap(false, Ordering::SeqCst) {
+        return None;
+    }
     for attempt in 0..2 {
         let storage = storage.clone();
         let runs_for_write = runs.clone();

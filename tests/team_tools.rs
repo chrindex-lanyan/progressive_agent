@@ -1774,6 +1774,57 @@ async fn provider_failure_after_one_tool_keeps_evidence_and_stops_requests() {
 }
 
 #[tokio::test]
+#[cfg(debug_assertions)]
+async fn finalizer_failure_quarantines_member_and_notifies_leader() {
+    let fixture = fixture().await;
+    fixture.start_team().await;
+    let session = fixture.session().await;
+    let member = fixture.member(session, "alpha", "tools", "alpha").await;
+    fixture.core.fail_next_member_finalizer_for_test().unwrap();
+    fixture.mock.push(text_message("member done"));
+    fixture
+        .call(
+            "team.message.send",
+            json!({"session_id":session,"recipient_member_id":member,"content":"finish"}),
+        )
+        .await
+        .unwrap();
+
+    let mut status = String::new();
+    for _ in 0..300 {
+        let members = fixture
+            .call("team.member.list", json!({"session_id":session}))
+            .await
+            .unwrap();
+        status = members
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == json!(member))
+            .and_then(|row| row["status"].as_str())
+            .unwrap_or("")
+            .to_owned();
+        if status == "stopped" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(status, "stopped");
+    assert!(fixture.core.team_dispatch_ready());
+    let conn = fixture.db();
+    let notices: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM team_messages
+             WHERE content LIKE '%member_stopped%'
+               AND content LIKE '%finalizer_failed%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(notices, 1);
+}
+
+#[tokio::test]
 async fn stop_during_second_provider_writes_one_stopped_completion_and_no_late_change() {
     let fixture = fixture().await;
     fixture.start_team().await;

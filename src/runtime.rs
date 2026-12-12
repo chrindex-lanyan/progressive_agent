@@ -1242,6 +1242,11 @@ impl RuntimeService {
         sessions
     }
 
+    #[cfg(debug_assertions)]
+    pub fn fail_next_member_finalizer_for_test(&self) {
+        team_coordinator::FAIL_NEXT_FINALIZER.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub async fn state(&self, session: Uuid) -> Result<Value, RpcError> {
         self.state_for_client(session, false, false).await
     }

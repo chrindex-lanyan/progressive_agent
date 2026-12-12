@@ -1552,6 +1552,13 @@ async fn fixture_with_printf(replies: Vec<(u16, Value)>, settings: RuntimeSettin
             env_allowlist: Vec::new(),
         },
     );
+    tools.executors.insert(
+        "sleep".into(),
+        crate::tools::ExecutorSpec {
+            program: "/bin/sleep".into(),
+            env_allowlist: Vec::new(),
+        },
+    );
     f.runtime = RuntimeService::new(
         f.runtime.store.clone(),
         Arc::new(ToolHost::new(&f.workspace, tools).unwrap()),
@@ -4730,6 +4737,51 @@ fn auto_continue_slot(args: Value) -> CallSlot {
         provider_tool_name: "auto_continue".into(),
         raw_arguments: args.to_string(),
     }
+}
+
+#[tokio::test]
+async fn timeout_settles_later_slot_without_executing_it() {
+    let f = fixture_with_printf(
+        vec![
+            calls(&[
+                (
+                    "slow",
+                    "command.execute",
+                    json!({
+                        "description": "Run a command past its timeout",
+                        "scripts": [{"executor":"sleep","args":["1"]}],
+                        "timeout_ms": 50,
+                    }),
+                ),
+                ("good", "file.read", json!({"path":"source.txt"})),
+            ]),
+            text("done"),
+        ],
+        RuntimeSettings::default(),
+    )
+    .await;
+    std::fs::write(f.workspace.join("source.txt"), "read after timeout").unwrap();
+    submit(&f).await;
+    let approval = waiting(&f, None).await;
+    f.runtime
+        .approve(f.session, approval, true, "approve timeout fixture".into())
+        .await
+        .unwrap();
+    done(&f).await;
+
+    let history = events(&f).await;
+    let results: Vec<_> = history
+        .iter()
+        .filter(|event| event.kind == "tool.result")
+        .collect();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].payload["status"], "unknown");
+    assert_eq!(results[0].payload["effect"], "unknown");
+    // A timed-out command may have executed; its effect is unknown, so the
+    // later slot is settled as interrupted rather than executed.
+    assert_eq!(results[1].payload["status"], "interrupted");
+    assert_eq!(results[1].payload["effect"], "none");
+    assert!(results[0].seq < results[1].seq);
 }
 
 #[tokio::test]

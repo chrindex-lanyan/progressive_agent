@@ -20,6 +20,17 @@ use crate::storage::Storage;
 use crate::team::TeamMessage;
 use crate::wire::{self, RpcError};
 
+struct RunGuard {
+    runs: Arc<ActiveRunRegistry>,
+    run_id: Uuid,
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        self.runs.unregister(self.run_id);
+    }
+}
+
 pub struct TeamCoordinator {
     storage: Arc<Mutex<Storage>>,
     runtime: Option<Arc<RuntimeService>>,
@@ -351,12 +362,15 @@ impl TeamCoordinator {
         let process_epoch = self.process_epoch.clone();
         let mut providers = self.providers.lock().await;
         providers.spawn(async move {
+            let _run_guard = RunGuard {
+                runs: runs.clone(),
+                run_id,
+            };
             if stopping.load(Ordering::SeqCst)
                 || !dispatch_ready.load(Ordering::SeqCst)
                 || !runs.is_accepting()
                 || token.is_cancelled()
             {
-                runs.unregister(run_id);
                 return;
             }
             let result = Box::pin(runtime.member_loop(
@@ -375,7 +389,6 @@ impl TeamCoordinator {
             .map(|success| (success.resolved, success.completion, success.progress))
             .map_err(|failure| (failure.error, failure.progress));
             if !runs.is_accepting() {
-                runs.unregister(run_id);
                 return;
             }
             let final_result = match result {
@@ -516,6 +529,10 @@ impl TeamCoordinator {
                 }
             };
             if final_result.is_none() {
+                // The durable finalizer failed, so storage consistency is
+                // unknown; stop new dispatch until restart rather than queueing
+                // more work. The run guard still releases this run's registry
+                // slot even on this early return.
                 dispatch_ready.store(false, Ordering::SeqCst);
                 log::warn!("team member finalizer failed; recovery required for run {run_id}");
                 if activity_ready.load(Ordering::SeqCst) {
@@ -556,7 +573,6 @@ impl TeamCoordinator {
                     }),
                 ));
             }
-            runs.unregister(run_id);
             if let Some(finalized) = &final_result
                 && !finalized.late
                 && finalized.notice_input_id.is_some()

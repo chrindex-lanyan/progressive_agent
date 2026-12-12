@@ -261,6 +261,7 @@ impl RuntimeService {
                     Some("image_request_limit") => "image_request_limit",
                     Some("invalid_model_request") => "invalid_model_request",
                     Some("transport_admission_refused") => "transport_admission_refused",
+                    Some("tool_call_batch_limit") => "tool_call_batch_limit",
                     Some(skills::SELECTION_CHANGED) => skills::SELECTION_CHANGED,
                     _ => "runtime_step_failed",
                 };

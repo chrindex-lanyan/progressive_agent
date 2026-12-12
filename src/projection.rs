@@ -1159,6 +1159,36 @@ fn checked_context_plan(
     Ok(plan)
 }
 
+/// Older Responses snapshots were written while the wire contract still used
+/// `parallel_tool_calls=true`. The request builder now emits `false`, so a
+/// frozen request rebuilt from authoritative sources would no longer match its
+/// stored `request_sha256`. Preserve only that one compatibility bit from the
+/// stored body; every other field remains rebuilt and verified.
+fn apply_stored_parallel_tool_calls(
+    read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
+    p: &Value,
+    body: &mut Value,
+) {
+    let Some(reference) = p.get("request_body_asset") else {
+        return;
+    };
+    let Ok(reference) = serde_json::from_value::<AssetRef>(reference.clone()) else {
+        return;
+    };
+    let Ok(bytes) = read(&reference) else {
+        return;
+    };
+    let Ok(stored) = serde_json::from_slice::<Value>(&bytes) else {
+        return;
+    };
+    let Some(value) = stored.get("parallel_tool_calls").and_then(Value::as_bool) else {
+        return;
+    };
+    if body.get("parallel_tool_calls").is_some() {
+        body["parallel_tool_calls"] = json!(value);
+    }
+}
+
 fn project_snapshot_inner(
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
     snapshot: &JournalEvent,
@@ -1350,8 +1380,10 @@ fn project_snapshot_inner(
     if p.get("shared_image_projection").is_some() || p.get("root_image_projection").is_some() {
         return Err(problem("legacy root image snapshot cannot be projected"));
     }
-    let body = chat::build_request_with_fallback(&config, &messages, &tools, continuation_reset)
-        .map_err(|_| problem("frozen request projection failed"))?;
+    let mut body =
+        chat::build_request_with_fallback(&config, &messages, &tools, continuation_reset)
+            .map_err(|_| problem("frozen request projection failed"))?;
+    apply_stored_parallel_tool_calls(read, p, &mut body);
     if let Some(plan) = plan {
         let bytes = encode(&body)?;
         let is_script_v3 = plan.gate.estimator == crate::compaction::ESTIMATOR_SCRIPT_V3;

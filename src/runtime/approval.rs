@@ -866,15 +866,28 @@ impl RuntimeService {
             })
             .await?;
         if pending {
-            let _ = self
+            // A racing decision may have committed between the pending read
+            // and this CAS. Keep the winner's terminal record and do not append
+            // a second, false denial event; the owner is already cleared.
+            match self
                 .db(move |s| s.decide_approval(id, false, "approval expired or owner cancelled"))
-                .await?;
-            self.append(
-                session,
-                "approval.decided",
-                json!({"approval_id":id,"approved":false,"reason":"expired_or_cancelled"}),
-            )
-            .await?;
+                .await
+            {
+                Ok(_) => {
+                    self.append(
+                        session,
+                        "approval.decided",
+                        json!({"approval_id":id,"approved":false,"reason":"expired_or_cancelled"}),
+                    )
+                    .await?;
+                }
+                Err(error) if error.code == crate::wire::CONFLICT => {
+                    log::warn!(
+                        "approval {id} changed while the waiter timed out; keeping the committed decision"
+                    );
+                }
+                Err(error) => return Err(error),
+            }
         }
         self.save_run(session, run, "active", None).await?;
         if decision {

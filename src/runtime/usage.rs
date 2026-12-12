@@ -109,7 +109,8 @@ pub(super) fn project(
     for event in history {
         let rejected_batch =
             event.kind == "audit.note" && event.payload["action"] == "model_tool_batch_rejected";
-        if event.kind != "model.response" && !rejected_batch {
+        let failed_with_usage = event.kind == "model.failed" && event.payload["usage"].is_object();
+        if event.kind != "model.response" && !rejected_batch && !failed_with_usage {
             continue;
         }
         requests = requests.saturating_add(1);

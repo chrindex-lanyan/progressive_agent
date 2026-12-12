@@ -125,6 +125,32 @@ pub(super) fn validate_item(item: &Value, accept_unencrypted: bool) -> Result<()
     validate_item_shape(item, !accept_unencrypted)
 }
 
+fn validate_message_parts(parts: &[Value]) -> Result<(), ProviderError> {
+    for part in parts {
+        let part = object(part)?;
+        match part.get("type").and_then(Value::as_str) {
+            Some("output_text") => {
+                keys(part, &["type", "text", "annotations", "logprobs"])?;
+                if !part.get("text").is_some_and(Value::is_string)
+                    || ["annotations", "logprobs"]
+                        .iter()
+                        .any(|field| part.get(*field).is_some_and(|v| !v.is_array()))
+                {
+                    return Err(fail("unsupported", "continuation_content_part"));
+                }
+            }
+            Some("refusal") => {
+                keys(part, &["type", "refusal"])?;
+                if !part.get("refusal").is_some_and(Value::is_string) {
+                    return Err(fail("unsupported", "continuation_content_part"));
+                }
+            }
+            _ => return Err(fail("unsupported", "continuation_content_part")),
+        }
+    }
+    Ok(())
+}
+
 fn validate_item_shape(item: &Value, require_encryption: bool) -> Result<(), ProviderError> {
     let item = object(item)?;
     let kind = supported_output_kind(item, true)?;
@@ -188,18 +214,7 @@ fn validate_item_shape(item: &Value, require_encryption: bool) -> Result<(), Pro
                 .and_then(Value::as_array)
                 .filter(|p| !p.is_empty() && p.len() <= MAX_ITEMS)
                 .ok_or_else(|| fail("protocol", "continuation_message_content"))?;
-            for part in parts {
-                let part = object(part)?;
-                keys(part, &["type", "text", "annotations", "logprobs"])?;
-                if part.get("type").and_then(Value::as_str) != Some("output_text")
-                    || !part.get("text").is_some_and(Value::is_string)
-                    || ["annotations", "logprobs"]
-                        .iter()
-                        .any(|field| part.get(*field).is_some_and(|v| !v.is_array()))
-                {
-                    return Err(fail("unsupported", "continuation_content_part"));
-                }
-            }
+            validate_message_parts(parts)?;
         }
         "function_call" => {
             keys(
@@ -1077,6 +1092,10 @@ impl Stream {
                         validate_reasoning_preview_part(root, part)?;
                         "reasoning"
                     }
+                    // A refusal part is a terminal semantic outcome. The
+                    // collector marks it and fails the completion; the stream
+                    // validator must not reject the real event before that.
+                    Some("refusal") => return Ok(()),
                     _ => return Err(fail("unsupported", "continuation_content_part")),
                 }
             }

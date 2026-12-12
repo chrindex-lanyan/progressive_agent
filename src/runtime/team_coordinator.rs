@@ -21,7 +21,7 @@ use crate::team::{FinalizedRun, MemberRunProgress, TeamMessage};
 use crate::wire::{self, RpcError};
 
 #[cfg(debug_assertions)]
-pub(super) static FAIL_NEXT_FINALIZER: AtomicBool = AtomicBool::new(false);
+pub(super) static FAIL_NEXT_FINALIZER: Mutex<Vec<Uuid>> = Mutex::new(Vec::new());
 
 struct RunGuard {
     runs: Arc<ActiveRunRegistry>,
@@ -669,8 +669,14 @@ async fn finalize_member_run(
     progress: MemberRunProgress,
 ) -> Option<FinalizedRun> {
     #[cfg(debug_assertions)]
-    if FAIL_NEXT_FINALIZER.swap(false, Ordering::SeqCst) {
-        return None;
+    {
+        let mut pending = FAIL_NEXT_FINALIZER
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(index) = pending.iter().position(|id| *id == member_id) {
+            pending.remove(index);
+            return None;
+        }
     }
     for attempt in 0..2 {
         let storage = storage.clone();

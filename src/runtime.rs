@@ -347,17 +347,33 @@ struct RecoveredAuthority {
     count: usize,
 }
 
-/// Rebuild the session-level read-only boundary from committed user.message
-/// facts. Only a real User/OperatorVerification batch unlocks tools; pure team
-/// batches lock them. Invalid/ambiguous history fails closed before any turn.
+/// Rebuild the session-level read-only boundary from committed inputs. Only a
+/// real User/OperatorVerification batch unlocks tools; pure team batches lock
+/// them. `request.snapshot.input_ids` is the authoritative consumed batch;
+/// `user.message.step_id` only identifies when an event was appended, which can
+/// be older when a committed input is recovered into a later snapshot. The
+/// legacy step grouping is retained as a fallback for histories without a
+/// usable main snapshot. Invalid/ambiguous history fails closed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputAuthority {
+    Direct,
+    Team,
+    Job,
+}
+
 #[derive(Default)]
 struct TeamInputAuthority {
     last: Option<(Option<Uuid>, bool)>,
+    inputs: HashMap<Uuid, InputAuthority>,
+    consumed_read_only: Option<bool>,
 }
 
 impl TeamInputAuthority {
     fn observe(&mut self, event: &JournalEvent) -> Result<(), RpcError> {
         use crate::journal::InputOrigin;
+        if event.kind == "request.snapshot" {
+            return self.observe_snapshot(event);
+        }
         if event.kind != "user.message" {
             return Ok(());
         }
@@ -377,6 +393,7 @@ impl TeamInputAuthority {
                     return Err(invalid());
                 }
             }
+            self.inputs.insert(event.event_id, InputAuthority::Direct);
             self.last = Some((None, true));
             return Ok(());
         }
@@ -396,14 +413,14 @@ impl TeamInputAuthority {
             .and_then(|value| {
                 serde_json::from_value::<InputOrigin>(value).map_err(|_| invalid())
             })?;
-        let direct = match origin {
+        let authority = match origin {
             InputOrigin::TeamMessage => {
                 if has_completion || has_manual_completion {
                     return Err(invalid());
                 }
                 let metadata = payload.get("team_message").ok_or_else(invalid)?;
                 crate::context::validate_team_message_metadata(metadata).map_err(|_| invalid())?;
-                false
+                InputAuthority::Team
             }
             InputOrigin::TeamCompletion => {
                 if has_team || has_manual_completion {
@@ -412,7 +429,7 @@ impl TeamInputAuthority {
                 let metadata = payload.get("team_completion").ok_or_else(invalid)?;
                 crate::context::validate_team_completion_metadata(metadata)
                     .map_err(|_| invalid())?;
-                false
+                InputAuthority::Team
             }
             InputOrigin::TeamManualCompletion => {
                 if has_team || has_completion {
@@ -421,7 +438,7 @@ impl TeamInputAuthority {
                 let metadata = payload.get("team_manual_completion").ok_or_else(invalid)?;
                 crate::context::validate_manual_completion_metadata(metadata)
                     .map_err(|_| invalid())?;
-                false
+                InputAuthority::Team
             }
             InputOrigin::JobCompletion => {
                 if has_team || has_completion || has_manual_completion {
@@ -429,15 +446,18 @@ impl TeamInputAuthority {
                 }
                 // Pure JOB batches neither grant authority nor erase a preceding
                 // Team read-only boundary. Other members of this batch decide.
+                self.inputs.insert(event.event_id, InputAuthority::Job);
                 return Ok(());
             }
             InputOrigin::User | InputOrigin::OperatorVerification => {
                 if has_team || has_completion || has_manual_completion {
                     return Err(invalid());
                 }
-                true
+                InputAuthority::Direct
             }
         };
+        self.inputs.insert(event.event_id, authority);
+        let direct = authority == InputAuthority::Direct;
         match self.last.as_mut() {
             Some((Some(previous), direct_seen)) if *previous == step_id => {
                 *direct_seen |= direct;
@@ -447,8 +467,51 @@ impl TeamInputAuthority {
         Ok(())
     }
 
+    /// The snapshot's `input_ids` is the exact consumed batch. A missing input
+    /// event falls back to the legacy step grouping instead of guessing.
+    fn observe_snapshot(&mut self, event: &JournalEvent) -> Result<(), RpcError> {
+        let payload = &event.payload;
+        if payload["purpose"] != json!("main") {
+            return Ok(());
+        }
+        let Some(ids) = payload.get("input_ids").and_then(Value::as_array) else {
+            return Ok(());
+        };
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut direct = false;
+        let mut team = false;
+        let mut known = true;
+        for id in ids {
+            let Some(id) = id
+                .as_str()
+                .and_then(|value| Uuid::parse_str(value).ok())
+                .filter(|value| !value.is_nil())
+            else {
+                return Err(problem("invalid team message history"));
+            };
+            match self.inputs.get(&id) {
+                Some(InputAuthority::Direct) => direct = true,
+                Some(InputAuthority::Team) => team = true,
+                Some(InputAuthority::Job) => {}
+                None => known = false,
+            }
+        }
+        if !known {
+            return Ok(());
+        }
+        if direct {
+            self.consumed_read_only = Some(false);
+        } else if team {
+            self.consumed_read_only = Some(true);
+        }
+        Ok(())
+    }
+
     fn read_only(&self) -> bool {
-        self.last.is_some_and(|(_, direct_seen)| !direct_seen)
+        self.consumed_read_only
+            .unwrap_or_else(|| self.last.is_some_and(|(_, direct_seen)| !direct_seen))
     }
 
     fn read(store: &Storage, session: Uuid) -> Result<(bool, usize), RpcError> {
@@ -1243,8 +1306,11 @@ impl RuntimeService {
     }
 
     #[cfg(debug_assertions)]
-    pub fn fail_next_member_finalizer_for_test(&self) {
-        team_coordinator::FAIL_NEXT_FINALIZER.store(true, std::sync::atomic::Ordering::SeqCst);
+    pub fn fail_next_member_finalizer_for_test(&self, member_id: Uuid) {
+        team_coordinator::FAIL_NEXT_FINALIZER
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(member_id);
     }
 
     pub async fn state(&self, session: Uuid) -> Result<Value, RpcError> {

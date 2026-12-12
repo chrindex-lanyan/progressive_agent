@@ -2383,3 +2383,38 @@ async fn responses_mid_session_team_blackboard_and_thinking_toggles_reset_contin
         true
     );
 }
+
+#[tokio::test]
+async fn responses_projection_keeps_legacy_parallel_tool_calls_flag() {
+    let settings = RuntimeSettings {
+        compaction: crate::compaction::CompactionSettings {
+            enabled: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let f = fixture(vec![text_reply("done")], settings).await;
+    submit(&f, "projection compatibility").await;
+    done(&f).await;
+    let events = history(&f);
+    let snapshot = events
+        .iter()
+        .find(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+        .unwrap();
+    let read = |reference: &AssetRef| f.runtime.store.lock().unwrap().read_asset(reference);
+    let reference: AssetRef =
+        serde_json::from_value(snapshot.payload["request_body_asset"].clone()).unwrap();
+    let mut legacy: Value = serde_json::from_slice(&read(&reference).unwrap()).unwrap();
+    assert_eq!(legacy["parallel_tool_calls"], json!(false));
+    legacy["parallel_tool_calls"] = json!(true);
+    let bytes = encode(&legacy).unwrap();
+    let asset = f.runtime.store.lock().unwrap().put_asset(&bytes).unwrap();
+    let mut forged = snapshot.clone();
+    forged.payload["request_body_asset"] = serde_json::to_value(asset).unwrap();
+    forged.payload["request_sha256"] = json!(digest(&bytes));
+    assert_eq!(
+        project_snapshot(&read, &forged, &events).unwrap(),
+        legacy,
+        "projection must preserve the stored parallel flag without trusting the rest of the body"
+    );
+}

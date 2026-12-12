@@ -1267,8 +1267,9 @@ impl Core {
     }
 
     #[cfg(debug_assertions)]
-    pub fn fail_next_member_finalizer_for_test(&self) -> Result<(), RpcError> {
-        self.runtime()?.fail_next_member_finalizer_for_test();
+    pub fn fail_next_member_finalizer_for_test(&self, member_id: Uuid) -> Result<(), RpcError> {
+        self.runtime()?
+            .fail_next_member_finalizer_for_test(member_id);
         Ok(())
     }
 

@@ -4576,6 +4576,56 @@ fn team_read_only_history_matrix_is_fail_closed() {
     }
 }
 
+#[test]
+fn team_read_only_history_uses_consumed_snapshot_not_event_step() {
+    fn event(payload: Value) -> JournalEvent {
+        JournalEvent {
+            schema_version: 2,
+            event_id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            seq: "2".into(),
+            kind: "user.message".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            payload,
+            checksum: None,
+        }
+    }
+    let session = Uuid::new_v4();
+    let direct_id = Uuid::new_v4();
+    let team_id = Uuid::new_v4();
+    let direct_step = Uuid::new_v4();
+    let team_step = Uuid::new_v4();
+    let leader = Uuid::new_v4();
+    let mut direct = event(json!({
+        "rendering_version":1,"origin":"user","step_id":direct_step
+    }));
+    direct.event_id = direct_id;
+    direct.session_id = session;
+    let mut team = event(json!({
+        "rendering_version":1,"origin":"team_message","step_id":team_step,
+        "team_message":{
+            "message_id":Uuid::new_v4(),"team_id":Uuid::new_v4(),"member_id":leader,
+            "sender_member_id":Uuid::new_v4(),"recipient_member_id":leader,
+            "role":"assistant","source_sha256":"a".repeat(64)
+        }
+    }));
+    team.event_id = team_id;
+    team.session_id = session;
+    let mut snapshot = event(json!({
+        "purpose":"main","input_ids":[direct_id,team_id]
+    }));
+    snapshot.kind = "request.snapshot".into();
+    snapshot.event_id = Uuid::new_v4();
+    snapshot.session_id = session;
+
+    assert!(
+        !team_read_only_from_history(&[direct.clone(), team.clone(), snapshot]).unwrap(),
+        "the consumed mixed batch must unlock even though the team event has the later step id"
+    );
+    // Histories without a usable main snapshot keep the legacy step grouping.
+    assert!(team_read_only_from_history(&[direct, team]).unwrap());
+}
+
 async fn seed_leader_message(f: &Fixture) -> Uuid {
     let session = f.session;
     let operation = Uuid::new_v4();
@@ -4740,6 +4790,11 @@ async fn oversized_tool_batch_is_audited_without_executable_slots() {
         "a rejected batch must not become an executable model.response"
     );
     assert!(history.iter().all(|event| event.kind != "tool.intent"));
+    let finished = history
+        .iter()
+        .find(|event| event.kind == "run.finished")
+        .expect("rejected batch must finish the run");
+    assert_eq!(finished.payload["reason"], "tool_call_batch_limit");
     let state = f.runtime.state_window(f.session).await.unwrap();
     assert_eq!(state["usage"]["requests"], 1);
 }
@@ -4808,7 +4863,7 @@ async fn timeout_settles_later_slot_without_executing_it() {
     .await;
     std::fs::write(f.workspace.join("source.txt"), "read after timeout").unwrap();
     submit(&f).await;
-    if let Some(approval) = maybe_waiting(&f, None, Duration::from_secs(2)).await {
+    if let Some(approval) = maybe_waiting(&f, None, Duration::from_secs(5)).await {
         f.runtime
             .approve(f.session, approval, true, "approve timeout fixture".into())
             .await

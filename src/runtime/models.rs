@@ -461,7 +461,7 @@ impl RuntimeService {
                     "purpose":"main","run_id":run,"step_id":step.id,
                     "snapshot_event_id":snapshot,"kind":"protocol",
                     "code":"model_tool_calls_forbidden","retryable":false,
-                    "partial_audit_asset":partial
+                    "usage":completion.usage,"partial_audit_asset":partial
                 }),
             )
             .await?;

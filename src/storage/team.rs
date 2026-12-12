@@ -3099,6 +3099,34 @@ impl Storage {
                             })));
                     }
                 }
+                // A stopped member may keep its name while a replacement is
+                // active. Reactivating it would violate the partial unique
+                // index on active names; return a clean conflict instead of
+                // letting a constraint error poison all storage.
+                let name_conflict: i64 = tx
+                    .query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM team_members other
+                            WHERE other.team_id=?1 AND other.role='member' AND other.status='active'
+                              AND other.id<>?2
+                              AND other.name=(
+                                  SELECT name FROM team_members WHERE id=?2 AND team_id=?1
+                              )
+                         )",
+                        params![team.id.to_string(), member_id.to_string()],
+                        |row| row.get(0),
+                    )
+                    .map_err(storage_error)?;
+                if name_conflict != 0 {
+                    return Err(
+                        RpcError::new(CONFLICT, "team member name is already active").with_data(
+                            json!({
+                                "code": "team_member_name_conflict",
+                                "member_id": member_id,
+                            }),
+                        ),
+                    );
+                }
                 // The wake binding below must succeed or this reactivation is rolled back.
                 tx.execute(
                     "UPDATE team_members SET status='active',revision=revision+1,updated_at=?1

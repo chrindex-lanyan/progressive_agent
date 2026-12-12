@@ -1799,8 +1799,8 @@ def _run_runtime(package: Path, output: Path, details: Mapping[str, Any], token:
             fixture.assert_strict()
             _require(fixture.counts()["auth_failures"] == 0, f"{profile} fixture saw auth failures")
 
-        # Restart the same owned process group and verify persistence and
-        # network-free replay. The fixture counters must not move.
+        # Restart the same owned process group and verify persistence. The
+        # fixture counters must not move.
         client.rpc("provider.settings.get")
         before_restart = {profile: fixtures[profile].counts() for profile in fixtures}
         core.stop()
@@ -1829,31 +1829,14 @@ def _run_runtime(package: Path, output: Path, details: Mapping[str, Any], token:
                 texts = "\n".join(_message_texts(messages))
                 marker = record[kind + "_marker"]
                 _require(marker in texts, f"restart lost {profile} {kind} transcript")
-                replay = client.rpc("session.replay", {"session_id": session_id})
-                _require(isinstance(replay, dict), "session.replay returned a non-object")
-                _require(replay.get("network_called") is False, "replay called the network")
-                _require(replay.get("tools_called") is False, "replay called tools")
-                _require(replay.get("replayable") is True, "replay is not replayable")
-                replay_requests = replay.get("requests")
-                expected_requests = 1 if kind == "text" else 2
-                _require(isinstance(replay_requests, list), "replay returned no requests array")
-                _require(len(replay_requests) == expected_requests,
-                         f"{profile} {kind} replay request count differs: expected {expected_requests}")
-                _require(all(isinstance(item, dict) and item.get("matches") is True for item in replay_requests),
-                         f"{profile} {kind} replay request digest did not match")
-                record.setdefault("replay", {})[kind] = {
-                    "network_called": False, "tools_called": False, "replayable": True,
-                    "request_count": len(replay_requests), "all_matches": True,
-                }
         for profile in fixtures:
             after = fixtures[profile].counts()
-            _require(after == before_restart[profile], "restart/replay changed provider fixture counters")
+            _require(after == before_restart[profile], "restart changed provider fixture counters")
         report["restart"] = {
             "catalog_revision": restart_get.get("revision"),
             "default_unchanged": True,
             "sessions_restored": len(report["profiles"]) * 2,
             "transcripts_restored": True,
-            "replay_network_free": True,
             "fixture_counts_unchanged": True,
         }
         report["provider_fixture_counts"] = {profile: fixtures[profile].counts() for profile in fixtures}

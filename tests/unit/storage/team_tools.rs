@@ -115,6 +115,37 @@ fn stopped_member_wake_respects_active_quota() {
 }
 
 #[test]
+fn stopped_member_wake_rejects_active_duplicate_name_without_poisoning() {
+    let (_temp, mut storage, session, alpha) = fixture();
+    let leader = storage.team(session).unwrap().unwrap().leader_member_id;
+    storage.stop_member(session, alpha.id).unwrap();
+    storage
+        .create_member_with_options(session, "alpha", Some(&selection()), None, "replacement", 8)
+        .unwrap();
+    let message = storage
+        .send_message(session, Some(leader), Some(alpha.id), "wake")
+        .unwrap();
+    let error = storage
+        .start_member_message_run(
+            session,
+            Uuid::new_v4(),
+            alpha.id,
+            &selection(),
+            &tool_limits(),
+            message.id,
+            8,
+        )
+        .unwrap_err();
+    assert_eq!(error.code, crate::wire::CONFLICT);
+    assert_eq!(
+        error.data.as_ref().and_then(|data| data["code"].as_str()),
+        Some("team_member_name_conflict")
+    );
+    assert!(!storage.is_poisoned());
+    assert!(storage.members(session).is_ok());
+}
+
+#[test]
 fn stop_member_notifies_leader_in_the_same_transaction() {
     let (_temp, mut storage, session, member) = fixture();
     let team = storage.team(session).unwrap().unwrap();

@@ -1780,7 +1780,10 @@ async fn finalizer_failure_quarantines_member_and_notifies_leader() {
     fixture.start_team().await;
     let session = fixture.session().await;
     let member = fixture.member(session, "alpha", "tools", "alpha").await;
-    fixture.core.fail_next_member_finalizer_for_test().unwrap();
+    fixture
+        .core
+        .fail_next_member_finalizer_for_test(member)
+        .unwrap();
     fixture.mock.push(text_message("member done"));
     fixture
         .call(

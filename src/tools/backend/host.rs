@@ -1020,9 +1020,11 @@ impl ToolHost {
                         glob,
                         exclude_globs,
                         target,
-                        &cancel,
-                        start,
-                        not_after,
+                        crate::tools::backend::files::SearchControl {
+                            cancel: &cancel,
+                            start,
+                            not_after,
+                        },
                     )
                 })
                 .await

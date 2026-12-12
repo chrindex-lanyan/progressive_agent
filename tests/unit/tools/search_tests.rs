@@ -996,7 +996,7 @@ async fn search_case_mode_and_exclude_globs_are_bounded_and_explicit() {
         )
         .unwrap_err();
     assert_eq!(invalid.code, "invalid_exclude_glob");
-    assert_eq!(invalid.format_error, true);
+    assert!(invalid.format_error);
 }
 
 #[tokio::test]
@@ -1087,7 +1087,7 @@ async fn search_regex_mode_compiles_once_and_rejects_invalid_patterns_before_adm
         )
         .unwrap_err();
     assert_eq!(invalid.code, "invalid_regex");
-    assert_eq!(invalid.format_error, true);
+    assert!(invalid.format_error);
 
     let large_literal = execute(
         &host,

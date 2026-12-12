@@ -2260,14 +2260,12 @@ fn check_existing_config_compatibility(
         .unwrap_or(false);
     let mut warnings = Vec::new();
     for (key, value) in existing {
-        match props.get(key).and_then(Value::as_object) {
-            Some(prop) => {
-                if validate_property_value(key, prop, value, true).is_err() {
-                    warnings.push(format!("config_incompatible:{key}"));
-                }
+        if let Some(prop) = props.get(key).and_then(Value::as_object) {
+            if validate_property_value(key, prop, value, true).is_err() {
+                warnings.push(format!("config_incompatible:{key}"));
             }
-            None if !allow_extra => warnings.push(format!("config_unknown_key:{key}")),
-            None => {}
+        } else if !allow_extra {
+            warnings.push(format!("config_unknown_key:{key}"));
         }
     }
     warnings

@@ -4,7 +4,7 @@ use flexi_logger::{Cleanup, Criterion, Duplicate, FileSpec, Logger, Naming};
 use progressive_agent::harness_settings::{
     EditableSettings, HarnessReadOnly, HarnessSettings, HarnessStartup,
 };
-use progressive_agent::ingress_settings::IngressSettings;
+use progressive_agent::ingress_settings::{IngressSettings, IngressSource};
 use progressive_agent::provider_settings::ProviderSettings;
 use progressive_agent::workspace_settings::WorkspaceSettings;
 use progressive_agent::{
@@ -35,6 +35,10 @@ struct Arguments {
     /// Run multi-workspace Core without starting its GUI/ingress.
     #[arg(long, conflicts_with_all = ["check_config", "workbench_worker", "asset_gc", "workspace_relocate", "workspace_identities", "workspace_rpc"])]
     headless: bool,
+    /// Ignore durable ingress-settings.json for this process so a managed shell
+    /// keeps control of its loopback ingress bind, port and token contract.
+    #[arg(long, conflicts_with_all = ["check_config", "headless", "workbench_worker", "asset_gc", "workspace_relocate", "workspace_identities", "workspace_rpc"])]
+    no_ingress_overlay: bool,
     /// Run a standalone, single-workspace Core with a separate managed ingress.
     ///
     /// Its transport follows [ingress].transport (stdio by default; loopback if configured).
@@ -277,8 +281,14 @@ async fn run(arguments: Arguments) -> Result<()> {
                 "legacy startup cannot use [workspaces]"
             );
         } else if cfg!(target_os = "linux") || config.workspaces.is_some() || arguments.headless {
-            return run_workspaces(&config, config_path, arguments.headless, explicit_workspace)
-                .await;
+            return run_workspaces(
+                &config,
+                config_path,
+                arguments.headless,
+                explicit_workspace,
+                arguments.no_ingress_overlay,
+            )
+            .await;
         } else {
             anyhow::ensure!(
                 explicit_workspace
@@ -365,11 +375,16 @@ async fn run(arguments: Arguments) -> Result<()> {
     // ingress before host::run; save/reset never hot-apply to this process.
     let ingress_startup = if worker.is_none() {
         let owner = IngressSettings::new(config.data_dir.clone(), config.ingress.clone());
-        let (ingress_effective, source, warning) = owner.startup();
+        let (ingress_effective, source, warning) = if arguments.no_ingress_overlay {
+            (config.ingress.clone(), IngressSource::Config, None)
+        } else {
+            let loaded = owner.startup();
+            if let Some(warning) = &loaded.2 {
+                log::warn!("{warning}; using configured ingress settings");
+            }
+            loaded
+        };
         config.ingress = ingress_effective;
-        if let Some(warning) = &warning {
-            log::warn!("{warning}; using configured ingress settings");
-        }
         Some((owner, source, warning))
     } else {
         None
@@ -612,6 +627,7 @@ async fn run_workspaces(
     config_path: Option<&std::path::Path>,
     headless: bool,
     explicit_workspace: bool,
+    ignore_ingress_overlay: bool,
 ) -> Result<()> {
     use progressive_agent::workspaces::{HostIngressStartup, Options, run};
     use tokio::sync::oneshot;
@@ -707,12 +723,18 @@ async fn run_workspaces(
         }
     };
     // Load durable ingress overlay from host_settings_dir BEFORE starting
-    // workspace ingress so saved ingress-settings.json takes effect on restart.
-    let ingress_owner = IngressSettings::new(host_settings_dir.clone(), config.ingress.clone());
-    let (ingress_effective, ingress_source, ingress_warning) = ingress_owner.startup();
-    if let Some(warning) = &ingress_warning {
-        eprintln!("progressive-agent: {warning}; using configured ingress settings");
-    }
+    // workspace ingress so saved ingress-settings.json takes effect on restart,
+    // unless a managed shell explicitly pins startup ingress via CLI.
+    let (ingress_effective, ingress_source, ingress_warning) = if ignore_ingress_overlay {
+        (config.ingress.clone(), IngressSource::Config, None)
+    } else {
+        let ingress_owner = IngressSettings::new(host_settings_dir.clone(), config.ingress.clone());
+        let loaded = ingress_owner.startup();
+        if let Some(warning) = &loaded.2 {
+            eprintln!("progressive-agent: {warning}; using configured ingress settings");
+        }
+        loaded
+    };
     let ingress_startup = HostIngressStartup {
         base: config.ingress.clone(),
         current: IngressInfo {
@@ -907,6 +929,7 @@ async fn run_workspaces(
     _config_path: Option<&std::path::Path>,
     _headless: bool,
     _explicit_workspace: bool,
+    _ignore_ingress_overlay: bool,
 ) -> Result<()> {
     anyhow::bail!("Core multi-workspace service is available on Linux only")
 }

@@ -162,12 +162,23 @@ env_allowlist = ["PATH"]
         self.start_process(credential, home, false).await;
     }
     async fn start_process(&mut self, credential: bool, home: Option<PathBuf>, managed: bool) {
+        self.start_process_with_args(credential, home, managed, &[])
+            .await;
+    }
+    async fn start_process_with_args(
+        &mut self,
+        credential: bool,
+        home: Option<PathBuf>,
+        managed: bool,
+        extra_args: &[&str],
+    ) {
         assert!(self.process.is_none());
         self.workspace_scope = None;
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_progressive-agent"));
         if !managed {
             cmd.arg("--legacy-single-workspace");
         }
+        cmd.args(extra_args);
         cmd.arg("--config")
             .arg(self.root.path().join("core.toml"))
             .current_dir(self.root.path())
@@ -2227,4 +2238,43 @@ async fn workbench_ingress_overlay_takes_effect_on_real_restart() {
     })
     .await
     .expect("workbench ingress overlay restart deadline");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn workbench_no_ingress_overlay_ignores_saved_ingress_settings() {
+    tokio::time::timeout(Duration::from_secs(40), async {
+        let mut h = Harness::new("http://127.0.0.1:9");
+        h.start_process(true, None, true).await;
+        let initial = h.rpc("workbench.ingress.settings.get", json!({})).await;
+        let base_name = initial["current"]["name"].as_str().unwrap().to_owned();
+
+        let mut next = initial["effective"].clone();
+        next["name"] = json!("webui-overlay-name");
+        next["startup_timeout_ms"] = json!(15_000);
+        let saved = h
+            .rpc(
+                "workbench.ingress.settings.save",
+                json!({
+                    "ingress": next,
+                    "expected_revision": initial["revision_token"]
+                }),
+            )
+            .await;
+        assert_eq!(saved["source"], "settings");
+        h.stop();
+
+        // Managed shells pass --no-ingress-overlay so a previously saved
+        // ingress-settings.json cannot hijack the shell's loopback port/config.
+        h.start_process_with_args(true, None, true, &["--no-ingress-overlay"])
+            .await;
+        let after = h.rpc("workbench.ingress.settings.get", json!({})).await;
+        assert_eq!(after["source"], "settings");
+        assert_eq!(after["revision"], 1);
+        assert_eq!(after["current"]["source"], "config");
+        assert_eq!(after["current"]["name"], base_name);
+        h.stop();
+    })
+    .await
+    .expect("workbench --no-ingress-overlay deadline");
 }

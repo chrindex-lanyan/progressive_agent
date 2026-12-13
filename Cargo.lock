@@ -1239,6 +1239,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pa-workspace-ssh"
+version = "0.1.0"
+dependencies = [
+ "pa-plugin-protocol",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "parking_lot"
 version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"

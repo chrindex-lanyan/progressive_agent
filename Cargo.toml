@@ -7,8 +7,8 @@ license = "MIT"
 default-run = "progressive-agent"
 
 [workspace]
-members = ["crates/plugin-protocol", "plugins/webui"]
-default-members = [".", "crates/plugin-protocol", "plugins/webui"]
+members = ["crates/plugin-protocol", "plugins/webui", "plugins/ssh"]
+default-members = [".", "crates/plugin-protocol", "plugins/webui", "plugins/ssh"]
 resolver = "3"
 
 [[bin]]

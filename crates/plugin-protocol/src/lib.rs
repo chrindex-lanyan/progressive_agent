@@ -1,6 +1,7 @@
 //! JSON-RPC envelopes shared by the core and trusted ingress plugins.
 //! Authentication secrets are deliberately absent from core message types.
 pub mod loopback;
+pub mod workspace;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

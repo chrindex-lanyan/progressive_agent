@@ -1,0 +1,41 @@
+{
+  "id": "ssh",
+  "name": "ssh",
+  "title": "SSH 远程工作区插件",
+  "version": "0.1.0",
+  "kind": "workspace",
+  "lifecycle": "daemon",
+  "autostart": true,
+  "restart_policy": "on_failure",
+  "description": "提供 SSH 远程 Linux 工作区后端（启动时不读取凭据、不连接远端，仅按需连接）。",
+  "platform": [
+    "linux"
+  ],
+  "command": "pa-workspace-ssh",
+  "args": [],
+  "env_allowlist": [
+    "PATH"
+  ],
+  "capabilities": [
+    "workspace.handshake",
+    "workspace.capabilities"
+  ],
+  "provides": {
+    "display_aware": false,
+    "media_types": [],
+    "tools": [],
+    "providers": [],
+    "workspace": {
+      "id": "ssh",
+      "protocol_version": 1,
+      "capabilities": [
+        "fs",
+        "search",
+        "exec",
+        "job",
+        "sandbox",
+        "shell"
+      ]
+    }
+  }
+}

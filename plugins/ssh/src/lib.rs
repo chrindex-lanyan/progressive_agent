@@ -31,6 +31,15 @@ struct SessionKey {
     remote_root: String,
 }
 
+fn normalize_root_key(root: &str) -> String {
+    let trimmed = root.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 pub struct PluginRuntime {
     known_hosts: AsyncMutex<Option<Arc<KnownHostsStore>>>,
     sessions: AsyncMutex<HashMap<SessionKey, Arc<OpenedHelperSession>>>,
@@ -153,7 +162,11 @@ impl PluginRuntime {
                 Ok(json!(result))
             }
             METHOD_CAPABILITIES => {
-                let active_count = self.sessions.lock().await.len();
+                let active_count = {
+                    let mut guard = self.sessions.lock().await;
+                    guard.retain(|_, s| !s.channel.is_dead());
+                    guard.len()
+                };
                 let result = CapabilitiesResult {
                     backend_id: BACKEND_ID.to_string(),
                     capabilities: declared_capabilities(),
@@ -177,19 +190,7 @@ impl PluginRuntime {
                 let parsed: SshInstallHelperParams = serde_json::from_value(params)
                     .map_err(|_| RpcError::invalid_params("invalid ssh.install_helper params"))?;
                 let store = self.store().await?;
-                let out = bootstrap::install_helper(parsed, store)
-                    .await
-                    .map_err(|msg| {
-                        if msg == "helper_install_confirmation_required" {
-                            RpcError::new(
-                                pa_plugin_protocol::CONFLICT,
-                                "user confirmation is required to install or upgrade pa-helper",
-                            )
-                            .with_data(json!({"code": msg}))
-                        } else {
-                            RpcError::new(NOT_READY, msg)
-                        }
-                    })?;
+                let out = bootstrap::install_helper(parsed, store).await?;
                 Ok(json!(out))
             }
             METHOD_SSH_OPEN => {
@@ -198,7 +199,7 @@ impl PluginRuntime {
                 let store = self.store().await?;
                 let key = SessionKey {
                     connection_id: parsed.target.connection_id.clone(),
-                    remote_root: parsed.target.remote_root.clone(),
+                    remote_root: normalize_root_key(&parsed.target.remote_root),
                 };
                 match bootstrap::open_helper_session(parsed, store)
                     .await
@@ -238,7 +239,7 @@ impl PluginRuntime {
                                 && parsed
                                     .remote_root
                                     .as_deref()
-                                    .is_none_or(|root| k.remote_root == root)
+                                    .is_none_or(|root| k.remote_root == normalize_root_key(root))
                         })
                         .cloned()
                         .collect();
@@ -253,7 +254,8 @@ impl PluginRuntime {
             METHOD_SSH_STATUS => {
                 let parsed: SshStatusParams = serde_json::from_value(params)
                     .map_err(|_| RpcError::invalid_params("invalid ssh.status params"))?;
-                let guard = self.sessions.lock().await;
+                let mut guard = self.sessions.lock().await;
+                guard.retain(|_, s| !s.channel.is_dead());
                 let mut sessions = Vec::new();
                 for session in guard.values() {
                     if parsed

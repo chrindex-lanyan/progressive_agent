@@ -633,3 +633,209 @@ async fn non_linux_remote_target_is_rejected_as_unsupported_target() {
     rt.shutdown().await;
     srv_task.abort();
 }
+
+#[tokio::test]
+async fn install_structured_errors_trailing_slash_and_timeout_poison_fail_closed() {
+    let temp = tempfile::tempdir().unwrap();
+    let plugin_data = temp.path().join("plugin-data");
+    let remote_home = temp.path().join("remote-home");
+    let workspace_dir = remote_home.join("repo");
+    fs::create_dir_all(&workspace_dir).unwrap();
+
+    let client_key = deterministic_ed25519(55);
+    let client_key_path = temp.path().join("id_review_test");
+    fs::write(
+        &client_key_path,
+        client_key.to_openssh(LineEnding::LF).unwrap().as_bytes(),
+    )
+    .unwrap();
+
+    let host_key1 = deterministic_ed25519(66);
+    let server = EmbeddedSshServer {
+        remote_home: remote_home.clone(),
+        expected_user: "tester".into(),
+        expected_password: "unused".into(),
+        allowed_pubkey: Some(client_key.public_key().clone()),
+        path_prefix: None,
+        stdins: Arc::new(Mutex::new(HashMap::new())),
+    };
+    let (port, fp1, srv_task1) = start_ssh_server(host_key1, server.clone()).await;
+
+    let helper_bin = find_built_pa_helper();
+    let rt = PluginRuntime::new(Some(plugin_data.clone()));
+
+    // 1. Invalid target in ssh.install_helper returns JSON-RPC INVALID_PARAMS (-32602).
+    let bad_target = SshTarget {
+        connection_id: "rev-box".into(),
+        host: "127.0.0.1".into(),
+        port,
+        username: "tester".into(),
+        remote_root: "relative/not-allowed".into(),
+        auth: SshAuthRef::KeyFile {
+            path: client_key_path.to_string_lossy().into_owned(),
+            passphrase_env: None,
+        },
+        timeout_ms: Some(15_000),
+    };
+    let bad_inst = rpc(
+        &rt,
+        1,
+        METHOD_SSH_INSTALL_HELPER,
+        json!(SshInstallHelperParams {
+            target: bad_target,
+            confirm_install: true,
+            trust_host_key_sha256: Some(fp1.clone()),
+            helper_binary_path: Some(helper_bin.to_string_lossy().into_owned()),
+        }),
+    )
+    .await;
+    assert_eq!(bad_inst["error"]["code"], -32602);
+
+    // 2. Install + open with trailing slash, then close without trailing slash.
+    let target_slash = SshTarget {
+        connection_id: "rev-box".into(),
+        host: "127.0.0.1".into(),
+        port,
+        username: "tester".into(),
+        remote_root: format!("{}/", workspace_dir.to_string_lossy()),
+        auth: SshAuthRef::KeyFile {
+            path: client_key_path.to_string_lossy().into_owned(),
+            passphrase_env: None,
+        },
+        timeout_ms: Some(15_000),
+    };
+    let installed = rpc(
+        &rt,
+        2,
+        METHOD_SSH_INSTALL_HELPER,
+        json!(SshInstallHelperParams {
+            target: target_slash.clone(),
+            confirm_install: true,
+            trust_host_key_sha256: Some(fp1.clone()),
+            helper_binary_path: Some(helper_bin.to_string_lossy().into_owned()),
+        }),
+    )
+    .await;
+    assert_eq!(
+        installed["result"]["state"],
+        RemoteWorkspaceState::Ready.as_str()
+    );
+
+    let opened = rpc(
+        &rt,
+        3,
+        METHOD_SSH_OPEN,
+        json!(SshOpenParams {
+            target: target_slash.clone(),
+            trust_host_key_sha256: None,
+            helper_binary_path: Some(helper_bin.to_string_lossy().into_owned()),
+        }),
+    )
+    .await;
+    assert_eq!(
+        opened["result"]["state"],
+        RemoteWorkspaceState::Ready.as_str()
+    );
+
+    let closed = rpc(
+        &rt,
+        4,
+        METHOD_SSH_CLOSE,
+        json!(SshCloseParams {
+            connection_id: "rev-box".into(),
+            remote_root: Some(workspace_dir.to_string_lossy().into_owned()),
+        }),
+    )
+    .await;
+    assert_eq!(closed["result"]["closed"], 1);
+
+    // 3. HelperChannel timeout marks channel dead so subsequent call fails closed immediately
+    //    instead of reading a stale delayed response out of order.
+    let slow_script = temp.path().join("slow-helper.sh");
+    fs::write(
+        &slow_script,
+        "#!/bin/sh\nwhile IFS= read -r line; do\n  sleep 0.4\n  printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\\n'\ndone\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&slow_script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let kh = Arc::new(pa_workspace_ssh::known_hosts::KnownHostsStore::new(
+        &plugin_data,
+    ));
+    let conn = pa_workspace_ssh::ssh_client::SshConnection::connect(&target_slash, kh, None)
+        .await
+        .unwrap();
+    let ch = conn
+        .launch_helper(
+            &slow_script.to_string_lossy(),
+            &workspace_dir.to_string_lossy(),
+        )
+        .await
+        .unwrap();
+    let err1 = ch
+        .call("helper.ping", json!({}), Duration::from_millis(80))
+        .await
+        .unwrap_err();
+    assert!(
+        err1.message.contains("timed out"),
+        "unexpected err: {err1:?}"
+    );
+    assert!(ch.is_dead(), "channel must be marked dead after timeout");
+    // Even after the slow response would have arrived, next call must fail closed immediately.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let err2 = ch
+        .call("helper.ping", json!({}), Duration::from_secs(2))
+        .await
+        .unwrap_err();
+    assert!(
+        err2.message.contains("closed or disconnected"),
+        "expected closed error, got: {err2:?}"
+    );
+
+    // 4. Restart server on same port with rotated host key -> ssh.install_helper returns
+    //    structured host_key_mismatch data.
+    srv_task1.abort();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let host_key2 = deterministic_ed25519(77);
+    let fp2 = host_key2
+        .public_key()
+        .fingerprint(HashAlg::Sha256)
+        .to_string();
+    let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    let mut cfg = server::Config::default();
+    cfg.keys.push(host_key2);
+    let cfg = Arc::new(cfg);
+    let mut srv2 = server;
+    let srv_task2 = tokio::spawn(async move {
+        let _ = srv2.run_on_socket(cfg, &listener).await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mismatch_inst = rpc(
+        &rt,
+        5,
+        METHOD_SSH_INSTALL_HELPER,
+        json!(SshInstallHelperParams {
+            target: target_slash,
+            confirm_install: true,
+            trust_host_key_sha256: Some(fp2.clone()),
+            helper_binary_path: Some(helper_bin.to_string_lossy().into_owned()),
+        }),
+    )
+    .await;
+    assert_eq!(mismatch_inst["error"]["data"]["code"], "host_key_mismatch");
+    assert_eq!(
+        mismatch_inst["error"]["data"]["host_key"]["expected_fingerprint"],
+        fp1
+    );
+    assert_eq!(
+        mismatch_inst["error"]["data"]["host_key"]["sha256_fingerprint"],
+        fp2
+    );
+
+    rt.shutdown().await;
+    srv_task2.abort();
+}

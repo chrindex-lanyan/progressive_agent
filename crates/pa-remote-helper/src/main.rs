@@ -13,7 +13,7 @@ use std::{
 };
 
 use pa_plugin_protocol::{
-    MAX_FRAME_BYTES, NOT_READY, RpcError, failure, success, validate_request,
+    MAX_FRAME_BYTES, NOT_READY, RESPONSE_TOO_LARGE, RpcError, failure, success, validate_request,
     workspace::{
         HELPER_METHOD_HANDSHAKE, HELPER_METHOD_PING, HELPER_PROTOCOL_MAJOR, HelperHandshakeParams,
         HelperHandshakeResult, helper_protocol_version, normalize_linux_arch,
@@ -115,6 +115,17 @@ impl HelperState {
                             ),
                         )
                         .with_data(json!({"code": "helper_version_mismatch"})),
+                    ));
+                }
+                let requested_root = fs::canonicalize(&parsed.workspace_root).ok();
+                if requested_root.as_deref() != Some(self.canonical_root.as_path()) {
+                    return Some(failure(
+                        id,
+                        RpcError::new(
+                            NOT_READY,
+                            "handshake workspace_root does not match helper canonical_root",
+                        )
+                        .with_data(json!({"code": "workspace_root_mismatch"})),
                     ));
                 }
                 let arch = normalize_linux_arch(env::consts::ARCH).unwrap_or(env::consts::ARCH);
@@ -255,6 +266,20 @@ fn main() {
                 Err(_) => continue,
             };
             out.push(b'\n');
+            if out.len() > MAX_FRAME_BYTES {
+                let id = frame.get("id").cloned().unwrap_or(Value::Null);
+                let fallback = failure(
+                    id,
+                    RpcError::new(RESPONSE_TOO_LARGE, "helper response exceeds frame limit"),
+                );
+                out = match serde_json::to_vec(&fallback) {
+                    Ok(mut bytes) => {
+                        bytes.push(b'\n');
+                        bytes
+                    }
+                    Err(_) => continue,
+                };
+            }
             if writer.write_all(&out).is_err() || writer.flush().is_err() {
                 break;
             }
@@ -269,8 +294,9 @@ mod tests {
 
     #[test]
     fn handshake_and_ping_enforce_version_protocol_and_bwrap_gate() {
+        let tmp_canonical = fs::canonicalize("/tmp").unwrap();
         let state_with_bwrap = HelperState {
-            canonical_root: PathBuf::from("/tmp"),
+            canonical_root: tmp_canonical.clone(),
             bwrap_available: true,
         };
         let req = pa_plugin_protocol::request(
@@ -279,7 +305,7 @@ mod tests {
             json!(HelperHandshakeParams {
                 protocol: helper_protocol_version(),
                 expected_version: HELPER_VERSION.to_string(),
-                workspace_root: "/tmp".to_string(),
+                workspace_root: tmp_canonical.to_string_lossy().into_owned(),
             }),
         );
         let reply = state_with_bwrap.handle_frame(&req.to_string()).unwrap();
@@ -290,7 +316,7 @@ mod tests {
 
         // Without bwrap, exec/job/sandbox are omitted per ADR-094 hard gate.
         let state_no_bwrap = HelperState {
-            canonical_root: PathBuf::from("/tmp"),
+            canonical_root: tmp_canonical.clone(),
             bwrap_available: false,
         };
         let reply2 = state_no_bwrap.handle_frame(&req.to_string()).unwrap();
@@ -329,6 +355,25 @@ mod tests {
             .handle_frame(&bad_proto.to_string())
             .unwrap();
         assert_eq!(bad_proto_reply["error"]["code"], NOT_READY);
+
+        // Mismatched workspace_root fails closed.
+        let bad_root = pa_plugin_protocol::request(
+            5,
+            HELPER_METHOD_HANDSHAKE,
+            json!(HelperHandshakeParams {
+                protocol: helper_protocol_version(),
+                expected_version: HELPER_VERSION.to_string(),
+                workspace_root: "/".to_string(),
+            }),
+        );
+        let bad_root_reply = state_with_bwrap
+            .handle_frame(&bad_root.to_string())
+            .unwrap();
+        assert_eq!(bad_root_reply["error"]["code"], NOT_READY);
+        assert_eq!(
+            bad_root_reply["error"]["data"]["code"],
+            "workspace_root_mismatch"
+        );
 
         // Ping works cleanly.
         let ping = pa_plugin_protocol::request(4, HELPER_METHOD_PING, json!({}));

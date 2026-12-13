@@ -10,10 +10,14 @@ use std::{
     time::Duration,
 };
 
-use pa_plugin_protocol::workspace::{
-    HELPER_METHOD_HANDSHAKE, HelperHandshakeParams, HelperHandshakeResult, RemoteWorkspaceState,
-    SshInstallHelperParams, SshInstallHelperResult, SshOpenParams, SshOpenResult, SshProbeParams,
-    SshProbeResult, helper_protocol_version, normalize_linux_arch,
+use pa_plugin_protocol::{
+    CONFLICT, NOT_READY, RpcError,
+    workspace::{
+        HELPER_METHOD_HANDSHAKE, HelperHandshakeParams, HelperHandshakeResult,
+        RemoteWorkspaceState, SshInstallHelperParams, SshInstallHelperResult, SshOpenParams,
+        SshOpenResult, SshProbeParams, SshProbeResult, helper_protocol_version,
+        normalize_linux_arch,
+    },
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -126,7 +130,7 @@ async fn probe_remote_env(
             "fi; ",
             "BIN=\"$BASE/\"{ver}\"/pa-helper\"; ",
             "if [ -x \"$BIN\" ]; then ",
-            "  SHA=$(sha256sum \"$BIN\" 2>/dev/null | awk '{{print $1}}'); ",
+            "  SHA=$( (sha256sum \"$BIN\" 2>/dev/null || shasum -a 256 \"$BIN\" 2>/dev/null) | awk '{{print $1}}'); ",
             "  printf 'SHA=%s\\n' \"$SHA\"; ",
             "fi; ",
             "if [ -d {root} ]; then ",
@@ -174,6 +178,13 @@ async fn probe_remote_env(
     }
     installed_versions.sort();
     installed_versions.dedup();
+
+    if os.is_empty() {
+        return Err(SshError::ChannelFailed(format!(
+            "remote environment probe returned no OS output (exit {:?})",
+            out.exit_code
+        )));
+    }
 
     Ok(RemoteEnvProbe {
         os,
@@ -335,13 +346,15 @@ fn classify_helper_state(
             )),
         );
     }
-    if let (Some(want), Some(actual)) = (expected_sha, probe.expected_helper_sha256.as_deref())
-        && want != actual
+    if let Some(want) = expected_sha
+        && probe.expected_helper_sha256.as_deref() != Some(want)
     {
         return (
             RemoteWorkspaceState::HelperVersionMismatch,
             true,
-            Some("remote pa-helper SHA-256 does not match local release asset".into()),
+            Some(
+                "remote pa-helper SHA-256 could not be verified against local release asset".into(),
+            ),
         );
     }
     (RemoteWorkspaceState::Ready, false, None)
@@ -349,30 +362,75 @@ fn classify_helper_state(
 
 /// User-confirmed atomic upload, SHA-256 verification, and versioned install of `pa-helper`.
 /// Never removes or overwrites existing version directories (preserving rollback).
+fn map_ssh_error_rpc(err: SshError) -> RpcError {
+    match err {
+        SshError::HostKeyUntrusted(info) => RpcError::new(
+            NOT_READY,
+            format!(
+                "untrusted host key for {} ({})",
+                info.host_id, info.sha256_fingerprint
+            ),
+        )
+        .with_data(json!({
+            "code": "host_key_untrusted",
+            "state": RemoteWorkspaceState::HostKeyUntrusted,
+            "host_key": info,
+        })),
+        SshError::HostKeyMismatch(info) => {
+            RpcError::new(NOT_READY, format!("host key mismatch for {}", info.host_id)).with_data(
+                json!({
+                    "code": "host_key_mismatch",
+                    "state": RemoteWorkspaceState::HostKeyMismatch,
+                    "host_key": info,
+                }),
+            )
+        }
+        SshError::AuthFailed(msg) => RpcError::new(NOT_READY, msg).with_data(json!({
+            "code": "auth_failed",
+            "state": RemoteWorkspaceState::AuthFailed,
+        })),
+        other => RpcError::new(NOT_READY, other.message()).with_data(json!({
+            "code": "ssh_unavailable",
+            "state": RemoteWorkspaceState::Unavailable,
+        })),
+    }
+}
+
 pub async fn install_helper(
     params: SshInstallHelperParams,
     known_hosts: Arc<KnownHostsStore>,
-) -> Result<SshInstallHelperResult, String> {
-    params.target.validate().map_err(str::to_string)?;
+) -> Result<SshInstallHelperResult, RpcError> {
+    params.target.validate().map_err(RpcError::invalid_params)?;
     if !params.confirm_install {
-        return Err("helper_install_confirmation_required".to_string());
+        return Err(RpcError::new(
+            CONFLICT,
+            "user confirmation is required to install or upgrade pa-helper",
+        )
+        .with_data(json!({"code": "helper_install_confirmation_required"})));
     }
 
     let conn = SshConnection::connect(&params.target, known_hosts, params.trust_host_key_sha256)
         .await
-        .map_err(|err| err.message())?;
+        .map_err(map_ssh_error_rpc)?;
 
-    let result = async {
+    let result: Result<SshInstallHelperResult, RpcError> = async {
         let env_probe = probe_remote_env(&conn, &params.target.remote_root)
             .await
-            .map_err(|err| err.message())?;
-        let arch = check_linux_arch(&env_probe)?;
+            .map_err(map_ssh_error_rpc)?;
+        let arch = check_linux_arch(&env_probe).map_err(|detail| {
+            RpcError::new(NOT_READY, detail).with_data(json!({
+                "code": "unsupported_target",
+                "state": RemoteWorkspaceState::UnsupportedTarget,
+            }))
+        })?;
         if !env_probe.home.starts_with('/') {
-            return Err("remote HOME directory is invalid".to_string());
+            return Err(RpcError::new(NOT_READY, "remote HOME directory is invalid"));
         }
 
-        let local_bin = resolve_local_helper_binary(arch, params.helper_binary_path.as_deref())?;
-        let (bytes, expected_sha) = sha256_file_hex(&local_bin)?;
+        let local_bin = resolve_local_helper_binary(arch, params.helper_binary_path.as_deref())
+            .map_err(|msg| RpcError::new(NOT_READY, msg))?;
+        let (bytes, expected_sha) =
+            sha256_file_hex(&local_bin).map_err(|msg| RpcError::new(NOT_READY, msg))?;
 
         let base_dir = remote_helper_base(&env_probe.home);
         let ver_dir = format!("{base_dir}/{EXPECTED_HELPER_VERSION}");
@@ -386,7 +444,7 @@ pub async fn install_helper(
             ver = shell_quote(&ver_dir),
             tmp = shell_quote(&tmp_path),
         );
-        let upload_out = conn
+        let upload_out = match conn
             .exec_capture(
                 &upload_cmd,
                 Some(&bytes),
@@ -394,19 +452,28 @@ pub async fn install_helper(
                 Duration::from_secs(60),
             )
             .await
-            .map_err(|err| err.message())?;
+        {
+            Ok(out) => out,
+            Err(err) => {
+                cleanup_remote_tmp(&conn, &tmp_path).await;
+                return Err(map_ssh_error_rpc(err));
+            }
+        };
         if upload_out.exit_code != Some(0) {
-            let _ = cleanup_remote_tmp(&conn, &tmp_path).await;
-            return Err(format!(
-                "remote helper upload failed (exit {:?})",
-                upload_out.exit_code
+            cleanup_remote_tmp(&conn, &tmp_path).await;
+            return Err(RpcError::new(
+                NOT_READY,
+                format!(
+                    "remote helper upload failed (exit {:?})",
+                    upload_out.exit_code
+                ),
             ));
         }
 
         // Step 2: verify remote SHA-256 matches local asset, chmod 0700, atomic rename into version dir.
         let verify_cmd = format!(
             concat!(
-                "ACTUAL=$(sha256sum {tmp} 2>/dev/null | awk '{{print $1}}'); ",
+                "ACTUAL=$( (sha256sum {tmp} 2>/dev/null || shasum -a 256 {tmp} 2>/dev/null) | awk '{{print $1}}'); ",
                 "if [ \"$ACTUAL\" != {want} ]; then ",
                 "  rm -f {tmp}; ",
                 "  printf 'SHA_MISMATCH=%s\\n' \"$ACTUAL\" >&2; ",
@@ -418,17 +485,26 @@ pub async fn install_helper(
             want = shell_quote(&expected_sha),
             dst = shell_quote(&final_path),
         );
-        let verify_out = conn
+        let verify_out = match conn
             .exec_capture(&verify_cmd, None, MAX_PROBE_OUTPUT, conn.default_timeout())
             .await
-            .map_err(|err| err.message())?;
+        {
+            Ok(out) => out,
+            Err(err) => {
+                cleanup_remote_tmp(&conn, &tmp_path).await;
+                return Err(map_ssh_error_rpc(err));
+            }
+        };
         if verify_out.exit_code != Some(0) {
-            let _ = cleanup_remote_tmp(&conn, &tmp_path).await;
+            cleanup_remote_tmp(&conn, &tmp_path).await;
             let stderr_text = String::from_utf8_lossy(&verify_out.stderr);
-            return Err(format!(
-                "remote helper verification/install failed (exit {:?}): {}",
-                verify_out.exit_code,
-                stderr_text.trim()
+            return Err(RpcError::new(
+                NOT_READY,
+                format!(
+                    "remote helper verification/install failed (exit {:?}): {}",
+                    verify_out.exit_code,
+                    stderr_text.trim()
+                ),
             ));
         }
 
@@ -667,5 +743,32 @@ fn map_connect_error_open(connection_id: String, err: SshError) -> SshOpenResult
         capabilities: Vec::new(),
         host_key,
         detail: Some(detail),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_helper_state_fails_closed_when_remote_sha_missing() {
+        let probe = RemoteEnvProbe {
+            os: "Linux".into(),
+            arch_raw: "x86_64".into(),
+            home: "/home/u".into(),
+            installed_versions: vec![EXPECTED_HELPER_VERSION.to_string()],
+            expected_helper_sha256: None,
+            canonical_root: Some("/srv/app".into()),
+        };
+        let want = "a".repeat(64);
+        let (state, confirm, _) = classify_helper_state(&probe, Some(want.as_str()));
+        assert_eq!(state, RemoteWorkspaceState::HelperVersionMismatch);
+        assert!(confirm);
+
+        let mut matching = probe;
+        matching.expected_helper_sha256 = Some(want.clone());
+        let (state_ok, confirm_ok, _) = classify_helper_state(&matching, Some(want.as_str()));
+        assert_eq!(state_ok, RemoteWorkspaceState::Ready);
+        assert!(!confirm_ok);
     }
 }

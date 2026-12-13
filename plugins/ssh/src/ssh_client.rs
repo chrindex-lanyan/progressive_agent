@@ -9,7 +9,10 @@
 //! - SSH agent forwarding is never requested.
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -154,7 +157,10 @@ impl SshConnection {
             }
         };
 
-        authenticate(&mut handle, target, op_timeout).await?;
+        if let Err(err) = authenticate(&mut handle, target, op_timeout).await {
+            let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
+            return Err(err);
+        }
 
         Ok(Self {
             handle,
@@ -243,7 +249,7 @@ impl SshConnection {
             shell_quote(helper_remote_path),
             shell_quote(workspace_root)
         );
-        let channel = timeout(self.default_timeout, async {
+        let channel_res = timeout(self.default_timeout, async {
             let channel = self.handle.channel_open_session().await.map_err(|err| {
                 SshError::ChannelFailed(format!("helper channel open failed: {err}"))
             })?;
@@ -254,16 +260,27 @@ impl SshConnection {
             Ok::<_, SshError>(channel)
         })
         .await
-        .map_err(|_| SshError::Timeout("helper launch timed out".into()))??;
+        .map_err(|_| SshError::Timeout("helper launch timed out".into()))
+        .and_then(|inner| inner);
+
+        let channel = match channel_res {
+            Ok(channel) => channel,
+            Err(err) => {
+                self.disconnect().await;
+                return Err(err);
+            }
+        };
 
         let (read_half, write_half) = channel.split();
         Ok(HelperChannel {
             connection: self,
+            dead: AtomicBool::new(false),
             io: AsyncMutex::new(HelperIo {
                 read_half,
                 write_half,
                 buffer: Vec::with_capacity(4096),
                 next_id: 1,
+                poisoned: false,
             }),
         })
     }
@@ -281,23 +298,48 @@ struct HelperIo {
     write_half: ChannelWriteHalf<Msg>,
     buffer: Vec<u8>,
     next_id: u64,
+    poisoned: bool,
 }
 
 /// Long-lived JSON-RPC 2.0 channel attached to one remote `pa-helper` process.
 pub struct HelperChannel {
     connection: SshConnection,
+    dead: AtomicBool,
     io: AsyncMutex<HelperIo>,
 }
 
 impl HelperChannel {
+    pub fn is_dead(&self) -> bool {
+        self.dead.load(Ordering::Acquire)
+    }
+
+    /// Sends one bounded JSON-RPC 2.0 request to `pa-helper`.
+    ///
+    /// Stream framing invariant: `io.poisoned` is armed before any bytes are sent
+    /// and cleared only after the matching JSON-RPC response line has been read
+    /// and parsed. Any timeout cancellation, channel close, oversized frame, or
+    /// protocol desync leaves the channel permanently dead so subsequent calls
+    /// can never read stale responses out of order.
     pub async fn call(
         &self,
         method: &str,
         params: Value,
         rpc_timeout: Duration,
     ) -> Result<Value, RpcError> {
-        timeout(rpc_timeout, async {
+        if self.is_dead() {
+            return Err(RpcError::new(
+                NOT_READY,
+                "pa-helper channel is closed or disconnected",
+            ));
+        }
+        let outcome = timeout(rpc_timeout, async {
             let mut io = self.io.lock().await;
+            if io.poisoned || self.is_dead() {
+                return Err(RpcError::new(
+                    NOT_READY,
+                    "pa-helper channel is closed or desynchronized",
+                ));
+            }
             let req_id = io.next_id;
             io.next_id = io.next_id.wrapping_add(1).max(1);
 
@@ -311,6 +353,10 @@ impl HelperChannel {
                     "helper RPC request exceeds frame limit",
                 ));
             }
+
+            // Arm poison flag before touching the stream so cancellation (timeout)
+            // or partial I/O permanently fails closed instead of desyncing future IDs.
+            io.poisoned = true;
             io.write_half
                 .data(encoded.as_slice())
                 .await
@@ -328,6 +374,8 @@ impl HelperChannel {
                     "mismatched JSON-RPC response id from pa-helper",
                 ));
             }
+            // Frame boundary verified for this req_id: stream remains synchronized.
+            io.poisoned = false;
             if let Some(error) = obj.get("error") {
                 let err = serde_json::from_value::<RpcError>(error.clone())
                     .unwrap_or_else(|_| RpcError::new(NOT_READY, "malformed error from pa-helper"));
@@ -337,12 +385,37 @@ impl HelperChannel {
                 .cloned()
                 .ok_or_else(|| RpcError::new(NOT_READY, "missing result from pa-helper"))
         })
-        .await
-        .map_err(|_| RpcError::new(NOT_READY, format!("helper RPC '{method}' timed out")))?
+        .await;
+
+        match outcome {
+            Ok(Ok(val)) => Ok(val),
+            Ok(Err(err)) => {
+                // Only mark channel dead if the stream is poisoned (transport/framing failure),
+                // NOT when pa-helper returned a clean application-level RPC error.
+                if let Ok(io) = self.io.try_lock()
+                    && io.poisoned
+                {
+                    self.dead.store(true, Ordering::Release);
+                    drop(io);
+                    self.close().await;
+                }
+                Err(err)
+            }
+            Err(_) => {
+                self.dead.store(true, Ordering::Release);
+                self.close().await;
+                Err(RpcError::new(
+                    NOT_READY,
+                    format!("helper RPC '{method}' timed out"),
+                ))
+            }
+        }
     }
 
     pub async fn close(&self) {
-        if let Ok(io) = timeout(Duration::from_secs(2), self.io.lock()).await {
+        self.dead.store(true, Ordering::Release);
+        if let Ok(mut io) = timeout(Duration::from_secs(2), self.io.lock()).await {
+            io.poisoned = true;
             let _ = io.write_half.eof().await;
             let _ = io.write_half.close().await;
         }

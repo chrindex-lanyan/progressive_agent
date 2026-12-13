@@ -174,6 +174,9 @@ impl KnownHostsStore {
             file.write_all(&bytes)?;
             file.sync_all()?;
             fs::rename(&tmp, &self.path)?;
+            if let Ok(dir) = fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
             Ok(())
         })();
         if let Err(err) = write_res {

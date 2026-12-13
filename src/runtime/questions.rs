@@ -211,7 +211,6 @@ pub(super) async fn call(
                     && owner.waiting.is_none()
                     && owner.question_waiting.is_none() =>
             {
-                owner.active_elapsed += owner.active_since.elapsed();
                 owner.paused = true;
                 owner.question_waiting = Some(QuestionWaiting {
                     id: question_id,
@@ -294,7 +293,6 @@ pub(super) async fn call(
         {
             owner.question_waiting = None;
             owner.paused = false;
-            owner.active_since = Instant::now();
         }
     }
     let mut record = runtime

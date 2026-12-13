@@ -126,11 +126,6 @@ pub(super) fn member_tool_capability(
 /// Definitions originate at the real ToolHost, then pass through an exact
 /// allowlist in a stable order. Members may mutate and execute, but still cannot
 /// enumerate unrelated host tools (jobs, web, team management).
-#[cfg(test)]
-pub(super) fn member_tool_definitions(runtime: &RuntimeService) -> Result<Vec<Value>, RpcError> {
-    member_tool_definitions_for(runtime, tool_description::Version::RequiredV1, false)
-}
-
 fn member_tool_definitions_for(
     runtime: &RuntimeService,
     version: tool_description::Version,
@@ -241,8 +236,6 @@ struct Engine {
     requests: u64,
     tools_used: u64,
     message_wake: bool,
-    #[cfg(test)]
-    expire_before_remaining: bool,
 }
 
 #[derive(Clone)]
@@ -282,20 +275,6 @@ impl Engine {
         }
     }
 
-    fn remaining(&self) -> Result<Duration, RpcError> {
-        let total = Duration::from_secs(self.settings.max_turn_seconds);
-        let remaining = total.saturating_sub(self.started.elapsed());
-        if remaining.is_zero() {
-            Err(member_error(
-                "member_time_budget",
-                "budget",
-                "member run time budget exhausted",
-            ))
-        } else {
-            Ok(remaining)
-        }
-    }
-
     fn control(&self) -> Result<(), RpcError> {
         if self.runtime.closing.load(Ordering::SeqCst)
             || self.runtime.is_poisoned()
@@ -310,7 +289,7 @@ impl Engine {
                 "member run was stopped",
             ));
         }
-        self.remaining().map(|_| ())
+        Ok(())
     }
 
     fn build_checked_request(&self) -> Result<Value, RpcError> {
@@ -664,43 +643,6 @@ impl Engine {
         Ok(())
     }
 
-    async fn reject_budget(&self, step_index: u32, slot: &CallSlot) -> Result<(), RpcError> {
-        let normalized = json!({
-            "status":"interrupted",
-            "effect":"none",
-            "result":{"code":"member_tool_budget","not_executed":true},
-            "artifacts":[],
-        });
-        let process_epoch = self.process_epoch.clone();
-        let session = self.session;
-        let run_id = self.run_id;
-        let member_id = self.member_id;
-        let call_id = slot.call_id;
-        let provider_tool_id = slot.provider_tool_id.clone();
-        let tool_name = slot.name.clone();
-        let arguments_raw = slot.raw_arguments.clone();
-        let call = self
-            .runtime
-            .db(move |store| {
-                store.record_member_tool_budget_rejection(
-                    session,
-                    run_id,
-                    member_id,
-                    step_index,
-                    call_id,
-                    &provider_tool_id,
-                    &tool_name,
-                    &arguments_raw,
-                    &normalized,
-                    false,
-                    process_epoch.as_deref(),
-                )
-            })
-            .await?;
-        self.activity(&call);
-        Ok(())
-    }
-
     async fn record_interrupted_evidence(
         &self,
         step_index: u32,
@@ -914,7 +856,7 @@ impl Engine {
             (self.session, self.run_id, self.member_id, slot.call_id);
         let token = self.token.clone();
         let runs = self.runs.clone();
-        let deadline = Instant::now() + self.remaining()?;
+        let deadline = Instant::now() + super::tool_loop::TOOL_PREPARE_TIMEOUT;
         let result = self
             .runtime
             .db(move |store| {
@@ -968,14 +910,6 @@ impl Engine {
             .iter()
             .filter_map(|definition| definition["function"]["name"].as_str().map(core_tool_name))
             .collect::<Vec<_>>();
-        if self.tools_used >= u64::from(self.settings.max_tool_calls) {
-            self.reject_budget(step_index, &slot).await?;
-            return Err(member_error(
-                "member_tool_budget",
-                "budget",
-                "member tool budget exhausted",
-            ));
-        }
         self.record_intent(step_index, &slot).await?;
         self.tools_used = self.tools_used.saturating_add(1);
 
@@ -1055,7 +989,7 @@ impl Engine {
         let call_id = slot.call_id;
         let name = slot.name.clone();
         let prepared = if matches!(name.as_str(), "command.execute" | "job.start") {
-            let deadline = Instant::now() + self.remaining()?;
+            let deadline = Instant::now() + super::tool_loop::TOOL_PREPARE_TIMEOUT;
             super::tool_loop::prepare_command_on_worker(&self.token, deadline, move |cancel| {
                 tools.prepare_with_mode(call_id, &name, arguments, mode, &cancel, deadline)
             })
@@ -1149,11 +1083,7 @@ impl Engine {
         }
 
         let start = self.start_fn(step_index, &slot, plan_hash);
-        let not_after = Instant::now()
-            .checked_add(self.remaining()?)
-            .ok_or_else(|| {
-                member_error("member_time_budget", "budget", "member deadline is invalid")
-            })?;
+        let not_after = Instant::now() + super::tool_loop::TOOL_EXECUTION_TIMEOUT;
         let outcome = if slot.name == "help" {
             match start() {
                 Ok(()) => ToolOutcome {
@@ -1294,9 +1224,7 @@ impl Engine {
                 .map(|row| row.tool_name.clone())
                 .unwrap_or_default();
             if status.is_none() {
-                if self.tools_used < u64::from(self.settings.max_tool_calls)
-                    && self.record_intent(step_index, slot).await.is_ok()
-                {
+                if self.record_intent(step_index, slot).await.is_ok() {
                     self.tools_used = self.tools_used.saturating_add(1);
                     status = Some("intent".into());
                     rows = self
@@ -1363,23 +1291,9 @@ impl Engine {
         let mut step_index = 0u32;
         loop {
             self.control()?;
-            if self.steps >= u64::from(self.settings.max_steps) {
-                return Err(member_error(
-                    "member_step_budget",
-                    "budget",
-                    "member step budget exhausted",
-                ));
-            }
-            if self.requests >= u64::from(self.settings.max_requests) {
-                return Err(member_error(
-                    "member_request_budget",
-                    "budget",
-                    "member request budget exhausted",
-                ));
-            }
             let (request, inbox) = self.request_with_deliveries().await?;
             step_index = step_index.checked_add(1).ok_or_else(|| {
-                member_error("member_step_budget", "budget", "member step overflow")
+                member_error("member_step_overflow", "internal", "member step overflow")
             })?;
             let request_id = Uuid::new_v4();
             self.runtime
@@ -1399,47 +1313,24 @@ impl Engine {
             self.steps = self.steps.saturating_add(1);
             self.requests = self.requests.saturating_add(1);
 
-            let pre_send = match self.control() {
-                Ok(()) if self.runtime.member_send_allowed(self.session) => {
-                    #[cfg(test)]
-                    if self.expire_before_remaining {
-                        self.started = Instant::now()
-                            .checked_sub(Duration::from_secs(
-                                self.settings.max_turn_seconds.saturating_add(1),
-                            ))
-                            .unwrap_or(self.started);
-                    }
-                    self.remaining()
-                }
-                Ok(()) => Err(problem("session stopped before member send")),
-                Err(error) => Err(error),
-            };
-            let remaining = match pre_send {
-                Ok(remaining) => remaining,
-                Err(error) => {
-                    self.settle_unsent_step(request_id, inbox).await?;
-                    return Err(error);
-                }
-            };
+            if self.control().is_err() || !self.runtime.member_send_allowed(self.session) {
+                self.settle_unsent_step(request_id, inbox).await?;
+                return Err(problem("session stopped before member send"));
+            }
             let admission = || {
                 if self.control().is_err() || !self.runtime.member_send_allowed(self.session) {
                     return Err(chat::ProviderError::admission_refused());
                 }
                 Ok(())
             };
-            let result = tokio::time::timeout(
-                remaining,
-                self.model.client.complete_with_admission(
-                    request,
-                    self.token.clone(),
-                    None,
-                    Some(&admission),
-                ),
-            )
-            .await;
-            let completion = match result {
-                Ok(Ok(completion)) => completion,
-                Ok(Err(error)) => {
+            let completion = match self
+                .model
+                .client
+                .complete_with_admission(request, self.token.clone(), None, Some(&admission))
+                .await
+            {
+                Ok(completion) => completion,
+                Err(error) => {
                     if error.code() == "model_admission_refused" {
                         self.settle_unsent_step(request_id, inbox).await?;
                     } else {
@@ -1448,18 +1339,6 @@ impl Engine {
                             .await?;
                     }
                     let error = provider_error(error);
-                    self.record_step(step_index, None, Some(&error)).await?;
-                    return Err(error);
-                }
-                Err(_) => {
-                    self.runtime
-                        .settle_budget(self.session, request_id, "failed", None)
-                        .await?;
-                    let error = member_error(
-                        "member_time_budget",
-                        "budget",
-                        "member provider request exceeded the run deadline",
-                    );
                     self.record_step(step_index, None, Some(&error)).await?;
                     return Err(error);
                 }
@@ -1594,7 +1473,6 @@ impl RuntimeService {
         message_wake: bool,
     ) -> Result<MemberToolRunSuccess, MemberToolRunFailure> {
         let started = Instant::now();
-        let settings = settings.unattended_limits();
         // Select once, before the first member step. Every subsequent request,
         // validation and help response uses the immutable engine definitions.
         let definitions = match async {
@@ -1646,8 +1524,6 @@ impl RuntimeService {
             requests: 0,
             tools_used: 0,
             message_wake,
-            #[cfg(test)]
-            expire_before_remaining: false,
         };
         let mut engine = engine;
         match engine.run().await {
@@ -1713,244 +1589,6 @@ mod tests {
             Err(error) => error,
         };
         assert_eq!(error.data.unwrap()["code"], "member_tool_call_identity");
-    }
-
-    #[tokio::test]
-    async fn member_tool_loop_settles_budget_when_deadline_expires_before_send() {
-        let temp = tempfile::tempdir().unwrap();
-        let workspace = temp.path().join("workspace");
-        std::fs::create_dir(&workspace).unwrap();
-        let mut store = Storage::open(&temp.path().join("data"), &workspace).unwrap();
-        let session = store
-            .create_session(Uuid::new_v4(), "member timeout settlement")
-            .unwrap()
-            .id;
-        store.ensure_team(session).unwrap();
-        let selection = ModelSelection {
-            provider_id: "legacy".into(),
-            model_id: "default".into(),
-        };
-        let member = store
-            .create_member(session, "worker", Some(&selection), "")
-            .unwrap()
-            .id;
-        let run_id = Uuid::new_v4();
-        let settings = RuntimeSettings {
-            max_turn_seconds: 30,
-            ..RuntimeSettings::default()
-        }
-        .unattended_limits();
-        let limits = serde_json::to_value(&settings).unwrap();
-        store
-            .start_member_tool_run_with_id(
-                session,
-                run_id,
-                member,
-                Some(&selection),
-                "run task",
-                None,
-                None,
-                &limits,
-            )
-            .unwrap();
-        // The two UTF-8 bodies fit in 32 KiB, but the two rendered envelopes do not.
-        let text = "收".repeat(5400);
-        let first = store
-            .send_message(session, None, Some(member), &text)
-            .unwrap()
-            .id;
-        let second = store
-            .send_message(session, None, Some(member), &text)
-            .unwrap()
-            .id;
-        let config = ProviderConfig {
-            profile: chat::Profile::OpenAi,
-            base_url: "http://127.0.0.1:9".into(),
-            model: "test-model".into(),
-            max_output_tokens: 64,
-            api_key_env: "PA_MEMBER_TOOLS_TEST_UNUSED_KEY".into(),
-            ..ProviderConfig::default()
-        };
-        let client = Arc::new(ChatClient::new(config.clone(), "fake-unit-test".into()).unwrap());
-        let registry = Arc::new(ProviderRegistry::from_legacy(Some(config), Some(client)));
-        let (events, _) = broadcast::channel(32);
-        let runtime = RuntimeService::new_configured(
-            Arc::new(Mutex::new(store)),
-            Arc::new(ToolHost::new(&workspace, crate::tools::ToolSettings::default()).unwrap()),
-            registry,
-            PromptSettings::default(),
-            settings.clone(),
-            events,
-        );
-        runtime.recover().await.unwrap();
-        let model = runtime.member_tool_model(&selection).unwrap();
-        let definitions = member_tool_definitions(&runtime).unwrap();
-        let instructions =
-            super::super::instructions::load(&runtime, std::collections::BTreeSet::new())
-                .await
-                .unwrap();
-        let runs = ActiveRunRegistry::new();
-        let token = CancellationToken::new();
-        assert!(runs.register(run_id, session, member, None, token.clone()));
-
-        let mut engine = Engine {
-            runtime: runtime.clone(),
-            runs,
-            session,
-            run_id,
-            member_id: member,
-            model,
-            messages: vec![
-                json!({"role":"system","content":"member"}),
-                json!({"role":"user","content":"run task"}),
-            ],
-            definitions,
-            instructions,
-            settings,
-            token,
-            process_epoch: None,
-            started: Instant::now(),
-            steps: 0,
-            requests: 0,
-            tools_used: 0,
-            message_wake: false,
-            expire_before_remaining: true,
-        };
-        let err = match engine.run().await {
-            Ok(_) => panic!("deadline expiry right before send must fail"),
-            Err(error) => error,
-        };
-        assert_eq!(err.data.unwrap()["code"], "member_time_budget");
-
-        assert_eq!(engine.messages.len(), 3);
-        assert!(
-            engine.messages[2]["content"]
-                .as_str()
-                .unwrap()
-                .contains(&first.to_string())
-        );
-        let progress = engine.progress();
-        runtime
-            .db(move |store| {
-                assert_eq!(store.message_receipt(first)?, (None, None));
-                assert_eq!(
-                    store.member_wait_result(
-                        session,
-                        crate::team::MemberWaitTarget::Message(first)
-                    )?["run_id"],
-                    json!(run_id)
-                );
-                assert_eq!(store.message_receipt(second)?, (None, None));
-                store.fail_member_run_progress(
-                    session,
-                    run_id,
-                    member,
-                    "budget",
-                    "member_time_budget",
-                    None,
-                    &progress,
-                )?;
-                // Only the new, unbound message starts a wake. The refused one can
-                // be picked up with that fresh work, even if its old run is gone.
-                assert_eq!(
-                    store
-                        .pending_member_delivery(session, &Default::default())?
-                        .unwrap()
-                        .1,
-                    second
-                );
-                let next_run = Uuid::new_v4();
-                store.start_member_message_run(
-                    session,
-                    next_run,
-                    member,
-                    &selection,
-                    &limits,
-                    second,
-                    crate::team::MAX_TEAM_MEMBERS,
-                )?;
-                let pending = store.member_step_deliveries(session, member, next_run)?;
-                assert_eq!(
-                    pending.iter().map(|row| row.id).collect::<Vec<_>>(),
-                    [second, first]
-                );
-                // Failing before prepare leaves the bound wake unmarked and eligible
-                // to join the next intentional run. It cannot trigger a wake alone.
-                store.fail_member_run_progress(
-                    session,
-                    next_run,
-                    member,
-                    "budget",
-                    "member_context_budget",
-                    None,
-                    &MemberRunProgress::default(),
-                )?;
-                assert!(
-                    store
-                        .pending_member_delivery(session, &Default::default())?
-                        .is_none()
-                );
-                let fresh = Uuid::new_v4();
-                store.start_member_tool_run_with_id(
-                    session,
-                    fresh,
-                    member,
-                    Some(&selection),
-                    "fresh task",
-                    None,
-                    None,
-                    &limits,
-                )?;
-                let pending = store.member_step_deliveries(session, member, fresh)?;
-                assert_eq!(pending.len(), 2);
-                let ids = pending.iter().map(|row| row.id).collect::<Vec<_>>();
-                let stamp = now();
-                store.prepare_member_step_with_deliveries(
-                    session,
-                    fresh,
-                    member,
-                    1,
-                    &json!({"messages":[]}),
-                    &selection,
-                    &json!([]),
-                    None,
-                    &ids,
-                    &stamp,
-                )?;
-                store.release_unsent_member_deliveries(run_id, &[first], &stamp)?;
-                assert_eq!(
-                    store.message_receipt(first)?,
-                    (Some(fresh), Some(stamp.clone()))
-                );
-                store.stop_member(session, member)?;
-                store.release_unsent_member_deliveries(fresh, &ids, &stamp)?;
-                assert!(
-                    store
-                        .pending_member_delivery(session, &Default::default())?
-                        .is_none()
-                );
-                Ok(())
-            })
-            .await
-            .unwrap();
-
-        let history = runtime.history(session).await.unwrap();
-        let admitted: Vec<_> = history
-            .iter()
-            .filter(|e| e.kind == "budget.admitted" && e.payload["purpose"] == "member")
-            .collect();
-        let settled: Vec<_> = history
-            .iter()
-            .filter(|e| e.kind == "budget.settled" && e.payload["status"] == "not_sent")
-            .collect();
-        assert_eq!(admitted.len(), 1);
-        assert_eq!(settled.len(), 1);
-        assert_eq!(
-            admitted[0].payload["request_id"],
-            settled[0].payload["request_id"]
-        );
-        let ledger = crate::budget::Ledger::from_events(&history).unwrap();
-        assert_eq!(ledger.charged_tokens(), 0);
     }
 
     #[test]

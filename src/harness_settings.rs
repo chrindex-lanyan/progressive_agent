@@ -142,18 +142,6 @@ impl EditableSettings {
                 "invalid cumulative budget or model prices",
             )
         })?;
-        ranged!(runtime.max_steps <= 10_000, "runtime", "max_steps");
-        ranged!(
-            runtime.max_tool_calls <= 100_000,
-            "runtime",
-            "max_tool_calls"
-        );
-        ranged!(runtime.max_requests <= 100_000, "runtime", "max_requests");
-        ranged!(
-            (1..=604_800).contains(&runtime.max_turn_seconds),
-            "runtime",
-            "max_turn_seconds"
-        );
         ranged!(
             runtime
                 .context_budget_tokens
@@ -302,13 +290,9 @@ pub fn schema() -> Value {
         "version": 1,
         "sections": ["runtime", "prompts", "tools"],
         "fields": {
-            "runtime.max_steps": integer(0, 10_000, "steps", "Maximum admitted steps in one turn; 0 means no count cap for interactive runs."),
-            "runtime.max_tool_calls": integer(0, 100_000, "calls", "Maximum tool calls in one turn; 0 means no count cap for interactive runs."),
-            "runtime.max_requests": integer(0, 100_000, "requests", "Maximum provider requests in one turn; 0 means no count cap for interactive runs."),
             "runtime.cumulative.max_requests": {"type":"integer","nullable":true,"min":1,"max":1_000_000_000,"unit":"requests","description":"Session lifetime admissions including retries, summaries, approvals and members; null disables the cap."},
             "runtime.cumulative.max_tokens": {"type":"integer","nullable":true,"min":1,"max":1_000_000_000_000u64,"unit":"tokens","description":"Session lifetime token accounting with request byte plus output reservations; null disables the cap."},
             "runtime.cumulative.prices": {"type":"array","max_items":64,"description":"User supplied per-million input/output/cache prices with model selection, version and currency; frozen at admission, never a billing guarantee."},
-            "runtime.max_turn_seconds": integer(1, 604_800, "seconds", "Wall-clock budget for one turn."),
             "runtime.context_budget_tokens": {"type":"integer","nullable":true,"min":1,"max":16_777_216,"unit":"tokens","description":"Optional operator input cap; null follows the selected model window and never enlarges it."},
             "runtime.empty_reply_limit": integer(1, 100, "replies", "Consecutive empty model replies tolerated before failing the turn."),
             "runtime.model_retry_limit": integer(0, 10, "retries", "Retries after a retryable model failure: transport, rate_limit, server, or HTTP 429/5xx. In-stream SSE error events use the same classification, so rate_limit/overloaded retry inside a healthy HTTP 200 stream. Incomplete, cancelled, protocol, configuration and policy failures are never retried."),

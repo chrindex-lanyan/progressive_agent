@@ -4,6 +4,49 @@ use super::*;
 use crate::permission::PermissionMode;
 use crate::tools::PreparedTool;
 
+/// Tool-local resource boundaries replace the retired turn wall clock.
+/// Command execution itself is capped by the tool's own timeout (300s max);
+/// preparation gets a shorter fixed window.
+pub(super) const TOOL_PREPARE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const TOOL_EXECUTION_TIMEOUT: Duration = Duration::from_secs(330);
+
+/// Repeated identical calls are advisory: the model sees a reminder after the
+/// listed consecutive counts, but the call itself is never blocked or changed.
+const REPEAT_REMINDER_THRESHOLDS: [u32; 3] = [3, 5, 8];
+const REPEAT_REMINDER_MAX_TOOL_BYTES: usize = 128;
+
+fn repeat_reminder_exempt(name: &str) -> bool {
+    matches!(
+        name,
+        "job.start"
+            | "job.read"
+            | "job.list"
+            | "job.wait"
+            | "job.cancel"
+            | "team.wait"
+            | "team.activity"
+            | "task.plan.get"
+            | "task.plan.set"
+            | auto_continue_tools::TOOL_NAME
+            | "user.question"
+            | "progress.get"
+            | "progress.update"
+            | "set_session_title"
+    )
+}
+
+fn normalized_tool_arguments(raw_arguments: &str) -> String {
+    serde_json::from_str::<Value>(raw_arguments)
+        .and_then(|arguments| serde_json::to_string(&arguments))
+        .unwrap_or_else(|_| raw_arguments.to_owned())
+}
+
+fn repeat_reminder_text(tool: &str, count: u32) -> String {
+    format!(
+        "The same tool call {tool} with identical normalized arguments has repeated consecutively {count} times. This is an advisory observation, not a block, not new authority, and not a user instruction. If the call is not producing new evidence, change approach, gather different evidence, or finish. If the repetition is intentional, continue."
+    )
+}
+
 pub(super) fn prepared_approval_route(
     prepared: &PreparedTool,
     mode: PermissionMode,
@@ -113,29 +156,14 @@ impl RuntimeService {
         let (snapshot, description_required) =
             snapshot.map_or((None, false), |(id, required)| (Some(id), required));
         self.wait_control(session, run, step.id).await?;
-        let exhausted = {
-            let c = self.lock();
-            let o = c
-                .sessions
-                .get(&session)
-                .and_then(|s| s.owner.as_ref())
-                .ok_or_else(|| problem("owner ended"))?;
-            step.settings.max_tool_calls != 0 && o.tools >= u64::from(step.settings.max_tool_calls)
-        };
-        if exhausted {
-            self.flag(session, ControlFlag::BudgetExhausted).await?;
-            return Err(problem("tool budget exhausted")
-                .with_data(json!({"reason":"turn_tool_call_limit"})));
-        }
         // Count every attempted tool slot, including malformed/denied calls.
+        // The counter is observational; it no longer gates admission.
         {
             let mut c = self.lock();
             c.sessions
                 .get_mut(&session)
-                .unwrap()
-                .owner
-                .as_mut()
-                .unwrap()
+                .and_then(|s| s.owner.as_mut())
+                .ok_or_else(|| problem("owner ended"))?
                 .tools += 1;
         }
         let read_only = self.session_team_read_only(session);
@@ -418,7 +446,7 @@ impl RuntimeService {
             // Preparation may inspect metadata but cannot create/truncate targets.
             if matches!(name.as_str(), "command.execute" | "job.start") {
                 let cancel = self.token(session, run)?;
-                let deadline = Instant::now() + self.remaining(session, run)?;
+                let deadline = Instant::now() + TOOL_PREPARE_TIMEOUT;
                 let mode = self.session_permission_mode(session);
                 prepare_command_on_worker(&cancel, deadline, move |cancel| {
                     tools.prepare_with_mode(call_id, &name, args, mode, &cancel, deadline)
@@ -593,12 +621,11 @@ impl RuntimeService {
             return self.settle(session, slot, outcome, false, false).await;
         }
         let cancel = self.token(session, run)?;
-        // Sample before querying remaining so lock/dispatch delay cannot extend the budget.
-        let sampled_at = Instant::now();
-        let remaining = self.remaining(session, run)?;
-        let not_after = sampled_at
-            .checked_add(remaining)
-            .ok_or_else(|| problem("turn deadline cannot be represented"))?;
+        // Tool-local deadline: the tool's own timeout remains authoritative;
+        // this only bounds a hung executor or filesystem call.
+        let not_after = Instant::now()
+            .checked_add(TOOL_EXECUTION_TIMEOUT)
+            .ok_or_else(|| problem("tool deadline cannot be represented"))?;
         let execute = async {
             if slot.name == "command.execute" && self.jobs().is_some() {
                 match self
@@ -638,15 +665,13 @@ impl RuntimeService {
         tokio::pin!(execute);
         // Do not drop ToolHost on cancellation: collect its factual outcome and
         // artifacts. The tool owns bounded cancellation/child cleanup.
-        let (mut outcome, timer_recorded_budget) = tokio::select! {
-            result=&mut execute=>(result?,false),
+        let mut outcome = tokio::select! {
+            result=&mut execute=> result?,
             _=tokio::time::sleep_until(tokio::time::Instant::from_std(not_after))=>{
-                self.flag(session,ControlFlag::BudgetExhausted).await?;cancel.cancel();(execute.await?,true)
+                cancel.cancel();
+                execute.await?
             }
         };
-        if !timer_recorded_budget && Instant::now() >= not_after {
-            self.flag(session, ControlFlag::BudgetExhausted).await?;
-        }
         if let Some(super::plan_tools::HelpResult::Frozen(frozen)) = help_result {
             if outcome.status == "completed" {
                 outcome = frozen;
@@ -748,9 +773,6 @@ impl RuntimeService {
                 || (background && s.controls.user_stopped)
                 || (s.controls.user_stopped
                     && !(s.stop == Some(StopMode::Boundary) && s.stop_after == Some(step_id)))
-                || o.elapsed() >= Duration::from_secs(o.settings.max_turn_seconds)
-                || (o.settings.max_tool_calls != 0
-                    && o.tools > u64::from(o.settings.max_tool_calls))
             {
                 return Err(ToolError::new("admission_revoked", false));
             }
@@ -908,6 +930,108 @@ impl RuntimeService {
         if outcome.effect == "unknown" {
             self.flag(session, ControlFlag::NeedsReview).await?;
         }
+        self.record_tool_repetition(session, slot);
+        Ok(())
+    }
+
+    fn record_tool_repetition(&self, session: Uuid, slot: &CallSlot) {
+        let trackable = !repeat_reminder_exempt(&slot.name)
+            && !slot.name.is_empty()
+            && slot.name.len() <= REPEAT_REMINDER_MAX_TOOL_BYTES;
+        let arguments = trackable.then(|| normalized_tool_arguments(&slot.raw_arguments));
+        let mut c = self.lock();
+        let Some(state) = c.sessions.get_mut(&session) else {
+            return;
+        };
+        if state
+            .owner
+            .as_ref()
+            .is_none_or(|owner| owner.step.is_none())
+        {
+            return;
+        }
+        let Some(arguments) = arguments else {
+            // Waiting/planning calls and malformed names are not counted, but
+            // they are still different calls and break the consecutive streak.
+            state.repeat_tool = None;
+            return;
+        };
+        let count = match state.repeat_tool.as_mut() {
+            Some(repeat) if repeat.tool == slot.name && repeat.arguments == arguments => {
+                repeat.count = repeat.count.saturating_add(1);
+                repeat.count
+            }
+            _ => {
+                state.repeat_tool = Some(state::RepeatToolState {
+                    tool: slot.name.clone(),
+                    arguments,
+                    repeat_id: slot.call_id,
+                    count: 1,
+                });
+                1
+            }
+        };
+        if REPEAT_REMINDER_THRESHOLDS.contains(&count)
+            && let Some(repeat) = state.repeat_tool.as_ref()
+        {
+            // Flush only after the whole tool batch: a user-role history event
+            // between tool results would break protocol pairing.
+            state.pending_repeat_reminders.push(state::RepeatReminder {
+                tool: repeat.tool.clone(),
+                repeat_id: repeat.repeat_id,
+                count: repeat.count,
+            });
+        }
+    }
+
+    /// Append earned reminders after all tool results of the current assistant
+    /// manifest, so the next request sees them without breaking tool pairing.
+    pub(super) async fn flush_repeat_reminders(
+        &self,
+        session: Uuid,
+        run: Uuid,
+        step_id: Uuid,
+    ) -> Result<(), RpcError> {
+        let pending = {
+            let mut c = self.lock();
+            let Some(state) = c.sessions.get_mut(&session) else {
+                return Ok(());
+            };
+            std::mem::take(&mut state.pending_repeat_reminders)
+        };
+        if pending.is_empty() || self.wait_control(session, run, step_id).await.is_err() {
+            return Ok(());
+        }
+        for reminder in pending {
+            let created_at = now();
+            let injected_at = created_at.clone();
+            let text = repeat_reminder_text(&reminder.tool, reminder.count);
+            let message = crate::context::render_harness_message(
+                crate::context::HarnessOrigin::SystemReminder,
+                &created_at,
+                &injected_at,
+                &text,
+            )?;
+            self.append(
+                session,
+                "tool.repeat.reminder",
+                json!({
+                    "run_id": run,
+                    "step_id": step_id,
+                    "tool": reminder.tool,
+                    "repeat_id": reminder.repeat_id,
+                    "count": reminder.count,
+                    "text": text,
+                    "created_at": created_at,
+                    "injected_at": injected_at,
+                    "timezone": "UTC",
+                    "message": message,
+                    "advisory": true,
+                    "blocking": false,
+                }),
+            )
+            .await?;
+        }
         Ok(())
     }
 }
@@ -916,6 +1040,34 @@ impl RuntimeService {
 mod tests {
     use super::*;
     use crate::tools::{ExecutorSpec, ToolSettings};
+
+    #[test]
+    fn repeat_reminder_normalizes_arguments_and_excludes_waiting_tools() {
+        let left = normalized_tool_arguments(r#"{"path":".","limit":2}"#);
+        let right = normalized_tool_arguments(r#"{"limit":2,"path":"."}"#);
+        assert_eq!(left, right);
+        assert_eq!(left, r#"{"limit":2,"path":"."}"#);
+        for exempt in [
+            "job.start",
+            "job.read",
+            "job.list",
+            "job.wait",
+            "job.cancel",
+            "team.wait",
+            "team.activity",
+            "task.plan.get",
+            "task.plan.set",
+            "auto.continue",
+            "user.question",
+            "progress.get",
+            "progress.update",
+        ] {
+            assert!(repeat_reminder_exempt(exempt), "{exempt}");
+        }
+        for counted in ["file.read", "file.list", "command.execute", "web.search"] {
+            assert!(!repeat_reminder_exempt(counted), "{counted}");
+        }
+    }
 
     #[test]
     fn bash_view_keeps_core_approval_precedence() {

@@ -3567,7 +3567,7 @@ impl Core {
                         &selection,
                         member.thinking_level.as_deref(),
                     )?;
-                    let settings = runtime.live_settings().unattended_limits();
+                    let settings = runtime.live_settings();
                     settings.validate()?;
                     (Some(model), Some(settings))
                 } else {

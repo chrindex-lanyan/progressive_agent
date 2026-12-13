@@ -808,7 +808,6 @@ impl RuntimeService {
             if o.run != run || o.cancel.is_cancelled() {
                 return Err(problem("approval owner ended"));
             }
-            o.active_elapsed += o.active_since.elapsed();
             o.paused = true;
             o.waiting = Some(Waiting {
                 id,
@@ -854,7 +853,6 @@ impl RuntimeService {
             if let Some(o) = c.sessions.get_mut(&session).and_then(|s| s.owner.as_mut()) {
                 o.waiting = None;
                 o.paused = false;
-                o.active_since = Instant::now();
             }
         }
         // Timeout/cancel is a durable denial; a racing decision may already have

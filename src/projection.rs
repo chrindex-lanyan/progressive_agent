@@ -124,6 +124,51 @@ pub(crate) fn message_and_original_from_reader(
             return Err(problem("frozen reminder rendering mismatch"));
         }
     }
+    if event.kind == "tool.repeat.reminder" {
+        let p = &event.payload;
+        if p["timezone"] != "UTC" || p["advisory"] != true || p["blocking"] != false {
+            return Err(problem("invalid tool repeat reminder flags"));
+        }
+        if p["tool"]
+            .as_str()
+            .is_none_or(|tool| tool.is_empty() || tool.len() > 128)
+        {
+            return Err(problem("invalid tool repeat reminder tool"));
+        }
+        if p["repeat_id"]
+            .as_str()
+            .is_none_or(|value| Uuid::parse_str(value).is_err())
+        {
+            return Err(problem("invalid tool repeat reminder id"));
+        }
+        if !p["count"]
+            .as_u64()
+            .is_some_and(|count| matches!(count, 3 | 5 | 8))
+        {
+            return Err(problem("invalid tool repeat reminder count"));
+        }
+        let text = p["text"]
+            .as_str()
+            .ok_or_else(|| problem("missing tool repeat reminder text"))?;
+        if text.is_empty() || text.len() > 4096 {
+            return Err(problem("invalid tool repeat reminder text"));
+        }
+        let created = p["created_at"]
+            .as_str()
+            .ok_or_else(|| problem("missing tool repeat reminder creation time"))?;
+        let injected = p["injected_at"]
+            .as_str()
+            .ok_or_else(|| problem("missing tool repeat reminder injection time"))?;
+        let rebuilt = crate::context::render_harness_message(
+            crate::context::HarnessOrigin::SystemReminder,
+            created,
+            injected,
+            text,
+        )?;
+        if rebuilt != message {
+            return Err(problem("frozen tool repeat reminder rendering mismatch"));
+        }
+    }
     if event.kind == crate::context::CLOCK_NOTICE_EVENT {
         let at = event.payload["injected_at"]
             .as_str()
@@ -445,6 +490,7 @@ pub(crate) fn is_history(event: &JournalEvent) -> bool {
             | crate::context::CLOCK_NOTICE_EVENT
             | "kb.wrapup.reminder"
             | "goal.round"
+            | "tool.repeat.reminder"
             | "tool.result"
     ) || (event.kind == "model.response" && event.payload["purpose"] != "auto_approval")
 }

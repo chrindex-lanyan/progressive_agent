@@ -51,24 +51,22 @@ impl RuntimeService {
             {
                 return false;
             }
+            s.repeat_tool = None;
+            s.pending_repeat_reminders.clear();
             s.owner = Some(Owner {
                 _workspace: workspace_lease,
                 run,
                 generation: self.generation,
                 step: None,
                 frozen_model: None,
-                settings: self.live_settings(),
                 cancel: CancellationToken::new(),
                 steps: 0,
                 requests: 0,
                 tools: 0,
-                active_since: Instant::now(),
-                active_elapsed: Duration::ZERO,
                 paused: false,
                 permits: HashMap::new(),
                 waiting: None,
                 question_waiting: None,
-                automatic_wake: auto_continue,
                 attempted_inputs: HashSet::new(),
                 successful_work_tools: 0,
                 auto_continue_started_in_run: false,
@@ -119,9 +117,6 @@ impl RuntimeService {
         {
             return Err(problem("step admission revoked"));
         }
-        if o.elapsed() >= Duration::from_secs(o.settings.max_turn_seconds) {
-            return Err(problem("active_time_budget"));
-        }
         Ok(())
     }
 
@@ -160,17 +155,6 @@ impl RuntimeService {
             .filter(|o| o.run == run)
             .map(|o| o.cancel.clone())
             .ok_or_else(|| problem("owner ended"))
-    }
-
-    pub(super) fn remaining(&self, session: Uuid, run: Uuid) -> Result<Duration, RpcError> {
-        let c = self.lock();
-        let o = c
-            .sessions
-            .get(&session)
-            .and_then(|s| s.owner.as_ref())
-            .filter(|o| o.run == run)
-            .ok_or_else(|| problem("owner ended"))?;
-        Ok(Duration::from_secs(o.settings.max_turn_seconds).saturating_sub(o.elapsed()))
     }
 
     pub(super) async fn save_run(
@@ -455,6 +439,48 @@ impl RuntimeService {
         }
     }
 
+    /// Return an auto-continue round that was injected but preempted before the
+    /// model request. The marker keeps the unused prompt out of later model
+    /// history; the round budget is returned under the same state lock.
+    pub(super) async fn preempt_auto_continue_round(
+        &self,
+        session: Uuid,
+        run: Uuid,
+        step: Uuid,
+        round: u32,
+    ) {
+        // Reuse goal.changed as a replay-safe marker: the projection already
+        // filters goal.round by preempted_step_id, including older journals.
+        // Best-effort: never fail the user's turn on a history hint.
+        let _ = self
+            .append(
+                session,
+                "goal.changed",
+                json!({
+                    "run_id": run,
+                    "step_id": step,
+                    "preempted_step_id": step,
+                    "auto_continue": true,
+                    "round": round,
+                }),
+            )
+            .await;
+        let changed = {
+            let mut c = self.lock();
+            if let Some(s) = c.sessions.get_mut(&session)
+                && s.auto_continue.rounds_used == round
+            {
+                s.auto_continue.rounds_used = round.saturating_sub(1);
+                true
+            } else {
+                false
+            }
+        };
+        if changed && let Ok(state) = self.state_window(session).await {
+            self.emit("session.state", state);
+        }
+    }
+
     pub(super) async fn begin_step(
         self: &Arc<Self>,
         session: Uuid,
@@ -465,7 +491,7 @@ impl RuntimeService {
         // both scopes together and applies to the next step, never mixing this
         // step's old runtime with new prompts.
         let configuration = self.live_configuration();
-        let (settings, limit_reason) = {
+        let settings = {
             let c = self.lock();
             let s = c
                 .sessions
@@ -483,24 +509,8 @@ impl RuntimeService {
             {
                 return Err(problem("cannot start another step"));
             }
-            let settings = if s.noninteractive || s.team_read_only || o.automatic_wake {
-                configuration.settings.clone().unattended_limits()
-            } else {
-                configuration.settings.clone()
-            };
-            let reason = if settings.max_steps != 0 && o.steps >= u64::from(settings.max_steps) {
-                Some("turn_step_limit")
-            } else if o.elapsed() >= Duration::from_secs(settings.max_turn_seconds) {
-                Some("active_time_budget")
-            } else {
-                None
-            };
-            (settings, reason)
+            configuration.settings.clone()
         };
-        if let Some(reason) = limit_reason {
-            self.flag(session, ControlFlag::BudgetExhausted).await?;
-            return Err(problem("step/time budget exhausted").with_data(json!({"reason":reason})));
-        }
         #[cfg(test)]
         {
             let gate = self
@@ -566,7 +576,6 @@ impl RuntimeService {
         s.previous_step = Some(instant);
         let o = s.owner.as_mut().unwrap();
         o.step = Some(step.id);
-        o.settings = step.settings.clone();
         o.steps += 1;
         Ok(step)
     }
@@ -662,25 +671,10 @@ impl RuntimeService {
                         // later batch in the session. Team notices never clear it.
                         s.team_read_only = false;
                         s.ever_direct = true;
+                        s.repeat_tool = None;
+                        s.pending_repeat_reminders.clear();
                     } else if has_team {
                         s.team_read_only = !s.ever_direct;
-                    }
-                    if let Some(owner) = s.owner.as_mut() {
-                        if !unattended {
-                            owner.automatic_wake = false;
-                        } else {
-                            // Any batch without direct input is an unattended
-                            // wake. The authority latch may keep the session
-                            // writable, but budget and step limits must stay
-                            // bounded without a human present.
-                            owner.automatic_wake = true;
-                        }
-                    }
-                    if unattended {
-                        step.settings = step.settings.unattended_limits();
-                        if let Some(owner) = s.owner.as_mut() {
-                            owner.settings = step.settings.clone();
-                        }
                     }
                 }
             }
@@ -871,9 +865,32 @@ impl RuntimeService {
             {
                 return Err(error);
             }
+            let mut admitted_auto_round = None;
             if auto_candidate {
                 auto_candidate = false;
                 if input_ids.is_empty() {
+                    if !step.model.capabilities.tools {
+                        // Without tools the model cannot call auto_continue stop.
+                        // Pause instead of spending rounds on requests that cannot
+                        // make progress; the user can resume after switching models.
+                        let paused = {
+                            let mut c = self.lock();
+                            if let Some(s) = c.sessions.get_mut(&session)
+                                && s.auto_continue.status == state::AutoContinueStatus::Active
+                            {
+                                s.auto_continue.status = state::AutoContinueStatus::Paused;
+                                s.auto_continue.reason =
+                                    Some("自动续跑需要支持工具调用的模型，已暂停".into());
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if paused && let Ok(state) = self.state_window(session).await {
+                            self.emit("session.state", state);
+                        }
+                        return Ok(TurnOutcome::NoWork);
+                    }
                     let round_pair = {
                         let c = self.lock();
                         c.sessions.get(&session).and_then(|s| {
@@ -918,6 +935,7 @@ impl RuntimeService {
                         }),
                     )
                     .await?;
+                    admitted_auto_round = Some(round);
                     {
                         let mut c = self.lock();
                         if let Some(s) = c.sessions.get_mut(&session)
@@ -958,14 +976,26 @@ impl RuntimeService {
                     }))
                 })
                 .await?;
-            let blocked = {
+            let (blocked, stop_or_close) = {
                 let c = self.lock();
-                c.sessions.get(&session).is_some_and(|s| {
-                    s.controls.user_stopped
-                        || s.control_pending
-                        || self.closing.load(Ordering::SeqCst)
-                })
+                let stopped = c
+                    .sessions
+                    .get(&session)
+                    .is_some_and(|s| s.controls.user_stopped);
+                let closing = self.closing.load(Ordering::SeqCst);
+                let pending = c.sessions.get(&session).is_some_and(|s| s.control_pending);
+                (stopped || pending || closing, stopped || closing)
             };
+            // A round is returned only when this turn will not send it: a
+            // direct/team input preempts it, or stop/close makes the request
+            // impossible. A transient control write may still clear, so it
+            // alone does not refund the round.
+            if let Some(round) = admitted_auto_round
+                && ((pending_input && !blocked) || stop_or_close)
+            {
+                self.preempt_auto_continue_round(session, run, step.id, round)
+                    .await;
+            }
             if pending_input && !blocked {
                 return Ok(TurnOutcome::NoWork);
             }
@@ -1087,18 +1117,10 @@ impl RuntimeService {
                             false,
                         )
                         .await?;
-                        if error
-                            .data
-                            .as_ref()
-                            .is_some_and(|data| data["reason"] == "turn_tool_call_limit")
-                        {
-                            // The runner reconciles the unvisited slots before closing.
-                            // Preserve the reason rather than losing it on the next step.
-                            return Err(error);
-                        }
                     }
                 }
             }
+            self.flush_repeat_reminders(session, run, step.id).await?;
             self.save_run(session, run, "active", None).await?;
             {
                 let mut c = self.lock();

@@ -161,7 +161,7 @@ fn invalid_save_never_replaces_the_previous_file() {
     owner.save(&file(3)).unwrap();
     let before = fs::read(owner.path()).unwrap();
     let mut invalid = file(4);
-    invalid.runtime.max_steps = 10_001;
+    invalid.runtime.empty_reply_limit = 0;
     assert_eq!(owner.save(&invalid).unwrap_err().kind(), "invalid");
     assert_eq!(fs::read(owner.path()).unwrap(), before);
     assert_eq!(owner.load().unwrap().unwrap().revision, 3);
@@ -171,8 +171,11 @@ fn invalid_save_never_replaces_the_previous_file() {
 fn runtime_and_prompt_validation_bounds() {
     let mut settings = editable();
     settings.runtime.max_steps = 10_001;
+    settings.runtime.max_turn_seconds = 0;
+    assert!(settings.validate().is_ok());
+    settings.runtime.empty_reply_limit = 0;
     assert!(settings.validate().is_err());
-    settings.runtime.max_steps = 32;
+    settings.runtime.empty_reply_limit = 3;
     settings.runtime.compaction.l1_preview_bytes = 512;
     settings.runtime.compaction.l1_min_result_bytes = 256;
     assert!(settings.validate().is_err());
@@ -361,7 +364,6 @@ fn legacy_fields_do_not_mask_malformed_or_unsupported_settings() {
     for (version, fields) in [
         (2, r#""auto_approve":true"#),
         (1, r#""auto_approve":true,"unknown":0"#),
-        (1, r#""auto_approve":true,"max_steps":10001"#),
         (1, r#""auto_approve":true,"max_steps":"1""#),
         (1, r#""auto_approve":null"#),
         (1, r#""approval_model":false"#),

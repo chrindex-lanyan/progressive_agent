@@ -93,9 +93,15 @@ fn default_max_team_members() -> u32 {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RuntimeSettings {
+    /// Retired legacy turn limits. Kept only so old TOML/JSON/member limits
+    /// still deserialize; runtime admission never reads them.
+    #[serde(default, skip_serializing)]
     pub max_steps: u32,
+    #[serde(default, skip_serializing)]
     pub max_tool_calls: u32,
+    #[serde(default, skip_serializing)]
     pub max_requests: u32,
+    #[serde(default, skip_serializing)]
     pub max_turn_seconds: u64,
     /// Optional operator cap on estimated input per request. None follows the
     /// selected model's input-only context window; output is budgeted separately.
@@ -142,7 +148,7 @@ impl Default for RuntimeSettings {
             max_steps: 0,
             max_tool_calls: 0,
             max_requests: 0,
-            max_turn_seconds: 3600,
+            max_turn_seconds: 0,
             context_budget_tokens: None,
             cumulative: crate::budget::BudgetSettings::default(),
             empty_reply_limit: 3,
@@ -165,22 +171,6 @@ impl Default for RuntimeSettings {
     }
 }
 impl RuntimeSettings {
-    /// Zero means no cumulative per-turn count cap for a human's main run.
-    /// Unattended member loops, automatic wakes and noninteractive sessions
-    /// still need finite limits, even when the interactive caps are disabled.
-    pub(crate) fn unattended_limits(mut self) -> Self {
-        if self.max_steps == 0 {
-            self.max_steps = 128;
-        }
-        if self.max_requests == 0 {
-            self.max_requests = 256;
-        }
-        if self.max_tool_calls == 0 {
-            self.max_tool_calls = 512;
-        }
-        self
-    }
-
     /// Effective input-only limit for the currently selected model window.
     pub fn effective_input_budget(&self, window: u32) -> usize {
         self.context_budget_tokens
@@ -188,13 +178,9 @@ impl RuntimeSettings {
     }
 
     pub fn validate(&self) -> Result<(), RpcError> {
-        if self.max_steps > 10_000
-            || self.max_tool_calls > 100_000
-            || self.max_requests > 100_000
-            || !(1..=604800).contains(&self.max_turn_seconds)
-            || self
-                .context_budget_tokens
-                .is_some_and(|budget| !(1..=16777216).contains(&budget))
+        if self
+            .context_budget_tokens
+            .is_some_and(|budget| !(1..=16777216).contains(&budget))
             || !(1..=100).contains(&self.empty_reply_limit)
             || self.model_retry_limit > 10
             || !(1..=crate::team::MAX_TEAM_MEMBERS as u32).contains(&self.max_team_members)

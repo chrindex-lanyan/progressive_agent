@@ -1060,11 +1060,7 @@ fn validate_member_limits(limits: &Value) -> std::result::Result<String, RpcErro
         .as_object()
         .ok_or_else(|| RpcError::invalid_params("member tool-loop limits must be an object"))?;
     let numeric = [
-        ("max_steps", 1u64, 10_000u64),
-        ("max_tool_calls", 1, 100_000),
-        ("max_requests", 1, 100_000),
-        ("max_turn_seconds", 1, 604_800),
-        ("empty_reply_limit", 1, 100),
+        ("empty_reply_limit", 1u64, 100u64),
         ("model_retry_limit", 0, 10),
         ("approval_timeout_seconds", 1, 2_592_000),
     ];
@@ -3431,7 +3427,7 @@ impl Storage {
                 selection_json,
                 steps,
                 requests,
-                limits_json,
+                _limits_json,
                 role,
                 member_status,
             ) = live;
@@ -3451,7 +3447,6 @@ impl Storage {
                 ));
             }
             ensure_member_run_dispatch(&tx, &run, process_epoch)?;
-            let limits = parse_member_limits(limits_json)?;
             let expected = steps
                 .checked_add(1)
                 .ok_or_else(|| member_budget_error("steps"))?;
@@ -3483,14 +3478,6 @@ impl Storage {
                         .map_err(storage_error);
                 }
                 return Err(RpcError::new(CONFLICT, "member step order mismatch"));
-            }
-            let max_steps = member_limits_u64(&limits, "max_steps")?;
-            let max_requests = member_limits_u64(&limits, "max_requests")?;
-            if expected > max_steps {
-                return Err(member_budget_error("steps"));
-            }
-            if requests + 1 > max_requests {
-                return Err(member_budget_error("requests"));
             }
             let step_id = Uuid::new_v4();
             let now = now_timestamp();
@@ -3792,7 +3779,7 @@ impl Storage {
         self.require_active(session)?;
         let result = (|| {
             let tx = self.transaction_immediate().map_err(storage_error)?;
-            let limits = ensure_member_tool_run_live(&tx, &run, process_epoch)?;
+            let _limits = ensure_member_tool_run_live(&tx, &run, process_epoch)?;
             let step_exists: i64 = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM team_member_steps
@@ -3848,10 +3835,6 @@ impl Storage {
                     |row| row.get(0),
                 )
                 .map_err(storage_error)?;
-            let max_tools = member_limits_u64(&limits, "max_tool_calls")?;
-            if used >= max_tools {
-                return Err(member_budget_error("tool_calls"));
-            }
             let now = now_timestamp();
             tx.execute(
                 "INSERT INTO team_member_tool_calls(id,team_id,member_id,run_id,step_index,
@@ -3900,9 +3883,10 @@ impl Storage {
         self.business_result(result)
     }
 
-    /// Persist a tool call that the provider returned after the run already
-    /// spent its complete tool-call budget. The row is durable evidence only:
-    /// counted=0, status=interrupted, effect=none and no run counter change.
+    /// Persist an explicit not-executed tool rejection as durable evidence.
+    /// The caller owns the policy decision; this storage helper only records
+    /// the fact with counted=0, status=interrupted, effect=none and no run
+    /// counter change.
     #[allow(clippy::too_many_arguments)]
     pub fn record_member_tool_budget_rejection(
         &mut self,
@@ -3939,7 +3923,7 @@ impl Storage {
         self.require_active(session)?;
         let result = (|| {
             let tx = self.transaction_immediate().map_err(storage_error)?;
-            let limits = ensure_member_tool_run_live(&tx, &run, process_epoch)?;
+            let _limits = ensure_member_tool_run_live(&tx, &run, process_epoch)?;
             let step_exists: i64 = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM team_member_steps
@@ -3986,21 +3970,6 @@ impl Storage {
                         member_tool_call_row,
                     )
                     .map_err(storage_error);
-            }
-            let used: u64 = tx
-                .query_row(
-                    "SELECT tools_used FROM team_member_runs
-                     WHERE id=?1 AND member_id=?2 AND status='running'",
-                    params![run_id.to_string(), member_id.to_string()],
-                    |row| row.get(0),
-                )
-                .map_err(storage_error)?;
-            let max_tools = member_limits_u64(&limits, "max_tool_calls")?;
-            if used < max_tools {
-                return Err(RpcError::new(
-                    CONFLICT,
-                    "member tool budget is not exhausted",
-                ));
             }
             let now = now_timestamp();
             tx.execute(
@@ -5684,7 +5653,7 @@ impl Storage {
 
     fn validate_member_progress(
         run: &MemberRun,
-        limits: &Value,
+        _limits: &Value,
         progress: &MemberRunProgress,
     ) -> std::result::Result<(), RpcError> {
         if progress.steps_used < run.steps_used
@@ -5695,12 +5664,6 @@ impl Storage {
                 RpcError::new(CONFLICT, "member progress counters cannot move backwards")
                     .with_data(json!({"code":"member_progress_regressed"})),
             );
-        }
-        if progress.steps_used > member_limits_u64(limits, "max_steps")?
-            || progress.requests_used > member_limits_u64(limits, "max_requests")?
-            || progress.tools_used > member_limits_u64(limits, "max_tool_calls")?
-        {
-            return Err(member_budget_error("finalize"));
         }
         Ok(())
     }

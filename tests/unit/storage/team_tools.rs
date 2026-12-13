@@ -8,10 +8,6 @@ use tempfile::TempDir;
 
 fn tool_limits() -> Value {
     json!({
-        "max_steps": 8,
-        "max_tool_calls": 8,
-        "max_requests": 8,
-        "max_turn_seconds": 1800,
         "context_budget_tokens": 32768,
         "empty_reply_limit": 3,
         "model_retry_limit": 2,
@@ -543,12 +539,6 @@ fn run_progress(tools_used: u64) -> MemberRunProgress {
         tools_used,
         active_ms: 1,
     }
-}
-
-fn tool_limits_with_max_tool_calls(max_tool_calls: u32) -> Value {
-    let mut limits = tool_limits();
-    limits["max_tool_calls"] = json!(max_tool_calls);
-    limits
 }
 
 #[test]
@@ -1161,7 +1151,7 @@ fn recovery_settles_open_tools_idempotently() {
 }
 
 #[test]
-fn tool_step_and_progress_fail_closed_without_limits() {
+fn tool_progress_fails_closed_without_limits() {
     let (_root, mut storage, session, member) = fixture();
     let run = start_tool(&mut storage, session, member.id);
     storage
@@ -1171,7 +1161,9 @@ fn tool_step_and_progress_fail_closed_without_limits() {
             [run.id.to_string()],
         )
         .unwrap();
-    let error = storage
+    // Step admission no longer reads count limits; a legacy run without stored
+    // limits can still prepare, while progress finalization stays fail-closed.
+    storage
         .prepare_member_step(
             session,
             run.id,
@@ -1182,11 +1174,7 @@ fn tool_step_and_progress_fail_closed_without_limits() {
             &json!([]),
             None,
         )
-        .unwrap_err();
-    assert_eq!(
-        error.data.as_ref().unwrap()["code"],
-        "member_tools_limits_unavailable"
-    );
+        .unwrap();
     assert!(
         storage
             .complete_member_run_progress(
@@ -1200,6 +1188,55 @@ fn tool_step_and_progress_fail_closed_without_limits() {
             )
             .is_err()
     );
+}
+
+#[test]
+fn member_step_tool_intent_and_progress_ignore_retired_count_limits() {
+    let (_root, mut storage, session, member) = fixture();
+    let mut limits = tool_limits();
+    limits["max_steps"] = json!(1);
+    limits["max_requests"] = json!(1);
+    limits["max_tool_calls"] = json!(1);
+    let run = start_tool_with_limits(&mut storage, session, member.id, &limits);
+    for step_index in [1, 2] {
+        let step = storage
+            .prepare_member_step(
+                session,
+                run.id,
+                member.id,
+                step_index,
+                &json!({"model":"mock"}),
+                &selection(),
+                &json!([]),
+                None,
+            )
+            .unwrap();
+        assert_eq!(step.step_index, step_index);
+    }
+    for provider_tool_id in ["call-1", "call-2"] {
+        storage
+            .record_member_tool_intent(
+                session,
+                run.id,
+                member.id,
+                2,
+                Uuid::new_v4(),
+                provider_tool_id,
+                "file.read",
+                "{}",
+                None,
+            )
+            .unwrap();
+    }
+    let progress = MemberRunProgress {
+        steps_used: 2,
+        requests_used: 2,
+        tools_used: 2,
+        active_ms: 1,
+    };
+    storage
+        .complete_member_run_progress(session, run.id, member.id, "done", "stop", None, &progress)
+        .unwrap();
 }
 
 #[test]
@@ -1289,7 +1326,7 @@ fn v11_reopen_adds_v12_defaults_without_fabricating_rows() {
 #[test]
 fn budget_rejection_is_durable_without_counting_or_overwriting_the_first_call() {
     let (_root, mut storage, session, member) = fixture();
-    let limits = tool_limits_with_max_tool_calls(1);
+    let limits = tool_limits();
     let run = start_tool_with_limits(&mut storage, session, member.id, &limits);
     let request = json!({"model":"mock","messages":[{"role":"user","content":"do work"}]});
     storage
@@ -1463,51 +1500,9 @@ fn budget_rejection_is_durable_without_counting_or_overwriting_the_first_call() 
 }
 
 #[test]
-fn budget_rejection_is_rejected_before_the_budget_is_exhausted() {
-    let (_root, mut storage, session, member) = fixture();
-    let limits = tool_limits_with_max_tool_calls(1);
-    let run = start_tool_with_limits(&mut storage, session, member.id, &limits);
-    let request = json!({"model":"mock","messages":[{"role":"user","content":"do work"}]});
-    storage
-        .prepare_member_step(
-            session,
-            run.id,
-            member.id,
-            1,
-            &request,
-            &selection(),
-            &json!([]),
-            None,
-        )
-        .unwrap();
-    let premature = storage
-        .record_member_tool_budget_rejection(
-            session,
-            run.id,
-            member.id,
-            1,
-            Uuid::new_v4(),
-            "premature",
-            "file.read",
-            r#"{"path":"note.txt"}"#,
-            &json!({"code":"member_tool_budget"}),
-            true,
-            None,
-        )
-        .unwrap_err();
-    assert_eq!(premature.code, crate::wire::CONFLICT);
-    assert!(
-        storage
-            .member_tool_calls(session, run.id, member.id)
-            .unwrap()
-            .is_empty()
-    );
-}
-
-#[test]
 fn budget_rejection_survives_a_progress_failure_finalizer() {
     let (_root, mut storage, session, member) = fixture();
-    let limits = tool_limits_with_max_tool_calls(1);
+    let limits = tool_limits();
     let run = start_tool_with_limits(&mut storage, session, member.id, &limits);
     let request = json!({"model":"mock","messages":[{"role":"user","content":"do work"}]});
     storage
@@ -2645,7 +2640,7 @@ fn terminal_evidence_redacts_oversized_provider_fields_and_replays() {
 #[test]
 fn budget_rejection_redacts_oversized_provider_fields_without_counting() {
     let (_root, mut storage, session, member) = fixture();
-    let limits = tool_limits_with_max_tool_calls(1);
+    let limits = tool_limits();
     let run = start_tool_with_limits(&mut storage, session, member.id, &limits);
     let provider_id = "q".repeat(300);
     let tool_name = "n".repeat(200);

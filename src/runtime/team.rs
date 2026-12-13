@@ -253,6 +253,7 @@ async fn call_team_spawn(
         super::plan_tools::DataGuard {
             plan_hash: &hash,
             write: true,
+            timeout: super::plan_tools::PLAN_TOOL_TIMEOUT,
         },
         async {
             let pinned_selection = explicit_selection.unwrap_or_else(|| step.model.selection.clone());
@@ -361,6 +362,7 @@ async fn call_team_archive(
         super::plan_tools::DataGuard {
             plan_hash: &hash,
             write: true,
+            timeout: super::plan_tools::PLAN_TOOL_TIMEOUT,
         },
         async {
             let (archived, roster, active_workers) = runtime
@@ -466,6 +468,7 @@ async fn call_team_stop(
         super::plan_tools::DataGuard {
             plan_hash: &hash,
             write: true,
+            timeout: super::plan_tools::PLAN_TOOL_TIMEOUT,
         },
         async {
             let runs = runtime.team_member_runs.get().cloned();
@@ -900,7 +903,7 @@ mod tests {
         );
 
         // Bind and complete the run, then archive frees both quota and name.
-        let limits = serde_json::to_value(RuntimeSettings::default().unattended_limits()).unwrap();
+        let limits = serde_json::to_value(RuntimeSettings::default()).unwrap();
         let run = Uuid::new_v4();
         store
             .start_member_message_run(

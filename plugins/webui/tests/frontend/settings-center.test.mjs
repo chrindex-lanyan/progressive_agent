@@ -10,8 +10,7 @@ const providerCatalog = {default: null, providers: {legacy: {name: 'Legacy', ena
   connect_timeout_ms: 1000, idle_timeout_ms: 1000, total_timeout_ms: 1000, headers: {}, proxy: null,
   models: {default: {wire_model: 'deepseek-chat', label: 'Chat', enabled: true}}}}};
 const harnessEffective = {
-  runtime: {max_steps: 32, max_tool_calls: 64, max_requests: 96, max_turn_seconds: 1800,
-    context_budget_tokens: 32768, empty_reply_limit: 3, model_retry_limit: 2,
+  runtime: {context_budget_tokens: 32768, empty_reply_limit: 3, model_retry_limit: 2,
     approval_timeout_seconds: 86400,
     compaction: {enabled: false, l1_enabled: true, l1_keep_recent_messages: 8,
       l1_min_result_bytes: 2048, l1_preview_bytes: 2048, l1_head_ratio_pct: 75,
@@ -27,8 +26,6 @@ const harnessGet = {source: 'config', file: 'harness-settings.json', version: 1,
     ingress: {name: 'loopback'}}, warnings: [],
   defaults: JSON.parse(JSON.stringify(harnessEffective)),
   schema: {fields: Object.fromEntries([
-    ['runtime.max_steps', [1,10000]], ['runtime.max_tool_calls', [1,100000]],
-    ['runtime.max_requests', [1,100000]], ['runtime.max_turn_seconds', [1,604800]],
     ['runtime.context_budget_tokens', [1,16777216]], ['runtime.empty_reply_limit', [1,100]],
     ['runtime.model_retry_limit', [0,10]], ['runtime.approval_timeout_seconds', [1,2592000]],
     ['runtime.compaction.l1_keep_recent_messages', [2,64]],
@@ -120,7 +117,7 @@ test('closing during first runtime activation does not read settings until reope
   assert.deepEqual(f.calls, []);
   await f.view.open('runtime');
   assert.equal(f.node('settings-panel-runtime').hidden, false);
-  assert.equal(f.node('settings-runtime-max-steps').readOnly, true);
+  assert.equal(f.node('settings-runtime-empty-reply-limit').readOnly, true);
   assert.deepEqual(f.calls.map(call => call.method), ['harness.settings.get']);
 });
 
@@ -143,18 +140,18 @@ test('both capability groups expose tabs and route provider/harness operations',
   assert.equal(f.node('settings-panel-runtime').hidden, false);
   assert.equal(f.node('settings-tab-runtime').getAttribute('aria-selected'), 'true');
   f.node('settings-runtime-edit-toggle').onclick();
-  const save = f.node('settings-save'), steps = f.node('settings-runtime-max-steps');
+  const save = f.node('settings-save'), steps = f.node('settings-runtime-empty-reply-limit');
   assert.equal(save.disabled, true, 'unlocking is not an edit');
-  steps.value = '33'; steps.oninput();
+  steps.value = '4'; steps.oninput();
   assert.equal(save.disabled, false);
-  steps.value = '32'; steps.oninput();
+  steps.value = '3'; steps.oninput();
   assert.equal(save.disabled, true, 'restoring the loaded value removes the edit');
-  steps.value = '33'; steps.oninput();
+  steps.value = '4'; steps.oninput();
   await f.view.save();
   assert.equal(save.disabled, true);
   assert.equal(f.calls.length, 3);
   assert.equal(f.calls[2].method, 'harness.settings.save');
-  assert.equal(f.calls[2].params.settings.runtime.max_steps, 33);
+  assert.equal(f.calls[2].params.settings.runtime.empty_reply_limit, 4);
   assert.equal(Object.hasOwn(f.calls[2].params.settings.runtime, 'ai_approval'), false);
   assert.equal(f.calls[2].params.settings.runtime.approval_timeout_seconds, 86400);
   assert.equal(Object.hasOwn(f.calls[2].params.settings, 'provider'), false);
@@ -290,11 +287,11 @@ test('managed Runtime shows the global-settings route, not editable duplicate co
   assert.ok(clock.disabled && minutes.disabled);
   clock.checked = false; clock.onchange();
   minutes.value = '80'; minutes.oninput();
-  const steps = f.node('settings-runtime-max-steps'); steps.value = '88'; steps.oninput();
+  const steps = f.node('settings-runtime-empty-reply-limit'); steps.value = '4'; steps.oninput();
   await f.view.save();
   assert.equal(f.calls[1].params.settings.runtime.clock_notice_enabled, true);
   assert.equal(f.calls[1].params.settings.runtime.clock_notice_interval_minutes, 30);
-  assert.equal(f.calls[1].params.settings.runtime.max_steps, 88);
+  assert.equal(f.calls[1].params.settings.runtime.empty_reply_limit, 4);
   assert.deepEqual(hostCalls, []);
   await f.node('settings-open-global-reminders').onclick();
   assert.equal(f.view.activeTab(), 'global');
@@ -325,17 +322,17 @@ test('runtime is read-only by default but still reads settings and session skill
   assert.equal(toggle.textContent, '解锁编辑');
   assert.equal(toggle.disabled, false);
   assert.match(node('settings-runtime-edit-status').textContent, /已锁定/);
-  assert.equal(node('settings-runtime-max-steps').value, '32');
+  assert.equal(node('settings-runtime-empty-reply-limit').value, '3');
   assert.equal(node('settings-cumulative-prices').value, '[]');
   assert.equal(path.value, '/fixture/skills');
-  for (const input of [node('settings-runtime-max-steps'), node('settings-cumulative-prices'),
+  for (const input of [node('settings-runtime-empty-reply-limit'), node('settings-cumulative-prices'),
     node('settings-skills-disabled'), alias, path]) assert.equal(input.readOnly, true);
   for (const control of [node('settings-compaction-enabled'), node('settings-policy-scenario'),
     node('settings-add-skill-extra'), remove, node('settings-save'), node('settings-reset')]) assert.equal(control.disabled, true);
   assert.equal(node('settings-reload').disabled, false);
   assert.equal(node('settings-skills-loaded-refresh').disabled, false);
   const before = structuredClone(f.view.harnessDraft().runtime);
-  node('settings-runtime-max-steps').value = '99'; node('settings-runtime-max-steps').oninput();
+  node('settings-runtime-empty-reply-limit').value = '99'; node('settings-runtime-empty-reply-limit').oninput();
   node('settings-compaction-enabled').checked = true; node('settings-compaction-enabled').onchange();
   node('settings-policy-scenario').value = 'coding'; node('settings-policy-scenario').onchange();
   node('settings-cumulative-prices').value = 'not JSON'; node('settings-cumulative-prices').oninput();
@@ -348,10 +345,10 @@ test('runtime is read-only by default but still reads settings and session skill
   node('settings-skills-loaded-refresh').onclick(); await settle();
   await f.view.load();
   assert.deepEqual(f.calls.map(({method}) => method), ['harness.settings.get','session.skills','harness.settings.get']);
-  assert.equal(node('settings-runtime-max-steps').value, '32');
+  assert.equal(node('settings-runtime-empty-reply-limit').value, '3');
   toggle.onclick();
   assert.equal(toggle.textContent, '锁定编辑');
-  assert.equal(node('settings-runtime-max-steps').readOnly, false);
+  assert.equal(node('settings-runtime-empty-reply-limit').readOnly, false);
   assert.equal(node('settings-cumulative-prices').readOnly, false);
   assert.equal(node('settings-policy-scenario').disabled, false);
   assert.equal(node('settings-save').disabled, true);
@@ -391,7 +388,7 @@ test('saving prompts carries the saved runtime values, not a locked runtime draf
     if (method === 'harness.settings.save') return {...initial, effective:params.settings, revision:params.expected_revision + 1};
   });
   await f.view.open('runtime');
-  const node = f.node, steps = node('settings-runtime-max-steps'), toggle = node('settings-runtime-edit-toggle');
+  const node = f.node, steps = node('settings-runtime-empty-reply-limit'), toggle = node('settings-runtime-edit-toggle');
   toggle.onclick();
   steps.value = ''; steps.oninput(); // The unsaved Runtime draft is invalid on purpose.
   f.view.selectTab('prompts');
@@ -402,7 +399,7 @@ test('saving prompts carries the saved runtime values, not a locked runtime draf
   assert.equal(node('settings-save').disabled, true, 'the retained runtime draft is still locked');
   assert.equal(f.calls[1].method, 'harness.settings.save');
   assert.equal(f.calls[1].params.expected_revision, 7);
-  assert.equal(f.calls[1].params.settings.runtime.max_steps, 32);
+  assert.equal(f.calls[1].params.settings.runtime.empty_reply_limit, 3);
   assert.equal(f.calls[1].params.settings.prompts.global, '');
   assert.equal(f.view.hasDirty(), true);
   f.view.selectTab('runtime');
@@ -411,10 +408,10 @@ test('saving prompts carries the saved runtime values, not a locked runtime draf
   assert.equal(node('settings-save').disabled, true);
   assert.equal(toggle.textContent, '解锁编辑');
   toggle.onclick();
-  steps.value = '53'; steps.oninput();
+  steps.value = '99'; steps.oninput();
   await f.view.save();
   assert.equal(f.calls[2].params.expected_revision, 8);
-  assert.equal(f.calls[2].params.settings.runtime.max_steps, 53);
+  assert.equal(f.calls[2].params.settings.runtime.empty_reply_limit, 99);
   assert.equal(f.calls[2].params.settings.prompts.global, '');
   assert.equal(f.view.hasDirty(), false);
   f.state.connectionEpoch++;
@@ -528,20 +525,20 @@ test('closing preserves Harness drafts and explicit discard removes them', async
   const f = fixture(t, [...HARNESS_CAPABILITIES]);
   await f.view.open();
   f.node('settings-runtime-edit-toggle').onclick();
-  f.node('settings-runtime-max-steps').value = '44';
-  f.node('settings-runtime-max-steps').oninput();
+  f.node('settings-runtime-empty-reply-limit').value = '4';
+  f.node('settings-runtime-empty-reply-limit').oninput();
   assert.equal(f.view.hasDirty(), true);
   assert.equal(f.view.close(), true);
   assert.equal(f.node('settings-dialog').open, false);
   assert.equal(asks, 0);
-  assert.equal(f.view.harnessDraft().runtime.max_steps, '44');
+  assert.equal(f.view.harnessDraft().runtime.empty_reply_limit, '4');
   f.view.open(); await settle();
-  assert.equal(f.node('settings-runtime-max-steps').readOnly, true);
+  assert.equal(f.node('settings-runtime-empty-reply-limit').readOnly, true);
   assert.equal(f.node('settings-runtime-edit-toggle').textContent, '解锁编辑');
   await f.view.save(); await f.view.reset();
   assert.equal(asks, 0);
   assert.equal(f.view.discardChanges(), false);
-  assert.equal(f.view.harnessDraft().runtime.max_steps, '44');
+  assert.equal(f.view.harnessDraft().runtime.empty_reply_limit, '4');
   answer = true;
   assert.equal(f.view.discardChanges(), true);
   assert.equal(f.view.hasDirty(), false);

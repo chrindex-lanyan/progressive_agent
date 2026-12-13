@@ -632,18 +632,14 @@ async fn admission_owner(f: &Fixture) -> (Uuid, Step) {
         generation: runtime.generation,
         step: None,
         frozen_model: None,
-        settings: runtime.live_settings(),
         cancel: CancellationToken::new(),
         steps: 0,
         requests: 0,
         tools: 0,
-        active_since: Instant::now(),
-        active_elapsed: Duration::ZERO,
         paused: false,
         permits: HashMap::new(),
         waiting: None,
         question_waiting: None,
-        automatic_wake: false,
         attempted_inputs: HashSet::new(),
         successful_work_tools: 0,
         auto_continue_started_in_run: false,
@@ -1295,29 +1291,39 @@ async fn hydrate_uses_sql_control_revision_without_journal_control_events() {
 }
 
 #[test]
-fn settings_are_defaulted_bounded_and_strict() {
+fn settings_are_defaulted_and_strict() {
     let settings: RuntimeSettings = serde_json::from_value(json!({})).unwrap();
     assert_eq!(
         (
             settings.max_steps,
             settings.max_tool_calls,
-            settings.max_requests
+            settings.max_requests,
+            settings.max_turn_seconds,
         ),
-        (0, 0, 0)
+        (0, 0, 0, 0)
     );
-    let bounded = settings.clone().unattended_limits();
-    assert_eq!(
-        (
-            bounded.max_steps,
-            bounded.max_tool_calls,
-            bounded.max_requests
-        ),
-        (128, 512, 256)
-    );
-    assert_eq!(settings.max_turn_seconds, 3600);
     assert_eq!(settings.context_budget_tokens, None);
     assert_eq!(settings.effective_input_budget(128_000), 128_000);
     assert!(settings.validate().is_ok());
+    // Retired count/time fields still deserialize from old configuration but are
+    // ignored by the runtime and no longer serialized back.
+    let legacy: RuntimeSettings = serde_json::from_value(json!({
+        "max_steps": 10001,
+        "max_tool_calls": 100001,
+        "max_requests": 100001,
+        "max_turn_seconds": 1,
+    }))
+    .unwrap();
+    assert!(legacy.validate().is_ok());
+    let encoded = serde_json::to_value(&legacy).unwrap();
+    for field in [
+        "max_steps",
+        "max_tool_calls",
+        "max_requests",
+        "max_turn_seconds",
+    ] {
+        assert_eq!(encoded.get(field), None, "{field} must not serialize");
+    }
     for context_budget_tokens in [None, Some(1), Some(16_777_216)] {
         let candidate = RuntimeSettings {
             context_budget_tokens,
@@ -1327,10 +1333,6 @@ fn settings_are_defaulted_bounded_and_strict() {
     }
     assert!(serde_json::from_value::<RuntimeSettings>(json!({"unknown":true})).is_err());
     for value in [
-        json!({"max_steps":10001}),
-        json!({"max_tool_calls":100001}),
-        json!({"max_requests":100001}),
-        json!({"max_turn_seconds":0}),
         json!({"context_budget_tokens":0}),
         json!({"context_budget_tokens":16777217}),
         json!({"empty_reply_limit":0}),
@@ -1884,28 +1886,6 @@ async fn main_response_without_manifest_still_blocks_recovery() {
 }
 
 #[tokio::test]
-async fn request_budget_is_independent_of_step_budget() {
-    let settings = RuntimeSettings {
-        max_requests: 1,
-        ..RuntimeSettings::default()
-    };
-    let f = fixture(
-        vec![calls(&[("a", "help", json!({}))]), text("must not run")],
-        settings,
-    )
-    .await;
-    submit(&f).await;
-    done(&f).await;
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
-    assert!(controls(&f).await.budget_exhausted);
-    f.runtime
-        .submit(f.session, Uuid::new_v4(), "does not reset budget".into())
-        .await
-        .unwrap();
-    done(&f).await;
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
-}
-#[tokio::test]
 async fn empty_reply_limit_stops_repeated_empty_completions() {
     let settings = RuntimeSettings {
         empty_reply_limit: 2,
@@ -1982,7 +1962,6 @@ async fn chat_stream_structured_errors_control_retries_without_exposing_details(
                 vec![(200, error), text("recovered")],
                 RuntimeSettings {
                     model_retry_limit: 1,
-                    max_requests: 2,
                     ..Default::default()
                 },
                 profile,
@@ -2040,7 +2019,6 @@ async fn http_429_quota_stops_retry_but_transient_429_reuses_snapshot() {
             ],
             RuntimeSettings {
                 model_retry_limit: 1,
-                max_requests: 2,
                 ..Default::default()
             },
         )
@@ -2237,40 +2215,6 @@ async fn format_failures_force_manual_and_help_does_not_clear_it() {
             .count(),
         2
     );
-}
-#[tokio::test]
-async fn resume_only_resets_budget_when_explicit() {
-    let settings = RuntimeSettings {
-        max_requests: 1,
-        context_budget_tokens: Some(HELP_LOOP_BUDGET_TOKENS),
-        ..RuntimeSettings::default()
-    };
-    let f = fixture(
-        vec![calls(&[("a", "help", json!({}))]), text("resumed")],
-        settings,
-    )
-    .await;
-    submit(&f).await;
-    done(&f).await;
-    assert!(controls(&f).await.budget_exhausted);
-    f.runtime.resume(f.session, false).await.unwrap();
-    done(&f).await;
-    assert!(controls(&f).await.budget_exhausted);
-    f.runtime
-        .submit(
-            f.session,
-            Uuid::new_v4(),
-            "queued after request limit".into(),
-        )
-        .await
-        .unwrap();
-    done(&f).await;
-    assert!(controls(&f).await.budget_exhausted);
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
-    f.runtime.resume(f.session, true).await.unwrap();
-    done(&f).await;
-    assert!(!controls(&f).await.budget_exhausted);
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 2);
 }
 #[tokio::test]
 async fn restart_does_not_restore_boundary_step_eligibility() {
@@ -2539,7 +2483,7 @@ async fn interactive_tool_count_beyond_legacy_default_does_not_stop_the_run() {
 }
 
 #[tokio::test]
-async fn automatic_wake_remains_bounded_after_its_reminder_is_delivered() {
+async fn step_count_does_not_gate_begin_step() {
     let f = fixture(Vec::new(), RuntimeSettings::default()).await;
     let (run, _) = admission_owner(&f).await;
     {
@@ -2551,13 +2495,196 @@ async fn automatic_wake_remains_bounded_after_its_reminder_is_delivered() {
             .owner
             .as_mut()
             .unwrap();
-        owner.automatic_wake = true;
-        owner.steps = 128;
+        owner.steps = 10_000;
         owner.step = None;
     }
-    let error = f.runtime.begin_step(f.session, run).await.err().unwrap();
-    assert_eq!(error.data.unwrap()["reason"], "turn_step_limit");
-    assert!(controls(&f).await.budget_exhausted);
+    let step = f.runtime.begin_step(f.session, run).await.unwrap();
+    assert_eq!(step.settings.max_steps, 0);
+    assert!(!controls(&f).await.budget_exhausted);
+}
+
+#[tokio::test]
+async fn retired_turn_wall_clock_does_not_stop_a_running_turn() {
+    let f = fixture(
+        vec![text("slow but complete")],
+        RuntimeSettings {
+            max_turn_seconds: 1,
+            ..RuntimeSettings::default()
+        },
+    )
+    .await;
+    *f.mock.delay.lock().unwrap() = Some(Duration::from_millis(1_200));
+    submit(&f).await;
+    done(&f).await;
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
+    assert!(!controls(&f).await.budget_exhausted);
+}
+
+#[tokio::test]
+async fn repeated_identical_tool_calls_get_advisory_reminders_without_blocking() {
+    let mut replies = Vec::new();
+    for index in 0..9 {
+        let id = format!("same-{index}");
+        replies.push(calls(&[(
+            id.as_str(),
+            "file.list",
+            json!({"path":".","limit":1}),
+        )]));
+    }
+    replies.push(text("done"));
+    let f = fixture(replies, RuntimeSettings::default()).await;
+    submit(&f).await;
+    done(&f).await;
+    let history = events(&f).await;
+    let results: Vec<_> = history
+        .iter()
+        .filter(|event| event.kind == "tool.result")
+        .collect();
+    assert_eq!(results.len(), 9, "every repeated call still executed");
+    assert!(
+        results
+            .iter()
+            .all(|event| event.payload["status"] == "completed")
+    );
+    let reminders: Vec<_> = history
+        .iter()
+        .filter(|event| event.kind == "tool.repeat.reminder")
+        .collect();
+    assert_eq!(
+        reminders
+            .iter()
+            .map(|event| event.payload["count"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![3, 5, 8]
+    );
+    assert!(reminders.iter().all(|event| {
+        event.payload["advisory"] == true
+            && event.payload["blocking"] == false
+            && event.payload["tool"] == "file.list"
+            && event.payload["timezone"] == "UTC"
+    }));
+    assert_eq!(
+        history
+            .iter()
+            .find(|event| event.kind == "run.finished")
+            .unwrap()
+            .payload["status"],
+        "completed"
+    );
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+    let requests = f.mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 10);
+    for index in [3usize, 5, 8] {
+        assert!(
+            requests[index]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| message["content"].as_str().is_some_and(|text| {
+                    text.contains("source=system_reminder")
+                        && text.contains("identical normalized arguments")
+                        && text.contains("advisory observation")
+                })),
+            "request {index} must see the advisory reminder"
+        );
+    }
+}
+
+#[tokio::test]
+async fn direct_input_resets_repeated_tool_reminder_count() {
+    let mut replies = Vec::new();
+    for index in 0..4 {
+        let id = format!("reset-{index}");
+        replies.push(calls(&[(
+            id.as_str(),
+            "file.list",
+            json!({"path":".","limit":1}),
+        )]));
+    }
+    replies.push(text("done"));
+    let f = fixture(replies, RuntimeSettings::default()).await;
+    let gate = Arc::new(ModelAdmissionGate {
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    *f.mock.hold_reply.lock().unwrap() = Some((2, gate.clone()));
+    submit(&f).await;
+    gate.entered.notified().await;
+    // Deliver a direct input after the second request froze but before the
+    // third identical call. The threshold must restart from one.
+    f.runtime
+        .submit(f.session, Uuid::new_v4(), "new direct input".into())
+        .await
+        .unwrap();
+    gate.release.notify_one();
+    done(&f).await;
+    let reminders = events(&f)
+        .await
+        .into_iter()
+        .filter(|event| event.kind == "tool.repeat.reminder")
+        .count();
+    assert_eq!(reminders, 0);
+}
+
+#[tokio::test]
+async fn excluded_waiting_and_plan_tools_do_not_trigger_repeat_reminders() {
+    let mut replies = Vec::new();
+    for index in 0..3 {
+        let id = format!("plan-{index}");
+        replies.push(calls(&[(id.as_str(), "task.plan.get", json!({}))]));
+    }
+    replies.push(text("done"));
+    let f = fixture(replies, RuntimeSettings::default()).await;
+    submit(&f).await;
+    done(&f).await;
+    let history = events(&f).await;
+    assert_eq!(
+        history
+            .iter()
+            .filter(|event| event.kind == "tool.result")
+            .count(),
+        3
+    );
+    assert!(
+        !history
+            .iter()
+            .any(|event| event.kind == "tool.repeat.reminder")
+    );
+}
+
+#[tokio::test]
+async fn exempt_tool_breaks_repeated_tool_streak() {
+    let f = fixture(
+        vec![
+            calls(&[("one", "file.list", json!({"path":".","limit":1}))]),
+            calls(&[("two", "file.list", json!({"path":".","limit":1}))]),
+            calls(&[("break", "task.plan.get", json!({}))]),
+            calls(&[("three", "file.list", json!({"path":".","limit":1}))]),
+            calls(&[("four", "file.list", json!({"path":".","limit":1}))]),
+            text("done"),
+        ],
+        RuntimeSettings::default(),
+    )
+    .await;
+    submit(&f).await;
+    done(&f).await;
+    let history = events(&f).await;
+    assert_eq!(
+        history
+            .iter()
+            .filter(|event| event.kind == "tool.result")
+            .count(),
+        5
+    );
+    assert!(
+        !history
+            .iter()
+            .any(|event| event.kind == "tool.repeat.reminder"),
+        "an intervening exempt call must reset the streak"
+    );
 }
 
 #[tokio::test]
@@ -3020,8 +3147,8 @@ async fn harness_hot_prompt_applies_to_the_next_step_only() {
     assert!(!system(&bodies[0]).contains("HOT HARNESS PROMPT"));
     assert!(system(&bodies[1]).contains("HOT HARNESS PROMPT"));
     assert_eq!(
-        f.runtime.configuration_status()["settings"]["max_steps"],
-        json!(RuntimeSettings::default().max_steps)
+        f.runtime.configuration_status()["settings"]["empty_reply_limit"],
+        json!(RuntimeSettings::default().empty_reply_limit)
     );
 }
 
@@ -3079,7 +3206,7 @@ async fn begin_step_freezes_runtime_and_prompts_from_one_generation() {
     // Inject a save in the admission/freeze window. The step already captured
     // one generation; only the next step may observe this configuration.
     let mut settings = f.runtime.live_settings();
-    settings.max_steps = 7;
+    settings.empty_reply_limit = 7;
     f.runtime.install_configuration(
         settings,
         crate::prompts::PromptSettings {
@@ -3099,49 +3226,7 @@ async fn begin_step_freezes_runtime_and_prompts_from_one_generation() {
     };
     assert!(!system(&bodies[0]).contains("NEW GENERATION PROMPT"));
     assert!(system(&bodies[1]).contains("NEW GENERATION PROMPT"));
-    assert_eq!(f.runtime.live_settings().max_steps, 7);
-}
-
-#[tokio::test]
-async fn begin_step_generation_change_gates_only_the_next_step() {
-    let f = fixture(
-        vec![
-            calls(&[("call-1", "help", json!({"names":["file.read"]}))]),
-            text("must not run"),
-        ],
-        RuntimeSettings::default(),
-    )
-    .await;
-    let gate = Arc::new(SnapshotGate {
-        entered: Notify::new(),
-        release: Notify::new(),
-    });
-    *f.runtime.snapshot_gate.lock().unwrap() = Some(gate.clone());
-    submit(&f).await;
-    gate.entered.notified().await;
-    *f.runtime.snapshot_gate.lock().unwrap() = None;
-    let mut settings = f.runtime.live_settings();
-    settings.max_steps = 1;
-    f.runtime.install_configuration(
-        settings,
-        crate::prompts::PromptSettings {
-            global: Some("NEW GENERATION PROMPT".into()),
-            workspace: None,
-        },
-    );
-    gate.release.notify_one();
-    done(&f).await;
-    // The frozen first step completed with the old generation; the next step
-    // admission observed max_steps=1 and failed before a second model request.
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
-    assert!(controls(&f).await.budget_exhausted);
-    let body = &f.mock.requests.lock().unwrap()[0];
-    assert!(
-        !body["messages"][0]["content"]
-            .as_str()
-            .unwrap_or("")
-            .contains("NEW GENERATION PROMPT")
-    );
+    assert_eq!(f.runtime.live_settings().empty_reply_limit, 7);
 }
 
 #[tokio::test]
@@ -3907,59 +3992,10 @@ async fn l1_plus_l2_plan_can_supersede_an_l1_target_and_replays() {
 }
 
 #[tokio::test]
-async fn l2_does_not_start_with_only_one_remaining_request() {
-    let f = fixture(
-        vec![l2_reply("must not send"), text("must not send")],
-        RuntimeSettings {
-            max_requests: 1,
-            context_budget_tokens: Some(24000),
-            compaction: crate::compaction::CompactionSettings {
-                enabled: true,
-                l1_keep_recent_messages: 2,
-                ..Default::default()
-            },
-            ..RuntimeSettings::default()
-        },
-    )
-    .await;
-    f.runtime.hydrate(f.session).await.unwrap();
-    f.runtime.bind_session_model(f.session).await.unwrap();
-    for _ in 0..4 {
-        f.runtime
-            .append(
-                f.session,
-                "user.message",
-                old_user_payload("old".repeat(7500)),
-            )
-            .await
-            .unwrap();
-    }
-    f.runtime.activate();
-    f.runtime
-        .submit(f.session, Uuid::new_v4(), "newest small".into())
-        .await
-        .unwrap();
-    done(&f).await;
-    assert!(f.mock.requests.lock().unwrap().is_empty());
-    assert!(controls(&f).await.budget_exhausted);
-    let history = events(&f).await;
-    assert!(history.iter().all(|event| event.kind != "request.snapshot"
-        && event.kind != "context.summary"
-        && event.kind != "model.request.started"));
-    let blocked = history
-        .iter()
-        .find(|event| event.kind == "audit.note" && event.payload["action"] == "context_blocked")
-        .unwrap();
-    assert_eq!(blocked.payload["reason"], "l2_request_budget_reserved");
-    assert_eq!(blocked.payload["detail"]["l2"]["remaining_requests"], 1);
-}
-
-#[tokio::test]
 async fn l2_with_two_requests_succeeds_summary_then_main() {
     let f = fixture(
         vec![l2_reply("request budget two"), text("done")],
         RuntimeSettings {
-            max_requests: 2,
             context_budget_tokens: Some(
                 24000
                     + H06_TOOL_SCHEMA_BUDGET_DELTA
@@ -4007,6 +4043,58 @@ async fn l2_with_two_requests_succeeds_summary_then_main() {
     let replay = f.runtime.replay(f.session).await.unwrap();
     assert_eq!(replay["replayable"], true);
     assert_eq!(replay["projection_versions"], json!([2, 4]));
+}
+
+#[tokio::test]
+async fn l2_summary_and_main_ignore_retired_request_limit() {
+    let f = fixture(
+        vec![l2_reply("retired request cap"), text("done")],
+        RuntimeSettings {
+            max_requests: 1,
+            context_budget_tokens: Some(
+                24000
+                    + H06_TOOL_SCHEMA_BUDGET_DELTA
+                    + H10_TOOL_SCHEMA_BUDGET_DELTA
+                    + R01_TOOL_SCHEMA_BUDGET_DELTA
+                    + DESCRIPTION_TOOL_SCHEMA_BUDGET_DELTA,
+            ),
+            compaction: crate::compaction::CompactionSettings {
+                enabled: true,
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..RuntimeSettings::default()
+        },
+    )
+    .await;
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    for _ in 0..4 {
+        f.runtime
+            .append(
+                f.session,
+                "user.message",
+                old_user_payload("old".repeat(12000)),
+            )
+            .await
+            .unwrap();
+    }
+    f.runtime.activate();
+    f.runtime
+        .submit(f.session, Uuid::new_v4(), "newest small".into())
+        .await
+        .unwrap();
+    done(&f).await;
+    assert!(!controls(&f).await.budget_exhausted);
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 2);
+    let history = events(&f).await;
+    let versions: Vec<_> = history
+        .iter()
+        .filter(|event| event.kind == "request.snapshot")
+        .map(|event| event.payload["projection_version"].as_u64().unwrap())
+        .collect();
+    assert_eq!(versions, vec![2, 4]);
+    assert!(history.iter().any(|event| event.kind == "context.summary"));
 }
 
 #[tokio::test]
@@ -5100,6 +5188,161 @@ async fn auto_continue_tracks_start_stop_and_operator_controls() {
         .await
         .unwrap();
     assert_eq!(off["auto_continue"]["status"], "idle");
+}
+
+#[tokio::test]
+async fn preempted_auto_continue_round_is_returned_and_omitted_from_history() {
+    let f = fixture(Vec::new(), RuntimeSettings::default()).await;
+    let (run, step) = admission_owner(&f).await;
+    {
+        let mut c = f.runtime.lock();
+        let s = c.sessions.get_mut(&f.session).unwrap();
+        s.auto_continue = crate::runtime::state::AutoContinueState {
+            status: crate::runtime::state::AutoContinueStatus::Active,
+            rounds_used: 1,
+            max_rounds: 32,
+            no_progress_streak: 0,
+            reason: None,
+        };
+    }
+    let round = f
+        .runtime
+        .append(
+            f.session,
+            "goal.round",
+            json!({
+                "run_id": run,
+                "step_id": step.id,
+                "round": 1,
+                "max_rounds": 32,
+                "injected_at": "2026-12-13T00:00:00Z",
+                "message": {"role":"user","content":"Auto-continue round 1/32."},
+            }),
+        )
+        .await
+        .unwrap();
+    f.runtime
+        .preempt_auto_continue_round(f.session, run, step.id, 1)
+        .await;
+    let state = f.runtime.state_window(f.session).await.unwrap();
+    assert_eq!(
+        state["auto_continue"]["rounds_used"], 0,
+        "a preempted round must be returned to the budget"
+    );
+    let history = events(&f).await;
+    assert!(history.iter().any(|event| {
+        event.kind == "goal.changed"
+            && event.payload["preempted_step_id"] == json!(step.id)
+            && event.payload["auto_continue"] == true
+    }));
+    let live = crate::projection::live_model_history(&history);
+    let prompt = history
+        .iter()
+        .find(|event| event.event_id == round.event_id)
+        .unwrap();
+    assert!(
+        !live(prompt),
+        "preempted auto-continue prompt must not enter later model history"
+    );
+}
+
+#[tokio::test]
+async fn stopped_auto_continue_round_is_returned_before_the_model_request() {
+    let f = fixture(Vec::new(), RuntimeSettings::default()).await;
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.activate();
+    {
+        let mut c = f.runtime.lock();
+        let s = c.sessions.get_mut(&f.session).unwrap();
+        s.auto_continue.status = crate::runtime::state::AutoContinueStatus::Active;
+        s.auto_continue.rounds_used = 0;
+        s.auto_continue.max_rounds = 4;
+    }
+    let gate = Arc::new(InputBatchGate {
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    *f.runtime.pending_input_fence_gate.lock().unwrap() = Some(gate.clone());
+    assert!(f.runtime.kick_with_auto_continue(f.session, true));
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("auto-continue did not reach the input fence");
+    {
+        let mut c = f.runtime.lock();
+        c.sessions
+            .get_mut(&f.session)
+            .unwrap()
+            .controls
+            .user_stopped = true;
+    }
+    *f.runtime.pending_input_fence_gate.lock().unwrap() = None;
+    gate.release.notify_one();
+    f.runtime.drain(Duration::from_secs(2)).await;
+
+    let state = f.runtime.state_window(f.session).await.unwrap();
+    assert_eq!(
+        state["auto_continue"]["rounds_used"], 0,
+        "a stopped round must be returned to the budget"
+    );
+    assert!(
+        f.mock.requests.lock().unwrap().is_empty(),
+        "a stopped round must not reach the provider"
+    );
+    let history = events(&f).await;
+    let round = history
+        .iter()
+        .find(|event| event.kind == "goal.round")
+        .expect("the round was admitted before the input fence");
+    assert!(history.iter().any(|event| {
+        event.kind == "goal.changed"
+            && event.payload["preempted_step_id"] == round.payload["step_id"]
+    }));
+}
+
+#[tokio::test]
+async fn auto_continue_pauses_when_model_has_no_tools() {
+    let mut f = fixture(Vec::new(), RuntimeSettings::default()).await;
+    let mut catalog = f.runtime.registry().catalog().clone();
+    catalog
+        .providers
+        .get_mut("legacy")
+        .unwrap()
+        .models
+        .get_mut("default")
+        .unwrap()
+        .tools = false;
+    let registry = Arc::new(
+        ProviderRegistry::with_test_lookup(
+            catalog,
+            Arc::new(|_| Some("fake-capability-test-key".into())),
+        )
+        .unwrap(),
+    );
+    let (channel, _) = broadcast::channel(256);
+    f.runtime = RuntimeService::new_configured(
+        f.runtime.store.clone(),
+        f.runtime.tools.clone(),
+        registry,
+        crate::prompts::PromptSettings::default(),
+        RuntimeSettings::default(),
+        channel,
+    );
+    f.runtime.recover().await.unwrap();
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.activate();
+    {
+        let mut c = f.runtime.lock();
+        let s = c.sessions.get_mut(&f.session).unwrap();
+        s.auto_continue.status = crate::runtime::state::AutoContinueStatus::Active;
+        s.auto_continue.rounds_used = 0;
+        s.auto_continue.max_rounds = 4;
+    }
+    assert!(f.runtime.kick_with_auto_continue(f.session, true));
+    f.runtime.drain(Duration::from_secs(2)).await;
+    let state = f.runtime.state_window(f.session).await.unwrap();
+    assert_eq!(state["auto_continue"]["status"], "paused");
+    assert_eq!(state["auto_continue"]["rounds_used"], 0);
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 0);
 }
 
 #[tokio::test]
@@ -7249,18 +7492,14 @@ async fn pure_bad_only_returns_first_source_error_without_snapshot() {
         generation: f.runtime.generation,
         step: None,
         frozen_model: None,
-        settings: f.runtime.live_settings(),
         cancel: CancellationToken::new(),
         steps: 0,
         requests: 0,
         tools: 0,
-        active_since: Instant::now(),
-        active_elapsed: Duration::ZERO,
         paused: false,
         permits: HashMap::new(),
         waiting: None,
         question_waiting: None,
-        automatic_wake: false,
         attempted_inputs: HashSet::new(),
         successful_work_tools: 0,
         auto_continue_started_in_run: false,
@@ -7481,18 +7720,14 @@ async fn pure_bad_only_returns_first_not_found_from_team_message() {
         generation: f.runtime.generation,
         step: None,
         frozen_model: None,
-        settings: f.runtime.live_settings(),
         cancel: CancellationToken::new(),
         steps: 0,
         requests: 0,
         tools: 0,
-        active_since: Instant::now(),
-        active_elapsed: Duration::ZERO,
         paused: false,
         permits: HashMap::new(),
         waiting: None,
         question_waiting: None,
-        automatic_wake: false,
         attempted_inputs: HashSet::new(),
         successful_work_tools: 0,
         auto_continue_started_in_run: false,

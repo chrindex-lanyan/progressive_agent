@@ -169,10 +169,7 @@ fn workspace_lifecycle_refuses_durable_main_member_and_job_activity() {
                         "read",
                         None,
                         None,
-                        &serde_json::to_value(
-                            crate::runtime::RuntimeSettings::default().unattended_limits(),
-                        )
-                        .unwrap(),
+                        &serde_json::to_value(crate::runtime::RuntimeSettings::default()).unwrap(),
                     )
                     .unwrap();
             }
@@ -364,9 +361,7 @@ fn workspace_lifecycle_restored_team_delivery_requires_explicit_resume_at_select
             .unwrap()
             .is_none()
     );
-    let limits =
-        serde_json::to_value(crate::runtime::RuntimeSettings::default().unattended_limits())
-            .unwrap();
+    let limits = serde_json::to_value(crate::runtime::RuntimeSettings::default()).unwrap();
     let run_id = Uuid::new_v4();
     assert!(
         storage

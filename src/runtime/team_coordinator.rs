@@ -212,8 +212,8 @@ impl TeamCoordinator {
                     provider_id: "unavailable".into(),
                     model_id: "unavailable".into(),
                 });
-                let run_limits = serde_json::to_value(runtime.live_settings().unattended_limits())
-                    .unwrap_or_else(|_| json!({}));
+                let run_limits =
+                    serde_json::to_value(runtime.live_settings()).unwrap_or_else(|_| json!({}));
                 let max_active_workers = runtime.live_settings().max_team_members as usize;
                 let failed_run_id = Uuid::new_v4();
                 let storage = self.storage.clone();
@@ -269,7 +269,7 @@ impl TeamCoordinator {
                 }
                 continue;
             };
-            let settings = runtime.live_settings().unattended_limits();
+            let settings = runtime.live_settings();
             settings.validate()?;
             let run_limits = serde_json::to_value(&settings)
                 .map_err(|_| RpcError::new(wire::STORAGE_ERROR, "invalid member wake limits"))?;
@@ -967,7 +967,7 @@ mod tests {
         let message = storage
             .send_message(session, None, Some(member.id), "slow work")
             .unwrap();
-        let limits = serde_json::to_value(RuntimeSettings::default().unattended_limits()).unwrap();
+        let limits = serde_json::to_value(RuntimeSettings::default()).unwrap();
         let run_id = Uuid::new_v4();
         storage
             .start_member_message_run(

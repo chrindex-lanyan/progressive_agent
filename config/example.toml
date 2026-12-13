@@ -12,8 +12,6 @@
 # leaves the TOML/default value unchanged; there is no implicit PA_* prefix
 # parsing. The supported names are:
 #   PA_DATA_DIR, PA_WORKSPACE_DIR, PA_MAX_CLIENTS, PA_LOG_LEVEL
-#   PA_RUNTIME_MAX_STEPS, PA_RUNTIME_MAX_TOOL_CALLS,
-#   PA_RUNTIME_MAX_MODEL_REQUESTS, PA_RUNTIME_MAX_TURN_SECONDS,
 #   PA_RUNTIME_CONTEXT_BUDGET_TOKENS,
 #   PA_RUNTIME_APPROVAL_TIMEOUT_SECONDS
 #   PA_PROMPT_GLOBAL, PA_PROMPT_WORKSPACE
@@ -118,18 +116,13 @@ data_dir = "../.progressive-agent"
 # Runtime execution budgets
 # ---------------------------------------------------------------------------
 #
-# Per-turn limits are omitted unless the deployment needs custom limits.
-# Built-in defaults are shown below; explicit values still override them.
+# Step, tool, request and wall-clock turn limits are retired. Counts remain
+# observational; provider and tool timeouts, cancellation, approvals and the
+# optional cumulative budget are the real boundaries.
 # Sessions start in workspace-write; session.permission.set changes the stored
 # mode. Optional AI approval defaults off and is managed at the global
 # workbench.settings.get/save endpoint, not in TOML or the environment.
 # [runtime]
-# 0 disables the per-turn count cap for interactive main runs. Automatic
-# wakes and member/noninteractive runs retain bounded defaults.
-# max_steps = 0
-# max_tool_calls = 0
-# max_requests = 0
-# max_turn_seconds = 3600
 # Optional extra input cap: reduces, never enlarges, the selected model window.
 # context_budget_tokens = 524288
 

@@ -663,19 +663,8 @@ impl Fixture {
     }
 }
 
-fn expected_unattended_limits(settings: &RuntimeSettings) -> Value {
-    let mut limits = serde_json::to_value(settings).unwrap();
-    // Member loops freeze finite caps even when interactive limits are disabled.
-    for (key, fallback) in [
-        ("max_steps", 128),
-        ("max_requests", 256),
-        ("max_tool_calls", 512),
-    ] {
-        if limits[key] == 0 {
-            limits[key] = json!(fallback);
-        }
-    }
-    limits
+fn expected_limits(settings: &RuntimeSettings) -> Value {
+    serde_json::to_value(settings).unwrap()
 }
 
 fn sha256_hex(value: &str) -> String {
@@ -842,7 +831,7 @@ async fn manual_file_read_uses_two_requests_and_durable_evidence() {
     assert_eq!(evidence["tools_used"], 1);
     assert_eq!(evidence["status"], "completed");
     let limits: Value = serde_json::from_str(evidence["limits"].as_str().unwrap()).unwrap();
-    assert_eq!(limits, expected_unattended_limits(&fixture.settings));
+    assert_eq!(limits, expected_limits(&fixture.settings));
 
     let steps = fixture.steps(run_id);
     assert_eq!(steps.len(), 2);
@@ -1966,63 +1955,6 @@ async fn anthropic_thinking_member_invalid_signature_never_dispatches_tool() {
         })
         .unwrap();
     assert_eq!(count, 0);
-}
-
-#[tokio::test]
-async fn max_tool_calls_one_rejects_the_second_call_with_durable_intent() {
-    let settings = RuntimeSettings {
-        max_tool_calls: 1,
-        ..RuntimeSettings::default()
-    };
-    let fixture = fixture_with(settings).await;
-    fixture.start_team().await;
-    let session = fixture.session().await;
-    let member = fixture.member(session, "alpha", "tools", "alpha").await;
-    fixture.mock.push(calls_message(vec![
-        call("list-first", "file_list", json!({})),
-        call("read-second", "file_read", json!({"path":"note.txt"})),
-    ]));
-
-    let error = fixture
-        .call(
-            "team.member.invoke",
-            json!({"session_id":session,"member_id":member,"input":"two tools","tools":true}),
-        )
-        .await
-        .expect_err("the second tool call exceeds max_tool_calls=1");
-    assert_eq!(error.data.as_ref().unwrap()["code"], "member_tool_budget");
-    let run_id = error_run_id(&error);
-    assert_eq!(
-        fixture.mock.count(),
-        1,
-        "no provider request follows the budget error"
-    );
-    let evidence = fixture.run_evidence(run_id);
-    assert_eq!(evidence["status"], "failed");
-    assert_eq!(evidence["tools"], 1);
-    assert_eq!(evidence["steps"], 1);
-    assert_eq!(evidence["requests"], 1);
-    assert_eq!(evidence["tools_used"], 1);
-    assert_eq!(evidence["error_code"], "member_tool_budget");
-    let rows = fixture.tool_rows(run_id);
-    assert_eq!(
-        rows.len(),
-        2,
-        "every tool call returned by the provider must have durable intent evidence;          the second call was rejected by max_tool_calls before any row was written"
-    );
-    assert_eq!(rows[0]["name"], "file.list");
-    assert_eq!(rows[0]["status"], "result");
-    assert_ne!(rows[1]["status"], "result");
-    assert!(
-        matches!(
-            rows[1]["status"].as_str(),
-            Some("intent" | "prepared" | "denied" | "interrupted")
-        ),
-        "the rejected second call must be settled, not omitted: {}",
-        rows[1]
-    );
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(fixture.mock.count(), 1);
 }
 
 #[tokio::test]

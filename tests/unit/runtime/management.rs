@@ -139,9 +139,6 @@ fn make_runtime(
         client,
         config,
         RuntimeSettings {
-            max_steps: 4,
-            max_requests: 4,
-            max_turn_seconds: 5,
             model_retry_limit: 0,
             context_budget_tokens: Some(262144),
             ..RuntimeSettings::default()
@@ -511,13 +508,10 @@ async fn active_and_waiting_owners_reject_management_before_any_control_or_lifec
                     generation: f.rt().generation,
                     step: None,
                     frozen_model: None,
-                    settings: f.rt().live_settings(),
                     cancel: cancel.clone(),
                     steps: 0,
                     requests: 0,
                     tools: 0,
-                    active_since: Instant::now(),
-                    active_elapsed: Duration::ZERO,
                     paused: waiting,
                     permits: HashMap::new(),
                     waiting: waiting.then(|| Waiting {
@@ -527,7 +521,6 @@ async fn active_and_waiting_owners_reject_management_before_any_control_or_lifec
                         deadline: Instant::now() + Duration::from_secs(5),
                     }),
                     question_waiting: None,
-                    automatic_wake: false,
                     attempted_inputs: HashSet::new(),
                     successful_work_tools: 0,
                     auto_continue_started_in_run: false,

@@ -259,7 +259,6 @@
   <h3>运行预算与重试</h3>
   <p class="hint">保存后下一步生效，不中断当前轮次。</p>
   <div class="settings-grid settings-grid-aligned">
-    <div class="settings-field"><div class="settings-field-heading"><label for="settings-runtime-max-turn-seconds">单轮最长秒数</label></div><input id="settings-runtime-max-turn-seconds" type="number"></div>
     <div class="settings-field"><div class="settings-field-heading"><label for="settings-runtime-context-budget">每次请求的输入词元预算（可选）</label><button id="settings-runtime-context-budget-help-trigger" type="button" class="field-help-trigger" data-field-help aria-label="说明：输入词元预算" aria-controls="settings-runtime-context-budget-help" aria-expanded="false">说明</button></div><span id="settings-runtime-context-budget-help" class="field-help-panel" role="note" hidden>留空跟随模型的输入窗口。填写时取人工上限与模型窗口中较小的一个。</span><input id="settings-runtime-context-budget" type="number" placeholder="跟随当前模型" aria-describedby="settings-runtime-context-budget-help"></div>
   </div>
   <section id="settings-cumulative" hidden>
@@ -289,11 +288,8 @@
   </details>
   <details id="settings-runtime-advanced">
     <summary>高级运行参数与场景策略</summary>
-    <p class="hint">步数、工具与请求填 0 表示交互会话不限次数。</p>
+    <p class="hint">这些参数控制重试与审批节奏。</p>
     <div class="settings-grid">
-      <div class="settings-field"><label for="settings-runtime-max-steps">最大步数</label><input id="settings-runtime-max-steps" type="number"></div>
-      <div class="settings-field"><label for="settings-runtime-max-tool-calls">最大工具调用数</label><input id="settings-runtime-max-tool-calls" type="number"></div>
-      <div class="settings-field"><label for="settings-runtime-max-requests">最大模型请求数</label><input id="settings-runtime-max-requests" type="number"></div>
       <div class="settings-field"><label for="settings-runtime-empty-reply-limit">空回复重试上限</label><input id="settings-runtime-empty-reply-limit" type="number"></div>
       <div class="settings-field"><label for="settings-runtime-model-retry-limit">模型重试上限</label><input id="settings-runtime-model-retry-limit" type="number"></div>
       <div class="settings-field"><label for="settings-runtime-approval-timeout">人工审批有效期（秒）</label><input id="settings-runtime-approval-timeout" type="number"></div>

@@ -11,7 +11,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 #[derive(Clone, Serialize, Deserialize)]
@@ -99,20 +99,14 @@ pub(super) struct Owner {
     /// Published under the same Store lock as live settings writes, before
     /// this model can produce new history. Kept until the next step or release.
     pub(super) frozen_model: Option<crate::providers::catalog::ResolvedModel>,
-    /// Settings frozen by the step currently admitted for this owner.
-    pub(super) settings: RuntimeSettings,
     pub(super) cancel: CancellationToken,
     pub(super) steps: u64,
     pub(super) requests: u64,
     pub(super) tools: u64,
-    pub(super) active_since: Instant,
-    pub(super) active_elapsed: Duration,
     pub(super) paused: bool,
     pub(super) permits: HashMap<Uuid, String>,
     pub(super) waiting: Option<Waiting>,
     pub(super) question_waiting: Option<QuestionWaiting>,
-    /// Keeps unattended budgets after the wake itself is delivered.
-    pub(super) automatic_wake: bool,
     /// Inputs whose batch admission was attempted by this owner. Used only to
     /// distinguish a newly arrived input from a zero-request failed retry.
     pub(super) attempted_inputs: HashSet<Uuid>,
@@ -123,15 +117,18 @@ pub(super) struct Owner {
     /// True when this run was admitted specifically as an auto-continue round.
     pub(super) auto_continue_candidate: bool,
 }
-impl Owner {
-    pub(super) fn elapsed(&self) -> Duration {
-        self.active_elapsed
-            + if self.paused {
-                Duration::ZERO
-            } else {
-                self.active_since.elapsed()
-            }
-    }
+#[derive(Clone, Debug)]
+pub(super) struct RepeatToolState {
+    pub(super) tool: String,
+    pub(super) arguments: String,
+    pub(super) repeat_id: Uuid,
+    pub(super) count: u32,
+}
+#[derive(Clone, Debug)]
+pub(super) struct RepeatReminder {
+    pub(super) tool: String,
+    pub(super) repeat_id: Uuid,
+    pub(super) count: u32,
 }
 #[derive(Default)]
 pub(super) struct Session {
@@ -172,6 +169,11 @@ pub(super) struct Session {
     pub(super) manual_compact: bool,
     /// Process-local automatic continuation state (disarmed across restarts).
     pub(super) auto_continue: AutoContinueState,
+    /// Consecutive identical main-agent tool calls, advisory only.
+    pub(super) repeat_tool: Option<RepeatToolState>,
+    /// Reminders earned during the current tool batch, flushed before the next
+    /// model request so protocol tool-result ordering is never interrupted.
+    pub(super) pending_repeat_reminders: Vec<RepeatReminder>,
 }
 impl Session {
     pub(super) fn is_active(&self) -> bool {

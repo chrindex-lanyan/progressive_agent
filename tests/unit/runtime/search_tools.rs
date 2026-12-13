@@ -299,74 +299,61 @@ async fn search_denial_and_invalid_arguments_never_reach_transport() {
 }
 
 #[tokio::test]
-async fn search_running_stop_and_turn_budget_settle_without_success() {
-    for (budget, allow) in [(false, false), (true, false), (false, true), (true, true)] {
-        let f = fixture(
-            vec![],
-            RuntimeSettings {
-                max_turn_seconds: if budget { 1 } else { 10 },
-                ..RuntimeSettings::default()
-            },
-        )
-        .await;
-        let (run, step) = admission_owner(&f).await;
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let notify = entered.clone();
-        let app = Router::new().route(
-            "/v1/tools/search",
-            post(move || {
-                let notify = notify.clone();
-                async move {
-                    notify.notify_one();
-                    tokio::time::sleep(Duration::from_secs(10)).await;
-                    Json(json!({"results":[]}))
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        configure_policy(
-            &f,
-            format!("http://{}", listener.local_addr().unwrap()),
-            allow,
-        );
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        let slot = slot(json!({"queries":["slow query"]}));
-        let runtime = f.runtime.clone();
-        let session = f.session;
-        let call = tokio::spawn(async move { runtime.call(session, run, &step, &slot).await });
-        if !allow {
-            let approval = waiting(&f, None).await;
-            f.runtime
-                .approve(f.session, approval, true, "fixture".into())
-                .await
-                .unwrap();
-        }
-        tokio::time::timeout(Duration::from_secs(3), entered.notified())
-            .await
-            .unwrap();
-        if !budget {
-            f.runtime
-                .stop(f.session, StopMode::Immediate)
-                .await
-                .unwrap();
-        }
-        tokio::time::timeout(Duration::from_secs(4), call)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let history = events(&f).await;
-        let result = history
-            .iter()
-            .find(|event| event.kind == "tool.result")
-            .unwrap();
-        let outcome: Value =
-            serde_json::from_str(result.payload["message"]["content"].as_str().unwrap()).unwrap();
-        assert_ne!(outcome["status"], "completed");
-        assert_eq!(outcome["effect"], "none");
-        assert_eq!(controls(&f).await.budget_exhausted, budget);
-        server.abort();
-    }
+async fn search_running_stop_settles_without_success() {
+    let f = fixture(vec![], RuntimeSettings::default()).await;
+    let (run, step) = admission_owner(&f).await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let notify = entered.clone();
+    let app = Router::new().route(
+        "/v1/tools/search",
+        post(move || {
+            let notify = notify.clone();
+            async move {
+                notify.notify_one();
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Json(json!({"results":[]}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    configure_policy(
+        &f,
+        format!("http://{}", listener.local_addr().unwrap()),
+        false,
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let slot = slot(json!({"queries":["slow query"]}));
+    let runtime = f.runtime.clone();
+    let session = f.session;
+    let call = tokio::spawn(async move { runtime.call(session, run, &step, &slot).await });
+    let approval = waiting(&f, None).await;
+    f.runtime
+        .approve(f.session, approval, true, "fixture".into())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), entered.notified())
+        .await
+        .unwrap();
+    f.runtime
+        .stop(f.session, StopMode::Immediate)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(4), call)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let history = events(&f).await;
+    let result = history
+        .iter()
+        .find(|event| event.kind == "tool.result")
+        .unwrap();
+    let outcome: Value =
+        serde_json::from_str(result.payload["message"]["content"].as_str().unwrap()).unwrap();
+    assert_ne!(outcome["status"], "completed");
+    assert_eq!(outcome["effect"], "none");
+    assert!(!controls(&f).await.budget_exhausted);
+    server.abort();
 }

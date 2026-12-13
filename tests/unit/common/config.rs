@@ -585,24 +585,13 @@ approval_model = {{ provider_id = "{marker}", model_id = "former-model" }}
 }
 
 #[test]
-fn invalid_runtime_budgets_are_rejected() {
+fn retired_runtime_budgets_are_accepted_but_not_validated() {
     let mut config = Config::default();
-    for (max_steps, max_tool_calls, max_requests, max_turn_seconds) in [
-        (10_001u32, 64u32, 96u32, 1800u64),
-        (32, 100_001, 96, 1800),
-        (32, 64, 100_001, 1800),
-        (32, 64, 96, 0),
-        (32, 64, 96, 604_801),
-    ] {
-        config.runtime.max_steps = max_steps;
-        config.runtime.max_tool_calls = max_tool_calls;
-        config.runtime.max_requests = max_requests;
-        config.runtime.max_turn_seconds = max_turn_seconds;
-        let error = config
-            .validate()
-            .expect_err("out-of-range runtime budget must be rejected");
-        assert!(error.to_string().contains("runtime"));
-    }
+    config.runtime.max_steps = u32::MAX;
+    config.runtime.max_tool_calls = u32::MAX;
+    config.runtime.max_requests = u32::MAX;
+    config.runtime.max_turn_seconds = u64::MAX;
+    assert!(config.validate().is_ok());
     config.runtime = crate::runtime::RuntimeSettings::default();
     assert!(config.validate().is_ok());
 

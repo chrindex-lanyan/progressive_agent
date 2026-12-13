@@ -1739,7 +1739,6 @@ async fn anthropic_streaming_context_window_exceeded_recovers_once() {
             text_reply("recovered anthropic reply"),
         ],
         RuntimeSettings {
-            max_requests: 3,
             context_budget_tokens: Some(1_048_576),
             compaction: crate::compaction::CompactionSettings {
                 enabled: true,
@@ -1835,7 +1834,6 @@ async fn anthropic_streaming_overflow_never_rewrites_signed_thinking_history() {
             text_reply("must not summarize"),
         ],
         RuntimeSettings {
-            max_requests: 4,
             context_budget_tokens: Some(1_048_576),
             compaction: crate::compaction::CompactionSettings {
                 enabled: true,

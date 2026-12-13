@@ -111,14 +111,13 @@ pub(super) async fn call(
             .await;
     }
     let cancel = runtime.token(session, run)?;
-    let remaining = runtime.remaining(session, run)?;
-    let timeout = requested_timeout.min(remaining.as_millis().min(u128::from(u64::MAX)) as u64);
+    let wait = Duration::from_millis(requested_timeout);
     let execute = jobs.read(
         session,
         parsed.job_id,
         after_seq,
         limit,
-        Duration::from_millis(timeout),
+        wait,
         parsed.inspect_process,
     );
     tokio::pin!(execute);
@@ -127,10 +126,6 @@ pub(super) async fn call(
         result = &mut execute => result,
         _ = cancel.cancelled() => {
             return runtime.settle(session, slot, interrupted("cancelled"), false, false).await;
-        }
-        _ = tokio::time::sleep(remaining) => {
-            runtime.flag(session, ControlFlag::BudgetExhausted).await?;
-            return runtime.settle(session, slot, interrupted("timeout"), false, false).await;
         }
     };
     match result {

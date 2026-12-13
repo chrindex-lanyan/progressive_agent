@@ -1742,12 +1742,7 @@ async fn startup_on_cold_copy_orphans_bound_uninjected_team_message() {
             provider_id: "fixture".into(),
             model_id: "fixture".into(),
         };
-        let limits = RuntimeSettings {
-            max_steps: 2,
-            max_requests: 2,
-            max_tool_calls: 2,
-            ..RuntimeSettings::default()
-        };
+        let limits = RuntimeSettings::default();
         let run = store
             .start_member_tool_run_with_id(
                 session.id,

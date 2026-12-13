@@ -136,7 +136,7 @@ max_clients = 2
 log_level = "warn"
 
 [runtime]
-max_steps = 10
+empty_reply_limit = 10
 context_budget_tokens = 4096
 
 [prompts]
@@ -151,8 +151,6 @@ global = "file-global"
             ("PA_WORKSPACE_DIR", "../env-workspace"),
             ("PA_MAX_CLIENTS", "7"),
             ("PA_LOG_LEVEL", "debug"),
-            ("PA_RUNTIME_MAX_STEPS", "12"),
-            ("PA_RUNTIME_MAX_TOOL_CALLS", "50"),
             ("PA_RUNTIME_CONTEXT_BUDGET_TOKENS", "8192"),
             ("PA_RUNTIME_APPROVAL_TIMEOUT_SECONDS", "120"),
             ("PA_PROMPT_GLOBAL", ""),
@@ -164,8 +162,7 @@ global = "file-global"
     assert_eq!(config.workspace_dir, temporary.path().join("env-workspace"));
     assert_eq!(config.max_clients, 7);
     assert_eq!(config.log_level, "debug");
-    assert_eq!(config.runtime.max_steps, 12);
-    assert_eq!(config.runtime.max_tool_calls, 50);
+    assert_eq!(config.runtime.empty_reply_limit, 10);
     assert_eq!(config.runtime.context_budget_tokens, Some(8192));
     assert_eq!(config.runtime.approval_timeout_seconds, 120);
     assert_eq!(config.prompts.global.as_deref(), Some(""));
@@ -193,7 +190,7 @@ max_clients = 3
 log_level = "error"
 
 [runtime]
-max_steps = 9
+empty_reply_limit = 9
 
 [prompts]
 workspace = "workspace prompt"
@@ -205,7 +202,7 @@ workspace = "workspace prompt"
     assert_eq!(config.workspace_dir, temporary.path().join("workspace"));
     assert_eq!(config.max_clients, 3);
     assert_eq!(config.log_level, "error");
-    assert_eq!(config.runtime.max_steps, 9);
+    assert_eq!(config.runtime.empty_reply_limit, 9);
     assert_eq!(config.prompts.global, None);
     assert_eq!(
         config.prompts.workspace.as_deref(),
@@ -268,7 +265,10 @@ fn invalid_environment_values_are_static_and_never_echoed() {
     check(&[("PA_MAX_CLIENTS", MARKER)], "PA_MAX_CLIENTS");
     check(&[("PA_DATA_DIR", "")], "PA_DATA_DIR");
     check(&[("PA_WORKSPACE_DIR", "")], "PA_WORKSPACE_DIR");
-    check(&[("PA_RUNTIME_MAX_STEPS", MARKER)], "PA_RUNTIME_MAX_STEPS");
+    check(
+        &[("PA_RUNTIME_CONTEXT_BUDGET_TOKENS", MARKER)],
+        "PA_RUNTIME_CONTEXT_BUDGET_TOKENS",
+    );
     check(&[("PA_PROVIDER_PROFILE", MARKER)], "PA_PROVIDER_PROFILE");
     check(
         &[("PA_PROVIDER_API_KEY_ENV", "not-a-name")],
@@ -282,6 +282,21 @@ fn invalid_environment_values_are_static_and_never_echoed() {
         &[("PA_INGRESS_CONFIG_JSON", "[1,2,3]")],
         "PA_INGRESS_CONFIG_JSON",
     );
+}
+
+#[test]
+fn retired_runtime_environment_names_are_ignored() {
+    let config = load_env(&[
+        ("PA_RUNTIME_MAX_STEPS", "not-a-number"),
+        ("PA_RUNTIME_MAX_TOOL_CALLS", "not-a-number"),
+        ("PA_RUNTIME_MAX_MODEL_REQUESTS", "not-a-number"),
+        ("PA_RUNTIME_MAX_TURN_SECONDS", "not-a-number"),
+    ])
+    .expect("retired names are not parsed");
+    assert_eq!(config.runtime.max_steps, 0);
+    assert_eq!(config.runtime.max_tool_calls, 0);
+    assert_eq!(config.runtime.max_requests, 0);
+    assert_eq!(config.runtime.max_turn_seconds, 0);
 }
 
 #[test]
@@ -678,12 +693,15 @@ fn check_config_rejects_bad_environment_without_echoing_or_creating_files() {
             path.to_str().expect("UTF-8 fixture path"),
             "--check-config",
         ],
-        &[("PA_RUNTIME_MAX_STEPS", "not-a-number")],
+        &[("PA_RUNTIME_CONTEXT_BUDGET_TOKENS", "not-a-number")],
     );
 
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("PA_RUNTIME_MAX_STEPS"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("PA_RUNTIME_CONTEXT_BUDGET_TOKENS"),
+        "stderr: {stderr}"
+    );
     assert!(!stderr.contains("not-a-number"), "value leaked: {stderr}");
     assert!(!temporary.path().join("data").exists());
     assert!(!temporary.path().join("workspace").exists());
@@ -702,7 +720,7 @@ fn check_config_applies_bounds_validation_to_environment_numbers() {
             path.to_str().expect("UTF-8 fixture path"),
             "--check-config",
         ],
-        &[("PA_RUNTIME_MAX_STEPS", "10001")],
+        &[("PA_RUNTIME_CONTEXT_BUDGET_TOKENS", "0")],
     );
 
     assert!(!output.status.success());

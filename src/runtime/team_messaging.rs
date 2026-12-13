@@ -8,6 +8,12 @@ const DEFAULT_WAIT_MS: u64 = 30_000;
 const MAX_WAIT_MS: u64 = 300_000;
 const MAX_WAIT_MEMBERS: usize = crate::team::MAX_TEAM_MEMBERS;
 
+/// The outer guard must outlive the wait's own timeout so the tool returns
+/// `timed_out` instead of an interrupted guard deadline.
+fn wait_guard_timeout(timeout_ms: u64) -> Duration {
+    Duration::from_millis(timeout_ms).saturating_add(super::plan_tools::PLAN_TOOL_TIMEOUT)
+}
+
 pub(super) fn send_definition(leader: bool) -> Value {
     let mut required = vec!["content"];
     let mut properties = json!({"content":{"type":"string","minLength":1,"maxLength":32768}});
@@ -133,6 +139,10 @@ pub(super) async fn call_leader(
             .await;
     }
     let write = matches!(&command, Command::Send(_));
+    let timeout = match &command {
+        Command::Wait { timeout_ms, .. } => wait_guard_timeout(*timeout_ms),
+        Command::Send(_) => super::plan_tools::PLAN_TOOL_TIMEOUT,
+    };
     if write
         && !runtime
             .team_coordinator
@@ -190,6 +200,7 @@ pub(super) async fn call_leader(
         super::plan_tools::DataGuard {
             plan_hash: &hash,
             write,
+            timeout,
         },
         async {
             match command {
@@ -377,5 +388,17 @@ impl RuntimeService {
                 return Ok(final_snapshot);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_guard_outlives_the_requested_wait_within_the_tool_deadline() {
+        assert_eq!(wait_guard_timeout(0), super::plan_tools::PLAN_TOOL_TIMEOUT);
+        assert!(wait_guard_timeout(DEFAULT_WAIT_MS) > Duration::from_millis(DEFAULT_WAIT_MS));
+        assert!(wait_guard_timeout(MAX_WAIT_MS) < Duration::from_secs(330));
     }
 }

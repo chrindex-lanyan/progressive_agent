@@ -12,7 +12,6 @@ use super::{
     state::{CallSlot, Step},
 };
 use crate::providers::search::{APPROVAL_SUMMARY, SearchProvider, SearchRequest, TOOL_DESCRIPTION};
-use crate::storage::ControlFlag;
 use crate::tools::ToolOutcome;
 use crate::wire::RpcError;
 
@@ -169,19 +168,16 @@ pub(super) async fn call(
             .await;
     }
     let cancel = runtime.token(session, run)?;
-    let deadline = Instant::now() + runtime.remaining(session, run)?;
+    let deadline = Instant::now() + provider.timeout();
     let request_cancel = cancel.child_token();
     let execute = provider.search(&request, request_cancel.clone(), deadline.into());
     tokio::pin!(execute);
     let result = tokio::select! {
         biased;
         _ = async { while !runtime.is_poisoned() { tokio::time::sleep(std::time::Duration::from_millis(50)).await; } } => { request_cancel.cancel(); let _ = execute.await; return Err(super::problem("runtime unavailable")); }
-        _ = tokio::time::sleep_until(deadline.into()) => { runtime.flag(session,ControlFlag::BudgetExhausted).await?; request_cancel.cancel(); execute.await }
+        _ = tokio::time::sleep_until(deadline.into()) => { request_cancel.cancel(); execute.await }
         result = &mut execute => result,
     };
-    if Instant::now() >= deadline {
-        runtime.flag(session, ControlFlag::BudgetExhausted).await?;
-    }
     let result = match result {
         Ok(value) => ToolOutcome {
             status: "completed".into(),

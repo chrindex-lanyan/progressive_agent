@@ -1,6 +1,6 @@
 # 功能迭代待办
 
-> 状态：待办索引，不是需求文档。团队协作增强与长程任务预算简化 P0–P2 已实施；桌面端 Phase 1–2 代码完成，待 Ubuntu 22.04 实机打包验收；SSH 已完成 Phase 0.5 决策冻结与 Phase 1 核心边界接入。
+> 状态：待办索引，不是需求文档。团队协作增强与长程任务预算简化 P0–P2 已实施；桌面端 Phase 1–2 代码完成，待 Ubuntu 22.04 实机打包验收；SSH 已完成 Phase 0.5–Phase 2（决策冻结、LocalBackend 边界与 workspace 插件/预置协议）。
 >
 > 排序原则：先核心能力与高风险项，再交付壳，最后远程扩张。
 
@@ -9,7 +9,7 @@
 | 1 | 团队协作增强 | [团队协作增强方案](团队协作增强方案-2026-12-13.md) | 已实施（2026-12-13），见 [ADR-091](../03-详细设计/架构决策记录.md#adr-091团队协作增强授权闩锁成员写执行固定提示词报告全文与-team_stop) | 验收回看；后续迭代另立方案 |
 | 2 | 长程任务预算简化 | [长程任务预算简化方案](长程任务预算简化方案-2026-12-13.md) | P0–P2 已实施（2026-12-13），见 [ADR-092](../03-详细设计/架构决策记录.md#adr-092) | 验收回看；重复结果提醒仍作为后续可选项 |
 | 3 | 桌面端实施 | [桌面端实施方案](桌面端实施方案-2026-12-13.md) | Phase 1–2 代码与 Phase 3 打包配置/许可证脚本支持完成（2026-12-13），`shell-core` 57 项测试与 `src-tauri` Rust 类型/Clippy 核对通过，见 [ADR-093](../03-详细设计/架构决策记录.md#adr-093) | 在 Ubuntu 22.04 环境完成真实 Tauri/AppImage 构建、托盘/Cookie/下载实机验收与正式图标/发布说明 |
-| 4 | SSH 远程工作区 | [SSH 远程工作区方案](SSH远程工作区方案-2026-12-11.md) | Phase 0.5（[ADR-094](../03-详细设计/架构决策记录.md#adr-094) / [FR-WS-03](../02-系统规格需求/系统需求规格说明书.md#fr-ws-03)）与 Phase 1（`WorkspaceLocation` / `WorkspaceBackend` / `LocalBackend` / `BackendResolver`）已完成（2026-12-13），本地零回归 | 进入 Phase 2：扩展 `kind = "workspace"` 插件类型、长连接 RPC、默认预置与失败隔离 |
+| 4 | SSH 远程工作区 | [SSH 远程工作区方案](SSH远程工作区方案-2026-12-11.md) | Phase 0.5–Phase 2 已完成（2026-12-14）：[ADR-094](../03-详细设计/架构决策记录.md#adr-094)、`WorkspaceBackend` / `LocalBackend` / `PluginWorkspaceBackend`、`kind = "workspace"` 注册表与长连接握手、`plugins/ssh` 默认预置与失败隔离均落地并零回归 | 进入 Phase 3：在 `plugins/ssh` 接入 `russh`、主机密钥校验、凭据引用与 `pa-helper` 静态二进制 bootstrap |
 
 ## 排序理由
 

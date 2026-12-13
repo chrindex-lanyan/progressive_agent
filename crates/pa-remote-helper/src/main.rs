@@ -1,0 +1,338 @@
+#![forbid(unsafe_code)]
+//! Remote Linux workspace helper binary (`pa-helper`).
+//!
+//! Launched over an SSH exec channel by `pa-workspace-ssh`; communicates solely
+//! via bounded newline-delimited JSON-RPC 2.0 on stdin/stdout, never binds TCP
+//! ports, never installs system services, and exits cleanly on stdin EOF.
+
+use std::{
+    env, fs,
+    io::{self, BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+use pa_plugin_protocol::{
+    MAX_FRAME_BYTES, NOT_READY, RpcError, failure, success, validate_request,
+    workspace::{
+        HELPER_METHOD_HANDSHAKE, HELPER_METHOD_PING, HELPER_PROTOCOL_MAJOR, HelperHandshakeParams,
+        HelperHandshakeResult, helper_protocol_version, normalize_linux_arch,
+    },
+};
+use serde_json::{Value, json};
+
+const HELPER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+struct HelperState {
+    canonical_root: PathBuf,
+    bwrap_available: bool,
+}
+
+impl HelperState {
+    fn open(root: &Path) -> Result<Self, String> {
+        let canonical = fs::canonicalize(root)
+            .map_err(|err| format!("failed to canonicalize workspace root: {err}"))?;
+        let meta = fs::metadata(&canonical)
+            .map_err(|err| format!("failed to stat workspace root: {err}"))?;
+        if !meta.is_dir() {
+            return Err("workspace root is not a directory".to_string());
+        }
+        Ok(Self {
+            canonical_root: canonical,
+            bwrap_available: probe_bwrap(),
+        })
+    }
+
+    fn capabilities(&self) -> Vec<String> {
+        let mut caps = vec!["fs".to_string(), "search".to_string()];
+        // ADR-094 hard gate: remote command/job/sandbox capabilities require bwrap.
+        if self.bwrap_available {
+            caps.push("exec".to_string());
+            caps.push("job".to_string());
+            caps.push("sandbox".to_string());
+        }
+        caps
+    }
+
+    fn handle_frame(&self, line: &str) -> Option<Value> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let value: Value = match serde_json::from_str(trimmed) {
+            Ok(value) => value,
+            Err(_) => {
+                return Some(failure(
+                    Value::Null,
+                    RpcError::new(-32700, "invalid JSON frame"),
+                ));
+            }
+        };
+        let id = value.get("id").cloned().unwrap_or(Value::Null);
+        if let Err(err) = validate_request(&value) {
+            return Some(failure(id, err));
+        }
+        value.get("id")?;
+
+        let method = value
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let params = value.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        match method {
+            HELPER_METHOD_HANDSHAKE => {
+                let parsed: HelperHandshakeParams = match serde_json::from_value(params) {
+                    Ok(parsed) => parsed,
+                    Err(_) => {
+                        return Some(failure(
+                            id,
+                            RpcError::invalid_params("invalid helper.handshake params"),
+                        ));
+                    }
+                };
+                if parsed.protocol.major != HELPER_PROTOCOL_MAJOR {
+                    return Some(failure(
+                        id,
+                        RpcError::new(
+                            NOT_READY,
+                            format!(
+                                "unsupported helper protocol major {}; expected {}",
+                                parsed.protocol.major, HELPER_PROTOCOL_MAJOR
+                            ),
+                        )
+                        .with_data(json!({"code": "unsupported_helper_protocol"})),
+                    ));
+                }
+                if parsed.expected_version != HELPER_VERSION {
+                    return Some(failure(
+                        id,
+                        RpcError::new(
+                            NOT_READY,
+                            format!(
+                                "helper version mismatch: running {}, expected {}",
+                                HELPER_VERSION, parsed.expected_version
+                            ),
+                        )
+                        .with_data(json!({"code": "helper_version_mismatch"})),
+                    ));
+                }
+                let arch = normalize_linux_arch(env::consts::ARCH).unwrap_or(env::consts::ARCH);
+                let result = HelperHandshakeResult {
+                    protocol: helper_protocol_version(),
+                    helper_version: HELPER_VERSION.to_string(),
+                    os: env::consts::OS.to_string(),
+                    arch: arch.to_string(),
+                    canonical_root: self.canonical_root.to_string_lossy().into_owned(),
+                    bwrap_available: self.bwrap_available,
+                    capabilities: self.capabilities(),
+                };
+                Some(success(id, json!(result)))
+            }
+            HELPER_METHOD_PING => Some(success(
+                id,
+                json!({
+                    "ok": true,
+                    "helper_version": HELPER_VERSION,
+                    "bwrap_available": self.bwrap_available,
+                }),
+            )),
+            _ => Some(failure(
+                id,
+                RpcError::new(-32601, format!("method not found: {method}")),
+            )),
+        }
+    }
+}
+
+fn probe_bwrap() -> bool {
+    Command::new("bwrap")
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> io::Result<Option<bool>> {
+    buf.clear();
+    let mut oversized = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return if buf.is_empty() && !oversized {
+                Ok(None)
+            } else {
+                Ok(Some(oversized))
+            };
+        }
+        let mut consumed = 0usize;
+        let mut found_nl = false;
+        for &byte in available {
+            consumed += 1;
+            if byte == b'\n' {
+                found_nl = true;
+                break;
+            }
+            if byte == b'\r' {
+                continue;
+            }
+            if buf.len() < MAX_FRAME_BYTES {
+                buf.push(byte);
+            } else {
+                oversized = true;
+            }
+        }
+        reader.consume(consumed);
+        if found_nl {
+            return Ok(Some(oversized));
+        }
+    }
+}
+
+fn parse_cli(args: &[String]) -> Result<Option<PathBuf>, String> {
+    let mut i = 1usize;
+    let mut workspace_root: Option<PathBuf> = None;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--version" => return Ok(None),
+            "--workspace-root" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--workspace-root requires a path".to_string())?;
+                workspace_root = Some(PathBuf::from(value));
+                i += 2;
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    workspace_root
+        .map(Some)
+        .ok_or_else(|| "missing required --workspace-root <path>".to_string())
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let root = match parse_cli(&args) {
+        Ok(None) => {
+            println!("{HELPER_VERSION}");
+            return;
+        }
+        Ok(Some(root)) => root,
+        Err(msg) => {
+            eprintln!("pa-helper: {msg}");
+            std::process::exit(2);
+        }
+    };
+    let state = match HelperState::open(&root) {
+        Ok(state) => state,
+        Err(msg) => {
+            eprintln!("pa-helper: {msg}");
+            std::process::exit(3);
+        }
+    };
+
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut writer = stdout.lock();
+    let mut raw = Vec::with_capacity(4096);
+
+    while let Ok(Some(oversized)) = read_bounded_line(&mut reader, &mut raw) {
+        let response = if oversized {
+            Some(failure(
+                Value::Null,
+                RpcError::new(-32600, "request frame exceeds maximum size"),
+            ))
+        } else {
+            let line = String::from_utf8_lossy(&raw);
+            state.handle_frame(&line)
+        };
+        if let Some(frame) = response {
+            let mut out = match serde_json::to_vec(&frame) {
+                Ok(bytes) => bytes,
+                Err(_) => continue,
+            };
+            out.push(b'\n');
+            if writer.write_all(&out).is_err() || writer.flush().is_err() {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pa_plugin_protocol::ProtocolVersion;
+
+    #[test]
+    fn handshake_and_ping_enforce_version_protocol_and_bwrap_gate() {
+        let state_with_bwrap = HelperState {
+            canonical_root: PathBuf::from("/tmp"),
+            bwrap_available: true,
+        };
+        let req = pa_plugin_protocol::request(
+            1,
+            HELPER_METHOD_HANDSHAKE,
+            json!(HelperHandshakeParams {
+                protocol: helper_protocol_version(),
+                expected_version: HELPER_VERSION.to_string(),
+                workspace_root: "/tmp".to_string(),
+            }),
+        );
+        let reply = state_with_bwrap.handle_frame(&req.to_string()).unwrap();
+        let hs: HelperHandshakeResult = serde_json::from_value(reply["result"].clone()).unwrap();
+        assert!(hs.validate(HELPER_VERSION).is_ok());
+        assert!(hs.bwrap_available);
+        assert!(hs.capabilities.contains(&"sandbox".to_string()));
+
+        // Without bwrap, exec/job/sandbox are omitted per ADR-094 hard gate.
+        let state_no_bwrap = HelperState {
+            canonical_root: PathBuf::from("/tmp"),
+            bwrap_available: false,
+        };
+        let reply2 = state_no_bwrap.handle_frame(&req.to_string()).unwrap();
+        let hs2: HelperHandshakeResult = serde_json::from_value(reply2["result"].clone()).unwrap();
+        assert!(hs2.validate(HELPER_VERSION).is_ok());
+        assert!(!hs2.bwrap_available);
+        assert_eq!(hs2.capabilities, vec!["fs", "search"]);
+
+        // Version mismatch fails closed.
+        let bad_ver = pa_plugin_protocol::request(
+            2,
+            HELPER_METHOD_HANDSHAKE,
+            json!(HelperHandshakeParams {
+                protocol: helper_protocol_version(),
+                expected_version: "9.9.9".to_string(),
+                workspace_root: "/tmp".to_string(),
+            }),
+        );
+        let bad_reply = state_with_bwrap.handle_frame(&bad_ver.to_string()).unwrap();
+        assert_eq!(bad_reply["error"]["code"], NOT_READY);
+
+        // Protocol major mismatch fails closed.
+        let bad_proto = pa_plugin_protocol::request(
+            3,
+            HELPER_METHOD_HANDSHAKE,
+            json!(HelperHandshakeParams {
+                protocol: ProtocolVersion {
+                    major: 99,
+                    minor: 0
+                },
+                expected_version: HELPER_VERSION.to_string(),
+                workspace_root: "/tmp".to_string(),
+            }),
+        );
+        let bad_proto_reply = state_with_bwrap
+            .handle_frame(&bad_proto.to_string())
+            .unwrap();
+        assert_eq!(bad_proto_reply["error"]["code"], NOT_READY);
+
+        // Ping works cleanly.
+        let ping = pa_plugin_protocol::request(4, HELPER_METHOD_PING, json!({}));
+        let ping_reply = state_with_bwrap.handle_frame(&ping.to_string()).unwrap();
+        assert_eq!(ping_reply["result"]["ok"], true);
+    }
+}

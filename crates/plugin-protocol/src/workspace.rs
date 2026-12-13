@@ -1,9 +1,12 @@
 #![forbid(unsafe_code)]
-//! Workspace backend plugin protocol types and handshake validation.
+//! Workspace backend plugin and remote helper protocol types.
 //!
-//! Shared between Core (`progressive_agent`) and `kind = "workspace"` plugins
-//! (starting with the preset `plugins/ssh` plugin) so manifest declarations,
-//! handshake envelopes, and capability checks cannot drift.
+//! Shared between Core (`progressive_agent`), `kind = "workspace"` plugins
+//! (`plugins/ssh` -> `pa-workspace-ssh`), and the remote static helper binary
+//! (`crates/pa-remote-helper` -> `pa-helper`) so handshake envelopes, state
+//! machines, and capability checks cannot drift.
+
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
@@ -12,11 +15,25 @@ use crate::ProtocolVersion;
 pub const WORKSPACE_PROTOCOL_MAJOR: u16 = 1;
 pub const WORKSPACE_PROTOCOL_MINOR: u16 = 0;
 
+pub const HELPER_PROTOCOL_MAJOR: u16 = 1;
+pub const HELPER_PROTOCOL_MINOR: u16 = 0;
+
 pub const VALID_WORKSPACE_CAPABILITIES: &[&str] =
     &["fs", "search", "exec", "job", "sandbox", "shell"];
 
+pub const SUPPORTED_REMOTE_ARCHS: &[&str] = &["x86_64", "aarch64"];
+
 pub const METHOD_HANDSHAKE: &str = "workspace.handshake";
 pub const METHOD_CAPABILITIES: &str = "workspace.capabilities";
+
+pub const METHOD_SSH_PROBE: &str = "ssh.probe";
+pub const METHOD_SSH_INSTALL_HELPER: &str = "ssh.install_helper";
+pub const METHOD_SSH_OPEN: &str = "ssh.open";
+pub const METHOD_SSH_CLOSE: &str = "ssh.close";
+pub const METHOD_SSH_STATUS: &str = "ssh.status";
+
+pub const HELPER_METHOD_HANDSHAKE: &str = "helper.handshake";
+pub const HELPER_METHOD_PING: &str = "helper.ping";
 
 pub const fn protocol_version() -> ProtocolVersion {
     ProtocolVersion {
@@ -25,8 +42,23 @@ pub const fn protocol_version() -> ProtocolVersion {
     }
 }
 
+pub const fn helper_protocol_version() -> ProtocolVersion {
+    ProtocolVersion {
+        major: HELPER_PROTOCOL_MAJOR,
+        minor: HELPER_PROTOCOL_MINOR,
+    }
+}
+
 pub fn is_valid_capability(cap: &str) -> bool {
     VALID_WORKSPACE_CAPABILITIES.contains(&cap)
+}
+
+pub fn normalize_linux_arch(raw: &str) -> Option<&'static str> {
+    match raw.trim() {
+        "x86_64" | "amd64" => Some("x86_64"),
+        "aarch64" | "arm64" => Some("aarch64"),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -87,6 +119,355 @@ pub struct CapabilitiesResult {
     pub detail: Option<String>,
 }
 
+/// Remote workspace connection and helper lifecycle states (Section 5.3 + TOFU).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteWorkspaceState {
+    Unconfigured,
+    Connecting,
+    HostKeyUntrusted,
+    HostKeyMismatch,
+    AuthFailed,
+    UnsupportedTarget,
+    HelperInstalling,
+    HelperMissing,
+    HelperVersionMismatch,
+    Ready,
+    Disconnected,
+    Unavailable,
+}
+
+impl RemoteWorkspaceState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unconfigured => "unconfigured",
+            Self::Connecting => "connecting",
+            Self::HostKeyUntrusted => "host_key_untrusted",
+            Self::HostKeyMismatch => "host_key_mismatch",
+            Self::AuthFailed => "auth_failed",
+            Self::UnsupportedTarget => "unsupported_target",
+            Self::HelperInstalling => "helper_installing",
+            Self::HelperMissing => "helper_missing",
+            Self::HelperVersionMismatch => "helper_version_mismatch",
+            Self::Ready => "ready",
+            Self::Disconnected => "disconnected",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// Credential reference for SSH authentication.
+///
+/// Never carries raw private key contents or plaintext passwords over RPC or in
+/// persisted workspace metadata; values are read locally from the referenced
+/// file or environment variable only when establishing a connection.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SshAuthRef {
+    KeyFile {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        passphrase_env: Option<String>,
+    },
+    PasswordEnv {
+        env: String,
+    },
+}
+
+impl fmt::Debug for SshAuthRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::KeyFile {
+                path,
+                passphrase_env,
+            } => f
+                .debug_struct("KeyFile")
+                .field("path", path)
+                .field("has_passphrase_env", &passphrase_env.is_some())
+                .finish(),
+            Self::PasswordEnv { env } => f.debug_struct("PasswordEnv").field("env", env).finish(),
+        }
+    }
+}
+
+const fn default_ssh_port() -> u16 {
+    22
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SshTarget {
+    pub connection_id: String,
+    pub host: String,
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,
+    pub username: String,
+    pub remote_root: String,
+    pub auth: SshAuthRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+impl SshTarget {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let valid_token = |s: &str, max: usize| -> bool {
+            !s.is_empty()
+                && s.len() <= max
+                && !s.chars().any(|c| c.is_control() || c.is_whitespace())
+        };
+        if !valid_token(&self.connection_id, 128)
+            || self.connection_id.contains('/')
+            || self.connection_id.contains('\\')
+        {
+            return Err("invalid_connection_id");
+        }
+        if !valid_token(&self.host, 255) {
+            return Err("invalid_ssh_host");
+        }
+        if self.port == 0 {
+            return Err("invalid_ssh_port");
+        }
+        if !valid_token(&self.username, 128) {
+            return Err("invalid_ssh_username");
+        }
+        if !self.remote_root.starts_with('/')
+            || self.remote_root.len() > 4096
+            || self.remote_root.chars().any(char::is_control)
+            || self.remote_root.split('/').any(|seg| seg == "..")
+        {
+            return Err("invalid_remote_root");
+        }
+        match &self.auth {
+            SshAuthRef::KeyFile {
+                path,
+                passphrase_env,
+            } => {
+                if path.is_empty() || path.len() > 4096 || path.chars().any(char::is_control) {
+                    return Err("invalid_key_path");
+                }
+                if let Some(env_name) = passphrase_env
+                    && !valid_env_name(env_name)
+                {
+                    return Err("invalid_env_name");
+                }
+            }
+            SshAuthRef::PasswordEnv { env } => {
+                if !valid_env_name(env) {
+                    return Err("invalid_env_name");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn host_key_id(&self) -> String {
+        format!("{}:{}", self.host.to_ascii_lowercase(), self.port)
+    }
+}
+
+fn valid_env_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    (1..=128).contains(&bytes.len())
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HostKeyInfo {
+    pub host_id: String,
+    pub algorithm: String,
+    pub sha256_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_fingerprint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SshProbeParams {
+    pub target: SshTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_host_key_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper_binary_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SshProbeResult {
+    pub state: RemoteWorkspaceState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_helper_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub installed_helper_versions: Vec<String>,
+    #[serde(default)]
+    pub install_confirmation_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_key: Option<HostKeyInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SshInstallHelperParams {
+    pub target: SshTarget,
+    pub confirm_install: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_host_key_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper_binary_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SshInstallHelperResult {
+    pub state: RemoteWorkspaceState,
+    pub helper_version: String,
+    pub arch: String,
+    pub remote_path: String,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preserved_previous_versions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SshOpenParams {
+    pub target: SshTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_host_key_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper_binary_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SshOpenResult {
+    pub state: RemoteWorkspaceState,
+    pub connection_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch: Option<String>,
+    #[serde(default)]
+    pub bwrap_available: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_key: Option<HostKeyInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SshCloseParams {
+    pub connection_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_root: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SshCloseResult {
+    pub closed: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SshStatusParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ActiveRemoteSession {
+    pub connection_id: String,
+    pub remote_root: String,
+    pub canonical_root: String,
+    pub state: RemoteWorkspaceState,
+    pub helper_version: String,
+    pub os: String,
+    pub arch: String,
+    pub bwrap_available: bool,
+    pub capabilities: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SshStatusResult {
+    pub sessions: Vec<ActiveRemoteSession>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HelperHandshakeParams {
+    pub protocol: ProtocolVersion,
+    pub expected_version: String,
+    pub workspace_root: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HelperHandshakeResult {
+    pub protocol: ProtocolVersion,
+    pub helper_version: String,
+    pub os: String,
+    pub arch: String,
+    pub canonical_root: String,
+    pub bwrap_available: bool,
+    pub capabilities: Vec<String>,
+}
+
+impl HelperHandshakeResult {
+    pub fn validate(&self, expected_version: &str) -> Result<(), &'static str> {
+        if self.protocol.major != HELPER_PROTOCOL_MAJOR {
+            return Err("unsupported_helper_protocol");
+        }
+        if self.helper_version != expected_version {
+            return Err("helper_version_mismatch");
+        }
+        if self.os != "linux" || normalize_linux_arch(&self.arch).is_none() {
+            return Err("unsupported_target");
+        }
+        if !self.canonical_root.starts_with('/') {
+            return Err("invalid_remote_root");
+        }
+        if self.capabilities.is_empty()
+            || !self
+                .capabilities
+                .iter()
+                .all(|cap| is_valid_capability(cap.as_str()))
+        {
+            return Err("invalid_helper_capability");
+        }
+        // ADR-094 hard gate: without bwrap, exec/job/sandbox must never be advertised.
+        if !self.bwrap_available
+            && self
+                .capabilities
+                .iter()
+                .any(|c| matches!(c.as_str(), "exec" | "job" | "sandbox"))
+        {
+            return Err("bwrap_hard_gate_violated");
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,5 +516,70 @@ mod tests {
         let raw_cap =
             r#"{"backend_id":"ssh","capabilities":["fs"],"ready":false,"unknown_field":true}"#;
         assert!(serde_json::from_str::<CapabilitiesResult>(raw_cap).is_err());
+    }
+
+    #[test]
+    fn helper_handshake_enforces_version_target_and_bwrap_hard_gate() {
+        let ok_bwrap = HelperHandshakeResult {
+            protocol: helper_protocol_version(),
+            helper_version: "0.1.0".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            canonical_root: "/srv/app".into(),
+            bwrap_available: true,
+            capabilities: vec![
+                "fs".into(),
+                "search".into(),
+                "exec".into(),
+                "job".into(),
+                "sandbox".into(),
+            ],
+        };
+        assert!(ok_bwrap.validate("0.1.0").is_ok());
+        assert_eq!(ok_bwrap.validate("0.2.0"), Err("helper_version_mismatch"));
+
+        let ok_no_bwrap = HelperHandshakeResult {
+            bwrap_available: false,
+            capabilities: vec!["fs".into(), "search".into()],
+            ..ok_bwrap.clone()
+        };
+        assert!(ok_no_bwrap.validate("0.1.0").is_ok());
+
+        let illegal_exec_no_bwrap = HelperHandshakeResult {
+            bwrap_available: false,
+            capabilities: vec!["fs".into(), "exec".into()],
+            ..ok_bwrap
+        };
+        assert_eq!(
+            illegal_exec_no_bwrap.validate("0.1.0"),
+            Err("bwrap_hard_gate_violated")
+        );
+    }
+
+    #[test]
+    fn ssh_target_validation_rejects_traversal_and_invalid_env_names() {
+        let target = SshTarget {
+            connection_id: "dev-1".into(),
+            host: "10.0.0.5".into(),
+            port: 2222,
+            username: "lanyan".into(),
+            remote_root: "/srv/repo".into(),
+            auth: SshAuthRef::PasswordEnv {
+                env: "PA_TEST_SSH_PASS".into(),
+            },
+            timeout_ms: Some(10_000),
+        };
+        assert!(target.validate().is_ok());
+        assert_eq!(target.host_key_id(), "10.0.0.5:2222");
+
+        let mut bad_root = target.clone();
+        bad_root.remote_root = "/srv/../etc".into();
+        assert_eq!(bad_root.validate(), Err("invalid_remote_root"));
+
+        let mut bad_env = target.clone();
+        bad_env.auth = SshAuthRef::PasswordEnv {
+            env: "BAD-ENV".into(),
+        };
+        assert_eq!(bad_env.validate(), Err("invalid_env_name"));
     }
 }

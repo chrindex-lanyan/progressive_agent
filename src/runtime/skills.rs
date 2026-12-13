@@ -528,13 +528,6 @@ pub(super) async fn call(
             .settle(session, slot, denied("cancelled"), false, false)
             .await;
     }
-    let remaining = runtime.remaining(session, run)?;
-    if remaining.is_zero() {
-        runtime.flag(session, ControlFlag::BudgetExhausted).await?;
-        return runtime
-            .settle(session, slot, denied("timeout"), false, false)
-            .await;
-    }
     {
         let mut c = runtime.lock();
         if let Some(owner) = c

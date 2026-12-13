@@ -26,13 +26,6 @@ enum StopSequence {
 enum Case {
     Stream(StopSequence),
     Running(StopSequence),
-    ToolBudget,
-    ToolExhaustion,
-    ActiveDeadline,
-    StepLimitStopped,
-    RequestLimitStopped,
-    StepExhaustion,
-    RequestExhaustion,
     DenyB,
     TimeoutB,
     RestartBoundary,
@@ -206,22 +199,13 @@ impl Fixture {
             axum::serve(listener, app).await.unwrap();
         });
         let mut settings = RuntimeSettings {
-            max_steps: 4,
-            max_requests: 4,
-            max_tool_calls: 4,
-            max_turn_seconds: 10,
             approval_timeout_seconds: 5,
             model_retry_limit: 0,
             context_budget_tokens: Some(262144),
             ..RuntimeSettings::default()
         };
-        match case {
-            Case::ToolBudget | Case::ToolExhaustion => settings.max_tool_calls = 1,
-            Case::ActiveDeadline => settings.max_turn_seconds = 2,
-            Case::StepLimitStopped | Case::StepExhaustion => settings.max_steps = 1,
-            Case::RequestLimitStopped | Case::RequestExhaustion => settings.max_requests = 1,
-            Case::TimeoutB => settings.approval_timeout_seconds = 1,
-            _ => {}
+        if matches!(case, Case::TimeoutB) {
+            settings.approval_timeout_seconds = 1;
         }
         let mut store = Storage::open(&data, &workspace).unwrap();
         let session = store
@@ -652,11 +636,7 @@ async fn scenario(f: &mut Fixture, case: Case) {
             .tools,
         1
     );
-    let tool_budget = matches!(case, Case::ToolBudget | Case::ToolExhaustion);
-    let stopped = !matches!(
-        case,
-        Case::ToolExhaustion | Case::StepExhaustion | Case::RequestExhaustion
-    );
+    let stopped = true;
     let sequence = match case {
         Case::Running(mode) => mode,
         Case::RestartUnknown => StopSequence::Upgrade,
@@ -665,58 +645,38 @@ async fn scenario(f: &mut Fixture, case: Case) {
     if stopped {
         f.stop(sequence).await;
     }
-    let pending = if stopped {
-        Some(f.submit("Pending input cannot clear stop or review").await)
-    } else {
-        None
-    };
+    let pending = f.submit("Pending input cannot clear stop or review").await;
     let cancelled = matches!(
         case,
-        Case::Running(StopSequence::Immediate | StopSequence::Upgrade)
-            | Case::ActiveDeadline
-            | Case::RestartUnknown
+        Case::Running(StopSequence::Immediate | StopSequence::Upgrade) | Case::RestartUnknown
     );
-    let blocked_b = cancelled
-        || tool_budget
-        || matches!(case, Case::DenyB | Case::TimeoutB | Case::RestartBoundary);
+    let blocked_b =
+        cancelled || matches!(case, Case::DenyB | Case::TimeoutB | Case::RestartBoundary);
     if !cancelled {
         assert!(
             processes.iter().all(ProcessIdentity::alive),
             "boundary cancelled already-running A"
         );
         f.release_a().await;
-        if !tool_budget {
-            let b = f.waiting(Some(a)).await;
-            assert!(
-                !f.workspace.join("B-marker").exists(),
-                "stop was mistaken for approval"
-            );
-            match case {
-                Case::DenyB => f.decide(b, false).await,
-                Case::TimeoutB => {} // Observe the real configured approval deadline via drain.
-                // End the old process owner while B still lacks human approval.
-                // The later real drop/reopen must never restore its step qualification.
-                Case::RestartBoundary => f.rt().shutdown(),
-                _ => f.decide(b, true).await,
-            }
+        let b = f.waiting(Some(a)).await;
+        assert!(
+            !f.workspace.join("B-marker").exists(),
+            "stop was mistaken for approval"
+        );
+        match case {
+            Case::DenyB => f.decide(b, false).await,
+            Case::TimeoutB => {} // Observe the real configured approval deadline via drain.
+            // End the old process owner while B still lacks human approval.
+            // The later real drop/reopen must never restore its step qualification.
+            Case::RestartBoundary => f.rt().shutdown(),
+            _ => f.decide(b, true).await,
         }
     }
-    // ActiveDeadline intentionally never releases A; the real active timer cancels it.
     f.idle().await;
     ended(&processes).await;
     f.sentinel_alive();
     let primaries = f.primaries().await;
     f.assert_reaped(&primaries[0]).await;
-    if tool_budget || matches!(case, Case::ActiveDeadline) {
-        assert_eq!(
-            f.rt().approvals(f.session).await.unwrap()["approvals"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1,
-            "B reached approval despite exhausted budget"
-        );
-    }
     assert_eq!(
         std::fs::read_to_string(f.workspace.join("A-started")).unwrap(),
         "A\n",
@@ -746,31 +706,10 @@ async fn scenario(f: &mut Fixture, case: Case) {
         assert_eq!(primaries[1].payload["status"] == "completed", !blocked_b);
     }
     let state = f.rt().state(f.session).await.unwrap();
-    let budget_reason = match case {
-        Case::ToolExhaustion => Some("turn_tool_call_limit"),
-        Case::StepExhaustion => Some("turn_step_limit"),
-        Case::RequestExhaustion => Some("turn_request_limit"),
-        _ => None,
-    };
-    if let Some(reason) = budget_reason {
-        let history = f.history().await;
-        let finished = history.iter().find(|e| e.kind == "run.finished").unwrap();
-        assert_eq!(finished.payload["status"], "failed");
-        assert_eq!(finished.payload["reason"], reason);
-    }
-    let exhausted = tool_budget || matches!(case, Case::ActiveDeadline) || budget_reason.is_some();
-    assert_eq!(state["controls"]["budget_exhausted"], exhausted);
+    assert_eq!(state["controls"]["budget_exhausted"], false);
     assert_eq!(state["controls"]["needs_review"], cancelled);
-    // A request-budget rejection may prepare a second step, but never sends request 2.
-    let steps = if matches!(case, Case::RequestExhaustion) {
-        2
-    } else {
-        1
-    };
-    f.evidence(if blocked_b { 1 } else { 2 }, steps).await;
-    if let Some(input) = pending {
-        f.pending(input).await;
-    }
+    f.evidence(if blocked_b { 1 } else { 2 }, 1).await;
+    f.pending(pending).await;
 
     if matches!(case, Case::RestartBoundary | Case::RestartUnknown) {
         let original_bytes: Vec<_> = primaries.iter().map(|e| encode(e).unwrap()).collect();
@@ -785,7 +724,7 @@ async fn scenario(f: &mut Fixture, case: Case) {
             f.rt().state(f.session).await.unwrap()["controls"]["user_stopped"],
             true
         );
-        f.pending(pending.unwrap()).await;
+        f.pending(pending).await;
         assert_eq!(
             f.primaries()
                 .await
@@ -808,7 +747,7 @@ async fn scenario(f: &mut Fixture, case: Case) {
             f.rt().verify_effect(f.session, Uuid::new_v4(), slot.call_id,
                 VerificationResolution::ConfirmedCompleted,
                 "Inspected isolated workspace: A-started contains exactly one A; owned parent/child ended, A-finished and B-marker absent. The observed marker effect is accounted for; do not retry.".into()).await.unwrap();
-            f.pending(pending.unwrap()).await;
+            f.pending(pending).await;
             assert_eq!(
                 f.rt().state(f.session).await.unwrap()["controls"]["user_stopped"],
                 true
@@ -884,34 +823,6 @@ async fn s01_running_immediate_cancels_owned_group_and_blocks_b() {
 #[tokio::test]
 async fn s01_running_boundary_upgrade_retains_unknown_and_blocks_b() {
     exercise(Case::Running(StopSequence::Upgrade)).await;
-}
-#[tokio::test]
-async fn s01_running_boundary_tool_budget_refuses_b_before_spawn() {
-    exercise(Case::ToolBudget).await;
-}
-#[tokio::test]
-async fn s01_running_tool_budget_explains_why_the_turn_failed() {
-    exercise(Case::ToolExhaustion).await;
-}
-#[tokio::test]
-async fn s01_running_boundary_active_deadline_keeps_a_fact_and_blocks_b() {
-    exercise(Case::ActiveDeadline).await;
-}
-#[tokio::test]
-async fn s01_running_boundary_at_step_limit_does_not_charge_unattempted_step() {
-    exercise(Case::StepLimitStopped).await;
-}
-#[tokio::test]
-async fn s01_running_boundary_at_request_limit_does_not_charge_unattempted_request() {
-    exercise(Case::RequestLimitStopped).await;
-}
-#[tokio::test]
-async fn s01_running_step_budget_independently_blocks_next_step() {
-    exercise(Case::StepExhaustion).await;
-}
-#[tokio::test]
-async fn s01_running_request_budget_independently_blocks_next_send() {
-    exercise(Case::RequestExhaustion).await;
 }
 #[tokio::test]
 async fn s01_running_boundary_b_denial_is_not_approval() {

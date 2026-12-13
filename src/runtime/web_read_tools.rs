@@ -5,7 +5,6 @@ use super::{
     tool_description,
 };
 use crate::journal::JournalEvent;
-use crate::storage::ControlFlag;
 use crate::tools::ToolOutcome;
 use crate::web_read::{self, MAX_URL_BYTES, READ_TIMEOUT, WebReadRequest};
 use crate::wire::RpcError;
@@ -206,8 +205,7 @@ pub(super) async fn call(
     }
 
     let admitted = Instant::now();
-    let turn_deadline = admitted + runtime.remaining(session, run)?;
-    let deadline = turn_deadline.min(admitted + READ_TIMEOUT);
+    let deadline = admitted + READ_TIMEOUT;
     let cancel = runtime.token(session, run)?.child_token();
     let read = web_read::fetch(&request, &cancel, deadline);
     tokio::pin!(read);
@@ -225,12 +223,7 @@ pub(super) async fn call(
         result = &mut read => result,
     };
     let finished_at = Instant::now();
-    // Recording the exhausted turn budget cancels the owner and its child
-    // tokens. Classify the read using the state before that bookkeeping.
     let externally_cancelled = cancel.is_cancelled();
-    if finished_at >= turn_deadline {
-        runtime.flag(session, ControlFlag::BudgetExhausted).await?;
-    }
     let outcome = if externally_cancelled {
         failure("web_read_cancelled", "cancelled")
     } else if finished_at >= deadline {

@@ -8,10 +8,6 @@ use tempfile::TempDir;
 
 fn tool_limits() -> Value {
     json!({
-        "max_steps": 8,
-        "max_tool_calls": 8,
-        "max_requests": 8,
-        "max_turn_seconds": 1800,
         "context_budget_tokens": 32768,
         "empty_reply_limit": 3,
         "model_retry_limit": 2,
@@ -66,6 +62,235 @@ fn start_tool_with_limits(
             limits,
         )
         .unwrap()
+}
+
+#[test]
+fn completion_notice_carries_full_report_and_report_endpoint() {
+    let (_temp, mut storage, session, member) = fixture();
+    let task_id = storage.seed_test_auto_task(session).unwrap();
+    let run = storage
+        .seed_legacy_dispatch_run(
+            session,
+            member.id,
+            task_id,
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            "report-test",
+            &selection(),
+            "do work",
+            None,
+        )
+        .unwrap();
+    let report = format!("{}\nfull-tail", "r".repeat(3000));
+    storage
+        .complete_member_run(session, run.id, member.id, &report, "stop", None)
+        .unwrap();
+
+    let completions = storage.completion_list(session, 10).unwrap();
+    assert_eq!(completions.len(), 1);
+    let completion = &completions[0];
+    assert!(completion.has_full_report);
+    assert_eq!(completion.summary.chars().count(), 1024);
+    assert_eq!(
+        storage
+            .completion_report(session, completion.id)
+            .unwrap()
+            .unwrap()
+            .0
+            .as_str(),
+        report.as_str()
+    );
+    assert!(
+        !storage
+            .completion_report(session, completion.id)
+            .unwrap()
+            .unwrap()
+            .1
+    );
+
+    let source = storage
+        .team_completion_source(session, completion.id)
+        .unwrap();
+    assert_eq!(source.untrusted_report.as_deref(), Some(report.as_str()));
+    assert!(!source.untrusted_report_truncated);
+
+    let listed = storage
+        .list_inputs(session)
+        .unwrap()
+        .into_iter()
+        .find(|input| input.id == completion.id)
+        .unwrap();
+    assert!(listed.content.chars().count() <= 241);
+    let pending = storage
+        .pending_inputs(session)
+        .unwrap()
+        .into_iter()
+        .find(|input| input.id == completion.id)
+        .unwrap();
+    assert!(pending.content.contains("full-tail"));
+}
+
+#[test]
+fn completion_report_exposes_when_the_notice_was_truncated() {
+    let (_temp, mut storage, session, member) = fixture();
+    let task_id = storage.seed_test_auto_task(session).unwrap();
+    let run = storage
+        .seed_legacy_dispatch_run(
+            session,
+            member.id,
+            task_id,
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            "truncated-report-test",
+            &selection(),
+            "do work",
+            None,
+        )
+        .unwrap();
+    // Quotes double under JSON escaping and force the notice encoder to
+    // truncate the report even though the character count is within 256 KiB.
+    let report = "\"".repeat(255 * 1024);
+    storage
+        .complete_member_run(session, run.id, member.id, &report, "stop", None)
+        .unwrap();
+    let completion = storage
+        .completion_list(session, 10)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    assert!(completion.has_full_report);
+    let (text, truncated) = storage
+        .completion_report(session, completion.id)
+        .unwrap()
+        .unwrap();
+    assert!(truncated);
+    assert!(!text.is_empty());
+    assert!(text.len() < report.len());
+}
+
+#[test]
+fn legacy_completion_notice_without_report_still_resolves_after_upgrade() {
+    let (_temp, mut storage, session, member) = fixture();
+    let task_id = storage.seed_test_auto_task(session).unwrap();
+    let run = storage
+        .seed_legacy_dispatch_run(
+            session,
+            member.id,
+            task_id,
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            "legacy-report-test",
+            &selection(),
+            "do work",
+            None,
+        )
+        .unwrap();
+    let report = "legacy report body";
+    storage
+        .complete_member_run(session, run.id, member.id, report, "stop", None)
+        .unwrap();
+    let completion = storage
+        .completion_list(session, 10)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let team_id = storage.team(session).unwrap().unwrap().id;
+    // Simulate a pre-upgrade notice: run.output is already non-NULL, but the
+    // durable input was encoded before the report field existed.
+    let old = CompletionNoticeSource::from_completion(team_id, &completion, None).unwrap();
+    let old_content = old.notice_content();
+    assert!(!old_content.contains("untrusted_report"));
+    storage
+        .db
+        .execute(
+            "UPDATE inputs SET content=?1 WHERE id=?2",
+            params![old_content, completion.id.to_string()],
+        )
+        .unwrap();
+
+    let source = storage
+        .team_completion_source(session, completion.id)
+        .unwrap();
+    assert!(source.untrusted_report.is_none());
+    assert_eq!(source.notice_content(), old_content);
+    assert!(!storage.completion_list(session, 10).unwrap()[0].has_full_report);
+}
+
+#[test]
+fn completion_report_is_absent_for_failed_and_taskless_notices() {
+    let (_temp, mut storage, session, member) = fixture();
+    let task_id = storage.seed_test_auto_task(session).unwrap();
+    let run = storage
+        .seed_legacy_dispatch_run(
+            session,
+            member.id,
+            task_id,
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            "report-test",
+            &selection(),
+            "do work",
+            None,
+        )
+        .unwrap();
+    storage
+        .fail_member_run(
+            session,
+            run.id,
+            member.id,
+            "provider",
+            "member_provider_error",
+            None,
+        )
+        .unwrap();
+    let completions = storage.completion_list(session, 10).unwrap();
+    assert_eq!(completions.len(), 1);
+    assert!(!completions[0].has_full_report);
+    assert_eq!(
+        storage
+            .completion_report(session, completions[0].id)
+            .unwrap(),
+        None
+    );
+
+    let leader = storage.team(session).unwrap().unwrap().leader_member_id;
+    let message = storage
+        .send_message(session, Some(leader), Some(member.id), "wake")
+        .unwrap();
+    let message_run = storage
+        .start_member_message_run(
+            session,
+            Uuid::new_v4(),
+            member.id,
+            &selection(),
+            &tool_limits(),
+            message.id,
+            1,
+        )
+        .unwrap();
+    storage
+        .complete_member_run_progress(
+            session,
+            message_run.id,
+            member.id,
+            "taskless reply",
+            "stop",
+            None,
+            &MemberRunProgress::default(),
+        )
+        .unwrap();
+    let completions = storage.completion_list(session, 10).unwrap();
+    let taskless = completions
+        .iter()
+        .find(|completion| completion.run_id == message_run.id)
+        .expect("taskless completion exists");
+    assert!(!taskless.has_full_report);
+    assert_eq!(
+        storage.completion_report(session, taskless.id).unwrap(),
+        None
+    );
 }
 
 #[test]
@@ -314,12 +539,6 @@ fn run_progress(tools_used: u64) -> MemberRunProgress {
         tools_used,
         active_ms: 1,
     }
-}
-
-fn tool_limits_with_max_tool_calls(max_tool_calls: u32) -> Value {
-    let mut limits = tool_limits();
-    limits["max_tool_calls"] = json!(max_tool_calls);
-    limits
 }
 
 #[test]
@@ -932,7 +1151,7 @@ fn recovery_settles_open_tools_idempotently() {
 }
 
 #[test]
-fn tool_step_and_progress_fail_closed_without_limits() {
+fn tool_progress_fails_closed_without_limits() {
     let (_root, mut storage, session, member) = fixture();
     let run = start_tool(&mut storage, session, member.id);
     storage
@@ -942,7 +1161,9 @@ fn tool_step_and_progress_fail_closed_without_limits() {
             [run.id.to_string()],
         )
         .unwrap();
-    let error = storage
+    // Step admission no longer reads count limits; a legacy run without stored
+    // limits can still prepare, while progress finalization stays fail-closed.
+    storage
         .prepare_member_step(
             session,
             run.id,
@@ -953,11 +1174,7 @@ fn tool_step_and_progress_fail_closed_without_limits() {
             &json!([]),
             None,
         )
-        .unwrap_err();
-    assert_eq!(
-        error.data.as_ref().unwrap()["code"],
-        "member_tools_limits_unavailable"
-    );
+        .unwrap();
     assert!(
         storage
             .complete_member_run_progress(
@@ -971,6 +1188,55 @@ fn tool_step_and_progress_fail_closed_without_limits() {
             )
             .is_err()
     );
+}
+
+#[test]
+fn member_step_tool_intent_and_progress_ignore_retired_count_limits() {
+    let (_root, mut storage, session, member) = fixture();
+    let mut limits = tool_limits();
+    limits["max_steps"] = json!(1);
+    limits["max_requests"] = json!(1);
+    limits["max_tool_calls"] = json!(1);
+    let run = start_tool_with_limits(&mut storage, session, member.id, &limits);
+    for step_index in [1, 2] {
+        let step = storage
+            .prepare_member_step(
+                session,
+                run.id,
+                member.id,
+                step_index,
+                &json!({"model":"mock"}),
+                &selection(),
+                &json!([]),
+                None,
+            )
+            .unwrap();
+        assert_eq!(step.step_index, step_index);
+    }
+    for provider_tool_id in ["call-1", "call-2"] {
+        storage
+            .record_member_tool_intent(
+                session,
+                run.id,
+                member.id,
+                2,
+                Uuid::new_v4(),
+                provider_tool_id,
+                "file.read",
+                "{}",
+                None,
+            )
+            .unwrap();
+    }
+    let progress = MemberRunProgress {
+        steps_used: 2,
+        requests_used: 2,
+        tools_used: 2,
+        active_ms: 1,
+    };
+    storage
+        .complete_member_run_progress(session, run.id, member.id, "done", "stop", None, &progress)
+        .unwrap();
 }
 
 #[test]
@@ -1060,7 +1326,7 @@ fn v11_reopen_adds_v12_defaults_without_fabricating_rows() {
 #[test]
 fn budget_rejection_is_durable_without_counting_or_overwriting_the_first_call() {
     let (_root, mut storage, session, member) = fixture();
-    let limits = tool_limits_with_max_tool_calls(1);
+    let limits = tool_limits();
     let run = start_tool_with_limits(&mut storage, session, member.id, &limits);
     let request = json!({"model":"mock","messages":[{"role":"user","content":"do work"}]});
     storage
@@ -1234,51 +1500,9 @@ fn budget_rejection_is_durable_without_counting_or_overwriting_the_first_call() 
 }
 
 #[test]
-fn budget_rejection_is_rejected_before_the_budget_is_exhausted() {
-    let (_root, mut storage, session, member) = fixture();
-    let limits = tool_limits_with_max_tool_calls(1);
-    let run = start_tool_with_limits(&mut storage, session, member.id, &limits);
-    let request = json!({"model":"mock","messages":[{"role":"user","content":"do work"}]});
-    storage
-        .prepare_member_step(
-            session,
-            run.id,
-            member.id,
-            1,
-            &request,
-            &selection(),
-            &json!([]),
-            None,
-        )
-        .unwrap();
-    let premature = storage
-        .record_member_tool_budget_rejection(
-            session,
-            run.id,
-            member.id,
-            1,
-            Uuid::new_v4(),
-            "premature",
-            "file.read",
-            r#"{"path":"note.txt"}"#,
-            &json!({"code":"member_tool_budget"}),
-            true,
-            None,
-        )
-        .unwrap_err();
-    assert_eq!(premature.code, crate::wire::CONFLICT);
-    assert!(
-        storage
-            .member_tool_calls(session, run.id, member.id)
-            .unwrap()
-            .is_empty()
-    );
-}
-
-#[test]
 fn budget_rejection_survives_a_progress_failure_finalizer() {
     let (_root, mut storage, session, member) = fixture();
-    let limits = tool_limits_with_max_tool_calls(1);
+    let limits = tool_limits();
     let run = start_tool_with_limits(&mut storage, session, member.id, &limits);
     let request = json!({"model":"mock","messages":[{"role":"user","content":"do work"}]});
     storage
@@ -2416,7 +2640,7 @@ fn terminal_evidence_redacts_oversized_provider_fields_and_replays() {
 #[test]
 fn budget_rejection_redacts_oversized_provider_fields_without_counting() {
     let (_root, mut storage, session, member) = fixture();
-    let limits = tool_limits_with_max_tool_calls(1);
+    let limits = tool_limits();
     let run = start_tool_with_limits(&mut storage, session, member.id, &limits);
     let provider_id = "q".repeat(300);
     let tool_name = "n".repeat(200);

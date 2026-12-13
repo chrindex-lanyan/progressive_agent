@@ -344,12 +344,11 @@ async fn recall_shared_quota_counts_duplicates_and_survives_storage_reopen() {
 }
 
 #[tokio::test]
-async fn recall_disabled_member_stop_and_tool_budget_deny_before_history_access() {
-    for mode in ["disabled", "member", "stopped", "budget"] {
+async fn recall_disabled_member_and_stop_deny_before_history_access() {
+    for mode in ["disabled", "member", "stopped"] {
         let f = fixture(Vec::new(), {
             let mut settings = settings();
             settings.compaction.enabled = mode != "disabled";
-            settings.max_tool_calls = 1;
             settings
         })
         .await;
@@ -368,20 +367,9 @@ async fn recall_disabled_member_stop_and_tool_budget_deny_before_history_access(
                 .await
                 .unwrap();
         }
-        if mode == "budget" {
-            f.runtime
-                .lock()
-                .sessions
-                .get_mut(&f.session)
-                .unwrap()
-                .owner
-                .as_mut()
-                .unwrap()
-                .tools = u64::from(step.settings.max_tool_calls);
-        }
         let call = slot("context.search", json!({"query":"private"}));
         let result = f.runtime.call(f.session, run, &step, &call).await;
-        if matches!(mode, "stopped" | "budget") {
+        if mode == "stopped" {
             assert!(result.is_err());
         } else {
             result.unwrap();

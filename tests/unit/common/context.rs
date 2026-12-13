@@ -308,7 +308,7 @@ fn team_message_source_digest_known_vector_is_stable() {
     );
 }
 
-fn completion_source(status: &str) -> crate::team::CompletionNoticeSource {
+fn completion_source(status: &str, report: Option<&str>) -> crate::team::CompletionNoticeSource {
     let completion = crate::team::CompletionView {
         id: Uuid::new_v4(),
         member_id: Uuid::new_v4(),
@@ -320,13 +320,15 @@ fn completion_source(status: &str) -> crate::team::CompletionNoticeSource {
         error_code: (status == "failed").then(|| "member_provider_error".into()),
         created_at: "2026-01-01T00:00:00Z".into(),
         notice_input_id: None,
+        has_full_report: false,
     };
-    crate::team::CompletionNoticeSource::from_completion(Uuid::new_v4(), &completion).unwrap()
+    crate::team::CompletionNoticeSource::from_completion(Uuid::new_v4(), &completion, report)
+        .unwrap()
 }
 
 #[test]
 fn team_completion_rendering_is_canonical_non_authority_and_replayable() {
-    let source = completion_source("completed");
+    let source = completion_source("completed", None);
     let content = source.notice_content();
     let body: Value = serde_json::from_str(&content).unwrap();
     assert_eq!(body["notice_version"], 1);
@@ -338,13 +340,17 @@ fn team_completion_rendering_is_canonical_non_authority_and_replayable() {
         &source.created_at,
         "2026-01-01T00:00:01Z",
         &content,
+        2,
     )
     .unwrap();
     let text = rendered_text(&injected);
+    assert_eq!(injected.rendering_version, 2);
     assert!(text.contains("source=team_completion"));
     assert!(text.contains("Harness-recorded automatic member run terminal result"));
     assert!(text.contains("not a direct user statement"));
+    assert!(text.contains("Team notifications do not remove tool authority"));
     assert!(text.contains("read-only triage"));
+    assert!(!text.contains("A batch without direct user/operator input"));
     assert!(!text.contains("delivered through the client/operator"));
     assert!(text.ends_with(&content));
     assert_eq!(injected.origin, InputOrigin::TeamCompletion);
@@ -361,10 +367,39 @@ fn team_completion_rendering_is_canonical_non_authority_and_replayable() {
         &replayed.created_at,
         "2026-01-01T00:00:01Z",
         &content,
+        2,
     )
     .unwrap();
     assert_eq!(replay.message, injected.message);
     assert_eq!(replay.team_completion, injected.team_completion);
+
+    // Version 1 must keep rendering exactly as old histories were persisted.
+    let legacy = crate::context::render_completion_injection(
+        &replayed,
+        &replayed.created_at,
+        "2026-01-01T00:00:01Z",
+        &content,
+        1,
+    )
+    .unwrap();
+    let legacy_text = rendered_text(&legacy);
+    assert_eq!(legacy.rendering_version, 1);
+    assert!(
+        legacy_text.contains(
+            "A batch without direct user/operator input is restricted to read-only triage."
+        )
+    );
+    assert!(!legacy_text.contains("Team notifications do not remove tool authority"));
+    assert!(
+        crate::context::render_completion_injection(
+            &replayed,
+            &replayed.created_at,
+            "2026-01-01T00:00:01Z",
+            &content,
+            3,
+        )
+        .is_err()
+    );
     let pretty = serde_json::to_string_pretty(&body).unwrap();
     let noncanonical = crate::team::CompletionNoticeSource::from_notice_content(&pretty).unwrap();
     assert!(
@@ -373,6 +408,7 @@ fn team_completion_rendering_is_canonical_non_authority_and_replayable() {
             &noncanonical.created_at,
             "2026-01-01T00:00:01Z",
             &pretty,
+            2,
         )
         .is_err()
     );
@@ -388,6 +424,51 @@ fn team_completion_rendering_is_canonical_non_authority_and_replayable() {
 }
 
 #[test]
+fn completion_projection_accepts_v1_and_v2_rendering() {
+    for rendering_version in [1_u32, 2] {
+        let source = completion_source("completed", None);
+        let content = source.notice_content();
+        let injected = crate::context::render_completion_injection(
+            &source,
+            &source.created_at,
+            "2026-01-01T00:00:01Z",
+            &content,
+            rendering_version,
+        )
+        .unwrap();
+        let event = crate::journal::JournalEvent {
+            schema_version: 2,
+            event_id: source.completion_id,
+            session_id: Uuid::new_v4(),
+            seq: "2".into(),
+            kind: "user.message".into(),
+            created_at: source.created_at.clone(),
+            payload: json!({
+                "input_id": source.completion_id,
+                "operation_id": source.completion_id,
+                "step_id": Uuid::new_v4(),
+                "origin": "team_completion",
+                "created_at": source.created_at,
+                "injected_at": injected.injected_at,
+                "timezone": "UTC",
+                "rendering_version": rendering_version,
+                "original_content": content,
+                "message": injected.message,
+                "team_completion": injected.team_completion,
+            }),
+            checksum: None,
+        };
+        let (message, original) = crate::projection::message_and_original_from_reader(
+            &|_| panic!("inline completion content must not read assets"),
+            &event,
+        )
+        .unwrap();
+        assert_eq!(message, injected.message);
+        assert_eq!(original.as_deref(), Some(content.as_str()));
+    }
+}
+
+#[test]
 fn failed_completion_notice_uses_fallbacks_and_bounded_error_excerpts() {
     let completion = crate::team::CompletionView {
         id: Uuid::new_v4(),
@@ -400,9 +481,11 @@ fn failed_completion_notice_uses_fallbacks_and_bounded_error_excerpts() {
         error_code: Some("x".repeat(300)),
         created_at: "2026-01-01T00:00:00Z".into(),
         notice_input_id: None,
+        has_full_report: false,
     };
     let source =
-        crate::team::CompletionNoticeSource::from_completion(Uuid::new_v4(), &completion).unwrap();
+        crate::team::CompletionNoticeSource::from_completion(Uuid::new_v4(), &completion, None)
+            .unwrap();
     assert_eq!(source.error_kind.as_deref(), Some("provider"));
     assert!(source.error_code_truncated);
     let content = source.notice_content();
@@ -420,7 +503,8 @@ fn failed_completion_notice_uses_fallbacks_and_bounded_error_excerpts() {
         ..completion
     };
     let fallback =
-        crate::team::CompletionNoticeSource::from_completion(Uuid::new_v4(), &blank_code).unwrap();
+        crate::team::CompletionNoticeSource::from_completion(Uuid::new_v4(), &blank_code, None)
+            .unwrap();
     assert_eq!(fallback.error_kind.as_deref(), Some("provider"));
     assert_eq!(fallback.error_code.as_deref(), Some("member_run_failed"));
 
@@ -444,10 +528,12 @@ fn team_completion_source_digest_known_vector_is_stable() {
         error_code: None,
         created_at: "2026-01-01T00:00:00Z".into(),
         notice_input_id: None,
+        has_full_report: false,
     };
     let source = crate::team::CompletionNoticeSource::from_completion(
         Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap(),
         &completion,
+        None,
     )
     .unwrap();
     let content = source.notice_content();
@@ -462,6 +548,7 @@ fn team_completion_source_digest_known_vector_is_stable() {
         &source.created_at,
         "2026-01-01T00:00:01Z",
         &content,
+        2,
     )
     .unwrap();
     assert_eq!(
@@ -470,7 +557,97 @@ fn team_completion_source_digest_known_vector_is_stable() {
     );
 }
 
-fn manual_completion_source(status: &str) -> crate::team::ManualCompletionNoticeSource {
+#[test]
+fn completion_notices_carry_and_deterministically_bound_the_full_report() {
+    let report = "implemented the change\n- tests: cargo test\n- risk: none\n";
+    let source = completion_source("completed", Some(report));
+    let content = source.notice_content();
+    let body: Value = serde_json::from_str(&content).unwrap();
+    assert_eq!(body["untrusted_report"], report);
+    assert!(body.get("untrusted_report_truncated").is_none());
+    let parsed = crate::team::CompletionNoticeSource::from_notice_content(&content).unwrap();
+    parsed.validate().unwrap();
+    assert_eq!(parsed.untrusted_report.as_deref(), Some(report));
+    assert_eq!(parsed.notice_content(), content);
+    let injected = crate::context::render_completion_injection(
+        &parsed,
+        &parsed.created_at,
+        "2026-01-01T00:00:01Z",
+        &content,
+        2,
+    )
+    .unwrap();
+    assert!(rendered_text(&injected).ends_with(&content));
+
+    let manual = manual_completion_source("completed", Some(report));
+    let manual_content = manual.notice_content();
+    let manual_body: Value = serde_json::from_str(&manual_content).unwrap();
+    assert_eq!(manual_body["untrusted_report"], report);
+    let manual_parsed =
+        crate::team::ManualCompletionNoticeSource::from_notice_content(&manual_content).unwrap();
+    manual_parsed.validate().unwrap();
+    assert_eq!(manual_parsed.notice_content(), manual_content);
+
+    // Failed runs have no final answer and must reject a report.
+    let failed_completion = crate::team::CompletionView {
+        id: Uuid::new_v4(),
+        member_id: Uuid::new_v4(),
+        run_id: Uuid::new_v4(),
+        task_id: Some(Uuid::new_v4()),
+        status: "failed".into(),
+        summary: "failed".into(),
+        error_kind: Some("provider".into()),
+        error_code: Some("member_provider_error".into()),
+        created_at: "2026-01-01T00:00:00Z".into(),
+        notice_input_id: None,
+        has_full_report: false,
+    };
+    assert!(
+        crate::team::CompletionNoticeSource::from_completion(
+            Uuid::new_v4(),
+            &failed_completion,
+            Some(report),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn normal_maximum_report_fits_the_completion_notice() {
+    let unit = "line of report text\n";
+    let mut report = unit.repeat(crate::team::MAX_COMPLETION_REPORT_BYTES / unit.len());
+    while report.len() < crate::team::MAX_COMPLETION_REPORT_BYTES {
+        report.push('x');
+    }
+    assert_eq!(report.len(), crate::team::MAX_COMPLETION_REPORT_BYTES);
+    let source = completion_source("completed", Some(&report));
+    let content = source.notice_content();
+    assert!(content.len() <= crate::team::MAX_COMPLETION_NOTICE_BYTES);
+    let body: Value = serde_json::from_str(&content).unwrap();
+    assert_eq!(body["untrusted_report"], report);
+    assert!(body.get("untrusted_report_truncated").is_none());
+}
+
+#[test]
+fn oversized_escaping_report_is_truncated_inside_the_notice_bound() {
+    let huge = "\u{1}".repeat(crate::team::MAX_COMPLETION_REPORT_BYTES);
+    let source = completion_source("completed", Some(&huge));
+    let content = source.notice_content();
+    assert!(content.len() <= crate::team::MAX_COMPLETION_NOTICE_BYTES);
+    let body: Value = serde_json::from_str(&content).unwrap();
+    assert_eq!(body["untrusted_report_truncated"], true);
+    let report = body["untrusted_report"].as_str().unwrap();
+    assert!(report.len() <= crate::team::MAX_COMPLETION_REPORT_BYTES);
+    assert!(report.contains("[Harness: member report truncated"));
+    let parsed = crate::team::CompletionNoticeSource::from_notice_content(&content).unwrap();
+    parsed.validate().unwrap();
+    assert_eq!(parsed.notice_content(), content);
+}
+
+fn manual_completion_source(
+    status: &str,
+    report: Option<&str>,
+) -> crate::team::ManualCompletionNoticeSource {
     let completion = crate::team::CompletionView {
         id: Uuid::new_v4(),
         member_id: Uuid::new_v4(),
@@ -482,14 +659,21 @@ fn manual_completion_source(status: &str) -> crate::team::ManualCompletionNotice
         error_code: (status == "failed").then(|| "member_provider_error".into()),
         created_at: "2026-01-01T00:00:00Z".into(),
         notice_input_id: None,
+        has_full_report: false,
     };
-    crate::team::ManualCompletionNoticeSource::from_completion(Uuid::new_v4(), None, 1, &completion)
-        .unwrap()
+    crate::team::ManualCompletionNoticeSource::from_completion(
+        Uuid::new_v4(),
+        None,
+        1,
+        &completion,
+        report,
+    )
+    .unwrap()
 }
 
 #[test]
 fn manual_completion_rendering_is_independent_canonical_and_replayable() {
-    let source = manual_completion_source("completed");
+    let source = manual_completion_source("completed", None);
     let content = source.notice_content();
     let body: Value = serde_json::from_str(&content).unwrap();
     assert_eq!(body["manual_notice_version"], 1);
@@ -502,12 +686,16 @@ fn manual_completion_rendering_is_independent_canonical_and_replayable() {
         &source.created_at,
         "2026-01-01T00:00:01Z",
         &content,
+        2,
     )
     .unwrap();
     let text = rendered_text(&injected);
+    assert_eq!(injected.rendering_version, 2);
     assert!(text.contains("source=team_manual_completion"));
     assert!(text.contains("Harness-recorded manual task-linked member run terminal result"));
+    assert!(text.contains("Team notifications do not remove tool authority"));
     assert!(text.contains("read-only triage"));
+    assert!(!text.contains("A batch without direct user/operator input"));
     assert!(!text.contains("Harness-recorded automatic member run terminal result"));
     assert!(text.ends_with(&content));
     assert_eq!(injected.origin, InputOrigin::TeamManualCompletion);
@@ -530,12 +718,41 @@ fn manual_completion_rendering_is_independent_canonical_and_replayable() {
         &replayed.created_at,
         "2026-01-01T00:00:01Z",
         &content,
+        2,
     )
     .unwrap();
     assert_eq!(replay.message, injected.message);
     assert_eq!(
         replay.team_manual_completion,
         injected.team_manual_completion
+    );
+
+    // Version 1 must keep rendering exactly as old histories were persisted.
+    let legacy = crate::context::render_manual_completion_injection(
+        &replayed,
+        &replayed.created_at,
+        "2026-01-01T00:00:01Z",
+        &content,
+        1,
+    )
+    .unwrap();
+    let legacy_text = rendered_text(&legacy);
+    assert_eq!(legacy.rendering_version, 1);
+    assert!(
+        legacy_text.contains(
+            "A batch without direct user/operator input is restricted to read-only triage."
+        )
+    );
+    assert!(!legacy_text.contains("Team notifications do not remove tool authority"));
+    assert!(
+        crate::context::render_manual_completion_injection(
+            &replayed,
+            &replayed.created_at,
+            "2026-01-01T00:00:01Z",
+            &content,
+            3,
+        )
+        .is_err()
     );
     let pretty = serde_json::to_string_pretty(&body).unwrap();
     let noncanonical =
@@ -546,6 +763,7 @@ fn manual_completion_rendering_is_independent_canonical_and_replayable() {
             &noncanonical.created_at,
             "2026-01-01T00:00:01Z",
             &pretty,
+            2,
         )
         .is_err()
     );
@@ -573,12 +791,14 @@ fn manual_completion_notice_known_vector_and_tamper_matrix() {
         error_code: None,
         created_at: "2026-01-01T00:00:00Z".into(),
         notice_input_id: None,
+        has_full_report: false,
     };
     let source = crate::team::ManualCompletionNoticeSource::from_completion(
         Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap(),
         None,
         1,
         &completion,
+        None,
     )
     .unwrap();
     let content = source.notice_content();
@@ -591,6 +811,7 @@ fn manual_completion_notice_known_vector_and_tamper_matrix() {
         &source.created_at,
         "2026-01-01T00:00:01Z",
         &content,
+        2,
     )
     .unwrap();
     assert_eq!(
@@ -621,7 +842,7 @@ fn manual_completion_notice_known_vector_and_tamper_matrix() {
         crate::team::ManualCompletionNoticeSource::from_notice_content(&unknown.to_string())
             .is_err()
     );
-    let auto = completion_source("completed").notice_content();
+    let auto = completion_source("completed", None).notice_content();
     assert!(crate::team::ManualCompletionNoticeSource::from_notice_content(&auto).is_err());
     assert!(
         crate::team::ManualCompletionNoticeSource::from_completion(
@@ -629,6 +850,7 @@ fn manual_completion_notice_known_vector_and_tamper_matrix() {
             Some(Uuid::new_v4()),
             1,
             &completion,
+            None,
         )
         .is_err()
     );
@@ -638,6 +860,7 @@ fn manual_completion_notice_known_vector_and_tamper_matrix() {
             None,
             2,
             &completion,
+            None,
         )
         .is_err()
     );
@@ -656,12 +879,14 @@ fn manual_failed_notice_uses_independent_fallbacks_and_bounded_errors() {
         error_code: Some("x".repeat(300)),
         created_at: "2026-01-01T00:00:00Z".into(),
         notice_input_id: None,
+        has_full_report: false,
     };
     let source = crate::team::ManualCompletionNoticeSource::from_completion(
         Uuid::new_v4(),
         None,
         1,
         &completion,
+        None,
     )
     .unwrap();
     assert_eq!(source.error_kind.as_deref(), Some("provider"));

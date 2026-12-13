@@ -39,10 +39,6 @@ pub const CONFIGURATION_ENV_NAMES: &[&str] = &[
     "PA_WORKSPACE_DIR",
     "PA_MAX_CLIENTS",
     "PA_LOG_LEVEL",
-    "PA_RUNTIME_MAX_STEPS",
-    "PA_RUNTIME_MAX_TOOL_CALLS",
-    "PA_RUNTIME_MAX_MODEL_REQUESTS",
-    "PA_RUNTIME_MAX_TURN_SECONDS",
     "PA_RUNTIME_CONTEXT_BUDGET_TOKENS",
     "PA_RUNTIME_APPROVAL_TIMEOUT_SECONDS",
     "PA_PROMPT_GLOBAL",
@@ -606,19 +602,6 @@ impl Config {
         }
 
         // --- runtime budgets -----------------------------------------------------
-        if let Some(value) = environment_unsigned::<u32>(&values, "PA_RUNTIME_MAX_STEPS")? {
-            self.runtime.max_steps = value;
-        }
-        if let Some(value) = environment_unsigned::<u32>(&values, "PA_RUNTIME_MAX_TOOL_CALLS")? {
-            self.runtime.max_tool_calls = value;
-        }
-        if let Some(value) = environment_unsigned::<u32>(&values, "PA_RUNTIME_MAX_MODEL_REQUESTS")?
-        {
-            self.runtime.max_requests = value;
-        }
-        if let Some(value) = environment_unsigned::<u64>(&values, "PA_RUNTIME_MAX_TURN_SECONDS")? {
-            self.runtime.max_turn_seconds = value;
-        }
         if let Some(value) =
             environment_unsigned::<usize>(&values, "PA_RUNTIME_CONTEXT_BUDGET_TOKENS")?
         {

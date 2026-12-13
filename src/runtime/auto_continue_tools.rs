@@ -220,6 +220,8 @@ pub(super) async fn call(
                             false,
                         )
                     } else {
+                        // A terminal status starts a new goal instance; max_rounds
+                        // bounds one goal, not the whole session.
                         s.auto_continue = AutoContinueState {
                             status: AutoContinueStatus::Active,
                             rounds_used: 0,

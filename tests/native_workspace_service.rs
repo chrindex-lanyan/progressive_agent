@@ -2043,7 +2043,7 @@ async fn host_global_settings_rpcs_work_with_zero_open_workspaces_and_persist_ac
     assert!(executors["executors"].is_array(), "{executors}");
 
     let mut editable = harness_initial["effective"].clone();
-    editable["runtime"]["max_steps"] = json!(33);
+    editable["runtime"]["empty_reply_limit"] = json!(33);
     editable["prompts"]["global"] = json!("Zero workspace prompt");
     let harness_saved = client
         .success(
@@ -2058,7 +2058,10 @@ async fn host_global_settings_rpcs_work_with_zero_open_workspaces_and_persist_ac
     assert_eq!(harness_saved["saved"], true);
     assert_eq!(harness_saved["source"], "settings");
     assert_eq!(harness_saved["revision"], 1);
-    assert_eq!(harness_saved["effective"]["runtime"]["max_steps"], 33);
+    assert_eq!(
+        harness_saved["effective"]["runtime"]["empty_reply_limit"],
+        33
+    );
     assert_eq!(harness_saved["restart_required"], json!([]));
     assert!(
         fixture
@@ -2312,7 +2315,7 @@ async fn host_and_scoped_settings_saves_hot_reload_into_already_running_sibling_
 
     // 2) Save harness settings on Host -> already-running Worker B hot-reloads runtime & prompt!
     let mut editable = harness_a["effective"].clone();
-    editable["runtime"]["max_steps"] = json!(42);
+    editable["runtime"]["empty_reply_limit"] = json!(42);
     editable["prompts"]["global"] = json!("HOST_HOT_PROMPT_V1");
     let saved_harness_v1 = client
         .success(
@@ -2331,7 +2334,7 @@ async fn host_and_scoped_settings_saves_hot_reload_into_already_running_sibling_
             json!({"session_id": session_b}),
         )
         .await;
-    assert_eq!(config_b["settings"]["max_steps"], 42, "{config_b}");
+    assert_eq!(config_b["settings"]["empty_reply_limit"], 42, "{config_b}");
 
     // Run a real turn in Workspace B (new session picks up hot-reloaded default model & prompt!).
     let session_b_v2 = create_session(&mut client, &b, Uuid::new_v4()).await;
@@ -2371,7 +2374,7 @@ async fn host_and_scoped_settings_saves_hot_reload_into_already_running_sibling_
         "{b_catalog_v3}"
     );
 
-    editable["runtime"]["max_steps"] = json!(77);
+    editable["runtime"]["empty_reply_limit"] = json!(77);
     editable["prompts"]["global"] = json!("SCOPED_A_HOT_PROMPT_V2");
     let saved_harness_v2 = client
         .success(
@@ -2390,7 +2393,10 @@ async fn host_and_scoped_settings_saves_hot_reload_into_already_running_sibling_
             json!({"session_id": session_b}),
         )
         .await;
-    assert_eq!(config_b_v2["settings"]["max_steps"], 77, "{config_b_v2}");
+    assert_eq!(
+        config_b_v2["settings"]["empty_reply_limit"], 77,
+        "{config_b_v2}"
+    );
 
     let session_b_v3 = create_session(&mut client, &b, Uuid::new_v4()).await;
     run_one_turn(
@@ -2452,7 +2458,7 @@ async fn host_and_scoped_settings_saves_hot_reload_into_already_running_sibling_
         )
         .await;
     assert_eq!(
-        config_b_reset["settings"]["max_steps"], 0,
+        config_b_reset["settings"]["empty_reply_limit"], 3,
         "{config_b_reset}"
     );
 

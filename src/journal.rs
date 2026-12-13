@@ -153,6 +153,7 @@ pub(crate) fn event_impact(kind: &str) -> Option<&'static str> {
         | crate::context::CLOCK_NOTICE_EVENT
         | "kb.wrapup.reminder"
         | "goal.round"
+        | "tool.repeat.reminder"
         | "request.snapshot"
         | "model.request.started"
         | "model.response"

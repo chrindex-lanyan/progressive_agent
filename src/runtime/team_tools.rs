@@ -1,19 +1,26 @@
-//! Explicitly enabled, bounded read-only tool loops for team members.
+//! Explicitly enabled, bounded tool loops for team members.
 //!
 //! The legacy single-request member path lives in team.rs and is deliberately
 //! untouched. Manual and automatic tool runs share this driver, its durable
 //! evidence boundaries, frozen budgets, cancellation and final progress.
+use super::approval::ApprovalRoute;
 use super::*;
+use crate::permission::PermissionMode;
 use crate::team::{
-    MAX_INBOX_BYTES_PER_STEP, MEMBER_READ_ONLY_TOOL_NAMES, MemberRunProgress, MemberStepError,
-    MemberToolCall,
+    MAX_INBOX_BYTES_PER_STEP, MAX_MEMBER_TOOL_ARGUMENT_BYTES, MEMBER_MUTATING_TOOL_NAMES,
+    MEMBER_READ_ONLY_TOOL_NAMES, MemberRunProgress, MemberStepError, MemberToolCall,
 };
 
 /// One authoritative dynamic registry for definitions, help validation and
-/// execution admission. KB presence is a per-runtime registry condition, not
-/// a capability or durable grant.
+/// execution admission. Members share the leader's workspace and permission
+/// mode; the tool list is fixed, while execution still goes through the
+/// session's permission and sandbox policy.
 pub(super) fn member_tool_names(_runtime: &RuntimeService) -> Vec<&'static str> {
-    MEMBER_READ_ONLY_TOOL_NAMES.to_vec()
+    MEMBER_READ_ONLY_TOOL_NAMES
+        .iter()
+        .chain(MEMBER_MUTATING_TOOL_NAMES.iter())
+        .copied()
+        .collect()
 }
 pub(super) const MAX_MEMBER_REQUEST_BYTES: usize = 1024 * 1024;
 pub(super) const MAX_MEMBER_TOOL_RESULT_BYTES: usize = 1024 * 1024;
@@ -117,13 +124,8 @@ pub(super) fn member_tool_capability(
 }
 
 /// Definitions originate at the real ToolHost, then pass through an exact
-/// allowlist in a stable order. In particular, help cannot enumerate schemas
-/// for write/edit/command even though those exist in the main-agent host.
-#[cfg(test)]
-pub(super) fn member_tool_definitions(runtime: &RuntimeService) -> Result<Vec<Value>, RpcError> {
-    member_tool_definitions_for(runtime, tool_description::Version::RequiredV1, false)
-}
-
+/// allowlist in a stable order. Members may mutate and execute, but still cannot
+/// enumerate unrelated host tools (jobs, web, team management).
 fn member_tool_definitions_for(
     runtime: &RuntimeService,
     version: tool_description::Version,
@@ -143,7 +145,7 @@ fn member_tool_definitions_for(
                 .find(|definition| definition["function"]["name"] == *allowed)
                 .cloned()
         }
-        .ok_or_else(|| problem("member read-only tool definitions are unavailable"))?;
+        .ok_or_else(|| problem("member tool definitions are unavailable"))?;
         if *allowed == "help" {
             let name_count = {
                 let list = definition
@@ -225,6 +227,7 @@ struct Engine {
     model: ActiveModel,
     messages: Vec<Value>,
     definitions: Vec<Value>,
+    instructions: crate::instructions::InstructionLoad,
     settings: RuntimeSettings,
     token: CancellationToken,
     process_epoch: Option<String>,
@@ -233,8 +236,6 @@ struct Engine {
     requests: u64,
     tools_used: u64,
     message_wake: bool,
-    #[cfg(test)]
-    expire_before_remaining: bool,
 }
 
 #[derive(Clone)]
@@ -274,20 +275,6 @@ impl Engine {
         }
     }
 
-    fn remaining(&self) -> Result<Duration, RpcError> {
-        let total = Duration::from_secs(self.settings.max_turn_seconds);
-        let remaining = total.saturating_sub(self.started.elapsed());
-        if remaining.is_zero() {
-            Err(member_error(
-                "member_time_budget",
-                "budget",
-                "member run time budget exhausted",
-            ))
-        } else {
-            Ok(remaining)
-        }
-    }
-
     fn control(&self) -> Result<(), RpcError> {
         if self.runtime.closing.load(Ordering::SeqCst)
             || self.runtime.is_poisoned()
@@ -302,7 +289,7 @@ impl Engine {
                 "member run was stopped",
             ));
         }
-        self.remaining().map(|_| ())
+        Ok(())
     }
 
     fn build_checked_request(&self) -> Result<Value, RpcError> {
@@ -499,7 +486,19 @@ impl Engine {
         let call_id = slot.call_id;
         let provider_tool_id = slot.provider_tool_id.clone();
         let tool_name = slot.name.clone();
-        let arguments_raw = slot.raw_arguments.clone();
+        // The durable intent keeps a bounded diagnostic instead of a huge
+        // argument blob. Execution still denies the original oversized call
+        // before prepare, so this placeholder is evidence, not a rewritten
+        // tool invocation.
+        let arguments_raw = if slot.raw_arguments.len() > MAX_MEMBER_TOOL_ARGUMENT_BYTES {
+            json!({
+                "code":"member_tool_arguments_redacted",
+                "original_bytes":slot.raw_arguments.len(),
+            })
+            .to_string()
+        } else {
+            slot.raw_arguments.clone()
+        };
         let session = self.session;
         let run_id = self.run_id;
         let member_id = self.member_id;
@@ -644,43 +643,6 @@ impl Engine {
         Ok(())
     }
 
-    async fn reject_budget(&self, step_index: u32, slot: &CallSlot) -> Result<(), RpcError> {
-        let normalized = json!({
-            "status":"interrupted",
-            "effect":"none",
-            "result":{"code":"member_tool_budget","not_executed":true},
-            "artifacts":[],
-        });
-        let process_epoch = self.process_epoch.clone();
-        let session = self.session;
-        let run_id = self.run_id;
-        let member_id = self.member_id;
-        let call_id = slot.call_id;
-        let provider_tool_id = slot.provider_tool_id.clone();
-        let tool_name = slot.name.clone();
-        let arguments_raw = slot.raw_arguments.clone();
-        let call = self
-            .runtime
-            .db(move |store| {
-                store.record_member_tool_budget_rejection(
-                    session,
-                    run_id,
-                    member_id,
-                    step_index,
-                    call_id,
-                    &provider_tool_id,
-                    &tool_name,
-                    &arguments_raw,
-                    &normalized,
-                    false,
-                    process_epoch.as_deref(),
-                )
-            })
-            .await?;
-        self.activity(&call);
-        Ok(())
-    }
-
     async fn record_interrupted_evidence(
         &self,
         step_index: u32,
@@ -793,6 +755,12 @@ impl Engine {
             "artifacts":[],
         });
         if encode(&normalized)?.len() > MAX_MEMBER_TOOL_RESULT_BYTES {
+            if outcome_effect == "confirmed" {
+                // The exact result is too large to persist. A successful
+                // mutation must stay unknown rather than be recorded as a
+                // contradictory failed/confirmed pair.
+                return self.mark_write_unknown(step_index, slot).await;
+            }
             normalized = json!({
                 "status":"failed",
                 "effect":outcome_effect,
@@ -888,7 +856,7 @@ impl Engine {
             (self.session, self.run_id, self.member_id, slot.call_id);
         let token = self.token.clone();
         let runs = self.runs.clone();
-        let deadline = Instant::now() + self.remaining()?;
+        let deadline = Instant::now() + super::tool_loop::TOOL_PREPARE_TIMEOUT;
         let result = self
             .runtime
             .db(move |store| {
@@ -942,14 +910,6 @@ impl Engine {
             .iter()
             .filter_map(|definition| definition["function"]["name"].as_str().map(core_tool_name))
             .collect::<Vec<_>>();
-        if self.tools_used >= u64::from(self.settings.max_tool_calls) {
-            self.reject_budget(step_index, &slot).await?;
-            return Err(member_error(
-                "member_tool_budget",
-                "budget",
-                "member tool budget exhausted",
-            ));
-        }
         self.record_intent(step_index, &slot).await?;
         self.tools_used = self.tools_used.saturating_add(1);
 
@@ -985,6 +945,11 @@ impl Engine {
                     .await;
             }
         };
+        if encode(&arguments)?.len() > MAX_MEMBER_TOOL_ARGUMENT_BYTES {
+            return self
+                .denied(step_index, &slot, "member_tool_arguments_too_large", false)
+                .await;
+        }
         if slot.name == "help"
             && arguments
                 .get("names")
@@ -1003,6 +968,9 @@ impl Engine {
         if slot.name == super::team_messaging::SEND {
             return self.execute_message(step_index, &slot, arguments).await;
         }
+        let mode = self.runtime.session_permission_mode(self.session);
+        let force_manual = self.runtime.session_force_manual(self.session);
+        let mutating = MEMBER_MUTATING_TOOL_NAMES.contains(&slot.name.as_str());
         let help_names = if slot.name == "help" {
             arguments
                 .get("names")
@@ -1021,9 +989,9 @@ impl Engine {
         let call_id = slot.call_id;
         let name = slot.name.clone();
         let prepared = if matches!(name.as_str(), "command.execute" | "job.start") {
-            let deadline = Instant::now() + self.remaining()?;
+            let deadline = Instant::now() + super::tool_loop::TOOL_PREPARE_TIMEOUT;
             super::tool_loop::prepare_command_on_worker(&self.token, deadline, move |cancel| {
-                tools.prepare_with_limits(call_id, &name, arguments, &cancel, deadline)
+                tools.prepare_with_mode(call_id, &name, arguments, mode, &cancel, deadline)
             })
             .await
         } else {
@@ -1043,16 +1011,61 @@ impl Engine {
                 .denied(step_index, &slot, "member_tool_unsupported", true)
                 .await;
         }
+        if mutating
+            && let Some(mut outcome) = super::instructions::write_rejection_for_shown(
+                &self.runtime,
+                &[],
+                &self.instructions.snapshot().shown,
+                &prepared.instruction_scopes,
+            )
+            .await?
+        {
+            outcome.result["retryable"] = json!(false);
+            outcome.result["retry_after"] = json!("leader_replan");
+            outcome.result["not_executed"] = json!(true);
+            outcome.result["message"] = json!(
+                "Rules for this target are not in the member's fixed prompt; the leader must perform this change or re-dispatch the task."
+            );
+            let normalized = json!({
+                "status":"failed",
+                "effect":"none",
+                "result":outcome.result,
+                "artifacts":[],
+            });
+            self.record_result(step_index, &slot, &normalized, "none", false, true)
+                .await?;
+            return Ok(normalized);
+        }
         let risk = match prepared.risk {
             Risk::Allow => "allow",
             Risk::Ask => "ask",
             Risk::Manual => "manual",
         };
-        let effect = if slot.name == "help" { "none" } else { "read" };
+        let effect = if slot.name == "help" {
+            "none"
+        } else if mutating {
+            // A started mutation remains unknown until a completed result
+            // proves its effect. Read-only calls keep their existing evidence.
+            "unknown"
+        } else {
+            "read"
+        };
         let plan_hash = prepared.digest.clone();
         self.record_prepared(step_index, &slot, &plan_hash, risk, effect)
             .await?;
-        if prepared.risk != Risk::Allow {
+        // Members cannot request operator approval. Reuse the main policy to
+        // decide whether the current permission mode and sandbox already permit
+        // the call; every Human branch becomes a deterministic silent denial.
+        let route = super::tool_loop::prepared_approval_route(
+            &prepared,
+            mode,
+            true,
+            force_manual && mutating,
+            || ApprovalRoute::Human("member_approval_unavailable"),
+        );
+        if (mutating && mode == PermissionMode::ReadOnly)
+            || matches!(route, ApprovalRoute::Human(_))
+        {
             return self
                 .denied(step_index, &slot, "member_tool_requires_approval", false)
                 .await;
@@ -1070,11 +1083,7 @@ impl Engine {
         }
 
         let start = self.start_fn(step_index, &slot, plan_hash);
-        let not_after = Instant::now()
-            .checked_add(self.remaining()?)
-            .ok_or_else(|| {
-                member_error("member_time_budget", "budget", "member deadline is invalid")
-            })?;
+        let not_after = Instant::now() + super::tool_loop::TOOL_EXECUTION_TIMEOUT;
         let outcome = if slot.name == "help" {
             match start() {
                 Ok(()) => ToolOutcome {
@@ -1132,6 +1141,7 @@ impl Engine {
         let outcome_status = outcome.status.clone();
         let outcome_effect = outcome.effect.clone();
         let outcome_result = outcome.result.clone();
+        let mut recorded_effect = outcome.effect.clone();
         let mut normalized = json!({
             "status":outcome_status,
             "effect":outcome_effect,
@@ -1139,14 +1149,20 @@ impl Engine {
             "artifacts":artifacts,
         });
         if encode(&normalized)?.len() > MAX_MEMBER_TOOL_RESULT_BYTES {
+            if recorded_effect == "confirmed" {
+                // The mutation may have succeeded, but the exact result cannot
+                // be persisted. Mark the durable call unknown; never write a
+                // failed/confirmed pair that the effect validator rejects.
+                recorded_effect = "unknown".into();
+            }
             normalized = json!({
                 "status":"failed",
-                "effect":outcome_effect,
+                "effect":recorded_effect,
                 "result":{"code":"member_tool_result_too_large"},
                 "artifacts":[],
             });
         }
-        if outcome.effect == "unknown" {
+        if recorded_effect == "unknown" {
             let process_epoch = self.process_epoch.clone();
             let call_id = slot.call_id;
             let session = self.session;
@@ -1177,7 +1193,7 @@ impl Engine {
             step_index,
             &slot,
             &normalized,
-            &outcome.effect,
+            &recorded_effect,
             format_error,
             false,
         )
@@ -1208,9 +1224,7 @@ impl Engine {
                 .map(|row| row.tool_name.clone())
                 .unwrap_or_default();
             if status.is_none() {
-                if self.tools_used < u64::from(self.settings.max_tool_calls)
-                    && self.record_intent(step_index, slot).await.is_ok()
-                {
+                if self.record_intent(step_index, slot).await.is_ok() {
                     self.tools_used = self.tools_used.saturating_add(1);
                     status = Some("intent".into());
                     rows = self
@@ -1277,23 +1291,9 @@ impl Engine {
         let mut step_index = 0u32;
         loop {
             self.control()?;
-            if self.steps >= u64::from(self.settings.max_steps) {
-                return Err(member_error(
-                    "member_step_budget",
-                    "budget",
-                    "member step budget exhausted",
-                ));
-            }
-            if self.requests >= u64::from(self.settings.max_requests) {
-                return Err(member_error(
-                    "member_request_budget",
-                    "budget",
-                    "member request budget exhausted",
-                ));
-            }
             let (request, inbox) = self.request_with_deliveries().await?;
             step_index = step_index.checked_add(1).ok_or_else(|| {
-                member_error("member_step_budget", "budget", "member step overflow")
+                member_error("member_step_overflow", "internal", "member step overflow")
             })?;
             let request_id = Uuid::new_v4();
             self.runtime
@@ -1313,47 +1313,24 @@ impl Engine {
             self.steps = self.steps.saturating_add(1);
             self.requests = self.requests.saturating_add(1);
 
-            let pre_send = match self.control() {
-                Ok(()) if self.runtime.member_send_allowed(self.session) => {
-                    #[cfg(test)]
-                    if self.expire_before_remaining {
-                        self.started = Instant::now()
-                            .checked_sub(Duration::from_secs(
-                                self.settings.max_turn_seconds.saturating_add(1),
-                            ))
-                            .unwrap_or(self.started);
-                    }
-                    self.remaining()
-                }
-                Ok(()) => Err(problem("session stopped before member send")),
-                Err(error) => Err(error),
-            };
-            let remaining = match pre_send {
-                Ok(remaining) => remaining,
-                Err(error) => {
-                    self.settle_unsent_step(request_id, inbox).await?;
-                    return Err(error);
-                }
-            };
+            if self.control().is_err() || !self.runtime.member_send_allowed(self.session) {
+                self.settle_unsent_step(request_id, inbox).await?;
+                return Err(problem("session stopped before member send"));
+            }
             let admission = || {
                 if self.control().is_err() || !self.runtime.member_send_allowed(self.session) {
                     return Err(chat::ProviderError::admission_refused());
                 }
                 Ok(())
             };
-            let result = tokio::time::timeout(
-                remaining,
-                self.model.client.complete_with_admission(
-                    request,
-                    self.token.clone(),
-                    None,
-                    Some(&admission),
-                ),
-            )
-            .await;
-            let completion = match result {
-                Ok(Ok(completion)) => completion,
-                Ok(Err(error)) => {
+            let completion = match self
+                .model
+                .client
+                .complete_with_admission(request, self.token.clone(), None, Some(&admission))
+                .await
+            {
+                Ok(completion) => completion,
+                Err(error) => {
                     if error.code() == "model_admission_refused" {
                         self.settle_unsent_step(request_id, inbox).await?;
                     } else {
@@ -1362,18 +1339,6 @@ impl Engine {
                             .await?;
                     }
                     let error = provider_error(error);
-                    self.record_step(step_index, None, Some(&error)).await?;
-                    return Err(error);
-                }
-                Err(_) => {
-                    self.runtime
-                        .settle_budget(self.session, request_id, "failed", None)
-                        .await?;
-                    let error = member_error(
-                        "member_time_budget",
-                        "budget",
-                        "member provider request exceeded the run deadline",
-                    );
                     self.record_step(step_index, None, Some(&error)).await?;
                     return Err(error);
                 }
@@ -1472,6 +1437,7 @@ impl RuntimeService {
         model: ActiveModel,
         settings: RuntimeSettings,
         messages: Vec<Value>,
+        instructions: crate::instructions::InstructionLoad,
         token: CancellationToken,
         process_epoch: Option<String>,
     ) -> Result<MemberToolRunSuccess, MemberToolRunFailure> {
@@ -1483,6 +1449,7 @@ impl RuntimeService {
             model,
             settings,
             messages,
+            instructions,
             token,
             process_epoch,
             false,
@@ -1500,12 +1467,12 @@ impl RuntimeService {
         model: ActiveModel,
         settings: RuntimeSettings,
         messages: Vec<Value>,
+        instructions: crate::instructions::InstructionLoad,
         token: CancellationToken,
         process_epoch: Option<String>,
         message_wake: bool,
     ) -> Result<MemberToolRunSuccess, MemberToolRunFailure> {
         let started = Instant::now();
-        let settings = settings.unattended_limits();
         // Select once, before the first member step. Every subsequent request,
         // validation and help response uses the immutable engine definitions.
         let definitions = match async {
@@ -1548,6 +1515,7 @@ impl RuntimeService {
             model,
             messages,
             definitions,
+            instructions,
             settings,
             token,
             process_epoch,
@@ -1556,8 +1524,6 @@ impl RuntimeService {
             requests: 0,
             tools_used: 0,
             message_wake,
-            #[cfg(test)]
-            expire_before_remaining: false,
         };
         let mut engine = engine;
         match engine.run().await {
@@ -1623,239 +1589,6 @@ mod tests {
             Err(error) => error,
         };
         assert_eq!(error.data.unwrap()["code"], "member_tool_call_identity");
-    }
-
-    #[tokio::test]
-    async fn member_tool_loop_settles_budget_when_deadline_expires_before_send() {
-        let temp = tempfile::tempdir().unwrap();
-        let workspace = temp.path().join("workspace");
-        std::fs::create_dir(&workspace).unwrap();
-        let mut store = Storage::open(&temp.path().join("data"), &workspace).unwrap();
-        let session = store
-            .create_session(Uuid::new_v4(), "member timeout settlement")
-            .unwrap()
-            .id;
-        store.ensure_team(session).unwrap();
-        let selection = ModelSelection {
-            provider_id: "legacy".into(),
-            model_id: "default".into(),
-        };
-        let member = store
-            .create_member(session, "worker", Some(&selection), "")
-            .unwrap()
-            .id;
-        let run_id = Uuid::new_v4();
-        let settings = RuntimeSettings {
-            max_turn_seconds: 30,
-            ..RuntimeSettings::default()
-        }
-        .unattended_limits();
-        let limits = serde_json::to_value(&settings).unwrap();
-        store
-            .start_member_tool_run_with_id(
-                session,
-                run_id,
-                member,
-                Some(&selection),
-                "run task",
-                None,
-                None,
-                &limits,
-            )
-            .unwrap();
-        // The two UTF-8 bodies fit in 32 KiB, but the two rendered envelopes do not.
-        let text = "收".repeat(5400);
-        let first = store
-            .send_message(session, None, Some(member), &text)
-            .unwrap()
-            .id;
-        let second = store
-            .send_message(session, None, Some(member), &text)
-            .unwrap()
-            .id;
-        let config = ProviderConfig {
-            profile: chat::Profile::OpenAi,
-            base_url: "http://127.0.0.1:9".into(),
-            model: "test-model".into(),
-            max_output_tokens: 64,
-            api_key_env: "PA_MEMBER_TOOLS_TEST_UNUSED_KEY".into(),
-            ..ProviderConfig::default()
-        };
-        let client = Arc::new(ChatClient::new(config.clone(), "fake-unit-test".into()).unwrap());
-        let registry = Arc::new(ProviderRegistry::from_legacy(Some(config), Some(client)));
-        let (events, _) = broadcast::channel(32);
-        let runtime = RuntimeService::new_configured(
-            Arc::new(Mutex::new(store)),
-            Arc::new(ToolHost::new(&workspace, crate::tools::ToolSettings::default()).unwrap()),
-            registry,
-            PromptSettings::default(),
-            settings.clone(),
-            events,
-        );
-        runtime.recover().await.unwrap();
-        let model = runtime.member_tool_model(&selection).unwrap();
-        let definitions = member_tool_definitions(&runtime).unwrap();
-        let runs = ActiveRunRegistry::new();
-        let token = CancellationToken::new();
-        assert!(runs.register(run_id, session, member, None, token.clone()));
-
-        let mut engine = Engine {
-            runtime: runtime.clone(),
-            runs,
-            session,
-            run_id,
-            member_id: member,
-            model,
-            messages: vec![
-                json!({"role":"system","content":"member"}),
-                json!({"role":"user","content":"run task"}),
-            ],
-            definitions,
-            settings,
-            token,
-            process_epoch: None,
-            started: Instant::now(),
-            steps: 0,
-            requests: 0,
-            tools_used: 0,
-            message_wake: false,
-            expire_before_remaining: true,
-        };
-        let err = match engine.run().await {
-            Ok(_) => panic!("deadline expiry right before send must fail"),
-            Err(error) => error,
-        };
-        assert_eq!(err.data.unwrap()["code"], "member_time_budget");
-
-        assert_eq!(engine.messages.len(), 3);
-        assert!(
-            engine.messages[2]["content"]
-                .as_str()
-                .unwrap()
-                .contains(&first.to_string())
-        );
-        let progress = engine.progress();
-        runtime
-            .db(move |store| {
-                assert_eq!(store.message_receipt(first)?, (None, None));
-                assert_eq!(
-                    store.member_wait_result(
-                        session,
-                        crate::team::MemberWaitTarget::Message(first)
-                    )?["run_id"],
-                    json!(run_id)
-                );
-                assert_eq!(store.message_receipt(second)?, (None, None));
-                store.fail_member_run_progress(
-                    session,
-                    run_id,
-                    member,
-                    "budget",
-                    "member_time_budget",
-                    None,
-                    &progress,
-                )?;
-                // Only the new, unbound message starts a wake. The refused one can
-                // be picked up with that fresh work, even if its old run is gone.
-                assert_eq!(
-                    store
-                        .pending_member_delivery(session, &Default::default())?
-                        .unwrap()
-                        .1,
-                    second
-                );
-                let next_run = Uuid::new_v4();
-                store.start_member_message_run(
-                    session,
-                    next_run,
-                    member,
-                    &selection,
-                    &limits,
-                    second,
-                    crate::team::MAX_TEAM_MEMBERS,
-                )?;
-                let pending = store.member_step_deliveries(session, member, next_run)?;
-                assert_eq!(
-                    pending.iter().map(|row| row.id).collect::<Vec<_>>(),
-                    [second, first]
-                );
-                // Failing before prepare leaves the bound wake unmarked and eligible
-                // to join the next intentional run. It cannot trigger a wake alone.
-                store.fail_member_run_progress(
-                    session,
-                    next_run,
-                    member,
-                    "budget",
-                    "member_context_budget",
-                    None,
-                    &MemberRunProgress::default(),
-                )?;
-                assert!(
-                    store
-                        .pending_member_delivery(session, &Default::default())?
-                        .is_none()
-                );
-                let fresh = Uuid::new_v4();
-                store.start_member_tool_run_with_id(
-                    session,
-                    fresh,
-                    member,
-                    Some(&selection),
-                    "fresh task",
-                    None,
-                    None,
-                    &limits,
-                )?;
-                let pending = store.member_step_deliveries(session, member, fresh)?;
-                assert_eq!(pending.len(), 2);
-                let ids = pending.iter().map(|row| row.id).collect::<Vec<_>>();
-                let stamp = now();
-                store.prepare_member_step_with_deliveries(
-                    session,
-                    fresh,
-                    member,
-                    1,
-                    &json!({"messages":[]}),
-                    &selection,
-                    &json!([]),
-                    None,
-                    &ids,
-                    &stamp,
-                )?;
-                store.release_unsent_member_deliveries(run_id, &[first], &stamp)?;
-                assert_eq!(
-                    store.message_receipt(first)?,
-                    (Some(fresh), Some(stamp.clone()))
-                );
-                store.stop_member(session, member)?;
-                store.release_unsent_member_deliveries(fresh, &ids, &stamp)?;
-                assert!(
-                    store
-                        .pending_member_delivery(session, &Default::default())?
-                        .is_none()
-                );
-                Ok(())
-            })
-            .await
-            .unwrap();
-
-        let history = runtime.history(session).await.unwrap();
-        let admitted: Vec<_> = history
-            .iter()
-            .filter(|e| e.kind == "budget.admitted" && e.payload["purpose"] == "member")
-            .collect();
-        let settled: Vec<_> = history
-            .iter()
-            .filter(|e| e.kind == "budget.settled" && e.payload["status"] == "not_sent")
-            .collect();
-        assert_eq!(admitted.len(), 1);
-        assert_eq!(settled.len(), 1);
-        assert_eq!(
-            admitted[0].payload["request_id"],
-            settled[0].payload["request_id"]
-        );
-        let ledger = crate::budget::Ledger::from_events(&history).unwrap();
-        assert_eq!(ledger.charged_tokens(), 0);
     }
 
     #[test]

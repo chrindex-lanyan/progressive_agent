@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use super::RuntimeService;
@@ -19,11 +19,12 @@ use crate::plan::{
     MAX_PLAN_BLOCKED_BYTES, MAX_PLAN_DEPENDENCIES, MAX_PLAN_DETAIL_BYTES, MAX_PLAN_ITEMS,
     MAX_PLAN_TITLE_BYTES,
 };
-use crate::storage::ControlFlag;
 use crate::tools::ToolOutcome;
 use crate::wire::RpcError;
 
 const PLAN_TOOL_NAMES: [&str; 2] = ["task.plan.get", "task.plan.set"];
+/// Local SQLite work gets a fixed short boundary; it is not tied to a turn clock.
+pub(super) const PLAN_TOOL_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[cfg(test)]
 pub(super) struct PlanTestGate {
@@ -830,6 +831,7 @@ async fn execute(
                 DataGuard {
                     plan_hash,
                     write: false,
+                    timeout: PLAN_TOOL_TIMEOUT,
                 },
                 query,
             )
@@ -860,6 +862,7 @@ async fn execute(
                 DataGuard {
                     plan_hash,
                     write: true,
+                    timeout: PLAN_TOOL_TIMEOUT,
                 },
                 query,
             )
@@ -884,6 +887,9 @@ async fn execute(
 pub(super) struct DataGuard<'a> {
     pub(super) plan_hash: &'a str,
     pub(super) write: bool,
+    /// Caller-owned resource boundary. `team.wait` uses its requested wait
+    /// window plus a margin; local plan writes use the short default.
+    pub(super) timeout: Duration,
 }
 
 pub(super) async fn guarded_data<F, T>(
@@ -907,22 +913,12 @@ where
         Ok(token) => token,
         Err(error) => return Err(failure(error, false)),
     };
-    let sampled_at = Instant::now();
-    let remaining = match runtime.remaining(session, run) {
-        Ok(remaining) => remaining,
-        Err(error) => return Err(failure(error, false)),
-    };
-    let not_after = match sampled_at.checked_add(remaining) {
-        Some(deadline) => deadline,
-        None => return Err(interrupted("deadline_overflow")),
-    };
+    let timeout = guard.timeout;
+    let not_after = Instant::now() + timeout;
     if cancel.is_cancelled() {
         return Err(interrupted("cancelled"));
     }
     if Instant::now() >= not_after {
-        if let Err(error) = runtime.flag(session, ControlFlag::BudgetExhausted).await {
-            return Err(failure(error, false));
-        }
         return Err(interrupted("timeout"));
     }
 
@@ -953,22 +949,11 @@ where
 
     // Admission may have consumed time. Sample again so a deadline that passed
     // while waiting cannot be extended by the start gate.
-    let sampled_at = Instant::now();
-    let remaining = match runtime.remaining(session, run) {
-        Ok(remaining) => remaining,
-        Err(error) => return Err(failure(error, false)),
-    };
-    let not_after = match sampled_at.checked_add(remaining) {
-        Some(deadline) => deadline,
-        None => return Err(interrupted("deadline_overflow")),
-    };
+    let not_after = Instant::now() + timeout;
     if cancel.is_cancelled() {
         return Err(interrupted("cancelled"));
     }
     if Instant::now() >= not_after {
-        if let Err(error) = runtime.flag(session, ControlFlag::BudgetExhausted).await {
-            return Err(failure(error, false));
-        }
         return Err(interrupted("timeout"));
     }
 
@@ -990,9 +975,8 @@ where
             }
         }
         _ = &mut deadline => {
-            // Do not abandon a dispatched write. Record the budget fact and
-            // await the short transaction's actual result.
-            let _ = runtime.flag(session, ControlFlag::BudgetExhausted).await;
+            // Do not abandon a dispatched write; await the short transaction's
+            // actual result. A local tool timeout is not a session budget block.
             if guard.write {
                 execute.await
             } else {

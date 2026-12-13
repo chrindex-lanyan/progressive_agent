@@ -189,6 +189,9 @@ impl SearchRow {
 }
 
 pub(crate) trait SearchProvider: Send + Sync {
+    /// The provider-owned transport timeout, used as the tool deadline.
+    fn timeout(&self) -> Duration;
+
     /// Uses the caller's absolute deadline. Cancellation settles after the
     /// transport has performed its existing shutdown and cleanup.
     fn search(
@@ -208,6 +211,10 @@ impl DeepSeekSearch {
 }
 
 impl SearchProvider for DeepSeekSearch {
+    fn timeout(&self) -> Duration {
+        Duration::from_millis(self.0.config.total_timeout_ms)
+    }
+
     async fn search(
         &self,
         request: &SearchRequest,

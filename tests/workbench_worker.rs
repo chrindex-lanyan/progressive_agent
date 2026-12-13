@@ -866,7 +866,7 @@ async fn worker_harness_data_and_reload_control_update_live_runtime() {
     provider_owner.save_revision(&next_catalog).unwrap();
 
     let mut next_editable = base_editable.clone();
-    next_editable.runtime.max_steps = 55;
+    next_editable.runtime.empty_reply_limit = 55;
     next_editable.prompts.global = Some("RELOADED_WORKER_PROMPT".to_owned());
     harness_owner
         .save(&HarnessSettingsFile {
@@ -896,7 +896,10 @@ async fn worker_harness_data_and_reload_control_update_live_runtime() {
     let session_cfg = worker
         .result(&client, "session.configuration", json!({"session_id": sid}))
         .await;
-    assert_eq!(session_cfg["settings"]["max_steps"], 55, "{session_cfg}");
+    assert_eq!(
+        session_cfg["settings"]["empty_reply_limit"], 55,
+        "{session_cfg}"
+    );
 
     // Reset files on disk and reload back to baseline.
     provider_owner.reset().unwrap();
@@ -912,7 +915,7 @@ async fn worker_harness_data_and_reload_control_update_live_runtime() {
         .result(&client, "session.configuration", json!({"session_id": sid}))
         .await;
     assert_eq!(
-        session_cfg_reset["settings"]["max_steps"], 0,
+        session_cfg_reset["settings"]["empty_reply_limit"], 3,
         "{session_cfg_reset}"
     );
     worker.close().await;

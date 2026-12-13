@@ -197,8 +197,10 @@ pub(super) async fn call(
         "generation":runtime.generation,"plan_hash":hash,"meaning":"session-local metadata; no external effect"})).await?;
 
     let cancel = runtime.token(session, run)?;
+    // Local metadata write: a fixed short boundary keeps a stuck store from
+    // blocking the step without imposing a turn-wide clock.
     let deadline = Instant::now()
-        .checked_add(runtime.remaining(session, run)?)
+        .checked_add(Duration::from_secs(10))
         .ok_or_else(|| problem("title tool deadline overflow"))?;
     let write = runtime.db(move |store| {
         if cancel.is_cancelled() || Instant::now() >= deadline {
@@ -225,6 +227,7 @@ pub(super) async fn call(
         super::plan_tools::DataGuard {
             plan_hash: &hash,
             write: true,
+            timeout: super::plan_tools::PLAN_TOOL_TIMEOUT,
         },
         write,
     )

@@ -632,18 +632,14 @@ async fn admission_owner(f: &Fixture) -> (Uuid, Step) {
         generation: runtime.generation,
         step: None,
         frozen_model: None,
-        settings: runtime.live_settings(),
         cancel: CancellationToken::new(),
         steps: 0,
         requests: 0,
         tools: 0,
-        active_since: Instant::now(),
-        active_elapsed: Duration::ZERO,
         paused: false,
         permits: HashMap::new(),
         waiting: None,
         question_waiting: None,
-        automatic_wake: false,
         attempted_inputs: HashSet::new(),
         successful_work_tools: 0,
         auto_continue_started_in_run: false,
@@ -1295,29 +1291,39 @@ async fn hydrate_uses_sql_control_revision_without_journal_control_events() {
 }
 
 #[test]
-fn settings_are_defaulted_bounded_and_strict() {
+fn settings_are_defaulted_and_strict() {
     let settings: RuntimeSettings = serde_json::from_value(json!({})).unwrap();
     assert_eq!(
         (
             settings.max_steps,
             settings.max_tool_calls,
-            settings.max_requests
+            settings.max_requests,
+            settings.max_turn_seconds,
         ),
-        (0, 0, 0)
+        (0, 0, 0, 0)
     );
-    let bounded = settings.clone().unattended_limits();
-    assert_eq!(
-        (
-            bounded.max_steps,
-            bounded.max_tool_calls,
-            bounded.max_requests
-        ),
-        (128, 512, 256)
-    );
-    assert_eq!(settings.max_turn_seconds, 3600);
     assert_eq!(settings.context_budget_tokens, None);
     assert_eq!(settings.effective_input_budget(128_000), 128_000);
     assert!(settings.validate().is_ok());
+    // Retired count/time fields still deserialize from old configuration but are
+    // ignored by the runtime and no longer serialized back.
+    let legacy: RuntimeSettings = serde_json::from_value(json!({
+        "max_steps": 10001,
+        "max_tool_calls": 100001,
+        "max_requests": 100001,
+        "max_turn_seconds": 1,
+    }))
+    .unwrap();
+    assert!(legacy.validate().is_ok());
+    let encoded = serde_json::to_value(&legacy).unwrap();
+    for field in [
+        "max_steps",
+        "max_tool_calls",
+        "max_requests",
+        "max_turn_seconds",
+    ] {
+        assert_eq!(encoded.get(field), None, "{field} must not serialize");
+    }
     for context_budget_tokens in [None, Some(1), Some(16_777_216)] {
         let candidate = RuntimeSettings {
             context_budget_tokens,
@@ -1327,10 +1333,6 @@ fn settings_are_defaulted_bounded_and_strict() {
     }
     assert!(serde_json::from_value::<RuntimeSettings>(json!({"unknown":true})).is_err());
     for value in [
-        json!({"max_steps":10001}),
-        json!({"max_tool_calls":100001}),
-        json!({"max_requests":100001}),
-        json!({"max_turn_seconds":0}),
         json!({"context_budget_tokens":0}),
         json!({"context_budget_tokens":16777217}),
         json!({"empty_reply_limit":0}),
@@ -1884,28 +1886,6 @@ async fn main_response_without_manifest_still_blocks_recovery() {
 }
 
 #[tokio::test]
-async fn request_budget_is_independent_of_step_budget() {
-    let settings = RuntimeSettings {
-        max_requests: 1,
-        ..RuntimeSettings::default()
-    };
-    let f = fixture(
-        vec![calls(&[("a", "help", json!({}))]), text("must not run")],
-        settings,
-    )
-    .await;
-    submit(&f).await;
-    done(&f).await;
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
-    assert!(controls(&f).await.budget_exhausted);
-    f.runtime
-        .submit(f.session, Uuid::new_v4(), "does not reset budget".into())
-        .await
-        .unwrap();
-    done(&f).await;
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
-}
-#[tokio::test]
 async fn empty_reply_limit_stops_repeated_empty_completions() {
     let settings = RuntimeSettings {
         empty_reply_limit: 2,
@@ -1982,7 +1962,6 @@ async fn chat_stream_structured_errors_control_retries_without_exposing_details(
                 vec![(200, error), text("recovered")],
                 RuntimeSettings {
                     model_retry_limit: 1,
-                    max_requests: 2,
                     ..Default::default()
                 },
                 profile,
@@ -2040,7 +2019,6 @@ async fn http_429_quota_stops_retry_but_transient_429_reuses_snapshot() {
             ],
             RuntimeSettings {
                 model_retry_limit: 1,
-                max_requests: 2,
                 ..Default::default()
             },
         )
@@ -2237,40 +2215,6 @@ async fn format_failures_force_manual_and_help_does_not_clear_it() {
             .count(),
         2
     );
-}
-#[tokio::test]
-async fn resume_only_resets_budget_when_explicit() {
-    let settings = RuntimeSettings {
-        max_requests: 1,
-        context_budget_tokens: Some(HELP_LOOP_BUDGET_TOKENS),
-        ..RuntimeSettings::default()
-    };
-    let f = fixture(
-        vec![calls(&[("a", "help", json!({}))]), text("resumed")],
-        settings,
-    )
-    .await;
-    submit(&f).await;
-    done(&f).await;
-    assert!(controls(&f).await.budget_exhausted);
-    f.runtime.resume(f.session, false).await.unwrap();
-    done(&f).await;
-    assert!(controls(&f).await.budget_exhausted);
-    f.runtime
-        .submit(
-            f.session,
-            Uuid::new_v4(),
-            "queued after request limit".into(),
-        )
-        .await
-        .unwrap();
-    done(&f).await;
-    assert!(controls(&f).await.budget_exhausted);
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
-    f.runtime.resume(f.session, true).await.unwrap();
-    done(&f).await;
-    assert!(!controls(&f).await.budget_exhausted);
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 2);
 }
 #[tokio::test]
 async fn restart_does_not_restore_boundary_step_eligibility() {
@@ -2539,7 +2483,7 @@ async fn interactive_tool_count_beyond_legacy_default_does_not_stop_the_run() {
 }
 
 #[tokio::test]
-async fn automatic_wake_remains_bounded_after_its_reminder_is_delivered() {
+async fn step_count_does_not_gate_begin_step() {
     let f = fixture(Vec::new(), RuntimeSettings::default()).await;
     let (run, _) = admission_owner(&f).await;
     {
@@ -2551,13 +2495,196 @@ async fn automatic_wake_remains_bounded_after_its_reminder_is_delivered() {
             .owner
             .as_mut()
             .unwrap();
-        owner.automatic_wake = true;
-        owner.steps = 128;
+        owner.steps = 10_000;
         owner.step = None;
     }
-    let error = f.runtime.begin_step(f.session, run).await.err().unwrap();
-    assert_eq!(error.data.unwrap()["reason"], "turn_step_limit");
-    assert!(controls(&f).await.budget_exhausted);
+    let step = f.runtime.begin_step(f.session, run).await.unwrap();
+    assert_eq!(step.settings.max_steps, 0);
+    assert!(!controls(&f).await.budget_exhausted);
+}
+
+#[tokio::test]
+async fn retired_turn_wall_clock_does_not_stop_a_running_turn() {
+    let f = fixture(
+        vec![text("slow but complete")],
+        RuntimeSettings {
+            max_turn_seconds: 1,
+            ..RuntimeSettings::default()
+        },
+    )
+    .await;
+    *f.mock.delay.lock().unwrap() = Some(Duration::from_millis(1_200));
+    submit(&f).await;
+    done(&f).await;
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
+    assert!(!controls(&f).await.budget_exhausted);
+}
+
+#[tokio::test]
+async fn repeated_identical_tool_calls_get_advisory_reminders_without_blocking() {
+    let mut replies = Vec::new();
+    for index in 0..9 {
+        let id = format!("same-{index}");
+        replies.push(calls(&[(
+            id.as_str(),
+            "file.list",
+            json!({"path":".","limit":1}),
+        )]));
+    }
+    replies.push(text("done"));
+    let f = fixture(replies, RuntimeSettings::default()).await;
+    submit(&f).await;
+    done(&f).await;
+    let history = events(&f).await;
+    let results: Vec<_> = history
+        .iter()
+        .filter(|event| event.kind == "tool.result")
+        .collect();
+    assert_eq!(results.len(), 9, "every repeated call still executed");
+    assert!(
+        results
+            .iter()
+            .all(|event| event.payload["status"] == "completed")
+    );
+    let reminders: Vec<_> = history
+        .iter()
+        .filter(|event| event.kind == "tool.repeat.reminder")
+        .collect();
+    assert_eq!(
+        reminders
+            .iter()
+            .map(|event| event.payload["count"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![3, 5, 8]
+    );
+    assert!(reminders.iter().all(|event| {
+        event.payload["advisory"] == true
+            && event.payload["blocking"] == false
+            && event.payload["tool"] == "file.list"
+            && event.payload["timezone"] == "UTC"
+    }));
+    assert_eq!(
+        history
+            .iter()
+            .find(|event| event.kind == "run.finished")
+            .unwrap()
+            .payload["status"],
+        "completed"
+    );
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+    let requests = f.mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 10);
+    for index in [3usize, 5, 8] {
+        assert!(
+            requests[index]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| message["content"].as_str().is_some_and(|text| {
+                    text.contains("source=system_reminder")
+                        && text.contains("identical normalized arguments")
+                        && text.contains("advisory observation")
+                })),
+            "request {index} must see the advisory reminder"
+        );
+    }
+}
+
+#[tokio::test]
+async fn direct_input_resets_repeated_tool_reminder_count() {
+    let mut replies = Vec::new();
+    for index in 0..4 {
+        let id = format!("reset-{index}");
+        replies.push(calls(&[(
+            id.as_str(),
+            "file.list",
+            json!({"path":".","limit":1}),
+        )]));
+    }
+    replies.push(text("done"));
+    let f = fixture(replies, RuntimeSettings::default()).await;
+    let gate = Arc::new(ModelAdmissionGate {
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    *f.mock.hold_reply.lock().unwrap() = Some((2, gate.clone()));
+    submit(&f).await;
+    gate.entered.notified().await;
+    // Deliver a direct input after the second request froze but before the
+    // third identical call. The threshold must restart from one.
+    f.runtime
+        .submit(f.session, Uuid::new_v4(), "new direct input".into())
+        .await
+        .unwrap();
+    gate.release.notify_one();
+    done(&f).await;
+    let reminders = events(&f)
+        .await
+        .into_iter()
+        .filter(|event| event.kind == "tool.repeat.reminder")
+        .count();
+    assert_eq!(reminders, 0);
+}
+
+#[tokio::test]
+async fn excluded_waiting_and_plan_tools_do_not_trigger_repeat_reminders() {
+    let mut replies = Vec::new();
+    for index in 0..3 {
+        let id = format!("plan-{index}");
+        replies.push(calls(&[(id.as_str(), "task.plan.get", json!({}))]));
+    }
+    replies.push(text("done"));
+    let f = fixture(replies, RuntimeSettings::default()).await;
+    submit(&f).await;
+    done(&f).await;
+    let history = events(&f).await;
+    assert_eq!(
+        history
+            .iter()
+            .filter(|event| event.kind == "tool.result")
+            .count(),
+        3
+    );
+    assert!(
+        !history
+            .iter()
+            .any(|event| event.kind == "tool.repeat.reminder")
+    );
+}
+
+#[tokio::test]
+async fn exempt_tool_breaks_repeated_tool_streak() {
+    let f = fixture(
+        vec![
+            calls(&[("one", "file.list", json!({"path":".","limit":1}))]),
+            calls(&[("two", "file.list", json!({"path":".","limit":1}))]),
+            calls(&[("break", "task.plan.get", json!({}))]),
+            calls(&[("three", "file.list", json!({"path":".","limit":1}))]),
+            calls(&[("four", "file.list", json!({"path":".","limit":1}))]),
+            text("done"),
+        ],
+        RuntimeSettings::default(),
+    )
+    .await;
+    submit(&f).await;
+    done(&f).await;
+    let history = events(&f).await;
+    assert_eq!(
+        history
+            .iter()
+            .filter(|event| event.kind == "tool.result")
+            .count(),
+        5
+    );
+    assert!(
+        !history
+            .iter()
+            .any(|event| event.kind == "tool.repeat.reminder"),
+        "an intervening exempt call must reset the streak"
+    );
 }
 
 #[tokio::test]
@@ -3020,8 +3147,8 @@ async fn harness_hot_prompt_applies_to_the_next_step_only() {
     assert!(!system(&bodies[0]).contains("HOT HARNESS PROMPT"));
     assert!(system(&bodies[1]).contains("HOT HARNESS PROMPT"));
     assert_eq!(
-        f.runtime.configuration_status()["settings"]["max_steps"],
-        json!(RuntimeSettings::default().max_steps)
+        f.runtime.configuration_status()["settings"]["empty_reply_limit"],
+        json!(RuntimeSettings::default().empty_reply_limit)
     );
 }
 
@@ -3079,7 +3206,7 @@ async fn begin_step_freezes_runtime_and_prompts_from_one_generation() {
     // Inject a save in the admission/freeze window. The step already captured
     // one generation; only the next step may observe this configuration.
     let mut settings = f.runtime.live_settings();
-    settings.max_steps = 7;
+    settings.empty_reply_limit = 7;
     f.runtime.install_configuration(
         settings,
         crate::prompts::PromptSettings {
@@ -3099,49 +3226,7 @@ async fn begin_step_freezes_runtime_and_prompts_from_one_generation() {
     };
     assert!(!system(&bodies[0]).contains("NEW GENERATION PROMPT"));
     assert!(system(&bodies[1]).contains("NEW GENERATION PROMPT"));
-    assert_eq!(f.runtime.live_settings().max_steps, 7);
-}
-
-#[tokio::test]
-async fn begin_step_generation_change_gates_only_the_next_step() {
-    let f = fixture(
-        vec![
-            calls(&[("call-1", "help", json!({"names":["file.read"]}))]),
-            text("must not run"),
-        ],
-        RuntimeSettings::default(),
-    )
-    .await;
-    let gate = Arc::new(SnapshotGate {
-        entered: Notify::new(),
-        release: Notify::new(),
-    });
-    *f.runtime.snapshot_gate.lock().unwrap() = Some(gate.clone());
-    submit(&f).await;
-    gate.entered.notified().await;
-    *f.runtime.snapshot_gate.lock().unwrap() = None;
-    let mut settings = f.runtime.live_settings();
-    settings.max_steps = 1;
-    f.runtime.install_configuration(
-        settings,
-        crate::prompts::PromptSettings {
-            global: Some("NEW GENERATION PROMPT".into()),
-            workspace: None,
-        },
-    );
-    gate.release.notify_one();
-    done(&f).await;
-    // The frozen first step completed with the old generation; the next step
-    // admission observed max_steps=1 and failed before a second model request.
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
-    assert!(controls(&f).await.budget_exhausted);
-    let body = &f.mock.requests.lock().unwrap()[0];
-    assert!(
-        !body["messages"][0]["content"]
-            .as_str()
-            .unwrap_or("")
-            .contains("NEW GENERATION PROMPT")
-    );
+    assert_eq!(f.runtime.live_settings().empty_reply_limit, 7);
 }
 
 #[tokio::test]
@@ -3907,59 +3992,10 @@ async fn l1_plus_l2_plan_can_supersede_an_l1_target_and_replays() {
 }
 
 #[tokio::test]
-async fn l2_does_not_start_with_only_one_remaining_request() {
-    let f = fixture(
-        vec![l2_reply("must not send"), text("must not send")],
-        RuntimeSettings {
-            max_requests: 1,
-            context_budget_tokens: Some(24000),
-            compaction: crate::compaction::CompactionSettings {
-                enabled: true,
-                l1_keep_recent_messages: 2,
-                ..Default::default()
-            },
-            ..RuntimeSettings::default()
-        },
-    )
-    .await;
-    f.runtime.hydrate(f.session).await.unwrap();
-    f.runtime.bind_session_model(f.session).await.unwrap();
-    for _ in 0..4 {
-        f.runtime
-            .append(
-                f.session,
-                "user.message",
-                old_user_payload("old".repeat(7500)),
-            )
-            .await
-            .unwrap();
-    }
-    f.runtime.activate();
-    f.runtime
-        .submit(f.session, Uuid::new_v4(), "newest small".into())
-        .await
-        .unwrap();
-    done(&f).await;
-    assert!(f.mock.requests.lock().unwrap().is_empty());
-    assert!(controls(&f).await.budget_exhausted);
-    let history = events(&f).await;
-    assert!(history.iter().all(|event| event.kind != "request.snapshot"
-        && event.kind != "context.summary"
-        && event.kind != "model.request.started"));
-    let blocked = history
-        .iter()
-        .find(|event| event.kind == "audit.note" && event.payload["action"] == "context_blocked")
-        .unwrap();
-    assert_eq!(blocked.payload["reason"], "l2_request_budget_reserved");
-    assert_eq!(blocked.payload["detail"]["l2"]["remaining_requests"], 1);
-}
-
-#[tokio::test]
 async fn l2_with_two_requests_succeeds_summary_then_main() {
     let f = fixture(
         vec![l2_reply("request budget two"), text("done")],
         RuntimeSettings {
-            max_requests: 2,
             context_budget_tokens: Some(
                 24000
                     + H06_TOOL_SCHEMA_BUDGET_DELTA
@@ -4007,6 +4043,58 @@ async fn l2_with_two_requests_succeeds_summary_then_main() {
     let replay = f.runtime.replay(f.session).await.unwrap();
     assert_eq!(replay["replayable"], true);
     assert_eq!(replay["projection_versions"], json!([2, 4]));
+}
+
+#[tokio::test]
+async fn l2_summary_and_main_ignore_retired_request_limit() {
+    let f = fixture(
+        vec![l2_reply("retired request cap"), text("done")],
+        RuntimeSettings {
+            max_requests: 1,
+            context_budget_tokens: Some(
+                24000
+                    + H06_TOOL_SCHEMA_BUDGET_DELTA
+                    + H10_TOOL_SCHEMA_BUDGET_DELTA
+                    + R01_TOOL_SCHEMA_BUDGET_DELTA
+                    + DESCRIPTION_TOOL_SCHEMA_BUDGET_DELTA,
+            ),
+            compaction: crate::compaction::CompactionSettings {
+                enabled: true,
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..RuntimeSettings::default()
+        },
+    )
+    .await;
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+    for _ in 0..4 {
+        f.runtime
+            .append(
+                f.session,
+                "user.message",
+                old_user_payload("old".repeat(12000)),
+            )
+            .await
+            .unwrap();
+    }
+    f.runtime.activate();
+    f.runtime
+        .submit(f.session, Uuid::new_v4(), "newest small".into())
+        .await
+        .unwrap();
+    done(&f).await;
+    assert!(!controls(&f).await.budget_exhausted);
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 2);
+    let history = events(&f).await;
+    let versions: Vec<_> = history
+        .iter()
+        .filter(|event| event.kind == "request.snapshot")
+        .map(|event| event.payload["projection_version"].as_u64().unwrap())
+        .collect();
+    assert_eq!(versions, vec![2, 4]);
+    assert!(history.iter().any(|event| event.kind == "context.summary"));
 }
 
 #[tokio::test]
@@ -4453,7 +4541,19 @@ mod search_tools_tests;
 mod web_read_tools_tests;
 
 fn team_read_only_from_history(history: &[JournalEvent]) -> Result<bool, RpcError> {
-    let mut authority = TeamInputAuthority::default();
+    team_read_only_from_history_with_unconsumed(history, &[])
+}
+
+fn team_read_only_from_history_with_unconsumed(
+    history: &[JournalEvent],
+    unconsumed: &[Uuid],
+) -> Result<bool, RpcError> {
+    let consumed = history
+        .iter()
+        .map(|event| event.event_id)
+        .filter(|id| !unconsumed.contains(id))
+        .collect();
+    let mut authority = TeamInputAuthority::with_consumed(consumed);
     for event in history {
         authority.observe(event)?;
     }
@@ -4498,7 +4598,10 @@ fn team_read_only_history_matrix_is_fail_closed() {
     assert!(!team_read_only_from_history(&[event(json!({"message":{}}))]).unwrap());
     assert!(team_read_only_from_history(&[event(team(step_a))]).unwrap());
     assert!(!team_read_only_from_history(&[event(team(step_a)), event(direct(step_a))]).unwrap());
-    assert!(team_read_only_from_history(&[event(direct(step_a)), event(team(step_b))]).unwrap());
+    assert!(
+        !team_read_only_from_history(&[event(direct(step_a)), event(team(step_b))]).unwrap(),
+        "a direct batch latches authority for later team-only batches"
+    );
     assert!(!team_read_only_from_history(&[event(team(step_a)), event(direct(step_b))]).unwrap());
     assert!(
         !team_read_only_from_history(&[event(team(step_a)), event(json!({"message":{}}))]).unwrap()
@@ -4622,8 +4725,115 @@ fn team_read_only_history_uses_consumed_snapshot_not_event_step() {
         !team_read_only_from_history(&[direct.clone(), team.clone(), snapshot]).unwrap(),
         "the consumed mixed batch must unlock even though the team event has the later step id"
     );
-    // Histories without a usable main snapshot keep the legacy step grouping.
-    assert!(team_read_only_from_history(&[direct, team]).unwrap());
+    // Histories without a usable main snapshot latch direct authority by
+    // direct-event presence; team-only histories remain read-only.
+    assert!(!team_read_only_from_history(&[direct, team]).unwrap());
+}
+
+#[test]
+fn team_read_only_latches_consumed_direct_and_keeps_snapshot_histories_fail_closed() {
+    fn event(kind: &str, id: Uuid, payload: Value) -> JournalEvent {
+        JournalEvent {
+            schema_version: 2,
+            event_id: id,
+            session_id: Uuid::new_v4(),
+            seq: "2".into(),
+            kind: kind.into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            payload,
+            checksum: None,
+        }
+    }
+    let direct_id = Uuid::new_v4();
+    let team_id = Uuid::new_v4();
+    let step = Uuid::new_v4();
+    let member = Uuid::new_v4();
+    let direct = event(
+        "user.message",
+        direct_id,
+        json!({"rendering_version":1,"origin":"user","step_id":step}),
+    );
+    let team = event(
+        "user.message",
+        team_id,
+        json!({"rendering_version":1,"origin":"team_message","step_id":step,
+        "team_message":{
+            "message_id":Uuid::new_v4(),"team_id":Uuid::new_v4(),
+            "member_id":member,"sender_member_id":Uuid::new_v4(),
+            "recipient_member_id":member,"role":"assistant",
+            "source_sha256":"a".repeat(64)
+        }}),
+    );
+    let snapshot = |ids: Vec<Uuid>| {
+        event(
+            "request.snapshot",
+            Uuid::new_v4(),
+            json!({"purpose":"main","input_ids":ids}),
+        )
+    };
+
+    // A consumed direct batch latches; a later pure-team snapshot cannot relock.
+    assert!(
+        !team_read_only_from_history(&[
+            direct.clone(),
+            snapshot(vec![direct_id]),
+            team.clone(),
+            snapshot(vec![team_id]),
+        ])
+        .unwrap()
+    );
+    // Team inputs alone never unlock, even with a snapshot.
+    assert!(team_read_only_from_history(&[team.clone(), snapshot(vec![team_id])]).unwrap());
+    // A direct event that no snapshot consumed and whose input row is still
+    // pending does not establish authority.
+    assert!(
+        team_read_only_from_history_with_unconsumed(
+            &[direct.clone(), team.clone(), snapshot(vec![team_id])],
+            &[direct_id],
+        )
+        .unwrap()
+    );
+    // A snapshot naming an input that is not in the journal is inconsistent.
+    assert!(
+        team_read_only_from_history(&[direct.clone(), snapshot(vec![Uuid::new_v4()])]).is_err()
+    );
+    // An empty snapshot with an unconsumed direct record stays fail-closed.
+    assert!(
+        team_read_only_from_history_with_unconsumed(
+            &[direct.clone(), snapshot(Vec::new())],
+            &[direct_id],
+        )
+        .unwrap()
+    );
+    assert!(team_read_only_from_history(&[snapshot(Vec::new())]).unwrap());
+    // Without any snapshot, an unconsumed direct record is still not authority.
+    assert!(
+        team_read_only_from_history_with_unconsumed(std::slice::from_ref(&direct), &[direct_id])
+            .unwrap()
+    );
+    // Pre-snapshot legacy direct records use the input row's consumption as
+    // fallback: consumed latches, still-pending fails closed.
+    let legacy_id = Uuid::new_v4();
+    let legacy_direct = event(
+        "user.message",
+        legacy_id,
+        json!({"message":{"role":"user","content":"legacy"}}),
+    );
+    assert!(
+        !team_read_only_from_history(&[
+            legacy_direct.clone(),
+            team.clone(),
+            snapshot(vec![team_id])
+        ])
+        .unwrap()
+    );
+    assert!(
+        team_read_only_from_history_with_unconsumed(
+            &[legacy_direct, team, snapshot(vec![team_id])],
+            &[legacy_id],
+        )
+        .unwrap()
+    );
 }
 
 async fn seed_leader_message(f: &Fixture) -> Uuid {
@@ -4650,7 +4860,12 @@ async fn seed_leader_message(f: &Fixture) -> Uuid {
 /// Build an automatic completion through the real storage dispatch/finalizer;
 /// the leader runtime then consumes exactly the resulting durable notice.
 async fn seed_leader_completion(f: &Fixture) -> Uuid {
+    seed_leader_completion_with_output(f, "automatic answer\n世界").await
+}
+
+async fn seed_leader_completion_with_output(f: &Fixture, output: &str) -> Uuid {
     let session = f.session;
+    let output = output.to_owned();
     f.runtime
         .db(move |store| {
             store.ensure_team(session)?;
@@ -4672,14 +4887,8 @@ async fn seed_leader_completion(f: &Fixture) -> Uuid {
                 "automatic completion notice",
                 None,
             )?;
-            let finalized = store.complete_member_run(
-                session,
-                run.id,
-                member.id,
-                "automatic answer\n世界",
-                "stop",
-                None,
-            )?;
+            let finalized =
+                store.complete_member_run(session, run.id, member.id, &output, "stop", None)?;
             let completion = finalized
                 .completion_id
                 .ok_or_else(|| RpcError::new(crate::wire::CONFLICT, "missing completion"))?;
@@ -4982,6 +5191,161 @@ async fn auto_continue_tracks_start_stop_and_operator_controls() {
 }
 
 #[tokio::test]
+async fn preempted_auto_continue_round_is_returned_and_omitted_from_history() {
+    let f = fixture(Vec::new(), RuntimeSettings::default()).await;
+    let (run, step) = admission_owner(&f).await;
+    {
+        let mut c = f.runtime.lock();
+        let s = c.sessions.get_mut(&f.session).unwrap();
+        s.auto_continue = crate::runtime::state::AutoContinueState {
+            status: crate::runtime::state::AutoContinueStatus::Active,
+            rounds_used: 1,
+            max_rounds: 32,
+            no_progress_streak: 0,
+            reason: None,
+        };
+    }
+    let round = f
+        .runtime
+        .append(
+            f.session,
+            "goal.round",
+            json!({
+                "run_id": run,
+                "step_id": step.id,
+                "round": 1,
+                "max_rounds": 32,
+                "injected_at": "2026-12-13T00:00:00Z",
+                "message": {"role":"user","content":"Auto-continue round 1/32."},
+            }),
+        )
+        .await
+        .unwrap();
+    f.runtime
+        .preempt_auto_continue_round(f.session, run, step.id, 1)
+        .await;
+    let state = f.runtime.state_window(f.session).await.unwrap();
+    assert_eq!(
+        state["auto_continue"]["rounds_used"], 0,
+        "a preempted round must be returned to the budget"
+    );
+    let history = events(&f).await;
+    assert!(history.iter().any(|event| {
+        event.kind == "goal.changed"
+            && event.payload["preempted_step_id"] == json!(step.id)
+            && event.payload["auto_continue"] == true
+    }));
+    let live = crate::projection::live_model_history(&history);
+    let prompt = history
+        .iter()
+        .find(|event| event.event_id == round.event_id)
+        .unwrap();
+    assert!(
+        !live(prompt),
+        "preempted auto-continue prompt must not enter later model history"
+    );
+}
+
+#[tokio::test]
+async fn stopped_auto_continue_round_is_returned_before_the_model_request() {
+    let f = fixture(Vec::new(), RuntimeSettings::default()).await;
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.activate();
+    {
+        let mut c = f.runtime.lock();
+        let s = c.sessions.get_mut(&f.session).unwrap();
+        s.auto_continue.status = crate::runtime::state::AutoContinueStatus::Active;
+        s.auto_continue.rounds_used = 0;
+        s.auto_continue.max_rounds = 4;
+    }
+    let gate = Arc::new(InputBatchGate {
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    *f.runtime.pending_input_fence_gate.lock().unwrap() = Some(gate.clone());
+    assert!(f.runtime.kick_with_auto_continue(f.session, true));
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("auto-continue did not reach the input fence");
+    {
+        let mut c = f.runtime.lock();
+        c.sessions
+            .get_mut(&f.session)
+            .unwrap()
+            .controls
+            .user_stopped = true;
+    }
+    *f.runtime.pending_input_fence_gate.lock().unwrap() = None;
+    gate.release.notify_one();
+    f.runtime.drain(Duration::from_secs(2)).await;
+
+    let state = f.runtime.state_window(f.session).await.unwrap();
+    assert_eq!(
+        state["auto_continue"]["rounds_used"], 0,
+        "a stopped round must be returned to the budget"
+    );
+    assert!(
+        f.mock.requests.lock().unwrap().is_empty(),
+        "a stopped round must not reach the provider"
+    );
+    let history = events(&f).await;
+    let round = history
+        .iter()
+        .find(|event| event.kind == "goal.round")
+        .expect("the round was admitted before the input fence");
+    assert!(history.iter().any(|event| {
+        event.kind == "goal.changed"
+            && event.payload["preempted_step_id"] == round.payload["step_id"]
+    }));
+}
+
+#[tokio::test]
+async fn auto_continue_pauses_when_model_has_no_tools() {
+    let mut f = fixture(Vec::new(), RuntimeSettings::default()).await;
+    let mut catalog = f.runtime.registry().catalog().clone();
+    catalog
+        .providers
+        .get_mut("legacy")
+        .unwrap()
+        .models
+        .get_mut("default")
+        .unwrap()
+        .tools = false;
+    let registry = Arc::new(
+        ProviderRegistry::with_test_lookup(
+            catalog,
+            Arc::new(|_| Some("fake-capability-test-key".into())),
+        )
+        .unwrap(),
+    );
+    let (channel, _) = broadcast::channel(256);
+    f.runtime = RuntimeService::new_configured(
+        f.runtime.store.clone(),
+        f.runtime.tools.clone(),
+        registry,
+        crate::prompts::PromptSettings::default(),
+        RuntimeSettings::default(),
+        channel,
+    );
+    f.runtime.recover().await.unwrap();
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.activate();
+    {
+        let mut c = f.runtime.lock();
+        let s = c.sessions.get_mut(&f.session).unwrap();
+        s.auto_continue.status = crate::runtime::state::AutoContinueStatus::Active;
+        s.auto_continue.rounds_used = 0;
+        s.auto_continue.max_rounds = 4;
+    }
+    assert!(f.runtime.kick_with_auto_continue(f.session, true));
+    f.runtime.drain(Duration::from_secs(2)).await;
+    let state = f.runtime.state_window(f.session).await.unwrap();
+    assert_eq!(state["auto_continue"]["status"], "paused");
+    assert_eq!(state["auto_continue"]["rounds_used"], 0);
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 0);
+}
+
+#[tokio::test]
 async fn read_only_tool_guard_denies_known_and_future_writes_without_side_effects() {
     let forged = calls(&[
         (
@@ -5238,8 +5602,14 @@ async fn invalid_team_history_marks_session_unexecutable_before_any_model_call()
             .iter()
             .any(|event| event.kind == "run.started")
     );
-    assert!(f.runtime.recover().await.is_err());
-    assert!(!f.runtime.recovered.load(Ordering::SeqCst));
+    assert!(f.runtime.recover().await.is_ok());
+    assert!(f.runtime.recovered.load(Ordering::SeqCst));
+    {
+        let c = f.runtime.lock();
+        let state = &c.sessions[&f.session];
+        assert!(!state.hydrated);
+        assert!(state.team_read_only);
+    }
     assert!(f.mock.requests.lock().unwrap().is_empty());
 }
 
@@ -5289,7 +5659,10 @@ async fn active_owner_releases_team_input_at_the_next_legal_boundary_without_con
     resume.await.unwrap().unwrap();
     done(&f).await;
     assert_eq!(f.mock.requests.lock().unwrap().len(), 2);
-    assert!(f.runtime.lock().sessions[&f.session].team_read_only);
+    assert!(
+        !f.runtime.lock().sessions[&f.session].team_read_only,
+        "the earlier direct batch keeps authority across the team-only boundary"
+    );
     let history = events(&f).await;
     let team_snapshot = history
         .iter()
@@ -5344,11 +5717,18 @@ async fn warm_hydrate_refreshes_legal_history_only_when_no_owner_runs() {
         .get_mut(&f.session)
         .unwrap()
         .team_read_only = true;
+    let session = f.session;
+    let input = f
+        .runtime
+        .db(move |store| store.enqueue_input(session, Uuid::new_v4(), "legacy direct"))
+        .await
+        .unwrap();
+    append_existing_user_message(&f, &input).await;
     f.runtime
         .append(
             f.session,
-            "user.message",
-            json!({"message":{"role":"user","content":"legacy direct"}}),
+            "request.snapshot",
+            json!({"purpose":"main","input_ids":[input.id]}),
         )
         .await
         .unwrap();
@@ -5403,8 +5783,21 @@ async fn warm_hydrate_refreshes_legal_history_only_when_no_owner_runs() {
         .unwrap();
     f.runtime.hydrate(f.session).await.unwrap();
     assert!(
+        !f.runtime.lock().sessions[&f.session].team_read_only,
+        "team history must not revoke authority latched by a direct batch"
+    );
+}
+
+#[tokio::test]
+async fn warm_hydrate_team_only_history_stays_read_only() {
+    let f = fixture(Vec::new(), RuntimeSettings::default()).await;
+    let operation = seed_leader_message(&f).await;
+    f.runtime.hydrate(f.session).await.unwrap();
+    append_existing_team_message(&f, operation).await;
+    f.runtime.hydrate(f.session).await.unwrap();
+    assert!(
         f.runtime.lock().sessions[&f.session].team_read_only,
-        "idle warm hydrate follows newly committed legal team history"
+        "a session that never consumed direct input stays read-only"
     );
 }
 
@@ -5779,6 +6172,7 @@ async fn completion_notice_cold_wake_duplicate_notify_and_resume_stay_read_only(
             Some(RecoveredAuthority {
                 version: None,
                 read_only: false,
+                ever_direct: false,
                 count: 0,
             }),
         )
@@ -5856,6 +6250,86 @@ async fn completion_notice_cold_wake_duplicate_notify_and_resume_stay_read_only(
         event.kind.as_str(),
         "tool.intent" | "tool.started" | "approval.requested"
     )));
+}
+
+#[tokio::test]
+async fn leader_completion_injection_carries_the_full_report() {
+    let f = fixture(vec![text("observed")], RuntimeSettings::default()).await;
+    let tail = "FULL-REPORT-TAIL-9f3c";
+    let report = format!("{}\n{tail}", "detail line\n".repeat(600));
+    let completion = seed_leader_completion_with_output(&f, &report).await;
+    f.runtime.activate();
+    done(&f).await;
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
+    let request = f.mock.requests.lock().unwrap()[0].clone();
+    let request_text = request["messages"].to_string();
+    assert!(
+        request_text.contains(tail),
+        "the leader request must carry the full report, not only the 1024-char summary"
+    );
+    assert!(request_text.contains("detail line"));
+
+    let history = events(&f).await;
+    let injected = history
+        .iter()
+        .find(|event| {
+            event.kind == "user.message" && event.payload["input_id"] == json!(completion)
+        })
+        .expect("completion input was injected");
+    let content = injected.payload["message"]["content"].as_str().unwrap();
+    assert!(content.contains(tail));
+    assert!(content.contains("\"untrusted_report\""));
+    assert_eq!(injected.payload["rendering_version"], json!(2));
+
+    let session = f.session;
+    let source = f
+        .runtime
+        .db(move |store| store.team_completion_source(session, completion))
+        .await
+        .unwrap();
+    assert_eq!(source.untrusted_report.as_deref(), Some(report.as_str()));
+    let input = f
+        .runtime
+        .db(move |store| store.list_inputs(session))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|input| input.id == completion)
+        .unwrap();
+    assert!(
+        input.content.chars().count() <= 241,
+        "bulk state listings must not carry the full report"
+    );
+    assert!(!input.content.contains(tail));
+}
+
+#[tokio::test]
+async fn transcript_display_bounds_large_completion_report_and_keeps_json_valid() {
+    let f = fixture(vec![text("observed")], RuntimeSettings::default()).await;
+    let tail = "LARGE-REPORT-TAIL-a71d";
+    let report = format!("{}\n{tail}", "detail line\n".repeat(10_000));
+    let completion = seed_leader_completion_with_output(&f, &report).await;
+    f.runtime.activate();
+    done(&f).await;
+
+    let transcript = f.runtime.transcript(f.session, 0, 128).await.unwrap();
+    let rows = transcript["messages"].as_array().unwrap();
+    let row = rows
+        .iter()
+        .find(|row| row["event_id"] == json!(completion))
+        .expect("completion row is present in the transcript");
+    let display = row["display_content"].as_str().unwrap();
+    let parsed: Value =
+        serde_json::from_str(display).expect("large notice display must stay valid JSON");
+    let preview = parsed["untrusted_report"].as_str().unwrap();
+    assert!(preview.len() < report.len());
+    assert!(preview.contains("detail line"));
+    assert!(!display.contains(tail));
+    assert_eq!(parsed["untrusted_report_truncated"], json!(true));
+    assert_eq!(parsed["untrusted_report_preview"], json!(true));
+    // The model-visible injected notice and the durable input remain complete.
+    let request_text = f.mock.requests.lock().unwrap()[0]["messages"].to_string();
+    assert!(request_text.contains(tail));
 }
 
 #[tokio::test]
@@ -5937,14 +6411,14 @@ async fn completion_notice_stop_budget_and_resume_preserve_pending_read_only() {
 }
 
 #[tokio::test]
-async fn mixed_user_completion_unlocks_then_pure_completion_relocks() {
+async fn mixed_user_completion_unlocks_and_pure_completion_keeps_authority() {
     let f = fixture(
         vec![
             text("mixed completion done"),
             calls(&[(
                 "pure-completion-write",
                 "file.write",
-                json!({"path":"pure-completion-write.txt","content":"forged"}),
+                json!({"path":"pure-completion-write.txt","content":"forged","create_new":true}),
             )]),
             text("pure completion done"),
         ],
@@ -5998,7 +6472,10 @@ async fn mixed_user_completion_unlocks_then_pure_completion_relocks() {
     f.runtime.notify_team_input(f.session).await.unwrap();
     done(&f).await;
     assert_eq!(f.mock.requests.lock().unwrap().len(), 3);
-    assert!(f.runtime.lock().sessions[&f.session].team_read_only);
+    assert!(
+        !f.runtime.lock().sessions[&f.session].team_read_only,
+        "a pure-team wake must not revoke authority granted by an earlier direct batch"
+    );
     let history = events(&f).await;
     let pure_snapshot = history
         .iter()
@@ -6028,15 +6505,59 @@ async fn mixed_user_completion_unlocks_then_pure_completion_relocks() {
             .as_array()
             .unwrap()
             .iter()
-            .all(|definition| definition["function"]["name"] != "file.write")
+            .any(|definition| definition["function"]["name"] == "file.write"),
+        "the latched authority keeps the normal tool registry"
     );
     let result = history
         .iter()
         .find(|event| event.kind == "tool.result")
         .unwrap();
-    assert_eq!(result.payload["status"], "denied");
-    assert_eq!(result.payload["effect"], "none");
-    assert!(!f.workspace.join("pure-completion-write.txt").exists());
+    assert_eq!(result.payload["status"], "completed");
+    assert_eq!(result.payload["effect"], "confirmed");
+    assert_eq!(
+        std::fs::read_to_string(f.workspace.join("pure-completion-write.txt")).unwrap(),
+        "forged"
+    );
+}
+
+#[tokio::test]
+async fn cold_recovery_preserves_ever_direct_after_pure_team_wakes() {
+    let mut f = fixture(
+        vec![
+            text("direct done"),
+            text("pure team done"),
+            text("third team done"),
+        ],
+        RuntimeSettings::default(),
+    )
+    .await;
+    let session = f.session;
+    f.runtime
+        .db(move |store| store.enqueue_input(session, Uuid::new_v4(), "direct authority"))
+        .await
+        .unwrap();
+    let _first = seed_leader_completion(&f).await;
+    f.runtime.activate();
+    done(&f).await;
+    assert!(!f.runtime.lock().sessions[&f.session].team_read_only);
+
+    let _second = seed_leader_completion(&f).await;
+    f.runtime.notify_team_input(f.session).await.unwrap();
+    done(&f).await;
+    assert!(!f.runtime.lock().sessions[&f.session].team_read_only);
+    assert!(f.runtime.lock().sessions[&f.session].ever_direct);
+
+    reopen_fixture(&mut f).await;
+    assert!(
+        !f.runtime.lock().sessions[&f.session].team_read_only,
+        "cold recovery must rebuild the direct latch from consumed snapshots"
+    );
+    assert!(f.runtime.lock().sessions[&f.session].ever_direct);
+
+    let _third = seed_leader_completion(&f).await;
+    f.runtime.notify_team_input(f.session).await.unwrap();
+    done(&f).await;
+    assert!(!f.runtime.lock().sessions[&f.session].team_read_only);
 }
 
 #[tokio::test]
@@ -6233,7 +6754,10 @@ async fn malformed_completion_defers_behind_direct_input_without_hot_loop() {
             .any(|definition| definition["function"]["name"] == "file.write"),
         "the direct batch keeps the normal tool registry"
     );
-    assert!(f.runtime.lock().sessions[&f.session].team_read_only);
+    assert!(
+        !f.runtime.lock().sessions[&f.session].team_read_only,
+        "the consumed direct batch keeps authority after deferred bad team inputs"
+    );
 }
 
 #[tokio::test]
@@ -6304,7 +6828,10 @@ async fn malformed_team_message_defers_behind_direct_input() {
             .iter()
             .all(|event| event.event_id != message || event.kind != "user.message")
     );
-    assert!(f.runtime.lock().sessions[&f.session].team_read_only);
+    assert!(
+        !f.runtime.lock().sessions[&f.session].team_read_only,
+        "the direct batch keeps authority after the malformed team input is deferred"
+    );
 }
 
 #[tokio::test]
@@ -6965,18 +7492,14 @@ async fn pure_bad_only_returns_first_source_error_without_snapshot() {
         generation: f.runtime.generation,
         step: None,
         frozen_model: None,
-        settings: f.runtime.live_settings(),
         cancel: CancellationToken::new(),
         steps: 0,
         requests: 0,
         tools: 0,
-        active_since: Instant::now(),
-        active_elapsed: Duration::ZERO,
         paused: false,
         permits: HashMap::new(),
         waiting: None,
         question_waiting: None,
-        automatic_wake: false,
         attempted_inputs: HashSet::new(),
         successful_work_tools: 0,
         auto_continue_started_in_run: false,
@@ -7197,18 +7720,14 @@ async fn pure_bad_only_returns_first_not_found_from_team_message() {
         generation: f.runtime.generation,
         step: None,
         frozen_model: None,
-        settings: f.runtime.live_settings(),
         cancel: CancellationToken::new(),
         steps: 0,
         requests: 0,
         tools: 0,
-        active_since: Instant::now(),
-        active_elapsed: Duration::ZERO,
         paused: false,
         permits: HashMap::new(),
         waiting: None,
         question_waiting: None,
-        automatic_wake: false,
         attempted_inputs: HashSet::new(),
         successful_work_tools: 0,
         auto_continue_started_in_run: false,

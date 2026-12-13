@@ -362,9 +362,13 @@ impl RuntimeService {
         if !read_only && step.model.capabilities.tools {
             if creation {
                 registry.push(super::team::archive_definition());
+                registry.push(super::team::stop_definition());
             }
             if help {
-                super::extend_help_names(&mut registry, &[super::team::ARCHIVE_TOOL]);
+                super::extend_help_names(
+                    &mut registry,
+                    &[super::team::ARCHIVE_TOOL, super::team::STOP_TOOL],
+                );
             }
         }
         if !read_only && step.model.capabilities.tools {
@@ -1578,7 +1582,6 @@ impl RuntimeService {
         before_bytes: usize,
         before_input: u64,
         anchor: Option<crate::compaction::ProtocolTokenAnchor>,
-        remaining_requests: u64,
         manual: bool,
         fallback_raw: bool,
         force_advance: bool,
@@ -1670,7 +1673,7 @@ impl RuntimeService {
                 continue;
             };
             let mut cached_wire: Option<Option<L2Input>> = None;
-            if coverage.len() > count && remaining_requests >= 2 {
+            if coverage.len() > count {
                 // A fitting /compact explicitly requests more coverage; soft
                 // pressure alone does not justify another call if reuse relieves it.
                 // After a transport change under a lowered cap, an older wider
@@ -1905,20 +1908,6 @@ impl RuntimeService {
             "before_estimate_tokens": before_estimate as u64,
             "l1": {"applied": l1.applied, "candidates": l1.candidates},
         });
-        // Even when an existing candidate is reused, reserve one request for main.
-        let remaining_requests = {
-            let c = self.lock();
-            let owner = c
-                .sessions
-                .get(&session)
-                .and_then(|session| session.owner.as_ref())
-                .ok_or_else(|| problem("owner ended"))?;
-            if step.settings.max_requests == 0 {
-                u64::MAX
-            } else {
-                u64::from(step.settings.max_requests).saturating_sub(owner.requests)
-            }
-        };
         // Retain the canonical input bound separately from the encoded
         // provider body limit, which also counts the envelope and escaping.
         let budget = Self::context_budget(step);
@@ -2020,7 +2009,6 @@ impl RuntimeService {
                 before_body_bytes,
                 before_input,
                 anchor,
-                remaining_requests,
                 manual,
                 fallback_raw,
                 overflow_recovery,
@@ -2078,11 +2066,8 @@ impl RuntimeService {
             return Ok(None);
         }
         let candidate = candidate.map(|(id, candidate, _)| (id, candidate));
-        let required_requests = if candidate.is_some() { 1 } else { 2 };
-        if remaining_requests < required_requests || (candidate.is_none() && max_new_summaries == 0)
-        {
+        if candidate.is_none() && max_new_summaries == 0 {
             if !defer_block
-                && candidate.is_none()
                 && let Some(prior) = deferred_failure.as_deref_mut().and_then(Option::take)
             {
                 return self
@@ -2098,15 +2083,12 @@ impl RuntimeService {
                     .await;
             }
             let mut detail = base_detail.clone();
-            detail["l2"] = json!({
-                "stage": "request_budget",
-                "remaining_requests": remaining_requests,
-            });
+            detail["l2"] = json!({"stage":"summary_limit"});
             return self
                 .l2_failure(
                     session,
                     failure,
-                    "l2_request_budget_reserved",
+                    "l2_summary_insufficient",
                     detail,
                     fail_non_blocking,
                     fail_manual,
@@ -2212,128 +2194,111 @@ impl RuntimeService {
             && needs_strict_retry
             && after_bytes < before_body_bytes
         {
-            // Requests already consumed by the first summary are excluded. Keep
-            // one request for the second summary and one for the main request.
-            let remaining_after_first = {
-                let c = self.lock();
-                let owner = c
-                    .sessions
-                    .get(&session)
-                    .and_then(|session| session.owner.as_ref())
-                    .ok_or_else(|| problem("owner ended"))?;
-                if step.settings.max_requests == 0 {
-                    u64::MAX
-                } else {
-                    u64::from(step.settings.max_requests).saturating_sub(owner.requests)
-                }
-            };
-            if remaining_after_first >= 2 {
-                let prior_count = coverage.len();
-                let prior_summary = summary.as_str();
-                let extension_plan = crate::compaction::plan_l2_coverage_after(
+            let prior_count = coverage.len();
+            let prior_summary = summary.as_str();
+            let extension_plan = crate::compaction::plan_l2_coverage_after(
+                &l1_view,
+                sources,
+                keep,
+                &l1.skipped,
+                max_summary_input,
+                Some((prior_count, prior_summary)),
+            )
+            .ok()
+            .flatten();
+            if let Some((extension_coverage, extension_ends)) = extension_plan
+                && extension_coverage.len() > prior_count
+                && let Ok(Some(next)) = Self::fit_l2_input(
+                    step,
                     &l1_view,
                     sources,
-                    keep,
-                    &l1.skipped,
-                    max_summary_input,
-                    Some((prior_count, prior_summary)),
+                    &extension_coverage,
+                    &extension_ends,
+                    Some((candidate_id, prior_count, prior_summary)),
                 )
-                .ok()
-                .flatten();
-                if let Some((extension_coverage, extension_ends)) = extension_plan
-                    && extension_coverage.len() > prior_count
-                    && let Ok(Some(next)) = Self::fit_l2_input(
+            {
+                let L2Input {
+                    coverage: next_coverage,
+                    user: next_user,
+                    request_sha256: next_request_sha256,
+                    extension: next_extension,
+                } = next;
+                // A non-fatal second failure retains the first candidate;
+                // storage, stop and poisoned errors still propagate.
+                match self
+                    .request_l2_summary(
+                        session,
+                        run,
                         step,
-                        &l1_view,
-                        sources,
-                        &extension_coverage,
-                        &extension_ends,
-                        Some((candidate_id, prior_count, prior_summary)),
+                        next_user,
+                        &next_request_sha256,
+                        next_extension,
+                        transport_instance_id,
                     )
+                    .await?
                 {
-                    let L2Input {
-                        coverage: next_coverage,
-                        user: next_user,
-                        request_sha256: next_request_sha256,
-                        extension: next_extension,
-                    } = next;
-                    // A non-fatal second failure retains the first candidate;
-                    // storage, stop and poisoned errors still propagate.
-                    match self
-                        .request_l2_summary(
-                            session,
-                            run,
+                    Ok(second) => {
+                        let mut second_view = crate::compaction::view_with_l2_summary(
+                            &l1_view,
+                            next_coverage.len(),
+                            &second.summary,
+                            blackboard_hint.as_deref(),
+                            &step.model.config,
+                        );
+                        match Self::measure_main_body(
                             step,
-                            next_user,
-                            &next_request_sha256,
-                            next_extension,
-                            transport_instance_id,
-                        )
-                        .await?
-                    {
-                        Ok(second) => {
-                            let mut second_view = crate::compaction::view_with_l2_summary(
-                                &l1_view,
-                                next_coverage.len(),
-                                &second.summary,
-                                blackboard_hint.as_deref(),
-                                &step.model.config,
-                            );
-                            match Self::measure_main_body(
-                                step,
-                                &mut second_view,
-                                &prefix.tools,
-                                auxiliary,
-                            ) {
-                                Ok((second_bytes, second_estimate))
-                                    if second_bytes < after_bytes
-                                        && Self::l2_admission(
-                                            step,
-                                            before_body_bytes,
-                                            before_input,
-                                            second_bytes,
-                                            Self::body_input_tokens(
-                                                &step.model.config,
-                                                second_estimate,
-                                            ),
-                                            anchor,
-                                        )
-                                        .is_ok() =>
-                                {
-                                    summary = second.summary;
-                                    candidate_id = second.candidate_id;
-                                    summary_snapshot_id = second.snapshot_id;
-                                    completion_audit = second.completion_audit;
-                                    coverage = next_coverage;
-                                    after_bytes = second_bytes;
-                                    after_estimate = second_estimate;
-                                }
-                                Ok((second_bytes, _)) => {
-                                    extension_retry = Some(json!({
-                                        "attempted": true,
-                                        "outcome": "not_adopted",
-                                        "candidate_event_id": second.candidate_id,
-                                        "after_body_bytes": second_bytes as u64,
-                                        "shorter": second_bytes < after_bytes,
-                                    }));
-                                }
-                                Err(_) => {
-                                    extension_retry = Some(json!({
-                                        "attempted": true,
-                                        "outcome": "measure_failed",
-                                        "candidate_event_id": second.candidate_id,
-                                    }));
-                                }
+                            &mut second_view,
+                            &prefix.tools,
+                            auxiliary,
+                        ) {
+                            Ok((second_bytes, second_estimate))
+                                if second_bytes < after_bytes
+                                    && Self::l2_admission(
+                                        step,
+                                        before_body_bytes,
+                                        before_input,
+                                        second_bytes,
+                                        Self::body_input_tokens(
+                                            &step.model.config,
+                                            second_estimate,
+                                        ),
+                                        anchor,
+                                    )
+                                    .is_ok() =>
+                            {
+                                summary = second.summary;
+                                candidate_id = second.candidate_id;
+                                summary_snapshot_id = second.snapshot_id;
+                                completion_audit = second.completion_audit;
+                                coverage = next_coverage;
+                                after_bytes = second_bytes;
+                                after_estimate = second_estimate;
+                            }
+                            Ok((second_bytes, _)) => {
+                                extension_retry = Some(json!({
+                                    "attempted": true,
+                                    "outcome": "not_adopted",
+                                    "candidate_event_id": second.candidate_id,
+                                    "after_body_bytes": second_bytes as u64,
+                                    "shorter": second_bytes < after_bytes,
+                                }));
+                            }
+                            Err(_) => {
+                                extension_retry = Some(json!({
+                                    "attempted": true,
+                                    "outcome": "measure_failed",
+                                    "candidate_event_id": second.candidate_id,
+                                }));
                             }
                         }
-                        Err(failed) => {
-                            extension_retry = Some(json!({
-                                "attempted": true,
-                                "outcome": "failed",
-                                "stage": failed.stage,
-                                "reason": failed.reason,
-                            }));
-                        }
+                    }
+                    Err(failed) => {
+                        extension_retry = Some(json!({
+                            "attempted": true,
+                            "outcome": "failed",
+                            "stage": failed.stage,
+                            "reason": failed.reason,
+                        }));
                     }
                 }
             }
@@ -2824,23 +2789,6 @@ impl RuntimeService {
             return Ok(None);
         }
         self.wait_control(session, run, step.id).await?;
-        let remaining_requests = {
-            let c = self.lock();
-            let owner = c
-                .sessions
-                .get(&session)
-                .and_then(|state| state.owner.as_ref())
-                .filter(|owner| owner.run == run)
-                .ok_or_else(|| problem("owner ended"))?;
-            if step.settings.max_requests == 0 {
-                u64::MAX
-            } else {
-                u64::from(step.settings.max_requests).saturating_sub(owner.requests)
-            }
-        };
-        if remaining_requests < 1 {
-            return Ok(None);
-        }
         // `snapshot #1` already emitted `model.request.started`, which marks
         // this consecutive-failure streak as reminded in `failure_reminder::state`.
         step.help_reminder = None;
@@ -3312,29 +3260,6 @@ impl RuntimeService {
         };
         for attempt in 0..attempts {
             self.wait_control(session, run, step.id).await?;
-            let limit_reason = {
-                let c = self.lock();
-                let o = c
-                    .sessions
-                    .get(&session)
-                    .and_then(|s| s.owner.as_ref())
-                    .ok_or_else(|| problem("owner ended"))?;
-                if step.settings.max_requests != 0
-                    && o.requests >= u64::from(step.settings.max_requests)
-                {
-                    Some("turn_request_limit")
-                } else if o.elapsed() >= Duration::from_secs(step.settings.max_turn_seconds) {
-                    Some("active_time_budget")
-                } else {
-                    None
-                }
-            };
-            if let Some(reason) = limit_reason {
-                self.flag(session, ControlFlag::BudgetExhausted).await?;
-                return Err(
-                    problem("request/time budget exhausted").with_data(json!({"reason":reason}))
-                );
-            }
             let attempt_id = Uuid::new_v4();
             let purpose = if allow_preview {
                 "main"
@@ -3371,12 +3296,11 @@ impl RuntimeService {
             }
             let context = (|| {
                 let cancel = self.token(session, run)?;
-                let remaining = self.remaining(session, run)?;
                 self.current(session, run, step.id)?;
-                Ok::<_, RpcError>((cancel, remaining))
+                Ok::<_, RpcError>(cancel)
             })();
-            let (cancel, remaining) = match context {
-                Ok(context) => context,
+            let cancel = match context {
+                Ok(cancel) => cancel,
                 Err(error) => {
                     self.settle_budget(session, attempt_id, "not_sent", None)
                         .await?;
@@ -3411,17 +3335,8 @@ impl RuntimeService {
                 Some(&admission),
             );
             tokio::pin!(completion);
-            let deadline = tokio::time::sleep(remaining);
-            tokio::pin!(deadline);
             let result = loop {
                 tokio::select! { biased;
-                    _=&mut deadline=>{
-                        self.settle_budget(session,attempt_id,"failed",None).await?;
-                        self.flag(session,ControlFlag::BudgetExhausted).await?;
-                        self.append(session,"model.failed",json!({"run_id":run,"step_id":step.id,"purpose":purpose,"attempt_id":attempt_id,
-                            "snapshot_event_id":snapshot.0,"kind":"budget","code":"active_time_budget","retryable":false})).await?;
-                        return Err(problem("active time budget exhausted").with_data(json!({"reason":"active_time_budget"})));
-                    }
                     result=&mut completion=>break result,
                     Some(preview)=rx.recv()=>self.emit("model.preview",json!({"session_id":session,"run_id":run,"step_id":step.id,"attempt_id":attempt_id,"preview":preview})),
                 }

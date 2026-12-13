@@ -12,163 +12,202 @@ impl RuntimeService {
         let sessions = self.db(|s| s.list_all_sessions()).await?;
         for info in sessions {
             let session = info.id;
-            let (version, initial, calls, inputs, legacy) = self
-                .db(move |store| {
-                    let version = store.recovery_version(session)?;
-                    let mut state = RecoveryState::default();
-                    let mut calls = CallEvidence::default();
-                    let mut inputs = crate::storage::InputConsumption::default();
-                    let mut ledger = crate::budget::Ledger::default();
-                    let mut legacy = Some(crate::budget::LegacyRequests::default());
-                    store.visit_observed_journal(session, |event| {
-                        state.observe(event)?;
-                        calls.observe(event);
-                        inputs.observe(event)?;
-                        ledger.observe(event).map_err(problem)?;
-                        if ledger.opened {
-                            legacy = None;
-                        } else if let Some(requests) = &mut legacy {
-                            requests.observe(event);
-                        }
-                        Ok(())
-                    })?;
-                    let legacy = legacy
-                        .map(|requests| {
-                            let mut usage = requests.finish();
-                            store.legacy_member_usage(session, &mut usage)?;
-                            Ok::<_, RpcError>(usage)
-                        })
-                        .transpose()?;
-                    let version = if same_journal(store, session, &version)? {
-                        version
-                    } else {
-                        None
-                    };
-                    Ok((version, state, calls, inputs, legacy))
-                })
-                .await?;
-            // Settlement may raise flags. Hydrate from the already checked direct-user facts.
-            self.hydrate_observed(
-                session,
-                Some(RecoveredAuthority {
-                    version: version.clone(),
-                    read_only: initial.authority.read_only(),
-                    count: initial.count,
-                }),
-            )
-            .await?;
-            if let Some(usage) = legacy {
-                self.legacy_budget
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(session, usage);
-            }
-            // Finish the snapshot -> SQL-consumption crash window without injecting
-            // a second user message, or sending a request during recovery.
-            let input_version = version.clone();
-            self.db(move |store| {
-                if same_journal(store, session, &input_version)? {
-                    store.reconcile_observed_inputs(session, inputs)?;
-                } else {
-                    store.reconcile_input_consumption(session)?;
-                }
-                store.reconcile_job_notice_reads(session)
-            })
-            .await?;
-            if let Some(question) = self.db(move |s| s.pending_question(session)).await? {
-                let id = question.id;
-                let closed = self
+            let recovered = async {
+                let (version, initial, calls, inputs, legacy) = self
                     .db(move |store| {
-                        store.close_question(session, id, "interrupted", "process_restart")
+                        let version = store.recovery_version(session)?;
+                        let mut state = RecoveryState {
+                            authority: TeamInputAuthority::with_consumed(consumed_input_ids(
+                                store, session,
+                            )?),
+                            ..RecoveryState::default()
+                        };
+                        let mut calls = CallEvidence::default();
+                        let mut inputs = crate::storage::InputConsumption::default();
+                        let mut ledger = crate::budget::Ledger::default();
+                        let mut legacy = Some(crate::budget::LegacyRequests::default());
+                        store.visit_observed_journal(session, |event| {
+                            state.observe(event)?;
+                            calls.observe(event);
+                            inputs.observe(event)?;
+                            ledger.observe(event).map_err(problem)?;
+                            if ledger.opened {
+                                legacy = None;
+                            } else if let Some(requests) = &mut legacy {
+                                requests.observe(event);
+                            }
+                            Ok(())
+                        })?;
+                        let legacy = legacy
+                            .map(|requests| {
+                                let mut usage = requests.finish();
+                                store.legacy_member_usage(session, &mut usage)?;
+                                Ok::<_, RpcError>(usage)
+                            })
+                            .transpose()?;
+                        let version = if same_journal(store, session, &version)? {
+                            version
+                        } else {
+                            None
+                        };
+                        Ok((version, state, calls, inputs, legacy))
                     })
                     .await?;
-                if closed.changed {
-                    self.append(
-                        session,
-                        "question.closed",
-                        json!({"question":closed.question}),
-                    )
-                    .await?;
+                // Settlement may raise flags. Hydrate from the already checked direct-user facts.
+                self.hydrate_observed(
+                    session,
+                    Some(RecoveredAuthority {
+                        version: version.clone(),
+                        read_only: initial.authority.read_only(),
+                        ever_direct: initial.authority.ever_direct(),
+                        count: initial.count,
+                    }),
+                )
+                .await?;
+                if let Some(usage) = legacy {
+                    self.legacy_budget
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(session, usage);
                 }
-            }
-            let call_version = version.clone();
-            let actions = self
-                .db(move |store| {
-                    let evidence = if same_journal(store, session, &call_version)? {
-                        calls
+                // Finish the snapshot -> SQL-consumption crash window without injecting
+                // a second user message, or sending a request during recovery.
+                let input_version = version.clone();
+                self.db(move |store| {
+                    if same_journal(store, session, &input_version)? {
+                        store.reconcile_observed_inputs(session, inputs)?;
                     } else {
-                        drop(calls);
-                        CallEvidence::read(store, session)?
-                    };
-                    evidence.actions(store, session)
+                        store.reconcile_input_consumption(session)?;
+                    }
+                    store.reconcile_job_notice_reads(session)
                 })
                 .await?;
-            self.finish_call_recovery(session, actions).await?;
-            if let Some(run) = self.db(move |s| s.unfinished_run(session)).await? {
-                let id = run.id;
-                self.append(
+                if let Some(question) = self.db(move |s| s.pending_question(session)).await? {
+                    let id = question.id;
+                    let closed = self
+                        .db(move |store| {
+                            store.close_question(session, id, "interrupted", "process_restart")
+                        })
+                        .await?;
+                    if closed.changed {
+                        self.append(
+                            session,
+                            "question.closed",
+                            json!({"question":closed.question}),
+                        )
+                        .await?;
+                    }
+                }
+                let call_version = version.clone();
+                let actions = self
+                    .db(move |store| {
+                        let evidence = if same_journal(store, session, &call_version)? {
+                            calls
+                        } else {
+                            drop(calls);
+                            CallEvidence::read(store, session)?
+                        };
+                        evidence.actions(store, session)
+                    })
+                    .await?;
+                self.finish_call_recovery(session, actions).await?;
+                if let Some(run) = self.db(move |s| s.unfinished_run(session)).await? {
+                    let id = run.id;
+                    self.append(
                     session,
                     "run.interrupted",
                     json!({"run_id":id,"reason":"process_restart","old_owner_not_restored":true}),
                 )
                 .await?;
-                self.db(move |s| {
-                    s.update_run(
-                        id,
-                        "interrupted",
-                        run.steps,
-                        run.requests,
-                        Some("process_restart"),
-                    )
-                })
-                .await?;
-            }
-            let pending = self.db(move |s| s.pending_approval_ids(session)).await?;
-            for id in pending {
-                self.db(move |s| s.decide_approval(id, false, "owner generation ended"))
+                    self.db(move |s| {
+                        s.update_run(
+                            id,
+                            "interrupted",
+                            run.steps,
+                            run.requests,
+                            Some("process_restart"),
+                        )
+                    })
                     .await?;
-                self.append(
+                }
+                let pending = self.db(move |s| s.pending_approval_ids(session)).await?;
+                for id in pending {
+                    self.db(move |s| s.decide_approval(id, false, "owner generation ended"))
+                        .await?;
+                    self.append(
                     session,
                     "approval.decided",
                     json!({"approval_id":id,"approved":false,"reason":"owner_generation_ended"}),
                 )
                 .await?;
+                }
+                // Reconciliation can commit a successful tool result (for example
+                // an already answered question). Rebuild counters from those new
+                // facts too, on the first recovery pass.
+                let (controls, state) = self
+                    .db(move |store| {
+                        let state = if same_journal(store, session, &version)? {
+                            initial
+                        } else {
+                            let mut current = RecoveryState {
+                                authority: TeamInputAuthority::with_consumed(consumed_input_ids(
+                                    store, session,
+                                )?),
+                                ..RecoveryState::default()
+                            };
+                            store
+                                .visit_observed_journal(session, |event| current.observe(event))?;
+                            current
+                        };
+                        Ok((store.controls_versioned(session)?, state))
+                    })
+                    .await?;
+                let (failures, reminded) = (0u32, 0u32);
+                let mut c = self.lock();
+                let s = c.sessions.entry(session).or_default();
+                s.revision = controls.revision;
+                s.controls = controls.controls;
+                s.team_read_only = state.authority.read_only();
+                s.ever_direct = state.authority.ever_direct();
+                s.hydrated = true;
+                s.owner = None;
+                s.previous_process = state.previous_process;
+                s.failures = failures;
+                s.help_reminded_failures = reminded;
+                s.format_failures = state.streak.formats;
+                s.force_manual = state.streak.manual;
+                // SQL revision is the control ordering authority, not journal append order.
+                s.control_pending = false;
+                s.stop = s
+                    .controls
+                    .user_stopped
+                    .then(|| state.stop.unwrap_or(StopMode::Immediate));
+                s.stop_after = None; // Never restore old finite step eligibility.
+                Ok::<(), RpcError>(())
             }
-            // Reconciliation can commit a successful tool result (for example
-            // an already answered question). Rebuild counters from those new
-            // facts too, on the first recovery pass.
-            let (controls, state) = self
-                .db(move |store| {
-                    let state = if same_journal(store, session, &version)? {
-                        initial
-                    } else {
-                        let mut current = RecoveryState::default();
-                        store.visit_observed_journal(session, |event| current.observe(event))?;
-                        current
-                    };
-                    Ok((store.controls_versioned(session)?, state))
-                })
-                .await?;
-            let (failures, reminded) = (0u32, 0u32);
-            let mut c = self.lock();
-            let s = c.sessions.entry(session).or_default();
-            s.revision = controls.revision;
-            s.controls = controls.controls;
-            s.team_read_only = state.authority.read_only();
-            s.hydrated = true;
-            s.owner = None;
-            s.previous_process = state.previous_process;
-            s.failures = failures;
-            s.help_reminded_failures = reminded;
-            s.format_failures = state.streak.formats;
-            s.force_manual = state.streak.manual;
-            // SQL revision is the control ordering authority, not journal append order.
-            s.control_pending = false;
-            s.stop = s
-                .controls
-                .user_stopped
-                .then(|| state.stop.unwrap_or(StopMode::Immediate));
-            s.stop_after = None; // Never restore old finite step eligibility.
+            .await;
+            if let Err(error) = recovered {
+                let invalid_history = error
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.get("code"))
+                    .and_then(Value::as_str)
+                    == Some("invalid_team_input_history");
+                if invalid_history {
+                    // A single inconsistent history must not block every other
+                    // session in the workspace. Keep this session unhydrated
+                    // and read-only; direct hydrate calls still fail closed.
+                    log::warn!("session {session} recovery skipped: {error}");
+                    let mut c = self.lock();
+                    let s = c.sessions.entry(session).or_default();
+                    s.hydrated = false;
+                    s.team_read_only = true;
+                    s.ever_direct = false;
+                    s.history_len = None;
+                    continue;
+                }
+                return Err(error);
+            }
         }
         self.recovered.store(true, Ordering::SeqCst);
         Ok(())

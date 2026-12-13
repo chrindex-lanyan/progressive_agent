@@ -229,7 +229,7 @@ async fn get_without_overlay_is_stable_and_read_only_about_host_scope() {
 async fn invalid_save_and_revision_conflict_never_touch_file_or_live_settings() {
     let (_dir, core, base, owner) = setup().await;
     let mut invalid = base.clone();
-    invalid.runtime.max_steps = 10_001;
+    invalid.runtime.empty_reply_limit = 0;
     let error = core
         .harness_settings_save(invalid, Some(0))
         .await
@@ -237,8 +237,8 @@ async fn invalid_save_and_revision_conflict_never_touch_file_or_live_settings() 
     assert_eq!(error.code, -32602);
     assert!(!owner.path().exists());
     assert_eq!(
-        core.runtime().unwrap().runtime_settings().max_steps,
-        base.runtime.max_steps
+        core.runtime().unwrap().runtime_settings().empty_reply_limit,
+        base.runtime.empty_reply_limit
     );
 
     let error = core
@@ -284,7 +284,7 @@ async fn invalid_save_and_revision_conflict_never_touch_file_or_live_settings() 
 async fn save_and_reset_hot_apply_runtime_and_prompts_but_tools_need_restart() {
     let (_dir, core, base, owner) = setup().await;
     let mut next = base.clone();
-    next.runtime.max_steps = 7;
+    next.runtime.empty_reply_limit = 7;
     next.runtime.context_budget_tokens = Some(12_345);
     next.runtime.compaction.enabled = true;
     next.prompts.global = Some("harness hot prompt".into());
@@ -295,7 +295,7 @@ async fn save_and_reset_hot_apply_runtime_and_prompts_but_tools_need_restart() {
         .unwrap();
     assert_eq!(saved["saved"], true);
     assert_eq!(saved["revision"], 1);
-    assert_eq!(saved["effective"]["runtime"]["max_steps"], 7);
+    assert_eq!(saved["effective"]["runtime"]["empty_reply_limit"], 7);
     assert_eq!(
         saved["effective"]["runtime"]["context_budget_tokens"],
         12_345
@@ -321,7 +321,7 @@ async fn save_and_reset_hot_apply_runtime_and_prompts_but_tools_need_restart() {
     );
 
     let runtime = core.runtime().unwrap();
-    assert_eq!(runtime.runtime_settings().max_steps, 7);
+    assert_eq!(runtime.runtime_settings().empty_reply_limit, 7);
     assert_eq!(
         runtime.prompt_settings().global.as_deref(),
         Some("harness hot prompt")
@@ -370,7 +370,10 @@ async fn save_and_reset_hot_apply_runtime_and_prompts_but_tools_need_restart() {
     assert_eq!(reset["restart_required"], json!([]));
     assert_eq!(reset["warnings"], json!([]));
     assert!(!owner.path().exists());
-    assert_eq!(runtime.runtime_settings().max_steps, base.runtime.max_steps);
+    assert_eq!(
+        runtime.runtime_settings().empty_reply_limit,
+        base.runtime.empty_reply_limit
+    );
     assert!(runtime.prompt_settings().global.is_none());
 }
 
@@ -471,7 +474,7 @@ async fn restart_with_a_valid_overlay_clears_restart_required_and_keeps_revision
     let (dir, core, base, _owner) = setup().await;
     let mut next = base.clone();
     next.tools.timeout_ms = 4_321;
-    next.runtime.max_requests = 44;
+    next.runtime.empty_reply_limit = 44;
     let saved = core
         .harness_settings_save(next.clone(), Some(0))
         .await
@@ -516,7 +519,7 @@ async fn restart_with_a_valid_overlay_clears_restart_required_and_keeps_revision
     assert_eq!(get["restart_required"], json!([]));
     assert_eq!(get["warnings"], json!([]));
     assert_eq!(get["effective"]["tools"]["timeout_ms"], 4_321);
-    assert_eq!(get["effective"]["runtime"]["max_requests"], 44);
+    assert_eq!(get["effective"]["runtime"]["empty_reply_limit"], 44);
 }
 
 #[tokio::test]
@@ -596,7 +599,10 @@ async fn unsafe_executor_environment_is_rejected_before_persisting() {
         assert_eq!(error.code, -32602);
         assert!(!error.message.contains(name));
         assert!(!owner.path().exists(), "rejected save must not persist");
-        assert!(core.runtime().unwrap().runtime_settings().max_steps == base.runtime.max_steps);
+        assert!(
+            core.runtime().unwrap().runtime_settings().empty_reply_limit
+                == base.runtime.empty_reply_limit
+        );
     }
     // A rejected save never overwrites an existing valid overlay either.
     let saved = core
@@ -638,13 +644,16 @@ async fn unsafe_executor_environment_is_rejected_before_persisting() {
 async fn reset_also_honours_expected_revision() {
     let (_dir, core, base, owner) = setup().await;
     let mut next = base.clone();
-    next.runtime.max_steps = 9;
+    next.runtime.empty_reply_limit = 9;
     core.harness_settings_save(next, Some(0)).await.unwrap();
     let conflict = core.harness_settings_reset(Some(0)).await.unwrap_err();
     assert_eq!(conflict.code, wire::CONFLICT);
     assert_eq!(conflict.data.as_ref().unwrap()["current_revision"], 1);
     assert!(owner.path().exists());
-    assert_eq!(core.runtime().unwrap().runtime_settings().max_steps, 9);
+    assert_eq!(
+        core.runtime().unwrap().runtime_settings().empty_reply_limit,
+        9
+    );
     let reset = core.harness_settings_reset(Some(1)).await.unwrap();
     assert_eq!(reset["revision"], 0);
     assert!(!owner.path().exists());
@@ -678,7 +687,7 @@ async fn harness_get_exposes_baseline_schema_and_override_state() {
     let schema = &get["schema"];
     assert_eq!(schema["version"], 1);
     for field in [
-        "runtime.max_steps",
+        "runtime.empty_reply_limit",
         "runtime.compaction.enabled",
         "runtime.compaction.l1_preview_bytes",
         "prompts.global",
@@ -698,10 +707,16 @@ async fn harness_get_exposes_baseline_schema_and_override_state() {
             "{field}"
         );
     }
-    assert_eq!(schema["fields"]["runtime.max_steps"]["type"], "integer");
-    assert_eq!(schema["fields"]["runtime.max_steps"]["min"], 0);
-    assert_eq!(schema["fields"]["runtime.max_steps"]["max"], 10_000);
-    assert_eq!(schema["fields"]["runtime.max_steps"]["unit"], "steps");
+    assert_eq!(
+        schema["fields"]["runtime.empty_reply_limit"]["type"],
+        "integer"
+    );
+    assert_eq!(schema["fields"]["runtime.empty_reply_limit"]["min"], 1);
+    assert_eq!(schema["fields"]["runtime.empty_reply_limit"]["max"], 100);
+    assert_eq!(
+        schema["fields"]["runtime.empty_reply_limit"]["unit"],
+        "replies"
+    );
     assert_eq!(
         schema["fields"]["runtime.compaction.enabled"]["type"],
         "boolean"
@@ -721,14 +736,14 @@ async fn harness_get_exposes_baseline_schema_and_override_state() {
     assert!(schema["cross_field"].as_array().unwrap().len() >= 2);
 
     let mut next = base.clone();
-    next.runtime.max_steps = 7;
+    next.runtime.empty_reply_limit = 7;
     let saved = core.harness_settings_save(next, Some(0)).await.unwrap();
     assert_eq!(saved["overridden"], json!(["runtime"]));
     assert_eq!(
         saved["baseline"]["runtime"],
         serde_json::to_value(&base.runtime).unwrap()
     );
-    assert_eq!(saved["effective"]["runtime"]["max_steps"], 7);
+    assert_eq!(saved["effective"]["runtime"]["empty_reply_limit"], 7);
 
     let mut next = base.clone();
     next.prompts.global = Some("explicit workspace prompt".into());
@@ -759,7 +774,7 @@ async fn harness_save_errors_are_field_level_and_never_persist() {
     let (_dir, core, base, owner) = setup().await;
 
     let mut invalid = base.clone();
-    invalid.runtime.max_steps = 10_001;
+    invalid.runtime.empty_reply_limit = 0;
     let error = core
         .harness_settings_save(invalid, Some(0))
         .await
@@ -767,7 +782,7 @@ async fn harness_save_errors_are_field_level_and_never_persist() {
     assert_eq!(error.code, -32602);
     assert_eq!(
         error.data.as_ref().unwrap(),
-        &json!({"section": "runtime", "field": "max_steps", "code": "out_of_range"})
+        &json!({"section": "runtime", "field": "empty_reply_limit", "code": "out_of_range"})
     );
 
     let mut invalid = base.clone();

@@ -93,9 +93,15 @@ fn default_max_team_members() -> u32 {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RuntimeSettings {
+    /// Retired legacy turn limits. Kept only so old TOML/JSON/member limits
+    /// still deserialize; runtime admission never reads them.
+    #[serde(default, skip_serializing)]
     pub max_steps: u32,
+    #[serde(default, skip_serializing)]
     pub max_tool_calls: u32,
+    #[serde(default, skip_serializing)]
     pub max_requests: u32,
+    #[serde(default, skip_serializing)]
     pub max_turn_seconds: u64,
     /// Optional operator cap on estimated input per request. None follows the
     /// selected model's input-only context window; output is budgeted separately.
@@ -142,7 +148,7 @@ impl Default for RuntimeSettings {
             max_steps: 0,
             max_tool_calls: 0,
             max_requests: 0,
-            max_turn_seconds: 3600,
+            max_turn_seconds: 0,
             context_budget_tokens: None,
             cumulative: crate::budget::BudgetSettings::default(),
             empty_reply_limit: 3,
@@ -165,22 +171,6 @@ impl Default for RuntimeSettings {
     }
 }
 impl RuntimeSettings {
-    /// Zero means no cumulative per-turn count cap for a human's main run.
-    /// Unattended member loops, automatic wakes and noninteractive sessions
-    /// still need finite limits, even when the interactive caps are disabled.
-    pub(crate) fn unattended_limits(mut self) -> Self {
-        if self.max_steps == 0 {
-            self.max_steps = 128;
-        }
-        if self.max_requests == 0 {
-            self.max_requests = 256;
-        }
-        if self.max_tool_calls == 0 {
-            self.max_tool_calls = 512;
-        }
-        self
-    }
-
     /// Effective input-only limit for the currently selected model window.
     pub fn effective_input_budget(&self, window: u32) -> usize {
         self.context_budget_tokens
@@ -188,13 +178,9 @@ impl RuntimeSettings {
     }
 
     pub fn validate(&self) -> Result<(), RpcError> {
-        if self.max_steps > 10_000
-            || self.max_tool_calls > 100_000
-            || self.max_requests > 100_000
-            || !(1..=604800).contains(&self.max_turn_seconds)
-            || self
-                .context_budget_tokens
-                .is_some_and(|budget| !(1..=16777216).contains(&budget))
+        if self
+            .context_budget_tokens
+            .is_some_and(|budget| !(1..=16777216).contains(&budget))
             || !(1..=100).contains(&self.empty_reply_limit)
             || self.model_retry_limit > 10
             || !(1..=crate::team::MAX_TEAM_MEMBERS as u32).contains(&self.max_team_members)
@@ -324,6 +310,9 @@ enum AppendGuard {
 fn problem(message: &str) -> RpcError {
     RpcError::new(CONFLICT, message)
 }
+fn invalid_team_history() -> RpcError {
+    problem("invalid team message history").with_data(json!({"code":"invalid_team_input_history"}))
+}
 fn now() -> String {
     Utc::now().to_rfc3339()
 }
@@ -344,16 +333,20 @@ fn all_events(store: &Storage, session: Uuid) -> Result<Vec<JournalEvent>, RpcEr
 struct RecoveredAuthority {
     version: Option<crate::storage::RecoveryVersion>,
     read_only: bool,
+    ever_direct: bool,
     count: usize,
 }
 
 /// Rebuild the session-level read-only boundary from committed inputs. Only a
-/// real User/OperatorVerification batch unlocks tools; pure team batches lock
-/// them. `request.snapshot.input_ids` is the authoritative consumed batch;
-/// `user.message.step_id` only identifies when an event was appended, which can
-/// be older when a committed input is recovered into a later snapshot. The
-/// legacy step grouping is retained as a fallback for histories without a
-/// usable main snapshot. Invalid/ambiguous history fails closed.
+/// real User/OperatorVerification batch unlocks tools; pure team batches leave a
+/// session read-only until a direct batch has been consumed. Once a consumed
+/// batch contains direct user/operator input the session keeps that authority for
+/// later pure-team batches; the latch is monotonic and never derived from team
+/// notifications. `request.snapshot.input_ids` is the authoritative consumed
+/// batch; `user.message.step_id` only identifies when an event was appended,
+/// which can be older when a committed input is recovered into a later snapshot.
+/// Pre-snapshot direct records use the input row's durable consumption as the
+/// legacy fallback. Invalid/ambiguous history fails closed.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InputAuthority {
     Direct,
@@ -363,12 +356,53 @@ enum InputAuthority {
 
 #[derive(Default)]
 struct TeamInputAuthority {
-    last: Option<(Option<Uuid>, bool)>,
     inputs: HashMap<Uuid, InputAuthority>,
     consumed_read_only: Option<bool>,
+    /// A main snapshot consumed direct user/operator input. This is the
+    /// monotonic `ever_direct` latch; unlike `consumed_read_only` it is never
+    /// cleared by a later pure-team batch.
+    consumed_direct: bool,
+    /// A main snapshot was observed. Legacy fallback must not override the
+    /// snapshot boundary once a usable snapshot exists.
+    snapshot_seen: bool,
+    /// Direct records observed before the first main snapshot. They may
+    /// establish legacy authority only when the corresponding input row proves
+    /// consumption; an injected-but-unconsumed crash record must not.
+    legacy_direct_ids: HashSet<Uuid>,
+    /// Input rows whose `consumed_by` is already durable. Snapshot membership
+    /// is independent proof; this set is only the legacy fallback.
+    consumed_inputs: HashSet<Uuid>,
+}
+
+fn consumed_input_ids(store: &Storage, session: Uuid) -> Result<HashSet<Uuid>, RpcError> {
+    Ok(store
+        .list_inputs(session)?
+        .into_iter()
+        .filter(|input| input.consumed_by.is_some())
+        .map(|input| input.id)
+        .collect())
 }
 
 impl TeamInputAuthority {
+    /// Track direct records that may predate the snapshot mechanism. Legacy
+    /// events can carry an `input_id` distinct from their event id, so accept
+    /// both identities when matching durable input consumption.
+    fn note_legacy_direct(&mut self, event: &JournalEvent) {
+        if self.snapshot_seen {
+            return;
+        }
+        self.legacy_direct_ids.insert(event.event_id);
+        if let Some(id) = event
+            .payload
+            .get("input_id")
+            .and_then(Value::as_str)
+            .and_then(|value| Uuid::parse_str(value).ok())
+            .filter(|value| !value.is_nil())
+        {
+            self.legacy_direct_ids.insert(id);
+        }
+    }
+
     fn observe(&mut self, event: &JournalEvent) -> Result<(), RpcError> {
         use crate::journal::InputOrigin;
         if event.kind == "request.snapshot" {
@@ -377,7 +411,7 @@ impl TeamInputAuthority {
         if event.kind != "user.message" {
             return Ok(());
         }
-        let invalid = || problem("invalid team message history");
+        let invalid = invalid_team_history;
         let payload = &event.payload;
         let versioned = payload.get("rendering_version").is_some();
         let has_team = payload.get("team_message").is_some();
@@ -385,7 +419,8 @@ impl TeamInputAuthority {
         let has_manual_completion = payload.get("team_manual_completion").is_some();
         if !versioned && !has_team && !has_completion && !has_manual_completion {
             // Legacy direct user/operator records carry no rendering marker and
-            // no team metadata. Each is an independent direct-user batch.
+            // no team metadata. Each is an independent direct-user batch. The
+            // latch still requires durable consumption of the matching input.
             if let Some(origin) = payload.get("origin") {
                 let origin: InputOrigin =
                     serde_json::from_value(origin.clone()).map_err(|_| invalid())?;
@@ -394,13 +429,21 @@ impl TeamInputAuthority {
                 }
             }
             self.inputs.insert(event.event_id, InputAuthority::Direct);
-            self.last = Some((None, true));
+            self.note_legacy_direct(event);
             return Ok(());
         }
-        if payload["rendering_version"] != json!(1) {
+        let rendering_version = payload["rendering_version"].as_u64();
+        if !matches!(rendering_version, Some(1 | 2)) {
             return Err(invalid());
         }
-        let step_id = payload
+        let completion_rendering = matches!(
+            payload.get("origin").and_then(Value::as_str),
+            Some("team_completion" | "team_manual_completion")
+        );
+        if !completion_rendering && rendering_version != Some(1) {
+            return Err(invalid());
+        }
+        let _step_id = payload
             .get("step_id")
             .and_then(Value::as_str)
             .and_then(|value| Uuid::parse_str(value).ok())
@@ -457,18 +500,15 @@ impl TeamInputAuthority {
             }
         };
         self.inputs.insert(event.event_id, authority);
-        let direct = authority == InputAuthority::Direct;
-        match self.last.as_mut() {
-            Some((Some(previous), direct_seen)) if *previous == step_id => {
-                *direct_seen |= direct;
-            }
-            _ => self.last = Some((Some(step_id), direct)),
+        if authority == InputAuthority::Direct {
+            self.note_legacy_direct(event);
         }
         Ok(())
     }
 
-    /// The snapshot's `input_ids` is the exact consumed batch. A missing input
-    /// event falls back to the legacy step grouping instead of guessing.
+    /// The snapshot's `input_ids` is the exact consumed batch. Unknown input
+    /// identities make the history inconsistent, so the whole boundary fails
+    /// closed instead of falling back to step grouping.
     fn observe_snapshot(&mut self, event: &JournalEvent) -> Result<(), RpcError> {
         let payload = &event.payload;
         if payload["purpose"] != json!("main") {
@@ -477,31 +517,29 @@ impl TeamInputAuthority {
         let Some(ids) = payload.get("input_ids").and_then(Value::as_array) else {
             return Ok(());
         };
+        self.snapshot_seen = true;
         if ids.is_empty() {
             return Ok(());
         }
         let mut direct = false;
         let mut team = false;
-        let mut known = true;
         for id in ids {
             let Some(id) = id
                 .as_str()
                 .and_then(|value| Uuid::parse_str(value).ok())
                 .filter(|value| !value.is_nil())
             else {
-                return Err(problem("invalid team message history"));
+                return Err(invalid_team_history());
             };
             match self.inputs.get(&id) {
                 Some(InputAuthority::Direct) => direct = true,
                 Some(InputAuthority::Team) => team = true,
                 Some(InputAuthority::Job) => {}
-                None => known = false,
+                None => return Err(invalid_team_history()),
             }
         }
-        if !known {
-            return Ok(());
-        }
         if direct {
+            self.consumed_direct = true;
             self.consumed_read_only = Some(false);
         } else if team {
             self.consumed_read_only = Some(true);
@@ -510,18 +548,48 @@ impl TeamInputAuthority {
     }
 
     fn read_only(&self) -> bool {
-        self.consumed_read_only
-            .unwrap_or_else(|| self.last.is_some_and(|(_, direct_seen)| !direct_seen))
+        if self.ever_direct() {
+            return false;
+        }
+        if let Some(read_only) = self.consumed_read_only {
+            return read_only;
+        }
+        if self.snapshot_seen {
+            // A usable snapshot exists but no non-empty batch was consumed
+            // through it. Never let an unconsumed direct record grant tools.
+            return true;
+        }
+        // No snapshot evidence. An empty history is a new session and remains
+        // writable for its first input; any recorded input without a proven
+        // direct latch is fail-closed.
+        !self.inputs.is_empty()
     }
 
-    fn read(store: &Storage, session: Uuid) -> Result<(bool, usize), RpcError> {
-        let mut authority = Self::default();
+    /// A consumed direct batch, or a pre-snapshot direct record whose input row
+    /// proves consumption. Team-only history never qualifies.
+    fn ever_direct(&self) -> bool {
+        self.consumed_direct
+            || self
+                .legacy_direct_ids
+                .iter()
+                .any(|id| self.consumed_inputs.contains(id))
+    }
+
+    fn with_consumed(consumed_inputs: HashSet<Uuid>) -> Self {
+        Self {
+            consumed_inputs,
+            ..Self::default()
+        }
+    }
+
+    fn read(store: &Storage, session: Uuid) -> Result<(bool, bool, usize), RpcError> {
+        let mut authority = Self::with_consumed(consumed_input_ids(store, session)?);
         let mut count = 0;
         store.visit_observed_journal(session, |event| {
             count += 1;
             authority.observe(event)
         })?;
-        Ok((authority.read_only(), count))
+        Ok((authority.read_only(), authority.ever_direct(), count))
     }
 }
 
@@ -531,6 +599,47 @@ fn message_from(store: &Storage, event: &JournalEvent) -> Result<Value, RpcError
 fn presentation_message(message: &Value, operator_model_response: bool) -> (Value, bool) {
     let (value, truncated, _) = presentation_message_sections(message, operator_model_response);
     (value, truncated)
+}
+
+/// Completion notices can carry a 256 KiB report, while the transcript display
+/// window is much smaller. Keep the displayed notice valid JSON and cap only
+/// the display copy; the injected model-visible notice and the durable input
+/// remain complete.
+fn transcript_user_display(original: &str, origin: Option<&str>) -> Value {
+    let fallback = || json!({"role":"user","content":original});
+    if !matches!(origin, Some("team_completion" | "team_manual_completion"))
+        || original.len() <= TRANSCRIPT_DISPLAY_BYTES
+    {
+        return fallback();
+    }
+    let Ok(mut notice) = serde_json::from_str::<Value>(original) else {
+        return fallback();
+    };
+    let Some(object) = notice.as_object_mut() else {
+        return fallback();
+    };
+    let Some(report) = object
+        .get("untrusted_report")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    else {
+        return fallback();
+    };
+    let mut end = report.len().min(TRANSCRIPT_DISPLAY_REPORT_BYTES);
+    while !report.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut preview = report[..end].to_owned();
+    preview.push_str(TRANSCRIPT_DISPLAY_REPORT_MARKER);
+    object.insert("untrusted_report".into(), json!(preview));
+    object.insert("untrusted_report_truncated".into(), json!(true));
+    // Display-only discriminator: the full report is available through
+    // team.completion.report, not in this transcript row.
+    object.insert("untrusted_report_preview".into(), json!(true));
+    match serde_json::to_string(&notice) {
+        Ok(content) => json!({"role":"user","content":content}),
+        Err(_) => fallback(),
+    }
 }
 
 fn presentation_message_sections(
@@ -1152,7 +1261,7 @@ impl RuntimeService {
             if let Some(observed) = observed
                 && recovery::same_journal(store, session, &observed.version)?
             {
-                return Ok((observed.read_only, observed.count));
+                return Ok((observed.read_only, observed.ever_direct, observed.count));
             }
             TeamInputAuthority::read(store, session)
         };
@@ -1171,12 +1280,13 @@ impl RuntimeService {
                 state.history_scans = state.history_scans.saturating_add(1);
             }
             let boundary = self.db(move |s| read_authority(s)).await;
-            let (read_only, history_len) = match boundary {
+            let (read_only, ever_direct, history_len) = match boundary {
                 Ok(boundary) => boundary,
                 Err(error) => {
                     if let Some(state) = self.lock().sessions.get_mut(&session) {
                         state.hydrated = false;
                         state.team_read_only = true;
+                        state.ever_direct = false;
                         state.history_len = None;
                     }
                     return Err(error);
@@ -1187,6 +1297,7 @@ impl RuntimeService {
             if let Some(state) = self.lock().sessions.get_mut(&session) {
                 if state.owner.is_none() {
                     state.team_read_only = read_only;
+                    state.ever_direct = ever_direct;
                     state.history_len = Some(history_len);
                 } else {
                     // The live owner owns this boundary. Keep the cache dirty
@@ -1196,13 +1307,14 @@ impl RuntimeService {
             }
             return Ok(());
         }
-        let (controls, metadata, team_read_only, history_len, info) = self
+        let (controls, metadata, team_read_only, ever_direct, history_len, info) = self
             .db(move |s| {
-                let (read_only, history_len) = read_authority(s)?;
+                let (read_only, ever_direct, history_len) = read_authority(s)?;
                 Ok((
                     s.controls_versioned(session)?,
                     s.session_metadata(session)?,
                     read_only,
+                    ever_direct,
                     history_len,
                     s.get_session(session)?,
                 ))
@@ -1215,6 +1327,7 @@ impl RuntimeService {
             s.controls = controls.controls;
             s.metadata = Some(metadata);
             s.team_read_only = team_read_only;
+            s.ever_direct = ever_direct;
             s.noninteractive = !info.interactive;
             s.history_len = Some(history_len);
             s.hydrated = true;
@@ -2032,7 +2145,10 @@ impl RuntimeService {
                             }
                         }
                     }
-                    let modern_user = event.kind == "user.message" && event.payload["rendering_version"] == 1;
+                    let modern_user = event.kind == "user.message"
+                        && event.payload["rendering_version"]
+                            .as_u64()
+                            .is_some_and(|version| version >= 1);
                     if !modern_user && matches!(event.kind.as_str(), "user.message" | "model.response" | "tool.result")
                         && original_message["content"].as_str().is_some_and(|text| text.len() > TRANSCRIPT_DISPLAY_BYTES)
                     {
@@ -2072,7 +2188,11 @@ impl RuntimeService {
                     if modern_user {
                         let p = &event.payload;
                         let original = original_user.ok_or_else(|| problem("missing verified original user input"))?;
-                        let (display, display_truncated) = presentation_message(&json!({"role":"user","content":original}), false);
+                        let display_source = transcript_user_display(
+                            &original,
+                            p.get("origin").and_then(Value::as_str),
+                        );
+                        let (display, display_truncated) = presentation_message(&display_source, false);
                         item["display_content"] = display["content"].clone();
                         item["display_truncated"] = json!(display_truncated);
                         item["injection"] = json!({"origin":p["origin"],"created_at":p["created_at"],"injected_at":p["injected_at"],"timezone":p["timezone"]});
@@ -2239,6 +2359,8 @@ fn bounded_transcript_row(item: &Value, budget: usize, operator: bool) -> Result
 }
 
 pub(crate) const TRANSCRIPT_DISPLAY_BYTES: usize = 96_000;
+const TRANSCRIPT_DISPLAY_REPORT_BYTES: usize = 8 * 1024;
+const TRANSCRIPT_DISPLAY_REPORT_MARKER: &str = "\n\n[Harness: report preview truncated for the transcript; open the team member run details to read the full report]";
 pub(crate) const TRANSCRIPT_PREVIEW_BYTES: usize = 64 * 1024;
 pub(crate) const TRANSCRIPT_TOOL_ARGS_BYTES: usize = 32 * 1024;
 // JSON can expand a single byte to six (e.g. NUL). Leave space for
@@ -2697,6 +2819,7 @@ fn wire_tool_name(name: &str) -> &str {
         "context.event.get" => "context_event_get",
         "team.spawn" => "team_spawn",
         "team.archive" => "team_archive",
+        "team.stop" => "team_stop",
         "team.message" => "team_message",
         "team.wait" => "team_wait",
         "skill.read" => "skill_read",
@@ -2724,6 +2847,7 @@ pub(crate) fn core_tool_name(name: &str) -> &str {
         "context_event_get" => "context.event.get",
         "team_spawn" => "team.spawn",
         "team_archive" => "team.archive",
+        "team_stop" => "team.stop",
         "team_message" => "team.message",
         "team_wait" => "team.wait",
         "skill_read" => "skill.read",
@@ -2838,6 +2962,7 @@ fn decode_wire_arguments(name: &str, mut arguments: Value) -> Result<Value, Tool
                         | "task_plan_set"
                         | "team_spawn"
                         | "team_archive"
+                        | "team_stop"
                         | "team_message"
                         | "team_wait"
                         | "user_question"

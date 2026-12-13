@@ -291,8 +291,7 @@ port = 0
 token_env = "PA_DEBUG_UI_TOKEN"
 
 [runtime]
-max_steps = 32
-max_turn_seconds = 30
+empty_reply_limit = 32
 approval_timeout_seconds = 30
 
 [catalog]
@@ -514,7 +513,7 @@ fn capabilities(info: &Value) -> Vec<&str> {
 
 fn edited(initial: &Value) -> Value {
     let mut next = initial.clone();
-    next["runtime"]["max_steps"] = json!(7);
+    next["runtime"]["empty_reply_limit"] = json!(7);
     // The current job.start/job.read registry is larger than the historical
     // fixture allowance. This case tests hot settings, not low-budget refusal.
     next["runtime"]["context_budget_tokens"] = json!(131_072);
@@ -547,12 +546,11 @@ async fn m2_harness_settings_roundtrip_hot_restart_and_reset() {
         assert_eq!(initial["version"], 1);
         assert_eq!(initial["restart_required"], json!([]));
         assert_eq!(initial["warnings"], json!([]));
-        assert_eq!(initial["effective"]["runtime"]["max_steps"], 32);
+        assert_eq!(initial["effective"]["runtime"]["empty_reply_limit"], 32);
         assert_eq!(initial["effective"]["tools"]["timeout_ms"], 30_000);
         assert!(initial["effective"]["prompts"]["global"].is_null());
         assert_eq!(initial["baseline"], initial["effective"]);
-        assert_eq!(initial["defaults"]["runtime"]["max_steps"], 0);
-        assert_eq!(initial["defaults"]["runtime"]["max_tool_calls"], 0);
+        assert_eq!(initial["defaults"]["runtime"]["empty_reply_limit"], 3);
         assert_eq!(
             initial["defaults"]["runtime"]["compaction"]["enabled"],
             true
@@ -591,8 +589,8 @@ async fn m2_harness_settings_roundtrip_hot_restart_and_reset() {
                 .is_none()
         );
         assert_eq!(
-            initial["schema"]["fields"]["runtime.max_steps"]["max"],
-            10_000
+            initial["schema"]["fields"]["runtime.empty_reply_limit"]["max"],
+            100
         );
         assert_eq!(
             initial["schema"]["fields"]["runtime.compaction.enabled"]["type"],
@@ -654,20 +652,20 @@ async fn m2_harness_settings_roundtrip_hot_restart_and_reset() {
         assert_eq!(saved["revision"], 1);
         assert_eq!(saved["restart_required"], json!(["tools"]));
         assert_eq!(saved["warnings"], json!(["tools_restart_pending"]));
-        assert_eq!(saved["effective"]["runtime"]["max_steps"], 7);
+        assert_eq!(saved["effective"]["runtime"]["empty_reply_limit"], 7);
         assert_eq!(
             saved["effective"]["prompts"]["global"],
             "M2 HOT HARNESS PROMPT"
         );
         assert_eq!(saved["effective"]["tools"]["timeout_ms"], 31_000);
-        assert_eq!(saved["baseline"]["runtime"]["max_steps"], 32);
+        assert_eq!(saved["baseline"]["runtime"]["empty_reply_limit"], 32);
         assert_eq!(saved["baseline"]["tools"]["timeout_ms"], 30_000);
         assert_eq!(saved["overridden"], json!(["runtime", "prompts", "tools"]));
 
         let file = h.read_settings_file();
         assert_eq!(file["version"], 1);
         assert_eq!(file["revision"], 1);
-        assert_eq!(file["runtime"]["max_steps"], 7);
+        assert_eq!(file["runtime"]["empty_reply_limit"], 7);
         assert!(file["runtime"].get("ai_approval").is_none());
         let raw = fs::read_to_string(h.settings_path()).unwrap();
         for forbidden in [
@@ -736,7 +734,7 @@ async fn m2_harness_settings_roundtrip_hot_restart_and_reset() {
         // Range and unknown-field failures carry static field metadata and
         // never change the durable revision.
         let mut out_of_range = next.clone();
-        out_of_range["runtime"]["max_steps"] = json!(10001);
+        out_of_range["runtime"]["empty_reply_limit"] = json!(101);
         let error = h
             .error(
                 "harness.settings.save",
@@ -746,7 +744,7 @@ async fn m2_harness_settings_roundtrip_hot_restart_and_reset() {
         assert_eq!(error["code"], -32602);
         assert_eq!(
             error["data"],
-            json!({"section": "runtime", "field": "max_steps", "code": "out_of_range"})
+            json!({"section": "runtime", "field": "empty_reply_limit", "code": "out_of_range"})
         );
         assert_eq!(h.read_settings_file()["revision"], 1);
 
@@ -786,7 +784,7 @@ async fn m2_harness_settings_roundtrip_hot_restart_and_reset() {
         assert_eq!(restarted["restart_required"], json!([]));
         assert_eq!(restarted["warnings"], json!([]));
         assert_eq!(restarted["effective"]["tools"]["timeout_ms"], 31_000);
-        assert_eq!(restarted["effective"]["runtime"]["max_steps"], 7);
+        assert_eq!(restarted["effective"]["runtime"]["empty_reply_limit"], 7);
         assert_eq!(
             restarted["effective"]["prompts"]["global"],
             "M2 HOT HARNESS PROMPT"
@@ -809,7 +807,7 @@ async fn m2_harness_settings_roundtrip_hot_restart_and_reset() {
         assert_eq!(reset["restart_required"], json!(["tools"]));
         assert_eq!(reset["warnings"], json!(["tools_restart_pending"]));
         assert_eq!(reset["effective"]["tools"]["timeout_ms"], 30_000);
-        assert_eq!(reset["effective"]["runtime"]["max_steps"], 32);
+        assert_eq!(reset["effective"]["runtime"]["empty_reply_limit"], 32);
         assert!(reset["effective"]["prompts"]["global"].is_null());
         assert_eq!(reset["overridden"], json!([]));
         assert_eq!(reset["baseline"], reset["effective"]);
@@ -844,7 +842,7 @@ async fn m2_harness_settings_bad_file_kept_and_reported_with_static_warning() {
         assert_eq!(fallback["source"], "config");
         assert_eq!(fallback["revision"], 0);
         assert_eq!(fallback["warnings"], json!(["settings_file_invalid"]));
-        assert_eq!(fallback["effective"]["runtime"]["max_steps"], 32);
+        assert_eq!(fallback["effective"]["runtime"]["empty_reply_limit"], 32);
         // A bad file is reported but never deleted.
         assert!(h.settings_path().exists());
         assert_eq!(
@@ -921,7 +919,7 @@ async fn m2_active_turn_keeps_one_generation_and_next_step_observes_save() {
         })
         .await;
         let mut next = initial["effective"].clone();
-        next["runtime"]["max_steps"] = json!(7);
+        next["runtime"]["empty_reply_limit"] = json!(7);
         next["prompts"]["global"] = json!("M2 ATOMIC HOT PROMPT");
         let saved = h.save(&next, Some(initial_revision)).await;
         assert_eq!(saved["source"], "settings");
@@ -943,7 +941,7 @@ async fn m2_active_turn_keeps_one_generation_and_next_step_observes_save() {
         // The observation surface reports live configuration, while the running
         // step above kept its frozen generation.
         let live = h.state(&session).await;
-        assert_eq!(live["configuration"]["settings"]["max_steps"], 7);
+        assert_eq!(live["configuration"]["settings"]["empty_reply_limit"], 7);
         h.stop();
     })
     .await

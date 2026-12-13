@@ -286,97 +286,76 @@ async fn web_read_preserves_old_protected_tool_sets_and_rejects_guessed_calls() 
 }
 
 #[tokio::test]
-async fn web_read_active_network_stops_on_cancel_or_turn_budget() {
-    for budget in [false, true] {
-        let f = fixture(
-            vec![],
-            RuntimeSettings {
-                max_turn_seconds: if budget { 2 } else { 30 },
-                ..Default::default()
-            },
-        )
-        .await;
-        let (run, step) = admission_owner(&f).await;
-        let slot = read_slot();
-        record_artifact_call(&f, run, &step, &slot).await;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            let mut chunk = [0; 512];
-            while !request.ends_with(b"\r\n\r\n") {
-                let count = socket.read(&mut chunk).await.unwrap();
-                assert!(count > 0);
-                request.extend_from_slice(&chunk[..count]);
-                assert!(request.len() <= 8192);
-            }
-            assert!(request.starts_with(b"GET /article HTTP/1.1\r\n"));
-            socket
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 100\r\n\r\na",
-                )
-                .await
-                .unwrap();
-            entered_tx.send(()).unwrap();
-            assert_eq!(socket.read(&mut chunk).await.unwrap(), 0);
-        });
-        let runtime = f.runtime.clone();
-        let session = f.session;
-        let call_id = slot.call_id;
-        let task = tokio::spawn(async move {
-            with_transport(address, runtime.call(session, run, &step, &slot)).await
-        });
-        let approval = waiting(&f, None).await;
-        f.runtime
-            .approve(session, approval, true, "read fixture".into())
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(3), entered_rx)
-            .await
-            .unwrap()
-            .unwrap();
-        if !budget {
-            f.runtime.stop(session, StopMode::Immediate).await.unwrap();
+async fn web_read_active_network_stops_on_cancel() {
+    let f = fixture(vec![], RuntimeSettings::default()).await;
+    let (run, step) = admission_owner(&f).await;
+    let slot = read_slot();
+    record_artifact_call(&f, run, &step, &slot).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut chunk = [0; 512];
+        while !request.ends_with(b"\r\n\r\n") {
+            let count = socket.read(&mut chunk).await.unwrap();
+            assert!(count > 0);
+            request.extend_from_slice(&chunk[..count]);
+            assert!(request.len() <= 8192);
         }
-        tokio::time::timeout(Duration::from_secs(4), task)
+        assert!(request.starts_with(b"GET /article HTTP/1.1\r\n"));
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 100\r\n\r\na",
+            )
             .await
-            .unwrap()
-            .unwrap()
             .unwrap();
-        let history = events(&f).await;
-        let outcome = result(&history, call_id);
-        assert_eq!(
-            outcome["result"]["code"],
-            if budget {
-                "web_read_timeout"
-            } else {
-                "web_read_cancelled"
-            }
-        );
-        assert_eq!(
-            outcome["status"],
-            if budget { "failed" } else { "cancelled" }
-        );
-        assert_eq!(outcome["effect"], "none");
-        assert_eq!(outcome["artifacts"], json!([]));
-        assert_eq!(
-            history
-                .iter()
-                .filter(|event| {
-                    matches!(event.kind.as_str(), "tool.result" | "tool.late_evidence")
-                        && event.payload["call_id"] == json!(call_id)
-                })
-                .count(),
-            1,
-        );
-        let flags = controls(&f).await;
-        assert_eq!(flags.budget_exhausted, budget);
-        assert_eq!(flags.user_stopped, !budget);
-        tokio::time::timeout(Duration::from_secs(2), server)
-            .await
-            .unwrap()
-            .unwrap();
-    }
+        entered_tx.send(()).unwrap();
+        assert_eq!(socket.read(&mut chunk).await.unwrap(), 0);
+    });
+    let runtime = f.runtime.clone();
+    let session = f.session;
+    let call_id = slot.call_id;
+    let task = tokio::spawn(async move {
+        with_transport(address, runtime.call(session, run, &step, &slot)).await
+    });
+    let approval = waiting(&f, None).await;
+    f.runtime
+        .approve(session, approval, true, "read fixture".into())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    f.runtime.stop(session, StopMode::Immediate).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(4), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let history = events(&f).await;
+    let outcome = result(&history, call_id);
+    assert_eq!(outcome["result"]["code"], "web_read_cancelled");
+    assert_eq!(outcome["status"], "cancelled");
+    assert_eq!(outcome["effect"], "none");
+    assert_eq!(outcome["artifacts"], json!([]));
+    assert_eq!(
+        history
+            .iter()
+            .filter(|event| {
+                matches!(event.kind.as_str(), "tool.result" | "tool.late_evidence")
+                    && event.payload["call_id"] == json!(call_id)
+            })
+            .count(),
+        1,
+    );
+    let flags = controls(&f).await;
+    assert!(!flags.budget_exhausted);
+    assert!(flags.user_stopped);
+    tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
 }

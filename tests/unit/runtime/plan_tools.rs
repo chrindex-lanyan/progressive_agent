@@ -349,49 +349,6 @@ fn plan_gate(session: Uuid, phase: u8) -> std::sync::Arc<crate::runtime::plan_to
 }
 
 #[tokio::test]
-async fn plan_set_refuses_after_the_turn_deadline_without_writing() {
-    let f = fixture(Vec::new(), RuntimeSettings::default()).await;
-    let (run, step) = admission_owner(&f).await;
-    let gate = plan_gate(f.session, 1);
-    let slot = plan_slot(
-        "task.plan.set",
-        json!({"expected_revision": 0, "items": [{"title": "must not persist"}]}),
-    );
-    let call = f.runtime.call(f.session, run, &step, &slot);
-    let control = async {
-        gate.entered.acquire().await.unwrap().forget();
-        {
-            let mut c = f.runtime.lock();
-            c.sessions
-                .get_mut(&f.session)
-                .unwrap()
-                .owner
-                .as_mut()
-                .unwrap()
-                .settings
-                .max_turn_seconds = 0;
-        }
-        gate.release.add_permits(1);
-    };
-    let (result, ()) = tokio::join!(call, control);
-    result.unwrap();
-    let history = events(&f).await;
-    let (_, outcome) = plan_result(&history, slot.call_id);
-    assert_eq!(outcome["status"], "interrupted");
-    assert_eq!(outcome["effect"], "none");
-    assert_eq!(outcome["result"]["code"], "timeout");
-    let session = f.session;
-    let plan = f
-        .runtime
-        .db(move |store| store.plan(session))
-        .await
-        .unwrap();
-    assert_eq!(plan.revision, 0);
-    assert!(plan.items.is_empty());
-    crate::runtime::plan_tools::remove_plan_test_gate(&gate);
-}
-
-#[tokio::test]
 async fn plan_set_refuses_cancellation_before_dispatch_without_writing() {
     let f = fixture(Vec::new(), RuntimeSettings::default()).await;
     let (run, step) = admission_owner(&f).await;

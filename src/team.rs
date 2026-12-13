@@ -17,6 +17,7 @@ use uuid::Uuid;
 pub(crate) const MODE_EVENT: &str = "team.mode.changed";
 pub(crate) const SPAWN_TOOL: &str = "team.spawn";
 pub(crate) const ARCHIVE_TOOL: &str = "team.archive";
+pub(crate) const STOP_TOOL: &str = "team.stop";
 pub(crate) const MESSAGE_TOOL: &str = "team.message";
 pub(crate) const WAIT_TOOL: &str = "team.wait";
 pub(crate) const LEGACY_CREATION_TOOL: &str = "team.member.create";
@@ -95,6 +96,10 @@ pub(crate) fn validate_mode_change(
 
 pub const MAX_MEMBER_NAME_BYTES: usize = 64;
 pub const MAX_MEMBER_CONTEXT_BYTES: usize = 8192;
+/// Durable member tool-intent arguments are bounded independently of the
+/// workspace tool schema; larger calls must be refused before they reach the
+/// storage layer.
+pub(crate) const MAX_MEMBER_TOOL_ARGUMENT_BYTES: usize = 256 * 1024;
 pub const DEFAULT_MAX_TEAM_MEMBERS: usize = 8;
 pub const MAX_TEAM_MEMBERS: usize = 32;
 pub const MAX_MESSAGE_BYTES: usize = 32 * 1024;
@@ -126,6 +131,11 @@ pub const MEMBER_ROLE_MEMBER: &str = "member";
 /// Shared by the member tool loop and storage terminal/recovery paths.
 pub(crate) const MEMBER_READ_ONLY_TOOL_NAMES: [&str; 5] =
     ["file.read", "file.list", "file.glob", "file.search", "help"];
+/// Member tools that may mutate the shared workspace or execute commands.
+/// Their started evidence remains `unknown` until a completed result confirms
+/// the effect; they are never treated as read-only by recovery settlement.
+pub(crate) const MEMBER_MUTATING_TOOL_NAMES: [&str; 3] =
+    ["file.write", "file.edit", "command.execute"];
 pub const MEMBER_STATUS_ACTIVE: &str = "active";
 pub const MEMBER_STATUS_STOPPED: &str = "stopped";
 pub const ASSIGNMENT_MODE_AUTO: &str = "auto";
@@ -581,11 +591,57 @@ pub struct CompletionView {
     /// Same-id automatic or task-linked manual completion input, when atomically enqueued.
     #[serde(default)]
     pub notice_input_id: Option<Uuid>,
+    /// True when the durable notice body carries a non-empty full report. The
+    /// list endpoint deliberately stays small and never returns the report.
+    #[serde(default)]
+    pub has_full_report: bool,
 }
 
 pub const COMPLETION_NOTICE_VERSION: u32 = 1;
-pub const MAX_COMPLETION_NOTICE_BYTES: usize = 32 * 1024;
+/// A completion notice is its own transport artifact: it may carry the full
+/// member report, unlike ordinary team messages, so it has a separate bound.
+pub const MAX_COMPLETION_NOTICE_BYTES: usize = 512 * 1024;
+pub const MAX_COMPLETION_REPORT_BYTES: usize = 256 * 1024;
+const REPORT_TRUNCATION_MARKER: &str =
+    "\n\n[Harness: member report truncated to fit the completion notice size limit]";
 const MAX_COMPLETION_NOTICE_ERROR_CHARS: usize = 256;
+
+fn skip_false(value: &bool) -> bool {
+    !*value
+}
+
+fn bounded_completion_report(report: Option<&str>) -> Option<&str> {
+    report.filter(|value| !value.trim().is_empty())
+}
+
+/// Find the longest report prefix whose canonical notice still fits the
+/// independent completion-notice bound, appending a visible truncation marker.
+/// The caller supplies the canonical encoder so identity fields and JSON
+/// escaping are part of the measurement.
+fn truncate_completion_report(report: &str, fits: impl Fn(&str) -> bool) -> Option<String> {
+    if fits(report) {
+        return Some(report.to_owned());
+    }
+    let chars: Vec<char> = report.chars().collect();
+    let mut low = 0usize;
+    let mut high = chars.len();
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        let mut candidate: String = chars[..mid].iter().collect();
+        candidate.push_str(REPORT_TRUNCATION_MARKER);
+        if fits(&candidate) {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    if low == 0 {
+        return None;
+    }
+    let mut candidate: String = chars[..low].iter().collect();
+    candidate.push_str(REPORT_TRUNCATION_MARKER);
+    Some(candidate)
+}
 
 /// Authoritative fields used to construct and validate one automatic terminal
 /// notice. It deliberately excludes member names and provider finish reasons.
@@ -603,6 +659,9 @@ pub struct CompletionNoticeSource {
     pub error_kind_truncated: bool,
     pub error_code_truncated: bool,
     pub created_at: String,
+    /// Full member final answer, verbatim. Never synthesized from the summary.
+    pub untrusted_report: Option<String>,
+    pub untrusted_report_truncated: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -621,6 +680,10 @@ pub(crate) struct CompletionNoticeBody {
     error_code: Option<String>,
     error_kind_truncated: bool,
     error_code_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    untrusted_report: Option<String>,
+    #[serde(default, skip_serializing_if = "skip_false")]
+    untrusted_report_truncated: bool,
 }
 
 fn completion_error_fallback(value: Option<&String>, fallback: &str) -> String {
@@ -643,6 +706,7 @@ impl CompletionNoticeSource {
     pub fn from_completion(
         team_id: Uuid,
         completion: &CompletionView,
+        report: Option<&str>,
     ) -> Result<Self, &'static str> {
         let task_id = completion
             .task_id
@@ -685,6 +749,8 @@ impl CompletionNoticeSource {
             error_kind_truncated,
             error_code_truncated,
             created_at: completion.created_at.clone(),
+            untrusted_report: bounded_completion_report(report).map(str::to_owned),
+            untrusted_report_truncated: false,
         };
         source.validate()?;
         Ok(source)
@@ -712,6 +778,8 @@ impl CompletionNoticeSource {
             error_kind_truncated: body.error_kind_truncated,
             error_code_truncated: body.error_code_truncated,
             created_at: body.created_at,
+            untrusted_report: body.untrusted_report,
+            untrusted_report_truncated: body.untrusted_report_truncated,
         })
     }
 
@@ -732,6 +800,23 @@ impl CompletionNoticeSource {
         }
         if self.created_at.trim().is_empty() {
             return Err("completion notice creation time is missing");
+        }
+        match self.untrusted_report.as_deref() {
+            Some(report) => {
+                if self.status != "completed" {
+                    return Err("failed completion notice carries a report");
+                }
+                if report.trim().is_empty() || report.len() > MAX_COMPLETION_REPORT_BYTES {
+                    return Err("completion notice report is blank or too long");
+                }
+                if self.untrusted_report_truncated && !report.ends_with(REPORT_TRUNCATION_MARKER) {
+                    return Err("completion notice report truncation flag is inconsistent");
+                }
+            }
+            None if self.untrusted_report_truncated => {
+                return Err("completion notice has a dangling report truncation flag");
+            }
+            None => {}
         }
         match self.status.as_str() {
             "completed"
@@ -780,6 +865,26 @@ impl CompletionNoticeSource {
     /// practice. An unexpected serializer failure yields an empty string,
     /// which storage/render validation rejects instead of panicking.
     pub fn notice_content(&self) -> String {
+        let direct = self.encode_notice(
+            self.untrusted_report.as_deref(),
+            self.untrusted_report_truncated,
+        );
+        if direct.len() <= MAX_COMPLETION_NOTICE_BYTES {
+            return direct;
+        }
+        let Some(report) = self.untrusted_report.as_deref() else {
+            return String::new();
+        };
+        truncate_completion_report(report, |candidate| {
+            candidate.len() <= MAX_COMPLETION_REPORT_BYTES
+                && self.encode_notice(Some(candidate), true).len() <= MAX_COMPLETION_NOTICE_BYTES
+        })
+        .map_or_else(String::new, |report| {
+            self.encode_notice(Some(&report), true)
+        })
+    }
+
+    fn encode_notice(&self, report: Option<&str>, report_truncated: bool) -> String {
         let body = CompletionNoticeBody {
             notice_version: COMPLETION_NOTICE_VERSION,
             completion_id: self.completion_id,
@@ -794,6 +899,8 @@ impl CompletionNoticeSource {
             error_code: self.error_code.as_deref().map(completion_error_excerpt),
             error_kind_truncated: self.error_kind_truncated,
             error_code_truncated: self.error_code_truncated,
+            untrusted_report: report.map(str::to_owned),
+            untrusted_report_truncated: report_truncated,
         };
         serde_json::to_string(&body).unwrap_or_default()
     }
@@ -819,6 +926,9 @@ pub struct ManualCompletionNoticeSource {
     pub error_kind_truncated: bool,
     pub error_code_truncated: bool,
     pub created_at: String,
+    /// Full member final answer, verbatim. Never synthesized from the summary.
+    pub untrusted_report: Option<String>,
+    pub untrusted_report_truncated: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -839,6 +949,10 @@ pub(crate) struct ManualCompletionNoticeBody {
     error_code: Option<String>,
     error_kind_truncated: bool,
     error_code_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    untrusted_report: Option<String>,
+    #[serde(default, skip_serializing_if = "skip_false")]
+    untrusted_report_truncated: bool,
 }
 
 impl ManualCompletionNoticeSource {
@@ -849,6 +963,7 @@ impl ManualCompletionNoticeSource {
         run_dispatch_id: Option<Uuid>,
         run_attempt: u64,
         completion: &CompletionView,
+        report: Option<&str>,
     ) -> Result<Self, &'static str> {
         if run_dispatch_id.is_some() {
             return Err("manual completion unexpectedly has a dispatch");
@@ -898,6 +1013,8 @@ impl ManualCompletionNoticeSource {
             error_kind_truncated,
             error_code_truncated,
             created_at: completion.created_at.clone(),
+            untrusted_report: bounded_completion_report(report).map(str::to_owned),
+            untrusted_report_truncated: false,
         };
         source.validate()?;
         Ok(source)
@@ -926,6 +1043,8 @@ impl ManualCompletionNoticeSource {
             error_kind_truncated: body.error_kind_truncated,
             error_code_truncated: body.error_code_truncated,
             created_at: body.created_at,
+            untrusted_report: body.untrusted_report,
+            untrusted_report_truncated: body.untrusted_report_truncated,
         })
     }
 
@@ -949,6 +1068,23 @@ impl ManualCompletionNoticeSource {
         }
         if self.created_at.trim().is_empty() {
             return Err("manual completion notice creation time is missing");
+        }
+        match self.untrusted_report.as_deref() {
+            Some(report) => {
+                if self.status != "completed" {
+                    return Err("failed manual completion notice carries a report");
+                }
+                if report.trim().is_empty() || report.len() > MAX_COMPLETION_REPORT_BYTES {
+                    return Err("manual completion notice report is blank or too long");
+                }
+                if self.untrusted_report_truncated && !report.ends_with(REPORT_TRUNCATION_MARKER) {
+                    return Err("manual completion notice report truncation flag is inconsistent");
+                }
+            }
+            None if self.untrusted_report_truncated => {
+                return Err("manual completion notice has a dangling report truncation flag");
+            }
+            None => {}
         }
         match self.status.as_str() {
             "completed"
@@ -994,6 +1130,26 @@ impl ManualCompletionNoticeSource {
     }
 
     pub fn notice_content(&self) -> String {
+        let direct = self.encode_notice(
+            self.untrusted_report.as_deref(),
+            self.untrusted_report_truncated,
+        );
+        if direct.len() <= MAX_COMPLETION_NOTICE_BYTES {
+            return direct;
+        }
+        let Some(report) = self.untrusted_report.as_deref() else {
+            return String::new();
+        };
+        truncate_completion_report(report, |candidate| {
+            candidate.len() <= MAX_COMPLETION_REPORT_BYTES
+                && self.encode_notice(Some(candidate), true).len() <= MAX_COMPLETION_NOTICE_BYTES
+        })
+        .map_or_else(String::new, |report| {
+            self.encode_notice(Some(&report), true)
+        })
+    }
+
+    fn encode_notice(&self, report: Option<&str>, report_truncated: bool) -> String {
         let body = ManualCompletionNoticeBody {
             manual_notice_version: MANUAL_COMPLETION_NOTICE_VERSION,
             producer: MANUAL_COMPLETION_NOTICE_PRODUCER.to_owned(),
@@ -1010,6 +1166,8 @@ impl ManualCompletionNoticeSource {
             error_code: self.error_code.as_deref().map(completion_error_excerpt),
             error_kind_truncated: self.error_kind_truncated,
             error_code_truncated: self.error_code_truncated,
+            untrusted_report: report.map(str::to_owned),
+            untrusted_report_truncated: report_truncated,
         };
         serde_json::to_string(&body).unwrap_or_default()
     }

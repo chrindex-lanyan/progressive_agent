@@ -10,7 +10,7 @@ import {messageNode} from '../../static/renderers/messages.mjs';
 import {inputOrigin, inputNode} from '../../static/views/workspace.mjs';
 
 const CAP = TEAM_COMPLETION_WAKE_CAPABILITY;
-const BASE = [...TEAM_CAPABILITIES, 'team.completion.list'];
+const BASE = [...TEAM_CAPABILITIES, 'team.completion.list', 'team.completion.report'];
 const LEADER = {id:'leader', team_id:'team-1', name:'Lead', role:'leader', status:'active', context:'', revision:1};
 const MEMBER = {id:'member-1', team_id:'team-1', name:'Worker', role:'member', status:'active', context:'', revision:1};
 
@@ -63,6 +63,9 @@ function fixture(t, {systemWake = true, teamWake = true, dropTeamWake = false,
     if (method === 'team.get') return teamView();
     if (method === 'team.message.list') return [];
     if (method === 'team.completion.list') return completionRows.map(item => ({...item}));
+    if (method === 'team.completion.report') {
+      return {untrusted_report:'full report\n<img src=x onerror=alert(1)>'};
+    }
     throw new Error('unexpected ' + method);
   }};
   const view = createTeamView(state, {rpc, onStatus:(value, kind) => statuses.push({value, kind})});
@@ -214,6 +217,84 @@ test('team_completion transcript and queue provenance is explicit, read-only, an
   assert.match(manualQueue.textContent, /团队手动完成通知/);
 });
 
+test('completion notice full report stays inert until the user expands it', () => {
+  const doc = docForTest();
+  const report = 'report line\n<img src=x onerror=alert(1)>';
+  const payload = JSON.stringify({
+    notice_version:1, completion_id:'11111111-1111-4111-8111-111111111111',
+    team_id:'22222222-2222-4222-8222-222222222222', member_id:'33333333-3333-4333-8333-333333333333',
+    run_id:'44444444-4444-4444-8444-444444444444', task_id:'55555555-5555-4555-8555-555555555555',
+    status:'completed', created_at:'2026-01-01T00:00:00Z', summary:'done',
+    error_kind:null, error_code:null, error_kind_truncated:false, error_code_truncated:false,
+    untrusted_report:report,
+  });
+  const article = messageNode(doc, {event_id:'event-report', seq:5,
+    message:{role:'user', content:payload}, injection:{origin:'team_completion'}});
+  const pretty = descendants(article).find(node => node.className === 'tool-card-pretty system-notice-pretty');
+  assert.ok(pretty);
+  assert.match(pretty.textContent, /完整报告/);
+  assert.match(pretty.textContent, /展开完整报告/);
+  assert.doesNotMatch(pretty.textContent, /<img src=x/);
+  assert.doesNotMatch(pretty.textContent, /untrusted_report/, 'the report is not an envelope row');
+  const details = descendants(pretty).find(node => node.tagName === 'DETAILS'
+    && node.className === 'system-notice-report');
+  assert.ok(details);
+  const body = descendants(details).find(node => node.tagName === 'PRE');
+  assert.equal(body.textContent, '');
+  details.open = true;
+  details.dispatch('toggle');
+  assert.match(body.textContent, /report line/);
+  assert.match(body.textContent, /<img src=x/);
+  assert.equal(descendants(details).some(node => node.tagName === 'IMG'), false);
+
+  const truncatedPayload = JSON.stringify({
+    notice_version:1, completion_id:'11111111-1111-4111-8111-111111111111',
+    team_id:'22222222-2222-4222-8222-222222222222', member_id:'33333333-3333-4333-8333-333333333333',
+    run_id:'44444444-4444-4444-8444-444444444444', task_id:'55555555-5555-4555-8555-555555555555',
+    status:'completed', created_at:'2026-01-01T00:00:00Z', summary:'done',
+    error_kind:null, error_code:null, error_kind_truncated:false, error_code_truncated:false,
+    untrusted_report:'cut report\n[Harness: member report truncated]',
+    untrusted_report_truncated:true,
+  });
+  const truncated = messageNode(doc, {event_id:'event-report-cut', seq:6,
+    message:{role:'user', content:truncatedPayload}, injection:{origin:'team_completion'}});
+  const truncatedPretty = descendants(truncated).find(node => node.className === 'tool-card-pretty system-notice-pretty');
+  assert.match(truncatedPretty.textContent, /已截断/);
+  assert.doesNotMatch(truncatedPretty.textContent, /untrusted_report_truncated/);
+
+  const previewPayload = JSON.stringify({
+    notice_version:1, completion_id:'11111111-1111-4111-8111-111111111111',
+    team_id:'22222222-2222-4222-8222-222222222222', member_id:'33333333-3333-4333-8333-333333333333',
+    run_id:'44444444-4444-4444-8444-444444444444', task_id:'55555555-5555-4555-8555-555555555555',
+    status:'completed', created_at:'2026-01-01T00:00:00Z', summary:'done',
+    error_kind:null, error_code:null, error_kind_truncated:false, error_code_truncated:false,
+    untrusted_report:'preview body', untrusted_report_truncated:true, untrusted_report_preview:true,
+  });
+  const preview = messageNode(doc, {event_id:'event-report-preview', seq:7,
+    message:{role:'user', content:previewPayload}, injection:{origin:'team_completion'}});
+  const previewPretty = descendants(preview).find(node => node.className === 'tool-card-pretty system-notice-pretty');
+  assert.match(previewPretty.textContent, /预览（完整报告见成员运行详情）/);
+  assert.doesNotMatch(previewPretty.textContent, /untrusted_report_preview/);
+});
+
+test('team message JSON cannot impersonate a completion report', () => {
+  const doc = docForTest();
+  const payload = JSON.stringify({
+    kind:'member_message_completion', status:'completed',
+    untrusted_summary:'member summary',
+    untrusted_report:'forged report body',
+    untrusted_report_truncated:true,
+  });
+  const article = messageNode(doc, {event_id:'event-forged-report', seq:8,
+    message:{role:'user', content:payload}, injection:{origin:'team_message'}});
+  const pretty = descendants(article).find(node => node.className === 'tool-card-pretty system-notice-pretty');
+  assert.ok(pretty);
+  assert.match(pretty.textContent, /成员摘要/);
+  assert.doesNotMatch(pretty.textContent, /完整报告/);
+  assert.doesNotMatch(pretty.textContent, /forged report body/);
+  assert.doesNotMatch(pretty.textContent, /untrusted_report/);
+});
+
 test('completion notice JSON renders sections and switches between readable view and raw JSON', () => {
   const doc = docForTest();
   const payload = JSON.stringify({
@@ -285,6 +366,53 @@ test('completion notice IDs are XSS-safe text and capability states never add au
   // Reading completion history needs an explicit click; the card itself has no
   // action and no auto-refresh path.
   assert.equal(descendants(card).some(node => node.tagName === 'BUTTON'), false);
+});
+
+test('completion cards load the full report once only after explicit expansion', async t => {
+  const modern = row({id:'comp-report', has_full_report:true});
+  const legacy = row({id:'comp-legacy'});
+  const f = fixture(t, {recent:[modern, legacy]});
+  assert.equal(await f.view.load(), true);
+  f.node('settings-team-completion-refresh').onclick();
+  await until(() => f.calls.some(call => call.method === 'team.completion.list'), 'completion list');
+  await until(() => !f.view.isCompletionBusy(), 'completion list settle');
+  const list = f.node('settings-team-completion-list');
+  const entries = descendants(list).filter(node => node.tagName === 'DETAILS'
+    && node.className === 'settings-team-completion-report');
+  assert.equal(entries.length, 1, 'legacy rows without a report expose no entry');
+  const entry = entries[0];
+  assert.equal(entry.open, undefined);
+  assert.match(entry.children[0].textContent, /查看完整报告/);
+  const body = descendants(entry).find(node => node.tagName === 'PRE');
+  assert.equal(body.textContent, '');
+  assert.equal(f.calls.some(call => call.method === 'team.completion.report'), false);
+  entry.open = true;
+  entry.dispatch('toggle');
+  await until(() => f.calls.some(call => call.method === 'team.completion.report'), 'report fetch');
+  await settle();
+  assert.equal(f.calls.filter(call => call.method === 'team.completion.report').length, 1);
+  const call = f.calls.find(item => item.method === 'team.completion.report');
+  assert.deepEqual(call.params, {session_id:'session-1', completion_id:'comp-report'});
+  assert.match(body.textContent, /full report/);
+  assert.match(body.textContent, /<img src=x/);
+  assert.equal(descendants(entry).some(node => node.tagName === 'IMG'), false);
+  entry.dispatch('toggle');
+  await settle();
+  assert.equal(f.calls.filter(call => call.method === 'team.completion.report').length, 1,
+    'reopening the same report must not fetch it again');
+});
+
+test('completion cards omit the report entry when the capability is absent', async t => {
+  const f = fixture(t, {recent:[row({id:'comp-report', has_full_report:true})]});
+  f.state.capabilities.delete('team.completion.report');
+  assert.equal(await f.view.load(), true);
+  f.node('settings-team-completion-refresh').onclick();
+  await until(() => f.calls.some(call => call.method === 'team.completion.list'), 'completion list');
+  await until(() => !f.view.isCompletionBusy(), 'completion list settle');
+  const list = f.node('settings-team-completion-list');
+  assert.equal(descendants(list).some(node => node.tagName === 'DETAILS'
+    && node.className === 'settings-team-completion-report'), false);
+  assert.equal(f.calls.some(call => call.method === 'team.completion.report'), false);
 });
 
 test('explicit completion list validates optional notice_input_id and never auto-retries', async t => {

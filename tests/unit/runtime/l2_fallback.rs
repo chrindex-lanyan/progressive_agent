@@ -11,7 +11,6 @@ async fn summary_window_fixture(replies: Vec<(u16, Value)>) -> Fixture {
     let mut f = fixture(
         replies,
         RuntimeSettings {
-            max_requests: 2,
             compaction: crate::compaction::CompactionSettings {
                 enabled: true,
                 l1_enabled: false,
@@ -239,9 +238,6 @@ async fn local_summary_wire_over_window_shrinks_to_the_longest_fitting_prefix() 
     assert_eq!(summary.payload["covered_count"], 2);
     assert_eq!(summary.payload["reused"], false);
 
-    let mut settings = f.runtime.live_settings();
-    settings.max_requests = 1;
-    f.runtime.install_runtime_settings(settings);
     context_turn(&f, "use the same bounded summary", true).await;
     assert!(!controls(&f).await.budget_exhausted);
     let history = events(&f).await;
@@ -359,16 +355,8 @@ async fn local_summary_wire_over_window_shrinks_a_carried_prefix_extension() {
     );
 }
 
-async fn l2_extension_retry_fixture(
-    replies: Vec<(u16, Value)>,
-    sizes: &[usize],
-    max_requests: u32,
-) -> Fixture {
-    let f = deepseek_fixture_cjk_tokens(replies, None, sizes).await;
-    let mut settings = f.runtime.live_settings();
-    settings.max_requests = max_requests;
-    f.runtime.install_runtime_settings(settings);
-    f
+async fn l2_extension_retry_fixture(replies: Vec<(u16, Value)>, sizes: &[usize]) -> Fixture {
+    deepseek_fixture_cjk_tokens(replies, None, sizes).await
 }
 
 #[tokio::test]
@@ -380,7 +368,6 @@ async fn ctx04_strict_overflow_spends_one_extension_and_grows_coverage() {
             text("main after extension"),
         ],
         &[180_000, 140_000, 260_000, 1_000, 1_000],
-        3,
     )
     .await;
     context_turn(&f, "trigger one extension", false).await;
@@ -450,33 +437,6 @@ async fn ctx04_strict_overflow_spends_one_extension_and_grows_coverage() {
 }
 
 #[tokio::test]
-async fn ctx04_max_requests_two_sends_one_summary_without_an_extension() {
-    let f = l2_extension_retry_fixture(
-        vec![l2_reply("first narrow"), text("unused")],
-        &[180_000, 140_000, 260_000, 1_000, 1_000],
-        2,
-    )
-    .await;
-    context_turn(&f, "budget forbids extension", false).await;
-    assert!(controls(&f).await.budget_exhausted);
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
-
-    let history = events(&f).await;
-    assert_eq!(
-        context_events(&history, crate::compaction::L2_CANDIDATE_EVENT).count(),
-        1
-    );
-    assert_eq!(context_events(&history, "context.summary").count(), 0);
-    assert_eq!(
-        context_events(&history, "run.finished")
-            .last()
-            .unwrap()
-            .payload["reason"],
-        "l2_summary_insufficient"
-    );
-}
-
-#[tokio::test]
 async fn ctx04_no_new_legal_end_keeps_the_first_candidate_for_window_fallback() {
     let f = l2_extension_retry_fixture(
         vec![
@@ -484,7 +444,6 @@ async fn ctx04_no_new_legal_end_keeps_the_first_candidate_for_window_fallback() 
             text("main within provider window"),
         ],
         &[180_000, 298_000, 1_000, 1_000, 1_000],
-        3,
     )
     .await;
     context_turn(&f, "no legal extension end", false).await;
@@ -514,7 +473,6 @@ async fn ctx04_extension_failure_keeps_the_first_candidate_without_a_third_call(
             text("main after rejected extension"),
         ],
         &[180_000, 140_000, 158_000, 1_000, 1_000],
-        3,
     )
     .await;
     context_turn(&f, "extension output is invalid", false).await;
@@ -688,7 +646,6 @@ async fn deepseek_fixture_with_sizes(
     let mut f = fixture_profile(
         replies,
         RuntimeSettings {
-            max_requests: 2,
             context_budget_tokens: cap,
             compaction: crate::compaction::CompactionSettings {
                 l1_enabled: false,
@@ -904,7 +861,6 @@ async fn ctx01_responses_l2_summary_and_replay_clear_continuation_flags() {
     };
     let client = Arc::new(ChatClient::new(config.clone(), "loopback-responses-l2".into()).unwrap());
     let settings = RuntimeSettings {
-        max_requests: 2,
         compaction: crate::compaction::CompactionSettings {
             enabled: true,
             l1_enabled: false,
@@ -1150,7 +1106,6 @@ async fn l1_pins_transforms_inside_l2_prefix_against_larger_tail_outputs() {
             text("turn4 reused l2"),
         ],
         RuntimeSettings {
-            max_requests: 4,
             context_budget_tokens: Some(245_000),
             compaction: crate::compaction::CompactionSettings {
                 enabled: true,
@@ -1297,7 +1252,6 @@ async fn provider_overflow_recovers_once_via_bounded_l2_and_replays() {
             text("recovered response"),
         ],
         RuntimeSettings {
-            max_requests: 3,
             compaction: crate::compaction::CompactionSettings {
                 enabled: true,
                 l1_enabled: true,
@@ -1388,7 +1342,6 @@ async fn provider_overflow_ignores_generic_400_without_structured_code() {
             }),
         )],
         RuntimeSettings {
-            max_requests: 3,
             compaction: crate::compaction::CompactionSettings {
                 enabled: true,
                 l1_enabled: true,
@@ -1441,7 +1394,6 @@ async fn provider_overflow_retries_at_most_once_without_looping() {
             text("must not be called"),
         ],
         RuntimeSettings {
-            max_requests: 6,
             compaction: crate::compaction::CompactionSettings {
                 enabled: true,
                 l1_enabled: true,
@@ -1494,54 +1446,6 @@ async fn provider_overflow_retries_at_most_once_without_looping() {
 }
 
 #[tokio::test]
-async fn provider_overflow_skips_recovery_when_request_budget_is_insufficient() {
-    let f = fixture(
-        vec![
-            structured_overflow_400(),
-            l2_reply("must not spend last request on summary"),
-        ],
-        RuntimeSettings {
-            max_requests: 2,
-            compaction: crate::compaction::CompactionSettings {
-                enabled: true,
-                l1_enabled: true,
-                l2_enabled: true,
-                l1_keep_recent_messages: 2,
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-    )
-    .await;
-    f.runtime.hydrate(f.session).await.unwrap();
-    f.runtime.bind_session_model(f.session).await.unwrap();
-    for content in ["o".repeat(8_000), "p".repeat(8_000), "recent".into()] {
-        f.runtime
-            .append(f.session, "user.message", old_user_payload(content))
-            .await
-            .unwrap();
-    }
-    f.runtime.activate();
-
-    context_turn(&f, "tight request cap", false).await;
-
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
-    let history = events(&f).await;
-    assert!(
-        !history
-            .iter()
-            .any(|e| { e.kind == "request.snapshot" && e.payload["purpose"] == "context_summary" })
-    );
-    let finished = history
-        .iter()
-        .rev()
-        .find(|e| e.kind == "run.finished")
-        .expect("run.finished");
-    assert_eq!(finished.payload["status"], "failed");
-    assert!(!controls(&f).await.budget_exhausted);
-}
-
-#[tokio::test]
 async fn provider_overflow_skips_same_step_candidate_when_coverage_cannot_grow() {
     let f = fixture(
         vec![
@@ -1550,7 +1454,6 @@ async fn provider_overflow_skips_same_step_candidate_when_coverage_cannot_grow()
             l2_reply("must not resend identical summary"),
         ],
         RuntimeSettings {
-            max_requests: 5,
             context_budget_tokens: Some(120_000),
             compaction: crate::compaction::CompactionSettings {
                 enabled: true,
@@ -1625,7 +1528,6 @@ async fn l1_pinning_falls_back_to_unpinned_when_parallel_tail_group_blocks_l2() 
             text("turn4 succeeded without deadlock"),
         ],
         RuntimeSettings {
-            max_requests: 4,
             context_budget_tokens: Some(400_000),
             compaction: crate::compaction::CompactionSettings {
                 enabled: true,
@@ -1760,20 +1662,28 @@ async fn l1_pinning_falls_back_to_unpinned_when_parallel_tail_group_blocks_l2() 
 }
 
 #[tokio::test]
-async fn provider_overflow_allows_l1_only_recovery_at_max_requests_two() {
-    let f = fixture(
-        vec![
-            calls(&[("lst", "file.list", json!({"path":"entries","limit":256}))]),
-            text("listed"),
-            structured_overflow_400(),
-            text("recovered via l1 only"),
-        ],
+async fn l1_pinning_preserves_pass1_l2_summary_insufficient_when_summary_capacity_is_spent() {
+    // Pass 1 spends both summary candidates (C1 and C2) and still fails
+    // `l2_summary_insufficient`; Pass 2 must preserve that reason and the C2
+    // extension audit instead of overwriting them with `context_window_exceeded`.
+    let replies = vec![
+        calls(&[("s", "file.list", json!({"path":"small","limit":256}))]),
+        text("small listed"),
+        l2_reply("initial pinned summary"),
+        text("turn2 done"),
+        calls(&[("m", "file.list", json!({"path":"med","limit":256}))]),
+        text("med listed"),
+        l2_reply("pass1 c1 still insufficient"),
+        l2_reply("pass1 c2 still insufficient"),
+    ];
+    let mut f = fixture(
+        replies,
         RuntimeSettings {
-            max_requests: 2,
             compaction: crate::compaction::CompactionSettings {
                 enabled: true,
                 l1_enabled: true,
                 l2_enabled: true,
+                l1_max_transforms: 1,
                 l1_min_result_bytes: 2_048,
                 l1_preview_bytes: 2_048,
                 l1_min_savings_bytes: 1_024,
@@ -1784,216 +1694,116 @@ async fn provider_overflow_allows_l1_only_recovery_at_max_requests_two() {
         },
     )
     .await;
-    let dir = f.workspace.join("entries");
-    std::fs::create_dir(&dir).unwrap();
-    for idx in 0..80 {
-        std::fs::write(dir.join(format!("{idx:04}-{}", "n".repeat(150))), b"").unwrap();
-    }
+    // Declared 200K window with tools enabled so GateFailure::Window routes
+    // through `(Window, "l2_summary_insufficient") => "l2_summary_insufficient"`.
+    let mut catalog = f.runtime.registry().catalog().clone();
+    let model = catalog
+        .providers
+        .get_mut("legacy")
+        .unwrap()
+        .models
+        .get_mut("default")
+        .unwrap();
+    model.legacy_context = false;
+    model.context_window_source = crate::providers::catalog::ContextWindowSource::Declared;
+    model.context_window = 200_000;
+    model.output_tokens = Some(4_096);
+    model.max_output_tokens = 4_096;
+    model.tools = true;
+    let registry = Arc::new(
+        ProviderRegistry::with_test_lookup(
+            catalog,
+            Arc::new(|_| Some("loopback-test-only".into())),
+        )
+        .unwrap(),
+    );
+    f.runtime.shutdown();
+    f.runtime = RuntimeService::new_configured(
+        f.runtime.store.clone(),
+        f.runtime.tools.clone(),
+        registry,
+        PromptSettings::default(),
+        f.runtime.live_settings(),
+        f.runtime.events.clone(),
+    );
+    f.runtime.recover().await.unwrap();
     f.runtime.hydrate(f.session).await.unwrap();
     f.runtime.bind_session_model(f.session).await.unwrap();
+
+    for (name, count) in [("small", 40usize), ("med", 120usize)] {
+        let dir = f.workspace.join(name);
+        std::fs::create_dir(&dir).unwrap();
+        for idx in 0..count {
+            std::fs::write(dir.join(format!("{idx:04}-{}", "f".repeat(150))), b"").unwrap();
+        }
+    }
     f.runtime.activate();
 
-    context_turn(&f, "list entries", false).await;
-    f.runtime
-        .append(f.session, "user.message", old_user_payload("spacer".into()))
-        .await
-        .unwrap();
-    // With max_requests = 2, snapshot #1 leaves remaining_requests == 1, so overflow
-    // recovery skips issuing a new L2 summary and succeeds via an L1-only v3 snapshot.
-    context_turn(&f, "trigger l1-only overflow recovery", false).await;
-
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 4);
-    let history = events(&f).await;
-    assert!(
-        !history
-            .iter()
-            .any(|e| { e.kind == "request.snapshot" && e.payload["purpose"] == "context_summary" })
-    );
-    let last_main = history
-        .iter()
-        .rev()
-        .find(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
-        .expect("recovery main snapshot");
-    assert_eq!(last_main.payload["projection_version"], 3);
-    assert!(history.iter().any(|e| {
-        e.kind == "audit.note" && e.payload["action"] == "provider_overflow_recovery"
-    }));
-    check_frozen_export(&f);
-    assert_eq!(
-        f.runtime.replay(f.session).await.unwrap()["replayable"],
-        true
-    );
-}
-
-#[tokio::test]
-async fn l1_pinning_preserves_pass1_l2_summary_insufficient_on_pass2_budget_cap() {
-    // Covers both spent == 1 (max_requests = 2 -> remaining_requests = 1 on Pass 2)
-    // and spent == 2 (C1 + C2 exhausted -> max_new_summaries = 0 on Pass 2 with ample
-    // remaining_requests). Both must preserve `l2_summary_insufficient` (and C2
-    // `extension_retry` when spent == 2) instead of overwriting with
-    // `l2_request_budget_reserved` / `context_window_exceeded`.
-    for (case_name, max_requests, extra_chunks, expected_extension_retry) in [
-        (
-            "spent_1_max_requests_2",
-            2u32,
-            vec!["丙".repeat(60_000)],
-            false,
-        ),
-        (
-            "spent_2_c1_plus_c2",
-            6u32,
-            vec!["丙".repeat(110_000), "丁".repeat(110_000)],
-            true,
-        ),
+    // Turn 1: small tool result (~7 KB).
+    context_turn(&f, "list small", false).await;
+    // Turn 2: pin `small` inside L2 covered prefix.
+    for content in [
+        "甲".repeat(95_000),
+        "乙".repeat(95_000),
+        "戊".repeat(35_000),
+        "recent".into(),
     ] {
-        let mut replies = vec![
-            calls(&[("s", "file.list", json!({"path":"small","limit":256}))]),
-            text("small listed"),
-            l2_reply("initial pinned summary"),
-            text("turn2 done"),
-            calls(&[("m", "file.list", json!({"path":"med","limit":256}))]),
-            text("med listed"),
-            l2_reply("pass1 c1 still insufficient"),
-        ];
-        if expected_extension_retry {
-            replies.push(l2_reply("pass1 c2 still insufficient"));
-        }
-        let mut f = fixture(
-            replies,
-            RuntimeSettings {
-                max_requests: 6,
-                compaction: crate::compaction::CompactionSettings {
-                    enabled: true,
-                    l1_enabled: true,
-                    l2_enabled: true,
-                    l1_max_transforms: 1,
-                    l1_min_result_bytes: 2_048,
-                    l1_preview_bytes: 2_048,
-                    l1_min_savings_bytes: 1_024,
-                    l1_keep_recent_messages: 2,
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-        )
-        .await;
-        // Declared 200K window with tools enabled so GateFailure::Window routes
-        // through `(Window, "l2_summary_insufficient") => "l2_summary_insufficient"`.
-        let mut catalog = f.runtime.registry().catalog().clone();
-        let model = catalog
-            .providers
-            .get_mut("legacy")
-            .unwrap()
-            .models
-            .get_mut("default")
-            .unwrap();
-        model.legacy_context = false;
-        model.context_window_source = crate::providers::catalog::ContextWindowSource::Declared;
-        model.context_window = 200_000;
-        model.output_tokens = Some(4_096);
-        model.max_output_tokens = 4_096;
-        model.tools = true;
-        let registry = Arc::new(
-            ProviderRegistry::with_test_lookup(
-                catalog,
-                Arc::new(|_| Some("loopback-test-only".into())),
-            )
-            .unwrap(),
-        );
-        f.runtime.shutdown();
-        f.runtime = RuntimeService::new_configured(
-            f.runtime.store.clone(),
-            f.runtime.tools.clone(),
-            registry,
-            PromptSettings::default(),
-            f.runtime.live_settings(),
-            f.runtime.events.clone(),
-        );
-        f.runtime.recover().await.unwrap();
-        f.runtime.hydrate(f.session).await.unwrap();
-        f.runtime.bind_session_model(f.session).await.unwrap();
-
-        for (name, count) in [("small", 40usize), ("med", 120usize)] {
-            let dir = f.workspace.join(name);
-            std::fs::create_dir(&dir).unwrap();
-            for idx in 0..count {
-                std::fs::write(dir.join(format!("{idx:04}-{}", "f".repeat(150))), b"").unwrap();
-            }
-        }
-        f.runtime.activate();
-
-        // Turn 1: small tool result (~7 KB).
-        context_turn(&f, "list small", false).await;
-        // Turn 2: pin `small` inside L2 covered prefix.
-        for content in [
-            "甲".repeat(95_000),
-            "乙".repeat(95_000),
-            "戊".repeat(35_000),
-            "recent".into(),
-        ] {
-            f.runtime
-                .append(f.session, "user.message", old_user_payload(content))
-                .await
-                .unwrap();
-        }
-        context_turn(&f, "seed l2 pin", false).await;
-        assert!(!controls(&f).await.budget_exhausted, "{case_name}: turn2");
-
-        // Turn 3: larger tool result `med` (~24 KB > ~7 KB) outside covered prefix.
-        context_turn(&f, "list med", false).await;
-        assert!(!controls(&f).await.budget_exhausted, "{case_name}: turn3");
-
-        // Turn 4: add un-summarized chunks + an un-compactable recent message
-        // (180 KB inside keep_recent_messages = 2) so Pass 1 spends 1 or 2 summary
-        // calls and still fails `l2_summary_insufficient`, then Pass 2 hits the
-        // budget cap with `altered_selection == true`.
-        let mut settings = f.runtime.live_settings();
-        settings.max_requests = max_requests;
-        f.runtime.install_runtime_settings(settings);
-        for chunk in extra_chunks {
-            f.runtime
-                .append(f.session, "user.message", old_user_payload(chunk))
-                .await
-                .unwrap();
-        }
         f.runtime
-            .append(
-                f.session,
-                "user.message",
-                old_user_payload("己".repeat(230_000)),
-            )
+            .append(f.session, "user.message", old_user_payload(content))
             .await
             .unwrap();
-        context_turn(&f, "impossible recent", false).await;
-
-        let history = events(&f).await;
-        let blocked = history
-            .iter()
-            .rev()
-            .find(|e| e.kind == "audit.note" && e.payload["action"] == "context_blocked")
-            .unwrap_or_else(|| panic!("{case_name}: expected context_blocked"));
-        assert_eq!(
-            blocked.payload["reason"], "l2_summary_insufficient",
-            "{case_name}: blocked={}",
-            blocked.payload
-        );
-        if expected_extension_retry {
-            assert_eq!(
-                blocked.payload["detail"]["l2"]["extension_retry"]["attempted"], true,
-                "{case_name}: must preserve Pass 1 C2 extension_retry audit: {}",
-                blocked.payload
-            );
-        }
-        let finished = history
-            .iter()
-            .rev()
-            .find(|e| e.kind == "run.finished")
-            .expect("run.finished");
-        assert_eq!(
-            finished.payload["reason"], "l2_summary_insufficient",
-            "{case_name}: Window gate must preserve l2_summary_insufficient on run.finished"
-        );
     }
+    context_turn(&f, "seed l2 pin", false).await;
+    assert!(!controls(&f).await.budget_exhausted);
+
+    // Turn 3: larger tool result `med` (~24 KB > ~7 KB) outside covered prefix.
+    context_turn(&f, "list med", false).await;
+    assert!(!controls(&f).await.budget_exhausted);
+
+    // Turn 4: add un-summarized chunks + an un-compactable recent message
+    // (230 KB inside keep_recent_messages = 2) so Pass 1 spends C1 and C2 and
+    // still fails `l2_summary_insufficient`; Pass 2 has no new summary capacity.
+    for chunk in ["丙".repeat(110_000), "丁".repeat(110_000)] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(chunk))
+            .await
+            .unwrap();
+    }
+    f.runtime
+        .append(
+            f.session,
+            "user.message",
+            old_user_payload("己".repeat(230_000)),
+        )
+        .await
+        .unwrap();
+    context_turn(&f, "impossible recent", false).await;
+
+    let history = events(&f).await;
+    let blocked = history
+        .iter()
+        .rev()
+        .find(|e| e.kind == "audit.note" && e.payload["action"] == "context_blocked")
+        .expect("expected context_blocked");
+    assert_eq!(
+        blocked.payload["reason"], "l2_summary_insufficient",
+        "blocked={}",
+        blocked.payload
+    );
+    assert_eq!(
+        blocked.payload["detail"]["l2"]["extension_retry"]["attempted"], true,
+        "must preserve Pass 1 C2 extension_retry audit: {}",
+        blocked.payload
+    );
+    let finished = history
+        .iter()
+        .rev()
+        .find(|e| e.kind == "run.finished")
+        .expect("run.finished");
+    assert_eq!(
+        finished.payload["reason"], "l2_summary_insufficient",
+        "Window gate must preserve l2_summary_insufficient on run.finished"
+    );
 }
 
 #[tokio::test]

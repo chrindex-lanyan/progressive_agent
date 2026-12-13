@@ -21,8 +21,7 @@ test('document Python setting survives GUI edits and participates in restart com
   assert.equal(toolsChanged(draft, saved), true);
 });
 const effective = {
-  runtime: {max_steps: 40, max_tool_calls: 80, max_requests: 120, max_turn_seconds: 900,
-    context_budget_tokens: 65536, empty_reply_limit: 2, model_retry_limit: 3,
+  runtime: {context_budget_tokens: 65536, empty_reply_limit: 2, model_retry_limit: 3,
     approval_timeout_seconds: 600,
     compaction: {enabled: true, l1_enabled: true, l2_enabled: true, l1_keep_recent_messages: 10,
       l1_min_result_bytes: 4096, l1_preview_bytes: 1024, l1_head_ratio_pct: 70,
@@ -38,8 +37,7 @@ const getResult = {source: 'settings', file: 'harness-settings.json', version: 1
     max_clients: 4, ingress: {name: 'loopback'}}, warnings: ['legacy_harness_budget']};
 
 getResult.defaults = {
-  runtime: {max_steps: 32, max_tool_calls: 64, max_requests: 96, max_turn_seconds: 1800,
-    context_budget_tokens: 32768, empty_reply_limit: 3, model_retry_limit: 2,
+  runtime: {context_budget_tokens: 32768, empty_reply_limit: 3, model_retry_limit: 2,
     approval_timeout_seconds: 86400,
     compaction: {enabled: false, l1_enabled: true, l2_enabled: true,
       l1_keep_recent_messages: 8, l1_min_result_bytes: 2048, l1_preview_bytes: 2048,
@@ -50,9 +48,7 @@ getResult.defaults = {
 };
 const integer = (min, max) => ({type: 'integer', min, max});
 getResult.schema = {version: 1, fields: {
-  'runtime.max_steps': {...integer(1, 10000), unit:'steps', description:'Maximum steps'}, 'runtime.max_tool_calls': integer(1, 100000),
-  'runtime.max_requests': integer(1, 100000), 'runtime.max_turn_seconds': integer(1, 604800),
-  'runtime.context_budget_tokens': {...integer(1, 16777216), nullable: true}, 'runtime.empty_reply_limit': integer(1, 100),
+  'runtime.context_budget_tokens': {...integer(1, 16777216), nullable: true}, 'runtime.empty_reply_limit': {...integer(1, 100), unit: 'replies'},
   'runtime.model_retry_limit': integer(0, 10), 'runtime.approval_timeout_seconds': integer(1, 2592000),
   'runtime.compaction.l2_enabled': {type: 'boolean'},
   'runtime.compaction.l1_keep_recent_messages': integer(2, 64),
@@ -127,7 +123,7 @@ test('Harness editing does not round-trip host-owned settings', async t => {
   const {view, node, calls} = fixture(t, (method, params) => {
     if (method === 'harness.settings.get') return clone(response);
     assert.equal(method, 'harness.settings.save');
-    assert.equal(params.settings.runtime.max_steps, 41);
+    assert.equal(params.settings.runtime.empty_reply_limit, 3);
     assert.equal(Object.hasOwn(params.settings.runtime, 'team_enabled_by_default'), false);
     assert.equal(Object.hasOwn(params.settings.runtime, 'ai_approval'), false);
     assert.equal(Object.hasOwn(params.settings.runtime, 'auto_approve'), false);
@@ -137,8 +133,8 @@ test('Harness editing does not round-trip host-owned settings', async t => {
   await view.load();
   assert.equal(Object.hasOwn(view.draft().runtime, 'team_enabled_by_default'), false);
   assert.equal(Object.hasOwn(view.draft().runtime, 'ai_approval'), false);
-  const steps = node('settings-runtime-max-steps');
-  steps.value = '41';
+  const steps = node('settings-runtime-empty-reply-limit');
+  steps.value = '3';
   steps.oninput();
   await view.save();
   assert.deepEqual(calls.map(call => call.method), ['harness.settings.get', 'harness.settings.save']);
@@ -200,7 +196,7 @@ test('harness capabilities are all required', () => {
 });
 test('response projection preserves runtime, prompt null/empty/custom and tools', () => {
   const draft = fromHarnessResponse(clone(getResult));
-  assert.equal(draft.runtime.max_steps, '40');
+  assert.equal(draft.runtime.empty_reply_limit, '2');
   assert.equal(draft.runtime.compaction.l1_preview_bytes, '1024');
   assert.equal(draft.runtime.compaction.l2_enabled, true);
   assert.deepEqual(draft.prompts.global, {mode: 'inherit', text: ''});
@@ -264,14 +260,14 @@ test('save payload has contract fields and prompt semantics', () => {
 test('local validation rejects bounds, prompt size and malformed tools', () => {
   const draft = fromHarnessResponse(clone(getResult));
   assert.deepEqual(validateHarness(draft, {schema: getResult.schema}), []);
-  draft.runtime.max_steps = '0';
+  draft.runtime.empty_reply_limit = '0';
   draft.prompts.global = {mode: 'custom', text: 'x'.repeat(128 * 1024 + 1)};
   draft.tools.preview_bytes = '999999';
   draft.tools.max_output_bytes = '100';
   draft.tools.executors[0].program = 'relative/path';
   draft.tools.executors[0].envText = 'BAD-NAME';
   const errors = validateHarness(draft, {schema: getResult.schema}).join(' ');
-  for (const fragment of ['单轮最大步数', '全局提示', '工具结果预览大小', '绝对路径', '环境变量']) {
+  for (const fragment of ['连续空回复上限', '全局提示', '工具结果预览大小', '绝对路径', '环境变量']) {
     assert.ok(errors.includes(fragment), errors);
   }
 });
@@ -347,8 +343,8 @@ test('view loads, renders fields, save payload and restart hint', async t => {
   assert.deepEqual(f.calls[0].params, {});
   assert.equal(f.view.isLoaded(), true);
   assert.equal(f.view.isDirty(), false);
-  assert.equal(f.node('settings-runtime-max-steps').value, '40');
-  assert.equal(f.node('settings-runtime-max-steps').title, '允许范围：1–10000 步');
+  assert.equal(f.node('settings-runtime-empty-reply-limit').value, '2');
+  assert.equal(f.node('settings-runtime-empty-reply-limit').title, '允许范围：1–100 次');
   const capabilities = f.node('settings-system-capabilities');
   assert.match(capabilities.textContent, /读取设置 · 保存设置 · 恢复启动配置/);
   assert.match(capabilities.children.find(child => child.tagName === 'DETAILS').textContent, /harness.settings.get/);
@@ -366,15 +362,15 @@ test('view loads, renders fields, save payload and restart hint', async t => {
   assert.equal(f.node('settings-restart-banner').hidden, false);
   assert.match(f.node('settings-restart-banner').textContent, /需要重启 Core/);
   f.view.toggleRuntimeEditing();
-  f.node('settings-runtime-max-steps').value = '41';
-  f.node('settings-runtime-max-steps').oninput();
+  f.node('settings-runtime-empty-reply-limit').value = '3';
+  f.node('settings-runtime-empty-reply-limit').oninput();
   assert.equal(f.view.isDirty(), true);
   assert.equal(f.dirty.at(-1), true);
   await f.view.save();
   const saved = f.calls[1];
   assert.equal(saved.method, 'harness.settings.save');
   assert.equal(saved.params.expected_revision, 7);
-  assert.equal(saved.params.settings.runtime.max_steps, 41);
+  assert.equal(saved.params.settings.runtime.empty_reply_limit, 3);
   assert.equal(saved.params.settings.prompts.global, null);
   assert.equal(saved.params.settings.prompts.workspace, 'Workspace instructions');
   assert.equal(f.view.isDirty(), false);
@@ -421,14 +417,14 @@ test('revision conflict is reported, keeps the draft and never retries', async t
   });
   await f.view.load();
   f.view.toggleRuntimeEditing();
-  f.node('settings-runtime-max-steps').value = '99';
-  f.node('settings-runtime-max-steps').oninput();
+  f.node('settings-runtime-empty-reply-limit').value = '99';
+  f.node('settings-runtime-empty-reply-limit').oninput();
   await f.view.save();
   assert.equal(f.calls.filter(call => call.method === 'harness.settings.save').length, 1);
   assert.equal(f.errors.length, 0);
   assert.match(f.node('settings-status').textContent, /设置已在其他窗口更新，请重新读取后再保存/);
   assert.equal(f.node('settings-status').className.includes('is-error'), true);
-  assert.equal(f.view.draft().runtime.max_steps, '99');
+  assert.equal(f.view.draft().runtime.empty_reply_limit, '99');
   assert.equal(f.view.isDirty(), true);
   conflict = {data: {code: 'settings_revision_mismatch', current_revision: 9}};
   await f.view.save();
@@ -714,17 +710,17 @@ test('new executor with no discovered item opens an empty form and does not hard
 
 test('harness defaults fill only missing fields and schema bounds can widen', async t => {
   const missing = clone(getResult);
-  delete missing.effective.runtime.max_steps;
+  delete missing.effective.runtime.empty_reply_limit;
   delete missing.effective.tools.timeout_ms;
   const draft = fromHarnessResponse(missing);
-  assert.equal(draft.runtime.max_steps, String(getResult.defaults.runtime.max_steps));
+  assert.equal(draft.runtime.empty_reply_limit, String(getResult.defaults.runtime.empty_reply_limit));
   assert.equal(draft.tools.timeout_ms, String(getResult.defaults.tools.timeout_ms));
 
   const wide = clone(getResult.schema);
-  wide.fields['runtime.max_steps'].max = 20000;
+  wide.fields['runtime.empty_reply_limit'].max = 200;
   const changed = clone(draft);
-  changed.runtime.max_steps = '15000';
-  assert.ok(validateHarness(changed, {schema: getResult.schema}).some(error => error.includes('单轮最大步数')));
+  changed.runtime.empty_reply_limit = '150';
+  assert.ok(validateHarness(changed, {schema: getResult.schema}).some(error => error.includes('连续空回复上限')));
   assert.deepEqual(validateHarness(changed, {schema: wide}), []);
 
   const f = fixture(t, (method) => {

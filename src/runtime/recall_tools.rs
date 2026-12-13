@@ -49,9 +49,8 @@ pub(super) async fn call(
         "plan":{"call_id":slot.call_id,"name":slot.name,"arguments":args,"risk":"allow","risk_reasons":["bounded current-session historical evidence"],"summary":"Recall omitted canonical text","plan_hash":hash},"plan_hash":hash})).await?;
     runtime.append(session,"tool.started",json!({"run_id":run,"step_id":step.id,"call_id":slot.call_id,"generation":runtime.generation,"plan_hash":hash,"meaning":"read-only historical evidence; no execution authority"})).await?;
     let cancel = runtime.token(session, run)?;
-    let remaining = runtime.remaining(session, run)?.min(Duration::from_secs(2));
     let deadline = Instant::now()
-        .checked_add(remaining)
+        .checked_add(Duration::from_secs(2))
         .ok_or_else(|| problem("recall_deadline"))?;
     let call_id = slot.call_id;
     let step_id = step.id;
@@ -88,6 +87,7 @@ pub(super) async fn call(
         super::plan_tools::DataGuard {
             plan_hash: &hash,
             write: false,
+            timeout: super::plan_tools::PLAN_TOOL_TIMEOUT,
         },
         future,
     )

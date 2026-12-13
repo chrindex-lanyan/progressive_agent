@@ -393,7 +393,6 @@ test('host global capabilities unlock provider, harness, ingress and system with
   };
   const harnessEffective = {
     runtime: {
-      max_steps: 32, max_tool_calls: 64, max_requests: 96, max_turn_seconds: 1800,
       context_budget_tokens: null, empty_reply_limit: 3, model_retry_limit: 2, approval_timeout_seconds: 86400,
       compaction: {enabled: true, l1_enabled: true, l1_keep_recent_messages: 8, l1_min_result_bytes: 2048, l1_preview_bytes: 2048, l1_head_ratio_pct: 75, l1_max_transforms: 64, l1_min_savings_bytes: 1024},
       skills: {extra_dirs: {}, disabled: []},
@@ -403,8 +402,6 @@ test('host global capabilities unlock provider, harness, ingress and system with
   };
   const harnessSchema = {fields: {
     ...Object.fromEntries([
-      ['runtime.max_steps', [1, 10000]], ['runtime.max_tool_calls', [1, 100000]],
-      ['runtime.max_requests', [1, 100000]], ['runtime.max_turn_seconds', [1, 604800]],
       ['runtime.context_budget_tokens', [1, 16777216]], ['runtime.empty_reply_limit', [1, 100]],
       ['runtime.model_retry_limit', [0, 10]], ['runtime.approval_timeout_seconds', [1, 2592000]],
       ['runtime.compaction.l1_keep_recent_messages', [2, 64]], ['runtime.compaction.l1_min_result_bytes', [512, 16777216]],
@@ -480,12 +477,12 @@ test('host global capabilities unlock provider, harness, ingress and system with
   assert.equal(f.node('settings-skills-loaded-refresh').disabled, true);
   assert.match(f.node('settings-skills-loaded-note').textContent, /先在左侧打开工作区/);
   f.node('settings-runtime-edit-toggle').onclick();
-  f.node('settings-runtime-max-steps').value = '40';
-  f.node('settings-runtime-max-steps').oninput();
+  f.node('settings-runtime-empty-reply-limit').value = '4';
+  f.node('settings-runtime-empty-reply-limit').oninput();
   await f.view.save();
   const harnessSave = f.requests.find(r => r.method === 'workbench.harness.settings.save');
   assert.equal(harnessSave?.params?.expected_revision, 2);
-  assert.equal(harnessSave?.params?.settings?.runtime?.max_steps, 40);
+  assert.equal(harnessSave?.params?.settings?.runtime?.empty_reply_limit, 4);
   // System tab displays "未打开工作区" when workspace_dir is null.
   await f.view.selectTab('system');
   assert.equal(f.node('settings-system-workspace-dir').textContent, '未打开工作区');

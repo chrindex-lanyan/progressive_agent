@@ -95,10 +95,6 @@ export function fromHarnessResponse(response) {
         .filter(([field, {toggle}]) => plain(schemaFields['runtime.' + field])
           && (!toggle || (schemaFields['runtime.' + field].type === 'boolean' && typeof runtime[field] === 'boolean')))
         .map(([field, {toggle}]) => [field, toggle ? runtime[field] : num(runtime[field], runtimeDefaults[field])])),
-      max_steps: num(runtime.max_steps, runtimeDefaults.max_steps),
-      max_tool_calls: num(runtime.max_tool_calls, runtimeDefaults.max_tool_calls),
-      max_requests: num(runtime.max_requests, runtimeDefaults.max_requests),
-      max_turn_seconds: num(runtime.max_turn_seconds, runtimeDefaults.max_turn_seconds),
       context_budget_tokens: nullableIntText(runtime.context_budget_tokens, runtimeDefaults.context_budget_tokens),
       cumulative: {
         supported: plain(runtime.cumulative) && plain(schemaFields['runtime.cumulative.max_requests']) && plain(schemaFields['runtime.cumulative.max_tokens']),
@@ -198,8 +194,6 @@ export function toHarnessSettings(draft) {
   if (compaction.l2_enabled_supported !== false) compactionPayload.l2_enabled = !!compaction.l2_enabled;
   else delete compactionPayload.l2_enabled;
   const runtimePayload = {
-    max_steps: Number(runtime.max_steps), max_tool_calls: Number(runtime.max_tool_calls),
-    max_requests: Number(runtime.max_requests), max_turn_seconds: Number(runtime.max_turn_seconds),
     context_budget_tokens: runtime.context_budget_tokens === '' || runtime.context_budget_tokens == null
       ? null : Number(runtime.context_budget_tokens),
     empty_reply_limit: Number(runtime.empty_reply_limit),
@@ -267,10 +261,6 @@ export function toHarnessSettings(draft) {
 
 const FIELD_LABELS = {
   ...Object.fromEntries(Object.entries(REMINDER_FIELDS).map(([field, {label}]) => ['runtime.' + field, label])),
-  'runtime.max_steps': '单轮最大步数',
-  'runtime.max_tool_calls': '单轮最大工具调用次数',
-  'runtime.max_requests': '单轮最大模型请求次数',
-  'runtime.max_turn_seconds': '单轮时限',
   'runtime.context_budget_tokens': '上下文词元预算',
   'runtime.empty_reply_limit': '连续空回复上限',
   'runtime.model_retry_limit': '模型重试上限',
@@ -369,8 +359,7 @@ export function validateHarness(draft, {schema = null} = {}) {
         || prices.length > fields['runtime.cumulative.prices'].max_items) errors.push('模型价格条目数超过 Core 上限，或 Core 未提供上限');
     } catch { errors.push('模型价格 JSON 格式不合法'); }
   }
-  for (const field of ['max_steps', 'max_tool_calls', 'max_requests', 'max_turn_seconds',
-    'context_budget_tokens', 'empty_reply_limit', 'model_retry_limit', 'approval_timeout_seconds']) {
+  for (const field of ['context_budget_tokens', 'empty_reply_limit', 'model_retry_limit', 'approval_timeout_seconds']) {
     schemaInteger(runtime[field], 'runtime.' + field, fields, errors);
   }
   if (runtime.context_policy?.supported) {
@@ -492,12 +481,8 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
   function notify() { renderRuntimeEditing(); onBusyChange(); onDirty(isDirty()); }
   const SCHEMA_FIELD_IDS = {
     ...Object.fromEntries(Object.entries(REMINDER_FIELDS).map(([field, {id}]) => ['runtime.' + field, id])),
-    'runtime.max_steps': 'settings-runtime-max-steps',
-    'runtime.max_tool_calls': 'settings-runtime-max-tool-calls',
-    'runtime.max_requests': 'settings-runtime-max-requests',
     'runtime.cumulative.max_requests': 'settings-cumulative-requests',
     'runtime.cumulative.max_tokens': 'settings-cumulative-tokens',
-    'runtime.max_turn_seconds': 'settings-runtime-max-turn-seconds',
     'runtime.context_budget_tokens': 'settings-runtime-context-budget',
     'runtime.empty_reply_limit': 'settings-runtime-empty-reply-limit',
     'runtime.model_retry_limit': 'settings-runtime-model-retry-limit',
@@ -590,9 +575,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
   function setSkillStatus(value, kind = '') { if ($('settings-skills-loaded-status')) status('settings-skills-loaded-status', value, kind); }
   function setHidden(id, hidden) { const node = $(id); if (node) node.hidden = !!hidden; }
 
-  for (const [id, field] of [['settings-runtime-max-steps', 'max_steps'],
-    ['settings-runtime-max-tool-calls', 'max_tool_calls'], ['settings-runtime-max-requests', 'max_requests'],
-    ['settings-runtime-max-turn-seconds', 'max_turn_seconds'], ['settings-runtime-context-budget', 'context_budget_tokens'],
+  for (const [id, field] of [['settings-runtime-context-budget', 'context_budget_tokens'],
     ['settings-runtime-empty-reply-limit', 'empty_reply_limit'], ['settings-runtime-model-retry-limit', 'model_retry_limit']]) {
     bindRuntime(id, value => { draft.runtime[field] = value; });
   }
@@ -1124,14 +1107,10 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
   function render() {
     if (!draft) return;
     const runtime = draft.runtime;
-    setValue('settings-runtime-max-steps', runtime.max_steps);
-    setValue('settings-runtime-max-tool-calls', runtime.max_tool_calls);
-    setValue('settings-runtime-max-requests', runtime.max_requests);
     setHidden('settings-cumulative', !runtime.cumulative?.supported);
     setValue('settings-cumulative-requests', runtime.cumulative?.max_requests ?? '');
     setValue('settings-cumulative-tokens', runtime.cumulative?.max_tokens ?? '');
     setValue('settings-cumulative-prices', runtime.cumulative?.pricesText ?? '[]');
-    setValue('settings-runtime-max-turn-seconds', runtime.max_turn_seconds);
     setValue('settings-runtime-context-budget', runtime.context_budget_tokens);
     setValue('settings-runtime-empty-reply-limit', runtime.empty_reply_limit);
     setValue('settings-runtime-model-retry-limit', runtime.model_retry_limit);

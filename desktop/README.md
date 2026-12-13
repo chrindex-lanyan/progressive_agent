@@ -1,65 +1,76 @@
-# Progressive Agent Desktop（Tauri 2）
+# Progressive Agent Desktop (Tauri 2)
 
-桌面端是现有 WebUI 的交付壳，不重写、不 fork 前端。Core 和 WebUI 继续以
-musl 构建为独立进程，Tauri 壳使用 glibc，通过 loopback HTTP/WS 与 Core
-通信。
+Progressive Agent 的 Linux 桌面壳。壳层不重写 WebUI，只负责管理本地 Core/WebUI
+进程、一次性 token 自动登录、单实例、托盘、崩溃重启、原生保存/错误对话框和
+AppImage 打包。完整方案见
+[桌面端实施方案](../docs/功能迭代待办/桌面端实施方案-2026-12-13.md) 与
+[ADR-093](../docs/03-详细设计/架构决策记录.md#adr-093)。
 
-当前状态：**Phase 1 与 Phase 2 的单实例/托盘/崩溃重启代码已实现，并已通过假 pkg-config 的 `cargo check`/`cargo clippy` 类型核对；真实 WebKitGTK 运行和 AppImage 构建尚未验证**。决策见
-[ADR-093](../docs/03-详细设计/架构决策记录.md#adr-093)，施工范围见
-[桌面端实施方案](../docs/功能迭代待办/桌面端实施方案-2026-12-13.md)。
+## 目录结构
 
-## 目录
+- `shell-core/`：纯 Rust 进程监督、runtime manifest 校验、数据目录解析、实例锁探测、
+  端口选择、token、登录解析、回退登录脚本、外链打开错误分类、导航/下载/标题策略与
+  日志轮转。无图形库依赖，可直接 `cargo test`。
+- `src-tauri/`：薄 Tauri 2 壳，独立 `Cargo.lock`，调用 `shell-core` 与 Linux GTK3
+  原生对话框（复用 Tauri 已链接的 `gtk`/`gdk` crate，不注册任何 Tauri IPC 命令）。
+- `runtime/`：打包前暂存 musl Core、WebUI 和 `runtime-manifest.json` 的目录
+  （产物被 `.gitignore` 忽略，不提交到仓库）。
+- `scripts/stage-runtime.sh`：把 musl 构建产物复制到 `runtime/` 并原子生成
+  `runtime-manifest.json`。
 
-```text
-desktop/
-    Cargo.toml              # shell-core workspace，不含 Tauri
-    shell-core/             # 可无图形环境测试的纯 Rust 壳层逻辑
-    src-tauri/              # Tauri 2 壳，独立 workspace/lockfile
-    scripts/stage-runtime.sh
-    runtime/                # 构建时暂存 Core/WebUI，二进制不入库
-```
-
-`desktop/Cargo.toml` 故意不把 `src-tauri` 列为 workspace member：Tauri 需要
-WebKitGTK/GTK 头文件，而 `shell-core` 必须在无桌面依赖的构建机上也能跑测试。
-Tauri 壳从 `desktop/src-tauri/` 单独构建。
-
-## 已实现（Phase 1 + 部分 Phase 2）
+## 已实现（Phase 1 + Phase 2 代码 + Phase 3 配置准备）
 
 - 数据目录解析：显式 `PA_DATA_DIR` → 已有 `~/.progressive-agent` →
   `XDG_STATE_HOME/progressive-agent` → `~/.local/state/progressive-agent`。
-- 启动前探测 `instance.lock`；已有 Core 时显示提示并停止，不进入崩溃重启。
+- 启动前探测 `workspaces/registry.lock`（Linux 默认多工作区模式）和 `instance.lock`
+  （单工作区模式），不创建锁文件；启动失败时按本次启动的 `core.stderr.log` 偏移
+  识别两种锁冲突并直接提示退出，不进入崩溃重启。
+- 启动 Core 时传入 `--no-ingress-overlay`，防止已有浏览器模式保存的
+  `ingress-settings.json` 覆盖桌面端分配的 loopback 端口与一次性 token。
 - runtime manifest 校验、SHA-256 校验，以及资源无执行位时复制到
-  `$XDG_DATA_HOME/progressive-agent/desktop-runtime/<version>/`（0700/0755）。
+  `$XDG_DATA_HOME/progressive-agent/desktop-runtime/<version>/`（0700 目录；
+  仅 Core/WebUI 设为 0755，其余文件 0644）；复用缓存前逐项核对与源 manifest 的
+  SHA-256 一致，防止同版本重打包或缓存篡改沿用旧文件。
 - 选择空闲 loopback 端口；每次启动生成 32 字节随机 token，经
   `PA_DEBUG_UI_TOKEN` 注入，日志和 Debug 输出均不包含 token。
 - Core 独立进程组启动，`PR_SET_PDEATHSIG=SIGTERM`；退出时 SIGTERM 进程组，
-  超时 SIGKILL；正常退出和启动失败都会回收 Core。
-- 单实例：第二次启动只显示/聚焦已有窗口，不启动第二个 Core
+  超时 SIGKILL；即使 Core 领导进程已提前崩溃退出，也会继续清理同进程组残余子进程。
+- 单实例：第二次启动只恢复并聚焦已有窗口，不启动第二个 Core
   （`tauri-plugin-single-instance`；Linux 依赖 DBus）。
-- 托盘菜单：显示主窗口、打开日志目录、版本信息、退出；关闭窗口隐藏到托盘，
-  只有托盘“退出”才停止 Core。托盘创建失败时保留普通关闭退出。
-- Core 运行期意外退出时按 1s/2s/4s 重启，最多 3 次；耗尽后显示错误和日志
-  入口，不无限循环。
-- 轮询 `GET /healthz` 就绪后 `POST /api/login`，从 `Set-Cookie` 解析
-  `pa_workbench_session`（工作台模式）或 `pa_session`（单工作区模式），通过
-  `WebviewWindow::set_cookie` 按原 name/value 写入 HttpOnly/SameSite=Strict
-  Cookie，再导航到
-  `http://127.0.0.1:<port>/`。
-- 主窗口只允许精确的 loopback origin；其他 HTTP(S) 链接交给 `xdg-open`；
-  `file:`、`javascript:`、`data:` 等一律拒绝。
+- 托盘菜单与左键唤起：托盘左键点击恢复/聚焦主窗口；菜单提供显示主窗口、
+  打开日志目录、版本信息、退出；有托盘时关闭窗口隐藏到托盘，只有托盘“退出”才停止 Core；
+  无托盘时关闭窗口先弹原生退出确认对话框，确认后再停止 Core 并退出。
+- Core 运行期意外退出时按 1s/2s/4s 重启，最多 3 次；耗尽后自动唤起主窗口并弹出
+  包含日志目录复制入口的原生错误对话框，不静默丢弃。
+- 轮询 `GET /healthz`（仅 2xx 才解析就绪状态，忽略启动期 503）就绪后 `POST /api/login`，
+  从 `Set-Cookie` 解析 `pa_workbench_session` 或 `pa_session`，同步等待主线程通过
+  `WebviewWindow::set_cookie` 写入 HttpOnly/SameSite=Strict Cookie 后导航到
+  `http://127.0.0.1:<port>/`；若 `set_cookie` 失败则回退为仅在精确同源执行一次的
+  `fetch('/api/login')` 脚本（token 不进 URL、用后立即清零）。
+- 主窗口导航、下载与窗口集成：
+  - 只允许精确的 loopback origin；`on_navigation` 与 `on_new_window` 均拒绝新建窗口
+    并将其他 HTTP(S) 链接交给 `xdg-open`；`file:`、`javascript:`、`data:` 一律拒绝。
+  - `xdg-open` 启动失败或非零退出时，弹出包含可复制 URL/路径的原生错误对话框。
+  - `on_download` 校验应用同源或同源 `blob:`，弹出原生保存对话框（`GtkFileChooserNative`，
+    取消即中止下载，下载失败弹原生错误提示）。
+  - 禁用 Tauri 拖拽拦截（让 HTML5 拖拽直达 WebUI）、启用剪贴板访问、同步 `document.title`
+    到原生窗口标题。
 - `withGlobalTauri=false`，不注册任何 JS command；页面没有 Tauri IPC。
 - 壳层日志写在数据目录的 `desktop.log`（0600，1 MiB 轮转）；Core 的
   stdout/stderr 分别写入 `core.stdout.log`/`core.stderr.log`（0600）。
+- `tauri.conf.json` 已补齐 AppImage / `.desktop` 分类、描述、许可证、
+  `createUpdaterArtifacts=false` 与 `bundleMediaFramework=false`；根仓库
+  `scripts/license_inventory.py` 支持 `--manifest-dir desktop` 与
+  `--manifest-dir desktop/src-tauri` 生成和核对桌面端依赖许可证清单。
 
-## 尚未实现（Phase 2/3）
+## 尚待实机完成（Phase 3 打包与 Ubuntu 22.04 验收）
 
-- 托盘完全不可见时（例如 GNOME 未启用 AppIndicator 扩展）的关闭确认；
-  当前托盘创建成功就按“关闭到托盘”处理，需要在 Ubuntu 22.04 实测。
-- `on_download` 原生保存对话框、外部导航失败时的可复制 URL 提示。
-- 页面标题同步、文件选择/拖拽实测。
-- `set_cookie` 失败时的 initialization-script 登录回退。
-- 正式图标、`.desktop` 文件、许可证清单、AppImage 打包与验收。
-- 桌面壳依赖的许可证清单（根仓库 `license_inventory.py` 只覆盖根锁文件）。
+- Ubuntu 22.04（WebKitGTK 4.1 + GTK3 + AppIndicator）真实链接构建与 AppImage 打包。
+- 实机验收：`WebviewWindow::set_cookie` 行为与回退路径、GNOME/KDE 托盘可见性
+  （含 GNOME 未装 AppIndicator 扩展时的关闭行为）、DBus 单实例、原生下载/拖拽/剪贴板、
+  AppImage 手动替换升级和进程回收。
+- 正式品牌图标资产（当前 `src-tauri/icons/` 为占位 PNG）与发布说明/SHA-256 清单。
+- 基于桌面锁文件补齐第三方许可证核对材料（含 WebKitGTK/GTK 等系统运行库声明）。
 
 ## 构建
 
@@ -67,9 +78,7 @@ Tauri 壳从 `desktop/src-tauri/` 单独构建。
 Tauri Linux 依赖（包名以 Ubuntu 22.04 为准）：
 
 ```bash
-sudo apt install build-essential curl wget file libssl-dev \
-  libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
-  librsvg2-dev patchelf libfuse2
+sudo apt install build-essential curl wget file libssl-dev   libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev   librsvg2-dev patchelf libfuse2
 cargo install tauri-cli --version '^2' --locked
 ```
 
@@ -105,6 +114,18 @@ PA_DESKTOP_RUNTIME_DIR="$PWD/../runtime" cargo run
 发布流程不做应用内更新：退出应用，用新 AppImage 替换旧文件，再启动。
 壳层不访问更新服务器，也不集成 updater。
 
+## 许可证清单
+
+先确保对应锁文件的全目标 crate 缓存已完整拉取（`cargo fetch --locked`），再在仓库根目录执行：
+
+```bash
+cargo fetch --manifest-path desktop/Cargo.toml --locked
+python3 scripts/license_inventory.py --manifest-dir desktop
+
+cargo fetch --manifest-path desktop/src-tauri/Cargo.toml --locked
+python3 scripts/license_inventory.py --manifest-dir desktop/src-tauri
+```
+
 ## 验证
 
 无 Tauri 系统依赖的构建机可以运行：
@@ -118,6 +139,6 @@ cargo clippy --all-targets -- -D warnings
 
 `src-tauri` 已用临时假 `pkg-config` 完成 `cargo check --all-targets` 和
 `cargo clippy --all-targets -- -D warnings`，用于捕获 Rust 类型/API 错误；
-这不等于真实构建。WebKitGTK `set_cookie` 行为、托盘可见性、DBus 单实例、
-AppImage 启动和进程回收必须在 Ubuntu 22.04（或等价 CI 容器）验证；当前
-开发机缺少 `webkit2gtk-4.1`、GTK3、libsoup3 和 appindicator。
+这不等于真实链接构建。WebKitGTK `set_cookie` 行为、托盘可见性、DBus 单实例、
+AppImage 启动、原生对话框交互和进程回收必须在 Ubuntu 22.04（或等价 CI 容器）验证；
+当前开发机（Debian 12）缺少 `webkit2gtk-4.1`、GTK3、libsoup3 和 appindicator。

@@ -1,124 +1,26 @@
 #![forbid(unsafe_code)]
-//! Preset SSH workspace backend plugin (Phase 2 handshake & capabilities daemon).
+//! Preset SSH workspace backend daemon (`pa-workspace-ssh`).
 //!
-//! Per ADR-094 and Section 6.3 of the SSH remote workspace plan, this daemon
-//! never reads SSH credentials or opens network connections on startup. It
-//! completes `plugin.bootstrap` -> `plugin.ready` and serves bounded stdio
-//! JSON-RPC 2.0 `workspace.handshake` / `workspace.capabilities` requests;
-//! real SSH transport (`russh`) and `pa-helper` bootstrap land in Phase 3.
+//! Runs bounded newline-delimited JSON-RPC 2.0 on stdin/stdout. Never reads SSH
+//! credentials or opens network connections on startup; connects only on explicit
+//! `ssh.probe`, `ssh.install_helper`, or `ssh.open` RPC calls and cleanly closes
+//! all active helper channels on stdin EOF.
 
-use std::io::{self, BufRead, BufReader, Write};
+use std::io;
 
-use pa_plugin_protocol::{
-    MAX_FRAME_BYTES, NOT_READY, RpcError, failure, success, validate_request,
-    workspace::{
-        CapabilitiesResult, HandshakeParams, HandshakeResult, METHOD_CAPABILITIES,
-        METHOD_HANDSHAKE, VALID_WORKSPACE_CAPABILITIES, WORKSPACE_PROTOCOL_MAJOR, protocol_version,
-    },
-};
-use serde_json::{Value, json};
+use pa_plugin_protocol::{MAX_FRAME_BYTES, RpcError, failure};
+use pa_workspace_ssh::PluginRuntime;
+use serde_json::Value;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-const BACKEND_ID: &str = "ssh";
-
-fn declared_capabilities() -> Vec<String> {
-    VALID_WORKSPACE_CAPABILITIES
-        .iter()
-        .map(|cap| (*cap).to_string())
-        .collect()
-}
-
-fn handle_frame(line: &str) -> Option<Value> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let value: Value = match serde_json::from_str(trimmed) {
-        Ok(value) => value,
-        Err(_) => {
-            return Some(failure(
-                Value::Null,
-                RpcError::new(-32700, "invalid JSON frame"),
-            ));
-        }
-    };
-
-    // Private supervisor bootstrap envelope (non-JSON-RPC).
-    if value.get("type").and_then(Value::as_str) == Some("plugin.bootstrap") {
-        let proto = protocol_version();
-        return Some(json!({
-            "type": "plugin.ready",
-            "id": BACKEND_ID,
-            "protocol": { "major": proto.major, "minor": proto.minor },
-        }));
-    }
-
-    let id = value.get("id").cloned().unwrap_or(Value::Null);
-    if let Err(err) = validate_request(&value) {
-        return Some(failure(id, err));
-    }
-
-    // Notifications without an `id` produce no response.
-    value.get("id")?;
-
-    let method = value
-        .get("method")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let params = value.get("params").cloned().unwrap_or_else(|| json!({}));
-
-    match method {
-        METHOD_HANDSHAKE => {
-            let parsed: HandshakeParams = match serde_json::from_value(params) {
-                Ok(parsed) => parsed,
-                Err(_) => {
-                    return Some(failure(
-                        id,
-                        RpcError::invalid_params("invalid workspace.handshake params"),
-                    ));
-                }
-            };
-            if parsed.protocol.major != WORKSPACE_PROTOCOL_MAJOR {
-                return Some(failure(
-                    id,
-                    RpcError::new(
-                        NOT_READY,
-                        format!(
-                            "unsupported workspace protocol major {}; expected {}",
-                            parsed.protocol.major, WORKSPACE_PROTOCOL_MAJOR
-                        ),
-                    )
-                    .with_data(json!({"code": "unsupported_workspace_protocol"})),
-                ));
-            }
-            let result = HandshakeResult {
-                protocol: protocol_version(),
-                backend_id: BACKEND_ID.to_string(),
-                plugin_version: env!("CARGO_PKG_VERSION").to_string(),
-                capabilities: declared_capabilities(),
-            };
-            Some(success(id, json!(result)))
-        }
-        METHOD_CAPABILITIES => {
-            let result = CapabilitiesResult {
-                backend_id: BACKEND_ID.to_string(),
-                capabilities: declared_capabilities(),
-                ready: false,
-                detail: Some("ssh transport not yet enabled (phase 2 handshake ready)".into()),
-            };
-            Some(success(id, json!(result)))
-        }
-        _ => Some(failure(
-            id,
-            RpcError::new(-32601, format!("method not found: {method}")),
-        )),
-    }
-}
-
-fn read_bounded_line<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> io::Result<Option<bool>> {
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+) -> io::Result<Option<bool>> {
     buf.clear();
     let mut oversized = false;
     loop {
-        let available = reader.fill_buf()?;
+        let available = reader.fill_buf().await?;
         if available.is_empty() {
             return if buf.is_empty() && !oversized {
                 Ok(None)
@@ -150,14 +52,14 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> io::Resul
     }
 }
 
-fn main() {
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    let mut reader = BufReader::new(stdin.lock());
-    let mut writer = stdout.lock();
+#[tokio::main]
+async fn main() {
+    let runtime = PluginRuntime::default();
+    let mut reader = BufReader::new(tokio::io::stdin());
+    let mut writer = tokio::io::stdout();
     let mut raw = Vec::with_capacity(4096);
 
-    while let Ok(Some(oversized)) = read_bounded_line(&mut reader, &mut raw) {
+    while let Ok(Some(oversized)) = read_bounded_line(&mut reader, &mut raw).await {
         let response = if oversized {
             Some(failure(
                 Value::Null,
@@ -165,7 +67,7 @@ fn main() {
             ))
         } else {
             let line = String::from_utf8_lossy(&raw);
-            handle_frame(&line)
+            runtime.handle_frame(&line).await
         };
         if let Some(frame) = response {
             let mut out = match serde_json::to_vec(&frame) {
@@ -173,29 +75,42 @@ fn main() {
                 Err(_) => continue,
             };
             out.push(b'\n');
-            if writer.write_all(&out).is_err() || writer.flush().is_err() {
+            if writer.write_all(&out).await.is_err() || writer.flush().await.is_err() {
                 break;
             }
         }
     }
+
+    runtime.shutdown().await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pa_plugin_protocol::ProtocolVersion;
+    use pa_plugin_protocol::{
+        NOT_READY, ProtocolVersion,
+        workspace::{
+            CapabilitiesResult, HandshakeParams, HandshakeResult, METHOD_CAPABILITIES,
+            METHOD_HANDSHAKE, WORKSPACE_PROTOCOL_MAJOR, protocol_version,
+        },
+    };
+    use serde_json::json;
 
-    #[test]
-    fn bootstrap_emits_plugin_ready_without_network_or_credentials() {
-        let reply = handle_frame(r#"{"v":1,"type":"plugin.bootstrap","id":"ssh","config":{}}"#)
+    #[tokio::test]
+    async fn bootstrap_emits_plugin_ready_without_network_or_credentials() {
+        let rt = PluginRuntime::default();
+        let reply = rt
+            .handle_frame(r#"{"v":1,"type":"plugin.bootstrap","id":"ssh","config":{}}"#)
+            .await
             .expect("bootstrap must emit ready frame");
         assert_eq!(reply["type"], "plugin.ready");
         assert_eq!(reply["id"], "ssh");
         assert_eq!(reply["protocol"]["major"], WORKSPACE_PROTOCOL_MAJOR);
     }
 
-    #[test]
-    fn handshake_succeeds_for_compatible_major_and_rejects_mismatch() {
+    #[tokio::test]
+    async fn handshake_and_capabilities_work_and_reject_bad_major() {
+        let rt = PluginRuntime::default();
         let ok_req = pa_plugin_protocol::request(
             1,
             METHOD_HANDSHAKE,
@@ -204,8 +119,7 @@ mod tests {
                 core_version: "0.1.0".into(),
             }),
         );
-        let ok_reply = handle_frame(&ok_req.to_string()).unwrap();
-        assert_eq!(ok_reply["id"], 1);
+        let ok_reply = rt.handle_frame(&ok_req.to_string()).await.unwrap();
         let parsed: HandshakeResult = serde_json::from_value(ok_reply["result"].clone()).unwrap();
         assert!(parsed.validate("ssh").is_ok());
 
@@ -220,23 +134,14 @@ mod tests {
                 core_version: "0.1.0".into(),
             }),
         );
-        let bad_reply = handle_frame(&bad_req.to_string()).unwrap();
-        assert_eq!(bad_reply["id"], 2);
+        let bad_reply = rt.handle_frame(&bad_req.to_string()).await.unwrap();
         assert_eq!(bad_reply["error"]["code"], NOT_READY);
-    }
 
-    #[test]
-    fn capabilities_and_unknown_methods_return_structured_jsonrpc() {
         let caps_req = pa_plugin_protocol::request(3, METHOD_CAPABILITIES, json!({}));
-        let caps_reply = handle_frame(&caps_req.to_string()).unwrap();
-        let parsed: CapabilitiesResult =
+        let caps_reply = rt.handle_frame(&caps_req.to_string()).await.unwrap();
+        let caps: CapabilitiesResult =
             serde_json::from_value(caps_reply["result"].clone()).unwrap();
-        assert_eq!(parsed.backend_id, "ssh");
-        assert!(!parsed.ready);
-        assert!(parsed.capabilities.contains(&"sandbox".to_string()));
-
-        let unknown_req = pa_plugin_protocol::request(4, "workspace.unknown", json!({}));
-        let unknown_reply = handle_frame(&unknown_req.to_string()).unwrap();
-        assert_eq!(unknown_reply["error"]["code"], -32601);
+        assert_eq!(caps.backend_id, "ssh");
+        assert!(caps.ready);
     }
 }

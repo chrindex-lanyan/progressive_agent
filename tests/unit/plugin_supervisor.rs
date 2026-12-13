@@ -703,7 +703,7 @@ async fn preset_ssh_binary_completes_real_handshake_when_built() {
         .await
         .unwrap();
     assert_eq!(caps["backend_id"], "ssh");
-    assert_eq!(caps["ready"], false);
+    assert_eq!(caps["ready"], true);
 
     sup.shutdown().await;
 }

@@ -650,13 +650,13 @@ async fn end_to_end_ssh_remote_fs_search_and_disconnect_unknown_semantics() {
         ),
     )
     .await;
-    assert_eq!(
-        broken_write["error"]["data"]["code"],
-        "remote_effect_unknown"
-    );
+    // Proactive background reader observed channel death before fs.write was
+    // transmitted, so effect is cleanly "none" and the dead session is evicted
+    // (mid-flight crash -> effect="unknown" is verified in ssh_proc.rs).
+    assert_eq!(broken_write["error"]["data"]["code"], "remote_disconnected");
     assert_eq!(
         broken_write["error"]["data"]["effect"],
-        RemoteEffect::Unknown.as_str()
+        RemoteEffect::None.as_str()
     );
     assert_eq!(
         broken_write["error"]["data"]["state"],

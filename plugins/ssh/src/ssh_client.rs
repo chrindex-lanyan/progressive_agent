@@ -9,9 +9,10 @@
 //! - SSH agent forwarding is never requested.
 
 use std::{
+    collections::HashMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -26,7 +27,11 @@ use russh::{
     keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate, load_secret_key},
 };
 use serde_json::Value;
-use tokio::{sync::Mutex as AsyncMutex, time::timeout};
+use tokio::{
+    sync::{Mutex as AsyncMutex, oneshot},
+    task::JoinHandle,
+    time::timeout,
+};
 use zeroize::Zeroizing;
 
 use crate::known_hosts::{HostKeyFailure, KnownHostsStore};
@@ -272,16 +277,20 @@ impl SshConnection {
         };
 
         let (read_half, write_half) = channel.split();
+        let dead = Arc::new(AtomicBool::new(false));
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let reader_task = tokio::spawn(run_helper_reader(
+            read_half,
+            Arc::clone(&dead),
+            Arc::clone(&pending),
+        ));
         Ok(HelperChannel {
             connection: self,
-            dead: AtomicBool::new(false),
-            io: AsyncMutex::new(HelperIo {
-                read_half,
-                write_half,
-                buffer: Vec::with_capacity(4096),
-                next_id: 1,
-                poisoned: false,
-            }),
+            dead,
+            write_half: AsyncMutex::new(write_half),
+            next_id: AtomicU64::new(1),
+            pending,
+            reader_task: Mutex::new(Some(reader_task)),
         })
     }
 
@@ -293,19 +302,21 @@ impl SshConnection {
     }
 }
 
-struct HelperIo {
-    read_half: ChannelReadHalf,
-    write_half: ChannelWriteHalf<Msg>,
-    buffer: Vec<u8>,
-    next_id: u64,
-    poisoned: bool,
-}
+type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>>>;
 
 /// Long-lived JSON-RPC 2.0 channel attached to one remote `pa-helper` process.
+///
+/// Uses a dedicated background reader task demuxing responses by JSON-RPC `id`
+/// so concurrent requests (e.g. `proc.cancel`, `job.read`, `fs.*`) never block
+/// behind a long-running `proc.exec`. Any framing/EOF error or RPC timeout fails
+/// closed, marks the channel dead, and wakes all pending callers immediately.
 pub struct HelperChannel {
     connection: SshConnection,
-    dead: AtomicBool,
-    io: AsyncMutex<HelperIo>,
+    dead: Arc<AtomicBool>,
+    write_half: AsyncMutex<ChannelWriteHalf<Msg>>,
+    next_id: AtomicU64,
+    pending: PendingMap,
+    reader_task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl HelperChannel {
@@ -313,13 +324,6 @@ impl HelperChannel {
         self.dead.load(Ordering::Acquire)
     }
 
-    /// Sends one bounded JSON-RPC 2.0 request to `pa-helper`.
-    ///
-    /// Stream framing invariant: `io.poisoned` is armed before any bytes are sent
-    /// and cleared only after the matching JSON-RPC response line has been read
-    /// and parsed. Any timeout cancellation, channel close, oversized frame, or
-    /// protocol desync leaves the channel permanently dead so subsequent calls
-    /// can never read stale responses out of order.
     pub async fn call(
         &self,
         method: &str,
@@ -332,77 +336,67 @@ impl HelperChannel {
                 "pa-helper channel is closed or disconnected",
             ));
         }
-        let outcome = timeout(rpc_timeout, async {
-            let mut io = self.io.lock().await;
-            if io.poisoned || self.is_dead() {
+
+        let req_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let frame = rpc_request(req_id, method, params);
+        let mut encoded = serde_json::to_vec(&frame)
+            .map_err(|_| RpcError::new(-32603, "failed to encode helper RPC request"))?;
+        encoded.push(b'\n');
+        if encoded.len() > MAX_FRAME_BYTES {
+            return Err(RpcError::new(
+                pa_plugin_protocol::RESPONSE_TOO_LARGE,
+                "helper RPC request exceeds frame limit",
+            ));
+        }
+
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut map = self
+                .pending
+                .lock()
+                .map_err(|_| RpcError::new(NOT_READY, "helper pending map poisoned"))?;
+            if self.is_dead() {
                 return Err(RpcError::new(
                     NOT_READY,
-                    "pa-helper channel is closed or desynchronized",
+                    "pa-helper channel is closed or disconnected",
                 ));
             }
-            let req_id = io.next_id;
-            io.next_id = io.next_id.wrapping_add(1).max(1);
+            map.insert(req_id, tx);
+        }
 
-            let frame = rpc_request(req_id, method, params);
-            let mut encoded = serde_json::to_vec(&frame)
-                .map_err(|_| RpcError::new(-32603, "failed to encode helper RPC request"))?;
-            encoded.push(b'\n');
-            if encoded.len() > MAX_FRAME_BYTES {
-                return Err(RpcError::new(
-                    pa_plugin_protocol::RESPONSE_TOO_LARGE,
-                    "helper RPC request exceeds frame limit",
-                ));
-            }
-
-            // Arm poison flag before touching the stream so cancellation (timeout)
-            // or partial I/O permanently fails closed instead of desyncing future IDs.
-            io.poisoned = true;
-            io.write_half
-                .data(encoded.as_slice())
-                .await
-                .map_err(|err| RpcError::new(NOT_READY, format!("helper write failed: {err}")))?;
-
-            let line = read_helper_line(&mut io).await?;
-            let value: Value = serde_json::from_slice(&line)
-                .map_err(|_| RpcError::new(NOT_READY, "invalid JSON response from pa-helper"))?;
-            let obj = value
-                .as_object()
-                .ok_or_else(|| RpcError::new(NOT_READY, "non-object response from pa-helper"))?;
-            if obj.get("id").and_then(Value::as_u64) != Some(req_id) {
-                return Err(RpcError::new(
-                    NOT_READY,
-                    "mismatched JSON-RPC response id from pa-helper",
-                ));
-            }
-            // Frame boundary verified for this req_id: stream remains synchronized.
-            io.poisoned = false;
-            if let Some(error) = obj.get("error") {
-                let err = serde_json::from_value::<RpcError>(error.clone())
-                    .unwrap_or_else(|_| RpcError::new(NOT_READY, "malformed error from pa-helper"));
-                return Err(err);
-            }
-            obj.get("result")
-                .cloned()
-                .ok_or_else(|| RpcError::new(NOT_READY, "missing result from pa-helper"))
+        // Write under write_half lock only (short critical section) so other RPCs
+        // such as `proc.cancel` can proceed while we wait on `rx`.
+        let write_res = timeout(Duration::from_secs(5), async {
+            let writer = self.write_half.lock().await;
+            writer.data(encoded.as_slice()).await
         })
         .await;
 
-        match outcome {
-            Ok(Ok(val)) => Ok(val),
+        match write_res {
+            Ok(Ok(())) => {}
             Ok(Err(err)) => {
-                // Only mark channel dead if the stream is poisoned (transport/framing failure),
-                // NOT when pa-helper returned a clean application-level RPC error.
-                if let Ok(io) = self.io.try_lock()
-                    && io.poisoned
-                {
-                    self.dead.store(true, Ordering::Release);
-                    drop(io);
-                    self.close().await;
-                }
-                Err(err)
+                self.remove_pending(req_id);
+                self.close().await;
+                return Err(RpcError::new(
+                    NOT_READY,
+                    format!("helper write failed: {err}"),
+                ));
             }
             Err(_) => {
-                self.dead.store(true, Ordering::Release);
+                self.remove_pending(req_id);
+                self.close().await;
+                return Err(RpcError::new(
+                    NOT_READY,
+                    format!("helper write for '{method}' timed out"),
+                ));
+            }
+        }
+
+        match timeout(rpc_timeout, rx).await {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(_)) => Err(RpcError::new(NOT_READY, "pa-helper channel closed")),
+            Err(_) => {
+                self.remove_pending(req_id);
                 self.close().await;
                 Err(RpcError::new(
                     NOT_READY,
@@ -412,51 +406,136 @@ impl HelperChannel {
         }
     }
 
+    fn remove_pending(&self, req_id: u64) {
+        if let Ok(mut map) = self.pending.lock() {
+            map.remove(&req_id);
+        }
+    }
+
     pub async fn close(&self) {
         self.dead.store(true, Ordering::Release);
-        if let Ok(mut io) = timeout(Duration::from_secs(2), self.io.lock()).await {
-            io.poisoned = true;
-            let _ = io.write_half.eof().await;
-            let _ = io.write_half.close().await;
+        fail_all_pending(&self.pending, "pa-helper channel closed");
+        if let Ok(writer) = timeout(Duration::from_secs(2), self.write_half.lock()).await {
+            let _ = writer.eof().await;
+            let _ = writer.close().await;
+        }
+        if let Ok(mut task) = self.reader_task.lock()
+            && let Some(handle) = task.take()
+        {
+            handle.abort();
         }
         self.connection.disconnect().await;
     }
 }
 
-async fn read_helper_line(io: &mut HelperIo) -> Result<Vec<u8>, RpcError> {
-    loop {
-        if let Some(pos) = io.buffer.iter().position(|&b| b == b'\n') {
-            let mut line: Vec<u8> = io.buffer.drain(..=pos).collect();
-            while matches!(line.last(), Some(b'\n' | b'\r')) {
-                line.pop();
-            }
-            return Ok(line);
+impl Drop for HelperChannel {
+    fn drop(&mut self) {
+        self.dead.store(true, Ordering::Release);
+        fail_all_pending(&self.pending, "pa-helper channel dropped");
+        if let Ok(mut task) = self.reader_task.lock()
+            && let Some(handle) = task.take()
+        {
+            handle.abort();
         }
-        match io.read_half.wait().await {
+    }
+}
+
+fn fail_all_pending(pending: &PendingMap, reason: &str) {
+    if let Ok(mut map) = pending.lock() {
+        for (_, tx) in map.drain() {
+            let _ = tx.send(Err(RpcError::new(NOT_READY, reason.to_string())));
+        }
+    }
+}
+
+fn dispatch_helper_line(line: &[u8], pending: &PendingMap) -> Result<(), &'static str> {
+    let trimmed_end = line
+        .iter()
+        .rposition(|&b| b != b'\r' && b != b'\n')
+        .map_or(0, |idx| idx + 1);
+    let clean = &line[..trimmed_end];
+    if clean.is_empty() {
+        return Ok(());
+    }
+    let value: Value =
+        serde_json::from_slice(clean).map_err(|_| "invalid JSON response from pa-helper")?;
+    let obj = value
+        .as_object()
+        .ok_or("non-object response from pa-helper")?;
+    let req_id = obj
+        .get("id")
+        .and_then(Value::as_u64)
+        .ok_or("missing numeric response id from pa-helper")?;
+    let reply = if let Some(error) = obj.get("error") {
+        let err = serde_json::from_value::<RpcError>(error.clone())
+            .unwrap_or_else(|_| RpcError::new(NOT_READY, "malformed error from pa-helper"));
+        Err(err)
+    } else if let Some(result) = obj.get("result") {
+        Ok(result.clone())
+    } else {
+        Err(RpcError::new(NOT_READY, "missing result from pa-helper"))
+    };
+    if let Ok(mut map) = pending.lock()
+        && let Some(tx) = map.remove(&req_id)
+    {
+        let _ = tx.send(reply);
+    }
+    Ok(())
+}
+
+/// Feeds an arbitrary SSH data chunk into `buffer`, enforcing `MAX_FRAME_BYTES`
+/// strictly per newline-delimited frame (never falsely tripping when two valid
+/// pipelined responses coalesce inside one SSH chunk).
+fn feed_helper_chunk(
+    buffer: &mut Vec<u8>,
+    mut slice: &[u8],
+    pending: &PendingMap,
+) -> Result<(), &'static str> {
+    while let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+        let segment = &slice[..nl];
+        if buffer.len().saturating_add(segment.len()) > MAX_FRAME_BYTES {
+            return Err("pa-helper response exceeds maximum frame size");
+        }
+        buffer.extend_from_slice(segment);
+        dispatch_helper_line(buffer, pending)?;
+        buffer.clear();
+        slice = &slice[nl + 1..];
+    }
+    if buffer.len().saturating_add(slice.len()) > MAX_FRAME_BYTES {
+        return Err("pa-helper response exceeds maximum frame size");
+    }
+    buffer.extend_from_slice(slice);
+    Ok(())
+}
+
+async fn run_helper_reader(
+    mut read_half: ChannelReadHalf,
+    dead: Arc<AtomicBool>,
+    pending: PendingMap,
+) {
+    let mut buffer: Vec<u8> = Vec::with_capacity(4096);
+    let failure_reason: String = loop {
+        match read_half.wait().await {
             Some(ChannelMsg::Data { data }) => {
-                if io.buffer.len().saturating_add(data.len()) > MAX_FRAME_BYTES {
-                    return Err(RpcError::new(
-                        pa_plugin_protocol::RESPONSE_TOO_LARGE,
-                        "pa-helper response exceeds maximum frame size",
-                    ));
+                if let Err(reason) = feed_helper_chunk(&mut buffer, &data, &pending) {
+                    break reason.to_string();
                 }
-                io.buffer.extend_from_slice(&data);
             }
             Some(ChannelMsg::ExtendedData { .. }) => {
                 // Ignore helper stderr on the RPC frame stream.
             }
             Some(ChannelMsg::ExitStatus { exit_status }) => {
-                return Err(RpcError::new(
-                    NOT_READY,
-                    format!("pa-helper exited unexpectedly (code {exit_status})"),
-                ));
+                break format!("pa-helper exited unexpectedly (code {exit_status})");
             }
             Some(ChannelMsg::Eof | ChannelMsg::Close) | None => {
-                return Err(RpcError::new(NOT_READY, "pa-helper channel closed"));
+                break "pa-helper channel closed".to_string();
             }
             _ => {}
         }
-    }
+    };
+
+    dead.store(true, Ordering::Release);
+    fail_all_pending(&pending, &failure_reason);
 }
 
 async fn authenticate(
@@ -553,6 +632,35 @@ mod tests {
         assert_eq!(
             shell_quote("/tmp/a'b$(rm -rf /)"),
             "'/tmp/a'\"'\"'b$(rm -rf /)'"
+        );
+    }
+
+    #[test]
+    fn feed_helper_chunk_handles_coalesced_frames_whose_sum_exceeds_single_frame_limit() {
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let (tx1, mut rx1) = oneshot::channel();
+        let (tx2, mut rx2) = oneshot::channel();
+        pending.lock().unwrap().insert(1, tx1);
+        pending.lock().unwrap().insert(2, tx2);
+
+        let payload = "a".repeat(600 * 1024);
+        let f1 = format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"{payload}\"}}\n");
+        let f2 = format!("{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":\"{payload}\"}}\n");
+        let mut combined = Vec::with_capacity(f1.len() + f2.len());
+        combined.extend_from_slice(f1.as_bytes());
+        combined.extend_from_slice(f2.as_bytes());
+        assert!(combined.len() > MAX_FRAME_BYTES);
+
+        let mut buf = Vec::new();
+        assert!(feed_helper_chunk(&mut buf, &combined, &pending).is_ok());
+        assert!(buf.is_empty());
+        assert_eq!(
+            rx1.try_recv().unwrap().unwrap().as_str().unwrap().len(),
+            600 * 1024
+        );
+        assert_eq!(
+            rx2.try_recv().unwrap().unwrap().as_str().unwrap().len(),
+            600 * 1024
         );
     }
 }

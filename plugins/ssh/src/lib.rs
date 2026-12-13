@@ -13,7 +13,8 @@ use pa_plugin_protocol::{
         ActiveRemoteSession, CapabilitiesResult, HandshakeParams, HandshakeResult,
         METHOD_CAPABILITIES, METHOD_FS_GLOB, METHOD_FS_LIST, METHOD_FS_MKDIR, METHOD_FS_READ,
         METHOD_FS_REMOVE, METHOD_FS_RENAME, METHOD_FS_SEARCH, METHOD_FS_STAT, METHOD_FS_WRITE,
-        METHOD_HANDSHAKE, METHOD_SSH_CLOSE, METHOD_SSH_INSTALL_HELPER, METHOD_SSH_OPEN,
+        METHOD_HANDSHAKE, METHOD_JOB_CANCEL, METHOD_JOB_READ, METHOD_JOB_START, METHOD_PROC_CANCEL,
+        METHOD_PROC_EXEC, METHOD_SSH_CLOSE, METHOD_SSH_INSTALL_HELPER, METHOD_SSH_OPEN,
         METHOD_SSH_PROBE, METHOD_SSH_STATUS, RemoteEffect, RemoteWorkspaceState, SshCloseParams,
         SshCloseResult, SshInstallHelperParams, SshOpenParams, SshOpenResult, SshProbeParams,
         SshStatusParams, SshStatusResult, VALID_WORKSPACE_CAPABILITIES, WORKSPACE_PROTOCOL_MAJOR,
@@ -291,6 +292,19 @@ impl PluginRuntime {
                 self.forward_helper_rpc(method, params, HELPER_FS_TIMEOUT, true)
                     .await
             }
+            METHOD_PROC_EXEC => {
+                let rpc_timeout = proc_exec_rpc_timeout(&params);
+                self.forward_helper_rpc(method, params, rpc_timeout, true)
+                    .await
+            }
+            METHOD_PROC_CANCEL | METHOD_JOB_READ => {
+                self.forward_helper_rpc(method, params, HELPER_FS_TIMEOUT, false)
+                    .await
+            }
+            METHOD_JOB_START | METHOD_JOB_CANCEL => {
+                self.forward_helper_rpc(method, params, HELPER_FS_TIMEOUT, true)
+                    .await
+            }
             _ => Err(RpcError::new(-32601, format!("method not found: {method}"))),
         }
     }
@@ -387,6 +401,18 @@ impl PluginRuntime {
             }
         }
     }
+}
+
+fn proc_exec_rpc_timeout(raw_params: &Value) -> Duration {
+    let requested_ms = raw_params
+        .get("params")
+        .and_then(|p| p.get("timeout_ms"))
+        .and_then(Value::as_u64)
+        .unwrap_or(30_000)
+        .clamp(100, 300_000);
+    // Give the remote helper a 10s grace window beyond command timeout_ms so
+    // bwrap timeout returns cleanly instead of triggering a transport timeout.
+    Duration::from_millis(requested_ms.saturating_add(10_000))
 }
 
 fn declared_capabilities() -> Vec<String> {

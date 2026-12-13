@@ -32,7 +32,12 @@
     "fs.remove",
     "fs.rename",
     "fs.glob",
-    "fs.search"
+    "fs.search",
+    "proc.exec",
+    "proc.cancel",
+    "job.start",
+    "job.read",
+    "job.cancel"
   ],
   "provides": {
     "display_aware": false,

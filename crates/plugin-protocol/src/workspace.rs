@@ -6,7 +6,7 @@
 //! (`crates/pa-remote-helper` -> `pa-helper`) so handshake envelopes, state
 //! machines, and capability checks cannot drift.
 
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 
 use serde::{Deserialize, Serialize};
 
@@ -44,6 +44,12 @@ pub const METHOD_FS_REMOVE: &str = "fs.remove";
 pub const METHOD_FS_RENAME: &str = "fs.rename";
 pub const METHOD_FS_GLOB: &str = "fs.glob";
 pub const METHOD_FS_SEARCH: &str = "fs.search";
+
+pub const METHOD_PROC_EXEC: &str = "proc.exec";
+pub const METHOD_PROC_CANCEL: &str = "proc.cancel";
+pub const METHOD_JOB_START: &str = "job.start";
+pub const METHOD_JOB_READ: &str = "job.read";
+pub const METHOD_JOB_CANCEL: &str = "job.cancel";
 
 pub const fn protocol_version() -> ProtocolVersion {
     ProtocolVersion {
@@ -750,6 +756,125 @@ pub struct FsSearchResult {
     pub truncated: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ProcExecParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_id: Option<String>,
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_bytes: Option<usize>,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub allow_network: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ProcExecResult {
+    pub exec_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    pub stdout: String,
+    pub stderr: String,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+    pub duration_ms: u64,
+    pub sandbox: String,
+    pub effect: RemoteEffect,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ProcCancelParams {
+    pub exec_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ProcCancelResult {
+    pub exec_id: String,
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct JobStartParams {
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub allow_network: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct JobStartResult {
+    pub job_id: String,
+    pub state: String,
+    pub sandbox: String,
+    pub effect: RemoteEffect,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct JobReadParams {
+    pub job_id: String,
+    #[serde(default)]
+    pub offset: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct JobReadResult {
+    pub job_id: String,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
+    pub offset: u64,
+    pub next_offset: u64,
+    pub lossy: bool,
+    pub output: String,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct JobCancelParams {
+    pub job_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct JobCancelResult {
+    pub job_id: String,
+    pub cancelled: bool,
+    pub state: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -885,5 +1010,26 @@ mod tests {
 
         let bad = r#"{"connection_id":"a","remote_root":"/x","params":{"path":"a"},"extra":1}"#;
         assert!(serde_json::from_str::<WorkspaceCallEnvelope<FsStatParams>>(bad).is_err());
+    }
+
+    #[test]
+    fn proc_and_job_types_roundtrip_and_deny_unknown() {
+        let p = ProcExecParams {
+            exec_id: Some("e1".into()),
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "echo hi".into()],
+            cwd: Some("src".into()),
+            env: BTreeMap::from([("FOO".into(), "bar".into())]),
+            timeout_ms: Some(5_000),
+            max_output_bytes: Some(8192),
+            read_only: true,
+            allow_network: false,
+        };
+        let encoded = serde_json::to_string(&p).unwrap();
+        let decoded: ProcExecParams = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, p);
+
+        let bad = r#"{"job_id":"j1","extra":true}"#;
+        assert!(serde_json::from_str::<JobCancelParams>(bad).is_err());
     }
 }

@@ -6,33 +6,46 @@
 //! ports, never installs system services, and exits cleanly on stdin EOF.
 
 mod fs_ops;
+mod proc_ops;
 mod search;
 
 use std::{
     env, fs,
     io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
 };
 
 use pa_plugin_protocol::{
-    MAX_FRAME_BYTES, NOT_READY, RESPONSE_TOO_LARGE, RpcError, failure, success, validate_request,
+    CONFLICT, MAX_FRAME_BYTES, NOT_READY, RESPONSE_TOO_LARGE, RpcError, failure, success,
+    validate_request,
     workspace::{
         FsGlobParams, FsListParams, FsMkdirParams, FsReadParams, FsRemoveParams, FsRenameParams,
         FsSearchParams, FsStatParams, FsWriteParams, HELPER_METHOD_HANDSHAKE, HELPER_METHOD_PING,
-        HELPER_PROTOCOL_MAJOR, HelperHandshakeParams, HelperHandshakeResult, METHOD_FS_GLOB,
-        METHOD_FS_LIST, METHOD_FS_MKDIR, METHOD_FS_READ, METHOD_FS_REMOVE, METHOD_FS_RENAME,
-        METHOD_FS_SEARCH, METHOD_FS_STAT, METHOD_FS_WRITE, helper_protocol_version,
+        HELPER_PROTOCOL_MAJOR, HelperHandshakeParams, HelperHandshakeResult, JobCancelParams,
+        JobReadParams, JobStartParams, METHOD_FS_GLOB, METHOD_FS_LIST, METHOD_FS_MKDIR,
+        METHOD_FS_READ, METHOD_FS_REMOVE, METHOD_FS_RENAME, METHOD_FS_SEARCH, METHOD_FS_STAT,
+        METHOD_FS_WRITE, METHOD_JOB_CANCEL, METHOD_JOB_READ, METHOD_JOB_START, METHOD_PROC_CANCEL,
+        METHOD_PROC_EXEC, ProcCancelParams, ProcExecParams, helper_protocol_version,
         normalize_linux_arch,
     },
 };
 use serde_json::{Value, json};
 
+use crate::proc_ops::ProcManager;
+
 const HELPER_VERSION: &str = env!("CARGO_PKG_VERSION");
+const MAX_CONCURRENT_EXECS: usize = 16;
 
 struct HelperState {
     canonical_root: PathBuf,
     bwrap_available: bool,
+    procs: ProcManager,
+    inflight_execs: AtomicUsize,
 }
 
 impl HelperState {
@@ -44,10 +57,18 @@ impl HelperState {
         if !meta.is_dir() {
             return Err("workspace root is not a directory".to_string());
         }
+        let bwrap_bin = proc_ops::probe_bwrap();
+        let bwrap_available = bwrap_bin.is_some();
         Ok(Self {
             canonical_root: canonical,
-            bwrap_available: probe_bwrap(),
+            bwrap_available,
+            procs: ProcManager::new(bwrap_bin),
+            inflight_execs: AtomicUsize::new(0),
         })
+    }
+
+    fn shutdown(&self) {
+        self.procs.shutdown();
     }
 
     fn capabilities(&self) -> Vec<String> {
@@ -87,6 +108,10 @@ impl HelperState {
             .unwrap_or_default();
         let params = value.get("params").cloned().unwrap_or_else(|| json!({}));
 
+        self.dispatch(id, method, params)
+    }
+
+    fn dispatch(&self, id: Value, method: &str, params: Value) -> Option<Value> {
         match method {
             HELPER_METHOD_HANDSHAKE => {
                 let parsed: HelperHandshakeParams = match serde_json::from_value(params) {
@@ -182,6 +207,21 @@ impl HelperState {
             METHOD_FS_SEARCH => dispatch_typed(id, params, |p: FsSearchParams| {
                 search::search(&self.canonical_root, p)
             }),
+            METHOD_PROC_EXEC => dispatch_typed(id, params, |p: ProcExecParams| {
+                self.procs.exec(&self.canonical_root, p)
+            }),
+            METHOD_PROC_CANCEL => {
+                dispatch_typed(id, params, |p: ProcCancelParams| self.procs.cancel_exec(p))
+            }
+            METHOD_JOB_START => dispatch_typed(id, params, |p: JobStartParams| {
+                self.procs.start_job(&self.canonical_root, p)
+            }),
+            METHOD_JOB_READ => {
+                dispatch_typed(id, params, |p: JobReadParams| self.procs.read_job(p))
+            }
+            METHOD_JOB_CANCEL => {
+                dispatch_typed(id, params, |p: JobCancelParams| self.procs.cancel_job(p))
+            }
             _ => Some(failure(
                 id,
                 RpcError::new(-32601, format!("method not found: {method}")),
@@ -199,12 +239,7 @@ where
     let value = if params.is_null() { json!({}) } else { params };
     let parsed: P = match serde_json::from_value(value) {
         Ok(p) => p,
-        Err(_) => {
-            return Some(failure(
-                id,
-                RpcError::invalid_params("invalid fs RPC params"),
-            ));
-        }
+        Err(_) => return Some(failure(id, RpcError::invalid_params("invalid RPC params"))),
     };
     match handler(parsed) {
         Ok(res) => Some(success(id, json!(res))),
@@ -212,14 +247,41 @@ where
     }
 }
 
-fn probe_bwrap() -> bool {
-    Command::new("bwrap")
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+fn write_bounded_frame(writer: &Mutex<io::Stdout>, frame: &Value) -> bool {
+    let mut out = match serde_json::to_vec(frame) {
+        Ok(bytes) => bytes,
+        Err(_) => return true,
+    };
+    out.push(b'\n');
+    if out.len() > MAX_FRAME_BYTES {
+        let id = frame.get("id").cloned().unwrap_or(Value::Null);
+        let fallback = failure(
+            id,
+            RpcError::new(RESPONSE_TOO_LARGE, "helper response exceeds frame limit"),
+        );
+        out = match serde_json::to_vec(&fallback) {
+            Ok(mut bytes) => {
+                bytes.push(b'\n');
+                bytes
+            }
+            Err(_) => return true,
+        };
+    }
+    let Ok(mut guard) = writer.lock() else {
+        return false;
+    };
+    guard.write_all(&out).is_ok() && guard.flush().is_ok()
+}
+
+fn is_blocking_exec_request(line: &str) -> bool {
+    serde_json::from_str::<Value>(line.trim())
+        .ok()
+        .and_then(|v| {
+            v.get("method")
+                .and_then(Value::as_str)
+                .map(|m| m == METHOD_PROC_EXEC)
+        })
+        .unwrap_or(false)
 }
 
 fn read_bounded_line<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> io::Result<Option<bool>> {
@@ -293,7 +355,7 @@ fn main() {
         }
     };
     let state = match HelperState::open(&root) {
-        Ok(state) => state,
+        Ok(state) => Arc::new(state),
         Err(msg) => {
             eprintln!("pa-helper: {msg}");
             std::process::exit(3);
@@ -301,46 +363,69 @@ fn main() {
     };
 
     let stdin = io::stdin();
-    let stdout = io::stdout();
     let mut reader = BufReader::new(stdin.lock());
-    let mut writer = stdout.lock();
+    let writer = Arc::new(Mutex::new(io::stdout()));
     let mut raw = Vec::with_capacity(4096);
 
     while let Ok(Some(oversized)) = read_bounded_line(&mut reader, &mut raw) {
-        let response = if oversized {
-            Some(failure(
+        if oversized {
+            let frame = failure(
                 Value::Null,
                 RpcError::new(-32600, "request frame exceeds maximum size"),
-            ))
-        } else {
-            let line = String::from_utf8_lossy(&raw);
-            state.handle_frame(&line)
-        };
-        if let Some(frame) = response {
-            let mut out = match serde_json::to_vec(&frame) {
-                Ok(bytes) => bytes,
-                Err(_) => continue,
-            };
-            out.push(b'\n');
-            if out.len() > MAX_FRAME_BYTES {
-                let id = frame.get("id").cloned().unwrap_or(Value::Null);
-                let fallback = failure(
-                    id,
-                    RpcError::new(RESPONSE_TOO_LARGE, "helper response exceeds frame limit"),
-                );
-                out = match serde_json::to_vec(&fallback) {
-                    Ok(mut bytes) => {
-                        bytes.push(b'\n');
-                        bytes
-                    }
-                    Err(_) => continue,
-                };
-            }
-            if writer.write_all(&out).is_err() || writer.flush().is_err() {
+            );
+            if !write_bounded_frame(&writer, &frame) {
                 break;
             }
+            continue;
+        }
+        let line = String::from_utf8_lossy(&raw).into_owned();
+        if line.trim().is_empty() {
+            continue;
+        }
+        // Run blocking proc.exec on a bounded worker thread so proc.cancel,
+        // job.*, fs.*, and stdin EOF stay responsive in real time.
+        if is_blocking_exec_request(&line) {
+            let cur = state.inflight_execs.fetch_add(1, Ordering::AcqRel);
+            if cur >= MAX_CONCURRENT_EXECS {
+                state.inflight_execs.fetch_sub(1, Ordering::AcqRel);
+                let id = serde_json::from_str::<Value>(line.trim())
+                    .ok()
+                    .and_then(|v| v.get("id").cloned())
+                    .unwrap_or(Value::Null);
+                let frame = failure(
+                    id,
+                    RpcError::new(CONFLICT, "too many concurrent remote command executions")
+                        .with_data(json!({"code": "exec_limit_reached"})),
+                );
+                if !write_bounded_frame(&writer, &frame) {
+                    break;
+                }
+                continue;
+            }
+            let st = Arc::clone(&state);
+            let wr = Arc::clone(&writer);
+            thread::spawn(move || {
+                struct SlotGuard(Arc<HelperState>);
+                impl Drop for SlotGuard {
+                    fn drop(&mut self) {
+                        self.0.inflight_execs.fetch_sub(1, Ordering::AcqRel);
+                    }
+                }
+                let _guard = SlotGuard(Arc::clone(&st));
+                if let Some(frame) = st.handle_frame(&line) {
+                    let _ = write_bounded_frame(&wr, &frame);
+                }
+            });
+            continue;
+        }
+        if let Some(frame) = state.handle_frame(&line)
+            && !write_bounded_frame(&writer, &frame)
+        {
+            break;
         }
     }
+
+    state.shutdown();
 }
 
 #[cfg(test)]
@@ -354,6 +439,8 @@ mod tests {
         let state_with_bwrap = HelperState {
             canonical_root: tmp_canonical.clone(),
             bwrap_available: true,
+            procs: ProcManager::new(Some(PathBuf::from("/usr/bin/bwrap"))),
+            inflight_execs: AtomicUsize::new(0),
         };
         let req = pa_plugin_protocol::request(
             1,
@@ -374,6 +461,8 @@ mod tests {
         let state_no_bwrap = HelperState {
             canonical_root: tmp_canonical.clone(),
             bwrap_available: false,
+            procs: ProcManager::new(None),
+            inflight_execs: AtomicUsize::new(0),
         };
         let reply2 = state_no_bwrap.handle_frame(&req.to_string()).unwrap();
         let hs2: HelperHandshakeResult = serde_json::from_value(reply2["result"].clone()).unwrap();

@@ -162,7 +162,11 @@ impl Binding {
             }
         };
         ensure!(
-            !overlaps(&workspace.path, &data.path) && !workspace.same_object(&data),
+            if remote_ssh {
+                !overlaps(&workspace.path, &data.path)
+            } else {
+                permissible(&data.path)
+            } && !workspace.same_object(&data),
             "worker data directory overlaps the workspace"
         );
         if let Some(config) = config {

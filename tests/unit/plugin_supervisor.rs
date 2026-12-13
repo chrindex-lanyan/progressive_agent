@@ -528,15 +528,19 @@ for raw in sys.stdin:
     assert_eq!(remote_backend.location().wire_location(), "remote");
     assert!(remote_backend.capabilities().sandbox);
     assert!(remote_backend.local_tool_host().is_none());
-    // Phase 2 fails closed on remote file ops.
+    // Unimplemented remote fs.list fails closed via the blocking workspace_file_op boundary.
+    let remote_for_blocking = Arc::clone(&remote_backend);
     assert!(
-        remote_backend
-            .workspace_file_op(
+        tokio::task::spawn_blocking(move || {
+            remote_for_blocking.workspace_file_op(
                 crate::workspace_backend::WorkspaceFileOp::List,
                 false,
-                json!({})
+                json!({}),
             )
-            .is_err()
+        })
+        .await
+        .unwrap()
+        .is_err()
     );
 
     // Multiple long-lived RPC calls reuse the same daemon process (same PID).

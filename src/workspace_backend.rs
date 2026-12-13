@@ -579,7 +579,13 @@ impl PluginWorkspaceBackend {
                     "no async runtime available for remote workspace call",
                 )
             })?;
-        Ok(handle.block_on(fut))
+        if tokio::runtime::Handle::try_current()
+            .is_ok_and(|cur| cur.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        {
+            Ok(tokio::task::block_in_place(|| handle.block_on(fut)))
+        } else {
+            Ok(handle.block_on(fut))
+        }
     }
 
     pub async fn workspace_file_op_async(

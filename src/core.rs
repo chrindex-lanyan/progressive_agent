@@ -2578,6 +2578,40 @@ impl Core {
                     .map_err(|_| internal())?
                 }
             }
+            "workspace.terminal.open"
+            | "workspace.terminal.input"
+            | "workspace.terminal.output"
+            | "workspace.terminal.resize"
+            | "workspace.terminal.close" => {
+                if !operator {
+                    return Err(RpcError::new(
+                        wire::NOT_FOUND,
+                        "emergency terminal requires an operator ingress",
+                    ));
+                }
+                let op = crate::workspace_backend::WorkspaceTerminalOp::from_rpc_method(method)
+                    .ok_or_else(internal)?;
+                let runtime = self.runtime()?;
+                let gate = Arc::clone(runtime.workspace_gate());
+                let lease = if op.requires_write_lease() {
+                    gate.execute()?
+                } else {
+                    gate.observe()?
+                };
+                let backend = Arc::clone(runtime.workspace_backend());
+                if op == crate::workspace_backend::WorkspaceTerminalOp::Open {
+                    log::info!(
+                        "operator requested remote emergency account-shell open on {} (account permission boundary, not workspace sandbox)",
+                        backend.location().display_path()
+                    );
+                }
+                tokio::task::spawn_blocking(move || {
+                    let _lease = lease;
+                    backend.workspace_terminal_op(op, params)
+                })
+                .await
+                .map_err(|_| internal())?
+            }
             "workspace.settings.save" => {
                 let args: SaveWorkspaceSettings = object(params)?;
                 self.workspace_settings_save(args.workspace_dir, args.expected_revision)

@@ -618,7 +618,10 @@ async fn missing_bwrap_keeps_fs_working_and_fails_closed_for_proc_and_jobs() {
         RemoteWorkspaceState::Ready.as_str()
     );
     assert_eq!(opened["result"]["bwrap_available"], false);
-    assert_eq!(opened["result"]["capabilities"], json!(["fs", "search"]));
+    assert_eq!(
+        opened["result"]["capabilities"],
+        json!(["fs", "search", "shell"])
+    );
 
     // Files remain operational without bwrap.
     let listed = rpc(

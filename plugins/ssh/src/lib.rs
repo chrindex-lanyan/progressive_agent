@@ -14,11 +14,12 @@ use pa_plugin_protocol::{
         METHOD_CAPABILITIES, METHOD_FS_GLOB, METHOD_FS_LIST, METHOD_FS_MKDIR, METHOD_FS_READ,
         METHOD_FS_REMOVE, METHOD_FS_RENAME, METHOD_FS_SEARCH, METHOD_FS_STAT, METHOD_FS_WRITE,
         METHOD_HANDSHAKE, METHOD_JOB_CANCEL, METHOD_JOB_READ, METHOD_JOB_START, METHOD_PROC_CANCEL,
-        METHOD_PROC_EXEC, METHOD_SSH_CLOSE, METHOD_SSH_INSTALL_HELPER, METHOD_SSH_OPEN,
-        METHOD_SSH_PROBE, METHOD_SSH_STATUS, RemoteEffect, RemoteWorkspaceState, SshCloseParams,
-        SshCloseResult, SshInstallHelperParams, SshOpenParams, SshOpenResult, SshProbeParams,
-        SshStatusParams, SshStatusResult, VALID_WORKSPACE_CAPABILITIES, WORKSPACE_PROTOCOL_MAJOR,
-        WorkspaceCallEnvelope, protocol_version,
+        METHOD_PROC_EXEC, METHOD_SHELL_CLOSE, METHOD_SHELL_INPUT, METHOD_SHELL_OPEN,
+        METHOD_SHELL_OUTPUT, METHOD_SHELL_RESIZE, METHOD_SSH_CLOSE, METHOD_SSH_INSTALL_HELPER,
+        METHOD_SSH_OPEN, METHOD_SSH_PROBE, METHOD_SSH_STATUS, RemoteEffect, RemoteWorkspaceState,
+        SshCloseParams, SshCloseResult, SshInstallHelperParams, SshOpenParams, SshOpenResult,
+        SshProbeParams, SshStatusParams, SshStatusResult, VALID_WORKSPACE_CAPABILITIES,
+        WORKSPACE_PROTOCOL_MAJOR, WorkspaceCallEnvelope, protocol_version,
     },
 };
 use serde_json::{Value, json};
@@ -303,6 +304,14 @@ impl PluginRuntime {
             }
             METHOD_JOB_START | METHOD_JOB_CANCEL => {
                 self.forward_helper_rpc(method, params, HELPER_FS_TIMEOUT, true)
+                    .await
+            }
+            METHOD_SHELL_OPEN | METHOD_SHELL_INPUT => {
+                self.forward_helper_rpc(method, params, HELPER_FS_TIMEOUT, true)
+                    .await
+            }
+            METHOD_SHELL_OUTPUT | METHOD_SHELL_RESIZE | METHOD_SHELL_CLOSE => {
+                self.forward_helper_rpc(method, params, HELPER_FS_TIMEOUT, false)
                     .await
             }
             _ => Err(RpcError::new(-32601, format!("method not found: {method}"))),

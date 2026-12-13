@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 //! Remote Linux workspace helper binary (`pa-helper`).
 //!
 //! Launched over an SSH exec channel by `pa-workspace-ssh`; communicates solely
@@ -8,6 +8,7 @@
 mod fs_ops;
 mod proc_ops;
 mod search;
+mod shell;
 
 use std::{
     env, fs,
@@ -30,13 +31,18 @@ use pa_plugin_protocol::{
         JobReadParams, JobStartParams, METHOD_FS_GLOB, METHOD_FS_LIST, METHOD_FS_MKDIR,
         METHOD_FS_READ, METHOD_FS_REMOVE, METHOD_FS_RENAME, METHOD_FS_SEARCH, METHOD_FS_STAT,
         METHOD_FS_WRITE, METHOD_JOB_CANCEL, METHOD_JOB_READ, METHOD_JOB_START, METHOD_PROC_CANCEL,
-        METHOD_PROC_EXEC, ProcCancelParams, ProcExecParams, helper_protocol_version,
-        normalize_linux_arch,
+        METHOD_PROC_EXEC, METHOD_SHELL_CLOSE, METHOD_SHELL_INPUT, METHOD_SHELL_OPEN,
+        METHOD_SHELL_OUTPUT, METHOD_SHELL_RESIZE, ProcCancelParams, ProcExecParams,
+        ShellCloseParams, ShellInputParams, ShellOpenParams, ShellOutputParams, ShellResizeParams,
+        helper_protocol_version, normalize_linux_arch,
     },
 };
 use serde_json::{Value, json};
 
-use crate::proc_ops::ProcManager;
+use crate::{
+    proc_ops::ProcManager,
+    shell::{SHELL_IDLE_TIMEOUT, ShellManager},
+};
 
 const HELPER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_CONCURRENT_EXECS: usize = 16;
@@ -45,6 +51,7 @@ struct HelperState {
     canonical_root: PathBuf,
     bwrap_available: bool,
     procs: ProcManager,
+    shells: ShellManager,
     inflight_execs: AtomicUsize,
 }
 
@@ -63,16 +70,18 @@ impl HelperState {
             canonical_root: canonical,
             bwrap_available,
             procs: ProcManager::new(bwrap_bin),
+            shells: ShellManager::new(SHELL_IDLE_TIMEOUT),
             inflight_execs: AtomicUsize::new(0),
         })
     }
 
     fn shutdown(&self) {
         self.procs.shutdown();
+        self.shells.shutdown();
     }
 
     fn capabilities(&self) -> Vec<String> {
-        let mut caps = vec!["fs".to_string(), "search".to_string()];
+        let mut caps = vec!["fs".to_string(), "search".to_string(), "shell".to_string()];
         // ADR-094 hard gate: remote command/job/sandbox capabilities require bwrap.
         if self.bwrap_available {
             caps.push("exec".to_string());
@@ -221,6 +230,21 @@ impl HelperState {
             }
             METHOD_JOB_CANCEL => {
                 dispatch_typed(id, params, |p: JobCancelParams| self.procs.cancel_job(p))
+            }
+            METHOD_SHELL_OPEN => dispatch_typed(id, params, |p: ShellOpenParams| {
+                self.shells.open(&self.canonical_root, p)
+            }),
+            METHOD_SHELL_INPUT => {
+                dispatch_typed(id, params, |p: ShellInputParams| self.shells.input(p))
+            }
+            METHOD_SHELL_OUTPUT => {
+                dispatch_typed(id, params, |p: ShellOutputParams| self.shells.output(p))
+            }
+            METHOD_SHELL_RESIZE => {
+                dispatch_typed(id, params, |p: ShellResizeParams| self.shells.resize(p))
+            }
+            METHOD_SHELL_CLOSE => {
+                dispatch_typed(id, params, |p: ShellCloseParams| self.shells.close(p))
             }
             _ => Some(failure(
                 id,
@@ -440,6 +464,7 @@ mod tests {
             canonical_root: tmp_canonical.clone(),
             bwrap_available: true,
             procs: ProcManager::new(Some(PathBuf::from("/usr/bin/bwrap"))),
+            shells: ShellManager::new(SHELL_IDLE_TIMEOUT),
             inflight_execs: AtomicUsize::new(0),
         };
         let req = pa_plugin_protocol::request(
@@ -462,13 +487,14 @@ mod tests {
             canonical_root: tmp_canonical.clone(),
             bwrap_available: false,
             procs: ProcManager::new(None),
+            shells: ShellManager::new(SHELL_IDLE_TIMEOUT),
             inflight_execs: AtomicUsize::new(0),
         };
         let reply2 = state_no_bwrap.handle_frame(&req.to_string()).unwrap();
         let hs2: HelperHandshakeResult = serde_json::from_value(reply2["result"].clone()).unwrap();
         assert!(hs2.validate(HELPER_VERSION).is_ok());
         assert!(!hs2.bwrap_available);
-        assert_eq!(hs2.capabilities, vec!["fs", "search"]);
+        assert_eq!(hs2.capabilities, vec!["fs", "search", "shell"]);
 
         // Version mismatch fails closed.
         let bad_ver = pa_plugin_protocol::request(

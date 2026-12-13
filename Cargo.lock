@@ -1818,6 +1818,8 @@ name = "pa-remote-helper"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "libc",
+ "nix 0.30.1",
  "pa-plugin-protocol",
  "regex",
  "serde",

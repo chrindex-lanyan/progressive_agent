@@ -51,6 +51,15 @@ pub const METHOD_JOB_START: &str = "job.start";
 pub const METHOD_JOB_READ: &str = "job.read";
 pub const METHOD_JOB_CANCEL: &str = "job.cancel";
 
+pub const METHOD_SHELL_OPEN: &str = "shell.open";
+pub const METHOD_SHELL_INPUT: &str = "shell.input";
+pub const METHOD_SHELL_OUTPUT: &str = "shell.output";
+pub const METHOD_SHELL_RESIZE: &str = "shell.resize";
+pub const METHOD_SHELL_CLOSE: &str = "shell.close";
+
+pub const ACCOUNT_SHELL_BOUNDARY: &str = "account_shell";
+pub const ACCOUNT_SHELL_WARNING: &str = "账号权限边界，不是工作区沙箱";
+
 pub const fn protocol_version() -> ProtocolVersion {
     ProtocolVersion {
         major: WORKSPACE_PROTOCOL_MAJOR,
@@ -875,6 +884,111 @@ pub struct JobCancelResult {
     pub state: String,
 }
 
+const fn default_shell_cols() -> u16 {
+    80
+}
+
+const fn default_shell_rows() -> u16 {
+    24
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ShellOpenParams {
+    #[serde(default = "default_shell_cols")]
+    pub cols: u16,
+    #[serde(default = "default_shell_rows")]
+    pub rows: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Must be explicitly `true` to acknowledge account-level shell permissions
+    /// (ADR-094 #5: account permission boundary, not a workspace sandbox).
+    #[serde(default)]
+    pub confirm_account_shell: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ShellOpenResult {
+    pub shell_id: String,
+    pub cols: u16,
+    pub rows: u16,
+    pub boundary: String,
+    pub warning: String,
+    pub effect: RemoteEffect,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ShellInputParams {
+    pub shell_id: String,
+    pub data: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ShellInputResult {
+    pub shell_id: String,
+    pub bytes_written: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ShellOutputParams {
+    pub shell_id: String,
+    #[serde(default)]
+    pub offset: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ShellOutputResult {
+    pub shell_id: String,
+    pub offset: u64,
+    pub next_offset: u64,
+    pub lossy: bool,
+    pub output: String,
+    pub has_more: bool,
+    pub closed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ShellResizeParams {
+    pub shell_id: String,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ShellResizeResult {
+    pub shell_id: String,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ShellCloseParams {
+    pub shell_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ShellCloseResult {
+    pub shell_id: String,
+    pub closed: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1031,5 +1145,22 @@ mod tests {
 
         let bad = r#"{"job_id":"j1","extra":true}"#;
         assert!(serde_json::from_str::<JobCancelParams>(bad).is_err());
+    }
+
+    #[test]
+    fn shell_types_roundtrip_and_require_known_fields() {
+        let open = ShellOpenParams {
+            cols: 120,
+            rows: 40,
+            cwd: Some("src".into()),
+            confirm_account_shell: true,
+        };
+        let encoded = serde_json::to_string(&open).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ShellOpenParams>(&encoded).unwrap(),
+            open
+        );
+        let bad = r#"{"shell_id":"s1","extra":1}"#;
+        assert!(serde_json::from_str::<ShellCloseParams>(bad).is_err());
     }
 }

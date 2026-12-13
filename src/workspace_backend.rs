@@ -21,7 +21,8 @@ use serde_json::{Value, json};
 use pa_plugin_protocol::workspace::{
     FsListResult, FsMkdirResult, FsReadEncoding, FsReadParams, FsReadResult, FsWriteResult,
     HandshakeResult, METHOD_FS_LIST, METHOD_FS_MKDIR, METHOD_FS_READ, METHOD_FS_WRITE,
-    WorkspaceCallEnvelope,
+    METHOD_SHELL_CLOSE, METHOD_SHELL_INPUT, METHOD_SHELL_OPEN, METHOD_SHELL_OUTPUT,
+    METHOD_SHELL_RESIZE, WorkspaceCallEnvelope,
 };
 
 use crate::{
@@ -291,6 +292,44 @@ impl WorkspaceFileOp {
     }
 }
 
+/// Operator-side lightweight emergency terminal operations exposed over Core RPC
+/// (ADR-094 #5: account-level boundary, explicit confirmation, no auto-reconnect).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceTerminalOp {
+    Open,
+    Input,
+    Output,
+    Resize,
+    Close,
+}
+
+impl WorkspaceTerminalOp {
+    pub fn from_rpc_method(method: &str) -> Option<Self> {
+        match method {
+            "workspace.terminal.open" => Some(Self::Open),
+            "workspace.terminal.input" => Some(Self::Input),
+            "workspace.terminal.output" => Some(Self::Output),
+            "workspace.terminal.resize" => Some(Self::Resize),
+            "workspace.terminal.close" => Some(Self::Close),
+            _ => None,
+        }
+    }
+
+    pub fn requires_write_lease(self) -> bool {
+        !matches!(self, Self::Output)
+    }
+
+    pub fn plugin_method(self) -> &'static str {
+        match self {
+            Self::Open => METHOD_SHELL_OPEN,
+            Self::Input => METHOD_SHELL_INPUT,
+            Self::Output => METHOD_SHELL_OUTPUT,
+            Self::Resize => METHOD_SHELL_RESIZE,
+            Self::Close => METHOD_SHELL_CLOSE,
+        }
+    }
+}
+
 /// Execution backend boundary for a workspace.
 ///
 /// Local workspaces implement this via [`LocalBackend`] wrapping `ToolHost`;
@@ -308,6 +347,18 @@ pub trait WorkspaceBackend: Send + Sync {
         writable: bool,
         params: Value,
     ) -> Result<Value, RpcError>;
+
+    fn workspace_terminal_op(
+        &self,
+        _op: WorkspaceTerminalOp,
+        _params: Value,
+    ) -> Result<Value, RpcError> {
+        Err(RpcError::new(
+            crate::wire::NOT_READY,
+            "emergency terminal is only available for remote workspaces with shell capability",
+        )
+        .with_data(json!({ "code": "terminal_unavailable" })))
+    }
 
     /// Explicit opt-in bridge for local-only subsystems (local `ToolHost`
     /// command execution, host credential protection, local `AGENTS.md`/skills).
@@ -758,6 +809,25 @@ impl WorkspaceBackend for PluginWorkspaceBackend {
     ) -> Result<Value, RpcError> {
         self.block_on_rpc(self.workspace_file_op_async(op, writable, params))?
     }
+
+    fn workspace_terminal_op(
+        &self,
+        op: WorkspaceTerminalOp,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        if !self.handshake.has_capability("shell") {
+            return Err(RpcError::new(
+                crate::wire::NOT_READY,
+                "remote workspace plugin does not advertise 'shell' capability",
+            )
+            .with_data(json!({ "code": "terminal_unavailable" })));
+        }
+        self.block_on_rpc(self.call_remote_method(
+            op.plugin_method(),
+            params,
+            REMOTE_FS_RPC_TIMEOUT,
+        ))?
+    }
 }
 
 #[derive(Debug)]
@@ -1061,6 +1131,14 @@ mod tests {
                 .workspace_file_op(WorkspaceFileOp::Read, true, json!({"path": "secret.txt"}))
                 .is_err()
         );
+        // Emergency terminal fails closed on local workspaces.
+        let term_err = backend
+            .workspace_terminal_op(
+                WorkspaceTerminalOp::Open,
+                json!({"confirm_account_shell": true}),
+            )
+            .unwrap_err();
+        assert_eq!(term_err.data.unwrap()["code"], "terminal_unavailable");
     }
 
     #[tokio::test]

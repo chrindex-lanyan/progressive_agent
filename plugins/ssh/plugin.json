@@ -37,7 +37,12 @@
     "proc.cancel",
     "job.start",
     "job.read",
-    "job.cancel"
+    "job.cancel",
+    "shell.open",
+    "shell.input",
+    "shell.output",
+    "shell.resize",
+    "shell.close"
   ],
   "provides": {
     "display_aware": false,

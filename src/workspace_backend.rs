@@ -1332,4 +1332,91 @@ for raw in sys.stdin:
 
         supervisor.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn phase7_zero_legacy_ssh_tools_and_preset_ssh_failure_isolation() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        let plugins_dir = temp.path().join("plugins");
+        let broken_ssh = plugins_dir.join("ssh");
+        let local_ws = temp.path().join("local-ws");
+        std::fs::create_dir_all(&broken_ssh).unwrap();
+        std::fs::create_dir_all(&local_ws).unwrap();
+        std::fs::write(local_ws.join("hello.txt"), "local-ok").unwrap();
+
+        // Preset SSH plugin has a missing binary: seeding must stay non-fatal,
+        // local workspaces must work unaffected, and SSH must fail closed.
+        std::fs::write(
+            broken_ssh.join("plugin.json"),
+            json!({
+                "id": "ssh",
+                "name": "ssh",
+                "title": "Broken SSH",
+                "version": "0.1.0",
+                "kind": "workspace",
+                "lifecycle": "daemon",
+                "autostart": false,
+                "restart_policy": "never",
+                "description": "broken preset",
+                "platform": ["linux"],
+                "command": "missing-pa-workspace-ssh",
+                "args": [],
+                "env_allowlist": ["PATH"],
+                "capabilities": ["workspace.handshake"],
+                "provides": {
+                    "display_aware": false,
+                    "media_types": [],
+                    "tools": [],
+                    "providers": [],
+                    "workspace": {
+                        "id": "ssh",
+                        "protocol_version": 1,
+                        "capabilities": ["fs"]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let registry = Arc::new(crate::plugin_registry::PluginRegistry::new(data_dir));
+        let _ = registry.ensure_preset_plugins(Some(&plugins_dir));
+        let supervisor = PluginSupervisor::new(registry);
+
+        // Local workspace resolves with zero dependency on broken SSH plugin.
+        let local_loc = WorkspaceLocation::local(&local_ws);
+        let local_backend =
+            BackendResolver::resolve_with_plugins(&local_loc, ToolSettings::default(), &supervisor)
+                .await
+                .unwrap();
+        let read = local_backend
+            .workspace_file_op(WorkspaceFileOp::Read, true, json!({"path": "hello.txt"}))
+            .unwrap();
+        assert_eq!(read["content"], "local-ok");
+
+        // ADR-094 #2: zero legacy ssh_* or root_* model tools remain.
+        for def in local_backend.definitions() {
+            let name = def["name"].as_str().unwrap_or_default();
+            assert!(
+                !name.starts_with("ssh_") && !name.starts_with("root_"),
+                "legacy tool must not exist: {name}"
+            );
+        }
+
+        // Broken SSH plugin fails closed for SSH locations without affecting local.
+        let ssh_loc = WorkspaceLocation::ssh("dev-box", "/srv/app").unwrap();
+        let err = match BackendResolver::resolve_with_plugins(
+            &ssh_loc,
+            ToolSettings::default(),
+            &supervisor,
+        )
+        .await
+        {
+            Ok(_) => panic!("broken ssh plugin must fail closed"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code(), "workspace_plugin_unavailable");
+
+        supervisor.shutdown().await;
+    }
 }

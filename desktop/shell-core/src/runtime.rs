@@ -17,6 +17,7 @@ use crate::{Error, Result};
 pub const MANIFEST_FILE: &str = "runtime-manifest.json";
 pub const CORE_REL: &str = "progressive-agent";
 pub const WEBUI_REL: &str = "plugins/webui/webui";
+pub const SSH_PLUGIN_REL: &str = "plugins/ssh/pa-workspace-ssh";
 const MANIFEST_SCHEMA: u32 = 1;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 
@@ -218,10 +219,16 @@ fn manifests_match(left: &RuntimeManifest, right: &RuntimeManifest) -> bool {
 }
 
 fn required_binaries_executable(root: &Path, manifest: &RuntimeManifest) -> bool {
+    let ssh_ok = !manifest
+        .files
+        .iter()
+        .any(|file| file.path == SSH_PLUGIN_REL)
+        || is_executable(&root.join(SSH_PLUGIN_REL));
     manifest.files.iter().any(|file| file.path == CORE_REL)
         && manifest.files.iter().any(|file| file.path == WEBUI_REL)
         && is_executable(&root.join(CORE_REL))
         && is_executable(&root.join(WEBUI_REL))
+        && ssh_ok
 }
 
 /// Resolve where Core should run from.
@@ -283,7 +290,7 @@ pub fn prepare_runtime(source: &Path, data_home: &Path) -> Result<PreparedRuntim
             crate::ensure_private_dir(parent)?;
         }
         fs::copy(source.join(&file.path), &destination)?;
-        let mode = if matches!(file.path.as_str(), CORE_REL | WEBUI_REL) {
+        let mode = if matches!(file.path.as_str(), CORE_REL | WEBUI_REL | SSH_PLUGIN_REL) {
             0o755
         } else {
             0o644
@@ -537,6 +544,67 @@ mod tests {
         let prepared = prepare_runtime(dir.path(), data_home.path()).unwrap();
         assert_eq!(
             fs::metadata(prepared.root.join("NOTICE.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+    }
+
+    #[test]
+    fn optional_ssh_plugin_binary_is_executable_and_helper_assets_are_non_executable() {
+        let source = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let mut manifest = write_runtime(source.path());
+
+        let ssh_bin = source.path().join(SSH_PLUGIN_REL);
+        let ssh_manifest = source.path().join("plugins/ssh/plugin.json");
+        let helper_x64 = source.path().join("plugins/ssh/helpers/x86_64/pa-helper");
+        fs::create_dir_all(helper_x64.parent().unwrap()).unwrap();
+        fs::write(&ssh_bin, b"ssh-plugin-bin").unwrap();
+        chmod(&ssh_bin, 0o644);
+        fs::write(&ssh_manifest, br#"{"id":"ssh"}"#).unwrap();
+        fs::write(&helper_x64, b"helper-elf").unwrap();
+
+        manifest.files.push(RuntimeFile {
+            path: SSH_PLUGIN_REL.into(),
+            sha256: sha256_file(&ssh_bin).unwrap(),
+        });
+        manifest.files.push(RuntimeFile {
+            path: "plugins/ssh/plugin.json".into(),
+            sha256: sha256_file(&ssh_manifest).unwrap(),
+        });
+        manifest.files.push(RuntimeFile {
+            path: "plugins/ssh/helpers/x86_64/pa-helper".into(),
+            sha256: sha256_file(&helper_x64).unwrap(),
+        });
+        fs::write(
+            source.path().join(MANIFEST_FILE),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let prepared = prepare_runtime(source.path(), data.path()).unwrap();
+        assert!(prepared.copied);
+        assert_eq!(
+            fs::metadata(prepared.root.join(SSH_PLUGIN_REL))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(prepared.root.join("plugins/ssh/plugin.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        assert_eq!(
+            fs::metadata(prepared.root.join("plugins/ssh/helpers/x86_64/pa-helper"))
                 .unwrap()
                 .permissions()
                 .mode()

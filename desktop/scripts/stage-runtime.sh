@@ -1,11 +1,17 @@
 #!/usr/bin/env bash
-# Stage the musl Core and WebUI plus a digest manifest for the Tauri bundle.
+# Stage Core, WebUI, optional preset SSH workspace plugin + Linux pa-helper assets,
+# and a SHA-256 digest manifest for the Tauri bundle.
 #
 # Usage:
 #   desktop/scripts/stage-runtime.sh [CORE] [WEBUI] [VERSION]
 #
-# Defaults point at the repository's musl release output. Run this before
-# `cargo tauri build`; runtime binaries are never committed.
+# Optional environment variables:
+#   PA_STAGE_DEST     Override staging destination (default: desktop/runtime)
+#   PA_SSH_PLUGIN     Path to pa-workspace-ssh binary (default: sibling of CORE)
+#   PA_HELPER_X86_64  Path to linux/x86_64 pa-helper binary
+#   PA_HELPER_AARCH64 Path to linux/aarch64 pa-helper binary
+#
+# Runtime binaries are never committed.
 set -euo pipefail
 
 script_dir=$(CDPATH= cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)
@@ -31,15 +37,65 @@ if [[ ! "$version" =~ ^[0-9A-Za-z._+-]+$ ]]; then
     exit 1
 fi
 
-dest="$desktop_dir/runtime"
+core_dir=$(CDPATH= cd -P -- "$(dirname -- "$core")" >/dev/null 2>&1 && pwd)
+dest=${PA_STAGE_DEST:-"$desktop_dir/runtime"}
+if [[ -z "$dest" || "$dest" == "/" ]]; then
+    printf 'error: unsafe staging destination: %s\n' "$dest" >&2
+    exit 1
+fi
+
 install -d -m 0700 "$dest/plugins/webui"
 install -m 0755 "$core" "$dest/progressive-agent"
 install -m 0755 "$webui" "$dest/plugins/webui/webui"
 install -m 0644 "$repo_dir/LICENSE" "$dest/LICENSE"
 install -m 0644 "$repo_dir/THIRD_PARTY_NOTICES.md" "$dest/THIRD_PARTY_NOTICES.md"
 
-core_digest=$(sha256sum "$dest/progressive-agent" | awk '{ print $1 }')
-webui_digest=$(sha256sum "$dest/plugins/webui/webui" | awk '{ print $1 }')
+staged_paths=("progressive-agent" "plugins/webui/webui")
+
+# Clear any stale SSH plugin/helper assets before optional re-staging.
+rm -rf -- "$dest/plugins/ssh"
+
+# Optional preset SSH workspace plugin + multi-arch pa-helper assets (ADR-094).
+if [[ -n "${PA_SSH_PLUGIN:-}" && ! -x "$PA_SSH_PLUGIN" ]]; then
+    printf 'error: PA_SSH_PLUGIN is missing or not executable: %s\n' "$PA_SSH_PLUGIN" >&2
+    exit 1
+fi
+if [[ -n "${PA_HELPER_X86_64:-}" && ! -f "$PA_HELPER_X86_64" ]]; then
+    printf 'error: PA_HELPER_X86_64 is missing: %s\n' "$PA_HELPER_X86_64" >&2
+    exit 1
+fi
+if [[ -n "${PA_HELPER_AARCH64:-}" && ! -f "$PA_HELPER_AARCH64" ]]; then
+    printf 'error: PA_HELPER_AARCH64 is missing: %s\n' "$PA_HELPER_AARCH64" >&2
+    exit 1
+fi
+
+ssh_plugin=${PA_SSH_PLUGIN:-"$core_dir/pa-workspace-ssh"}
+if [[ -x "$ssh_plugin" && -f "$repo_dir/plugins/ssh/plugin.json" ]]; then
+    install -d -m 0700 "$dest/plugins/ssh"
+    install -m 0755 "$ssh_plugin" "$dest/plugins/ssh/pa-workspace-ssh"
+    install -m 0644 "$repo_dir/plugins/ssh/plugin.json" "$dest/plugins/ssh/plugin.json"
+    staged_paths+=("plugins/ssh/pa-workspace-ssh" "plugins/ssh/plugin.json")
+
+    helper_x64=${PA_HELPER_X86_64:-"$repo_dir/target/x86_64-unknown-linux-musl/release/pa-helper"}
+    if [[ ! -f "$helper_x64" && -f "$core_dir/pa-helper" && "$(uname -m)" == "x86_64" ]]; then
+        helper_x64="$core_dir/pa-helper"
+    fi
+    if [[ -f "$helper_x64" ]]; then
+        install -d -m 0700 "$dest/plugins/ssh/helpers/x86_64"
+        install -m 0644 "$helper_x64" "$dest/plugins/ssh/helpers/x86_64/pa-helper"
+        staged_paths+=("plugins/ssh/helpers/x86_64/pa-helper")
+    fi
+
+    helper_arm64=${PA_HELPER_AARCH64:-"$repo_dir/target/aarch64-unknown-linux-musl/release/pa-helper"}
+    if [[ ! -f "$helper_arm64" && -f "$core_dir/pa-helper" && "$(uname -m)" == "aarch64" ]]; then
+        helper_arm64="$core_dir/pa-helper"
+    fi
+    if [[ -f "$helper_arm64" ]]; then
+        install -d -m 0700 "$dest/plugins/ssh/helpers/aarch64"
+        install -m 0644 "$helper_arm64" "$dest/plugins/ssh/helpers/aarch64/pa-helper"
+        staged_paths+=("plugins/ssh/helpers/aarch64/pa-helper")
+    fi
+fi
 
 tmp_manifest=$(mktemp "$dest/.runtime-manifest.json.XXXXXX")
 cleanup() {
@@ -47,26 +103,34 @@ cleanup() {
 }
 trap cleanup EXIT
 
-cat >"$tmp_manifest" <<EOF
 {
-  "schema": 1,
-  "version": "$version",
-  "files": [
-    {
-      "path": "progressive-agent",
-      "sha256": "$core_digest"
-    },
-    {
-      "path": "plugins/webui/webui",
-      "sha256": "$webui_digest"
-    }
-  ]
-}
-EOF
+    printf '{\n'
+    printf '  "schema": 1,\n'
+    printf '  "version": "%s",\n' "$version"
+    printf '  "files": [\n'
+    total=${#staged_paths[@]}
+    for i in "${!staged_paths[@]}"; do
+        rel=${staged_paths[$i]}
+        digest=$(sha256sum "$dest/$rel" | awk '{ print $1 }')
+        comma=","
+        if [[ $((i + 1)) -eq "$total" ]]; then
+            comma=""
+        fi
+        printf '    {\n'
+        printf '      "path": "%s",\n' "$rel"
+        printf '      "sha256": "%s"\n' "$digest"
+        printf '    }%s\n' "$comma"
+    done
+    printf '  ]\n'
+    printf '}\n'
+} >"$tmp_manifest"
+
 chmod 0644 "$tmp_manifest"
 mv -f "$tmp_manifest" "$dest/runtime-manifest.json"
 trap - EXIT
 
-printf 'staged runtime %s at %s\n' "$version" "$dest"
-printf '  core  %s\n' "$core_digest"
-printf '  webui %s\n' "$webui_digest"
+printf 'staged runtime %s at %s (%d files)\n' "$version" "$dest" "${#staged_paths[@]}"
+for rel in "${staged_paths[@]}"; do
+    digest=$(sha256sum "$dest/$rel" | awk '{ print $1 }')
+    printf '  %-42s %s\n' "$rel" "$digest"
+done

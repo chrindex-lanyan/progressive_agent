@@ -4,6 +4,7 @@
 //! automatic login and the main WebView. The UI remains the existing WebUI;
 //! the shell exposes no Tauri IPC to the page.
 
+use std::ffi::OsStr;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -15,9 +16,9 @@ use progressive_agent_desktop_core as shell;
 use reqwest::blocking::Client;
 use shell::{
     CoreProcess, CoreSpec, DEFAULT_IDLE_TIMEOUT_SECONDS, DesktopLogger, DesktopPaths,
-    InstanceState, LoginStatus, PreparedRuntime, RestartBudget, SecretToken, classify_login_status,
-    login_body, login_origin, origin_for, parse_health, probe_instance_lock, reserve_loopback_port,
-    session_cookie_from_headers,
+    InstanceState, LoginStatus, PreparedRuntime, RestartBudget, SecretToken, SessionCookie,
+    classify_login_status, login_body, login_origin, origin_for, parse_health, probe_instance_lock,
+    reserve_loopback_port, session_cookie_from_headers,
 };
 use tauri::webview::cookie::{Cookie, SameSite};
 use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
@@ -107,16 +108,25 @@ impl ShellState {
 pub fn run() {
     let state = Arc::new(ShellState::default());
     let setup_state = state.clone();
+    let tray_available = Arc::new(AtomicBool::new(false));
+    let close_tray_available = tray_available.clone();
     let app = tauri::Builder::default()
         // Must be registered before any other plugin. A second launch only
         // focuses the existing window; it never starts another Core.
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
+            show_main_window(app);
         }))
         .manage(state.clone())
+        .on_window_event(move |window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event
+                && close_tray_available.load(Ordering::SeqCst)
+            {
+                // With a visible tray the window can be hidden safely; the tray
+                // menu is the only path that stops Core.
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
         .setup(move |app| {
             let navigation_state = setup_state.clone();
             let _window =
@@ -141,6 +151,10 @@ pub fn run() {
                         }
                     })
                     .build()?;
+            let setup_tray_state = tray_available.clone();
+            if let Err(error) = setup_tray(app, &setup_tray_state) {
+                eprintln!("desktop: cannot create tray icon: {error}");
+            }
             let handle = app.handle().clone();
             let startup_state = setup_state.clone();
             std::thread::Builder::new()
@@ -165,6 +179,64 @@ pub fn run() {
             state.shutdown();
         }
     });
+}
+
+fn setup_tray(app: &tauri::App, available: &AtomicBool) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+    use tauri::tray::TrayIconBuilder;
+
+    let show = MenuItem::with_id(app, "tray-show", "显示主窗口", true, None::<&str>)?;
+    let logs = MenuItem::with_id(app, "tray-logs", "打开日志目录", true, None::<&str>)?;
+    let version = MenuItem::with_id(
+        app,
+        "tray-version",
+        format!("版本 {}", env!("CARGO_PKG_VERSION")),
+        false,
+        None::<&str>,
+    )?;
+    let quit = MenuItem::with_id(app, "tray-quit", "退出", true, None::<&str>)?;
+    let menu = Menu::with_items(
+        app,
+        &[
+            &show,
+            &logs,
+            &PredefinedMenuItem::separator(app)?,
+            &version,
+            &quit,
+        ],
+    )?;
+    let data_dir = DesktopPaths::from_process_environment()
+        .ok()
+        .map(|paths| paths.data_dir);
+    TrayIconBuilder::with_id("main")
+        .icon(tauri::image::Image::from_bytes(include_bytes!(
+            "../icons/32x32.png"
+        ))?)
+        .tooltip("Progressive Agent")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(move |app, event| {
+            if event.id() == "tray-show" {
+                show_main_window(app);
+            } else if event.id() == "tray-logs" {
+                if let Some(path) = data_dir.as_deref() {
+                    let core_logs = path.join("logs");
+                    open_path(if core_logs.is_dir() { &core_logs } else { path });
+                }
+            } else if event.id() == "tray-quit" {
+                app.exit(0);
+            }
+        })
+        .build(app)?;
+    available.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
 }
 
 fn start_backend(handle: AppHandle, state: Arc<ShellState>) {
@@ -572,7 +644,7 @@ fn login(
     port: u16,
     token: &str,
     state: &ShellState,
-) -> std::result::Result<String, LoginError> {
+) -> std::result::Result<SessionCookie, LoginError> {
     let url = format!("{}/api/login", origin_for(port));
     let origin = login_origin(port);
     let body = login_body(token);
@@ -685,8 +757,16 @@ fn stderr_tail_mentions(data_dir: &Path, needle: &str) -> bool {
 }
 
 fn open_external(url: &str) {
+    open_with_xdg_open(OsStr::new(url));
+}
+
+fn open_path(path: &Path) {
+    open_with_xdg_open(path.as_os_str());
+}
+
+fn open_with_xdg_open(target: &OsStr) {
     match std::process::Command::new("xdg-open")
-        .arg(url)
+        .arg(target)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -708,11 +788,11 @@ fn show_error(handle: &AppHandle, state: &Arc<ShellState>, message: &str) {
 }
 
 fn show_error_via_handle(handle: &AppHandle, state: &Arc<ShellState>, message: &str) {
-    let handle = handle.clone();
+    let main_handle = handle.clone();
     let message = message.to_owned();
     let state = state.clone();
     let _ = handle.run_on_main_thread(move || {
-        if let Some(window) = handle.get_webview_window("main") {
+        if let Some(window) = main_handle.get_webview_window("main") {
             show_error_in_window(&window, &state, &message);
         }
     });

@@ -4,7 +4,7 @@
 musl 构建为独立进程，Tauri 壳使用 glibc，通过 loopback HTTP/WS 与 Core
 通信。
 
-当前状态：**Phase 1 与部分 Phase 2 代码已实现；Tauri/AppImage 构建尚未在当前开发机验证**。决策见
+当前状态：**Phase 1 与 Phase 2 的单实例/托盘/崩溃重启代码已实现，并已通过假 pkg-config 的 `cargo check`/`cargo clippy` 类型核对；真实 WebKitGTK 运行和 AppImage 构建尚未验证**。决策见
 [ADR-093](../docs/03-详细设计/架构决策记录.md#adr-093)，施工范围见
 [桌面端实施方案](../docs/功能迭代待办/桌面端实施方案-2026-12-13.md)。
 
@@ -36,6 +36,8 @@ Tauri 壳从 `desktop/src-tauri/` 单独构建。
   超时 SIGKILL；正常退出和启动失败都会回收 Core。
 - 单实例：第二次启动只显示/聚焦已有窗口，不启动第二个 Core
   （`tauri-plugin-single-instance`；Linux 依赖 DBus）。
+- 托盘菜单：显示主窗口、打开日志目录、版本信息、退出；关闭窗口隐藏到托盘，
+  只有托盘“退出”才停止 Core。托盘创建失败时保留普通关闭退出。
 - Core 运行期意外退出时按 1s/2s/4s 重启，最多 3 次；耗尽后显示错误和日志
   入口，不无限循环。
 - 轮询 `GET /healthz` 就绪后 `POST /api/login`，从 `Set-Cookie` 解析
@@ -51,7 +53,8 @@ Tauri 壳从 `desktop/src-tauri/` 单独构建。
 
 ## 尚未实现（Phase 2/3）
 
-- 托盘、关闭到托盘、托盘退出（当前关闭窗口即退出）。
+- 托盘完全不可见时（例如 GNOME 未启用 AppIndicator 扩展）的关闭确认；
+  当前托盘创建成功就按“关闭到托盘”处理，需要在 Ubuntu 22.04 实测。
 - `on_download` 原生保存对话框、外部导航失败时的可复制 URL 提示。
 - 页面标题同步、文件选择/拖拽实测。
 - `set_cookie` 失败时的 initialization-script 登录回退。
@@ -113,6 +116,8 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-`src-tauri` 的编译、WebKitGTK `set_cookie` 行为、AppImage 启动和进程回收
-必须在 Ubuntu 22.04（或等价 CI 容器）验证；当前开发机缺少
-`webkit2gtk-4.1`、GTK3、libsoup3 和 appindicator，尚未完成这部分验证。
+`src-tauri` 已用临时假 `pkg-config` 完成 `cargo check --all-targets` 和
+`cargo clippy --all-targets -- -D warnings`，用于捕获 Rust 类型/API 错误；
+这不等于真实构建。WebKitGTK `set_cookie` 行为、托盘可见性、DBus 单实例、
+AppImage 启动和进程回收必须在 Ubuntu 22.04（或等价 CI 容器）验证；当前
+开发机缺少 `webkit2gtk-4.1`、GTK3、libsoup3 和 appindicator。

@@ -19,7 +19,7 @@ progressive-agent-desktop-core = { path = "../shell-core" }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tauri = { version = "2.13.0", features = [] }
+tauri = { version = "2.13.0", features = ["tray-icon", "image-png"] }
 tauri-plugin-single-instance = "2.5.5"
 url = "2.5"
 

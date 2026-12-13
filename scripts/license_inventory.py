@@ -195,10 +195,34 @@ def checked_path(path: Path) -> Path:
     return path.resolve(strict=False)
 
 
-def resolve_output(root: Path, value: str | None) -> Path:
-    output = checked_path(root / (value or "target/license-inventory"))
+def resolve_project_dir(root: Path, value: str | None) -> Path:
+    if value is None:
+        return root
+    project = checked_path(root / value)
+    if not is_within(project, root):
+        raise InventoryError("--manifest-dir 必须位于项目根目录内")
+    missing = [name for name in PROJECT_ROOT_MARKERS if not (project / name).is_file()]
+    if missing:
+        raise InventoryError(
+            "目标工作区目录 "
+            + str(project)
+            + " 缺少 "
+            + "、".join(missing)
+        )
+    return project
+
+
+def resolve_output(root: Path, value: str | None, project: Path | None = None) -> Path:
+    target_project = project or root
+    default_output = target_project / "target/license-inventory"
+    output = checked_path(root / value if value is not None else default_output)
     overrides = root / OVERRIDE_REL
-    if is_within(root, output) or is_within(output, overrides) or is_within(overrides, output):
+    if (
+        is_within(root, output)
+        or is_within(target_project, output)
+        or is_within(output, overrides)
+        or is_within(overrides, output)
+    ):
         raise InventoryError("输出目录不能是项目根/祖先目录或与源 override 目录重叠")
     if output.exists() and not output.is_dir():
         raise InventoryError("输出路径已存在且不是目录")
@@ -1070,11 +1094,12 @@ def report_extras(extras: set[str]) -> None:
 
 
 def generate(root: Path, output: Path, base: Path, base_real: Path,
-             archive: Path | None = None) -> int:
-    lock_sha = sha256_file(root / "Cargo.lock")
-    metadata = run_cargo_metadata(root)
+             archive: Path | None = None, *, project: Path | None = None) -> int:
+    target_project = project or root
+    lock_sha = sha256_file(target_project / "Cargo.lock")
+    metadata = run_cargo_metadata(target_project)
     results, skipped = collect_all(metadata)
-    require_unchanged_lock(root, lock_sha)
+    require_unchanged_lock(target_project, lock_sha)
     index = build_index(results, lock_sha)
 
     if skipped:
@@ -1110,7 +1135,7 @@ def generate(root: Path, output: Path, base: Path, base_real: Path,
     index_bytes = (
         json.dumps(index, ensure_ascii=False, indent=2, sort_keys=False) + "\n"
     ).encode("utf-8")
-    require_unchanged_lock(root, lock_sha)
+    require_unchanged_lock(target_project, lock_sha)
     write_file_if_changed(
         base / "index.json", index_bytes, base_real, "third_party/licenses/index.json"
     )
@@ -1143,7 +1168,7 @@ def generate(root: Path, output: Path, base: Path, base_real: Path,
         "musl 运行库等系统组件的许可来源；Cargo 依赖清单不包含这些系统库。"
     )
 
-    require_unchanged_lock(root, lock_sha)
+    require_unchanged_lock(target_project, lock_sha)
     if missing_count:
         eprint("")
         eprint(
@@ -1327,7 +1352,9 @@ def verify_text_files(
     return problems
 
 
-def check(root: Path, output: Path, base: Path, base_real: Path) -> int:
+def check(root: Path, output: Path, base: Path, base_real: Path,
+          *, project: Path | None = None) -> int:
+    target_project = project or root
     if not base.is_dir():
         raise InventoryError(f"未找到清单目录 {base}，请先运行生成模式")
     index_path = base / "index.json"
@@ -1342,10 +1369,10 @@ def check(root: Path, output: Path, base: Path, base_real: Path) -> int:
         raise InventoryError(f"未找到声明文件 {notices_path}，请先运行生成模式")
 
     actual = load_index(index_path)
-    lock_sha = sha256_file(root / "Cargo.lock")
-    metadata = run_cargo_metadata(root)
+    lock_sha = sha256_file(target_project / "Cargo.lock")
+    metadata = run_cargo_metadata(target_project)
     results, skipped = collect_all(metadata)
-    require_unchanged_lock(root, lock_sha)
+    require_unchanged_lock(target_project, lock_sha)
     expected = build_index(results, lock_sha)
 
     problems = compare_index(expected, actual)
@@ -1370,7 +1397,7 @@ def check(root: Path, output: Path, base: Path, base_real: Path) -> int:
     if not isinstance(raw_missing, list):
         raw_missing = []
     missing_count = len(raw_missing)
-    require_unchanged_lock(root, lock_sha)
+    require_unchanged_lock(target_project, lock_sha)
     if problems:
         eprint(f"检查失败: 发现 {len(problems)} 个不一致：")
         for problem in problems[:MAX_REPORTED_ITEMS]:
@@ -1469,8 +1496,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="生成或核对第三方依赖许可证清单（必须在项目根目录运行）"
     )
+    parser.add_argument("--manifest-dir", metavar="DIR",
+                        help="目标 Cargo 工作区子目录（如 desktop 或 desktop/src-tauri），默认项目根目录")
     parser.add_argument("--output", metavar="DIR",
-                        help="生成材料目录，默认 target/license-inventory；支持外部目录")
+                        help="生成材料目录，默认 <manifest-dir>/target/license-inventory；支持外部目录")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--export", metavar="FILE.tar.gz",
                       help="生成并校验后导出；父目录须存在，绝不覆盖已有归档")
@@ -1483,12 +1512,13 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         root = require_project_root()
-        output = resolve_output(root, args.output)
+        project = resolve_project_dir(root, args.manifest_dir)
+        output = resolve_output(root, args.output, project)
         base, base_real = resolve_base(output)
         if args.check:
-            return check(root, output, base, base_real)
+            return check(root, output, base, base_real, project=project)
         archive = resolve_archive(root, args.export) if args.export is not None else None
-        return generate(root, output, base, base_real, archive)
+        return generate(root, output, base, base_real, archive, project=project)
     except InventoryError as exc:
         eprint(f"错误: {exc}")
         return 2

@@ -509,6 +509,20 @@ class InventoryTests(unittest.TestCase):
                     self.assertEqual(source.get("manifest_audit"), manifest_audits[key])
 
 
+    def test_manifest_dir_supports_sub_workspace_and_rejects_escape(self):
+        sub = self.root / "desktop"
+        sub.mkdir()
+        (sub / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
+        (sub / "Cargo.lock").write_bytes(b"desktop lockfile v1\n")
+        sub_out = sub / "target" / "license-inventory"
+        self.assertEqual(self.cli("--manifest-dir", "desktop"), 0)
+        index = inv.load_index(sub_out / inv.INDEX_REL)
+        self.assertEqual(index["cargo_lock_sha256"], inv.sha256_file(sub / "Cargo.lock"))
+        self.assertEqual(self.cli("--manifest-dir", "desktop", "--check"), 0)
+        self.assertEqual(self.cli("--manifest-dir", "../escape"), 2)
+        self.assertEqual(self.cli("--manifest-dir", "desktop", "--output", "desktop"), 2)
+
+
 class RepositoryInventoryTests(unittest.TestCase):
     def test_locked_repository_graph_is_complete(self):
         """Exercise the real offline resolve graph, never a target/ cache index."""

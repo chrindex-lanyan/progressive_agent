@@ -162,6 +162,14 @@ impl ToolHost {
         &self.inner.root_path
     }
 
+    pub fn location(&self) -> crate::workspace_backend::WorkspaceLocation {
+        crate::workspace_backend::WorkspaceLocation::local(self.inner.root_path.clone())
+    }
+
+    pub(crate) fn local_os_sandbox_available(&self) -> bool {
+        workspace_sandbox::available()
+    }
+
     pub(crate) fn snapshot_protected_paths(
         &self,
     ) -> Result<impl Fn(&Path) -> bool + use<>, ToolError> {
@@ -259,7 +267,7 @@ impl ToolHost {
     }
 
     pub fn context_info(&self) -> Value {
-        json!({"workspace_root":self.inner.root_path,"display":self.inner.root_alias,"location":"local",
+        json!({"workspace_root":self.inner.root_path,"display":self.inner.root_alias,"location":self.location().wire_location(),
                 "os":std::env::consts::OS,"arch":std::env::consts::ARCH,
                 "backend":"linux_cap_std","supported":true,"os_sandbox":false,
                  "local_command_os_sandbox_available":workspace_sandbox::available(),

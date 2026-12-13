@@ -131,7 +131,7 @@ fn member_tool_definitions_for(
     version: tool_description::Version,
     team_send: bool,
 ) -> Result<Vec<Value>, RpcError> {
-    let host = runtime.tools.definitions();
+    let host = runtime.backend.definitions();
     let mut names = member_tool_names(runtime);
     if team_send {
         names.push(super::team_messaging::SEND);

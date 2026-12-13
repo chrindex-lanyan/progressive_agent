@@ -208,7 +208,7 @@ impl RuntimeService {
                 "selected model has not activated image input",
             )));
         }
-        let tools = self.tools.clone();
+        let backend = self.backend.clone();
         let path_sources = sources.clone();
         let (workspace, submit_lease, paths) = tokio::task::spawn_blocking(move || {
             // Both leases belong to the blocking read even if its waiter is dropped.
@@ -221,7 +221,7 @@ impl RuntimeService {
                     let InputImageSource::Workspace(path) = &source else {
                         return Ok(None);
                     };
-                    let bytes = tools.read_image_source(path).map_err(|error| {
+                    let bytes = backend.read_image_source(path).map_err(|error| {
                         let rejected = RpcError::invalid_params(error.code);
                         if matches!(
                             error.code,

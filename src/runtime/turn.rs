@@ -229,7 +229,7 @@ impl RuntimeService {
         if !step.model.capabilities.tools {
             return Vec::new();
         }
-        let mut registry = self.tools.definitions();
+        let mut registry = self.backend.definitions();
         registry.extend(super::plan_tools::definitions());
         registry.extend(super::questions::definitions());
         if step.settings.compaction.enabled {
@@ -382,7 +382,7 @@ impl RuntimeService {
         let raw_prompt = step.prompt.content.clone();
         // Preserve the selected base prompt byte-for-byte; AGENTS content is an
         // additive suffix, never a fifth PromptSource or an override.
-        let mut environment = self.tools.context_info();
+        let mut environment = self.backend.context_info();
         if blackboard_enabled && let Some(object) = environment.as_object_mut() {
             object.insert("blackboard".into(), json!(crate::blackboard::VIRTUAL_PATH));
         }

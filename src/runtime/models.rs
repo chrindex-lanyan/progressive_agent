@@ -51,6 +51,7 @@ impl RuntimeService {
             storage_poisoned,
             transcript_preview_cache: Arc::default(),
             workspace_gate,
+            backend: Arc::new(crate::workspace_backend::LocalBackend::new(tools.clone())),
             tools,
             instruction_user_file: RwLock::new(default_instruction_user_file()),
             skill_user_dir: RwLock::new(skills::default_user_dir()),
@@ -683,7 +684,7 @@ impl RuntimeService {
             self.begin_management(session, operation).await?
         };
         let prompts = self.live_prompts();
-        let definitions = self.tools.definitions();
+        let definitions = self.backend.definitions();
         let registry = self.registry();
         let runtime = self.clone();
         let (record, running, guard) = self.db(move |store| {
@@ -732,7 +733,7 @@ impl RuntimeService {
                 let layout = Self::request_prefix_layout(store, &history, &target.config)?;
                 let (system, schemas) = layout.probe_prefix(
                     &prompt.content,
-                    &runtime.tools.context_info(),
+                    &runtime.backend.context_info(),
                     definitions,
                     target.capabilities.tools,
                 );

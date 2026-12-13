@@ -2559,45 +2559,20 @@ impl Core {
                 }
                 #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
                 {
+                    let op = crate::workspace_backend::WorkspaceFileOp::from_rpc_method(method)
+                        .ok_or_else(internal)?;
                     let runtime = self.runtime()?;
                     let gate = Arc::clone(runtime.workspace_gate());
-                    // Opening a file in a native application can execute handlers
-                    // (macros/scripts), so it takes the same workspace-write lease as
-                    // an actual file mutation rather than a read-only observation.
-                    let is_write = method == "workspace.files.write"
-                        || method == "workspace.files.mkdir"
-                        || method == "workspace.files.open_external";
-                    let lease = if is_write {
+                    let lease = if op.requires_write_lease() {
                         gate.execute()?
                     } else {
                         gate.observe()?
                     };
                     let writable = gate.is_active();
-                    let tools = Arc::clone(runtime.tool_host());
-                    let op = method.to_owned();
+                    let backend = Arc::clone(runtime.workspace_backend());
                     tokio::task::spawn_blocking(move || {
                         let _lease = lease;
-                        let root = tools.workspace_root();
-                        let checker = tools.snapshot_protected_paths();
-                        let check = |p: &std::path::Path| match &checker {
-                            Ok(f) => Ok(f(p)),
-                            Err(e) => Err(e.code.to_owned()),
-                        };
-                        match op.as_str() {
-                            "workspace.files.list" => {
-                                crate::workspace_files::list(root, params, check)
-                            }
-                            "workspace.files.read" => {
-                                crate::workspace_files::read(root, writable, params, check)
-                            }
-                            "workspace.files.open_external" => {
-                                crate::workspace_files::open_external(root, params, check)
-                            }
-                            "workspace.files.mkdir" => {
-                                crate::workspace_files::mkdir(root, params, check)
-                            }
-                            _ => crate::workspace_files::write(root, params, check),
-                        }
+                        backend.workspace_file_op(op, writable, params)
                     })
                     .await
                     .map_err(|_| internal())?

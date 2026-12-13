@@ -104,7 +104,7 @@ impl Storage {
             .map_err(storage_error)?;
         Ok(
             json!({"workspace_id":self.workspace_id,"workspace_dir":String::from_utf8_lossy(&path),
-            "location":"local",
+            "location":crate::workspace_backend::WorkspaceLocation::LOCAL_WIRE,
             "path_utf8":std::str::from_utf8(&path).is_ok(),"lifecycle":lifecycle,"revision":revision,
             "execution_available":self.workspace_gate.is_active()}),
         )

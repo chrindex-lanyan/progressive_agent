@@ -59,9 +59,13 @@ pub(super) struct Lifecycle {
     pub archived: bool,
 }
 impl Record {
+    pub fn location(&self) -> crate::workspace_backend::WorkspaceLocation {
+        crate::workspace_backend::WorkspaceLocation::local(self.path.clone())
+    }
+
     pub fn row(&self, status: &str) -> Value {
         let mut row = json!({"id":self.id,"name":name(&self.path),"path":self.path,"status":status,
-            "location":"local",
+            "location":self.location().wire_location(),
             "archived":self.lifecycle.is_some_and(|l| l.archived)});
         if self.default {
             row["default"] = json!(true);

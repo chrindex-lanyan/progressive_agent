@@ -494,7 +494,7 @@ fn help_outcome(
         Err(_) => return (invalid_help(), true),
     };
     let index = requested.is_none();
-    let mut all = runtime.tools.definitions();
+    let mut all = runtime.backend.definitions();
     all.extend(definitions());
     all.extend(super::questions::definitions());
     if recall_available {

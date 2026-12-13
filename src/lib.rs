@@ -42,6 +42,7 @@ mod web_read;
 pub mod wire;
 #[doc(hidden)]
 pub mod workbench_worker;
+pub mod workspace_backend;
 pub(crate) mod workspace_files;
 mod workspace_gate;
 pub mod workspace_settings;

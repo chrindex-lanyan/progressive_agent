@@ -1044,15 +1044,23 @@ async fn post_commit_notify_failure_leaves_durable_retryable_message() {
 }
 
 #[test]
-fn member_prompts_do_not_claim_every_tool_is_read_only() {
+fn member_prompts_are_shared_and_never_context_only() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let core = std::fs::read_to_string(root.join("src/core.rs")).unwrap();
     let coordinator =
         std::fs::read_to_string(root.join("src/runtime/team_coordinator.rs")).unwrap();
-    for (name, source) in [("core", core), ("coordinator", coordinator)] {
+    for (name, source) in [("core", &core), ("coordinator", &coordinator)] {
         assert!(
             !source.contains("Use only the exposed read-only workspace tools"),
             "{name} still has the blanket read-only member prompt"
+        );
+        assert!(
+            !source.contains("member.context.trim().is_empty()"),
+            "{name} still replaces the member system prompt with leader context"
+        );
+        assert!(
+            source.contains("member_system_prompt"),
+            "{name} must use the shared member role prompt builder"
         );
     }
 }

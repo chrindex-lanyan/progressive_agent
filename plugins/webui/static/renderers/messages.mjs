@@ -127,7 +127,7 @@ const messageRoleLabels={assistant:'助手',user:'用户',system:'系统',unknow
 // are format discriminators and status/error/summary are the outcome, so they
 // render in dedicated sections instead of the envelope table.
 const noticeTechnicalFields=new Set(['kind','notice_version','manual_notice_version','producer']);
-const noticeOutcomeFields=new Set(['status','error_kind','error_code','error_kind_truncated','error_code_truncated','summary','untrusted_summary']);
+const noticeOutcomeFields=new Set(['status','error_kind','error_code','error_kind_truncated','error_code_truncated','summary','untrusted_summary','untrusted_report','untrusted_report_truncated']);
 function noticeObject(value,origin) {
   if(typeof value!=='string'||!value.trim())return null;
   let parsed;
@@ -201,6 +201,25 @@ function noticePretty(doc,parsed) {
     const body=el(doc,'div','system-notice-summary markdown');
     body.append(markdown(doc,summary));
     box.append(body);
+  }
+  const report=typeof parsed.untrusted_report==='string'?parsed.untrusted_report:'';
+  if(report.trim()) {
+    noticeSection(doc,box,'完整报告',parsed.untrusted_report_truncated===true?[noticeChip(doc,'已截断','is-warn')]:[]);
+    const details=el(doc,'details','system-notice-report');
+    const label='展开完整报告（'+report.length+' 字符）';
+    const toggle=el(doc,'summary','',label);
+    const pre=el(doc,'pre','tool-pretty-pre system-notice-report-body','');
+    let loaded=false;
+    const load=()=>{
+      if(!details.open||loaded)return;
+      loaded=true;
+      // Render the untrusted report only as inert plain text, and only after
+      // the user explicitly opens the notice.
+      pre.textContent=report;
+    };
+    details.addEventListener?.('toggle',load);
+    details.append(toggle,pre);
+    box.append(details);
   }
   return box;
 }

@@ -1,19 +1,26 @@
-//! Explicitly enabled, bounded read-only tool loops for team members.
+//! Explicitly enabled, bounded tool loops for team members.
 //!
 //! The legacy single-request member path lives in team.rs and is deliberately
 //! untouched. Manual and automatic tool runs share this driver, its durable
 //! evidence boundaries, frozen budgets, cancellation and final progress.
+use super::approval::ApprovalRoute;
 use super::*;
+use crate::permission::PermissionMode;
 use crate::team::{
-    MAX_INBOX_BYTES_PER_STEP, MEMBER_READ_ONLY_TOOL_NAMES, MemberRunProgress, MemberStepError,
-    MemberToolCall,
+    MAX_INBOX_BYTES_PER_STEP, MEMBER_MUTATING_TOOL_NAMES, MEMBER_READ_ONLY_TOOL_NAMES,
+    MemberRunProgress, MemberStepError, MemberToolCall,
 };
 
 /// One authoritative dynamic registry for definitions, help validation and
-/// execution admission. KB presence is a per-runtime registry condition, not
-/// a capability or durable grant.
+/// execution admission. Members share the leader's workspace and permission
+/// mode; the tool list is fixed, while execution still goes through the
+/// session's permission and sandbox policy.
 pub(super) fn member_tool_names(_runtime: &RuntimeService) -> Vec<&'static str> {
-    MEMBER_READ_ONLY_TOOL_NAMES.to_vec()
+    MEMBER_READ_ONLY_TOOL_NAMES
+        .iter()
+        .chain(MEMBER_MUTATING_TOOL_NAMES.iter())
+        .copied()
+        .collect()
 }
 pub(super) const MAX_MEMBER_REQUEST_BYTES: usize = 1024 * 1024;
 pub(super) const MAX_MEMBER_TOOL_RESULT_BYTES: usize = 1024 * 1024;
@@ -117,8 +124,8 @@ pub(super) fn member_tool_capability(
 }
 
 /// Definitions originate at the real ToolHost, then pass through an exact
-/// allowlist in a stable order. In particular, help cannot enumerate schemas
-/// for write/edit/command even though those exist in the main-agent host.
+/// allowlist in a stable order. Members may mutate and execute, but still cannot
+/// enumerate unrelated host tools (jobs, web, team management).
 #[cfg(test)]
 pub(super) fn member_tool_definitions(runtime: &RuntimeService) -> Result<Vec<Value>, RpcError> {
     member_tool_definitions_for(runtime, tool_description::Version::RequiredV1, false)
@@ -143,7 +150,7 @@ fn member_tool_definitions_for(
                 .find(|definition| definition["function"]["name"] == *allowed)
                 .cloned()
         }
-        .ok_or_else(|| problem("member read-only tool definitions are unavailable"))?;
+        .ok_or_else(|| problem("member tool definitions are unavailable"))?;
         if *allowed == "help" {
             let name_count = {
                 let list = definition
@@ -1003,6 +1010,9 @@ impl Engine {
         if slot.name == super::team_messaging::SEND {
             return self.execute_message(step_index, &slot, arguments).await;
         }
+        let mode = self.runtime.session_permission_mode(self.session);
+        let force_manual = self.runtime.session_force_manual(self.session);
+        let mutating = MEMBER_MUTATING_TOOL_NAMES.contains(&slot.name.as_str());
         let help_names = if slot.name == "help" {
             arguments
                 .get("names")
@@ -1023,7 +1033,7 @@ impl Engine {
         let prepared = if matches!(name.as_str(), "command.execute" | "job.start") {
             let deadline = Instant::now() + self.remaining()?;
             super::tool_loop::prepare_command_on_worker(&self.token, deadline, move |cancel| {
-                tools.prepare_with_limits(call_id, &name, arguments, &cancel, deadline)
+                tools.prepare_with_mode(call_id, &name, arguments, mode, &cancel, deadline)
             })
             .await
         } else {
@@ -1048,11 +1058,31 @@ impl Engine {
             Risk::Ask => "ask",
             Risk::Manual => "manual",
         };
-        let effect = if slot.name == "help" { "none" } else { "read" };
+        let effect = if slot.name == "help" {
+            "none"
+        } else if mutating {
+            // A started mutation remains unknown until a completed result
+            // proves its effect. Read-only calls keep their existing evidence.
+            "unknown"
+        } else {
+            "read"
+        };
         let plan_hash = prepared.digest.clone();
         self.record_prepared(step_index, &slot, &plan_hash, risk, effect)
             .await?;
-        if prepared.risk != Risk::Allow {
+        // Members cannot request operator approval. Reuse the main policy to
+        // decide whether the current permission mode and sandbox already permit
+        // the call; every Human branch becomes a deterministic silent denial.
+        let route = super::tool_loop::prepared_approval_route(
+            &prepared,
+            mode,
+            true,
+            force_manual && mutating,
+            || ApprovalRoute::Human("member_approval_unavailable"),
+        );
+        if (mutating && mode == PermissionMode::ReadOnly)
+            || matches!(route, ApprovalRoute::Human(_))
+        {
             return self
                 .denied(step_index, &slot, "member_tool_requires_approval", false)
                 .await;

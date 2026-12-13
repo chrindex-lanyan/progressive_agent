@@ -309,8 +309,17 @@ impl Storage {
         } else {
             ""
         };
+        // Completion notices can carry a 256 KiB report. Bulk state/history
+        // listings expose only the same short preview as the windowed queue;
+        // the dedicated team.completion.report endpoint is the full-text path.
+        let content = if pending_only {
+            "content"
+        } else {
+            "CASE WHEN origin IN ('team_completion','team_manual_completion')
+                  THEN substr(content,1,241) ELSE content END"
+        };
         let query = format!(
-            "SELECT id,session_id,operation_id,content,created_at,consumed_by,origin,{images}
+            "SELECT id,session_id,operation_id,{content},created_at,consumed_by,origin,{images}
              FROM inputs WHERE session_id=?1 {filter} ORDER BY rowid"
         );
         let mut stmt = self.db.prepare_cached(&query).map_err(storage_error)?;

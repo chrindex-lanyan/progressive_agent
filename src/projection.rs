@@ -195,7 +195,10 @@ pub(crate) fn message_and_original_from_reader(
                 )
             )
         {
-            if p["rendering_version"] != 1 || p["timezone"] != "UTC" {
+            let rendering_version = p["rendering_version"]
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok());
+            if !matches!(rendering_version, Some(1 | 2)) || p["timezone"] != "UTC" {
                 return Err(problem("unsupported injection rendering"));
             }
             let step = p["step_id"]
@@ -223,6 +226,15 @@ pub(crate) fn message_and_original_from_reader(
                 .as_str()
                 .ok_or_else(|| problem("missing input injection time"))?;
             let origin = parse(p["origin"].clone())?;
+            if rendering_version != Some(1)
+                && !matches!(
+                    origin,
+                    crate::journal::InputOrigin::TeamCompletion
+                        | crate::journal::InputOrigin::TeamManualCompletion
+                )
+            {
+                return Err(problem("unsupported injection rendering"));
+            }
             if origin == crate::journal::InputOrigin::TeamMessage {
                 if has_completion || has_manual_completion {
                     return Err(problem("team message carries completion metadata"));
@@ -327,7 +339,12 @@ pub(crate) fn message_and_original_from_reader(
                     return Err(problem("team completion body and metadata disagree"));
                 }
                 let rebuilt = crate::context::render_completion_injection(
-                    &source, created, injected, &original,
+                    &source,
+                    created,
+                    injected,
+                    &original,
+                    rendering_version
+                        .ok_or_else(|| problem("missing completion rendering version"))?,
                 )?;
                 if rebuilt.message != message
                     || rebuilt.injected_at != injected
@@ -374,7 +391,12 @@ pub(crate) fn message_and_original_from_reader(
                     return Err(problem("manual completion body and metadata disagree"));
                 }
                 let rebuilt = crate::context::render_manual_completion_injection(
-                    &source, created, injected, &original,
+                    &source,
+                    created,
+                    injected,
+                    &original,
+                    rendering_version
+                        .ok_or_else(|| problem("missing manual completion rendering version"))?,
                 )?;
                 if rebuilt.message != message
                     || rebuilt.injected_at != injected

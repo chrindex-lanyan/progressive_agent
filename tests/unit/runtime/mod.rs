@@ -4453,7 +4453,19 @@ mod search_tools_tests;
 mod web_read_tools_tests;
 
 fn team_read_only_from_history(history: &[JournalEvent]) -> Result<bool, RpcError> {
-    let mut authority = TeamInputAuthority::default();
+    team_read_only_from_history_with_unconsumed(history, &[])
+}
+
+fn team_read_only_from_history_with_unconsumed(
+    history: &[JournalEvent],
+    unconsumed: &[Uuid],
+) -> Result<bool, RpcError> {
+    let consumed = history
+        .iter()
+        .map(|event| event.event_id)
+        .filter(|id| !unconsumed.contains(id))
+        .collect();
+    let mut authority = TeamInputAuthority::with_consumed(consumed);
     for event in history {
         authority.observe(event)?;
     }
@@ -4498,7 +4510,10 @@ fn team_read_only_history_matrix_is_fail_closed() {
     assert!(!team_read_only_from_history(&[event(json!({"message":{}}))]).unwrap());
     assert!(team_read_only_from_history(&[event(team(step_a))]).unwrap());
     assert!(!team_read_only_from_history(&[event(team(step_a)), event(direct(step_a))]).unwrap());
-    assert!(team_read_only_from_history(&[event(direct(step_a)), event(team(step_b))]).unwrap());
+    assert!(
+        !team_read_only_from_history(&[event(direct(step_a)), event(team(step_b))]).unwrap(),
+        "a direct batch latches authority for later team-only batches"
+    );
     assert!(!team_read_only_from_history(&[event(team(step_a)), event(direct(step_b))]).unwrap());
     assert!(
         !team_read_only_from_history(&[event(team(step_a)), event(json!({"message":{}}))]).unwrap()
@@ -4622,8 +4637,115 @@ fn team_read_only_history_uses_consumed_snapshot_not_event_step() {
         !team_read_only_from_history(&[direct.clone(), team.clone(), snapshot]).unwrap(),
         "the consumed mixed batch must unlock even though the team event has the later step id"
     );
-    // Histories without a usable main snapshot keep the legacy step grouping.
-    assert!(team_read_only_from_history(&[direct, team]).unwrap());
+    // Histories without a usable main snapshot latch direct authority by
+    // direct-event presence; team-only histories remain read-only.
+    assert!(!team_read_only_from_history(&[direct, team]).unwrap());
+}
+
+#[test]
+fn team_read_only_latches_consumed_direct_and_keeps_snapshot_histories_fail_closed() {
+    fn event(kind: &str, id: Uuid, payload: Value) -> JournalEvent {
+        JournalEvent {
+            schema_version: 2,
+            event_id: id,
+            session_id: Uuid::new_v4(),
+            seq: "2".into(),
+            kind: kind.into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            payload,
+            checksum: None,
+        }
+    }
+    let direct_id = Uuid::new_v4();
+    let team_id = Uuid::new_v4();
+    let step = Uuid::new_v4();
+    let member = Uuid::new_v4();
+    let direct = event(
+        "user.message",
+        direct_id,
+        json!({"rendering_version":1,"origin":"user","step_id":step}),
+    );
+    let team = event(
+        "user.message",
+        team_id,
+        json!({"rendering_version":1,"origin":"team_message","step_id":step,
+        "team_message":{
+            "message_id":Uuid::new_v4(),"team_id":Uuid::new_v4(),
+            "member_id":member,"sender_member_id":Uuid::new_v4(),
+            "recipient_member_id":member,"role":"assistant",
+            "source_sha256":"a".repeat(64)
+        }}),
+    );
+    let snapshot = |ids: Vec<Uuid>| {
+        event(
+            "request.snapshot",
+            Uuid::new_v4(),
+            json!({"purpose":"main","input_ids":ids}),
+        )
+    };
+
+    // A consumed direct batch latches; a later pure-team snapshot cannot relock.
+    assert!(
+        !team_read_only_from_history(&[
+            direct.clone(),
+            snapshot(vec![direct_id]),
+            team.clone(),
+            snapshot(vec![team_id]),
+        ])
+        .unwrap()
+    );
+    // Team inputs alone never unlock, even with a snapshot.
+    assert!(team_read_only_from_history(&[team.clone(), snapshot(vec![team_id])]).unwrap());
+    // A direct event that no snapshot consumed and whose input row is still
+    // pending does not establish authority.
+    assert!(
+        team_read_only_from_history_with_unconsumed(
+            &[direct.clone(), team.clone(), snapshot(vec![team_id])],
+            &[direct_id],
+        )
+        .unwrap()
+    );
+    // A snapshot naming an input that is not in the journal is inconsistent.
+    assert!(
+        team_read_only_from_history(&[direct.clone(), snapshot(vec![Uuid::new_v4()])]).is_err()
+    );
+    // An empty snapshot with an unconsumed direct record stays fail-closed.
+    assert!(
+        team_read_only_from_history_with_unconsumed(
+            &[direct.clone(), snapshot(Vec::new())],
+            &[direct_id],
+        )
+        .unwrap()
+    );
+    assert!(team_read_only_from_history(&[snapshot(Vec::new())]).unwrap());
+    // Without any snapshot, an unconsumed direct record is still not authority.
+    assert!(
+        team_read_only_from_history_with_unconsumed(std::slice::from_ref(&direct), &[direct_id])
+            .unwrap()
+    );
+    // Pre-snapshot legacy direct records use the input row's consumption as
+    // fallback: consumed latches, still-pending fails closed.
+    let legacy_id = Uuid::new_v4();
+    let legacy_direct = event(
+        "user.message",
+        legacy_id,
+        json!({"message":{"role":"user","content":"legacy"}}),
+    );
+    assert!(
+        !team_read_only_from_history(&[
+            legacy_direct.clone(),
+            team.clone(),
+            snapshot(vec![team_id])
+        ])
+        .unwrap()
+    );
+    assert!(
+        team_read_only_from_history_with_unconsumed(
+            &[legacy_direct, team, snapshot(vec![team_id])],
+            &[legacy_id],
+        )
+        .unwrap()
+    );
 }
 
 async fn seed_leader_message(f: &Fixture) -> Uuid {
@@ -4650,7 +4772,12 @@ async fn seed_leader_message(f: &Fixture) -> Uuid {
 /// Build an automatic completion through the real storage dispatch/finalizer;
 /// the leader runtime then consumes exactly the resulting durable notice.
 async fn seed_leader_completion(f: &Fixture) -> Uuid {
+    seed_leader_completion_with_output(f, "automatic answer\n世界").await
+}
+
+async fn seed_leader_completion_with_output(f: &Fixture, output: &str) -> Uuid {
     let session = f.session;
+    let output = output.to_owned();
     f.runtime
         .db(move |store| {
             store.ensure_team(session)?;
@@ -4672,14 +4799,8 @@ async fn seed_leader_completion(f: &Fixture) -> Uuid {
                 "automatic completion notice",
                 None,
             )?;
-            let finalized = store.complete_member_run(
-                session,
-                run.id,
-                member.id,
-                "automatic answer\n世界",
-                "stop",
-                None,
-            )?;
+            let finalized =
+                store.complete_member_run(session, run.id, member.id, &output, "stop", None)?;
             let completion = finalized
                 .completion_id
                 .ok_or_else(|| RpcError::new(crate::wire::CONFLICT, "missing completion"))?;
@@ -5289,7 +5410,10 @@ async fn active_owner_releases_team_input_at_the_next_legal_boundary_without_con
     resume.await.unwrap().unwrap();
     done(&f).await;
     assert_eq!(f.mock.requests.lock().unwrap().len(), 2);
-    assert!(f.runtime.lock().sessions[&f.session].team_read_only);
+    assert!(
+        !f.runtime.lock().sessions[&f.session].team_read_only,
+        "the earlier direct batch keeps authority across the team-only boundary"
+    );
     let history = events(&f).await;
     let team_snapshot = history
         .iter()
@@ -5344,11 +5468,18 @@ async fn warm_hydrate_refreshes_legal_history_only_when_no_owner_runs() {
         .get_mut(&f.session)
         .unwrap()
         .team_read_only = true;
+    let session = f.session;
+    let input = f
+        .runtime
+        .db(move |store| store.enqueue_input(session, Uuid::new_v4(), "legacy direct"))
+        .await
+        .unwrap();
+    append_existing_user_message(&f, &input).await;
     f.runtime
         .append(
             f.session,
-            "user.message",
-            json!({"message":{"role":"user","content":"legacy direct"}}),
+            "request.snapshot",
+            json!({"purpose":"main","input_ids":[input.id]}),
         )
         .await
         .unwrap();
@@ -5403,8 +5534,21 @@ async fn warm_hydrate_refreshes_legal_history_only_when_no_owner_runs() {
         .unwrap();
     f.runtime.hydrate(f.session).await.unwrap();
     assert!(
+        !f.runtime.lock().sessions[&f.session].team_read_only,
+        "team history must not revoke authority latched by a direct batch"
+    );
+}
+
+#[tokio::test]
+async fn warm_hydrate_team_only_history_stays_read_only() {
+    let f = fixture(Vec::new(), RuntimeSettings::default()).await;
+    let operation = seed_leader_message(&f).await;
+    f.runtime.hydrate(f.session).await.unwrap();
+    append_existing_team_message(&f, operation).await;
+    f.runtime.hydrate(f.session).await.unwrap();
+    assert!(
         f.runtime.lock().sessions[&f.session].team_read_only,
-        "idle warm hydrate follows newly committed legal team history"
+        "a session that never consumed direct input stays read-only"
     );
 }
 
@@ -5779,6 +5923,7 @@ async fn completion_notice_cold_wake_duplicate_notify_and_resume_stay_read_only(
             Some(RecoveredAuthority {
                 version: None,
                 read_only: false,
+                ever_direct: false,
                 count: 0,
             }),
         )
@@ -5856,6 +6001,56 @@ async fn completion_notice_cold_wake_duplicate_notify_and_resume_stay_read_only(
         event.kind.as_str(),
         "tool.intent" | "tool.started" | "approval.requested"
     )));
+}
+
+#[tokio::test]
+async fn leader_completion_injection_carries_the_full_report() {
+    let f = fixture(vec![text("observed")], RuntimeSettings::default()).await;
+    let tail = "FULL-REPORT-TAIL-9f3c";
+    let report = format!("{}\n{tail}", "detail line\n".repeat(600));
+    let completion = seed_leader_completion_with_output(&f, &report).await;
+    f.runtime.activate();
+    done(&f).await;
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
+    let request = f.mock.requests.lock().unwrap()[0].clone();
+    let request_text = request["messages"].to_string();
+    assert!(
+        request_text.contains(tail),
+        "the leader request must carry the full report, not only the 1024-char summary"
+    );
+    assert!(request_text.contains("detail line"));
+
+    let history = events(&f).await;
+    let injected = history
+        .iter()
+        .find(|event| {
+            event.kind == "user.message" && event.payload["input_id"] == json!(completion)
+        })
+        .expect("completion input was injected");
+    let content = injected.payload["message"]["content"].as_str().unwrap();
+    assert!(content.contains(tail));
+    assert!(content.contains("\"untrusted_report\""));
+
+    let session = f.session;
+    let source = f
+        .runtime
+        .db(move |store| store.team_completion_source(session, completion))
+        .await
+        .unwrap();
+    assert_eq!(source.untrusted_report.as_deref(), Some(report.as_str()));
+    let input = f
+        .runtime
+        .db(move |store| store.list_inputs(session))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|input| input.id == completion)
+        .unwrap();
+    assert!(
+        input.content.chars().count() <= 241,
+        "bulk state listings must not carry the full report"
+    );
+    assert!(!input.content.contains(tail));
 }
 
 #[tokio::test]
@@ -5937,14 +6132,14 @@ async fn completion_notice_stop_budget_and_resume_preserve_pending_read_only() {
 }
 
 #[tokio::test]
-async fn mixed_user_completion_unlocks_then_pure_completion_relocks() {
+async fn mixed_user_completion_unlocks_and_pure_completion_keeps_authority() {
     let f = fixture(
         vec![
             text("mixed completion done"),
             calls(&[(
                 "pure-completion-write",
                 "file.write",
-                json!({"path":"pure-completion-write.txt","content":"forged"}),
+                json!({"path":"pure-completion-write.txt","content":"forged","create_new":true}),
             )]),
             text("pure completion done"),
         ],
@@ -5998,7 +6193,10 @@ async fn mixed_user_completion_unlocks_then_pure_completion_relocks() {
     f.runtime.notify_team_input(f.session).await.unwrap();
     done(&f).await;
     assert_eq!(f.mock.requests.lock().unwrap().len(), 3);
-    assert!(f.runtime.lock().sessions[&f.session].team_read_only);
+    assert!(
+        !f.runtime.lock().sessions[&f.session].team_read_only,
+        "a pure-team wake must not revoke authority granted by an earlier direct batch"
+    );
     let history = events(&f).await;
     let pure_snapshot = history
         .iter()
@@ -6028,15 +6226,59 @@ async fn mixed_user_completion_unlocks_then_pure_completion_relocks() {
             .as_array()
             .unwrap()
             .iter()
-            .all(|definition| definition["function"]["name"] != "file.write")
+            .any(|definition| definition["function"]["name"] == "file.write"),
+        "the latched authority keeps the normal tool registry"
     );
     let result = history
         .iter()
         .find(|event| event.kind == "tool.result")
         .unwrap();
-    assert_eq!(result.payload["status"], "denied");
-    assert_eq!(result.payload["effect"], "none");
-    assert!(!f.workspace.join("pure-completion-write.txt").exists());
+    assert_eq!(result.payload["status"], "completed");
+    assert_eq!(result.payload["effect"], "confirmed");
+    assert_eq!(
+        std::fs::read_to_string(f.workspace.join("pure-completion-write.txt")).unwrap(),
+        "forged"
+    );
+}
+
+#[tokio::test]
+async fn cold_recovery_preserves_ever_direct_after_pure_team_wakes() {
+    let mut f = fixture(
+        vec![
+            text("direct done"),
+            text("pure team done"),
+            text("third team done"),
+        ],
+        RuntimeSettings::default(),
+    )
+    .await;
+    let session = f.session;
+    f.runtime
+        .db(move |store| store.enqueue_input(session, Uuid::new_v4(), "direct authority"))
+        .await
+        .unwrap();
+    let _first = seed_leader_completion(&f).await;
+    f.runtime.activate();
+    done(&f).await;
+    assert!(!f.runtime.lock().sessions[&f.session].team_read_only);
+
+    let _second = seed_leader_completion(&f).await;
+    f.runtime.notify_team_input(f.session).await.unwrap();
+    done(&f).await;
+    assert!(!f.runtime.lock().sessions[&f.session].team_read_only);
+    assert!(f.runtime.lock().sessions[&f.session].ever_direct);
+
+    reopen_fixture(&mut f).await;
+    assert!(
+        !f.runtime.lock().sessions[&f.session].team_read_only,
+        "cold recovery must rebuild the direct latch from consumed snapshots"
+    );
+    assert!(f.runtime.lock().sessions[&f.session].ever_direct);
+
+    let _third = seed_leader_completion(&f).await;
+    f.runtime.notify_team_input(f.session).await.unwrap();
+    done(&f).await;
+    assert!(!f.runtime.lock().sessions[&f.session].team_read_only);
 }
 
 #[tokio::test]
@@ -6233,7 +6475,10 @@ async fn malformed_completion_defers_behind_direct_input_without_hot_loop() {
             .any(|definition| definition["function"]["name"] == "file.write"),
         "the direct batch keeps the normal tool registry"
     );
-    assert!(f.runtime.lock().sessions[&f.session].team_read_only);
+    assert!(
+        !f.runtime.lock().sessions[&f.session].team_read_only,
+        "the consumed direct batch keeps authority after deferred bad team inputs"
+    );
 }
 
 #[tokio::test]
@@ -6304,7 +6549,10 @@ async fn malformed_team_message_defers_behind_direct_input() {
             .iter()
             .all(|event| event.event_id != message || event.kind != "user.message")
     );
-    assert!(f.runtime.lock().sessions[&f.session].team_read_only);
+    assert!(
+        !f.runtime.lock().sessions[&f.session].team_read_only,
+        "the direct batch keeps authority after the malformed team input is deferred"
+    );
 }
 
 #[tokio::test]

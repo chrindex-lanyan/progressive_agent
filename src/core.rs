@@ -2281,6 +2281,7 @@ impl Core {
                 }
                 if self.completion_read_ready() {
                     capabilities.push("team.completion.list");
+                    capabilities.push("team.completion.report");
                 }
                 if self.ingress.get().is_some() {
                     capabilities.push("ingress.info");
@@ -2336,6 +2337,12 @@ impl Core {
                     "tools": member_tools,
                     "no_tools": !member_tools,
                     "read_only_tools": member_tools,
+                    "member_mutation_tools": if member_tools {
+                        json!(crate::team::MEMBER_MUTATING_TOOL_NAMES)
+                    } else {
+                        json!([])
+                    },
+                    "member_approval_policy": "silent_deny",
                     "auto_dispatch": false,
                     "queue_stealing": false,
                     "await": false,
@@ -3126,6 +3133,21 @@ impl Core {
                     .await?;
                 serde_json::to_value(completions).map_err(|_| internal())
             }
+            "team.completion.report" => {
+                if !self.completion_read_ready() {
+                    return Err(RpcError::new(
+                        wire::NOT_READY,
+                        "team completion history is not ready",
+                    ));
+                }
+                let args: CompletionReportRequest = object(params)?;
+                let report = self
+                    .with_store(move |store| {
+                        store.completion_report(args.session_id, args.completion_id)
+                    })
+                    .await?;
+                Ok(json!({"untrusted_report": report}))
+            }
             "session.title.set" => {
                 if !operator {
                     return Err(RpcError::new(
@@ -3549,23 +3571,11 @@ impl Core {
                     .map(serde_json::to_value)
                     .transpose()
                     .map_err(|_| internal())?;
-                let persona = if member.context.trim().is_empty() {
-                    if tools {
-                        format!(
-                            "You are the team member {}. Use only the exposed member tools when useful, then reply with text.",
-                            member.name
-                        )
-                    } else {
-                        format!(
-                            "You are the team member {}. Reply with text only.",
-                            member.name
-                        )
-                    }
-                } else {
-                    member.context.clone()
-                };
+                let system = runtime
+                    .member_system_prompt(&member.name, &member.context, tools)
+                    .await?;
                 let mut messages = Vec::with_capacity(history.len() + 2);
-                messages.push(json!({"role":"system","content":persona}));
+                messages.push(json!({"role":"system","content":system}));
                 for message in &history {
                     messages.push(json!({"role":message.role,"content":message.content}));
                 }
@@ -4529,8 +4539,10 @@ struct InvokeTeamMember {
     member_id: Uuid,
     #[serde(alias = "message")]
     input: String,
-    /// Explicit opt-in to the bounded read-only member tool loop. Omitting this
-    /// field preserves the legacy exactly-one-request invocation.
+    /// Explicit opt-in to the bounded member tool loop. Omitting this field
+    /// preserves the legacy exactly-one-request invocation; mutating tools
+    /// follow the same session policy and are silently denied when approval
+    /// would be required.
     #[serde(default)]
     tools: bool,
     /// Explicit opt-in to the task-linked manual lifecycle. Omitting this field
@@ -4557,6 +4569,12 @@ struct ListTeamCompletions {
     session_id: Uuid,
     #[serde(default)]
     limit: Option<u32>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompletionReportRequest {
+    session_id: Uuid,
+    completion_id: Uuid,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

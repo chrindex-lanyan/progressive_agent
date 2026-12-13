@@ -15,7 +15,12 @@ impl RuntimeService {
             let (version, initial, calls, inputs, legacy) = self
                 .db(move |store| {
                     let version = store.recovery_version(session)?;
-                    let mut state = RecoveryState::default();
+                    let mut state = RecoveryState {
+                        authority: TeamInputAuthority::with_consumed(consumed_input_ids(
+                            store, session,
+                        )?),
+                        ..RecoveryState::default()
+                    };
                     let mut calls = CallEvidence::default();
                     let mut inputs = crate::storage::InputConsumption::default();
                     let mut ledger = crate::budget::Ledger::default();
@@ -53,6 +58,7 @@ impl RuntimeService {
                 Some(RecoveredAuthority {
                     version: version.clone(),
                     read_only: initial.authority.read_only(),
+                    ever_direct: initial.authority.ever_direct(),
                     count: initial.count,
                 }),
             )
@@ -142,7 +148,12 @@ impl RuntimeService {
                     let state = if same_journal(store, session, &version)? {
                         initial
                     } else {
-                        let mut current = RecoveryState::default();
+                        let mut current = RecoveryState {
+                            authority: TeamInputAuthority::with_consumed(consumed_input_ids(
+                                store, session,
+                            )?),
+                            ..RecoveryState::default()
+                        };
                         store.visit_observed_journal(session, |event| current.observe(event))?;
                         current
                     };
@@ -155,6 +166,7 @@ impl RuntimeService {
             s.revision = controls.revision;
             s.controls = controls.controls;
             s.team_read_only = state.authority.read_only();
+            s.ever_direct = state.authority.ever_direct();
             s.hydrated = true;
             s.owner = None;
             s.previous_process = state.previous_process;

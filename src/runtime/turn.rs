@@ -362,9 +362,13 @@ impl RuntimeService {
         if !read_only && step.model.capabilities.tools {
             if creation {
                 registry.push(super::team::archive_definition());
+                registry.push(super::team::stop_definition());
             }
             if help {
-                super::extend_help_names(&mut registry, &[super::team::ARCHIVE_TOOL]);
+                super::extend_help_names(
+                    &mut registry,
+                    &[super::team::ARCHIVE_TOOL, super::team::STOP_TOOL],
+                );
             }
         }
         if !read_only && step.model.capabilities.tools {

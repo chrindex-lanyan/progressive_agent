@@ -322,9 +322,21 @@ fn validate_member_tool_effect(
         }
         return Ok(());
     }
+    let mutating = crate::team::MEMBER_MUTATING_TOOL_NAMES.contains(&tool_name);
     if effect == "confirmed" {
+        if !mutating {
+            return Err(RpcError::invalid_params(
+                "confirmed effect is not valid for read-only member tools",
+            ));
+        }
+        if result.get("status").and_then(Value::as_str) != Some("completed") {
+            return Err(RpcError::invalid_params(
+                "confirmed effect requires a completed member tool result",
+            ));
+        }
+    } else if mutating && effect == "read" {
         return Err(RpcError::invalid_params(
-            "confirmed effect is not valid for read-only member tools",
+            "read effect is not valid for mutating member tools",
         ));
     }
     Ok(())
@@ -928,6 +940,7 @@ fn completion_row(row: &Row<'_>) -> rusqlite::Result<CompletionView> {
         error_code: row.get(7)?,
         created_at: row.get(8)?,
         notice_input_id: optional_uuid_column(row, 9)?,
+        has_full_report: false,
     })
 }
 
@@ -1502,6 +1515,16 @@ impl Storage {
         member_id: Uuid,
     ) -> std::result::Result<(TeamMember, bool), RpcError> {
         self.stop_member_with_change_reason(session, member_id, "member_stopped")
+    }
+
+    /// A leader tool stop carries distinct provenance from a client/operator
+    /// stop, while sharing the same durable cancellation and notice path.
+    pub(crate) fn stop_member_from_leader_with_change(
+        &mut self,
+        session: Uuid,
+        member_id: Uuid,
+    ) -> std::result::Result<(TeamMember, bool), RpcError> {
+        self.stop_member_with_change_reason(session, member_id, "stopped_by_leader")
     }
 
     /// Quarantine a member after a failed finalizer with a distinct durable reason.
@@ -2353,20 +2376,29 @@ impl Storage {
         session: Uuid,
         completion_id: Uuid,
     ) -> std::result::Result<CompletionNoticeSource, RpcError> {
-        let (completion, team_id, run_status, dispatch_status, member_role, input_content): (
+        let (
+            completion,
+            team_id,
+            run_status,
+            dispatch_status,
+            member_role,
+            input_content,
+            run_output,
+        ): (
             CompletionView,
             Uuid,
             String,
             String,
             String,
             String,
+            Option<String>,
         ) = self
             .db
             .query_row(
                 "SELECT completion.id,completion.member_id,completion.run_id,completion.task_id,
                         completion.status,completion.summary,completion.error_kind,
                         completion.error_code,completion.created_at,notice.id,
-                        team.id,run.status,dispatch.status,member.role,notice.content
+                        team.id,run.status,dispatch.status,member.role,notice.content,run.output
                  FROM team_completions completion
                  JOIN teams team ON team.id=completion.team_id
                  JOIN team_member_runs run ON run.id=completion.run_id
@@ -2391,6 +2423,7 @@ impl Storage {
                         row.get(12)?,
                         row.get(13)?,
                         row.get(14)?,
+                        row.get::<_, Option<String>>(15)?,
                     ))
                 },
             )
@@ -2416,7 +2449,8 @@ impl Storage {
             return Err(invalid());
         }
         let source =
-            CompletionNoticeSource::from_completion(team_id, &completion).map_err(|_| invalid())?;
+            CompletionNoticeSource::from_completion(team_id, &completion, run_output.as_deref())
+                .map_err(|_| invalid())?;
         if source.notice_content() != input_content {
             return Err(invalid());
         }
@@ -2439,6 +2473,7 @@ impl Storage {
             run_attempt,
             member_role,
             input_content,
+            run_output,
         ): (
             CompletionView,
             Uuid,
@@ -2447,13 +2482,15 @@ impl Storage {
             i64,
             String,
             String,
+            Option<String>,
         ) = self
             .db
             .query_row(
                 "SELECT completion.id,completion.member_id,completion.run_id,completion.task_id,
                         completion.status,completion.summary,completion.error_kind,
                         completion.error_code,completion.created_at,notice.id,
-                        team.id,run.status,run.dispatch_id,run.attempt,member.role,notice.content
+                        team.id,run.status,run.dispatch_id,run.attempt,member.role,notice.content,
+                        run.output
                  FROM team_completions completion
                  JOIN teams team ON team.id=completion.team_id
                  JOIN team_member_runs run ON run.id=completion.run_id
@@ -2477,6 +2514,7 @@ impl Storage {
                         row.get(13)?,
                         row.get(14)?,
                         row.get(15)?,
+                        row.get::<_, Option<String>>(16)?,
                     ))
                 },
             )
@@ -2501,6 +2539,7 @@ impl Storage {
             run_dispatch_id,
             run_attempt,
             &completion,
+            run_output.as_deref(),
         )
         .map_err(|_| invalid())?;
         if source.notice_content() != input_content {
@@ -5093,6 +5132,7 @@ impl Storage {
         session: Uuid,
         run: &MemberRun,
         completion: &CompletionView,
+        report: Option<&str>,
     ) -> std::result::Result<Option<Uuid>, RpcError> {
         if run.dispatch_id.is_none() {
             return Ok(None);
@@ -5107,8 +5147,8 @@ impl Storage {
                     .with_data(json!({"code":"team_completion_identity_mismatch"})),
             );
         }
-        let source =
-            CompletionNoticeSource::from_completion(run.team_id, completion).map_err(|reason| {
+        let source = CompletionNoticeSource::from_completion(run.team_id, completion, report)
+            .map_err(|reason| {
                 RpcError::new(STORAGE_ERROR, "automatic completion notice is invalid")
                     .with_data(json!({"code":"team_completion_notice_invalid","reason":reason}))
             })?;
@@ -5158,13 +5198,14 @@ impl Storage {
         session: Uuid,
         run: &MemberRun,
         completion: &CompletionView,
+        report: Option<&str>,
     ) -> std::result::Result<(), RpcError> {
         if run.task_id.is_none() {
             Self::insert_member_message_completion_notice(tx, session, run, completion)
         } else if run.dispatch_id.is_some() {
-            Self::insert_auto_completion_notice(tx, session, run, completion).map(|_| ())
+            Self::insert_auto_completion_notice(tx, session, run, completion, report).map(|_| ())
         } else {
-            Self::insert_manual_completion_notice(tx, session, run, completion).map(|_| ())
+            Self::insert_manual_completion_notice(tx, session, run, completion, report).map(|_| ())
         }
     }
 
@@ -5215,6 +5256,7 @@ impl Storage {
         session: Uuid,
         run: &MemberRun,
         completion: &CompletionView,
+        report: Option<&str>,
     ) -> std::result::Result<Option<Uuid>, RpcError> {
         if run.dispatch_id.is_some() || run.task_id.is_none() {
             return Ok(None);
@@ -5253,6 +5295,7 @@ impl Storage {
             run.dispatch_id,
             run.attempt,
             completion,
+            report,
         )
         .map_err(|reason| {
             RpcError::new(STORAGE_ERROR, "manual completion notice is invalid")
@@ -5423,8 +5466,9 @@ impl Storage {
                 error_code: None,
                 created_at: now.clone(),
                 notice_input_id: None,
+                has_full_report: false,
             };
-            Self::insert_run_completion_notice(&tx, session, &run, &completion)?;
+            Self::insert_run_completion_notice(&tx, session, &run, &completion, Some(output))?;
             let completion_changed = tx
                 .execute(
                     "INSERT INTO team_completions(id,team_id,member_id,run_id,task_id,status,summary,error_kind,error_code,created_at)
@@ -5560,8 +5604,9 @@ impl Storage {
                 error_code: Some(code.to_owned()),
                 created_at: now.clone(),
                 notice_input_id: None,
+                has_full_report: false,
             };
-            Self::insert_run_completion_notice(&tx, session, &run, &completion)?;
+            Self::insert_run_completion_notice(&tx, session, &run, &completion, None)?;
             let completion_changed = tx
                 .execute(
                     "INSERT INTO team_completions(id,team_id,member_id,run_id,task_id,status,summary,error_kind,error_code,created_at)
@@ -5794,8 +5839,9 @@ impl Storage {
                 error_code: None,
                 created_at: now.clone(),
                 notice_input_id: None,
+                has_full_report: false,
             };
-            Self::insert_run_completion_notice(&tx, session, &run, &completion)?;
+            Self::insert_run_completion_notice(&tx, session, &run, &completion, Some(output))?;
             let completion_changed = tx
                 .execute(
                     "INSERT INTO team_completions(id,team_id,member_id,run_id,task_id,status,summary,error_kind,error_code,created_at)
@@ -5958,8 +6004,9 @@ impl Storage {
                 error_code: Some(code.to_owned()),
                 created_at: now.clone(),
                 notice_input_id: None,
+                has_full_report: false,
             };
-            Self::insert_run_completion_notice(&tx, session, &run, &completion)?;
+            Self::insert_run_completion_notice(&tx, session, &run, &completion, None)?;
             let completion_changed = tx
                 .execute(
                     "INSERT INTO team_completions(id,team_id,member_id,run_id,task_id,status,summary,error_kind,error_code,created_at)
@@ -6810,7 +6857,10 @@ impl Storage {
             .prepare(
                 "SELECT completion.id,completion.member_id,completion.run_id,completion.task_id,
                         completion.status,completion.summary,completion.error_kind,
-                        completion.error_code,completion.created_at,notice.id
+                        completion.error_code,completion.created_at,notice.id,
+                        CASE WHEN notice.origin IN ('team_completion','team_manual_completion')
+                                   AND instr(notice.content,'\"untrusted_report\"') > 0
+                             THEN 1 ELSE 0 END
                  FROM team_completions completion
                  JOIN teams team ON team.id=completion.team_id
                  LEFT JOIN inputs notice ON notice.id=completion.id
@@ -6825,11 +6875,77 @@ impl Storage {
         let rows = stmt
             .query_map(
                 params![team.id.to_string(), i64::from(limit), session.to_string()],
-                completion_row,
+                |row| {
+                    let mut view = completion_row(row)?;
+                    view.has_full_report = row.get::<_, i64>(10)? != 0;
+                    Ok(view)
+                },
             )
             .map_err(storage_error)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(storage_error)
+    }
+
+    /// Read the full report carried by one durable completion notice. The list
+    /// endpoint only returns a summary and a boolean marker; this endpoint is
+    /// the explicit, single-notice opt-in for the full untrusted text.
+    pub fn completion_report(
+        &self,
+        session: Uuid,
+        completion_id: Uuid,
+    ) -> std::result::Result<Option<String>, RpcError> {
+        if completion_id.is_nil() {
+            return Err(RpcError::invalid_params("completion id must not be nil"));
+        }
+        self.check_healthy()?;
+        self.get_session(session)?;
+        let row = self
+            .db
+            .query_row(
+                "SELECT notice.origin,notice.content
+                 FROM team_completions completion
+                 JOIN teams team ON team.id=completion.team_id
+                 JOIN inputs notice ON notice.id=completion.id
+                   AND notice.operation_id=completion.id
+                   AND notice.session_id=team.root_session_id
+                   AND notice.created_at=completion.created_at
+                 WHERE completion.id=?1 AND team.root_session_id=?2",
+                params![completion_id.to_string(), session.to_string()],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(storage_error)?;
+        let Some((origin, content)) = row else {
+            return Err(RpcError::new(NOT_FOUND, "team completion not found"));
+        };
+        let invalid = || {
+            RpcError::new(CONFLICT, "team completion report is inconsistent")
+                .with_data(json!({"code":"team_completion_report_invalid"}))
+        };
+        if content.is_empty() || content.len() > MAX_COMPLETION_NOTICE_BYTES {
+            return Err(invalid());
+        }
+        match origin.as_str() {
+            "team_completion" => {
+                let source =
+                    CompletionNoticeSource::from_notice_content(&content).map_err(|_| invalid())?;
+                source.validate().map_err(|_| invalid())?;
+                if source.notice_content() != content {
+                    return Err(invalid());
+                }
+                Ok(source.untrusted_report)
+            }
+            "team_manual_completion" => {
+                let source = ManualCompletionNoticeSource::from_notice_content(&content)
+                    .map_err(|_| invalid())?;
+                source.validate().map_err(|_| invalid())?;
+                if source.notice_content() != content {
+                    return Err(invalid());
+                }
+                Ok(source.untrusted_report)
+            }
+            _ => Ok(None),
+        }
     }
 
     pub fn team_mode(&self, session: Uuid) -> std::result::Result<bool, RpcError> {

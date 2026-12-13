@@ -69,6 +69,138 @@ fn start_tool_with_limits(
 }
 
 #[test]
+fn completion_notice_carries_full_report_and_report_endpoint() {
+    let (_temp, mut storage, session, member) = fixture();
+    let task_id = storage.seed_test_auto_task(session).unwrap();
+    let run = storage
+        .seed_legacy_dispatch_run(
+            session,
+            member.id,
+            task_id,
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            "report-test",
+            &selection(),
+            "do work",
+            None,
+        )
+        .unwrap();
+    let report = format!("{}\nfull-tail", "r".repeat(3000));
+    storage
+        .complete_member_run(session, run.id, member.id, &report, "stop", None)
+        .unwrap();
+
+    let completions = storage.completion_list(session, 10).unwrap();
+    assert_eq!(completions.len(), 1);
+    let completion = &completions[0];
+    assert!(completion.has_full_report);
+    assert_eq!(completion.summary.chars().count(), 1024);
+    assert_eq!(
+        storage
+            .completion_report(session, completion.id)
+            .unwrap()
+            .as_deref(),
+        Some(report.as_str())
+    );
+
+    let source = storage
+        .team_completion_source(session, completion.id)
+        .unwrap();
+    assert_eq!(source.untrusted_report.as_deref(), Some(report.as_str()));
+    assert!(!source.untrusted_report_truncated);
+
+    let listed = storage
+        .list_inputs(session)
+        .unwrap()
+        .into_iter()
+        .find(|input| input.id == completion.id)
+        .unwrap();
+    assert!(listed.content.chars().count() <= 241);
+    let pending = storage
+        .pending_inputs(session)
+        .unwrap()
+        .into_iter()
+        .find(|input| input.id == completion.id)
+        .unwrap();
+    assert!(pending.content.contains("full-tail"));
+}
+
+#[test]
+fn completion_report_is_absent_for_failed_and_taskless_notices() {
+    let (_temp, mut storage, session, member) = fixture();
+    let task_id = storage.seed_test_auto_task(session).unwrap();
+    let run = storage
+        .seed_legacy_dispatch_run(
+            session,
+            member.id,
+            task_id,
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            "report-test",
+            &selection(),
+            "do work",
+            None,
+        )
+        .unwrap();
+    storage
+        .fail_member_run(
+            session,
+            run.id,
+            member.id,
+            "provider",
+            "member_provider_error",
+            None,
+        )
+        .unwrap();
+    let completions = storage.completion_list(session, 10).unwrap();
+    assert_eq!(completions.len(), 1);
+    assert!(!completions[0].has_full_report);
+    assert_eq!(
+        storage
+            .completion_report(session, completions[0].id)
+            .unwrap(),
+        None
+    );
+
+    let leader = storage.team(session).unwrap().unwrap().leader_member_id;
+    let message = storage
+        .send_message(session, Some(leader), Some(member.id), "wake")
+        .unwrap();
+    let message_run = storage
+        .start_member_message_run(
+            session,
+            Uuid::new_v4(),
+            member.id,
+            &selection(),
+            &tool_limits(),
+            message.id,
+            1,
+        )
+        .unwrap();
+    storage
+        .complete_member_run_progress(
+            session,
+            message_run.id,
+            member.id,
+            "taskless reply",
+            "stop",
+            None,
+            &MemberRunProgress::default(),
+        )
+        .unwrap();
+    let completions = storage.completion_list(session, 10).unwrap();
+    let taskless = completions
+        .iter()
+        .find(|completion| completion.run_id == message_run.id)
+        .expect("taskless completion exists");
+    assert!(!taskless.has_full_report);
+    assert_eq!(
+        storage.completion_report(session, taskless.id).unwrap(),
+        None
+    );
+}
+
+#[test]
 fn stopped_member_releases_active_quota() {
     let (_temp, mut storage, session, member) = fixture();
     let error = storage

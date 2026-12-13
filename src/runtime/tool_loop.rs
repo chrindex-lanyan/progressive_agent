@@ -4,7 +4,7 @@ use super::*;
 use crate::permission::PermissionMode;
 use crate::tools::PreparedTool;
 
-fn prepared_approval_route(
+pub(super) fn prepared_approval_route(
     prepared: &PreparedTool,
     mode: PermissionMode,
     local: bool,

@@ -18,7 +18,7 @@ use progressive_agent::providers::catalog::{ModelDefinition, ProviderCatalog, Pr
 use progressive_agent::providers::chat::Profile;
 use progressive_agent::runtime::RuntimeSettings;
 use progressive_agent::storage::Storage;
-use progressive_agent::tools::{ToolHost, ToolSettings};
+use progressive_agent::tools::{ExecutorSpec, ToolHost, ToolSettings};
 use progressive_agent::wire::{self, RpcError};
 use rusqlite::{Connection, OpenFlags};
 #[path = "support/live_tool.rs"]
@@ -452,7 +452,22 @@ async fn fixture_profile_options(
         providers: BTreeMap::from([("mock".into(), provider)]),
     };
     let store = Storage::open(&data, &workspace).unwrap();
-    let tools = Arc::new(ToolHost::new(&workspace, ToolSettings::default()).unwrap());
+    let mut tool_settings = ToolSettings::default();
+    tool_settings.executors.insert(
+        "printf".into(),
+        ExecutorSpec {
+            program: "/usr/bin/printf".into(),
+            env_allowlist: Vec::new(),
+        },
+    );
+    tool_settings.executors.insert(
+        "python3".into(),
+        ExecutorSpec {
+            program: "/usr/bin/python3".into(),
+            env_allowlist: Vec::new(),
+        },
+    );
+    let tools = Arc::new(ToolHost::new(&workspace, tool_settings).unwrap());
     let core = Core::new(store, 8);
     core.configure_catalog_runtime(tools, catalog, PromptSettings::default(), settings.clone())
         .await
@@ -692,6 +707,34 @@ fn named_tool_names(value: &Value) -> Vec<String> {
         .collect()
 }
 
+async fn establish_direct_authority(fixture: &Fixture, session: Uuid) {
+    fixture.mock.push(text_message("leader ready"));
+    let before = fixture.mock.count();
+    fixture
+        .call(
+            "session.submit",
+            json!({
+                "session_id":session,
+                "operation_id":Uuid::new_v4(),
+                "text":"Set up the workspace.",
+            }),
+        )
+        .await
+        .unwrap();
+    fixture.wait_count(before + 1).await;
+    for _ in 0..200 {
+        let state = fixture
+            .call("session.state", json!({"session_id":session}))
+            .await
+            .unwrap();
+        if state["active_run_id"].is_null() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("leader turn did not finish");
+}
+
 #[tokio::test]
 async fn manual_file_read_uses_two_requests_and_durable_evidence() {
     let fixture = fixture().await;
@@ -729,8 +772,17 @@ async fn manual_file_read_uses_two_requests_and_durable_evidence() {
     let first = fixture.mock.request(0);
     assert_eq!(
         tool_names(&first["tools"]),
-        vec!["file_read", "file_list", "file_glob", "file_search", "help"],
-        "the member request exposes the stable read-only definitions"
+        vec![
+            "file_read",
+            "file_list",
+            "file_glob",
+            "file_search",
+            "help",
+            "file_write",
+            "file_edit",
+            "command_execute"
+        ],
+        "the member request exposes the fixed read/write/execute definitions"
     );
     assert!(
         first["messages"]
@@ -753,10 +805,19 @@ async fn manual_file_read_uses_two_requests_and_durable_evidence() {
         .collect::<Vec<_>>();
     assert_eq!(
         help_names,
-        vec!["file_read", "file_list", "file_glob", "file_search", "help"]
+        vec![
+            "file_read",
+            "file_list",
+            "file_glob",
+            "file_search",
+            "help",
+            "file_write",
+            "file_edit",
+            "command_execute"
+        ]
     );
-    assert!(!help_names.contains(&"file_write"));
-    assert!(!help_names.contains(&"command_execute"));
+    assert!(help_names.contains(&"file_write"));
+    assert!(help_names.contains(&"command_execute"));
 
     let second = fixture.mock.request(1);
     let tool_message = second["messages"]
@@ -795,7 +856,16 @@ async fn manual_file_read_uses_two_requests_and_durable_evidence() {
             tool_names(&serde_json::from_str(step["tools"].as_str().unwrap()).unwrap());
         assert_eq!(
             definitions,
-            vec!["file_read", "file_list", "file_glob", "file_search", "help"]
+            vec![
+                "file_read",
+                "file_list",
+                "file_glob",
+                "file_search",
+                "help",
+                "file_write",
+                "file_edit",
+                "command_execute"
+            ]
         );
         assert!(!step["response"].is_null());
     }
@@ -842,21 +912,90 @@ async fn manual_file_read_uses_two_requests_and_durable_evidence() {
 }
 
 #[tokio::test]
-async fn unsupported_write_and_command_are_denied_without_side_effects() {
+async fn member_workspace_write_and_sandboxed_command_are_confirmed() {
     let fixture = fixture().await;
     fixture.start_team().await;
+    let info = fixture.call("system.info", json!({})).await.unwrap();
+    assert_eq!(
+        info["team"]["member_mutation_tools"],
+        json!(["file.write", "file.edit", "command.execute"])
+    );
+    assert_eq!(info["team"]["member_approval_policy"], "silent_deny");
     let session = fixture.session().await;
     let member = fixture.member(session, "alpha", "tools", "alpha").await;
+    establish_direct_authority(&fixture, session).await;
     fixture.mock.push(calls_message(vec![
         call(
             "write-1",
             "file_write",
-            json!({"path":"escape.txt","content":"escaped"}),
+            json!({"path":"member.txt","content":"written","create_new":true}),
         ),
         call(
             "command-1",
             "command_execute",
-            json!({"command":"touch command-marker"}),
+            json!({"scripts":[{"executor":"printf","args":["member-command"]}]}),
+        ),
+    ]));
+    fixture.mock.push(text_message("mutations done"));
+
+    let invocation = fixture
+        .call(
+            "team.member.invoke",
+            json!({
+                "session_id": session,
+                "member_id": member,
+                "input": "write and run",
+                "tools": true,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invocation["content"], "mutations done");
+    assert_eq!(fixture.mock.count(), 3);
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("member.txt")).unwrap(),
+        "written"
+    );
+    let approvals: i64 = fixture
+        .db()
+        .query_row("SELECT count(*) FROM approvals", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(approvals, 0, "member calls never create approval rows");
+
+    let run_id: Uuid = serde_json::from_value(invocation["run"]["id"].clone()).unwrap();
+    let tools = fixture.tool_rows(run_id);
+    assert_eq!(tools.len(), 2);
+    assert_eq!(tools[0]["name"], "file.write");
+    assert_eq!(tools[0]["status"], "result");
+    assert_eq!(tools[0]["effect"], "confirmed");
+    assert_eq!(tools[1]["name"], "command.execute");
+    assert_eq!(tools[1]["status"], "result");
+    assert_eq!(tools[1]["effect"], "confirmed");
+    for tool in &tools {
+        let result: Value = serde_json::from_str(tool["result"].as_str().unwrap()).unwrap();
+        assert_eq!(result["status"], "completed");
+        assert_eq!(result["effect"], "confirmed");
+    }
+}
+
+#[tokio::test]
+async fn read_only_member_mutations_are_silently_denied_without_approvals() {
+    let fixture = fixture().await;
+    fixture.start_team().await;
+    let session = fixture.session().await;
+    let member = fixture.member(session, "alpha", "tools", "alpha").await;
+    // No direct user/operator batch was consumed, so the session permission
+    // mode is read-only even though the stored default is workspace-write.
+    fixture.mock.push(calls_message(vec![
+        call(
+            "write-1",
+            "file_write",
+            json!({"path":"escape.txt","content":"escaped","create_new":true}),
+        ),
+        call(
+            "command-1",
+            "command_execute",
+            json!({"scripts":[{"executor":"printf","args":["should-not-run"]}]}),
         ),
     ]));
     fixture.mock.push(text_message("denied done"));
@@ -876,12 +1015,11 @@ async fn unsupported_write_and_command_are_denied_without_side_effects() {
     assert_eq!(invocation["content"], "denied done");
     assert_eq!(fixture.mock.count(), 2);
     assert!(!fixture.workspace.join("escape.txt").exists());
-    assert!(!fixture.workspace.join("command-marker").exists());
     let approvals: i64 = fixture
         .db()
         .query_row("SELECT count(*) FROM approvals", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(approvals, 0, "unsupported tools never enter approval");
+    assert_eq!(approvals, 0, "silent denial never creates an approval row");
 
     let run_id: Uuid = serde_json::from_value(invocation["run"]["id"].clone()).unwrap();
     let tools = fixture.tool_rows(run_id);
@@ -891,16 +1029,58 @@ async fn unsupported_write_and_command_are_denied_without_side_effects() {
     for tool in &tools {
         assert_eq!(tool["status"], "denied");
         assert_eq!(tool["effect"], "none");
-        assert_eq!(tool["format_error"], 1);
+        assert_eq!(tool["format_error"], 0);
         let result: Value = serde_json::from_str(tool["result"].as_str().unwrap()).unwrap();
         assert_eq!(result["status"], "failed");
         assert_eq!(result["effect"], "none");
+        assert_eq!(result["result"]["code"], "member_tool_requires_approval");
         assert_eq!(result["result"]["not_executed"], true);
     }
-    let evidence = fixture.run_evidence(run_id);
-    assert_eq!(evidence["status"], "completed");
-    assert_eq!(evidence["tools"], 1);
-    assert_eq!(evidence["steps"], 2);
+}
+
+#[tokio::test]
+async fn workspace_write_host_command_is_silently_denied_without_approvals() {
+    let fixture = fixture().await;
+    fixture.start_team().await;
+    let session = fixture.session().await;
+    let member = fixture.member(session, "alpha", "tools", "alpha").await;
+    establish_direct_authority(&fixture, session).await;
+    fixture.mock.push(calls_message(vec![call(
+        "command-1",
+        "command_execute",
+        json!({"scripts":[{"executor":"python3","args":["-c","print('x')"]}]}),
+    )]));
+    fixture.mock.push(text_message("host command denied"));
+
+    let invocation = fixture
+        .call(
+            "team.member.invoke",
+            json!({
+                "session_id": session,
+                "member_id": member,
+                "input": "run host command",
+                "tools": true,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invocation["content"], "host command denied");
+    assert_eq!(fixture.mock.count(), 3);
+    let approvals: i64 = fixture
+        .db()
+        .query_row("SELECT count(*) FROM approvals", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(approvals, 0);
+
+    let run_id: Uuid = serde_json::from_value(invocation["run"]["id"].clone()).unwrap();
+    let tools = fixture.tool_rows(run_id);
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "command.execute");
+    assert_eq!(tools[0]["status"], "denied");
+    assert_eq!(tools[0]["effect"], "none");
+    let result: Value = serde_json::from_str(tools[0]["result"].as_str().unwrap()).unwrap();
+    assert_eq!(result["result"]["code"], "member_tool_requires_approval");
+    assert_eq!(result["result"]["not_executed"], true);
 }
 
 #[tokio::test]
@@ -944,7 +1124,16 @@ async fn member_generic_help_is_a_bounded_index() {
             .iter()
             .map(|card| card["name"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        vec!["file_read", "file_list", "file_glob", "file_search", "help"]
+        vec![
+            "file_read",
+            "file_list",
+            "file_glob",
+            "file_search",
+            "help",
+            "file_write",
+            "file_edit",
+            "command_execute"
+        ]
     );
     assert!(cards.iter().all(|card| card.get("function").is_none()));
 }
@@ -982,7 +1171,16 @@ async fn help_and_file_list_keep_allowlist_order_and_filter_help() {
     let first = fixture.mock.request(0);
     assert_eq!(
         tool_names(&first["tools"]),
-        vec!["file_read", "file_list", "file_glob", "file_search", "help"]
+        vec![
+            "file_read",
+            "file_list",
+            "file_glob",
+            "file_search",
+            "help",
+            "file_write",
+            "file_edit",
+            "command_execute"
+        ]
     );
     let help = first["tools"]
         .as_array()
@@ -998,11 +1196,20 @@ async fn help_and_file_list_keep_allowlist_order_and_filter_help() {
         .collect::<Vec<_>>();
     assert_eq!(
         names,
-        vec!["file_read", "file_list", "file_glob", "file_search", "help"]
+        vec![
+            "file_read",
+            "file_list",
+            "file_glob",
+            "file_search",
+            "help",
+            "file_write",
+            "file_edit",
+            "command_execute"
+        ]
     );
     assert_eq!(
         help["function"]["parameters"]["properties"]["names"]["maxItems"],
-        5
+        8
     );
 
     let run_id: Uuid = serde_json::from_value(invocation["run"]["id"].clone()).unwrap();
@@ -1027,16 +1234,13 @@ async fn help_and_file_list_keep_allowlist_order_and_filter_help() {
     assert_eq!(tool_messages[1]["tool_call_id"], "list-1");
     let help_result: Value =
         serde_json::from_str(tool_messages[0]["content"].as_str().unwrap()).unwrap();
-    assert!(
-        help_result["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|tool| {
-                let name = tool["function"]["name"].as_str().unwrap();
-                name != "file_write" && name != "command_execute"
-            })
-    );
+    let names = help_result["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(names, vec!["file_read", "file_list", "help"]);
 }
 
 #[tokio::test]
@@ -1341,7 +1545,16 @@ async fn openai_responses_round_trips_file_read() {
     let first = fixture.mock.request(0);
     assert_eq!(
         named_tool_names(&first["tools"]),
-        vec!["file_read", "file_list", "file_glob", "file_search", "help"]
+        vec![
+            "file_read",
+            "file_list",
+            "file_glob",
+            "file_search",
+            "help",
+            "file_write",
+            "file_edit",
+            "command_execute"
+        ]
     );
     assert!(first.get("messages").is_none());
     let second = fixture.mock.request(1);
@@ -1455,7 +1668,16 @@ async fn anthropic_messages_round_trips_file_read() {
     let first = fixture.mock.request(0);
     assert_eq!(
         named_tool_names(&first["tools"]),
-        vec!["file_read", "file_list", "file_glob", "file_search", "help"]
+        vec![
+            "file_read",
+            "file_list",
+            "file_glob",
+            "file_search",
+            "help",
+            "file_write",
+            "file_edit",
+            "command_execute"
+        ]
     );
     let second = fixture.mock.request(1);
     let second_text = serde_json::to_string(&second).unwrap();
@@ -2161,6 +2383,7 @@ async fn session_team_mode_gates_frozen_main_tool_and_preserves_existing_members
         "retired subagent_run must never be offered when team mode is off"
     );
     assert!(!offered_name(0, "team_archive"));
+    assert!(!offered_name(0, "team_stop"));
     set_mode(true);
     assert_eq!(view().await.unwrap()["enabled"], true);
     wait_done(2).await;
@@ -2176,6 +2399,7 @@ async fn session_team_mode_gates_frozen_main_tool_and_preserves_existing_members
     wait_done(4).await;
     assert!(offered(2));
     assert!(offered_name(2, "team_archive"));
+    assert!(offered_name(2, "team_stop"));
     for retired in [
         "subagent_run",
         "team_member_create",
@@ -2547,6 +2771,119 @@ async fn leader_sends_to_stopped_plain_member_and_blocks_until_its_reply() {
 }
 
 #[tokio::test]
+async fn member_prompt_is_fixed_then_agents_then_leader_context_and_fails_closed() {
+    let f = fixture().await;
+    f.start_team().await;
+    std::fs::write(f.workspace.join("AGENTS.md"), "project-rule-alpha").unwrap();
+    let session = f.session().await;
+    let member = f
+        .member(session, "prompt-worker", "plain", "leader-context-alpha")
+        .await;
+
+    let system_of = |request: &Value| -> String {
+        request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "system")
+            .unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    f.mock.push(text_message("invoked"));
+    let invoked = f
+        .call(
+            "team.member.invoke",
+            json!({"session_id":session,"member_id":member,"input":"direct task"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invoked["content"], "invoked");
+    let direct = system_of(&f.mock.request(0));
+    assert!(
+        direct.starts_with("You are the team member prompt-worker delegated by the main session.")
+    );
+    assert!(direct.contains("This run has no tool access."));
+    assert!(direct.contains("delivered to the leader as an untrusted report"));
+    let role_at = direct
+        .find("You are the team member prompt-worker")
+        .unwrap();
+    let rules_at = direct.find("project-rule-alpha").unwrap();
+    let context_at = direct.find("leader-context-alpha").unwrap();
+    assert!(
+        role_at < rules_at && rules_at < context_at,
+        "fixed role, then AGENTS.md, then leader task data: {direct}"
+    );
+    assert!(direct.contains("[Harness-added team task context from the leader"));
+    assert!(
+        !direct.starts_with("leader-context-alpha"),
+        "leader context must never replace the fixed role prompt"
+    );
+
+    Connection::open(f.data.join("storage.sqlite3"))
+        .unwrap()
+        .execute(
+            "INSERT INTO session_team_modes(session_id,enabled) VALUES (?1,1)",
+            [session.to_string()],
+        )
+        .unwrap();
+    f.mock.push(text_message("woken"));
+    f.call(
+        "team.message.send",
+        json!({"session_id":session,"recipient_member_id":member,"content":"wake task"}),
+    )
+    .await
+    .unwrap();
+    f.wait_count(2).await;
+    let woken = system_of(&f.mock.request(1));
+    assert!(woken.contains("project-rule-alpha"));
+    assert!(woken.contains("leader-context-alpha"));
+
+    // An invalid AGENTS.md must reject the wake instead of silently running the
+    // member without project constraints.
+    std::fs::write(f.workspace.join("AGENTS.md"), "x".repeat(16 * 1024 + 1)).unwrap();
+    f.call(
+        "team.message.send",
+        json!({"session_id":session,"recipient_member_id":member,"content":"blocked task"}),
+    )
+    .await
+    .unwrap();
+    let mut failed = None;
+    for _ in 0..300 {
+        if let Ok(row) = f.db().query_row(
+            "SELECT status,error_kind,error_code FROM team_member_runs
+             WHERE member_id=?1 ORDER BY rowid DESC LIMIT 1",
+            [member.to_string()],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        ) && row.0 == "failed"
+        {
+            failed = Some(row);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let failed = failed.expect("invalid AGENTS.md must fail the member run");
+    assert_eq!(failed.1.as_deref(), Some("protocol"));
+    assert_eq!(
+        failed.2.as_deref(),
+        Some("project_instructions_unavailable")
+    );
+    assert_eq!(
+        f.mock.count(),
+        2,
+        "a rejected wake must not reach the provider"
+    );
+}
+
+#[tokio::test]
 async fn running_member_can_reply_by_tool_to_a_stopped_leader() {
     let f = fixture_with_large_context().await;
     f.start_team().await;
@@ -2607,6 +2944,9 @@ async fn running_member_can_reply_by_tool_to_a_stopped_leader() {
             "file_glob",
             "file_search",
             "help",
+            "file_write",
+            "file_edit",
+            "command_execute",
             "team_message"
         ]
     );
@@ -3196,7 +3536,22 @@ async fn multi_model_team_fixture(max_team_members: u32) -> Fixture {
         ..RuntimeSettings::default()
     };
     let store = Storage::open(&data, &workspace).unwrap();
-    let tools = Arc::new(ToolHost::new(&workspace, ToolSettings::default()).unwrap());
+    let mut tool_settings = ToolSettings::default();
+    tool_settings.executors.insert(
+        "printf".into(),
+        ExecutorSpec {
+            program: "/usr/bin/printf".into(),
+            env_allowlist: Vec::new(),
+        },
+    );
+    tool_settings.executors.insert(
+        "python3".into(),
+        ExecutorSpec {
+            program: "/usr/bin/python3".into(),
+            env_allowlist: Vec::new(),
+        },
+    );
+    let tools = Arc::new(ToolHost::new(&workspace, tool_settings).unwrap());
     let core = Core::new(store, 8);
     core.configure_catalog_runtime(tools, catalog, PromptSettings::default(), settings.clone())
         .await
@@ -3218,6 +3573,184 @@ async fn multi_model_team_fixture(max_team_members: u32) -> Fixture {
         workspace,
         settings,
     }
+}
+
+#[tokio::test]
+async fn leader_team_stop_cancels_busy_member_and_is_idempotent() {
+    let f = fixture().await;
+    f.start_team().await;
+    let session = f.session().await;
+    let member = f.member(session, "stop-worker", "plain", "worker").await;
+    let other = f.member(session, "other-worker", "plain", "other").await;
+    Connection::open(f.data.join("storage.sqlite3"))
+        .unwrap()
+        .execute(
+            "INSERT INTO session_team_modes(session_id,enabled) VALUES (?1,1)",
+            [session.to_string()],
+        )
+        .unwrap();
+
+    let gate = f.mock.gate_plain_reply("late reply after stop");
+    f.call(
+        "team.message.send",
+        json!({"session_id":session,"recipient_member_id":member,"content":"long task"}),
+    )
+    .await
+    .unwrap();
+    f.wait_count(1).await;
+
+    f.mock.push(calls_message(vec![
+        call("stop-busy", "team_stop", json!({"member_id":member})),
+        call("stop-idle", "team_stop", json!({"member_id":member})),
+    ]));
+    f.mock.push(text_message("stopped the worker"));
+    f.call(
+        "session.submit",
+        json!({"session_id":session,"operation_id":Uuid::new_v4(),
+        "text":"Stop the busy worker."}),
+    )
+    .await
+    .unwrap();
+    f.wait_count(3).await;
+
+    let leader = f.mock.request(2);
+    assert!(
+        leader["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["function"]["name"] == "team_stop")
+    );
+    let busy = chat_tool_result(&leader, "stop-busy");
+    assert_eq!(busy["status"], "completed");
+    assert_eq!(busy["result"]["status"], "stopped");
+    assert_eq!(busy["result"]["was_busy"], true);
+    assert_eq!(busy["result"]["member_id"], json!(member));
+    let idle = chat_tool_result(&leader, "stop-idle");
+    assert_eq!(idle["status"], "completed");
+    assert_eq!(idle["result"]["status"], "stopped");
+    assert_eq!(idle["result"]["was_busy"], false);
+
+    let team = f
+        .call("team.get", json!({"session_id":session}))
+        .await
+        .unwrap();
+    let status = |id| {
+        team["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == json!(id))
+            .unwrap()["status"]
+            .clone()
+    };
+    assert_eq!(status(member), "stopped");
+    assert_eq!(status(other), "active");
+    let leader_id = team["leader"]["id"].as_str().unwrap();
+    let messages = f
+        .call(
+            "team.message.list",
+            json!({"session_id":session,"member_id":leader_id}),
+        )
+        .await
+        .unwrap();
+    let notice = messages
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| {
+            message["sender_member_id"] == json!(member)
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|content| content.contains("member_stopped"))
+        })
+        .expect("leader tool stop writes a durable stop notice");
+    let payload: Value = serde_json::from_str(notice["content"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["kind"], "member_stopped");
+    assert_eq!(payload["reason"], "stopped_by_leader");
+    assert_eq!(payload["status"], "stopped");
+
+    let completions = f
+        .call("team.completion.list", json!({"session_id":session}))
+        .await
+        .unwrap();
+    let stopped = completions
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["member_id"] == json!(member))
+        .expect("stop wrote a completion");
+    assert_eq!(stopped["status"], "stopped");
+    assert_eq!(stopped["error_code"], "member_stopped");
+
+    // Releasing the cancelled provider response must not create another request
+    // or overwrite the stopped completion.
+    gate.add_permits(1);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(f.mock.count(), 3);
+    let completions = f
+        .call("team.completion.list", json!({"session_id":session}))
+        .await
+        .unwrap();
+    assert_eq!(
+        completions
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["member_id"] == json!(member))
+            .unwrap()["status"],
+        "stopped"
+    );
+}
+
+#[tokio::test]
+async fn team_stop_rejects_the_leader_and_keeps_the_session_running() {
+    let f = fixture().await;
+    f.start_team().await;
+    let session = f.session().await;
+    f.member(session, "leader-stop-worker", "plain", "worker")
+        .await;
+    Connection::open(f.data.join("storage.sqlite3"))
+        .unwrap()
+        .execute(
+            "INSERT INTO session_team_modes(session_id,enabled) VALUES (?1,1)",
+            [session.to_string()],
+        )
+        .unwrap();
+    let team = f
+        .call("team.get", json!({"session_id":session}))
+        .await
+        .unwrap();
+    let leader = team["leader"]["id"].clone();
+    assert!(!leader.is_null(), "team creation materialized a leader");
+    f.mock.push(calls_message(vec![call(
+        "stop-leader",
+        "team_stop",
+        json!({"member_id":leader}),
+    )]));
+    f.mock.push(text_message("leader stop rejected"));
+    f.call(
+        "session.submit",
+        json!({"session_id":session,"operation_id":Uuid::new_v4(),
+        "text":"Try to stop the leader."}),
+    )
+    .await
+    .unwrap();
+    f.wait_count(2).await;
+    let result = chat_tool_result(&f.mock.request(1), "stop-leader");
+    assert_eq!(result["status"], "failed");
+    assert_eq!(result["result"]["code"], "team_stop_rejected");
+    assert!(
+        result["result"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("leader")
+    );
+    let team = f
+        .call("team.get", json!({"session_id":session}))
+        .await
+        .unwrap();
+    assert_eq!(team["leader"]["status"], "active");
 }
 
 #[tokio::test]
@@ -3280,7 +3813,13 @@ async fn minimal_four_tool_team_parallel_spawn_wait_message_and_archive() {
 
     let first_lead = f.mock.request(0);
     let names = tool_names(&first_lead["tools"]);
-    for expected in ["team_spawn", "team_message", "team_wait", "team_archive"] {
+    for expected in [
+        "team_spawn",
+        "team_message",
+        "team_wait",
+        "team_archive",
+        "team_stop",
+    ] {
         assert!(
             names.iter().any(|n| n == expected),
             "missing {expected} in {names:?}"

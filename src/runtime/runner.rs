@@ -658,16 +658,21 @@ impl RuntimeService {
                 let mut c = self.lock();
                 if let Some(s) = c.sessions.get_mut(&session) {
                     if !unattended {
+                        // A direct batch grants authority for this and every
+                        // later batch in the session. Team notices never clear it.
                         s.team_read_only = false;
+                        s.ever_direct = true;
                     } else if has_team {
-                        s.team_read_only = true;
+                        s.team_read_only = !s.ever_direct;
                     }
                     if let Some(owner) = s.owner.as_mut() {
                         if !unattended {
                             owner.automatic_wake = false;
-                        } else if !has_team {
-                            // Persist the unattended cap across subsequent steps,
-                            // which reload live settings even without new inputs.
+                        } else {
+                            // Any batch without direct input is an unattended
+                            // wake. The authority latch may keep the session
+                            // writable, but budget and step limits must stay
+                            // bounded without a human present.
                             owner.automatic_wake = true;
                         }
                     }
@@ -740,6 +745,7 @@ impl RuntimeService {
                                     &input.created_at,
                                     &injected_at,
                                     &input.content,
+                                    crate::context::COMPLETION_RENDERING_VERSION,
                                 )
                             }
                             crate::journal::InputOrigin::TeamManualCompletion => {
@@ -758,6 +764,7 @@ impl RuntimeService {
                                     &input.created_at,
                                     &injected_at,
                                     &input.content,
+                                    crate::context::COMPLETION_RENDERING_VERSION,
                                 )
                             }
                             crate::journal::InputOrigin::JobCompletion => {

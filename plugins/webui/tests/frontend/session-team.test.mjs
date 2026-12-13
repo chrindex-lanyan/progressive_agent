@@ -221,3 +221,53 @@ test('team mode fails closed on archived sessions and rejects a delayed save fro
   assert.equal(f.view.data().members[0].name, 'B');
 });
 
+
+test('member stop is confirmed, member-only, and refreshes the roster', async t => {
+  let loads = 0;
+  const f = fixture(t, method => {
+    if (method === 'team.get') {
+      loads++;
+      const view = snapshot('Worker');
+      view.leader = {id:'leader', name:'Lead', role:'leader', status:'active'};
+      view.members = [view.leader, ...view.members];
+      return view;
+    }
+    return [];
+  });
+  f.state.capabilities.add('team.member.stop');
+  const confirms = [];
+  const original = globalThis.confirm;
+  globalThis.confirm = message => { confirms.push(message); return true; };
+  t.after(() => { if (original) globalThis.confirm = original; else delete globalThis.confirm; });
+  f.view.syncSession(true);
+  await settle();
+  const list = f.node('settings-team-members');
+  const buttons = descendants(list).filter(node => node.tagName === 'BUTTON'
+    && node.className === 'team-member-stop');
+  assert.equal(buttons.length, 1, 'the leader must not get a stop button');
+  buttons[0].click();
+  for (let i = 0; i < 30 && (loads < 2 || !f.calls.includes('team.member.stop')); i++) await settle();
+  assert.equal(confirms.length, 1);
+  assert.match(confirms[0], /只停止该成员，不影响主会话和其他成员/);
+  assert.ok(f.calls.includes('team.member.stop'));
+  assert.ok(loads >= 2, 'a successful stop refreshes the roster');
+
+  // A declined confirmation sends nothing.
+  globalThis.confirm = message => { confirms.push(message); return false; };
+  f.view.render();
+  const next = descendants(f.node('settings-team-members')).find(node => node.tagName === 'BUTTON'
+    && node.className === 'team-member-stop');
+  next.click();
+  await settle();
+  assert.equal(f.calls.filter(call => call === 'team.member.stop').length, 1);
+});
+
+test('old Core without team.member.stop renders members without a stop action', async t => {
+  const f = fixture(t, method => method === 'team.get' ? snapshot('Worker') : []);
+  f.view.syncSession(true);
+  await settle();
+  const list = f.node('settings-team-members');
+  assert.equal(descendants(list).some(node => node.tagName === 'BUTTON'
+    && node.className === 'team-member-stop'), false);
+  assert.equal(f.calls.includes('team.member.stop'), false);
+});

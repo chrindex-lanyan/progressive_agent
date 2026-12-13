@@ -275,7 +275,9 @@ impl<'a> Reader<'a> {
         let operation = payload["operation_id"]
             .as_str()
             .and_then(|id| Uuid::parse_str(id).ok());
-        if payload["rendering_version"] != 1
+        if payload["rendering_version"]
+            .as_u64()
+            .is_none_or(|version| version < 1)
             || !origin.is_some_and(|origin| origin.is_direct())
             || event.event_id.is_nil()
             || payload["input_id"] != json!(event.event_id)
@@ -388,7 +390,11 @@ fn visible_text(
     if message["role"] != expected {
         return Err(limited("invalid visible history role"));
     }
-    if event.kind == "user.message" && event.payload["rendering_version"] == 1 {
+    if event.kind == "user.message"
+        && event.payload["rendering_version"]
+            .as_u64()
+            .is_some_and(|version| version >= 1)
+    {
         if let Some(text) = event.payload["original_content"].as_str() {
             return Ok(text.into());
         }

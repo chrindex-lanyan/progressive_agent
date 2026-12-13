@@ -318,7 +318,60 @@ impl TeamCoordinator {
                     return Err(error);
                 }
             };
-            let messages = member_messages(&member, &history, &run.input, model.capabilities.tools);
+            let messages = match runtime
+                .member_system_prompt(&member.name, &member.context, model.capabilities.tools)
+                .await
+            {
+                Ok(system) => member_messages(system, &history, &run.input),
+                Err(error) => {
+                    log::warn!(
+                        "member {member_id} wake rejected: member role prompt unavailable: {error}"
+                    );
+                    let storage = self.storage.clone();
+                    let runs = self.runs.clone();
+                    let failed = tokio::task::spawn_blocking(move || {
+                        with_terminal_storage(&storage, &runs, |store| {
+                            store.fail_member_run_progress(
+                                session,
+                                run_id,
+                                member_id,
+                                "protocol",
+                                "project_instructions_unavailable",
+                                None,
+                                &MemberRunProgress::default(),
+                            )
+                        })
+                    })
+                    .await;
+                    self.runs.unregister(run_id);
+                    match failed {
+                        Ok(Ok(_)) => {
+                            self.runs.notify_changed();
+                            if self.activity_ready.load(Ordering::SeqCst) {
+                                let _ = self.events.send(wire::notification(
+                                    "team.activity",
+                                    json!({
+                                        "session_id": session,
+                                        "kind": "run",
+                                        "run_id": run_id,
+                                        "member_id": member_id,
+                                        "status": "failed",
+                                    }),
+                                ));
+                            }
+                            return Ok(true);
+                        }
+                        Ok(Err(error)) => {
+                            log::warn!("failed to record member prompt failure: {error:?}");
+                            return Err(error);
+                        }
+                        Err(error) => {
+                            log::warn!("member failure recorder task panicked: {error}");
+                            return Err(team_storage_unavailable());
+                        }
+                    }
+                }
+            };
             if self.activity_ready.load(Ordering::SeqCst) {
                 let _ = self.events.send(wire::notification("team.activity", json!({
                     "session_id":session, "kind":"run", "run_id":run_id, "member_id":member_id, "status":"running",
@@ -780,29 +833,9 @@ async fn worker(
     }
 }
 
-fn member_messages(
-    member: &crate::team::TeamMember,
-    history: &[TeamMessage],
-    input: &str,
-    tools: bool,
-) -> Vec<serde_json::Value> {
-    let persona = if member.context.trim().is_empty() {
-        if tools {
-            format!(
-                "You are the team member {}. Use only the exposed member tools when useful, then reply with text.",
-                member.name
-            )
-        } else {
-            format!(
-                "You are the team member {}. Reply with text only.",
-                member.name
-            )
-        }
-    } else {
-        member.context.clone()
-    };
+fn member_messages(system: String, history: &[TeamMessage], input: &str) -> Vec<serde_json::Value> {
     let mut messages = Vec::with_capacity(history.len() + 2);
-    messages.push(json!({"role":"system","content":persona}));
+    messages.push(json!({"role":"system","content":system}));
     for message in history {
         messages.push(json!({"role":message.role,"content":message.content}));
     }

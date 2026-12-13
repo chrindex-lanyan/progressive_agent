@@ -35,6 +35,16 @@ pub const METHOD_SSH_STATUS: &str = "ssh.status";
 pub const HELPER_METHOD_HANDSHAKE: &str = "helper.handshake";
 pub const HELPER_METHOD_PING: &str = "helper.ping";
 
+pub const METHOD_FS_LIST: &str = "fs.list";
+pub const METHOD_FS_STAT: &str = "fs.stat";
+pub const METHOD_FS_READ: &str = "fs.read";
+pub const METHOD_FS_WRITE: &str = "fs.write";
+pub const METHOD_FS_MKDIR: &str = "fs.mkdir";
+pub const METHOD_FS_REMOVE: &str = "fs.remove";
+pub const METHOD_FS_RENAME: &str = "fs.rename";
+pub const METHOD_FS_GLOB: &str = "fs.glob";
+pub const METHOD_FS_SEARCH: &str = "fs.search";
+
 pub const fn protocol_version() -> ProtocolVersion {
     ProtocolVersion {
         major: WORKSPACE_PROTOCOL_MAJOR,
@@ -468,6 +478,278 @@ impl HelperHandshakeResult {
     }
 }
 
+/// Side-effect classification for remote workspace RPC results and transport errors.
+///
+/// Mutating calls interrupted by disconnect, helper crash, or timeout MUST report
+/// `Unknown` and MUST NEVER be auto-replayed.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteEffect {
+    None,
+    Applied,
+    Unknown,
+}
+
+impl RemoteEffect {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Applied => "applied",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Workspace-scoped routing envelope sent from Core to a `kind = "workspace"` plugin
+/// for session-bound helper RPCs (`fs.*`, `proc.*`, `job.*`, `shell.*`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceCallEnvelope<T> {
+    pub connection_id: String,
+    pub remote_root: String,
+    pub params: T,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct FsListParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FsEntry {
+    pub name: String,
+    pub path: String,
+    pub kind: String,
+    pub bytes: u64,
+    pub symlink: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FsListResult {
+    pub path: String,
+    pub entries: Vec<FsEntry>,
+    pub offset: usize,
+    pub next_offset: usize,
+    pub truncated: bool,
+    pub total_seen: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FsStatParams {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FsStatResult {
+    pub path: String,
+    pub exists: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub bytes: u64,
+    #[serde(default)]
+    pub symlink: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum FsReadEncoding {
+    #[default]
+    Auto,
+    Utf8,
+    Base64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FsReadParams {
+    pub path: String,
+    #[serde(default)]
+    pub offset: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<usize>,
+    #[serde(default)]
+    pub encoding: FsReadEncoding,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FsReadResult {
+    pub path: String,
+    pub bytes: u64,
+    pub offset: u64,
+    pub chunk_bytes: usize,
+    pub next_offset: u64,
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    pub encoding: String,
+    #[serde(default)]
+    pub content: Option<String>,
+    pub binary: bool,
+    pub truncated: bool,
+    #[serde(default)]
+    pub symlink: bool,
+    #[serde(default)]
+    pub in_git: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum FsWriteEncoding {
+    #[default]
+    Utf8,
+    Base64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FsWriteParams {
+    pub path: String,
+    pub content: String,
+    #[serde(default)]
+    pub encoding: FsWriteEncoding,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_sha256: Option<String>,
+    #[serde(default)]
+    pub create: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FsWriteResult {
+    pub path: String,
+    pub bytes: u64,
+    pub sha256: String,
+    pub created: bool,
+    pub effect: RemoteEffect,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FsMkdirParams {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FsMkdirResult {
+    pub path: String,
+    pub created: bool,
+    pub effect: RemoteEffect,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FsRemoveParams {
+    pub path: String,
+    #[serde(default)]
+    pub recursive: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FsRemoveResult {
+    pub path: String,
+    pub removed: bool,
+    pub effect: RemoteEffect,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FsRenameParams {
+    pub from: String,
+    pub to: String,
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FsRenameResult {
+    pub from: String,
+    pub to: String,
+    pub effect: RemoteEffect,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FsGlobParams {
+    pub pattern: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub include_hidden: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FsGlobEntry {
+    pub path: String,
+    pub kind: String,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FsGlobResult {
+    pub path: String,
+    pub pattern: String,
+    pub matches: Vec<FsGlobEntry>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FsSearchParams {
+    pub query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub regex: bool,
+    #[serde(default)]
+    pub case_sensitive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glob: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FsSearchMatch {
+    pub path: String,
+    pub line: u64,
+    pub column: u64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FsSearchResult {
+    pub path: String,
+    pub query: String,
+    pub engine: String,
+    pub matches: Vec<FsSearchMatch>,
+    pub truncated: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -581,5 +863,27 @@ mod tests {
             env: "BAD-ENV".into(),
         };
         assert_eq!(bad_env.validate(), Err("invalid_env_name"));
+    }
+
+    #[test]
+    fn workspace_call_envelope_and_fs_types_roundtrip_and_deny_unknown() {
+        let env = WorkspaceCallEnvelope {
+            connection_id: "dev-1".into(),
+            remote_root: "/srv/app".into(),
+            params: FsWriteParams {
+                path: "src/main.rs".into(),
+                content: "fn main() {}\n".into(),
+                encoding: FsWriteEncoding::Utf8,
+                expected_sha256: None,
+                create: true,
+            },
+        };
+        let encoded = serde_json::to_string(&env).unwrap();
+        let decoded: WorkspaceCallEnvelope<FsWriteParams> = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, env);
+        assert_eq!(RemoteEffect::Unknown.as_str(), "unknown");
+
+        let bad = r#"{"connection_id":"a","remote_root":"/x","params":{"path":"a"},"extra":1}"#;
+        assert!(serde_json::from_str::<WorkspaceCallEnvelope<FsStatParams>>(bad).is_err());
     }
 }

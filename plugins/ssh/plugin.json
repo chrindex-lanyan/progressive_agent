@@ -23,7 +23,16 @@
     "ssh.install_helper",
     "ssh.open",
     "ssh.close",
-    "ssh.status"
+    "ssh.status",
+    "fs.list",
+    "fs.stat",
+    "fs.read",
+    "fs.write",
+    "fs.mkdir",
+    "fs.remove",
+    "fs.rename",
+    "fs.glob",
+    "fs.search"
   ],
   "provides": {
     "display_aware": false,

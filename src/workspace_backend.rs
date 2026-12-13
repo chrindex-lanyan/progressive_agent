@@ -11,19 +11,30 @@ use std::{
     fmt,
     path::{Component, Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use pa_plugin_protocol::workspace::HandshakeResult;
+use pa_plugin_protocol::workspace::{
+    FsListResult, FsMkdirResult, FsReadEncoding, FsReadParams, FsReadResult, FsWriteResult,
+    HandshakeResult, METHOD_FS_LIST, METHOD_FS_MKDIR, METHOD_FS_READ, METHOD_FS_WRITE,
+    WorkspaceCallEnvelope,
+};
 
 use crate::{
-    images::ImageSource,
+    images::{ImageSource, MAX_IMAGE_BYTES},
+    plugin_registry::classify_media_by_extension,
     plugin_supervisor::PluginSupervisor,
     tools::{ToolError, ToolHost, ToolSettings},
     wire::RpcError,
 };
+
+const REMOTE_FS_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_REMOTE_EDIT_BYTES: u64 = 256 * 1024;
+const REMOTE_IMAGE_CHUNK_BYTES: usize = 384 * 1024;
 
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_CONNECTION_ID_BYTES: usize = 128;
@@ -395,14 +406,15 @@ impl WorkspaceBackend for LocalBackend {
 
 /// Remote workspace backend routed to an enabled `kind = "workspace"` plugin.
 ///
-/// Phase 2 wires plugin discovery, handshake verification, capability projection,
-/// and failure isolation; concrete remote file/command RPC operations arrive in
-/// Phases 4 and 5, so mutation/read calls fail closed here.
+/// Operator file operations (`workspace.files.*`), remote image reads, and
+/// helper-backed workspace RPCs route through [`PluginSupervisor::call_daemon_rpc`]
+/// using [`WorkspaceCallEnvelope`].
 pub struct PluginWorkspaceBackend {
     location: WorkspaceLocation,
     plugin_id: String,
     handshake: HandshakeResult,
     supervisor: Arc<PluginSupervisor>,
+    runtime_handle: Option<tokio::runtime::Handle>,
 }
 
 impl PluginWorkspaceBackend {
@@ -417,6 +429,7 @@ impl PluginWorkspaceBackend {
             plugin_id,
             handshake,
             supervisor,
+            runtime_handle: tokio::runtime::Handle::try_current().ok(),
         }
     }
 
@@ -431,6 +444,274 @@ impl PluginWorkspaceBackend {
     pub fn supervisor(&self) -> &Arc<PluginSupervisor> {
         &self.supervisor
     }
+
+    fn remote_scope(&self) -> Result<(&str, &str), RpcError> {
+        match &self.location {
+            WorkspaceLocation::Ssh {
+                connection_id,
+                remote_root,
+            } => Ok((connection_id.as_str(), remote_root.as_str())),
+            WorkspaceLocation::Local { .. } => Err(RpcError::new(
+                crate::wire::NOT_READY,
+                "local location cannot invoke remote workspace plugin",
+            )),
+        }
+    }
+
+    /// Calls a session-bound method (`fs.*`, `proc.*`, `job.*`, `shell.*`) on the
+    /// workspace plugin for this backend's `(connection_id, remote_root)`.
+    pub async fn call_remote_method(
+        &self,
+        method: &str,
+        params: Value,
+        rpc_timeout: Duration,
+    ) -> Result<Value, RpcError> {
+        let (connection_id, remote_root) = self.remote_scope()?;
+        let envelope = json!(WorkspaceCallEnvelope {
+            connection_id: connection_id.to_string(),
+            remote_root: remote_root.to_string(),
+            params: if params.is_null() { json!({}) } else { params },
+        });
+        self.supervisor
+            .call_daemon_rpc(&self.plugin_id, method, envelope, rpc_timeout)
+            .await
+    }
+
+    fn block_on_rpc<F, T>(&self, fut: F) -> Result<T, RpcError>
+    where
+        F: std::future::Future<Output = T>,
+    {
+        let handle = self
+            .runtime_handle
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+            .ok_or_else(|| {
+                RpcError::new(
+                    crate::wire::NOT_READY,
+                    "no async runtime available for remote workspace call",
+                )
+            })?;
+        Ok(handle.block_on(fut))
+    }
+
+    pub async fn workspace_file_op_async(
+        &self,
+        op: WorkspaceFileOp,
+        workspace_writable: bool,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        if !self.handshake.has_capability("fs") {
+            return Err(RpcError::new(
+                crate::wire::NOT_READY,
+                "remote workspace plugin does not advertise 'fs' capability",
+            ));
+        }
+        match op {
+            WorkspaceFileOp::OpenExternal => Err(RpcError::new(
+                crate::wire::NOT_READY,
+                "opening files in a local desktop application is unavailable for remote workspaces",
+            )
+            .with_data(json!({ "code": "remote_open_external_unsupported" }))),
+            WorkspaceFileOp::List => {
+                let raw = self
+                    .call_remote_method(METHOD_FS_LIST, params, REMOTE_FS_RPC_TIMEOUT)
+                    .await?;
+                let parsed: FsListResult = serde_json::from_value(raw).map_err(|_| {
+                    RpcError::new(crate::wire::NOT_READY, "malformed remote fs.list response")
+                })?;
+                let projected: Vec<Value> = parsed
+                    .entries
+                    .into_iter()
+                    .map(|e| {
+                        let is_dir = e.kind == "dir";
+                        let media = if is_dir {
+                            None
+                        } else {
+                            Some(classify_media_by_extension(&e.name))
+                        };
+                        json!({
+                            "name": e.name,
+                            "path": e.path,
+                            "kind": e.kind,
+                            "bytes": e.bytes,
+                            "extension": media.map_or("", |m| m.extension),
+                            "media_kind": media.map_or("directory", |m| m.kind),
+                            "mime": media.map_or("", |m| m.mime),
+                            "symlink": e.symlink,
+                        })
+                    })
+                    .collect();
+                Ok(json!({
+                    "path": parsed.path,
+                    "entries": projected,
+                    "truncated": parsed.truncated,
+                    "total_seen": parsed.total_seen,
+                }))
+            }
+            WorkspaceFileOp::Read => {
+                let mut req: FsReadParams =
+                    serde_json::from_value(if params.is_null() { json!({}) } else { params })
+                        .map_err(|_| {
+                            RpcError::invalid_params("invalid workspace.files.read parameters")
+                        })?;
+                let pre_media = classify_media_by_extension(&req.path);
+                let auto_omit_binary = req.encoding == FsReadEncoding::Auto
+                    && ((pre_media.kind == "image" && pre_media.extension != "svg")
+                        || pre_media.kind == "document");
+                if auto_omit_binary {
+                    req.offset = 0;
+                    req.max_bytes = Some(1);
+                }
+                let raw = self
+                    .call_remote_method(METHOD_FS_READ, json!(req), REMOTE_FS_RPC_TIMEOUT)
+                    .await?;
+                let parsed: FsReadResult = serde_json::from_value(raw).map_err(|_| {
+                    RpcError::new(crate::wire::NOT_READY, "malformed remote fs.read response")
+                })?;
+                let media = classify_media_by_extension(&parsed.path);
+                let media_json = json!({
+                    "extension": media.extension,
+                    "kind": media.kind,
+                    "mime": media.mime,
+                    "display_aware": media.display_aware,
+                });
+                let is_svg = media.extension == "svg";
+                let auto_omit_binary = req.encoding == FsReadEncoding::Auto
+                    && ((media.kind == "image" && !is_svg) || media.kind == "document");
+                if auto_omit_binary {
+                    return Ok(json!({
+                        "path": parsed.path,
+                        "bytes": parsed.bytes,
+                        "offset": 0,
+                        "chunk_bytes": 0,
+                        "next_offset": 0,
+                        "has_more": parsed.bytes > 0,
+                        "sha256": parsed.sha256,
+                        "encoding": "omitted",
+                        "content": Value::Null,
+                        "binary": true,
+                        "truncated": false,
+                        "writable": false,
+                        "media": media_json,
+                    }));
+                }
+                let writable = workspace_writable
+                    && !parsed.binary
+                    && !parsed.symlink
+                    && !parsed.in_git
+                    && !parsed.truncated
+                    && parsed.bytes <= MAX_REMOTE_EDIT_BYTES;
+                Ok(json!({
+                    "path": parsed.path,
+                    "bytes": parsed.bytes,
+                    "offset": parsed.offset,
+                    "chunk_bytes": parsed.chunk_bytes,
+                    "next_offset": parsed.next_offset,
+                    "has_more": parsed.has_more,
+                    "sha256": parsed.sha256,
+                    "encoding": parsed.encoding,
+                    "content": parsed.content,
+                    "binary": parsed.binary,
+                    "truncated": parsed.truncated,
+                    "writable": writable,
+                    "media": media_json,
+                }))
+            }
+            WorkspaceFileOp::Write => {
+                let raw = self
+                    .call_remote_method(METHOD_FS_WRITE, params, REMOTE_FS_RPC_TIMEOUT)
+                    .await?;
+                let parsed: FsWriteResult = serde_json::from_value(raw).map_err(|_| {
+                    RpcError::new(crate::wire::NOT_READY, "malformed remote fs.write response")
+                })?;
+                Ok(json!({
+                    "path": parsed.path,
+                    "bytes": parsed.bytes,
+                    "sha256": parsed.sha256,
+                    "created": parsed.created,
+                    "effect": parsed.effect,
+                }))
+            }
+            WorkspaceFileOp::Mkdir => {
+                let raw = self
+                    .call_remote_method(METHOD_FS_MKDIR, params, REMOTE_FS_RPC_TIMEOUT)
+                    .await?;
+                let parsed: FsMkdirResult = serde_json::from_value(raw).map_err(|_| {
+                    RpcError::new(crate::wire::NOT_READY, "malformed remote fs.mkdir response")
+                })?;
+                Ok(json!({
+                    "path": parsed.path,
+                    "created": parsed.created,
+                    "effect": parsed.effect,
+                }))
+            }
+        }
+    }
+
+    pub async fn read_image_source_async(
+        &self,
+        source: &ImageSource,
+    ) -> Result<Vec<u8>, ToolError> {
+        if !self.handshake.has_capability("fs") {
+            return Err(ToolError::new("remote_workspace_not_ready", false));
+        }
+        let mut out = Vec::new();
+        let mut offset = 0u64;
+        loop {
+            let params = json!(FsReadParams {
+                path: source.path.clone(),
+                offset,
+                max_bytes: Some(REMOTE_IMAGE_CHUNK_BYTES),
+                encoding: FsReadEncoding::Base64,
+            });
+            let raw = self
+                .call_remote_method(METHOD_FS_READ, params, REMOTE_FS_RPC_TIMEOUT)
+                .await
+                .map_err(|err| map_remote_image_error(&err))?;
+            let parsed: FsReadResult = serde_json::from_value(raw)
+                .map_err(|_| ToolError::new("filesystem_error", false))?;
+            if parsed.bytes > MAX_IMAGE_BYTES as u64 {
+                return Err(ToolError::new("image_too_large", false));
+            }
+            let encoded = parsed
+                .content
+                .as_deref()
+                .ok_or_else(|| ToolError::new("filesystem_error", false))?;
+            let chunk = BASE64
+                .decode(encoded.as_bytes())
+                .map_err(|_| ToolError::new("filesystem_error", false))?;
+            if out.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
+                return Err(ToolError::new("image_too_large", false));
+            }
+            out.extend_from_slice(&chunk);
+            if !parsed.has_more || chunk.is_empty() || parsed.next_offset <= offset {
+                break;
+            }
+            offset = parsed.next_offset;
+        }
+        Ok(out)
+    }
+}
+
+fn map_remote_image_error(err: &RpcError) -> ToolError {
+    if let Some(code) = err
+        .data
+        .as_ref()
+        .and_then(|d| d.get("code"))
+        .and_then(Value::as_str)
+    {
+        match code {
+            "outside_workspace" | "invalid_workspace_path" => {
+                return ToolError::new("outside_workspace", false);
+            }
+            "not_found" => return ToolError::new("not_found", false),
+            _ => {}
+        }
+    }
+    if err.code == crate::wire::NOT_FOUND {
+        return ToolError::new("not_found", false);
+    }
+    ToolError::new("filesystem_error", false)
 }
 
 impl WorkspaceBackend for PluginWorkspaceBackend {
@@ -451,7 +732,7 @@ impl WorkspaceBackend for PluginWorkspaceBackend {
             "plugin_id": self.plugin_id,
             "plugin_version": self.handshake.plugin_version,
             "protocol": format!("{}.{}", self.handshake.protocol.major, self.handshake.protocol.minor),
-            "supported": false,
+            "supported": self.handshake.has_capability("fs"),
             "capabilities": self.handshake.capabilities,
         })
     }
@@ -464,20 +745,18 @@ impl WorkspaceBackend for PluginWorkspaceBackend {
         Vec::new()
     }
 
-    fn read_image_source(&self, _source: &ImageSource) -> Result<Vec<u8>, ToolError> {
-        Err(ToolError::new("remote_workspace_not_ready", false))
+    fn read_image_source(&self, source: &ImageSource) -> Result<Vec<u8>, ToolError> {
+        self.block_on_rpc(self.read_image_source_async(source))
+            .unwrap_or_else(|_| Err(ToolError::new("remote_workspace_not_ready", false)))
     }
 
     fn workspace_file_op(
         &self,
-        _op: WorkspaceFileOp,
-        _writable: bool,
-        _params: Value,
+        op: WorkspaceFileOp,
+        writable: bool,
+        params: Value,
     ) -> Result<Value, RpcError> {
-        Err(RpcError::new(
-            crate::wire::NOT_READY,
-            "remote workspace file operations are not yet enabled",
-        ))
+        self.block_on_rpc(self.workspace_file_op_async(op, writable, params))?
     }
 }
 
@@ -782,5 +1061,197 @@ mod tests {
                 .workspace_file_op(WorkspaceFileOp::Read, true, json!({"path": "secret.txt"}))
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn plugin_workspace_backend_routes_file_ops_and_rejects_open_external() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        let plugins_dir = temp.path().join("plugins");
+        let ssh_dir = plugins_dir.join("ssh");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+
+        // Minimal mock workspace plugin speaking workspace.handshake + fs.* over stdio.
+        let script = ssh_dir.join("mock-ssh.py");
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import base64, hashlib, json, sys
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("type") == "plugin.bootstrap":
+        print(json.dumps({"type": "plugin.ready", "id": "ssh", "protocol": {"major": 1, "minor": 0}}), flush=True)
+        continue
+    rid = msg["id"]
+    m = msg["method"]
+    p = msg.get("params", {})
+    if m == "workspace.handshake":
+        res = {"protocol": {"major": 1, "minor": 0}, "backend_id": "ssh", "plugin_version": "0.1.0", "capabilities": ["fs", "search"]}
+    elif m == "fs.list":
+        res = {
+            "path": "",
+            "entries": [{"name": "main.rs", "path": "main.rs", "kind": "file", "bytes": 12, "symlink": False}],
+            "offset": 0, "next_offset": 1, "truncated": False, "total_seen": 1,
+        }
+    elif m == "fs.read":
+        inner = p["params"]
+        if inner.get("encoding") == "base64":
+            data = b"\x89PNG\r\n\x1a\n1234"
+            res = {
+                "path": inner["path"], "bytes": len(data), "offset": 0, "chunk_bytes": len(data),
+                "next_offset": len(data), "has_more": False, "sha256": hashlib.sha256(data).hexdigest(),
+                "encoding": "base64", "content": base64.b64encode(data).decode(), "binary": True,
+                "truncated": False, "symlink": False, "in_git": False,
+            }
+        else:
+            txt = "fn main() {}\n"
+            res = {
+                "path": inner["path"], "bytes": len(txt), "offset": 0, "chunk_bytes": len(txt),
+                "next_offset": len(txt), "has_more": False, "sha256": hashlib.sha256(txt.encode()).hexdigest(),
+                "encoding": "utf8", "content": txt, "binary": False,
+                "truncated": False, "symlink": False, "in_git": False,
+            }
+    elif m == "fs.write":
+        inner = p["params"]
+        raw_b = inner["content"].encode()
+        res = {"path": inner["path"], "bytes": len(raw_b), "sha256": hashlib.sha256(raw_b).hexdigest(), "created": inner.get("create", False), "effect": "applied"}
+    elif m == "fs.mkdir":
+        inner = p["params"]
+        res = {"path": inner["path"], "created": True, "effect": "applied"}
+    else:
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "not found"}}), flush=True)
+        continue
+    print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}), flush=True)
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            ssh_dir.join("plugin.json"),
+            json!({
+                "id": "ssh",
+                "name": "ssh",
+                "title": "Mock SSH",
+                "version": "0.1.0",
+                "kind": "workspace",
+                "lifecycle": "daemon",
+                "autostart": false,
+                "restart_policy": "never",
+                "description": "mock ssh workspace backend",
+                "platform": ["linux"],
+                "command": "mock-ssh.py",
+                "args": [],
+                "env_allowlist": ["PATH"],
+                "capabilities": ["workspace.handshake", "fs.list", "fs.read", "fs.write", "fs.mkdir"],
+                "provides": {
+                    "display_aware": false,
+                    "media_types": [],
+                    "tools": [],
+                    "providers": [],
+                    "workspace": {
+                        "id": "ssh",
+                        "protocol_version": 1,
+                        "capabilities": ["fs", "search"]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let registry = Arc::new(crate::plugin_registry::PluginRegistry::new(data_dir));
+        let warnings = registry.ensure_preset_plugins(Some(&plugins_dir));
+        assert!(
+            warnings.is_empty(),
+            "unexpected preset warnings: {warnings:?}"
+        );
+        let supervisor = PluginSupervisor::new(registry);
+
+        let loc = WorkspaceLocation::ssh("dev-box", "/srv/app").unwrap();
+        let backend =
+            BackendResolver::resolve_with_plugins(&loc, ToolSettings::default(), &supervisor)
+                .await
+                .unwrap();
+        assert_eq!(backend.context_info()["supported"], true);
+
+        // Execute through spawn_blocking exactly like Core RPC and runtime image submission.
+        let b1 = Arc::clone(&backend);
+        let listed = tokio::task::spawn_blocking(move || {
+            b1.workspace_file_op(WorkspaceFileOp::List, true, json!({}))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(listed["entries"][0]["name"], "main.rs");
+        assert_eq!(listed["entries"][0]["extension"], "code");
+        assert_eq!(listed["entries"][0]["media_kind"], "text");
+
+        let b2 = Arc::clone(&backend);
+        let read = tokio::task::spawn_blocking(move || {
+            b2.workspace_file_op(WorkspaceFileOp::Read, true, json!({"path": "main.rs"}))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(read["content"], "fn main() {}\n");
+        assert_eq!(read["writable"], true);
+
+        let b3 = Arc::clone(&backend);
+        let open_ext_err = tokio::task::spawn_blocking(move || {
+            b3.workspace_file_op(
+                WorkspaceFileOp::OpenExternal,
+                true,
+                json!({"path": "main.rs"}),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(
+            open_ext_err.data.unwrap()["code"],
+            "remote_open_external_unsupported"
+        );
+
+        let b4 = Arc::clone(&backend);
+        let img = tokio::task::spawn_blocking(move || {
+            b4.read_image_source(&ImageSource {
+                path: "logo.png".into(),
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(img, b"\x89PNG\r\n\x1a\n1234");
+
+        let b5 = Arc::clone(&backend);
+        let written = tokio::task::spawn_blocking(move || {
+            b5.workspace_file_op(
+                WorkspaceFileOp::Write,
+                true,
+                json!({"path": "new.txt", "content": "ok", "create": true}),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(written["created"], true);
+        assert_eq!(written["effect"], "applied");
+
+        let b6 = Arc::clone(&backend);
+        let mk = tokio::task::spawn_blocking(move || {
+            b6.workspace_file_op(WorkspaceFileOp::Mkdir, true, json!({"path": "sub"}))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(mk["created"], true);
+
+        supervisor.shutdown().await;
     }
 }

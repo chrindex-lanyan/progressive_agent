@@ -5,17 +5,19 @@ pub mod bootstrap;
 pub mod known_hosts;
 pub mod ssh_client;
 
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
 use pa_plugin_protocol::{
     NOT_READY, RpcError, failure, success, validate_request,
     workspace::{
         ActiveRemoteSession, CapabilitiesResult, HandshakeParams, HandshakeResult,
-        METHOD_CAPABILITIES, METHOD_HANDSHAKE, METHOD_SSH_CLOSE, METHOD_SSH_INSTALL_HELPER,
-        METHOD_SSH_OPEN, METHOD_SSH_PROBE, METHOD_SSH_STATUS, RemoteWorkspaceState, SshCloseParams,
+        METHOD_CAPABILITIES, METHOD_FS_GLOB, METHOD_FS_LIST, METHOD_FS_MKDIR, METHOD_FS_READ,
+        METHOD_FS_REMOVE, METHOD_FS_RENAME, METHOD_FS_SEARCH, METHOD_FS_STAT, METHOD_FS_WRITE,
+        METHOD_HANDSHAKE, METHOD_SSH_CLOSE, METHOD_SSH_INSTALL_HELPER, METHOD_SSH_OPEN,
+        METHOD_SSH_PROBE, METHOD_SSH_STATUS, RemoteEffect, RemoteWorkspaceState, SshCloseParams,
         SshCloseResult, SshInstallHelperParams, SshOpenParams, SshOpenResult, SshProbeParams,
         SshStatusParams, SshStatusResult, VALID_WORKSPACE_CAPABILITIES, WORKSPACE_PROTOCOL_MAJOR,
-        protocol_version,
+        WorkspaceCallEnvelope, protocol_version,
     },
 };
 use serde_json::{Value, json};
@@ -24,6 +26,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::{bootstrap::OpenedHelperSession, known_hosts::KnownHostsStore};
 
 pub const BACKEND_ID: &str = "ssh";
+const HELPER_FS_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct SessionKey {
@@ -279,7 +282,109 @@ impl PluginRuntime {
                 }
                 Ok(json!(SshStatusResult { sessions }))
             }
+            METHOD_FS_LIST | METHOD_FS_STAT | METHOD_FS_READ | METHOD_FS_GLOB
+            | METHOD_FS_SEARCH => {
+                self.forward_helper_rpc(method, params, HELPER_FS_TIMEOUT, false)
+                    .await
+            }
+            METHOD_FS_WRITE | METHOD_FS_MKDIR | METHOD_FS_REMOVE | METHOD_FS_RENAME => {
+                self.forward_helper_rpc(method, params, HELPER_FS_TIMEOUT, true)
+                    .await
+            }
             _ => Err(RpcError::new(-32601, format!("method not found: {method}"))),
+        }
+    }
+
+    async fn forward_helper_rpc(
+        &self,
+        method: &str,
+        raw_params: Value,
+        rpc_timeout: Duration,
+        mutating: bool,
+    ) -> Result<Value, RpcError> {
+        let env: WorkspaceCallEnvelope<Value> =
+            serde_json::from_value(raw_params).map_err(|_| {
+                RpcError::invalid_params(format!("invalid {method} workspace envelope"))
+            })?;
+        let key = SessionKey {
+            connection_id: env.connection_id.clone(),
+            remote_root: normalize_root_key(&env.remote_root),
+        };
+        let session = {
+            let mut guard = self.sessions.lock().await;
+            match guard.get(&key) {
+                Some(s) if !s.channel.is_dead() => Arc::clone(s),
+                Some(_) => {
+                    guard.remove(&key);
+                    return Err(RpcError::new(
+                        NOT_READY,
+                        format!("remote session '{}' is disconnected", env.connection_id),
+                    )
+                    .with_data(json!({
+                        "code": "remote_disconnected",
+                        "state": RemoteWorkspaceState::Disconnected,
+                        "effect": RemoteEffect::None,
+                        "method": method,
+                    })));
+                }
+                None => {
+                    return Err(RpcError::new(
+                        NOT_READY,
+                        format!("remote session '{}' is not open", env.connection_id),
+                    )
+                    .with_data(json!({
+                        "code": "remote_session_not_open",
+                        "state": RemoteWorkspaceState::Disconnected,
+                        "effect": RemoteEffect::None,
+                        "method": method,
+                    })));
+                }
+            }
+        };
+
+        match session.channel.call(method, env.params, rpc_timeout).await {
+            Ok(result) => Ok(result),
+            Err(err) => {
+                if session.channel.is_dead() {
+                    let mut guard = self.sessions.lock().await;
+                    if guard
+                        .get(&key)
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &session))
+                    {
+                        guard.remove(&key);
+                    }
+                    drop(guard);
+                    // Never auto-retry: interrupted mutations must surface effect="unknown".
+                    if mutating {
+                        return Err(RpcError::new(
+                            NOT_READY,
+                            format!(
+                                "remote connection interrupted during '{method}'; remote state is unknown"
+                            ),
+                        )
+                        .with_data(json!({
+                            "code": "remote_effect_unknown",
+                            "state": RemoteWorkspaceState::Disconnected,
+                            "effect": RemoteEffect::Unknown,
+                            "method": method,
+                        })));
+                    }
+                    return Err(RpcError::new(
+                        NOT_READY,
+                        format!(
+                            "remote connection interrupted during '{method}': {}",
+                            err.message
+                        ),
+                    )
+                    .with_data(json!({
+                        "code": "remote_disconnected",
+                        "state": RemoteWorkspaceState::Disconnected,
+                        "effect": RemoteEffect::None,
+                        "method": method,
+                    })));
+                }
+                Err(err)
+            }
         }
     }
 }

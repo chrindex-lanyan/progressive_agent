@@ -5,6 +5,9 @@
 //! via bounded newline-delimited JSON-RPC 2.0 on stdin/stdout, never binds TCP
 //! ports, never installs system services, and exits cleanly on stdin EOF.
 
+mod fs_ops;
+mod search;
+
 use std::{
     env, fs,
     io::{self, BufRead, BufReader, Write},
@@ -15,8 +18,12 @@ use std::{
 use pa_plugin_protocol::{
     MAX_FRAME_BYTES, NOT_READY, RESPONSE_TOO_LARGE, RpcError, failure, success, validate_request,
     workspace::{
-        HELPER_METHOD_HANDSHAKE, HELPER_METHOD_PING, HELPER_PROTOCOL_MAJOR, HelperHandshakeParams,
-        HelperHandshakeResult, helper_protocol_version, normalize_linux_arch,
+        FsGlobParams, FsListParams, FsMkdirParams, FsReadParams, FsRemoveParams, FsRenameParams,
+        FsSearchParams, FsStatParams, FsWriteParams, HELPER_METHOD_HANDSHAKE, HELPER_METHOD_PING,
+        HELPER_PROTOCOL_MAJOR, HelperHandshakeParams, HelperHandshakeResult, METHOD_FS_GLOB,
+        METHOD_FS_LIST, METHOD_FS_MKDIR, METHOD_FS_READ, METHOD_FS_REMOVE, METHOD_FS_RENAME,
+        METHOD_FS_SEARCH, METHOD_FS_STAT, METHOD_FS_WRITE, helper_protocol_version,
+        normalize_linux_arch,
     },
 };
 use serde_json::{Value, json};
@@ -148,11 +155,60 @@ impl HelperState {
                     "bwrap_available": self.bwrap_available,
                 }),
             )),
+            METHOD_FS_LIST => dispatch_typed(id, params, |p: FsListParams| {
+                fs_ops::list(&self.canonical_root, p)
+            }),
+            METHOD_FS_STAT => dispatch_typed(id, params, |p: FsStatParams| {
+                fs_ops::stat(&self.canonical_root, p)
+            }),
+            METHOD_FS_READ => dispatch_typed(id, params, |p: FsReadParams| {
+                fs_ops::read(&self.canonical_root, p)
+            }),
+            METHOD_FS_WRITE => dispatch_typed(id, params, |p: FsWriteParams| {
+                fs_ops::write(&self.canonical_root, p)
+            }),
+            METHOD_FS_MKDIR => dispatch_typed(id, params, |p: FsMkdirParams| {
+                fs_ops::mkdir(&self.canonical_root, p)
+            }),
+            METHOD_FS_REMOVE => dispatch_typed(id, params, |p: FsRemoveParams| {
+                fs_ops::remove(&self.canonical_root, p)
+            }),
+            METHOD_FS_RENAME => dispatch_typed(id, params, |p: FsRenameParams| {
+                fs_ops::rename(&self.canonical_root, p)
+            }),
+            METHOD_FS_GLOB => dispatch_typed(id, params, |p: FsGlobParams| {
+                search::glob(&self.canonical_root, p)
+            }),
+            METHOD_FS_SEARCH => dispatch_typed(id, params, |p: FsSearchParams| {
+                search::search(&self.canonical_root, p)
+            }),
             _ => Some(failure(
                 id,
                 RpcError::new(-32601, format!("method not found: {method}")),
             )),
         }
+    }
+}
+
+fn dispatch_typed<P, R, F>(id: Value, params: Value, handler: F) -> Option<Value>
+where
+    P: serde::de::DeserializeOwned,
+    R: serde::Serialize,
+    F: FnOnce(P) -> Result<R, RpcError>,
+{
+    let value = if params.is_null() { json!({}) } else { params };
+    let parsed: P = match serde_json::from_value(value) {
+        Ok(p) => p,
+        Err(_) => {
+            return Some(failure(
+                id,
+                RpcError::invalid_params("invalid fs RPC params"),
+            ));
+        }
+    };
+    match handler(parsed) {
+        Ok(res) => Some(success(id, json!(res))),
+        Err(err) => Some(failure(id, err)),
     }
 }
 

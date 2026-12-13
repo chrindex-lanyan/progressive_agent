@@ -47,6 +47,42 @@ fn repeat_reminder_text(tool: &str, count: u32) -> String {
     )
 }
 
+pub(super) fn remote_approval_route(
+    plan: &crate::workspace_backend::RemoteToolPlan,
+    mode: PermissionMode,
+    read_only_session: bool,
+    force_manual: bool,
+    eligible_review: impl FnOnce() -> ApprovalRoute,
+) -> ApprovalRoute {
+    if plan.risk == Risk::Manual {
+        ApprovalRoute::Human("core_manual_policy")
+    } else if force_manual {
+        ApprovalRoute::Human("format_failure_escalation")
+    } else if read_only_session && plan.risk != Risk::Allow {
+        ApprovalRoute::Human("cross_workspace_policy")
+    } else if plan.risk == Risk::Allow {
+        ApprovalRoute::Allow
+    } else if matches!(
+        mode,
+        PermissionMode::WorkspaceWrite | PermissionMode::DangerFullAccess
+    ) && plan.confined_remote_workspace
+    {
+        if matches!(plan.name.as_str(), "command.execute" | "job.start") {
+            ApprovalRoute::Rule {
+                category: "workspace_sandbox_policy",
+                reason: "remote_bwrap_sandbox",
+            }
+        } else {
+            ApprovalRoute::Rule {
+                category: "workspace_builtin_policy",
+                reason: "remote_workspace_file_write",
+            }
+        }
+    } else {
+        eligible_review()
+    }
+}
+
 pub(super) fn prepared_approval_route(
     prepared: &PreparedTool,
     mode: PermissionMode,
@@ -402,6 +438,8 @@ impl RuntimeService {
                         .await;
                 }
             }
+        } else if !self.backend.location().is_local() && slot.name != "help" {
+            return self.call_remote_tool(session, run, step, slot, args).await;
         } else if !self.session_team_read_only(session)
             && slot.name == "file.read"
             && let Some(path) = args["path"].as_str().map(std::path::PathBuf::from)
@@ -476,6 +514,154 @@ impl RuntimeService {
             is_blackboard,
         )
         .await
+    }
+
+    pub(super) async fn call_remote_tool(
+        self: &Arc<Self>,
+        session: Uuid,
+        run: Uuid,
+        step: &Step,
+        slot: &CallSlot,
+        args: Value,
+    ) -> Result<(), RpcError> {
+        let mode = self.session_permission_mode(session);
+        let prepared = match self
+            .backend
+            .prepare_remote_tool(slot.call_id, &slot.name, args, mode)
+        {
+            Some(Ok(plan)) => plan,
+            Some(Err(e)) => {
+                return self
+                    .settle_tool_rejection(session, slot, e.rejection_result(), e.format_error)
+                    .await;
+            }
+            None => {
+                return self
+                    .tool_rejection(session, slot, "remote_workspace_not_ready", false)
+                    .await;
+            }
+        };
+
+        let call_id = slot.call_id;
+        let read_only_session = self.session_team_read_only(session);
+        let hash = prepared.digest.clone();
+        let plan = json!({
+            "call_id": call_id,
+            "name": slot.name,
+            "arguments": prepared.arguments,
+            "risk": prepared.risk,
+            "risk_reasons": prepared.risk_reasons,
+            "summary": prepared.summary,
+            "plan_hash": hash,
+            "permission_mode": mode,
+            "location": self.backend.location().wire_location(),
+        });
+        let intent = json!({
+            "run_id": run,
+            "step_id": step.id,
+            "call_id": call_id,
+            "plan_hash": hash,
+            "instruction_scopes": [],
+            "plan": plan,
+        });
+        self.append(session, "tool.intent", intent).await?;
+
+        let force_manual = {
+            let c = self.lock();
+            c.sessions.get(&session).is_some_and(|s| s.force_manual)
+        };
+        let route = remote_approval_route(&prepared, mode, read_only_session, force_manual, || {
+            self.eligible_review(session)
+        });
+        let ApprovalOutcome {
+            allowed,
+            human,
+            format_rejected,
+        } = self
+            .approve_plan(session, run, step, slot, &plan, route)
+            .await?;
+        if !allowed {
+            return self
+                .settle(
+                    session,
+                    slot,
+                    synthetic(
+                        if format_rejected {
+                            "approval_format_rejected"
+                        } else {
+                            "approval_denied"
+                        },
+                        "none",
+                    ),
+                    format_rejected,
+                    false,
+                )
+                .await;
+        }
+        let manual = {
+            let c = self.lock();
+            c.sessions.get(&session).is_some_and(|s| s.force_manual)
+        };
+        if human && slot.name != "help" && manual {
+            self.append(
+                session,
+                "audit.note",
+                json!({"action": "manual_escalation_cleared", "call_id": call_id, "run_id": run}),
+            )
+            .await?;
+            let mut c = self.lock();
+            let s = c.sessions.get_mut(&session).unwrap();
+            s.force_manual = false;
+            s.format_failures = 0;
+        }
+        self.wait_control(session, run, step.id).await?;
+        self.append(
+            session,
+            "tool.started",
+            json!({
+                "run_id": run,
+                "step_id": step.id,
+                "call_id": call_id,
+                "generation": self.generation,
+                "plan_hash": hash,
+                "meaning": "durable_admission_may_start_not_effect_proof",
+            }),
+        )
+        .await?;
+        self.wait_control(session, run, step.id).await?;
+        {
+            let mut c = self.lock();
+            c.sessions
+                .get_mut(&session)
+                .unwrap()
+                .owner
+                .as_mut()
+                .unwrap()
+                .permits
+                .insert(call_id, hash.clone());
+        }
+        let start = self.tool_start(
+            session,
+            run,
+            step.id,
+            call_id,
+            hash,
+            slot.name == "job.start",
+        );
+        let cancel = self.token(session, run)?;
+        let not_after = Instant::now() + TOOL_EXECUTION_TIMEOUT;
+        let outcome =
+            match self
+                .backend
+                .execute_remote_tool(prepared, cancel.clone(), start, not_after)
+            {
+                Some(fut) => fut.await,
+                None => synthetic("remote_workspace_not_ready", "none"),
+            };
+        let format_error = outcome.result["format_error"] == true;
+        let layer_failure = outcome.status == "failed";
+        self.settle(session, slot, outcome, layer_failure, format_error)
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]

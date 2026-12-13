@@ -985,6 +985,94 @@ impl Engine {
         } else {
             None
         };
+        if !self.runtime.backend.location().is_local() && slot.name != "help" {
+            let prepared = match self.runtime.backend.prepare_remote_tool(
+                slot.call_id,
+                &slot.name,
+                arguments,
+                mode,
+            ) {
+                Some(Ok(plan)) => plan,
+                Some(Err(error)) => {
+                    return self
+                        .denied(step_index, &slot, error.code, error.format_error)
+                        .await;
+                }
+                None => {
+                    return self
+                        .denied(step_index, &slot, "remote_workspace_not_ready", false)
+                        .await;
+                }
+            };
+            let risk = match prepared.risk {
+                Risk::Allow => "allow",
+                Risk::Ask => "ask",
+                Risk::Manual => "manual",
+            };
+            let effect = if mutating { "unknown" } else { "read" };
+            let plan_hash = prepared.digest.clone();
+            self.record_prepared(step_index, &slot, &plan_hash, risk, effect)
+                .await?;
+            let route = super::tool_loop::remote_approval_route(
+                &prepared,
+                mode,
+                false,
+                force_manual && mutating,
+                || ApprovalRoute::Human("member_approval_unavailable"),
+            );
+            if (mutating && mode == PermissionMode::ReadOnly)
+                || matches!(route, ApprovalRoute::Human(_))
+            {
+                return self
+                    .denied(step_index, &slot, "member_tool_requires_approval", false)
+                    .await;
+            }
+            self.control()?;
+            self.record_started(step_index, &slot).await?;
+            if !self
+                .runs
+                .issue_tool_permit(self.run_id, slot.call_id, plan_hash.clone())
+            {
+                let normalized = json!({"status":"interrupted","effect":"none","result":{"code":"admission_revoked","not_executed":true},"artifacts":[]});
+                self.record_result(step_index, &slot, &normalized, "none", false, false)
+                    .await?;
+                return Ok(normalized);
+            }
+            let start = self.start_fn(step_index, &slot, plan_hash);
+            let not_after = Instant::now() + super::tool_loop::TOOL_EXECUTION_TIMEOUT;
+            let outcome = match self.runtime.backend.execute_remote_tool(
+                prepared,
+                self.token.clone(),
+                start,
+                not_after,
+            ) {
+                Some(fut) => fut.await,
+                None => ToolOutcome {
+                    status: "failed".into(),
+                    effect: "none".into(),
+                    result: json!({"code":"remote_workspace_not_ready","format_error":false}),
+                    artifacts: Vec::new(),
+                },
+            };
+            let format_error = outcome.result["format_error"] == true;
+            let layer_failure = outcome.status == "failed";
+            let normalized = json!({
+                "status": outcome.status,
+                "effect": outcome.effect,
+                "result": outcome.result,
+                "artifacts": [],
+            });
+            self.record_result(
+                step_index,
+                &slot,
+                &normalized,
+                &outcome.effect,
+                layer_failure,
+                format_error,
+            )
+            .await?;
+            return Ok(normalized);
+        }
         let tools = self.runtime.tools.clone();
         let call_id = slot.call_id;
         let name = slot.name.clone();

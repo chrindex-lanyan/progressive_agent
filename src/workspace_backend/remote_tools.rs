@@ -1,0 +1,2766 @@
+#![forbid(unsafe_code)]
+//! Remote workspace model tool definitions, preparation, and execution via `pa-helper` RPCs.
+//!
+//! Preserves Core's generic model tool surface (`system.time`, `file.*`,
+//! `command.execute`, `job.start`, `job.read`, `help`) with zero legacy
+//! `ssh_*` / `root_*` tools (ADR-094).
+
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use pa_plugin_protocol::{
+    RpcError,
+    workspace::{
+        FsGlobParams, FsGlobResult, FsListParams, FsListResult, FsReadEncoding, FsReadParams,
+        FsReadResult, FsSearchParams, FsSearchResult, FsWriteEncoding, FsWriteParams,
+        FsWriteResult, HandshakeResult, JobReadParams, JobReadResult, JobStartParams,
+        JobStartResult, METHOD_FS_GLOB, METHOD_FS_LIST, METHOD_FS_READ, METHOD_FS_SEARCH,
+        METHOD_FS_WRITE, METHOD_JOB_READ, METHOD_JOB_START, METHOD_PROC_CANCEL, METHOD_PROC_EXEC,
+        ProcCancelParams, ProcExecParams, ProcExecResult, RemoteEffect,
+    },
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::{
+    permission::PermissionMode,
+    tools::{Risk, SYSTEM_TIME_TOOL, StartFn, ToolError, ToolOutcome},
+    workspace_backend::{PluginWorkspaceBackend, WorkspaceLocation},
+};
+
+const MAX_PATH: usize = 4096;
+const MAX_REMOTE_EDIT_BYTES: usize = crate::workspace_backend::MAX_REMOTE_EDIT_BYTES as usize;
+const MAX_REMOTE_READ_BYTES: usize = 8 * 1024 * 1024;
+const REMOTE_READ_CHUNK_BYTES: usize = 256 * 1024;
+const MAX_LIST_SCAN: usize = 10_000;
+const MAX_LIST_ENTRIES: usize = 256;
+const MAX_GLOB_ENTRIES: usize = 256;
+const MAX_SEARCH_OFFSET: usize = 10_000;
+const MAX_SEARCH_QUERY_BYTES: usize = 1_024;
+const MAX_SEARCH_PATTERN_BYTES: usize = 1_024;
+const MAX_SEARCH_CONTEXT: usize = 3;
+const MAX_SEARCH_EXCLUDES: usize = 8;
+const SEARCH_LIMIT: usize = 100;
+const SEARCH_DEFAULT_LIMIT: usize = 20;
+const GLOB_DEFAULT_LIMIT: usize = 100;
+const MAX_EDITS: usize = 64;
+const MAX_SCRIPTS: usize = 16;
+const MAX_ARGS: usize = 128;
+const MAX_ARG: usize = 16_384;
+const MAX_ARG_BYTES: usize = 131_072;
+const MAX_ENV: usize = 64;
+const MAX_ENV_BYTES: usize = 32_768;
+const MAX_TIMEOUT_MS: u64 = 300_000;
+const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+const MAX_JOB_READ_WAIT_MS: u64 = 30_000;
+const REMOTE_FS_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const REMOTE_CANCEL_RPC_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn format_err(code: &'static str) -> ToolError {
+    ToolError::new(code, true)
+}
+
+fn plain_err(code: &'static str) -> ToolError {
+    ToolError::new(code, false)
+}
+
+fn present<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
+}
+
+fn decode<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T, ToolError> {
+    serde_json::from_value(v.clone()).map_err(|_| format_err("invalid_arguments"))
+}
+
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn valid_remote_rel_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= MAX_PATH
+        && !path.starts_with('/')
+        && !path.contains('\0')
+        && !path.contains('\\')
+        && !path.chars().any(char::is_control)
+        && path.split('/').all(|seg| seg != "..")
+}
+
+fn valid_remote_executor(program: &str) -> bool {
+    !program.is_empty()
+        && program.len() <= 256
+        && !program.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+fn valid_remote_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') || name.len() > 128 {
+        return false;
+    }
+    let upper = name.to_ascii_uppercase();
+    ![
+        "LD_",
+        "DYLD_",
+        "BASH_ENV",
+        "BASH_FUNC_",
+        "GIT_",
+        "SSH_",
+        "PYTHON",
+        "NODE_OPTIONS",
+        "PERL",
+        "RUBY",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+        "OPENSSL",
+        "CURL_",
+        "RUSTC_WRAPPER",
+        "GCONV",
+        "LOCPATH",
+        "SSLKEYLOGFILE",
+        "AWS_",
+        "AZURE_",
+        "GOOGLE_",
+        "KUBE",
+        "DOCKER_",
+        "XDG_",
+        "PIP_",
+        "GEM_",
+        "DOTNET",
+        "MONO_",
+        "BUNDLE_",
+        "NPM_",
+    ]
+    .iter()
+    .any(|prefix| upper.contains(prefix))
+        && ![
+            "ENV",
+            "IFS",
+            "PATH",
+            "HOME",
+            "ZDOTDIR",
+            "CDPATH",
+            "FPATH",
+            "PROMPT_COMMAND",
+            "PS4",
+            "COMSPEC",
+        ]
+        .contains(&upper.as_str())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadArgs {
+    path: String,
+    #[serde(default, deserialize_with = "present")]
+    offset: Option<usize>,
+    #[serde(default, deserialize_with = "present")]
+    limit: Option<usize>,
+    #[serde(default, deserialize_with = "present")]
+    start_line: Option<usize>,
+    #[serde(default, deserialize_with = "present")]
+    end_line: Option<usize>,
+    #[serde(default)]
+    metadata_only: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WriteArgs {
+    path: String,
+    content: String,
+    #[serde(default, deserialize_with = "present")]
+    expected_sha256: Option<String>,
+    #[serde(default)]
+    create_new: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListArgs {
+    #[serde(default, deserialize_with = "present")]
+    path: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    offset: Option<usize>,
+    #[serde(default, deserialize_with = "present")]
+    limit: Option<usize>,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum GlobKind {
+    File,
+    Directory,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GlobArgs {
+    pattern: String,
+    #[serde(default, deserialize_with = "present")]
+    path: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    kind: Option<GlobKind>,
+    #[serde(default, deserialize_with = "present")]
+    offset: Option<usize>,
+    #[serde(default, deserialize_with = "present")]
+    limit: Option<usize>,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum CaseMode {
+    Sensitive,
+    Insensitive,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum SearchOutput {
+    Matches,
+    Files,
+    Count,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum SearchMode {
+    Literal,
+    Regex,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchArgs {
+    query: String,
+    #[serde(default, deserialize_with = "present")]
+    mode: Option<SearchMode>,
+    #[serde(default, deserialize_with = "present")]
+    path: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    glob: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    context_lines: Option<usize>,
+    #[serde(default, deserialize_with = "present")]
+    case_mode: Option<CaseMode>,
+    #[serde(default, deserialize_with = "present")]
+    exclude_globs: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present")]
+    output: Option<SearchOutput>,
+    #[serde(default, deserialize_with = "present")]
+    offset: Option<usize>,
+    #[serde(default, deserialize_with = "present")]
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditItem {
+    old: String,
+    new: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditArgs {
+    path: String,
+    expected_sha256: String,
+    edits: Vec<EditItem>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScriptArgs {
+    executor: String,
+    args: Vec<String>,
+    #[serde(default, deserialize_with = "present")]
+    cwd: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    timeout_ms: Option<u64>,
+    #[serde(default, deserialize_with = "present")]
+    env: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CommandArgs {
+    scripts: Vec<ScriptArgs>,
+    #[serde(default, deserialize_with = "present")]
+    description: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JobReadToolArgs {
+    job_id: Uuid,
+    #[serde(default, deserialize_with = "present")]
+    after_seq: Option<u64>,
+    #[serde(default, deserialize_with = "present")]
+    limit: Option<usize>,
+    #[serde(default, deserialize_with = "present")]
+    timeout_ms: Option<u64>,
+    #[serde(default, rename = "inspect_process")]
+    _inspect_process: bool,
+}
+
+#[derive(Clone)]
+struct PreparedScript {
+    program: String,
+    args: Vec<String>,
+    cwd: Option<String>,
+    env: BTreeMap<String, String>,
+    timeout_ms: u64,
+}
+
+#[derive(Clone)]
+enum RemoteAction {
+    SystemTime,
+    FileList {
+        path: Option<String>,
+        offset: usize,
+        limit: usize,
+    },
+    FileRead {
+        path: String,
+        offset: Option<usize>,
+        limit: Option<usize>,
+        start_line: Option<usize>,
+        end_line: Option<usize>,
+        metadata_only: bool,
+    },
+    FileWrite {
+        path: String,
+        content: String,
+        expected_sha256: Option<String>,
+        create_new: bool,
+    },
+    FileEdit {
+        path: String,
+        expected_sha256: String,
+        edits: Vec<(String, String)>,
+    },
+    FileGlob {
+        pattern: String,
+        path: Option<String>,
+        kind: GlobKind,
+        offset: usize,
+        limit: usize,
+    },
+    FileSearch {
+        query: String,
+        regex: bool,
+        case_sensitive: bool,
+        path: Option<String>,
+        glob: Option<String>,
+        exclude_globs: Vec<String>,
+        output: SearchOutput,
+        offset: usize,
+        limit: usize,
+    },
+    CommandExecute {
+        scripts: Vec<PreparedScript>,
+        batch_timeout_ms: u64,
+        read_only: bool,
+    },
+    JobStart {
+        script: PreparedScript,
+        read_only: bool,
+    },
+    JobRead {
+        job_id: String,
+        offset: u64,
+        max_bytes: usize,
+        wait_ms: u64,
+    },
+}
+
+/// Prepared plan for a remote model tool call executed through `PluginWorkspaceBackend`.
+#[derive(Clone)]
+pub struct RemoteToolPlan {
+    pub call_id: Uuid,
+    pub name: String,
+    pub arguments: Value,
+    pub risk: Risk,
+    pub risk_reasons: Vec<String>,
+    pub summary: String,
+    pub digest: String,
+    pub mutating: bool,
+    pub confined_remote_workspace: bool,
+    action: RemoteAction,
+}
+
+impl std::fmt::Debug for RemoteToolPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteToolPlan")
+            .field("call_id", &self.call_id)
+            .field("name", &self.name)
+            .field("risk", &self.risk)
+            .field("mutating", &self.mutating)
+            .finish()
+    }
+}
+
+pub fn remote_tool_definitions(handshake: &HandshakeResult) -> Vec<Value> {
+    let path = json!({"type":"string","minLength":1,"maxLength":MAX_PATH});
+    let mut directory_path = path.clone();
+    directory_path["default"] = json!(".");
+
+    let mut defs = vec![json!({
+        "type": "function",
+        "function": {
+            "name": SYSTEM_TIME_TOOL,
+            "description": "Read the current system time on the harness host, in RFC3339 UTC and host-local time with its UTC offset. Takes no arguments.",
+            "parameters": {"type": "object", "additionalProperties": false, "properties": {}}
+        }
+    })];
+
+    if handshake.has_capability("fs") {
+        defs.push(json!({
+            "type": "function",
+            "function": {
+                "name": "file.read",
+                "description": "Read UTF-8 text in the remote workspace (Allow). Paths are relative to remote_root.",
+                "parameters": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["path"],
+                    "properties": {
+                        "path": path,
+                        "offset": {"type": "integer", "minimum": 0, "maximum": MAX_REMOTE_READ_BYTES},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": MAX_REMOTE_READ_BYTES},
+                        "start_line": {"type": "integer", "minimum": 1, "maximum": MAX_REMOTE_READ_BYTES},
+                        "end_line": {"type": "integer", "minimum": 1, "maximum": MAX_REMOTE_READ_BYTES},
+                        "metadata_only": {"type": "boolean"}
+                    }
+                }
+            }
+        }));
+        defs.push(json!({
+            "type": "function",
+            "function": {
+                "name": "file.write",
+                "description": "Write UTF-8 text in the remote workspace (Ask). Use expected_sha256 to update or create_new to create.",
+                "parameters": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["path", "content"],
+                    "properties": {
+                        "path": path,
+                        "content": {"type": "string", "maxLength": MAX_REMOTE_EDIT_BYTES},
+                        "expected_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                        "create_new": {"type": "boolean", "default": false}
+                    }
+                }
+            }
+        }));
+        defs.push(json!({
+            "type": "function",
+            "function": {
+                "name": "file.list",
+                "description": "List one directory in the remote workspace by name (Allow).",
+                "parameters": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "path": directory_path,
+                        "offset": {"type": "integer", "minimum": 0, "maximum": MAX_LIST_SCAN, "default": 0},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIST_ENTRIES, "default": 100}
+                    }
+                }
+            }
+        }));
+        defs.push(json!({
+            "type": "function",
+            "function": {
+                "name": "file.glob",
+                "description": "Glob relative paths in the remote workspace (Allow).",
+                "parameters": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["pattern"],
+                    "properties": {
+                        "pattern": {"type": "string", "minLength": 1, "maxLength": MAX_SEARCH_PATTERN_BYTES},
+                        "path": directory_path,
+                        "kind": {"type": "string", "enum": ["file", "directory"], "default": "file"},
+                        "offset": {"type": "integer", "minimum": 0, "maximum": MAX_SEARCH_OFFSET, "default": 0},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": MAX_GLOB_ENTRIES, "default": GLOB_DEFAULT_LIMIT}
+                    }
+                }
+            }
+        }));
+        defs.push(json!({
+            "type": "function",
+            "function": {
+                "name": "file.search",
+                "description": "Search text in the remote workspace (Allow). Prefers remote rg with pure-Rust fallback.",
+                "parameters": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["query"],
+                    "properties": {
+                        "query": {"type": "string", "minLength": 1, "maxLength": MAX_SEARCH_QUERY_BYTES},
+                        "mode": {"type": "string", "enum": ["literal", "regex"], "default": "literal"},
+                        "path": directory_path,
+                        "glob": {"type": "string", "minLength": 1, "maxLength": MAX_SEARCH_PATTERN_BYTES},
+                        "context_lines": {"type": "integer", "minimum": 0, "maximum": MAX_SEARCH_CONTEXT, "default": 2},
+                        "case_mode": {"type": "string", "enum": ["sensitive", "insensitive"], "default": "sensitive"},
+                        "exclude_globs": {"type": "array", "maxItems": MAX_SEARCH_EXCLUDES, "items": {"type": "string", "minLength": 1, "maxLength": MAX_SEARCH_PATTERN_BYTES}},
+                        "output": {"type": "string", "enum": ["matches", "files", "count"], "default": "matches"},
+                        "offset": {"type": "integer", "minimum": 0, "maximum": MAX_SEARCH_OFFSET, "default": 0},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": SEARCH_LIMIT, "default": SEARCH_DEFAULT_LIMIT}
+                    }
+                }
+            }
+        }));
+        defs.push(json!({
+            "type": "function",
+            "function": {
+                "name": "file.edit",
+                "description": "Edit UTF-8 text in the remote workspace (Ask) using the current SHA-256. Each old must match once.",
+                "parameters": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["path", "expected_sha256", "edits"],
+                    "properties": {
+                        "path": path,
+                        "expected_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                        "edits": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": MAX_EDITS,
+                            "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["old", "new"],
+                                "properties": {
+                                    "old": {"type": "string", "minLength": 1, "maxLength": MAX_REMOTE_EDIT_BYTES},
+                                    "new": {"type": "string", "maxLength": MAX_REMOTE_EDIT_BYTES}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
+    if handshake.has_capability("exec") {
+        let script_schema = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["executor", "args"],
+            "properties": {
+                "executor": {"type": "string", "minLength": 1, "maxLength": 256},
+                "args": {"type": "array", "maxItems": MAX_ARGS, "items": {"type": "string", "maxLength": MAX_ARG}},
+                "cwd": directory_path,
+                "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT_MS},
+                "env": {
+                    "type": "object",
+                    "default": {},
+                    "maxProperties": MAX_ENV,
+                    "propertyNames": {"type": "string", "maxLength": 128, "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
+                    "additionalProperties": {"type": "string", "maxLength": MAX_ARG}
+                }
+            }
+        });
+        defs.push(json!({
+            "type": "function",
+            "function": {
+                "name": "command.execute",
+                "description": "Run commands sequentially in the remote workspace inside mandatory Bubblewrap (bwrap) isolation: remote_root mounted at /workspace (read-only in read-only mode), private /tmp, no network. Fails closed with bwrap_required if remote bwrap is absent.",
+                "parameters": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["description", "scripts"],
+                    "properties": {
+                        "description": {"type": "string", "minLength": 1, "maxLength": 80},
+                        "scripts": {"type": "array", "minItems": 1, "maxItems": MAX_SCRIPTS, "items": script_schema},
+                        "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT_MS, "default": DEFAULT_TIMEOUT_MS}
+                    }
+                }
+            }
+        }));
+        defs.push(json!({
+            "type": "function",
+            "function": {
+                "name": "job.start",
+                "description": "Start one remote background job inside mandatory Bubblewrap (bwrap) isolation. Returns a job_id for job.read.",
+                "parameters": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["description", "scripts"],
+                    "properties": {
+                        "description": {"type": "string", "minLength": 1, "maxLength": 80},
+                        "scripts": {"type": "array", "minItems": 1, "maxItems": 1, "items": script_schema},
+                        "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT_MS, "default": DEFAULT_TIMEOUT_MS}
+                    }
+                }
+            }
+        }));
+        defs.push(json!({
+            "type": "function",
+            "function": {
+                "name": "job.read",
+                "description": "Read remote background job state and incremental output ring by byte offset (after_seq).",
+                "parameters": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["job_id"],
+                    "properties": {
+                        "job_id": {"type": "string", "format": "uuid"},
+                        "after_seq": {"type": "integer", "minimum": 0, "default": 0},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 32, "default": 8},
+                        "timeout_ms": {"type": "integer", "minimum": 0, "maximum": MAX_JOB_READ_WAIT_MS, "default": 0},
+                        "inspect_process": {"type": "boolean", "default": false}
+                    }
+                }
+            }
+        }));
+    }
+
+    let mut names: Vec<String> = defs
+        .iter()
+        .filter_map(|d| d["function"]["name"].as_str().map(str::to_string))
+        .collect();
+    names.push("help".into());
+    defs.push(json!({
+        "type": "function",
+        "function": {
+            "name": "help",
+            "description": "List visible tools for the current remote workspace.",
+            "parameters": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "names": {"type": "array", "maxItems": names.len(), "items": {"type": "string", "enum": names}}
+                }
+            }
+        }
+    }));
+    defs
+}
+
+fn prepare_scripts(
+    args: CommandArgs,
+    single_only: bool,
+) -> Result<(Vec<PreparedScript>, u64), ToolError> {
+    if args.description.as_ref().is_some_and(|title| {
+        title.trim().is_empty() || title.chars().count() > 80 || title.chars().any(char::is_control)
+    }) {
+        return Err(format_err("invalid_command_description"));
+    }
+    let batch_timeout = args.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
+    if args.scripts.is_empty()
+        || args.scripts.len() > MAX_SCRIPTS
+        || batch_timeout == 0
+        || batch_timeout > MAX_TIMEOUT_MS
+    {
+        return Err(format_err("invalid_batch"));
+    }
+    if single_only && args.scripts.len() != 1 {
+        return Err(format_err("remote_job_single_script_only"));
+    }
+
+    let mut total_arg_bytes = 0usize;
+    let mut prepared = Vec::with_capacity(args.scripts.len());
+    for script in args.scripts {
+        if !valid_remote_executor(&script.executor) {
+            return Err(format_err("invalid_executor"));
+        }
+        if script.args.len() > MAX_ARGS {
+            return Err(format_err("argv_too_large"));
+        }
+        total_arg_bytes = total_arg_bytes.saturating_add(script.executor.len());
+        for arg in &script.args {
+            if arg.len() > MAX_ARG || arg.contains('\0') {
+                return Err(format_err("invalid_argv"));
+            }
+            total_arg_bytes = total_arg_bytes.saturating_add(arg.len());
+        }
+        if total_arg_bytes > MAX_ARG_BYTES {
+            return Err(format_err("argv_too_large"));
+        }
+        let cwd = match script.cwd {
+            Some(c) if c == "." => None,
+            Some(c) => {
+                if !valid_remote_rel_path(&c) {
+                    return Err(format_err("invalid_path"));
+                }
+                Some(c)
+            }
+            None => None,
+        };
+        let item_timeout = script.timeout_ms.unwrap_or(batch_timeout);
+        if item_timeout == 0 || item_timeout > MAX_TIMEOUT_MS {
+            return Err(format_err("invalid_item_timeout"));
+        }
+        let env = script.env.unwrap_or_default();
+        if env.len() > MAX_ENV {
+            return Err(format_err("invalid_environment"));
+        }
+        let mut env_bytes = 0usize;
+        for (k, v) in &env {
+            if !valid_remote_env_name(k) || v.len() > MAX_ARG || v.contains('\0') {
+                return Err(format_err("invalid_environment"));
+            }
+            env_bytes = env_bytes.saturating_add(k.len() + v.len());
+        }
+        if env_bytes > MAX_ENV_BYTES {
+            return Err(format_err("invalid_environment"));
+        }
+        prepared.push(PreparedScript {
+            program: script.executor,
+            args: script.args,
+            cwd,
+            env,
+            timeout_ms: item_timeout,
+        });
+    }
+    Ok((prepared, batch_timeout))
+}
+
+pub fn prepare_remote_tool(
+    handshake: &HandshakeResult,
+    location: &WorkspaceLocation,
+    call_id: Uuid,
+    name: &str,
+    arguments: Value,
+    mode: PermissionMode,
+) -> Result<RemoteToolPlan, ToolError> {
+    let require_fs = || -> Result<(), ToolError> {
+        if handshake.has_capability("fs") {
+            Ok(())
+        } else {
+            Err(plain_err("remote_helper_unavailable"))
+        }
+    };
+    let require_exec = || -> Result<(), ToolError> {
+        if handshake.has_capability("exec") {
+            Ok(())
+        } else {
+            Err(plain_err("remote_exec_unavailable"))
+        }
+    };
+
+    let (action, risk, mutating, confined, summary, risk_reasons) = match name {
+        SYSTEM_TIME_TOOL => {
+            if !arguments.as_object().is_some_and(serde_json::Map::is_empty) {
+                return Err(format_err("invalid_arguments"));
+            }
+            (
+                RemoteAction::SystemTime,
+                Risk::Allow,
+                false,
+                false,
+                "Read host system time".to_string(),
+                Vec::new(),
+            )
+        }
+        "file.list" => {
+            require_fs()?;
+            let a: ListArgs = decode(&arguments)?;
+            let offset = a.offset.unwrap_or(0);
+            let limit = a.limit.unwrap_or(100);
+            if offset > MAX_LIST_SCAN || limit == 0 || limit > MAX_LIST_ENTRIES {
+                return Err(format_err("invalid_range"));
+            }
+            let path = match a.path {
+                Some(p) if p == "." => None,
+                Some(p) => {
+                    if !valid_remote_rel_path(&p) {
+                        return Err(format_err("invalid_path"));
+                    }
+                    Some(p)
+                }
+                None => None,
+            };
+            let summary = format!("List remote directory {}", path.as_deref().unwrap_or("."));
+            (
+                RemoteAction::FileList {
+                    path,
+                    offset,
+                    limit,
+                },
+                Risk::Allow,
+                false,
+                false,
+                summary,
+                Vec::new(),
+            )
+        }
+        "file.read" => {
+            require_fs()?;
+            let a: ReadArgs = decode(&arguments)?;
+            if !valid_remote_rel_path(&a.path) {
+                return Err(format_err("invalid_path"));
+            }
+            let byte_range = a.offset.is_some() || a.limit.is_some();
+            let line_mode = a.start_line.is_some() || a.end_line.is_some();
+            let valid_line = |n| (1..=MAX_REMOTE_READ_BYTES).contains(&n);
+            if (byte_range && line_mode)
+                || (a.metadata_only && (byte_range || line_mode))
+                || a.start_line.is_some_and(|n| !valid_line(n))
+                || a.end_line
+                    .is_some_and(|n| !valid_line(n) || n < a.start_line.unwrap_or(1))
+                || a.offset.unwrap_or(0) > MAX_REMOTE_READ_BYTES
+                || a.limit.is_some_and(|n| n == 0 || n > MAX_REMOTE_READ_BYTES)
+            {
+                return Err(format_err("invalid_range"));
+            }
+            let summary = format!("Read remote file {}", a.path);
+            (
+                RemoteAction::FileRead {
+                    path: a.path,
+                    offset: a.offset,
+                    limit: a.limit,
+                    start_line: a.start_line,
+                    end_line: a.end_line,
+                    metadata_only: a.metadata_only,
+                },
+                Risk::Allow,
+                false,
+                false,
+                summary,
+                Vec::new(),
+            )
+        }
+        "file.write" => {
+            require_fs()?;
+            let a: WriteArgs = decode(&arguments)?;
+            if !valid_remote_rel_path(&a.path) {
+                return Err(format_err("invalid_path"));
+            }
+            if a.content.len() > MAX_REMOTE_EDIT_BYTES {
+                return Err(format_err("content_too_large"));
+            }
+            if a.create_new {
+                if a.expected_sha256.is_some() {
+                    return Err(format_err("create_with_version"));
+                }
+            } else {
+                let Some(sha) = a.expected_sha256.as_deref() else {
+                    return Err(format_err("missing_expected_sha256"));
+                };
+                if !valid_sha256(sha) {
+                    return Err(format_err("invalid_sha256"));
+                }
+            }
+            let summary = format!(
+                "{} remote file {} ({} bytes)",
+                if a.create_new { "Create" } else { "Write" },
+                a.path,
+                a.content.len()
+            );
+            (
+                RemoteAction::FileWrite {
+                    path: a.path,
+                    content: a.content,
+                    expected_sha256: a.expected_sha256,
+                    create_new: a.create_new,
+                },
+                Risk::Ask,
+                true,
+                true,
+                summary,
+                vec!["remote workspace file mutation".to_string()],
+            )
+        }
+        "file.edit" => {
+            require_fs()?;
+            let a: EditArgs = decode(&arguments)?;
+            if !valid_remote_rel_path(&a.path) {
+                return Err(format_err("invalid_path"));
+            }
+            if !valid_sha256(&a.expected_sha256) {
+                return Err(format_err("invalid_sha256"));
+            }
+            if a.edits.is_empty() || a.edits.len() > MAX_EDITS {
+                return Err(format_err("invalid_edits"));
+            }
+            let mut total_bytes = 0usize;
+            let mut edits = Vec::with_capacity(a.edits.len());
+            for item in a.edits {
+                if item.old.is_empty() {
+                    return Err(format_err("empty_edit_old"));
+                }
+                total_bytes = total_bytes
+                    .saturating_add(item.old.len())
+                    .saturating_add(item.new.len());
+                if total_bytes > MAX_REMOTE_EDIT_BYTES {
+                    return Err(format_err("content_too_large"));
+                }
+                edits.push((item.old, item.new));
+            }
+            let summary = format!("Edit remote file {} ({} edit(s))", a.path, edits.len());
+            (
+                RemoteAction::FileEdit {
+                    path: a.path,
+                    expected_sha256: a.expected_sha256,
+                    edits,
+                },
+                Risk::Ask,
+                true,
+                true,
+                summary,
+                vec!["remote workspace file mutation".to_string()],
+            )
+        }
+        "file.glob" => {
+            require_fs()?;
+            let a: GlobArgs = decode(&arguments)?;
+            if a.pattern.is_empty()
+                || a.pattern.len() > MAX_SEARCH_PATTERN_BYTES
+                || a.pattern.chars().any(char::is_control)
+            {
+                return Err(format_err("invalid_pattern"));
+            }
+            let offset = a.offset.unwrap_or(0);
+            let limit = a.limit.unwrap_or(GLOB_DEFAULT_LIMIT);
+            if offset > MAX_SEARCH_OFFSET || limit == 0 || limit > MAX_GLOB_ENTRIES {
+                return Err(format_err("invalid_range"));
+            }
+            let path = match a.path {
+                Some(p) if p == "." => None,
+                Some(p) => {
+                    if !valid_remote_rel_path(&p) {
+                        return Err(format_err("invalid_path"));
+                    }
+                    Some(p)
+                }
+                None => None,
+            };
+            let summary = format!("Glob remote workspace with {}", a.pattern);
+            (
+                RemoteAction::FileGlob {
+                    pattern: a.pattern,
+                    path,
+                    kind: a.kind.unwrap_or(GlobKind::File),
+                    offset,
+                    limit,
+                },
+                Risk::Allow,
+                false,
+                false,
+                summary,
+                Vec::new(),
+            )
+        }
+        "file.search" => {
+            require_fs()?;
+            let a: SearchArgs = decode(&arguments)?;
+            if a.query.is_empty()
+                || a.query.len() > MAX_SEARCH_QUERY_BYTES
+                || a.query.contains(['\r', '\n', '\0'])
+            {
+                return Err(format_err("invalid_query"));
+            }
+            let offset = a.offset.unwrap_or(0);
+            let limit = a.limit.unwrap_or(SEARCH_DEFAULT_LIMIT);
+            let context = a.context_lines.unwrap_or(2);
+            if offset > MAX_SEARCH_OFFSET
+                || limit == 0
+                || limit > SEARCH_LIMIT
+                || context > MAX_SEARCH_CONTEXT
+            {
+                return Err(format_err("invalid_range"));
+            }
+            if let Some(g) = &a.glob
+                && (g.is_empty()
+                    || g.len() > MAX_SEARCH_PATTERN_BYTES
+                    || g.chars().any(char::is_control))
+            {
+                return Err(format_err("invalid_pattern"));
+            }
+            let exclude_globs = a.exclude_globs.unwrap_or_default();
+            if exclude_globs.len() > MAX_SEARCH_EXCLUDES
+                || exclude_globs.iter().any(|g| {
+                    g.is_empty()
+                        || g.len() > MAX_SEARCH_PATTERN_BYTES
+                        || g.chars().any(char::is_control)
+                })
+            {
+                return Err(format_err("invalid_pattern"));
+            }
+            let regex = matches!(a.mode.unwrap_or(SearchMode::Literal), SearchMode::Regex);
+            if regex && regex::Regex::new(&a.query).is_err() {
+                return Err(format_err("invalid_regex"));
+            }
+            let path = match a.path {
+                Some(p) if p == "." => None,
+                Some(p) => {
+                    if !valid_remote_rel_path(&p) {
+                        return Err(format_err("invalid_path"));
+                    }
+                    Some(p)
+                }
+                None => None,
+            };
+            let summary = format!("Search remote workspace {}", path.as_deref().unwrap_or("."));
+            (
+                RemoteAction::FileSearch {
+                    query: a.query,
+                    regex,
+                    case_sensitive: matches!(
+                        a.case_mode.unwrap_or(CaseMode::Sensitive),
+                        CaseMode::Sensitive
+                    ),
+                    path,
+                    glob: a.glob,
+                    exclude_globs,
+                    output: a.output.unwrap_or(SearchOutput::Matches),
+                    offset,
+                    limit,
+                },
+                Risk::Allow,
+                false,
+                false,
+                summary,
+                Vec::new(),
+            )
+        }
+        "command.execute" => {
+            require_exec()?;
+            let a: CommandArgs = decode(&arguments)?;
+            let (scripts, batch_timeout_ms) = prepare_scripts(a, false)?;
+            let read_only = mode == PermissionMode::ReadOnly;
+            let summary = format!(
+                "Execute {} remote command(s) in bwrap sandbox ({})",
+                scripts.len(),
+                if read_only { "read-only" } else { "writable" }
+            );
+            (
+                RemoteAction::CommandExecute {
+                    scripts,
+                    batch_timeout_ms,
+                    read_only,
+                },
+                Risk::Ask,
+                !read_only,
+                true,
+                summary,
+                vec!["remote bwrap sandbox command execution".to_string()],
+            )
+        }
+        "job.start" => {
+            require_exec()?;
+            let a: CommandArgs = decode(&arguments)?;
+            let (mut scripts, _) = prepare_scripts(a, true)?;
+            let script = scripts.remove(0);
+            let read_only = mode == PermissionMode::ReadOnly;
+            let summary = format!(
+                "Start remote background job {} in bwrap sandbox ({})",
+                script.program,
+                if read_only { "read-only" } else { "writable" }
+            );
+            (
+                RemoteAction::JobStart { script, read_only },
+                Risk::Ask,
+                !read_only,
+                true,
+                summary,
+                vec!["remote bwrap background job start".to_string()],
+            )
+        }
+        "job.read" => {
+            require_exec()?;
+            let a: JobReadToolArgs = decode(&arguments)?;
+            let limit = a.limit.unwrap_or(8);
+            let wait_ms = a.timeout_ms.unwrap_or(0);
+            if a.job_id.is_nil() || limit == 0 || limit > 32 || wait_ms > MAX_JOB_READ_WAIT_MS {
+                return Err(format_err("invalid_range"));
+            }
+            let max_bytes = limit.saturating_mul(8 * 1024).min(256 * 1024);
+            let summary = format!("Read remote background job {}", a.job_id);
+            (
+                RemoteAction::JobRead {
+                    job_id: a.job_id.to_string(),
+                    offset: a.after_seq.unwrap_or(0),
+                    max_bytes,
+                    wait_ms,
+                },
+                Risk::Allow,
+                false,
+                false,
+                summary,
+                Vec::new(),
+            )
+        }
+        _ => return Err(format_err("unknown_tool")),
+    };
+
+    let digest_input = serde_json::to_vec(&json!({
+        "name": name,
+        "arguments": arguments,
+        "location": location.display_path(),
+    }))
+    .map_err(|_| plain_err("plan_encoding_failed"))?;
+    let digest = format!("{:x}", Sha256::digest(digest_input));
+
+    Ok(RemoteToolPlan {
+        call_id,
+        name: name.to_string(),
+        arguments,
+        risk,
+        risk_reasons,
+        summary,
+        digest,
+        mutating,
+        confined_remote_workspace: confined,
+        action,
+    })
+}
+
+fn rpc_error_code(err: &RpcError) -> String {
+    err.data
+        .as_ref()
+        .and_then(|d| d.get("code"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if err.code == crate::wire::NOT_FOUND {
+                "not_found".to_string()
+            } else if err.code == crate::wire::CONFLICT {
+                "conflict".to_string()
+            } else {
+                "remote_rpc_failed".to_string()
+            }
+        })
+}
+
+fn rpc_error_effect(err: &RpcError, default_effect: &str) -> String {
+    if let Some(effect) = err
+        .data
+        .as_ref()
+        .and_then(|d| d.get("effect"))
+        .and_then(Value::as_str)
+    {
+        return effect.to_string();
+    }
+    if rpc_error_code(err) == "remote_effect_unknown" {
+        return "unknown".to_string();
+    }
+    default_effect.to_string()
+}
+
+fn outcome_from_rpc_error(err: RpcError, default_effect: &str) -> ToolOutcome {
+    let code = rpc_error_code(&err);
+    let effect = rpc_error_effect(&err, default_effect);
+    ToolOutcome {
+        status: "failed".into(),
+        effect,
+        result: json!({
+            "code": code,
+            "message": err.message,
+            "format_error": false,
+        }),
+        artifacts: Vec::new(),
+    }
+}
+
+fn map_remote_effect(effect: RemoteEffect) -> String {
+    match effect {
+        RemoteEffect::Applied => "confirmed".to_string(),
+        RemoteEffect::Unknown => "unknown".to_string(),
+        RemoteEffect::None => "none".to_string(),
+    }
+}
+
+async fn await_remote_rpc(
+    backend: &PluginWorkspaceBackend,
+    method: &str,
+    params: Value,
+    rpc_timeout: Duration,
+    cancel: &CancellationToken,
+    deadline: Instant,
+    mutating: bool,
+) -> Result<Value, ToolOutcome> {
+    if cancel.is_cancelled() {
+        return Err(ToolOutcome {
+            status: "interrupted".into(),
+            effect: "none".into(),
+            result: json!({"code": "cancelled", "not_executed": true, "format_error": false}),
+            artifacts: Vec::new(),
+        });
+    }
+    if Instant::now() >= deadline {
+        return Err(ToolOutcome {
+            status: "interrupted".into(),
+            effect: "none".into(),
+            result: json!({"code": "timeout", "not_executed": true, "format_error": false}),
+            artifacts: Vec::new(),
+        });
+    }
+    let fut = backend.call_remote_method(method, params, rpc_timeout);
+    tokio::pin!(fut);
+    tokio::select! {
+        biased;
+        res = &mut fut => res.map_err(|err| outcome_from_rpc_error(err, "none")),
+        _ = cancel.cancelled() => Err(ToolOutcome {
+            status: "interrupted".into(),
+            effect: if mutating { "unknown" } else { "none" }.into(),
+            result: json!({"code": "cancelled", "format_error": false}),
+            artifacts: Vec::new(),
+        }),
+        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => Err(ToolOutcome {
+            status: "interrupted".into(),
+            effect: if mutating { "unknown" } else { "none" }.into(),
+            result: json!({"code": "timeout", "format_error": false}),
+            artifacts: Vec::new(),
+        }),
+    }
+}
+
+async fn read_full_remote_utf8(
+    backend: &PluginWorkspaceBackend,
+    path: &str,
+    max_bytes: usize,
+    cancel: &CancellationToken,
+    deadline: Instant,
+) -> Result<(String, String, u64), ToolOutcome> {
+    let mut raw_bytes = Vec::new();
+    let mut offset = 0u64;
+    let mut total_bytes;
+    let mut reported_sha: Option<String> = None;
+
+    loop {
+        let req = FsReadParams {
+            path: path.to_string(),
+            offset,
+            max_bytes: Some(REMOTE_READ_CHUNK_BYTES),
+            encoding: FsReadEncoding::Base64,
+        };
+        let raw = await_remote_rpc(
+            backend,
+            METHOD_FS_READ,
+            json!(req),
+            REMOTE_FS_RPC_TIMEOUT,
+            cancel,
+            deadline,
+            false,
+        )
+        .await?;
+        let parsed: FsReadResult = serde_json::from_value(raw).map_err(|_| ToolOutcome {
+            status: "failed".into(),
+            effect: "none".into(),
+            result: json!({"code": "malformed_remote_response", "format_error": false}),
+            artifacts: Vec::new(),
+        })?;
+        total_bytes = parsed.bytes;
+        if parsed.bytes > max_bytes as u64 {
+            return Err(ToolOutcome {
+                status: "failed".into(),
+                effect: "read".into(),
+                result: json!({"code": "file_too_large", "bytes": parsed.bytes, "format_error": false}),
+                artifacts: Vec::new(),
+            });
+        }
+        if reported_sha.is_none() {
+            reported_sha = parsed.sha256;
+        }
+        let encoded = parsed.content.unwrap_or_default();
+        let chunk = BASE64.decode(encoded.as_bytes()).map_err(|_| ToolOutcome {
+            status: "failed".into(),
+            effect: "read".into(),
+            result: json!({"code": "malformed_remote_response", "format_error": false}),
+            artifacts: Vec::new(),
+        })?;
+        if raw_bytes.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(ToolOutcome {
+                status: "failed".into(),
+                effect: "read".into(),
+                result: json!({"code": "file_too_large", "format_error": false}),
+                artifacts: Vec::new(),
+            });
+        }
+        raw_bytes.extend_from_slice(&chunk);
+        if !parsed.has_more || chunk.is_empty() || parsed.next_offset <= offset {
+            break;
+        }
+        offset = parsed.next_offset;
+    }
+
+    if raw_bytes.contains(&0) {
+        return Err(ToolOutcome {
+            status: "failed".into(),
+            effect: "read".into(),
+            result: json!({"code": "binary_file", "format_error": false}),
+            artifacts: Vec::new(),
+        });
+    }
+    let sha256 = reported_sha.unwrap_or_else(|| format!("{:x}", Sha256::digest(&raw_bytes)));
+    let text = String::from_utf8(raw_bytes).map_err(|_| ToolOutcome {
+        status: "failed".into(),
+        effect: "read".into(),
+        result: json!({"code": "binary_file", "format_error": false}),
+        artifacts: Vec::new(),
+    })?;
+    Ok((text, sha256, total_bytes))
+}
+
+fn simple_glob_match(pattern: &str, text: &str) -> bool {
+    let mut rx = String::from("^");
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '*' {
+            if i + 1 < chars.len() && chars[i + 1] == '*' {
+                rx.push_str(".*");
+                i += 2;
+                if i < chars.len() && chars[i] == '/' {
+                    i += 1;
+                }
+            } else {
+                rx.push_str("[^/]*");
+                i += 1;
+            }
+        } else if chars[i] == '?' {
+            rx.push_str("[^/]");
+            i += 1;
+        } else {
+            rx.push_str(&regex::escape(&chars[i].to_string()));
+            i += 1;
+        }
+    }
+    rx.push('$');
+    regex::Regex::new(&rx).is_ok_and(|re| {
+        re.is_match(text)
+            || (!pattern.contains('/') && re.is_match(text.rsplit('/').next().unwrap_or(text)))
+    })
+}
+
+pub async fn execute_remote_tool(
+    backend: &PluginWorkspaceBackend,
+    plan: RemoteToolPlan,
+    cancel: CancellationToken,
+    start: StartFn,
+    not_after: Instant,
+) -> ToolOutcome {
+    if let Err(err) = start() {
+        return ToolOutcome {
+            status: "interrupted".into(),
+            effect: "none".into(),
+            result: json!({
+                "code": err.code,
+                "format_error": err.format_error,
+                "not_executed": true,
+            }),
+            artifacts: Vec::new(),
+        };
+    }
+
+    if cancel.is_cancelled() || Instant::now() >= not_after {
+        return ToolOutcome {
+            status: "interrupted".into(),
+            effect: "none".into(),
+            result: json!({"code": "cancelled", "not_executed": true, "format_error": false}),
+            artifacts: Vec::new(),
+        };
+    }
+
+    match plan.action {
+        RemoteAction::SystemTime => {
+            let utc = chrono::Utc::now();
+            let local = utc.with_timezone(&chrono::Local);
+            ToolOutcome {
+                status: "completed".into(),
+                result: json!({
+                    "utc": utc.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+                    "local": local.to_rfc3339(),
+                    "utc_offset_seconds": local.offset().local_minus_utc(),
+                }),
+                effect: "none".into(),
+                artifacts: Vec::new(),
+            }
+        }
+        RemoteAction::FileList {
+            path,
+            offset,
+            limit,
+        } => {
+            let params = FsListParams {
+                path,
+                offset: Some(offset),
+                limit: Some(limit),
+            };
+            match await_remote_rpc(
+                backend,
+                METHOD_FS_LIST,
+                json!(params),
+                REMOTE_FS_RPC_TIMEOUT,
+                &cancel,
+                not_after,
+                false,
+            )
+            .await
+            {
+                Ok(raw) => match serde_json::from_value::<FsListResult>(raw) {
+                    Ok(res) => ToolOutcome {
+                        status: "completed".into(),
+                        effect: "read".into(),
+                        result: json!({
+                            "path": res.path,
+                            "entries": res.entries,
+                            "offset": res.offset,
+                            "next_offset": res.next_offset,
+                            "truncated": res.truncated,
+                            "total_seen": res.total_seen,
+                        }),
+                        artifacts: Vec::new(),
+                    },
+                    Err(_) => ToolOutcome {
+                        status: "failed".into(),
+                        effect: "none".into(),
+                        result: json!({"code": "malformed_remote_response", "format_error": false}),
+                        artifacts: Vec::new(),
+                    },
+                },
+                Err(outcome) => outcome,
+            }
+        }
+        RemoteAction::FileRead {
+            path,
+            offset,
+            limit,
+            start_line,
+            end_line,
+            metadata_only,
+        } => {
+            let (text, sha256, bytes) = match read_full_remote_utf8(
+                backend,
+                &path,
+                MAX_REMOTE_READ_BYTES,
+                &cancel,
+                not_after,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(outcome) => return outcome,
+            };
+            let total_lines = if text.is_empty() {
+                0
+            } else {
+                text.lines().count()
+            };
+            if metadata_only {
+                return ToolOutcome {
+                    status: "completed".into(),
+                    effect: "read".into(),
+                    result: json!({
+                        "path": path,
+                        "bytes": bytes,
+                        "lines": total_lines,
+                        "encoding": "utf-8",
+                        "sha256": sha256,
+                    }),
+                    artifacts: Vec::new(),
+                };
+            }
+            if start_line.is_some() || end_line.is_some() {
+                let all_lines: Vec<&str> = text.split_inclusive('\n').collect();
+                let start = start_line.unwrap_or(1);
+                let end = end_line
+                    .unwrap_or(all_lines.len().max(1))
+                    .min(all_lines.len());
+                let content = if start > all_lines.len() || all_lines.is_empty() {
+                    String::new()
+                } else {
+                    all_lines[(start - 1)..end].concat()
+                };
+                return ToolOutcome {
+                    status: "completed".into(),
+                    effect: "read".into(),
+                    result: json!({
+                        "path": path,
+                        "bytes": bytes,
+                        "lines": total_lines,
+                        "start_line": start,
+                        "end_line": end,
+                        "sha256": sha256,
+                        "content": content,
+                    }),
+                    artifacts: Vec::new(),
+                };
+            }
+            let start = offset.unwrap_or(0).min(text.len());
+            if !text.is_char_boundary(start) {
+                return ToolOutcome {
+                    status: "failed".into(),
+                    effect: "read".into(),
+                    result: json!({"code": "invalid_utf8_boundary", "format_error": true}),
+                    artifacts: Vec::new(),
+                };
+            }
+            let mut end = match limit {
+                Some(l) => start.saturating_add(l).min(text.len()),
+                None => text.len(),
+            };
+            while end > start && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            let slice = &text[start..end];
+            ToolOutcome {
+                status: "completed".into(),
+                effect: "read".into(),
+                result: json!({
+                    "path": path,
+                    "bytes": bytes,
+                    "offset": start,
+                    "next_offset": end,
+                    "truncated": end < text.len(),
+                    "lines": total_lines,
+                    "sha256": sha256,
+                    "content": slice,
+                }),
+                artifacts: Vec::new(),
+            }
+        }
+        RemoteAction::FileWrite {
+            path,
+            content,
+            expected_sha256,
+            create_new,
+        } => {
+            let params = FsWriteParams {
+                path,
+                content,
+                encoding: FsWriteEncoding::Utf8,
+                expected_sha256,
+                create: create_new,
+            };
+            match await_remote_rpc(
+                backend,
+                METHOD_FS_WRITE,
+                json!(params),
+                REMOTE_FS_RPC_TIMEOUT,
+                &cancel,
+                not_after,
+                true,
+            )
+            .await
+            {
+                Ok(raw) => match serde_json::from_value::<FsWriteResult>(raw) {
+                    Ok(res) => ToolOutcome {
+                        status: "completed".into(),
+                        effect: map_remote_effect(res.effect),
+                        result: json!({
+                            "path": res.path,
+                            "bytes": res.bytes,
+                            "sha256": res.sha256,
+                            "created": res.created,
+                        }),
+                        artifacts: Vec::new(),
+                    },
+                    Err(_) => ToolOutcome {
+                        status: "failed".into(),
+                        effect: "unknown".into(),
+                        result: json!({"code": "malformed_remote_response", "format_error": false}),
+                        artifacts: Vec::new(),
+                    },
+                },
+                Err(outcome) => outcome,
+            }
+        }
+        RemoteAction::FileEdit {
+            path,
+            expected_sha256,
+            edits,
+        } => {
+            let (mut current, actual_sha, _) = match read_full_remote_utf8(
+                backend,
+                &path,
+                MAX_REMOTE_EDIT_BYTES,
+                &cancel,
+                not_after,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(mut outcome) => {
+                    outcome.effect = "none".into();
+                    return outcome;
+                }
+            };
+            if actual_sha != expected_sha256 {
+                return ToolOutcome {
+                    status: "failed".into(),
+                    effect: "none".into(),
+                    result: json!({
+                        "code": "version_conflict",
+                        "expected_sha256": expected_sha256,
+                        "actual_sha256": actual_sha,
+                        "format_error": false,
+                    }),
+                    artifacts: Vec::new(),
+                };
+            }
+            for (index, (old, new_text)) in edits.iter().enumerate() {
+                let mut matches = current.match_indices(old.as_str());
+                let Some((pos, _)) = matches.next() else {
+                    return ToolOutcome {
+                        status: "failed".into(),
+                        effect: "none".into(),
+                        result: json!({
+                            "code": "match_not_found",
+                            "edit_index": index,
+                            "format_error": false,
+                        }),
+                        artifacts: Vec::new(),
+                    };
+                };
+                if matches.next().is_some() {
+                    return ToolOutcome {
+                        status: "failed".into(),
+                        effect: "none".into(),
+                        result: json!({
+                            "code": "match_not_unique",
+                            "edit_index": index,
+                            "format_error": false,
+                        }),
+                        artifacts: Vec::new(),
+                    };
+                }
+                let mut updated = String::with_capacity(current.len() - old.len() + new_text.len());
+                updated.push_str(&current[..pos]);
+                updated.push_str(new_text);
+                updated.push_str(&current[pos + old.len()..]);
+                if updated.len() > MAX_REMOTE_EDIT_BYTES {
+                    return ToolOutcome {
+                        status: "failed".into(),
+                        effect: "none".into(),
+                        result: json!({"code": "content_too_large", "format_error": false}),
+                        artifacts: Vec::new(),
+                    };
+                }
+                current = updated;
+            }
+            let params = FsWriteParams {
+                path,
+                content: current,
+                encoding: FsWriteEncoding::Utf8,
+                expected_sha256: Some(expected_sha256),
+                create: false,
+            };
+            match await_remote_rpc(
+                backend,
+                METHOD_FS_WRITE,
+                json!(params),
+                REMOTE_FS_RPC_TIMEOUT,
+                &cancel,
+                not_after,
+                true,
+            )
+            .await
+            {
+                Ok(raw) => match serde_json::from_value::<FsWriteResult>(raw) {
+                    Ok(res) => ToolOutcome {
+                        status: "completed".into(),
+                        effect: map_remote_effect(res.effect),
+                        result: json!({
+                            "path": res.path,
+                            "bytes": res.bytes,
+                            "sha256": res.sha256,
+                            "edits_applied": edits.len(),
+                        }),
+                        artifacts: Vec::new(),
+                    },
+                    Err(_) => ToolOutcome {
+                        status: "failed".into(),
+                        effect: "unknown".into(),
+                        result: json!({"code": "malformed_remote_response", "format_error": false}),
+                        artifacts: Vec::new(),
+                    },
+                },
+                Err(outcome) => outcome,
+            }
+        }
+        RemoteAction::FileGlob {
+            pattern,
+            path,
+            kind,
+            offset,
+            limit,
+        } => {
+            let fetch_limit = offset
+                .saturating_add(limit)
+                .saturating_mul(4)
+                .clamp(256, 2_000);
+            let params = FsGlobParams {
+                pattern,
+                path,
+                limit: Some(fetch_limit),
+                include_hidden: false,
+            };
+            match await_remote_rpc(
+                backend,
+                METHOD_FS_GLOB,
+                json!(params),
+                REMOTE_FS_RPC_TIMEOUT,
+                &cancel,
+                not_after,
+                false,
+            )
+            .await
+            {
+                Ok(raw) => match serde_json::from_value::<FsGlobResult>(raw) {
+                    Ok(res) => {
+                        let want_kind = match kind {
+                            GlobKind::File => "file",
+                            GlobKind::Directory => "dir",
+                        };
+                        let filtered: Vec<_> = res
+                            .matches
+                            .into_iter()
+                            .filter(|e| e.kind == want_kind)
+                            .collect();
+                        let total = filtered.len();
+                        let page: Vec<_> = filtered.into_iter().skip(offset).take(limit).collect();
+                        let next_offset = offset.saturating_add(page.len());
+                        ToolOutcome {
+                            status: "completed".into(),
+                            effect: "read".into(),
+                            result: json!({
+                                "path": res.path,
+                                "pattern": res.pattern,
+                                "entries": page,
+                                "offset": offset,
+                                "next_offset": next_offset,
+                                "truncated": res.truncated || next_offset < total,
+                            }),
+                            artifacts: Vec::new(),
+                        }
+                    }
+                    Err(_) => ToolOutcome {
+                        status: "failed".into(),
+                        effect: "none".into(),
+                        result: json!({"code": "malformed_remote_response", "format_error": false}),
+                        artifacts: Vec::new(),
+                    },
+                },
+                Err(outcome) => outcome,
+            }
+        }
+        RemoteAction::FileSearch {
+            query,
+            regex,
+            case_sensitive,
+            path,
+            glob,
+            exclude_globs,
+            output,
+            offset,
+            limit,
+        } => {
+            let needs_headroom =
+                !matches!(output, SearchOutput::Matches) || !exclude_globs.is_empty();
+            let fetch_limit = if needs_headroom {
+                offset
+                    .saturating_add(limit)
+                    .saturating_mul(10)
+                    .clamp(200, 2_000)
+            } else {
+                offset.saturating_add(limit).min(2_000)
+            };
+            let params = FsSearchParams {
+                query,
+                path,
+                regex,
+                case_sensitive,
+                glob,
+                limit: Some(fetch_limit),
+            };
+            match await_remote_rpc(
+                backend,
+                METHOD_FS_SEARCH,
+                json!(params),
+                REMOTE_FS_RPC_TIMEOUT,
+                &cancel,
+                not_after,
+                false,
+            )
+            .await
+            {
+                Ok(raw) => match serde_json::from_value::<FsSearchResult>(raw) {
+                    Ok(res) => {
+                        let matches: Vec<_> = res
+                            .matches
+                            .into_iter()
+                            .filter(|m| {
+                                !exclude_globs
+                                    .iter()
+                                    .any(|ex| simple_glob_match(ex, &m.path))
+                            })
+                            .collect();
+                        let result = match output {
+                            SearchOutput::Matches => {
+                                let total = matches.len();
+                                let page: Vec<_> =
+                                    matches.into_iter().skip(offset).take(limit).collect();
+                                let next_offset = offset.saturating_add(page.len());
+                                json!({
+                                    "root": res.path,
+                                    "query": res.query,
+                                    "engine": res.engine,
+                                    "output": "matches",
+                                    "matches": page,
+                                    "offset": offset,
+                                    "next_offset": next_offset,
+                                    "truncated": res.truncated || next_offset < total,
+                                })
+                            }
+                            SearchOutput::Files => {
+                                let mut files = Vec::new();
+                                for m in matches {
+                                    if files.last() != Some(&m.path) && !files.contains(&m.path) {
+                                        files.push(m.path);
+                                    }
+                                }
+                                let total = files.len();
+                                let page: Vec<_> =
+                                    files.into_iter().skip(offset).take(limit).collect();
+                                let next_offset = offset.saturating_add(page.len());
+                                json!({
+                                    "root": res.path,
+                                    "query": res.query,
+                                    "engine": res.engine,
+                                    "output": "files",
+                                    "files": page,
+                                    "offset": offset,
+                                    "next_offset": next_offset,
+                                    "truncated": res.truncated || next_offset < total,
+                                })
+                            }
+                            SearchOutput::Count => {
+                                let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+                                for m in matches {
+                                    *counts.entry(m.path).or_insert(0) += 1;
+                                }
+                                let rows: Vec<_> = counts
+                                    .into_iter()
+                                    .map(|(p, c)| json!({"path": p, "count": c}))
+                                    .collect();
+                                let total = rows.len();
+                                let page: Vec<_> =
+                                    rows.into_iter().skip(offset).take(limit).collect();
+                                let next_offset = offset.saturating_add(page.len());
+                                json!({
+                                    "root": res.path,
+                                    "query": res.query,
+                                    "engine": res.engine,
+                                    "output": "count",
+                                    "counts": page,
+                                    "offset": offset,
+                                    "next_offset": next_offset,
+                                    "truncated": res.truncated || next_offset < total,
+                                })
+                            }
+                        };
+                        ToolOutcome {
+                            status: "completed".into(),
+                            effect: "read".into(),
+                            result,
+                            artifacts: Vec::new(),
+                        }
+                    }
+                    Err(_) => ToolOutcome {
+                        status: "failed".into(),
+                        effect: "none".into(),
+                        result: json!({"code": "malformed_remote_response", "format_error": false}),
+                        artifacts: Vec::new(),
+                    },
+                },
+                Err(outcome) => outcome,
+            }
+        }
+        RemoteAction::CommandExecute {
+            scripts,
+            batch_timeout_ms,
+            read_only,
+        } => {
+            let batch_deadline =
+                not_after.min(Instant::now() + Duration::from_millis(batch_timeout_ms));
+            let mut results = Vec::with_capacity(scripts.len());
+            let mut any_started = false;
+
+            for script in scripts {
+                let now = Instant::now();
+                if cancel.is_cancelled() || now >= batch_deadline {
+                    return ToolOutcome {
+                        status: "interrupted".into(),
+                        effect: if any_started { "unknown" } else { "none" }.into(),
+                        result: json!({
+                            "code": if cancel.is_cancelled() { "cancelled" } else { "timeout" },
+                            "scripts": results,
+                            "format_error": false,
+                        }),
+                        artifacts: Vec::new(),
+                    };
+                }
+                let remaining_ms = batch_deadline
+                    .saturating_duration_since(now)
+                    .as_millis()
+                    .clamp(1, MAX_TIMEOUT_MS as u128) as u64;
+                let effective_timeout_ms = script.timeout_ms.min(remaining_ms);
+                let exec_id = Uuid::new_v4().to_string();
+                let params = ProcExecParams {
+                    exec_id: Some(exec_id.clone()),
+                    program: script.program.clone(),
+                    args: script.args.clone(),
+                    cwd: script.cwd.clone(),
+                    env: script.env.clone(),
+                    timeout_ms: Some(effective_timeout_ms),
+                    max_output_bytes: None,
+                    read_only,
+                    allow_network: false,
+                };
+                let rpc_timeout = Duration::from_millis(effective_timeout_ms)
+                    .saturating_add(Duration::from_secs(15));
+                let rpc_fut =
+                    backend.call_remote_method(METHOD_PROC_EXEC, json!(params), rpc_timeout);
+                tokio::pin!(rpc_fut);
+
+                let reply = tokio::select! {
+                    biased;
+                    res = &mut rpc_fut => res,
+                    _ = cancel.cancelled() => {
+                        let _ = backend
+                            .call_remote_method(
+                                METHOD_PROC_CANCEL,
+                                json!(ProcCancelParams { exec_id }),
+                                REMOTE_CANCEL_RPC_TIMEOUT,
+                            )
+                            .await;
+                        return ToolOutcome {
+                            status: "interrupted".into(),
+                            effect: "unknown".into(),
+                            result: json!({
+                                "code": "cancelled",
+                                "scripts": results,
+                                "format_error": false,
+                            }),
+                            artifacts: Vec::new(),
+                        };
+                    }
+                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(batch_deadline)) => {
+                        let _ = backend
+                            .call_remote_method(
+                                METHOD_PROC_CANCEL,
+                                json!(ProcCancelParams { exec_id }),
+                                REMOTE_CANCEL_RPC_TIMEOUT,
+                            )
+                            .await;
+                        return ToolOutcome {
+                            status: "interrupted".into(),
+                            effect: "unknown".into(),
+                            result: json!({
+                                "code": "timeout",
+                                "scripts": results,
+                                "format_error": false,
+                            }),
+                            artifacts: Vec::new(),
+                        };
+                    }
+                };
+
+                match reply {
+                    Ok(raw) => {
+                        let parsed: ProcExecResult = match serde_json::from_value(raw) {
+                            Ok(p) => p,
+                            Err(_) => {
+                                return ToolOutcome {
+                                    status: "failed".into(),
+                                    effect: "unknown".into(),
+                                    result: json!({
+                                        "code": "malformed_remote_response",
+                                        "scripts": results,
+                                        "format_error": false,
+                                    }),
+                                    artifacts: Vec::new(),
+                                };
+                            }
+                        };
+                        any_started = true;
+                        let failed =
+                            parsed.timed_out || parsed.cancelled || parsed.exit_code != Some(0);
+                        let eff = map_remote_effect(parsed.effect);
+                        results.push(json!({
+                            "executor": script.program,
+                            "exit_code": parsed.exit_code,
+                            "signal": parsed.signal,
+                            "timed_out": parsed.timed_out,
+                            "cancelled": parsed.cancelled,
+                            "stdout": parsed.stdout,
+                            "stderr": parsed.stderr,
+                            "stdout_truncated": parsed.stdout_truncated,
+                            "stderr_truncated": parsed.stderr_truncated,
+                            "duration_ms": parsed.duration_ms,
+                            "sandbox": parsed.sandbox,
+                        }));
+                        if failed {
+                            return ToolOutcome {
+                                status: if parsed.cancelled {
+                                    "interrupted"
+                                } else {
+                                    "failed"
+                                }
+                                .into(),
+                                effect: if parsed.timed_out || parsed.cancelled {
+                                    "unknown".into()
+                                } else {
+                                    eff
+                                },
+                                result: json!({
+                                    "code": if parsed.timed_out {
+                                        "timeout"
+                                    } else if parsed.cancelled {
+                                        "cancelled"
+                                    } else {
+                                        "command_failed"
+                                    },
+                                    "scripts": results,
+                                    "format_error": false,
+                                }),
+                                artifacts: Vec::new(),
+                            };
+                        }
+                    }
+                    Err(err) => {
+                        let mut outcome = outcome_from_rpc_error(
+                            err,
+                            if any_started { "unknown" } else { "none" },
+                        );
+                        if let Some(obj) = outcome.result.as_object_mut() {
+                            obj.insert("scripts".into(), json!(results));
+                        }
+                        return outcome;
+                    }
+                }
+            }
+
+            ToolOutcome {
+                status: "completed".into(),
+                effect: if read_only { "read" } else { "confirmed" }.into(),
+                result: json!({
+                    "scripts": results,
+                }),
+                artifacts: Vec::new(),
+            }
+        }
+        RemoteAction::JobStart { script, read_only } => {
+            let params = JobStartParams {
+                program: script.program,
+                args: script.args,
+                cwd: script.cwd,
+                env: script.env,
+                read_only,
+                allow_network: false,
+            };
+            match await_remote_rpc(
+                backend,
+                METHOD_JOB_START,
+                json!(params),
+                REMOTE_FS_RPC_TIMEOUT,
+                &cancel,
+                not_after,
+                true,
+            )
+            .await
+            {
+                Ok(raw) => match serde_json::from_value::<JobStartResult>(raw) {
+                    Ok(res) => ToolOutcome {
+                        status: "completed".into(),
+                        effect: map_remote_effect(res.effect),
+                        result: json!({
+                            "code": "job_accepted",
+                            "job": {
+                                "job_id": res.job_id,
+                                "state": res.state,
+                                "sandbox": res.sandbox,
+                            }
+                        }),
+                        artifacts: Vec::new(),
+                    },
+                    Err(_) => ToolOutcome {
+                        status: "failed".into(),
+                        effect: "unknown".into(),
+                        result: json!({"code": "malformed_remote_response", "format_error": false}),
+                        artifacts: Vec::new(),
+                    },
+                },
+                Err(outcome) => outcome,
+            }
+        }
+        RemoteAction::JobRead {
+            job_id,
+            offset,
+            max_bytes,
+            wait_ms,
+        } => {
+            let deadline = not_after.min(Instant::now() + Duration::from_millis(wait_ms));
+            loop {
+                let params = JobReadParams {
+                    job_id: job_id.clone(),
+                    offset,
+                    max_bytes: Some(max_bytes),
+                };
+                match await_remote_rpc(
+                    backend,
+                    METHOD_JOB_READ,
+                    json!(params),
+                    REMOTE_FS_RPC_TIMEOUT,
+                    &cancel,
+                    not_after,
+                    false,
+                )
+                .await
+                {
+                    Ok(raw) => match serde_json::from_value::<JobReadResult>(raw) {
+                        Ok(res) => {
+                            let still_running = res.state == "running";
+                            if still_running
+                                && res.output.is_empty()
+                                && Instant::now() < deadline
+                                && !cancel.is_cancelled()
+                            {
+                                let sleep_for = deadline
+                                    .saturating_duration_since(Instant::now())
+                                    .min(Duration::from_millis(150));
+                                tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => {
+                                        return ToolOutcome {
+                                            status: "interrupted".into(),
+                                            effect: "none".into(),
+                                            result: json!({"code": "cancelled", "format_error": false}),
+                                            artifacts: Vec::new(),
+                                        };
+                                    }
+                                    _ = tokio::time::sleep(sleep_for) => continue,
+                                }
+                            }
+                            return ToolOutcome {
+                                status: "completed".into(),
+                                effect: "read".into(),
+                                result: json!({
+                                    "job_id": res.job_id,
+                                    "state": res.state,
+                                    "exit_code": res.exit_code,
+                                    "signal": res.signal,
+                                    "offset": res.offset,
+                                    "next_offset": res.next_offset,
+                                    "lossy": res.lossy,
+                                    "output": res.output,
+                                    "has_more": res.has_more,
+                                }),
+                                artifacts: Vec::new(),
+                            };
+                        }
+                        Err(_) => {
+                            return ToolOutcome {
+                                status: "failed".into(),
+                                effect: "none".into(),
+                                result: json!({"code": "malformed_remote_response", "format_error": false}),
+                                artifacts: Vec::new(),
+                            };
+                        }
+                    },
+                    Err(outcome) => return outcome,
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugin_supervisor::PluginSupervisor;
+    use crate::tools::ToolSettings;
+    use crate::workspace_backend::BackendResolver;
+    use std::sync::Arc;
+
+    fn handshake(caps: &[&str]) -> HandshakeResult {
+        HandshakeResult {
+            backend_id: "ssh".into(),
+            plugin_version: "0.1.0".into(),
+            protocol: pa_plugin_protocol::ProtocolVersion { major: 1, minor: 0 },
+            capabilities: caps.iter().map(|s| (*s).to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn remote_definitions_respect_capabilities_and_contain_zero_legacy_tools() {
+        let full = remote_tool_definitions(&handshake(&[
+            "fs", "search", "exec", "job", "sandbox", "shell",
+        ]));
+        let names: Vec<&str> = full
+            .iter()
+            .filter_map(|d| d["function"]["name"].as_str())
+            .collect();
+        for expected in [
+            SYSTEM_TIME_TOOL,
+            "file.read",
+            "file.write",
+            "file.list",
+            "file.glob",
+            "file.search",
+            "file.edit",
+            "command.execute",
+            "job.start",
+            "job.read",
+            "help",
+        ] {
+            assert!(names.contains(&expected), "missing {expected}");
+        }
+        for name in &names {
+            assert!(
+                !name.starts_with("ssh_") && !name.starts_with("root_"),
+                "legacy tool: {name}"
+            );
+        }
+
+        let fs_only = remote_tool_definitions(&handshake(&["fs", "search"]));
+        let fs_names: Vec<&str> = fs_only
+            .iter()
+            .filter_map(|d| d["function"]["name"].as_str())
+            .collect();
+        assert!(fs_names.contains(&"file.read"));
+        assert!(!fs_names.contains(&"command.execute"));
+        assert!(!fs_names.contains(&"job.start"));
+    }
+
+    #[test]
+    fn prepare_remote_tool_enforces_strict_validation_and_capability_gates() {
+        let loc = WorkspaceLocation::ssh("dev-box", "/srv/app").unwrap();
+        let hs = handshake(&["fs", "search", "exec", "job", "sandbox"]);
+        let call_id = Uuid::new_v4();
+
+        // Reject traversal
+        let err = prepare_remote_tool(
+            &hs,
+            &loc,
+            call_id,
+            "file.read",
+            json!({"path": "../etc/passwd"}),
+            PermissionMode::WorkspaceWrite,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_path");
+
+        // Reject create_new + expected_sha256
+        let err = prepare_remote_tool(
+            &hs,
+            &loc,
+            call_id,
+            "file.write",
+            json!({
+                "path": "a.txt",
+                "content": "hi",
+                "create_new": true,
+                "expected_sha256": "0".repeat(64)
+            }),
+            PermissionMode::WorkspaceWrite,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "create_with_version");
+
+        // Reject unsafe env vars
+        for bad_env in ["LD_PRELOAD", "PATH", "GIT_CONFIG_NOSYSTEM", "BASH_ENV"] {
+            let err = prepare_remote_tool(
+                &hs,
+                &loc,
+                call_id,
+                "command.execute",
+                json!({
+                    "description": "test",
+                    "scripts": [{"executor": "sh", "args": ["-c", "true"], "env": {bad_env: "1"}}]
+                }),
+                PermissionMode::WorkspaceWrite,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "invalid_environment", "must reject {bad_env}");
+        }
+
+        // job.start rejects multiple scripts
+        let err = prepare_remote_tool(
+            &hs,
+            &loc,
+            call_id,
+            "job.start",
+            json!({
+                "description": "two scripts",
+                "scripts": [
+                    {"executor": "sh", "args": ["-c", "echo 1"]},
+                    {"executor": "sh", "args": ["-c", "echo 2"]}
+                ]
+            }),
+            PermissionMode::WorkspaceWrite,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "remote_job_single_script_only");
+
+        // Missing exec capability fails closed
+        let fs_only = handshake(&["fs", "search"]);
+        let err = prepare_remote_tool(
+            &fs_only,
+            &loc,
+            call_id,
+            "command.execute",
+            json!({
+                "description": "echo",
+                "scripts": [{"executor": "echo", "args": ["hi"]}]
+            }),
+            PermissionMode::WorkspaceWrite,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "remote_exec_unavailable");
+    }
+
+    #[tokio::test]
+    async fn execute_remote_tools_end_to_end_via_workspace_plugin() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        let plugins_dir = temp.path().join("plugins");
+        let ssh_dir = plugins_dir.join("ssh");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+
+        let mock_py = ssh_dir.join("mock-ssh-tools.py");
+        std::fs::write(
+            &mock_py,
+            r#"#!/usr/bin/env python3
+import base64, hashlib, json, sys, time, uuid
+
+files = {"hello.txt": b"alpha\nbeta\ngamma\n"}
+jobs = {}
+cancelled_execs = []
+
+def sha(b):
+    return hashlib.sha256(b).hexdigest()
+
+def reply(rid, result=None, error=None):
+    obj = {"jsonrpc": "2.0", "id": rid}
+    if error is not None:
+        obj["error"] = error
+    else:
+        obj["result"] = result
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    req = json.loads(raw)
+    rid = req.get("id")
+    method = req.get("method")
+    env = req.get("params") or {}
+    p = env.get("params", env)
+
+    if method == "workspace.handshake":
+        reply(rid, {
+            "backend_id": "ssh",
+            "plugin_version": "0.1.0",
+            "protocol": {"major": 1, "minor": 0},
+            "capabilities": ["fs", "search", "exec", "job", "sandbox", "shell"],
+        })
+    elif method == "fs.list":
+        entries = [
+            {"name": k, "path": k, "kind": "file", "bytes": len(v), "symlink": False}
+            for k, v in sorted(files.items())
+        ]
+        reply(rid, {
+            "path": p.get("path") or ".",
+            "entries": entries,
+            "offset": 0,
+            "next_offset": len(entries),
+            "truncated": False,
+            "total_seen": len(entries),
+        })
+    elif method == "fs.read":
+        path = p["path"]
+        if path not in files:
+            reply(rid, error={"code": -32004, "message": "not found", "data": {"code": "not_found", "effect": "none"}})
+            continue
+        data = files[path]
+        off = p.get("offset", 0)
+        mb = p.get("max_bytes", 262144)
+        chunk = data[off:off+mb]
+        enc = p.get("encoding", "auto")
+        content = base64.b64encode(chunk).decode() if enc == "base64" else chunk.decode()
+        reply(rid, {
+            "path": path,
+            "bytes": len(data),
+            "offset": off,
+            "chunk_bytes": len(chunk),
+            "next_offset": off + len(chunk),
+            "has_more": off + len(chunk) < len(data),
+            "sha256": sha(data),
+            "encoding": "base64" if enc == "base64" else "utf8",
+            "content": content,
+            "binary": False,
+            "truncated": False,
+            "symlink": False,
+            "in_git": False,
+        })
+    elif method == "fs.write":
+        path = p["path"]
+        if path == "disconnect.txt":
+            reply(rid, error={"code": -32010, "message": "lost ssh", "data": {"code": "remote_effect_unknown", "effect": "unknown"}})
+            continue
+        data = p["content"].encode()
+        created = path not in files
+        if p.get("create") and not created:
+            reply(rid, error={"code": -32009, "message": "exists", "data": {"code": "already_exists", "effect": "none"}})
+            continue
+        exp = p.get("expected_sha256")
+        if exp is not None and (created or sha(files[path]) != exp):
+            reply(rid, error={"code": -32009, "message": "conflict", "data": {"code": "version_conflict", "effect": "none"}})
+            continue
+        files[path] = data
+        reply(rid, {
+            "path": path,
+            "bytes": len(data),
+            "sha256": sha(data),
+            "created": created,
+            "effect": "applied",
+        })
+    elif method == "fs.glob":
+        matches = [{"path": k, "kind": "file", "bytes": len(v)} for k, v in sorted(files.items())]
+        reply(rid, {"path": ".", "pattern": p["pattern"], "matches": matches, "truncated": False})
+    elif method == "fs.search":
+        q = p["query"]
+        matches = []
+        for k, v in sorted(files.items()):
+            for idx, line in enumerate(v.decode().splitlines(), 1):
+                if q in line:
+                    matches.append({"path": k, "line": idx, "column": line.index(q)+1, "text": line})
+        reply(rid, {"path": ".", "query": q, "engine": "builtin", "matches": matches, "truncated": False})
+    elif method == "proc.exec":
+        prog = p["program"]
+        if prog == "no-bwrap":
+            reply(rid, error={"code": -32010, "message": "bwrap missing", "data": {"code": "bwrap_required", "effect": "none"}})
+            continue
+        if prog == "hang-cancel":
+            time.sleep(5)
+            reply(rid, {"exec_id": p.get("exec_id") or "e", "exit_code": None, "signal": 9, "timed_out": False, "cancelled": True, "stdout": "", "stderr": "", "stdout_truncated": False, "stderr_truncated": False, "duration_ms": 100, "sandbox": "bwrap", "effect": "unknown"})
+            continue
+        if prog == "drop-mid":
+            reply(rid, error={"code": -32010, "message": "dropped", "data": {"code": "remote_effect_unknown", "effect": "unknown"}})
+            continue
+        reply(rid, {
+            "exec_id": p.get("exec_id") or "e1",
+            "exit_code": 0,
+            "signal": None,
+            "timed_out": False,
+            "cancelled": False,
+            "stdout": "ran:" + prog + (" ro" if p.get("read_only") else " rw") + "\n",
+            "stderr": "",
+            "stdout_truncated": False,
+            "stderr_truncated": False,
+            "duration_ms": 4,
+            "sandbox": "bwrap",
+            "effect": "applied",
+        })
+    elif method == "proc.cancel":
+        cancelled_execs.append(p["exec_id"])
+        reply(rid, {"exec_id": p["exec_id"], "cancelled": True})
+    elif method == "job.start":
+        jid = str(uuid.uuid4())
+        jobs[jid] = {"state": "exited", "exit_code": 0, "output": "job-done\n"}
+        reply(rid, {"job_id": jid, "state": "running", "sandbox": "bwrap", "effect": "applied"})
+    elif method == "job.read":
+        jid = p["job_id"]
+        j = jobs[jid]
+        off = p.get("offset", 0)
+        out = j["output"][off:]
+        reply(rid, {
+            "job_id": jid,
+            "state": j["state"],
+            "exit_code": j["exit_code"],
+            "signal": None,
+            "offset": off,
+            "next_offset": off + len(out),
+            "lossy": False,
+            "output": out,
+            "has_more": False,
+        })
+    else:
+        reply(rid, error={"code": -32601, "message": "unknown"})
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&mock_py, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(
+            ssh_dir.join("plugin.json"),
+            json!({
+                "id": "ssh",
+                "name": "ssh",
+                "title": "Mock SSH",
+                "version": "0.1.0",
+                "kind": "workspace",
+                "lifecycle": "daemon",
+                "autostart": false,
+                "restart_policy": "never",
+                "description": "mock ssh",
+                "platform": ["linux"],
+                "command": "mock-ssh-tools.py",
+                "args": [],
+                "env_allowlist": ["PATH"],
+                "capabilities": ["workspace.handshake"],
+                "provides": {
+                    "display_aware": false,
+                    "media_types": [],
+                    "tools": [],
+                    "providers": [],
+                    "workspace": {
+                        "id": "ssh",
+                        "protocol_version": 1,
+                        "capabilities": ["fs", "search", "exec", "job", "sandbox", "shell"]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let registry = Arc::new(crate::plugin_registry::PluginRegistry::new(data_dir));
+        let _ = registry.ensure_preset_plugins(Some(&plugins_dir));
+        let supervisor = PluginSupervisor::new(registry);
+
+        let loc = WorkspaceLocation::ssh("dev-box", "/srv/app").unwrap();
+        let backend =
+            BackendResolver::resolve_with_plugins(&loc, ToolSettings::default(), &supervisor)
+                .await
+                .unwrap();
+
+        let run_tool = |name: &str, args: Value, mode: PermissionMode| {
+            let backend = Arc::clone(&backend);
+            let name = name.to_string();
+            async move {
+                let plan = backend
+                    .prepare_remote_tool(Uuid::new_v4(), &name, args, mode)
+                    .unwrap()
+                    .unwrap();
+                backend
+                    .execute_remote_tool(
+                        plan,
+                        CancellationToken::new(),
+                        Box::new(|| Ok(())),
+                        Instant::now() + Duration::from_secs(30),
+                    )
+                    .unwrap()
+                    .await
+            }
+        };
+
+        // 1. file.read line slice & metadata_only
+        let meta = run_tool(
+            "file.read",
+            json!({"path": "hello.txt", "metadata_only": true}),
+            PermissionMode::WorkspaceWrite,
+        )
+        .await;
+        assert_eq!(meta.status, "completed");
+        assert_eq!(meta.result["lines"], 3);
+        let sha = meta.result["sha256"].as_str().unwrap().to_string();
+
+        let lines = run_tool(
+            "file.read",
+            json!({"path": "hello.txt", "start_line": 2, "end_line": 2}),
+            PermissionMode::WorkspaceWrite,
+        )
+        .await;
+        assert_eq!(lines.result["content"], "beta\n");
+
+        // 2. file.edit exact single match + CAS conflict
+        let edited = run_tool(
+            "file.edit",
+            json!({
+                "path": "hello.txt",
+                "expected_sha256": sha,
+                "edits": [{"old": "beta", "new": "BETA"}]
+            }),
+            PermissionMode::WorkspaceWrite,
+        )
+        .await;
+        assert_eq!(edited.status, "completed");
+        assert_eq!(edited.effect, "confirmed");
+
+        let stale_edit = run_tool(
+            "file.edit",
+            json!({
+                "path": "hello.txt",
+                "expected_sha256": sha,
+                "edits": [{"old": "alpha", "new": "ALPHA"}]
+            }),
+            PermissionMode::WorkspaceWrite,
+        )
+        .await;
+        assert_eq!(stale_edit.status, "failed");
+        assert_eq!(stale_edit.effect, "none");
+        assert_eq!(stale_edit.result["code"], "version_conflict");
+
+        // 3. file.write create_new & mid-write disconnect unknown effect
+        let created = run_tool(
+            "file.write",
+            json!({"path": "new.txt", "content": "BETA needle\n", "create_new": true}),
+            PermissionMode::WorkspaceWrite,
+        )
+        .await;
+        assert_eq!(created.status, "completed");
+        assert_eq!(created.effect, "confirmed");
+
+        let unknown_write = run_tool(
+            "file.write",
+            json!({"path": "disconnect.txt", "content": "x", "create_new": true}),
+            PermissionMode::WorkspaceWrite,
+        )
+        .await;
+        assert_eq!(unknown_write.status, "failed");
+        assert_eq!(unknown_write.effect, "unknown");
+        assert_eq!(unknown_write.result["code"], "remote_effect_unknown");
+
+        // 4. file.search with exclude_globs & count output
+        let searched = run_tool(
+            "file.search",
+            json!({"query": "BETA", "exclude_globs": ["new.txt"], "output": "count"}),
+            PermissionMode::WorkspaceWrite,
+        )
+        .await;
+        assert_eq!(searched.status, "completed");
+        assert_eq!(
+            searched.result["counts"],
+            json!([{"path": "hello.txt", "count": 1}])
+        );
+
+        // 5. command.execute rw/ro, bwrap_required, and mid-exec unknown effect
+        let cmd_ro = run_tool(
+            "command.execute",
+            json!({"description": "check", "scripts": [{"executor": "echo", "args": ["ok"]}]}),
+            PermissionMode::ReadOnly,
+        )
+        .await;
+        assert_eq!(cmd_ro.status, "completed");
+        assert_eq!(cmd_ro.effect, "read");
+        assert_eq!(cmd_ro.result["scripts"][0]["stdout"], "ran:echo ro\n");
+
+        let no_bwrap = run_tool(
+            "command.execute",
+            json!({"description": "no bwrap", "scripts": [{"executor": "no-bwrap", "args": []}]}),
+            PermissionMode::WorkspaceWrite,
+        )
+        .await;
+        assert_eq!(no_bwrap.status, "failed");
+        assert_eq!(no_bwrap.effect, "none");
+        assert_eq!(no_bwrap.result["code"], "bwrap_required");
+
+        let mid_drop = run_tool(
+            "command.execute",
+            json!({"description": "drop", "scripts": [{"executor": "drop-mid", "args": []}]}),
+            PermissionMode::WorkspaceWrite,
+        )
+        .await;
+        assert_eq!(mid_drop.status, "failed");
+        assert_eq!(mid_drop.effect, "unknown");
+        assert_eq!(mid_drop.result["code"], "remote_effect_unknown");
+
+        // 6. job.start + job.read
+        let started = run_tool(
+            "job.start",
+            json!({"description": "bg", "scripts": [{"executor": "sh", "args": ["-c", "echo job-done"]}]}),
+            PermissionMode::WorkspaceWrite,
+        )
+        .await;
+        assert_eq!(started.status, "completed");
+        let job_id = started.result["job"]["job_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let read_job = run_tool(
+            "job.read",
+            json!({"job_id": job_id, "after_seq": 0}),
+            PermissionMode::WorkspaceWrite,
+        )
+        .await;
+        assert_eq!(read_job.status, "completed");
+        assert_eq!(read_job.result["output"], "job-done\n");
+
+        // 6b. live cancel interrupts in-flight command.execute with unknown effect
+        let cancel_plan = backend
+            .prepare_remote_tool(
+                Uuid::new_v4(),
+                "command.execute",
+                json!({"description": "hang", "scripts": [{"executor": "hang-cancel", "args": []}]}),
+                PermissionMode::WorkspaceWrite,
+            )
+            .unwrap()
+            .unwrap();
+        let live_cancel = CancellationToken::new();
+        let trigger = live_cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            trigger.cancel();
+        });
+        let interrupted = backend
+            .execute_remote_tool(
+                cancel_plan,
+                live_cancel,
+                Box::new(|| Ok(())),
+                Instant::now() + Duration::from_secs(10),
+            )
+            .unwrap()
+            .await;
+        assert_eq!(interrupted.status, "interrupted");
+        assert_eq!(interrupted.effect, "unknown");
+        assert_eq!(interrupted.result["code"], "cancelled");
+        assert!(simple_glob_match("*.lock", "crates/Cargo.lock"));
+        assert!(!simple_glob_match("*.rs", "crates/Cargo.lock"));
+
+        // 7. start() revocation executes zero remote RPCs
+        let plan = backend
+            .prepare_remote_tool(
+                Uuid::new_v4(),
+                "file.write",
+                json!({"path": "disconnect.txt", "content": "never", "create_new": true}),
+                PermissionMode::WorkspaceWrite,
+            )
+            .unwrap()
+            .unwrap();
+        let revoked = backend
+            .execute_remote_tool(
+                plan,
+                CancellationToken::new(),
+                Box::new(|| Err(ToolError::new("admission_revoked", false))),
+                Instant::now() + Duration::from_secs(30),
+            )
+            .unwrap()
+            .await;
+        assert_eq!(revoked.status, "interrupted");
+        assert_eq!(revoked.effect, "none");
+        assert_eq!(revoked.result["not_executed"], true);
+
+        supervisor.shutdown().await;
+    }
+}

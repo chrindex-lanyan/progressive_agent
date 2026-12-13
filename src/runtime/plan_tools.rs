@@ -248,14 +248,15 @@ pub(super) async fn frozen_help(
     if names["help"] != "help" {
         return Ok(Err("unknown_tool"));
     }
-    Ok(select_frozen_help(tools, &names, args, &runtime.tools))
+    let base = runtime.backend.definitions();
+    Ok(select_frozen_help(tools, &names, args, &base))
 }
 
 fn select_frozen_help(
     mut tools: Vec<Value>,
     mapping: &Value,
     args: &Value,
-    host: &crate::tools::ToolHost,
+    base: &[Value],
 ) -> Result<FrozenHelp, &'static str> {
     // Match the built-in help argument format: omit names for the index, but
     // do not interpret an explicit null (or malformed names) as the index.
@@ -271,7 +272,6 @@ fn select_frozen_help(
         }
         // Host definitions decide routing only; they never supply the schemas
         // or decide whether a tool was visible on the owning request.
-        let base = host.definitions();
         let mut builtin_only = true;
         let mut exact_wire_names = true;
         let mut canonical_names = Vec::with_capacity(names.len());
@@ -342,7 +342,8 @@ fn snapshot_help_index_uses_effective_tools_not_the_pinned_help_enum() {
             .contains(&json!("team_spawn"))
     );
     let mapping = RuntimeService::tool_name_mapping(&offered);
-    let index = select_frozen_help(offered.clone(), &mapping, &json!({}), &host).unwrap();
+    let index =
+        select_frozen_help(offered.clone(), &mapping, &json!({}), &host.definitions()).unwrap();
     assert_eq!(index.outcome.result["index"], true);
     let cards = index.outcome.result["tools"].as_array().unwrap();
     assert_eq!(cards.len(), offered.len());
@@ -361,12 +362,18 @@ fn snapshot_help_index_uses_effective_tools_not_the_pinned_help_enum() {
             .contains(&json!("team_spawn"))
     );
     let mapping = RuntimeService::tool_name_mapping(&allowed);
-    let index = select_frozen_help(allowed.clone(), &mapping, &json!({}), &host).unwrap();
+    let index =
+        select_frozen_help(allowed.clone(), &mapping, &json!({}), &host.definitions()).unwrap();
     let cards = index.outcome.result["tools"].as_array().unwrap();
     assert_eq!(cards.len(), allowed.len());
     assert!(cards.iter().all(|card| card.get("function").is_none()));
     assert!(matches!(
-        select_frozen_help(allowed, &mapping, &json!({"names":["team_spawn"]}), &host),
+        select_frozen_help(
+            allowed,
+            &mapping,
+            &json!({"names":["team_spawn"]}),
+            &host.definitions()
+        ),
         Err("unknown_tool"),
     ));
 }

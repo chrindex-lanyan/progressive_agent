@@ -41,6 +41,11 @@ pub(super) async fn call(
     slot: &CallSlot,
     args: Value,
 ) -> Result<(), RpcError> {
+    if !runtime.backend.location().is_local() {
+        return runtime
+            .call_remote_tool(session, run, step, slot, args)
+            .await;
+    }
     let parsed: ReadArgs = match serde_json::from_value(args.clone()) {
         Ok(parsed) => parsed,
         Err(_) => {

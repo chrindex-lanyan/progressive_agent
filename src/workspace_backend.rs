@@ -14,6 +14,10 @@ use std::{
     time::Duration,
 };
 
+mod remote_tools;
+
+pub use remote_tools::RemoteToolPlan;
+
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -34,7 +38,7 @@ use crate::{
 };
 
 const REMOTE_FS_RPC_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_REMOTE_EDIT_BYTES: u64 = 256 * 1024;
+pub(crate) const MAX_REMOTE_EDIT_BYTES: u64 = 256 * 1024;
 const REMOTE_IMAGE_CHUNK_BYTES: usize = 384 * 1024;
 
 const MAX_PATH_BYTES: usize = 4096;
@@ -358,6 +362,31 @@ pub trait WorkspaceBackend: Send + Sync {
             "emergency terminal is only available for remote workspaces with shell capability",
         )
         .with_data(json!({ "code": "terminal_unavailable" })))
+    }
+
+    /// Prepares a remote model tool call (`system.time`, `file.*`, `command.execute`,
+    /// `job.start`, `job.read`). Local backends return `None` and use `ToolHost`.
+    fn prepare_remote_tool(
+        &self,
+        _call_id: uuid::Uuid,
+        _name: &str,
+        _arguments: Value,
+        _mode: crate::permission::PermissionMode,
+    ) -> Option<Result<RemoteToolPlan, ToolError>> {
+        None
+    }
+
+    /// Executes a prepared remote model tool plan asynchronously through the plugin.
+    fn execute_remote_tool<'a>(
+        &'a self,
+        _plan: RemoteToolPlan,
+        _cancel: tokio_util::sync::CancellationToken,
+        _start: crate::tools::StartFn,
+        _not_after: std::time::Instant,
+    ) -> Option<
+        std::pin::Pin<Box<dyn std::future::Future<Output = crate::tools::ToolOutcome> + Send + 'a>>,
+    > {
+        None
     }
 
     /// Explicit opt-in bridge for local-only subsystems (local `ToolHost`
@@ -789,7 +818,7 @@ impl WorkspaceBackend for PluginWorkspaceBackend {
     }
 
     fn definitions(&self) -> Vec<Value> {
-        Vec::new()
+        remote_tools::remote_tool_definitions(&self.handshake)
     }
 
     fn executor_info(&self) -> Vec<Value> {
@@ -827,6 +856,37 @@ impl WorkspaceBackend for PluginWorkspaceBackend {
             params,
             REMOTE_FS_RPC_TIMEOUT,
         ))?
+    }
+
+    fn prepare_remote_tool(
+        &self,
+        call_id: uuid::Uuid,
+        name: &str,
+        arguments: Value,
+        mode: crate::permission::PermissionMode,
+    ) -> Option<Result<RemoteToolPlan, ToolError>> {
+        Some(remote_tools::prepare_remote_tool(
+            &self.handshake,
+            &self.location,
+            call_id,
+            name,
+            arguments,
+            mode,
+        ))
+    }
+
+    fn execute_remote_tool<'a>(
+        &'a self,
+        plan: RemoteToolPlan,
+        cancel: tokio_util::sync::CancellationToken,
+        start: crate::tools::StartFn,
+        not_after: std::time::Instant,
+    ) -> Option<
+        std::pin::Pin<Box<dyn std::future::Future<Output = crate::tools::ToolOutcome> + Send + 'a>>,
+    > {
+        Some(Box::pin(remote_tools::execute_remote_tool(
+            self, plan, cancel, start, not_after,
+        )))
     }
 }
 

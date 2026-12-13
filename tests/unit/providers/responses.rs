@@ -1,5 +1,5 @@
 use super::*;
-use crate::providers::chat::ModelEndpointSupport;
+use crate::providers::chat::{ModelEndpointSupport, RetryPolicy};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -1053,7 +1053,8 @@ fn missing_terminal_and_malformed_calls_fail_closed() {
     ])
     .unwrap_failure();
     assert_eq!(unclosed.kind(), "protocol");
-    assert_eq!(unclosed.code(), "incomplete_or_duplicate_tool_identity");
+    assert_eq!(unclosed.code(), "incomplete_tool_call");
+    assert_eq!(unclosed.retry_policy(), RetryPolicy::Once);
 
     let duplicate = collect(vec![
         event(
@@ -1084,7 +1085,8 @@ fn missing_terminal_and_malformed_calls_fail_closed() {
     ])
     .unwrap_failure();
     assert_eq!(duplicate.kind(), "protocol");
-    assert_eq!(duplicate.code(), "incomplete_or_duplicate_tool_identity");
+    assert_eq!(duplicate.code(), "duplicate_tool_call_id");
+    assert_eq!(duplicate.retry_policy(), RetryPolicy::Once);
 }
 
 #[test]
@@ -1230,7 +1232,8 @@ fn stream_duplicate_function_item_done_fails_closed() {
     ])
     .unwrap_failure();
     assert_eq!(error.kind(), "protocol");
-    assert_eq!(error.code(), "incomplete_or_duplicate_tool_identity");
+    assert_eq!(error.code(), "duplicate_tool_call_item");
+    assert_eq!(error.retry_policy(), RetryPolicy::Once);
 }
 
 #[test]

@@ -3258,6 +3258,10 @@ impl RuntimeService {
         } else {
             1
         };
+        // A malformed tool-call response never became a committed Completion,
+        // so it may be replayed once per step. This is separate from the
+        // transient retry budget but still bounded by `attempts`.
+        let mut protocol_retry_used = false;
         for attempt in 0..attempts {
             self.wait_control(session, run, step.id).await?;
             let attempt_id = Uuid::new_v4();
@@ -3371,9 +3375,19 @@ impl RuntimeService {
                         .cloned();
                     self.settle_budget(session, attempt_id, "failed", usage.clone())
                         .await?;
-                    // One classification for both the HTTP status and the
-                    // in-stream SSE error channels; see ProviderError::is_retryable.
-                    let retryable = error.is_retryable();
+                    // A transient failure is bounded by `model_retry_limit`; a
+                    // malformed response tool call may use one additional
+                    // recovery attempt because no assistant message or tool was
+                    // committed. Both reuse the same frozen request.
+                    let policy = error.retry_policy();
+                    let retryable = match policy {
+                        chat::RetryPolicy::Never => false,
+                        chat::RetryPolicy::Bounded => attempt + 1 < attempts,
+                        chat::RetryPolicy::Once => !protocol_retry_used && attempt + 1 < attempts,
+                    };
+                    if retryable && policy == chat::RetryPolicy::Once {
+                        protocol_retry_used = true;
+                    }
                     let partial = match error.partial() {
                         Some(value) => Some(self.asset(encode(value)?).await?),
                         None => None,
@@ -3381,7 +3395,7 @@ impl RuntimeService {
                     self.append(session,"model.failed",json!({"run_id":run,"step_id":step.id,"purpose":purpose,"attempt_id":attempt_id,
                         "snapshot_event_id":snapshot.0,"kind":error.kind(),"code":error.code(),"http_status":error.http_status(),
                         "usage":usage,"partial_audit_asset":partial,"retryable":retryable})).await?;
-                    if !retryable || attempt + 1 == attempts {
+                    if !retryable {
                         let mut data = json!({"model_failure_attempt_id": attempt_id});
                         if error.code() == "context_window_exceeded" {
                             data["provider_code"] = json!(error.code());

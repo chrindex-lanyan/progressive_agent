@@ -755,6 +755,7 @@ fn conflicting_id_name_or_type_never_concatenates_or_overwrites() {
         .err()
         .unwrap();
         assert_eq!(error.code(), "conflicting_tool_identity");
+        assert_eq!(error.retry_policy(), RetryPolicy::Once);
         assert_eq!(
             error.partial().unwrap()["message"]["tool_calls"][0]["id"],
             "a"
@@ -768,15 +769,34 @@ fn conflicting_id_name_or_type_never_concatenates_or_overwrites() {
 
 #[test]
 fn missing_identity_duplicate_ids_nonstring_arguments_and_stop_tools_are_errors() {
-    for calls in [
-        json!([{ "index": 0, "type": "function", "function": { "name": "lookup", "arguments": "{}" } }]),
-        json!([{ "index": 0, "id": "a", "function": { "name": "lookup", "arguments": "{}" } }]),
-        json!([{ "index": 0, "id": "a", "type": "function", "function": { "arguments": "{}" } }]),
-        json!([{ "index": 0, "id": "a", "type": "function", "function": { "name": "lookup" } }]),
-        json!([
-            { "index": 0, "id": "a", "type": "function", "function": { "name": "lookup", "arguments": "{}" } },
-            { "index": 1, "id": "a", "type": "function", "function": { "name": "lookup", "arguments": "{}" } }
-        ]),
+    for (calls, code) in [
+        (
+            json!([{ "index": 0, "type": "function", "function": { "name": "lookup", "arguments": "{}" } }]),
+            "missing_tool_call_id",
+        ),
+        (
+            json!([{ "index": 0, "id": "a", "function": { "name": "lookup", "arguments": "{}" } }]),
+            "missing_tool_type",
+        ),
+        (
+            json!([{ "index": 0, "id": "a", "type": "function", "function": { "arguments": "{}" } }]),
+            "missing_function_name",
+        ),
+        (
+            json!([{ "index": 0, "id": "a", "type": "function", "function": { "name": "bad name", "arguments": "{}" } }]),
+            "invalid_function_name",
+        ),
+        (
+            json!([{ "index": 0, "id": "a", "type": "function", "function": { "name": "lookup" } }]),
+            "missing_tool_arguments",
+        ),
+        (
+            json!([
+                { "index": 0, "id": "a", "type": "function", "function": { "name": "lookup", "arguments": "{}" } },
+                { "index": 1, "id": "a", "type": "function", "function": { "name": "lookup", "arguments": "{}" } }
+            ]),
+            "duplicate_tool_call_id",
+        ),
     ] {
         let mut collector = Collector::new(Profile::DeepSeek);
         feed(
@@ -785,7 +805,10 @@ fn missing_identity_duplicate_ids_nonstring_arguments_and_stop_tools_are_errors(
         )
         .unwrap();
         collector.data("[DONE]").unwrap();
-        assert_eq!(collector.complete().err().unwrap().kind(), "protocol");
+        let error = collector.complete().err().unwrap();
+        assert_eq!(error.kind(), "protocol");
+        assert_eq!(error.code(), code);
+        assert_eq!(error.retry_policy(), RetryPolicy::Once);
     }
     for bad_call in [
         json!({ "id": "a" }),
@@ -1419,6 +1442,10 @@ fn retryable_classification_covers_http_and_stream_error_channels() {
         (http_error(500), "http 500"),
         (http_error(503), "http 503"),
         (http_error(599), "http 599"),
+        (
+            tool_call_protocol_error("invalid_function_name"),
+            "recoverable tool call",
+        ),
     ] {
         assert!(error.is_retryable(), "{label} must be retryable: {error}");
     }
@@ -1426,6 +1453,10 @@ fn retryable_classification_covers_http_and_stream_error_channels() {
         (fail("incomplete", "output_length"), "incomplete"),
         (fail("cancelled", "cancelled"), "cancelled"),
         (fail("protocol", "provider_error"), "protocol"),
+        (
+            fail("protocol", "invalid_function_name"),
+            "request-side invalid function name",
+        ),
         (fail("unsupported", "response_status"), "unsupported"),
         (fail("configuration", "invalid_base_url"), "configuration"),
         (fail("policy", "model_admission_refused"), "policy"),

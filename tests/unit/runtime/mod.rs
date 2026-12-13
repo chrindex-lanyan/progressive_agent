@@ -1928,6 +1928,162 @@ async fn retry_reuses_body_clock_and_counts_new_attempt() {
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0], requests[1]);
 }
+fn malformed_tool_call_reply() -> (u16, Value) {
+    (
+        200,
+        json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_bad",
+                "type": "function",
+                "function": {"name": "exec\u{FFFD}\u{FFFD}", "arguments": "{}"}
+            }]
+        }),
+    )
+}
+
+#[tokio::test]
+async fn malformed_tool_call_retries_once_with_frozen_request() {
+    let f = fixture(
+        vec![malformed_tool_call_reply(), text("recovered")],
+        RuntimeSettings {
+            model_retry_limit: 1,
+            ..Default::default()
+        },
+    )
+    .await;
+    submit(&f).await;
+    done(&f).await;
+    let history = events(&f).await;
+    assert_eq!(
+        history
+            .iter()
+            .filter(|event| event.kind == "request.snapshot")
+            .count(),
+        1
+    );
+    assert_eq!(
+        history
+            .iter()
+            .filter(|event| event.kind == "model.request.started")
+            .count(),
+        2
+    );
+    let requests = f.mock.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0], requests[1]);
+    let failure = history
+        .iter()
+        .find(|event| event.kind == "model.failed")
+        .unwrap();
+    assert_eq!(failure.payload["kind"], "protocol");
+    assert_eq!(failure.payload["code"], "invalid_function_name");
+    assert_eq!(failure.payload["retryable"], true);
+    assert!(
+        !history
+            .iter()
+            .any(|event| event.kind == "tool.intent" || event.kind == "tool.started")
+    );
+    assert!(
+        history
+            .iter()
+            .any(|event| event.kind == "run.finished" && event.payload["status"] == "completed")
+    );
+}
+
+#[tokio::test]
+async fn malformed_tool_call_recovery_is_consumed_once() {
+    let f = fixture(
+        vec![
+            malformed_tool_call_reply(),
+            malformed_tool_call_reply(),
+            text("must not run"),
+        ],
+        RuntimeSettings {
+            model_retry_limit: 2,
+            ..Default::default()
+        },
+    )
+    .await;
+    submit(&f).await;
+    done(&f).await;
+    let requests = f.mock.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2, "only one protocol recovery is allowed");
+    let history = events(&f).await;
+    let failures = history
+        .iter()
+        .filter(|event| event.kind == "model.failed")
+        .collect::<Vec<_>>();
+    assert_eq!(failures.len(), 2);
+    assert_eq!(failures[0].payload["retryable"], true);
+    assert_eq!(failures[1].payload["retryable"], false);
+    assert!(
+        !history
+            .iter()
+            .any(|event| event.kind == "tool.intent" || event.kind == "tool.started")
+    );
+    assert!(
+        history
+            .iter()
+            .any(|event| event.kind == "run.finished" && event.payload["status"] == "failed")
+    );
+}
+
+#[tokio::test]
+async fn malformed_tool_call_recovery_respects_zero_retry_limit() {
+    let f = fixture(
+        vec![malformed_tool_call_reply(), text("must not run")],
+        RuntimeSettings {
+            model_retry_limit: 0,
+            ..Default::default()
+        },
+    )
+    .await;
+    submit(&f).await;
+    done(&f).await;
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
+    let history = events(&f).await;
+    let failure = history
+        .iter()
+        .find(|event| event.kind == "model.failed")
+        .unwrap();
+    assert_eq!(failure.payload["retryable"], false);
+    assert!(
+        history
+            .iter()
+            .any(|event| event.kind == "run.finished" && event.payload["status"] == "failed")
+    );
+}
+
+#[tokio::test]
+async fn terminal_transient_failure_reports_no_retry_remaining() {
+    let f = fixture(
+        vec![(503, Value::Null), (503, Value::Null)],
+        RuntimeSettings {
+            model_retry_limit: 1,
+            ..Default::default()
+        },
+    )
+    .await;
+    submit(&f).await;
+    done(&f).await;
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 2);
+    let history = events(&f).await;
+    let failures = history
+        .iter()
+        .filter(|event| event.kind == "model.failed")
+        .collect::<Vec<_>>();
+    assert_eq!(failures.len(), 2);
+    assert_eq!(failures[0].payload["retryable"], true);
+    assert_eq!(failures[1].payload["retryable"], false);
+    assert!(
+        history
+            .iter()
+            .any(|event| event.kind == "run.finished" && event.payload["status"] == "failed")
+    );
+}
+
 #[tokio::test]
 async fn chat_stream_structured_errors_control_retries_without_exposing_details() {
     const PRIVATE: &str = "private fixture provider detail mentioning insufficient_quota";

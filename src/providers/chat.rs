@@ -408,13 +408,24 @@ impl ProviderConfig {
     }
 }
 
+/// How a failed model attempt may be retried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetryPolicy {
+    Never,
+    /// Transient transport/rate-limit/server failures governed by `model_retry_limit`.
+    Bounded,
+    /// A malformed tool-call response that never became a committed `Completion`.
+    /// It may be replayed at most once per step, within the configured attempt budget.
+    Once,
+}
+
 /// Deliberately has no derived Debug: neither credentials nor audit data may leak.
 /// Display/Debug contain ONLY static codes and an optional numeric HTTP status.
 pub struct ProviderError {
     kind: &'static str,
     code: &'static str,
     status: Option<u16>,
-    retryable: bool,
+    retry: RetryPolicy,
     partial: Option<Value>,
 }
 
@@ -437,18 +448,30 @@ impl ProviderError {
         self.status
     }
 
-    /// Whether the frozen request may be attempted again within
-    /// `model_retry_limit`. Transient transport failures and provider
-    /// throttling/overload are retryable both as an HTTP status and as an SSE
-    /// `error` event carried inside a healthy HTTP 200 stream (where no status
-    /// exists). Explicit quota exhaustion, incomplete, cancelled, protocol,
+    /// Whether this failure may be attempted again. Transient transport
+    /// failures and provider throttling/overload are retryable both as an HTTP
+    /// status and as an SSE `error` event carried inside a healthy HTTP 200
+    /// stream (where no status exists). A malformed response tool-call identity
+    /// is recoverable once because no assistant message or tool dispatch was
+    /// committed. Explicit quota exhaustion, incomplete, other protocol,
     /// unsupported, configuration and policy failures are not retried.
     pub fn is_retryable(&self) -> bool {
-        self.retryable
+        !matches!(self.retry, RetryPolicy::Never)
+    }
+
+    /// How this failure may be retried. `Once` is consumed by the runtime at
+    /// most once per step and never bypasses the configured attempt budget.
+    pub(crate) fn retry_policy(&self) -> RetryPolicy {
+        self.retry
+    }
+
+    fn retry_once(mut self) -> Self {
+        self.retry = RetryPolicy::Once;
+        self
     }
 
     pub(super) fn without_retry(mut self) -> Self {
-        self.retryable = false;
+        self.retry = RetryPolicy::Never;
         self
     }
 
@@ -498,9 +521,19 @@ pub(super) fn fail(kind: &'static str, code: &'static str) -> ProviderError {
         kind,
         code,
         status: None,
-        retryable: matches!(kind, "transport" | "rate_limit" | "server"),
+        retry: match kind {
+            "transport" | "rate_limit" | "server" => RetryPolicy::Bounded,
+            _ => RetryPolicy::Never,
+        },
         partial: None,
     }
+}
+
+/// A model response violated tool-call identity/name structure while being
+/// assembled. No assistant message has been committed and no tool has been
+/// dispatched, so the same frozen request may be replayed once.
+pub(super) fn tool_call_protocol_error(code: &'static str) -> ProviderError {
+    fail("protocol", code).retry_once()
 }
 
 /// Only structured identifiers can affect retry; free-form messages never do.
@@ -550,7 +583,11 @@ pub(super) fn classify_provider_error(code: Option<&str>, fallback: &'static str
 pub(super) fn http_error(status: u16) -> ProviderError {
     ProviderError {
         status: Some(status),
-        retryable: status == 429 || (500..=599).contains(&status),
+        retry: if status == 429 || (500..=599).contains(&status) {
+            RetryPolicy::Bounded
+        } else {
+            RetryPolicy::Never
+        },
         ..fail("http", "http_status")
     }
 }
@@ -615,7 +652,7 @@ pub(super) async fn inference_http_error(
     {
         return ProviderError {
             status: Some(status.as_u16()),
-            retryable: false,
+            retry: RetryPolicy::Never,
             ..fail("context", "context_window_exceeded")
         };
     }
@@ -1881,15 +1918,19 @@ impl ToolDelta {
     }
 }
 
-fn identity(slot: &mut Option<String>, value: Option<&Value>) -> Result<(), ProviderError> {
+fn identity(
+    slot: &mut Option<String>,
+    value: Option<&Value>,
+    invalid_code: &'static str,
+) -> Result<(), ProviderError> {
     if let Some(value) = value.filter(|v| !v.is_null()) {
         let value = value
             .as_str()
             .filter(|v| !v.is_empty())
-            .ok_or_else(|| fail("protocol", "invalid_tool_identity"))?;
+            .ok_or_else(|| tool_call_protocol_error(invalid_code))?;
         if let Some(previous) = slot {
             if previous != value {
-                return Err(fail("protocol", "conflicting_tool_identity"));
+                return Err(tool_call_protocol_error("conflicting_tool_identity"));
             }
         } else {
             *slot = Some(value.into());
@@ -2083,13 +2124,13 @@ impl Collector {
                     .get("index")
                     .and_then(Value::as_u64)
                     .filter(|index| *index <= u32::MAX as u64)
-                    .ok_or_else(|| fail("protocol", "invalid_tool_index"))?;
+                    .ok_or_else(|| tool_call_protocol_error("invalid_tool_index"))?;
                 if !self.calls.contains_key(&index) && self.calls.len() >= MAX_TOOLS {
                     return Err(fail("protocol", "too_many_tool_calls"));
                 }
                 let accumulated = self.calls.entry(index).or_default();
-                identity(&mut accumulated.id, call.get("id"))?;
-                identity(&mut accumulated.kind, call.get("type"))?;
+                identity(&mut accumulated.id, call.get("id"), "invalid_tool_identity")?;
+                identity(&mut accumulated.kind, call.get("type"), "invalid_tool_type")?;
                 if accumulated
                     .kind
                     .as_deref()
@@ -2102,12 +2143,16 @@ impl Collector {
                     None => None,
                 };
                 if let Some(function) = function {
-                    identity(&mut accumulated.name, function.get("name"))?;
+                    identity(
+                        &mut accumulated.name,
+                        function.get("name"),
+                        "invalid_function_name",
+                    )?;
                     if let Some(arguments) = function.get("arguments").filter(|v| !v.is_null()) {
                         accumulated.arguments.push_str(
-                            arguments
-                                .as_str()
-                                .ok_or_else(|| fail("protocol", "arguments_must_be_string"))?,
+                            arguments.as_str().ok_or_else(|| {
+                                tool_call_protocol_error("arguments_must_be_string")
+                            })?,
                         );
                         accumulated.arguments_seen = true;
                     }
@@ -2183,15 +2228,29 @@ impl Collector {
         }
         let mut ids = HashSet::new();
         for call in self.calls.values() {
-            let valid = call
-                .id
-                .as_ref()
-                .is_some_and(|id| !id.is_empty() && ids.insert(id.clone()))
-                && call.kind.as_deref() == Some("function")
-                && call.name.as_deref().is_some_and(function_name)
-                && call.arguments_seen;
-            if !valid {
-                return Err(self.attach(fail("protocol", "incomplete_or_duplicate_tool_identity")));
+            let Some(id) = call.id.as_deref().filter(|id| !id.is_empty()) else {
+                return Err(self.attach(tool_call_protocol_error("missing_tool_call_id")));
+            };
+            if !ids.insert(id.to_owned()) {
+                return Err(self.attach(tool_call_protocol_error("duplicate_tool_call_id")));
+            }
+            match call.kind.as_deref() {
+                Some("function") => {}
+                Some(_) => {
+                    return Err(self.attach(tool_call_protocol_error("invalid_tool_type")));
+                }
+                None => {
+                    return Err(self.attach(tool_call_protocol_error("missing_tool_type")));
+                }
+            }
+            let Some(name) = call.name.as_deref() else {
+                return Err(self.attach(tool_call_protocol_error("missing_function_name")));
+            };
+            if !function_name(name) {
+                return Err(self.attach(tool_call_protocol_error("invalid_function_name")));
+            }
+            if !call.arguments_seen {
+                return Err(self.attach(tool_call_protocol_error("missing_tool_arguments")));
             }
         }
         Ok(Completion {

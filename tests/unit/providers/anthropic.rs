@@ -1,5 +1,5 @@
 use super::*;
-use crate::providers::chat::{AnthropicThinking, ModelEndpointSupport};
+use crate::providers::chat::{AnthropicThinking, ModelEndpointSupport, RetryPolicy};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -1305,6 +1305,9 @@ fn stream_strict_block_pairing_and_event_types_fail_closed() {
         let error = collect(events).unwrap_failure();
         assert_eq!(error.kind(), kind, "{code}");
         assert_eq!(error.code(), code);
+        if matches!(code, "invalid_function_name" | "duplicate_tool_use_id") {
+            assert_eq!(error.retry_policy(), RetryPolicy::Once, "{code}");
+        }
         assert!(error.partial().is_some(), "{code}");
     }
 }

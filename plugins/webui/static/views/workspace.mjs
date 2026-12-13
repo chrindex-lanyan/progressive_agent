@@ -495,6 +495,7 @@ export function explainRunFailure(run, events) {
         +'若只需文本和函数工具，请改用文本模式：在「设置 → 服务商与模型」选用未勾选「声明模型支持配置思考挡位」的 Anthropic Messages 配置，再用它开启新会话。不要在原会话切换模式，也不要重复执行已完成的工具。';
     } else if (failure.code==='missing_terminal') message='模型响应流提前结束：未收到这个协议要求的结束事件。请核对协议和接口地址（包括网关前缀或 /v1），以及网关是否完整转发 SSE。';
     else if (failure.code==='content_block_type'||failure.code==='delta_type') message='端点返回了当前 Anthropic Messages 适配器不支持的内容块。请核对服务商协议与模型；若只需对话，可在模型设置中关闭工具调用后用新会话试用。这与强制 JSON 回复无关。';
+    else if (failure.kind==='protocol') message='模型响应未通过协议校验，Core 已丢弃该响应，未提交其中的助手消息或工具调用。请重试；若持续出现，请检查服务商或网关是否完整转发响应流。';
     else if (failure.kind==='transport') message='未能完成与模型服务商的连接或响应读取。请检查网络、Base URL 和超时设置。';
     else message='模型请求失败。服务商未提供更具体的可安全展示的原因。';
     return tags ? message+'（'+tags+'）' : message;

@@ -318,36 +318,48 @@ impl TeamCoordinator {
                     return Err(error);
                 }
             };
-            let messages = match runtime
+            let (messages, member_instructions) = match runtime
                 .member_system_prompt(&member.name, &member.context, model.capabilities.tools)
                 .await
             {
-                Ok(system) => member_messages(system, &history, &run.input),
+                Ok((system, instructions)) => {
+                    (member_messages(system, &history, &run.input), instructions)
+                }
                 Err(error) => {
                     log::warn!(
                         "member {member_id} wake rejected: member role prompt unavailable: {error}"
                     );
-                    let storage = self.storage.clone();
-                    let runs = self.runs.clone();
-                    let failed = tokio::task::spawn_blocking(move || {
-                        with_terminal_storage(&storage, &runs, |store| {
-                            store.fail_member_run_progress(
-                                session,
-                                run_id,
-                                member_id,
-                                "protocol",
-                                "project_instructions_unavailable",
-                                None,
-                                &MemberRunProgress::default(),
-                            )
-                        })
-                    })
+                    let finalized = finalize_member_run(
+                        self.storage.clone(),
+                        self.runs.clone(),
+                        session,
+                        run_id,
+                        member_id,
+                        FinalizeAction::Fail {
+                            kind: "protocol".into(),
+                            code: "project_instructions_unavailable".into(),
+                            http_status: None,
+                        },
+                        MemberRunProgress::default(),
+                    )
                     .await;
                     self.runs.unregister(run_id);
-                    match failed {
-                        Ok(Ok(_)) => {
+                    match finalized {
+                        Some(finalized) => {
                             self.runs.notify_changed();
-                            if self.activity_ready.load(Ordering::SeqCst) {
+                            if !finalized.late
+                                && finalized.notice_input_id.is_some()
+                                && let Err(error) = runtime.notify_team_input(session).await
+                            {
+                                log::warn!(
+                                    "member prompt failure committed but leader notify failed for run {run_id}: {error}"
+                                );
+                            }
+                            if self.activity_ready.load(Ordering::SeqCst) && !finalized.late {
+                                let status = finalized
+                                    .completion_status
+                                    .as_deref()
+                                    .unwrap_or(&finalized.run.status);
                                 let _ = self.events.send(wire::notification(
                                     "team.activity",
                                     json!({
@@ -355,18 +367,67 @@ impl TeamCoordinator {
                                         "kind": "run",
                                         "run_id": run_id,
                                         "member_id": member_id,
-                                        "status": "failed",
+                                        "status": status,
                                     }),
                                 ));
                             }
                             return Ok(true);
                         }
-                        Ok(Err(error)) => {
-                            log::warn!("failed to record member prompt failure: {error:?}");
-                            return Err(error);
-                        }
-                        Err(error) => {
-                            log::warn!("member failure recorder task panicked: {error}");
+                        None => {
+                            // The durable finalizer failed. Reuse the normal
+                            // quarantine path so this member cannot stay
+                            // running-but-unregistered.
+                            let storage = self.storage.clone();
+                            let runs = self.runs.clone();
+                            let quarantined = tokio::task::spawn_blocking(move || {
+                                with_terminal_storage(&storage, &runs, |store| {
+                                    store.quarantine_member_with_change(session, member_id)
+                                })
+                            })
+                            .await;
+                            if matches!(quarantined, Ok(Ok(_))) {
+                                log::warn!(
+                                    "member prompt failure finalizer failed; member {member_id} quarantined for run {run_id}"
+                                );
+                                if let Err(error) = runtime.notify_team_input(session).await {
+                                    log::warn!(
+                                        "member {member_id} quarantined but leader notify failed: {error}"
+                                    );
+                                }
+                                if self.activity_ready.load(Ordering::SeqCst) {
+                                    let _ = self.events.send(wire::notification(
+                                        "team.activity",
+                                        json!({
+                                            "session_id": session,
+                                            "kind": "recovery_required",
+                                            "dispatch_id": null,
+                                            "run_id": run_id,
+                                            "task_id": null,
+                                            "member_id": member_id,
+                                            "status": "member_disabled",
+                                        }),
+                                    ));
+                                }
+                                return Ok(true);
+                            }
+                            self.dispatch_ready.store(false, Ordering::SeqCst);
+                            log::warn!(
+                                "member prompt failure finalizer failed; recovery required for run {run_id}"
+                            );
+                            if self.activity_ready.load(Ordering::SeqCst) {
+                                let _ = self.events.send(wire::notification(
+                                    "team.activity",
+                                    json!({
+                                        "session_id": session,
+                                        "kind": "recovery_required",
+                                        "dispatch_id": null,
+                                        "run_id": run_id,
+                                        "task_id": null,
+                                        "member_id": member_id,
+                                        "status": "finalizer_failed",
+                                    }),
+                                ));
+                            }
                             return Err(team_storage_unavailable());
                         }
                     }
@@ -383,6 +444,7 @@ impl TeamCoordinator {
                     member_id,
                     run_id,
                     messages,
+                    member_instructions,
                     token,
                     self.sender.clone(),
                     model,
@@ -404,6 +466,7 @@ impl TeamCoordinator {
         member_id: Uuid,
         run_id: Uuid,
         messages: Vec<serde_json::Value>,
+        instructions: crate::instructions::InstructionLoad,
         token: CancellationToken,
         sender: mpsc::UnboundedSender<Option<Uuid>>,
         model: ActiveModel,
@@ -441,6 +504,7 @@ impl TeamCoordinator {
                 model,
                 settings,
                 messages,
+                instructions,
                 token.clone(),
                 Some(process_epoch),
                 true,

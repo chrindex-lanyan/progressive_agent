@@ -36,8 +36,9 @@ function fixture(t, fn, modern = true) {
   let lastTimer = 0;
   const clock = {setTimeout(callback) { timers.set(++lastTimer, callback); return lastTimer; }, clearTimeout(id) { timers.delete(id); }};
   const calls = [];
-  const rpc = {async call(method, params) { calls.push(method); return fn(method, params); }};
-  return {state, view:createTeamView(state,{rpc,clock}), node, calls, timers,
+  const rawCalls = [];
+  const rpc = {async call(method, params) { calls.push(method); rawCalls.push({method, params}); return fn(method, params); }};
+  return {state, view:createTeamView(state,{rpc,clock}), node, calls, rawCalls, timers,
     tick() { for (const [id,fn] of [...timers]) { timers.delete(id); fn(); } }};
 }
 
@@ -250,6 +251,8 @@ test('member stop is confirmed, member-only, and refreshes the roster', async t 
   assert.equal(confirms.length, 1);
   assert.match(confirms[0], /只停止该成员，不影响主会话和其他成员/);
   assert.ok(f.calls.includes('team.member.stop'));
+  const stopCall = f.rawCalls.find(call => call.method === 'team.member.stop');
+  assert.deepEqual(stopCall.params, {session_id:'A', member_id:'m1'});
   assert.ok(loads >= 2, 'a successful stop refreshes the roster');
 
   // A declined confirmation sends nothing.
@@ -270,4 +273,50 @@ test('old Core without team.member.stop renders members without a stop action', 
   assert.equal(descendants(list).some(node => node.tagName === 'BUTTON'
     && node.className === 'team-member-stop'), false);
   assert.equal(f.calls.includes('team.member.stop'), false);
+});
+
+test('read-only team view does not offer a stop action that would be dropped', async t => {
+  const f = fixture(t, method => method === 'team.get' ? snapshot('Worker') : []);
+  f.state.capabilities.add('team.member.stop');
+  f.view.syncSession(true);
+  await settle();
+  assert.ok(descendants(f.node('settings-team-members')).some(node => node.className === 'team-member-stop'));
+  f.state.data = {...f.state.data, metadata:{...f.state.data.metadata, lifecycle:'archived'}};
+  f.view.render();
+  assert.equal(descendants(f.node('settings-team-members')).some(node => node.className === 'team-member-stop'), false);
+});
+
+test('missing confirm and failed stop are fail-closed with an enabled retry', async t => {
+  let fail = false;
+  const f = fixture(t, (method) => {
+    if (method === 'team.member.stop' && fail) return Promise.reject(new Error('stop failed'));
+    if (method === 'team.get') {
+      const view = snapshot('Worker');
+      view.leader = {id:'leader', name:'Lead', role:'leader', status:'active'};
+      view.members = [view.leader, ...view.members];
+      return view;
+    }
+    return [];
+  });
+  f.state.capabilities.add('team.member.stop');
+  const original = globalThis.confirm;
+  t.after(() => { if (original) globalThis.confirm = original; else delete globalThis.confirm; });
+  f.view.syncSession(true);
+  await settle();
+  const button = () => descendants(f.node('settings-team-members')).find(node => node.tagName === 'BUTTON'
+    && node.className === 'team-member-stop');
+  globalThis.confirm = undefined;
+  button().click();
+  await settle();
+  assert.equal(f.calls.includes('team.member.stop'), false);
+  assert.notEqual(button().disabled, true);
+
+  globalThis.confirm = () => true;
+  fail = true;
+  button().click();
+  for (let i = 0; i < 20 && !f.calls.includes('team.member.stop'); i++) await settle();
+  assert.equal(f.calls.includes('team.member.stop'), true);
+  for (let i = 0; i < 20 && button().disabled === true; i++) await settle();
+  assert.equal(button().disabled, false);
+  assert.match(f.node('settings-team-status').textContent, /操作未完成|stop failed/);
 });

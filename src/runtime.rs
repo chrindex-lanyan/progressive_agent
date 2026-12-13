@@ -324,6 +324,9 @@ enum AppendGuard {
 fn problem(message: &str) -> RpcError {
     RpcError::new(CONFLICT, message)
 }
+fn invalid_team_history() -> RpcError {
+    problem("invalid team message history").with_data(json!({"code":"invalid_team_input_history"}))
+}
 fn now() -> String {
     Utc::now().to_rfc3339()
 }
@@ -422,7 +425,7 @@ impl TeamInputAuthority {
         if event.kind != "user.message" {
             return Ok(());
         }
-        let invalid = || problem("invalid team message history");
+        let invalid = invalid_team_history;
         let payload = &event.payload;
         let versioned = payload.get("rendering_version").is_some();
         let has_team = payload.get("team_message").is_some();
@@ -540,13 +543,13 @@ impl TeamInputAuthority {
                 .and_then(|value| Uuid::parse_str(value).ok())
                 .filter(|value| !value.is_nil())
             else {
-                return Err(problem("invalid team message history"));
+                return Err(invalid_team_history());
             };
             match self.inputs.get(&id) {
                 Some(InputAuthority::Direct) => direct = true,
                 Some(InputAuthority::Team) => team = true,
                 Some(InputAuthority::Job) => {}
-                None => return Err(problem("invalid team message history")),
+                None => return Err(invalid_team_history()),
             }
         }
         if direct {
@@ -610,6 +613,47 @@ fn message_from(store: &Storage, event: &JournalEvent) -> Result<Value, RpcError
 fn presentation_message(message: &Value, operator_model_response: bool) -> (Value, bool) {
     let (value, truncated, _) = presentation_message_sections(message, operator_model_response);
     (value, truncated)
+}
+
+/// Completion notices can carry a 256 KiB report, while the transcript display
+/// window is much smaller. Keep the displayed notice valid JSON and cap only
+/// the display copy; the injected model-visible notice and the durable input
+/// remain complete.
+fn transcript_user_display(original: &str, origin: Option<&str>) -> Value {
+    let fallback = || json!({"role":"user","content":original});
+    if !matches!(origin, Some("team_completion" | "team_manual_completion"))
+        || original.len() <= TRANSCRIPT_DISPLAY_BYTES
+    {
+        return fallback();
+    }
+    let Ok(mut notice) = serde_json::from_str::<Value>(original) else {
+        return fallback();
+    };
+    let Some(object) = notice.as_object_mut() else {
+        return fallback();
+    };
+    let Some(report) = object
+        .get("untrusted_report")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    else {
+        return fallback();
+    };
+    let mut end = report.len().min(TRANSCRIPT_DISPLAY_REPORT_BYTES);
+    while !report.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut preview = report[..end].to_owned();
+    preview.push_str(TRANSCRIPT_DISPLAY_REPORT_MARKER);
+    object.insert("untrusted_report".into(), json!(preview));
+    object.insert("untrusted_report_truncated".into(), json!(true));
+    // Display-only discriminator: the full report is available through
+    // team.completion.report, not in this transcript row.
+    object.insert("untrusted_report_preview".into(), json!(true));
+    match serde_json::to_string(&notice) {
+        Ok(content) => json!({"role":"user","content":content}),
+        Err(_) => fallback(),
+    }
 }
 
 fn presentation_message_sections(
@@ -2158,7 +2202,11 @@ impl RuntimeService {
                     if modern_user {
                         let p = &event.payload;
                         let original = original_user.ok_or_else(|| problem("missing verified original user input"))?;
-                        let (display, display_truncated) = presentation_message(&json!({"role":"user","content":original}), false);
+                        let display_source = transcript_user_display(
+                            &original,
+                            p.get("origin").and_then(Value::as_str),
+                        );
+                        let (display, display_truncated) = presentation_message(&display_source, false);
                         item["display_content"] = display["content"].clone();
                         item["display_truncated"] = json!(display_truncated);
                         item["injection"] = json!({"origin":p["origin"],"created_at":p["created_at"],"injected_at":p["injected_at"],"timezone":p["timezone"]});
@@ -2325,6 +2373,8 @@ fn bounded_transcript_row(item: &Value, budget: usize, operator: bool) -> Result
 }
 
 pub(crate) const TRANSCRIPT_DISPLAY_BYTES: usize = 96_000;
+const TRANSCRIPT_DISPLAY_REPORT_BYTES: usize = 8 * 1024;
+const TRANSCRIPT_DISPLAY_REPORT_MARKER: &str = "\n\n[Harness: report preview truncated for the transcript; open the team member run details to read the full report]";
 pub(crate) const TRANSCRIPT_PREVIEW_BYTES: usize = 64 * 1024;
 pub(crate) const TRANSCRIPT_TOOL_ARGS_BYTES: usize = 32 * 1024;
 // JSON can expand a single byte to six (e.g. NUL). Leave space for

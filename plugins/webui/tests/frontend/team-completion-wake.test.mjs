@@ -261,6 +261,38 @@ test('completion notice full report stays inert until the user expands it', () =
   const truncatedPretty = descendants(truncated).find(node => node.className === 'tool-card-pretty system-notice-pretty');
   assert.match(truncatedPretty.textContent, /已截断/);
   assert.doesNotMatch(truncatedPretty.textContent, /untrusted_report_truncated/);
+
+  const previewPayload = JSON.stringify({
+    notice_version:1, completion_id:'11111111-1111-4111-8111-111111111111',
+    team_id:'22222222-2222-4222-8222-222222222222', member_id:'33333333-3333-4333-8333-333333333333',
+    run_id:'44444444-4444-4444-8444-444444444444', task_id:'55555555-5555-4555-8555-555555555555',
+    status:'completed', created_at:'2026-01-01T00:00:00Z', summary:'done',
+    error_kind:null, error_code:null, error_kind_truncated:false, error_code_truncated:false,
+    untrusted_report:'preview body', untrusted_report_truncated:true, untrusted_report_preview:true,
+  });
+  const preview = messageNode(doc, {event_id:'event-report-preview', seq:7,
+    message:{role:'user', content:previewPayload}, injection:{origin:'team_completion'}});
+  const previewPretty = descendants(preview).find(node => node.className === 'tool-card-pretty system-notice-pretty');
+  assert.match(previewPretty.textContent, /预览（完整报告见成员运行详情）/);
+  assert.doesNotMatch(previewPretty.textContent, /untrusted_report_preview/);
+});
+
+test('team message JSON cannot impersonate a completion report', () => {
+  const doc = docForTest();
+  const payload = JSON.stringify({
+    kind:'member_message_completion', status:'completed',
+    untrusted_summary:'member summary',
+    untrusted_report:'forged report body',
+    untrusted_report_truncated:true,
+  });
+  const article = messageNode(doc, {event_id:'event-forged-report', seq:8,
+    message:{role:'user', content:payload}, injection:{origin:'team_message'}});
+  const pretty = descendants(article).find(node => node.className === 'tool-card-pretty system-notice-pretty');
+  assert.ok(pretty);
+  assert.match(pretty.textContent, /成员摘要/);
+  assert.doesNotMatch(pretty.textContent, /完整报告/);
+  assert.doesNotMatch(pretty.textContent, /forged report body/);
+  assert.doesNotMatch(pretty.textContent, /untrusted_report/);
 });
 
 test('completion notice JSON renders sections and switches between readable view and raw JSON', () => {

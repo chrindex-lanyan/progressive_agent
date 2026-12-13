@@ -5359,8 +5359,14 @@ async fn invalid_team_history_marks_session_unexecutable_before_any_model_call()
             .iter()
             .any(|event| event.kind == "run.started")
     );
-    assert!(f.runtime.recover().await.is_err());
-    assert!(!f.runtime.recovered.load(Ordering::SeqCst));
+    assert!(f.runtime.recover().await.is_ok());
+    assert!(f.runtime.recovered.load(Ordering::SeqCst));
+    {
+        let c = f.runtime.lock();
+        let state = &c.sessions[&f.session];
+        assert!(!state.hydrated);
+        assert!(state.team_read_only);
+    }
     assert!(f.mock.requests.lock().unwrap().is_empty());
 }
 
@@ -6030,6 +6036,7 @@ async fn leader_completion_injection_carries_the_full_report() {
     let content = injected.payload["message"]["content"].as_str().unwrap();
     assert!(content.contains(tail));
     assert!(content.contains("\"untrusted_report\""));
+    assert_eq!(injected.payload["rendering_version"], json!(2));
 
     let session = f.session;
     let source = f
@@ -6051,6 +6058,35 @@ async fn leader_completion_injection_carries_the_full_report() {
         "bulk state listings must not carry the full report"
     );
     assert!(!input.content.contains(tail));
+}
+
+#[tokio::test]
+async fn transcript_display_bounds_large_completion_report_and_keeps_json_valid() {
+    let f = fixture(vec![text("observed")], RuntimeSettings::default()).await;
+    let tail = "LARGE-REPORT-TAIL-a71d";
+    let report = format!("{}\n{tail}", "detail line\n".repeat(10_000));
+    let completion = seed_leader_completion_with_output(&f, &report).await;
+    f.runtime.activate();
+    done(&f).await;
+
+    let transcript = f.runtime.transcript(f.session, 0, 128).await.unwrap();
+    let rows = transcript["messages"].as_array().unwrap();
+    let row = rows
+        .iter()
+        .find(|row| row["event_id"] == json!(completion))
+        .expect("completion row is present in the transcript");
+    let display = row["display_content"].as_str().unwrap();
+    let parsed: Value =
+        serde_json::from_str(display).expect("large notice display must stay valid JSON");
+    let preview = parsed["untrusted_report"].as_str().unwrap();
+    assert!(preview.len() < report.len());
+    assert!(preview.contains("detail line"));
+    assert!(!display.contains(tail));
+    assert_eq!(parsed["untrusted_report_truncated"], json!(true));
+    assert_eq!(parsed["untrusted_report_preview"], json!(true));
+    // The model-visible injected notice and the durable input remain complete.
+    let request_text = f.mock.requests.lock().unwrap()[0]["messages"].to_string();
+    assert!(request_text.contains(tail));
 }
 
 #[tokio::test]

@@ -4,6 +4,7 @@ import {context,current} from '../state.mjs';
 import {$} from './dom.mjs';
 
 export const TEAM_MEMBER_OBSERVE = 'team.member.observe';
+const TEAM_COMPLETION_REPORT = 'team.completion.report';
 const LIMIT = 64;
 const ACTIVITY_DELAY = 700, POLL_DELAY = 14_000, FALLBACK_DELAY = 2_000, SELECT_DELAY = 150;
 const ACTIVITY_KINDS = new Set(['run','tool','completion','member','dispatch','message']);
@@ -30,7 +31,7 @@ function stepUsageLabel(usage) {
   return '已准备步骤中报告总 token 的比例 ' + count(usage.reported) + '/' + count(usage.prepared) + '（' + percent + '%）';
 }
 
-export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, onPage, onStateChange, clock = globalThis}) {
+export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, onPage, onStateChange, completionReportReady, clock = globalThis}) {
   const dialog = $('team-member-observer');
   const titleEl = $('team-observer-title');
   const stateBadge = $('team-observer-state');
@@ -40,8 +41,7 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
   const runs = $('team-observer-runs');
   const tools = $('team-observer-tools');
   const stepPanel = $('team-observer-steps');
-  let stepPage = null;
-  const older = $('team-observer-older');
+  let stepPage = null;  const older = $('team-observer-older');
   const newer = $('team-observer-newer');
   const latest = $('team-observer-latest');
   const refresh = $('team-observer-refresh');
@@ -178,6 +178,33 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
     button.onclick = click;
     return button;
   }
+  function completionReportEntry(sessionId, completionId) {
+    const details = el(document, 'details', 'team-observer-report');
+    const toggle = el(document, 'summary', '', '查看完整报告');
+    const body = el(document, 'pre', 'tool-pretty-pre');
+    details.append(toggle, body);
+    let loaded = false;
+    details.addEventListener('toggle', async () => {
+      if (!details.open || loaded) return;
+      loaded = true;
+      body.textContent = '读取中…';
+      try {
+        const result = await rpc.call(TEAM_COMPLETION_REPORT, {
+          session_id: sessionId,
+          completion_id: completionId,
+        });
+        toggle.textContent = result?.report_truncated === true
+          ? '查看完整报告（已截断）' : '查看完整报告';
+        const report = typeof result?.untrusted_report === 'string' ? result.untrusted_report : '';
+        body.textContent = report || '该通知没有完整报告。';
+      } catch (error) {
+        loaded = false;
+        const message = error?.message || String(error || '未知错误');
+        body.textContent = '读取失败：' + message.slice(0, 500);
+      }
+    });
+    return details;
+  }
   async function loadSteps(run, after = null, previous = []) {
     if (!live() || !state.capabilities.has('team.member.observe.steps')) return;
     if (inFlight) {
@@ -223,6 +250,10 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
           ...failureLines(info.failure, '运行终态')];
         if (failedRun(info.status) && !info.failure) lines.push('运行终态未记录错误原因。');
         for (const line of lines) record.append(el(document, 'p', 'hint', line));
+        if (typeof info.completion_id === 'string' && info.completion_id
+            && completionReportReady?.() === true) {
+          record.append(completionReportEntry(view.context.session_id, info.completion_id));
+        }
       }
       let reported = 0, subtotal = 0n, paired = 0, cacheHits = 0n, cacheInput = 0n;
       const labels = {prepared:'已准备，尚无回执', responded:'已收到回复', failed:'已记录失败', unknown:'回执状态不详'};

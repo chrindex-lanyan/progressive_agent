@@ -1039,6 +1039,90 @@ async fn read_only_member_mutations_are_silently_denied_without_approvals() {
 }
 
 #[tokio::test]
+async fn member_write_under_unseen_agents_scope_is_denied() {
+    let fixture = fixture().await;
+    fixture.start_team().await;
+    let session = fixture.session().await;
+    let member = fixture.member(session, "alpha", "tools", "alpha").await;
+    establish_direct_authority(&fixture, session).await;
+    std::fs::create_dir(fixture.workspace.join("sub")).unwrap();
+    std::fs::write(
+        fixture.workspace.join("sub/AGENTS.md"),
+        "Use the subdirectory rules.\n",
+    )
+    .unwrap();
+    fixture.mock.push(calls_message(vec![call(
+        "write-1",
+        "file_write",
+        json!({"path":"sub/out.txt","content":"blocked","create_new":true}),
+    )]));
+    fixture.mock.push(text_message("blocked by scope rules"));
+
+    let invocation = fixture
+        .call(
+            "team.member.invoke",
+            json!({
+                "session_id": session,
+                "member_id": member,
+                "input": "write under sub",
+                "tools": true,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invocation["content"], "blocked by scope rules");
+    assert!(!fixture.workspace.join("sub/out.txt").exists());
+    let run_id: Uuid = serde_json::from_value(invocation["run"]["id"].clone()).unwrap();
+    let tools = fixture.tool_rows(run_id);
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "file.write");
+    assert_eq!(tools[0]["status"], "denied");
+    assert_eq!(tools[0]["effect"], "none");
+    let result: Value = serde_json::from_str(tools[0]["result"].as_str().unwrap()).unwrap();
+    assert_eq!(result["result"]["code"], "project_instructions_required");
+    assert_eq!(result["result"]["retryable"], false);
+    assert_eq!(result["result"]["not_executed"], true);
+}
+
+#[tokio::test]
+async fn oversized_member_tool_arguments_are_a_bounded_denial() {
+    let fixture = fixture_with_large_context().await;
+    fixture.start_team().await;
+    let session = fixture.session().await;
+    let member = fixture.member(session, "alpha", "tools", "alpha").await;
+    establish_direct_authority(&fixture, session).await;
+    fixture.mock.push(calls_message(vec![call(
+        "write-1",
+        "file_write",
+        json!({"path":"large.txt","content":"x".repeat(300 * 1024),"create_new":true}),
+    )]));
+    fixture.mock.push(text_message("too large"));
+
+    let invocation = fixture
+        .call(
+            "team.member.invoke",
+            json!({
+                "session_id": session,
+                "member_id": member,
+                "input": "write a large file",
+                "tools": true,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invocation["content"], "too large");
+    assert!(!fixture.workspace.join("large.txt").exists());
+    let run_id: Uuid = serde_json::from_value(invocation["run"]["id"].clone()).unwrap();
+    let tools = fixture.tool_rows(run_id);
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "file.write");
+    assert_eq!(tools[0]["status"], "denied");
+    assert_eq!(tools[0]["effect"], "none");
+    let result: Value = serde_json::from_str(tools[0]["result"].as_str().unwrap()).unwrap();
+    assert_eq!(result["result"]["code"], "member_tool_arguments_too_large");
+}
+
+#[tokio::test]
 async fn workspace_write_host_command_is_silently_denied_without_approvals() {
     let fixture = fixture().await;
     fixture.start_team().await;

@@ -55,6 +55,7 @@ function fixture({capability=true,lifecycle='active',onUnauthorized,nonModal=fal
     operations.push({method,params});
     if(method==='team.get') return Promise.resolve({session_id:params.session_id,members:roster});
     if(method==='team.message.list') return Promise.resolve([]);
+    if(method==='team.completion.report') return Promise.resolve({untrusted_report:'full report body',report_truncated:false});
     assert.equal(method,observe);
     return new Promise((resolve,reject)=>reads.push({params,resolve,reject}));
   }}});
@@ -145,6 +146,24 @@ test('read-only steps page keeps exact reported totals, paginates and fences a s
   assert.match(panel.textContent,/不在此成员最近十次/); assert.equal(f.dialog.open,true);
   control('刷新步骤').onclick(); f.reads.at(-1).reject({status:403}); await settle();
   assert.equal(f.dialog.open,false); assert.equal(panel.hidden,true); assert.match(f.notices.at(-1),/没有权限/);
+});
+
+test('member run detail exposes the full completion report when capable', async()=>{
+  const f=fixture(); await f.team.load(); f.entry('a').onclick();
+  f.state.capabilities.add(observe+'.steps');
+  f.state.capabilities.add('team.completion.report');
+  f.reads[0].resolve(dto({runs:[{run_id:'run',status:'completed',step_usage:{prepared:1,reported:0}}]})); await settle();
+  const button=descendants(f.get('runs')).find(node=>node.className==='team-observer-run-steps');
+  assert.ok(button);
+  button.onclick();
+  f.reads.at(-1).resolve({session_id:'parent',member_id:'a',run_id:'run',steps:[],next_after_step:null,
+    record:{status:'completed',completion_id:'completion-1'}}); await settle();
+  const report=descendants(f.get('steps')).find(node=>node.className==='team-observer-report');
+  assert.ok(report,'the run detail must expose the report entry');
+  report.open=true; report.dispatch('toggle'); await settle();
+  const call=f.operations.find(operation=>operation.method==='team.completion.report');
+  assert.deepEqual(call.params,{session_id:'parent',completion_id:'completion-1'});
+  assert.match(report.textContent,/full report body/);
 });
 
 test('one page at a time, latest and same-page refresh; exact safe field rendering',async()=>{

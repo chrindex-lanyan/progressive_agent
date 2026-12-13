@@ -7,8 +7,8 @@ use super::approval::ApprovalRoute;
 use super::*;
 use crate::permission::PermissionMode;
 use crate::team::{
-    MAX_INBOX_BYTES_PER_STEP, MEMBER_MUTATING_TOOL_NAMES, MEMBER_READ_ONLY_TOOL_NAMES,
-    MemberRunProgress, MemberStepError, MemberToolCall,
+    MAX_INBOX_BYTES_PER_STEP, MAX_MEMBER_TOOL_ARGUMENT_BYTES, MEMBER_MUTATING_TOOL_NAMES,
+    MEMBER_READ_ONLY_TOOL_NAMES, MemberRunProgress, MemberStepError, MemberToolCall,
 };
 
 /// One authoritative dynamic registry for definitions, help validation and
@@ -232,6 +232,7 @@ struct Engine {
     model: ActiveModel,
     messages: Vec<Value>,
     definitions: Vec<Value>,
+    instructions: crate::instructions::InstructionLoad,
     settings: RuntimeSettings,
     token: CancellationToken,
     process_epoch: Option<String>,
@@ -506,7 +507,19 @@ impl Engine {
         let call_id = slot.call_id;
         let provider_tool_id = slot.provider_tool_id.clone();
         let tool_name = slot.name.clone();
-        let arguments_raw = slot.raw_arguments.clone();
+        // The durable intent keeps a bounded diagnostic instead of a huge
+        // argument blob. Execution still denies the original oversized call
+        // before prepare, so this placeholder is evidence, not a rewritten
+        // tool invocation.
+        let arguments_raw = if slot.raw_arguments.len() > MAX_MEMBER_TOOL_ARGUMENT_BYTES {
+            json!({
+                "code":"member_tool_arguments_redacted",
+                "original_bytes":slot.raw_arguments.len(),
+            })
+            .to_string()
+        } else {
+            slot.raw_arguments.clone()
+        };
         let session = self.session;
         let run_id = self.run_id;
         let member_id = self.member_id;
@@ -800,6 +813,12 @@ impl Engine {
             "artifacts":[],
         });
         if encode(&normalized)?.len() > MAX_MEMBER_TOOL_RESULT_BYTES {
+            if outcome_effect == "confirmed" {
+                // The exact result is too large to persist. A successful
+                // mutation must stay unknown rather than be recorded as a
+                // contradictory failed/confirmed pair.
+                return self.mark_write_unknown(step_index, slot).await;
+            }
             normalized = json!({
                 "status":"failed",
                 "effect":outcome_effect,
@@ -992,6 +1011,11 @@ impl Engine {
                     .await;
             }
         };
+        if encode(&arguments)?.len() > MAX_MEMBER_TOOL_ARGUMENT_BYTES {
+            return self
+                .denied(step_index, &slot, "member_tool_arguments_too_large", false)
+                .await;
+        }
         if slot.name == "help"
             && arguments
                 .get("names")
@@ -1052,6 +1076,31 @@ impl Engine {
             return self
                 .denied(step_index, &slot, "member_tool_unsupported", true)
                 .await;
+        }
+        if mutating
+            && let Some(mut outcome) = super::instructions::write_rejection_for_shown(
+                &self.runtime,
+                &[],
+                &self.instructions.snapshot().shown,
+                &prepared.instruction_scopes,
+            )
+            .await?
+        {
+            outcome.result["retryable"] = json!(false);
+            outcome.result["retry_after"] = json!("leader_replan");
+            outcome.result["not_executed"] = json!(true);
+            outcome.result["message"] = json!(
+                "Rules for this target are not in the member's fixed prompt; the leader must perform this change or re-dispatch the task."
+            );
+            let normalized = json!({
+                "status":"failed",
+                "effect":"none",
+                "result":outcome.result,
+                "artifacts":[],
+            });
+            self.record_result(step_index, &slot, &normalized, "none", false, true)
+                .await?;
+            return Ok(normalized);
         }
         let risk = match prepared.risk {
             Risk::Allow => "allow",
@@ -1162,6 +1211,7 @@ impl Engine {
         let outcome_status = outcome.status.clone();
         let outcome_effect = outcome.effect.clone();
         let outcome_result = outcome.result.clone();
+        let mut recorded_effect = outcome.effect.clone();
         let mut normalized = json!({
             "status":outcome_status,
             "effect":outcome_effect,
@@ -1169,14 +1219,20 @@ impl Engine {
             "artifacts":artifacts,
         });
         if encode(&normalized)?.len() > MAX_MEMBER_TOOL_RESULT_BYTES {
+            if recorded_effect == "confirmed" {
+                // The mutation may have succeeded, but the exact result cannot
+                // be persisted. Mark the durable call unknown; never write a
+                // failed/confirmed pair that the effect validator rejects.
+                recorded_effect = "unknown".into();
+            }
             normalized = json!({
                 "status":"failed",
-                "effect":outcome_effect,
+                "effect":recorded_effect,
                 "result":{"code":"member_tool_result_too_large"},
                 "artifacts":[],
             });
         }
-        if outcome.effect == "unknown" {
+        if recorded_effect == "unknown" {
             let process_epoch = self.process_epoch.clone();
             let call_id = slot.call_id;
             let session = self.session;
@@ -1207,7 +1263,7 @@ impl Engine {
             step_index,
             &slot,
             &normalized,
-            &outcome.effect,
+            &recorded_effect,
             format_error,
             false,
         )
@@ -1502,6 +1558,7 @@ impl RuntimeService {
         model: ActiveModel,
         settings: RuntimeSettings,
         messages: Vec<Value>,
+        instructions: crate::instructions::InstructionLoad,
         token: CancellationToken,
         process_epoch: Option<String>,
     ) -> Result<MemberToolRunSuccess, MemberToolRunFailure> {
@@ -1513,6 +1570,7 @@ impl RuntimeService {
             model,
             settings,
             messages,
+            instructions,
             token,
             process_epoch,
             false,
@@ -1530,6 +1588,7 @@ impl RuntimeService {
         model: ActiveModel,
         settings: RuntimeSettings,
         messages: Vec<Value>,
+        instructions: crate::instructions::InstructionLoad,
         token: CancellationToken,
         process_epoch: Option<String>,
         message_wake: bool,
@@ -1578,6 +1637,7 @@ impl RuntimeService {
             model,
             messages,
             definitions,
+            instructions,
             settings,
             token,
             process_epoch,
@@ -1725,6 +1785,10 @@ mod tests {
         runtime.recover().await.unwrap();
         let model = runtime.member_tool_model(&selection).unwrap();
         let definitions = member_tool_definitions(&runtime).unwrap();
+        let instructions =
+            super::super::instructions::load(&runtime, std::collections::BTreeSet::new())
+                .await
+                .unwrap();
         let runs = ActiveRunRegistry::new();
         let token = CancellationToken::new();
         assert!(runs.register(run_id, session, member, None, token.clone()));
@@ -1741,6 +1805,7 @@ mod tests {
                 json!({"role":"user","content":"run task"}),
             ],
             definitions,
+            instructions,
             settings,
             token,
             process_epoch: None,

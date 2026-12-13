@@ -3146,7 +3146,14 @@ impl Core {
                         store.completion_report(args.session_id, args.completion_id)
                     })
                     .await?;
-                Ok(json!({"untrusted_report": report}))
+                let (untrusted_report, report_truncated) = match report {
+                    Some((text, truncated)) => (Some(text), truncated),
+                    None => (None, false),
+                };
+                Ok(json!({
+                    "untrusted_report": untrusted_report,
+                    "report_truncated": report_truncated,
+                }))
             }
             "session.title.set" => {
                 if !operator {
@@ -3571,7 +3578,7 @@ impl Core {
                     .map(serde_json::to_value)
                     .transpose()
                     .map_err(|_| internal())?;
-                let system = runtime
+                let (system, member_instructions) = runtime
                     .member_system_prompt(&member.name, &member.context, tools)
                     .await?;
                 let mut messages = Vec::with_capacity(history.len() + 2);
@@ -3644,6 +3651,7 @@ impl Core {
                         model,
                         settings,
                         messages,
+                        member_instructions,
                         token.clone(),
                         None,
                     ))

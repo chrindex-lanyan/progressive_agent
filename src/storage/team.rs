@@ -12,7 +12,6 @@ const BOARD_PAGE_BYTES: usize = crate::wire::MAX_FRAME_BYTES / 2;
 
 const TEAM_SCHEMA: &str = "team schema is unavailable";
 const MAX_MEMBER_STEP_REQUEST_BYTES: usize = 16 * 1024 * 1024;
-const MAX_MEMBER_TOOL_ARGUMENT_BYTES: usize = 256 * 1024;
 const MAX_MEMBER_TOOL_PROVIDER_ID_BYTES: usize = 256;
 const MAX_MEMBER_TOOL_NAME_BYTES: usize = 128;
 const MAX_MEMBER_LIMITS_BYTES: usize = 64 * 1024;
@@ -2448,12 +2447,17 @@ impl Storage {
         {
             return Err(invalid());
         }
-        let source =
-            CompletionNoticeSource::from_completion(team_id, &completion, run_output.as_deref())
-                .map_err(|_| invalid())?;
-        if source.notice_content() != input_content {
-            return Err(invalid());
-        }
+        // Old notices predate the report field even though run.output is
+        // already non-NULL. Accept the stored canonical bytes from either the
+        // report-bearing or the report-less reconstruction, so an upgrade does
+        // not strand already-enqueued completions.
+        let source = [run_output.as_deref(), None]
+            .into_iter()
+            .filter_map(|report| {
+                CompletionNoticeSource::from_completion(team_id, &completion, report).ok()
+            })
+            .find(|source| source.notice_content() == input_content)
+            .ok_or_else(invalid)?;
         Ok(source)
     }
 
@@ -2534,17 +2538,22 @@ impl Storage {
         {
             return Err(invalid());
         }
-        let source = ManualCompletionNoticeSource::from_completion(
-            team_id,
-            run_dispatch_id,
-            run_attempt,
-            &completion,
-            run_output.as_deref(),
-        )
-        .map_err(|_| invalid())?;
-        if source.notice_content() != input_content {
-            return Err(invalid());
-        }
+        // See the automatic source above: keep byte-identical old notices
+        // readable when only the report-bearing reconstruction would differ.
+        let source = [run_output.as_deref(), None]
+            .into_iter()
+            .filter_map(|report| {
+                ManualCompletionNoticeSource::from_completion(
+                    team_id,
+                    run_dispatch_id,
+                    run_attempt,
+                    &completion,
+                    report,
+                )
+                .ok()
+            })
+            .find(|source| source.notice_content() == input_content)
+            .ok_or_else(invalid)?;
         Ok(source)
     }
 
@@ -6893,7 +6902,7 @@ impl Storage {
         &self,
         session: Uuid,
         completion_id: Uuid,
-    ) -> std::result::Result<Option<String>, RpcError> {
+    ) -> std::result::Result<Option<(String, bool)>, RpcError> {
         if completion_id.is_nil() {
             return Err(RpcError::invalid_params("completion id must not be nil"));
         }
@@ -6933,7 +6942,8 @@ impl Storage {
                 if source.notice_content() != content {
                     return Err(invalid());
                 }
-                Ok(source.untrusted_report)
+                let truncated = source.untrusted_report_truncated;
+                Ok(source.untrusted_report.map(|text| (text, truncated)))
             }
             "team_manual_completion" => {
                 let source = ManualCompletionNoticeSource::from_notice_content(&content)
@@ -6942,7 +6952,8 @@ impl Storage {
                 if source.notice_content() != content {
                     return Err(invalid());
                 }
-                Ok(source.untrusted_report)
+                let truncated = source.untrusted_report_truncated;
+                Ok(source.untrusted_report.map(|text| (text, truncated)))
             }
             _ => Ok(None),
         }

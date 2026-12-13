@@ -567,7 +567,7 @@ impl RuntimeService {
         name: &str,
         context: &str,
         tools: bool,
-    ) -> Result<String, RpcError> {
+    ) -> Result<(String, crate::instructions::InstructionLoad), RpcError> {
         let instructions =
             super::instructions::load(self, std::collections::BTreeSet::new()).await?;
         if !instructions.snapshot().valid {
@@ -601,7 +601,7 @@ impl RuntimeService {
             );
             prompt.push_str(context);
         }
-        Ok(prompt)
+        Ok((prompt, instructions))
     }
 
     pub(crate) fn install_team_member_runs(&self, runs: Arc<ActiveRunRegistry>) {

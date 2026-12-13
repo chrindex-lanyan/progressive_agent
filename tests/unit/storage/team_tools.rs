@@ -99,8 +99,17 @@ fn completion_notice_carries_full_report_and_report_endpoint() {
         storage
             .completion_report(session, completion.id)
             .unwrap()
-            .as_deref(),
-        Some(report.as_str())
+            .unwrap()
+            .0
+            .as_str(),
+        report.as_str()
+    );
+    assert!(
+        !storage
+            .completion_report(session, completion.id)
+            .unwrap()
+            .unwrap()
+            .1
     );
 
     let source = storage
@@ -123,6 +132,94 @@ fn completion_notice_carries_full_report_and_report_endpoint() {
         .find(|input| input.id == completion.id)
         .unwrap();
     assert!(pending.content.contains("full-tail"));
+}
+
+#[test]
+fn completion_report_exposes_when_the_notice_was_truncated() {
+    let (_temp, mut storage, session, member) = fixture();
+    let task_id = storage.seed_test_auto_task(session).unwrap();
+    let run = storage
+        .seed_legacy_dispatch_run(
+            session,
+            member.id,
+            task_id,
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            "truncated-report-test",
+            &selection(),
+            "do work",
+            None,
+        )
+        .unwrap();
+    // Quotes double under JSON escaping and force the notice encoder to
+    // truncate the report even though the character count is within 256 KiB.
+    let report = "\"".repeat(255 * 1024);
+    storage
+        .complete_member_run(session, run.id, member.id, &report, "stop", None)
+        .unwrap();
+    let completion = storage
+        .completion_list(session, 10)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    assert!(completion.has_full_report);
+    let (text, truncated) = storage
+        .completion_report(session, completion.id)
+        .unwrap()
+        .unwrap();
+    assert!(truncated);
+    assert!(!text.is_empty());
+    assert!(text.len() < report.len());
+}
+
+#[test]
+fn legacy_completion_notice_without_report_still_resolves_after_upgrade() {
+    let (_temp, mut storage, session, member) = fixture();
+    let task_id = storage.seed_test_auto_task(session).unwrap();
+    let run = storage
+        .seed_legacy_dispatch_run(
+            session,
+            member.id,
+            task_id,
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            "legacy-report-test",
+            &selection(),
+            "do work",
+            None,
+        )
+        .unwrap();
+    let report = "legacy report body";
+    storage
+        .complete_member_run(session, run.id, member.id, report, "stop", None)
+        .unwrap();
+    let completion = storage
+        .completion_list(session, 10)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let team_id = storage.team(session).unwrap().unwrap().id;
+    // Simulate a pre-upgrade notice: run.output is already non-NULL, but the
+    // durable input was encoded before the report field existed.
+    let old = CompletionNoticeSource::from_completion(team_id, &completion, None).unwrap();
+    let old_content = old.notice_content();
+    assert!(!old_content.contains("untrusted_report"));
+    storage
+        .db
+        .execute(
+            "UPDATE inputs SET content=?1 WHERE id=?2",
+            params![old_content, completion.id.to_string()],
+        )
+        .unwrap();
+
+    let source = storage
+        .team_completion_source(session, completion.id)
+        .unwrap();
+    assert!(source.untrusted_report.is_none());
+    assert_eq!(source.notice_content(), old_content);
+    assert!(!storage.completion_list(session, 10).unwrap()[0].has_full_report);
 }
 
 #[test]

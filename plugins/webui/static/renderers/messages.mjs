@@ -127,7 +127,7 @@ const messageRoleLabels={assistant:'助手',user:'用户',system:'系统',unknow
 // are format discriminators and status/error/summary are the outcome, so they
 // render in dedicated sections instead of the envelope table.
 const noticeTechnicalFields=new Set(['kind','notice_version','manual_notice_version','producer']);
-const noticeOutcomeFields=new Set(['status','error_kind','error_code','error_kind_truncated','error_code_truncated','summary','untrusted_summary','untrusted_report','untrusted_report_truncated']);
+const noticeOutcomeFields=new Set(['status','error_kind','error_code','error_kind_truncated','error_code_truncated','summary','untrusted_summary','untrusted_report','untrusted_report_truncated','untrusted_report_preview']);
 function noticeObject(value,origin) {
   if(typeof value!=='string'||!value.trim())return null;
   let parsed;
@@ -135,7 +135,16 @@ function noticeObject(value,origin) {
   if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))return null;
   // Only the payload a given injection origin actually produces is rendered
   // as a structured notice; member text or job JSON cannot impersonate one.
-  if(origin==='team_message')return parsed.kind==='member_message_completion'?parsed:null;
+  if(origin==='team_message'){
+    if(parsed.kind!=='member_message_completion')return null;
+    // The harness message-completion payload has no report. Drop any
+    // member-supplied report fields so a team message cannot impersonate the
+    // completion report UI.
+    delete parsed.untrusted_report;
+    delete parsed.untrusted_report_truncated;
+    delete parsed.untrusted_report_preview;
+    return parsed;
+  }
   if(origin==='team_completion')return Number.isInteger(parsed.notice_version)?parsed:null;
   if(origin==='team_manual_completion')return Number.isInteger(parsed.manual_notice_version)?parsed:null;
   return null;
@@ -204,7 +213,9 @@ function noticePretty(doc,parsed) {
   }
   const report=typeof parsed.untrusted_report==='string'?parsed.untrusted_report:'';
   if(report.trim()) {
-    noticeSection(doc,box,'完整报告',parsed.untrusted_report_truncated===true?[noticeChip(doc,'已截断','is-warn')]:[]);
+    const preview=parsed.untrusted_report_preview===true;
+    noticeSection(doc,box,'完整报告',preview?[noticeChip(doc,'预览（完整报告见成员运行详情）','is-warn')]
+      :parsed.untrusted_report_truncated===true?[noticeChip(doc,'已截断','is-warn')]:[]);
     const details=el(doc,'details','system-notice-report');
     const label='展开完整报告（'+report.length+' 字符）';
     const toggle=el(doc,'summary','',label);

@@ -96,6 +96,10 @@ pub(crate) fn validate_mode_change(
 
 pub const MAX_MEMBER_NAME_BYTES: usize = 64;
 pub const MAX_MEMBER_CONTEXT_BYTES: usize = 8192;
+/// Durable member tool-intent arguments are bounded independently of the
+/// workspace tool schema; larger calls must be refused before they reach the
+/// storage layer.
+pub(crate) const MAX_MEMBER_TOOL_ARGUMENT_BYTES: usize = 256 * 1024;
 pub const DEFAULT_MAX_TEAM_MEMBERS: usize = 8;
 pub const MAX_TEAM_MEMBERS: usize = 32;
 pub const MAX_MESSAGE_BYTES: usize = 32 * 1024;

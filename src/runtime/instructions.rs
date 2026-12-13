@@ -1,7 +1,7 @@
 use super::*;
 use crate::instructions::{InstructionLoad, UserInstructionSource};
 use crate::tools::{InstructionScope, PreparedTool, ToolOutcome};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, PathBuf};
 
 pub(super) fn scope_dir(value: &str) -> Result<Option<PathBuf>, RpcError> {
@@ -177,7 +177,26 @@ pub(super) async fn write_rejection_for_scopes(
     step: &Step,
     target_scopes: &[InstructionScope],
 ) -> Result<Option<ToolOutcome>, RpcError> {
-    let mut scope_dirs = step.instruction_scope_dirs.clone();
+    write_rejection_for_shown(
+        runtime,
+        &step.instruction_scope_dirs,
+        &step.instructions.snapshot().shown,
+        target_scopes,
+    )
+    .await
+}
+
+/// Shared by the main tool loop and the member loop. `shown` is the exact
+/// instruction snapshot the current request already carries; `base_scope_dirs`
+/// are the additional observed scopes for that request. A target that changes
+/// the shown rule set is denied before intent or execution.
+pub(super) async fn write_rejection_for_shown(
+    runtime: &RuntimeService,
+    base_scope_dirs: &[PathBuf],
+    shown: &BTreeMap<String, String>,
+    target_scopes: &[InstructionScope],
+) -> Result<Option<ToolOutcome>, RpcError> {
+    let mut scope_dirs = base_scope_dirs.to_vec();
     let mut protected = BTreeSet::new();
     let mut invalid_target = false;
     for scope in target_scopes {
@@ -214,7 +233,7 @@ pub(super) async fn write_rejection_for_scopes(
             true,
         )
     };
-    let current = &step.instructions.snapshot().shown;
+    let current = shown;
     let required = candidate.snapshot().shown != *current;
     if candidate.snapshot().valid && !required {
         return Ok(None);

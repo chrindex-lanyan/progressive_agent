@@ -78,6 +78,7 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     onUnauthorized,
     onPage:onObservationPage,
     onStateChange:id => { observedMemberId = id; renderMembers(); },
+    completionReportReady,
     clock,
   });
   let observationEntries = false;
@@ -247,7 +248,13 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
       await rpc.call(TEAM_MEMBER_STOP, {session_id:id, member_id:member.id});
       if (sessionId !== id) return;
       setStatus('已停止成员 ' + member.name, 'is-ok');
-      await load({preserveStatus:true});
+      activityStale = true;
+      if (busy) {
+        activityReloadPending = true;
+        scheduleActivityReload();
+      } else {
+        await load({preserveStatus:true});
+      }
     } catch (error) {
       if (sessionId !== id) return;
       setStatus(humanizeError(error), 'is-error');
@@ -305,6 +312,7 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
           reason + '已停止：只影响该成员，主会话和其他成员继续运行；可再次发送团队消息唤醒。'));
       }
       if (member.role !== 'leader' && member.status === 'active'
+          && !readOnly()
           && state.capabilities?.has?.(TEAM_MEMBER_STOP) === true) {
         const stop = el(document, 'button', 'team-member-stop', '停止成员');
         stop.type = 'button';
@@ -368,6 +376,8 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
         const result = await rpc.call(TEAM_COMPLETION_REPORT, {session_id:id, completion_id:row.id});
         if (sessionId !== id) return;
         const report = typeof result?.untrusted_report === 'string' ? result.untrusted_report : '';
+        toggle.textContent = result?.report_truncated === true
+          ? '查看完整报告（已截断）' : '查看完整报告';
         body.textContent = report || '该通知没有完整报告。';
       } catch (error) {
         details.dataset.loaded = '';

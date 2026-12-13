@@ -1,0 +1,63 @@
+//! Pure logic for the Progressive Agent desktop shell.
+//!
+//! The Tauri crate is intentionally thin: process supervision, runtime
+//! integrity, one-time token handling, health/login parsing and navigation
+//! policy live here so they can be tested without a graphical session.
+
+pub mod auth;
+pub mod ingress;
+pub mod instance;
+pub mod logging;
+pub mod navigation;
+pub mod paths;
+pub mod port;
+pub mod restart;
+pub mod runtime;
+pub mod supervisor;
+pub mod token;
+
+pub use auth::{
+    LoginStatus, SESSION_COOKIE_NAMES, SessionCookie, classify_login_status, login_body,
+    login_origin, parse_health, session_cookie_from_headers,
+};
+pub use ingress::{DEFAULT_IDLE_TIMEOUT_SECONDS, build_ingress_json};
+pub use instance::{InstanceState, probe_instance_lock};
+pub use logging::DesktopLogger;
+pub use navigation::{
+    NavigationDecision, download_allowed, is_app_asset_url, navigation_decision, origin_for,
+};
+pub use paths::{DesktopPaths, ensure_private_dir, resolve_data_dir, resolve_data_home};
+pub use port::reserve_loopback_port;
+pub use restart::RestartBudget;
+pub use runtime::{CORE_REL, MANIFEST_FILE, PreparedRuntime, WEBUI_REL, prepare_runtime};
+pub use supervisor::{CoreProcess, CoreSpec};
+pub use token::{SecretToken, TOKEN_BYTES};
+
+/// Errors shared by the shell-core modules.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{0}")]
+    Io(#[from] std::io::Error),
+    #[error("{0}")]
+    Json(#[from] serde_json::Error),
+    #[error("{0}")]
+    Url(#[from] url::ParseError),
+    #[error("runtime manifest: {0}")]
+    Manifest(String),
+    #[error("process supervision: {0}")]
+    Process(String),
+    #[error("{0}")]
+    Message(String),
+}
+
+impl Error {
+    pub fn message(message: impl Into<String>) -> Self {
+        Self::Message(message.into())
+    }
+
+    pub fn manifest(message: impl Into<String>) -> Self {
+        Self::Manifest(message.into())
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;

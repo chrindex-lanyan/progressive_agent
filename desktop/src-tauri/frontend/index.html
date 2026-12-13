@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
+    />
+    <title>Progressive Agent</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        font-family:
+          system-ui,
+          -apple-system,
+          "Segoe UI",
+          "Noto Sans CJK SC",
+          sans-serif;
+      }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: grid;
+        place-items: center;
+        background: #10151c;
+        color: #dce3ec;
+      }
+      main {
+        max-width: 42rem;
+        padding: 2rem;
+      }
+      h1 {
+        margin: 0 0 0.75rem;
+        font-size: 1.35rem;
+        font-weight: 600;
+      }
+      p {
+        margin: 0.4rem 0;
+        line-height: 1.6;
+        color: #9fadbe;
+      }
+      #detail {
+        white-space: pre-wrap;
+        word-break: break-word;
+        margin-top: 1rem;
+        padding: 1rem;
+        border: 1px solid #2b3646;
+        border-radius: 0.6rem;
+        background: #161d27;
+        color: #e6edf6;
+      }
+      #detail:empty {
+        display: none;
+      }
+      .spinner {
+        width: 1.1rem;
+        height: 1.1rem;
+        display: inline-block;
+        margin-right: 0.55rem;
+        border: 2px solid #314156;
+        border-top-color: #6ea8fe;
+        border-radius: 50%;
+        animation: spin 0.9s linear infinite;
+        vertical-align: -0.15rem;
+      }
+      @keyframes spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1><span class="spinner" id="spinner"></span>Progressive Agent 正在启动</h1>
+      <p id="status">正在启动本地 Core 并准备 WebUI，请稍候。</p>
+      <div id="detail"></div>
+    </main>
+    <script>
+      window.__desktopStartupError = function (message) {
+        var spinner = document.getElementById("spinner");
+        if (spinner) spinner.style.display = "none";
+        document.getElementById("status").textContent = "桌面端启动失败";
+        document.getElementById("detail").textContent = String(message || "未知错误");
+      };
+    </script>
+  </body>
+</html>

@@ -1,0 +1,16 @@
+[workspace]
+members = ["shell-core"]
+default-members = ["shell-core"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95.0"
+license = "MIT"
+
+# The Tauri shell lives in src-tauri with its own lockfile and workspace table.
+# It is deliberately not a member here: Tauri needs WebKitGTK/GTK system
+# libraries that the Core build host does not have, while shell-core must stay
+# testable with plain cargo test.
+exclude = ["src-tauri"]

@@ -27,6 +27,7 @@ const HEALTH_TIMEOUT: Duration = Duration::from_secs(30);
 const STARTUP_ATTEMPTS: usize = 3;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 const STARTUP_RETRY_GRACE: Duration = Duration::from_secs(5);
+const CRASH_ATTEMPTS: usize = 3;
 
 #[derive(Default)]
 struct ShellState {
@@ -107,6 +108,14 @@ pub fn run() {
     let state = Arc::new(ShellState::default());
     let setup_state = state.clone();
     let app = tauri::Builder::default()
+        // Must be registered before any other plugin. A second launch only
+        // focuses the existing window; it never starts another Core.
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
         .manage(state.clone())
         .setup(move |app| {
             let navigation_state = setup_state.clone();
@@ -117,15 +126,12 @@ pub fn run() {
                     .min_inner_size(1024.0, 700.0)
                     .visible(true)
                     .on_navigation(move |url| {
-                        match shell::navigation_decision(
-                            url,
-                            navigation_state
-                                .origin
-                                .lock()
-                                .ok()
-                                .and_then(|origin| origin.clone())
-                                .as_deref(),
-                        ) {
+                        let origin = navigation_state
+                            .origin
+                            .lock()
+                            .ok()
+                            .and_then(|origin| origin.clone());
+                        match shell::navigation_decision(url, origin.as_deref()) {
                             shell::NavigationDecision::Allow => true,
                             shell::NavigationDecision::OpenExternal => {
                                 open_external(url.as_str());
@@ -260,41 +266,107 @@ fn start_backend(handle: AppHandle, state: Arc<ShellState>) {
             return;
         }
     };
-    let mut retry = RestartBudget::new(STARTUP_ATTEMPTS - 1);
-    for attempt in 1..=STARTUP_ATTEMPTS {
-        if state.shutting_down() {
+    // Startup failures and runtime crashes have separate budgets. Startup
+    // failures get three port/token attempts; runtime crashes get at most three
+    // restarts (1s/2s/4s) for the lifetime of this shell process.
+    let mut crashes = RestartBudget::new(CRASH_ATTEMPTS);
+    loop {
+        let mut startup_retry = RestartBudget::new(STARTUP_ATTEMPTS - 1);
+        let mut started = false;
+        for attempt in 1..=STARTUP_ATTEMPTS {
+            if state.shutting_down() {
+                return;
+            }
+            match start_once(&handle, &state, &paths, &runtime, &client) {
+                Ok(()) => {
+                    started = true;
+                    break;
+                }
+                Err(StartupError::Fatal(message)) => {
+                    state.log("error", &message);
+                    show_error(&handle, &state, &message);
+                    stop_process(&state);
+                    return;
+                }
+                Err(StartupError::Retry(message)) => {
+                    state.log(
+                        "warn",
+                        &format!("startup attempt {attempt}/{STARTUP_ATTEMPTS} failed: {message}"),
+                    );
+                    stop_process(&state);
+                    let Some(delay) = startup_retry.next_delay() else {
+                        show_error(
+                            &handle,
+                            &state,
+                            &format!(
+                                "Core 启动失败：{message}。请查看日志 {}。",
+                                paths.log_file.display()
+                            ),
+                        );
+                        return;
+                    };
+                    if !sleep_unless_shutdown(&state, delay) {
+                        return;
+                    }
+                }
+            }
+        }
+        if !started {
             return;
         }
-        match start_once(&handle, &state, &paths, &runtime, &client) {
-            Ok(()) => return,
-            Err(StartupError::Fatal(message)) => {
+        match monitor_core(&state) {
+            MonitorOutcome::ShuttingDown => return,
+            MonitorOutcome::Error(message) => {
                 state.log("error", &message);
                 show_error(&handle, &state, &message);
                 stop_process(&state);
                 return;
             }
-            Err(StartupError::Retry(message)) => {
+            MonitorOutcome::Exited(status) => {
                 state.log(
-                    "warn",
-                    &format!("startup attempt {attempt}/{STARTUP_ATTEMPTS} failed: {message}"),
+                    "error",
+                    &format!("Core exited unexpectedly ({status}); preparing a restart"),
                 );
                 stop_process(&state);
-                let Some(delay) = retry.next_delay() else {
+                let Some(delay) = crashes.next_delay() else {
                     show_error(
                         &handle,
                         &state,
                         &format!(
-                            "Core 启动失败：{message}。请查看日志 {}。",
+                            "Core 连续崩溃，桌面端已停止自动重启。请查看日志 {}。",
                             paths.log_file.display()
                         ),
                     );
                     return;
                 };
+                state.log("warn", &format!("restarting Core in {}s", delay.as_secs()));
                 if !sleep_unless_shutdown(&state, delay) {
                     return;
                 }
             }
         }
+    }
+}
+
+enum MonitorOutcome {
+    Exited(std::process::ExitStatus),
+    ShuttingDown,
+    Error(String),
+}
+
+fn monitor_core(state: &ShellState) -> MonitorOutcome {
+    loop {
+        if state.shutting_down() {
+            return MonitorOutcome::ShuttingDown;
+        }
+        match state.poll_exit() {
+            Ok(Some(status)) => return MonitorOutcome::Exited(status),
+            Ok(None) => {}
+            Err(error) => {
+                return MonitorOutcome::Error(format!("无法监视 Core 进程：{error}"));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(500));
     }
 }
 

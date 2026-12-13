@@ -2,11 +2,8 @@
 
 use std::time::Duration;
 
-const DELAYS: [Duration; 3] = [
-    Duration::from_secs(1),
-    Duration::from_secs(2),
-    Duration::from_secs(4),
-];
+const MAX_DELAY: Duration = Duration::from_secs(4);
+const DELAYS: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(2), MAX_DELAY];
 
 #[derive(Debug)]
 pub struct RestartBudget {
@@ -28,10 +25,7 @@ impl RestartBudget {
         if self.failures >= self.max_failures {
             return None;
         }
-        let delay = DELAYS
-            .get(self.failures)
-            .copied()
-            .unwrap_or(*DELAYS.last().expect("delays are not empty"));
+        let delay = DELAYS.get(self.failures).copied().unwrap_or(MAX_DELAY);
         self.failures += 1;
         Some(delay)
     }

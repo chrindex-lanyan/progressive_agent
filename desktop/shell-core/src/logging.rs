@@ -4,7 +4,7 @@
 //! shell only records lifecycle events, ports, versions and error categories.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -76,6 +76,39 @@ fn open_private(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
+/// Current file length in bytes, or `0` if the file does not exist yet.
+pub fn file_len_or_zero(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0)
+}
+
+/// Read up to `max_bytes` from the tail of bytes appended at or after
+/// `start_offset`. If the file shrank (for example after rotation), reading
+/// starts from `0`.
+pub fn read_tail_since(path: &Path, start_offset: u64, max_bytes: u64) -> Vec<u8> {
+    let Ok(mut file) = File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(metadata) = file.metadata() else {
+        return Vec::new();
+    };
+    let len = metadata.len();
+    let effective_start = if start_offset <= len { start_offset } else { 0 };
+    let available = len.saturating_sub(effective_start);
+    let seek_to = if available > max_bytes {
+        len.saturating_sub(max_bytes)
+    } else {
+        effective_start
+    };
+    if file.seek(SeekFrom::Start(seek_to)).is_err() {
+        return Vec::new();
+    }
+    let mut tail = Vec::new();
+    if file.take(max_bytes).read_to_end(&mut tail).is_err() {
+        return Vec::new();
+    }
+    tail
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,5 +131,27 @@ mod tests {
         }
         assert!(path.exists());
         assert!(dir.path().join("desktop.log.1").exists());
+    }
+
+    #[test]
+    fn read_tail_since_ignores_bytes_before_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.stderr.log");
+        std::fs::write(&path, b"old: workbench state is in use\n").unwrap();
+        let offset = file_len_or_zero(&path);
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"new: bind failed\n").unwrap();
+        let tail = read_tail_since(&path, offset, 64 * 1024);
+        assert_eq!(tail, b"new: bind failed\n");
+    }
+
+    #[test]
+    fn read_tail_since_bounds_length_and_handles_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.stderr.log");
+        std::fs::write(&path, b"0123456789abcdef").unwrap();
+        assert_eq!(read_tail_since(&path, 2, 6), b"abcdef");
+        // If offset exceeds file length (file was truncated/rotated), read from 0.
+        assert_eq!(read_tail_since(&path, 999, 6), b"abcdef");
     }
 }

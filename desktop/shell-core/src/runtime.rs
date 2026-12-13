@@ -197,6 +197,26 @@ fn set_mode(path: &Path, mode: u32) -> Result<()> {
     Ok(())
 }
 
+fn manifests_match(left: &RuntimeManifest, right: &RuntimeManifest) -> bool {
+    if left.schema != right.schema
+        || left.version != right.version
+        || left.files.len() != right.files.len()
+    {
+        return false;
+    }
+    let left_map: std::collections::BTreeMap<&str, String> = left
+        .files
+        .iter()
+        .map(|file| (file.path.as_str(), file.sha256.to_ascii_lowercase()))
+        .collect();
+    let right_map: std::collections::BTreeMap<&str, String> = right
+        .files
+        .iter()
+        .map(|file| (file.path.as_str(), file.sha256.to_ascii_lowercase()))
+        .collect();
+    left_map == right_map
+}
+
 fn required_binaries_executable(root: &Path, manifest: &RuntimeManifest) -> bool {
     manifest.files.iter().any(|file| file.path == CORE_REL)
         && manifest.files.iter().any(|file| file.path == WEBUI_REL)
@@ -236,7 +256,7 @@ pub fn prepare_runtime(source: &Path, data_home: &Path) -> Result<PreparedRuntim
             )));
         }
         if let Ok(existing_manifest) = verify_runtime(&target)
-            && existing_manifest.version == manifest.version
+            && manifests_match(&existing_manifest, &manifest)
             && required_binaries_executable(&target, &existing_manifest)
         {
             return Ok(prepared(target, true));
@@ -263,7 +283,12 @@ pub fn prepare_runtime(source: &Path, data_home: &Path) -> Result<PreparedRuntim
             crate::ensure_private_dir(parent)?;
         }
         fs::copy(source.join(&file.path), &destination)?;
-        set_mode(&destination, 0o755)?;
+        let mode = if matches!(file.path.as_str(), CORE_REL | WEBUI_REL) {
+            0o755
+        } else {
+            0o644
+        };
+        set_mode(&destination, mode)?;
     }
     let manifest_destination = temp.join(MANIFEST_FILE);
     fs::copy(source.join(MANIFEST_FILE), &manifest_destination)?;
@@ -413,5 +438,110 @@ mod tests {
         )
         .unwrap();
         assert!(verify_runtime(dir.path()).is_err());
+    }
+
+    #[test]
+    fn same_version_rebuild_replaces_stale_cached_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        write_runtime(dir.path());
+        chmod(&dir.path().join(CORE_REL), 0o644);
+        chmod(&dir.path().join(WEBUI_REL), 0o644);
+        let data_home = tempfile::tempdir().unwrap();
+
+        let first = prepare_runtime(dir.path(), data_home.path()).unwrap();
+        assert_eq!(fs::read(&first.core).unwrap(), b"core");
+
+        // Rebuild the same version with different Core contents and an updated source manifest.
+        fs::write(dir.path().join(CORE_REL), b"core-hotfix").unwrap();
+        chmod(&dir.path().join(CORE_REL), 0o644);
+        let manifest = RuntimeManifest {
+            schema: MANIFEST_SCHEMA,
+            version: "0.1.0".into(),
+            files: vec![
+                RuntimeFile {
+                    path: CORE_REL.into(),
+                    sha256: sha256_file(&dir.path().join(CORE_REL)).unwrap(),
+                },
+                RuntimeFile {
+                    path: WEBUI_REL.into(),
+                    sha256: sha256_file(&dir.path().join(WEBUI_REL)).unwrap(),
+                },
+            ],
+        };
+        fs::write(
+            dir.path().join(MANIFEST_FILE),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let second = prepare_runtime(dir.path(), data_home.path()).unwrap();
+        assert!(second.copied);
+        assert_eq!(fs::read(&second.core).unwrap(), b"core-hotfix");
+    }
+
+    #[test]
+    fn tampered_cached_manifest_and_binary_are_replaced_from_source() {
+        let dir = tempfile::tempdir().unwrap();
+        write_runtime(dir.path());
+        chmod(&dir.path().join(CORE_REL), 0o644);
+        chmod(&dir.path().join(WEBUI_REL), 0o644);
+        let data_home = tempfile::tempdir().unwrap();
+
+        let first = prepare_runtime(dir.path(), data_home.path()).unwrap();
+        // Tamper both the cached binary AND the cached manifest so self-verification passes.
+        fs::write(&first.core, b"evil-binary").unwrap();
+        chmod(&first.core, 0o755);
+        let forged = RuntimeManifest {
+            schema: MANIFEST_SCHEMA,
+            version: "0.1.0".into(),
+            files: vec![
+                RuntimeFile {
+                    path: CORE_REL.into(),
+                    sha256: sha256_file(&first.core).unwrap(),
+                },
+                RuntimeFile {
+                    path: WEBUI_REL.into(),
+                    sha256: sha256_file(&first.webui).unwrap(),
+                },
+            ],
+        };
+        fs::write(
+            first.root.join(MANIFEST_FILE),
+            serde_json::to_vec_pretty(&forged).unwrap(),
+        )
+        .unwrap();
+
+        let refreshed = prepare_runtime(dir.path(), data_home.path()).unwrap();
+        assert_eq!(fs::read(&refreshed.core).unwrap(), b"core");
+    }
+
+    #[test]
+    fn non_binary_manifest_files_get_non_executable_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut manifest = write_runtime(dir.path());
+        let notice = dir.path().join("NOTICE.txt");
+        fs::write(&notice, b"notice").unwrap();
+        manifest.files.push(RuntimeFile {
+            path: "NOTICE.txt".into(),
+            sha256: sha256_file(&notice).unwrap(),
+        });
+        fs::write(
+            dir.path().join(MANIFEST_FILE),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        chmod(&dir.path().join(CORE_REL), 0o644);
+        chmod(&dir.path().join(WEBUI_REL), 0o644);
+        let data_home = tempfile::tempdir().unwrap();
+
+        let prepared = prepare_runtime(dir.path(), data_home.path()).unwrap();
+        assert_eq!(
+            fs::metadata(prepared.root.join("NOTICE.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
     }
 }

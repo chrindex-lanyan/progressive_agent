@@ -9,20 +9,18 @@ use serde_json::{Value, json};
 pub const DEFAULT_IDLE_TIMEOUT_SECONDS: u64 = 8 * 60 * 60;
 pub const TOKEN_ENV: &str = "PA_DEBUG_UI_TOKEN";
 
-pub fn build_ingress_json(port: u16, idle_timeout_seconds: u64) -> String {
-    serde_json::to_string(&json!({
+pub fn ingress_value(port: u16, idle_timeout_seconds: u64) -> Value {
+    json!({
         "bind": "127.0.0.1",
         "port": port,
         "token_env": TOKEN_ENV,
         "idle_timeout_seconds": idle_timeout_seconds,
         "type": "access",
-    }))
-    .expect("ingress configuration is a JSON object")
+    })
 }
 
-pub fn ingress_value(port: u16, idle_timeout_seconds: u64) -> Value {
-    serde_json::from_str(&build_ingress_json(port, idle_timeout_seconds))
-        .expect("ingress configuration is valid JSON")
+pub fn build_ingress_json(port: u16, idle_timeout_seconds: u64) -> String {
+    ingress_value(port, idle_timeout_seconds).to_string()
 }
 
 #[cfg(test)]

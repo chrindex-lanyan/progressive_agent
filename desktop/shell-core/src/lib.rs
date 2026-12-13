@@ -21,8 +21,8 @@ pub use auth::{
     login_origin, parse_health, session_cookie_from_headers,
 };
 pub use ingress::{DEFAULT_IDLE_TIMEOUT_SECONDS, build_ingress_json};
-pub use instance::{InstanceState, probe_instance_lock};
-pub use logging::DesktopLogger;
+pub use instance::{InstanceState, probe_instance_lock, stderr_indicates_instance_in_use};
+pub use logging::{DesktopLogger, file_len_or_zero, read_tail_since};
 pub use navigation::{
     NavigationDecision, download_allowed, is_app_asset_url, navigation_decision, origin_for,
 };
@@ -30,7 +30,7 @@ pub use paths::{DesktopPaths, ensure_private_dir, resolve_data_dir, resolve_data
 pub use port::reserve_loopback_port;
 pub use restart::RestartBudget;
 pub use runtime::{CORE_REL, MANIFEST_FILE, PreparedRuntime, WEBUI_REL, prepare_runtime};
-pub use supervisor::{CoreProcess, CoreSpec};
+pub use supervisor::{CoreProcess, CoreSpec, DESKTOP_CORE_ARGS};
 pub use token::{SecretToken, TOKEN_BYTES};
 
 /// Errors shared by the shell-core modules.

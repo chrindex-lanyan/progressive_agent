@@ -16,6 +16,12 @@ use crate::ingress::build_ingress_json;
 use crate::token::SecretToken;
 use crate::{Error, Result, ensure_private_dir};
 
+/// Extra CLI flags passed when launching the bundled Core binary.
+///
+/// `--no-ingress-overlay` keeps a previously saved browser-mode
+/// `ingress-settings.json` from hijacking the shell's loopback port/token.
+pub const DESKTOP_CORE_ARGS: [&str; 1] = ["--no-ingress-overlay"];
+
 pub struct CoreSpec<'a> {
     pub executable: PathBuf,
     pub args: Vec<std::ffi::OsString>,
@@ -45,6 +51,7 @@ pub struct CoreProcess {
     child: Child,
     process_group: i32,
     executable: PathBuf,
+    group_terminated: bool,
 }
 
 impl fmt::Debug for CoreProcess {
@@ -103,6 +110,7 @@ impl CoreProcess {
             child,
             process_group,
             executable: spec.executable,
+            group_terminated: false,
         })
     }
 
@@ -129,17 +137,49 @@ impl CoreProcess {
         }
     }
 
+    fn group_alive(&self) -> bool {
+        matches!(
+            kill(Pid::from_raw(-self.process_group), None),
+            Ok(()) | Err(Errno::EPERM)
+        )
+    }
+
+    fn terminate_remaining_group(&mut self, grace: Duration) -> Result<()> {
+        if self.group_terminated {
+            return Ok(());
+        }
+        if !self.group_alive() {
+            self.group_terminated = true;
+            return Ok(());
+        }
+        self.signal_group(Signal::SIGTERM)?;
+        let deadline = Instant::now() + grace;
+        while self.group_alive() {
+            if Instant::now() >= deadline {
+                self.signal_group(Signal::SIGKILL)?;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.group_terminated = true;
+        Ok(())
+    }
+
     /// Terminate Core and its entire process group, returning the final exit
     /// status. Core receives SIGTERM first and gets `grace` to finish its own
-    /// cancellation and worker reaping; survivors get SIGKILL.
+    /// cancellation and worker reaping; survivors get SIGKILL even if the
+    /// leader process already exited.
     pub fn shutdown(&mut self, grace: Duration) -> Result<ExitStatus> {
         if let Some(status) = self.try_wait()? {
+            self.terminate_remaining_group(grace)?;
             return Ok(status);
         }
         self.signal_group(Signal::SIGTERM)?;
         let deadline = Instant::now() + grace;
         loop {
             if let Some(status) = self.try_wait()? {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                self.terminate_remaining_group(remaining)?;
                 return Ok(status);
             }
             if Instant::now() >= deadline {
@@ -148,20 +188,25 @@ impl CoreProcess {
             std::thread::sleep(Duration::from_millis(20));
         }
         self.signal_group(Signal::SIGKILL)?;
-        self.child.wait().map_err(|error| {
+        let status = self.child.wait().map_err(|error| {
             Error::Process(format!(
                 "cannot reap {}: {error}",
                 self.executable.display()
             ))
-        })
+        })?;
+        self.group_terminated = true;
+        Ok(status)
     }
 }
 
 impl Drop for CoreProcess {
     fn drop(&mut self) {
-        if matches!(self.child.try_wait(), Ok(None)) {
+        if !self.group_terminated {
             let _ = self.signal_group(Signal::SIGKILL);
-            let _ = self.child.wait();
+            if matches!(self.child.try_wait(), Ok(None)) {
+                let _ = self.child.wait();
+            }
+            self.group_terminated = true;
         }
     }
 }
@@ -334,5 +379,52 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600, "{name}");
         }
+    }
+
+    #[test]
+    fn shutdown_reaps_orphans_after_leader_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("orphan.pid");
+        let token = SecretToken::from_value("g".repeat(32)).unwrap();
+        let mut spec = test_spec(&token, dir.path());
+        spec.args = vec![
+            "-c".into(),
+            "sleep 100 & echo $! > \"$1\"; exit 1".into(),
+            "sh".into(),
+            pidfile.clone().into_os_string(),
+        ];
+        let mut process = CoreProcess::spawn(spec).unwrap();
+        let mut orphan = None;
+        let mut leader_exited = false;
+        for _ in 0..100 {
+            if orphan.is_none()
+                && let Ok(text) = fs::read_to_string(&pidfile)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                orphan = Some(pid);
+            }
+            if !leader_exited && process.try_wait().unwrap().is_some() {
+                leader_exited = true;
+            }
+            if orphan.is_some() && leader_exited {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let orphan = orphan.expect("orphan pid was not written");
+        assert!(leader_exited, "leader process did not exit");
+        assert!(
+            std::path::Path::new(&format!("/proc/{orphan}")).exists(),
+            "orphan should still be alive before shutdown"
+        );
+        let status = process.shutdown(Duration::from_secs(2)).unwrap();
+        assert!(!status.success());
+        for _ in 0..100 {
+            if !std::path::Path::new(&format!("/proc/{orphan}")).exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("orphan {orphan} survived post-exit process-group shutdown");
     }
 }

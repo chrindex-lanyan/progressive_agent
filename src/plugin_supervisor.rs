@@ -17,12 +17,15 @@ use std::time::Duration;
 
 use chrono::Utc;
 use futures_util::future::join_all;
-use pa_plugin_protocol::{self as wire, RpcError};
+use pa_plugin_protocol::{
+    self as wire, MAX_FRAME_BYTES, RpcError,
+    workspace::{self as workspace_proto, HandshakeParams, HandshakeResult},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{ChildStdin, Command};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
@@ -41,6 +44,7 @@ const DEFAULT_LOG_TAIL: usize = 80;
 const BACKOFF_BASE_MS: u64 = 500;
 const BACKOFF_MAX_MS: u64 = 30_000;
 const BOOTSTRAP_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+const WORKSPACE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const KILL_REAP_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_TOOL_STDOUT_BYTES: usize = 256 * 1024;
 const MAX_TOOL_RESULT_BYTES: usize = 64 * 1024;
@@ -151,7 +155,11 @@ struct Slot {
     stop_requested: bool,
     manual_stop: bool,
     shutdown_timeout_ms: u64,
-    stdin: Option<ChildStdin>,
+    rpc_capable: bool,
+    stdin: Option<Arc<AsyncMutex<ChildStdin>>>,
+    next_rpc_id: u64,
+    pending_rpc: HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>,
+    workspace_handshake: Option<HandshakeResult>,
     cancel: CancellationToken,
     kill: CancellationToken,
     exited: CancellationToken,
@@ -177,7 +185,11 @@ impl Default for Slot {
             stop_requested: false,
             manual_stop: false,
             shutdown_timeout_ms: 3_000,
+            rpc_capable: false,
             stdin: None,
+            next_rpc_id: 1,
+            pending_rpc: HashMap::new(),
+            workspace_handshake: None,
             cancel: CancellationToken::new(),
             kill: CancellationToken::new(),
             exited,
@@ -187,6 +199,12 @@ impl Default for Slot {
 }
 
 impl Slot {
+    fn fail_all_pending(&mut self, reason: &str) {
+        for (_, tx) in self.pending_rpc.drain() {
+            let _ = tx.send(Err(RpcError::new(wire::NOT_READY, reason)));
+        }
+    }
+
     fn to_status(&self) -> ManagedStatus {
         ManagedStatus {
             runtime_state: self.state.as_str().to_string(),
@@ -200,6 +218,15 @@ impl Slot {
             applied_digest: self.applied_digest.clone(),
             applied_config_revision: self.applied_config_revision,
             ready_signaled: self.ready_signaled,
+            workspace_protocol: self
+                .workspace_handshake
+                .as_ref()
+                .map(|hs| format!("{}.{}", hs.protocol.major, hs.protocol.minor)),
+            workspace_capabilities: self
+                .workspace_handshake
+                .as_ref()
+                .map(|hs| hs.capabilities.clone())
+                .unwrap_or_default(),
         }
     }
 }
@@ -234,6 +261,220 @@ impl PluginSupervisor {
 
     pub fn enabled_adaptor_tools(&self) -> Vec<ResolvedAdaptorTool> {
         self.registry.enabled_adaptor_tools()
+    }
+
+    /// Sends one bounded JSON-RPC 2.0 request over a running RPC-capable daemon's stdio.
+    pub async fn call_daemon_rpc(
+        &self,
+        plugin_id: &str,
+        method: &str,
+        params: Value,
+        rpc_timeout: Duration,
+    ) -> Result<Value, RpcError> {
+        self.call_daemon_rpc_inner(plugin_id, None, method, params, rpc_timeout)
+            .await
+    }
+
+    async fn call_daemon_rpc_inner(
+        &self,
+        plugin_id: &str,
+        expected_gen: Option<u64>,
+        method: &str,
+        params: Value,
+        rpc_timeout: Duration,
+    ) -> Result<Value, RpcError> {
+        let (stdin, req_id, my_gen, rx) = {
+            let mut guard = self
+                .slots
+                .lock()
+                .map_err(|_| storage_error("supervisor_lock_poisoned"))?;
+            let slot = guard.get_mut(plugin_id).ok_or_else(|| {
+                RpcError::new(
+                    wire::NOT_READY,
+                    format!("plugin '{plugin_id}' is not running"),
+                )
+            })?;
+            let state_ok = if expected_gen.is_some() {
+                slot.state.is_active()
+            } else {
+                slot.state == ProcessState::Running
+            };
+            if !slot.rpc_capable || !state_ok {
+                return Err(RpcError::new(
+                    wire::NOT_READY,
+                    format!("plugin '{plugin_id}' is not ready for RPC"),
+                ));
+            }
+            if let Some(gen_id) = expected_gen
+                && slot.generation != gen_id
+            {
+                return Err(RpcError::new(
+                    wire::NOT_READY,
+                    format!("plugin '{plugin_id}' generation changed"),
+                ));
+            }
+            let stdin = slot.stdin.clone().ok_or_else(|| {
+                RpcError::new(
+                    wire::NOT_READY,
+                    format!("plugin '{plugin_id}' stdin is closed"),
+                )
+            })?;
+            let req_id = slot.next_rpc_id;
+            slot.next_rpc_id = slot.next_rpc_id.wrapping_add(1).max(1);
+            let (tx, rx) = oneshot::channel();
+            slot.pending_rpc.insert(req_id, tx);
+            (stdin, req_id, slot.generation, rx)
+        };
+
+        let frame = wire::request(req_id, method, params);
+        let mut encoded = serde_json::to_vec(&frame).map_err(|_| {
+            self.remove_pending_rpc(plugin_id, my_gen, req_id);
+            RpcError::new(-32603, "failed to serialize plugin RPC request")
+        })?;
+        encoded.push(b'\n');
+        if encoded.len() > MAX_FRAME_BYTES {
+            self.remove_pending_rpc(plugin_id, my_gen, req_id);
+            return Err(RpcError::new(
+                wire::RESPONSE_TOO_LARGE,
+                "plugin RPC request exceeds frame limit",
+            ));
+        }
+
+        let write_result = timeout(BOOTSTRAP_WRITE_TIMEOUT, async {
+            let mut writer = stdin.lock().await;
+            writer.write_all(&encoded).await?;
+            writer.flush().await
+        })
+        .await;
+        if !matches!(write_result, Ok(Ok(()))) {
+            self.remove_pending_rpc(plugin_id, my_gen, req_id);
+            return Err(RpcError::new(
+                wire::NOT_READY,
+                format!("failed to write RPC '{method}' to plugin '{plugin_id}'"),
+            ));
+        }
+
+        match timeout(rpc_timeout, rx).await {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(_)) => Err(RpcError::new(
+                wire::NOT_READY,
+                format!("plugin '{plugin_id}' disconnected during '{method}'"),
+            )),
+            Err(_) => {
+                self.remove_pending_rpc(plugin_id, my_gen, req_id);
+                Err(RpcError::new(
+                    wire::NOT_READY,
+                    format!("plugin '{plugin_id}' timed out handling '{method}'"),
+                ))
+            }
+        }
+    }
+
+    fn remove_pending_rpc(&self, plugin_id: &str, expected_gen: u64, req_id: u64) {
+        if let Ok(mut guard) = self.slots.lock()
+            && let Some(slot) = guard.get_mut(plugin_id)
+            && slot.generation == expected_gen
+        {
+            slot.pending_rpc.remove(&req_id);
+        }
+    }
+
+    /// Returns the verified handshake for an active workspace plugin serving `backend_id`.
+    pub fn workspace_backend_status(
+        &self,
+        backend_id: &str,
+    ) -> Result<(String, HandshakeResult), RpcError> {
+        let Some(plugin) = self.registry.workspace_plugin_for_backend(backend_id) else {
+            return Err(RpcError::new(
+                wire::NOT_READY,
+                format!("workspace backend plugin for '{backend_id}' is not enabled"),
+            )
+            .with_data(json!({"code": "workspace_plugin_unavailable", "backend_id": backend_id})));
+        };
+        let guard = self
+            .slots
+            .lock()
+            .map_err(|_| storage_error("supervisor_lock_poisoned"))?;
+        let Some(slot) = guard.get(&plugin.plugin_id) else {
+            return Err(RpcError::new(
+                wire::NOT_READY,
+                format!("workspace plugin '{}' is not running", plugin.plugin_id),
+            )
+            .with_data(
+                json!({"code": "workspace_plugin_not_running", "plugin_id": plugin.plugin_id}),
+            ));
+        };
+        if slot.state != ProcessState::Running {
+            let reason = slot
+                .last_error
+                .as_deref()
+                .unwrap_or_else(|| slot.state.as_str());
+            return Err(RpcError::new(
+                wire::NOT_READY,
+                format!(
+                    "workspace plugin '{}' is unavailable ({reason})",
+                    plugin.plugin_id
+                ),
+            )
+            .with_data(json!({
+                "code": "workspace_plugin_failed",
+                "plugin_id": plugin.plugin_id,
+                "runtime_state": slot.state.as_str(),
+            })));
+        }
+        let Some(hs) = slot.workspace_handshake.clone() else {
+            return Err(RpcError::new(
+                wire::NOT_READY,
+                format!(
+                    "workspace plugin '{}' has not completed handshake",
+                    plugin.plugin_id
+                ),
+            ));
+        };
+        Ok((plugin.plugin_id, hs))
+    }
+
+    /// Ensures the enabled workspace plugin for `backend_id` is running and handshaken.
+    /// Failure is isolated to the requested remote backend and never affects local workspaces.
+    pub async fn ensure_workspace_backend(
+        self: &Arc<Self>,
+        backend_id: &str,
+    ) -> Result<(String, HandshakeResult), RpcError> {
+        if let Ok(ready) = self.workspace_backend_status(backend_id) {
+            return Ok(ready);
+        }
+        let Some(plugin) = self.registry.workspace_plugin_for_backend(backend_id) else {
+            return Err(RpcError::new(
+                wire::NOT_READY,
+                format!("workspace backend plugin for '{backend_id}' is not enabled"),
+            )
+            .with_data(json!({"code": "workspace_plugin_unavailable", "backend_id": backend_id})));
+        };
+        let outcome = self.reconcile_one(&plugin.plugin_id, false, true).await;
+        if let Some(err) = outcome.error {
+            return Err(RpcError::new(
+                wire::NOT_READY,
+                format!("workspace plugin '{}' failed: {err}", plugin.plugin_id),
+            )
+            .with_data(json!({
+                "code": "workspace_plugin_failed",
+                "plugin_id": plugin.plugin_id,
+                "detail": err,
+            })));
+        }
+        self.workspace_backend_status(backend_id)
+    }
+
+    pub async fn call_workspace_rpc(
+        self: &Arc<Self>,
+        backend_id: &str,
+        method: &str,
+        params: Value,
+        rpc_timeout: Duration,
+    ) -> Result<Value, RpcError> {
+        let (plugin_id, _) = self.ensure_workspace_backend(backend_id).await?;
+        self.call_daemon_rpc(&plugin_id, method, params, rpc_timeout)
+            .await
     }
 
     /// Invokes a declared adaptor tool on an enabled `kind == "tool"` plugin using
@@ -977,6 +1218,7 @@ impl PluginSupervisor {
                 return Err(msg);
             }
 
+            let is_workspace = spec.manifest.kind == "workspace";
             let my_gen = {
                 let mut guard = self
                     .slots
@@ -984,6 +1226,7 @@ impl PluginSupervisor {
                     .map_err(|_| "supervisor_lock_poisoned".to_string())?;
                 let slot = guard.entry(id.clone()).or_default();
                 slot.cancel.cancel();
+                slot.fail_all_pending("plugin restarting");
                 slot.generation = slot.generation.saturating_add(1);
                 slot.state = ProcessState::Starting;
                 slot.pid = None;
@@ -998,19 +1241,16 @@ impl PluginSupervisor {
                 slot.stop_requested = false;
                 slot.manual_stop = false;
                 slot.shutdown_timeout_ms = spec.manifest.shutdown_timeout_ms;
+                slot.rpc_capable = is_workspace;
+                slot.stdin = None;
+                slot.workspace_handshake = None;
                 slot.cancel = CancellationToken::new();
                 slot.kill = CancellationToken::new();
                 slot.exited = CancellationToken::new();
                 slot.generation
             };
 
-            let program = if spec.manifest.command.starts_with("./")
-                || spec.manifest.command.starts_with("../")
-            {
-                spec.source_dir.join(&spec.manifest.command)
-            } else {
-                std::path::PathBuf::from(&spec.manifest.command)
-            };
+            let program = resolve_plugin_program(&spec.source_dir, &spec.manifest.command);
             let mut cmd = Command::new(program);
             cmd.args(&spec.manifest.args)
                 .current_dir(&spec.source_dir)
@@ -1094,8 +1334,8 @@ impl PluginSupervisor {
                     .map_err(|_| "supervisor_lock_poisoned".to_string())?;
                 let slot = guard.entry(id.clone()).or_default();
                 slot.pid = pid;
-                slot.stdin = stdin;
-                if spec.manifest.startup_grace_ms == 0 {
+                slot.stdin = stdin.map(|pipe| Arc::new(AsyncMutex::new(pipe)));
+                if !is_workspace && spec.manifest.startup_grace_ms == 0 {
                     slot.state = ProcessState::Running;
                     slot.restart_attempt = 0;
                 }
@@ -1106,19 +1346,20 @@ impl PluginSupervisor {
                 let sup = Arc::clone(self);
                 let pid_id = id.clone();
                 tokio::spawn(async move {
-                    sup.drain_stream(out, "stdout", &pid_id, my_gen, true).await;
+                    sup.drain_stream(out, "stdout", &pid_id, my_gen, true, is_workspace)
+                        .await;
                 });
             }
             if let Some(err_stream) = stderr {
                 let sup = Arc::clone(self);
                 let pid_id = id.clone();
                 tokio::spawn(async move {
-                    sup.drain_stream(err_stream, "stderr", &pid_id, my_gen, false)
+                    sup.drain_stream(err_stream, "stderr", &pid_id, my_gen, false, false)
                         .await;
                 });
             }
 
-            if spec.manifest.startup_grace_ms > 0 {
+            if !is_workspace && spec.manifest.startup_grace_ms > 0 {
                 let sup = Arc::clone(self);
                 let grace_id = id.clone();
                 let grace_cancel = cancel.clone();
@@ -1142,17 +1383,20 @@ impl PluginSupervisor {
 
             // Process exit watcher with monotonic generation fencing and capped backoff.
             let sup = Arc::clone(self);
+            let watcher_id = id.clone();
+            let watcher_kill = kill.clone();
+            let watcher_exited = exited.clone();
             let policy = spec.manifest.restart_policy;
             let max_attempts = spec.manifest.max_restart_attempts;
             tokio::spawn(async move {
                 let status = tokio::select! {
                     res = child.wait() => res,
-                    _ = kill.cancelled() => {
+                    _ = watcher_kill.cancelled() => {
                         let _ = child.start_kill();
                         child.wait().await
                     }
                 };
-                exited.cancel();
+                watcher_exited.cancel();
 
                 let (exit_code, exit_desc, clean_exit) = match status {
                     Ok(st) => {
@@ -1181,7 +1425,7 @@ impl PluginSupervisor {
                     let Ok(mut guard) = sup.slots.lock() else {
                         return;
                     };
-                    let Some(slot) = guard.get_mut(&id) else {
+                    let Some(slot) = guard.get_mut(&watcher_id) else {
                         return;
                     };
                     if slot.generation != my_gen {
@@ -1189,12 +1433,16 @@ impl PluginSupervisor {
                     }
                     slot.pid = None;
                     slot.stdin = None;
+                    slot.workspace_handshake = None;
+                    slot.fail_all_pending("plugin process exited");
                     slot.stopped_at = Some(now_rfc3339());
                     slot.last_exit_code = exit_code;
                     slot.cancel.cancel();
 
                     if slot.stop_requested || sup.shutting_down.load(Ordering::Acquire) {
-                        slot.state = ProcessState::Stopped;
+                        if slot.state != ProcessState::Failed {
+                            slot.state = ProcessState::Stopped;
+                        }
                         None
                     } else {
                         let wants_restart = match policy {
@@ -1231,11 +1479,68 @@ impl PluginSupervisor {
                     tokio::select! {
                         _ = backoff_cancel.cancelled() => {}
                         _ = sleep(Duration::from_millis(delay_ms)) => {
-                            sup.respawn_after_backoff(&id, my_gen, next_attempt).await;
+                            sup.respawn_after_backoff(&watcher_id, my_gen, next_attempt).await;
                         }
                     }
                 }
             });
+
+            if is_workspace {
+                let declared = spec
+                    .manifest
+                    .provides
+                    .workspace
+                    .as_ref()
+                    .ok_or_else(|| "missing provides.workspace declaration".to_string())?;
+                let handshake_result = self
+                    .perform_workspace_handshake(&id, my_gen, &declared.id)
+                    .await;
+                match handshake_result {
+                    Ok(hs) => {
+                        if let Ok(mut guard) = self.slots.lock()
+                            && let Some(slot) = guard.get_mut(&id)
+                            && slot.generation == my_gen
+                            && slot.state == ProcessState::Starting
+                        {
+                            slot.workspace_handshake = Some(hs);
+                            slot.ready_signaled = true;
+                            slot.state = ProcessState::Running;
+                            slot.restart_attempt = 0;
+                        }
+                    }
+                    Err(reason) => {
+                        let msg = format!("workspace_handshake_failed: {reason}");
+                        if let Ok(mut guard) = self.slots.lock()
+                            && let Some(slot) = guard.get_mut(&id)
+                            && slot.generation == my_gen
+                        {
+                            slot.stop_requested = true;
+                            slot.manual_stop = true;
+                            slot.cancel.cancel();
+                            slot.stdin = None;
+                            slot.workspace_handshake = None;
+                            slot.fail_all_pending(&msg);
+                            slot.state = ProcessState::Failed;
+                            slot.restart_attempt = attempt;
+                            slot.last_error = Some(msg.clone());
+                            slot.stopped_at = Some(now_rfc3339());
+                        }
+                        #[cfg(unix)]
+                        if let Some(raw_pid) = pid
+                            && let Ok(pgid) = i32::try_from(raw_pid)
+                            && pgid > 0
+                        {
+                            let _ = nix::sys::signal::killpg(
+                                nix::unistd::Pid::from_raw(pgid),
+                                nix::sys::signal::Signal::SIGKILL,
+                            );
+                        }
+                        kill.cancel();
+                        let _ = timeout(KILL_REAP_TIMEOUT, exited.cancelled()).await;
+                        return Err(msg);
+                    }
+                }
+            }
 
             Ok(())
         })
@@ -1305,6 +1610,8 @@ impl PluginSupervisor {
             slot.cancel.cancel();
             // Drop stdin first so cooperative stdio plugins exit cleanly on EOF.
             let _ = slot.stdin.take();
+            slot.workspace_handshake = None;
+            slot.fail_all_pending("plugin stopping");
             if slot.exited.is_cancelled() {
                 slot.pid = None;
                 if matches!(slot.state, ProcessState::Backoff | ProcessState::Stopping) {
@@ -1369,6 +1676,34 @@ impl PluginSupervisor {
         had_activity
     }
 
+    async fn perform_workspace_handshake(
+        &self,
+        plugin_id: &str,
+        my_gen: u64,
+        expected_backend_id: &str,
+    ) -> Result<HandshakeResult, String> {
+        let params = json!(HandshakeParams {
+            protocol: workspace_proto::protocol_version(),
+            core_version: env!("CARGO_PKG_VERSION").to_string(),
+        });
+        let raw = self
+            .call_daemon_rpc_inner(
+                plugin_id,
+                Some(my_gen),
+                workspace_proto::METHOD_HANDSHAKE,
+                params,
+                WORKSPACE_HANDSHAKE_TIMEOUT,
+            )
+            .await
+            .map_err(|err| err.message)?;
+        let handshake: HandshakeResult =
+            serde_json::from_value(raw).map_err(|_| "invalid_handshake_response".to_string())?;
+        handshake
+            .validate(expected_backend_id)
+            .map_err(str::to_string)?;
+        Ok(handshake)
+    }
+
     async fn drain_stream<R: AsyncRead + Unpin>(
         &self,
         mut stream: R,
@@ -1376,7 +1711,13 @@ impl PluginSupervisor {
         id: &str,
         my_gen: u64,
         detect_ready: bool,
+        rpc_capable: bool,
     ) {
+        let cap = if rpc_capable {
+            MAX_FRAME_BYTES
+        } else {
+            MAX_LINE_BYTES
+        };
         let mut chunk = [0u8; 4096];
         let mut pending = Vec::new();
         let mut truncated = false;
@@ -1386,12 +1727,20 @@ impl PluginSupervisor {
             }
             for &byte in &chunk[..n] {
                 if byte == b'\n' {
-                    self.record_line(id, my_gen, label, &pending, truncated, detect_ready);
+                    self.record_line(
+                        id,
+                        my_gen,
+                        label,
+                        &pending,
+                        truncated,
+                        detect_ready,
+                        rpc_capable,
+                    );
                     pending.clear();
                     truncated = false;
                 } else if byte == b'\r' {
                     continue;
-                } else if pending.len() < MAX_LINE_BYTES {
+                } else if pending.len() < cap {
                     pending.push(byte);
                 } else {
                     truncated = true;
@@ -1399,10 +1748,19 @@ impl PluginSupervisor {
             }
         }
         if !pending.is_empty() {
-            self.record_line(id, my_gen, label, &pending, truncated, detect_ready);
+            self.record_line(
+                id,
+                my_gen,
+                label,
+                &pending,
+                truncated,
+                detect_ready,
+                rpc_capable,
+            );
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_line(
         &self,
         id: &str,
@@ -1411,17 +1769,39 @@ impl PluginSupervisor {
         raw: &[u8],
         truncated: bool,
         detect_ready: bool,
+        rpc_capable: bool,
     ) {
-        let text = sanitize_line(raw);
-        let ready = detect_ready && !truncated && is_ready_signal(&text);
+        if rpc_capable
+            && !truncated
+            && let Some((req_id, reply)) = parse_rpc_response(raw)
+        {
+            if let Ok(mut guard) = self.slots.lock()
+                && let Some(slot) = guard.get_mut(id)
+                && slot.generation == my_gen
+                && let Some(tx) = slot.pending_rpc.remove(&req_id)
+            {
+                let _ = tx.send(reply);
+            }
+            return;
+        }
+        let log_slice = if raw.len() > MAX_LINE_BYTES {
+            &raw[..MAX_LINE_BYTES]
+        } else {
+            raw
+        };
+        let log_truncated = truncated || raw.len() > MAX_LINE_BYTES;
+        let text = sanitize_line(log_slice);
+        let ready = detect_ready && !log_truncated && is_ready_signal(&text);
         if let Ok(mut guard) = self.slots.lock()
             && let Some(slot) = guard.get_mut(id)
         {
-            slot.logs.push(stream, text, truncated);
+            slot.logs.push(stream, text, log_truncated);
             if ready && slot.generation == my_gen && slot.state == ProcessState::Starting {
                 slot.ready_signaled = true;
-                slot.state = ProcessState::Running;
-                slot.restart_attempt = 0;
+                if !slot.rpc_capable {
+                    slot.state = ProcessState::Running;
+                    slot.restart_attempt = 0;
+                }
             }
         }
     }
@@ -1491,6 +1871,57 @@ impl PluginSupervisor {
             .map_err(|_| storage_error("plugin_registry_task_failed"))??
             .ok_or_else(|| not_found_error(id))
     }
+}
+
+fn resolve_plugin_program(source_dir: &Path, command: &str) -> std::path::PathBuf {
+    if command.starts_with("./") || command.starts_with("../") {
+        return source_dir.join(command);
+    }
+    if !command.contains('/') && !command.contains('\\') {
+        let local_candidate = source_dir.join(command);
+        if local_candidate.is_file() {
+            return local_candidate;
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(parent) = exe.parent()
+        {
+            let sibling = parent.join(command);
+            if sibling.is_file() {
+                return sibling;
+            }
+            // Integration/unit test binaries under target/<profile>/deps or build/...
+            // sit one or more levels beneath the built workspace binary directory.
+            for ancestor in parent.ancestors().skip(1).take(4) {
+                let candidate = ancestor.join(command);
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+    }
+    std::path::PathBuf::from(command)
+}
+
+fn parse_rpc_response(raw: &[u8]) -> Option<(u64, Result<Value, RpcError>)> {
+    let text = std::str::from_utf8(raw).ok()?.trim();
+    if !text.starts_with('{') {
+        return None;
+    }
+    let val: Value = serde_json::from_str(text).ok()?;
+    let obj = val.as_object()?;
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") || obj.contains_key("method") {
+        return None;
+    }
+    let req_id = obj.get("id").and_then(Value::as_u64)?;
+    if let Some(error) = obj.get("error") {
+        let rpc_err = serde_json::from_value::<RpcError>(error.clone())
+            .unwrap_or_else(|_| RpcError::new(-32603, "malformed plugin RPC error"));
+        return Some((req_id, Err(rpc_err)));
+    }
+    if let Some(result) = obj.get("result") {
+        return Some((req_id, Ok(result.clone())));
+    }
+    None
 }
 
 fn sanitize_line(raw: &[u8]) -> String {

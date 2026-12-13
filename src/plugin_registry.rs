@@ -29,6 +29,8 @@ pub const MANIFEST_FILE: &str = "plugin.json";
 pub const REGISTRY_VERSION: u32 = 1;
 pub const CONFIG_VERSION: u32 = 1;
 pub const BUILTIN_WEBUI_ID: &str = "webui";
+pub const PRESET_SSH_ID: &str = "ssh";
+const PRESET_PLUGIN_DIRS: &[&str] = &[PRESET_SSH_ID];
 
 pub const MAX_PLUGINS: usize = 64;
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
@@ -41,9 +43,9 @@ const MAX_ARGS: usize = 128;
 const MAX_ARG_BYTES: usize = 4096;
 const MAX_ENV_ALLOWLIST: usize = 64;
 const MAX_CAPABILITIES: usize = 64;
-// Core only hosts ingress (UI/bridge), provider, or pure model tool plugins.
+// Core hosts ingress (UI/bridge), provider, pure model tool, and workspace backend plugins.
 // Document/image UI rendering is exclusively the responsibility of ingress clients (e.g. WebUI).
-const VALID_KINDS: &[&str] = &["ingress", "provider", "tool"];
+const VALID_KINDS: &[&str] = &["ingress", "provider", "tool", "workspace"];
 const VALID_PROVIDER_PROTOCOLS: &[&str] = &[
     "deep_seek",
     "open_ai",
@@ -128,6 +130,10 @@ pub struct ManagedStatus {
     pub applied_digest: Option<String>,
     pub applied_config_revision: Option<u64>,
     pub ready_signaled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_protocol: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_capabilities: Vec<String>,
 }
 
 /// Authoritative launch specification read by `PluginSupervisor`.
@@ -346,6 +352,20 @@ pub struct PluginProviderDeclaration {
     pub supports_web_search: bool,
 }
 
+fn default_workspace_protocol_version() -> u16 {
+    wire::workspace::WORKSPACE_PROTOCOL_MAJOR
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PluginWorkspaceDeclaration {
+    pub id: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default = "default_workspace_protocol_version")]
+    pub protocol_version: u16,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct PluginProvides {
     #[serde(default)]
@@ -354,9 +374,20 @@ pub struct PluginProvides {
     pub media_types: Vec<String>,
     #[serde(default)]
     pub providers: Vec<PluginProviderDeclaration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<PluginWorkspaceDeclaration>,
     /// Only `kind == "ingress"` plugins may render UI; non-UI plugins stay display-agnostic.
     #[serde(default)]
     pub display_aware: bool,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ResolvedWorkspacePlugin {
+    pub plugin_id: String,
+    pub backend_id: String,
+    pub version: String,
+    pub protocol_version: u16,
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -399,6 +430,8 @@ struct RegistryDocument {
     revision: u64,
     #[serde(default)]
     plugins: Vec<InstalledPlugin>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    seeded_presets: Vec<String>,
 }
 
 impl Default for RegistryDocument {
@@ -407,6 +440,7 @@ impl Default for RegistryDocument {
             version: REGISTRY_VERSION,
             revision: 0,
             plugins: Vec::new(),
+            seeded_presets: Vec::new(),
         }
     }
 }
@@ -656,6 +690,124 @@ impl PluginRegistry {
         out
     }
 
+    /// Best-effort first-startup registration of bundled preset plugins (e.g. `plugins/ssh`).
+    ///
+    /// Never returns a fatal startup error: a missing or broken preset yields warnings only
+    /// and must never prevent Core or local workspaces from starting. Once seeded, a preset
+    /// behaves as an ordinary plugin and is not re-added if the user disables or uninstalls it.
+    pub fn ensure_preset_plugins(&self, bundled_dir: Option<&Path>) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let Some(bundled_dir) = bundled_dir else {
+            return warnings;
+        };
+        let Ok(_dirty) = self.lock.lock() else {
+            warnings.push("preset_registry_lock_poisoned".to_string());
+            return warnings;
+        };
+        let mut doc = match self.read_registry_strict() {
+            Ok(doc) => doc,
+            Err(code) => {
+                warnings.push(format!("preset_registry_skipped:{code}"));
+                return warnings;
+            }
+        };
+        let mut changed = false;
+        for preset_dir_name in PRESET_PLUGIN_DIRS {
+            if doc.seeded_presets.iter().any(|id| id == preset_dir_name) {
+                continue;
+            }
+            if doc
+                .plugins
+                .iter()
+                .any(|record| record.manifest.id == *preset_dir_name)
+            {
+                doc.seeded_presets.push((*preset_dir_name).to_string());
+                changed = true;
+                continue;
+            }
+            let dir = bundled_dir.join(preset_dir_name);
+            if !dir.join(MANIFEST_FILE).is_file() {
+                warnings.push(format!("preset_missing:{preset_dir_name}"));
+                continue;
+            }
+            let Some(path_str) = dir.to_str() else {
+                warnings.push(format!("preset_invalid_path:{preset_dir_name}"));
+                continue;
+            };
+            let loaded = match load_manifest_from_path(path_str) {
+                Ok(loaded) => loaded,
+                Err(err) => {
+                    warnings.push(format!("preset_invalid:{preset_dir_name}:{}", err.message));
+                    continue;
+                }
+            };
+            if loaded.manifest.id != *preset_dir_name
+                || doc.plugins.len() >= MAX_PLUGINS
+                || check_workspace_backend_conflict(&doc, None, &loaded.manifest, true).is_err()
+            {
+                warnings.push(format!("preset_skipped:{preset_dir_name}"));
+                continue;
+            }
+            let now = now_rfc3339();
+            doc.plugins.push(InstalledPlugin {
+                manifest: loaded.manifest,
+                manifest_digest: loaded.digest,
+                source_path: loaded.source_dir.to_string_lossy().into_owned(),
+                enabled: true,
+                installed_at: now.clone(),
+                updated_at: now,
+                config_revision: 0,
+            });
+            doc.seeded_presets.push((*preset_dir_name).to_string());
+            changed = true;
+        }
+        if changed {
+            doc.plugins
+                .sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
+            doc.seeded_presets.sort();
+            doc.seeded_presets.dedup();
+            doc.revision = doc.revision.saturating_add(1);
+            if let Err(err) = self.write_registry(&doc) {
+                warnings.push(format!("preset_persist_failed:{}", err.message));
+            }
+        }
+        warnings
+    }
+
+    pub fn enabled_workspace_plugins(&self) -> Vec<ResolvedWorkspacePlugin> {
+        let Ok(_guard) = self.lock.lock() else {
+            return Vec::new();
+        };
+        let Ok(doc) = self.read_registry_strict() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for record in &doc.plugins {
+            if !record.enabled || record.manifest.kind != "workspace" {
+                continue;
+            }
+            if let Some(ws) = &record.manifest.provides.workspace {
+                out.push(ResolvedWorkspacePlugin {
+                    plugin_id: record.manifest.id.clone(),
+                    backend_id: ws.id.clone(),
+                    version: record.manifest.version.clone(),
+                    protocol_version: ws.protocol_version,
+                    capabilities: ws.capabilities.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    pub fn workspace_plugin_for_backend(
+        &self,
+        backend_id: &str,
+    ) -> Option<ResolvedWorkspacePlugin> {
+        self.enabled_workspace_plugins()
+            .into_iter()
+            .find(|item| item.backend_id == backend_id)
+    }
+
     pub fn capabilities_manifest(&self, snapshot: &RuntimeSnapshot) -> Result<Value, RpcError> {
         let dirty = self
             .lock
@@ -676,9 +828,11 @@ impl PluginRegistry {
                 "tools": [],
                 "media_types": [],
                 "providers": [],
+                "workspace": null,
             },
         }));
         let mut active_adaptor_tools = Vec::new();
+        let mut active_workspace_backends = Vec::new();
         for record in &doc.plugins {
             let view = installed_view_with_status(
                 record,
@@ -727,8 +881,21 @@ impl PluginRegistry {
                     "tools": tools_json,
                     "media_types": record.manifest.provides.media_types,
                     "providers": record.manifest.provides.providers,
+                    "workspace": record.manifest.provides.workspace,
                 },
             }));
+            if record.enabled
+                && record.manifest.kind == "workspace"
+                && let Some(ws) = &record.manifest.provides.workspace
+            {
+                active_workspace_backends.push(json!({
+                    "plugin_id": record.manifest.id,
+                    "backend_id": ws.id,
+                    "protocol_version": ws.protocol_version,
+                    "capabilities": ws.capabilities,
+                    "runtime_state": view["runtime_state"],
+                }));
+            }
         }
         Ok(json!({
             "version": 1,
@@ -746,6 +913,7 @@ impl PluginRegistry {
             },
             "plugins": plugins,
             "active_adaptor_tools": active_adaptor_tools,
+            "active_workspace_backends": active_workspace_backends,
         }))
     }
 
@@ -896,6 +1064,7 @@ impl PluginRegistry {
             )
             .with_data(json!({"code": "plugin_already_installed", "id": id})));
         }
+        check_workspace_backend_conflict(&doc, None, &loaded.manifest, enabled)?;
         let now = now_rfc3339();
         let record = InstalledPlugin {
             manifest: loaded.manifest,
@@ -969,10 +1138,10 @@ impl PluginRegistry {
             .map_err(|_| storage_error("registry_lock_poisoned"))?;
         let mut doc = self.read_registry_rpc()?;
         check_revision(doc.revision, expected_revision, "plugin_revision_mismatch")?;
-        let record = doc
+        let index = doc
             .plugins
-            .iter_mut()
-            .find(|item| item.manifest.id == id)
+            .iter()
+            .position(|item| item.manifest.id == id)
             .ok_or_else(|| {
                 if id == BUILTIN_WEBUI_ID {
                     protected_error(id)
@@ -980,6 +1149,10 @@ impl PluginRegistry {
                     not_found_error(id)
                 }
             })?;
+        if enabled {
+            check_workspace_backend_conflict(&doc, Some(id), &doc.plugins[index].manifest, true)?;
+        }
+        let record = &mut doc.plugins[index];
         let changed = record.enabled != enabled;
         if changed {
             record.enabled = enabled;
@@ -1042,6 +1215,12 @@ impl PluginRegistry {
                 "actual": loaded.manifest.id,
             })));
         }
+        check_workspace_backend_conflict(
+            &doc,
+            Some(id),
+            &loaded.manifest,
+            doc.plugins[index].enabled,
+        )?;
         let source_str = loaded.source_dir.to_string_lossy().into_owned();
         let existing_cfg = self.read_config_rpc(id)?;
         let config_warnings = check_existing_config_compatibility(
@@ -1421,6 +1600,15 @@ fn installed_view_with_status(
     });
     if let Some(obj) = view.as_object_mut() {
         obj.insert("provides".into(), json!(record.manifest.provides));
+        if let Some(proto) = managed.and_then(|s| s.workspace_protocol.as_deref()) {
+            obj.insert("workspace_protocol".into(), json!(proto));
+        }
+        if let Some(caps) = managed.filter(|s| !s.workspace_capabilities.is_empty()) {
+            obj.insert(
+                "workspace_capabilities".into(),
+                json!(caps.workspace_capabilities),
+            );
+        }
     }
     view
 }
@@ -1541,7 +1729,14 @@ fn validate_and_normalize_manifest(
         return Err(invalid(
             "kind",
             "invalid_plugin_kind",
-            "plugin kind must be one of ingress, provider, tool (UI preview belongs in ingress/WebUI)",
+            "plugin kind must be one of ingress, provider, tool, workspace (UI preview belongs in ingress/WebUI)",
+        ));
+    }
+    if manifest.kind == "workspace" && manifest.lifecycle != PluginLifecycle::Daemon {
+        return Err(invalid(
+            "lifecycle",
+            "invalid_manifest_field",
+            "workspace plugins must use daemon lifecycle",
         ));
     }
     if let Some(title) = manifest.title.as_mut() {
@@ -1834,6 +2029,110 @@ fn validate_provides(kind: &str, provides: &mut PluginProvides) -> Result<(), Rp
                 ));
             }
         }
+    }
+    if kind == "workspace" {
+        if !provides.tools.is_empty() {
+            return Err(invalid(
+                "provides.tools",
+                "invalid_manifest_field",
+                "workspace plugins must not declare model tools; use a separate tool plugin",
+            ));
+        }
+        let Some(ws) = provides.workspace.as_mut() else {
+            return Err(invalid(
+                "provides.workspace",
+                "invalid_manifest_field",
+                "workspace plugins must declare provides.workspace",
+            ));
+        };
+        ws.id = ws.id.trim().to_string();
+        validate_plugin_id(&ws.id)?;
+        if ws.id == "local" {
+            return Err(invalid(
+                "provides.workspace.id",
+                "invalid_manifest_field",
+                "workspace backend id 'local' is reserved for Core",
+            ));
+        }
+        if ws.protocol_version != wire::workspace::WORKSPACE_PROTOCOL_MAJOR {
+            return Err(invalid(
+                "provides.workspace.protocol_version",
+                "unsupported_workspace_protocol",
+                format!(
+                    "unsupported workspace protocol version {}; expected {}",
+                    ws.protocol_version,
+                    wire::workspace::WORKSPACE_PROTOCOL_MAJOR
+                ),
+            ));
+        }
+        if ws.capabilities.is_empty() {
+            return Err(invalid(
+                "provides.workspace.capabilities",
+                "invalid_manifest_field",
+                "provides.workspace.capabilities must declare at least one capability",
+            ));
+        }
+        let mut seen_caps = BTreeSet::new();
+        let mut clean_caps = Vec::with_capacity(ws.capabilities.len());
+        for cap in &ws.capabilities {
+            let trimmed = cap.trim();
+            if !wire::workspace::is_valid_capability(trimmed) {
+                return Err(invalid(
+                    "provides.workspace.capabilities",
+                    "invalid_manifest_field",
+                    format!("unsupported workspace capability '{trimmed}'"),
+                ));
+            }
+            if seen_caps.insert(trimmed.to_string()) {
+                clean_caps.push(trimmed.to_string());
+            }
+        }
+        ws.capabilities = clean_caps;
+    } else if provides.workspace.is_some() {
+        return Err(invalid(
+            "provides.workspace",
+            "invalid_manifest_field",
+            "only workspace plugins may declare provides.workspace",
+        ));
+    }
+    Ok(())
+}
+
+fn check_workspace_backend_conflict(
+    doc: &RegistryDocument,
+    exclude_id: Option<&str>,
+    manifest: &PluginManifest,
+    will_be_enabled: bool,
+) -> Result<(), RpcError> {
+    if !will_be_enabled || manifest.kind != "workspace" {
+        return Ok(());
+    }
+    let Some(ws) = &manifest.provides.workspace else {
+        return Ok(());
+    };
+    if let Some(other) = doc.plugins.iter().find(|item| {
+        item.enabled
+            && Some(item.manifest.id.as_str()) != exclude_id
+            && item.manifest.kind == "workspace"
+            && item
+                .manifest
+                .provides
+                .workspace
+                .as_ref()
+                .is_some_and(|declared| declared.id == ws.id)
+    }) {
+        return Err(RpcError::new(
+            wire::CONFLICT,
+            format!(
+                "workspace backend '{}' is already provided by enabled plugin '{}'",
+                ws.id, other.manifest.id
+            ),
+        )
+        .with_data(json!({
+            "code": "workspace_backend_already_enabled",
+            "backend_id": ws.id,
+            "plugin_id": other.manifest.id,
+        })));
     }
     Ok(())
 }

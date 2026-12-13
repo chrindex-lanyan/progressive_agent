@@ -16,8 +16,11 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use pa_plugin_protocol::workspace::HandshakeResult;
+
 use crate::{
     images::ImageSource,
+    plugin_supervisor::PluginSupervisor,
     tools::{ToolError, ToolHost, ToolSettings},
     wire::RpcError,
 };
@@ -235,6 +238,17 @@ impl WorkspaceCapabilities {
             shell: false,
         }
     }
+
+    pub fn from_handshake(handshake: &HandshakeResult) -> Self {
+        Self {
+            fs: handshake.has_capability("fs"),
+            search: handshake.has_capability("search"),
+            exec: handshake.has_capability("exec"),
+            job: handshake.has_capability("job"),
+            sandbox: handshake.has_capability("sandbox"),
+            shell: handshake.has_capability("shell"),
+        }
+    }
 }
 
 /// Operator-side workspace file operations exposed over Core RPC.
@@ -379,10 +393,104 @@ impl WorkspaceBackend for LocalBackend {
     }
 }
 
+/// Remote workspace backend routed to an enabled `kind = "workspace"` plugin.
+///
+/// Phase 2 wires plugin discovery, handshake verification, capability projection,
+/// and failure isolation; concrete remote file/command RPC operations arrive in
+/// Phases 4 and 5, so mutation/read calls fail closed here.
+pub struct PluginWorkspaceBackend {
+    location: WorkspaceLocation,
+    plugin_id: String,
+    handshake: HandshakeResult,
+    supervisor: Arc<PluginSupervisor>,
+}
+
+impl PluginWorkspaceBackend {
+    pub fn new(
+        location: WorkspaceLocation,
+        plugin_id: String,
+        handshake: HandshakeResult,
+        supervisor: Arc<PluginSupervisor>,
+    ) -> Self {
+        Self {
+            location,
+            plugin_id,
+            handshake,
+            supervisor,
+        }
+    }
+
+    pub fn plugin_id(&self) -> &str {
+        &self.plugin_id
+    }
+
+    pub fn handshake(&self) -> &HandshakeResult {
+        &self.handshake
+    }
+
+    pub fn supervisor(&self) -> &Arc<PluginSupervisor> {
+        &self.supervisor
+    }
+}
+
+impl WorkspaceBackend for PluginWorkspaceBackend {
+    fn location(&self) -> &WorkspaceLocation {
+        &self.location
+    }
+
+    fn capabilities(&self) -> WorkspaceCapabilities {
+        WorkspaceCapabilities::from_handshake(&self.handshake)
+    }
+
+    fn context_info(&self) -> Value {
+        serde_json::json!({
+            "workspace_root": self.location.display_path(),
+            "display": self.location.display_path(),
+            "location": self.location.wire_location(),
+            "backend": self.handshake.backend_id,
+            "plugin_id": self.plugin_id,
+            "plugin_version": self.handshake.plugin_version,
+            "protocol": format!("{}.{}", self.handshake.protocol.major, self.handshake.protocol.minor),
+            "supported": false,
+            "capabilities": self.handshake.capabilities,
+        })
+    }
+
+    fn definitions(&self) -> Vec<Value> {
+        Vec::new()
+    }
+
+    fn executor_info(&self) -> Vec<Value> {
+        Vec::new()
+    }
+
+    fn read_image_source(&self, _source: &ImageSource) -> Result<Vec<u8>, ToolError> {
+        Err(ToolError::new("remote_workspace_not_ready", false))
+    }
+
+    fn workspace_file_op(
+        &self,
+        _op: WorkspaceFileOp,
+        _writable: bool,
+        _params: Value,
+    ) -> Result<Value, RpcError> {
+        Err(RpcError::new(
+            crate::wire::NOT_READY,
+            "remote workspace file operations are not yet enabled",
+        ))
+    }
+}
+
 #[derive(Debug)]
 pub enum BackendResolveError {
     InvalidLocation(WorkspaceLocationError),
-    UnsupportedBackend { backend: &'static str },
+    UnsupportedBackend {
+        backend: &'static str,
+    },
+    PluginUnavailable {
+        backend: &'static str,
+        detail: String,
+    },
     LocalInit(ToolError),
 }
 
@@ -391,6 +499,7 @@ impl BackendResolveError {
         match self {
             Self::InvalidLocation(err) => err.code(),
             Self::UnsupportedBackend { .. } => "unsupported_workspace_backend",
+            Self::PluginUnavailable { .. } => "workspace_plugin_unavailable",
             Self::LocalInit(err) => err.code,
         }
     }
@@ -402,6 +511,12 @@ impl fmt::Display for BackendResolveError {
             Self::InvalidLocation(err) => write!(f, "invalid workspace location: {err}"),
             Self::UnsupportedBackend { backend } => {
                 write!(f, "workspace backend '{backend}' is not supported")
+            }
+            Self::PluginUnavailable { backend, detail } => {
+                write!(
+                    f,
+                    "workspace plugin for '{backend}' is unavailable: {detail}"
+                )
             }
             Self::LocalInit(err) => write!(f, "local workspace initialization failed: {err}"),
         }
@@ -449,6 +564,36 @@ impl BackendResolver {
             WorkspaceLocation::Ssh { .. } => Err(BackendResolveError::UnsupportedBackend {
                 backend: location.backend_kind(),
             }),
+        }
+    }
+
+    /// Resolves `location` using `LocalBackend` for local workspaces (never touching
+    /// `PluginSupervisor`) and an active handshaken `kind = "workspace"` plugin for
+    /// remote locations.
+    pub async fn resolve_with_plugins(
+        location: &WorkspaceLocation,
+        settings: ToolSettings,
+        supervisor: &Arc<PluginSupervisor>,
+    ) -> Result<Arc<dyn WorkspaceBackend>, BackendResolveError> {
+        location.validate()?;
+        match location {
+            WorkspaceLocation::Local { root } => Ok(Arc::new(LocalBackend::open(root, settings)?)),
+            WorkspaceLocation::Ssh { .. } => {
+                let backend = location.backend_kind();
+                let (plugin_id, handshake) = supervisor
+                    .ensure_workspace_backend(backend)
+                    .await
+                    .map_err(|err| BackendResolveError::PluginUnavailable {
+                        backend,
+                        detail: err.message,
+                    })?;
+                Ok(Arc::new(PluginWorkspaceBackend::new(
+                    location.clone(),
+                    plugin_id,
+                    handshake,
+                    Arc::clone(supervisor),
+                )))
+            }
         }
     }
 }

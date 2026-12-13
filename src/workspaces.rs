@@ -1472,9 +1472,17 @@ pub async fn run(
         settings,
         core,
         config,
-        plugin_supervisor: crate::plugin_supervisor::PluginSupervisor::new(Arc::new(
-            crate::plugin_registry::PluginRegistry::new(host_settings_dir.clone()),
-        )),
+        plugin_supervisor: {
+            let plugin_registry = Arc::new(crate::plugin_registry::PluginRegistry::new(
+                host_settings_dir.clone(),
+            ));
+            for warning in plugin_registry.ensure_preset_plugins(
+                crate::plugin_registry::default_bundled_plugins_dir().as_deref(),
+            ) {
+                log::warn!("preset plugin bootstrap warning: {warning}");
+            }
+            crate::plugin_supervisor::PluginSupervisor::new(plugin_registry)
+        },
         host_settings_dir,
         provider,
         harness,

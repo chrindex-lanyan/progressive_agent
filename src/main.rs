@@ -440,6 +440,11 @@ async fn run(arguments: Arguments) -> Result<()> {
         let plugin_registry = std::sync::Arc::new(
             progressive_agent::plugin_registry::PluginRegistry::new(config.data_dir.clone()),
         );
+        for warning in plugin_registry.ensure_preset_plugins(
+            progressive_agent::plugin_registry::default_bundled_plugins_dir().as_deref(),
+        ) {
+            log::warn!("preset plugin bootstrap warning: {warning}");
+        }
         let plugin_supervisor =
             progressive_agent::plugin_supervisor::PluginSupervisor::new(plugin_registry);
         plugin_supervisor.spawn_autostart();

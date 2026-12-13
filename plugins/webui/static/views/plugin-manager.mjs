@@ -17,7 +17,7 @@ const ERROR_MESSAGES = Object.freeze({
   manifest_oversized: 'plugin.json 超出 256 KiB 限制。',
   invalid_manifest_json: 'plugin.json 解析失败，请检查 JSON 语法与必填字段。',
   invalid_plugin_id: '插件 ID 格式无效（仅允许小写字母、数字及 . _ -）。',
-  invalid_plugin_kind: '插件类型无效（仅支持 ingress / provider / tool；预览界面由 WebUI 负责）。',
+  invalid_plugin_kind: '插件类型无效（仅支持 ingress / provider / tool / workspace；预览界面由 WebUI 负责）。',
   display_in_non_ui_plugin: '非接入类插件不允许声明预览/显示能力（display_aware）。',
   invalid_config_schema: '插件 config_schema 定义无效。',
   unknown_config_property: '包含未在 Schema 中声明的配置项。',
@@ -43,6 +43,7 @@ const KIND_LABELS = Object.freeze({
   ingress: '接入',
   provider: '模型',
   tool: '工具',
+  workspace: '工作区',
   preview: '预览（已弃用）',
 });
 

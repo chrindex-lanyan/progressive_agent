@@ -1,26 +1,32 @@
 //! Tauri shell for the Progressive Agent desktop client.
 //!
-//! Phase 1 scope: runtime staging, Core process supervision, one-time token,
-//! automatic login and the main WebView. The UI remains the existing WebUI;
-//! the shell exposes no Tauri IPC to the page.
+//! Supervises the bundled Core and WebUI ingress on an ephemeral loopback port
+//! with a one-time token, single-instance activation, tray lifecycle, bounded
+//! crash restarts, download save dialogs and copyable error UX. The UI remains
+//! the existing WebUI; the shell exposes no Tauri IPC to the page.
 
-use std::ffi::OsStr;
-use std::io::{Read, Seek, SeekFrom};
+mod dialog;
+
+use std::ffi::OsString;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use progressive_agent_desktop_core as shell;
 use reqwest::blocking::Client;
 use shell::{
-    CoreProcess, CoreSpec, DEFAULT_IDLE_TIMEOUT_SECONDS, DesktopLogger, DesktopPaths,
-    InstanceState, LoginStatus, PreparedRuntime, RestartBudget, SecretToken, SessionCookie,
-    classify_login_status, login_body, login_origin, origin_for, parse_health, probe_instance_lock,
-    reserve_loopback_port, session_cookie_from_headers,
+    CoreProcess, CoreSpec, DEFAULT_IDLE_TIMEOUT_SECONDS, DESKTOP_CORE_ARGS, DesktopLogger,
+    DesktopPaths, InstanceState, LoginStatus, OpenTargetKind, PreparedRuntime, RestartBudget,
+    SecretToken, SessionCookie, build_fallback_login_script, classify_login_status,
+    file_len_or_zero, format_open_failure, login_body, login_origin, open_with_xdg_open,
+    origin_for, parse_health, probe_instance_lock, read_tail_since, reserve_loopback_port,
+    sanitize_window_title, session_cookie_from_headers, stderr_indicates_instance_in_use,
+    suggested_download_filename,
 };
 use tauri::webview::cookie::{Cookie, SameSite};
+use tauri::webview::{DownloadEvent, NewWindowResponse, PageLoadEvent};
 use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
 use url::Url;
 
@@ -29,12 +35,19 @@ const STARTUP_ATTEMPTS: usize = 3;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 const STARTUP_RETRY_GRACE: Duration = Duration::from_secs(5);
 const CRASH_ATTEMPTS: usize = 3;
+const STDERR_SCAN_LIMIT: u64 = 64 * 1024;
 
 #[derive(Default)]
 struct ShellState {
     origin: Mutex<Option<String>>,
+    data_dir: Mutex<Option<PathBuf>>,
     process: Mutex<Option<CoreProcess>>,
     logger: Mutex<Option<Arc<DesktopLogger>>>,
+    pending_startup_error: Mutex<Option<String>>,
+    fallback_login: Mutex<Option<(String, SecretToken)>>,
+    splash_ready: AtomicBool,
+    webui_loaded: AtomicBool,
+    confirming_close: AtomicBool,
     shutting_down: AtomicBool,
 }
 
@@ -53,10 +66,91 @@ impl ShellState {
         }
     }
 
+    fn set_data_dir(&self, data_dir: PathBuf) {
+        if let Ok(mut slot) = self.data_dir.lock() {
+            *slot = Some(data_dir);
+        }
+    }
+
+    fn data_dir(&self) -> Option<PathBuf> {
+        self.data_dir
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .or_else(|| {
+                DesktopPaths::from_process_environment()
+                    .ok()
+                    .map(|paths| paths.data_dir)
+            })
+    }
+
     fn set_origin(&self, origin: String) {
         if let Ok(mut slot) = self.origin.lock() {
             *slot = Some(origin);
         }
+    }
+
+    fn origin(&self) -> Option<String> {
+        self.origin.lock().ok().and_then(|slot| slot.clone())
+    }
+
+    fn set_pending_startup_error(&self, message: String) {
+        if let Ok(mut slot) = self.pending_startup_error.lock() {
+            *slot = Some(message);
+        }
+    }
+
+    fn take_pending_startup_error(&self) -> Option<String> {
+        self.pending_startup_error
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+    }
+
+    fn set_fallback_login(&self, origin: String, token: SecretToken) {
+        if let Ok(mut slot) = self.fallback_login.lock() {
+            *slot = Some((origin, token));
+        }
+    }
+
+    fn clear_fallback_login(&self) {
+        if let Ok(mut slot) = self.fallback_login.lock() {
+            *slot = None;
+        }
+    }
+
+    fn take_fallback_login(&self) -> Option<(String, SecretToken)> {
+        self.fallback_login
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+    }
+
+    fn mark_splash_ready(&self) {
+        self.splash_ready.store(true, Ordering::SeqCst);
+    }
+
+    fn splash_ready(&self) -> bool {
+        self.splash_ready.load(Ordering::SeqCst)
+    }
+
+    fn mark_webui_loaded(&self) {
+        self.webui_loaded.store(true, Ordering::SeqCst);
+        let _ = self.take_pending_startup_error();
+    }
+
+    fn webui_loaded(&self) -> bool {
+        self.webui_loaded.load(Ordering::SeqCst)
+    }
+
+    fn try_begin_close_confirm(&self) -> bool {
+        self.confirming_close
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    fn finish_close_confirm(&self) {
+        self.confirming_close.store(false, Ordering::SeqCst);
     }
 
     fn set_process(&self, process: CoreProcess) {
@@ -98,6 +192,7 @@ impl ShellState {
         if self.shutting_down.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.clear_fallback_login();
         self.log("info", "desktop shell exiting; stopping Core");
         if let Some(mut process) = self.take_process() {
             let _ = process.shutdown(SHUTDOWN_GRACE);
@@ -108,6 +203,7 @@ impl ShellState {
 pub fn run() {
     let state = Arc::new(ShellState::default());
     let setup_state = state.clone();
+    let close_state = state.clone();
     let tray_available = Arc::new(AtomicBool::new(false));
     let close_tray_available = tray_available.clone();
     let app = tauri::Builder::default()
@@ -118,41 +214,187 @@ pub fn run() {
         }))
         .manage(state.clone())
         .on_window_event(move |window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event
-                && close_tray_available.load(Ordering::SeqCst)
-            {
+            let tauri::WindowEvent::CloseRequested { api, .. } = event else {
+                return;
+            };
+            if close_state.shutting_down() {
+                return;
+            }
+            if close_tray_available.load(Ordering::SeqCst) {
                 // With a visible tray the window can be hidden safely; the tray
                 // menu is the only path that stops Core.
                 api.prevent_close();
                 let _ = window.hide();
+                return;
             }
+            // Without a tray, closing stops Core and any active run; ask first.
+            api.prevent_close();
+            if !close_state.try_begin_close_confirm() {
+                return;
+            }
+            let app_handle = window.app_handle().clone();
+            let confirm_state = close_state.clone();
+            let _ = window.app_handle().run_on_main_thread(move || {
+                let main_window = app_handle.get_webview_window("main");
+                let confirmed = dialog::confirm_quit_without_tray(main_window.as_ref());
+                confirm_state.finish_close_confirm();
+                if confirmed {
+                    confirm_state.shutdown();
+                    app_handle.exit(0);
+                }
+            });
         })
         .setup(move |app| {
-            let navigation_state = setup_state.clone();
+            let nav_state = setup_state.clone();
+            let nav_handle = app.handle().clone();
+            let new_win_state = setup_state.clone();
+            let new_win_handle = app.handle().clone();
+            let dl_state = setup_state.clone();
+            let dl_handle = app.handle().clone();
+            let load_state = setup_state.clone();
+
             let _window =
                 WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-                    .title("Progressive Agent")
+                    .title(shell::DEFAULT_WINDOW_TITLE)
                     .inner_size(1280.0, 820.0)
                     .min_inner_size(1024.0, 700.0)
                     .visible(true)
+                    // Let HTML5 drag-and-drop reach the WebUI directly instead of
+                    // intercepting it in Tauri's native drag-drop handler.
+                    .disable_drag_drop_handler()
+                    // Allow WebUI's copy buttons to write to the system clipboard.
+                    .enable_clipboard_access()
+                    .on_document_title_changed(|window, title| {
+                        let _ = window.set_title(&sanitize_window_title(&title));
+                    })
+                    .on_page_load(move |window, payload| {
+                        if payload.event() != PageLoadEvent::Finished {
+                            return;
+                        }
+                        let url = payload.url();
+                        if shell::is_app_asset_url(url) {
+                            load_state.mark_splash_ready();
+                            if let Some(message) = load_state.take_pending_startup_error() {
+                                let _ = eval_splash_error(&window, &message);
+                            }
+                            return;
+                        }
+                        if let Some(origin) = load_state.origin()
+                            && Url::parse(&origin)
+                                .is_ok_and(|expected| expected.origin() == url.origin())
+                        {
+                            load_state.mark_webui_loaded();
+                            if let Some((expected_origin, token)) = load_state.take_fallback_login()
+                                && Url::parse(&expected_origin)
+                                    .is_ok_and(|expected| expected.origin() == url.origin())
+                            {
+                                match build_fallback_login_script(&expected_origin, token.expose())
+                                {
+                                    Ok(script) => {
+                                        if let Err(error) = window.eval(&script) {
+                                            load_state.log(
+                                                "error",
+                                                &format!("fallback login eval failed: {error}"),
+                                            );
+                                        }
+                                    }
+                                    Err(error) => {
+                                        load_state.log(
+                                            "error",
+                                            &format!("cannot build fallback login script: {error}"),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    })
                     .on_navigation(move |url| {
-                        let origin = navigation_state
-                            .origin
-                            .lock()
-                            .ok()
-                            .and_then(|origin| origin.clone());
+                        let origin = nav_state.origin();
                         match shell::navigation_decision(url, origin.as_deref()) {
                             shell::NavigationDecision::Allow => true,
                             shell::NavigationDecision::OpenExternal => {
-                                open_external(url.as_str());
+                                open_external(&nav_handle, &nav_state, url.as_str());
                                 false
                             }
                             shell::NavigationDecision::Deny => false,
                         }
                     })
+                    .on_new_window(move |url, _features| {
+                        let origin = new_win_state.origin();
+                        match shell::navigation_decision(&url, origin.as_deref()) {
+                            shell::NavigationDecision::Allow => {
+                                let handle = new_win_handle.clone();
+                                let _ = new_win_handle.run_on_main_thread(move || {
+                                    if let Some(window) = handle.get_webview_window("main") {
+                                        let _ = window.navigate(url);
+                                    }
+                                });
+                            }
+                            shell::NavigationDecision::OpenExternal => {
+                                open_external(&new_win_handle, &new_win_state, url.as_str());
+                            }
+                            shell::NavigationDecision::Deny => {
+                                new_win_state.log(
+                                    "warn",
+                                    &format!("denied new window for scheme {}", url.scheme()),
+                                );
+                            }
+                        }
+                        NewWindowResponse::Deny
+                    })
+                    .on_download(move |_webview, event| match event {
+                        DownloadEvent::Requested { url, destination } => {
+                            let Some(origin) = dl_state.origin() else {
+                                return false;
+                            };
+                            if !shell::download_allowed(&url, &origin) {
+                                dl_state.log(
+                                    "warn",
+                                    &format!("blocked download from disallowed origin {}", url),
+                                );
+                                return false;
+                            }
+                            let suggested = suggested_download_filename(&url, destination);
+                            let default_dir = default_download_dir();
+                            let main_window = dl_handle.get_webview_window("main");
+                            let Some(chosen) = dialog::choose_save_path(
+                                main_window.as_ref(),
+                                &suggested,
+                                default_dir.as_deref(),
+                            )
+                            .filter(|path| path.is_absolute()) else {
+                                return false;
+                            };
+                            *destination = chosen;
+                            true
+                        }
+                        DownloadEvent::Finished { url, path, success } => {
+                            if !success {
+                                let target = path
+                                    .as_ref()
+                                    .map(|path| path.display().to_string())
+                                    .unwrap_or_else(|| url.to_string());
+                                let message = format!("文件下载未完成：{target}");
+                                dl_state.log("error", &message);
+                                let handle = dl_handle.clone();
+                                let _ = dl_handle.run_on_main_thread(move || {
+                                    let main_window = handle.get_webview_window("main");
+                                    dialog::show_error(
+                                        main_window.as_ref(),
+                                        "下载失败",
+                                        &message,
+                                        Some("复制路径"),
+                                        Some(&target),
+                                    );
+                                });
+                            }
+                            true
+                        }
+                        _ => true,
+                    })
                     .build()?;
             let setup_tray_state = tray_available.clone();
-            if let Err(error) = setup_tray(app, &setup_tray_state) {
+            if let Err(error) = setup_tray(app, &setup_tray_state, &setup_state) {
                 eprintln!("desktop: cannot create tray icon: {error}");
             }
             let handle = app.handle().clone();
@@ -181,9 +423,13 @@ pub fn run() {
     });
 }
 
-fn setup_tray(app: &tauri::App, available: &AtomicBool) -> tauri::Result<()> {
+fn setup_tray(
+    app: &tauri::App,
+    available: &AtomicBool,
+    state: &Arc<ShellState>,
+) -> tauri::Result<()> {
     use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-    use tauri::tray::TrayIconBuilder;
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
     let show = MenuItem::with_id(app, "tray-show", "显示主窗口", true, None::<&str>)?;
     let logs = MenuItem::with_id(app, "tray-logs", "打开日志目录", true, None::<&str>)?;
@@ -205,25 +451,42 @@ fn setup_tray(app: &tauri::App, available: &AtomicBool) -> tauri::Result<()> {
             &quit,
         ],
     )?;
-    let data_dir = DesktopPaths::from_process_environment()
-        .ok()
-        .map(|paths| paths.data_dir);
+    let menu_state = state.clone();
     TrayIconBuilder::with_id("main")
         .icon(tauri::image::Image::from_bytes(include_bytes!(
             "../icons/32x32.png"
         ))?)
-        .tooltip("Progressive Agent")
+        .tooltip(shell::DEFAULT_WINDOW_TITLE)
         .menu(&menu)
         .show_menu_on_left_click(false)
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        })
         .on_menu_event(move |app, event| {
             if event.id() == "tray-show" {
                 show_main_window(app);
             } else if event.id() == "tray-logs" {
-                if let Some(path) = data_dir.as_deref() {
-                    let core_logs = path.join("logs");
-                    open_path(if core_logs.is_dir() { &core_logs } else { path });
+                if let Some(path) = menu_state.data_dir() {
+                    open_path(app, &menu_state, &path);
+                } else {
+                    show_native_error(
+                        app,
+                        &menu_state,
+                        "无法打开日志目录",
+                        "无法解析 Core 数据目录，请检查 PA_DATA_DIR 或 HOME 环境变量。",
+                        None,
+                        None,
+                    );
                 }
             } else if event.id() == "tray-quit" {
+                menu_state.shutdown();
                 app.exit(0);
             }
         })
@@ -234,8 +497,23 @@ fn setup_tray(app: &tauri::App, available: &AtomicBool) -> tauri::Result<()> {
 
 fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
+    }
+}
+
+fn default_download_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())?;
+    let downloads = home.join("Downloads");
+    if downloads.is_dir() {
+        Some(downloads)
+    } else if home.is_dir() {
+        Some(home)
+    } else {
+        None
     }
 }
 
@@ -247,6 +525,7 @@ fn start_backend(handle: AppHandle, state: Arc<ShellState>) {
             return;
         }
     };
+    state.set_data_dir(paths.data_dir.clone());
     if let Err(error) = paths.ensure() {
         show_error(&handle, &state, &format!("无法创建 Core 数据目录：{error}"));
         return;
@@ -356,7 +635,9 @@ fn start_backend(handle: AppHandle, state: Arc<ShellState>) {
                 }
                 Err(StartupError::Fatal(message)) => {
                     state.log("error", &message);
-                    show_error(&handle, &state, &message);
+                    if !state.shutting_down() {
+                        show_error(&handle, &state, &message);
+                    }
                     stop_process(&state);
                     return;
                 }
@@ -464,9 +745,11 @@ fn start_once(
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .unwrap_or_else(|| paths.data_dir.clone());
+    let stderr_log = paths.data_dir.join("core.stderr.log");
+    let stderr_offset = file_len_or_zero(&stderr_log);
     let spec = CoreSpec {
         executable: runtime.core.clone(),
-        args: Vec::new(),
+        args: DESKTOP_CORE_ARGS.iter().map(OsString::from).collect(),
         data_dir: paths.data_dir.clone(),
         current_dir,
         port,
@@ -492,11 +775,8 @@ fn start_once(
             return Err(StartupError::Fatal("desktop is shutting down".into()));
         }
         Err(ReadyError::Exited(status, detail)) => {
-            let instance = stderr_tail_mentions(
-                &paths.data_dir,
-                "storage is already locked by another instance",
-            );
-            if instance {
+            let tail = read_tail_since(&stderr_log, stderr_offset, STDERR_SCAN_LIMIT);
+            if stderr_indicates_instance_in_use(&tail) {
                 return Err(StartupError::Fatal(
                     "已有 Core 正在使用该数据目录。请先关闭现有实例，再启动桌面端。".into(),
                 ));
@@ -535,55 +815,66 @@ fn start_once(
     let origin = origin_for(port);
     state.set_origin(origin.clone());
     let window_handle = handle.clone();
-    let error_state = state.clone();
+    let nav_state = state.clone();
     let navigation_origin = origin.clone();
+    let (tx, rx) = mpsc::sync_channel::<std::result::Result<(), StartupError>>(1);
     if let Err(error) = handle.run_on_main_thread(move || {
-        let Some(window) = window_handle.get_webview_window("main") else {
-            show_error_via_handle(
-                &window_handle,
-                &error_state,
-                "主窗口不存在，无法完成自动登录",
-            );
-            return;
-        };
-        let cookie = Cookie::build((session.name, session.value))
-            .domain("127.0.0.1")
-            .path("/")
-            .http_only(true)
-            .same_site(SameSite::Strict)
-            .secure(false)
-            .build();
-        if let Err(error) = window.set_cookie(cookie) {
-            show_error_in_window(
-                &window,
-                &error_state,
-                &format!(
-                    "无法把登录 Cookie 写入 WebView：{error}。请重启应用；若持续失败，请提交日志。"
-                ),
-            );
-            return;
-        }
-        let url = match Url::parse(&navigation_origin) {
-            Ok(url) => url,
-            Err(error) => {
-                show_error_in_window(
-                    &window,
-                    &error_state,
-                    &format!("内部错误：无法解析 WebUI 地址：{error}"),
+        let outcome = (|| -> std::result::Result<(), StartupError> {
+            let Some(window) = window_handle.get_webview_window("main") else {
+                return Err(StartupError::Fatal(
+                    "主窗口不存在，无法完成自动登录".into(),
+                ));
+            };
+            let cookie = Cookie::build((session.name, session.value))
+                .domain("127.0.0.1")
+                .path("/")
+                .http_only(true)
+                .same_site(SameSite::Strict)
+                .secure(false)
+                .build();
+            if let Err(error) = window.set_cookie(cookie) {
+                nav_state.log(
+                    "warn",
+                    &format!(
+                        "WebView set_cookie failed ({error}); using one-shot same-origin login fallback"
+                    ),
                 );
-                return;
+                nav_state.set_fallback_login(navigation_origin.clone(), token);
+            } else {
+                nav_state.clear_fallback_login();
+                drop(token);
             }
-        };
-        if let Err(error) = window.navigate(url) {
-            show_error_in_window(&window, &error_state, &format!("无法打开 WebUI：{error}"));
-        }
+            let url = match Url::parse(&navigation_origin) {
+                Ok(url) => url,
+                Err(error) => {
+                    nav_state.clear_fallback_login();
+                    return Err(StartupError::Fatal(format!(
+                        "内部错误：无法解析 WebUI 地址：{error}"
+                    )));
+                }
+            };
+            if let Err(error) = window.navigate(url) {
+                nav_state.clear_fallback_login();
+                return Err(StartupError::Fatal(format!("无法打开 WebUI：{error}")));
+            }
+            Ok(())
+        })();
+        let _ = tx.send(outcome);
     }) {
         return Err(StartupError::Fatal(format!(
             "cannot schedule the WebView login: {error}"
         )));
     }
-    state.log("info", "session established; WebUI navigation scheduled");
-    Ok(())
+    match rx.recv() {
+        Ok(Ok(())) => {
+            state.log("info", "session established; WebUI navigation started");
+            Ok(())
+        }
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(StartupError::Fatal(
+            "主线程未能完成 WebView 登录调度".into(),
+        )),
+    }
 }
 
 enum ReadyError {
@@ -617,7 +908,9 @@ fn wait_ready(
         if Instant::now() >= deadline {
             return Err(ReadyError::Timeout);
         }
-        if let Ok(response) = client.get(&url).send() {
+        if let Ok(response) = client.get(&url).send()
+            && response.status().is_success()
+        {
             let mut body = Vec::new();
             if response.take(64 * 1024).read_to_end(&mut body).is_ok() {
                 match parse_health(&body) {
@@ -737,74 +1030,119 @@ fn sleep_unless_shutdown(state: &ShellState, duration: Duration) -> bool {
     }
 }
 
-fn stderr_tail_mentions(data_dir: &Path, needle: &str) -> bool {
-    let path = data_dir.join("core.stderr.log");
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let Ok(metadata) = file.metadata() else {
-        return false;
-    };
-    let start = metadata.len().saturating_sub(64 * 1024);
-    if file.seek(SeekFrom::Start(start)).is_err() {
-        return false;
-    }
-    let mut tail = Vec::new();
-    if file.take(64 * 1024).read_to_end(&mut tail).is_err() {
-        return false;
-    }
-    String::from_utf8_lossy(&tail).contains(needle)
+fn open_external(handle: &AppHandle, state: &Arc<ShellState>, url: &str) {
+    spawn_system_open(
+        handle.clone(),
+        state.clone(),
+        OpenTargetKind::ExternalUrl,
+        OsString::from(url),
+        url.to_owned(),
+    );
 }
 
-fn open_external(url: &str) {
-    open_with_xdg_open(OsStr::new(url));
+fn open_path(handle: &AppHandle, state: &Arc<ShellState>, path: &Path) {
+    spawn_system_open(
+        handle.clone(),
+        state.clone(),
+        OpenTargetKind::LogDirectory,
+        path.as_os_str().to_owned(),
+        path.display().to_string(),
+    );
 }
 
-fn open_path(path: &Path) {
-    open_with_xdg_open(path.as_os_str());
-}
-
-fn open_with_xdg_open(target: &OsStr) {
-    match std::process::Command::new("xdg-open")
-        .arg(target)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        Ok(mut child) => {
-            let _ = std::thread::Builder::new()
-                .name("open-external".into())
-                .spawn(move || {
-                    let _ = child.wait();
-                });
-        }
-        Err(error) => eprintln!("desktop: cannot open external link: {error}"),
-    }
+fn spawn_system_open(
+    handle: AppHandle,
+    state: Arc<ShellState>,
+    kind: OpenTargetKind,
+    target: OsString,
+    display: String,
+) {
+    let _ = std::thread::Builder::new()
+        .name("open-external".into())
+        .spawn(move || {
+            if let Err(failure) = open_with_xdg_open(&target) {
+                let message = format_open_failure(kind, &display, &failure);
+                let (title, copy_label) = match kind {
+                    OpenTargetKind::ExternalUrl => ("无法打开外部链接", "复制链接"),
+                    OpenTargetKind::LogDirectory => ("无法打开日志目录", "复制路径"),
+                };
+                show_native_error(
+                    &handle,
+                    &state,
+                    title,
+                    &message,
+                    Some(copy_label),
+                    Some(&display),
+                );
+            }
+        });
 }
 
 fn show_error(handle: &AppHandle, state: &Arc<ShellState>, message: &str) {
-    show_error_via_handle(handle, state, message);
-}
-
-fn show_error_via_handle(handle: &AppHandle, state: &Arc<ShellState>, message: &str) {
+    state.log("error", message);
+    if !state.webui_loaded() {
+        state.set_pending_startup_error(message.to_owned());
+    }
     let main_handle = handle.clone();
-    let message = message.to_owned();
     let state = state.clone();
+    let message = message.to_owned();
     let _ = handle.run_on_main_thread(move || {
-        if let Some(window) = main_handle.get_webview_window("main") {
-            show_error_in_window(&window, &state, &message);
+        show_main_window(&main_handle);
+        let main_window = main_handle.get_webview_window("main");
+        if !state.webui_loaded()
+            && state.splash_ready()
+            && let Some(window) = main_window.as_ref()
+            && eval_splash_error(window, &message).is_ok()
+        {
+            let _ = state.take_pending_startup_error();
+            return;
+        }
+        // Once WebUI has replaced index.html (or if splash eval fails), show a
+        // native error dialog so fatal errors are never silently dropped.
+        if state.webui_loaded() || state.splash_ready() || main_window.is_none() {
+            let log_dir = state.data_dir().map(|dir| dir.display().to_string());
+            dialog::show_error(
+                main_window.as_ref(),
+                "Progressive Agent 错误",
+                &message,
+                log_dir.as_ref().map(|_| "复制日志目录"),
+                log_dir.as_deref(),
+            );
         }
     });
 }
 
-fn show_error_in_window(window: &tauri::WebviewWindow, state: &ShellState, message: &str) {
-    state.log("error", message);
+fn show_native_error(
+    handle: &AppHandle,
+    state: &Arc<ShellState>,
+    title: &str,
+    message: &str,
+    copy_label: Option<&str>,
+    copy_value: Option<&str>,
+) {
+    state.log("error", &format!("{title}: {message}"));
+    let main_handle = handle.clone();
+    let title = title.to_owned();
+    let message = message.to_owned();
+    let copy_label = copy_label.map(str::to_owned);
+    let copy_value = copy_value.map(str::to_owned);
+    let _ = handle.run_on_main_thread(move || {
+        show_main_window(&main_handle);
+        let main_window = main_handle.get_webview_window("main");
+        dialog::show_error(
+            main_window.as_ref(),
+            &title,
+            &message,
+            copy_label.as_deref(),
+            copy_value.as_deref(),
+        );
+    });
+}
+
+fn eval_splash_error(window: &tauri::WebviewWindow, message: &str) -> tauri::Result<()> {
     let literal =
-        serde_json::to_string(message).unwrap_or_else(|_| "\"桌面端启动失败\"".to_owned());
+        serde_json::to_string(message).unwrap_or_else(|_| r#""桌面端启动失败""#.to_owned());
     let script =
         format!("window.__desktopStartupError && window.__desktopStartupError({literal});");
-    if let Err(error) = window.eval(&script) {
-        eprintln!("desktop: cannot display startup error in the WebView: {error}");
-    }
+    window.eval(&script)
 }

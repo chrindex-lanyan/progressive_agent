@@ -94,6 +94,35 @@ pub fn cookie_value(set_cookie: &str, name: &str) -> Option<String> {
     Some(value.to_owned())
 }
 
+/// Build a single-shot same-origin login script used only when
+/// `WebviewWindow::set_cookie` fails on a given WebKitGTK build.
+///
+/// The script guards against running on any other origin, sends the token in
+/// the JSON POST body (never in a URL or web storage), and reloads once on
+/// HTTP 2xx so the WebView adopts the `HttpOnly` cookie directly from `/api/login`.
+pub fn build_fallback_login_script(expected_origin: &str, token: &str) -> Result<String> {
+    let parsed = url::Url::parse(expected_origin)?;
+    if parsed.scheme() != "http"
+        || parsed.host_str() != Some("127.0.0.1")
+        || parsed.port().is_none()
+    {
+        return Err(crate::Error::message(
+            "fallback login origin must be http://127.0.0.1:<port>",
+        ));
+    }
+    if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(crate::Error::message(
+            "fallback login token must be non-empty printable ASCII",
+        ));
+    }
+    let canonical_origin = parsed.origin().ascii_serialization();
+    let origin_literal = serde_json::to_string(&canonical_origin)?.replace("</", "<\\/");
+    let token_literal = serde_json::to_string(token)?.replace("</", "<\\/");
+    Ok(format!(
+        "(function(){{if(window.location.origin!=={origin_literal})return;fetch(\"/api/login\",{{method:\"POST\",credentials:\"same-origin\",headers:{{\"Content-Type\":\"application/json\"}},body:JSON.stringify({{token:{token_literal}}})}}).then(function(res){{if(res.ok){{window.location.reload();}}}}).catch(function(){{}});}})();"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,5 +206,17 @@ mod tests {
         assert_eq!(cookie_value("pa_session=; Path=/", "pa_session"), None);
         assert_eq!(cookie_value("pa_session=a b; Path=/", "pa_session"), None);
         assert_eq!(cookie_value("other=abc; Path=/", "pa_session"), None);
+    }
+
+    #[test]
+    fn fallback_login_script_guards_origin_and_escapes_token() {
+        let script =
+            build_fallback_login_script("http://127.0.0.1:45123/", "tok\"en</script>123").unwrap();
+        assert!(script.contains(r#"window.location.origin!=="http://127.0.0.1:45123""#));
+        assert!(script.contains(r#"fetch("/api/login""#));
+        assert!(script.contains(r#"credentials:"same-origin""#));
+        assert!(!script.contains("</script>"));
+        assert!(build_fallback_login_script("https://example.com", "abc").is_err());
+        assert!(build_fallback_login_script("http://127.0.0.1:45123", "").is_err());
     }
 }

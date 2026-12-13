@@ -5,6 +5,7 @@
 //! policy live here so they can be tested without a graphical session.
 
 pub mod auth;
+pub mod external;
 pub mod ingress;
 pub mod instance;
 pub mod logging;
@@ -17,14 +18,19 @@ pub mod supervisor;
 pub mod token;
 
 pub use auth::{
-    LoginStatus, SESSION_COOKIE_NAMES, SessionCookie, classify_login_status, login_body,
-    login_origin, parse_health, session_cookie_from_headers,
+    LoginStatus, SESSION_COOKIE_NAMES, SessionCookie, build_fallback_login_script,
+    classify_login_status, login_body, login_origin, parse_health, session_cookie_from_headers,
+};
+pub use external::{
+    OpenFailure, OpenTargetKind, format_open_failure, open_with_xdg_open, run_open_command,
 };
 pub use ingress::{DEFAULT_IDLE_TIMEOUT_SECONDS, build_ingress_json};
 pub use instance::{InstanceState, probe_instance_lock, stderr_indicates_instance_in_use};
 pub use logging::{DesktopLogger, file_len_or_zero, read_tail_since};
 pub use navigation::{
-    NavigationDecision, download_allowed, is_app_asset_url, navigation_decision, origin_for,
+    DEFAULT_DOWNLOAD_NAME, DEFAULT_WINDOW_TITLE, NavigationDecision, download_allowed,
+    is_app_asset_url, navigation_decision, origin_for, sanitize_window_title,
+    suggested_download_filename,
 };
 pub use paths::{DesktopPaths, ensure_private_dir, resolve_data_dir, resolve_data_home};
 pub use port::reserve_loopback_port;

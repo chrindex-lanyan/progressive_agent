@@ -27,7 +27,7 @@
         color: #dce3ec;
       }
       main {
-        max-width: 42rem;
+        max-width: 44rem;
         padding: 2rem;
       }
       h1 {
@@ -43,15 +43,45 @@
       #detail {
         white-space: pre-wrap;
         word-break: break-word;
+        user-select: text;
+        -webkit-user-select: text;
         margin-top: 1rem;
         padding: 1rem;
         border: 1px solid #2b3646;
         border-radius: 0.6rem;
         background: #161d27;
         color: #e6edf6;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 0.9rem;
+        line-height: 1.55;
       }
       #detail:empty {
         display: none;
+      }
+      #actions {
+        margin-top: 0.85rem;
+        display: flex;
+        align-items: center;
+        gap: 0.75rem;
+      }
+      #actions[hidden] {
+        display: none;
+      }
+      button {
+        padding: 0.45rem 0.95rem;
+        border: 1px solid #3c4d63;
+        border-radius: 0.45rem;
+        background: #1d2735;
+        color: #e6edf6;
+        font: inherit;
+        cursor: pointer;
+      }
+      button:hover {
+        background: #253345;
+      }
+      #copy-status {
+        font-size: 0.88rem;
+        color: #8ab4f8;
       }
       .spinner {
         width: 1.1rem;
@@ -73,17 +103,74 @@
   </head>
   <body>
     <main>
-      <h1><span class="spinner" id="spinner"></span>Progressive Agent 正在启动</h1>
+      <h1 id="heading"><span class="spinner" id="spinner"></span>Progressive Agent 正在启动</h1>
       <p id="status">正在启动本地 Core 并准备 WebUI，请稍候。</p>
       <div id="detail"></div>
+      <div id="actions" hidden>
+        <button id="copy-btn" type="button">复制诊断信息</button>
+        <span id="copy-status"></span>
+      </div>
     </main>
     <script>
-      window.__desktopStartupError = function (message) {
-        var spinner = document.getElementById("spinner");
-        if (spinner) spinner.style.display = "none";
-        document.getElementById("status").textContent = "桌面端启动失败";
-        document.getElementById("detail").textContent = String(message || "未知错误");
-      };
+      (function () {
+        var lastMessage = "";
+        var copyBtn = document.getElementById("copy-btn");
+        var copyStatus = document.getElementById("copy-status");
+
+        function fallbackCopy(text) {
+          var area = document.createElement("textarea");
+          area.value = text;
+          area.setAttribute("readonly", "");
+          area.style.position = "fixed";
+          area.style.opacity = "0";
+          document.body.appendChild(area);
+          area.select();
+          var ok = false;
+          try {
+            ok = document.execCommand("copy");
+          } catch (_) {
+            ok = false;
+          }
+          document.body.removeChild(area);
+          return ok;
+        }
+
+        if (copyBtn) {
+          copyBtn.addEventListener("click", function () {
+            if (!lastMessage) return;
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              navigator.clipboard.writeText(lastMessage).then(
+                function () {
+                  copyStatus.textContent = "已复制";
+                },
+                function () {
+                  copyStatus.textContent = fallbackCopy(lastMessage)
+                    ? "已复制"
+                    : "请手动选中上方文本复制";
+                }
+              );
+            } else {
+              copyStatus.textContent = fallbackCopy(lastMessage)
+                ? "已复制"
+                : "请手动选中上方文本复制";
+            }
+          });
+        }
+
+        window.__desktopStartupError = function (message) {
+          lastMessage = String(message || "未知错误");
+          var spinner = document.getElementById("spinner");
+          if (spinner) spinner.style.display = "none";
+          var heading = document.getElementById("heading");
+          if (heading) heading.textContent = "Progressive Agent 无法启动";
+          document.getElementById("status").textContent =
+            "桌面端启动失败，请根据以下信息排查：";
+          document.getElementById("detail").textContent = lastMessage;
+          var actions = document.getElementById("actions");
+          if (actions) actions.hidden = false;
+          if (copyStatus) copyStatus.textContent = "";
+        };
+      })();
     </script>
   </body>
 </html>

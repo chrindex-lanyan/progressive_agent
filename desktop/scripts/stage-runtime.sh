@@ -41,7 +41,13 @@ install -m 0644 "$repo_dir/THIRD_PARTY_NOTICES.md" "$dest/THIRD_PARTY_NOTICES.md
 core_digest=$(sha256sum "$dest/progressive-agent" | awk '{ print $1 }')
 webui_digest=$(sha256sum "$dest/plugins/webui/webui" | awk '{ print $1 }')
 
-cat >"$dest/runtime-manifest.json" <<EOF
+tmp_manifest=$(mktemp "$dest/.runtime-manifest.json.XXXXXX")
+cleanup() {
+    rm -f "$tmp_manifest"
+}
+trap cleanup EXIT
+
+cat >"$tmp_manifest" <<EOF
 {
   "schema": 1,
   "version": "$version",
@@ -57,6 +63,9 @@ cat >"$dest/runtime-manifest.json" <<EOF
   ]
 }
 EOF
+chmod 0644 "$tmp_manifest"
+mv -f "$tmp_manifest" "$dest/runtime-manifest.json"
+trap - EXIT
 
 printf 'staged runtime %s at %s\n' "$version" "$dest"
 printf '  core  %s\n' "$core_digest"

@@ -103,7 +103,11 @@ pub fn show_error(
     dialog.content_area().pack_start(&container, true, true, 0);
     dialog.show_all();
     let _ = dialog.run();
-    dialog.close();
+    // SAFETY: `dialog` is a locally owned modal widget whose nested run loop
+    // has finished; GTK3 requires `gtk_widget_destroy` after `gtk_dialog_run`.
+    unsafe {
+        dialog.destroy();
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -140,7 +144,11 @@ pub fn confirm_quit_without_tray(window: Option<&tauri::WebviewWindow>) -> bool 
     dialog.add_button("退出", gtk::ResponseType::Accept);
     dialog.set_default_response(gtk::ResponseType::Cancel);
     let confirmed = dialog.run() == gtk::ResponseType::Accept;
-    dialog.close();
+    // SAFETY: `dialog` is a locally owned modal widget whose nested run loop
+    // has finished; GTK3 requires `gtk_widget_destroy` after `gtk_dialog_run`.
+    unsafe {
+        dialog.destroy();
+    }
     confirmed
 }
 

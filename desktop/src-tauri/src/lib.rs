@@ -45,6 +45,7 @@ struct ShellState {
     logger: Mutex<Option<Arc<DesktopLogger>>>,
     pending_startup_error: Mutex<Option<String>>,
     fallback_login: Mutex<Option<(String, SecretToken)>>,
+    cancelled_downloads: Mutex<Vec<String>>,
     splash_ready: AtomicBool,
     webui_loaded: AtomicBool,
     confirming_close: AtomicBool,
@@ -141,6 +142,25 @@ impl ShellState {
 
     fn webui_loaded(&self) -> bool {
         self.webui_loaded.load(Ordering::SeqCst)
+    }
+
+    fn mark_download_cancelled(&self, url: &Url) {
+        if let Ok(mut list) = self.cancelled_downloads.lock() {
+            if list.len() >= 16 {
+                list.remove(0);
+            }
+            list.push(url.as_str().to_owned());
+        }
+    }
+
+    fn take_download_cancelled(&self, url: &Url) -> bool {
+        if let Ok(mut list) = self.cancelled_downloads.lock()
+            && let Some(pos) = list.iter().position(|item| item == url.as_str())
+        {
+            list.swap_remove(pos);
+            return true;
+        }
+        false
     }
 
     fn try_begin_close_confirm(&self) -> bool {
@@ -345,6 +365,7 @@ pub fn run() {
                     .on_download(move |_webview, event| match event {
                         DownloadEvent::Requested { url, destination } => {
                             let Some(origin) = dl_state.origin() else {
+                                dl_state.mark_download_cancelled(&url);
                                 return false;
                             };
                             if !shell::download_allowed(&url, &origin) {
@@ -352,24 +373,33 @@ pub fn run() {
                                     "warn",
                                     &format!("blocked download from disallowed origin {}", url),
                                 );
+                                dl_state.mark_download_cancelled(&url);
                                 return false;
                             }
                             let suggested = suggested_download_filename(&url, destination);
-                            let default_dir = default_download_dir();
+                            let default_dir = destination
+                                .parent()
+                                .filter(|dir| dir.is_dir())
+                                .map(Path::to_path_buf)
+                                .or_else(|| {
+                                    std::env::var_os("HOME")
+                                        .map(PathBuf::from)
+                                        .filter(|path| path.is_dir())
+                                });
                             let main_window = dl_handle.get_webview_window("main");
                             let Some(chosen) = dialog::choose_save_path(
                                 main_window.as_ref(),
                                 &suggested,
                                 default_dir.as_deref(),
-                            )
-                            .filter(|path| path.is_absolute()) else {
+                            ) else {
+                                dl_state.mark_download_cancelled(&url);
                                 return false;
                             };
                             *destination = chosen;
                             true
                         }
                         DownloadEvent::Finished { url, path, success } => {
-                            if !success {
+                            if !success && !dl_state.take_download_cancelled(&url) {
                                 let target = path
                                     .as_ref()
                                     .map(|path| path.display().to_string())
@@ -500,20 +530,6 @@ fn show_main_window(app: &AppHandle) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
-    }
-}
-
-fn default_download_dir() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())?;
-    let downloads = home.join("Downloads");
-    if downloads.is_dir() {
-        Some(downloads)
-    } else if home.is_dir() {
-        Some(home)
-    } else {
-        None
     }
 }
 

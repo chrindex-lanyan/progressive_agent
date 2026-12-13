@@ -1,6 +1,6 @@
 # 功能迭代待办
 
-> 状态：待办索引，不是需求文档。团队协作增强与长程任务预算简化 P0–P2 已实施；桌面端 Phase 1–2 代码完成，待 Ubuntu 22.04 实机打包验收；SSH 已完成 Phase 0.5–Phase 3（决策冻结、LocalBackend 边界、workspace 插件与 russh/pa-helper bootstrap）。
+> 状态：待办索引，不是需求文档。团队协作增强与长程任务预算简化 P0–P2 已实施；桌面端 Phase 1–2 与 SSH 远程工作区 Phase 0.5–7 端到端代码、预置打包脚本与自动化验收均已完成，仅余 Ubuntu 22.04 实机 AppImage 与 `aarch64-unknown-linux-musl` 交叉发布构建。
 >
 > 排序原则：先核心能力与高风险项，再交付壳，最后远程扩张。
 
@@ -9,7 +9,7 @@
 | 1 | 团队协作增强 | [团队协作增强方案](团队协作增强方案-2026-12-13.md) | 已实施（2026-12-13），见 [ADR-091](../03-详细设计/架构决策记录.md#adr-091团队协作增强授权闩锁成员写执行固定提示词报告全文与-team_stop) | 验收回看；后续迭代另立方案 |
 | 2 | 长程任务预算简化 | [长程任务预算简化方案](长程任务预算简化方案-2026-12-13.md) | P0–P2 已实施（2026-12-13），见 [ADR-092](../03-详细设计/架构决策记录.md#adr-092) | 验收回看；重复结果提醒仍作为后续可选项 |
 | 3 | 桌面端实施 | [桌面端实施方案](桌面端实施方案-2026-12-13.md) | Phase 1–2 代码与 Phase 3 打包配置/许可证脚本支持完成（2026-12-13），`shell-core` 57 项测试与 `src-tauri` Rust 类型/Clippy 核对通过，见 [ADR-093](../03-详细设计/架构决策记录.md#adr-093) | 在 Ubuntu 22.04 环境完成真实 Tauri/AppImage 构建、托盘/Cookie/下载实机验收与正式图标/发布说明 |
-| 4 | SSH 远程工作区 | [SSH 远程工作区方案](SSH远程工作区方案-2026-12-11.md) | Phase 0.5–Phase 3 已完成（2026-12-14）：[ADR-094](../03-详细设计/架构决策记录.md#adr-094)、`WorkspaceBackend` / `LocalBackend` / `PluginWorkspaceBackend`、`kind = "workspace"` 长连接协议、`crates/pa-remote-helper`（`pa-helper`）与 `plugins/ssh` 接入 `russh 0.66.1`（TOFU/变更失败关闭、凭据引用、Linux/架构校验、确认式版本目录安装与回滚保留、真实 SSHv2 握手）均通过验证 | 进入 Phase 4：`pa-helper` 远端文件与搜索（`fs.*` / `glob` / `search`、`realpath` 根校验与写操作 `unknown` 语义）接入 `PluginWorkspaceBackend` |
+| 4 | SSH 远程工作区 | [SSH 远程工作区方案](SSH远程工作区方案-2026-12-11.md) | Phase 0.5–Phase 7 端到端已实施并通过全量自动化验证（2026-12-14）：[ADR-094](../03-详细设计/架构决策记录.md#adr-094)、`pa-helper`（受限 `fs.*`/搜索、`bwrap` 硬门槛命令与作业、轻量 `dsh-remote` PTY）、`pa-workspace-ssh`（`russh 0.66.1` + TOFU/确认安装）、Core 通用模型工具与 Workbench/Worker 生命周期、WebUI SSH 探测/TOFU/安装与应急终端面板、以及 `stage-runtime.sh` + `desktop/shell-core` 预置打包均已通过测试 | 发布阶段补充 `aarch64-unknown-linux-musl` `pa-helper` 交叉产物并在真实远端 Linux 主机与 Ubuntu 22.04 AppImage 环境完成实机验收 |
 
 ## 排序理由
 

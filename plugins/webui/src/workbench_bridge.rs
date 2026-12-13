@@ -192,7 +192,11 @@ impl Connection {
             .map_or_else(
                 || dispatch_timeout(&request),
                 |method| match method {
-                    "workbench.open" | "workbench.add" => Duration::from_secs(60),
+                    "workbench.open" | "workbench.add" | "workbench.add_ssh" => {
+                        Duration::from_secs(60)
+                    }
+                    "workbench.ssh.probe" => Duration::from_secs(40),
+                    "workbench.ssh.install_helper" => Duration::from_secs(95),
                     "workbench.provider.models.discover" => DISCOVERY_REQUEST_TIMEOUT,
                     _ => dispatch_timeout(&request),
                 },

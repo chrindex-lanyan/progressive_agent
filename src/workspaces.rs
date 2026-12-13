@@ -391,6 +391,18 @@ impl Host {
             h_seen = h_now;
         }
     }
+    async fn restart_worker_if_live(&self, id: Uuid) {
+        let existing = { self.slots.lock().unwrap().get(&id).cloned() };
+        let Some(slot) = existing else {
+            return;
+        };
+        let mut current = slot.worker.lock().await;
+        if let Some(worker) = current.take() {
+            *slot.live.lock().unwrap() = None;
+            worker.bridge.disconnect();
+            worker.reaped.cancelled().await;
+        }
+    }
     async fn open(&self, id: Uuid, client: &Client) -> Result<Record, RpcError> {
         if client.closed.is_cancelled() {
             return Err(offline());
@@ -776,6 +788,20 @@ impl Host {
             .await)
     }
 
+    async fn ssh_plugin_rpc(
+        &self,
+        method: &str,
+        params: Value,
+        rpc_timeout: Duration,
+    ) -> Result<Value, RpcError> {
+        let (plugin_id, _handshake) = self
+            .plugin_supervisor
+            .ensure_workspace_backend("ssh")
+            .await?;
+        self.plugin_supervisor
+            .call_daemon_rpc(&plugin_id, method, params, rpc_timeout)
+            .await
+    }
     async fn host_plugin_rpc(
         &self,
         method: &'static str,
@@ -1014,6 +1040,58 @@ impl Host {
                 let row = self.open(uuid(&args.workspace_id)?, client).await?;
                 Ok(json!({"workspace":row.row("ready")}))
             }
+            "workbench.ssh.probe" => {
+                self.ssh_plugin_rpc(
+                    pa_plugin_protocol::workspace::METHOD_SSH_PROBE,
+                    params,
+                    Duration::from_secs(35),
+                )
+                .await
+            }
+            "workbench.ssh.install_helper" => {
+                self.ssh_plugin_rpc(
+                    pa_plugin_protocol::workspace::METHOD_SSH_INSTALL_HELPER,
+                    params,
+                    Duration::from_secs(90),
+                )
+                .await
+            }
+            "workbench.ssh.status" => {
+                self.ssh_plugin_rpc(
+                    pa_plugin_protocol::workspace::METHOD_SSH_STATUS,
+                    params,
+                    Duration::from_secs(15),
+                )
+                .await
+            }
+            "workbench.ssh.close" => {
+                self.ssh_plugin_rpc(
+                    pa_plugin_protocol::workspace::METHOD_SSH_CLOSE,
+                    params,
+                    Duration::from_secs(15),
+                )
+                .await
+            }
+            "workbench.add_ssh" => {
+                let target: pa_plugin_protocol::workspace::SshTarget = parse(params)?;
+                target.validate().map_err(|code| {
+                    RpcError::invalid_params(format!("invalid ssh target: {code}"))
+                        .with_data(json!({"code": code}))
+                })?;
+                let registry = self.registry.clone();
+                let row = tokio::task::spawn_blocking(move || registry.add_ssh(target))
+                    .await
+                    .map_err(|_| storage_unavailable())??;
+                self.restart_worker_if_live(row.id).await;
+                let row = self.open(row.id, client).await?;
+                if row.lifecycle.is_some_and(|life| life.archived) {
+                    return Err(RpcError::new(
+                        wire::CONFLICT,
+                        "workspace is archived; open and restore it explicitly",
+                    ));
+                }
+                Ok(json!({"workspace": row.row("ready")}))
+            }
             _ => Err(RpcError::new(-32601, "workbench method not found")),
         }
     }
@@ -1036,7 +1114,12 @@ impl Host {
         let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
         let req_id = request.get("id").cloned();
         let result = self
-            .shared_settings_method(client, method, params, Some(record.path.as_path()))
+            .shared_settings_method(
+                client,
+                method,
+                params,
+                record.ssh.is_none().then_some(record.path.as_path()),
+            )
             .await;
         let Some(req_id) = req_id else {
             return Ok(Value::Null);

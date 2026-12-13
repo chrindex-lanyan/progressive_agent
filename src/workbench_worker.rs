@@ -112,6 +112,7 @@ pub struct Binding {
     provider_data: Option<Directory>,
     harness_data: Option<Directory>,
     default_store: bool,
+    remote_ssh: bool,
 }
 
 fn overlaps(a: &Path, b: &Path) -> bool {
@@ -129,17 +130,39 @@ impl Binding {
         config: Option<&Path>,
         default_store: bool,
     ) -> Result<Self> {
-        let workspace = Directory::capture(workspace, false)?;
+        Self::new_inner(workspace, data, protected, config, default_store, false)
+    }
+
+    pub fn new_remote(
+        workspace: &Path,
+        data: &Path,
+        protected: &[PathBuf],
+        config: Option<&Path>,
+    ) -> Result<Self> {
+        Self::new_inner(workspace, data, protected, config, false, true)
+    }
+
+    fn new_inner(
+        workspace: &Path,
+        data: &Path,
+        protected: &[PathBuf],
+        config: Option<&Path>,
+        default_store: bool,
+        remote_ssh: bool,
+    ) -> Result<Self> {
+        let workspace = Directory::capture(workspace, remote_ssh)?;
         let data = Directory::capture(data, true)?;
         let permissible = |path: &Path| {
             if default_store {
                 !workspace.path.starts_with(path)
+            } else if remote_ssh {
+                !path.starts_with(&workspace.path)
             } else {
                 !overlaps(&workspace.path, path)
             }
         };
         ensure!(
-            permissible(&data.path) && !workspace.same_object(&data),
+            !overlaps(&workspace.path, &data.path) && !workspace.same_object(&data),
             "worker data directory overlaps the workspace"
         );
         if let Some(config) = config {
@@ -183,6 +206,7 @@ impl Binding {
             provider_data: None,
             harness_data: None,
             default_store,
+            remote_ssh,
         })
     }
 
@@ -198,6 +222,9 @@ impl Binding {
         ensure!(
             if self.default_store {
                 directory == self.data
+            } else if self.remote_ssh {
+                !directory.path.starts_with(&self.workspace.path)
+                    && !self.workspace.same_object(&directory)
             } else {
                 !overlaps(&self.workspace.path, &directory.path)
                     && !self.workspace.same_object(&directory)
@@ -273,7 +300,7 @@ impl Binding {
     }
 
     pub fn recheck(&self) -> Result<()> {
-        self.workspace.recheck(false)?;
+        self.workspace.recheck(self.remote_ssh)?;
         self.data.recheck(true)?;
         for private in self.private_directories() {
             private.recheck(true)?;
@@ -458,6 +485,16 @@ impl Pipes {
         #[cfg(target_os = "linux")]
         {
             Ok(credential_frame::read(&mut self.input).await?)
+        }
+        #[cfg(not(target_os = "linux"))]
+        anyhow::bail!("workbench worker is supported on Linux only");
+    }
+
+    #[doc(hidden)]
+    pub async fn read_ssh_target(&mut self) -> Result<pa_plugin_protocol::workspace::SshTarget> {
+        #[cfg(target_os = "linux")]
+        {
+            Ok(credential_frame::read_ssh_target(&mut self.input).await?)
         }
         #[cfg(not(target_os = "linux"))]
         anyhow::bail!("workbench worker is supported on Linux only");

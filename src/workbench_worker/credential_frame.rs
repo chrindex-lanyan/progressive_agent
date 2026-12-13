@@ -147,3 +147,76 @@ mod tests {
         assert_eq!(input, b"next rpc frame\n");
     }
 }
+
+const MAX_SSH_TARGET_BYTES: usize = 32 * 1024;
+
+fn invalid_ssh_target() -> io::Error {
+    io::Error::other("invalid worker ssh target preface")
+}
+
+pub(crate) fn encode_ssh_target(
+    target: &pa_plugin_protocol::workspace::SshTarget,
+) -> io::Result<Vec<u8>> {
+    target.validate().map_err(|_| invalid_ssh_target())?;
+    let bytes = serde_json::to_vec(target).map_err(|_| invalid_ssh_target())?;
+    if bytes.is_empty() || bytes.len() > MAX_SSH_TARGET_BYTES {
+        return Err(invalid_ssh_target());
+    }
+    let mut frame = Vec::with_capacity(4 + bytes.len());
+    frame.extend(
+        u32::try_from(bytes.len())
+            .map_err(|_| invalid_ssh_target())?
+            .to_be_bytes(),
+    );
+    frame.extend_from_slice(&bytes);
+    Ok(frame)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) async fn read_ssh_target(
+    reader: &mut (impl AsyncRead + Unpin),
+) -> io::Result<pa_plugin_protocol::workspace::SshTarget> {
+    let len = reader.read_u32().await.map_err(|_| invalid_ssh_target())? as usize;
+    if len == 0 || len > MAX_SSH_TARGET_BYTES {
+        return Err(invalid_ssh_target());
+    }
+    let mut bytes = vec![0; len];
+    reader
+        .read_exact(&mut bytes)
+        .await
+        .map_err(|_| invalid_ssh_target())?;
+    let target: pa_plugin_protocol::workspace::SshTarget =
+        serde_json::from_slice(&bytes).map_err(|_| invalid_ssh_target())?;
+    target.validate().map_err(|_| invalid_ssh_target())?;
+    Ok(target)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod ssh_frame_tests {
+    use super::*;
+    use pa_plugin_protocol::workspace::{SshAuthRef, SshTarget};
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn ssh_target_frame_roundtrips_without_overreading_following_rpc() {
+        let target = SshTarget {
+            connection_id: "box-1".into(),
+            host: "127.0.0.1".into(),
+            port: 2222,
+            username: "lanyan".into(),
+            remote_root: "/srv/repo".into(),
+            auth: SshAuthRef::PasswordEnv {
+                env: "PA_SSH_PASS".into(),
+            },
+            timeout_ms: None,
+        };
+        let mut wire = encode_ssh_target(&target).unwrap();
+        wire.extend_from_slice(b"{\"jsonrpc\":\"2.0\"}\n");
+        let mut cursor = std::io::Cursor::new(wire);
+        let decoded = read_ssh_target(&mut cursor).await.unwrap();
+        assert_eq!(decoded, target);
+        let mut rest = String::new();
+        cursor.read_to_string(&mut rest).await.unwrap();
+        assert_eq!(rest, "{\"jsonrpc\":\"2.0\"}\n");
+    }
+}

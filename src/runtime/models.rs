@@ -39,11 +39,39 @@ impl RuntimeService {
         settings: RuntimeSettings,
         events: broadcast::Sender<Value>,
     ) -> Arc<Self> {
+        Self::new_with_provider_settings_and_backend(
+            store,
+            tools,
+            None,
+            registry,
+            provider_settings,
+            source,
+            prompts,
+            settings,
+            events,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_provider_settings_and_backend(
+        store: Arc<Mutex<Storage>>,
+        tools: Arc<ToolHost>,
+        backend: Option<Arc<dyn crate::workspace_backend::WorkspaceBackend>>,
+        registry: Arc<ProviderRegistry>,
+        provider_settings: Option<ProviderSettings>,
+        source: CatalogSource,
+        prompts: PromptSettings,
+        settings: RuntimeSettings,
+        events: broadcast::Sender<Value>,
+    ) -> Arc<Self> {
         let storage_poisoned = Self::storage_guard(&store);
         let workspace_gate = store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .workspace_gate();
+        let backend = backend.unwrap_or_else(|| {
+            Arc::new(crate::workspace_backend::LocalBackend::new(tools.clone()))
+        });
         Arc::new(Self {
             store_worker: OnceLock::new(),
             legacy_budget: Mutex::new(HashMap::new()),
@@ -51,7 +79,7 @@ impl RuntimeService {
             storage_poisoned,
             transcript_preview_cache: Arc::default(),
             workspace_gate,
-            backend: Arc::new(crate::workspace_backend::LocalBackend::new(tools.clone())),
+            backend,
             tools,
             instruction_user_file: RwLock::new(default_instruction_user_file()),
             skill_user_dir: RwLock::new(skills::default_user_dir()),

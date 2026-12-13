@@ -24,9 +24,9 @@ use serde_json::{Value, json};
 
 use pa_plugin_protocol::workspace::{
     FsListResult, FsMkdirResult, FsReadEncoding, FsReadParams, FsReadResult, FsWriteResult,
-    HandshakeResult, METHOD_FS_LIST, METHOD_FS_MKDIR, METHOD_FS_READ, METHOD_FS_WRITE,
-    METHOD_SHELL_CLOSE, METHOD_SHELL_INPUT, METHOD_SHELL_OPEN, METHOD_SHELL_OUTPUT,
-    METHOD_SHELL_RESIZE, WorkspaceCallEnvelope,
+    HandshakeResult, JobCancelParams, METHOD_FS_LIST, METHOD_FS_MKDIR, METHOD_FS_READ,
+    METHOD_FS_WRITE, METHOD_JOB_CANCEL, METHOD_SHELL_CLOSE, METHOD_SHELL_INPUT, METHOD_SHELL_OPEN,
+    METHOD_SHELL_OUTPUT, METHOD_SHELL_RESIZE, WorkspaceCallEnvelope,
 };
 
 use crate::{
@@ -387,6 +387,14 @@ pub trait WorkspaceBackend: Send + Sync {
         std::pin::Pin<Box<dyn std::future::Future<Output = crate::tools::ToolOutcome> + Send + 'a>>,
     > {
         None
+    }
+
+    /// Cancels an active remote background job when supported by the backend.
+    fn workspace_job_cancel(&self, _job_id: &str) -> Result<Value, RpcError> {
+        Err(RpcError::new(
+            crate::wire::NOT_READY,
+            "remote job cancellation is unavailable on this workspace backend",
+        ))
     }
 
     /// Explicit opt-in bridge for local-only subsystems (local `ToolHost`
@@ -854,6 +862,22 @@ impl WorkspaceBackend for PluginWorkspaceBackend {
         self.block_on_rpc(self.call_remote_method(
             op.plugin_method(),
             params,
+            REMOTE_FS_RPC_TIMEOUT,
+        ))?
+    }
+
+    fn workspace_job_cancel(&self, job_id: &str) -> Result<Value, RpcError> {
+        if !self.handshake.has_capability("job") {
+            return Err(RpcError::new(
+                crate::wire::NOT_READY,
+                "remote workspace plugin does not advertise 'job' capability",
+            ));
+        }
+        self.block_on_rpc(self.call_remote_method(
+            METHOD_JOB_CANCEL,
+            json!(JobCancelParams {
+                job_id: job_id.to_string()
+            }),
             REMOTE_FS_RPC_TIMEOUT,
         ))?
     }

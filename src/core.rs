@@ -835,6 +835,29 @@ impl Core {
         prompts: crate::prompts::PromptSettings,
         settings: RuntimeSettings,
     ) -> Result<(), RpcError> {
+        self.configure_catalog_runtime_with_backend(
+            tools,
+            None,
+            catalog,
+            provider_settings,
+            source,
+            prompts,
+            settings,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn configure_catalog_runtime_with_backend(
+        &self,
+        tools: Arc<ToolHost>,
+        backend: Option<Arc<dyn crate::workspace_backend::WorkspaceBackend>>,
+        catalog: ProviderCatalog,
+        provider_settings: Option<ProviderSettings>,
+        source: CatalogSource,
+        prompts: crate::prompts::PromptSettings,
+        settings: RuntimeSettings,
+    ) -> Result<(), RpcError> {
         if self.initialized.load(Ordering::Acquire) || self.runtime.get().is_some() {
             return Err(RpcError::new(
                 wire::CONFLICT,
@@ -850,9 +873,10 @@ impl Core {
         let protection = tools.stage_catalog_credentials(registry.catalog())?;
         let registry = Arc::new(registry.with_credential_protection(protection.clone()));
         tools.publish_credential_protection(protection);
-        let runtime = RuntimeService::new_with_provider_settings(
+        let runtime = RuntimeService::new_with_provider_settings_and_backend(
             self.storage.clone(),
             tools.clone(),
+            backend,
             registry,
             provider_settings,
             source,
@@ -2118,8 +2142,28 @@ impl Core {
         request_id: Option<&Value>,
     ) -> Result<Value, RpcError> {
         if method.starts_with("job.") {
-            let jobs = self
-                .runtime()?
+            let runtime = self.runtime()?;
+            if method == "job.cancel" && !runtime.workspace_backend().location().is_local() {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct RemoteJobCancel {
+                    job_id: String,
+                }
+                let args: RemoteJobCancel = object(params)?;
+                if args.job_id.trim().is_empty() {
+                    return Err(RpcError::invalid_params("job_id is required"));
+                }
+                let gate = Arc::clone(runtime.workspace_gate());
+                let lease = gate.execute()?;
+                let backend = Arc::clone(runtime.workspace_backend());
+                return tokio::task::spawn_blocking(move || {
+                    let _lease = lease;
+                    backend.workspace_job_cancel(&args.job_id)
+                })
+                .await
+                .map_err(|_| internal())?;
+            }
+            let jobs = runtime
                 .jobs()
                 .ok_or_else(|| RpcError::new(wire::NOT_READY, "background jobs are unavailable"))?;
             return jobs.handle(method, params).await;
@@ -2468,7 +2512,15 @@ impl Core {
                 }
                 if method == "workspace.get" {
                     object::<Empty>(params)?;
-                    let workspace = self.with_store(|store| store.workspace_info()).await?;
+                    let mut workspace = self.with_store(|store| store.workspace_info()).await?;
+                    if let Some(runtime) = self.runtime.get() {
+                        let backend = runtime.workspace_backend();
+                        workspace["location"] = json!(backend.location().wire_location());
+                        if !backend.location().is_local() {
+                            workspace["remote_root"] = json!(backend.location().display_path());
+                            workspace["capabilities"] = json!(backend.capabilities());
+                        }
+                    }
                     let running_session_ids = self
                         .runtime
                         .get()

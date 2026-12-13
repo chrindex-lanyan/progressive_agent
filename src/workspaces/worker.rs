@@ -19,6 +19,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 const START_TIMEOUT: Duration = Duration::from_secs(20);
+const SSH_START_TIMEOUT: Duration = Duration::from_secs(45);
 const STOP_TIMEOUT: Duration = Duration::from_secs(6);
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
 const RELOAD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -118,6 +119,13 @@ impl Worker {
                 credential_frame::encode(&host.credential_reservations)
                     .map_err(|_| invalid_ready())?,
             )
+        };
+        let is_ssh = record.ssh.is_some();
+        let ssh_preface = if let Some(ssh) = &record.ssh {
+            command.arg("--worker-ssh-target-preface");
+            Some(credential_frame::encode_ssh_target(ssh).map_err(|_| invalid_ready())?)
+        } else {
+            None
         };
         if record.default {
             command.arg("--worker-default-store");
@@ -223,7 +231,7 @@ impl Worker {
         });
         let startup_guard = bridge.stop.clone().drop_guard();
         let startup = async {
-            if let Some(bytes) = preface {
+            for bytes in [preface, ssh_preface].into_iter().flatten() {
                 let (flushed, receipt) = oneshot::channel();
                 bridge
                     .output
@@ -243,7 +251,7 @@ impl Worker {
         let checked = async {
             let first = tokio::select! { biased;
                 _=bridge.stop.cancelled()=>return Err(invalid_ready()),
-                frame=tokio::time::timeout(START_TIMEOUT, startup)=>frame
+                frame=tokio::time::timeout(if is_ssh { SSH_START_TIMEOUT } else { START_TIMEOUT }, startup)=>frame
             }
             .map_err(|_| invalid_ready())??;
             let frame: Value = super::strict_json::parse(&first).map_err(|_| invalid_ready())?;

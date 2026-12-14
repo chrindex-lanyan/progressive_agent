@@ -391,6 +391,18 @@ impl Host {
             h_seen = h_now;
         }
     }
+    async fn restart_worker_if_live(&self, id: Uuid) {
+        let existing = { self.slots.lock().unwrap().get(&id).cloned() };
+        let Some(slot) = existing else {
+            return;
+        };
+        let mut current = slot.worker.lock().await;
+        if let Some(worker) = current.take() {
+            *slot.live.lock().unwrap() = None;
+            worker.bridge.disconnect();
+            worker.reaped.cancelled().await;
+        }
+    }
     async fn open(&self, id: Uuid, client: &Client) -> Result<Record, RpcError> {
         if client.closed.is_cancelled() {
             return Err(offline());
@@ -776,6 +788,37 @@ impl Host {
             .await)
     }
 
+    fn live_workers(&self) -> Vec<(Uuid, Arc<Worker>)> {
+        let slots: Vec<(Uuid, Arc<Slot>)> = self
+            .slots
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, slot)| (*id, slot.clone()))
+            .collect();
+        slots
+            .into_iter()
+            .filter_map(|(id, slot)| {
+                let worker = slot.live.lock().unwrap().clone()?;
+                (!worker.reaped.is_cancelled()).then_some((id, worker))
+            })
+            .collect()
+    }
+
+    async fn ssh_plugin_rpc(
+        &self,
+        method: &str,
+        params: Value,
+        rpc_timeout: Duration,
+    ) -> Result<Value, RpcError> {
+        let (plugin_id, _handshake) = self
+            .plugin_supervisor
+            .ensure_workspace_backend("ssh")
+            .await?;
+        self.plugin_supervisor
+            .call_daemon_rpc(&plugin_id, method, params, rpc_timeout)
+            .await
+    }
     async fn host_plugin_rpc(
         &self,
         method: &'static str,
@@ -1014,6 +1057,155 @@ impl Host {
                 let row = self.open(uuid(&args.workspace_id)?, client).await?;
                 Ok(json!({"workspace":row.row("ready")}))
             }
+            "workbench.ssh.probe" => {
+                let mut args: pa_plugin_protocol::workspace::SshProbeParams = parse(params)?;
+                if args.auth_secret.is_none() {
+                    args.auth_secret =
+                        crate::workspace_backend::resolve_ssh_auth_secret(&args.target);
+                }
+                self.ssh_plugin_rpc(
+                    pa_plugin_protocol::workspace::METHOD_SSH_PROBE,
+                    json!(args),
+                    Duration::from_secs(35),
+                )
+                .await
+            }
+            "workbench.ssh.install_helper" => {
+                let mut args: pa_plugin_protocol::workspace::SshInstallHelperParams =
+                    parse(params)?;
+                if args.auth_secret.is_none() {
+                    args.auth_secret =
+                        crate::workspace_backend::resolve_ssh_auth_secret(&args.target);
+                }
+                let conn_id = args.target.connection_id.clone();
+                let remote_root = args.target.remote_root.clone();
+                let trust = args.trust_host_key_sha256.clone();
+                let helper_path = args.helper_binary_path.clone();
+                let res = self
+                    .ssh_plugin_rpc(
+                        pa_plugin_protocol::workspace::METHOD_SSH_INSTALL_HELPER,
+                        json!(args),
+                        Duration::from_secs(90),
+                    )
+                    .await?;
+                // Workers run independently; refresh capabilities on any already-open
+                // SSH worker matching this target so degraded workspaces recover live.
+                let live = self.live_workers();
+                let _ = futures_util::future::join_all(live.into_iter().map(|(_, worker)| {
+                    let conn_id = conn_id.clone();
+                    let remote_root = remote_root.clone();
+                    let trust = trust.clone();
+                    let helper_path = helper_path.clone();
+                    async move {
+                        let _ = worker
+                            .ssh_reconnect(&conn_id, &remote_root, trust, helper_path)
+                            .await;
+                    }
+                }))
+                .await;
+                Ok(res)
+            }
+            "workbench.ssh.status" => {
+                let host_res = self
+                    .ssh_plugin_rpc(
+                        pa_plugin_protocol::workspace::METHOD_SSH_STATUS,
+                        params.clone(),
+                        Duration::from_secs(15),
+                    )
+                    .await;
+                let live = self.live_workers();
+                let worker_replies =
+                    futures_util::future::join_all(live.into_iter().map(|(_, worker)| {
+                        let params = params.clone();
+                        async move { worker.ssh_status(params).await.ok().flatten() }
+                    }))
+                    .await;
+                let mut sessions: Vec<Value> = Vec::new();
+                let mut seen: std::collections::HashSet<(String, String)> =
+                    std::collections::HashSet::new();
+                let mut collect = |val: &Value| {
+                    if let Some(arr) = val.get("sessions").and_then(Value::as_array) {
+                        for item in arr {
+                            let cid = item
+                                .get("connection_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let root = item
+                                .get("remote_root")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            if seen.insert((cid, root)) {
+                                sessions.push(item.clone());
+                            }
+                        }
+                    }
+                };
+                if let Ok(ref v) = host_res {
+                    collect(v);
+                }
+                for v in worker_replies.into_iter().flatten() {
+                    collect(&v);
+                }
+                if sessions.is_empty()
+                    && let Err(err) = host_res
+                {
+                    return Err(err);
+                }
+                Ok(json!({ "sessions": sessions }))
+            }
+            "workbench.ssh.close" => {
+                let host_res = self
+                    .ssh_plugin_rpc(
+                        pa_plugin_protocol::workspace::METHOD_SSH_CLOSE,
+                        params.clone(),
+                        Duration::from_secs(15),
+                    )
+                    .await;
+                let live = self.live_workers();
+                let worker_replies =
+                    futures_util::future::join_all(live.into_iter().map(|(_, worker)| {
+                        let params = params.clone();
+                        async move { worker.ssh_close(params).await.ok().flatten() }
+                    }))
+                    .await;
+                let mut closed: u64 = host_res
+                    .as_ref()
+                    .ok()
+                    .and_then(|v| v.get("closed").and_then(Value::as_u64))
+                    .unwrap_or(0);
+                for v in worker_replies.into_iter().flatten() {
+                    closed =
+                        closed.saturating_add(v.get("closed").and_then(Value::as_u64).unwrap_or(0));
+                }
+                if closed == 0
+                    && let Err(err) = host_res
+                {
+                    return Err(err);
+                }
+                Ok(json!({ "closed": closed }))
+            }
+            "workbench.add_ssh" => {
+                let target: pa_plugin_protocol::workspace::SshTarget = parse(params)?;
+                target.validate().map_err(|code| {
+                    RpcError::invalid_params(format!("invalid ssh target: {code}"))
+                        .with_data(json!({"code": code}))
+                })?;
+                let registry = self.registry.clone();
+                let row = tokio::task::spawn_blocking(move || registry.add_ssh(target))
+                    .await
+                    .map_err(|_| storage_unavailable())??;
+                self.restart_worker_if_live(row.id).await;
+                let row = self.open(row.id, client).await?;
+                if row.lifecycle.is_some_and(|life| life.archived) {
+                    return Err(RpcError::new(
+                        wire::CONFLICT,
+                        "workspace is archived; open and restore it explicitly",
+                    ));
+                }
+                Ok(json!({"workspace": row.row("ready")}))
+            }
             _ => Err(RpcError::new(-32601, "workbench method not found")),
         }
     }
@@ -1036,7 +1228,12 @@ impl Host {
         let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
         let req_id = request.get("id").cloned();
         let result = self
-            .shared_settings_method(client, method, params, Some(record.path.as_path()))
+            .shared_settings_method(
+                client,
+                method,
+                params,
+                record.ssh.is_none().then_some(record.path.as_path()),
+            )
             .await;
         let Some(req_id) = req_id else {
             return Ok(Value::Null);
@@ -1472,9 +1669,17 @@ pub async fn run(
         settings,
         core,
         config,
-        plugin_supervisor: crate::plugin_supervisor::PluginSupervisor::new(Arc::new(
-            crate::plugin_registry::PluginRegistry::new(host_settings_dir.clone()),
-        )),
+        plugin_supervisor: {
+            let plugin_registry = Arc::new(crate::plugin_registry::PluginRegistry::new(
+                host_settings_dir.clone(),
+            ));
+            for warning in plugin_registry.ensure_preset_plugins(
+                crate::plugin_registry::default_bundled_plugins_dir().as_deref(),
+            ) {
+                log::warn!("preset plugin bootstrap warning: {warning}");
+            }
+            crate::plugin_supervisor::PluginSupervisor::new(plugin_registry)
+        },
         host_settings_dir,
         provider,
         harness,

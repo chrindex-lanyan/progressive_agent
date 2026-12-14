@@ -112,6 +112,7 @@ pub struct Binding {
     provider_data: Option<Directory>,
     harness_data: Option<Directory>,
     default_store: bool,
+    remote_ssh: bool,
 }
 
 fn overlaps(a: &Path, b: &Path) -> bool {
@@ -129,17 +130,43 @@ impl Binding {
         config: Option<&Path>,
         default_store: bool,
     ) -> Result<Self> {
-        let workspace = Directory::capture(workspace, false)?;
+        Self::new_inner(workspace, data, protected, config, default_store, false)
+    }
+
+    pub fn new_remote(
+        workspace: &Path,
+        data: &Path,
+        protected: &[PathBuf],
+        config: Option<&Path>,
+    ) -> Result<Self> {
+        Self::new_inner(workspace, data, protected, config, false, true)
+    }
+
+    fn new_inner(
+        workspace: &Path,
+        data: &Path,
+        protected: &[PathBuf],
+        config: Option<&Path>,
+        default_store: bool,
+        remote_ssh: bool,
+    ) -> Result<Self> {
+        let workspace = Directory::capture(workspace, remote_ssh)?;
         let data = Directory::capture(data, true)?;
         let permissible = |path: &Path| {
             if default_store {
                 !workspace.path.starts_with(path)
+            } else if remote_ssh {
+                !path.starts_with(&workspace.path)
             } else {
                 !overlaps(&workspace.path, path)
             }
         };
         ensure!(
-            permissible(&data.path) && !workspace.same_object(&data),
+            if remote_ssh {
+                !overlaps(&workspace.path, &data.path)
+            } else {
+                permissible(&data.path)
+            } && !workspace.same_object(&data),
             "worker data directory overlaps the workspace"
         );
         if let Some(config) = config {
@@ -183,6 +210,7 @@ impl Binding {
             provider_data: None,
             harness_data: None,
             default_store,
+            remote_ssh,
         })
     }
 
@@ -198,6 +226,9 @@ impl Binding {
         ensure!(
             if self.default_store {
                 directory == self.data
+            } else if self.remote_ssh {
+                !directory.path.starts_with(&self.workspace.path)
+                    && !self.workspace.same_object(&directory)
             } else {
                 !overlaps(&self.workspace.path, &directory.path)
                     && !self.workspace.same_object(&directory)
@@ -273,7 +304,7 @@ impl Binding {
     }
 
     pub fn recheck(&self) -> Result<()> {
-        self.workspace.recheck(false)?;
+        self.workspace.recheck(self.remote_ssh)?;
         self.data.recheck(true)?;
         for private in self.private_directories() {
             private.recheck(true)?;
@@ -463,6 +494,16 @@ impl Pipes {
         anyhow::bail!("workbench worker is supported on Linux only");
     }
 
+    #[doc(hidden)]
+    pub async fn read_ssh_target(&mut self) -> Result<pa_plugin_protocol::workspace::SshTarget> {
+        #[cfg(target_os = "linux")]
+        {
+            Ok(credential_frame::read_ssh_target(&mut self.input).await?)
+        }
+        #[cfg(not(target_os = "linux"))]
+        anyhow::bail!("workbench worker is supported on Linux only");
+    }
+
     pub fn from_stdio() -> Result<Self> {
         #[cfg(target_os = "linux")]
         {
@@ -548,6 +589,36 @@ async fn client_control(
                 core.reload_harness_settings_from_disk().await?;
             }
             Ok(json!({}))
+        }
+        "workbench.worker.ssh_status" => Ok(core
+            .workspace_ssh_status(value)
+            .await?
+            .unwrap_or(Value::Null)),
+        "workbench.worker.ssh_close" => Ok(core
+            .workspace_ssh_close(value)
+            .await?
+            .unwrap_or(Value::Null)),
+        "workbench.worker.ssh_reconnect" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct ReconnectArgs {
+                connection_id: String,
+                remote_root: String,
+                #[serde(default)]
+                trust_host_key_sha256: Option<String>,
+                #[serde(default)]
+                helper_binary_path: Option<String>,
+            }
+            let args: ReconnectArgs = params(value)?;
+            let reconnected = core
+                .workspace_ssh_reconnect(
+                    args.connection_id,
+                    args.remote_root,
+                    args.trust_host_key_sha256,
+                    args.helper_binary_path,
+                )
+                .await?;
+            Ok(json!({"reconnected": reconnected}))
         }
         _ => Err(RpcError::new(-32601, "unknown worker method")),
     }

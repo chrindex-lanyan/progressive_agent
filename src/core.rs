@@ -835,6 +835,29 @@ impl Core {
         prompts: crate::prompts::PromptSettings,
         settings: RuntimeSettings,
     ) -> Result<(), RpcError> {
+        self.configure_catalog_runtime_with_backend(
+            tools,
+            None,
+            catalog,
+            provider_settings,
+            source,
+            prompts,
+            settings,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn configure_catalog_runtime_with_backend(
+        &self,
+        tools: Arc<ToolHost>,
+        backend: Option<Arc<dyn crate::workspace_backend::WorkspaceBackend>>,
+        catalog: ProviderCatalog,
+        provider_settings: Option<ProviderSettings>,
+        source: CatalogSource,
+        prompts: crate::prompts::PromptSettings,
+        settings: RuntimeSettings,
+    ) -> Result<(), RpcError> {
         if self.initialized.load(Ordering::Acquire) || self.runtime.get().is_some() {
             return Err(RpcError::new(
                 wire::CONFLICT,
@@ -850,9 +873,10 @@ impl Core {
         let protection = tools.stage_catalog_credentials(registry.catalog())?;
         let registry = Arc::new(registry.with_credential_protection(protection.clone()));
         tools.publish_credential_protection(protection);
-        let runtime = RuntimeService::new_with_provider_settings(
+        let runtime = RuntimeService::new_with_provider_settings_and_backend(
             self.storage.clone(),
             tools.clone(),
+            backend,
             registry,
             provider_settings,
             source,
@@ -1097,6 +1121,55 @@ impl Core {
 
     /// Hot-reload harness runtime and prompt settings from the host-owned settings
     /// directory on a running worker. Live tools remain frozen until restart.
+    pub(crate) async fn workspace_ssh_status(
+        &self,
+        params: Value,
+    ) -> Result<Option<Value>, RpcError> {
+        let Some(runtime) = self.runtime.get() else {
+            return Ok(None);
+        };
+        let backend = Arc::clone(runtime.workspace_backend());
+        tokio::task::spawn_blocking(move || backend.workspace_ssh_status(params))
+            .await
+            .map_err(|_| internal())?
+    }
+
+    pub(crate) async fn workspace_ssh_close(
+        &self,
+        params: Value,
+    ) -> Result<Option<Value>, RpcError> {
+        let Some(runtime) = self.runtime.get() else {
+            return Ok(None);
+        };
+        let backend = Arc::clone(runtime.workspace_backend());
+        tokio::task::spawn_blocking(move || backend.workspace_ssh_close(params))
+            .await
+            .map_err(|_| internal())?
+    }
+
+    pub(crate) async fn workspace_ssh_reconnect(
+        &self,
+        connection_id: String,
+        remote_root: String,
+        trust_host_key_sha256: Option<String>,
+        helper_binary_path: Option<String>,
+    ) -> Result<bool, RpcError> {
+        let Some(runtime) = self.runtime.get() else {
+            return Ok(false);
+        };
+        let backend = Arc::clone(runtime.workspace_backend());
+        tokio::task::spawn_blocking(move || {
+            backend.workspace_ssh_reconnect(
+                &connection_id,
+                &remote_root,
+                trust_host_key_sha256,
+                helper_binary_path,
+            )
+        })
+        .await
+        .map_err(|_| internal())?
+    }
+
     pub(crate) async fn reload_harness_settings_from_disk(&self) -> Result<(), RpcError> {
         let state = self.harness_state()?;
         if self.stopping.load(Ordering::Acquire) {
@@ -2118,8 +2191,30 @@ impl Core {
         request_id: Option<&Value>,
     ) -> Result<Value, RpcError> {
         if method.starts_with("job.") {
-            let jobs = self
-                .runtime()?
+            let runtime = self.runtime()?;
+            if method == "job.cancel" && !runtime.workspace_backend().location().is_local() {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct RemoteJobCancel {
+                    job_id: String,
+                    #[serde(default, rename = "session_id")]
+                    _session_id: Option<Uuid>,
+                }
+                let args: RemoteJobCancel = object(params)?;
+                if args.job_id.trim().is_empty() {
+                    return Err(RpcError::invalid_params("job_id is required"));
+                }
+                let gate = Arc::clone(runtime.workspace_gate());
+                let lease = gate.execute()?;
+                let backend = Arc::clone(runtime.workspace_backend());
+                return tokio::task::spawn_blocking(move || {
+                    let _lease = lease;
+                    backend.workspace_job_cancel(&args.job_id)
+                })
+                .await
+                .map_err(|_| internal())?;
+            }
+            let jobs = runtime
                 .jobs()
                 .ok_or_else(|| RpcError::new(wire::NOT_READY, "background jobs are unavailable"))?;
             return jobs.handle(method, params).await;
@@ -2239,7 +2334,17 @@ impl Core {
                             "session.auto_continue.set",
                         ]);
                         #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
-                        capabilities.extend(crate::workspace_files::CAPABILITIES);
+                        {
+                            let is_local = self
+                                .runtime
+                                .get()
+                                .is_none_or(|rt| rt.workspace_backend().location().is_local());
+                            capabilities.extend(
+                                crate::workspace_files::CAPABILITIES.iter().copied().filter(
+                                    |cap| is_local || *cap != "workspace.files.open_external",
+                                ),
+                            );
+                        }
                     }
                     capabilities.push("session.thinking.set");
                     capabilities.push("session.settings.live");
@@ -2468,7 +2573,15 @@ impl Core {
                 }
                 if method == "workspace.get" {
                     object::<Empty>(params)?;
-                    let workspace = self.with_store(|store| store.workspace_info()).await?;
+                    let mut workspace = self.with_store(|store| store.workspace_info()).await?;
+                    if let Some(runtime) = self.runtime.get() {
+                        let backend = runtime.workspace_backend();
+                        workspace["location"] = json!(backend.location().wire_location());
+                        if !backend.location().is_local() {
+                            workspace["remote_root"] = json!(backend.location().display_path());
+                            workspace["capabilities"] = json!(backend.capabilities());
+                        }
+                    }
                     let running_session_ids = self
                         .runtime
                         .get()
@@ -2559,49 +2672,58 @@ impl Core {
                 }
                 #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
                 {
+                    let op = crate::workspace_backend::WorkspaceFileOp::from_rpc_method(method)
+                        .ok_or_else(internal)?;
                     let runtime = self.runtime()?;
                     let gate = Arc::clone(runtime.workspace_gate());
-                    // Opening a file in a native application can execute handlers
-                    // (macros/scripts), so it takes the same workspace-write lease as
-                    // an actual file mutation rather than a read-only observation.
-                    let is_write = method == "workspace.files.write"
-                        || method == "workspace.files.mkdir"
-                        || method == "workspace.files.open_external";
-                    let lease = if is_write {
+                    let lease = if op.requires_write_lease() {
                         gate.execute()?
                     } else {
                         gate.observe()?
                     };
                     let writable = gate.is_active();
-                    let tools = Arc::clone(runtime.tool_host());
-                    let op = method.to_owned();
+                    let backend = Arc::clone(runtime.workspace_backend());
                     tokio::task::spawn_blocking(move || {
                         let _lease = lease;
-                        let root = tools.workspace_root();
-                        let checker = tools.snapshot_protected_paths();
-                        let check = |p: &std::path::Path| match &checker {
-                            Ok(f) => Ok(f(p)),
-                            Err(e) => Err(e.code.to_owned()),
-                        };
-                        match op.as_str() {
-                            "workspace.files.list" => {
-                                crate::workspace_files::list(root, params, check)
-                            }
-                            "workspace.files.read" => {
-                                crate::workspace_files::read(root, writable, params, check)
-                            }
-                            "workspace.files.open_external" => {
-                                crate::workspace_files::open_external(root, params, check)
-                            }
-                            "workspace.files.mkdir" => {
-                                crate::workspace_files::mkdir(root, params, check)
-                            }
-                            _ => crate::workspace_files::write(root, params, check),
-                        }
+                        backend.workspace_file_op(op, writable, params)
                     })
                     .await
                     .map_err(|_| internal())?
                 }
+            }
+            "workspace.terminal.open"
+            | "workspace.terminal.input"
+            | "workspace.terminal.output"
+            | "workspace.terminal.resize"
+            | "workspace.terminal.close" => {
+                if !operator {
+                    return Err(RpcError::new(
+                        wire::NOT_FOUND,
+                        "emergency terminal requires an operator ingress",
+                    ));
+                }
+                let op = crate::workspace_backend::WorkspaceTerminalOp::from_rpc_method(method)
+                    .ok_or_else(internal)?;
+                let runtime = self.runtime()?;
+                let gate = Arc::clone(runtime.workspace_gate());
+                let lease = if op.requires_write_lease() {
+                    gate.execute()?
+                } else {
+                    gate.observe()?
+                };
+                let backend = Arc::clone(runtime.workspace_backend());
+                if op == crate::workspace_backend::WorkspaceTerminalOp::Open {
+                    log::info!(
+                        "operator requested remote emergency account-shell open on {} (account permission boundary, not workspace sandbox)",
+                        backend.location().display_path()
+                    );
+                }
+                tokio::task::spawn_blocking(move || {
+                    let _lease = lease;
+                    backend.workspace_terminal_op(op, params)
+                })
+                .await
+                .map_err(|_| internal())?
             }
             "workspace.settings.save" => {
                 let args: SaveWorkspaceSettings = object(params)?;

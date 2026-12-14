@@ -210,6 +210,8 @@ test('context failure separates local estimates, L2 insufficiency and provider r
 test('provider protocol diagnostics distinguish incomplete streams and continuation limits', () => {
   for(const [code,kind,hint] of [
     ['content_block_type','unsupported',/Anthropic Messages.*强制 JSON 回复无关/],
+    ['invalid_function_name','protocol',/协议校验.*未提交.*工具调用.*重试/],
+    ['incomplete_or_duplicate_tool_identity','protocol',/协议校验.*重试/],
     ['missing_terminal','incomplete',/结束事件.*SSE/],
     ['response_continuation_not_supported','unsupported',/思考挡位.*新会话/],
     ['continuation_encrypted_content_missing','protocol',/未返回.*加密推理状态.*reasoning\.encrypted_content.*允许 Responses 回放未加密推理.*新开会话.*不等同于加密续接.*不要重复执行已完成的工具/],

@@ -1,0 +1,1642 @@
+#![forbid(unsafe_code)]
+//! Workspace location model and backend abstraction.
+//!
+//! Phase 1 establishes the `WorkspaceLocation`, `WorkspaceBackend`,
+//! `LocalBackend`, and `BackendResolver` seam without introducing remote
+//! workspace product capabilities. Local workspaces wrap `ToolHost` with zero
+//! regression while remote locations fail closed until the workspace plugin
+//! phases land.
+
+use std::{
+    fmt,
+    path::{Component, Path, PathBuf},
+    sync::{Arc, RwLock},
+    time::Duration,
+};
+
+mod remote_tools;
+
+pub use remote_tools::RemoteToolPlan;
+
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use pa_plugin_protocol::workspace::{
+    FsListResult, FsMkdirResult, FsReadEncoding, FsReadParams, FsReadResult, FsWriteResult,
+    HandshakeResult, JobCancelParams, METHOD_FS_LIST, METHOD_FS_MKDIR, METHOD_FS_READ,
+    METHOD_FS_WRITE, METHOD_JOB_CANCEL, METHOD_SHELL_CLOSE, METHOD_SHELL_INPUT, METHOD_SHELL_OPEN,
+    METHOD_SHELL_OUTPUT, METHOD_SHELL_RESIZE, METHOD_SSH_CLOSE, METHOD_SSH_OPEN, METHOD_SSH_STATUS,
+    RemoteWorkspaceState, SshAuthRef, SshOpenParams, SshOpenResult, SshTarget,
+    WorkspaceCallEnvelope,
+};
+
+use crate::{
+    images::{ImageSource, MAX_IMAGE_BYTES},
+    plugin_registry::classify_media_by_extension,
+    plugin_supervisor::PluginSupervisor,
+    tools::{ToolError, ToolHost, ToolSettings},
+    wire::RpcError,
+};
+
+const REMOTE_FS_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const MAX_REMOTE_EDIT_BYTES: u64 = 256 * 1024;
+const REMOTE_IMAGE_CHUNK_BYTES: usize = 384 * 1024;
+
+const MAX_PATH_BYTES: usize = 4096;
+const MAX_CONNECTION_ID_BYTES: usize = 128;
+
+/// Resolves ephemeral SSH password or key passphrase from the Core/Host
+/// environment so sandboxed workspace plugins (whose child env is scrubbed to
+/// `env_allowlist`) still authenticate with `PasswordEnv` and
+/// `KeyFile.passphrase_env`.
+pub fn resolve_ssh_auth_secret(target: &SshTarget) -> Option<String> {
+    match &target.auth {
+        SshAuthRef::PasswordEnv { env } => std::env::var(env).ok(),
+        SshAuthRef::KeyFile {
+            passphrase_env: Some(env),
+            ..
+        } => std::env::var(env).ok(),
+        SshAuthRef::KeyFile {
+            passphrase_env: None,
+            ..
+        } => None,
+    }
+}
+
+/// Location descriptor for a workspace.
+///
+/// The public wire contract (`workspace.get`, `workbench.list`, `context_info`)
+/// uses [`Self::wire_location`] (`"local"` or `"remote"`), while backend
+/// resolution routes by [`Self::backend_kind`] (`"local"` or `"ssh"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WorkspaceLocation {
+    Local {
+        root: PathBuf,
+    },
+    Ssh {
+        connection_id: String,
+        remote_root: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceLocationError {
+    EmptyLocalRoot,
+    RelativeLocalRoot,
+    ParentTraversal,
+    InvalidControlCharacter,
+    PathTooLong,
+    InvalidConnectionId,
+    RelativeRemoteRoot,
+}
+
+impl WorkspaceLocationError {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::EmptyLocalRoot => "empty_local_root",
+            Self::RelativeLocalRoot => "relative_local_root",
+            Self::ParentTraversal => "parent_traversal",
+            Self::InvalidControlCharacter => "invalid_control_character",
+            Self::PathTooLong => "path_too_long",
+            Self::InvalidConnectionId => "invalid_connection_id",
+            Self::RelativeRemoteRoot => "relative_remote_root",
+        }
+    }
+}
+
+impl fmt::Display for WorkspaceLocationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+impl std::error::Error for WorkspaceLocationError {}
+
+impl WorkspaceLocation {
+    pub const LOCAL_WIRE: &'static str = "local";
+    pub const REMOTE_WIRE: &'static str = "remote";
+
+    pub fn local(root: impl Into<PathBuf>) -> Self {
+        Self::Local { root: root.into() }
+    }
+
+    pub fn ssh(
+        connection_id: impl Into<String>,
+        remote_root: impl Into<String>,
+    ) -> Result<Self, WorkspaceLocationError> {
+        let location = Self::Ssh {
+            connection_id: connection_id.into(),
+            remote_root: remote_root.into(),
+        };
+        location.validate()?;
+        Ok(location)
+    }
+
+    pub fn validate(&self) -> Result<(), WorkspaceLocationError> {
+        match self {
+            Self::Local { root } => validate_local_root(root),
+            Self::Ssh {
+                connection_id,
+                remote_root,
+            } => {
+                validate_connection_id(connection_id)?;
+                validate_remote_root(remote_root)
+            }
+        }
+    }
+
+    /// Coarse location value exposed on Core/WebUI wire payloads.
+    pub fn wire_location(&self) -> &'static str {
+        match self {
+            Self::Local { .. } => Self::LOCAL_WIRE,
+            Self::Ssh { .. } => Self::REMOTE_WIRE,
+        }
+    }
+
+    /// Backend identifier used by [`BackendResolver`].
+    pub fn backend_kind(&self) -> &'static str {
+        match self {
+            Self::Local { .. } => "local",
+            Self::Ssh { .. } => "ssh",
+        }
+    }
+
+    pub fn is_local(&self) -> bool {
+        matches!(self, Self::Local { .. })
+    }
+
+    pub fn is_remote(&self) -> bool {
+        !self.is_local()
+    }
+
+    pub fn local_root(&self) -> Option<&Path> {
+        match self {
+            Self::Local { root } => Some(root.as_path()),
+            Self::Ssh { .. } => None,
+        }
+    }
+
+    pub fn display_path(&self) -> String {
+        match self {
+            Self::Local { root } => root.to_string_lossy().into_owned(),
+            Self::Ssh { remote_root, .. } => remote_root.clone(),
+        }
+    }
+
+    pub fn display_name(&self) -> &str {
+        match self {
+            Self::Local { root } => root.file_name().and_then(|s| s.to_str()).unwrap_or("/"),
+            Self::Ssh { remote_root, .. } => remote_root
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .filter(|seg| !seg.is_empty())
+                .unwrap_or("/"),
+        }
+    }
+}
+
+fn validate_local_root(root: &Path) -> Result<(), WorkspaceLocationError> {
+    if root.as_os_str().is_empty() {
+        return Err(WorkspaceLocationError::EmptyLocalRoot);
+    }
+    if root.as_os_str().len() > MAX_PATH_BYTES {
+        return Err(WorkspaceLocationError::PathTooLong);
+    }
+    if !root.is_absolute() {
+        return Err(WorkspaceLocationError::RelativeLocalRoot);
+    }
+    if root
+        .to_str()
+        .is_some_and(|text| text.chars().any(char::is_control))
+    {
+        return Err(WorkspaceLocationError::InvalidControlCharacter);
+    }
+    if root
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(WorkspaceLocationError::ParentTraversal);
+    }
+    Ok(())
+}
+
+fn validate_connection_id(id: &str) -> Result<(), WorkspaceLocationError> {
+    if id.is_empty() || id.len() > MAX_CONNECTION_ID_BYTES {
+        return Err(WorkspaceLocationError::InvalidConnectionId);
+    }
+    if id
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '/' || ch == '\\')
+    {
+        return Err(WorkspaceLocationError::InvalidConnectionId);
+    }
+    Ok(())
+}
+
+fn validate_remote_root(path: &str) -> Result<(), WorkspaceLocationError> {
+    if !path.starts_with('/') {
+        return Err(WorkspaceLocationError::RelativeRemoteRoot);
+    }
+    if path.len() > MAX_PATH_BYTES {
+        return Err(WorkspaceLocationError::PathTooLong);
+    }
+    if path.chars().any(char::is_control) {
+        return Err(WorkspaceLocationError::InvalidControlCharacter);
+    }
+    if path.split('/').any(|seg| seg == "..") {
+        return Err(WorkspaceLocationError::ParentTraversal);
+    }
+    Ok(())
+}
+
+/// Capabilities supported by a resolved [`WorkspaceBackend`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceCapabilities {
+    pub fs: bool,
+    pub search: bool,
+    pub exec: bool,
+    pub job: bool,
+    pub sandbox: bool,
+    pub shell: bool,
+}
+
+impl WorkspaceCapabilities {
+    pub fn local(os_sandbox_available: bool) -> Self {
+        Self {
+            fs: true,
+            search: true,
+            exec: true,
+            job: true,
+            sandbox: os_sandbox_available,
+            shell: false,
+        }
+    }
+
+    pub fn from_handshake(handshake: &HandshakeResult) -> Self {
+        Self {
+            fs: handshake.has_capability("fs"),
+            search: handshake.has_capability("search"),
+            exec: handshake.has_capability("exec"),
+            job: handshake.has_capability("job"),
+            sandbox: handshake.has_capability("sandbox"),
+            shell: handshake.has_capability("shell"),
+        }
+    }
+}
+
+/// Operator-side workspace file operations exposed over Core RPC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceFileOp {
+    List,
+    Read,
+    Write,
+    Mkdir,
+    OpenExternal,
+}
+
+impl WorkspaceFileOp {
+    pub fn from_rpc_method(method: &str) -> Option<Self> {
+        match method {
+            "workspace.files.list" => Some(Self::List),
+            "workspace.files.read" => Some(Self::Read),
+            "workspace.files.write" => Some(Self::Write),
+            "workspace.files.mkdir" => Some(Self::Mkdir),
+            "workspace.files.open_external" => Some(Self::OpenExternal),
+            _ => None,
+        }
+    }
+
+    /// Opening a file in a native application can execute handlers (macros/scripts),
+    /// so it takes the same workspace-write lease as an actual file mutation.
+    pub fn requires_write_lease(self) -> bool {
+        matches!(self, Self::Write | Self::Mkdir | Self::OpenExternal)
+    }
+}
+
+/// Operator-side lightweight emergency terminal operations exposed over Core RPC
+/// (ADR-094 #5: account-level boundary, explicit confirmation, no auto-reconnect).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceTerminalOp {
+    Open,
+    Input,
+    Output,
+    Resize,
+    Close,
+}
+
+impl WorkspaceTerminalOp {
+    pub fn from_rpc_method(method: &str) -> Option<Self> {
+        match method {
+            "workspace.terminal.open" => Some(Self::Open),
+            "workspace.terminal.input" => Some(Self::Input),
+            "workspace.terminal.output" => Some(Self::Output),
+            "workspace.terminal.resize" => Some(Self::Resize),
+            "workspace.terminal.close" => Some(Self::Close),
+            _ => None,
+        }
+    }
+
+    pub fn requires_write_lease(self) -> bool {
+        !matches!(self, Self::Output)
+    }
+
+    pub fn plugin_method(self) -> &'static str {
+        match self {
+            Self::Open => METHOD_SHELL_OPEN,
+            Self::Input => METHOD_SHELL_INPUT,
+            Self::Output => METHOD_SHELL_OUTPUT,
+            Self::Resize => METHOD_SHELL_RESIZE,
+            Self::Close => METHOD_SHELL_CLOSE,
+        }
+    }
+}
+
+/// Execution backend boundary for a workspace.
+///
+/// Local workspaces implement this via [`LocalBackend`] wrapping `ToolHost`;
+/// remote workspace plugins will supply their own implementation in later phases.
+pub trait WorkspaceBackend: Send + Sync {
+    fn location(&self) -> &WorkspaceLocation;
+    fn capabilities(&self) -> WorkspaceCapabilities;
+    fn context_info(&self) -> Value;
+    fn definitions(&self) -> Vec<Value>;
+    fn executor_info(&self) -> Vec<Value>;
+    fn read_image_source(&self, source: &ImageSource) -> Result<Vec<u8>, ToolError>;
+    fn workspace_file_op(
+        &self,
+        op: WorkspaceFileOp,
+        writable: bool,
+        params: Value,
+    ) -> Result<Value, RpcError>;
+
+    fn workspace_terminal_op(
+        &self,
+        _op: WorkspaceTerminalOp,
+        _params: Value,
+    ) -> Result<Value, RpcError> {
+        Err(RpcError::new(
+            crate::wire::NOT_READY,
+            "emergency terminal is only available for remote workspaces with shell capability",
+        )
+        .with_data(json!({ "code": "terminal_unavailable" })))
+    }
+
+    /// Prepares a remote model tool call (`system.time`, `file.*`, `command.execute`,
+    /// `job.start`, `job.read`). Local backends return `None` and use `ToolHost`.
+    fn prepare_remote_tool(
+        &self,
+        _call_id: uuid::Uuid,
+        _name: &str,
+        _arguments: Value,
+        _mode: crate::permission::PermissionMode,
+    ) -> Option<Result<RemoteToolPlan, ToolError>> {
+        None
+    }
+
+    /// Executes a prepared remote model tool plan asynchronously through the plugin.
+    fn execute_remote_tool<'a>(
+        &'a self,
+        _plan: RemoteToolPlan,
+        _cancel: tokio_util::sync::CancellationToken,
+        _start: crate::tools::StartFn,
+        _not_after: std::time::Instant,
+    ) -> Option<
+        std::pin::Pin<Box<dyn std::future::Future<Output = crate::tools::ToolOutcome> + Send + 'a>>,
+    > {
+        None
+    }
+
+    /// Cancels an active remote background job when supported by the backend.
+    fn workspace_job_cancel(&self, _job_id: &str) -> Result<Value, RpcError> {
+        Err(RpcError::new(
+            crate::wire::NOT_READY,
+            "remote job cancellation is unavailable on this workspace backend",
+        ))
+    }
+
+    /// Queries SSH session status held by this worker's independent workspace plugin.
+    fn workspace_ssh_status(&self, _params: Value) -> Result<Option<Value>, RpcError> {
+        Ok(None)
+    }
+
+    /// Closes matching SSH session(s) held by this worker's independent workspace plugin.
+    fn workspace_ssh_close(&self, _params: Value) -> Result<Option<Value>, RpcError> {
+        Ok(None)
+    }
+
+    /// Re-opens this worker's SSH helper session (for example after `install_helper`)
+    /// and refreshes advertised capabilities in place if the target matches.
+    fn workspace_ssh_reconnect(
+        &self,
+        _connection_id: &str,
+        _remote_root: &str,
+        _trust_host_key_sha256: Option<String>,
+        _helper_binary_path: Option<String>,
+    ) -> Result<bool, RpcError> {
+        Ok(false)
+    }
+
+    /// Explicit opt-in bridge for local-only subsystems (local `ToolHost`
+    /// command execution, host credential protection, local `AGENTS.md`/skills).
+    fn local_tool_host(&self) -> Option<&Arc<ToolHost>> {
+        None
+    }
+}
+
+/// Local workspace backend backed directly by `ToolHost`.
+pub struct LocalBackend {
+    location: WorkspaceLocation,
+    tools: Arc<ToolHost>,
+}
+
+impl LocalBackend {
+    pub fn new(tools: Arc<ToolHost>) -> Self {
+        let location = tools.location();
+        Self { location, tools }
+    }
+
+    pub fn open(workspace: &Path, settings: ToolSettings) -> Result<Self, ToolError> {
+        let host = ToolHost::new(workspace, settings)?;
+        Ok(Self::new(Arc::new(host)))
+    }
+
+    pub fn tool_host(&self) -> &Arc<ToolHost> {
+        &self.tools
+    }
+}
+
+impl WorkspaceBackend for LocalBackend {
+    fn location(&self) -> &WorkspaceLocation {
+        &self.location
+    }
+
+    fn capabilities(&self) -> WorkspaceCapabilities {
+        WorkspaceCapabilities::local(self.tools.local_os_sandbox_available())
+    }
+
+    fn context_info(&self) -> Value {
+        self.tools.context_info()
+    }
+
+    fn definitions(&self) -> Vec<Value> {
+        self.tools.definitions()
+    }
+
+    fn executor_info(&self) -> Vec<Value> {
+        self.tools.executor_info()
+    }
+
+    fn read_image_source(&self, source: &ImageSource) -> Result<Vec<u8>, ToolError> {
+        self.tools.read_image_source(source)
+    }
+
+    fn workspace_file_op(
+        &self,
+        op: WorkspaceFileOp,
+        writable: bool,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        #[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
+        {
+            let _ = (op, writable, params);
+            return Err(RpcError::new(
+                crate::wire::NOT_READY,
+                "workspace files are unavailable on this platform",
+            ));
+        }
+        #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+        {
+            let root = self.tools.workspace_root();
+            let checker = self.tools.snapshot_protected_paths();
+            let check = |p: &Path| match &checker {
+                Ok(f) => Ok(f(p)),
+                Err(e) => Err(e.code.to_owned()),
+            };
+            match op {
+                WorkspaceFileOp::List => crate::workspace_files::list(root, params, check),
+                WorkspaceFileOp::Read => {
+                    crate::workspace_files::read(root, writable, params, check)
+                }
+                WorkspaceFileOp::OpenExternal => {
+                    crate::workspace_files::open_external(root, params, check)
+                }
+                WorkspaceFileOp::Mkdir => crate::workspace_files::mkdir(root, params, check),
+                WorkspaceFileOp::Write => crate::workspace_files::write(root, params, check),
+            }
+        }
+    }
+
+    fn local_tool_host(&self) -> Option<&Arc<ToolHost>> {
+        Some(&self.tools)
+    }
+}
+
+/// Remote workspace backend routed to an enabled `kind = "workspace"` plugin.
+///
+/// Operator file operations (`workspace.files.*`), remote image reads, and
+/// helper-backed workspace RPCs route through [`PluginSupervisor::call_daemon_rpc`]
+/// using [`WorkspaceCallEnvelope`].
+pub struct PluginWorkspaceBackend {
+    location: WorkspaceLocation,
+    plugin_id: String,
+    handshake: RwLock<HandshakeResult>,
+    ssh_target: Option<SshTarget>,
+    supervisor: Arc<PluginSupervisor>,
+    runtime_handle: Option<tokio::runtime::Handle>,
+}
+
+impl PluginWorkspaceBackend {
+    pub fn new(
+        location: WorkspaceLocation,
+        plugin_id: String,
+        handshake: HandshakeResult,
+        supervisor: Arc<PluginSupervisor>,
+    ) -> Self {
+        Self {
+            location,
+            plugin_id,
+            handshake: RwLock::new(handshake),
+            ssh_target: None,
+            supervisor,
+            runtime_handle: tokio::runtime::Handle::try_current().ok(),
+        }
+    }
+
+    pub fn with_ssh_target(mut self, target: SshTarget) -> Self {
+        self.ssh_target = Some(target);
+        self
+    }
+
+    pub fn plugin_id(&self) -> &str {
+        &self.plugin_id
+    }
+
+    pub fn handshake_snapshot(&self) -> HandshakeResult {
+        self.handshake
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn supervisor(&self) -> &Arc<PluginSupervisor> {
+        &self.supervisor
+    }
+
+    fn remote_scope(&self) -> Result<(&str, &str), RpcError> {
+        match &self.location {
+            WorkspaceLocation::Ssh {
+                connection_id,
+                remote_root,
+            } => Ok((connection_id.as_str(), remote_root.as_str())),
+            WorkspaceLocation::Local { .. } => Err(RpcError::new(
+                crate::wire::NOT_READY,
+                "local location cannot invoke remote workspace plugin",
+            )),
+        }
+    }
+
+    /// Calls a session-bound method (`fs.*`, `proc.*`, `job.*`, `shell.*`) on the
+    /// workspace plugin for this backend's `(connection_id, remote_root)`.
+    pub async fn call_remote_method(
+        &self,
+        method: &str,
+        params: Value,
+        rpc_timeout: Duration,
+    ) -> Result<Value, RpcError> {
+        let (connection_id, remote_root) = self.remote_scope()?;
+        let envelope = json!(WorkspaceCallEnvelope {
+            connection_id: connection_id.to_string(),
+            remote_root: remote_root.to_string(),
+            params: if params.is_null() { json!({}) } else { params },
+        });
+        self.supervisor
+            .call_daemon_rpc(&self.plugin_id, method, envelope, rpc_timeout)
+            .await
+    }
+
+    fn block_on_rpc<F, T>(&self, fut: F) -> Result<T, RpcError>
+    where
+        F: std::future::Future<Output = T>,
+    {
+        let handle = self
+            .runtime_handle
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+            .ok_or_else(|| {
+                RpcError::new(
+                    crate::wire::NOT_READY,
+                    "no async runtime available for remote workspace call",
+                )
+            })?;
+        if tokio::runtime::Handle::try_current()
+            .is_ok_and(|cur| cur.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        {
+            Ok(tokio::task::block_in_place(|| handle.block_on(fut)))
+        } else {
+            Ok(handle.block_on(fut))
+        }
+    }
+
+    pub async fn workspace_file_op_async(
+        &self,
+        op: WorkspaceFileOp,
+        workspace_writable: bool,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        if !self.handshake_snapshot().has_capability("fs") {
+            return Err(RpcError::new(
+                crate::wire::NOT_READY,
+                "remote workspace plugin does not advertise 'fs' capability",
+            ));
+        }
+        match op {
+            WorkspaceFileOp::OpenExternal => Err(RpcError::new(
+                crate::wire::NOT_READY,
+                "opening files in a local desktop application is unavailable for remote workspaces",
+            )
+            .with_data(json!({ "code": "remote_open_external_unsupported" }))),
+            WorkspaceFileOp::List => {
+                let raw = self
+                    .call_remote_method(METHOD_FS_LIST, params, REMOTE_FS_RPC_TIMEOUT)
+                    .await?;
+                let parsed: FsListResult = serde_json::from_value(raw).map_err(|_| {
+                    RpcError::new(crate::wire::NOT_READY, "malformed remote fs.list response")
+                })?;
+                let projected: Vec<Value> = parsed
+                    .entries
+                    .into_iter()
+                    .map(|e| {
+                        let is_dir = e.kind == "dir";
+                        let media = if is_dir {
+                            None
+                        } else {
+                            Some(classify_media_by_extension(&e.name))
+                        };
+                        json!({
+                            "name": e.name,
+                            "path": e.path,
+                            "kind": e.kind,
+                            "bytes": e.bytes,
+                            "extension": media.map_or("", |m| m.extension),
+                            "media_kind": media.map_or("directory", |m| m.kind),
+                            "mime": media.map_or("", |m| m.mime),
+                            "symlink": e.symlink,
+                        })
+                    })
+                    .collect();
+                Ok(json!({
+                    "path": parsed.path,
+                    "entries": projected,
+                    "truncated": parsed.truncated,
+                    "total_seen": parsed.total_seen,
+                }))
+            }
+            WorkspaceFileOp::Read => {
+                let mut req: FsReadParams =
+                    serde_json::from_value(if params.is_null() { json!({}) } else { params })
+                        .map_err(|_| {
+                            RpcError::invalid_params("invalid workspace.files.read parameters")
+                        })?;
+                let pre_media = classify_media_by_extension(&req.path);
+                let auto_omit_binary = req.encoding == FsReadEncoding::Auto
+                    && ((pre_media.kind == "image" && pre_media.extension != "svg")
+                        || pre_media.kind == "document");
+                if auto_omit_binary {
+                    req.offset = 0;
+                    req.max_bytes = Some(1);
+                }
+                let raw = self
+                    .call_remote_method(METHOD_FS_READ, json!(req), REMOTE_FS_RPC_TIMEOUT)
+                    .await?;
+                let parsed: FsReadResult = serde_json::from_value(raw).map_err(|_| {
+                    RpcError::new(crate::wire::NOT_READY, "malformed remote fs.read response")
+                })?;
+                let media = classify_media_by_extension(&parsed.path);
+                let media_json = json!({
+                    "extension": media.extension,
+                    "kind": media.kind,
+                    "mime": media.mime,
+                    "display_aware": media.display_aware,
+                });
+                let is_svg = media.extension == "svg";
+                let auto_omit_binary = req.encoding == FsReadEncoding::Auto
+                    && ((media.kind == "image" && !is_svg) || media.kind == "document");
+                if auto_omit_binary {
+                    return Ok(json!({
+                        "path": parsed.path,
+                        "bytes": parsed.bytes,
+                        "offset": 0,
+                        "chunk_bytes": 0,
+                        "next_offset": 0,
+                        "has_more": parsed.bytes > 0,
+                        "sha256": parsed.sha256,
+                        "encoding": "omitted",
+                        "content": Value::Null,
+                        "binary": true,
+                        "truncated": false,
+                        "writable": false,
+                        "media": media_json,
+                    }));
+                }
+                let writable = workspace_writable
+                    && !parsed.binary
+                    && !parsed.symlink
+                    && !parsed.in_git
+                    && !parsed.truncated
+                    && parsed.bytes <= MAX_REMOTE_EDIT_BYTES;
+                Ok(json!({
+                    "path": parsed.path,
+                    "bytes": parsed.bytes,
+                    "offset": parsed.offset,
+                    "chunk_bytes": parsed.chunk_bytes,
+                    "next_offset": parsed.next_offset,
+                    "has_more": parsed.has_more,
+                    "sha256": parsed.sha256,
+                    "encoding": parsed.encoding,
+                    "content": parsed.content,
+                    "binary": parsed.binary,
+                    "truncated": parsed.truncated,
+                    "writable": writable,
+                    "media": media_json,
+                }))
+            }
+            WorkspaceFileOp::Write => {
+                let raw = self
+                    .call_remote_method(METHOD_FS_WRITE, params, REMOTE_FS_RPC_TIMEOUT)
+                    .await?;
+                let parsed: FsWriteResult = serde_json::from_value(raw).map_err(|_| {
+                    RpcError::new(crate::wire::NOT_READY, "malformed remote fs.write response")
+                })?;
+                Ok(json!({
+                    "path": parsed.path,
+                    "bytes": parsed.bytes,
+                    "sha256": parsed.sha256,
+                    "created": parsed.created,
+                    "effect": parsed.effect,
+                }))
+            }
+            WorkspaceFileOp::Mkdir => {
+                let raw = self
+                    .call_remote_method(METHOD_FS_MKDIR, params, REMOTE_FS_RPC_TIMEOUT)
+                    .await?;
+                let parsed: FsMkdirResult = serde_json::from_value(raw).map_err(|_| {
+                    RpcError::new(crate::wire::NOT_READY, "malformed remote fs.mkdir response")
+                })?;
+                Ok(json!({
+                    "path": parsed.path,
+                    "created": parsed.created,
+                    "effect": parsed.effect,
+                }))
+            }
+        }
+    }
+
+    pub async fn read_image_source_async(
+        &self,
+        source: &ImageSource,
+    ) -> Result<Vec<u8>, ToolError> {
+        if !self.handshake_snapshot().has_capability("fs") {
+            return Err(ToolError::new("remote_workspace_not_ready", false));
+        }
+        let mut out = Vec::new();
+        let mut offset = 0u64;
+        loop {
+            let params = json!(FsReadParams {
+                path: source.path.clone(),
+                offset,
+                max_bytes: Some(REMOTE_IMAGE_CHUNK_BYTES),
+                encoding: FsReadEncoding::Base64,
+            });
+            let raw = self
+                .call_remote_method(METHOD_FS_READ, params, REMOTE_FS_RPC_TIMEOUT)
+                .await
+                .map_err(|err| map_remote_image_error(&err))?;
+            let parsed: FsReadResult = serde_json::from_value(raw)
+                .map_err(|_| ToolError::new("filesystem_error", false))?;
+            if parsed.bytes > MAX_IMAGE_BYTES as u64 {
+                return Err(ToolError::new("image_too_large", false));
+            }
+            let encoded = parsed
+                .content
+                .as_deref()
+                .ok_or_else(|| ToolError::new("filesystem_error", false))?;
+            let chunk = BASE64
+                .decode(encoded.as_bytes())
+                .map_err(|_| ToolError::new("filesystem_error", false))?;
+            if out.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
+                return Err(ToolError::new("image_too_large", false));
+            }
+            out.extend_from_slice(&chunk);
+            if !parsed.has_more || chunk.is_empty() || parsed.next_offset <= offset {
+                break;
+            }
+            offset = parsed.next_offset;
+        }
+        Ok(out)
+    }
+}
+
+fn map_remote_image_error(err: &RpcError) -> ToolError {
+    if let Some(code) = err
+        .data
+        .as_ref()
+        .and_then(|d| d.get("code"))
+        .and_then(Value::as_str)
+    {
+        match code {
+            "outside_workspace" | "invalid_workspace_path" => {
+                return ToolError::new("outside_workspace", false);
+            }
+            "not_found" => return ToolError::new("not_found", false),
+            _ => {}
+        }
+    }
+    if err.code == crate::wire::NOT_FOUND {
+        return ToolError::new("not_found", false);
+    }
+    ToolError::new("filesystem_error", false)
+}
+
+impl WorkspaceBackend for PluginWorkspaceBackend {
+    fn location(&self) -> &WorkspaceLocation {
+        &self.location
+    }
+
+    fn capabilities(&self) -> WorkspaceCapabilities {
+        let hs = self.handshake_snapshot();
+        WorkspaceCapabilities::from_handshake(&hs)
+    }
+
+    fn context_info(&self) -> Value {
+        let hs = self.handshake_snapshot();
+        serde_json::json!({
+            "workspace_root": self.location.display_path(),
+            "display": self.location.display_path(),
+            "location": self.location.wire_location(),
+            "backend": hs.backend_id,
+            "plugin_id": self.plugin_id,
+            "plugin_version": hs.plugin_version,
+            "protocol": format!("{}.{}", hs.protocol.major, hs.protocol.minor),
+            "supported": hs.has_capability("fs"),
+            "capabilities": hs.capabilities,
+        })
+    }
+
+    fn definitions(&self) -> Vec<Value> {
+        let hs = self.handshake_snapshot();
+        remote_tools::remote_tool_definitions(&hs)
+    }
+
+    fn executor_info(&self) -> Vec<Value> {
+        Vec::new()
+    }
+
+    fn read_image_source(&self, source: &ImageSource) -> Result<Vec<u8>, ToolError> {
+        self.block_on_rpc(self.read_image_source_async(source))
+            .unwrap_or_else(|_| Err(ToolError::new("remote_workspace_not_ready", false)))
+    }
+
+    fn workspace_file_op(
+        &self,
+        op: WorkspaceFileOp,
+        writable: bool,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        self.block_on_rpc(self.workspace_file_op_async(op, writable, params))?
+    }
+
+    fn workspace_terminal_op(
+        &self,
+        op: WorkspaceTerminalOp,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        if !self.handshake_snapshot().has_capability("shell") {
+            return Err(RpcError::new(
+                crate::wire::NOT_READY,
+                "remote workspace plugin does not advertise 'shell' capability",
+            )
+            .with_data(json!({ "code": "terminal_unavailable" })));
+        }
+        self.block_on_rpc(self.call_remote_method(
+            op.plugin_method(),
+            params,
+            REMOTE_FS_RPC_TIMEOUT,
+        ))?
+    }
+
+    fn workspace_job_cancel(&self, job_id: &str) -> Result<Value, RpcError> {
+        if !self.handshake_snapshot().has_capability("job") {
+            return Err(RpcError::new(
+                crate::wire::NOT_READY,
+                "remote workspace plugin does not advertise 'job' capability",
+            ));
+        }
+        self.block_on_rpc(self.call_remote_method(
+            METHOD_JOB_CANCEL,
+            json!(JobCancelParams {
+                job_id: job_id.to_string()
+            }),
+            REMOTE_FS_RPC_TIMEOUT,
+        ))?
+    }
+
+    fn workspace_ssh_status(&self, params: Value) -> Result<Option<Value>, RpcError> {
+        let val = self.block_on_rpc(self.supervisor.call_daemon_rpc(
+            &self.plugin_id,
+            METHOD_SSH_STATUS,
+            params,
+            Duration::from_secs(15),
+        ))??;
+        Ok(Some(val))
+    }
+
+    fn workspace_ssh_close(&self, params: Value) -> Result<Option<Value>, RpcError> {
+        let val = self.block_on_rpc(self.supervisor.call_daemon_rpc(
+            &self.plugin_id,
+            METHOD_SSH_CLOSE,
+            params,
+            Duration::from_secs(15),
+        ))??;
+        if val
+            .get("closed")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n > 0)
+        {
+            self.handshake
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .capabilities
+                .clear();
+        }
+        Ok(Some(val))
+    }
+
+    fn workspace_ssh_reconnect(
+        &self,
+        connection_id: &str,
+        remote_root: &str,
+        trust_host_key_sha256: Option<String>,
+        helper_binary_path: Option<String>,
+    ) -> Result<bool, RpcError> {
+        let Ok((my_conn, my_root)) = self.remote_scope() else {
+            return Ok(false);
+        };
+        if my_conn != connection_id || (!remote_root.is_empty() && my_root != remote_root) {
+            return Ok(false);
+        }
+        let Some(target) = self.ssh_target.clone() else {
+            return Ok(false);
+        };
+        let auth_secret = resolve_ssh_auth_secret(&target);
+        let open_params = json!(SshOpenParams {
+            target,
+            trust_host_key_sha256,
+            helper_binary_path,
+            auth_secret,
+        });
+        let raw = self.block_on_rpc(self.supervisor.call_daemon_rpc(
+            &self.plugin_id,
+            METHOD_SSH_OPEN,
+            open_params,
+            Duration::from_secs(35),
+        ))??;
+        let opened: SshOpenResult = serde_json::from_value(raw).map_err(|_| {
+            RpcError::new(crate::wire::NOT_READY, "malformed ssh.open reconnect reply")
+        })?;
+        if opened.state == RemoteWorkspaceState::Ready {
+            self.handshake
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .capabilities = opened.capabilities;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn prepare_remote_tool(
+        &self,
+        call_id: uuid::Uuid,
+        name: &str,
+        arguments: Value,
+        mode: crate::permission::PermissionMode,
+    ) -> Option<Result<RemoteToolPlan, ToolError>> {
+        let hs = self.handshake_snapshot();
+        Some(remote_tools::prepare_remote_tool(
+            &hs,
+            &self.location,
+            call_id,
+            name,
+            arguments,
+            mode,
+        ))
+    }
+
+    fn execute_remote_tool<'a>(
+        &'a self,
+        plan: RemoteToolPlan,
+        cancel: tokio_util::sync::CancellationToken,
+        start: crate::tools::StartFn,
+        not_after: std::time::Instant,
+    ) -> Option<
+        std::pin::Pin<Box<dyn std::future::Future<Output = crate::tools::ToolOutcome> + Send + 'a>>,
+    > {
+        Some(Box::pin(remote_tools::execute_remote_tool(
+            self, plan, cancel, start, not_after,
+        )))
+    }
+}
+
+#[derive(Debug)]
+pub enum BackendResolveError {
+    InvalidLocation(WorkspaceLocationError),
+    UnsupportedBackend {
+        backend: &'static str,
+    },
+    PluginUnavailable {
+        backend: &'static str,
+        detail: String,
+    },
+    LocalInit(ToolError),
+}
+
+impl BackendResolveError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidLocation(err) => err.code(),
+            Self::UnsupportedBackend { .. } => "unsupported_workspace_backend",
+            Self::PluginUnavailable { .. } => "workspace_plugin_unavailable",
+            Self::LocalInit(err) => err.code,
+        }
+    }
+}
+
+impl fmt::Display for BackendResolveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidLocation(err) => write!(f, "invalid workspace location: {err}"),
+            Self::UnsupportedBackend { backend } => {
+                write!(f, "workspace backend '{backend}' is not supported")
+            }
+            Self::PluginUnavailable { backend, detail } => {
+                write!(
+                    f,
+                    "workspace plugin for '{backend}' is unavailable: {detail}"
+                )
+            }
+            Self::LocalInit(err) => write!(f, "local workspace initialization failed: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for BackendResolveError {}
+
+impl From<WorkspaceLocationError> for BackendResolveError {
+    fn from(value: WorkspaceLocationError) -> Self {
+        Self::InvalidLocation(value)
+    }
+}
+
+impl From<ToolError> for BackendResolveError {
+    fn from(value: ToolError) -> Self {
+        Self::LocalInit(value)
+    }
+}
+
+/// Resolves a [`WorkspaceLocation`] into its concrete [`WorkspaceBackend`].
+pub struct BackendResolver;
+
+impl BackendResolver {
+    pub fn open(
+        location: &WorkspaceLocation,
+        settings: ToolSettings,
+    ) -> Result<Arc<dyn WorkspaceBackend>, BackendResolveError> {
+        location.validate()?;
+        match location {
+            WorkspaceLocation::Local { root } => Ok(Arc::new(LocalBackend::open(root, settings)?)),
+            WorkspaceLocation::Ssh { .. } => Err(BackendResolveError::UnsupportedBackend {
+                backend: location.backend_kind(),
+            }),
+        }
+    }
+
+    pub fn from_local_host(
+        location: &WorkspaceLocation,
+        tools: Arc<ToolHost>,
+    ) -> Result<Arc<dyn WorkspaceBackend>, BackendResolveError> {
+        location.validate()?;
+        match location {
+            WorkspaceLocation::Local { .. } => Ok(Arc::new(LocalBackend::new(tools))),
+            WorkspaceLocation::Ssh { .. } => Err(BackendResolveError::UnsupportedBackend {
+                backend: location.backend_kind(),
+            }),
+        }
+    }
+
+    /// Resolves `location` using `LocalBackend` for local workspaces (never touching
+    /// `PluginSupervisor`) and an active handshaken `kind = "workspace"` plugin for
+    /// remote locations.
+    pub async fn resolve_with_plugins(
+        location: &WorkspaceLocation,
+        settings: ToolSettings,
+        supervisor: &Arc<PluginSupervisor>,
+    ) -> Result<Arc<dyn WorkspaceBackend>, BackendResolveError> {
+        location.validate()?;
+        match location {
+            WorkspaceLocation::Local { root } => Ok(Arc::new(LocalBackend::open(root, settings)?)),
+            WorkspaceLocation::Ssh { .. } => {
+                let backend = location.backend_kind();
+                let (plugin_id, handshake) = supervisor
+                    .ensure_workspace_backend(backend)
+                    .await
+                    .map_err(|err| BackendResolveError::PluginUnavailable {
+                        backend,
+                        detail: err.message,
+                    })?;
+                Ok(Arc::new(PluginWorkspaceBackend::new(
+                    location.clone(),
+                    plugin_id,
+                    handshake,
+                    Arc::clone(supervisor),
+                )))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn workspace_location_validates_local_and_ssh_variants() {
+        let local = WorkspaceLocation::local("/home/user/project");
+        assert!(local.validate().is_ok());
+        assert_eq!(local.wire_location(), "local");
+        assert_eq!(local.backend_kind(), "local");
+        assert!(local.is_local());
+        assert!(!local.is_remote());
+        assert_eq!(local.local_root(), Some(Path::new("/home/user/project")));
+        assert_eq!(local.display_name(), "project");
+        assert_eq!(WorkspaceLocation::local("/").display_name(), "/");
+
+        assert_eq!(
+            WorkspaceLocation::local("").validate(),
+            Err(WorkspaceLocationError::EmptyLocalRoot)
+        );
+        assert_eq!(
+            WorkspaceLocation::local("relative/path").validate(),
+            Err(WorkspaceLocationError::RelativeLocalRoot)
+        );
+        assert_eq!(
+            WorkspaceLocation::local("/tmp/../etc").validate(),
+            Err(WorkspaceLocationError::ParentTraversal)
+        );
+        assert_eq!(
+            WorkspaceLocation::local("/tmp/bad\nname").validate(),
+            Err(WorkspaceLocationError::InvalidControlCharacter)
+        );
+
+        let ssh = WorkspaceLocation::ssh("dev-box", "/srv/app/").unwrap();
+        assert_eq!(ssh.wire_location(), "remote");
+        assert_eq!(ssh.backend_kind(), "ssh");
+        assert!(ssh.is_remote());
+        assert_eq!(ssh.local_root(), None);
+        assert_eq!(ssh.display_path(), "/srv/app/");
+        assert_eq!(ssh.display_name(), "app");
+        assert_eq!(
+            WorkspaceLocation::ssh("dev-box", "/")
+                .unwrap()
+                .display_name(),
+            "/"
+        );
+
+        assert_eq!(
+            WorkspaceLocation::ssh("", "/srv/app"),
+            Err(WorkspaceLocationError::InvalidConnectionId)
+        );
+        assert_eq!(
+            WorkspaceLocation::ssh("bad id", "/srv/app"),
+            Err(WorkspaceLocationError::InvalidConnectionId)
+        );
+        assert_eq!(
+            WorkspaceLocation::ssh("bad/id", "/srv/app"),
+            Err(WorkspaceLocationError::InvalidConnectionId)
+        );
+        assert_eq!(
+            WorkspaceLocation::ssh("dev-box", "relative/dir"),
+            Err(WorkspaceLocationError::RelativeRemoteRoot)
+        );
+        assert_eq!(
+            WorkspaceLocation::ssh("dev-box", "/srv/../etc"),
+            Err(WorkspaceLocationError::ParentTraversal)
+        );
+        assert_eq!(
+            WorkspaceLocation::ssh("dev-box", "/srv/\0app"),
+            Err(WorkspaceLocationError::InvalidControlCharacter)
+        );
+    }
+
+    #[test]
+    fn workspace_location_serde_roundtrip_and_rejects_unknown_fields() {
+        let local = WorkspaceLocation::local("/tmp/ws");
+        let encoded = serde_json::to_string(&local).unwrap();
+        assert_eq!(
+            serde_json::from_str::<WorkspaceLocation>(&encoded).unwrap(),
+            local
+        );
+
+        let ssh = WorkspaceLocation::ssh("prod-1", "/opt/repo").unwrap();
+        let encoded = serde_json::to_string(&ssh).unwrap();
+        assert_eq!(
+            serde_json::from_str::<WorkspaceLocation>(&encoded).unwrap(),
+            ssh
+        );
+
+        let extra = r#"{"kind":"ssh","connection_id":"a","remote_root":"/x","extra":1}"#;
+        assert!(serde_json::from_str::<WorkspaceLocation>(extra).is_err());
+    }
+
+    #[test]
+    fn workspace_file_op_mapping_and_lease_classification() {
+        assert_eq!(
+            WorkspaceFileOp::from_rpc_method("workspace.files.list"),
+            Some(WorkspaceFileOp::List)
+        );
+        assert!(!WorkspaceFileOp::List.requires_write_lease());
+        assert!(!WorkspaceFileOp::Read.requires_write_lease());
+        assert!(WorkspaceFileOp::Write.requires_write_lease());
+        assert!(WorkspaceFileOp::Mkdir.requires_write_lease());
+        assert!(WorkspaceFileOp::OpenExternal.requires_write_lease());
+        assert_eq!(WorkspaceFileOp::from_rpc_method("workspace.get"), None);
+    }
+
+    #[test]
+    fn resolver_fails_closed_for_ssh_in_phase_1() {
+        let ssh = WorkspaceLocation::ssh("dev-box", "/srv/repo").unwrap();
+        let err = match BackendResolver::open(&ssh, ToolSettings::default()) {
+            Ok(_) => panic!("ssh backend must fail closed in phase 1"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code(), "unsupported_workspace_backend");
+        assert!(matches!(
+            err,
+            BackendResolveError::UnsupportedBackend { backend: "ssh" }
+        ));
+    }
+
+    #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+    #[test]
+    fn local_backend_resolves_and_enforces_workspace_file_ops_and_protection() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir(&workspace).unwrap();
+        let secret = workspace.join("secret.txt");
+        std::fs::write(&secret, "top-secret").unwrap();
+
+        let location = WorkspaceLocation::local(&workspace);
+        let resolved = BackendResolver::open(&location, ToolSettings::default()).unwrap();
+        assert!(resolved.location().is_local());
+        assert_eq!(resolved.location().wire_location(), "local");
+        assert_eq!(resolved.context_info()["location"], "local");
+        assert!(resolved.capabilities().fs);
+        assert!(resolved.capabilities().exec);
+        assert!(!resolved.capabilities().shell);
+        assert!(!resolved.definitions().is_empty());
+        assert!(resolved.local_tool_host().is_some());
+
+        // Exercise operator file ops through the WorkspaceBackend trait.
+        let mut host = ToolHost::new(&workspace, ToolSettings::default()).unwrap();
+        host.protect(&secret).unwrap();
+        let backend = BackendResolver::from_local_host(&location, Arc::new(host)).unwrap();
+
+        backend
+            .workspace_file_op(WorkspaceFileOp::Mkdir, true, json!({"path": "sub"}))
+            .unwrap();
+        backend
+            .workspace_file_op(
+                WorkspaceFileOp::Write,
+                true,
+                json!({"path": "sub/hello.txt", "content": "hi", "create": true}),
+            )
+            .unwrap();
+        let read = backend
+            .workspace_file_op(
+                WorkspaceFileOp::Read,
+                true,
+                json!({"path": "sub/hello.txt"}),
+            )
+            .unwrap();
+        assert_eq!(read["content"], "hi");
+
+        let listed = backend
+            .workspace_file_op(WorkspaceFileOp::List, true, json!({}))
+            .unwrap();
+        let names: Vec<&str> = listed["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["name"].as_str())
+            .collect();
+        assert!(names.contains(&"sub"));
+        assert!(!names.contains(&"secret.txt"));
+
+        // Protected file must fail closed on read.
+        assert!(
+            backend
+                .workspace_file_op(WorkspaceFileOp::Read, true, json!({"path": "secret.txt"}))
+                .is_err()
+        );
+        // Emergency terminal fails closed on local workspaces.
+        let term_err = backend
+            .workspace_terminal_op(
+                WorkspaceTerminalOp::Open,
+                json!({"confirm_account_shell": true}),
+            )
+            .unwrap_err();
+        assert_eq!(term_err.data.unwrap()["code"], "terminal_unavailable");
+    }
+
+    #[tokio::test]
+    async fn plugin_workspace_backend_routes_file_ops_and_rejects_open_external() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        let plugins_dir = temp.path().join("plugins");
+        let ssh_dir = plugins_dir.join("ssh");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+
+        // Minimal mock workspace plugin speaking workspace.handshake + fs.* over stdio.
+        let script = ssh_dir.join("mock-ssh.py");
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import base64, hashlib, json, sys
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("type") == "plugin.bootstrap":
+        print(json.dumps({"type": "plugin.ready", "id": "ssh", "protocol": {"major": 1, "minor": 0}}), flush=True)
+        continue
+    rid = msg["id"]
+    m = msg["method"]
+    p = msg.get("params", {})
+    if m == "workspace.handshake":
+        res = {"protocol": {"major": 1, "minor": 0}, "backend_id": "ssh", "plugin_version": "0.1.0", "capabilities": ["fs", "search"]}
+    elif m == "fs.list":
+        res = {
+            "path": "",
+            "entries": [{"name": "main.rs", "path": "main.rs", "kind": "file", "bytes": 12, "symlink": False}],
+            "offset": 0, "next_offset": 1, "truncated": False, "total_seen": 1,
+        }
+    elif m == "fs.read":
+        inner = p["params"]
+        if inner.get("encoding") == "base64":
+            data = b"\x89PNG\r\n\x1a\n1234"
+            res = {
+                "path": inner["path"], "bytes": len(data), "offset": 0, "chunk_bytes": len(data),
+                "next_offset": len(data), "has_more": False, "sha256": hashlib.sha256(data).hexdigest(),
+                "encoding": "base64", "content": base64.b64encode(data).decode(), "binary": True,
+                "truncated": False, "symlink": False, "in_git": False,
+            }
+        else:
+            txt = "fn main() {}\n"
+            res = {
+                "path": inner["path"], "bytes": len(txt), "offset": 0, "chunk_bytes": len(txt),
+                "next_offset": len(txt), "has_more": False, "sha256": hashlib.sha256(txt.encode()).hexdigest(),
+                "encoding": "utf8", "content": txt, "binary": False,
+                "truncated": False, "symlink": False, "in_git": False,
+            }
+    elif m == "fs.write":
+        inner = p["params"]
+        raw_b = inner["content"].encode()
+        res = {"path": inner["path"], "bytes": len(raw_b), "sha256": hashlib.sha256(raw_b).hexdigest(), "created": inner.get("create", False), "effect": "applied"}
+    elif m == "fs.mkdir":
+        inner = p["params"]
+        res = {"path": inner["path"], "created": True, "effect": "applied"}
+    else:
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "not found"}}), flush=True)
+        continue
+    print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": res}), flush=True)
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            ssh_dir.join("plugin.json"),
+            json!({
+                "id": "ssh",
+                "name": "ssh",
+                "title": "Mock SSH",
+                "version": "0.1.0",
+                "kind": "workspace",
+                "lifecycle": "daemon",
+                "autostart": false,
+                "restart_policy": "never",
+                "description": "mock ssh workspace backend",
+                "platform": ["linux"],
+                "command": "mock-ssh.py",
+                "args": [],
+                "env_allowlist": ["PATH"],
+                "capabilities": ["workspace.handshake", "fs.list", "fs.read", "fs.write", "fs.mkdir"],
+                "provides": {
+                    "display_aware": false,
+                    "media_types": [],
+                    "tools": [],
+                    "providers": [],
+                    "workspace": {
+                        "id": "ssh",
+                        "protocol_version": 1,
+                        "capabilities": ["fs", "search"]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let registry = Arc::new(crate::plugin_registry::PluginRegistry::new(data_dir));
+        let warnings = registry.ensure_preset_plugins(Some(&plugins_dir));
+        assert!(
+            warnings.is_empty(),
+            "unexpected preset warnings: {warnings:?}"
+        );
+        let supervisor = PluginSupervisor::new(registry);
+
+        let loc = WorkspaceLocation::ssh("dev-box", "/srv/app").unwrap();
+        let backend =
+            BackendResolver::resolve_with_plugins(&loc, ToolSettings::default(), &supervisor)
+                .await
+                .unwrap();
+        assert_eq!(backend.context_info()["supported"], true);
+
+        // Execute through spawn_blocking exactly like Core RPC and runtime image submission.
+        let b1 = Arc::clone(&backend);
+        let listed = tokio::task::spawn_blocking(move || {
+            b1.workspace_file_op(WorkspaceFileOp::List, true, json!({}))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(listed["entries"][0]["name"], "main.rs");
+        assert_eq!(listed["entries"][0]["extension"], "code");
+        assert_eq!(listed["entries"][0]["media_kind"], "text");
+
+        let b2 = Arc::clone(&backend);
+        let read = tokio::task::spawn_blocking(move || {
+            b2.workspace_file_op(WorkspaceFileOp::Read, true, json!({"path": "main.rs"}))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(read["content"], "fn main() {}\n");
+        assert_eq!(read["writable"], true);
+
+        let b3 = Arc::clone(&backend);
+        let open_ext_err = tokio::task::spawn_blocking(move || {
+            b3.workspace_file_op(
+                WorkspaceFileOp::OpenExternal,
+                true,
+                json!({"path": "main.rs"}),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(
+            open_ext_err.data.unwrap()["code"],
+            "remote_open_external_unsupported"
+        );
+
+        let b4 = Arc::clone(&backend);
+        let img = tokio::task::spawn_blocking(move || {
+            b4.read_image_source(&ImageSource {
+                path: "logo.png".into(),
+            })
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(img, b"\x89PNG\r\n\x1a\n1234");
+
+        let b5 = Arc::clone(&backend);
+        let written = tokio::task::spawn_blocking(move || {
+            b5.workspace_file_op(
+                WorkspaceFileOp::Write,
+                true,
+                json!({"path": "new.txt", "content": "ok", "create": true}),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(written["created"], true);
+        assert_eq!(written["effect"], "applied");
+
+        let b6 = Arc::clone(&backend);
+        let mk = tokio::task::spawn_blocking(move || {
+            b6.workspace_file_op(WorkspaceFileOp::Mkdir, true, json!({"path": "sub"}))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(mk["created"], true);
+
+        supervisor.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn phase7_zero_legacy_ssh_tools_and_preset_ssh_failure_isolation() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("data");
+        let plugins_dir = temp.path().join("plugins");
+        let broken_ssh = plugins_dir.join("ssh");
+        let local_ws = temp.path().join("local-ws");
+        std::fs::create_dir_all(&broken_ssh).unwrap();
+        std::fs::create_dir_all(&local_ws).unwrap();
+        std::fs::write(local_ws.join("hello.txt"), "local-ok").unwrap();
+
+        // Preset SSH plugin has a missing binary: seeding must stay non-fatal,
+        // local workspaces must work unaffected, and SSH must fail closed.
+        std::fs::write(
+            broken_ssh.join("plugin.json"),
+            json!({
+                "id": "ssh",
+                "name": "ssh",
+                "title": "Broken SSH",
+                "version": "0.1.0",
+                "kind": "workspace",
+                "lifecycle": "daemon",
+                "autostart": false,
+                "restart_policy": "never",
+                "description": "broken preset",
+                "platform": ["linux"],
+                "command": "missing-pa-workspace-ssh",
+                "args": [],
+                "env_allowlist": ["PATH"],
+                "capabilities": ["workspace.handshake"],
+                "provides": {
+                    "display_aware": false,
+                    "media_types": [],
+                    "tools": [],
+                    "providers": [],
+                    "workspace": {
+                        "id": "ssh",
+                        "protocol_version": 1,
+                        "capabilities": ["fs"]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let registry = Arc::new(crate::plugin_registry::PluginRegistry::new(data_dir));
+        let _ = registry.ensure_preset_plugins(Some(&plugins_dir));
+        let supervisor = PluginSupervisor::new(registry);
+
+        // Local workspace resolves with zero dependency on broken SSH plugin.
+        let local_loc = WorkspaceLocation::local(&local_ws);
+        let local_backend =
+            BackendResolver::resolve_with_plugins(&local_loc, ToolSettings::default(), &supervisor)
+                .await
+                .unwrap();
+        let read = local_backend
+            .workspace_file_op(WorkspaceFileOp::Read, true, json!({"path": "hello.txt"}))
+            .unwrap();
+        assert_eq!(read["content"], "local-ok");
+
+        // ADR-094 #2: zero legacy ssh_* or root_* model tools remain.
+        for def in local_backend.definitions() {
+            let name = def["name"].as_str().unwrap_or_default();
+            assert!(
+                !name.starts_with("ssh_") && !name.starts_with("root_"),
+                "legacy tool must not exist: {name}"
+            );
+        }
+
+        // Broken SSH plugin fails closed for SSH locations without affecting local.
+        let ssh_loc = WorkspaceLocation::ssh("dev-box", "/srv/app").unwrap();
+        let err = match BackendResolver::resolve_with_plugins(
+            &ssh_loc,
+            ToolSettings::default(),
+            &supervisor,
+        )
+        .await
+        {
+            Ok(_) => panic!("broken ssh plugin must fail closed"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code(), "workspace_plugin_unavailable");
+
+        supervisor.shutdown().await;
+    }
+}

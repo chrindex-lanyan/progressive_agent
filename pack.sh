@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
-# Thin entry point for the release packager.
+# Thin entry point for the Linux release packager.
+#
+# On Linux this defaults to building both the WebUI release directory/.tar.gz
+# archive and the Desktop AppImage (+ .sha256); use `--package webui` or
+# `--package desktop` to build only one artifact. Other operating systems will
+# be added later.
 #
 # This script is independent of the caller's working directory: it resolves its
 # own location (including a symlinked entry point) and then execs the Python

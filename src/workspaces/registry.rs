@@ -51,6 +51,8 @@ pub(super) struct Record {
     pub lifecycle: Option<Lifecycle>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub default: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<pa_plugin_protocol::workspace::SshTarget>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -59,10 +61,57 @@ pub(super) struct Lifecycle {
     pub archived: bool,
 }
 impl Record {
+    pub fn location(&self) -> crate::workspace_backend::WorkspaceLocation {
+        if let Some(ssh) = &self.ssh
+            && let Ok(loc) = crate::workspace_backend::WorkspaceLocation::ssh(
+                &ssh.connection_id,
+                &ssh.remote_root,
+            )
+        {
+            return loc;
+        }
+        crate::workspace_backend::WorkspaceLocation::local(self.path.clone())
+    }
+
     pub fn row(&self, status: &str) -> Value {
-        let mut row = json!({"id":self.id,"name":name(&self.path),"path":self.path,"status":status,
-            "location":"local",
-            "archived":self.lifecycle.is_some_and(|l| l.archived)});
+        let (display_name, display_path) = if let Some(ssh) = &self.ssh {
+            let tail = ssh
+                .remote_root
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("/");
+            (
+                format!("{tail} ({}@{})", ssh.username, ssh.host),
+                format!(
+                    "ssh://{}@{}:{}{}",
+                    ssh.username, ssh.host, ssh.port, ssh.remote_root
+                ),
+            )
+        } else {
+            (
+                name(&self.path).to_string(),
+                self.path.to_string_lossy().into_owned(),
+            )
+        };
+        let mut row = json!({
+            "id": self.id,
+            "name": display_name,
+            "path": display_path,
+            "status": status,
+            "location": self.location().wire_location(),
+            "archived": self.lifecycle.is_some_and(|l| l.archived),
+        });
+        if let Some(ssh) = &self.ssh {
+            row["ssh"] = json!({
+                "connection_id": ssh.connection_id,
+                "host": ssh.host,
+                "port": ssh.port,
+                "username": ssh.username,
+                "remote_root": ssh.remote_root,
+            });
+        }
         if self.default {
             row["default"] = json!(true);
         }
@@ -403,6 +452,7 @@ impl Registry {
                     core_id: Some(default.id),
                     lifecycle: None,
                     default: true,
+                    ssh: None,
                 };
                 let mut records = state.records.clone();
                 records.insert(record.id, record);
@@ -472,7 +522,15 @@ impl Registry {
                         .core_id
                         .is_none_or(|id| !id.is_nil() && core_ids.insert(id))
                     && (record.lifecycle.is_none() || record.core_id.is_some())
-                    && (!record.default || (record.core_id == Some(record.id) && !found_default))
+                    && (!record.default
+                        || (record.core_id == Some(record.id)
+                            && !found_default
+                            && record.ssh.is_none()))
+                    && record
+                        .ssh
+                        .as_ref()
+                        .is_none_or(|s| s.validate().is_ok()
+                            && record.path.starts_with(data.join("ssh-roots")))
                     && records
                         .values()
                         .all(|other| !overlap(&other.path, &record.path))
@@ -700,6 +758,7 @@ impl Registry {
             core_id: Some(id),
             lifecycle: None,
             default: false,
+            ssh: None,
         };
         let mut next = state.records.clone();
         next.insert(id, record.clone());
@@ -714,9 +773,90 @@ impl Registry {
         }
         Ok(())
     }
+    fn ssh_roots_dir(&self) -> PathBuf {
+        self.data.join("ssh-roots")
+    }
+
+    pub fn add_ssh(
+        &self,
+        mut target: pa_plugin_protocol::workspace::SshTarget,
+    ) -> Result<Record, RpcError> {
+        target
+            .validate()
+            .map_err(|code| RpcError::invalid_params(format!("invalid ssh target: {code}")))?;
+        let trimmed = target.remote_root.trim_end_matches('/');
+        target.remote_root = if trimmed.is_empty() {
+            "/".to_string()
+        } else {
+            trimmed.to_string()
+        };
+
+        let mut state = self.state.lock().unwrap();
+        if state.poisoned {
+            return Err(storage_unavailable());
+        }
+        self.verify_private_dirs()
+            .map_err(|_| storage_unavailable())?;
+
+        if let Some(existing) = state.records.values().find(|rec| {
+            rec.ssh.as_ref().is_some_and(|s| {
+                s.connection_id == target.connection_id && s.remote_root == target.remote_root
+            })
+        }) {
+            if existing.lifecycle.is_some_and(|l| l.archived) {
+                return Err(archived_conflict());
+            }
+            if existing.ssh.as_ref() == Some(&target) {
+                return Ok(existing.clone());
+            }
+            let mut updated = existing.clone();
+            updated.ssh = Some(target);
+            let mut next = state.records.clone();
+            next.insert(updated.id, updated.clone());
+            self.commit(&mut state, next)?;
+            return Ok(updated);
+        }
+
+        if state.records.len() == MAX_WORKSPACES {
+            return Err(RpcError::new(-32001, "workspace registry full"));
+        }
+        let id = Uuid::new_v4();
+        let ssh_roots = self.ssh_roots_dir();
+        create_private(&ssh_roots, self.uid).map_err(|_| storage_unavailable())?;
+        let stub = ssh_roots.join(id.to_string());
+        create_private(&stub, self.uid).map_err(|_| storage_unavailable())?;
+        let path = fs::canonicalize(&stub).map_err(|_| storage_unavailable())?;
+        let identity = path_identity(&path).map_err(|_| storage_unavailable())?;
+        let record = Record {
+            id,
+            path,
+            identity,
+            core_id: Some(id),
+            lifecycle: None,
+            default: false,
+            ssh: Some(target),
+        };
+        let mut next = state.records.clone();
+        next.insert(id, record.clone());
+        self.commit(&mut state, next)?;
+        Ok(record)
+    }
+
     pub fn verify(&self, record: &Record) -> Result<(), RpcError> {
         self.verify_private_dirs()
             .map_err(|_| storage_unavailable())?;
+        if record.ssh.is_some() {
+            let roots = self.ssh_roots_dir();
+            if !record.path.starts_with(&roots) {
+                return Err(invalid_directory());
+            }
+            check_private(&record.path, self.uid).map_err(|_| invalid_directory())?;
+            let actual = path_identity(&record.path).map_err(|_| invalid_directory())?;
+            if actual != record.identity {
+                return Err(invalid_directory());
+            }
+            return Ok(());
+        }
         if record.default {
             return self
                 .default
@@ -875,5 +1015,68 @@ mod tests {
         );
         drop(second);
         assert!(open().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod ssh_registry_tests {
+    use super::*;
+    use pa_plugin_protocol::workspace::{SshAuthRef, SshTarget};
+
+    #[test]
+    fn ssh_record_persists_verifies_and_formats_remote_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("workspaces");
+        let root = tmp.path().join("projects");
+        fs::create_dir_all(&root).unwrap();
+
+        let reg = Registry::open(&data, vec![root.clone()], Vec::new(), None).unwrap();
+        let target = SshTarget {
+            connection_id: "prod-1".into(),
+            host: "10.0.0.8".into(),
+            port: 2222,
+            username: "deploy".into(),
+            remote_root: "/srv/app/".into(),
+            auth: SshAuthRef::KeyFile {
+                path: "/home/u/.ssh/id_ed25519".into(),
+                passphrase_env: None,
+            },
+            timeout_ms: Some(15_000),
+        };
+        let rec = reg.add_ssh(target.clone()).unwrap();
+        assert_eq!(rec.location().wire_location(), "remote");
+        assert!(rec.verify_check_dir(&data));
+        reg.verify(&rec).unwrap();
+
+        let row = rec.row("ready");
+        assert_eq!(row["location"], "remote");
+        assert_eq!(row["path"], "ssh://deploy@10.0.0.8:2222/srv/app");
+        assert_eq!(row["name"], "app (deploy@10.0.0.8)");
+        assert_eq!(row["ssh"]["connection_id"], "prod-1");
+        assert!(row["ssh"].get("auth").is_none());
+
+        // Re-adding same connection_id + remote_root with updated port updates in place
+        let mut updated_target = target;
+        updated_target.port = 2200;
+        let rec2 = reg.add_ssh(updated_target).unwrap();
+        assert_eq!(rec2.id, rec.id);
+        assert_eq!(rec2.ssh.as_ref().unwrap().port, 2200);
+
+        // Reloading registry from disk preserves SSH record cleanly
+        drop(reg);
+        let reloaded = Registry::open(&data, vec![root], Vec::new(), None).unwrap();
+        let loaded = reloaded.get(rec.id).unwrap();
+        assert_eq!(loaded.location().wire_location(), "remote");
+        assert_eq!(loaded.ssh.as_ref().unwrap().port, 2200);
+        reloaded.verify(&loaded).unwrap();
+    }
+
+    trait VerifyHelper {
+        fn verify_check_dir(&self, data: &Path) -> bool;
+    }
+    impl VerifyHelper for Record {
+        fn verify_check_dir(&self, data: &Path) -> bool {
+            self.path.starts_with(data.join("ssh-roots")) && self.path.is_dir()
+        }
     }
 }

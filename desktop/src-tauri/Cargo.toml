@@ -1,0 +1,36 @@
+[package]
+name = "progressive-agent-desktop"
+description = "Tauri shell for the Progressive Agent desktop client"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95.0"
+license = "MIT"
+
+# Separate workspace/lockfile from desktop/shell-core: this crate needs
+# WebKitGTK/GTK headers to compile, while shell-core stays testable on a
+# headless build host. Run `cargo tauri build` from this directory.
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+progressive-agent-desktop-core = { path = "../shell-core" }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2.13.0", features = ["tray-icon", "image-png"] }
+tauri-plugin-single-instance = "2.5.5"
+url = "2.5"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gdk = "0.19"
+gtk = { version = "0.19", features = ["v3_24"] }
+soup3 = "0.9"
+webkit2gtk = { version = "3.1", features = ["v2_6"] }
+
+[profile.release]
+codegen-units = 1
+lto = true
+panic = "abort"
+strip = true

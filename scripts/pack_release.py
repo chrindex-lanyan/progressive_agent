@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
-"""Build a progressive_agent Linux release directory and tar.gz archive.
+"""Build progressive_agent Linux release packages (WebUI tar.gz + Desktop AppImage).
+
+On Linux the default build produces both:
+  1. the WebUI release directory and tar.gz archive, and
+  2. the Desktop AppImage and its .sha256 checksum sidecar.
+
+Use `--package webui` or `--package desktop` to build only one artifact.
+Other operating systems will be added later.
 
 By default the release version comes exclusively from a reachable Git tag.
 --rc-version adds an explicit non-stable RC path from a clean, exact HEAD and
 never consults Cargo.toml for the version. Cargo is used to locate the root
-package/target directory and build both binaries. Generated third-party
+package/target directory and build the workspace binaries. Generated third-party
 dependency license texts are intentionally not bundled: the source repository
 provides scripts/license_inventory.py and THIRD_PARTY_NOTICES.md for generating
 or exporting them on demand. No Git tags or commits are created.
@@ -44,6 +51,12 @@ REQUIRED_PACKAGE_FILES = (
     "Cargo.lock",
 )
 CHUNK_SIZE = 1024 * 1024
+PACKAGE_MODES = ("all", "webui", "desktop")
+DESKTOP_STAGE_SCRIPT = "desktop/scripts/stage-runtime.sh"
+DESKTOP_TAURI_MANIFEST = "desktop/src-tauri/Cargo.toml"
+DESKTOP_TAURI_CONFIG = "desktop/src-tauri/tauri.conf.json"
+DESKTOP_RUNTIME_REL = "desktop/runtime"
+DESKTOP_MAX_VERSION_LEN = 64
 
 # A conservative subset of the official semver 2.0.0 grammar.  The tag may
 # optionally start with a single lowercase v; the normalized release always
@@ -193,6 +206,7 @@ def main(
             args.arch,
             args.debug,
             args.rc_version,
+            args.package,
             warnings,
         )
     except PackError as exc:
@@ -211,18 +225,20 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pack.sh",
         description=(
-            "Build a progressive_agent release directory and tar.gz archive. "
+            "Build progressive_agent Linux release packages: by default both "
+            "the WebUI release directory + tar.gz archive and the Desktop "
+            "AppImage (+ .sha256). Use --package to build only one artifact. "
             "By default the release version is read only from a reachable Git "
             "tag; --rc-version adds an explicit non-stable RC path. Cargo.toml "
             "version is never used as the release version. Only Linux is "
-            "supported."
+            "supported; other operating systems will be added later."
         ),
         epilog=(
             "PACK_OUT_DIR selects the output parent directory. A relative "
             "PACK_OUT_DIR is resolved against the process current working "
             "directory (not the project root); when unset, output goes to the "
-            "project root. Existing release directories or archives are never "
-            "overwritten or deleted."
+            "project root. Existing release directories, archives, or "
+            "AppImage packages are never overwritten or deleted."
         ),
     )
     parser.add_argument(
@@ -263,6 +279,17 @@ def _build_parser() -> argparse.ArgumentParser:
             "no tag lookup (for example 0.2.0-rc.1). This bypasses the "
             "reachable-tag version source and records version_source=explicit_rc; "
             "Cargo.toml is never used. Stable releases must omit this option."
+        ),
+    )
+    parser.add_argument(
+        "--package",
+        choices=PACKAGE_MODES,
+        default="all",
+        help=(
+            "Linux package selection: all (default, builds both the WebUI "
+            "tar.gz archive and the Desktop AppImage), webui (only the WebUI "
+            "release directory and tar.gz archive), or desktop (only the "
+            "Desktop AppImage and its .sha256 file)."
         ),
     )
     return parser
@@ -308,8 +335,17 @@ def _run(
     arch_arg: str | None,
     debug: bool,
     rc_version: str | None,
+    package: str,
     warnings: WarningSink,
 ) -> None:
+    if package not in PACKAGE_MODES:
+        raise PackError(
+            f"unsupported package selection {package!r}; expected one of: "
+            + ", ".join(PACKAGE_MODES)
+        )
+    include_webui = package in ("all", "webui")
+    include_desktop = package in ("all", "desktop")
+
     if rc_version is None:
         # Stable path: unchanged tag-only version source and dirty warnings.
         git = _collect_git_info(root, warnings)
@@ -329,15 +365,31 @@ def _run(
         f"release-{release_version}-{PRODUCT}" + ("-debug" if debug else "")
     )
     archive_name = f"{release_dir_name}-{target}.tar.gz"
+    appimage_name = f"{release_dir_name}-desktop-{arch}.AppImage"
+    appimage_sha256_name = f"{appimage_name}.sha256"
 
     out_dir = _resolve_out_dir(root)
     release_dir = out_dir / release_dir_name
     archive_path = out_dir / archive_name
-    _preflight_output(out_dir, release_dir, archive_path)
+    appimage_path = out_dir / appimage_name
+    appimage_sha256_path = out_dir / appimage_sha256_name
 
-    sources = _collect_package_sources(root, warnings)
+    expected_outputs: list[Path] = []
+    if include_webui:
+        expected_outputs.extend((release_dir, archive_path))
+    if include_desktop:
+        expected_outputs.extend((appimage_path, appimage_sha256_path))
+    _preflight_output(out_dir, expected_outputs)
+
+    sources = _collect_package_sources(root, warnings) if include_webui else None
     rustc_version, host_triple = _rustc_toolchain(root)
     cargo_meta = _cargo_metadata(root)
+    desktop_target_dir: Path | None = None
+    desktop_target: str | None = None
+    if include_desktop:
+        desktop_target_dir = _preflight_desktop(root, normalized_version)
+        desktop_target = _resolve_desktop_target(arch, host_triple)
+
     cross_compile = bool(host_triple) and host_triple != target
     if cross_compile:
         print(
@@ -347,71 +399,122 @@ def _run(
             "suitable C linker. This script never installs them.",
             file=sys.stderr,
         )
+    if include_desktop and desktop_target is not None:
+        print(
+            "note: desktop shell target "
+            f"{desktop_target} differs from the rustc host {host_triple}. "
+            "Preinstall the Rust target, C linker, and GTK/WebKitGTK sysroot "
+            "for that architecture. This script never installs them.",
+            file=sys.stderr,
+        )
 
     _build(root, target, cross_compile, debug)
     _recheck_explicit_rc_head(root, rc_version, git.head_commit, "during build")
     binary_paths = _locate_binaries(cargo_meta.target_directory, target, debug)
 
+    built_appimage: Path | None = None
+    if include_desktop:
+        assert desktop_target_dir is not None
+        _stage_desktop_runtime(root, binary_paths, arch, normalized_version)
+        _recheck_explicit_rc_head(
+            root, rc_version, git.head_commit, "during desktop runtime staging"
+        )
+        built_appimage = _build_desktop_appimage(
+            root,
+            desktop_target_dir,
+            desktop_target,
+            normalized_version,
+            debug,
+        )
+        _recheck_explicit_rc_head(
+            root, rc_version, git.head_commit, "during desktop AppImage build"
+        )
+
     _ensure_out_dir(out_dir)
-    _preflight_output(out_dir, release_dir, archive_path)
-    try:
-        release_dir.mkdir(mode=0o755)
-    except FileExistsError as exc:
-        raise PackError(
-            "refusing to overwrite a release directory that appeared during "
-            f"packaging: {release_dir}; nothing was deleted"
-        ) from exc
-    except OSError as exc:
-        raise PackError(f"cannot create release directory {release_dir}: {exc}") from exc
-    try:
-        os.chmod(release_dir, 0o755)
-    except OSError as exc:
-        raise PackError(f"cannot set permissions on {release_dir}: {exc}") from exc
+    _preflight_output(out_dir, expected_outputs)
 
-    ctx = BuildContext(
-        root=root,
-        release_dir=release_dir,
-        release_dir_name=release_dir_name,
-        archive_path=archive_path,
-        archive_name=archive_name,
-        git=git,
-        normalized_version=normalized_version,
-        release_version=release_version,
-        version_source=version_source,
-        plat=plat,
-        flavor=flavor,
-        arch=arch,
-        target=target,
-        host_triple=host_triple,
-        rustc_version=rustc_version,
-        cross_compile=cross_compile,
-        debug=debug,
-        sources=sources,
-        binary_paths=binary_paths,
-        warnings=warnings,
-    )
+    archive_sha256: str | None = None
+    if include_webui:
+        assert sources is not None
+        try:
+            release_dir.mkdir(mode=0o755)
+        except FileExistsError as exc:
+            raise PackError(
+                "refusing to overwrite a release directory that appeared during "
+                f"packaging: {release_dir}; nothing was deleted"
+            ) from exc
+        except OSError as exc:
+            raise PackError(
+                f"cannot create release directory {release_dir}: {exc}"
+            ) from exc
+        try:
+            os.chmod(release_dir, 0o755)
+        except OSError as exc:
+            raise PackError(
+                f"cannot set permissions on {release_dir}: {exc}"
+            ) from exc
 
-    try:
-        staged = _stage_package(ctx)
-        _recheck_explicit_rc_head(root, rc_version, git.head_commit, "during staging")
-        _normalize_directory_modes(release_dir)
-        _verify_release_tree(release_dir, staged)
-        _fsync_release_tree(release_dir)
-        archive_sha256 = _create_archive(ctx, staged)
-    except PackError as exc:
-        raise PackError(
-            f"{exc}\npackage directory left in place for diagnosis: {release_dir}"
-        ) from exc
-    except OSError as exc:
-        raise PackError(
-            f"filesystem error while packaging: {exc}\n"
-            f"package directory left in place for diagnosis: {release_dir}"
-        ) from exc
+        ctx = BuildContext(
+            root=root,
+            release_dir=release_dir,
+            release_dir_name=release_dir_name,
+            archive_path=archive_path,
+            archive_name=archive_name,
+            git=git,
+            normalized_version=normalized_version,
+            release_version=release_version,
+            version_source=version_source,
+            plat=plat,
+            flavor=flavor,
+            arch=arch,
+            target=target,
+            host_triple=host_triple,
+            rustc_version=rustc_version,
+            cross_compile=cross_compile,
+            debug=debug,
+            sources=sources,
+            binary_paths=binary_paths,
+            warnings=warnings,
+        )
 
-    print(f"release directory: {release_dir}")
-    print(f"archive: {archive_path}")
-    print(f"archive sha256: {archive_sha256}")
-    print(f"manifest: {release_dir / 'MANIFEST.json'}")
+        try:
+            staged = _stage_package(ctx)
+            _recheck_explicit_rc_head(
+                root, rc_version, git.head_commit, "during staging"
+            )
+            _normalize_directory_modes(release_dir)
+            _verify_release_tree(release_dir, staged)
+            _fsync_release_tree(release_dir)
+            archive_sha256 = _create_archive(ctx, staged)
+        except PackError as exc:
+            raise PackError(
+                f"{exc}\npackage directory left in place for diagnosis: {release_dir}"
+            ) from exc
+        except OSError as exc:
+            raise PackError(
+                f"filesystem error while packaging: {exc}\n"
+                f"package directory left in place for diagnosis: {release_dir}"
+            ) from exc
+
+    appimage_sha256: str | None = None
+    if include_desktop:
+        assert built_appimage is not None
+        appimage_sha256 = _publish_desktop_appimage(
+            built_appimage,
+            appimage_path,
+            appimage_sha256_path,
+            warnings,
+        )
+
+    if include_webui:
+        print(f"release directory: {release_dir}")
+        print(f"archive: {archive_path}")
+        print(f"archive sha256: {archive_sha256}")
+        print(f"manifest: {release_dir / 'MANIFEST.json'}")
+    if include_desktop:
+        print(f"desktop appimage: {appimage_path}")
+        print(f"desktop appimage sha256: {appimage_sha256}")
+        print(f"desktop appimage checksum: {appimage_sha256_path}")
 
 
 def _collect_git_info(root: Path, warnings: WarningSink) -> GitInfo:
@@ -692,7 +795,7 @@ def _resolve_out_dir(root: Path) -> Path:
         raise PackError(f"cannot resolve PACK_OUT_DIR {raw!r}: {exc}") from exc
 
 
-def _preflight_output(out_dir: Path, release_dir: Path, archive_path: Path) -> None:
+def _preflight_output(out_dir: Path, expected_paths: Sequence[Path]) -> None:
     if os.path.lexists(out_dir) and not out_dir.is_dir():
         raise PackError(
             f"output parent is not a directory (including a dangling symlink): "
@@ -700,7 +803,7 @@ def _preflight_output(out_dir: Path, release_dir: Path, archive_path: Path) -> N
         )
     existing = [
         str(path)
-        for path in (release_dir, archive_path)
+        for path in expected_paths
         if os.path.lexists(path)
     ]
     if existing:
@@ -708,7 +811,7 @@ def _preflight_output(out_dir: Path, release_dir: Path, archive_path: Path) -> N
             "refusing to overwrite existing release output (including symlinks): "
             + ", ".join(existing)
             + ". Move or remove that output yourself; this script never deletes "
-            "a release directory or archive."
+            "existing release directories, archives, or AppImage packages."
         )
 
 
@@ -921,6 +1024,385 @@ def _locate_binaries(
             raise PackError(f"expected built binary is empty: {path}")
         paths[name] = path
     return paths
+
+def _resolve_desktop_target(arch: str, host_triple: str) -> str | None:
+    host_arch_raw = (
+        host_triple.split("-", 1)[0] if host_triple else host_platform.machine()
+    )
+    host_arch = ARCH_ALIASES.get(host_arch_raw.strip().lower())
+    if host_arch == arch:
+        return None
+    return f"{arch}-unknown-linux-gnu"
+
+
+def _preflight_desktop(root: Path, normalized_version: str) -> Path:
+    if not normalized_version or len(normalized_version) > DESKTOP_MAX_VERSION_LEN:
+        raise PackError(
+            f"desktop runtime version {normalized_version!r} must be 1.."
+            f"{DESKTOP_MAX_VERSION_LEN} characters long"
+        )
+    for rel, label in (
+        (DESKTOP_STAGE_SCRIPT, "desktop runtime staging script"),
+        (DESKTOP_TAURI_MANIFEST, "desktop Tauri Cargo.toml"),
+        (DESKTOP_TAURI_CONFIG, "desktop Tauri config"),
+        ("LICENSE", "project LICENSE"),
+        ("THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.md"),
+    ):
+        _regular_source(root, rel, root, label)
+
+    try:
+        _run_capture(
+            ["cargo", "tauri", "--version"],
+            root,
+            "cargo tauri --version",
+        )
+    except PackError as exc:
+        raise PackError(
+            "desktop AppImage packaging requires Tauri CLI (`cargo tauri`). "
+            "Install the Linux Tauri prerequisites and run "
+            "`cargo install tauri-cli --version '^2' --locked` "
+            "(see desktop/README.md), or pass `--package webui` to build only "
+            f"the WebUI tar.gz archive. Details: {exc}"
+        ) from exc
+
+    return _desktop_cargo_target_directory(root)
+
+
+def _desktop_cargo_target_directory(root: Path) -> Path:
+    manifest_path = root / DESKTOP_TAURI_MANIFEST
+    tauri_dir = manifest_path.parent
+    output = _run_capture(
+        [
+            "cargo",
+            "metadata",
+            "--manifest-path",
+            str(manifest_path),
+            "--locked",
+            "--no-deps",
+            "--format-version",
+            "1",
+        ],
+        tauri_dir,
+        "desktop cargo metadata",
+    )
+    try:
+        metadata = json.loads(output)
+    except json.JSONDecodeError as exc:
+        raise PackError(
+            f"desktop cargo metadata returned invalid JSON: {exc}"
+        ) from exc
+    if not isinstance(metadata, dict):
+        raise PackError("desktop cargo metadata did not return a JSON object")
+    target_raw = metadata.get("target_directory")
+    if not isinstance(target_raw, str) or not target_raw:
+        raise PackError("desktop cargo metadata did not report target_directory")
+    target_directory = Path(target_raw)
+    if not target_directory.is_absolute():
+        target_directory = tauri_dir / target_directory
+    try:
+        return target_directory.resolve()
+    except OSError as exc:
+        raise PackError(
+            f"cannot resolve desktop cargo target_directory {target_directory}: {exc}"
+        ) from exc
+
+
+def _stage_desktop_runtime(
+    root: Path,
+    binary_paths: dict[str, Path],
+    arch: str,
+    normalized_version: str,
+) -> None:
+    stage_script = root / DESKTOP_STAGE_SCRIPT
+    core_bin = binary_paths["progressive-agent"]
+    webui_bin = binary_paths["webui"]
+    env = os.environ.copy()
+    env["PA_STAGE_DEST"] = str(root / DESKTOP_RUNTIME_REL)
+    # Never inherit ambient shell overrides or stale cross-arch/release fallback
+    # helpers when pack_release stages a clean-HEAD desktop runtime.
+    for key in ("PA_SSH_PLUGIN", "PA_HELPER_X86_64", "PA_HELPER_AARCH64"):
+        env.pop(key, None)
+    env["PA_STAGE_NO_FALLBACK_HELPERS"] = "1"
+
+    ssh_candidate = core_bin.parent / "pa-workspace-ssh"
+    if os.path.lexists(ssh_candidate):
+        try:
+            ssh_stat = os.lstat(ssh_candidate)
+        except OSError as exc:
+            raise PackError(
+                f"cannot inspect built ssh plugin binary {ssh_candidate}: {exc}"
+            ) from exc
+        if (
+            not stat.S_ISLNK(ssh_stat.st_mode)
+            and stat.S_ISREG(ssh_stat.st_mode)
+            and ssh_stat.st_size > 0
+        ):
+            env["PA_SSH_PLUGIN"] = str(ssh_candidate)
+
+    helper_candidate = core_bin.parent / "pa-helper"
+    if os.path.lexists(helper_candidate):
+        try:
+            helper_stat = os.lstat(helper_candidate)
+        except OSError as exc:
+            raise PackError(
+                f"cannot inspect built helper binary {helper_candidate}: {exc}"
+            ) from exc
+        if (
+            not stat.S_ISLNK(helper_stat.st_mode)
+            and stat.S_ISREG(helper_stat.st_mode)
+            and helper_stat.st_size > 0
+        ):
+            helper_env = (
+                "PA_HELPER_X86_64" if arch == "x86_64" else "PA_HELPER_AARCH64"
+            )
+            env[helper_env] = str(helper_candidate)
+
+    command = [
+        "bash",
+        str(stage_script),
+        str(core_bin),
+        str(webui_bin),
+        normalized_version,
+    ]
+    print("staging desktop runtime:", " ".join(command), file=sys.stderr)
+    try:
+        completed = subprocess.run(
+            command,
+            cwd=str(root),
+            env=env,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise PackError(
+            "bash was not found on PATH; cannot stage desktop runtime"
+        ) from exc
+    except OSError as exc:
+        raise PackError(f"cannot start desktop runtime staging: {exc}") from exc
+    if completed.returncode != 0:
+        raise PackError(
+            f"desktop runtime staging failed with exit code {completed.returncode}; "
+            "no release output was published."
+        )
+
+
+def _desktop_appimage_bundle_dir(
+    desktop_target_dir: Path, desktop_target: str | None, debug: bool
+) -> Path:
+    profile = "debug" if debug else "release"
+    base = (
+        desktop_target_dir / desktop_target
+        if desktop_target is not None
+        else desktop_target_dir
+    )
+    return base / profile / "bundle" / "appimage"
+
+
+def _clear_stale_appimages(bundle_dir: Path) -> None:
+    if not os.path.lexists(bundle_dir):
+        return
+    if bundle_dir.is_symlink():
+        raise PackError(
+            f"desktop AppImage bundle directory must not be a symlink: {bundle_dir}"
+        )
+    if not bundle_dir.is_dir():
+        return
+    for stale in sorted(bundle_dir.glob("*.AppImage")):
+        try:
+            stale_stat = os.lstat(stale)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise PackError(
+                f"cannot inspect stale AppImage {stale}: {exc}"
+            ) from exc
+        if stat.S_ISREG(stale_stat.st_mode) or stat.S_ISLNK(stale_stat.st_mode):
+            try:
+                os.unlink(stale)
+            except OSError as exc:
+                raise PackError(
+                    f"cannot remove stale AppImage {stale}: {exc}"
+                ) from exc
+
+
+def _build_desktop_appimage(
+    root: Path,
+    desktop_target_dir: Path,
+    desktop_target: str | None,
+    normalized_version: str,
+    debug: bool,
+) -> Path:
+    bundle_dir = _desktop_appimage_bundle_dir(
+        desktop_target_dir, desktop_target, debug
+    )
+    _clear_stale_appimages(bundle_dir)
+
+    tauri_dir = root / "desktop" / "src-tauri"
+    with tempfile.TemporaryDirectory(prefix="pa-tauri-config-") as tmp_dir:
+        config_path = Path(tmp_dir) / "version-override.json"
+        config_path.write_text(
+            json.dumps({"version": normalized_version}) + "\n",
+            encoding="utf-8",
+        )
+        command = [
+            "cargo",
+            "tauri",
+            "build",
+            "--bundles",
+            "appimage",
+            "--config",
+            str(config_path),
+        ]
+        if debug:
+            command.append("--debug")
+        if desktop_target is not None:
+            command.extend(["--target", desktop_target])
+        command.extend(["--", "--locked"])
+
+        tauri_env = os.environ.copy()
+        if desktop_target is None:
+            tauri_env.pop("CARGO_BUILD_TARGET", None)
+        print("building desktop:", " ".join(command), file=sys.stderr)
+        try:
+            completed = subprocess.run(
+                command, cwd=str(tauri_dir), env=tauri_env, check=False
+            )
+        except FileNotFoundError as exc:
+            raise PackError(
+                "cargo was not found on PATH; cannot build the desktop AppImage"
+            ) from exc
+        except OSError as exc:
+            raise PackError(f"cannot start cargo tauri build: {exc}") from exc
+        if completed.returncode != 0:
+            raise PackError(
+                f"cargo tauri build failed with exit code {completed.returncode}; "
+                "no release output was published. Ensure Linux Tauri/WebKitGTK "
+                "dependencies are installed (see desktop/README.md) or pass "
+                "`--package webui` to build only the WebUI tar.gz archive."
+            )
+
+    if not os.path.lexists(bundle_dir) or bundle_dir.is_symlink() or not bundle_dir.is_dir():
+        raise PackError(
+            "cargo tauri build succeeded but the AppImage bundle directory is "
+            f"missing: {bundle_dir}"
+        )
+    matches = sorted(bundle_dir.glob("*.AppImage"))
+    if len(matches) != 1:
+        found = ", ".join(p.name for p in matches) if matches else "none"
+        raise PackError(
+            f"expected exactly one built AppImage in {bundle_dir}; found "
+            f"{len(matches)} ({found})"
+        )
+    appimage = matches[0]
+    try:
+        appimage_stat = os.lstat(appimage)
+    except OSError as exc:
+        raise PackError(f"cannot inspect built AppImage {appimage}: {exc}") from exc
+    if stat.S_ISLNK(appimage_stat.st_mode) or not stat.S_ISREG(appimage_stat.st_mode):
+        raise PackError(f"built AppImage is not an ordinary file: {appimage}")
+    if appimage_stat.st_size <= 0:
+        raise PackError(f"built AppImage is empty: {appimage}")
+    return appimage
+
+
+def _publish_desktop_appimage(
+    built_appimage: Path,
+    appimage_path: Path,
+    sha256_path: Path,
+    warnings: WarningSink,
+) -> str:
+    out_dir = appimage_path.parent
+    try:
+        tmp_fd, tmp_name = tempfile.mkstemp(
+            prefix=".pack-appimage-", suffix=".tmp", dir=str(out_dir)
+        )
+    except OSError as exc:
+        raise PackError(
+            f"cannot create temporary desktop AppImage in {out_dir}: {exc}"
+        ) from exc
+    os.close(tmp_fd)
+    tmp_appimage = Path(tmp_name)
+
+    tmp_sha_path: Path | None = None
+    try:
+        digest = hashlib.sha256()
+        total = 0
+        try:
+            with open(built_appimage, "rb") as src, open(tmp_appimage, "wb") as dst:
+                while True:
+                    chunk = src.read(CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    dst.write(chunk)
+                    digest.update(chunk)
+                    total += len(chunk)
+                dst.flush()
+                os.fsync(dst.fileno())
+            if total <= 0:
+                raise PackError(f"built AppImage is empty: {built_appimage}")
+            os.chmod(tmp_appimage, 0o755)
+        except PackError:
+            raise
+        except OSError as exc:
+            raise PackError(
+                f"cannot stage desktop AppImage {tmp_appimage}: {exc}"
+            ) from exc
+
+        appimage_digest = digest.hexdigest()
+        _publish_no_clobber(
+            tmp_appimage,
+            appimage_path,
+            warnings,
+            mode=0o755,
+            label="desktop AppImage",
+        )
+
+        try:
+            sha_fd, sha_name = tempfile.mkstemp(
+                prefix=".pack-appimage-sha256-", suffix=".tmp", dir=str(out_dir)
+            )
+        except OSError as exc:
+            raise PackError(
+                f"cannot create temporary AppImage checksum file in {out_dir}: {exc}"
+            ) from exc
+        os.close(sha_fd)
+        tmp_sha_path = Path(sha_name)
+        checksum_bytes = f"{appimage_digest}  {appimage_path.name}\n".encode("utf-8")
+        try:
+            with open(tmp_sha_path, "wb") as handle:
+                handle.write(checksum_bytes)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(tmp_sha_path, 0o644)
+        except OSError as exc:
+            raise PackError(
+                f"cannot finalize temporary AppImage checksum {tmp_sha_path}: {exc}"
+            ) from exc
+
+        _publish_no_clobber(
+            tmp_sha_path,
+            sha256_path,
+            warnings,
+            mode=0o644,
+            label="desktop AppImage checksum",
+        )
+        try:
+            _fsync_dir(out_dir)
+        except (OSError, PackError) as exc:
+            warnings.add(
+                f"desktop AppImage was published but its parent directory "
+                f"could not be fsynced: {exc}"
+            )
+        return appimage_digest
+    finally:
+        for temp_path in (tmp_appimage, tmp_sha_path):
+            if temp_path is None:
+                continue
+            try:
+                if os.path.lexists(temp_path):
+                    os.unlink(temp_path)
+            except OSError as exc:
+                warnings.add(f"could not remove temporary file {temp_path}: {exc}")
+
 
 def _stage_package(ctx: BuildContext) -> dict[str, StagedFile]:
     staged: dict[str, StagedFile] = {}
@@ -1552,11 +2034,15 @@ def _verify_tar(
 
 
 def _publish_no_clobber(
-    tmp_path: Path, final_path: Path, warnings: WarningSink
+    tmp_path: Path,
+    final_path: Path,
+    warnings: WarningSink,
+    mode: int = 0o644,
+    label: str = "archive",
 ) -> None:
     if os.path.lexists(final_path):
         raise PackError(
-            f"archive appeared during packaging; refusing to overwrite it: "
+            f"{label} appeared during packaging; refusing to overwrite it: "
             f"{final_path}"
         )
     try:
@@ -1564,48 +2050,53 @@ def _publish_no_clobber(
         return
     except FileExistsError as exc:
         raise PackError(
-            f"archive appeared during packaging; refusing to overwrite it: "
+            f"{label} appeared during packaging; refusing to overwrite it: "
             f"{final_path}"
         ) from exc
     except OSError as exc:
         if exc.errno not in HARDLINK_FALLBACK_ERRNOS:
             raise PackError(
-                f"cannot publish archive {final_path}: {exc}"
+                f"cannot publish {label} {final_path}: {exc}"
             ) from exc
         warnings.add(
             "hardlink publication is unavailable in the output directory; "
             "using an exclusive-create copy fallback (still no-clobber)"
         )
-        _copy_no_clobber(tmp_path, final_path)
+        _copy_no_clobber(tmp_path, final_path, mode=mode, label=label)
 
 
-def _copy_no_clobber(tmp_path: Path, final_path: Path) -> None:
+def _copy_no_clobber(
+    tmp_path: Path,
+    final_path: Path,
+    mode: int = 0o644,
+    label: str = "archive",
+) -> None:
     try:
         fd = os.open(
             final_path,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-            0o644,
+            mode,
         )
     except FileExistsError as exc:
         raise PackError(
-            f"archive appeared during packaging; refusing to overwrite it: "
+            f"{label} appeared during packaging; refusing to overwrite it: "
             f"{final_path}"
         ) from exc
     except OSError as exc:
-        raise PackError(f"cannot create archive {final_path}: {exc}") from exc
+        raise PackError(f"cannot create {label} {final_path}: {exc}") from exc
 
     try:
         with os.fdopen(fd, "wb", closefd=True) as destination, open(tmp_path, "rb") as source:
             shutil.copyfileobj(source, destination, length=CHUNK_SIZE)
             destination.flush()
             os.fsync(destination.fileno())
-        os.chmod(final_path, 0o644)
+        os.chmod(final_path, mode)
     except OSError as exc:
         try:
             os.unlink(final_path)
         except OSError:
             pass
-        raise PackError(f"failed to copy archive into {final_path}: {exc}") from exc
+        raise PackError(f"failed to copy {label} into {final_path}: {exc}") from exc
     except BaseException:
         try:
             os.unlink(final_path)

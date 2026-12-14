@@ -434,3 +434,280 @@ sys.stdout.flush()
         err.message
     );
 }
+
+#[tokio::test]
+async fn workspace_plugin_long_lived_rpc_handshake_and_failure_isolation() {
+    let dir = tempdir().unwrap();
+    let workspace_dir = dir.path().join("local-ws");
+    fs::create_dir(&workspace_dir).unwrap();
+    let plugins_src = dir.path().join("plugins-src");
+    let ssh_dir = plugins_src.join("ssh");
+    fs::create_dir_all(&ssh_dir).unwrap();
+
+    // Minimal long-lived stdio JSON-RPC 2.0 workspace plugin mock (zero network).
+    let mock_py = r#"import json, sys
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("type") == "plugin.bootstrap":
+        print(json.dumps({"type": "plugin.ready", "id": "ssh"}), flush=True)
+        continue
+    req_id = msg.get("id")
+    method = msg.get("method")
+    if method == "workspace.handshake":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocol": {"major": 1, "minor": 0},
+                "backend_id": "ssh",
+                "plugin_version": "0.1.0",
+                "capabilities": ["fs", "search", "exec", "job", "sandbox", "shell"]
+            }
+        }), flush=True)
+    elif method == "workspace.capabilities":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "backend_id": "ssh",
+                "capabilities": ["fs", "search", "exec", "job", "sandbox", "shell"],
+                "ready": False,
+                "detail": "phase2-mock"
+            }
+        }), flush=True)
+    else:
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32601, "message": "method not found"}
+        }), flush=True)
+"#;
+    fs::write(ssh_dir.join("server.py"), mock_py).unwrap();
+    fs::write(
+        ssh_dir.join(MANIFEST_FILE),
+        json!({
+            "id": "ssh",
+            "name": "ssh",
+            "version": "0.1.0",
+            "kind": "workspace",
+            "lifecycle": "daemon",
+            "autostart": true,
+            "command": "python3",
+            "args": ["server.py"],
+            "env_allowlist": ["PATH"],
+            "provides": {
+                "workspace": {
+                    "id": "ssh",
+                    "protocol_version": 1,
+                    "capabilities": ["fs", "search", "exec", "job", "sandbox", "shell"]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let reg = Arc::new(PluginRegistry::new(dir.path().to_path_buf()));
+    assert!(reg.ensure_preset_plugins(Some(&plugins_src)).is_empty());
+    let sup = PluginSupervisor::new(Arc::clone(&reg));
+
+    let ssh_loc = crate::workspace_backend::WorkspaceLocation::ssh("dev-box", "/srv/app").unwrap();
+    let local_loc = crate::workspace_backend::WorkspaceLocation::local(&workspace_dir);
+
+    // On-demand resolve starts daemon, verifies handshake, and returns PluginWorkspaceBackend.
+    let remote_backend = crate::workspace_backend::BackendResolver::resolve_with_plugins(
+        &ssh_loc,
+        crate::tools::ToolSettings::default(),
+        &sup,
+    )
+    .await
+    .unwrap();
+    assert_eq!(remote_backend.location().wire_location(), "remote");
+    assert!(remote_backend.capabilities().sandbox);
+    assert!(remote_backend.local_tool_host().is_none());
+    // Unimplemented remote fs.list fails closed via the blocking workspace_file_op boundary.
+    let remote_for_blocking = Arc::clone(&remote_backend);
+    assert!(
+        tokio::task::spawn_blocking(move || {
+            remote_for_blocking.workspace_file_op(
+                crate::workspace_backend::WorkspaceFileOp::List,
+                false,
+                json!({}),
+            )
+        })
+        .await
+        .unwrap()
+        .is_err()
+    );
+
+    // Multiple long-lived RPC calls reuse the same daemon process (same PID).
+    let pid_before = {
+        let mut snap = RuntimeSnapshot::default();
+        sup.apply_snapshot(&mut snap);
+        let status = snap.managed.get("ssh").unwrap();
+        assert_eq!(status.runtime_state, "running");
+        assert_eq!(status.workspace_protocol.as_deref(), Some("1.0"));
+        status.pid.unwrap()
+    };
+    let cap1 = sup
+        .call_workspace_rpc(
+            "ssh",
+            pa_plugin_protocol::workspace::METHOD_CAPABILITIES,
+            json!({}),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+    let cap2 = sup
+        .call_workspace_rpc(
+            "ssh",
+            pa_plugin_protocol::workspace::METHOD_CAPABILITIES,
+            json!({}),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cap1["backend_id"], "ssh");
+    assert_eq!(cap2["detail"], "phase2-mock");
+    let pid_after = {
+        let mut snap = RuntimeSnapshot::default();
+        sup.apply_snapshot(&mut snap);
+        snap.managed.get("ssh").unwrap().pid.unwrap()
+    };
+    assert_eq!(pid_before, pid_after);
+
+    // Disabling ssh plugin makes remote fail closed, while local workspace stays unaffected.
+    sup.dispatch_rpc(
+        "plugin.disable",
+        json!({"id": "ssh"}),
+        RuntimeSnapshot::default(),
+    )
+    .await
+    .unwrap();
+    let ssh_err = match crate::workspace_backend::BackendResolver::resolve_with_plugins(
+        &ssh_loc,
+        crate::tools::ToolSettings::default(),
+        &sup,
+    )
+    .await
+    {
+        Ok(_) => panic!("disabled ssh plugin must not resolve"),
+        Err(err) => err,
+    };
+    assert_eq!(ssh_err.code(), "workspace_plugin_unavailable");
+
+    let local_backend = crate::workspace_backend::BackendResolver::resolve_with_plugins(
+        &local_loc,
+        crate::tools::ToolSettings::default(),
+        &sup,
+    )
+    .await
+    .unwrap();
+    assert!(local_backend.location().is_local());
+    assert!(local_backend.local_tool_host().is_some());
+
+    // Incompatible handshake major version fails closed, kills child, and still leaves local intact.
+    let bad_py = r#"import json, sys
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if msg.get("type") == "plugin.bootstrap":
+        continue
+    print(json.dumps({
+        "jsonrpc": "2.0",
+        "id": msg.get("id"),
+        "result": {
+            "protocol": {"major": 99, "minor": 0},
+            "backend_id": "ssh",
+            "plugin_version": "0.1.0",
+            "capabilities": ["fs"]
+        }
+    }), flush=True)
+"#;
+    fs::write(ssh_dir.join("server.py"), bad_py).unwrap();
+    sup.dispatch_rpc(
+        "plugin.enable",
+        json!({"id": "ssh"}),
+        RuntimeSnapshot::default(),
+    )
+    .await
+    .unwrap();
+
+    let bad_err = match crate::workspace_backend::BackendResolver::resolve_with_plugins(
+        &ssh_loc,
+        crate::tools::ToolSettings::default(),
+        &sup,
+    )
+    .await
+    {
+        Ok(_) => panic!("incompatible protocol major must fail handshake"),
+        Err(err) => err,
+    };
+    assert_eq!(bad_err.code(), "workspace_plugin_unavailable");
+    {
+        let mut snap = RuntimeSnapshot::default();
+        sup.apply_snapshot(&mut snap);
+        let status = snap.managed.get("ssh").unwrap();
+        assert_eq!(status.runtime_state, "failed");
+        assert!(
+            status
+                .last_error
+                .as_deref()
+                .is_some_and(|m| m.contains("unsupported_workspace_protocol")),
+            "unexpected last_error: {:?}",
+            status.last_error
+        );
+    }
+
+    // Local workspace remains completely unaffected after remote plugin failure.
+    let local_still_ok = crate::workspace_backend::BackendResolver::resolve_with_plugins(
+        &local_loc,
+        crate::tools::ToolSettings::default(),
+        &sup,
+    )
+    .await
+    .unwrap();
+    assert!(local_still_ok.location().is_local());
+
+    sup.shutdown().await;
+}
+
+#[tokio::test]
+async fn preset_ssh_binary_completes_real_handshake_when_built() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins");
+    assert!(
+        manifest_dir.join("ssh").join(MANIFEST_FILE).is_file(),
+        "preset plugins/ssh/plugin.json must exist in repository"
+    );
+    let resolved_bin = resolve_plugin_program(&manifest_dir.join("ssh"), "pa-workspace-ssh");
+    if !resolved_bin.is_file() {
+        // Only skipped when running `cargo test --lib` before building workspace bins.
+        return;
+    }
+
+    let data = tempdir().unwrap();
+    let reg = Arc::new(PluginRegistry::new(data.path().to_path_buf()));
+    assert!(reg.ensure_preset_plugins(Some(&manifest_dir)).is_empty());
+    let sup = PluginSupervisor::new(reg);
+
+    let (plugin_id, hs) = sup.ensure_workspace_backend("ssh").await.unwrap();
+    assert_eq!(plugin_id, "ssh");
+    assert_eq!(hs.backend_id, "ssh");
+    assert_eq!(hs.protocol, workspace_proto::protocol_version());
+
+    let caps = sup
+        .call_workspace_rpc(
+            "ssh",
+            workspace_proto::METHOD_CAPABILITIES,
+            json!({}),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+    assert_eq!(caps["backend_id"], "ssh");
+    assert_eq!(caps["ready"], true);
+
+    sup.shutdown().await;
+}

@@ -221,11 +221,15 @@ fn validate_item_shape(item: &Value, require_encryption: bool) -> Result<(), Pro
                 item,
                 &["type", "id", "call_id", "name", "arguments", "status"],
             )?;
-            identity(item, "call_id")?;
-            if !function_name(identity(item, "name")?)
-                || !item.get("arguments").is_some_and(Value::is_string)
-            {
-                return Err(fail("protocol", "continuation_function_call"));
+            if identity(item, "call_id").is_err() {
+                return Err(tool_call_protocol_error("continuation_item_identity"));
+            }
+            let name = match identity(item, "name") {
+                Ok(name) => name,
+                Err(_) => return Err(tool_call_protocol_error("continuation_item_identity")),
+            };
+            if !function_name(name) || !item.get("arguments").is_some_and(Value::is_string) {
+                return Err(tool_call_protocol_error("continuation_function_call"));
             }
         }
         _ => unreachable!("validated output kind"),
@@ -269,7 +273,7 @@ fn project_output(output: &[Value], accept_unencrypted: bool) -> Result<Value, P
             }
             "function_call" => {
                 if !call_ids.insert(item["call_id"].as_str().unwrap()) {
-                    return Err(fail("protocol", "duplicate_tool_call_id"));
+                    return Err(tool_call_protocol_error("duplicate_tool_call_id"));
                 }
                 let arguments = item["arguments"].as_str().unwrap();
                 calls.push(json!({"id":item["call_id"],"type":"function", "function":{
@@ -439,10 +443,20 @@ pub(crate) fn validate_config(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn project(
     message: &Value,
     config: &ProviderConfig,
     prefix_body: &mut Value,
+) -> Result<Vec<Value>, ProviderError> {
+    project_with_parallel(message, config, prefix_body, false)
+}
+
+pub(super) fn project_with_parallel(
+    message: &Value,
+    config: &ProviderConfig,
+    prefix_body: &mut Value,
+    parallel_tool_calls: bool,
 ) -> Result<Vec<Value>, ProviderError> {
     validate_config(message, config)?;
     let carrier = message
@@ -454,7 +468,7 @@ pub(super) fn project(
         return Err(fail("unsupported", "continuation_prefix_changed"));
     }
     if dynamic_tools::has_anchor(carrier["contract"].as_str()) {
-        dynamic_tools::prepare_prefix(carrier, prefix_body)?;
+        dynamic_tools::prepare_prefix(carrier, prefix_body, parallel_tool_calls)?;
     }
     let insertions = insertions(carrier.as_object().unwrap())?;
     if !insertions.is_empty() {
@@ -480,7 +494,7 @@ pub(super) fn project(
         }
     }
     if dynamic_tools::has_anchor(carrier["contract"].as_str()) {
-        dynamic_tools::validate_body(prefix_body)?;
+        dynamic_tools::validate_body(prefix_body, parallel_tool_calls)?;
     }
     if configuration_updates::has_anchor(carrier["contract"].as_str()) {
         configuration_updates::validate_prefix(message, prefix_body)?;
@@ -552,8 +566,12 @@ pub(crate) fn validate_configuration_source(
     configuration_updates::validate_source(message, config, body)
 }
 
-pub(super) fn append_tools(body: &mut Value, current: &[Value]) -> Result<(), ProviderError> {
-    dynamic_tools::append(body, current)
+pub(super) fn append_tools(
+    body: &mut Value,
+    current: &[Value],
+    parallel_tool_calls: bool,
+) -> Result<(), ProviderError> {
+    dynamic_tools::append(body, current, parallel_tool_calls)
 }
 
 pub(super) fn validate_additional_tools_item(item: &Value) -> Result<(), ProviderError> {
@@ -561,7 +579,7 @@ pub(super) fn validate_additional_tools_item(item: &Value) -> Result<(), Provide
 }
 
 pub(super) fn validate_dynamic_tools_body(body: &Value) -> Result<(), ProviderError> {
-    dynamic_tools::validate_body(body)
+    dynamic_tools::validate_body(body, false)
 }
 
 #[cfg(test)]

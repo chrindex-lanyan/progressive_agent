@@ -487,7 +487,17 @@ class InventoryTests(unittest.TestCase):
             "https://www.mozilla.org/media/MPL/2.0/index.txt",
             "https://raw.githubusercontent.com/servo/stylo/34d25f741765a0bdb894f8271852e633299352d8/selectors/lib.rs",
         ]
-        self.assertEqual(sum(map(len, expected_urls.values())), 20)
+        expected[('delegate', '0.13.5')] = {'LICENSE-MIT': 'be7ee8aa49dc586023669a0c600a0536fce6a9f61264a53a67cdd842564ed899', 'LICENSE-APACHE': 'b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1'}
+        expected_urls[('delegate', '0.13.5')] = ['https://github.com/kobzol/rust-delegate/blob/b129d4cbf4cc499eff7743365dcb0fe5d8d2e820/Cargo.toml', 'https://raw.githubusercontent.com/kobzol/rust-delegate/b129d4cbf4cc499eff7743365dcb0fe5d8d2e820/LICENSE-MIT', 'https://raw.githubusercontent.com/kobzol/rust-delegate/b129d4cbf4cc499eff7743365dcb0fe5d8d2e820/LICENSE-APACHE']
+        expected[('pageant', '0.2.5')] = {'LICENSE.txt': 'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30'}
+        expected_urls[('pageant', '0.2.5')] = ['https://github.com/warp-tech/russh/blob/183a22e8f8f490fa09b6eb7bd044ef99d8c4414f/pageant/Cargo.toml', 'https://github.com/warp-tech/russh/blob/183a22e8f8f490fa09b6eb7bd044ef99d8c4414f/Cargo.toml', 'https://raw.githubusercontent.com/warp-tech/russh/183a22e8f8f490fa09b6eb7bd044ef99d8c4414f/LICENSE.txt']
+        expected[('russh', '0.66.1')] = {'LICENSE.txt': 'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30'}
+        expected_urls[('russh', '0.66.1')] = ['https://github.com/warp-tech/russh/blob/047b5ae8b3dfa49fa1d5dd4d01bf32c5aef8c57d/russh/Cargo.toml', 'https://github.com/warp-tech/russh/blob/047b5ae8b3dfa49fa1d5dd4d01bf32c5aef8c57d/Cargo.toml', 'https://raw.githubusercontent.com/warp-tech/russh/047b5ae8b3dfa49fa1d5dd4d01bf32c5aef8c57d/LICENSE.txt']
+        expected[('russh-cryptovec', '0.66.0')] = {'LICENSE.txt': 'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30'}
+        expected_urls[('russh-cryptovec', '0.66.0')] = ['https://github.com/warp-tech/russh/blob/047b5ae8b3dfa49fa1d5dd4d01bf32c5aef8c57d/cryptovec/Cargo.toml', 'https://github.com/warp-tech/russh/blob/047b5ae8b3dfa49fa1d5dd4d01bf32c5aef8c57d/Cargo.toml', 'https://raw.githubusercontent.com/warp-tech/russh/047b5ae8b3dfa49fa1d5dd4d01bf32c5aef8c57d/LICENSE.txt']
+        expected[('russh-util', '0.66.0')] = {'LICENSE.txt': 'cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30'}
+        expected_urls[('russh-util', '0.66.0')] = ['https://github.com/warp-tech/russh/blob/407355ec6e961934e35c0da37ba3a14cf3a40068/russh-util/Cargo.toml', 'https://github.com/warp-tech/russh/blob/407355ec6e961934e35c0da37ba3a14cf3a40068/Cargo.toml', 'https://raw.githubusercontent.com/warp-tech/russh/407355ec6e961934e35c0da37ba3a14cf3a40068/LICENSE.txt']
+        self.assertEqual(sum(map(len, expected_urls.values())), 35)
         overrides = inv.load_overrides(root)
         self.assertEqual(set(overrides), set(expected))
         for key, (source, texts) in overrides.items():
@@ -503,10 +513,24 @@ class InventoryTests(unittest.TestCase):
                 )
                 self.assertEqual(
                     source["index_sha256"],
-                    "915a8a0eafe8253f6f89b95c5253ccbb2a67a1400824c3a9ead740b38966cc8c",
+                    "bca9e18a55549d0fcb20fab451bb09bab601b760b0e325d8836bbcb14f8d2d3f",
                 )
                 if key in manifest_audits:
                     self.assertEqual(source.get("manifest_audit"), manifest_audits[key])
+
+
+    def test_manifest_dir_supports_sub_workspace_and_rejects_escape(self):
+        sub = self.root / "desktop"
+        sub.mkdir()
+        (sub / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
+        (sub / "Cargo.lock").write_bytes(b"desktop lockfile v1\n")
+        sub_out = sub / "target" / "license-inventory"
+        self.assertEqual(self.cli("--manifest-dir", "desktop"), 0)
+        index = inv.load_index(sub_out / inv.INDEX_REL)
+        self.assertEqual(index["cargo_lock_sha256"], inv.sha256_file(sub / "Cargo.lock"))
+        self.assertEqual(self.cli("--manifest-dir", "desktop", "--check"), 0)
+        self.assertEqual(self.cli("--manifest-dir", "../escape"), 2)
+        self.assertEqual(self.cli("--manifest-dir", "desktop", "--output", "desktop"), 2)
 
 
 class RepositoryInventoryTests(unittest.TestCase):
@@ -556,8 +580,13 @@ class RepositoryInventoryTests(unittest.TestCase):
             {(result.record.name, result.record.version)
              for result in results if result.override_source is not None},
             {
+                ("delegate", "0.13.5"),
+                ("pageant", "0.2.5"),
                 ("r-efi", "5.3.0"),
                 ("r-efi", "6.0.0"),
+                ("russh", "0.66.1"),
+                ("russh-cryptovec", "0.66.0"),
+                ("russh-util", "0.66.0"),
                 ("selectors", "0.41.0"),
                 ("winapi-i686-pc-windows-gnu", "0.4.0"),
                 ("winapi-x86_64-pc-windows-gnu", "0.4.0"),

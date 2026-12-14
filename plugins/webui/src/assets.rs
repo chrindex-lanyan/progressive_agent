@@ -12,6 +12,11 @@ pub const ASSETS: &[StaticAsset] = &[
         body: include_str!("../static/views/workspace-files.mjs"),
     },
     StaticAsset {
+        path: "/static/views/emergency-terminal.mjs",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../static/views/emergency-terminal.mjs"),
+    },
+    StaticAsset {
         path: "/static/renderers/tool-pretty.mjs",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../static/renderers/tool-pretty.mjs"),

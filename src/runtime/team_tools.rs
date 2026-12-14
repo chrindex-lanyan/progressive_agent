@@ -131,8 +131,21 @@ fn member_tool_definitions_for(
     version: tool_description::Version,
     team_send: bool,
 ) -> Result<Vec<Value>, RpcError> {
-    let host = runtime.tools.definitions();
-    let mut names = member_tool_names(runtime);
+    let host = runtime.backend.definitions();
+    let is_remote = !runtime.backend.location().is_local();
+    let mut names: Vec<&'static str> = member_tool_names(runtime)
+        .into_iter()
+        .filter(|name| {
+            // Remote workspaces omit `command.execute` when the remote host
+            // lacks bwrap (ADR-094). Degrade cleanly instead of blocking all
+            // team member spawns on that workspace.
+            if is_remote && *name == "command.execute" {
+                host.iter().any(|def| def["function"]["name"] == *name)
+            } else {
+                true
+            }
+        })
+        .collect();
     if team_send {
         names.push(super::team_messaging::SEND);
     }
@@ -918,6 +931,11 @@ impl Engine {
                 .denied(step_index, &slot, "member_tool_unsupported", true)
                 .await;
         }
+        if slot.raw_arguments.len() > MAX_MEMBER_TOOL_ARGUMENT_BYTES {
+            return self
+                .denied(step_index, &slot, "member_tool_arguments_too_large", false)
+                .await;
+        }
         let (business, description) = tool_description::split(&slot.raw_arguments);
         let arguments = match serde_json::from_str::<Value>(&business) {
             Ok(arguments) => arguments,
@@ -985,6 +1003,79 @@ impl Engine {
         } else {
             None
         };
+        if !self.runtime.backend.location().is_local() && slot.name != "help" {
+            let prepared = match self.runtime.backend.prepare_remote_tool(
+                slot.call_id,
+                &slot.name,
+                arguments,
+                mode,
+            ) {
+                Some(Ok(plan)) => plan,
+                Some(Err(error)) => {
+                    return self
+                        .denied(step_index, &slot, error.code, error.format_error)
+                        .await;
+                }
+                None => {
+                    return self
+                        .denied(step_index, &slot, "remote_workspace_not_ready", false)
+                        .await;
+                }
+            };
+            let risk = match prepared.risk {
+                Risk::Allow => "allow",
+                Risk::Ask => "ask",
+                Risk::Manual => "manual",
+            };
+            let effect = if mutating { "unknown" } else { "read" };
+            let plan_hash = prepared.digest.clone();
+            self.record_prepared(step_index, &slot, &plan_hash, risk, effect)
+                .await?;
+            let route = super::tool_loop::remote_approval_route(
+                &prepared,
+                mode,
+                false,
+                force_manual && mutating,
+                || ApprovalRoute::Human("member_approval_unavailable"),
+            );
+            if (mutating && mode == PermissionMode::ReadOnly)
+                || matches!(route, ApprovalRoute::Human(_))
+            {
+                return self
+                    .denied(step_index, &slot, "member_tool_requires_approval", false)
+                    .await;
+            }
+            self.control()?;
+            self.record_started(step_index, &slot).await?;
+            if !self
+                .runs
+                .issue_tool_permit(self.run_id, slot.call_id, plan_hash.clone())
+            {
+                let normalized = json!({"status":"interrupted","effect":"none","result":{"code":"admission_revoked","not_executed":true},"artifacts":[]});
+                self.record_result(step_index, &slot, &normalized, "none", false, false)
+                    .await?;
+                return Ok(normalized);
+            }
+            let start = self.start_fn(step_index, &slot, plan_hash);
+            let not_after = Instant::now() + super::tool_loop::TOOL_EXECUTION_TIMEOUT;
+            let outcome = match self.runtime.backend.execute_remote_tool(
+                prepared,
+                self.token.clone(),
+                start,
+                not_after,
+            ) {
+                Some(fut) => fut.await,
+                None => ToolOutcome {
+                    status: "failed".into(),
+                    effect: "none".into(),
+                    result: json!({"code":"remote_workspace_not_ready","format_error":false}),
+                    artifacts: Vec::new(),
+                },
+            };
+            return self
+                .settle_member_outcome(step_index, &slot, outcome, Vec::new())
+                .await;
+        }
         let tools = self.runtime.tools.clone();
         let call_id = slot.call_id;
         let name = slot.name.clone();
@@ -1121,8 +1212,9 @@ impl Engine {
                 )
                 .await
         };
+        let mut outcome = outcome;
         let mut artifacts = Vec::new();
-        for artifact in outcome.artifacts {
+        for artifact in std::mem::take(&mut outcome.artifacts) {
             if digest(&artifact.bytes) != artifact.sha256 {
                 self.runtime.poison();
                 return Err(problem("member tool artifact hash mismatch"));
@@ -1137,6 +1229,17 @@ impl Engine {
                 "media_type":artifact.media_type,
             }));
         }
+        self.settle_member_outcome(step_index, &slot, outcome, artifacts)
+            .await
+    }
+
+    async fn settle_member_outcome(
+        &mut self,
+        step_index: u32,
+        slot: &CallSlot,
+        outcome: ToolOutcome,
+        artifacts: Vec<Value>,
+    ) -> Result<Value, RpcError> {
         let format_error = outcome.result["format_error"] == true;
         let outcome_status = outcome.status.clone();
         let outcome_effect = outcome.effect.clone();
@@ -1191,7 +1294,7 @@ impl Engine {
         }
         self.record_result(
             step_index,
-            &slot,
+            slot,
             &normalized,
             &recorded_effect,
             format_error,
@@ -1334,8 +1437,13 @@ impl Engine {
                     if error.code() == "model_admission_refused" {
                         self.settle_unsent_step(request_id, inbox).await?;
                     } else {
+                        let usage = error
+                            .partial()
+                            .and_then(|value| value.get("usage"))
+                            .filter(|value| value.is_object())
+                            .cloned();
                         self.runtime
-                            .settle_budget(self.session, request_id, "failed", None)
+                            .settle_budget(self.session, request_id, "failed", usage)
                             .await?;
                     }
                     let error = provider_error(error);

@@ -32,7 +32,7 @@ use tokio_util::sync::CancellationToken;
 use super::chat::{
     ChatClient, Completion, Profile, ProviderConfig, ProviderError, classify_provider_error, fail,
     function_name, inference_http_error, nonempty_string, object, project_tools,
-    provider_error_code, sse_error, transport_error,
+    provider_error_code, sse_error, tool_call_protocol_error, transport_error,
 };
 use super::sse::{Decoder, SseEvent};
 use crate::compaction::{L2_SUMMARY_PREFIX, L2_SYNTHETIC_REASONING};
@@ -774,9 +774,9 @@ impl ToolBlock {
     fn arguments(&self) -> Result<String, ProviderError> {
         if self.deltas_seen {
             let parsed: Value = serde_json::from_str(&self.partial_json)
-                .map_err(|_| fail("protocol", "invalid_tool_arguments"))?;
+                .map_err(|_| tool_call_protocol_error("invalid_tool_arguments"))?;
             if !parsed.is_object() {
-                return Err(fail("protocol", "tool_arguments_must_be_object"));
+                return Err(tool_call_protocol_error("tool_arguments_must_be_object"));
             }
             if self
                 .start_input
@@ -784,12 +784,12 @@ impl ToolBlock {
                 .is_some_and(|input| !input.is_empty())
                 && parsed != self.start_input
             {
-                return Err(fail("protocol", "conflicting_tool_arguments"));
+                return Err(tool_call_protocol_error("conflicting_tool_arguments"));
             }
             Ok(self.partial_json.clone())
         } else {
             serde_json::to_string(&self.start_input)
-                .map_err(|_| fail("protocol", "tool_arguments_must_be_object"))
+                .map_err(|_| tool_call_protocol_error("tool_arguments_must_be_object"))
         }
     }
 
@@ -1359,23 +1359,27 @@ impl Collector {
                 if self.continuation.is_some() {
                     only_keys(block, allowed, "continuation_unknown_field")?;
                     if !block.get("input").is_some_and(Value::is_object) {
-                        return Err(fail("protocol", "tool_arguments_must_be_object"));
+                        return Err(tool_call_protocol_error("tool_arguments_must_be_object"));
                     }
                 } else {
                     only_or_null_keys(block, allowed)?;
                 }
-                let id = nonempty_string(block.get("id"), "missing_tool_use_id")?;
+                let id = nonempty_string(block.get("id"), "missing_tool_use_id")
+                    .map_err(|_| tool_call_protocol_error("missing_tool_use_id"))?;
                 if !self.call_ids.insert(id.to_owned()) {
-                    return Err(fail("protocol", "duplicate_tool_use_id"));
+                    return Err(tool_call_protocol_error("duplicate_tool_use_id"));
                 }
-                let name = nonempty_string(block.get("name"), "missing_tool_use_name")?;
+                let name = nonempty_string(block.get("name"), "missing_tool_use_name")
+                    .map_err(|_| tool_call_protocol_error("missing_tool_use_name"))?;
                 if !function_name(name) {
-                    return Err(fail("protocol", "invalid_function_name"));
+                    return Err(tool_call_protocol_error("invalid_function_name"));
                 }
                 let input = match block.get("input") {
                     None | Some(Value::Null) => Value::Object(Map::new()),
                     Some(Value::Object(input)) => Value::Object(input.clone()),
-                    Some(_) => return Err(fail("protocol", "tool_arguments_must_be_object")),
+                    Some(_) => {
+                        return Err(tool_call_protocol_error("tool_arguments_must_be_object"));
+                    }
                 };
                 if self.call_ids.len() > MAX_TOOL_CALLS {
                     return Err(fail("protocol", "too_many_tool_calls"));
@@ -1645,14 +1649,16 @@ impl Collector {
                 .id
                 .as_deref()
                 .filter(|id| !id.is_empty())
-                .ok_or_else(|| self.attach(fail("protocol", "missing_tool_use_id")))?;
+                .ok_or_else(|| self.attach(tool_call_protocol_error("missing_tool_use_id")))?;
             let name = call
                 .name
                 .as_deref()
-                .filter(|name| function_name(name))
-                .ok_or_else(|| self.attach(fail("protocol", "invalid_function_name")))?;
+                .ok_or_else(|| self.attach(tool_call_protocol_error("missing_tool_use_name")))?;
+            if !function_name(name) {
+                return Err(self.attach(tool_call_protocol_error("invalid_function_name")));
+            }
             if !ids.insert(id.to_owned()) {
-                return Err(self.attach(fail("protocol", "duplicate_tool_use_id")));
+                return Err(self.attach(tool_call_protocol_error("duplicate_tool_use_id")));
             }
             let arguments = match call.arguments() {
                 Ok(arguments) => arguments,

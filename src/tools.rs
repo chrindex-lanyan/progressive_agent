@@ -856,6 +856,12 @@ mod unsupported {
         pub fn workspace_root(&self) -> &Path {
             Path::new("")
         }
+        pub fn location(&self) -> crate::workspace_backend::WorkspaceLocation {
+            crate::workspace_backend::WorkspaceLocation::local(PathBuf::new())
+        }
+        pub(crate) fn local_os_sandbox_available(&self) -> bool {
+            false
+        }
         pub(crate) fn read_image_source(
             &self,
             _: &crate::images::ImageSource,
@@ -863,7 +869,7 @@ mod unsupported {
             Err(ToolError::new("unsupported_platform", false))
         }
         pub fn context_info(&self) -> Value {
-            json!({"workspace_root":null,"display":null,"location":"local","os":std::env::consts::OS,
+            json!({"workspace_root":null,"display":null,"location":self.location().wire_location(),"os":std::env::consts::OS,
                 "arch":std::env::consts::ARCH,"backend":"unsupported","supported":false,
                 "executors":[],"os_sandbox":false,
                 "limitations":["ToolHost construction and all tool execution fail closed on this platform"]})

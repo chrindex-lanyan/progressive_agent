@@ -1,0 +1,25 @@
+[package]
+name = "pa-workspace-ssh"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95.0"
+license = "MIT"
+
+[[bin]]
+name = "pa-workspace-ssh"
+path = "src/main.rs"
+
+[dependencies]
+pa-plugin-protocol = { path = "../../crates/plugin-protocol" }
+russh = { version = "0.66.1", default-features = false, features = ["ring", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "io-std", "sync", "time", "net"] }
+uuid = { version = "1", features = ["v4"] }
+zeroize = "=1.9.1"
+
+[dev-dependencies]
+base64 = "0.22"
+tempfile = "3"
+tokio = { version = "1", features = ["process"] }

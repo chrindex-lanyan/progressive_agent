@@ -162,6 +162,14 @@ impl ToolHost {
         &self.inner.root_path
     }
 
+    pub fn location(&self) -> crate::workspace_backend::WorkspaceLocation {
+        crate::workspace_backend::WorkspaceLocation::local(self.inner.root_path.clone())
+    }
+
+    pub(crate) fn local_os_sandbox_available(&self) -> bool {
+        workspace_sandbox::available()
+    }
+
     pub(crate) fn snapshot_protected_paths(
         &self,
     ) -> Result<impl Fn(&Path) -> bool + use<>, ToolError> {
@@ -259,7 +267,7 @@ impl ToolHost {
     }
 
     pub fn context_info(&self) -> Value {
-        json!({"workspace_root":self.inner.root_path,"display":self.inner.root_alias,"location":"local",
+        json!({"workspace_root":self.inner.root_path,"display":self.inner.root_alias,"location":self.location().wire_location(),
                 "os":std::env::consts::OS,"arch":std::env::consts::ARCH,
                 "backend":"linux_cap_std","supported":true,"os_sandbox":false,
                  "local_command_os_sandbox_available":workspace_sandbox::available(),
@@ -459,7 +467,7 @@ impl ToolHost {
             }
             "file.edit" => {
                 let a: EditArgs = decode(&arguments)?;
-                if self.inner.blackboard_only && a.edits.iter().any(|e| e.new.contains(' ')) {
+                if self.inner.blackboard_only && a.edits.iter().any(|e| e.new.contains('\0')) {
                     return Err(format_err("invalid_edits"));
                 }
                 if a.expected_sha256.len() != 64
@@ -496,7 +504,7 @@ impl ToolHost {
                 if a.content.len() > s.max_file_bytes {
                     return Err(format_err("content_too_large"));
                 }
-                if self.inner.blackboard_only && a.content.contains(' ') {
+                if self.inner.blackboard_only && a.content.contains('\0') {
                     return Err(format_err("invalid_content"));
                 }
                 if a.create_new {

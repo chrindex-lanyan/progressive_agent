@@ -739,9 +739,11 @@ where
             Ok(None) if Instant::now() >= deadline => break,
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
             Err(_) => {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
+                let _ = std::thread::Builder::new()
+                    .name("open-external-reaper".into())
+                    .spawn(move || {
+                        let _ = child.wait();
+                    });
                 return Err(RpcError::new(
                     wire::NOT_READY,
                     "unable to confirm the system default application launch",
@@ -750,9 +752,11 @@ where
         }
     }
     if !reaped {
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
+        let _ = std::thread::Builder::new()
+            .name("open-external-reaper".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
     }
     Ok(json!({"opened": true, "path": norm}))
 }

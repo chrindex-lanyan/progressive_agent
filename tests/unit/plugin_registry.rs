@@ -466,3 +466,297 @@ fn rejects_preview_kind_and_non_ui_display_aware_and_projects_manifest() {
     assert_eq!(img.kind, "image");
     assert_eq!(img.mime, "image/png");
 }
+
+#[test]
+fn workspace_plugin_manifest_validation_and_capabilities_manifest() {
+    let data = tempdir().unwrap();
+    let src = tempdir().unwrap();
+    let reg = PluginRegistry::new(data.path().to_path_buf());
+    let snap = RuntimeSnapshot::default();
+
+    let write_ws = |dir: &Path, id: &str, extra: Value| {
+        let mut manifest = json!({
+            "id": id,
+            "name": id,
+            "version": "0.1.0",
+            "kind": "workspace",
+            "lifecycle": "daemon",
+            "command": "pa-workspace-ssh",
+            "provides": {
+                "workspace": {
+                    "id": "ssh",
+                    "protocol_version": 1,
+                    "capabilities": ["fs", "exec", "fs", "sandbox"]
+                }
+            }
+        });
+        if let (Some(dst), Some(patch)) = (manifest.as_object_mut(), extra.as_object()) {
+            for (k, v) in patch {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        write_manifest(dir, manifest);
+    };
+
+    // Valid workspace plugin installs, deduplicates capabilities, and populates capabilities.manifest.
+    let good_dir = src.path().join("ssh");
+    write_ws(&good_dir, "ssh", json!({}));
+    let installed = reg
+        .dispatch_rpc(
+            "plugin.install",
+            json!({"path": good_dir.to_str().unwrap(), "enabled": true}),
+            &snap,
+        )
+        .unwrap();
+    assert_eq!(installed["plugin"]["kind"], "workspace");
+    assert_eq!(
+        installed["plugin"]["provides"]["workspace"]["capabilities"],
+        json!(["fs", "exec", "sandbox"])
+    );
+    let resolved = reg.workspace_plugin_for_backend("ssh").unwrap();
+    assert_eq!(resolved.plugin_id, "ssh");
+    assert_eq!(resolved.protocol_version, 1);
+
+    let cap_manifest = reg
+        .dispatch_rpc("capabilities.manifest", json!({}), &snap)
+        .unwrap();
+    let active_ws = cap_manifest["active_workspace_backends"]
+        .as_array()
+        .unwrap();
+    assert_eq!(active_ws.len(), 1);
+    assert_eq!(active_ws[0]["plugin_id"], "ssh");
+    assert_eq!(active_ws[0]["backend_id"], "ssh");
+
+    // Duplicate enabled workspace backend id is rejected fail-closed.
+    let dup_dir = src.path().join("ssh-alt");
+    write_ws(&dup_dir, "ssh-alt", json!({}));
+    let dup_err = reg
+        .dispatch_rpc(
+            "plugin.install",
+            json!({"path": dup_dir.to_str().unwrap(), "enabled": true}),
+            &snap,
+        )
+        .unwrap_err();
+    assert_eq!(
+        dup_err.data.as_ref().and_then(|d| d["code"].as_str()),
+        Some("workspace_backend_already_enabled")
+    );
+
+    // Installing disabled succeeds, disabling first allows enabling second.
+    reg.dispatch_rpc(
+        "plugin.install",
+        json!({"path": dup_dir.to_str().unwrap(), "enabled": false}),
+        &snap,
+    )
+    .unwrap();
+    reg.dispatch_rpc("plugin.disable", json!({"id": "ssh"}), &snap)
+        .unwrap();
+    assert!(reg.workspace_plugin_for_backend("ssh").is_none());
+    reg.dispatch_rpc("plugin.enable", json!({"id": "ssh-alt"}), &snap)
+        .unwrap();
+    assert_eq!(
+        reg.workspace_plugin_for_backend("ssh").unwrap().plugin_id,
+        "ssh-alt"
+    );
+
+    // Invalid workspace manifests are rejected fail-closed.
+    let oneshot_dir = src.path().join("bad-oneshot");
+    write_ws(&oneshot_dir, "bad-oneshot", json!({"lifecycle": "oneshot"}));
+    assert!(
+        reg.dispatch_rpc(
+            "plugin.inspect",
+            json!({"path": oneshot_dir.to_str().unwrap()}),
+            &snap
+        )
+        .is_err()
+    );
+
+    let local_id_dir = src.path().join("bad-local");
+    write_ws(
+        &local_id_dir,
+        "bad-local",
+        json!({"provides": {"workspace": {"id": "local", "protocol_version": 1, "capabilities": ["fs"]}}}),
+    );
+    assert!(
+        reg.dispatch_rpc(
+            "plugin.inspect",
+            json!({"path": local_id_dir.to_str().unwrap()}),
+            &snap
+        )
+        .is_err()
+    );
+
+    let bad_proto_dir = src.path().join("bad-proto");
+    write_ws(
+        &bad_proto_dir,
+        "bad-proto",
+        json!({"provides": {"workspace": {"id": "ssh2", "protocol_version": 99, "capabilities": ["fs"]}}}),
+    );
+    let proto_err = reg
+        .dispatch_rpc(
+            "plugin.inspect",
+            json!({"path": bad_proto_dir.to_str().unwrap()}),
+            &snap,
+        )
+        .unwrap_err();
+    assert_eq!(
+        proto_err.data.as_ref().and_then(|d| d["code"].as_str()),
+        Some("unsupported_workspace_protocol")
+    );
+
+    let bad_tools_dir = src.path().join("bad-tools");
+    write_ws(
+        &bad_tools_dir,
+        "bad-tools",
+        json!({"provides": {
+            "workspace": {"id": "ssh3", "protocol_version": 1, "capabilities": ["fs"]},
+            "tools": [{"name": "extra", "description": "not allowed"}]
+        }}),
+    );
+    assert!(
+        reg.dispatch_rpc(
+            "plugin.inspect",
+            json!({"path": bad_tools_dir.to_str().unwrap()}),
+            &snap
+        )
+        .is_err()
+    );
+
+    let non_ws_dir = src.path().join("bad-non-ws");
+    write_manifest(
+        &non_ws_dir,
+        json!({
+            "id": "bad-non-ws",
+            "name": "bad-non-ws",
+            "version": "0.1.0",
+            "kind": "tool",
+            "command": "python3",
+            "provides": {
+                "workspace": {"id": "ssh", "protocol_version": 1, "capabilities": ["fs"]}
+            }
+        }),
+    );
+    assert!(
+        reg.dispatch_rpc(
+            "plugin.inspect",
+            json!({"path": non_ws_dir.to_str().unwrap()}),
+            &snap
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn preset_ssh_seeding_is_non_fatal_idempotent_and_respects_uninstall() {
+    let data = tempdir().unwrap();
+    let bundled = tempdir().unwrap();
+    let reg = PluginRegistry::new(data.path().to_path_buf());
+    let snap = RuntimeSnapshot::default();
+
+    // Missing preset produces warning only and never fails.
+    let warnings = reg.ensure_preset_plugins(Some(bundled.path()));
+    assert_eq!(warnings, vec!["preset_missing:ssh"]);
+    assert!(reg.workspace_plugin_for_backend("ssh").is_none());
+
+    // Place real preset manifest shape under bundled/ssh/plugin.json.
+    write_manifest(
+        &bundled.path().join("ssh"),
+        json!({
+            "id": "ssh",
+            "name": "ssh",
+            "title": "SSH 远程工作区插件",
+            "version": "0.1.0",
+            "kind": "workspace",
+            "lifecycle": "daemon",
+            "command": "pa-workspace-ssh",
+            "provides": {
+                "workspace": {
+                    "id": "ssh",
+                    "protocol_version": 1,
+                    "capabilities": ["fs", "search", "exec", "job", "sandbox", "shell"]
+                }
+            }
+        }),
+    );
+
+    let warnings = reg.ensure_preset_plugins(Some(bundled.path()));
+    assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+    let listed = reg.dispatch_rpc("plugin.list", json!({}), &snap).unwrap();
+    assert_eq!(listed["revision"], 1);
+    assert!(
+        listed["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "ssh" && p["enabled"] == true && p["protected"] == false)
+    );
+
+    // Second startup is idempotent (no revision bump).
+    assert!(reg.ensure_preset_plugins(Some(bundled.path())).is_empty());
+    let listed2 = reg.dispatch_rpc("plugin.list", json!({}), &snap).unwrap();
+    assert_eq!(listed2["revision"], 1);
+
+    // Disable preset, remove old ephemeral bundled mount, and re-run with a new
+    // bundled directory (AppImage relaunch scenario): source_path refreshes while
+    // preserving enabled=false.
+    reg.dispatch_rpc(
+        "plugin.disable",
+        json!({"id": "ssh", "expected_revision": 1}),
+        &snap,
+    )
+    .unwrap();
+    let bundled_next = tempfile::tempdir().unwrap();
+    write_manifest(
+        &bundled_next.path().join("ssh"),
+        json!({
+            "id": "ssh",
+            "name": "ssh",
+            "title": "SSH 远程工作区插件",
+            "version": "0.1.1",
+            "kind": "workspace",
+            "lifecycle": "daemon",
+            "command": "pa-workspace-ssh",
+            "provides": {
+                "workspace": {
+                    "id": "ssh",
+                    "protocol_version": 1,
+                    "capabilities": ["fs", "search", "exec", "job", "sandbox", "shell"]
+                }
+            }
+        }),
+    );
+    drop(bundled);
+    assert!(
+        reg.ensure_preset_plugins(Some(bundled_next.path()))
+            .is_empty()
+    );
+    let refreshed = reg.dispatch_rpc("plugin.list", json!({}), &snap).unwrap();
+    let ssh_row = refreshed["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "ssh")
+        .unwrap();
+    assert_eq!(
+        ssh_row["enabled"], false,
+        "must preserve user disabled state"
+    );
+    assert_eq!(ssh_row["version"], "0.1.1");
+    assert!(
+        ssh_row["source_path"].as_str().unwrap().ends_with("/ssh"),
+        "source_path should point to new bundled dir: {ssh_row}"
+    );
+
+    // User uninstall is respected on future startups (not re-added).
+    reg.dispatch_rpc(
+        "plugin.uninstall",
+        json!({"id": "ssh", "confirm": true}),
+        &snap,
+    )
+    .unwrap();
+    assert!(
+        reg.ensure_preset_plugins(Some(bundled_next.path()))
+            .is_empty()
+    );
+    assert!(reg.workspace_plugin_for_backend("ssh").is_none());
+}

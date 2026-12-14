@@ -2,6 +2,44 @@
   "schema_version": 1,
   "packages": [
     {
+      "name": "delegate",
+      "version": "0.13.5",
+      "declared_spdx": "MIT OR Apache-2.0",
+      "reason": "crates.io 发布包未附带常规 LICENSE 文件；包内 .cargo_vcs_info.json 指向 kobzol/rust-delegate 提交 b129d4cbf4cc499eff7743365dcb0fe5d8d2e820，此处保留仓库根目录原始许可全文（b129d4cbf4cc499eff7743365dcb0fe5d8d2e820）并校验 SHA-256。",
+      "evidence_urls": [
+        "https://github.com/kobzol/rust-delegate/blob/b129d4cbf4cc499eff7743365dcb0fe5d8d2e820/Cargo.toml"
+      ],
+      "texts": [
+        {
+          "relative_path": "third_party/license-overrides/delegate-0.13.5/LICENSE-MIT",
+          "sha256": "be7ee8aa49dc586023669a0c600a0536fce6a9f61264a53a67cdd842564ed899",
+          "url": "https://raw.githubusercontent.com/kobzol/rust-delegate/b129d4cbf4cc499eff7743365dcb0fe5d8d2e820/LICENSE-MIT"
+        },
+        {
+          "relative_path": "third_party/license-overrides/delegate-0.13.5/LICENSE-APACHE",
+          "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1",
+          "url": "https://raw.githubusercontent.com/kobzol/rust-delegate/b129d4cbf4cc499eff7743365dcb0fe5d8d2e820/LICENSE-APACHE"
+        }
+      ]
+    },
+    {
+      "name": "pageant",
+      "version": "0.2.5",
+      "declared_spdx": "Apache-2.0",
+      "reason": "crates.io 发布包未附带常规 LICENSE 文件；包内 .cargo_vcs_info.json 指向 warp-tech/russh 提交 183a22e8f8f490fa09b6eb7bd044ef99d8c4414f，此处保留仓库根目录原始许可全文（183a22e8f8f490fa09b6eb7bd044ef99d8c4414f）并校验 SHA-256。",
+      "evidence_urls": [
+        "https://github.com/warp-tech/russh/blob/183a22e8f8f490fa09b6eb7bd044ef99d8c4414f/pageant/Cargo.toml",
+        "https://github.com/warp-tech/russh/blob/183a22e8f8f490fa09b6eb7bd044ef99d8c4414f/Cargo.toml"
+      ],
+      "texts": [
+        {
+          "relative_path": "third_party/license-overrides/pageant-0.2.5/LICENSE.txt",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "url": "https://raw.githubusercontent.com/warp-tech/russh/183a22e8f8f490fa09b6eb7bd044ef99d8c4414f/LICENSE.txt"
+        }
+      ]
+    },
+    {
       "name": "r-efi",
       "version": "5.3.0",
       "declared_spdx": "MIT OR Apache-2.0 OR LGPL-2.1-or-later",
@@ -32,6 +70,79 @@
           "relative_path": "third_party/license-overrides/r-efi-6.0.0/AUTHORS",
           "sha256": "d027e91dbc9cdbb2f1190068e498bd6b61cff022b6a032b191021ba658d96111",
           "url": "https://raw.githubusercontent.com/r-efi/r-efi/7e1b0322d31d625f81a5656096330934f9cd835d/AUTHORS"
+        }
+      ]
+    },
+    {
+      "name": "russh",
+      "version": "0.66.1",
+      "declared_spdx": "Apache-2.0",
+      "reason": "crates.io 发布包未附带常规 LICENSE 文件；包内 .cargo_vcs_info.json 指向 warp-tech/russh 提交 047b5ae8b3dfa49fa1d5dd4d01bf32c5aef8c57d，此处保留仓库根目录原始许可全文（047b5ae8b3dfa49fa1d5dd4d01bf32c5aef8c57d）并校验 SHA-256。",
+      "evidence_urls": [
+        "https://github.com/warp-tech/russh/blob/047b5ae8b3dfa49fa1d5dd4d01bf32c5aef8c57d/russh/Cargo.toml",
+        "https://github.com/warp-tech/russh/blob/047b5ae8b3dfa49fa1d5dd4d01bf32c5aef8c57d/Cargo.toml"
+      ],
+      "texts": [
+        {
+          "relative_path": "third_party/license-overrides/russh-0.66.1/LICENSE.txt",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "url": "https://raw.githubusercontent.com/warp-tech/russh/047b5ae8b3dfa49fa1d5dd4d01bf32c5aef8c57d/LICENSE.txt"
+        }
+      ]
+    },
+    {
+      "name": "russh-cryptovec",
+      "version": "0.66.0",
+      "declared_spdx": "Apache-2.0",
+      "reason": "包内 .cargo_vcs_info.json 记录了未推送本地脏提交 5bcf5384，所属同一 warp-tech/russh 仓库；采用同步发布工作区提交 047b5ae8 根目录 LICENSE.txt（Apache-2.0 原文）。",
+      "evidence_urls": [
+        "https://github.com/warp-tech/russh/blob/047b5ae8b3dfa49fa1d5dd4d01bf32c5aef8c57d/cryptovec/Cargo.toml",
+        "https://github.com/warp-tech/russh/blob/047b5ae8b3dfa49fa1d5dd4d01bf32c5aef8c57d/Cargo.toml"
+      ],
+      "texts": [
+        {
+          "relative_path": "third_party/license-overrides/russh-cryptovec-0.66.0/LICENSE.txt",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "url": "https://raw.githubusercontent.com/warp-tech/russh/047b5ae8b3dfa49fa1d5dd4d01bf32c5aef8c57d/LICENSE.txt"
+        }
+      ]
+    },
+    {
+      "name": "russh-util",
+      "version": "0.66.0",
+      "declared_spdx": "Apache-2.0",
+      "reason": "crates.io 发布包未附带常规 LICENSE 文件；包内 .cargo_vcs_info.json 指向 warp-tech/russh 提交 407355ec6e961934e35c0da37ba3a14cf3a40068，此处保留仓库根目录原始许可全文（407355ec6e961934e35c0da37ba3a14cf3a40068）并校验 SHA-256。",
+      "evidence_urls": [
+        "https://github.com/warp-tech/russh/blob/407355ec6e961934e35c0da37ba3a14cf3a40068/russh-util/Cargo.toml",
+        "https://github.com/warp-tech/russh/blob/407355ec6e961934e35c0da37ba3a14cf3a40068/Cargo.toml"
+      ],
+      "texts": [
+        {
+          "relative_path": "third_party/license-overrides/russh-util-0.66.0/LICENSE.txt",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "url": "https://raw.githubusercontent.com/warp-tech/russh/407355ec6e961934e35c0da37ba3a14cf3a40068/LICENSE.txt"
+        }
+      ]
+    },
+    {
+      "name": "selectors",
+      "version": "0.41.0",
+      "declared_spdx": "MPL-2.0",
+      "reason": "包内 vcs 信息指向该精确提交，提交中的 manifest 与 Cargo.toml.orig 逐字节一致，均声明 MPL-2.0。该提交未包含 MPL 全文；LICENSE-MPL-2.0 取自 Mozilla 官方标准文本。NOTICE 逐字提取同一提交 selectors/lib.rs 第 1–3 行的许可声明。",
+      "evidence_urls": [
+        "https://github.com/servo/stylo/blob/34d25f741765a0bdb894f8271852e633299352d8/selectors/Cargo.toml",
+        "https://github.com/servo/stylo/blob/34d25f741765a0bdb894f8271852e633299352d8/selectors/lib.rs"
+      ],
+      "texts": [
+        {
+          "relative_path": "third_party/license-overrides/selectors-0.41.0/LICENSE-MPL-2.0",
+          "sha256": "3f3d9e0024b1921b067d6f7f88deb4a60cbe7a78e76c64e3f1d7fc3b779b9d04",
+          "url": "https://www.mozilla.org/media/MPL/2.0/index.txt"
+        },
+        {
+          "relative_path": "third_party/license-overrides/selectors-0.41.0/NOTICE",
+          "sha256": "766674381e88a468d55e07de3596987391cf0e8beebe51baf4fddf11078785b3",
+          "url": "https://raw.githubusercontent.com/servo/stylo/34d25f741765a0bdb894f8271852e633299352d8/selectors/lib.rs"
         }
       ]
     },
@@ -96,28 +207,6 @@
           "relative_path": "third_party/license-overrides/winapi-x86_64-pc-windows-gnu-0.4.0/LICENSE-APACHE",
           "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1",
           "url": "https://raw.githubusercontent.com/retep998/winapi-rs/9497609ef44cc9bcd16cd2411c0ee6ccaf5483aa/LICENSE-APACHE"
-        }
-      ]
-    },
-    {
-      "name": "selectors",
-      "version": "0.41.0",
-      "declared_spdx": "MPL-2.0",
-      "reason": "包内 vcs 信息指向该精确提交，提交中的 manifest 与 Cargo.toml.orig 逐字节一致，均声明 MPL-2.0。该提交未包含 MPL 全文；LICENSE-MPL-2.0 取自 Mozilla 官方标准文本。NOTICE 逐字提取同一提交 selectors/lib.rs 第 1–3 行的许可声明。",
-      "evidence_urls": [
-        "https://github.com/servo/stylo/blob/34d25f741765a0bdb894f8271852e633299352d8/selectors/Cargo.toml",
-        "https://github.com/servo/stylo/blob/34d25f741765a0bdb894f8271852e633299352d8/selectors/lib.rs"
-      ],
-      "texts": [
-        {
-          "relative_path": "third_party/license-overrides/selectors-0.41.0/LICENSE-MPL-2.0",
-          "sha256": "3f3d9e0024b1921b067d6f7f88deb4a60cbe7a78e76c64e3f1d7fc3b779b9d04",
-          "url": "https://www.mozilla.org/media/MPL/2.0/index.txt"
-        },
-        {
-          "relative_path": "third_party/license-overrides/selectors-0.41.0/NOTICE",
-          "sha256": "766674381e88a468d55e07de3596987391cf0e8beebe51baf4fddf11078785b3",
-          "url": "https://raw.githubusercontent.com/servo/stylo/34d25f741765a0bdb894f8271852e633299352d8/selectors/lib.rs"
         }
       ]
     }

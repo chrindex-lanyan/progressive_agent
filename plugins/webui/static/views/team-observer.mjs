@@ -1,6 +1,7 @@
 import {el} from '../renderers/safe.mjs';
 import {formatLocalTime,formatTimeRange} from '../time.mjs';
 import {context,current} from '../state.mjs';
+import {humanizeError} from '../rpc.mjs';
 import {$} from './dom.mjs';
 
 export const TEAM_MEMBER_OBSERVE = 'team.member.observe';
@@ -186,6 +187,7 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
     let loaded = false;
     details.addEventListener('toggle', async () => {
       if (!details.open || loaded) return;
+      const myRev = revision;
       loaded = true;
       body.textContent = '读取中…';
       try {
@@ -193,14 +195,19 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
           session_id: sessionId,
           completion_id: completionId,
         });
+        if (revision !== myRev || !sameScope()) return;
         toggle.textContent = result?.report_truncated === true
           ? '查看完整报告（已截断）' : '查看完整报告';
         const report = typeof result?.untrusted_report === 'string' ? result.untrusted_report : '';
         body.textContent = report || '该通知没有完整报告。';
       } catch (error) {
         loaded = false;
-        const message = error?.message || String(error || '未知错误');
-        body.textContent = '读取失败：' + message.slice(0, 500);
+        if (error?.status === 401) {
+          onUnauthorized?.(error);
+          return;
+        }
+        if (revision !== myRev || !sameScope()) return;
+        body.textContent = '读取失败：' + humanizeError(error);
       }
     });
     return details;

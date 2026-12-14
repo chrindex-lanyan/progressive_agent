@@ -4441,3 +4441,28 @@ details[open]>summary{margin-bottom:8px}
 .usage-cumulative-detail{margin:6px 0 0;font-size:var(--text-xs);line-height:1.5;color:var(--muted)}
 .usage-meta-footer{margin-top:12px;padding-top:8px;border-top:1px solid var(--line-soft);display:flex;flex-direction:column;gap:3px}
 .usage-meta-footer .hint{margin:0;font-size:var(--text-xs);color:var(--muted)}
+
+.et-space{display:flex;flex-direction:column;gap:8px;padding:10px;min-height:0;flex:1}
+.et-gate{display:flex;flex-direction:column;gap:10px;padding:12px;border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--card-bg)}
+.et-warning{margin:0;font-weight:600;color:var(--warn-text,var(--text-strong))}
+.et-confirm{display:flex;align-items:center;gap:8px;font-size:13px}
+.et-live{display:flex;flex-direction:column;gap:8px;min-height:0;flex:1}
+.et-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.et-output{flex:1;min-height:220px;max-height:60vh;overflow:auto;margin:0;padding:10px;border-radius:var(--radius-sm);border:1px solid var(--line);background:var(--code-bg,var(--canvas));color:var(--code-fg,var(--text));font-family:var(--mono,monospace);font-size:12px;line-height:1.45;white-space:pre-wrap;word-break:break-all}
+.et-input-row{display:flex;gap:6px}
+.et-input-row input{flex:1;min-width:0;font-family:var(--mono,monospace)}
+
+.workbench-mode-switch{display:inline-flex;gap:4px;margin-top:8px;padding:3px;border:1px solid var(--line-soft);border-radius:var(--radius-sm);background:var(--card-bg)}
+.workbench-mode-switch button{min-height:26px;padding:3px 10px;font-size:var(--text-xs);border:1px solid transparent;background:transparent;color:var(--muted)}
+.workbench-mode-switch button[aria-pressed="true"]{background:var(--tint);color:var(--blue);border-color:var(--line-soft);font-weight:600}
+.workbench-ssh-pane{display:flex;flex-direction:column;gap:8px;margin-top:8px}
+.workbench-ssh-pane[hidden]{display:none}
+.workbench-ssh-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.workbench-ssh-grid label,.workbench-ssh-field{display:flex;flex-direction:column;gap:4px;font-size:var(--text-xs);color:var(--muted)}
+.workbench-ssh-grid label[hidden]{display:none}
+.workbench-ssh-pane input,.workbench-ssh-pane select{width:100%;min-width:0}
+.workbench-ssh-probe-card{display:flex;flex-direction:column;gap:6px;padding:8px 10px;border:1px solid var(--line-soft);border-radius:var(--radius-sm);background:var(--card-bg)}
+.workbench-ssh-probe-card[hidden]{display:none}
+.workbench-ssh-probe-card.is-error{border-color:var(--danger);background:var(--danger-bg)}
+.workbench-ssh-probe-summary{margin:0;font-size:12.5px;color:var(--text-strong)}
+.workbench-ssh-fp{margin:0;font-family:var(--mono,monospace);font-size:11.5px;color:var(--muted);word-break:break-all}

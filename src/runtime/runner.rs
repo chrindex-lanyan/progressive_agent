@@ -950,9 +950,19 @@ impl RuntimeService {
                 }
             }
             let (auxiliary, reminder) = (None, None);
-            let mut snapshot = self
+            let mut snapshot = match self
                 .snapshot_main(session, run, &mut step, input_ids, auxiliary, reminder)
-                .await?;
+                .await
+            {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    if let Some(round) = admitted_auto_round {
+                        self.preempt_auto_continue_round(session, run, step.id, round)
+                            .await;
+                    }
+                    return Err(error);
+                }
+            };
             #[cfg(test)]
             {
                 let gate = self
@@ -978,23 +988,30 @@ impl RuntimeService {
                 .await?;
             let (blocked, stop_or_close) = {
                 let c = self.lock();
-                let stopped = c
-                    .sessions
-                    .get(&session)
-                    .is_some_and(|s| s.controls.user_stopped);
+                let session_state = c.sessions.get(&session);
+                let stop_blocks_step = session_state.is_some_and(|s| {
+                    s.controls.user_stopped
+                        && !(s.stop == Some(StopMode::Boundary) && s.stop_after == Some(step.id))
+                });
                 let closing = self.closing.load(Ordering::SeqCst);
-                let pending = c.sessions.get(&session).is_some_and(|s| s.control_pending);
-                (stopped || pending || closing, stopped || closing)
+                let pending = session_state.is_some_and(|s| s.control_pending);
+                (
+                    stop_blocks_step || pending || closing,
+                    stop_blocks_step || closing,
+                )
             };
             // A round is returned only when this turn will not send it: a
             // direct/team input preempts it, or stop/close makes the request
-            // impossible. A transient control write may still clear, so it
-            // alone does not refund the round.
+            // impossible. A StopMode::Boundary targeting this step still sends
+            // this step and must not preempt its own round.
             if let Some(round) = admitted_auto_round
                 && ((pending_input && !blocked) || stop_or_close)
             {
                 self.preempt_auto_continue_round(session, run, step.id, round)
                     .await;
+            }
+            if stop_or_close {
+                return Err(problem("step admission revoked"));
             }
             if pending_input && !blocked {
                 return Ok(TurnOutcome::NoWork);
@@ -1019,7 +1036,55 @@ impl RuntimeService {
                         None => return Err(error),
                     }
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    if let Some(round) = admitted_auto_round {
+                        let step_id = step.id;
+                        let snap_id = snapshot.0;
+                        let sent = self
+                            .db(move |store| {
+                                let events = store.observed_journal(session)?;
+                                let mut started_attempts = std::collections::HashSet::new();
+                                let mut unsent_attempts = std::collections::HashSet::new();
+                                for ev in events.iter().rev() {
+                                    if ev.kind == "goal.round"
+                                        && ev.payload["step_id"].as_str()
+                                            == Some(&step_id.to_string())
+                                    {
+                                        break;
+                                    }
+                                    let step_str = step_id.to_string();
+                                    let snap_str = snap_id.to_string();
+                                    if (ev.kind == "model.response" || ev.kind == "model.failed")
+                                        && ev.payload["step_id"].as_str() == Some(step_str.as_str())
+                                    {
+                                        return Ok(true);
+                                    } else if ev.kind == "model.request.started"
+                                        && ev.payload["step_id"].as_str() == Some(step_str.as_str())
+                                        && let Some(aid) = ev.payload["attempt_id"].as_str()
+                                    {
+                                        started_attempts.insert(aid.to_string());
+                                    } else if ev.kind == "audit.note"
+                                        && ev.payload["action"] == "model_not_sent"
+                                        && ev.payload["snapshot_event_id"].as_str()
+                                            == Some(snap_str.as_str())
+                                        && let Some(aid) = ev.payload["attempt_id"].as_str()
+                                    {
+                                        unsent_attempts.insert(aid.to_string());
+                                    }
+                                }
+                                Ok(started_attempts
+                                    .iter()
+                                    .any(|aid| !unsent_attempts.contains(aid)))
+                            })
+                            .await
+                            .unwrap_or(true);
+                        if !sent {
+                            self.preempt_auto_continue_round(session, run, step.id, round)
+                                .await;
+                        }
+                    }
+                    return Err(error);
+                }
             };
             self.check_exposed_tools(session, run, &step, snapshot.0, &completion)
                 .await?;

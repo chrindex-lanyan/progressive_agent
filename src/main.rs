@@ -4,7 +4,7 @@ use flexi_logger::{Cleanup, Criterion, Duplicate, FileSpec, Logger, Naming};
 use progressive_agent::harness_settings::{
     EditableSettings, HarnessReadOnly, HarnessSettings, HarnessStartup,
 };
-use progressive_agent::ingress_settings::IngressSettings;
+use progressive_agent::ingress_settings::{IngressSettings, IngressSource};
 use progressive_agent::provider_settings::ProviderSettings;
 use progressive_agent::workspace_settings::WorkspaceSettings;
 use progressive_agent::{
@@ -35,6 +35,10 @@ struct Arguments {
     /// Run multi-workspace Core without starting its GUI/ingress.
     #[arg(long, conflicts_with_all = ["check_config", "workbench_worker", "asset_gc", "workspace_relocate", "workspace_identities", "workspace_rpc"])]
     headless: bool,
+    /// Ignore durable ingress-settings.json for this process so a managed shell
+    /// keeps control of its loopback ingress bind, port and token contract.
+    #[arg(long, conflicts_with_all = ["check_config", "headless", "workbench_worker", "asset_gc", "workspace_relocate", "workspace_identities", "workspace_rpc"])]
+    no_ingress_overlay: bool,
     /// Run a standalone, single-workspace Core with a separate managed ingress.
     ///
     /// Its transport follows [ingress].transport (stdio by default; loopback if configured).
@@ -67,6 +71,8 @@ struct Arguments {
     worker_harness_data: Option<PathBuf>,
     #[arg(long, hide = true, requires = "workbench_worker")]
     worker_credential_reservation_preface: bool,
+    #[arg(long, hide = true, requires = "workbench_worker")]
+    worker_ssh_target_preface: bool,
     #[arg(long, value_name = "PRIVATE_DIR", requires = "workbench_worker")]
     worker_protect: Vec<PathBuf>,
     /// Host-owned workbench settings directory (private worker protocol).
@@ -187,19 +193,25 @@ async fn run(arguments: Arguments) -> Result<()> {
         .as_deref()
         .or(arguments.config.as_deref());
     let worker = if let Some(data) = arguments.workbench_worker.as_deref() {
-        Some(
+        let ws = arguments
+            .worker_workspace
+            .as_deref()
+            .expect("worker requires --worker-workspace");
+        let binding = if arguments.worker_ssh_target_preface {
+            WorkerBinding::new_remote(ws, data, &arguments.worker_protect, config_path)?
+        } else {
             WorkerBinding::new(
-                arguments
-                    .worker_workspace
-                    .as_deref()
-                    .expect("worker requires --worker-workspace"),
+                ws,
                 data,
                 &arguments.worker_protect,
                 config_path,
                 arguments.worker_default_store,
             )?
-            .with_provider_data(arguments.worker_provider_data.as_deref())?
-            .with_harness_data(arguments.worker_harness_data.as_deref())?,
+        };
+        Some(
+            binding
+                .with_provider_data(arguments.worker_provider_data.as_deref())?
+                .with_harness_data(arguments.worker_harness_data.as_deref())?,
         )
     } else {
         None
@@ -277,8 +289,14 @@ async fn run(arguments: Arguments) -> Result<()> {
                 "legacy startup cannot use [workspaces]"
             );
         } else if cfg!(target_os = "linux") || config.workspaces.is_some() || arguments.headless {
-            return run_workspaces(&config, config_path, arguments.headless, explicit_workspace)
-                .await;
+            return run_workspaces(
+                &config,
+                config_path,
+                arguments.headless,
+                explicit_workspace,
+                arguments.no_ingress_overlay,
+            )
+            .await;
         } else {
             anyhow::ensure!(
                 explicit_workspace
@@ -321,6 +339,17 @@ async fn run(arguments: Arguments) -> Result<()> {
             .await?
     } else {
         Vec::new()
+    };
+    let worker_ssh_target = if arguments.worker_ssh_target_preface {
+        Some(
+            worker_pipes
+                .as_mut()
+                .context("worker ssh target preface requires private stdin")?
+                .read_ssh_target()
+                .await?,
+        )
+    } else {
+        None
     };
     let data_dir = config.data_dir.clone();
     let workspace = config.workspace_dir.clone();
@@ -365,11 +394,16 @@ async fn run(arguments: Arguments) -> Result<()> {
     // ingress before host::run; save/reset never hot-apply to this process.
     let ingress_startup = if worker.is_none() {
         let owner = IngressSettings::new(config.data_dir.clone(), config.ingress.clone());
-        let (ingress_effective, source, warning) = owner.startup();
+        let (ingress_effective, source, warning) = if arguments.no_ingress_overlay {
+            (config.ingress.clone(), IngressSource::Config, None)
+        } else {
+            let loaded = owner.startup();
+            if let Some(warning) = &loaded.2 {
+                log::warn!("{warning}; using configured ingress settings");
+            }
+            loaded
+        };
         config.ingress = ingress_effective;
-        if let Some(warning) = &warning {
-            log::warn!("{warning}; using configured ingress settings");
-        }
         Some((owner, source, warning))
     } else {
         None
@@ -425,6 +459,11 @@ async fn run(arguments: Arguments) -> Result<()> {
         let plugin_registry = std::sync::Arc::new(
             progressive_agent::plugin_registry::PluginRegistry::new(config.data_dir.clone()),
         );
+        for warning in plugin_registry.ensure_preset_plugins(
+            progressive_agent::plugin_registry::default_bundled_plugins_dir().as_deref(),
+        ) {
+            log::warn!("preset plugin bootstrap warning: {warning}");
+        }
         let plugin_supervisor =
             progressive_agent::plugin_supervisor::PluginSupervisor::new(plugin_registry);
         plugin_supervisor.spawn_autostart();
@@ -486,8 +525,104 @@ async fn run(arguments: Arguments) -> Result<()> {
     }
     tool_host.reserve_workbench_credentials(&credential_reservations)?;
     tool_host.protect_credentials(provider_settings.base().credential_file_paths())?;
-    core.configure_catalog_runtime_with_provider_settings(
+    let mut worker_plugin_supervisor: Option<
+        std::sync::Arc<progressive_agent::plugin_supervisor::PluginSupervisor>,
+    > = None;
+    let remote_backend: Option<
+        std::sync::Arc<dyn progressive_agent::workspace_backend::WorkspaceBackend>,
+    > = if let Some(ssh_target) = worker_ssh_target {
+        let plugin_data_dir = worker
+            .as_ref()
+            .and_then(|binding| binding.provider_data())
+            .unwrap_or(&config.data_dir)
+            .to_path_buf();
+        let plugin_registry = std::sync::Arc::new(
+            progressive_agent::plugin_registry::PluginRegistry::new(plugin_data_dir),
+        );
+        for warning in plugin_registry.ensure_preset_plugins(
+            progressive_agent::plugin_registry::default_bundled_plugins_dir().as_deref(),
+        ) {
+            log::warn!("worker preset plugin bootstrap warning: {warning}");
+        }
+        let plugin_supervisor =
+            progressive_agent::plugin_supervisor::PluginSupervisor::new(plugin_registry);
+        core.configure_plugin_supervisor(std::sync::Arc::clone(&plugin_supervisor))?;
+        worker_plugin_supervisor = Some(std::sync::Arc::clone(&plugin_supervisor));
+        let (plugin_id, mut handshake) = plugin_supervisor
+            .ensure_workspace_backend("ssh")
+            .await
+            .map_err(|err| anyhow::anyhow!("ssh workspace plugin unavailable: {}", err.message))?;
+        let open_params = serde_json::json!(pa_plugin_protocol::workspace::SshOpenParams {
+            target: ssh_target.clone(),
+            trust_host_key_sha256: None,
+            helper_binary_path: None,
+            auth_secret: progressive_agent::workspace_backend::resolve_ssh_auth_secret(&ssh_target,),
+        });
+        match plugin_supervisor
+            .call_daemon_rpc(
+                &plugin_id,
+                pa_plugin_protocol::workspace::METHOD_SSH_OPEN,
+                open_params,
+                std::time::Duration::from_secs(35),
+            )
+            .await
+        {
+            Ok(raw) => {
+                match serde_json::from_value::<pa_plugin_protocol::workspace::SshOpenResult>(raw) {
+                    Ok(opened)
+                        if opened.state
+                            == pa_plugin_protocol::workspace::RemoteWorkspaceState::Ready =>
+                    {
+                        handshake.capabilities = opened.capabilities;
+                    }
+                    Ok(opened) => {
+                        log::warn!(
+                            "ssh workspace {} opened without ready pa-helper ({:?}); tools will fail closed",
+                            ssh_target.connection_id,
+                            opened.state
+                        );
+                        handshake.capabilities.clear();
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "malformed ssh.open reply: {err}; degrading workspace capabilities"
+                        );
+                        handshake.capabilities.clear();
+                    }
+                }
+            }
+            Err(err) => {
+                // ADR-094 #2: workspace and sessions still open when helper is absent/unreachable,
+                // while all remote tools fail closed with explicit unavailable errors.
+                log::warn!(
+                    "ssh.open failed for {} ({}): {}; workspace opened with unavailable tools",
+                    ssh_target.connection_id,
+                    ssh_target.remote_root,
+                    err.message
+                );
+                handshake.capabilities.clear();
+            }
+        }
+        let location = progressive_agent::workspace_backend::WorkspaceLocation::ssh(
+            &ssh_target.connection_id,
+            &ssh_target.remote_root,
+        )
+        .map_err(|err| anyhow::anyhow!("invalid ssh workspace location: {err}"))?;
+        Some(std::sync::Arc::new(
+            progressive_agent::workspace_backend::PluginWorkspaceBackend::new(
+                location,
+                plugin_id,
+                handshake,
+                plugin_supervisor,
+            )
+            .with_ssh_target(ssh_target),
+        ))
+    } else {
+        None
+    };
+    core.configure_catalog_runtime_with_backend(
         Arc::new(tool_host),
+        remote_backend,
         catalog,
         Some(provider_settings),
         source,
@@ -516,6 +651,9 @@ async fn run(arguments: Arguments) -> Result<()> {
     } else {
         host::run(&config, Arc::clone(&core), cancellation).await
     };
+    if let Some(supervisor) = worker_plugin_supervisor {
+        supervisor.shutdown().await;
+    }
     core.shutdown();
     core.drain_runtime(
         std::time::Duration::from_millis(config.ingress.shutdown_timeout_ms)
@@ -612,6 +750,7 @@ async fn run_workspaces(
     config_path: Option<&std::path::Path>,
     headless: bool,
     explicit_workspace: bool,
+    ignore_ingress_overlay: bool,
 ) -> Result<()> {
     use progressive_agent::workspaces::{HostIngressStartup, Options, run};
     use tokio::sync::oneshot;
@@ -707,12 +846,18 @@ async fn run_workspaces(
         }
     };
     // Load durable ingress overlay from host_settings_dir BEFORE starting
-    // workspace ingress so saved ingress-settings.json takes effect on restart.
-    let ingress_owner = IngressSettings::new(host_settings_dir.clone(), config.ingress.clone());
-    let (ingress_effective, ingress_source, ingress_warning) = ingress_owner.startup();
-    if let Some(warning) = &ingress_warning {
-        eprintln!("progressive-agent: {warning}; using configured ingress settings");
-    }
+    // workspace ingress so saved ingress-settings.json takes effect on restart,
+    // unless a managed shell explicitly pins startup ingress via CLI.
+    let (ingress_effective, ingress_source, ingress_warning) = if ignore_ingress_overlay {
+        (config.ingress.clone(), IngressSource::Config, None)
+    } else {
+        let ingress_owner = IngressSettings::new(host_settings_dir.clone(), config.ingress.clone());
+        let loaded = ingress_owner.startup();
+        if let Some(warning) = &loaded.2 {
+            eprintln!("progressive-agent: {warning}; using configured ingress settings");
+        }
+        loaded
+    };
     let ingress_startup = HostIngressStartup {
         base: config.ingress.clone(),
         current: IngressInfo {
@@ -907,6 +1052,7 @@ async fn run_workspaces(
     _config_path: Option<&std::path::Path>,
     _headless: bool,
     _explicit_workspace: bool,
+    _ignore_ingress_overlay: bool,
 ) -> Result<()> {
     anyhow::bail!("Core multi-workspace service is available on Linux only")
 }

@@ -180,9 +180,12 @@ fn known(body: &Value) -> Result<BTreeMap<String, Value>, ProviderError> {
     Ok(known)
 }
 
-fn available(body: &Value) -> Result<BTreeMap<String, Value>, ProviderError> {
+fn available(
+    body: &Value,
+    expected_parallel_tool_calls: bool,
+) -> Result<BTreeMap<String, Value>, ProviderError> {
     let mut tools = known(body)?;
-    if body["parallel_tool_calls"] != Value::Bool(false) {
+    if body["parallel_tool_calls"] != Value::Bool(expected_parallel_tool_calls) {
         return Err(fail("protocol", "continuation_tool_choice"));
     }
     if let Some(names) = choice_names(&body["tool_choice"])? {
@@ -196,11 +199,18 @@ fn available(body: &Value) -> Result<BTreeMap<String, Value>, ProviderError> {
     Ok(tools)
 }
 
-pub(super) fn validate_body(body: &Value) -> Result<(), ProviderError> {
-    available(body).map(|_| ())
+pub(super) fn validate_body(
+    body: &Value,
+    expected_parallel_tool_calls: bool,
+) -> Result<(), ProviderError> {
+    available(body, expected_parallel_tool_calls).map(|_| ())
 }
 
-pub(super) fn append(body: &mut Value, current: &[Value]) -> Result<(), ProviderError> {
+pub(super) fn append(
+    body: &mut Value,
+    current: &[Value],
+    parallel_tool_calls: bool,
+) -> Result<(), ProviderError> {
     let mut known = known(body)?;
     let mut additions = Vec::new();
     for tool in current {
@@ -232,8 +242,8 @@ pub(super) fn append(body: &mut Value, current: &[Value]) -> Result<(), Provider
     } else {
         json!({"type":"allowed_tools","mode":"auto","tools":current.iter().map(|tool| json!({"type":"function","name":tool["name"]})).collect::<Vec<_>>()})
     };
-    body["parallel_tool_calls"] = json!(false);
-    validate_body(body)
+    body["parallel_tool_calls"] = json!(parallel_tool_calls);
+    validate_body(body, parallel_tool_calls)
 }
 
 fn selection(body: &Value) -> Result<Option<Value>, ProviderError> {
@@ -263,7 +273,7 @@ fn selection(body: &Value) -> Result<Option<Value>, ProviderError> {
 }
 
 pub(super) fn initialize(carrier: &mut Value, body: &Value) -> Result<(), ProviderError> {
-    validate_body(body)?;
+    validate_body(body, false)?;
     carrier["contract"] = json!(CONTRACT);
     carrier["request_tools"] = json!(root_tools(body)?);
     carrier["request_tool_choice"] = body["tool_choice"].clone();
@@ -273,12 +283,16 @@ pub(super) fn initialize(carrier: &mut Value, body: &Value) -> Result<(), Provid
     Ok(())
 }
 
-pub(super) fn prepare_prefix(carrier: &Value, body: &mut Value) -> Result<(), ProviderError> {
+pub(super) fn prepare_prefix(
+    carrier: &Value,
+    body: &mut Value,
+    parallel_tool_calls: bool,
+) -> Result<(), ProviderError> {
     if carrier["request_tools"] != json!(root_tools(body)?) {
         return Err(fail("unsupported", "continuation_prefix_changed"));
     }
     body["tool_choice"] = carrier["request_tool_choice"].clone();
-    body["parallel_tool_calls"] = json!(false);
+    body["parallel_tool_calls"] = json!(parallel_tool_calls);
     Ok(())
 }
 
@@ -307,7 +321,7 @@ pub(super) fn validate_source(
     if carrier["request_tools"] != json!(root_tools(body)?)
         || carrier["request_tool_choice"] != body["tool_choice"]
         || carrier.get("additional_tools") != selection(body)?.as_ref()
-        || available(body)? != selected
+        || available(body, false)? != selected
     {
         return Err(fail("protocol", "continuation_tools_source"));
     }

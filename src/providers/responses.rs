@@ -27,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 use super::chat::{
     ChatClient, Completion, Profile, ProviderConfig, ProviderError, classify_provider_error, fail,
     function_name, inference_http_error, nonempty_string, object, project_tools,
-    provider_error_code, sse_error, transport_error,
+    provider_error_code, sse_error, tool_call_protocol_error, transport_error,
 };
 use super::sse::{Decoder, SseEvent};
 
@@ -68,11 +68,22 @@ pub(super) fn build_request(
     build_request_with_fallback(config, messages, tools, false)
 }
 
+#[cfg(test)]
 pub(super) fn build_request_with_fallback(
     config: &ProviderConfig,
     messages: &[Value],
     tools: &[Value],
     allow_canonical_fallback: bool,
+) -> Result<Value, ProviderError> {
+    build_request_with_options(config, messages, tools, allow_canonical_fallback, false)
+}
+
+pub(super) fn build_request_with_options(
+    config: &ProviderConfig,
+    messages: &[Value],
+    tools: &[Value],
+    allow_canonical_fallback: bool,
+    parallel_tool_calls: bool,
 ) -> Result<Value, ProviderError> {
     config.validate()?;
     let history_config = if allow_canonical_fallback {
@@ -91,13 +102,20 @@ pub(super) fn build_request_with_fallback(
         &history_config,
         &original_tools,
         allow_canonical_fallback,
+        parallel_tool_calls,
     )?;
     if input.is_empty() {
         return Err(fail("protocol", "empty_input"));
     }
-    let mut body = request_body(&history_config, &instructions, input, &original_tools);
+    let mut body = request_body_with_parallel(
+        &history_config,
+        &instructions,
+        input,
+        &original_tools,
+        parallel_tool_calls,
+    );
     if config.responses_dynamic_tools {
-        continuation::append_tools(&mut body, &tools)?;
+        continuation::append_tools(&mut body, &tools, parallel_tool_calls)?;
     }
     if config.responses_configuration_updates {
         continuation::append_configuration(config, &mut body)?;
@@ -105,11 +123,12 @@ pub(super) fn build_request_with_fallback(
     Ok(body)
 }
 
-fn request_body(
+fn request_body_with_parallel(
     config: &ProviderConfig,
     instructions: &str,
     input: Vec<Value>,
     tools: &[Value],
+    parallel_tool_calls: bool,
 ) -> Value {
     let mut body = json!({
         "model": config.model,
@@ -122,7 +141,7 @@ fn request_body(
     if !tools.is_empty() {
         body["tools"] = json!(tools);
         body["tool_choice"] = json!("auto");
-        body["parallel_tool_calls"] = json!(false);
+        body["parallel_tool_calls"] = json!(parallel_tool_calls);
     }
     if continuation::enabled(config) {
         body["reasoning"] = json!({"effort":config.reasoning_effort});
@@ -177,6 +196,7 @@ fn project_messages(
     config: &ProviderConfig,
     tools: &[Value],
     allow_canonical_fallback: bool,
+    parallel_tool_calls: bool,
 ) -> Result<(String, Vec<Value>), ProviderError> {
     let Some((system, rest)) = messages.split_first() else {
         return Err(fail("configuration", "empty_messages"));
@@ -256,11 +276,18 @@ fn project_messages(
                 if (!allow_canonical_fallback && continuation::enabled(config))
                     || message.contains_key(continuation::FIELD)
                 {
-                    let mut prefix = request_body(config, &instructions, input.clone(), tools);
-                    match continuation::project(
+                    let mut prefix = request_body_with_parallel(
+                        config,
+                        &instructions,
+                        input.clone(),
+                        tools,
+                        parallel_tool_calls,
+                    );
+                    match continuation::project_with_parallel(
                         &Value::Object(message.clone()),
                         config,
                         &mut prefix,
+                        parallel_tool_calls,
                     ) {
                         Ok(output) => {
                             input = prefix["input"].as_array().unwrap().clone();
@@ -760,7 +787,7 @@ impl Call {
             .as_deref()
             .is_some_and(|expected| !expected.starts_with(self.deltas.as_str()))
         {
-            return Err(fail("protocol", "conflicting_function_arguments"));
+            return Err(tool_call_protocol_error("conflicting_function_arguments"));
         }
         Ok(())
     }
@@ -768,7 +795,7 @@ impl Call {
     fn record_done_arguments(&mut self, arguments: &str) -> Result<(), ProviderError> {
         if self.arguments_seen {
             if self.deltas != arguments {
-                return Err(fail("protocol", "conflicting_function_arguments"));
+                return Err(tool_call_protocol_error("conflicting_function_arguments"));
             }
         } else {
             if self
@@ -776,7 +803,7 @@ impl Call {
                 .as_deref()
                 .is_some_and(|previous| previous != arguments)
             {
-                return Err(fail("protocol", "conflicting_function_arguments"));
+                return Err(tool_call_protocol_error("conflicting_function_arguments"));
             }
             self.done_arguments = Some(arguments.to_owned());
         }
@@ -1019,6 +1046,11 @@ impl Collector {
                 self.refused = true;
                 Ok(())
             }
+            "response.refusal.done" => {
+                let _ = optional_string(root, "refusal")?;
+                self.refused = true;
+                Ok(())
+            }
             "response.function_call_arguments.delta" => {
                 let item_id = optional_string(root, "item_id")?;
                 let output_index = root.get("output_index").and_then(Value::as_u64);
@@ -1088,23 +1120,26 @@ impl Collector {
         item: &Map<String, Value>,
         output_index: Option<u64>,
     ) -> Result<(), ProviderError> {
-        let code = if item.get("type").and_then(Value::as_str) == Some("function_call") {
-            "incomplete_or_duplicate_tool_identity"
-        } else {
-            "duplicate_text_fallback"
-        };
+        let function_call = item.get("type").and_then(Value::as_str) == Some("function_call");
         // Item ids and output indexes are independently unique when present.
         // Missing both is tolerated as separate vendor-specific items because
         // there is no sound identity with which to declare a duplicate.
+        let duplicate = || {
+            if function_call {
+                tool_call_protocol_error("duplicate_tool_call_item")
+            } else {
+                fail("protocol", "duplicate_text_fallback")
+            }
+        };
         if let Some(id) = optional_string(item, "id")?
             && !self.item_done_ids.insert(id.to_owned())
         {
-            return Err(fail("protocol", code));
+            return Err(duplicate());
         }
         if let Some(output) = output_index
             && !self.item_done_output_indices.insert(output)
         {
-            return Err(fail("protocol", code));
+            return Err(duplicate());
         }
         Ok(())
     }
@@ -1119,19 +1154,25 @@ impl Collector {
         if let (Some(item), Some(output)) = (item_match, output_match)
             && item != output
         {
-            return Err(fail("protocol", "conflicting_function_call_identity"));
+            return Err(tool_call_protocol_error(
+                "conflicting_function_call_identity",
+            ));
         }
         if let Some(index) = item_match.or(output_match) {
             if let (Some(existing), Some(provided)) =
                 (self.calls[index].item_id.as_deref(), item_id)
                 && existing != provided
             {
-                return Err(fail("protocol", "conflicting_function_call_identity"));
+                return Err(tool_call_protocol_error(
+                    "conflicting_function_call_identity",
+                ));
             }
             if let (Some(existing), Some(provided)) = (self.calls[index].output_index, output_index)
                 && existing != provided
             {
-                return Err(fail("protocol", "conflicting_function_call_identity"));
+                return Err(tool_call_protocol_error(
+                    "conflicting_function_call_identity",
+                ));
             }
             if let Some(id) = item_id
                 && self.calls[index].item_id.is_none()
@@ -1204,7 +1245,9 @@ impl Collector {
                 .get(id)
                 .is_some_and(|existing| *existing != index)
             {
-                return Err(fail("protocol", "conflicting_function_call_identity"));
+                return Err(tool_call_protocol_error(
+                    "conflicting_function_call_identity",
+                ));
             }
             match self.calls[index].item_id.as_deref() {
                 None => {
@@ -1212,7 +1255,9 @@ impl Collector {
                     self.by_item.insert(id.to_owned(), index);
                 }
                 Some(existing) if existing != id => {
-                    return Err(fail("protocol", "conflicting_function_call_identity"));
+                    return Err(tool_call_protocol_error(
+                        "conflicting_function_call_identity",
+                    ));
                 }
                 Some(_) => {}
             }
@@ -1232,7 +1277,7 @@ impl Collector {
                     .as_deref()
                     .is_some_and(|previous| previous != arguments)
                 {
-                    return Err(fail("protocol", "conflicting_function_arguments"));
+                    return Err(tool_call_protocol_error("conflicting_function_arguments"));
                 }
                 call.done_arguments = Some(arguments.to_owned());
             }
@@ -1356,7 +1401,7 @@ impl Collector {
                     if let Some(id) = call_id
                         && !terminal_call_ids.insert(id.to_owned())
                     {
-                        return Err(fail("protocol", "duplicate_tool_call_id"));
+                        return Err(tool_call_protocol_error("duplicate_tool_call_id"));
                     }
                     let index = if self.continuation.is_some() {
                         self.ensure_call(item_id, Some(output_index as u64))?
@@ -1413,13 +1458,19 @@ impl Collector {
         }
         for call in by_order {
             let Some(id) = call.call_id.as_deref().filter(|id| !id.is_empty()) else {
-                return Err(self.attach(fail("protocol", "incomplete_or_duplicate_tool_identity")));
+                return Err(self.attach(tool_call_protocol_error("missing_tool_call_id")));
             };
-            let Some(name) = call.name.as_deref().filter(|name| function_name(name)) else {
-                return Err(self.attach(fail("protocol", "incomplete_or_duplicate_tool_identity")));
+            if !ids.insert(id.to_owned()) {
+                return Err(self.attach(tool_call_protocol_error("duplicate_tool_call_id")));
+            }
+            let Some(name) = call.name.as_deref() else {
+                return Err(self.attach(tool_call_protocol_error("missing_function_name")));
             };
-            if !ids.insert(id.to_owned()) || !call.done {
-                return Err(self.attach(fail("protocol", "incomplete_or_duplicate_tool_identity")));
+            if !function_name(name) {
+                return Err(self.attach(tool_call_protocol_error("invalid_function_name")));
+            }
+            if !call.done {
+                return Err(self.attach(tool_call_protocol_error("incomplete_tool_call")));
             }
             if call.arguments_seen
                 && call
@@ -1427,7 +1478,7 @@ impl Collector {
                     .as_deref()
                     .is_some_and(|done| done != call.deltas.as_str())
             {
-                return Err(self.attach(fail("protocol", "conflicting_function_arguments")));
+                return Err(self.attach(tool_call_protocol_error("conflicting_function_arguments")));
             }
             calls.push(json!({
                 "id": id,
@@ -1468,7 +1519,9 @@ fn set_identity(slot: &mut Option<String>, value: Option<&str>) -> Result<(), Pr
     if let Some(value) = value.filter(|value| !value.is_empty()) {
         match slot.as_deref() {
             Some(previous) if previous != value => {
-                return Err(fail("protocol", "conflicting_function_call_identity"));
+                return Err(tool_call_protocol_error(
+                    "conflicting_function_call_identity",
+                ));
             }
             Some(_) => {}
             None => *slot = Some(value.to_owned()),

@@ -236,6 +236,7 @@ pub struct RuntimeService {
     store: Arc<Mutex<Storage>>,
     store_worker: OnceLock<std::sync::mpsc::Sender<RuntimeStoreTask>>,
     tools: Arc<ToolHost>,
+    backend: Arc<dyn crate::workspace_backend::WorkspaceBackend>,
     /// Optional explicit user-level AGENTS.md. Unit tests default to none;
     /// production captures only HOME/.agents/AGENTS.md, never model input.
     instruction_user_file: RwLock<Option<PathBuf>>,
@@ -429,6 +430,14 @@ impl TeamInputAuthority {
                 }
             }
             self.inputs.insert(event.event_id, InputAuthority::Direct);
+            if let Some(id) = payload
+                .get("input_id")
+                .and_then(Value::as_str)
+                .and_then(|value| Uuid::parse_str(value).ok())
+                .filter(|value| !value.is_nil())
+            {
+                self.inputs.insert(id, InputAuthority::Direct);
+            }
             self.note_legacy_direct(event);
             return Ok(());
         }
@@ -732,8 +741,8 @@ fn presentation_message_sections(
 }
 
 impl RuntimeService {
-    pub(crate) fn tool_host(&self) -> &Arc<ToolHost> {
-        &self.tools
+    pub(crate) fn workspace_backend(&self) -> &Arc<dyn crate::workspace_backend::WorkspaceBackend> {
+        &self.backend
     }
 
     pub(crate) fn workspace_gate(&self) -> &Arc<crate::workspace_gate::WorkspaceGate> {
@@ -771,6 +780,7 @@ impl RuntimeService {
             storage_poisoned,
             transcript_preview_cache: Arc::default(),
             workspace_gate,
+            backend: Arc::new(crate::workspace_backend::LocalBackend::new(tools.clone())),
             tools,
             instruction_user_file: RwLock::new(default_instruction_user_file()),
             skill_user_dir: RwLock::new(skills::default_user_dir()),
@@ -1796,7 +1806,7 @@ impl RuntimeService {
     /// discovered entries are both reported with their source; nothing is
     /// persisted or mutated here.
     pub fn discover_executors(&self) -> Value {
-        json!({"executors": self.tools.executor_info()})
+        json!({"executors": self.backend.executor_info()})
     }
 
     pub fn is_active(&self) -> bool {

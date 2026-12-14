@@ -256,6 +256,10 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
         await load({preserveStatus:true});
       }
     } catch (error) {
+      if (error?.status === 401) {
+        onUnauthorized?.(error);
+        return;
+      }
       if (sessionId !== id) return;
       setStatus(humanizeError(error), 'is-error');
       if (button) button.disabled = false;
@@ -381,6 +385,11 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
         body.textContent = report || '该通知没有完整报告。';
       } catch (error) {
         details.dataset.loaded = '';
+        if (error?.status === 401) {
+          onUnauthorized?.(error);
+          return;
+        }
+        if (sessionId !== id) return;
         body.textContent = '读取失败：' + humanizeError(error);
       }
     });

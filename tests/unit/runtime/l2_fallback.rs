@@ -4,7 +4,7 @@ const WINDOW: u32 = 256_000;
 const QUOTES: usize = 280_000;
 
 fn req_tokens(request: &Value) -> usize {
-    crate::compaction::estimate_script_tokens(&encode(request).unwrap()) as usize
+    crate::compaction::estimate_tokens(&encode(request).unwrap()) as usize
 }
 
 async fn summary_window_fixture(replies: Vec<(u16, Value)>) -> Fixture {
@@ -279,7 +279,7 @@ async fn local_summary_wire_over_window_shrinks_a_carried_prefix_extension() {
     .await;
     for content in [
         "a".repeat(600_000),
-        "b".repeat(310_000),
+        "b".repeat(370_000),
         "\"".repeat(QUOTES),
         "short tail".into(),
     ] {
@@ -332,7 +332,7 @@ async fn local_summary_wire_over_window_shrinks_a_carried_prefix_extension() {
         );
         let entries = data["messages"].as_array().unwrap();
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0]["message"]["content"], "b".repeat(310_000));
+        assert_eq!(entries[0]["message"]["content"], "b".repeat(370_000));
     }
     check_frozen_export(&f);
 
@@ -367,7 +367,7 @@ async fn ctx04_strict_overflow_spends_one_extension_and_grows_coverage() {
             l2_reply("second wider"),
             text("main after extension"),
         ],
-        &[180_000, 140_000, 260_000, 1_000, 1_000],
+        &[132_000, 102_000, 190_000, 1_000, 1_000],
     )
     .await;
     context_turn(&f, "trigger one extension", false).await;
@@ -412,7 +412,7 @@ async fn ctx04_strict_overflow_spends_one_extension_and_grows_coverage() {
         assert_eq!(entries.len(), 1);
         assert_eq!(
             entries[0]["message"]["content"],
-            "乙".repeat(cjk_chars_for_tokens(140_000))
+            "乙".repeat(cjk_chars_for_tokens(102_000))
         );
         assert!(req_tokens(&requests[2]) + 256 <= DECLARED_WINDOW as usize);
     }
@@ -443,7 +443,7 @@ async fn ctx04_no_new_legal_end_keeps_the_first_candidate_for_window_fallback() 
             l2_reply("only bounded summary"),
             text("main within provider window"),
         ],
-        &[180_000, 298_000, 1_000, 1_000, 1_000],
+        &[132_000, 217_500, 1_000, 1_000, 1_000],
     )
     .await;
     context_turn(&f, "no legal extension end", false).await;
@@ -472,7 +472,7 @@ async fn ctx04_extension_failure_keeps_the_first_candidate_without_a_third_call(
             text("not a summary output"),
             text("main after rejected extension"),
         ],
-        &[180_000, 140_000, 158_000, 1_000, 1_000],
+        &[132_000, 102_000, 117_000, 1_000, 1_000],
     )
     .await;
     context_turn(&f, "extension output is invalid", false).await;
@@ -554,11 +554,11 @@ async fn l2_plan_uses_the_same_adaptive_recent_keep_as_l1() {
     check_frozen_export(&f);
 }
 
-const DECLARED_WINDOW: u32 = 300_000;
-// With a 300K token window, each 3-byte hiragana char ('あ') estimates as 3/3.2 tokens
-// under script_v3 so 320_000 chars (960 KB < 1 MiB journal line) equals 300_000 tokens
-// and lands inside the exact 1% window fallback band.
-const NEAR_TAIL: usize = 320_000;
+const DECLARED_WINDOW: u32 = 220_000;
+// With a 220K token window, 300_700 3-byte hiragana chars ('あ' = 902 KB < 1 MiB journal
+// line) estimate as 220_025 tokens under bytes_v4 (4.1 B/tok) and land inside the exact
+// 1% window fallback band (strict 219_616 ..= fallback 221_812).
+const NEAR_TAIL: usize = 300_700;
 const CJK_MARKERS: [char; 10] = ['甲', '乙', '丙', '丁', '戊', '己', '庚', '辛', '壬', '癸'];
 
 async fn install_declared_deepseek(f: &mut Fixture, output_tokens: u32) {
@@ -618,7 +618,7 @@ async fn deepseek_fixture(
 }
 
 fn cjk_chars_for_tokens(tokens: usize) -> usize {
-    tokens.saturating_mul(7).div_ceil(6)
+    tokens.saturating_mul(41).div_ceil(30)
 }
 
 async fn deepseek_fixture_cjk_tokens(
@@ -1567,7 +1567,7 @@ async fn l1_pinning_falls_back_to_unpinned_when_parallel_tail_group_blocks_l2() 
     let mut cap175 = f.runtime.live_settings();
     cap175.context_budget_tokens = Some(32_000);
     f.runtime.install_runtime_settings(cap175);
-    for content in ["甲".repeat(17_000), "乙".repeat(16_000), "recent".into()] {
+    for content in ["甲".repeat(20_000), "乙".repeat(19_000), "recent".into()] {
         f.runtime
             .append(f.session, "user.message", old_user_payload(content))
             .await
@@ -1773,7 +1773,7 @@ async fn l1_pinning_preserves_pass1_l2_summary_insufficient_when_summary_capacit
         .append(
             f.session,
             "user.message",
-            old_user_payload("己".repeat(230_000)),
+            old_user_payload("己".repeat(275_000)),
         )
         .await
         .unwrap();
@@ -1835,11 +1835,11 @@ async fn script_v2_800kb_ascii_in_1m_window_does_not_trigger_compaction() {
         .expect("main snapshot");
     assert_eq!(
         snap.payload["context_estimator"],
-        crate::compaction::ESTIMATOR_SCRIPT_V3
+        crate::compaction::ESTIMATOR_BYTES_V4
     );
     let est_input = snap.payload["context_estimate_tokens"].as_u64().unwrap() - 131_072 - 256;
     assert!(
-        (209_000..=215_000).contains(&est_input),
+        (201_000..=206_000).contains(&est_input),
         "est_input={est_input}"
     );
 }

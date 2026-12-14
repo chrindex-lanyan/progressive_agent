@@ -74,17 +74,23 @@ pub const ESTIMATOR: &str = "utf8_json_bytes_plus_output_plus_256_v1";
 /// CJK 1 char = 1 token, ASCII 4 chars = 1 token, other UTF-8 3 bytes = 1 token,
 /// invalid UTF-8 1 byte = 1 token, plus output reserve + 256.
 pub const ESTIMATOR_SCRIPT_V2: &str = "script_cjk1_ascii4_other3_plus_output_plus_256_v2";
-/// Active script-aware deterministic token estimator:
+/// Previous script-aware deterministic token estimator kept for read-only replay of v3 plans:
 /// CJK 3.5 UTF-8 bytes = 1 token, ASCII 4.0 bytes = 1 token,
 /// other valid UTF-8 3.2 bytes = 1 token, invalid UTF-8 1 byte = 1 token,
 /// plus output reserve + 256.
 pub const ESTIMATOR_SCRIPT_V3: &str = "script_cjk3_5b_ascii4b_other3_2b_plus_output_plus_256_v3";
+/// Active deterministic byte-ratio token estimator:
+/// 4.1 UTF-8 bytes = 1 token (`ceil(bytes * 10 / 41)`), plus output reserve + 256.
+pub const ESTIMATOR_BYTES_V4: &str = "bytes_4_1_plus_output_plus_256_v4";
 /// Hard serialized request-body ceiling (12 MiB, safely below `storage::MAX_ASSET_BYTES` = 16 MiB).
 pub const MAX_MAIN_REQUEST_WIRE_BYTES: u64 = 12 * 1024 * 1024;
 
-/// Returns `true` when `estimator` identifies a script-aware token estimator (`v2` or `v3`).
+/// Returns `true` when `estimator` identifies a token-unit estimator (`v2`, `v3`, or `v4`).
 pub fn is_script_estimator(estimator: &str) -> bool {
-    matches!(estimator, ESTIMATOR_SCRIPT_V2 | ESTIMATOR_SCRIPT_V3)
+    matches!(
+        estimator,
+        ESTIMATOR_SCRIPT_V2 | ESTIMATOR_SCRIPT_V3 | ESTIMATOR_BYTES_V4
+    )
 }
 
 /// Returns `true` for Chinese / CJK Unified Ideographs, compatibility forms,
@@ -121,14 +127,8 @@ pub fn estimate_script_tokens_v2(bytes: &[u8]) -> u64 {
     u64::try_from(twelfths.div_ceil(12)).unwrap_or(u64::MAX)
 }
 
-/// Deterministic integer token estimate in exact 112ths (`ceil(sum / 112)`):
-/// * ASCII (English / code / JSON syntax): 4.0 bytes = 1 token (`28/112` per byte)
-/// * Chinese / CJK & fullwidth forms: 3.5 UTF-8 bytes = 1 token (`32/112` per byte,
-///   i.e. 3-byte BMP Hanzi = `6/7` token, 4-byte Ext-B = `8/7` token)
-/// * Other valid non-ASCII UTF-8 (Kana / Hangul / Cyrillic / Latin / Emoji):
-///   3.2 UTF-8 bytes = 1 token (`35/112` per byte)
-/// * Invalid UTF-8 bytes: fail-closed 1.0 byte = 1 token (`112/112` per byte)
-pub fn estimate_script_tokens(bytes: &[u8]) -> u64 {
+/// Legacy v3 script-aware token estimator kept strictly for read-only replay of frozen v3 plans.
+pub fn estimate_script_tokens_v3(bytes: &[u8]) -> u64 {
     let mut units: u128 = 0;
     for chunk in bytes.utf8_chunks() {
         for ch in chunk.valid().chars() {
@@ -143,6 +143,13 @@ pub fn estimate_script_tokens(bytes: &[u8]) -> u64 {
         units = units.saturating_add(112 * (chunk.invalid().len() as u128));
     }
     u64::try_from(units.div_ceil(112)).unwrap_or(u64::MAX)
+}
+
+/// Active deterministic byte-ratio token estimator: 4.1 bytes = 1 token
+/// (`ceil(bytes * 10 / 41)`). Pure integer arithmetic, O(1), calibrated once
+/// the first provider `usage.prompt_tokens` response arrives.
+pub fn estimate_tokens(bytes: &[u8]) -> u64 {
+    u64::try_from((bytes.len() as u128).saturating_mul(10).div_ceil(41)).unwrap_or(u64::MAX)
 }
 
 /// Authoritative provider `usage.prompt_tokens` paired with the deterministic
@@ -161,7 +168,7 @@ pub struct ProtocolTokenAnchor {
 /// * Shrink (`body < anchor.body`, e.g. after compaction): preserves upward
 ///   density ratios clamped to `[0.5, 2.5]` and never drops below `body` until
 ///   the next provider response re-anchors (`"protocol_calibrated"`).
-/// * Missing or zero anchor: `(body, "script_heuristic")`.
+/// * Missing or zero anchor: `(body, "byte_heuristic")`.
 pub fn calibrate_input_tokens(
     body_estimate_tokens: u64,
     anchor: Option<ProtocolTokenAnchor>,
@@ -171,7 +178,7 @@ pub fn calibrate_input_tokens(
             && a.body_estimate_tokens > 0
             && u128::from(a.prompt_tokens).saturating_mul(3) >= u128::from(a.body_estimate_tokens)
     }) else {
-        return (body_estimate_tokens, "script_heuristic");
+        return (body_estimate_tokens, "byte_heuristic");
     };
     if body_estimate_tokens == anchor.body_estimate_tokens {
         return (anchor.prompt_tokens, "protocol");
@@ -399,7 +406,7 @@ pub(crate) fn effective_keep_recent_messages(
             break;
         }
         let message_tokens = serde_json::to_vec(message).map_or(usize::MAX, |encoded| {
-            usize::try_from(estimate_script_tokens(&encoded)).unwrap_or(usize::MAX)
+            usize::try_from(estimate_tokens(&encoded)).unwrap_or(usize::MAX)
         });
         let next = bytes.saturating_add(message_tokens);
         if keep >= MIN_RECENT_KEEP && next > budget_bytes {

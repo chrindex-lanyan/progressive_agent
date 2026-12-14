@@ -708,9 +708,8 @@ impl RuntimeService {
             }
         };
         let body_bytes = encode(&body)?;
-        // Deterministic script-aware token estimate (CJK 3.5 B/tok, ASCII 4.0 B/tok,
-        // other UTF-8 3.2 B/tok) plus explicit output reserve and 256-token margin.
-        let input_tokens = crate::compaction::estimate_script_tokens(&body_bytes);
+        // Deterministic 4.1 bytes/token estimate plus explicit output reserve and 256-token margin.
+        let input_tokens = crate::compaction::estimate_tokens(&body_bytes);
         let estimate = usize::try_from(
             input_tokens
                 .saturating_add(u64::from(config.max_output_tokens))
@@ -838,7 +837,7 @@ impl RuntimeService {
                 continue;
             }
             let candidate = if snapshot.payload["context_estimator"].as_str()
-                == Some(crate::compaction::ESTIMATOR_SCRIPT_V3)
+                == Some(crate::compaction::ESTIMATOR_BYTES_V4)
             {
                 let Some(total_est) = snapshot.payload["context_estimate_tokens"].as_u64() else {
                     continue;
@@ -881,7 +880,7 @@ impl RuntimeService {
             .db(move |store| store.read_asset(&reference))
             .await
             .ok()?;
-        let body_est = crate::compaction::estimate_script_tokens(&bytes);
+        let body_est = crate::compaction::estimate_tokens(&bytes);
         (body_est > 0).then_some(crate::compaction::ProtocolTokenAnchor {
             prompt_tokens,
             body_estimate_tokens: body_est,
@@ -1421,7 +1420,7 @@ impl RuntimeService {
                                     after_body_bytes: after_bytes as u64,
                                     before_estimate_tokens: estimate as u64,
                                     after_estimate_tokens: after_estimate as u64,
-                                    estimator: crate::compaction::ESTIMATOR_SCRIPT_V3.into(),
+                                    estimator: crate::compaction::ESTIMATOR_BYTES_V4.into(),
                                     window_fallback: None,
                                 };
                                 let contract = crate::compaction::chat_completions_v1();
@@ -2450,7 +2449,7 @@ impl RuntimeService {
             after_body_bytes: after_bytes as u64,
             before_estimate_tokens: before_estimate as u64,
             after_estimate_tokens: after_estimate as u64,
-            estimator: crate::compaction::ESTIMATOR_SCRIPT_V3.into(),
+            estimator: crate::compaction::ESTIMATOR_BYTES_V4.into(),
             window_fallback,
         };
         let summary_bytes_len = summary_bytes.len() as u64;
@@ -3229,7 +3228,7 @@ impl RuntimeService {
             },"system_asset":system_asset,"tools_asset":tools_asset,"tool_registry_asset":tool_registry_asset,
             "tool_name_mapping":Self::tool_name_mapping(&prefix.tools),"context_event_ids":context_ids,
             "input_ids":input_ids,"step_clock":step.clock,"projection_version":projection_version,
-            "request_sha256":request_sha256,"context_estimate_tokens":estimate,"context_estimator":crate::compaction::ESTIMATOR_SCRIPT_V3});
+            "request_sha256":request_sha256,"context_estimate_tokens":estimate,"context_estimator":crate::compaction::ESTIMATOR_BYTES_V4});
         if let Some(id) = checkpoint_id {
             payload[crate::projection::CHECKPOINT_FIELD] = json!(id);
         }

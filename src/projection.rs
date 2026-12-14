@@ -1445,14 +1445,17 @@ fn project_snapshot_inner(
     .map_err(|_| problem("frozen request projection failed"))?;
     if let Some(plan) = plan {
         let bytes = encode(&body)?;
+        let is_bytes_v4 = plan.gate.estimator == crate::compaction::ESTIMATOR_BYTES_V4;
         let is_script_v3 = plan.gate.estimator == crate::compaction::ESTIMATOR_SCRIPT_V3;
         let is_script_v2 = plan.gate.estimator == crate::compaction::ESTIMATOR_SCRIPT_V2;
         let is_legacy_v1 = plan.gate.estimator == crate::compaction::ESTIMATOR;
-        if !is_script_v3 && !is_script_v2 && !is_legacy_v1 {
+        if !is_bytes_v4 && !is_script_v3 && !is_script_v2 && !is_legacy_v1 {
             return Err(problem("frozen context request does not match its plan"));
         }
-        let body_units = if is_script_v3 {
-            crate::compaction::estimate_script_tokens(&bytes)
+        let body_units = if is_bytes_v4 {
+            crate::compaction::estimate_tokens(&bytes)
+        } else if is_script_v3 {
+            crate::compaction::estimate_script_tokens_v3(&bytes)
         } else if is_script_v2 {
             crate::compaction::estimate_script_tokens_v2(&bytes)
         } else {

@@ -762,7 +762,7 @@ fn predicted_trigger_scopes_anchors_by_projection_version() {
     s1.payload["projection_version"] = json!(2);
     s1.payload["selection"] = selection.clone();
     s1.payload["provider_config"] = json!({"max_output_tokens": 131_072});
-    s1.payload["context_estimator"] = json!(crate::compaction::ESTIMATOR_SCRIPT_V3);
+    s1.payload["context_estimator"] = json!(crate::compaction::ESTIMATOR_BYTES_V4);
     s1.payload["context_estimate_tokens"] = json!(670_000 + 131_072 + 256);
 
     let r1 = event(
@@ -780,7 +780,7 @@ fn predicted_trigger_scopes_anchors_by_projection_version() {
     s2.payload["projection_version"] = json!(3);
     s2.payload["selection"] = selection.clone();
     s2.payload["provider_config"] = json!({"max_output_tokens": 131_072});
-    s2.payload["context_estimator"] = json!(crate::compaction::ESTIMATOR_SCRIPT_V3);
+    s2.payload["context_estimator"] = json!(crate::compaction::ESTIMATOR_BYTES_V4);
     s2.payload["context_estimate_tokens"] = json!(560_000 + 131_072 + 256);
 
     let r2 = event(
@@ -800,7 +800,7 @@ fn predicted_trigger_scopes_anchors_by_projection_version() {
     s3.payload["projection_version"] = json!(2);
     s3.payload["selection"] = selection;
     s3.payload["provider_config"] = json!({"max_output_tokens": 131_072});
-    s3.payload["context_estimator"] = json!(crate::compaction::ESTIMATOR_SCRIPT_V3);
+    s3.payload["context_estimator"] = json!(crate::compaction::ESTIMATOR_BYTES_V4);
     s3.payload["context_estimate_tokens"] = json!(675_000 + 131_072 + 256);
 
     let projected = project(
@@ -820,7 +820,7 @@ fn compaction_history_marks_unchanged_pv3_as_reused_and_subtracts_reserve_for_tr
         s.payload["purpose"] = json!("main");
         s.payload["projection_version"] = json!(3);
         s.payload["provider_config"] = json!({"max_output_tokens": 131_072});
-        s.payload["context_estimator"] = json!(crate::compaction::ESTIMATOR_SCRIPT_V3);
+        s.payload["context_estimator"] = json!(crate::compaction::ESTIMATOR_BYTES_V4);
         s.payload["context_estimate_before_tokens"] = json!(before_total);
         s.payload["context_estimate_tokens"] = json!(after_total);
         s.payload["context_plan_summary"] = json!({

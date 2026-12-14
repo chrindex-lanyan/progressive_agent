@@ -6,6 +6,23 @@ import {formatTimeRange} from './time.mjs';
 const ACTIVE=new Set(['starting','running','cancelling']);
 const MAX_OUTPUT_CHARS=65536;
 const MAX_REFRESH_JOBS=8;
+export const JOBS_INITIAL_LIMIT=3;
+export function selectVisibleJobs(jobs,openJobs,expanded=false,limit=JOBS_INITIAL_LIMIT) {
+  const ordered=[...jobs].reverse();
+  const prioritized=[...ordered.filter(jobActive),...ordered.filter(job=>!jobActive(job))];
+  if(expanded||prioritized.length<=limit)return {ordered:prioritized,visible:prioritized};
+  const visible=[];
+  const picked=new Set();
+  for(const job of prioritized) {
+    if(jobActive(job)||openJobs.has(job.id)){visible.push(job);picked.add(job.id);}
+  }
+  for(const job of prioritized) {
+    if(visible.length>=limit)break;
+    if(!picked.has(job.id)){visible.push(job);picked.add(job.id);}
+  }
+  const visibleSet=new Set(visible.map(job=>job.id));
+  return {ordered:prioritized,visible:prioritized.filter(job=>visibleSet.has(job.id))};
+}
 export function jobActive(job) {return ACTIVE.has(job?.status);}
 export function jobStatus(job) {
   return ({starting:'接收中',running:'运行中',cancelling:'取消中',completed:'已完成',failed:'失败',cancelled:'已取消',interrupted:'已中断'})[job?.status]
@@ -90,11 +107,11 @@ function olderJobSnapshot(incoming,current) {
 
 export function createJobsView(state,{rpc,onChange,onError}) {
   let epoch=-1,jobs=[],outputs=new Map(),openJobs=new Set(),busy=new Set(),jobVersions=new Map(),reconcileId=0;
-  let outputRequests=new Map(),outputRequestId=0,rows=new Map();
+  let outputRequests=new Map(),outputRequestId=0,rows=new Map(),jobsExpanded=false;
   function syncEpoch() {
     if(epoch===state.epoch)return;
     epoch=state.epoch;jobs=[];outputs=new Map();openJobs=new Set();busy=new Set();jobVersions=new Map();reconcileId=0;
-    outputRequests=new Map();outputRequestId=0;
+    outputRequests=new Map();outputRequestId=0;jobsExpanded=false;
     for(const row of rows.values())row.node.remove();
     rows=new Map();
   }
@@ -175,9 +192,9 @@ export function createJobsView(state,{rpc,onChange,onError}) {
   }
   function createRow(id) {
     const node=el(document,'li','card job-item');node.dataset.jobId=id;
-    const head=el(document,'div','job-head'), title=el(document,'strong'), badge=el(document,'span');
+    const head=el(document,'div','job-head'), title=el(document,'strong','job-title'), badge=el(document,'span');
     head.append(title,badge);
-    const summary=el(document,'p','job-summary'), meta=el(document,'p','job-meta'), facts=el(document,'p','job-meta');
+    const meta=el(document,'p','job-meta');
     const actions=el(document,'div','actions job-actions');
     const wait=el(document,'button','','等待');wait.type='button';wait.dataset.cap='job.wait';
     const cancel=el(document,'button','danger','取消');cancel.type='button';cancel.dataset.cap='job.cancel';
@@ -188,23 +205,27 @@ export function createJobsView(state,{rpc,onChange,onError}) {
       if(!details.isConnected||details.open===openJobs.has(id))return;
       if(details.open){openJobs.add(id);void refresh();}else openJobs.delete(id);
     };
-    actions.append(wait,cancel);node.append(head,summary,meta,facts,actions,details);
-    return {node,title,badge,summary,meta,facts,wait,cancel,outputTitle,hint,pre};
+    actions.append(wait,cancel);node.append(head,meta,actions,details);
+    return {node,title,badge,meta,actions,wait,cancel,outputTitle,hint,pre};
   }
   function renderRow(row,job) {
     const active=jobActive(job),isBusy=busy.has(job.id),record=outputs.get(job.id);
     const text=(node,value)=>{if(node.textContent!==value)node.textContent=value;};
-    text(row.title,'后台作业');text(row.badge,jobStatus(job));
-    row.badge.className='badge '+(job.status==='completed'?'is-ok':active||job.status==='interrupted'?'is-warn':'');
-    text(row.summary,requestSummary(job));text(row.meta,(formatTimeRange(job.created_at,job.finished_at)??'—')+' · '+job.id);
-    const facts=[Number(job.output_bytes??0)+' B'];
+    row.node.className='card job-item'+(active?' is-active':job.status==='failed'?' is-failed':' is-finished');
+    row.node.title='作业 ID：'+job.id;
+    const summaryText=requestSummary(job);
+    text(row.title,summaryText);row.title.title=summaryText;
+    text(row.badge,jobStatus(job));
+    row.badge.className='badge '+(job.status==='completed'?'is-ok':active||job.status==='interrupted'?'is-warn':job.status==='failed'?'is-error':'');
+    const facts=[formatTimeRange(job.created_at,job.finished_at)??'—',Number(job.output_bytes??0)+' B'];
     if(job.output_truncated===true)facts.push('已截断');
     if(job.reason)facts.push(String(job.reason));
     if(job.result) {
       if(Object.hasOwn(job.result,'business_success'))facts.push(job.result.business_success===true?'成功':job.result.business_success===false?'失败':'结果未知');
       if(Object.hasOwn(job.result,'reaped'))facts.push(reapedText(job.result.reaped));
     }
-    text(row.facts,facts.join(' · '));
+    text(row.meta,facts.join(' · '));
+    row.actions.hidden=!active;
     for(const [button,method] of [[row.wait,'job.wait'],[row.cancel,'job.cancel']]){
       const disabled=!active||isBusy||!state.capabilities.has(method);
       if(disabled&&document.activeElement===button)row.outputTitle.focus({preventScroll:true});
@@ -222,14 +243,29 @@ export function createJobsView(state,{rpc,onChange,onError}) {
     const active=jobs.filter(jobActive).length;
     $('jobs-count').textContent=active>0?active+' 运行中 · 共 '+jobs.length:String(jobs.length);
     $('jobs-empty').hidden=jobs.length>0;
-    const list=$('jobs-list'), ordered=[...jobs].reverse(), visible=new Set(ordered.map(job=>job.id));
-    for(const [id,row] of rows)if(!visible.has(id)){row.node.remove();rows.delete(id);}
-    ordered.forEach((job,index)=>{
+    const list=$('jobs-list');
+    const collapsedCount=selectVisibleJobs(jobs,openJobs,false).visible.length;
+    if(collapsedCount>=jobs.length)jobsExpanded=false;
+    const {ordered,visible:shown}=selectVisibleJobs(jobs,openJobs,jobsExpanded);
+    const visibleIds=new Set(shown.map(job=>job.id));
+    for(const [id,row] of rows)if(!visibleIds.has(id)){row.node.remove();rows.delete(id);}
+    shown.forEach((job,index)=>{
       let row=rows.get(job.id);
       if(!row){row=createRow(job.id);rows.set(job.id,row);}
       renderRow(row,job);
       if(list.children[index]!==row.node)list.insertBefore(row.node,list.children[index]??null);
     });
+    const toggle=$('jobs-toggle-btn');
+    if(toggle){
+      const hiddenCount=ordered.length-shown.length;
+      const canFold=collapsedCount<ordered.length;
+      toggle.hidden=!canFold;
+      toggle.setAttribute('aria-expanded',String(jobsExpanded));
+      toggle.textContent=jobsExpanded
+        ?'收起'
+        :`展开其余 ${hiddenCount} 项（共 ${ordered.length} 项）`;
+      toggle.onclick=()=>{jobsExpanded=!jobsExpanded;render();};
+    }
     $('jobs-refresh-btn').disabled=!state.capabilities.has('job.list');
   }
   async function refresh() {

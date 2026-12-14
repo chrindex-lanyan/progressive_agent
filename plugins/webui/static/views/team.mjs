@@ -71,7 +71,8 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     + ':' + (state.capabilities?.has(TEAM_MEMBER_OBSERVE) ? '1' : '0');
   let completionCapabilitySignature = capabilitySignature();
   const setStatus = (value, kind) => onStatus(value, kind);
-  let observedMemberId = null;
+  const TEAM_MEMBERS_INITIAL_LIMIT = 4;
+  let observedMemberId = null, membersExpanded = false;
   const observer = createTeamObserver(state, {
     rpc,
     onClosedStatus:setStatus,
@@ -265,55 +266,105 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
       if (button) button.disabled = false;
     }
   }
+  function memberPriority(member) {
+    const act = activityMember(member.id);
+    const liveBusy = act && (act.state === 'running' || act.state === 'busy');
+    if (observedMemberId === member.id || liveBusy) return 0;
+    if (member.status === 'active' && member.role !== 'leader') return 1;
+    if (member.role === 'leader') return 2;
+    return 3;
+  }
   function renderMembers() {
     const list = $('settings-team-members'); if (!list) return;
     list.replaceChildren();
     const leader = data?.leader;
-    setText('settings-team-leader', leader ? '负责人：' + leader.name + ' · ' + leader.id : (data?.team ? '负责人：—' : '[空]'));
-    observationEntries = members().some(observable);
-    for (const member of members()) {
-      const li = el(document, 'li', 'card settings-team-member');
+    const leaderNode = $('settings-team-leader');
+    if (leaderNode) {
+      leaderNode.textContent = leader ? '负责人：' + leader.name : (data?.team ? '负责人：—' : '[空]');
+      leaderNode.title = leader?.id ? '负责人 ID：' + leader.id : '';
+    }
+    const allMembers = members();
+    observationEntries = allMembers.some(observable);
+    const ordered = allMembers
+      .map((member, index) => ({member, index, rank: memberPriority(member)}))
+      .sort((a, b) => a.rank - b.rank || a.index - b.index)
+      .map(entry => entry.member);
+    const urgentCount = ordered.filter(member => memberPriority(member) === 0).length;
+    const collapsedLimit = Math.max(TEAM_MEMBERS_INITIAL_LIMIT, urgentCount);
+    if (collapsedLimit >= ordered.length) membersExpanded = false;
+    const visible = membersExpanded ? ordered : ordered.slice(0, collapsedLimit);
+    const countBadge = $('settings-team-members-count');
+    if (countBadge) {
+      const runningCount = ordered.filter(member => {
+        const act = activityMember(member.id);
+        return act && (act.state === 'running' || act.state === 'busy');
+      }).length;
+      countBadge.textContent = runningCount > 0 ? runningCount + ' 运行中 · ' + ordered.length : String(ordered.length);
+      countBadge.hidden = ordered.length === 0;
+    }
+    for (const member of visible) {
+      const act = activityMember(member.id);
+      const isRunning = !!(act && (act.state === 'running' || act.state === 'busy'));
+      const isInactive = member.status !== 'active';
+      const observing = observable(member) && observedMemberId === member.id;
+      const li = el(
+        document,
+        'li',
+        'card settings-team-member'
+          + (observing ? ' is-observing' : isRunning ? ' is-running' : isInactive ? ' is-inactive' : ''),
+      );
       const head = el(document, 'div', 'settings-team-member-head');
-      const activityState = activityMember(member.id);
-      head.append(el(document, 'strong', '', activityState?.name || member.name));
-      head.append(el(document, 'span', 'badge', member.role === 'leader' ? '负责人' : '成员'));
-      head.append(el(document, 'span', 'badge ' + (member.status === 'active' ? '' : 'is-warn'), statusLabel(member.status)));
-      if (completionReadReady()) {
-        const state = activityMember(member.id);
-        if (state) head.append(el(document, 'span', 'badge settings-team-member-activity',
-          '活动：' + statusLabel(state.state)));
-        else if (activity) head.append(el(document, 'span', 'badge is-warn settings-team-member-activity', '活动：不可得'));
+      head.append(el(document, 'strong', 'settings-team-member-name', act?.name || member.name));
+      if (member.role === 'leader') {
+        head.append(el(document, 'span', 'badge', '负责人'));
       }
-      if (toolsEnabled()) {
-        const state = activityMember(member.id);
-        if (state?.tools === true) head.append(el(document, 'span', 'badge settings-team-tools', '工具循环'));
+      if (isRunning) {
+        head.append(el(document, 'span', 'badge is-warn settings-team-member-activity', statusLabel(act.state)));
+      } else if (member.status === 'active') {
+        const label = completionReadReady() && act ? statusLabel(act.state) : statusLabel(member.status);
+        head.append(el(document, 'span', 'badge is-ok settings-team-member-activity', label));
+      } else {
+        head.append(el(document, 'span', 'badge is-muted', statusLabel(member.status)));
+      }
+      if (toolsEnabled() && act?.tools === true) {
+        head.append(el(document, 'span', 'badge settings-team-tools', '工具'));
       }
       li.append(head);
-      if (toolsEnabled()) {
-        const counters = counterSummary(activityMember(member.id));
-        if (counters) li.append(el(document, 'p', 'hint settings-team-counters', counters));
-      }
-      const modelParts = [];
+
+      const metaParts = [];
       if (member.model_selection?.provider_id && member.model_selection?.model_id) {
-        modelParts.push(member.model_selection.provider_id + '/' + member.model_selection.model_id);
+        metaParts.push(member.model_selection.provider_id + '/' + member.model_selection.model_id);
       }
-      if (member.thinking_level) modelParts.push('思考：' + member.thinking_level);
-      if (modelParts.length) li.append(el(document, 'p', 'hint settings-team-member-model', modelParts.join(' · ')));
-      li.append(el(document, 'p', 'hint', 'id：' + member.id + ' · revision：' + member.revision));
-      if (completionReadReady()) {
-        const state = activityMember(member.id);
-        if (state && (state.active_dispatch_id || state.active_run_id || state.lease_deadline)) {
-          li.append(el(document, 'p', 'hint', '活动 dispatch：' + text(state.active_dispatch_id, '无')
-            + ' · run：' + text(state.active_run_id, '无') + ' · lease：' + (formatLocalTime(state.lease_deadline) ?? '无')));
-        }
+      if (member.thinking_level) metaParts.push('思考：' + member.thinking_level);
+      if (toolsEnabled()) {
+        const counters = counterSummary(act);
+        if (counters) metaParts.push(counters);
       }
-      if (member.context) li.append(el(document, 'p', 'settings-team-context', member.context));
-      if (member.role !== 'leader' && member.status !== 'active') {
+      if (metaParts.length) {
+        li.append(el(document, 'p', 'hint settings-team-member-model', metaParts.join(' · ')));
+      }
+      if (member.context) {
+        const ctxNode = el(document, 'p', 'settings-team-context', member.context);
+        ctxNode.title = member.context;
+        li.append(ctxNode);
+      }
+      if (member.role !== 'leader' && isInactive) {
         const completion = [...(activity?.recent_completions ?? []), ...completionRows]
           .find(row => row.member_id === member.id);
-        const reason = completion?.error_code === 'member_stopped' ? '停止原因：成员被停止。' : '';
-        li.append(el(document, 'p', 'hint settings-team-member-stopped',
-          reason + '已停止：只影响该成员，主会话和其他成员继续运行；可再次发送团队消息唤醒。'));
+        const stoppedText = completion?.error_code === 'member_stopped'
+          ? '已手动停止 · 可发消息唤醒'
+          : '已停用 · 可发消息唤醒';
+        li.append(el(document, 'p', 'hint settings-team-member-stopped', stoppedText));
+      }
+
+      const actions = el(document, 'div', 'actions team-member-actions');
+      if (observable(member)) {
+        const button = el(document, 'button', 'team-member-observe', observing ? '查看中' : '查看子会话');
+        button.type = 'button'; button.dataset.memberId = member.id;
+        if (observing) button.setAttribute('aria-current', 'page');
+        button.setAttribute('aria-label', '查看子会话：' + member.name);
+        button.onclick = () => { if (observable(member)) void observer.open(member.id, allMembers); };
+        actions.append(button);
       }
       if (member.role !== 'leader' && member.status === 'active'
           && !readOnly()
@@ -322,19 +373,30 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
         stop.type = 'button';
         stop.setAttribute('aria-label', '停止成员：' + member.name);
         stop.onclick = () => { void stopMember(member, stop); };
-        li.append(stop);
+        actions.append(stop);
       }
-      if (observable(member)) {
-        const active = observedMemberId === member.id;
-        if (active) li.className = 'card settings-team-member is-observing';
-        const button = el(document, 'button', 'team-member-observe', active ? '查看中' : '查看子会话');
-        button.type = 'button'; button.dataset.memberId = member.id;
-        if (active) button.setAttribute('aria-current', 'page');
-        button.setAttribute('aria-label', '查看子会话：' + member.name);
-        button.onclick = () => { if (observable(member)) void observer.open(member.id, members()); };
-        li.append(button);
+      if (actions.children.length) li.append(actions);
+
+      const metaDetails = el(document, 'details', 'team-member-meta');
+      metaDetails.append(el(document, 'summary', '', '详情'));
+      metaDetails.append(el(document, 'p', 'hint', 'id：' + member.id + (member.revision != null ? ' · revision：' + member.revision : '')));
+      if (completionReadReady() && act && (act.active_dispatch_id || act.active_run_id || act.lease_deadline)) {
+        metaDetails.append(el(document, 'p', 'hint', 'dispatch：' + text(act.active_dispatch_id, '无')
+          + ' · run：' + text(act.active_run_id, '无') + ' · lease：' + (formatLocalTime(act.lease_deadline) ?? '无')));
       }
+      li.append(metaDetails);
       list.append(li);
+    }
+
+    const toggle = $('settings-team-members-toggle');
+    if (toggle) {
+      const hiddenCount = ordered.length - visible.length;
+      toggle.hidden = collapsedLimit >= ordered.length;
+      toggle.setAttribute('aria-expanded', String(membersExpanded));
+      toggle.textContent = membersExpanded
+        ? '收起'
+        : `展开其余 ${hiddenCount} 名成员（共 ${ordered.length} 名）`;
+      toggle.onclick = () => { membersExpanded = !membersExpanded; renderMembers(); };
     }
   }
   function renderMessages() {
@@ -768,6 +830,7 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     }
     sequence++; sessionId = id; scope = captureScope(); data = null; messages = []; messagesError = ''; loaded = false; busy = null;
     clearSessionResults();
+    membersExpanded = false;
     clearActivityRuntime();
     activity = null; activityError = '';
     completionSequence++; completionRows = []; completionBusy = false; completionSessionId = null;
@@ -783,6 +846,7 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     clearSessionResults();
     scope = null;
     activeView = false;
+    membersExpanded = false;
     clearActivityRuntime();
     activity = null; activityError = '';
     completionRows = []; completionBusy = false; completionSessionId = null;

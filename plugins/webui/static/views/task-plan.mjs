@@ -4,6 +4,34 @@ import {formatLocalTime} from '../time.mjs';
 import {current as currentSession} from '../state.mjs';
 
 const GET = 'session.plan.get';
+export const TASK_PANEL_INITIAL_LIMIT = 5;
+export const TASK_BAR_INITIAL_LIMIT = 6;
+function taskStateClass(status) {
+  if (status === 'in_progress') return ' is-active';
+  if (status === 'blocked') return ' is-blocked';
+  if (status === 'done') return ' is-done';
+  return '';
+}
+export function selectVisibleTaskRecords(records, limit, expanded = false) {
+  if (expanded || records.length <= limit) return records;
+  const urgent = [], pending = [], done = [];
+  records.forEach((record, index) => {
+    const status = record.status;
+    if (status === 'in_progress' || status === 'blocked') urgent.push(index);
+    else if (status === 'done') done.push(index);
+    else pending.push(index);
+  });
+  const picked = new Set(urgent);
+  const target = Math.max(limit, urgent.length);
+  for (const idx of pending) {
+    if (picked.size >= target) break;
+    picked.add(idx);
+  }
+  for (let i = done.length - 1; i >= 0 && picked.size < target; i--) {
+    picked.add(done[i]);
+  }
+  return records.filter((_, index) => picked.has(index));
+}
 const timeText = value => formatLocalTime(value) ?? '—';
 const labels = new Map([['pending','待处理'],['in_progress','进行中'],['blocked','阻塞'],['done','已完成']]);
 const statusLabel = status => labels.get(status) ?? '状态未知';
@@ -21,17 +49,18 @@ function order(item, fallback) {
   return raw !== null && raw !== '' && Number.isSafeInteger(Number(raw)) ? Number(raw) : fallback;
 }
 function detailCard(doc, item) {
-  const card = el(doc,'li','card task-plan-item');
+  const card = el(doc,'li','card task-plan-item' + taskStateClass(item.status));
   const head = el(doc,'div','task-plan-item-head');
   const badge = el(doc,'span','badge task-status',statusLabel(item.status)); badge.dataset.state = item.status;
   const orderText = '#' + field(item,'order_index',() => order(item,'—'));
   const orderTag = el(doc,'span','task-plan-order',orderText);
-  head.append(badge,el(doc,'strong','',item.title || '未命名任务'),orderTag);
+  head.append(badge,el(doc,'strong','task-plan-item-title',item.title || '未命名任务'),orderTag);
   const metaTip = ['ID ' + item.id, Number.isSafeInteger(item.revision) ? '修订 ' + item.revision : ''].filter(Boolean).join(' · ');
   card.title = metaTip;
   card.append(head);
   const line = (label, value, cls = 'hint') => card.append(el(doc,'p',cls,label + '：' + value));
-  const detailVal=field(item,'detail'); if(detailVal!=='—')card.append(el(doc,'p','task-plan-detail',detailVal));
+  const detailVal=field(item,'detail');
+  if(detailVal!=='—'){const p=el(doc,'p','task-plan-detail',detailVal);p.title=detailVal;card.append(p);}
   if (item.status === 'blocked') {
     for (const [key,label] of [['blocked_reason','阻塞原因'],['waiting_for','等待对象'],['unblock_condition','解除条件']]) line(label,field(item,key),'hint task-plan-blocked');
   }
@@ -51,7 +80,38 @@ export function createTaskPlanView(state, {rpc,onUnauthorized,document:doc = glo
   const bar = $('task-plan-bar'), rows = $('task-plan-rows'), cards = $('task-plan-items');
   const key = () => JSON.stringify([state.authenticated,state.workspaceId,state.session?.id,state.epoch,state.capabilities.has(GET)]);
   let scope, connection, request, signature, unavailable, cache = new Map();
-  function setText(id, text) { const node = $(id); if (node.textContent !== text) node.textContent = text; }
+  let lastRecords = [], lastDoneCount = 0, cardsExpanded = false, barExpanded = false;
+  function setText(id, text) { const node = $(id); if (node && node.textContent !== text) node.textContent = text; }
+  function syncFoldControls() {
+    const collapsedBarLen = selectVisibleTaskRecords(lastRecords, TASK_BAR_INITIAL_LIMIT, false).length;
+    const collapsedCardsLen = selectVisibleTaskRecords(lastRecords, TASK_PANEL_INITIAL_LIMIT, false).length;
+    if (collapsedBarLen >= lastRecords.length) barExpanded = false;
+    if (collapsedCardsLen >= lastRecords.length) cardsExpanded = false;
+    const visibleBar = selectVisibleTaskRecords(lastRecords, TASK_BAR_INITIAL_LIMIT, barExpanded);
+    const visibleCards = selectVisibleTaskRecords(lastRecords, TASK_PANEL_INITIAL_LIMIT, cardsExpanded);
+    patchChildren(rows, visibleBar.map(record => record.row));
+    patchChildren(cards, visibleCards.map(record => record.card));
+    const barMore = $('task-plan-bar-more');
+    if (barMore) {
+      const hiddenBar = lastRecords.length - visibleBar.length;
+      barMore.hidden = collapsedBarLen >= lastRecords.length;
+      barMore.setAttribute('aria-expanded', String(barExpanded));
+      barMore.textContent = barExpanded
+        ? '收起'
+        : `展开其余 ${hiddenBar} 项（共 ${lastRecords.length} 项）`;
+      barMore.onclick = () => { barExpanded = !barExpanded; syncFoldControls(); };
+    }
+    const panelMore = $('task-plan-more-btn');
+    if (panelMore) {
+      const hiddenCards = lastRecords.length - visibleCards.length;
+      panelMore.hidden = collapsedCardsLen >= lastRecords.length;
+      panelMore.setAttribute('aria-expanded', String(cardsExpanded));
+      panelMore.textContent = cardsExpanded
+        ? '收起'
+        : `展开其余 ${hiddenCards} 项（共 ${lastRecords.length} 项${lastDoneCount ? ' · 已完成 ' + lastDoneCount : ''}）`;
+      panelMore.onclick = () => { cardsExpanded = !cardsExpanded; syncFoldControls(); };
+    }
+  }
   function hideBar() {
     if (bar.contains(doc.activeElement)) {
       const input = $('composer-input'); (input.disabled ? $('inspector-toggle') : input).focus({preventScroll:true});
@@ -59,8 +119,10 @@ export function createTaskPlanView(state, {rpc,onUnauthorized,document:doc = glo
     bar.hidden = true;
   }
   function resetView(message) {
-    signature = null; cache.clear();
+    signature = null; cache.clear(); lastRecords = []; lastDoneCount = 0; cardsExpanded = false; barExpanded = false;
     hideBar(); bar.open = false; rows.scrollTop = 0; rows.replaceChildren(); cards.replaceChildren();
+    const barMore = $('task-plan-bar-more'); if (barMore) barMore.hidden = true;
+    const panelMore = $('task-plan-more-btn'); if (panelMore) panelMore.hidden = true;
     const metadata = $('task-plan-metadata'); metadata.hidden = true; metadata.open = false;
     for (const id of ['task-plan-revision','task-plan-interval','task-plan-reminded','task-plan-checked']) setText(id,'');
     $('task-plan-stale').hidden = true; setText('task-plan-counts','');
@@ -89,16 +151,19 @@ export function createTaskPlanView(state, {rpc,onUnauthorized,document:doc = glo
       const row = previous?.row ?? el(doc,'li','task-plan-row');
       if (!previous) row.append(el(doc,'span','task-status'),el(doc,'span','task-plan-title'));
       if (!previous || previous.token !== token) {
+        row.className = 'task-plan-row' + taskStateClass(item.status);
         const [badge,title] = row.children;
         badge.dataset.state = item.status; badge.textContent = statusLabel(item.status); title.textContent = item.title || '未命名任务';
       }
-      next.set(item.id,{row,token,card:previous?.token === token ? previous.card : detailCard(doc,item)});
+      next.set(item.id,{row,token,status:item.status,card:previous?.token === token ? previous.card : detailCard(doc,item)});
       counts.set(item.status,(counts.get(item.status) ?? 0) + 1);
     }
     const scroll = rows.scrollTop;
-    cache = next; const records = [...next.values()];
-    patchChildren(rows,records.map(record => record.row)); patchChildren(cards,records.map(record => record.card));
-    if (records.length) { bar.hidden = false; if (bar.open) rows.scrollTop = scroll; } else hideBar();
+    cache = next; lastRecords = [...next.values()]; lastDoneCount = counts.get('done') ?? 0;
+    if (lastRecords.length <= TASK_PANEL_INITIAL_LIMIT) cardsExpanded = false;
+    if (lastRecords.length <= TASK_BAR_INITIAL_LIMIT) barExpanded = false;
+    syncFoldControls();
+    if (lastRecords.length) { bar.hidden = false; if (bar.open) rows.scrollTop = scroll; } else hideBar();
     setText('task-plan-counts',[...labels].map(([s,label]) => label + ' ' + (counts.get(s) ?? 0)).join(' · '));
     $('task-plan-metadata').hidden = false;
     setText('task-plan-revision','修订：' + field(plan,'revision'));

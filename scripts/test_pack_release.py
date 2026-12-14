@@ -974,6 +974,43 @@ os.execv({real_git!r},['git',*sys.argv[1:]])
         self.assertTrue(staged_helper.is_file())
         self.assertEqual(staged_helper.read_bytes(), b"fixture binary release pa-helper")
 
+    def test_desktop_staging_ignores_ambient_overrides_stale_cross_arch_helper_and_leftover_plugins(
+        self,
+    ):
+        self.git("tag", "v1.2.3")
+        self.write("plugins/ssh/plugin.json", '{"id":"ssh"}\n')
+        # Plant a stale cross-arch release helper and an extraneous plugin file
+        stale_arm = (
+            self.root / "target/aarch64-unknown-linux-musl/release/pa-helper"
+        )
+        stale_arm.parent.mkdir(parents=True, exist_ok=True)
+        stale_arm.write_bytes(b"STALE_ARM_HELPER")
+        leftover = self.root / "desktop/runtime/plugins/leftover/junk.txt"
+        leftover.parent.mkdir(parents=True, exist_ok=True)
+        leftover.write_text("stale", encoding="utf-8")
+        bogus_helper = self.root / "bogus-helper"
+        bogus_helper.write_bytes(b"AMBIENT_BOGUS_HELPER")
+
+        self.successful(
+            "linux",
+            "x86_64",
+            "--debug",
+            "--package",
+            "desktop",
+            FAKE_WITH_SSH_HELPER="1",
+            PA_HELPER_X86_64=str(bogus_helper),
+            PA_SSH_PLUGIN="/nonexistent/ambient-ssh",
+            CARGO_BUILD_TARGET="x86_64-unknown-linux-musl",
+        )
+        self.assertFalse(leftover.exists())
+        self.assertFalse(
+            (self.root / "desktop/runtime/plugins/ssh/helpers/aarch64/pa-helper").exists()
+        )
+        staged_x64 = (
+            self.root / "desktop/runtime/plugins/ssh/helpers/x86_64/pa-helper"
+        )
+        self.assertEqual(staged_x64.read_bytes(), b"fixture binary debug pa-helper")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -714,6 +714,61 @@ impl PluginRegistry {
         let mut changed = false;
         for preset_dir_name in PRESET_PLUGIN_DIRS {
             if doc.seeded_presets.iter().any(|id| id == preset_dir_name) {
+                // Respect user uninstall (no record in `doc.plugins`), but if
+                // the preset is still installed and its persisted `source_path`
+                // went stale (e.g. AppImage ephemeral `/tmp/.mount_*` or
+                // upgraded `desktop-runtime/<ver>`), relocate it to the current
+                // bundled preset directory while keeping `enabled` and config.
+                if let Some(existing_idx) = doc
+                    .plugins
+                    .iter()
+                    .position(|record| record.manifest.id == *preset_dir_name)
+                {
+                    let dir = bundled_dir.join(preset_dir_name);
+                    if dir.join(MANIFEST_FILE).is_file() {
+                        let existing_path = doc.plugins[existing_idx].source_path.as_str();
+                        let existing_missing =
+                            !Path::new(existing_path).join(MANIFEST_FILE).is_file();
+                        let existing_managed = existing_path.contains("/.mount_")
+                            || existing_path.contains("/desktop-runtime/");
+                        let target_canon = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+                        if (existing_missing
+                            || (existing_managed && Path::new(existing_path) != target_canon))
+                            && let Some(path_str) = dir.to_str()
+                        {
+                            match load_manifest_from_path(path_str) {
+                                Ok(loaded)
+                                    if loaded.manifest.id == *preset_dir_name
+                                        && check_workspace_backend_conflict(
+                                            &doc,
+                                            Some(&doc.plugins[existing_idx].manifest.id),
+                                            &loaded.manifest,
+                                            doc.plugins[existing_idx].enabled,
+                                        )
+                                        .is_ok() =>
+                                {
+                                    let rec = &mut doc.plugins[existing_idx];
+                                    rec.manifest = loaded.manifest;
+                                    rec.manifest_digest = loaded.digest;
+                                    rec.source_path =
+                                        loaded.source_dir.to_string_lossy().into_owned();
+                                    rec.updated_at = now_rfc3339();
+                                    changed = true;
+                                }
+                                Ok(_) => {
+                                    warnings
+                                        .push(format!("preset_refresh_skipped:{preset_dir_name}"));
+                                }
+                                Err(err) => {
+                                    warnings.push(format!(
+                                        "preset_refresh_invalid:{preset_dir_name}:{}",
+                                        err.message
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             if doc

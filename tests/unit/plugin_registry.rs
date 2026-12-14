@@ -696,6 +696,57 @@ fn preset_ssh_seeding_is_non_fatal_idempotent_and_respects_uninstall() {
     let listed2 = reg.dispatch_rpc("plugin.list", json!({}), &snap).unwrap();
     assert_eq!(listed2["revision"], 1);
 
+    // Disable preset, remove old ephemeral bundled mount, and re-run with a new
+    // bundled directory (AppImage relaunch scenario): source_path refreshes while
+    // preserving enabled=false.
+    reg.dispatch_rpc(
+        "plugin.disable",
+        json!({"id": "ssh", "expected_revision": 1}),
+        &snap,
+    )
+    .unwrap();
+    let bundled_next = tempfile::tempdir().unwrap();
+    write_manifest(
+        &bundled_next.path().join("ssh"),
+        json!({
+            "id": "ssh",
+            "name": "ssh",
+            "title": "SSH 远程工作区插件",
+            "version": "0.1.1",
+            "kind": "workspace",
+            "lifecycle": "daemon",
+            "command": "pa-workspace-ssh",
+            "provides": {
+                "workspace": {
+                    "id": "ssh",
+                    "protocol_version": 1,
+                    "capabilities": ["fs", "search", "exec", "job", "sandbox", "shell"]
+                }
+            }
+        }),
+    );
+    drop(bundled);
+    assert!(
+        reg.ensure_preset_plugins(Some(bundled_next.path()))
+            .is_empty()
+    );
+    let refreshed = reg.dispatch_rpc("plugin.list", json!({}), &snap).unwrap();
+    let ssh_row = refreshed["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "ssh")
+        .unwrap();
+    assert_eq!(
+        ssh_row["enabled"], false,
+        "must preserve user disabled state"
+    );
+    assert_eq!(ssh_row["version"], "0.1.1");
+    assert!(
+        ssh_row["source_path"].as_str().unwrap().ends_with("/ssh"),
+        "source_path should point to new bundled dir: {ssh_row}"
+    );
+
     // User uninstall is respected on future startups (not re-added).
     reg.dispatch_rpc(
         "plugin.uninstall",
@@ -703,6 +754,9 @@ fn preset_ssh_seeding_is_non_fatal_idempotent_and_respects_uninstall() {
         &snap,
     )
     .unwrap();
-    assert!(reg.ensure_preset_plugins(Some(bundled.path())).is_empty());
+    assert!(
+        reg.ensure_preset_plugins(Some(bundled_next.path()))
+            .is_empty()
+    );
     assert!(reg.workspace_plugin_for_backend("ssh").is_none());
 }

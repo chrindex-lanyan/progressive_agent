@@ -1118,6 +1118,26 @@ def _stage_desktop_runtime(
     webui_bin = binary_paths["webui"]
     env = os.environ.copy()
     env["PA_STAGE_DEST"] = str(root / DESKTOP_RUNTIME_REL)
+    # Never inherit ambient shell overrides or stale cross-arch/release fallback
+    # helpers when pack_release stages a clean-HEAD desktop runtime.
+    for key in ("PA_SSH_PLUGIN", "PA_HELPER_X86_64", "PA_HELPER_AARCH64"):
+        env.pop(key, None)
+    env["PA_STAGE_NO_FALLBACK_HELPERS"] = "1"
+
+    ssh_candidate = core_bin.parent / "pa-workspace-ssh"
+    if os.path.lexists(ssh_candidate):
+        try:
+            ssh_stat = os.lstat(ssh_candidate)
+        except OSError as exc:
+            raise PackError(
+                f"cannot inspect built ssh plugin binary {ssh_candidate}: {exc}"
+            ) from exc
+        if (
+            not stat.S_ISLNK(ssh_stat.st_mode)
+            and stat.S_ISREG(ssh_stat.st_mode)
+            and ssh_stat.st_size > 0
+        ):
+            env["PA_SSH_PLUGIN"] = str(ssh_candidate)
 
     helper_candidate = core_bin.parent / "pa-helper"
     if os.path.lexists(helper_candidate):
@@ -1135,8 +1155,7 @@ def _stage_desktop_runtime(
             helper_env = (
                 "PA_HELPER_X86_64" if arch == "x86_64" else "PA_HELPER_AARCH64"
             )
-            if not env.get(helper_env):
-                env[helper_env] = str(helper_candidate)
+            env[helper_env] = str(helper_candidate)
 
     command = [
         "bash",
@@ -1239,9 +1258,14 @@ def _build_desktop_appimage(
             command.extend(["--target", desktop_target])
         command.extend(["--", "--locked"])
 
+        tauri_env = os.environ.copy()
+        if desktop_target is None:
+            tauri_env.pop("CARGO_BUILD_TARGET", None)
         print("building desktop:", " ".join(command), file=sys.stderr)
         try:
-            completed = subprocess.run(command, cwd=str(tauri_dir), check=False)
+            completed = subprocess.run(
+                command, cwd=str(tauri_dir), env=tauri_env, check=False
+            )
         except FileNotFoundError as exc:
             raise PackError(
                 "cargo was not found on PATH; cannot build the desktop AppImage"

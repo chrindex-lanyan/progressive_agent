@@ -25,8 +25,11 @@ use shell::{
     sanitize_window_title, session_cookie_from_headers, stderr_indicates_instance_in_use,
     suggested_download_filename,
 };
+#[cfg(not(target_os = "linux"))]
+use tauri::webview::DownloadEvent;
+#[cfg(not(target_os = "linux"))]
 use tauri::webview::cookie::{Cookie, SameSite};
-use tauri::webview::{DownloadEvent, NewWindowResponse, PageLoadEvent};
+use tauri::webview::{NewWindowResponse, PageLoadEvent};
 use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
 use url::Url;
 
@@ -129,6 +132,10 @@ impl ShellState {
 
     fn mark_splash_ready(&self) {
         self.splash_ready.store(true, Ordering::SeqCst);
+    }
+
+    fn reset_splash_ready(&self) {
+        self.splash_ready.store(false, Ordering::SeqCst);
     }
 
     fn splash_ready(&self) -> bool {
@@ -240,9 +247,9 @@ pub fn run() {
             if close_state.shutting_down() {
                 return;
             }
-            if close_tray_available.load(Ordering::SeqCst) {
-                // With a visible tray the window can be hidden safely; the tray
-                // menu is the only path that stops Core.
+            if close_tray_available.load(Ordering::SeqCst) && tray_host_visible() {
+                // With a live system tray host the window can be hidden safely;
+                // the tray menu is the only path that stops Core.
                 api.prevent_close();
                 let _ = window.hide();
                 return;
@@ -273,7 +280,7 @@ pub fn run() {
             let dl_handle = app.handle().clone();
             let load_state = setup_state.clone();
 
-            let _window =
+            let builder =
                 WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                     .title(shell::DEFAULT_WINDOW_TITLE)
                     .inner_size(1280.0, 820.0)
@@ -361,68 +368,71 @@ pub fn run() {
                             }
                         }
                         NewWindowResponse::Deny
-                    })
-                    .on_download(move |_webview, event| match event {
-                        DownloadEvent::Requested { url, destination } => {
-                            let Some(origin) = dl_state.origin() else {
-                                dl_state.mark_download_cancelled(&url);
-                                return false;
-                            };
-                            if !shell::download_allowed(&url, &origin) {
-                                dl_state.log(
-                                    "warn",
-                                    &format!("blocked download from disallowed origin {}", url),
-                                );
-                                dl_state.mark_download_cancelled(&url);
-                                return false;
-                            }
-                            let suggested = suggested_download_filename(&url, destination);
-                            let default_dir = destination
-                                .parent()
-                                .filter(|dir| dir.is_dir())
-                                .map(Path::to_path_buf)
-                                .or_else(|| {
-                                    std::env::var_os("HOME")
-                                        .map(PathBuf::from)
-                                        .filter(|path| path.is_dir())
-                                });
-                            let main_window = dl_handle.get_webview_window("main");
-                            let Some(chosen) = dialog::choose_save_path(
+                    });
+            #[cfg(not(target_os = "linux"))]
+            let builder = builder.on_download(move |_webview, event| match event {
+                DownloadEvent::Requested { url, destination } => {
+                    let Some(origin) = dl_state.origin() else {
+                        dl_state.mark_download_cancelled(&url);
+                        return false;
+                    };
+                    if !shell::download_allowed(&url, &origin) {
+                        dl_state.log(
+                            "warn",
+                            &format!("blocked download from disallowed origin {}", url),
+                        );
+                        dl_state.mark_download_cancelled(&url);
+                        return false;
+                    }
+                    let suggested = suggested_download_filename(&url, destination);
+                    let default_dir = destination
+                        .parent()
+                        .filter(|dir| dir.is_dir())
+                        .map(Path::to_path_buf)
+                        .or_else(|| {
+                            std::env::var_os("HOME")
+                                .map(PathBuf::from)
+                                .filter(|path| path.is_dir())
+                        });
+                    let main_window = dl_handle.get_webview_window("main");
+                    let Some(chosen) = dialog::choose_save_path(
+                        main_window.as_ref(),
+                        &suggested,
+                        default_dir.as_deref(),
+                    ) else {
+                        dl_state.mark_download_cancelled(&url);
+                        return false;
+                    };
+                    *destination = chosen;
+                    true
+                }
+                DownloadEvent::Finished { url, path, success } => {
+                    if !success && !dl_state.take_download_cancelled(&url) {
+                        let target = path
+                            .as_ref()
+                            .map(|path| path.display().to_string())
+                            .unwrap_or_else(|| url.to_string());
+                        let message = format!("文件下载未完成：{target}");
+                        dl_state.log("error", &message);
+                        let handle = dl_handle.clone();
+                        let _ = dl_handle.run_on_main_thread(move || {
+                            let main_window = handle.get_webview_window("main");
+                            dialog::show_error(
                                 main_window.as_ref(),
-                                &suggested,
-                                default_dir.as_deref(),
-                            ) else {
-                                dl_state.mark_download_cancelled(&url);
-                                return false;
-                            };
-                            *destination = chosen;
-                            true
-                        }
-                        DownloadEvent::Finished { url, path, success } => {
-                            if !success && !dl_state.take_download_cancelled(&url) {
-                                let target = path
-                                    .as_ref()
-                                    .map(|path| path.display().to_string())
-                                    .unwrap_or_else(|| url.to_string());
-                                let message = format!("文件下载未完成：{target}");
-                                dl_state.log("error", &message);
-                                let handle = dl_handle.clone();
-                                let _ = dl_handle.run_on_main_thread(move || {
-                                    let main_window = handle.get_webview_window("main");
-                                    dialog::show_error(
-                                        main_window.as_ref(),
-                                        "下载失败",
-                                        &message,
-                                        Some("复制路径"),
-                                        Some(&target),
-                                    );
-                                });
-                            }
-                            true
-                        }
-                        _ => true,
-                    })
-                    .build()?;
+                                "下载失败",
+                                &message,
+                                Some("复制路径"),
+                                Some(&target),
+                            );
+                        });
+                    }
+                    true
+                }
+                _ => true,
+            });
+            let main_window = builder.build()?;
+            #[cfg(target_os = "linux")]
+            attach_linux_download_handler(&main_window, dl_state, dl_handle);
             let setup_tray_state = tray_available.clone();
             if let Err(error) = setup_tray(app, &setup_tray_state, &setup_state) {
                 eprintln!("desktop: cannot create tray icon: {error}");
@@ -466,7 +476,7 @@ fn setup_tray(
     let version = MenuItem::with_id(
         app,
         "tray-version",
-        format!("版本 {}", env!("CARGO_PKG_VERSION")),
+        format!("版本 {}", app.package_info().version),
         false,
         None::<&str>,
     )?;
@@ -521,8 +531,185 @@ fn setup_tray(
             }
         })
         .build(app)?;
-    available.store(true, Ordering::SeqCst);
+    let visible = tray_host_visible();
+    if !visible {
+        state.log(
+            "info",
+            "system tray host (StatusNotifierWatcher) is not registered; window close will confirm quit",
+        );
+    }
+    available.store(visible, Ordering::SeqCst);
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn tray_host_visible() -> bool {
+    use gtk::gio::{BusType, Cancellable, DBusCallFlags, bus_get_sync};
+    use gtk::glib::{Variant, VariantTy, prelude::ToVariant};
+
+    let Ok(bus) = bus_get_sync(BusType::Session, None::<&Cancellable>) else {
+        return false;
+    };
+    let params = (
+        "org.kde.StatusNotifierWatcher",
+        "IsStatusNotifierHostRegistered",
+    )
+        .to_variant();
+    let Ok(reply) = bus.call_sync(
+        Some("org.kde.StatusNotifierWatcher"),
+        "/StatusNotifierWatcher",
+        "org.freedesktop.DBus.Properties",
+        "Get",
+        Some(&params),
+        Some(VariantTy::TUPLE),
+        DBusCallFlags::NONE,
+        500,
+        None::<&Cancellable>,
+    ) else {
+        return false;
+    };
+    let Some(boxed) = reply.try_child_get::<Variant>(0).ok().flatten() else {
+        return false;
+    };
+    boxed.get::<bool>().unwrap_or(false)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn tray_host_visible() -> bool {
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn attach_linux_download_handler(
+    window: &tauri::WebviewWindow,
+    dl_state: Arc<ShellState>,
+    dl_handle: AppHandle,
+) {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use webkit2gtk::{DownloadExt, URIRequestExt, WebContextExt, WebViewExt};
+
+    struct ResetGuard(Rc<Cell<bool>>);
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            self.0.set(false);
+        }
+    }
+
+    let _ = window.with_webview(move |platform| {
+        let wv = platform.inner();
+        let Some(web_context) = wv.context() else {
+            return;
+        };
+        let choosing = Rc::new(Cell::new(false));
+        web_context.connect_download_started(move |_ctx, download| {
+            let failed = Rc::new(Cell::new(false));
+            let state_decide = dl_state.clone();
+            let handle_decide = dl_handle.clone();
+            let choosing_decide = choosing.clone();
+            download.connect_decide_destination(move |dl, suggested_filename| {
+                let Some(raw_uri) = dl.request().and_then(|req| req.uri()) else {
+                    dl.cancel();
+                    return true;
+                };
+                let Ok(url) = Url::parse(raw_uri.as_str()) else {
+                    dl.cancel();
+                    return true;
+                };
+                let Some(origin) = state_decide.origin() else {
+                    state_decide.mark_download_cancelled(&url);
+                    dl.cancel();
+                    return true;
+                };
+                if !shell::download_allowed(&url, &origin) {
+                    state_decide.log(
+                        "warn",
+                        &format!("blocked download from disallowed origin {}", url),
+                    );
+                    state_decide.mark_download_cancelled(&url);
+                    dl.cancel();
+                    return true;
+                }
+                if choosing_decide.replace(true) {
+                    state_decide.log(
+                        "warn",
+                        "ignored concurrent download while save dialog is already open",
+                    );
+                    state_decide.mark_download_cancelled(&url);
+                    dl.cancel();
+                    return true;
+                }
+                let _guard = ResetGuard(choosing_decide.clone());
+                let suggested = suggested_download_filename(&url, Path::new(suggested_filename));
+                let default_dir = std::env::var_os("XDG_DOWNLOAD_DIR")
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_dir())
+                    .or_else(|| {
+                        std::env::var_os("HOME")
+                            .map(|h| PathBuf::from(h).join("Downloads"))
+                            .filter(|path| path.is_dir())
+                    })
+                    .or_else(|| {
+                        std::env::var_os("HOME")
+                            .map(PathBuf::from)
+                            .filter(|path| path.is_dir())
+                    });
+                let main_window = handle_decide.get_webview_window("main");
+                let Some(chosen) = dialog::choose_save_path(
+                    main_window.as_ref(),
+                    &suggested,
+                    default_dir.as_deref(),
+                ) else {
+                    state_decide.mark_download_cancelled(&url);
+                    dl.cancel();
+                    return true;
+                };
+                dl.set_allow_overwrite(true);
+                dl.set_destination(&chosen.to_string_lossy());
+                true
+            });
+
+            let failed_on_err = failed.clone();
+            download.connect_failed(move |_dl, _error| {
+                failed_on_err.set(true);
+            });
+
+            let state_done = dl_state.clone();
+            let handle_done = dl_handle.clone();
+            download.connect_finished(move |dl| {
+                if !failed.get() {
+                    return;
+                }
+                let Some(raw_uri) = dl.request().and_then(|req| req.uri()) else {
+                    return;
+                };
+                let Ok(url) = Url::parse(raw_uri.as_str()) else {
+                    return;
+                };
+                if state_done.take_download_cancelled(&url) {
+                    return;
+                }
+                let target = dl
+                    .destination()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| url.to_string());
+                let message = format!("文件下载未完成：{target}");
+                state_done.log("error", &message);
+                let handle = handle_done.clone();
+                let _ = handle_done.run_on_main_thread(move || {
+                    let main_window = handle.get_webview_window("main");
+                    dialog::show_error(
+                        main_window.as_ref(),
+                        "下载失败",
+                        &message,
+                        Some("复制路径"),
+                        Some(&target),
+                    );
+                });
+            });
+        });
+    });
 }
 
 fn show_main_window(app: &AppHandle) {
@@ -555,7 +742,7 @@ fn start_backend(handle: AppHandle, state: Arc<ShellState>) {
         &format!(
             "desktop shell starting; data_dir={} version={}",
             paths.data_dir.display(),
-            env!("CARGO_PKG_VERSION")
+            handle.package_info().version
         ),
     );
     if state.shutting_down() {
@@ -841,25 +1028,6 @@ fn start_once(
                     "主窗口不存在，无法完成自动登录".into(),
                 ));
             };
-            let cookie = Cookie::build((session.name, session.value))
-                .domain("127.0.0.1")
-                .path("/")
-                .http_only(true)
-                .same_site(SameSite::Strict)
-                .secure(false)
-                .build();
-            if let Err(error) = window.set_cookie(cookie) {
-                nav_state.log(
-                    "warn",
-                    &format!(
-                        "WebView set_cookie failed ({error}); using one-shot same-origin login fallback"
-                    ),
-                );
-                nav_state.set_fallback_login(navigation_origin.clone(), token);
-            } else {
-                nav_state.clear_fallback_login();
-                drop(token);
-            }
             let url = match Url::parse(&navigation_origin) {
                 Ok(url) => url,
                 Err(error) => {
@@ -869,11 +1037,87 @@ fn start_once(
                     )));
                 }
             };
-            if let Err(error) = window.navigate(url) {
-                nav_state.clear_fallback_login();
-                return Err(StartupError::Fatal(format!("无法打开 WebUI：{error}")));
+            nav_state.reset_splash_ready();
+            #[cfg(target_os = "linux")]
+            {
+                use webkit2gtk::{CookieManagerExt, WebViewExt, WebsiteDataManagerExt};
+
+                let cookie_name = session.name;
+                let cookie_value = session.value;
+                let uri = url.as_str().to_owned();
+                let cb_state = nav_state.clone();
+                if let Err(error) = window.with_webview(move |platform| {
+                    let wv = platform.inner();
+                    let Some(cm) = wv
+                        .website_data_manager()
+                        .and_then(|manager| manager.cookie_manager())
+                    else {
+                        cb_state.log(
+                            "warn",
+                            "WebKitGTK cookie manager unavailable; using one-shot same-origin login fallback",
+                        );
+                        cb_state.set_fallback_login(navigation_origin, token);
+                        wv.load_uri(&uri);
+                        return;
+                    };
+                    let mut soup_cookie =
+                        soup::Cookie::new(&cookie_name, &cookie_value, "127.0.0.1", "/", -1);
+                    soup_cookie.set_http_only(true);
+                    soup_cookie.set_same_site_policy(soup::SameSitePolicy::Strict);
+                    soup_cookie.set_secure(false);
+                    let wv_done = wv.clone();
+                    cm.add_cookie(
+                        &mut soup_cookie,
+                        None::<&gtk::gio::Cancellable>,
+                        move |result| {
+                            if let Err(err) = result {
+                                cb_state.log(
+                                    "warn",
+                                    &format!(
+                                        "WebKitGTK add_cookie failed ({err}); using one-shot same-origin login fallback"
+                                    ),
+                                );
+                                cb_state.set_fallback_login(navigation_origin, token);
+                            } else {
+                                cb_state.clear_fallback_login();
+                                drop(token);
+                            }
+                            wv_done.load_uri(&uri);
+                        },
+                    );
+                }) {
+                    nav_state.clear_fallback_login();
+                    return Err(StartupError::Fatal(format!("无法访问 WebView：{error}")));
+                }
+                Ok(())
             }
-            Ok(())
+            #[cfg(not(target_os = "linux"))]
+            {
+                let cookie = Cookie::build((session.name, session.value))
+                    .domain("127.0.0.1")
+                    .path("/")
+                    .http_only(true)
+                    .same_site(SameSite::Strict)
+                    .secure(false)
+                    .build();
+                if let Err(error) = window.set_cookie(cookie) {
+                    nav_state.log(
+                        "warn",
+                        &format!(
+                            "WebView set_cookie failed ({error}); using one-shot same-origin login fallback"
+                        ),
+                    );
+                    nav_state.set_fallback_login(navigation_origin, token);
+                } else {
+                    nav_state.clear_fallback_login();
+                    drop(token);
+                }
+                if let Err(error) = window.navigate(url) {
+                    nav_state.clear_fallback_login();
+                    return Err(StartupError::Fatal(format!("无法打开 WebUI：{error}")));
+                }
+                Ok(())
+            }
         })();
         let _ = tx.send(outcome);
     }) {

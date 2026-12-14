@@ -26,6 +26,8 @@ url = "2.5"
 [target.'cfg(target_os = "linux")'.dependencies]
 gdk = "0.19"
 gtk = { version = "0.19", features = ["v3_24"] }
+soup3 = "0.9"
+webkit2gtk = { version = "3.1", features = ["v2_6"] }
 
 [profile.release]
 codegen-units = 1

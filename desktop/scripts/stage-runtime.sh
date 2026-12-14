@@ -44,16 +44,17 @@ if [[ -z "$dest" || "$dest" == "/" ]]; then
     exit 1
 fi
 
-install -d -m 0700 "$dest/plugins/webui"
+# Clear all stale staged plugins before re-staging so leftover files under
+# `$dest/plugins/` never leak into the Tauri AppImage bundle.
+rm -rf -- "$dest/plugins"
+
+install -d -m 0755 "$dest/plugins/webui"
 install -m 0755 "$core" "$dest/progressive-agent"
 install -m 0755 "$webui" "$dest/plugins/webui/webui"
 install -m 0644 "$repo_dir/LICENSE" "$dest/LICENSE"
 install -m 0644 "$repo_dir/THIRD_PARTY_NOTICES.md" "$dest/THIRD_PARTY_NOTICES.md"
 
 staged_paths=("progressive-agent" "plugins/webui/webui")
-
-# Clear any stale SSH plugin/helper assets before optional re-staging.
-rm -rf -- "$dest/plugins/ssh"
 
 # Optional preset SSH workspace plugin + multi-arch pa-helper assets (ADR-094).
 if [[ -n "${PA_SSH_PLUGIN:-}" && ! -x "$PA_SSH_PLUGIN" ]]; then
@@ -69,29 +70,36 @@ if [[ -n "${PA_HELPER_AARCH64:-}" && ! -f "$PA_HELPER_AARCH64" ]]; then
     exit 1
 fi
 
+no_fallback_helpers=${PA_STAGE_NO_FALLBACK_HELPERS:-0}
 ssh_plugin=${PA_SSH_PLUGIN:-"$core_dir/pa-workspace-ssh"}
 if [[ -x "$ssh_plugin" && -f "$repo_dir/plugins/ssh/plugin.json" ]]; then
-    install -d -m 0700 "$dest/plugins/ssh"
+    install -d -m 0755 "$dest/plugins/ssh"
     install -m 0755 "$ssh_plugin" "$dest/plugins/ssh/pa-workspace-ssh"
     install -m 0644 "$repo_dir/plugins/ssh/plugin.json" "$dest/plugins/ssh/plugin.json"
     staged_paths+=("plugins/ssh/pa-workspace-ssh" "plugins/ssh/plugin.json")
 
-    helper_x64=${PA_HELPER_X86_64:-"$repo_dir/target/x86_64-unknown-linux-musl/release/pa-helper"}
-    if [[ ! -f "$helper_x64" && -f "$core_dir/pa-helper" && "$(uname -m)" == "x86_64" ]]; then
-        helper_x64="$core_dir/pa-helper"
+    if [[ "$no_fallback_helpers" == "1" ]]; then
+        helper_x64=${PA_HELPER_X86_64:-}
+        helper_arm64=${PA_HELPER_AARCH64:-}
+    else
+        helper_x64=${PA_HELPER_X86_64:-"$repo_dir/target/x86_64-unknown-linux-musl/release/pa-helper"}
+        if [[ ! -f "$helper_x64" && -f "$core_dir/pa-helper" && "$(uname -m)" == "x86_64" ]]; then
+            helper_x64="$core_dir/pa-helper"
+        fi
+        helper_arm64=${PA_HELPER_AARCH64:-"$repo_dir/target/aarch64-unknown-linux-musl/release/pa-helper"}
+        if [[ ! -f "$helper_arm64" && -f "$core_dir/pa-helper" && "$(uname -m)" == "aarch64" ]]; then
+            helper_arm64="$core_dir/pa-helper"
+        fi
     fi
-    if [[ -f "$helper_x64" ]]; then
-        install -d -m 0700 "$dest/plugins/ssh/helpers/x86_64"
+
+    if [[ -n "$helper_x64" && -f "$helper_x64" ]]; then
+        install -d -m 0755 "$dest/plugins/ssh/helpers/x86_64"
         install -m 0644 "$helper_x64" "$dest/plugins/ssh/helpers/x86_64/pa-helper"
         staged_paths+=("plugins/ssh/helpers/x86_64/pa-helper")
     fi
 
-    helper_arm64=${PA_HELPER_AARCH64:-"$repo_dir/target/aarch64-unknown-linux-musl/release/pa-helper"}
-    if [[ ! -f "$helper_arm64" && -f "$core_dir/pa-helper" && "$(uname -m)" == "aarch64" ]]; then
-        helper_arm64="$core_dir/pa-helper"
-    fi
-    if [[ -f "$helper_arm64" ]]; then
-        install -d -m 0700 "$dest/plugins/ssh/helpers/aarch64"
+    if [[ -n "$helper_arm64" && -f "$helper_arm64" ]]; then
+        install -d -m 0755 "$dest/plugins/ssh/helpers/aarch64"
         install -m 0644 "$helper_arm64" "$dest/plugins/ssh/helpers/aarch64/pa-helper"
         staged_paths+=("plugins/ssh/helpers/aarch64/pa-helper")
     fi

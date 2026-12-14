@@ -37,16 +37,17 @@ AppImage 打包。完整方案见
   超时 SIGKILL；即使 Core 领导进程已提前崩溃退出，也会继续清理同进程组残余子进程。
 - 单实例：第二次启动只恢复并聚焦已有窗口，不启动第二个 Core
   （`tauri-plugin-single-instance`；Linux 依赖 DBus）。
-- 托盘菜单与左键唤起：托盘左键点击恢复/聚焦主窗口；菜单提供显示主窗口、
-  打开日志目录、版本信息、退出；有托盘时关闭窗口隐藏到托盘，只有托盘“退出”才停止 Core；
-  无托盘时关闭窗口先弹原生退出确认对话框，确认后再停止 Core 并退出。
+- 托盘菜单与可见性探测：通过会话 DBus 探测 `org.kde.StatusNotifierWatcher` 的
+  `IsStatusNotifierHostRegistered` 确认系统托盘宿主存在；菜单提供显示主窗口、
+  打开日志目录、版本信息、退出（Linux AppIndicator 点击通常展开菜单，菜单首项可唤起主窗口）；
+  仅在检测到托盘宿主时关闭窗口隐藏到托盘，否则弹出原生退出确认对话框，确认后再停止 Core 并退出。
 - Core 运行期意外退出时按 1s/2s/4s 重启，最多 3 次；耗尽后自动唤起主窗口并弹出
   包含日志目录复制入口的原生错误对话框，不静默丢弃。
 - 轮询 `GET /healthz`（仅 2xx 才解析就绪状态，忽略启动期 503）就绪后 `POST /api/login`，
-  从 `Set-Cookie` 解析 `pa_workbench_session` 或 `pa_session`，同步等待主线程通过
-  `WebviewWindow::set_cookie` 写入 HttpOnly/SameSite=Strict Cookie 后导航到
-  `http://127.0.0.1:<port>/`；若 `set_cookie` 失败则回退为仅在精确同源执行一次的
-  `fetch('/api/login')` 脚本（token 不进 URL、用后立即清零）。
+  从 `Set-Cookie` 解析 `pa_workbench_session` 或 `pa_session`；Linux 上直接通过 WebKitGTK
+  `CookieManager::add_cookie` 并在其 GIO 完成回调中确认写入后再执行 `load_uri` 导航到
+  `http://127.0.0.1:<port>/`（避免与异步导航竞态），失败时保留一次性同源
+  `fetch('/api/login')` 回退（token 不进 URL、用后立即清零）。
 - 主窗口导航、下载与窗口集成：
   - 只允许精确的 loopback origin；`on_navigation` 与 `on_new_window` 均拒绝新建窗口
     并将其他 HTTP(S) 链接交给 `xdg-open`；`file:`、`javascript:`、`data:` 一律拒绝。

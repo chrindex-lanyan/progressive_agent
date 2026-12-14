@@ -73,6 +73,7 @@ fn validate_manifest(manifest: &RuntimeManifest) -> Result<()> {
     }
     if manifest.version.is_empty()
         || manifest.version.len() > 64
+        || manifest.version.starts_with('.')
         || !manifest
             .version
             .bytes()
@@ -253,22 +254,34 @@ pub fn prepare_runtime(source: &Path, data_home: &Path) -> Result<PreparedRuntim
 
     let target_root = data_home.join("progressive-agent").join("desktop-runtime");
     crate::ensure_private_dir(&target_root)?;
+    struct TempDirGuard(Option<PathBuf>);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            if let Some(path) = self.0.take() {
+                let _ = fs::remove_dir_all(path);
+            }
+        }
+    }
+
     let target = target_root.join(&manifest.version);
-    if target.exists() {
-        let existing = fs::symlink_metadata(&target)?;
-        if existing.file_type().is_symlink() || !existing.is_dir() {
-            return Err(Error::manifest(format!(
-                "{} is not a plain directory",
-                target.display()
-            )));
+    match fs::symlink_metadata(&target) {
+        Ok(existing) => {
+            if existing.file_type().is_symlink() || !existing.is_dir() {
+                return Err(Error::manifest(format!(
+                    "{} is not a plain directory",
+                    target.display()
+                )));
+            }
+            if let Ok(existing_manifest) = verify_runtime(&target)
+                && manifests_match(&existing_manifest, &manifest)
+                && required_binaries_executable(&target, &existing_manifest)
+            {
+                return Ok(prepared(target, true));
+            }
+            fs::remove_dir_all(&target)?;
         }
-        if let Ok(existing_manifest) = verify_runtime(&target)
-            && manifests_match(&existing_manifest, &manifest)
-            && required_binaries_executable(&target, &existing_manifest)
-        {
-            return Ok(prepared(target, true));
-        }
-        fs::remove_dir_all(&target)?;
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
     }
 
     let temp = target_root.join(format!(
@@ -280,10 +293,11 @@ pub fn prepare_runtime(source: &Path, data_home: &Path) -> Result<PreparedRuntim
             .map(|duration| duration.as_nanos())
             .unwrap_or(0)
     ));
-    if temp.exists() {
+    if fs::symlink_metadata(&temp).is_ok() {
         fs::remove_dir_all(&temp)?;
     }
     crate::ensure_private_dir(&temp)?;
+    let mut temp_guard = TempDirGuard(Some(temp.clone()));
     for file in &manifest.files {
         let destination = temp.join(&file.path);
         if let Some(parent) = destination.parent() {
@@ -302,15 +316,25 @@ pub fn prepare_runtime(source: &Path, data_home: &Path) -> Result<PreparedRuntim
     set_mode(&manifest_destination, 0o644)?;
     let copied = verify_runtime(&temp)?;
     if !required_binaries_executable(&temp, &copied) {
-        let _ = fs::remove_dir_all(&temp);
         return Err(Error::manifest(
             "copied runtime binaries are still not executable",
         ));
     }
-    if target.exists() {
-        fs::remove_dir_all(&target)?;
+    match fs::symlink_metadata(&target) {
+        Ok(existing) => {
+            if existing.file_type().is_symlink() || !existing.is_dir() {
+                return Err(Error::manifest(format!(
+                    "{} is not a plain directory",
+                    target.display()
+                )));
+            }
+            fs::remove_dir_all(&target)?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
     }
     fs::rename(&temp, &target)?;
+    temp_guard.0 = None;
     Ok(prepared(target, true))
 }
 
@@ -610,6 +634,42 @@ mod tests {
                 .mode()
                 & 0o777,
             0o644
+        );
+    }
+
+    #[test]
+    fn prepare_runtime_rejects_dot_versions_and_dangling_target_symlink() {
+        for bad in [".", "..", ".hidden"] {
+            let source = tempfile::tempdir().unwrap();
+            let mut manifest = write_runtime(source.path());
+            manifest.version = bad.to_string();
+            fs::write(
+                source.path().join(MANIFEST_FILE),
+                serde_json::to_vec_pretty(&manifest).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                verify_runtime(source.path()).is_err(),
+                "must reject version '{bad}'"
+            );
+        }
+
+        let source = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let manifest = write_runtime(source.path());
+        // Strip exec bit so prepare_runtime must copy into data_home.
+        set_mode(&source.path().join(CORE_REL), 0o644).unwrap();
+        let target_root = data.path().join("progressive-agent/desktop-runtime");
+        fs::create_dir_all(&target_root).unwrap();
+        std::os::unix::fs::symlink(
+            data.path().join("nonexistent-target"),
+            target_root.join(&manifest.version),
+        )
+        .unwrap();
+        let err = prepare_runtime(source.path(), data.path()).unwrap_err();
+        assert!(
+            err.to_string().contains("not a plain directory"),
+            "unexpected err: {err}"
         );
     }
 }

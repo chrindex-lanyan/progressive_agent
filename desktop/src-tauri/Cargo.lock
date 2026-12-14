@@ -2497,10 +2497,12 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "soup3",
  "tauri",
  "tauri-build",
  "tauri-plugin-single-instance",
  "url",
+ "webkit2gtk",
 ]
 
 [[package]]

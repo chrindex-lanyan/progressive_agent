@@ -2873,6 +2873,7 @@ async fn context_limit_blocks_before_model_without_truncation() {
         && event.payload["action"] == "context_blocked"));
 }
 
+mod approval_foundation;
 mod audit_regressions;
 
 #[tokio::test]

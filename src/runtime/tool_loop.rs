@@ -545,6 +545,12 @@ impl RuntimeService {
         let call_id = slot.call_id;
         let read_only_session = self.session_team_read_only(session);
         let hash = prepared.digest.clone();
+        let remote_source_id = match self.backend.location() {
+            crate::workspace_backend::WorkspaceLocation::Ssh { connection_id, .. } => {
+                format!("ssh:{connection_id}")
+            }
+            other => other.backend_kind().to_owned(),
+        };
         let mut plan = json!({
             "call_id": call_id,
             "name": slot.name,
@@ -555,6 +561,7 @@ impl RuntimeService {
             "plan_hash": hash,
             "permission_mode": mode,
             "location": self.backend.location().wire_location(),
+            "tool_source": super::approval::tool_source_value("workspace", &remote_source_id, "remote"),
         });
         if !prepared.command_execution_boundaries.is_empty() {
             plan["command_execution_boundaries"] = json!(prepared.command_execution_boundaries);
@@ -706,6 +713,11 @@ impl RuntimeService {
         }
         let mode = self.session_permission_mode(session);
         plan["permission_mode"] = json!(mode);
+        plan["tool_source"] = if is_blackboard {
+            super::approval::tool_source_value("internal", "blackboard", "local")
+        } else {
+            super::approval::tool_source_value("workspace", "local", "local")
+        };
         intent["plan"] = plan.clone();
         self.append(session, "tool.intent", intent).await?;
 

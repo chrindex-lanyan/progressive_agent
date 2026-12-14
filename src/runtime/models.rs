@@ -352,6 +352,12 @@ impl RuntimeService {
                 .as_ref()
                 .is_none_or(|old| old.revision <= metadata.revision)
             {
+                if state.metadata.as_ref().is_some_and(|old| {
+                    old.permission_mode != metadata.permission_mode
+                        || old.lifecycle != metadata.lifecycle
+                }) {
+                    state.session_grants.clear();
+                }
                 state.metadata = Some(metadata);
             }
         }

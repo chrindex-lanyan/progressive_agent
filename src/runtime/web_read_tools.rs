@@ -122,7 +122,8 @@ pub(super) async fn call(
     let hash = crate::compaction::digest(&super::encode(&(NAME, &arguments))?);
     let plan = json!({"call_id":slot.call_id,"name":NAME,"arguments":arguments,"risk":"ask",
         "risk_reasons":["external_web_request"],"summary":"Read the approved public URL",
-        "plan_hash":hash});
+        "plan_hash":hash,
+        "tool_source":super::approval::tool_source_value("internal","web_read","external")});
     runtime
         .append(
             session,
@@ -256,10 +257,15 @@ pub(super) async fn call(
 }
 
 fn failure(code: &str, status: &str) -> ToolOutcome {
+    let mut result = json!({"code":code,"format_error":false});
+    if code == "approval_denied" {
+        result["not_executed"] = json!(true);
+        result["message"] = json!(super::approval::APPROVAL_DENIED_MESSAGE);
+    }
     ToolOutcome {
         status: status.into(),
         effect: "none".into(),
-        result: json!({"code":code,"format_error":false}),
+        result,
         artifacts: vec![],
     }
 }

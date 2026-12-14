@@ -333,6 +333,7 @@ async fn end_to_end_ssh_tofu_install_rollback_handshake_and_key_auth() {
             target: target.clone(),
             trust_host_key_sha256: None,
             helper_binary_path: Some(helper_bin.to_string_lossy().into_owned()),
+            auth_secret: None,
         }),
     )
     .await;
@@ -352,6 +353,7 @@ async fn end_to_end_ssh_tofu_install_rollback_handshake_and_key_auth() {
             target: target.clone(),
             trust_host_key_sha256: Some(fp1.clone()),
             helper_binary_path: Some(helper_bin.to_string_lossy().into_owned()),
+            auth_secret: None,
         }),
     )
     .await;
@@ -372,6 +374,7 @@ async fn end_to_end_ssh_tofu_install_rollback_handshake_and_key_auth() {
             target: target.clone(),
             trust_host_key_sha256: None,
             helper_binary_path: Some(helper_bin.to_string_lossy().into_owned()),
+            auth_secret: None,
         }),
     )
     .await;
@@ -390,6 +393,7 @@ async fn end_to_end_ssh_tofu_install_rollback_handshake_and_key_auth() {
             confirm_install: false,
             trust_host_key_sha256: None,
             helper_binary_path: Some(helper_bin.to_string_lossy().into_owned()),
+            auth_secret: None,
         }),
     )
     .await;
@@ -410,6 +414,7 @@ async fn end_to_end_ssh_tofu_install_rollback_handshake_and_key_auth() {
             confirm_install: true,
             trust_host_key_sha256: None,
             helper_binary_path: Some(helper_bin.to_string_lossy().into_owned()),
+            auth_secret: None,
         }),
     )
     .await;
@@ -437,6 +442,7 @@ async fn end_to_end_ssh_tofu_install_rollback_handshake_and_key_auth() {
             target: target.clone(),
             trust_host_key_sha256: None,
             helper_binary_path: Some(helper_bin.to_string_lossy().into_owned()),
+            auth_secret: None,
         }),
     )
     .await;
@@ -505,6 +511,7 @@ async fn end_to_end_ssh_tofu_install_rollback_handshake_and_key_auth() {
             target: bad_auth_target,
             trust_host_key_sha256: None,
             helper_binary_path: None,
+            auth_secret: None,
         }),
     )
     .await;
@@ -544,6 +551,7 @@ async fn end_to_end_ssh_tofu_install_rollback_handshake_and_key_auth() {
             // Even passing the new fingerprint must NOT overwrite an existing known host!
             trust_host_key_sha256: Some(fp2.clone()),
             helper_binary_path: None,
+            auth_secret: None,
         }),
     )
     .await;
@@ -621,6 +629,7 @@ async fn non_linux_remote_target_is_rejected_as_unsupported_target() {
             target,
             trust_host_key_sha256: Some(fp),
             helper_binary_path: None,
+            auth_secret: None,
         }),
     )
     .await;
@@ -686,6 +695,7 @@ async fn install_structured_errors_trailing_slash_and_timeout_poison_fail_closed
             confirm_install: true,
             trust_host_key_sha256: Some(fp1.clone()),
             helper_binary_path: Some(helper_bin.to_string_lossy().into_owned()),
+            auth_secret: None,
         }),
     )
     .await;
@@ -713,6 +723,7 @@ async fn install_structured_errors_trailing_slash_and_timeout_poison_fail_closed
             confirm_install: true,
             trust_host_key_sha256: Some(fp1.clone()),
             helper_binary_path: Some(helper_bin.to_string_lossy().into_owned()),
+            auth_secret: None,
         }),
     )
     .await;
@@ -729,6 +740,7 @@ async fn install_structured_errors_trailing_slash_and_timeout_poison_fail_closed
             target: target_slash.clone(),
             trust_host_key_sha256: None,
             helper_binary_path: Some(helper_bin.to_string_lossy().into_owned()),
+            auth_secret: None,
         }),
     )
     .await;
@@ -749,12 +761,13 @@ async fn install_structured_errors_trailing_slash_and_timeout_poison_fail_closed
     .await;
     assert_eq!(closed["result"]["closed"], 1);
 
-    // 3. HelperChannel timeout marks channel dead so subsequent call fails closed immediately
-    //    instead of reading a stale delayed response out of order.
+    // 3. Single-RPC read timeout removes only the timed-out req_id so a late
+    //    reply is discarded cleanly without tearing down the multiplexed channel
+    //    (preserving live background jobs and emergency PTYs).
     let slow_script = temp.path().join("slow-helper.sh");
     fs::write(
         &slow_script,
-        "#!/bin/sh\nwhile IFS= read -r line; do\n  sleep 0.4\n  printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\\n'\ndone\n",
+        "#!/bin/sh\nn=0\nwhile IFS= read -r line; do\n  n=$((n + 1))\n  if [ \"$n\" -eq 1 ]; then\n    sleep 0.3\n    printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"seq\":1}}\\n'\n  else\n    printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"seq\":2}}\\n'\n  fi\ndone\n",
     )
     .unwrap();
     #[cfg(unix)]
@@ -765,7 +778,7 @@ async fn install_structured_errors_trailing_slash_and_timeout_poison_fail_closed
     let kh = Arc::new(pa_workspace_ssh::known_hosts::KnownHostsStore::new(
         &plugin_data,
     ));
-    let conn = pa_workspace_ssh::ssh_client::SshConnection::connect(&target_slash, kh, None)
+    let conn = pa_workspace_ssh::ssh_client::SshConnection::connect(&target_slash, kh, None, None)
         .await
         .unwrap();
     let ch = conn
@@ -783,17 +796,21 @@ async fn install_structured_errors_trailing_slash_and_timeout_poison_fail_closed
         err1.message.contains("timed out"),
         "unexpected err: {err1:?}"
     );
-    assert!(ch.is_dead(), "channel must be marked dead after timeout");
-    // Even after the slow response would have arrived, next call must fail closed immediately.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let err2 = ch
+    assert!(
+        !ch.is_dead(),
+        "single-RPC read timeout must keep multiplexed helper channel alive"
+    );
+    // After the delayed reply for id=1 arrives and is discarded, id=2 succeeds in order.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let res2 = ch
         .call("helper.ping", json!({}), Duration::from_secs(2))
         .await
-        .unwrap_err();
-    assert!(
-        err2.message.contains("closed or disconnected"),
-        "expected closed error, got: {err2:?}"
+        .unwrap();
+    assert_eq!(
+        res2["seq"], 2,
+        "must not deliver stale reply for timed-out id=1"
     );
+    ch.close().await;
 
     // 4. Restart server on same port with rotated host key -> ssh.install_helper returns
     //    structured host_key_mismatch data.
@@ -823,6 +840,7 @@ async fn install_structured_errors_trailing_slash_and_timeout_poison_fail_closed
             confirm_install: true,
             trust_host_key_sha256: Some(fp2.clone()),
             helper_binary_path: Some(helper_bin.to_string_lossy().into_owned()),
+            auth_secret: None,
         }),
     )
     .await;

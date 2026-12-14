@@ -545,7 +545,7 @@ impl RuntimeService {
         let call_id = slot.call_id;
         let read_only_session = self.session_team_read_only(session);
         let hash = prepared.digest.clone();
-        let plan = json!({
+        let mut plan = json!({
             "call_id": call_id,
             "name": slot.name,
             "arguments": prepared.arguments,
@@ -556,6 +556,12 @@ impl RuntimeService {
             "permission_mode": mode,
             "location": self.backend.location().wire_location(),
         });
+        if !prepared.command_execution_boundaries.is_empty() {
+            plan["command_execution_boundaries"] = json!(prepared.command_execution_boundaries);
+        }
+        if !prepared.command_cwds.is_empty() {
+            plan["command_cwds"] = json!(prepared.command_cwds);
+        }
         let intent = json!({
             "run_id": run,
             "step_id": step.id,

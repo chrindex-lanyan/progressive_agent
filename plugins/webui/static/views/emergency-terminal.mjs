@@ -6,6 +6,8 @@
 // - Polls monotonic output deltas (256 KiB bounded ring), stops immediately on
 //   close/disconnect/error with NO auto-reconnect, and cleans up timers on reset.
 
+import {humanizeError} from '../rpc.mjs';
+
 export const ACCOUNT_SHELL_WARNING = '账号权限边界，不是工作区沙箱';
 const POLL_INTERVAL_MS = 150;
 const MAX_BUFFER_CHARS = 256 * 1024;
@@ -13,7 +15,7 @@ const DEFAULT_COLS = 100;
 const DEFAULT_ROWS = 28;
 
 export function isRemoteTerminalAvailable(state) {
-  return state?.workspace?.location === 'remote';
+  return Boolean(state?.authenticated) && state?.workspaceLifecycle?.location === 'remote';
 }
 
 export function createEmergencyTerminalView(state, {
@@ -56,7 +58,7 @@ export function createEmergencyTerminalView(state, {
     const el = byId('et-status');
     if (!el) return;
     el.textContent = text;
-    el.classList?.toggle?.('error', Boolean(isError));
+    el.classList?.toggle?.('is-error', Boolean(isError));
   }
 
   function render() {
@@ -130,7 +132,7 @@ export function createEmergencyTerminalView(state, {
     } catch (err) {
       if (shellId !== currentId) return;
       // Fail closed with NO auto-reconnect per ADR-094 #5.
-      closedNote = err?.message || '连接中断';
+      closedNote = humanizeError(err);
       stopPolling();
       setStatus(`连接已断开：${closedNote}（不会自动重连）`, true);
       if (err?.status === 401) onUnauthorized(err);
@@ -174,26 +176,33 @@ export function createEmergencyTerminalView(state, {
       void pollOnce();
       return true;
     } catch (err) {
-      setStatus(err?.message || '无法打开应急终端', true);
+      if (myGen !== generation) return false;
+      setStatus(humanizeError(err), true);
       if (err?.status === 401) onUnauthorized(err);
       return false;
     } finally {
-      busy = false;
-      render();
+      if (myGen === generation) {
+        busy = false;
+        render();
+      }
     }
   }
 
   async function sendData(data) {
     if (!shellId || closedNote || !data) return false;
+    const currentId = shellId;
+    const myGen = generation;
     try {
       await rpc.call('workspace.terminal.input', {
-        shell_id: shellId,
+        shell_id: currentId,
         data,
       });
+      if (myGen !== generation || shellId !== currentId) return false;
       void pollOnce();
       return true;
     } catch (err) {
-      closedNote = err?.message || '写入失败';
+      if (myGen !== generation || shellId !== currentId) return false;
+      closedNote = humanizeError(err);
       stopPolling();
       setStatus(`写入中断：${closedNote}（不会自动重连）`, true);
       if (err?.status === 401) onUnauthorized(err);
@@ -212,6 +221,7 @@ export function createEmergencyTerminalView(state, {
 
   async function close() {
     generation += 1;
+    const myGen = generation;
     const id = shellId;
     stopPolling();
     shellId = null;
@@ -224,12 +234,17 @@ export function createEmergencyTerminalView(state, {
     render();
     try {
       await rpc.call('workspace.terminal.close', {shell_id: id});
+      if (myGen !== generation) return;
       setStatus('应急终端已关闭', false);
     } catch (err) {
-      setStatus(err?.message || '关闭失败', true);
+      if (myGen !== generation) return;
+      setStatus(humanizeError(err), true);
+      if (err?.status === 401) onUnauthorized(err);
     } finally {
-      busy = false;
-      render();
+      if (myGen === generation) {
+        busy = false;
+        render();
+      }
     }
   }
 

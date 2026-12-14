@@ -49,6 +49,7 @@ pub enum HostKeyFailure {
 
 pub struct KnownHostsStore {
     path: PathBuf,
+    lock_path: PathBuf,
     lock: Mutex<()>,
 }
 
@@ -56,8 +57,31 @@ impl KnownHostsStore {
     pub fn new(data_dir: &Path) -> Self {
         Self {
             path: data_dir.join("known_hosts.json"),
+            lock_path: data_dir.join("known_hosts.lock"),
             lock: Mutex::new(()),
         }
+    }
+
+    fn acquire_file_lock(&self) -> Result<fs::File, HostKeyFailure> {
+        if let Some(parent) = self.lock_path.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                HostKeyFailure::Storage(format!("failed to create known_hosts dir: {err}"))
+            })?;
+        }
+        let mut opts = fs::OpenOptions::new();
+        opts.create(true).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&self.lock_path).map_err(|err| {
+            HostKeyFailure::Storage(format!("failed to open known_hosts lock: {err}"))
+        })?;
+        file.lock().map_err(|err| {
+            HostKeyFailure::Storage(format!("failed to lock known_hosts file: {err}"))
+        })?;
+        Ok(file)
     }
 
     pub fn verify_or_trust(
@@ -71,6 +95,7 @@ impl KnownHostsStore {
             .lock
             .lock()
             .map_err(|_| HostKeyFailure::Storage("known_hosts lock poisoned".into()))?;
+        let _file_lock = self.acquire_file_lock()?;
         let mut doc = self.load_locked()?;
 
         if let Some(existing) = doc.hosts.get(host_id) {

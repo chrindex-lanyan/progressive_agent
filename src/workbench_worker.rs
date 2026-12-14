@@ -590,6 +590,36 @@ async fn client_control(
             }
             Ok(json!({}))
         }
+        "workbench.worker.ssh_status" => Ok(core
+            .workspace_ssh_status(value)
+            .await?
+            .unwrap_or(Value::Null)),
+        "workbench.worker.ssh_close" => Ok(core
+            .workspace_ssh_close(value)
+            .await?
+            .unwrap_or(Value::Null)),
+        "workbench.worker.ssh_reconnect" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct ReconnectArgs {
+                connection_id: String,
+                remote_root: String,
+                #[serde(default)]
+                trust_host_key_sha256: Option<String>,
+                #[serde(default)]
+                helper_binary_path: Option<String>,
+            }
+            let args: ReconnectArgs = params(value)?;
+            let reconnected = core
+                .workspace_ssh_reconnect(
+                    args.connection_id,
+                    args.remote_root,
+                    args.trust_host_key_sha256,
+                    args.helper_binary_path,
+                )
+                .await?;
+            Ok(json!({"reconnected": reconnected}))
+        }
         _ => Err(RpcError::new(-32601, "unknown worker method")),
     }
 }

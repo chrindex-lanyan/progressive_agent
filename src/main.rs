@@ -556,6 +556,7 @@ async fn run(arguments: Arguments) -> Result<()> {
             target: ssh_target.clone(),
             trust_host_key_sha256: None,
             helper_binary_path: None,
+            auth_secret: progressive_agent::workspace_backend::resolve_ssh_auth_secret(&ssh_target,),
         });
         match plugin_supervisor
             .call_daemon_rpc(
@@ -613,7 +614,8 @@ async fn run(arguments: Arguments) -> Result<()> {
                 plugin_id,
                 handshake,
                 plugin_supervisor,
-            ),
+            )
+            .with_ssh_target(ssh_target),
         ))
     } else {
         None

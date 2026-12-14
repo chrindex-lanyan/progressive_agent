@@ -26,11 +26,76 @@ use crate::fs_ops::{normalize_rel_path, resolve_existing_confined};
 const DEFAULT_GLOB_LIMIT: usize = 200;
 const MAX_GLOB_LIMIT: usize = 500;
 const DEFAULT_SEARCH_LIMIT: usize = 200;
-const MAX_SEARCH_LIMIT: usize = 500;
+const MAX_SEARCH_LIMIT: usize = 2_000;
+const MAX_SEARCH_CONTEXT: usize = 3;
+const MAX_SEARCH_EXCLUDES: usize = 8;
+const SEARCH_REGEX_SIZE_LIMIT: usize = 4 * 1024 * 1024;
+const SEARCH_REGEX_DFA_SIZE_LIMIT: usize = 2 * 1024 * 1024;
 const MAX_WALK_NODES: usize = 20_000;
 const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_LINE_PREVIEW_CHARS: usize = 512;
-const MAX_RG_STDOUT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_RG_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+
+const SENSITIVE_RG_EXCLUDES: &[&str] = &[
+    "!.git/**",
+    "!*.key",
+    "!*.pem",
+    "!*.p12",
+    "!*.pfx",
+    "!*.jks",
+    "!id_rsa",
+    "!id_rsa.*",
+    "!id_ed25519",
+    "!id_ed25519.*",
+    "!id_ecdsa",
+    "!id_ecdsa.*",
+    "!id_dsa",
+    "!id_dsa.*",
+];
+
+fn is_hidden_or_sensitive_name(name: &str) -> bool {
+    if name.is_empty() || name == "." || name == ".." || name.starts_with('.') {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa" | "credentials.json" | "secrets.json"
+    ) || lower.ends_with(".key")
+        || lower.ends_with(".pem")
+        || lower.ends_with(".p12")
+        || lower.ends_with(".pfx")
+        || lower.ends_with(".jks")
+        || lower.starts_with("id_rsa.")
+        || lower.starts_with("id_ed25519.")
+        || lower.starts_with("id_ecdsa.")
+        || lower.starts_with("id_dsa.")
+}
+
+fn is_sensitive_rel_path(rel: &str) -> bool {
+    rel.split('/').any(is_hidden_or_sensitive_name)
+}
+
+fn matches_glob_rule(raw_glob: &str, re: &Regex, rel_under_base: &str) -> bool {
+    let file_name = rel_under_base.rsplit('/').next().unwrap_or(rel_under_base);
+    if !raw_glob.contains('/') {
+        re.is_match(file_name) || re.is_match(rel_under_base)
+    } else {
+        re.is_match(rel_under_base)
+    }
+}
+
+fn dir_pruned_by_excludes(excludes: &[(String, Regex)], rel_dir: &str) -> bool {
+    let probe = format!("{rel_dir}/__probe__");
+    excludes.iter().any(|(raw, re)| {
+        let trimmed = raw.trim_end_matches('/');
+        if let Some(prefix) = trimmed.strip_suffix("/**") {
+            rel_dir == prefix || rel_dir.starts_with(&format!("{prefix}/"))
+        } else {
+            matches_glob_rule(raw, re, rel_dir) && matches_glob_rule(raw, re, &probe)
+        }
+    })
+}
 
 fn compile_glob(pattern: &str) -> Result<Regex, RpcError> {
     let trimmed = pattern.trim();
@@ -239,22 +304,50 @@ pub fn search(root_canon: &Path, params: FsSearchParams) -> Result<FsSearchResul
         .limit
         .unwrap_or(DEFAULT_SEARCH_LIMIT)
         .clamp(1, MAX_SEARCH_LIMIT);
+    let context_lines = params.context_lines.unwrap_or(0).min(MAX_SEARCH_CONTEXT);
+    if params.exclude_globs.len() > MAX_SEARCH_EXCLUDES {
+        return Err(RpcError::invalid_params("too many exclude_globs")
+            .with_data(serde_json::json!({"code": "invalid_exclude_glob"})));
+    }
 
-    // Pre-validate regex & glob upfront so both engines fail identically on bad input.
+    // Pre-validate regex & globs upfront so both engines fail identically on bad input.
     let matcher = build_search_regex(&params.query, params.regex, params.case_sensitive)?;
     let glob_filter = match params.glob.as_deref() {
         Some(raw) if !raw.trim().is_empty() => Some((raw.trim().to_string(), compile_glob(raw)?)),
         _ => None,
     };
+    let mut exclude_filters = Vec::with_capacity(params.exclude_globs.len());
+    for raw in &params.exclude_globs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('-')
+            || trimmed.starts_with('!')
+            || trimmed.contains('\0')
+            || trimmed.contains("..")
+        {
+            return Err(RpcError::invalid_params("invalid exclude_glob pattern")
+                .with_data(serde_json::json!({"code": "invalid_exclude_glob"})));
+        }
+        let re = compile_glob(trimmed).map_err(|_| {
+            RpcError::invalid_params("invalid exclude_glob pattern")
+                .with_data(serde_json::json!({"code": "invalid_exclude_glob"}))
+        })?;
+        exclude_filters.push((trimmed.to_string(), re));
+    }
 
-    if let Some(rg_res) = try_rg_search(
-        root_canon,
-        &base_canon,
-        &norm,
-        &params,
-        glob_filter.as_ref().map(|(raw, _)| raw.as_str()),
-        limit,
-    )? {
+    // When context_lines is requested, use builtin scanner so before/after context
+    // lines are extracted deterministically without complex rg JSON state stitching.
+    if context_lines == 0
+        && let Some(rg_res) = try_rg_search(
+            root_canon,
+            &base_canon,
+            &norm,
+            &params,
+            glob_filter.as_ref().map(|(raw, _)| raw.as_str()),
+            &exclude_filters,
+            limit,
+        )?
+    {
         return Ok(rg_res);
     }
 
@@ -265,6 +358,8 @@ pub fn search(root_canon: &Path, params: FsSearchParams) -> Result<FsSearchResul
         &params.query,
         &matcher,
         glob_filter.as_ref().map(|(raw, re)| (raw.as_str(), re)),
+        &exclude_filters,
+        context_lines,
         limit,
     )
 }
@@ -281,9 +376,17 @@ fn build_search_regex(
     };
     RegexBuilder::new(&pattern)
         .case_insensitive(!case_sensitive)
-        .size_limit(2 * 1024 * 1024)
+        .size_limit(SEARCH_REGEX_SIZE_LIMIT)
+        .dfa_size_limit(SEARCH_REGEX_DFA_SIZE_LIMIT)
         .build()
-        .map_err(|_| RpcError::invalid_params("invalid search regular expression"))
+        .map_err(|err| match err {
+            regex::Error::CompiledTooBig(_) => {
+                RpcError::invalid_params("search regular expression is too complex")
+                    .with_data(serde_json::json!({"code": "regex_too_complex"}))
+            }
+            _ => RpcError::invalid_params("invalid search regular expression")
+                .with_data(serde_json::json!({"code": "invalid_regex"})),
+        })
 }
 
 fn try_rg_search(
@@ -292,6 +395,7 @@ fn try_rg_search(
     norm_base: &str,
     params: &FsSearchParams,
     glob_raw: Option<&str>,
+    exclude_filters: &[(String, Regex)],
     limit: usize,
 ) -> Result<Option<FsSearchResult>, RpcError> {
     if let Some(g) = glob_raw
@@ -306,9 +410,10 @@ fn try_rg_search(
         .arg("--color")
         .arg("never")
         .arg("--max-filesize")
-        .arg("2M")
-        .arg("--glob")
-        .arg("!.git/**");
+        .arg("2M");
+    for pat in SENSITIVE_RG_EXCLUDES {
+        cmd.arg("--glob").arg(pat);
+    }
     if !params.regex {
         cmd.arg("--fixed-strings");
     }
@@ -317,6 +422,9 @@ fn try_rg_search(
     }
     if let Some(g) = glob_raw {
         cmd.arg("--glob").arg(g);
+    }
+    for (ex, _) in exclude_filters {
+        cmd.arg("--glob").arg(format!("!{ex}"));
     }
     cmd.arg("--").arg(&params.query);
 
@@ -391,6 +499,16 @@ fn try_rg_search(
         } else {
             format!("{norm_base}/{cleaned}")
         };
+        if is_sensitive_rel_path(&rel_path) {
+            continue;
+        }
+        if !is_single_file
+            && exclude_filters
+                .iter()
+                .any(|(raw, re)| matches_glob_rule(raw, re, cleaned))
+        {
+            continue;
+        }
         // Defense-in-depth: ensure matched file resolves inside canonical_root.
         let full = root_canon.join(&rel_path);
         let Ok(canon) = full.canonicalize() else {
@@ -424,6 +542,8 @@ fn try_rg_search(
             line: line_no,
             column: col,
             text: truncate_preview(text),
+            context_before: Vec::new(),
+            context_after: Vec::new(),
         });
     }
 
@@ -444,6 +564,7 @@ fn try_rg_search(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn search_builtin(
     root_canon: &Path,
     base_canon: &Path,
@@ -451,20 +572,25 @@ pub(crate) fn search_builtin(
     query: &str,
     matcher: &Regex,
     glob_filter: Option<(&str, &Regex)>,
+    exclude_filters: &[(String, Regex)],
+    context_lines: usize,
     limit: usize,
 ) -> Result<FsSearchResult, RpcError> {
     let mut matches = Vec::new();
     let mut truncated = false;
 
     if base_canon.is_file() {
-        scan_file(
-            base_canon,
-            norm_base,
-            matcher,
-            limit,
-            &mut matches,
-            &mut truncated,
-        );
+        if !is_sensitive_rel_path(norm_base) {
+            scan_file(
+                base_canon,
+                norm_base,
+                matcher,
+                context_lines,
+                limit,
+                &mut matches,
+                &mut truncated,
+            );
+        }
         return Ok(FsSearchResult {
             path: norm_base.to_string(),
             query: query.to_string(),
@@ -491,7 +617,7 @@ pub(crate) fn search_builtin(
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
-            if name.is_empty() || name == "." || name == ".." || name == ".git" {
+            if is_hidden_or_sensitive_name(&name) {
                 continue;
             }
             children.push((name, entry.path()));
@@ -517,21 +643,24 @@ pub(crate) fn search_builtin(
                 format!("{rel_dir}/{name}")
             };
             if meta.is_dir() {
-                subdirs.push((full, rel_under_base));
+                if !dir_pruned_by_excludes(exclude_filters, &rel_under_base) {
+                    subdirs.push((full, rel_under_base));
+                }
                 continue;
             }
             if !meta.is_file() || meta.len() > MAX_SEARCH_FILE_BYTES {
                 continue;
             }
-            if let Some((raw_glob, re)) = glob_filter {
-                let matched_glob = if !raw_glob.contains('/') {
-                    re.is_match(&name) || re.is_match(&rel_under_base)
-                } else {
-                    re.is_match(&rel_under_base)
-                };
-                if !matched_glob {
-                    continue;
-                }
+            if let Some((raw_glob, re)) = glob_filter
+                && !matches_glob_rule(raw_glob, re, &rel_under_base)
+            {
+                continue;
+            }
+            if exclude_filters
+                .iter()
+                .any(|(raw, re)| matches_glob_rule(raw, re, &rel_under_base))
+            {
+                continue;
             }
             let Ok(canon) = full.canonicalize() else {
                 continue;
@@ -548,6 +677,7 @@ pub(crate) fn search_builtin(
                 &canon,
                 &rel_under_root,
                 matcher,
+                context_lines,
                 limit,
                 &mut matches,
                 &mut truncated,
@@ -574,6 +704,7 @@ fn scan_file(
     path: &Path,
     rel_path: &str,
     matcher: &Regex,
+    context_lines: usize,
     limit: usize,
     matches: &mut Vec<FsSearchMatch>,
     truncated: &mut bool,
@@ -596,17 +727,38 @@ fn scan_file(
     let Ok(text) = std::str::from_utf8(&bytes) else {
         return;
     };
-    for (idx, line) in text.lines().enumerate() {
+    let lines: Vec<&str> = text.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
         if let Some(found) = matcher.find(line) {
             if matches.len() >= limit {
                 *truncated = true;
                 return;
             }
+            let context_before = if context_lines > 0 {
+                let start = idx.saturating_sub(context_lines);
+                lines[start..idx]
+                    .iter()
+                    .map(|l| truncate_preview(l))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let context_after = if context_lines > 0 {
+                let end = (idx + 1 + context_lines).min(lines.len());
+                lines[(idx + 1)..end]
+                    .iter()
+                    .map(|l| truncate_preview(l))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             matches.push(FsSearchMatch {
                 path: rel_path.to_string(),
                 line: (idx + 1) as u64,
                 column: (found.start() + 1) as u64,
                 text: truncate_preview(line),
+                context_before,
+                context_after,
             });
         }
     }
@@ -645,6 +797,19 @@ mod tests {
         let paths: Vec<&str> = globbed.matches.iter().map(|m| m.path.as_str()).collect();
         assert_eq!(paths, vec!["src/lib.rs", "src/nested/mod.rs"]);
 
+        fs::write(
+            root.join(".env"),
+            "API_KEY=needle_secret_env
+",
+        )
+        .unwrap();
+        fs::write(
+            root.join("server.key"),
+            "needle_private_key
+",
+        )
+        .unwrap();
+
         let searched = search(
             &root,
             FsSearchParams {
@@ -653,6 +818,8 @@ mod tests {
                 regex: false,
                 case_sensitive: false,
                 glob: Some("*.rs".into()),
+                exclude_globs: Vec::new(),
+                context_lines: None,
                 limit: None,
             },
         )
@@ -661,9 +828,23 @@ mod tests {
         assert!(searched.matches.iter().all(|m| !m.path.contains(".git")));
         assert!(searched.matches.iter().all(|m| !m.path.contains("esc.rs")));
 
-        // Explicitly exercise builtin fallback path too.
+        // Explicitly exercise builtin fallback path too, including hidden/secret filtering & context.
+        let re_all = build_search_regex("needle", false, false).unwrap();
+        let builtin_all =
+            search_builtin(&root, &root, "", "needle", &re_all, None, &[], 0, 50).unwrap();
+        assert_eq!(builtin_all.engine, "builtin");
+        assert!(
+            builtin_all
+                .matches
+                .iter()
+                .all(|m| !m.path.ends_with(".env") && !m.path.ends_with(".key")),
+            "builtin search must exclude dotfiles and secret files: {:?}",
+            builtin_all.matches
+        );
+
         let re = build_search_regex("needle_beta", false, false).unwrap();
-        let builtin = search_builtin(&root, &root, "", "needle_beta", &re, None, 50).unwrap();
+        let builtin =
+            search_builtin(&root, &root, "", "needle_beta", &re, None, &[], 0, 50).unwrap();
         assert_eq!(builtin.engine, "builtin");
         assert_eq!(builtin.matches.len(), 1);
         assert_eq!(builtin.matches[0].path, "src/nested/mod.rs");

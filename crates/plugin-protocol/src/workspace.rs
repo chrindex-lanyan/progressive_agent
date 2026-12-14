@@ -309,7 +309,7 @@ pub struct HostKeyInfo {
     pub expected_fingerprint: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SshProbeParams {
     pub target: SshTarget,
@@ -317,6 +317,24 @@ pub struct SshProbeParams {
     pub trust_host_key_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub helper_binary_path: Option<String>,
+    /// Ephemeral secret resolved in Core/Host for PasswordEnv or KeyFile.passphrase_env.
+    /// Never persisted and redacted in Debug output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_secret: Option<String>,
+}
+
+impl std::fmt::Debug for SshProbeParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshProbeParams")
+            .field("target", &self.target)
+            .field("trust_host_key_sha256", &self.trust_host_key_sha256)
+            .field("helper_binary_path", &self.helper_binary_path)
+            .field(
+                "auth_secret",
+                &self.auth_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -341,7 +359,7 @@ pub struct SshProbeResult {
     pub detail: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SshInstallHelperParams {
     pub target: SshTarget,
@@ -350,6 +368,23 @@ pub struct SshInstallHelperParams {
     pub trust_host_key_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub helper_binary_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_secret: Option<String>,
+}
+
+impl std::fmt::Debug for SshInstallHelperParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshInstallHelperParams")
+            .field("target", &self.target)
+            .field("confirm_install", &self.confirm_install)
+            .field("trust_host_key_sha256", &self.trust_host_key_sha256)
+            .field("helper_binary_path", &self.helper_binary_path)
+            .field(
+                "auth_secret",
+                &self.auth_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -364,7 +399,7 @@ pub struct SshInstallHelperResult {
     pub preserved_previous_versions: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SshOpenParams {
     pub target: SshTarget,
@@ -372,6 +407,22 @@ pub struct SshOpenParams {
     pub trust_host_key_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub helper_binary_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_secret: Option<String>,
+}
+
+impl std::fmt::Debug for SshOpenParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshOpenParams")
+            .field("target", &self.target)
+            .field("trust_host_key_sha256", &self.trust_host_key_sha256)
+            .field("helper_binary_path", &self.helper_binary_path)
+            .field(
+                "auth_secret",
+                &self.auth_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -742,6 +793,10 @@ pub struct FsSearchParams {
     pub case_sensitive: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub glob: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_globs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_lines: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
 }
@@ -753,6 +808,10 @@ pub struct FsSearchMatch {
     pub line: u64,
     pub column: u64,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_before: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_after: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -640,6 +640,19 @@ fn component_matches(pattern: &str, text: &str) -> bool {
 }
 
 impl GlobPattern {
+    /// Returns true if every file inside `relative` directory is guaranteed to
+    /// match this glob (e.g. `target/**` or `**/node_modules/**`), allowing the
+    /// walker to prune the directory before opening or enumerating it.
+    fn prunes_dir(&self, relative: &Path) -> bool {
+        if self.components.last().map(String::as_str) != Some("**") || self.components.len() < 2 {
+            return false;
+        }
+        let prefix = GlobPattern {
+            components: self.components[..self.components.len() - 1].to_vec(),
+        };
+        prefix.matches(relative)
+    }
+
     fn matches(&self, path: &Path) -> bool {
         let Some(path) = path.to_str() else {
             return false;

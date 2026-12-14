@@ -279,8 +279,9 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     if(!branch.sessions.has(id)){closeSessionMenu();return;}
     menuCopyId.title=id;menuCopyHint.textContent=id.slice(0,8)+'…';
     const archived=branch.lifecycle==='archived'||isArchivedWorkspace(branch.item);
-    menuFixTitle.disabled=archived||selecting||menuState.busy||!onSessionFixTitle;
-    menuFixTitle.title=archived?'会话已归档':'修复会话标题';
+    const isCurrent=branch.item.id===selected?.id;
+    menuFixTitle.disabled=archived||!isCurrent||selecting||menuState.busy||!onSessionFixTitle;
+    menuFixTitle.title=archived?'会话已归档':(!isCurrent?'请先切换到此工作区再修复标题':'修复会话标题');
     menuArchive.textContent=archived?'已归档':'归档';
     menuArchive.disabled=archived||selecting||menuState.busy;
     menuArchive.title=archived?'会话已归档':'归档此会话';
@@ -462,6 +463,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
   }
   function resetSshProbe(ui){
     sshState.generation++;
+    sshState.busy=false;
     sshState.trustedFingerprint=null;
     sshState.pendingFingerprint=null;
     sshState.probeResult=null;
@@ -475,6 +477,8 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     if(ui?.trustBtn)ui.trustBtn.hidden=true;
     if(ui?.installBtn)ui.installBtn.hidden=true;
   }
+  const hostKeyFp=hk=>hk?.sha256_fingerprint??hk?.sha256??null;
+  const hostKeyExpected=(hk,data)=>hk?.expected_fingerprint??data?.expected_sha256??null;
   function renderSshProbe(ui,res,err){
     if(!ui?.probeCard)return;
     ui.probeCard.hidden=false;
@@ -485,11 +489,12 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     if(err){
       const code=err?.data?.code;
       const hk=err?.data?.host_key;
-      if(code==='host_key_untrusted'&&hk?.sha256){
-        sshState.pendingFingerprint=hk.sha256;
+      const fp=hostKeyFp(hk);
+      if(code==='host_key_untrusted'&&fp){
+        sshState.pendingFingerprint=fp;
         sshState.mismatch=false;
         ui.probeSummary.textContent='首次连接：请核对远端主机密钥指纹';
-        if(ui.probeFp){ui.probeFp.hidden=false;ui.probeFp.textContent=`${hk.algorithm??'ssh'} · ${hk.sha256}`;}
+        if(ui.probeFp){ui.probeFp.hidden=false;ui.probeFp.textContent=`${hk.algorithm??'ssh'} · ${fp}`;}
         if(ui.trustBtn)ui.trustBtn.hidden=false;
         return;
       }
@@ -498,7 +503,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
         sshState.mismatch=true;
         ui.probeCard.classList?.toggle?.('is-error',true);
         ui.probeSummary.textContent='主机密钥不匹配，已阻断连接';
-        const expected=err?.data?.expected_sha256,actual=hk?.sha256??err?.data?.actual_sha256;
+        const expected=hostKeyExpected(hk,err?.data),actual=fp??err?.data?.actual_sha256;
         if(ui.probeFp&&(expected||actual)){ui.probeFp.hidden=false;ui.probeFp.textContent=`预期 ${expected??'—'} / 实际 ${actual??'—'}`;}
         return;
       }
@@ -508,11 +513,12 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     }
     const st=res?.state;
     const plat=[res?.os,res?.arch].filter(Boolean).join('/');
-    if(st==='host_key_untrusted'&&res?.host_key?.sha256){
-      sshState.pendingFingerprint=res.host_key.sha256;
+    const fp=hostKeyFp(res?.host_key);
+    if(st==='host_key_untrusted'&&fp){
+      sshState.pendingFingerprint=fp;
       sshState.mismatch=false;
       ui.probeSummary.textContent='首次连接：请核对远端主机密钥指纹';
-      if(ui.probeFp){ui.probeFp.hidden=false;ui.probeFp.textContent=`${res.host_key.algorithm??'ssh'} · ${res.host_key.sha256}`;}
+      if(ui.probeFp){ui.probeFp.hidden=false;ui.probeFp.textContent=`${res.host_key.algorithm??'ssh'} · ${fp}`;}
       if(ui.trustBtn)ui.trustBtn.hidden=false;
       return;
     }
@@ -521,16 +527,18 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
       sshState.mismatch=true;
       ui.probeCard.classList?.toggle?.('is-error',true);
       ui.probeSummary.textContent='主机密钥不匹配，已阻断连接';
+      const expected=hostKeyExpected(res?.host_key,res),actual=fp;
+      if(ui.probeFp&&(expected||actual)){ui.probeFp.hidden=false;ui.probeFp.textContent=`预期 ${expected??'—'} / 实际 ${actual??'—'}`;}
       return;
     }
     if(st==='ready'){
       const ver=res?.expected_helper_version??res?.installed_helper_versions?.[0]??'';
       ui.probeSummary.textContent=`就绪${plat?' · '+plat:''}${ver?' · pa-helper '+ver:''}`;
-      if(res?.host_key?.sha256&&ui.probeFp){ui.probeFp.hidden=false;ui.probeFp.textContent=`${res.host_key.algorithm??'ssh'} · ${res.host_key.sha256}`;}
+      if(fp&&ui.probeFp){ui.probeFp.hidden=false;ui.probeFp.textContent=`${res.host_key.algorithm??'ssh'} · ${fp}`;}
       return;
     }
     if(res?.install_confirmation_required){
-      const label=st==='helper_upgrade_required'?'需升级 pa-helper':'缺少 pa-helper';
+      const label=(st==='helper_version_mismatch'||st==='helper_upgrade_required')?'需升级 pa-helper':'缺少 pa-helper';
       ui.probeSummary.textContent=`${label}${plat?' · '+plat:''}${res?.expected_helper_version?' · 目标 '+res.expected_helper_version:''}`;
       if(ui.installBtn)ui.installBtn.hidden=false;
       return;
@@ -583,18 +591,22 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     const built=buildSshTarget(ui);
     if(built.error){pickerMessage(built.error,true);return;}
     const gen=++sshState.generation;
+    let shouldReprobe=false;
     sshState.busy=true;pickerMessage('正在上传并校验 pa-helper…');busy();
     try{
       const installed=await client.sshInstallHelper(built.target,sshState.trustedFingerprint);
       if(gen!==sshState.generation||!dialog.open||!live())return;
       pickerMessage(`已安装 pa-helper ${installed?.helper_version??''}，正在复检…`);
-      sshState.busy=false;
-      await runSshProbe();
+      shouldReprobe=true;
     }catch(error){
       if(gen!==sshState.generation||!dialog.open||!live())return;
       renderSshProbe(ui,null,error);
       pickerMessage('安装失败：'+note(error),true);
-      sshState.busy=false;busy();
+    }finally{
+      if(gen===sshState.generation){sshState.busy=false;busy();}
+    }
+    if(shouldReprobe&&gen===sshState.generation&&dialog.open&&live()){
+      await runSshProbe();
     }
   }
   function busy(){
@@ -609,6 +621,9 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     if(ui){
       if(ui.modeLocal)ui.modeLocal.disabled=lock;
       ui.modeSsh.disabled=lock;
+      for(const field of [ui.host,ui.port,ui.user,ui.id,ui.root,ui.authKind,ui.keyPath,ui.passEnv,ui.passwordEnv]){
+        if(field)field.disabled=lock;
+      }
       if(ui.probeBtn)ui.probeBtn.disabled=lock;
       if(ui.trustBtn)ui.trustBtn.disabled=lock||!sshState.pendingFingerprint;
       if(ui.installBtn)ui.installBtn.disabled=lock;

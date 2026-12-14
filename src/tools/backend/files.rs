@@ -340,6 +340,17 @@ impl Inner {
         cancel: &CancellationToken,
         not_after: Option<std::time::Instant>,
     ) -> Result<(Vec<WalkedEntry>, bool), ToolError> {
+        self.walk_entries_with_excludes(target, protection, &[], cancel, not_after)
+    }
+
+    fn walk_entries_with_excludes(
+        &self,
+        target: &DirectoryTarget,
+        protection: &ProtectionSnapshot,
+        exclude_globs: &[GlobPattern],
+        cancel: &CancellationToken,
+        not_after: Option<std::time::Instant>,
+    ) -> Result<(Vec<WalkedEntry>, bool), ToolError> {
         let root = target.dir.try_clone().map_err(io_error)?;
         let mut stack = vec![(PathBuf::new(), root, 0usize)];
         let mut entries = Vec::new();
@@ -396,6 +407,12 @@ impl Inner {
                     Err(error) => return Err(io_error(error)),
                 };
                 if metadata.is_dir() {
+                    if exclude_globs
+                        .iter()
+                        .any(|pattern| pattern.prunes_dir(&relative))
+                    {
+                        continue;
+                    }
                     if depth >= MAX_SEARCH_DEPTH {
                         truncated = true;
                         continue;
@@ -623,8 +640,13 @@ impl Inner {
         } = control;
         let result = (|| {
             let protection = self.begin_directory_scan(&target, cancel, start, not_after)?;
-            let (walked, mut truncated) =
-                self.walk_entries(&target, &protection, cancel, not_after)?;
+            let (walked, mut truncated) = self.walk_entries_with_excludes(
+                &target,
+                &protection,
+                &exclude_globs,
+                cancel,
+                not_after,
+            )?;
             let mut files = Vec::new();
             for entry in walked {
                 if entry.kind != WalkKind::File {
@@ -672,6 +694,14 @@ impl Inner {
                         Ok(None) => continue,
                         Err(error) => return Err(error),
                     };
+                    if output == SearchOutput::Files {
+                        let (count, _) =
+                            count_search_matches(&text, &matcher, 1, cancel, not_after)?;
+                        if count > 0 {
+                            matched.push((entry.display.to_string_lossy().into_owned(), 1));
+                        }
+                        continue;
+                    }
                     let remaining = MAX_SEARCH_MATCHES.saturating_sub(total_matches);
                     if remaining == 0 {
                         truncated = true;

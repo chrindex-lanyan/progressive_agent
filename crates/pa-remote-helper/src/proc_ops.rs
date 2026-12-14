@@ -173,15 +173,19 @@ fn validate_command_inputs(
         }
     }
 
-    let (rel_cwd, norm_cwd) = normalize_rel_path(cwd.unwrap_or(""), true)?;
+    let (rel_cwd, _) = normalize_rel_path(cwd.unwrap_or(""), true)?;
     let cwd_canon = resolve_existing_confined(root_canon, &rel_cwd)?;
     if !cwd_canon.is_dir() {
         return Err(RpcError::invalid_params("cwd is not a directory"));
     }
-    let sandbox_cwd = if norm_cwd.is_empty() {
+    let canon_rel = cwd_canon
+        .strip_prefix(root_canon)
+        .map_err(|_| RpcError::invalid_params("cwd escapes workspace root"))?;
+    let canon_str = canon_rel.to_string_lossy();
+    let sandbox_cwd = if canon_str.is_empty() {
         SANDBOX_WORKSPACE.to_string()
     } else {
-        format!("{SANDBOX_WORKSPACE}/{norm_cwd}")
+        format!("{SANDBOX_WORKSPACE}/{canon_str}")
     };
     Ok(sandbox_cwd)
 }

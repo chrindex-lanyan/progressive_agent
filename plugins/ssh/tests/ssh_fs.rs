@@ -318,6 +318,7 @@ async fn end_to_end_ssh_remote_fs_search_and_disconnect_unknown_semantics() {
             confirm_install: true,
             trust_host_key_sha256: Some(fp),
             helper_binary_path: Some(helper_bin.to_string_lossy().into_owned()),
+            auth_secret: None,
         }),
     )
     .await;
@@ -334,6 +335,7 @@ async fn end_to_end_ssh_remote_fs_search_and_disconnect_unknown_semantics() {
             target,
             trust_host_key_sha256: None,
             helper_binary_path: Some(helper_bin.to_string_lossy().into_owned()),
+            auth_secret: None,
         }),
     )
     .await;
@@ -578,6 +580,8 @@ async fn end_to_end_ssh_remote_fs_search_and_disconnect_unknown_semantics() {
                 regex: false,
                 case_sensitive: true,
                 glob: Some("*.rs".into()),
+                exclude_globs: Vec::new(),
+                context_lines: None,
                 limit: None,
             },
         ),

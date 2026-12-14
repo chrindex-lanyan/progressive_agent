@@ -19,7 +19,7 @@ use std::{
 
 use pa_plugin_protocol::{
     MAX_FRAME_BYTES, NOT_READY, RpcError, request as rpc_request,
-    workspace::{HostKeyInfo, SshAuthRef, SshTarget},
+    workspace::{HELPER_METHOD_PING, HostKeyInfo, SshAuthRef, SshTarget},
 };
 use russh::{
     ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Disconnect,
@@ -120,6 +120,7 @@ impl SshConnection {
         target: &SshTarget,
         known_hosts: Arc<KnownHostsStore>,
         trusted_fingerprint: Option<String>,
+        auth_secret: Option<&str>,
     ) -> Result<Self, SshError> {
         let op_timeout = Duration::from_millis(
             target
@@ -162,7 +163,7 @@ impl SshConnection {
             }
         };
 
-        if let Err(err) = authenticate(&mut handle, target, op_timeout).await {
+        if let Err(err) = authenticate(&mut handle, target, auth_secret, op_timeout).await {
             let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
             return Err(err);
         }
@@ -279,18 +280,66 @@ impl SshConnection {
         let (read_half, write_half) = channel.split();
         let dead = Arc::new(AtomicBool::new(false));
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let write_half = Arc::new(AsyncMutex::new(write_half));
+        let next_id = Arc::new(AtomicU64::new(1));
         let reader_task = tokio::spawn(run_helper_reader(
             read_half,
             Arc::clone(&dead),
             Arc::clone(&pending),
         ));
+        // Periodic lightweight heartbeat so remote pa-helper's host-liveness
+        // watchdog keeps live sessions up while promptly cleaning up orphaned
+        // remote helpers if the host disappears.
+        let ping_dead = Arc::clone(&dead);
+        let ping_writer = Arc::clone(&write_half);
+        let ping_next_id = Arc::clone(&next_id);
+        let ping_pending = Arc::clone(&pending);
+        let heartbeat_task = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval.tick().await; // skip immediate tick
+            loop {
+                interval.tick().await;
+                if ping_dead.load(Ordering::Acquire) {
+                    break;
+                }
+                let req_id = ping_next_id.fetch_add(1, Ordering::Relaxed);
+                let frame = rpc_request(req_id, HELPER_METHOD_PING, serde_json::json!({}));
+                let Ok(mut encoded) = serde_json::to_vec(&frame) else {
+                    continue;
+                };
+                encoded.push(b'\n');
+                let (tx, rx) = oneshot::channel();
+                if let Ok(mut map) = ping_pending.lock() {
+                    map.insert(req_id, tx);
+                }
+                let wrote = timeout(Duration::from_secs(10), async {
+                    let writer = ping_writer.lock().await;
+                    writer.data(encoded.as_slice()).await
+                })
+                .await;
+                if !matches!(wrote, Ok(Ok(()))) {
+                    if let Ok(mut map) = ping_pending.lock() {
+                        map.remove(&req_id);
+                    }
+                    break;
+                }
+                // Drain reply with bounded timeout; do not tear down on transient slow ping.
+                if timeout(Duration::from_secs(15), rx).await.is_err()
+                    && let Ok(mut map) = ping_pending.lock()
+                {
+                    map.remove(&req_id);
+                }
+            }
+        });
         Ok(HelperChannel {
             connection: self,
             dead,
-            write_half: AsyncMutex::new(write_half),
-            next_id: AtomicU64::new(1),
+            write_half,
+            next_id,
             pending,
             reader_task: Mutex::new(Some(reader_task)),
+            heartbeat_task: Mutex::new(Some(heartbeat_task)),
         })
     }
 
@@ -313,10 +362,11 @@ type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, RpcError>
 pub struct HelperChannel {
     connection: SshConnection,
     dead: Arc<AtomicBool>,
-    write_half: AsyncMutex<ChannelWriteHalf<Msg>>,
-    next_id: AtomicU64,
+    write_half: Arc<AsyncMutex<ChannelWriteHalf<Msg>>>,
+    next_id: Arc<AtomicU64>,
     pending: PendingMap,
     reader_task: Mutex<Option<JoinHandle<()>>>,
+    heartbeat_task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl HelperChannel {
@@ -396,8 +446,10 @@ impl HelperChannel {
             Ok(Ok(reply)) => reply,
             Ok(Err(_)) => Err(RpcError::new(NOT_READY, "pa-helper channel closed")),
             Err(_) => {
+                // Keep the multiplexed SSH helper channel alive on single-RPC
+                // read timeouts so running background jobs and emergency PTYs
+                // are not torn down; framing integrity is preserved by req_id.
                 self.remove_pending(req_id);
-                self.close().await;
                 Err(RpcError::new(
                     NOT_READY,
                     format!("helper RPC '{method}' timed out"),
@@ -419,6 +471,11 @@ impl HelperChannel {
             let _ = writer.eof().await;
             let _ = writer.close().await;
         }
+        if let Ok(mut task) = self.heartbeat_task.lock()
+            && let Some(handle) = task.take()
+        {
+            handle.abort();
+        }
         if let Ok(mut task) = self.reader_task.lock()
             && let Some(handle) = task.take()
         {
@@ -432,6 +489,11 @@ impl Drop for HelperChannel {
     fn drop(&mut self) {
         self.dead.store(true, Ordering::Release);
         fail_all_pending(&self.pending, "pa-helper channel dropped");
+        if let Ok(mut task) = self.heartbeat_task.lock()
+            && let Some(handle) = task.take()
+        {
+            handle.abort();
+        }
         if let Ok(mut task) = self.reader_task.lock()
             && let Some(handle) = task.take()
         {
@@ -541,6 +603,7 @@ async fn run_helper_reader(
 async fn authenticate(
     handle: &mut Handle<StrictClientHandler>,
     target: &SshTarget,
+    auth_secret: Option<&str>,
     op_timeout: Duration,
 ) -> Result<(), SshError> {
     match &target.auth {
@@ -550,11 +613,14 @@ async fn authenticate(
         } => {
             let passphrase: Option<Zeroizing<String>> = match passphrase_env {
                 Some(env_name) => {
-                    let val = std::env::var(env_name).map_err(|_| {
-                        SshError::AuthFailed(format!(
-                            "passphrase environment variable '{env_name}' is not set"
-                        ))
-                    })?;
+                    let val = match auth_secret {
+                        Some(secret) => secret.to_string(),
+                        None => std::env::var(env_name).map_err(|_| {
+                            SshError::AuthFailed(format!(
+                                "passphrase environment variable '{env_name}' is not set"
+                            ))
+                        })?,
+                    };
                     Some(Zeroizing::new(val))
                 }
                 None => None,
@@ -587,9 +653,14 @@ async fn authenticate(
             Ok(())
         }
         SshAuthRef::PasswordEnv { env } => {
-            let password = Zeroizing::new(std::env::var(env).map_err(|_| {
-                SshError::AuthFailed(format!("password environment variable '{env}' is not set"))
-            })?);
+            let password = Zeroizing::new(match auth_secret {
+                Some(secret) => secret.to_string(),
+                None => std::env::var(env).map_err(|_| {
+                    SshError::AuthFailed(format!(
+                        "password environment variable '{env}' is not set"
+                    ))
+                })?,
+            });
             let auth_res = timeout(
                 op_timeout,
                 handle.authenticate_password(target.username.clone(), password.as_str()),

@@ -37,7 +37,10 @@ use crate::{
 const MAX_PATH: usize = 4096;
 const MAX_REMOTE_EDIT_BYTES: usize = crate::workspace_backend::MAX_REMOTE_EDIT_BYTES as usize;
 const MAX_REMOTE_READ_BYTES: usize = 8 * 1024 * 1024;
+const MAX_REMOTE_READ_INLINE_BYTES: usize = 128 * 1024;
 const REMOTE_READ_CHUNK_BYTES: usize = 256 * 1024;
+const SEARCH_REGEX_SIZE_LIMIT: usize = 4 * 1024 * 1024;
+const SEARCH_REGEX_DFA_SIZE_LIMIT: usize = 2 * 1024 * 1024;
 const MAX_LIST_SCAN: usize = 10_000;
 const MAX_LIST_ENTRIES: usize = 256;
 const MAX_GLOB_ENTRIES: usize = 256;
@@ -373,6 +376,7 @@ enum RemoteAction {
         path: Option<String>,
         glob: Option<String>,
         exclude_globs: Vec<String>,
+        context_lines: usize,
         output: SearchOutput,
         offset: usize,
         limit: usize,
@@ -406,6 +410,8 @@ pub struct RemoteToolPlan {
     pub digest: String,
     pub mutating: bool,
     pub confined_remote_workspace: bool,
+    pub command_cwds: Vec<String>,
+    pub command_execution_boundaries: Vec<String>,
     action: RemoteAction,
 }
 
@@ -994,16 +1000,27 @@ pub fn prepare_remote_tool(
             let exclude_globs = a.exclude_globs.unwrap_or_default();
             if exclude_globs.len() > MAX_SEARCH_EXCLUDES
                 || exclude_globs.iter().any(|g| {
-                    g.is_empty()
-                        || g.len() > MAX_SEARCH_PATTERN_BYTES
-                        || g.chars().any(char::is_control)
+                    let trimmed = g.trim();
+                    trimmed.is_empty()
+                        || trimmed.len() > MAX_SEARCH_PATTERN_BYTES
+                        || trimmed.starts_with('-')
+                        || trimmed.starts_with('!')
+                        || trimmed.contains("..")
+                        || trimmed.chars().any(char::is_control)
                 })
             {
-                return Err(format_err("invalid_pattern"));
+                return Err(format_err("invalid_exclude_glob"));
             }
             let regex = matches!(a.mode.unwrap_or(SearchMode::Literal), SearchMode::Regex);
-            if regex && regex::Regex::new(&a.query).is_err() {
-                return Err(format_err("invalid_regex"));
+            if regex {
+                regex::RegexBuilder::new(&a.query)
+                    .size_limit(SEARCH_REGEX_SIZE_LIMIT)
+                    .dfa_size_limit(SEARCH_REGEX_DFA_SIZE_LIMIT)
+                    .build()
+                    .map_err(|err| match err {
+                        regex::Error::CompiledTooBig(_) => format_err("regex_too_complex"),
+                        _ => format_err("invalid_regex"),
+                    })?;
             }
             let path = match a.path {
                 Some(p) if p == "." => None,
@@ -1015,6 +1032,7 @@ pub fn prepare_remote_tool(
                 }
                 None => None,
             };
+            let output = a.output.unwrap_or(SearchOutput::Matches);
             let summary = format!("Search remote workspace {}", path.as_deref().unwrap_or("."));
             (
                 RemoteAction::FileSearch {
@@ -1027,7 +1045,12 @@ pub fn prepare_remote_tool(
                     path,
                     glob: a.glob,
                     exclude_globs,
-                    output: a.output.unwrap_or(SearchOutput::Matches),
+                    context_lines: if matches!(output, SearchOutput::Matches) {
+                        context
+                    } else {
+                        0
+                    },
+                    output,
                     offset,
                     limit,
                 },
@@ -1108,6 +1131,53 @@ pub fn prepare_remote_tool(
         _ => return Err(format_err("unknown_tool")),
     };
 
+    let remote_root = match location {
+        WorkspaceLocation::Ssh { remote_root, .. } => remote_root.as_str(),
+        WorkspaceLocation::Local { .. } => "/",
+    };
+    let resolve_remote_cwd = |cwd: Option<&str>| -> String {
+        match cwd {
+            Some(rel) if !rel.is_empty() && rel != "." => {
+                format!(
+                    "{}/{}",
+                    remote_root.trim_end_matches('/'),
+                    rel.trim_start_matches('/')
+                )
+            }
+            _ => remote_root.to_string(),
+        }
+    };
+    let (command_cwds, command_execution_boundaries) = match &action {
+        RemoteAction::CommandExecute {
+            scripts, read_only, ..
+        } => {
+            let boundary = if *read_only {
+                "bubblewrap_read_only_workspace"
+            } else {
+                "bubblewrap_writable_workspace"
+            };
+            (
+                scripts
+                    .iter()
+                    .map(|s| resolve_remote_cwd(s.cwd.as_deref()))
+                    .collect(),
+                vec![boundary.to_string(); scripts.len()],
+            )
+        }
+        RemoteAction::JobStart { script, read_only } => {
+            let boundary = if *read_only {
+                "bubblewrap_read_only_workspace"
+            } else {
+                "bubblewrap_writable_workspace"
+            };
+            (
+                vec![resolve_remote_cwd(script.cwd.as_deref())],
+                vec![boundary.to_string()],
+            )
+        }
+        _ => (Vec::new(), Vec::new()),
+    };
+
     let digest_input = serde_json::to_vec(&json!({
         "name": name,
         "arguments": arguments,
@@ -1126,6 +1196,8 @@ pub fn prepare_remote_tool(
         digest,
         mutating,
         confined_remote_workspace: confined,
+        command_cwds,
+        command_execution_boundaries,
         action,
     })
 }
@@ -1317,37 +1389,6 @@ async fn read_full_remote_utf8(
     Ok((text, sha256, total_bytes))
 }
 
-fn simple_glob_match(pattern: &str, text: &str) -> bool {
-    let mut rx = String::from("^");
-    let chars: Vec<char> = pattern.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '*' {
-            if i + 1 < chars.len() && chars[i + 1] == '*' {
-                rx.push_str(".*");
-                i += 2;
-                if i < chars.len() && chars[i] == '/' {
-                    i += 1;
-                }
-            } else {
-                rx.push_str("[^/]*");
-                i += 1;
-            }
-        } else if chars[i] == '?' {
-            rx.push_str("[^/]");
-            i += 1;
-        } else {
-            rx.push_str(&regex::escape(&chars[i].to_string()));
-            i += 1;
-        }
-    }
-    rx.push('$');
-    regex::Regex::new(&rx).is_ok_and(|re| {
-        re.is_match(text)
-            || (!pattern.contains('/') && re.is_match(text.rsplit('/').next().unwrap_or(text)))
-    })
-}
-
 pub async fn execute_remote_tool(
     backend: &PluginWorkspaceBackend,
     plan: RemoteToolPlan,
@@ -1479,14 +1520,30 @@ pub async fn execute_remote_tool(
             if start_line.is_some() || end_line.is_some() {
                 let all_lines: Vec<&str> = text.split_inclusive('\n').collect();
                 let start = start_line.unwrap_or(1);
-                let end = end_line
+                let requested_end = end_line
                     .unwrap_or(all_lines.len().max(1))
                     .min(all_lines.len());
-                let content = if start > all_lines.len() || all_lines.is_empty() {
-                    String::new()
-                } else {
-                    all_lines[(start - 1)..end].concat()
-                };
+                let mut content = String::new();
+                let mut actual_end = start.saturating_sub(1);
+                let mut truncated = false;
+                if start <= all_lines.len() && !all_lines.is_empty() {
+                    for (idx, line) in all_lines[(start - 1)..requested_end].iter().enumerate() {
+                        if content.len().saturating_add(line.len()) > MAX_REMOTE_READ_INLINE_BYTES {
+                            if content.is_empty() {
+                                let mut cut = MAX_REMOTE_READ_INLINE_BYTES.min(line.len());
+                                while cut > 0 && !line.is_char_boundary(cut) {
+                                    cut -= 1;
+                                }
+                                content.push_str(&line[..cut]);
+                                actual_end = start + idx;
+                            }
+                            truncated = true;
+                            break;
+                        }
+                        content.push_str(line);
+                        actual_end = start + idx;
+                    }
+                }
                 return ToolOutcome {
                     status: "completed".into(),
                     effect: "read".into(),
@@ -1495,7 +1552,8 @@ pub async fn execute_remote_tool(
                         "bytes": bytes,
                         "lines": total_lines,
                         "start_line": start,
-                        "end_line": end,
+                        "end_line": actual_end,
+                        "truncated": truncated,
                         "sha256": sha256,
                         "content": content,
                     }),
@@ -1511,10 +1569,10 @@ pub async fn execute_remote_tool(
                     artifacts: Vec::new(),
                 };
             }
-            let mut end = match limit {
-                Some(l) => start.saturating_add(l).min(text.len()),
-                None => text.len(),
-            };
+            let max_slice = limit.map_or(MAX_REMOTE_READ_INLINE_BYTES, |l| {
+                l.min(MAX_REMOTE_READ_INLINE_BYTES)
+            });
+            let mut end = start.saturating_add(max_slice).min(text.len());
             while end > start && !text.is_char_boundary(end) {
                 end -= 1;
             }
@@ -1767,26 +1825,29 @@ pub async fn execute_remote_tool(
             path,
             glob,
             exclude_globs,
+            context_lines,
             output,
             offset,
             limit,
         } => {
-            let needs_headroom =
-                !matches!(output, SearchOutput::Matches) || !exclude_globs.is_empty();
-            let fetch_limit = if needs_headroom {
+            let fetch_limit = if !matches!(output, SearchOutput::Matches) {
                 offset
                     .saturating_add(limit)
                     .saturating_mul(10)
                     .clamp(200, 2_000)
             } else {
-                offset.saturating_add(limit).min(2_000)
+                offset.saturating_add(limit).saturating_add(1).min(2_000)
             };
+            let glob_for_result = glob.clone();
             let params = FsSearchParams {
                 query,
                 path,
                 regex,
                 case_sensitive,
                 glob,
+                exclude_globs,
+                context_lines: (matches!(output, SearchOutput::Matches) && context_lines > 0)
+                    .then_some(context_lines),
                 limit: Some(fetch_limit),
             };
             match await_remote_rpc(
@@ -1802,30 +1863,29 @@ pub async fn execute_remote_tool(
             {
                 Ok(raw) => match serde_json::from_value::<FsSearchResult>(raw) {
                     Ok(res) => {
-                        let matches: Vec<_> = res
-                            .matches
-                            .into_iter()
-                            .filter(|m| {
-                                !exclude_globs
-                                    .iter()
-                                    .any(|ex| simple_glob_match(ex, &m.path))
-                            })
-                            .collect();
+                        let matches = res.matches;
                         let result = match output {
                             SearchOutput::Matches => {
                                 let total = matches.len();
                                 let page: Vec<_> =
                                     matches.into_iter().skip(offset).take(limit).collect();
-                                let next_offset = offset.saturating_add(page.len());
+                                let end = offset.saturating_add(page.len());
+                                let has_more = end < total;
                                 json!({
-                                    "root": res.path,
+                                    "path": res.path,
                                     "query": res.query,
-                                    "engine": res.engine,
+                                    "glob": glob_for_result,
                                     "output": "matches",
-                                    "matches": page,
+                                    "context_lines": context_lines,
                                     "offset": offset,
-                                    "next_offset": next_offset,
-                                    "truncated": res.truncated || next_offset < total,
+                                    "limit": limit,
+                                    "matches": page,
+                                    "next_offset": if has_more { Some(end) } else { None },
+                                    "has_more": has_more,
+                                    "truncated": res.truncated,
+                                    "ordering": "path,line",
+                                    "snapshot": false,
+                                    "engine": res.engine,
                                 })
                             }
                             SearchOutput::Files => {
@@ -1838,22 +1898,30 @@ pub async fn execute_remote_tool(
                                 let total = files.len();
                                 let page: Vec<_> =
                                     files.into_iter().skip(offset).take(limit).collect();
-                                let next_offset = offset.saturating_add(page.len());
+                                let end = offset.saturating_add(page.len());
+                                let has_more = end < total;
                                 json!({
-                                    "root": res.path,
+                                    "path": res.path,
                                     "query": res.query,
-                                    "engine": res.engine,
+                                    "glob": glob_for_result,
                                     "output": "files",
-                                    "files": page,
                                     "offset": offset,
-                                    "next_offset": next_offset,
-                                    "truncated": res.truncated || next_offset < total,
+                                    "limit": limit,
+                                    "files": page,
+                                    "next_offset": if has_more { Some(end) } else { None },
+                                    "has_more": has_more,
+                                    "truncated": res.truncated,
+                                    "ordering": "path",
+                                    "snapshot": false,
+                                    "engine": res.engine,
                                 })
                             }
                             SearchOutput::Count => {
                                 let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+                                let mut total_matches = 0usize;
                                 for m in matches {
                                     *counts.entry(m.path).or_insert(0) += 1;
+                                    total_matches = total_matches.saturating_add(1);
                                 }
                                 let rows: Vec<_> = counts
                                     .into_iter()
@@ -1862,16 +1930,23 @@ pub async fn execute_remote_tool(
                                 let total = rows.len();
                                 let page: Vec<_> =
                                     rows.into_iter().skip(offset).take(limit).collect();
-                                let next_offset = offset.saturating_add(page.len());
+                                let end = offset.saturating_add(page.len());
+                                let has_more = end < total;
                                 json!({
-                                    "root": res.path,
+                                    "path": res.path,
                                     "query": res.query,
-                                    "engine": res.engine,
+                                    "glob": glob_for_result,
                                     "output": "count",
-                                    "counts": page,
                                     "offset": offset,
-                                    "next_offset": next_offset,
-                                    "truncated": res.truncated || next_offset < total,
+                                    "limit": limit,
+                                    "files": page,
+                                    "total_matches": total_matches,
+                                    "next_offset": if has_more { Some(end) } else { None },
+                                    "has_more": has_more,
+                                    "truncated": res.truncated,
+                                    "ordering": "path",
+                                    "snapshot": false,
+                                    "engine": res.engine,
                                 })
                             }
                         };
@@ -2000,8 +2075,8 @@ pub async fn execute_remote_tool(
                             }
                         };
                         any_started = true;
-                        let failed =
-                            parsed.timed_out || parsed.cancelled || parsed.exit_code != Some(0);
+                        let interrupted = parsed.timed_out || parsed.cancelled;
+                        let business_failed = !interrupted && parsed.exit_code != Some(0);
                         let eff = map_remote_effect(parsed.effect);
                         results.push(json!({
                             "executor": script.program,
@@ -2016,7 +2091,7 @@ pub async fn execute_remote_tool(
                             "duration_ms": parsed.duration_ms,
                             "sandbox": parsed.sandbox,
                         }));
-                        if failed {
+                        if interrupted {
                             return ToolOutcome {
                                 status: if parsed.cancelled {
                                     "interrupted"
@@ -2024,21 +2099,31 @@ pub async fn execute_remote_tool(
                                     "failed"
                                 }
                                 .into(),
-                                effect: if parsed.timed_out || parsed.cancelled {
-                                    "unknown".into()
-                                } else {
-                                    eff
-                                },
+                                effect: "unknown".into(),
                                 result: json!({
                                     "code": if parsed.timed_out {
                                         "timeout"
-                                    } else if parsed.cancelled {
-                                        "cancelled"
                                     } else {
-                                        "command_failed"
+                                        "cancelled"
                                     },
+                                    "business_success": false,
                                     "scripts": results,
+                                    "output_complete": false,
                                     "format_error": false,
+                                }),
+                                artifacts: Vec::new(),
+                            };
+                        }
+                        if business_failed {
+                            return ToolOutcome {
+                                status: "completed".into(),
+                                effect: eff,
+                                result: json!({
+                                    "business_success": false,
+                                    "exit_code": parsed.exit_code,
+                                    "signal": parsed.signal,
+                                    "scripts": results,
+                                    "output_complete": true,
                                 }),
                                 artifacts: Vec::new(),
                             };
@@ -2061,7 +2146,9 @@ pub async fn execute_remote_tool(
                 status: "completed".into(),
                 effect: if read_only { "read" } else { "confirmed" }.into(),
                 result: json!({
+                    "business_success": true,
                     "scripts": results,
+                    "output_complete": true,
                 }),
                 artifacts: Vec::new(),
             }
@@ -2446,14 +2533,39 @@ for raw in sys.stdin:
         reply(rid, {"path": ".", "pattern": p["pattern"], "matches": matches, "truncated": False})
     elif method == "fs.search":
         q = p["query"]
+        excludes = set(p.get("exclude_globs") or [])
+        ctx = int(p.get("context_lines") or 0)
         matches = []
         for k, v in sorted(files.items()):
-            for idx, line in enumerate(v.decode().splitlines(), 1):
+            if k in excludes:
+                continue
+            lines = v.decode().splitlines()
+            for idx, line in enumerate(lines):
                 if q in line:
-                    matches.append({"path": k, "line": idx, "column": line.index(q)+1, "text": line})
+                    entry = {"path": k, "line": idx + 1, "column": line.index(q)+1, "text": line}
+                    if ctx > 0:
+                        entry["context_before"] = lines[max(0, idx - ctx):idx]
+                        entry["context_after"] = lines[idx + 1:idx + 1 + ctx]
+                    matches.append(entry)
         reply(rid, {"path": ".", "query": q, "engine": "builtin", "matches": matches, "truncated": False})
     elif method == "proc.exec":
         prog = p["program"]
+        if prog == "exit-nonzero":
+            reply(rid, {
+                "exec_id": p.get("exec_id") or "e-nz",
+                "exit_code": 7,
+                "signal": None,
+                "timed_out": False,
+                "cancelled": False,
+                "stdout": "failing test\n",
+                "stderr": "",
+                "stdout_truncated": False,
+                "stderr_truncated": False,
+                "duration_ms": 3,
+                "sandbox": "bwrap",
+                "effect": "applied",
+            })
+            continue
         if prog == "no-bwrap":
             reply(rid, error={"code": -32010, "message": "bwrap missing", "data": {"code": "bwrap_required", "effect": "none"}})
             continue
@@ -2641,7 +2753,7 @@ for raw in sys.stdin:
         assert_eq!(unknown_write.effect, "unknown");
         assert_eq!(unknown_write.result["code"], "remote_effect_unknown");
 
-        // 4. file.search with exclude_globs & count output
+        // 4. file.search with exclude_globs, count output (v2 schema), and context_lines
         let searched = run_tool(
             "file.search",
             json!({"query": "BETA", "exclude_globs": ["new.txt"], "output": "count"}),
@@ -2650,9 +2762,53 @@ for raw in sys.stdin:
         .await;
         assert_eq!(searched.status, "completed");
         assert_eq!(
-            searched.result["counts"],
+            searched.result["files"],
             json!([{"path": "hello.txt", "count": 1}])
         );
+        assert_eq!(searched.result["total_matches"], 1);
+        assert_eq!(searched.result["has_more"], false);
+        assert!(searched.result["next_offset"].is_null());
+
+        let with_ctx = run_tool(
+            "file.search",
+            json!({"query": "BETA", "exclude_globs": ["new.txt"], "context_lines": 1}),
+            PermissionMode::WorkspaceWrite,
+        )
+        .await;
+        assert_eq!(with_ctx.status, "completed");
+        assert_eq!(
+            with_ctx.result["matches"][0]["context_before"],
+            json!(["alpha"])
+        );
+        assert_eq!(
+            with_ctx.result["matches"][0]["context_after"],
+            json!(["gamma"])
+        );
+
+        // 4b. F7-2 approval inspection plan fields + F7-4 non-zero exit status=completed
+        let cmd_plan = backend
+            .prepare_remote_tool(
+                Uuid::new_v4(),
+                "command.execute",
+                json!({"description": "failing check", "scripts": [{"executor": "exit-nonzero", "args": [], "cwd": "sub"}]}),
+                PermissionMode::ReadOnly,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(cmd_plan.command_cwds, vec!["/srv/app/sub"]);
+        assert_eq!(
+            cmd_plan.command_execution_boundaries,
+            vec!["bubblewrap_read_only_workspace"]
+        );
+        let nz = run_tool(
+            "command.execute",
+            json!({"description": "failing check", "scripts": [{"executor": "exit-nonzero", "args": []}]}),
+            PermissionMode::WorkspaceWrite,
+        )
+        .await;
+        assert_eq!(nz.status, "completed");
+        assert_eq!(nz.result["business_success"], false);
+        assert_eq!(nz.result["exit_code"], 7);
 
         // 5. command.execute rw/ro, bwrap_required, and mid-exec unknown effect
         let cmd_ro = run_tool(
@@ -2735,8 +2891,6 @@ for raw in sys.stdin:
         assert_eq!(interrupted.status, "interrupted");
         assert_eq!(interrupted.effect, "unknown");
         assert_eq!(interrupted.result["code"], "cancelled");
-        assert!(simple_glob_match("*.lock", "crates/Cargo.lock"));
-        assert!(!simple_glob_match("*.rs", "crates/Cargo.lock"));
 
         // 7. start() revocation executes zero remote RPCs
         let plan = backend

@@ -128,18 +128,31 @@ test('SSH modal handles TOFU trust, confirmed pa-helper install, host-change inv
     async sshProbe(target, trust) {
       calls.push({op: 'probe', target, trust});
       if (target.host === 'tampered.local') {
-        const err = new Error('host key mismatch');
-        err.data = {code: 'host_key_mismatch', expected_sha256: 'SHA256:old', actual_sha256: 'SHA256:evil'};
-        throw err;
+        return {
+          state: 'host_key_mismatch',
+          host_key: {
+            host_id: 'tampered.local:22',
+            algorithm: 'ssh-ed25519',
+            sha256_fingerprint: 'SHA256:evil',
+            expected_fingerprint: 'SHA256:old',
+          },
+        };
       }
       probeStep++;
       if (probeStep === 1) {
-        return {state: 'host_key_untrusted', host_key: {algorithm: 'ssh-ed25519', sha256: 'SHA256:goodkey'}};
+        return {
+          state: 'host_key_untrusted',
+          host_key: {
+            host_id: 'box.local:22',
+            algorithm: 'ssh-ed25519',
+            sha256_fingerprint: 'SHA256:goodkey',
+          },
+        };
       }
       if (probeStep === 2) {
         assert.equal(trust, 'SHA256:goodkey');
         return {
-          state: 'helper_missing',
+          state: 'helper_version_mismatch',
           os: 'linux',
           arch: 'x86_64',
           expected_helper_version: '0.1.0',
@@ -151,7 +164,11 @@ test('SSH modal handles TOFU trust, confirmed pa-helper install, host-change inv
         os: 'linux',
         arch: 'x86_64',
         expected_helper_version: '0.1.0',
-        host_key: {algorithm: 'ssh-ed25519', sha256: 'SHA256:goodkey'},
+        host_key: {
+          host_id: 'box.local:22',
+          algorithm: 'ssh-ed25519',
+          sha256_fingerprint: 'SHA256:goodkey',
+        },
       };
     },
     async sshInstallHelper(target, trust) {
@@ -202,11 +219,12 @@ test('SSH modal handles TOFU trust, confirmed pa-helper install, host-change inv
   assert.equal($('workbench-ssh-trust').hidden, false);
   assert.match($('workbench-ssh-probe-fp').textContent, /SHA256:goodkey/);
 
-  // Step 2: Click trust -> re-probes with trust_host_key_sha256 -> helper_missing
+  // Step 2: Click trust -> re-probes with trust_host_key_sha256 -> helper_version_mismatch
   $('workbench-ssh-trust').onclick();
   await new Promise(r => setTimeout(r, 15));
   assert.equal($('workbench-ssh-trust').hidden, true);
   assert.equal($('workbench-ssh-install').hidden, false);
+  assert.match($('workbench-ssh-probe-summary').textContent, /需升级 pa-helper/);
 
   // Step 3: Click confirm install -> installs helper -> re-probes -> ready
   $('workbench-ssh-install').onclick();
@@ -224,6 +242,8 @@ test('SSH modal handles TOFU trust, confirmed pa-helper install, host-change inv
   assert.equal($('workbench-ssh-trust').hidden, true);
   assert.equal($('workbench-ssh-confirm').disabled, true);
   assert.match($('workbench-ssh-probe-summary').textContent, /不匹配/);
+  assert.match($('workbench-ssh-probe-fp').textContent, /SHA256:old/);
+  assert.match($('workbench-ssh-probe-fp').textContent, /SHA256:evil/);
 
   // Switch back to valid host and add SSH workspace
   $('workbench-ssh-host').value = 'box.local';

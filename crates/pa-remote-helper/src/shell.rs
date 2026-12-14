@@ -79,6 +79,10 @@ fn attach_controlling_tty_pre_exec(cmd: &mut Command) {
     // zero allocations or locks.
     unsafe {
         cmd.pre_exec(|| {
+            #[cfg(target_os = "linux")]
+            {
+                let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            }
             if libc::setsid() == -1 {
                 return Err(io::Error::last_os_error());
             }
@@ -169,7 +173,7 @@ struct ShellState {
 }
 
 struct ShellSession {
-    master_write: Mutex<File>,
+    master_write: Mutex<Option<File>>,
     close_flag: Arc<AtomicBool>,
     state: Arc<Mutex<ShellState>>,
 }
@@ -188,12 +192,27 @@ impl ShellManager {
     }
 
     pub fn shutdown(&self) {
-        if let Ok(mut guard) = self.sessions.lock() {
-            for (_, sess) in guard.drain() {
-                sess.close_flag.store(true, Ordering::Release);
+        let drained: Vec<Arc<ShellSession>> = if let Ok(mut guard) = self.sessions.lock() {
+            guard.drain().map(|(_, sess)| sess).collect()
+        } else {
+            Vec::new()
+        };
+        for sess in &drained {
+            sess.close_flag.store(true, Ordering::Release);
+            if let Ok(mut writer) = sess.master_write.lock() {
+                let _ = writer.take();
             }
         }
-        thread::sleep(Duration::from_millis(60));
+        let deadline = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < deadline {
+            if drained
+                .iter()
+                .all(|s| s.state.lock().map(|st| st.closed).unwrap_or(true))
+            {
+                break;
+            }
+            thread::sleep(POLL_INTERVAL);
+        }
     }
 
     pub fn open(
@@ -385,7 +404,7 @@ impl ShellManager {
 
         let shell_id = Uuid::new_v4().to_string();
         let session = Arc::new(ShellSession {
-            master_write: Mutex::new(master_write),
+            master_write: Mutex::new(Some(master_write)),
             close_flag,
             state,
         });
@@ -425,10 +444,17 @@ impl ShellManager {
             st.last_seen = Instant::now();
         }
         let bytes = params.data.as_bytes();
-        let mut writer = sess
+        let mut writer_guard = sess
             .master_write
             .lock()
             .map_err(|_| coded_error(NOT_READY, "lock_poisoned", "shell writer poisoned"))?;
+        let Some(writer) = writer_guard.as_mut() else {
+            return Err(coded_error(
+                CONFLICT,
+                "shell_closed",
+                "emergency shell session is closed",
+            ));
+        };
         writer
             .write_all(bytes)
             .and_then(|()| writer.flush())
@@ -449,9 +475,11 @@ impl ShellManager {
             .state
             .lock()
             .map_err(|_| coded_error(NOT_READY, "lock_poisoned", "shell state poisoned"))?;
-        st.last_seen = Instant::now();
         let (offset, next_offset, lossy, bytes, has_more) =
             st.ring.read_from(params.offset, max_bytes);
+        if !bytes.is_empty() {
+            st.last_seen = Instant::now();
+        }
         Ok(ShellOutputResult {
             shell_id: params.shell_id,
             offset,
@@ -486,10 +514,17 @@ impl ShellManager {
             st.cols = cols;
             st.rows = rows;
         }
-        let writer = sess
+        let writer_guard = sess
             .master_write
             .lock()
             .map_err(|_| coded_error(NOT_READY, "lock_poisoned", "shell writer poisoned"))?;
+        let Some(writer) = writer_guard.as_ref() else {
+            return Err(coded_error(
+                CONFLICT,
+                "shell_closed",
+                "emergency shell session is closed",
+            ));
+        };
         set_pty_winsize(writer.as_raw_fd(), cols, rows)
             .map_err(|_| coded_error(NOT_READY, "shell_resize_failed", "failed to resize PTY"))?;
         Ok(ShellResizeResult {
@@ -514,6 +549,9 @@ impl ShellManager {
             });
         };
         sess.close_flag.store(true, Ordering::Release);
+        if let Ok(mut writer) = sess.master_write.lock() {
+            let _ = writer.take();
+        }
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
             if sess.state.lock().map(|st| st.closed).unwrap_or(true) {

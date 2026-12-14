@@ -494,6 +494,62 @@ impl Worker {
             }
         }
     }
+    pub async fn ssh_status(&self, params: Value) -> Result<Option<Value>, RpcError> {
+        if self.bridge.stop.is_cancelled() {
+            return Ok(None);
+        }
+        let reply = self
+            .bridge
+            .request_with_timeout(
+                "workbench.worker.ssh_status",
+                params,
+                Duration::from_secs(15),
+            )
+            .await?;
+        Ok((!reply.is_null()).then_some(reply))
+    }
+    pub async fn ssh_close(&self, params: Value) -> Result<Option<Value>, RpcError> {
+        if self.bridge.stop.is_cancelled() {
+            return Ok(None);
+        }
+        let reply = self
+            .bridge
+            .request_with_timeout(
+                "workbench.worker.ssh_close",
+                params,
+                Duration::from_secs(15),
+            )
+            .await?;
+        Ok((!reply.is_null()).then_some(reply))
+    }
+    pub async fn ssh_reconnect(
+        &self,
+        connection_id: &str,
+        remote_root: &str,
+        trust_host_key_sha256: Option<String>,
+        helper_binary_path: Option<String>,
+    ) -> Result<bool, RpcError> {
+        if self.bridge.stop.is_cancelled() {
+            return Ok(false);
+        }
+        let reply = self
+            .bridge
+            .request_with_timeout(
+                "workbench.worker.ssh_reconnect",
+                json!({
+                    "connection_id": connection_id,
+                    "remote_root": remote_root,
+                    "trust_host_key_sha256": trust_host_key_sha256,
+                    "helper_binary_path": helper_binary_path,
+                }),
+                Duration::from_secs(40),
+            )
+            .await?;
+        Ok(reply
+            .get("reconnected")
+            .and_then(Value::as_bool)
+            .unwrap_or(false))
+    }
     pub fn observe(&self, workspace: &Value) -> Result<(), RpcError> {
         let value: ObservedWorkspace =
             serde_json::from_value(workspace.clone()).map_err(|_| offline())?;

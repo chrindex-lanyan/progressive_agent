@@ -517,7 +517,7 @@ export function createWorkspaceFilesView(state, {
 
   async function openExternal(path) {
     if (state?.capabilities?.has?.('workspace.files.open_external') !== true) {
-      setStatus('当前 Core 不支持用系统默认程序打开文件。', 'error');
+      setStatus('当前 Core 不支持用系统默认程序打开文件。', 'is-error');
       return false;
     }
     try {
@@ -565,9 +565,10 @@ export function createWorkspaceFilesView(state, {
       const unsupported = res?.encoding !== 'utf8' && !IMAGE_INLINE_EXTS.has(ext);
       if (externalFallback && unsupported) await openExternal(path);
 
+      const canonicalPath = res?.path || path;
       if (res?.encoding === 'omitted' && IMAGE_INLINE_EXTS.has(ext) && Number(res.bytes) <= IMAGE_MAX_BYTES) {
-        const chunks = await loadImageChunks(path, Number(res.bytes), myEpoch, myToken);
-        if (myEpoch === epoch && myToken === openToken && currentFile?.path === path && chunks !== null) {
+        const chunks = await loadImageChunks(canonicalPath, Number(res.bytes), myEpoch, myToken);
+        if (myEpoch === epoch && myToken === openToken && currentFile?.path === canonicalPath && chunks !== null) {
           const mime = (res.media?.mime && res.media.mime !== 'application/octet-stream')
             ? res.media.mime
             : (IMAGE_MIME_BY_EXT.get(ext) || `image/${ext}`);
@@ -778,20 +779,25 @@ export function createWorkspaceFilesView(state, {
     return bytes;
   }
 
+  let downloading = false;
   async function downloadCurrentFile() {
-    if (!currentFile) return false;
+    if (!currentFile || downloading) return false;
+    const myEpoch = epoch;
     const path = currentFile.path;
+    const mime = currentFile.media?.mime || 'application/octet-stream';
+    downloading = true;
     try {
       setStatus('正在准备下载…');
       const chunks = [];
       let offset = 0;
-      let name = path.split('/').pop() || 'download';
+      const name = path.split('/').pop() || 'download';
       while (true) {
         const res = await rpc.call('workspace.files.read', {
           path,
           encoding: 'base64',
           offset,
         });
+        if (myEpoch !== epoch) return false;
         if (res?.content) chunks.push(base64Bytes(res.content));
         if (res?.has_more !== true) break;
         const next = Number(res?.next_offset);
@@ -800,7 +806,8 @@ export function createWorkspaceFilesView(state, {
         }
         offset = next;
       }
-      const blob = new Blob(chunks, {type: currentFile.media?.mime || 'application/octet-stream'});
+      if (myEpoch !== epoch) return false;
+      const blob = new Blob(chunks, {type: mime});
       const url = urlApi.createObjectURL(blob);
       const anchor = doc.createElement('a');
       anchor.href = url;
@@ -815,8 +822,10 @@ export function createWorkspaceFilesView(state, {
       setStatus(`已下载 ${name}`, 'is-ok');
       return true;
     } catch (error) {
-      handleError(error, '下载失败');
+      if (myEpoch === epoch) handleError(error, '下载失败');
       return false;
+    } finally {
+      downloading = false;
     }
   }
 

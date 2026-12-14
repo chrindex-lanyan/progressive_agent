@@ -1121,6 +1121,55 @@ impl Core {
 
     /// Hot-reload harness runtime and prompt settings from the host-owned settings
     /// directory on a running worker. Live tools remain frozen until restart.
+    pub(crate) async fn workspace_ssh_status(
+        &self,
+        params: Value,
+    ) -> Result<Option<Value>, RpcError> {
+        let Some(runtime) = self.runtime.get() else {
+            return Ok(None);
+        };
+        let backend = Arc::clone(runtime.workspace_backend());
+        tokio::task::spawn_blocking(move || backend.workspace_ssh_status(params))
+            .await
+            .map_err(|_| internal())?
+    }
+
+    pub(crate) async fn workspace_ssh_close(
+        &self,
+        params: Value,
+    ) -> Result<Option<Value>, RpcError> {
+        let Some(runtime) = self.runtime.get() else {
+            return Ok(None);
+        };
+        let backend = Arc::clone(runtime.workspace_backend());
+        tokio::task::spawn_blocking(move || backend.workspace_ssh_close(params))
+            .await
+            .map_err(|_| internal())?
+    }
+
+    pub(crate) async fn workspace_ssh_reconnect(
+        &self,
+        connection_id: String,
+        remote_root: String,
+        trust_host_key_sha256: Option<String>,
+        helper_binary_path: Option<String>,
+    ) -> Result<bool, RpcError> {
+        let Some(runtime) = self.runtime.get() else {
+            return Ok(false);
+        };
+        let backend = Arc::clone(runtime.workspace_backend());
+        tokio::task::spawn_blocking(move || {
+            backend.workspace_ssh_reconnect(
+                &connection_id,
+                &remote_root,
+                trust_host_key_sha256,
+                helper_binary_path,
+            )
+        })
+        .await
+        .map_err(|_| internal())?
+    }
+
     pub(crate) async fn reload_harness_settings_from_disk(&self) -> Result<(), RpcError> {
         let state = self.harness_state()?;
         if self.stopping.load(Ordering::Acquire) {
@@ -2148,6 +2197,8 @@ impl Core {
                 #[serde(deny_unknown_fields)]
                 struct RemoteJobCancel {
                     job_id: String,
+                    #[serde(default, rename = "session_id")]
+                    _session_id: Option<Uuid>,
                 }
                 let args: RemoteJobCancel = object(params)?;
                 if args.job_id.trim().is_empty() {
@@ -2283,7 +2334,17 @@ impl Core {
                             "session.auto_continue.set",
                         ]);
                         #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
-                        capabilities.extend(crate::workspace_files::CAPABILITIES);
+                        {
+                            let is_local = self
+                                .runtime
+                                .get()
+                                .is_none_or(|rt| rt.workspace_backend().location().is_local());
+                            capabilities.extend(
+                                crate::workspace_files::CAPABILITIES.iter().copied().filter(
+                                    |cap| is_local || *cap != "workspace.files.open_external",
+                                ),
+                            );
+                        }
                     }
                     capabilities.push("session.thinking.set");
                     capabilities.push("session.settings.live");

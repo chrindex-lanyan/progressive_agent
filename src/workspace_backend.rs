@@ -10,7 +10,7 @@
 use std::{
     fmt,
     path::{Component, Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, RwLock},
     time::Duration,
 };
 
@@ -26,7 +26,9 @@ use pa_plugin_protocol::workspace::{
     FsListResult, FsMkdirResult, FsReadEncoding, FsReadParams, FsReadResult, FsWriteResult,
     HandshakeResult, JobCancelParams, METHOD_FS_LIST, METHOD_FS_MKDIR, METHOD_FS_READ,
     METHOD_FS_WRITE, METHOD_JOB_CANCEL, METHOD_SHELL_CLOSE, METHOD_SHELL_INPUT, METHOD_SHELL_OPEN,
-    METHOD_SHELL_OUTPUT, METHOD_SHELL_RESIZE, WorkspaceCallEnvelope,
+    METHOD_SHELL_OUTPUT, METHOD_SHELL_RESIZE, METHOD_SSH_CLOSE, METHOD_SSH_OPEN, METHOD_SSH_STATUS,
+    RemoteWorkspaceState, SshAuthRef, SshOpenParams, SshOpenResult, SshTarget,
+    WorkspaceCallEnvelope,
 };
 
 use crate::{
@@ -43,6 +45,24 @@ const REMOTE_IMAGE_CHUNK_BYTES: usize = 384 * 1024;
 
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_CONNECTION_ID_BYTES: usize = 128;
+
+/// Resolves ephemeral SSH password or key passphrase from the Core/Host
+/// environment so sandboxed workspace plugins (whose child env is scrubbed to
+/// `env_allowlist`) still authenticate with `PasswordEnv` and
+/// `KeyFile.passphrase_env`.
+pub fn resolve_ssh_auth_secret(target: &SshTarget) -> Option<String> {
+    match &target.auth {
+        SshAuthRef::PasswordEnv { env } => std::env::var(env).ok(),
+        SshAuthRef::KeyFile {
+            passphrase_env: Some(env),
+            ..
+        } => std::env::var(env).ok(),
+        SshAuthRef::KeyFile {
+            passphrase_env: None,
+            ..
+        } => None,
+    }
+}
 
 /// Location descriptor for a workspace.
 ///
@@ -397,6 +417,28 @@ pub trait WorkspaceBackend: Send + Sync {
         ))
     }
 
+    /// Queries SSH session status held by this worker's independent workspace plugin.
+    fn workspace_ssh_status(&self, _params: Value) -> Result<Option<Value>, RpcError> {
+        Ok(None)
+    }
+
+    /// Closes matching SSH session(s) held by this worker's independent workspace plugin.
+    fn workspace_ssh_close(&self, _params: Value) -> Result<Option<Value>, RpcError> {
+        Ok(None)
+    }
+
+    /// Re-opens this worker's SSH helper session (for example after `install_helper`)
+    /// and refreshes advertised capabilities in place if the target matches.
+    fn workspace_ssh_reconnect(
+        &self,
+        _connection_id: &str,
+        _remote_root: &str,
+        _trust_host_key_sha256: Option<String>,
+        _helper_binary_path: Option<String>,
+    ) -> Result<bool, RpcError> {
+        Ok(false)
+    }
+
     /// Explicit opt-in bridge for local-only subsystems (local `ToolHost`
     /// command execution, host credential protection, local `AGENTS.md`/skills).
     fn local_tool_host(&self) -> Option<&Arc<ToolHost>> {
@@ -500,7 +542,8 @@ impl WorkspaceBackend for LocalBackend {
 pub struct PluginWorkspaceBackend {
     location: WorkspaceLocation,
     plugin_id: String,
-    handshake: HandshakeResult,
+    handshake: RwLock<HandshakeResult>,
+    ssh_target: Option<SshTarget>,
     supervisor: Arc<PluginSupervisor>,
     runtime_handle: Option<tokio::runtime::Handle>,
 }
@@ -515,18 +558,27 @@ impl PluginWorkspaceBackend {
         Self {
             location,
             plugin_id,
-            handshake,
+            handshake: RwLock::new(handshake),
+            ssh_target: None,
             supervisor,
             runtime_handle: tokio::runtime::Handle::try_current().ok(),
         }
+    }
+
+    pub fn with_ssh_target(mut self, target: SshTarget) -> Self {
+        self.ssh_target = Some(target);
+        self
     }
 
     pub fn plugin_id(&self) -> &str {
         &self.plugin_id
     }
 
-    pub fn handshake(&self) -> &HandshakeResult {
-        &self.handshake
+    pub fn handshake_snapshot(&self) -> HandshakeResult {
+        self.handshake
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn supervisor(&self) -> &Arc<PluginSupervisor> {
@@ -594,7 +646,7 @@ impl PluginWorkspaceBackend {
         workspace_writable: bool,
         params: Value,
     ) -> Result<Value, RpcError> {
-        if !self.handshake.has_capability("fs") {
+        if !self.handshake_snapshot().has_capability("fs") {
             return Err(RpcError::new(
                 crate::wire::NOT_READY,
                 "remote workspace plugin does not advertise 'fs' capability",
@@ -746,7 +798,7 @@ impl PluginWorkspaceBackend {
         &self,
         source: &ImageSource,
     ) -> Result<Vec<u8>, ToolError> {
-        if !self.handshake.has_capability("fs") {
+        if !self.handshake_snapshot().has_capability("fs") {
             return Err(ToolError::new("remote_workspace_not_ready", false));
         }
         let mut out = Vec::new();
@@ -814,25 +866,28 @@ impl WorkspaceBackend for PluginWorkspaceBackend {
     }
 
     fn capabilities(&self) -> WorkspaceCapabilities {
-        WorkspaceCapabilities::from_handshake(&self.handshake)
+        let hs = self.handshake_snapshot();
+        WorkspaceCapabilities::from_handshake(&hs)
     }
 
     fn context_info(&self) -> Value {
+        let hs = self.handshake_snapshot();
         serde_json::json!({
             "workspace_root": self.location.display_path(),
             "display": self.location.display_path(),
             "location": self.location.wire_location(),
-            "backend": self.handshake.backend_id,
+            "backend": hs.backend_id,
             "plugin_id": self.plugin_id,
-            "plugin_version": self.handshake.plugin_version,
-            "protocol": format!("{}.{}", self.handshake.protocol.major, self.handshake.protocol.minor),
-            "supported": self.handshake.has_capability("fs"),
-            "capabilities": self.handshake.capabilities,
+            "plugin_version": hs.plugin_version,
+            "protocol": format!("{}.{}", hs.protocol.major, hs.protocol.minor),
+            "supported": hs.has_capability("fs"),
+            "capabilities": hs.capabilities,
         })
     }
 
     fn definitions(&self) -> Vec<Value> {
-        remote_tools::remote_tool_definitions(&self.handshake)
+        let hs = self.handshake_snapshot();
+        remote_tools::remote_tool_definitions(&hs)
     }
 
     fn executor_info(&self) -> Vec<Value> {
@@ -858,7 +913,7 @@ impl WorkspaceBackend for PluginWorkspaceBackend {
         op: WorkspaceTerminalOp,
         params: Value,
     ) -> Result<Value, RpcError> {
-        if !self.handshake.has_capability("shell") {
+        if !self.handshake_snapshot().has_capability("shell") {
             return Err(RpcError::new(
                 crate::wire::NOT_READY,
                 "remote workspace plugin does not advertise 'shell' capability",
@@ -873,7 +928,7 @@ impl WorkspaceBackend for PluginWorkspaceBackend {
     }
 
     fn workspace_job_cancel(&self, job_id: &str) -> Result<Value, RpcError> {
-        if !self.handshake.has_capability("job") {
+        if !self.handshake_snapshot().has_capability("job") {
             return Err(RpcError::new(
                 crate::wire::NOT_READY,
                 "remote workspace plugin does not advertise 'job' capability",
@@ -888,6 +943,80 @@ impl WorkspaceBackend for PluginWorkspaceBackend {
         ))?
     }
 
+    fn workspace_ssh_status(&self, params: Value) -> Result<Option<Value>, RpcError> {
+        let val = self.block_on_rpc(self.supervisor.call_daemon_rpc(
+            &self.plugin_id,
+            METHOD_SSH_STATUS,
+            params,
+            Duration::from_secs(15),
+        ))??;
+        Ok(Some(val))
+    }
+
+    fn workspace_ssh_close(&self, params: Value) -> Result<Option<Value>, RpcError> {
+        let val = self.block_on_rpc(self.supervisor.call_daemon_rpc(
+            &self.plugin_id,
+            METHOD_SSH_CLOSE,
+            params,
+            Duration::from_secs(15),
+        ))??;
+        if val
+            .get("closed")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n > 0)
+        {
+            self.handshake
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .capabilities
+                .clear();
+        }
+        Ok(Some(val))
+    }
+
+    fn workspace_ssh_reconnect(
+        &self,
+        connection_id: &str,
+        remote_root: &str,
+        trust_host_key_sha256: Option<String>,
+        helper_binary_path: Option<String>,
+    ) -> Result<bool, RpcError> {
+        let Ok((my_conn, my_root)) = self.remote_scope() else {
+            return Ok(false);
+        };
+        if my_conn != connection_id || (!remote_root.is_empty() && my_root != remote_root) {
+            return Ok(false);
+        }
+        let Some(target) = self.ssh_target.clone() else {
+            return Ok(false);
+        };
+        let auth_secret = resolve_ssh_auth_secret(&target);
+        let open_params = json!(SshOpenParams {
+            target,
+            trust_host_key_sha256,
+            helper_binary_path,
+            auth_secret,
+        });
+        let raw = self.block_on_rpc(self.supervisor.call_daemon_rpc(
+            &self.plugin_id,
+            METHOD_SSH_OPEN,
+            open_params,
+            Duration::from_secs(35),
+        ))??;
+        let opened: SshOpenResult = serde_json::from_value(raw).map_err(|_| {
+            RpcError::new(crate::wire::NOT_READY, "malformed ssh.open reconnect reply")
+        })?;
+        if opened.state == RemoteWorkspaceState::Ready {
+            self.handshake
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .capabilities = opened.capabilities;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     fn prepare_remote_tool(
         &self,
         call_id: uuid::Uuid,
@@ -895,8 +1024,9 @@ impl WorkspaceBackend for PluginWorkspaceBackend {
         arguments: Value,
         mode: crate::permission::PermissionMode,
     ) -> Option<Result<RemoteToolPlan, ToolError>> {
+        let hs = self.handshake_snapshot();
         Some(remote_tools::prepare_remote_tool(
-            &self.handshake,
+            &hs,
             &self.location,
             call_id,
             name,

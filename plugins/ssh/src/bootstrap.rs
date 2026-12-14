@@ -266,13 +266,17 @@ pub async fn probe(
     known_hosts: Arc<KnownHostsStore>,
 ) -> Result<SshProbeResult, String> {
     params.target.validate().map_err(str::to_string)?;
-    let conn =
-        match SshConnection::connect(&params.target, known_hosts, params.trust_host_key_sha256)
-            .await
-        {
-            Ok(conn) => conn,
-            Err(err) => return Ok(map_connect_error_probe(err)),
-        };
+    let conn = match SshConnection::connect(
+        &params.target,
+        known_hosts,
+        params.trust_host_key_sha256,
+        params.auth_secret.as_deref(),
+    )
+    .await
+    {
+        Ok(conn) => conn,
+        Err(err) => return Ok(map_connect_error_probe(err)),
+    };
 
     let env_probe = match probe_remote_env(&conn, &params.target.remote_root).await {
         Ok(probe) => probe,
@@ -300,9 +304,25 @@ pub async fn probe(
         }
     };
 
-    let expected_sha = resolve_local_helper_binary(arch, params.helper_binary_path.as_deref())
+    let expected_sha = match resolve_local_helper_binary(arch, params.helper_binary_path.as_deref())
         .and_then(|p| sha256_file_hex(&p).map(|(_, sha)| sha))
-        .ok();
+    {
+        Ok(sha) => Some(sha),
+        Err(msg) if params.helper_binary_path.is_some() => {
+            return Ok(SshProbeResult {
+                state: RemoteWorkspaceState::Unavailable,
+                os: Some("linux".to_string()),
+                arch: Some(arch.to_string()),
+                canonical_root: env_probe.canonical_root,
+                expected_helper_version: Some(EXPECTED_HELPER_VERSION.to_string()),
+                installed_helper_versions: env_probe.installed_versions,
+                install_confirmation_required: false,
+                host_key: None,
+                detail: Some(msg),
+            });
+        }
+        Err(_) => None,
+    };
 
     let (state, needs_confirm, detail) = classify_helper_state(&env_probe, expected_sha.as_deref());
 
@@ -409,9 +429,14 @@ pub async fn install_helper(
         .with_data(json!({"code": "helper_install_confirmation_required"})));
     }
 
-    let conn = SshConnection::connect(&params.target, known_hosts, params.trust_host_key_sha256)
-        .await
-        .map_err(map_ssh_error_rpc)?;
+    let conn = SshConnection::connect(
+        &params.target,
+        known_hosts,
+        params.trust_host_key_sha256,
+        params.auth_secret.as_deref(),
+    )
+    .await
+    .map_err(map_ssh_error_rpc)?;
 
     let result: Result<SshInstallHelperResult, RpcError> = async {
         let env_probe = probe_remote_env(&conn, &params.target.remote_root)
@@ -546,13 +571,17 @@ pub async fn open_helper_session(
     params.target.validate().map_err(str::to_string)?;
     let conn_id = params.target.connection_id.clone();
 
-    let conn =
-        match SshConnection::connect(&params.target, known_hosts, params.trust_host_key_sha256)
-            .await
-        {
-            Ok(conn) => conn,
-            Err(err) => return Ok(Err(map_connect_error_open(conn_id, err))),
-        };
+    let conn = match SshConnection::connect(
+        &params.target,
+        known_hosts,
+        params.trust_host_key_sha256,
+        params.auth_secret.as_deref(),
+    )
+    .await
+    {
+        Ok(conn) => conn,
+        Err(err) => return Ok(Err(map_connect_error_open(conn_id, err))),
+    };
 
     let env_probe = match probe_remote_env(&conn, &params.target.remote_root).await {
         Ok(probe) => probe,
@@ -600,9 +629,27 @@ pub async fn open_helper_session(
         }));
     }
 
-    let expected_sha = resolve_local_helper_binary(arch, params.helper_binary_path.as_deref())
+    let expected_sha = match resolve_local_helper_binary(arch, params.helper_binary_path.as_deref())
         .and_then(|p| sha256_file_hex(&p).map(|(_, sha)| sha))
-        .ok();
+    {
+        Ok(sha) => Some(sha),
+        Err(msg) if params.helper_binary_path.is_some() => {
+            conn.disconnect().await;
+            return Ok(Err(SshOpenResult {
+                state: RemoteWorkspaceState::Unavailable,
+                connection_id: conn_id,
+                canonical_root: env_probe.canonical_root,
+                helper_version: None,
+                os: Some("linux".to_string()),
+                arch: Some(arch.to_string()),
+                bwrap_available: false,
+                capabilities: Vec::new(),
+                host_key: None,
+                detail: Some(msg),
+            }));
+        }
+        Err(_) => None,
+    };
     let (helper_state, _, detail) = classify_helper_state(&env_probe, expected_sha.as_deref());
     if helper_state != RemoteWorkspaceState::Ready {
         conn.disconnect().await;

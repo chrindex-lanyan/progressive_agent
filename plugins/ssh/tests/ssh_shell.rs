@@ -291,6 +291,7 @@ async fn end_to_end_ssh_emergency_pty_requires_confirm_and_streams_io() {
             confirm_install: true,
             trust_host_key_sha256: Some(fp),
             helper_binary_path: Some(helper_bin.to_string_lossy().into_owned()),
+            auth_secret: None,
         }),
     )
     .await;
@@ -307,6 +308,7 @@ async fn end_to_end_ssh_emergency_pty_requires_confirm_and_streams_io() {
             target,
             trust_host_key_sha256: None,
             helper_binary_path: Some(helper_bin.to_string_lossy().into_owned()),
+            auth_secret: None,
         }),
     )
     .await;

@@ -41,10 +41,14 @@ function makeDoc() {
   return { getElementById: id => map.get(id) ?? null, map };
 }
 
-test('emergency terminal stays hidden on local workspaces', () => {
+test('emergency terminal stays hidden on local workspaces and unauthenticated state', () => {
   const doc = makeDoc();
-  const state = { workspace: { location: 'local' } };
+  const state = { authenticated: true, workspaceLifecycle: { location: 'local' } };
   assert.equal(isRemoteTerminalAvailable(state), false);
+  assert.equal(
+    isRemoteTerminalAvailable({ authenticated: false, workspaceLifecycle: { location: 'remote' } }),
+    false,
+  );
   const view = createEmergencyTerminalView(state, { rpc: { call: async () => ({}) }, document: doc });
   view.bind();
   assert.equal(doc.getElementById('inspector-space-terminal').hidden, true);
@@ -54,7 +58,7 @@ test('emergency terminal stays hidden on local workspaces', () => {
 
 test('emergency terminal enforces explicit confirmation, polls output, and stops without auto-reconnect', async () => {
   const doc = makeDoc();
-  const state = { workspace: { location: 'remote' } };
+  const state = { authenticated: true, workspaceLifecycle: { location: 'remote' } };
   const calls = [];
   let intervalCb = null;
   let cleared = 0;
@@ -128,7 +132,7 @@ test('emergency terminal enforces explicit confirmation, polls output, and stops
 
 test('disconnect during output poll stops timer immediately without reconnecting', async () => {
   const doc = makeDoc();
-  const state = { workspace: { location: 'remote' } };
+  const state = { authenticated: true, workspaceLifecycle: { location: 'remote' } };
   let cleared = 0;
   let outputCalls = 0;
   const rpc = {
@@ -159,7 +163,7 @@ test('disconnect during output poll stops timer immediately without reconnecting
 
 test('workspace reset during in-flight open discards stale shell and closes it remotely', async () => {
   const doc = makeDoc();
-  const state = { workspace: { location: 'remote' } };
+  const state = { authenticated: true, workspaceLifecycle: { location: 'remote' } };
   let resolveOpen = null;
   const closedIds = [];
   const rpc = {

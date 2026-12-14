@@ -16,9 +16,10 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     thread,
+    time::{Duration, Instant},
 };
 
 use pa_plugin_protocol::{
@@ -46,6 +47,10 @@ use crate::{
 
 const HELPER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_CONCURRENT_EXECS: usize = 16;
+/// Default host-inactivity exit window (30 min, VS Code Server-like self-cleanup
+/// when the host disconnects silently or never sends heartbeats).
+const DEFAULT_HOST_IDLE_TIMEOUT_SECS: u64 = 30 * 60;
+const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 struct HelperState {
     canonical_root: PathBuf,
@@ -297,13 +302,13 @@ fn write_bounded_frame(writer: &Mutex<io::Stdout>, frame: &Value) -> bool {
     guard.write_all(&out).is_ok() && guard.flush().is_ok()
 }
 
-fn is_blocking_exec_request(line: &str) -> bool {
+fn is_blocking_worker_request(line: &str) -> bool {
     serde_json::from_str::<Value>(line.trim())
         .ok()
         .and_then(|v| {
             v.get("method")
                 .and_then(Value::as_str)
-                .map(|m| m == METHOD_PROC_EXEC)
+                .map(|m| matches!(m, METHOD_PROC_EXEC | METHOD_FS_SEARCH | METHOD_FS_GLOB))
         })
         .unwrap_or(false)
 }
@@ -344,9 +349,22 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, buf: &mut Vec<u8>) -> io::Resul
     }
 }
 
-fn parse_cli(args: &[String]) -> Result<Option<PathBuf>, String> {
+struct CliConfig {
+    workspace_root: PathBuf,
+    idle_timeout_secs: u64,
+}
+
+fn default_idle_timeout_secs() -> u64 {
+    env::var("PA_HELPER_IDLE_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_HOST_IDLE_TIMEOUT_SECS)
+}
+
+fn parse_cli(args: &[String]) -> Result<Option<CliConfig>, String> {
     let mut i = 1usize;
     let mut workspace_root: Option<PathBuf> = None;
+    let mut idle_timeout_secs: Option<u64> = None;
     while i < args.len() {
         match args[i].as_str() {
             "--version" => return Ok(None),
@@ -357,28 +375,41 @@ fn parse_cli(args: &[String]) -> Result<Option<PathBuf>, String> {
                 workspace_root = Some(PathBuf::from(value));
                 i += 2;
             }
+            "--idle-timeout-secs" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--idle-timeout-secs requires an integer".to_string())?;
+                let parsed = value
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --idle-timeout-secs: {value}"))?;
+                idle_timeout_secs = Some(parsed);
+                i += 2;
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
-    workspace_root
-        .map(Some)
-        .ok_or_else(|| "missing required --workspace-root <path>".to_string())
+    let root =
+        workspace_root.ok_or_else(|| "missing required --workspace-root <path>".to_string())?;
+    Ok(Some(CliConfig {
+        workspace_root: root,
+        idle_timeout_secs: idle_timeout_secs.unwrap_or_else(default_idle_timeout_secs),
+    }))
 }
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    let root = match parse_cli(&args) {
+    let cli = match parse_cli(&args) {
         Ok(None) => {
             println!("{HELPER_VERSION}");
             return;
         }
-        Ok(Some(root)) => root,
+        Ok(Some(cli)) => cli,
         Err(msg) => {
             eprintln!("pa-helper: {msg}");
             std::process::exit(2);
         }
     };
-    let state = match HelperState::open(&root) {
+    let state = match HelperState::open(&cli.workspace_root) {
         Ok(state) => Arc::new(state),
         Err(msg) => {
             eprintln!("pa-helper: {msg}");
@@ -386,12 +417,38 @@ fn main() {
         }
     };
 
+    // Host-liveness watchdog: if the host silently disconnects (e.g. half-open
+    // TCP drop) and sends no RPC or helper.ping for `idle_timeout_secs`, tear
+    // down remote jobs/shells cleanly and exit rather than lingering forever.
+    let started_at = Instant::now();
+    let last_host_activity = Arc::new(AtomicU64::new(0));
+    if cli.idle_timeout_secs > 0 {
+        let wd_state = Arc::clone(&state);
+        let wd_activity = Arc::clone(&last_host_activity);
+        let timeout_secs = cli.idle_timeout_secs;
+        let _ = thread::Builder::new()
+            .name("pa-helper-watchdog".into())
+            .spawn(move || loop {
+                thread::sleep(WATCHDOG_POLL_INTERVAL);
+                let now_secs = started_at.elapsed().as_secs();
+                let last_secs = wd_activity.load(Ordering::Acquire);
+                if now_secs.saturating_sub(last_secs) >= timeout_secs {
+                    eprintln!(
+                        "pa-helper: no host activity for {timeout_secs}s; shutting down remote helper"
+                    );
+                    wd_state.shutdown();
+                    std::process::exit(0);
+                }
+            });
+    }
+
     let stdin = io::stdin();
     let mut reader = BufReader::new(stdin.lock());
     let writer = Arc::new(Mutex::new(io::stdout()));
     let mut raw = Vec::with_capacity(4096);
 
     while let Ok(Some(oversized)) = read_bounded_line(&mut reader, &mut raw) {
+        last_host_activity.store(started_at.elapsed().as_secs(), Ordering::Release);
         if oversized {
             let frame = failure(
                 Value::Null,
@@ -406,9 +463,10 @@ fn main() {
         if line.trim().is_empty() {
             continue;
         }
-        // Run blocking proc.exec on a bounded worker thread so proc.cancel,
-        // job.*, fs.*, and stdin EOF stay responsive in real time.
-        if is_blocking_exec_request(&line) {
+        // Run blocking proc.exec / fs.search / fs.glob on a bounded worker
+        // thread so proc.cancel, job.*, shell.*, helper.ping, and stdin EOF
+        // stay responsive in real time.
+        if is_blocking_worker_request(&line) {
             let cur = state.inflight_execs.fetch_add(1, Ordering::AcqRel);
             if cur >= MAX_CONCURRENT_EXECS {
                 state.inflight_execs.fetch_sub(1, Ordering::AcqRel);

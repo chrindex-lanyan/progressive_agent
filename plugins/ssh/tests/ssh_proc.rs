@@ -311,6 +311,7 @@ async fn end_to_end_ssh_bwrap_exec_cancel_jobs_and_disconnect_unknown() {
             confirm_install: true,
             trust_host_key_sha256: Some(fp),
             helper_binary_path: Some(helper_bin.to_string_lossy().into_owned()),
+            auth_secret: None,
         }),
     )
     .await;
@@ -327,6 +328,7 @@ async fn end_to_end_ssh_bwrap_exec_cancel_jobs_and_disconnect_unknown() {
             target,
             trust_host_key_sha256: None,
             helper_binary_path: Some(helper_bin.to_string_lossy().into_owned()),
+            auth_secret: None,
         }),
     )
     .await;
@@ -594,6 +596,7 @@ async fn missing_bwrap_keeps_fs_working_and_fails_closed_for_proc_and_jobs() {
             confirm_install: true,
             trust_host_key_sha256: Some(fp),
             helper_binary_path: Some(helper_bin.to_string_lossy().into_owned()),
+            auth_secret: None,
         }),
     )
     .await;
@@ -610,6 +613,7 @@ async fn missing_bwrap_keeps_fs_working_and_fails_closed_for_proc_and_jobs() {
             target,
             trust_host_key_sha256: None,
             helper_binary_path: Some(helper_bin.to_string_lossy().into_owned()),
+            auth_secret: None,
         }),
     )
     .await;

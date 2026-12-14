@@ -201,6 +201,22 @@ else:raise SystemExit(3)
             "rustc",
             "import sys\nprint('rustc 1.95.0 (fixture)\\nhost: x86_64-unknown-linux-gnu\\nrelease: 1.95.0')\n",
         )
+        self.write_fake(
+            "pkg-config",
+            r'''import os,sys
+args=sys.argv[1:]
+if os.environ.get('FAKE_NO_PKG_CONFIG'):
+ raise SystemExit(127)
+if '--version' in args:
+ print('0.29.2')
+ raise SystemExit(0)
+missing=set(x for x in os.environ.get('FAKE_MISSING_PKG_CONFIG','').split(',') if x)
+if '--exists' in args:
+ mod=args[-1]
+ raise SystemExit(1 if mod in missing else 0)
+raise SystemExit(0)
+''',
+        )
         self.env = {
             "PATH": str(self.fake) + os.pathsep + os.defpath,
             "HOME": str(self.base),
@@ -1010,6 +1026,24 @@ os.execv({real_git!r},['git',*sys.argv[1:]])
             self.root / "desktop/runtime/plugins/ssh/helpers/x86_64/pa-helper"
         )
         self.assertEqual(staged_x64.read_bytes(), b"fixture binary debug pa-helper")
+
+    def test_missing_linux_gtk_pkg_config_fails_preflight_before_cargo_build(self):
+        self.git("tag", "v1.2.3")
+        result = self.run_pack(
+            "linux",
+            "x86_64",
+            FAKE_MISSING_PKG_CONFIG="glib-2.0,gdk-3.0,dbus-1,webkit2gtk-4.1",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        for mod in ("glib-2.0", "gdk-3.0", "dbus-1", "webkit2gtk-4.1"):
+            self.assertIn(mod, result.stderr)
+        self.assertIn("libgtk-3-dev", result.stderr)
+        self.assertIn("libdbus-1-dev", result.stderr)
+        self.assertIn("cargo clean --manifest-path desktop/src-tauri/Cargo.toml", result.stderr)
+        self.assertIn("--package webui", result.stderr)
+        self.assertFalse(any(call[0] == "build" for call in self.calls()))
+        self.assertEqual(self.archives(), [])
+        self.assertEqual(self.appimages(), [])
 
 
 if __name__ == "__main__":

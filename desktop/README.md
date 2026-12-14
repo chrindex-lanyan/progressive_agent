@@ -75,13 +75,56 @@ AppImage 打包。完整方案见
 
 ## 构建
 
-构建 AppImage 推荐 Ubuntu 22.04（WebKitGTK 4.1 + 较低 glibc 基线）。安装
-Tauri Linux 依赖（包名以 Ubuntu 22.04 为准）：
+构建 AppImage 推荐 Ubuntu 22.04 或 Debian 12（WebKitGTK 4.1 + 较低 glibc 基线）。
+
+### Linux 完整系统依赖（一次性安装）
+
+Debian 12 / Ubuntu 22.04+ 一次性安装桌面壳所需的全部 GTK3 / WebKitGTK 4.1 / libsoup3 / DBus / AppIndicator 与 AppImage 打包依赖：
 
 ```bash
-sudo apt install build-essential curl wget file libssl-dev   libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev   librsvg2-dev patchelf libfuse2
+sudo apt-get update && sudo apt-get install -y \
+  build-essential pkg-config curl wget file \
+  libssl-dev libdbus-1-dev \
+  libglib2.0-dev libatk1.0-dev libcairo2-dev libpango1.0-dev libgdk-pixbuf-2.0-dev \
+  libgtk-3-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libwebkit2gtk-4.1-dev \
+  libayatana-appindicator3-dev librsvg2-dev \
+  patchelf libfuse2
 cargo install tauri-cli --version '^2' --locked
 ```
+
+全部依赖与 `pkg-config` 模块对照（与 `desktop/src-tauri/Cargo.lock` 中所有原生 `*-sys` crate 对应）：
+
+| `pkg-config` 模块（`.pc`） | Debian / Ubuntu 开发包 | 对应 crate / 用途 |
+| --- | --- | --- |
+| `glib-2.0`, `gobject-2.0`, `gio-2.0` | `libglib2.0-dev` | `glib-sys` / `gobject-sys` / `gio-sys`（GLib 事件循环与会话 DBus 托盘探测） |
+| `atk` | `libatk1.0-dev` | `atk-sys`（GTK3 无障碍接口） |
+| `cairo`, `cairo-gobject` | `libcairo2-dev` | `cairo-sys-rs`（GTK3 渲染） |
+| `pango` | `libpango1.0-dev` | `pango-sys`（GTK3 文本布局） |
+| `gdk-pixbuf-2.0` | `libgdk-pixbuf-2.0-dev` | `gdk-pixbuf-sys`（窗口/托盘图标解码） |
+| `gdk-3.0`, `gdk-x11-3.0`, `gtk+-3.0` | `libgtk-3-dev` | `gdk-sys` / `gdkx11-sys` / `gtk-sys`（主窗口、原生保存/确认对话框；同时拉入 X11/Wayland 头文件） |
+| `libsoup-3.0` | `libsoup-3.0-dev` | `soup3-sys`（WebKitGTK 4.1 Cookie 写入） |
+| `javascriptcoregtk-4.1` | `libjavascriptcoregtk-4.1-dev` | `javascriptcore-rs-sys`（WebKitGTK JS 引擎绑定） |
+| `webkit2gtk-4.1` | `libwebkit2gtk-4.1-dev` | `webkit2gtk-sys`（内嵌 WebView 与原生下载处理） |
+| `dbus-1` | `libdbus-1-dev` | `libdbus-sys`（`tauri-plugin-single-instance` 单实例 DBus 通信） |
+| `ayatana-appindicator3-0.1` | `libayatana-appindicator3-dev` | `libappindicator-sys` / `tray-icon`（系统托盘） |
+| — | `librsvg2-dev`, `libssl-dev`, `patchelf`, `libfuse2`, `pkg-config`, `build-essential`, `curl`, `wget`, `file` | AppImage 打包工具链（`tauri-bundler` / `linuxdeploy` / `appimagetool`） |
+
+编译前可用 `pkg-config` 一次性核对全部 16 个 `.pc` 模块是否就绪（`./pack.sh` 构建桌面端前也会自动执行同等预检并一次性列出全部缺失项）：
+
+```bash
+pkg-config --exists \
+  glib-2.0 gobject-2.0 gio-2.0 atk cairo cairo-gobject pango gdk-pixbuf-2.0 \
+  gdk-3.0 gdk-x11-3.0 gtk+-3.0 libsoup-3.0 javascriptcoregtk-4.1 webkit2gtk-4.1 \
+  dbus-1 ayatana-appindicator3-0.1 && echo "OK"
+```
+
+> **补装系统依赖后请清理桌面壳缓存**：如果此前在缺少系统库时已经执行过编译，`x11-dl` 及部分 `*-sys` crate 的构建脚本可能已将空探测结果或残缺产物缓存到 `desktop/src-tauri/target`。补齐上述系统库后，请先执行一次仅针对桌面壳的清理再重编（不会清除根工作区已编好的 Core/WebUI）：
+>
+> ```bash
+> cargo clean --manifest-path desktop/src-tauri/Cargo.toml
+> ```
+>
+> 在容器或无 `/dev/fuse` 环境中打包 AppImage 时，可附加 `APPIMAGE_EXTRACT_AND_RUN=1 ./pack.sh`。
 
 在仓库根目录直接运行统一打包入口（Linux 默认同时生成 WebUI `.tar.gz` 与桌面 `.AppImage` + `.sha256`）：
 

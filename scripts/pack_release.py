@@ -57,6 +57,32 @@ DESKTOP_TAURI_MANIFEST = "desktop/src-tauri/Cargo.toml"
 DESKTOP_TAURI_CONFIG = "desktop/src-tauri/tauri.conf.json"
 DESKTOP_RUNTIME_REL = "desktop/runtime"
 DESKTOP_MAX_VERSION_LEN = 64
+DESKTOP_LINUX_PKG_CONFIG_MODULES = (
+    "glib-2.0",
+    "gobject-2.0",
+    "gio-2.0",
+    "atk",
+    "cairo",
+    "cairo-gobject",
+    "pango",
+    "gdk-pixbuf-2.0",
+    "gdk-3.0",
+    "gdk-x11-3.0",
+    "gtk+-3.0",
+    "libsoup-3.0",
+    "javascriptcoregtk-4.1",
+    "webkit2gtk-4.1",
+    "dbus-1",
+    "ayatana-appindicator3-0.1",
+)
+DESKTOP_APT_INSTALL_HINT = (
+    "sudo apt-get update && sudo apt-get install -y "
+    "build-essential pkg-config curl wget file libssl-dev libdbus-1-dev "
+    "libglib2.0-dev libatk1.0-dev libcairo2-dev libpango1.0-dev "
+    "libgdk-pixbuf-2.0-dev libgtk-3-dev libsoup-3.0-dev "
+    "libjavascriptcoregtk-4.1-dev libwebkit2gtk-4.1-dev "
+    "libayatana-appindicator3-dev librsvg2-dev patchelf libfuse2"
+)
 
 # A conservative subset of the official semver 2.0.0 grammar.  The tag may
 # optionally start with a single lowercase v; the normalized release always
@@ -387,8 +413,10 @@ def _run(
     desktop_target_dir: Path | None = None
     desktop_target: str | None = None
     if include_desktop:
-        desktop_target_dir = _preflight_desktop(root, normalized_version)
         desktop_target = _resolve_desktop_target(arch, host_triple)
+        desktop_target_dir = _preflight_desktop(
+            root, normalized_version, desktop_target
+        )
 
     cross_compile = bool(host_triple) and host_triple != target
     if cross_compile:
@@ -1035,7 +1063,58 @@ def _resolve_desktop_target(arch: str, host_triple: str) -> str | None:
     return f"{arch}-unknown-linux-gnu"
 
 
-def _preflight_desktop(root: Path, normalized_version: str) -> Path:
+def _preflight_desktop_linux_libs(root: Path, desktop_target: str | None) -> None:
+    if desktop_target is not None:
+        return
+    pkg_config = os.environ.get("PKG_CONFIG") or "pkg-config"
+    try:
+        probe = subprocess.run(
+            [pkg_config, "--version"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise PackError(
+            "desktop AppImage packaging requires `pkg-config` and Linux GTK3/WebKitGTK 4.1 "
+            f"development libraries. Install them on Debian/Ubuntu with:\n  {DESKTOP_APT_INSTALL_HINT}\n"
+            "See desktop/README.md, or pass `--package webui` to build only the WebUI tar.gz archive."
+        ) from exc
+    except OSError as exc:
+        raise PackError(f"cannot run `{pkg_config} --version`: {exc}") from exc
+    if probe.returncode != 0:
+        raise PackError(
+            f"`{pkg_config} --version` failed with exit code {probe.returncode}; "
+            "cannot verify Linux GTK3/WebKitGTK development libraries."
+        )
+
+    missing: list[str] = []
+    for mod in DESKTOP_LINUX_PKG_CONFIG_MODULES:
+        res = subprocess.run(
+            [pkg_config, "--exists", mod],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            missing.append(mod)
+    if missing:
+        raise PackError(
+            "missing required Linux GTK3/WebKitGTK/DBus pkg-config libraries for desktop AppImage: "
+            + ", ".join(missing)
+            + "\nInstall all required packages on Debian/Ubuntu in one step:\n"
+            + f"  {DESKTOP_APT_INSTALL_HINT}\n"
+            + "If a previous desktop build failed before installing these libraries, clean the desktop shell cache first:\n"
+            + "  cargo clean --manifest-path desktop/src-tauri/Cargo.toml\n"
+            + "See desktop/README.md for the full package table, or pass `--package webui` to build only the WebUI tar.gz archive."
+        )
+
+
+def _preflight_desktop(
+    root: Path, normalized_version: str, desktop_target: str | None = None
+) -> Path:
     if not normalized_version or len(normalized_version) > DESKTOP_MAX_VERSION_LEN:
         raise PackError(
             f"desktop runtime version {normalized_version!r} must be 1.."
@@ -1065,6 +1144,7 @@ def _preflight_desktop(root: Path, normalized_version: str) -> Path:
             f"the WebUI tar.gz archive. Details: {exc}"
         ) from exc
 
+    _preflight_desktop_linux_libs(root, desktop_target)
     return _desktop_cargo_target_directory(root)
 
 

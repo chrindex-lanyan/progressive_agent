@@ -712,6 +712,35 @@ fn attach_linux_download_handler(
     });
 }
 
+fn resolve_runtime_source(resource_dir: &Path) -> PathBuf {
+    if let Some(override_dir) = std::env::var_os("PA_DESKTOP_RUNTIME_DIR")
+        && !override_dir.is_empty()
+    {
+        return PathBuf::from(override_dir);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Linux AppImage bundles runtime payloads under `usr/share/progressive-agent/runtime`
+        // so `linuxdeploy` does not run `patchelf --set-rpath` on static-pie musl binaries
+        // (which would alter their SHA-256 digests and break runtime manifest verification).
+        if let Some(appdir) = std::env::var_os("APPDIR")
+            && !appdir.is_empty()
+        {
+            let candidate = PathBuf::from(appdir).join("usr/share/progressive-agent/runtime");
+            if candidate.join(shell::MANIFEST_FILE).is_file() {
+                return candidate;
+            }
+        }
+        if let Some(usr_dir) = resource_dir.parent().and_then(Path::parent) {
+            let candidate = usr_dir.join("share/progressive-agent/runtime");
+            if candidate.join(shell::MANIFEST_FILE).is_file() {
+                return candidate;
+            }
+        }
+    }
+    resource_dir.join("runtime")
+}
+
 fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
@@ -779,9 +808,7 @@ fn start_backend(handle: AppHandle, state: Arc<ShellState>) {
             return;
         }
     };
-    let runtime_source = std::env::var_os("PA_DESKTOP_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| resource_dir.join("runtime"));
+    let runtime_source = resolve_runtime_source(&resource_dir);
     let runtime = match shell::prepare_runtime(&runtime_source, &paths.data_home) {
         Ok(runtime) => runtime,
         Err(error) => {

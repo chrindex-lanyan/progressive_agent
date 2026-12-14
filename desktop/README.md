@@ -82,7 +82,15 @@ sudo apt install build-essential curl wget file libssl-dev   libwebkit2gtk-4.1-d
 cargo install tauri-cli --version '^2' --locked
 ```
 
-构建 musl Core/WebUI，再暂存 runtime：
+在仓库根目录直接运行统一打包入口（Linux 默认同时生成 WebUI `.tar.gz` 与桌面 `.AppImage` + `.sha256`）：
+
+```bash
+./pack.sh                       # 同时构建 WebUI .tar.gz 与桌面 .AppImage
+./pack.sh --package desktop     # 仅构建桌面 .AppImage（+ .sha256）
+./pack.sh --debug --package desktop
+```
+
+若需要分步手工构建 musl Core/WebUI 再暂存 runtime：
 
 ```bash
 cargo build --release --target x86_64-unknown-linux-musl

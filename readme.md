@@ -25,7 +25,7 @@ Progressive Agent 是运行在自己电脑上的极简个人 AI 编程工作台�
 
 ### 方式 A：使用发布包
 
-将下面命令中的 `vX.Y.Z` 替换为实际版本号：
+Linux 发布同时提供 **桌面版 AppImage**（`release-vX.Y.Z-progressive_agent-desktop-x86_64.AppImage`，校验 `.sha256` 后直接运行）与 **WebUI 压缩包**（`.tar.gz`）。使用 WebUI 压缩包时，将下面命令中的 `vX.Y.Z` 替换为实际版本号：
 
 ~~~bash
 # 1. 解压到独立目录（不要覆盖运行中的旧版本）

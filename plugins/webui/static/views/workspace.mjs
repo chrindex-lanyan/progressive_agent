@@ -393,17 +393,37 @@ export function inputNode(document, input) {
 function runStatus(status) {
   return labelFor(RUN_STATUS_LABELS,status,typeof status === 'string' && status ? clipped(status,60) : '状态未知');
 }
+export const RUNS_INITIAL_LIMIT = 3;
+function shortIdentifier(raw) {
+  const text = String(raw ?? '').trim();
+  if (!text) return '—';
+  return text.length > 12 ? text.slice(0, 8) : text;
+}
 function runNode(document, run, active) {
-  const li = el(document, 'li', 'run-item' + (active ? ' is-active' : ''));
-  const tone = active ? 'is-warn' : run?.status === 'completed' ? 'is-ok' : run?.status === 'failed' ? 'is-error' : '';
-  li.append(el(document, 'strong', 'run-title', runStatus(run?.status)));
-  if (active) li.append(el(document, 'span', 'badge ' + tone, '当前'));
-  const facts = ['步骤 ' + Number(run?.steps ?? 0), '请求 ' + Number(run?.requests ?? 0), formatTimeRange(run?.created_at, run?.finished_at) ?? '—'];
-  li.append(el(document, 'p', 'run-meta', facts.join(' · ')));
-  if (run?.reason) li.append(el(document, 'p', 'run-reason', clipped(String(run.reason), 160)));
-  const idNode = el(document, 'p', 'run-id', String(run?.id ?? '—'));
-  idNode.title = '运行 ID';
-  li.append(idNode);
+  const statusKey = run?.status;
+  const failed = statusKey === 'failed';
+  const finished = !active && (statusKey === 'completed' || statusKey === 'stopped' || statusKey === 'cancelled');
+  const li = el(document, 'li', 'run-item' + (active ? ' is-active' : failed ? ' is-failed' : finished ? ' is-finished' : ''));
+  const tone = active ? 'is-warn' : statusKey === 'completed' ? 'is-ok' : failed ? 'is-error' : '';
+  const head = el(document, 'div', 'run-head');
+  const titleWrap = el(document, 'div', 'run-head-main');
+  titleWrap.append(el(document, 'strong', 'run-title' + (tone ? ' ' + tone : ''), runStatus(statusKey)));
+  if (active) titleWrap.append(el(document, 'span', 'badge is-warn', '当前'));
+  head.append(titleWrap, el(document, 'span', 'run-time', formatTimeRange(run?.created_at, run?.finished_at) ?? '—'));
+  li.append(head);
+  const metaRow = el(document, 'div', 'run-meta-row');
+  metaRow.append(el(document, 'span', 'run-meta', '步骤 ' + Number(run?.steps ?? 0) + ' · 请求 ' + Number(run?.requests ?? 0)));
+  const fullId = String(run?.id ?? '—');
+  const idNode = el(document, 'span', 'run-id', shortIdentifier(fullId));
+  idNode.title = '运行 ID：' + fullId;
+  metaRow.append(idNode);
+  li.append(metaRow);
+  if (run?.reason) {
+    const reasonText = clipped(String(run.reason), 160);
+    const reasonNode = el(document, 'p', 'run-reason', reasonText);
+    reasonNode.title = reasonText;
+    li.append(reasonNode);
+  }
   return li;
 }
 // Correlate by run, then explain only structured, safe fields; never display a provider body.
@@ -734,7 +754,7 @@ export function createTitleControls(state,{rpc,refresh,render,onError,document})
 }
 
 export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews=null,{loadOlder,loadNewer,showLatest,retryHistory,titleRpc,refreshTitle,onTitleError,previewRpc,onPreviewUnauthorized,openFile=null}={}) {
-  let transcriptSignature='',sessionSignature='',activitySignature='',headerSignature='',sessionEpoch=-1,deletedNoticeEpoch=-1,sessionQuery='';
+  let transcriptSignature='',sessionSignature='',activitySignature='',headerSignature='',sessionEpoch=-1,deletedNoticeEpoch=-1,sessionQuery='',runsExpanded=false,lastRunsState=null;
   let headerIcon,headerLabel,selectedListMeta;
   const runActivity=createRunActivityView(state);
   const activityScroller=()=>{const panel=$('activity-details');return panel?.dataset.tabActive==='true' ? $('inspector') : null;};
@@ -1181,7 +1201,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
   function render({beforeTail}={}){
     capabilityControls(state);
     const d=state.data,c=d?.configuration??state.info?.model_runtime,e=eligibility(state),session=state.session;
-    if(sessionEpoch!==state.epoch){sessionEpoch=state.epoch;deletedNoticeEpoch=-1;clearTranscript();activitySignature='';const viewport=activityScroller();if(viewport)viewport.scrollTop=0;$('delete-confirm').hidden=true;$('prompt-override').value='';$('model-probe-result').hidden=true;$('model-workspace').textContent='—';$('model-context-note').hidden=true;$('model-context-note').textContent='';for(const id of ['chat-status','model-status','prompt-status','model-probe-status','management-status','export-status'])status(id,'');}
+    if(sessionEpoch!==state.epoch){sessionEpoch=state.epoch;deletedNoticeEpoch=-1;runsExpanded=false;lastRunsState=null;clearTranscript();activitySignature='';const viewport=activityScroller();if(viewport)viewport.scrollTop=0;$('delete-confirm').hidden=true;$('prompt-override').value='';$('model-probe-result').hidden=true;$('model-workspace').textContent='—';$('model-context-note').hidden=true;$('model-context-note').textContent='';for(const id of ['chat-status','model-status','prompt-status','model-probe-status','management-status','export-status'])status(id,'');}
     const title=d?.session?.title??session?.title??'选择或新建会话',titleNode=$('chat-title');
     if(titleNode.textContent!==title){titleNode.textContent=title;titleNode.title=title;}
     $('manage-lifecycle').textContent=session?lifecycleText(e.life):'—';
@@ -1320,16 +1340,47 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const inputs=d?.inputs??[],runs=d?.runs??[], activeRun=d?.active_run_id??null;
     const pendingCount=d?.window?.pending_inputs??inputs.filter(input=>!input.consumed_by).length;
     const runCount=d?.window?.rounds??runs.length;
-    const nextActivity=JSON.stringify([activeRun,inputs,runs,pendingCount,runCount]);
+    const renderRunsSection=(runItems,currentRunId,totalRuns)=>{
+      const runsEmpty=$('runs-empty');if(runsEmpty)runsEmpty.hidden=runItems.length>0;
+      const runsCount=$('runs-count');
+      if(runsCount){
+        const displayTotal=Math.max(Number(totalRuns??0),runItems.length);
+        runsCount.textContent=String(displayTotal);
+        runsCount.hidden=displayTotal<=0;
+      }
+      const ordered=[...runItems].reverse();
+      if(ordered.length<=RUNS_INITIAL_LIMIT)runsExpanded=false;
+      const visible=runsExpanded?ordered:ordered.slice(0,RUNS_INITIAL_LIMIT);
+      $('runs-list').replaceChildren(...visible.map(x=>runNode(document,x,x.id===currentRunId)));
+      const toggle=$('runs-toggle-btn');
+      if(toggle){
+        const hiddenCount=ordered.length-visible.length;
+        const canFold=ordered.length>RUNS_INITIAL_LIMIT;
+        toggle.hidden=!canFold;
+        toggle.setAttribute('aria-expanded',String(runsExpanded));
+        toggle.textContent=runsExpanded
+          ? '收起'
+          : `展开其余 ${hiddenCount} 条（共 ${ordered.length} 条）`;
+        toggle.onclick=()=>{
+          if(!lastRunsState)return;
+          const scroller=activityScroller(), prevScroll=scroller?.scrollTop??0;
+          runsExpanded=!runsExpanded;
+          renderRunsSection(lastRunsState.runs,lastRunsState.activeRun,lastRunsState.runCount);
+          activitySignature=JSON.stringify([lastRunsState.activeRun,lastRunsState.inputs,lastRunsState.runs,lastRunsState.pendingCount,lastRunsState.runCount,runsExpanded]);
+          if(scroller&&prevScroll)scroller.scrollTop=prevScroll;
+        };
+      }
+    };
+    const nextActivity=JSON.stringify([activeRun,inputs,runs,pendingCount,runCount,runsExpanded]);
     if(nextActivity!==activitySignature){
       const body=activityScroller(), lastScroll=body?.scrollTop??0;
+      lastRunsState={activeRun,inputs,runs,pendingCount,runCount};
       $('queue-list').replaceChildren(...inputs.map(x=>inputNode(document,x)));$('queue-empty').hidden=inputs.length>0;
       $('queue-count').textContent='待处理 '+pendingCount+' · 运行 '+runCount;
       $('queue-count').title=[pendingCount>inputs.length?`显示 ${inputs.length} 条待处理输入`:'',runCount>runs.length?`显示最近 ${runs.length} 次运行`:''].filter(Boolean).join('；');
       $('run-active').textContent=activeRun??'—';
       const activeLine=$('run-active-line');if(activeLine)activeLine.hidden=!activeRun;
-      const runsEmpty=$('runs-empty');if(runsEmpty)runsEmpty.hidden=runs.length>0;
-      $('runs-list').replaceChildren(...[...runs].reverse().map(x=>runNode(document,x,x.id===activeRun)));
+      renderRunsSection(runs,activeRun,runCount);
       if(body&&lastScroll)body.scrollTop=lastScroll;
       activitySignature=nextActivity;
     }

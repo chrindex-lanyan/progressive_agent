@@ -7,6 +7,8 @@ import {$} from './dom.mjs';
 export const TEAM_MEMBER_OBSERVE = 'team.member.observe';
 const TEAM_COMPLETION_REPORT = 'team.completion.report';
 const LIMIT = 64;
+const OBSERVER_RUNS_INITIAL = 3;
+const OBSERVER_TOOLS_INITIAL = 4;
 const ACTIVITY_DELAY = 700, POLL_DELAY = 14_000, FALLBACK_DELAY = 2_000, SELECT_DELAY = 150;
 const ACTIVITY_KINDS = new Set(['run','tool','completion','member','dispatch','message']);
 const value = raw => typeof raw === 'string' && raw ? raw.slice(0, 256) : '不可得';
@@ -42,7 +44,7 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
   const runs = $('team-observer-runs');
   const tools = $('team-observer-tools');
   const stepPanel = $('team-observer-steps');
-  let stepPage = null;  const older = $('team-observer-older');
+  let stepPage = null, runsExpanded = false, toolsExpanded = false, lastDto = null;  const older = $('team-observer-older');
   const newer = $('team-observer-newer');
   const latest = $('team-observer-latest');
   const refresh = $('team-observer-refresh');
@@ -117,6 +119,9 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
     if (updateLink) onPage?.(view.context.session_id, view.workspace, null, null);
     revision++; cancelTimer();
     view = queued = before = next = desiredCursor = null;
+    runsExpanded = false; toolsExpanded = false; lastDto = null;
+    const runsToggle = $('team-observer-runs-toggle'); if (runsToggle) runsToggle.hidden = true;
+    const toolsToggle = $('team-observer-tools-toggle'); if (toolsToggle) toolsToggle.hidden = true;
     newerCursors.length = 0;
     activity = 0; waiting = stale = unread = false;
     clearRows(); controls(); select.replaceChildren(); status.textContent = '';
@@ -304,25 +309,15 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
       finishRead();
     }
   }
-  function render(dto) {
-    if (titleEl) titleEl.textContent = value(dto.member.name);
-    if (stateBadge) {
-      const running = dto.runs.some(run => run.status === 'running');
-      stateBadge.textContent = running ? '运行中' : stateLabel(dto.member.status);
-      stateBadge.className = 'badge team-observer-state' + (running ? ' is-running' : dto.member.status === 'active' ? '' : ' is-warn');
-      stateBadge.hidden = false;
-    }
-    for (const list of [history, runs, tools]) list.replaceChildren();
-    if (stepPage && !dto.runs.some(run => run.run_id === stepPage.run)) closeSteps();
-    renderRows(history, dto.history.messages, '[空]', message => {
-      const item = row((message.role === 'user' ? '主控' : '子智能体') + ' · ' + (formatLocalTime(message.created_at) ?? '—'), []);
-      item.className = 'card team-observer-msg is-' + message.role;
-      item.dataset.role = message.role;
-      item.append(el(document, 'p', 'team-observer-message', message.content));
-      if (message.truncated) item.append(el(document, 'p', 'hint', '正文已截断。'));
-      return item;
-    });
-    renderRows(runs, dto.runs, '[空]', run => {
+  function renderObserverRunsAndTools(dto) {
+    runs.replaceChildren();
+    tools.replaceChildren();
+    const allRuns = dto.runs ?? [];
+    if (allRuns.length <= OBSERVER_RUNS_INITIAL) runsExpanded = false;
+    const shownRuns = runsExpanded ? allRuns : allRuns.slice(0, OBSERVER_RUNS_INITIAL);
+    const runsCount = $('team-observer-runs-count');
+    if (runsCount) { runsCount.textContent = String(allRuns.length); runsCount.hidden = allRuns.length === 0; }
+    renderRows(runs, shownRuns, '[空]', run => {
       const item = row(stateLabel(run.status), [
         '运行：' + value(run.run_id) + ' · 任务：' + value(run.task_id) + ' · 派发：' + value(run.dispatch_id)
           + (run.dispatch_attempt == null ? '' : ' · 第 ' + count(run.dispatch_attempt) + ' 次任务派发'),
@@ -339,9 +334,58 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
       }
       return item;
     });
-    renderRows(tools, dto.tools, '[空]', tool => row(value(tool.name) + ' · ' + stateLabel(tool.status), [
+    const runsToggle = $('team-observer-runs-toggle');
+    if (runsToggle) {
+      const hiddenRuns = allRuns.length - shownRuns.length;
+      const canFoldRuns = allRuns.length > OBSERVER_RUNS_INITIAL;
+      runsToggle.hidden = !canFoldRuns;
+      runsToggle.setAttribute('aria-expanded', String(runsExpanded));
+      runsToggle.textContent = runsExpanded
+        ? '收起'
+        : `展开其余 ${hiddenRuns} 条（共 ${allRuns.length} 条）`;
+      runsToggle.onclick = () => { if (!lastDto) return; runsExpanded = !runsExpanded; renderObserverRunsAndTools(lastDto); };
+    }
+
+    const allTools = dto.tools ?? [];
+    if (allTools.length <= OBSERVER_TOOLS_INITIAL) toolsExpanded = false;
+    const shownTools = toolsExpanded ? allTools : allTools.slice(0, OBSERVER_TOOLS_INITIAL);
+    const toolsCount = $('team-observer-tools-count');
+    if (toolsCount) { toolsCount.textContent = String(allTools.length); toolsCount.hidden = allTools.length === 0; }
+    renderRows(tools, shownTools, '[空]', tool => row(value(tool.name) + ' · ' + stateLabel(tool.status), [
       (formatTimeRange(tool.created_at, tool.finished_at) ?? '—') + ' · ' + value(tool.run_id),
     ]));
+    const toolsToggle = $('team-observer-tools-toggle');
+    if (toolsToggle) {
+      const hiddenTools = allTools.length - shownTools.length;
+      const canFoldTools = allTools.length > OBSERVER_TOOLS_INITIAL;
+      toolsToggle.hidden = !canFoldTools;
+      toolsToggle.setAttribute('aria-expanded', String(toolsExpanded));
+      toolsToggle.textContent = toolsExpanded
+        ? '收起'
+        : `展开其余 ${hiddenTools} 条（共 ${allTools.length} 条）`;
+      toolsToggle.onclick = () => { if (!lastDto) return; toolsExpanded = !toolsExpanded; renderObserverRunsAndTools(lastDto); };
+    }
+  }
+  function render(dto) {
+    lastDto = dto;
+    if (titleEl) titleEl.textContent = value(dto.member.name);
+    if (stateBadge) {
+      const running = dto.runs.some(run => run.status === 'running');
+      stateBadge.textContent = running ? '运行中' : stateLabel(dto.member.status);
+      stateBadge.className = 'badge team-observer-state' + (running ? ' is-running' : dto.member.status === 'active' ? '' : ' is-warn');
+      stateBadge.hidden = false;
+    }
+    history.replaceChildren();
+    if (stepPage && !dto.runs.some(run => run.run_id === stepPage.run)) closeSteps();
+    renderRows(history, dto.history.messages, '[空]', message => {
+      const item = row((message.role === 'user' ? '主控' : '子智能体') + ' · ' + (formatLocalTime(message.created_at) ?? '—'), []);
+      item.className = 'card team-observer-msg is-' + message.role;
+      item.dataset.role = message.role;
+      item.append(el(document, 'p', 'team-observer-message', message.content));
+      if (message.truncated) item.append(el(document, 'p', 'hint', '正文已截断。'));
+      return item;
+    });
+    renderObserverRunsAndTools(dto);
   }
   function valid(dto, params) {
     const page = dto?.history, rows = page?.messages;
@@ -448,6 +492,7 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
     const roster = members.filter(eligible);
     const chosen = roster.find(member => member.id === id);
     if (!chosen) return;
+    runsExpanded = false; toolsExpanded = false; lastDto = null;
     select.replaceChildren();
     for (const member of roster) {
       const option = el(document, 'option', '', value(member.name));
@@ -498,7 +543,7 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
       const chosenOption = Array.from(select.options).find(item => item.value === select.value);
       if (titleEl && chosenOption) titleEl.textContent = chosenOption.textContent || '成员子会话';
       if (stateBadge) stateBadge.hidden = true;
-      clearRows(); status.textContent = '正在读取子会话…';
+      runsExpanded = false; toolsExpanded = false; lastDto = null; clearRows(); status.textContent = '正在读取子会话…';
       onStateChange?.(select.value);
       delay('select', SELECT_DELAY, () => load(null));
       controls();

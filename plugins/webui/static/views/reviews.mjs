@@ -110,7 +110,6 @@ function appendApprovalOperation(document, body, a, state) {
       fact('执行边界',boundaryLabel??'未知（无法确认隔离或挂载范围）');
     }
     if (typeof command.command==='string') {
-      fact('命令（JSON 字符串）','');
       body.append(el(document,'pre','approval-command',JSON.stringify(command.command)));
     } else if (argvCommand) {
       fact('执行器',JSON.stringify(command.executor));
@@ -131,7 +130,6 @@ function appendApprovalOperation(document, body, a, state) {
     if(target)fact(kindLabel,clipped(target,160));
     fact('声明性质',ext.read_only===true?'只读':'写入 / 外部副作用');
     if(display.arguments && typeof display.arguments==='object') {
-      fact('调用参数（JSON）','');
       body.append(el(document,'pre','approval-command',JSON.stringify(display.arguments,null,2)));
     }
     return;
@@ -258,6 +256,7 @@ function updateCountdowns() {
 
 export function createReviewsView(state,{decide,inspectApproval,loadApprovalHistory,onApprovalReadError}) {
   let timer=null,approvalEpoch=null,statusScope=null,shownCheck=null;
+  const seenTerminalChecks=new WeakSet();
   let approvalRows=new Map(), evaluationRows=new Map(), emptyHistory=null;
   let historyRows=[],nextBefore=null,historyReady=false,historyBusy=false,historyError=false,historyRequest=0;
   let previousPending=null,pager=null,historyAbort=null,announcedPending=null,autoInspected=null;
@@ -290,16 +289,23 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
   function announcePending(id,approval){
     if(announcedPending===id)return;
     announcedPending=id;
-    status('approvals-status','收到待审批操作，有 1 条待审批：'+approvalTitle(approval)+'。请选择允许或拒绝。','is-error');
+    status('approvals-status','收到待审批操作，有 1 条待审批：'+approvalTitle(approval)+'。请选择允许或拒绝。');
   }
-  function addInspection(body,li,id,{active=false,evaluation=false,collapse=null}={}){
-    const note=el(document,'p','approval-facts',active?'查看完整操作后才能允许；仍可直接拒绝。':'');
+  function addInspection(body,li,id,{active=false,evaluation=false,collapse=null,header=null}={}){
+    const note=el(document,'p',active?'approval-note':'approval-facts');
+    const setNote=text=>{note.textContent=text;note.hidden=!text;};
+    setNote(active?'查看完整操作后才能允许；仍可直接拒绝。':'');
     if(active)body.append(note);
     if(typeof inspectApproval!=='function'||!state.capabilities.has('approval.inspect'))return null;
     const details=el(document,'div','approval-operation');
-    const inspect=el(document,'button','','查看本条审批详情');
-    if(!active)body.append(note);
-    body.append(inspect,details);
+    const inspect=el(document,'button',active?'approval-toggle':'','查看本条审批详情');
+    if(active&&header){
+      header.append(inspect);
+      body.append(details);
+    }else{
+      if(!active)body.append(note);
+      body.append(inspect,details);
+    }
     let controller=null;
     function reset(){
       inspect.textContent='查看本条审批详情';inspect.disabled=false;inspect.onclick=loadDetails;
@@ -310,7 +316,7 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
     }
     function present(result){
       appendApprovalOperation(document,details,result,state);
-      note.textContent=result.can_allow===true?'详情可能含敏感参数，请勿转发。':'审批状态可能已变化；详情仅供查看，允许保持禁用。';
+      setNote(active&&result.can_allow===true?'':result.can_allow===true?'详情可能含敏感参数，请勿转发。':'审批状态可能已变化；详情仅供查看，允许保持禁用。');
       if(active&&result.can_allow===true){
         li.dataset.inspected='true';
         if(result.can_remember_session===true)li.dataset.canRememberSession='true';
@@ -323,7 +329,7 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
       details.replaceChildren();details.hidden=false;reset();
       delete li.dataset.inspected;
       delete li.dataset.canRememberSession;
-      note.textContent=active?'查看完整操作后才能允许；仍可直接拒绝。':'';
+      setNote(active?'查看完整操作后才能允许；仍可直接拒绝。':'');
     }
     if(collapse)collapse.ontoggle=()=>{if(!collapse.open)clear();};
     async function loadDetails({auto=false}={}){
@@ -336,19 +342,19 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
         const result=await inspectApproval(id,{signal:own.signal,evaluation});
         if(!live())return;
         if(!result||result.session_id!==session||result[evaluation?'evaluation_id':'approval_id']!==id){
-          note.textContent='未收到匹配的审批详情，可以重试。';inspect.disabled=false;return;
+          setNote('未收到匹配的审批详情，可以重试。');inspect.disabled=false;return;
         }
         // An automatic load must not publish a snapshot the Core would not
         // allow: another client may have just decided this operation, and the
         // response then carries its history. Keep it for an explicit request
         // only and leave Allow disabled.
-        if(!result.display){note.textContent='关键操作或目标不可验证，无法允许。';return;}
-        if(auto&&result.can_allow!==true){note.textContent='审批状态可能已变化；允许保持禁用。可手动查看本条详情。';inspect.disabled=false;return;}
+        if(!result.display){setNote('关键操作或目标不可验证，无法允许。');return;}
+        if(auto&&result.can_allow!==true){setNote('审批状态可能已变化；允许保持禁用。可手动查看本条详情。');inspect.disabled=false;return;}
         details.hidden=false;
         present(result);
         render();
       }catch(error){
-        if(!unauthorized(error,key)&&live()){note.textContent='无法加载详情，可以重试或拒绝。';inspect.disabled=false;}
+        if(!unauthorized(error,key)&&live()){setNote('无法加载详情，可以重试或拒绝。');inspect.disabled=false;}
       }
     }
     inspect.onclick=loadDetails;
@@ -434,8 +440,12 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
     if(check!==shownCheck){
       shownCheck=check;
       if(check?.result==='pending')status('approvals-status','已核对：审批仍待处理。请确认后再提交。','is-error');
-      else if(check?.result)status('approvals-status','已核对：审批不再待处理。请查看审批历史确认结果。','is-ok');
-      else if(check?.inFlight)status('approvals-status','审批提交仍在进行；收到响应后将核对审批记录。');
+      else if(check?.result){
+        if(!check.direct&&!seenTerminalChecks.has(check)){
+          seenTerminalChecks.add(check);
+          status('approvals-status','已核对：审批不再待处理。请查看审批历史确认结果。','is-ok');
+        }
+      }else if(check?.inFlight)status('approvals-status','审批提交仍在进行；收到响应后将核对审批记录。');
       else if(check)status('approvals-status','审批提交未确认。正在核对审批记录。','is-error');
     }
     const nextApprovals=new Map();
@@ -464,13 +474,23 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
       raw.dataset.approvalKey=key;
       if(old?.node.querySelector('details')?.open)raw.open=true;
       const summary=el(document,'summary');raw.append(summary);
-      const body=active?li:raw,heading=active?el(document,'strong','approval-title'):null;
-      if(heading)body.append(heading);
-      const clear=addInspection(body,li,a.id,{active,collapse:active?null:raw});
-      const facts=el(document,'p','approval-facts'),reasonFacts=el(document,'p','approval-facts');
-      body.append(facts,reasonFacts);
+      const body=active?li:raw;
+      let heading=null,badges=null,head=null;
       if(active){
-        const actions=el(document,'div','approval-actions');const reason=el(document,'textarea');reason.dataset.id=a.id;reason.value=old?.node.querySelector('textarea')?.value??'';reason.setAttribute('aria-label','审批原因');reason.maxLength=4000;
+        head=el(document,'div','approval-head');
+        const headMain=el(document,'div','approval-head-main');
+        heading=el(document,'strong','approval-title');
+        badges=el(document,'span','approval-badges');
+        headMain.append(heading,badges);
+        head.append(headMain);
+        li.append(head);
+      }
+      const clear=addInspection(body,li,a.id,{active,collapse:active?null:raw,header:head});
+      const facts=el(document,'p','approval-facts'),reasonFacts=el(document,'p','approval-facts');
+      if(active)raw.append(facts,reasonFacts);
+      else body.append(facts,reasonFacts);
+      if(active){
+        const actions=el(document,'div','approval-actions');const reason=el(document,'textarea');reason.dataset.id=a.id;reason.rows=1;reason.placeholder='可选备注…';reason.value=old?.node.querySelector('textarea')?.value??'';reason.setAttribute('aria-label','审批原因');reason.maxLength=4000;
         actions.append(reason);
         function decision(label,allowed) {
           const button=el(document,'button',allowed?'primary':'danger',label);
@@ -491,14 +511,23 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
         const title=approvalTitle(value),risk=riskLabels.get(approvalRisk(value))??'不可得',source=approvalSource(value),stateLabel=statusLabels.get(approvalStatus(value))??'状态不明';
         if(heading)heading.textContent=title;
         summary.textContent=active?'审批信息':title+' · '+source+' · '+stateLabel;
-        const request=requestOf(value),toolSourceText=formatToolSource(request.tool_source??planOf(value).tool_source);
+        const request=requestOf(value),plan=planOf(value),toolSourceText=formatToolSource(request.tool_source??plan.tool_source);
+        const riskReasons=Array.isArray(request.risk_reasons)?request.risk_reasons:Array.isArray(plan.risk_reasons)?plan.risk_reasons:[];
+        if(badges){
+          badges.replaceChildren();
+          if(toolSourceText)badges.append(el(document,'span','approval-chip',toolSourceText));
+          if(riskReasons.includes('command_without_os_sandbox')||riskReasons.includes('plugin_without_os_sandbox')){
+            badges.append(el(document,'span','approval-chip is-warn','无沙箱'));
+          }
+          const remaining=deadlineNode(document,value);
+          if(remaining)badges.append(remaining);
+        }
         facts.textContent='风险：'+risk+' · 来源：'+source+' · 状态：'+stateLabel+' · 工具：'+approvalTool(value)+(toolSourceText?' · 工具来源：'+toolSourceText:'');
-        const reason=namedRiskReasons(request.risk_reasons??planOf(value).risk_reasons);
+        const reason=namedRiskReasons(riskReasons);
         reasonFacts.hidden=!(request.fallback_reason||request.reason);
         reasonFacts.textContent=reasonFacts.hidden?'':'原因：'+approvalReason(request)+(reason?'（'+reason+'）':'');
         const deadline=approvalDeadline(value),timeout=approvalTimeoutText(value);
         times.replaceChildren((formatTimeRange(approvalCreatedAt(value),deadline)??'—')+(timeout?' · 超时 '+timeout:''));
-        const remaining=active?deadlineNode(document,value):null;if(remaining)times.append(' · ',remaining);
       }
       updateSummary(a);
       raw.append(el(document,'p','approval-meta','approval_id '+String(a.id??'—')),times);

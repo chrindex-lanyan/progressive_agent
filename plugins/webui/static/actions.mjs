@@ -337,7 +337,7 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
       if(record?.id!==id||record.status!==(approved?'approved':'denied'))throw Error('审批响应未确认决定');
       feedback?.update(local,result.effective===true?'effective':'recorded');
       if(!current(state,ctx)||!selected())return;
-      checks.set(id,{id,result:record.status});
+      checks.set(id,{id,result:record.status,direct:true});
       for(const [older,check] of checks)if(older!==id&&isTerminalApprovalStatus(check.result))checks.delete(older);
       state.approvalMutation++;
       state.approvals=state.approvals.map(a=>a.id!==id?a:state.capabilities.has('approval.window')

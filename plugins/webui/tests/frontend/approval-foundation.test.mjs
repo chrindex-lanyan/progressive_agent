@@ -267,3 +267,75 @@ test('evaluation history shows tool_source and session grant scope label', t => 
   assert.match(summaryText, /本会话记住允许/);
   assert.match(summaryText, /规则判定/);
 });
+
+
+test('direct approval receipt is not clobbered into reconciliation text and terminal checks do not replay across A->B->A', async t => {
+  const f = makeFixture(t);
+  const rpc = {
+    call: async (_method, params) => ({
+      effective: true,
+      approval: {
+        id: params.approval_id,
+        status: params.approved ? 'approved' : 'denied',
+        updated_at: '2026-12-14T00:00:01Z',
+      },
+    }),
+  };
+  const actions = createActions({
+    state: f.state,
+    rpc,
+    render: () => f.view(),
+    refresh: () => {},
+    loadSessions: () => {},
+    onError: err => { throw err; },
+  });
+
+  // Initial open announcement keeps polite live text without error styling.
+  f.view();
+  assert.equal(f.node('approvals-status').className.includes('is-error'), false);
+
+  await actions.decide('approval-1', true, 'ok');
+  assert.equal(f.node('approvals-status').textContent, '已记录');
+  assert.doesNotMatch(f.node('approvals-status').textContent, /已核对：审批不再待处理/);
+
+  // Switch Session A -> B -> A: terminal check must not replay a stale banner.
+  f.state.data.pending_approval_id = null;
+  f.state.session = {id: 'session-2'};
+  f.state.approvals = [];
+  f.view();
+  assert.equal(f.node('approvals-status').textContent, '');
+  f.state.session = {id: 'session-1'};
+  f.view();
+  assert.equal(f.node('approvals-status').textContent, '');
+});
+
+test('active approval card groups header badges, tucks metadata into collapsed details, and hides forwarding clutter once inspected', async t => {
+  const f = makeFixture(t, {
+    inspectApproval: async id => ({
+      session_id: 'session-1',
+      approval_id: id,
+      can_allow: true,
+      can_remember_session: false,
+      display: {
+        tool_source: {kind: 'plugin', id: 'demo-writer', location: 'external'},
+        execution_boundary: 'host_plugin_no_os_sandbox',
+        external_tool: {kind: 'plugin', source_id: 'demo-writer', tool_name: 'save', read_only: false},
+        arguments: {path: 'notes/out.md'},
+      },
+    }),
+  });
+  f.view();
+  for (let i = 0; i < 4; i++) await Promise.resolve();
+  const row = f.node('pending-approval-list').childNodes[0];
+  const head = row.querySelector('.approval-head');
+  assert.ok(head, 'active card renders compact header');
+  assert.match(head.textContent, /插件 · demo-writer/);
+  assert.match(head.textContent, /无沙箱/);
+  assert.ok(head.querySelector('.approval-remaining'), 'countdown lives in header');
+  const note = row.querySelector('.approval-note');
+  assert.equal(note.hidden, true, 'no forwarding clutter once inspected and allow-able');
+  const raw = row.querySelector('details');
+  assert.ok(!raw.open, 'verbose metadata starts collapsed');
+  assert.match(raw.textContent, /风险：需审批/);
+  assert.match(raw.textContent, /来源：人工审批/);
+});

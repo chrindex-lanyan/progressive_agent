@@ -1,6 +1,41 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-fn main() {
+use std::process::ExitCode;
+
+use progressive_agent_desktop_core as shell;
+
+fn main() -> ExitCode {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let program = args
+        .first()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "progressive-agent-desktop".to_owned());
+    let cwd = std::env::current_dir().unwrap_or_default();
+
+    let options = match shell::parse_args(args, &cwd) {
+        Ok(shell::CliAction::Help) => {
+            println!("{}", shell::usage_text(&program));
+            return ExitCode::SUCCESS;
+        }
+        Ok(shell::CliAction::Version) => {
+            println!("progressive-agent-desktop {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        Ok(shell::CliAction::Run(options)) => options,
+        Err(error) => {
+            eprintln!(
+                "progressive-agent-desktop: {error}\n\n{}",
+                shell::usage_text(&program)
+            );
+            return ExitCode::from(2);
+        }
+    };
+
+    if let Err(error) = shell::validate_launch_options(&options) {
+        eprintln!("progressive-agent-desktop: {error}");
+        return ExitCode::from(2);
+    }
+
     #[cfg(target_os = "linux")]
     if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none()
         && std::env::var_os("WAYLAND_DISPLAY").is_some()
@@ -12,5 +47,7 @@ fn main() {
             std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
         }
     }
-    progressive_agent_desktop::run();
+
+    progressive_agent_desktop::run(options);
+    ExitCode::SUCCESS
 }

@@ -201,7 +201,235 @@ struct BwrapSpec<'a> {
     allow_network: bool,
 }
 
+const SENSITIVE_HOME_DIRS: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".azure",
+    ".kube",
+    ".docker",
+    ".gcloud",
+    ".config/gcloud",
+    ".config/gh",
+    ".password-store",
+    ".local/share/keyrings",
+    ".local/share/kwalletd",
+    ".local/share/kcookiejar",
+    ".local/share/app.progressiveagent.desktop",
+    ".progressive-agent",
+    ".progressive_agent",
+];
+
+const SENSITIVE_HOME_FILES: &[&str] = &[
+    ".netrc",
+    ".git-credentials",
+    ".npmrc",
+    ".pypirc",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
+    ".gem/credentials",
+    ".docker/config.json",
+    ".bash_history",
+    ".zsh_history",
+    ".python_history",
+    ".config/hub",
+    ".config/gh/hosts.yml",
+    ".env",
+];
+
+const USER_BIN_FALLBACKS: &[&str] = &[
+    ".local/bin",
+    ".cargo/bin",
+    "bin",
+    "go/bin",
+    ".bun/bin",
+    ".deno/bin",
+    ".pyenv/shims",
+    ".volta/bin",
+    ".local/share/mise/shims",
+];
+
+fn usable_host_home(raw: Option<&Path>) -> Option<PathBuf> {
+    let home = raw?;
+    if !home.is_absolute()
+        || home == Path::new("/")
+        || home == Path::new("/tmp")
+        || home.starts_with("/tmp/home")
+        || [
+            "/usr", "/bin", "/lib", "/lib64", "/etc", "/var", "/dev", "/proc", "/opt",
+        ]
+        .iter()
+        .map(Path::new)
+        .any(|sys| home == sys)
+    {
+        return None;
+    }
+    home.is_dir().then(|| home.to_path_buf())
+}
+
+fn is_under_mounted_ro_root(path: &Path, ro_roots: &[PathBuf]) -> bool {
+    ro_roots
+        .iter()
+        .any(|root| path != root && path.starts_with(root))
+}
+
+fn apply_ro_blacklist_and_masks(
+    cmd: &mut Command,
+    host_home: Option<&Path>,
+    extra_masks: &[PathBuf],
+) {
+    let mut ro_roots: Vec<PathBuf> = Vec::new();
+    for sys_root in ["/usr/local", "/opt"] {
+        let p = Path::new(sys_root);
+        if p.is_dir() {
+            ro_roots.push(p.to_path_buf());
+        }
+    }
+    if let Some(home) = host_home {
+        cmd.arg("--ro-bind").arg(home).arg(home);
+        ro_roots.push(home.to_path_buf());
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(home) = host_home {
+        for rel in SENSITIVE_HOME_DIRS {
+            candidates.push(home.join(rel));
+        }
+        for rel in SENSITIVE_HOME_FILES {
+            candidates.push(home.join(rel));
+        }
+    }
+    for mask in extra_masks {
+        candidates.push(mask.clone());
+        if let Ok(canon) = std::fs::canonicalize(mask)
+            && canon != *mask
+        {
+            candidates.push(canon);
+        }
+    }
+
+    let mut dir_masks: Vec<PathBuf> = Vec::new();
+    let mut file_masks: Vec<PathBuf> = Vec::new();
+    for candidate in candidates {
+        if !is_under_mounted_ro_root(&candidate, &ro_roots) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if meta.is_dir() {
+            dir_masks.push(candidate);
+        } else if meta.is_file() {
+            file_masks.push(candidate);
+        } else if meta.file_type().is_symlink()
+            && let Ok(target) = std::fs::canonicalize(&candidate)
+            && is_under_mounted_ro_root(&target, &ro_roots)
+            && let Ok(target_meta) = std::fs::metadata(&target)
+        {
+            if target_meta.is_dir() {
+                dir_masks.push(target);
+            } else if target_meta.is_file() {
+                file_masks.push(target);
+            }
+        }
+    }
+
+    dir_masks.sort_by(|a, b| {
+        a.components()
+            .count()
+            .cmp(&b.components().count())
+            .then(a.cmp(b))
+    });
+    dir_masks.dedup();
+    let mut applied_dirs: Vec<PathBuf> = Vec::new();
+    for dir in dir_masks {
+        if applied_dirs.iter().any(|parent| dir.starts_with(parent)) {
+            continue;
+        }
+        cmd.arg("--tmpfs").arg(&dir).arg("--remount-ro").arg(&dir);
+        applied_dirs.push(dir);
+    }
+
+    file_masks.sort();
+    file_masks.dedup();
+    for file in file_masks {
+        if applied_dirs.iter().any(|parent| file.starts_with(parent)) {
+            continue;
+        }
+        cmd.arg("--ro-bind").arg("/dev/null").arg(&file);
+    }
+}
+
+fn build_sandbox_path(
+    host_home: Option<&Path>,
+    host_path: Option<&std::ffi::OsStr>,
+    extra_masks: &[PathBuf],
+) -> String {
+    let mut entries: Vec<String> = Vec::new();
+    let mut push_if_valid = |dir: &Path| {
+        if !dir.is_absolute() || !dir.is_dir() {
+            return;
+        }
+        let Some(text) = dir.to_str() else {
+            return;
+        };
+        if text.is_empty() || text.contains(':') || text.contains(' ') {
+            return;
+        }
+        let mounted = dir.starts_with("/usr")
+            || dir == Path::new("/bin")
+            || dir == Path::new("/sbin")
+            || dir.starts_with("/opt")
+            || host_home.is_some_and(|home| dir.starts_with(home));
+        if !mounted {
+            return;
+        }
+        if extra_masks.iter().any(|mask| dir.starts_with(mask)) {
+            return;
+        }
+        if let Some(home) = host_home
+            && SENSITIVE_HOME_DIRS
+                .iter()
+                .any(|rel| dir.starts_with(home.join(rel)))
+        {
+            return;
+        }
+        if !entries.iter().any(|existing| existing == text) {
+            entries.push(text.to_owned());
+        }
+    };
+
+    if let Some(raw_path) = host_path {
+        for dir in std::env::split_paths(raw_path) {
+            if !matches!(dir.to_str(), Some("/usr/local/bin" | "/usr/bin" | "/bin")) {
+                push_if_valid(&dir);
+            }
+        }
+    }
+    if let Some(home) = host_home {
+        for rel in USER_BIN_FALLBACKS {
+            push_if_valid(&home.join(rel));
+        }
+    }
+    for base_bin in ["/usr/local/bin", "/usr/bin", "/bin"] {
+        if !entries.iter().any(|e| e == base_bin) {
+            entries.push(base_bin.into());
+        }
+    }
+    entries.join(":")
+}
+
 fn build_bwrap_command(spec: BwrapSpec<'_>) -> Command {
+    let host_home = std::env::var_os("HOME").map(PathBuf::from);
+    let host_path = std::env::var_os("PATH");
+    build_bwrap_command_with_host_env(spec, host_home.as_deref(), host_path.as_deref())
+}
+
+fn build_bwrap_command_with_host_env(
+    spec: BwrapSpec<'_>,
+    raw_home: Option<&Path>,
+    host_path: Option<&std::ffi::OsStr>,
+) -> Command {
     let BwrapSpec {
         bwrap_bin,
         root_canon,
@@ -212,6 +440,9 @@ fn build_bwrap_command(spec: BwrapSpec<'_>) -> Command {
         read_only,
         allow_network,
     } = spec;
+    let host_home = usable_host_home(raw_home);
+    let extra_masks = vec![root_canon.to_path_buf()];
+    let sandbox_path = build_sandbox_path(host_home.as_deref(), host_path, &extra_masks);
     let mut cmd = Command::new(bwrap_bin);
     cmd.env_clear().args([
         "--unshare-user",
@@ -231,6 +462,9 @@ fn build_bwrap_command(spec: BwrapSpec<'_>) -> Command {
         "--ro-bind",
         "/usr",
         "/usr",
+        "--ro-bind-try",
+        "/opt",
+        "/opt",
         "--ro-bind-try",
         "/bin",
         "/bin",
@@ -267,6 +501,7 @@ fn build_bwrap_command(spec: BwrapSpec<'_>) -> Command {
         "--dir",
         "/tmp/home",
     ]);
+    apply_ro_blacklist_and_masks(&mut cmd, host_home.as_deref(), &extra_masks);
     if allow_network {
         cmd.args([
             "--ro-bind-try",
@@ -285,10 +520,10 @@ fn build_bwrap_command(spec: BwrapSpec<'_>) -> Command {
         .arg(SANDBOX_WORKSPACE)
         .arg("--chdir")
         .arg(sandbox_cwd)
+        .arg("--setenv")
+        .arg("PATH")
+        .arg(&sandbox_path)
         .args([
-            "--setenv",
-            "PATH",
-            "/usr/local/bin:/usr/bin:/bin",
             "--setenv",
             "HOME",
             "/tmp/home",
@@ -302,6 +537,12 @@ fn build_bwrap_command(spec: BwrapSpec<'_>) -> Command {
             "GIT_CONFIG_NOSYSTEM",
             "1",
         ]);
+    if let Some(home) = host_home.as_deref() {
+        let rustup = home.join(".rustup");
+        if rustup.is_dir() && !extra_masks.iter().any(|m| rustup.starts_with(m)) {
+            cmd.arg("--setenv").arg("RUSTUP_HOME").arg(&rustup);
+        }
+    }
     for (k, v) in env {
         cmd.arg("--setenv").arg(k).arg(v);
     }
@@ -994,5 +1235,72 @@ mod tests {
             .unwrap();
         assert!(cancelled.cancelled);
         assert_eq!(cancelled.state, "cancelled");
+    }
+
+    #[test]
+    fn bwrap_exposes_user_toolchains_ro_and_masks_sensitive_blacklist_and_workspace_home_alias() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let Some(bwrap_bin) = probe_bwrap() else {
+            return;
+        };
+        let fake_home = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(fake_home.path()).unwrap();
+        fs::create_dir_all(home.join(".local/bin")).unwrap();
+        let tool = home.join(".local/bin/demo-remote-tool");
+        fs::write(
+            &tool,
+            "#!/bin/sh
+echo remote-tool-ok
+",
+        )
+        .unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::create_dir_all(home.join(".ssh")).unwrap();
+        fs::write(home.join(".ssh/id_ed25519"), "REMOTE-KEY").unwrap();
+        fs::write(home.join(".netrc"), "REMOTE-NETRC").unwrap();
+        let ws = home.join("project");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("hello.txt"), "hi").unwrap();
+
+        let script = format!(
+            r#"
+set -e
+[ "$HOME" = "/tmp/home" ]
+touch "$HOME/writable"
+[ "$(demo-remote-tool)" = "remote-tool-ok" ]
+[ "$(cat /workspace/hello.txt)" = "hi" ]
+if touch "{home}/ro-test" 2>/dev/null; then exit 11; fi
+[ -z "$(ls -A "{home}/.ssh")" ]
+[ ! -s "{home}/.netrc" ]
+[ -z "$(ls -A "{ws}")" ]
+echo REMOTE_OK
+"#,
+            home = home.display(),
+            ws = ws.display(),
+        );
+        let out = build_bwrap_command_with_host_env(
+            BwrapSpec {
+                bwrap_bin: &bwrap_bin,
+                root_canon: &ws,
+                sandbox_cwd: SANDBOX_WORKSPACE,
+                program: "/bin/sh",
+                args: &["-c".into(), script],
+                env: &BTreeMap::new(),
+                read_only: true,
+                allow_network: false,
+            },
+            Some(&home),
+            Some(std::ffi::OsStr::new("/usr/bin:/bin")),
+        )
+        .output()
+        .unwrap();
+        assert!(
+            out.status.success(),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("REMOTE_OK"));
     }
 }

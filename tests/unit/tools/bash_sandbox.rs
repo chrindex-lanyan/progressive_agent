@@ -280,7 +280,7 @@ async fn bash_view_live_git_checkout_and_linked_worktree() {
             "-lc",
             r#"
 set -euo pipefail
-[[ "$PWD" == /workspace && "$PATH" == /usr/bin:/bin ]]
+[[ "$PWD" == /workspace && ":$PATH:" == *":/usr/bin:/bin:" ]]
 [[ -f seed.txt && -L src/reference.txt ]]
 cmp src/source.txt src/reference.txt
 for entry in .git .env settings alias linked-entry special.sock nested-sensitive; do

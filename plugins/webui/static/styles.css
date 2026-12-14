@@ -4794,3 +4794,213 @@ button.list-fold-toggle.list-fold-toggle-inline{
   font-size:11px;
   word-break:break-all;
 }
+
+/* Crisp geometric vector spinner (rounded arc + full track; never squashes into an oval). */
+:root[data-style="material-design"] .operation-spinner,
+.operation-spinner,
+.chat-status-icon.operation-spinner{
+  display:inline-block;
+  box-sizing:border-box;
+  width:14px;
+  height:14px;
+  min-width:14px;
+  min-height:14px;
+  aspect-ratio:1/1;
+  flex:none;
+  border:0;
+  border-radius:0;
+  background:currentColor;
+  -webkit-mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='none' stroke='black' stroke-width='1.8' stroke-opacity='0.22'/%3E%3Cpath d='M8 2a6 6 0 0 1 6 6' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round'/%3E%3C/svg%3E") center/14px 14px no-repeat;
+  mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='none' stroke='black' stroke-width='1.8' stroke-opacity='0.22'/%3E%3Cpath d='M8 2a6 6 0 0 1 6 6' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round'/%3E%3C/svg%3E") center/14px 14px no-repeat;
+  transform-origin:center;
+  animation:operation-spin .85s linear infinite;
+}
+:root[data-style="material-design"] .workbench-running-spinner.operation-spinner,
+.workbench-running-spinner.operation-spinner{
+  width:12px;
+  height:12px;
+  min-width:12px;
+  min-height:12px;
+  -webkit-mask-size:12px 12px;
+  mask-size:12px 12px;
+}
+.approval-actions button[data-submitting=true]::before{
+  width:12px;
+  height:12px;
+  border:0;
+  border-radius:0;
+  background:currentColor;
+  -webkit-mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='none' stroke='black' stroke-width='1.8' stroke-opacity='0.22'/%3E%3Cpath d='M8 2a6 6 0 0 1 6 6' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round'/%3E%3C/svg%3E") center/12px 12px no-repeat;
+  mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='none' stroke='black' stroke-width='1.8' stroke-opacity='0.22'/%3E%3Cpath d='M8 2a6 6 0 0 1 6 6' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round'/%3E%3C/svg%3E") center/12px 12px no-repeat;
+  transform-origin:center;
+  animation:operation-spin .85s linear infinite;
+}
+@media(prefers-reduced-motion:reduce){
+  :root[data-style="material-design"] .operation-spinner,
+  .operation-spinner,
+  .chat-status-icon.operation-spinner{
+    animation:none;
+  }
+}
+
+/* Subagent read-only session: visual parity with the main agent conversation stage */
+:root[data-style="material-design"] .subagent-session-page .team-observer-head{
+  position:relative;
+  z-index:2;
+  align-items:center;
+  padding:11px var(--pad-x);
+  background:var(--paper);
+  border-bottom:1px solid var(--seam-line-soft,var(--line-soft));
+  box-shadow:var(--header-shadow);
+}
+:root[data-style="material-design"] .subagent-session-page .team-observer-head > .team-observer-head-actions{
+  flex:0 1 auto;
+  justify-content:flex-end;
+}
+:root[data-style="material-design"] .subagent-session-page #team-observer-title{
+  font-size:16px;
+  font-weight:620;
+  line-height:1.35;
+}
+:root[data-style="material-design"] .subagent-session-page .team-observer-back,
+:root[data-style="material-design"] .subagent-session-page #team-observer-refresh{
+  min-height:30px;
+  padding:4px 10px;
+  font-size:12.5px;
+}
+.subagent-session-page .team-observer-stage{
+  flex:1 1 auto;
+  min-height:0;
+  display:flex;
+  flex-direction:column;
+  background:var(--paper);
+  border-bottom:1px solid var(--seam-line-soft,var(--line-soft));
+}
+.subagent-session-page .team-observer-body{
+  flex:1 1 auto;
+  min-height:0;
+  padding:14px var(--pad-x) 24px;
+  background:var(--paper);
+}
+.subagent-session-page .team-observer-inner{
+  width:100%;
+  max-width:var(--measure-chat);
+  margin:0 auto;
+  min-width:0;
+}
+.subagent-session-page .team-observer-toolbar{
+  margin-bottom:14px;
+  padding-bottom:8px;
+  border-bottom:1px solid var(--line-soft);
+}
+:root[data-style="material-design"] .subagent-session-page .team-observer-pager button{
+  min-height:28px;
+  padding:3px 10px;
+  font-size:12px;
+  background:transparent;
+  border-color:var(--line-soft);
+  color:var(--muted-strong);
+}
+:root[data-style="material-design"] .subagent-session-page .team-observer-pager button:hover:not([aria-disabled="true"]){
+  background:var(--state-hover);
+  border-color:var(--line-strong);
+  color:var(--text-strong);
+}
+.subagent-session-page .team-observer-transcript{
+  display:block;
+  min-width:0;
+}
+.subagent-session-page .team-observer-transcript .team-observer-msg.msg-user{
+  width:fit-content;
+  max-width:min(82%,38rem);
+  margin:0 0 18px auto;
+  padding:11px 16px;
+  border-radius:16px 16px 4px 16px;
+  background:var(--user-bubble);
+  border:1px solid var(--line-soft);
+}
+.subagent-session-page .team-observer-transcript .team-observer-msg.msg-assistant{
+  width:100%;
+  max-width:var(--measure-chat);
+  margin:0 auto 18px;
+  padding:4px 0 6px;
+  border:0;
+  border-radius:0;
+  background:transparent;
+  box-shadow:none;
+}
+.subagent-session-page .team-observer-transcript .team-observer-msg.msg-assistant > :not(.message-reasoning){
+  margin-inline:15px;
+}
+.subagent-session-page .team-observer-transcript .team-observer-msg.msg-assistant + .team-observer-msg.msg-assistant{
+  border-top:1px solid var(--line-soft);
+  padding-top:14px;
+}
+.subagent-session-page .team-observer-transcript .team-observer-message{
+  margin:0;
+  font-family:inherit;
+  font-size:var(--text-body);
+  line-height:1.65;
+  color:var(--text);
+  white-space:pre-wrap;
+  overflow-wrap:anywhere;
+}
+.subagent-session-page .team-observer-diagnostics{
+  margin-top:20px;
+  padding-top:12px;
+  border-top:1px solid var(--line-soft);
+  display:flex;
+  flex-direction:column;
+  gap:8px;
+}
+.subagent-session-page .team-observer-drawer{
+  border:1px solid var(--line-soft);
+  border-radius:var(--radius-sm);
+  background:var(--soft);
+  padding:6px 10px;
+}
+.subagent-session-page .team-observer-drawer > summary{
+  display:flex;
+  align-items:center;
+  gap:8px;
+  cursor:pointer;
+  font-size:12.5px;
+  font-weight:550;
+  color:var(--muted-strong);
+  user-select:none;
+}
+.subagent-session-page .team-observer-drawer[open] > summary{
+  margin-bottom:8px;
+  color:var(--text-strong);
+}
+:root[data-style="material-design"] .subagent-session-page .team-observer-readonly-bar,
+.subagent-session-page .team-observer-readonly-bar{
+  flex:none;
+  display:block;
+  padding:8px var(--pad-x) max(10px,env(safe-area-inset-bottom));
+  border-top:0;
+  background:var(--dock-bg,var(--soft));
+  box-shadow:var(--dock-shadow);
+}
+.subagent-session-page .team-observer-readonly-card{
+  width:100%;
+  max-width:var(--measure-chat);
+  margin:0 auto;
+  padding:10px 14px;
+  border:1px solid var(--seam-line,var(--line));
+  border-radius:var(--radius-lg);
+  background:var(--tray-bg,var(--card-bg));
+  box-shadow:var(--card-edge-shadow);
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  justify-content:space-between;
+  gap:8px 12px;
+  font-size:12.5px;
+  color:var(--muted-strong);
+}
+:root[data-style="material-design"] .subagent-session-page .team-observer-readonly-card button{
+  min-height:30px;
+  padding:4px 12px;
+  font-size:12.5px;
+}

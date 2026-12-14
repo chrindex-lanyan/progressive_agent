@@ -14,7 +14,6 @@ function installFakeDom(t) {
   const nodes = new Map();
   const makeNode = (tag = 'div', text = '') => {
     const node = new Node(tag, text);
-    node.value = '';
     node.open = false;
     node.scrollTop = 0;
     const origAppend = node.append.bind(node);
@@ -367,4 +366,80 @@ test('subagent observer folds >3 runs and >4 tools and resets on member switch',
   get('team-observer-tools-toggle').onclick();
   assert.equal(get('team-observer-tools').children.length, 6);
   assert.equal(get('team-observer-tools-toggle').textContent, '收起');
+});
+
+test('operation spinner uses crisp geometric vector mask with aspect-ratio 1/1 and zero hex', () => {
+  const styles = readFileSync(new URL('../../static/styles.css', import.meta.url), 'utf8');
+  assert.match(styles, /\.chat-status-icon\.operation-spinner\{[\s\S]*?width:14px;[\s\S]*?height:14px;[\s\S]*?aspect-ratio:1\/1;[\s\S]*?stroke-linecap='round'/);
+  assert.match(styles, /\.workbench-running-spinner\.operation-spinner\{[\s\S]*?width:12px;[\s\S]*?height:12px/);
+  assert.doesNotMatch(styles, /#[0-9a-fA-F]{3,8}\b/);
+});
+
+test('subagent session renders main-chat bubbles, rich assistant Markdown, copy buttons, and collapsed diagnostics drawers', async t => {
+  const {get} = installFakeDom(t);
+  const dialog = get('team-member-observer');
+  dialog.showModal = () => { dialog.open = true; };
+  dialog.close = () => { dialog.open = false; };
+  const state = createState();
+  state.authenticated = true;
+  state.session = {id: 's1'};
+  state.data = {session: state.session, metadata: {lifecycle: 'active'}, configuration: {ready: true}, controls: {}};
+  state.capabilities = new Set([...TEAM_CAPABILITIES, 'team.completion.list', 'team.member.observe']);
+
+  const members = [{id: 'a', name: 'Code Reviewer', role: 'member', status: 'active', revision: 1}];
+  const rpc = {
+    async call(method) {
+      if (method === 'team.get') {
+        return {
+          session_id: 's1',
+          members,
+          activity: {members: [], active_dispatches: [], active_runs: [], recent_completions: []},
+          capabilities: {single_turn: true},
+        };
+      }
+      if (method === 'team.member.observe') {
+        return {
+          session_id: 's1',
+          member: {id: 'a', name: 'Code Reviewer', status: 'active'},
+          history: {
+            messages: [
+              {id: 'm1', role: 'user', content: '请审查 auth 模块', truncated: false, created_at: '2026-12-14T10:00:00Z'},
+              {id: 'm2', role: 'assistant', content: '## 结论\n\n- **通过**\n\n```js\nconst ok = true;\n```', truncated: false, created_at: '2026-12-14T10:01:00Z'},
+            ],
+            before_message_id: null,
+          },
+          runs: [],
+          tools: [],
+        };
+      }
+      return [];
+    },
+  };
+  const clock = {setTimeout: () => 1, clearTimeout: () => {}};
+  const view = createTeamView(state, {rpc, clock});
+  view.syncSession(true);
+  await settle();
+  const obsBtn = descendants(get('settings-team-members')).find(n => n.className === 'team-member-observe');
+  obsBtn.onclick();
+  await settle();
+  await settle();
+
+  const items = get('team-observer-history').children;
+  assert.equal(items.length, 2);
+  assert.match(items[0].className, /\bmsg-row\b.*\bmsg-user\b/);
+  assert.match(items[1].className, /\bmsg-row\b.*\bmsg-assistant\b/);
+  // Assistant message renders rich Markdown (heading + strong + code block) and copy button.
+  const assistantNodes = descendants(items[1]);
+  assert.ok(assistantNodes.some(n => n.tagName === 'H5' && n.textContent === '结论'));
+  assert.ok(assistantNodes.some(n => n.tagName === 'STRONG' && n.textContent === '通过'));
+  assert.ok(assistantNodes.some(n => n.tagName === 'PRE'));
+  assert.ok(assistantNodes.some(n => n.className === 'msg-copy-btn'));
+  // User/lead message also gets copy button.
+  assert.ok(descendants(items[0]).some(n => n.className === 'msg-copy-btn'));
+
+  // Diagnostics drawers exist in index.html and default collapsed.
+  const html = readFileSync(new URL('../../static/index.html', import.meta.url), 'utf8');
+  assert.match(html, /<details id="team-observer-runs-drawer" class="team-observer-drawer">/);
+  assert.match(html, /<details id="team-observer-tools-drawer" class="team-observer-drawer">/);
+  assert.match(html, /class="composer team-observer-readonly-bar"/);
 });

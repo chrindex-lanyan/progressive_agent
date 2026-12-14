@@ -1,4 +1,5 @@
-import {el} from '../renderers/safe.mjs';
+import {el,markdown,boundedPre} from '../renderers/safe.mjs';
+import {messageCopyButton} from '../renderers/messages.mjs';
 import {formatLocalTime,formatTimeRange} from '../time.mjs';
 import {context,current} from '../state.mjs';
 import {humanizeError} from '../rpc.mjs';
@@ -122,6 +123,8 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
     runsExpanded = false; toolsExpanded = false; lastDto = null;
     const runsToggle = $('team-observer-runs-toggle'); if (runsToggle) runsToggle.hidden = true;
     const toolsToggle = $('team-observer-tools-toggle'); if (toolsToggle) toolsToggle.hidden = true;
+    const runsDrawer = $('team-observer-runs-drawer'); if (runsDrawer) runsDrawer.open = false;
+    const toolsDrawer = $('team-observer-tools-drawer'); if (toolsDrawer) toolsDrawer.open = false;
     newerCursors.length = 0;
     activity = 0; waiting = stale = unread = false;
     clearRows(); controls(); select.replaceChildren(); status.textContent = '';
@@ -169,7 +172,7 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
     return true;
   }
   function renderRows(host, rows, empty, render) {
-    if (!rows.length) host.append(el(document, 'li', 'empty', empty));
+    if (!rows.length) host.append(el(document, host.tagName === 'UL' ? 'li' : 'p', 'empty', empty));
     else for (const row of rows) host.append(render(row));
   }
   function row(title, lines) {
@@ -378,10 +381,28 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
     history.replaceChildren();
     if (stepPage && !dto.runs.some(run => run.run_id === stepPage.run)) closeSteps();
     renderRows(history, dto.history.messages, '[空]', message => {
-      const item = row((message.role === 'user' ? '主控' : '子智能体') + ' · ' + (formatLocalTime(message.created_at) ?? '—'), []);
-      item.className = 'card team-observer-msg is-' + message.role;
+      const isUser = message.role === 'user';
+      const item = el(document, 'article', 'msg-row ' + (isUser ? 'msg-user' : 'msg-assistant') + ' team-observer-msg is-' + message.role);
       item.dataset.role = message.role;
-      item.append(el(document, 'p', 'team-observer-message', message.content));
+      const head = el(document, 'div', 'msg-head');
+      head.append(el(document, 'strong', '', isUser ? '主控' : '子智能体'));
+      const timeText = formatLocalTime(message.created_at);
+      if (timeText) head.append(el(document, 'span', 'badge', timeText));
+      const copyable = typeof message.content === 'string' && message.content.trim().length > 0;
+      if (isUser && copyable) {
+        head.append(messageCopyButton(document, message.content, {role: 'user', clippedBody: message.truncated === true}));
+      }
+      item.append(head);
+      if (isUser) {
+        item.append(boundedPre(document, message.content, 'message-text team-observer-message'));
+      } else {
+        item.append(markdown(document, message.content));
+        if (copyable) {
+          const actions = el(document, 'div', 'msg-actions');
+          actions.append(messageCopyButton(document, message.content, {role: 'assistant', clippedBody: message.truncated === true}));
+          item.append(actions);
+        }
+      }
       if (message.truncated) item.append(el(document, 'p', 'hint', '正文已截断。'));
       return item;
     });
@@ -493,6 +514,8 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
     const chosen = roster.find(member => member.id === id);
     if (!chosen) return;
     runsExpanded = false; toolsExpanded = false; lastDto = null;
+    const runsDrawer = $('team-observer-runs-drawer'); if (runsDrawer) runsDrawer.open = false;
+    const toolsDrawer = $('team-observer-tools-drawer'); if (toolsDrawer) toolsDrawer.open = false;
     select.replaceChildren();
     for (const member of roster) {
       const option = el(document, 'option', '', value(member.name));
@@ -543,7 +566,10 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
       const chosenOption = Array.from(select.options).find(item => item.value === select.value);
       if (titleEl && chosenOption) titleEl.textContent = chosenOption.textContent || '成员子会话';
       if (stateBadge) stateBadge.hidden = true;
-      runsExpanded = false; toolsExpanded = false; lastDto = null; clearRows(); status.textContent = '正在读取子会话…';
+      runsExpanded = false; toolsExpanded = false; lastDto = null;
+      const runsDrawer = $('team-observer-runs-drawer'); if (runsDrawer) runsDrawer.open = false;
+      const toolsDrawer = $('team-observer-tools-drawer'); if (toolsDrawer) toolsDrawer.open = false;
+      clearRows(); status.textContent = '正在读取子会话…';
       onStateChange?.(select.value);
       delay('select', SELECT_DELAY, () => load(null));
       controls();

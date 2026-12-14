@@ -91,7 +91,7 @@ export async function copyPlainText(doc,value) {
     }
   }catch{return false;}
 }
-function messageCopyButton(doc,text,{role,clippedBody}={}) {
+export function messageCopyButton(doc,text,{role,clippedBody}={}) {
   const idleTitle=clippedBody?'复制当前预览正文':role==='assistant'?'复制回答':'复制消息';
   const btn=el(doc,'button','msg-copy-btn');
   btn.type='button';

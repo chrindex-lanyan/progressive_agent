@@ -31,13 +31,13 @@
 <div id="sidebar-resizer" class="pane-resizer" role="separator" aria-orientation="vertical" aria-label="调整工作区导航宽度" aria-controls="session-sidebar" tabindex="0" aria-valuemin="208" aria-valuemax="480" aria-valuenow="280" title="拖动调整宽度；双击恢复默认"></div>
 <main id="chat-section" class="chat">
 <dialog id="team-member-observer" class="settings-dialog team-observer subagent-session-page" aria-labelledby="team-observer-title" aria-describedby="team-observer-note">
-  <header class="settings-head team-observer-head">
+  <header class="chat-header team-observer-head">
     <div class="team-observer-head-main">
       <button id="team-observer-close" class="team-observer-back" type="button" autofocus>← 返回主会话</button>
       <div class="team-observer-title-group">
         <h2 id="team-observer-title">成员子会话</h2>
         <span id="team-observer-state" class="badge team-observer-state" hidden></span>
-        <span id="team-observer-note" class="badge">只读</span>
+        <span id="team-observer-note" class="badge is-muted">只读</span>
       </div>
     </div>
     <div class="team-observer-head-actions">
@@ -46,22 +46,36 @@
       <button id="team-observer-refresh" type="button">刷新</button>
     </div>
   </header>
-  <div class="settings-body team-observer-body">
-    <div class="team-observer-inner">
-      <div class="team-observer-toolbar">
-        <div class="actions" aria-label="子会话分页"><button id="team-observer-older" type="button">较早一页</button><button id="team-observer-newer" type="button">较新一页</button><button id="team-observer-latest" type="button">最新一页</button></div>
-        <p id="team-observer-status" class="status" role="status" aria-live="polite"></p>
+  <div class="conversation-stage team-observer-stage">
+    <div id="team-observer-scroll" class="conversation-scroll settings-body team-observer-body">
+      <div class="team-observer-inner">
+        <div class="team-observer-toolbar">
+          <div class="actions team-observer-pager" aria-label="子会话分页"><button id="team-observer-older" type="button">较早一页</button><button id="team-observer-newer" type="button">较新一页</button><button id="team-observer-latest" type="button">最新一页</button></div>
+          <p id="team-observer-status" class="status" role="status" aria-live="polite"></p>
+        </div>
+        <p id="team-observer-freshness" class="hint team-observer-freshness" role="status" aria-live="polite" hidden></p>
+        <div id="team-observer-history" class="team-observer-transcript" role="log" aria-label="子智能体对话记录"></div>
+        <div class="team-observer-diagnostics">
+          <details id="team-observer-runs-drawer" class="team-observer-drawer">
+            <summary><span id="team-observer-runs-title">运行状态</span> <span id="team-observer-runs-count" class="badge" hidden></span></summary>
+            <ul id="team-observer-runs" class="cards"></ul>
+            <button id="team-observer-runs-toggle" type="button" class="list-fold-toggle" aria-controls="team-observer-runs" aria-expanded="false" hidden></button>
+            <section id="team-observer-steps" class="team-observer-steps" aria-label="运行步骤" hidden></section>
+          </details>
+          <details id="team-observer-tools-drawer" class="team-observer-drawer">
+            <summary><span id="team-observer-tools-title">近期工具</span> <span id="team-observer-tools-count" class="badge" hidden></span></summary>
+            <ul id="team-observer-tools" class="cards"></ul>
+            <button id="team-observer-tools-toggle" type="button" class="list-fold-toggle" aria-controls="team-observer-tools" aria-expanded="false" hidden></button>
+          </details>
+        </div>
       </div>
-      <p id="team-observer-freshness" class="hint team-observer-freshness" role="status" aria-live="polite" hidden></p>
-      <section class="team-observer-section" aria-labelledby="team-observer-history-title"><h3 id="team-observer-history-title">对话记录</h3><ul id="team-observer-history" class="cards team-observer-transcript"></ul></section>
-      <section class="team-observer-section" aria-labelledby="team-observer-runs-title"><div class="section-heading inspector-list-head"><h3 id="team-observer-runs-title">运行状态 <span id="team-observer-runs-count" class="badge" hidden></span></h3></div><ul id="team-observer-runs" class="cards"></ul><button id="team-observer-runs-toggle" type="button" class="list-fold-toggle" aria-controls="team-observer-runs" aria-expanded="false" hidden></button></section>
-      <section id="team-observer-steps" class="team-observer-steps" aria-label="运行步骤" hidden></section>
-      <section class="team-observer-section" aria-labelledby="team-observer-tools-title"><div class="section-heading inspector-list-head"><h3 id="team-observer-tools-title">近期工具 <span id="team-observer-tools-count" class="badge" hidden></span></h3></div><ul id="team-observer-tools" class="cards"></ul><button id="team-observer-tools-toggle" type="button" class="list-fold-toggle" aria-controls="team-observer-tools" aria-expanded="false" hidden></button></section>
     </div>
   </div>
-  <footer class="team-observer-readonly-bar" role="note">
-    <span class="team-observer-readonly-text">子智能体只读会话 · 用户不能向子智能体发消息</span>
-    <button id="team-observer-back" type="button">返回主会话</button>
+  <footer class="composer team-observer-readonly-bar" role="note">
+    <div class="team-observer-readonly-card">
+      <span class="team-observer-readonly-text">子智能体只读会话 · 用户不能向子智能体发消息</span>
+      <button id="team-observer-back" type="button">返回主会话</button>
+    </div>
   </footer>
 </dialog><header class="chat-header"><button id="sidebar-toggle" class="icon-button" type="button" aria-label="收起工作区导航" title="收起工作区导航" aria-controls="session-sidebar" aria-expanded="true"><svg class="sidebar-toggle-icon" viewBox="0 0 20 20" aria-hidden="true"><rect x="2.5" y="3.5" width="15" height="13" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M7.5 3.5v13" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></button><div><p class="eyebrow">CONVERSATION</p><h1 id="chat-title">选择或新建会话</h1><p id="chat-meta" class="muted"></p><span id="model-binding" class="badge">尚未绑定模型</span><span id="model-readiness-chip" class="badge status-chip" hidden></span><span id="approval-chip" class="badge status-chip" hidden></span><span id="question-chip" class="badge status-chip" hidden></span><button id="handle-approval" class="session-attention" type="button" aria-controls="pending-approval-dock" hidden>处理审批</button></div><button id="inspector-toggle" type="button" aria-controls="inspector" aria-expanded="false" aria-label="会话工具" title="会话工具"><svg class="inspector-toggle-icon" viewBox="0 0 20 20" aria-hidden="true"><rect x="2.5" y="3.5" width="15" height="13" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M12.5 3.5v13" fill="none" stroke="currentColor" stroke-width="1.5"/></svg><span id="attention-count" class="badge" hidden>0</span></button></header>
 <div id="workbench-main-empty" class="notice workbench-main-empty" hidden><p>选择左侧会话，或点 ＋ 新建。</p></div>

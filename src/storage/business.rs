@@ -893,43 +893,56 @@ impl Storage {
         approved: bool,
         reason: &str,
     ) -> std::result::Result<ApprovalRecord, RpcError> {
-        self.check_healthy()?;
-        let mut record = self
-            .find_approval(id)
-            .map_err(storage_error)?
-            .ok_or_else(|| RpcError::new(NOT_FOUND, "approval not found"))?;
-        self.get_session(record.session_id)?;
-        let status = if approved { "approved" } else { "denied" };
-        if record.status != "pending" {
-            if record.status == status {
-                return Ok(record);
-            }
-            return Err(RpcError::new(CONFLICT, "approval decision is irreversible"));
-        }
-        if approved {
-            self.require_active(record.session_id)?;
-        }
-        record.status = status.into();
-        record.reason = Some(reason.into());
-        record.updated_at = now_timestamp();
-        let changed = self
-            .db
-            .execute(
-                "UPDATE approvals SET status=?1,reason=?2,updated_at=?3 WHERE id=?4 AND status='pending'",
-                params![status, reason, record.updated_at, id.to_string()],
-            )
-            .map_err(storage_error)?;
-        if changed == 0 {
-            let current = self
+        self.decide_approval_with_change(id, approved, reason)
+            .map(|(record, _)| record)
+    }
+
+    pub fn decide_approval_with_change(
+        &mut self,
+        id: Uuid,
+        approved: bool,
+        reason: &str,
+    ) -> std::result::Result<(ApprovalRecord, bool), RpcError> {
+        let result = (|| {
+            self.check_healthy()?;
+            let mut record = self
                 .find_approval(id)
                 .map_err(storage_error)?
                 .ok_or_else(|| RpcError::new(NOT_FOUND, "approval not found"))?;
-            if current.status == status {
-                return Ok(current);
+            self.get_session(record.session_id)?;
+            let status = if approved { "approved" } else { "denied" };
+            if record.status != "pending" {
+                if record.status == status {
+                    return Ok((record, false));
+                }
+                return Err(RpcError::new(CONFLICT, "approval decision is irreversible"));
             }
-            return Err(RpcError::new(CONFLICT, "approval decision is irreversible"));
-        }
-        Ok(record)
+            if approved {
+                self.require_active(record.session_id)?;
+            }
+            record.status = status.into();
+            record.reason = Some(reason.into());
+            record.updated_at = now_timestamp();
+            let changed = self
+                .db
+                .execute(
+                    "UPDATE approvals SET status=?1,reason=?2,updated_at=?3 WHERE id=?4 AND status='pending'",
+                    params![status, reason, record.updated_at, id.to_string()],
+                )
+                .map_err(storage_error)?;
+            if changed == 0 {
+                let current = self
+                    .find_approval(id)
+                    .map_err(storage_error)?
+                    .ok_or_else(|| RpcError::new(NOT_FOUND, "approval not found"))?;
+                if current.status == status {
+                    return Ok((current, false));
+                }
+                return Err(RpcError::new(CONFLICT, "approval decision is irreversible"));
+            }
+            Ok((record, true))
+        })();
+        self.business_result(result)
     }
 
     pub fn list_approvals(

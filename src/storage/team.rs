@@ -6831,7 +6831,7 @@ impl Storage {
                         completion.status,completion.summary,completion.error_kind,
                         completion.error_code,completion.created_at,notice.id,
                         CASE WHEN notice.origin IN ('team_completion','team_manual_completion')
-                                   AND instr(notice.content,'\"untrusted_report\"') > 0
+                                   AND instr(notice.content,'\"untrusted_report\":') > 0
                              THEN 1 ELSE 0 END
                  FROM team_completions completion
                  JOIN teams team ON team.id=completion.team_id

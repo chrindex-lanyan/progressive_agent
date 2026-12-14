@@ -132,7 +132,20 @@ fn member_tool_definitions_for(
     team_send: bool,
 ) -> Result<Vec<Value>, RpcError> {
     let host = runtime.backend.definitions();
-    let mut names = member_tool_names(runtime);
+    let is_remote = !runtime.backend.location().is_local();
+    let mut names: Vec<&'static str> = member_tool_names(runtime)
+        .into_iter()
+        .filter(|name| {
+            // Remote workspaces omit `command.execute` when the remote host
+            // lacks bwrap (ADR-094). Degrade cleanly instead of blocking all
+            // team member spawns on that workspace.
+            if is_remote && *name == "command.execute" {
+                host.iter().any(|def| def["function"]["name"] == *name)
+            } else {
+                true
+            }
+        })
+        .collect();
     if team_send {
         names.push(super::team_messaging::SEND);
     }
@@ -918,6 +931,11 @@ impl Engine {
                 .denied(step_index, &slot, "member_tool_unsupported", true)
                 .await;
         }
+        if slot.raw_arguments.len() > MAX_MEMBER_TOOL_ARGUMENT_BYTES {
+            return self
+                .denied(step_index, &slot, "member_tool_arguments_too_large", false)
+                .await;
+        }
         let (business, description) = tool_description::split(&slot.raw_arguments);
         let arguments = match serde_json::from_str::<Value>(&business) {
             Ok(arguments) => arguments,
@@ -1054,24 +1072,9 @@ impl Engine {
                     artifacts: Vec::new(),
                 },
             };
-            let format_error = outcome.result["format_error"] == true;
-            let layer_failure = outcome.status == "failed";
-            let normalized = json!({
-                "status": outcome.status,
-                "effect": outcome.effect,
-                "result": outcome.result,
-                "artifacts": [],
-            });
-            self.record_result(
-                step_index,
-                &slot,
-                &normalized,
-                &outcome.effect,
-                layer_failure,
-                format_error,
-            )
-            .await?;
-            return Ok(normalized);
+            return self
+                .settle_member_outcome(step_index, &slot, outcome, Vec::new())
+                .await;
         }
         let tools = self.runtime.tools.clone();
         let call_id = slot.call_id;
@@ -1209,8 +1212,9 @@ impl Engine {
                 )
                 .await
         };
+        let mut outcome = outcome;
         let mut artifacts = Vec::new();
-        for artifact in outcome.artifacts {
+        for artifact in std::mem::take(&mut outcome.artifacts) {
             if digest(&artifact.bytes) != artifact.sha256 {
                 self.runtime.poison();
                 return Err(problem("member tool artifact hash mismatch"));
@@ -1225,6 +1229,17 @@ impl Engine {
                 "media_type":artifact.media_type,
             }));
         }
+        self.settle_member_outcome(step_index, &slot, outcome, artifacts)
+            .await
+    }
+
+    async fn settle_member_outcome(
+        &mut self,
+        step_index: u32,
+        slot: &CallSlot,
+        outcome: ToolOutcome,
+        artifacts: Vec<Value>,
+    ) -> Result<Value, RpcError> {
         let format_error = outcome.result["format_error"] == true;
         let outcome_status = outcome.status.clone();
         let outcome_effect = outcome.effect.clone();
@@ -1279,7 +1294,7 @@ impl Engine {
         }
         self.record_result(
             step_index,
-            &slot,
+            slot,
             &normalized,
             &recorded_effect,
             format_error,
@@ -1422,8 +1437,13 @@ impl Engine {
                     if error.code() == "model_admission_refused" {
                         self.settle_unsent_step(request_id, inbox).await?;
                     } else {
+                        let usage = error
+                            .partial()
+                            .and_then(|value| value.get("usage"))
+                            .filter(|value| value.is_object())
+                            .cloned();
                         self.runtime
-                            .settle_budget(self.session, request_id, "failed", None)
+                            .settle_budget(self.session, request_id, "failed", usage)
                             .await?;
                     }
                     let error = provider_error(error);

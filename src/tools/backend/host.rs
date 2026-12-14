@@ -467,7 +467,7 @@ impl ToolHost {
             }
             "file.edit" => {
                 let a: EditArgs = decode(&arguments)?;
-                if self.inner.blackboard_only && a.edits.iter().any(|e| e.new.contains(' ')) {
+                if self.inner.blackboard_only && a.edits.iter().any(|e| e.new.contains('\0')) {
                     return Err(format_err("invalid_edits"));
                 }
                 if a.expected_sha256.len() != 64
@@ -504,7 +504,7 @@ impl ToolHost {
                 if a.content.len() > s.max_file_bytes {
                     return Err(format_err("content_too_large"));
                 }
-                if self.inner.blackboard_only && a.content.contains(' ') {
+                if self.inner.blackboard_only && a.content.contains('\0') {
                     return Err(format_err("invalid_content"));
                 }
                 if a.create_new {

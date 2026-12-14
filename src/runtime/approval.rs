@@ -855,37 +855,33 @@ impl RuntimeService {
                 o.paused = false;
             }
         }
-        // Timeout/cancel is a durable denial; a racing decision may already have
-        // won SQL but cannot restore a cancelled/expired in-memory owner.
-        let pending = self
+        // Timeout/cancel is a durable denial; only the CAS winner appends
+        // `approval.decided` so a concurrent operator denial is never duplicated.
+        match self
             .db(move |s| {
-                Ok(s.approval_in_session(session, id)?
-                    .is_some_and(|a| a.status == "pending"))
+                if s.approval_in_session(session, id)?.is_none() {
+                    return Ok(false);
+                }
+                s.decide_approval_with_change(id, false, "approval expired or owner cancelled")
+                    .map(|(_, transitioned)| transitioned)
             })
-            .await?;
-        if pending {
-            // A racing decision may have committed between the pending read
-            // and this CAS. Keep the winner's terminal record and do not append
-            // a second, false denial event; the owner is already cleared.
-            match self
-                .db(move |s| s.decide_approval(id, false, "approval expired or owner cancelled"))
-                .await
-            {
-                Ok(_) => {
-                    self.append(
-                        session,
-                        "approval.decided",
-                        json!({"approval_id":id,"approved":false,"reason":"expired_or_cancelled"}),
-                    )
-                    .await?;
-                }
-                Err(error) if error.code == crate::wire::CONFLICT => {
-                    log::warn!(
-                        "approval {id} changed while the waiter timed out; keeping the committed decision"
-                    );
-                }
-                Err(error) => return Err(error),
+            .await
+        {
+            Ok(true) => {
+                self.append(
+                    session,
+                    "approval.decided",
+                    json!({"approval_id":id,"approved":false,"reason":"expired_or_cancelled"}),
+                )
+                .await?;
             }
+            Ok(false) => {}
+            Err(error) if error.code == crate::wire::CONFLICT => {
+                log::warn!(
+                    "approval {id} changed while the waiter timed out; keeping the committed decision"
+                );
+            }
+            Err(error) => return Err(error),
         }
         self.save_run(session, run, "active", None).await?;
         if decision {

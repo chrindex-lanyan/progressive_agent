@@ -2202,3 +2202,46 @@ fn continuation_configuration_update_changes_effort_without_rewriting_root() {
         third["input"].as_array().unwrap().as_slice()
     );
 }
+
+#[test]
+fn continuation_malformed_function_call_is_retryable_once() {
+    let invalid = json!({
+        "type": "function_call",
+        "id": "fc_1",
+        "call_id": "call_1",
+        "name": "exec\u{FFFD}",
+        "arguments": "{}",
+        "status": "completed",
+    });
+    let err = validate_item(&invalid, false).expect_err("invalid function name must fail");
+    assert_eq!(err.code(), "continuation_function_call");
+    assert_eq!(
+        err.retry_policy(),
+        crate::providers::chat::RetryPolicy::Once
+    );
+
+    let duplicate = vec![
+        json!({
+            "type": "function_call",
+            "id": "fc_1",
+            "call_id": "call_dup",
+            "name": "file_read",
+            "arguments": "{}",
+            "status": "completed",
+        }),
+        json!({
+            "type": "function_call",
+            "id": "fc_2",
+            "call_id": "call_dup",
+            "name": "file_read",
+            "arguments": "{}",
+            "status": "completed",
+        }),
+    ];
+    let dup_err = project_output(&duplicate, false).expect_err("duplicate call_id must fail");
+    assert_eq!(dup_err.code(), "duplicate_tool_call_id");
+    assert_eq!(
+        dup_err.retry_policy(),
+        crate::providers::chat::RetryPolicy::Once
+    );
+}

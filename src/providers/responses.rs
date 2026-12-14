@@ -68,11 +68,22 @@ pub(super) fn build_request(
     build_request_with_fallback(config, messages, tools, false)
 }
 
+#[cfg(test)]
 pub(super) fn build_request_with_fallback(
     config: &ProviderConfig,
     messages: &[Value],
     tools: &[Value],
     allow_canonical_fallback: bool,
+) -> Result<Value, ProviderError> {
+    build_request_with_options(config, messages, tools, allow_canonical_fallback, false)
+}
+
+pub(super) fn build_request_with_options(
+    config: &ProviderConfig,
+    messages: &[Value],
+    tools: &[Value],
+    allow_canonical_fallback: bool,
+    parallel_tool_calls: bool,
 ) -> Result<Value, ProviderError> {
     config.validate()?;
     let history_config = if allow_canonical_fallback {
@@ -91,13 +102,20 @@ pub(super) fn build_request_with_fallback(
         &history_config,
         &original_tools,
         allow_canonical_fallback,
+        parallel_tool_calls,
     )?;
     if input.is_empty() {
         return Err(fail("protocol", "empty_input"));
     }
-    let mut body = request_body(&history_config, &instructions, input, &original_tools);
+    let mut body = request_body_with_parallel(
+        &history_config,
+        &instructions,
+        input,
+        &original_tools,
+        parallel_tool_calls,
+    );
     if config.responses_dynamic_tools {
-        continuation::append_tools(&mut body, &tools)?;
+        continuation::append_tools(&mut body, &tools, parallel_tool_calls)?;
     }
     if config.responses_configuration_updates {
         continuation::append_configuration(config, &mut body)?;
@@ -105,11 +123,12 @@ pub(super) fn build_request_with_fallback(
     Ok(body)
 }
 
-fn request_body(
+fn request_body_with_parallel(
     config: &ProviderConfig,
     instructions: &str,
     input: Vec<Value>,
     tools: &[Value],
+    parallel_tool_calls: bool,
 ) -> Value {
     let mut body = json!({
         "model": config.model,
@@ -122,7 +141,7 @@ fn request_body(
     if !tools.is_empty() {
         body["tools"] = json!(tools);
         body["tool_choice"] = json!("auto");
-        body["parallel_tool_calls"] = json!(false);
+        body["parallel_tool_calls"] = json!(parallel_tool_calls);
     }
     if continuation::enabled(config) {
         body["reasoning"] = json!({"effort":config.reasoning_effort});
@@ -177,6 +196,7 @@ fn project_messages(
     config: &ProviderConfig,
     tools: &[Value],
     allow_canonical_fallback: bool,
+    parallel_tool_calls: bool,
 ) -> Result<(String, Vec<Value>), ProviderError> {
     let Some((system, rest)) = messages.split_first() else {
         return Err(fail("configuration", "empty_messages"));
@@ -256,11 +276,18 @@ fn project_messages(
                 if (!allow_canonical_fallback && continuation::enabled(config))
                     || message.contains_key(continuation::FIELD)
                 {
-                    let mut prefix = request_body(config, &instructions, input.clone(), tools);
-                    match continuation::project(
+                    let mut prefix = request_body_with_parallel(
+                        config,
+                        &instructions,
+                        input.clone(),
+                        tools,
+                        parallel_tool_calls,
+                    );
+                    match continuation::project_with_parallel(
                         &Value::Object(message.clone()),
                         config,
                         &mut prefix,
+                        parallel_tool_calls,
                     ) {
                         Ok(output) => {
                             input = prefix["input"].as_array().unwrap().clone();
@@ -1016,6 +1043,11 @@ impl Collector {
                 // A refusal is a terminal outcome, not an empty answer. Mark it
                 // here and turn it into a stable provider error on completion.
                 let _ = optional_string(root, "delta")?;
+                self.refused = true;
+                Ok(())
+            }
+            "response.refusal.done" => {
+                let _ = optional_string(root, "refusal")?;
                 self.refused = true;
                 Ok(())
             }

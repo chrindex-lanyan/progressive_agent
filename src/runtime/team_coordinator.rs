@@ -343,9 +343,9 @@ impl TeamCoordinator {
                         MemberRunProgress::default(),
                     )
                     .await;
-                    self.runs.unregister(run_id);
                     match finalized {
                         Some(finalized) => {
+                            self.runs.unregister(run_id);
                             self.runs.notify_changed();
                             if !finalized.late
                                 && finalized.notice_input_id.is_some()
@@ -385,6 +385,8 @@ impl TeamCoordinator {
                                 })
                             })
                             .await;
+                            self.runs.unregister(run_id);
+                            self.runs.notify_changed();
                             if matches!(quarantined, Ok(Ok(_))) {
                                 log::warn!(
                                     "member prompt failure finalizer failed; member {member_id} quarantined for run {run_id}"

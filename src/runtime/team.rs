@@ -807,7 +807,14 @@ impl RuntimeService {
             } else {
                 "failed"
             },
-            result.as_ref().ok().and_then(|c| c.usage.clone()),
+            match &result {
+                Ok(c) => c.usage.clone(),
+                Err(error) => error
+                    .partial()
+                    .and_then(|value| value.get("usage"))
+                    .filter(|value| value.is_object())
+                    .cloned(),
+            },
         )
         .await?;
         let completion = result.map_err(|error| {

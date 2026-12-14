@@ -806,9 +806,10 @@ impl RuntimeService {
             };
             return self.settle(session, slot, outcome, false, false).await;
         }
-        let cancel = self.token(session, run)?;
+        let tool_cancel = self.token(session, run)?.child_token();
         // Tool-local deadline: the tool's own timeout remains authoritative;
-        // this only bounds a hung executor or filesystem call.
+        // this only bounds a hung executor or filesystem call without
+        // cancelling the run-wide owner token.
         let not_after = Instant::now()
             .checked_add(TOOL_EXECUTION_TIMEOUT)
             .ok_or_else(|| problem("tool deadline cannot be represented"))?;
@@ -821,7 +822,7 @@ impl RuntimeService {
                         session,
                         prepared,
                         start,
-                        cancel.clone(),
+                        tool_cancel.clone(),
                         not_after,
                         crate::jobs::FOREGROUND_WAIT,
                     )
@@ -840,7 +841,7 @@ impl RuntimeService {
                 Ok(host
                     .execute_with_deadline_and_revocation(
                         prepared,
-                        cancel.clone(),
+                        tool_cancel.clone(),
                         start,
                         not_after,
                         self.storage_poisoned.clone(),
@@ -854,7 +855,7 @@ impl RuntimeService {
         let mut outcome = tokio::select! {
             result=&mut execute=> result?,
             _=tokio::time::sleep_until(tokio::time::Instant::from_std(not_after))=>{
-                cancel.cancel();
+                tool_cancel.cancel();
                 execute.await?
             }
         };
@@ -1124,7 +1125,8 @@ impl RuntimeService {
         let trackable = !repeat_reminder_exempt(&slot.name)
             && !slot.name.is_empty()
             && slot.name.len() <= REPEAT_REMINDER_MAX_TOOL_BYTES;
-        let arguments = trackable.then(|| normalized_tool_arguments(&slot.raw_arguments));
+        let arguments = trackable
+            .then(|| normalized_tool_arguments(&tool_description::split(&slot.raw_arguments).0));
         let mut c = self.lock();
         let Some(state) = c.sessions.get_mut(&session) else {
             return;

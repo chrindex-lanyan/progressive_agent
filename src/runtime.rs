@@ -430,6 +430,14 @@ impl TeamInputAuthority {
                 }
             }
             self.inputs.insert(event.event_id, InputAuthority::Direct);
+            if let Some(id) = payload
+                .get("input_id")
+                .and_then(Value::as_str)
+                .and_then(|value| Uuid::parse_str(value).ok())
+                .filter(|value| !value.is_nil())
+            {
+                self.inputs.insert(id, InputAuthority::Direct);
+            }
             self.note_legacy_direct(event);
             return Ok(());
         }

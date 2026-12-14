@@ -751,14 +751,17 @@ pub(in crate::tools::backend) async fn prepare_launch(
     // `WorkingDirectory`, `RuntimeOnly`) cannot be bypassed via the RO host
     // toolchain bind.
     let mut extra_masks = vec![inner.root_path.clone()];
-    if let Ok(guard) = inner.protection() {
-        for entry in guard.snapshot() {
-            for path in entry.paths() {
-                extra_masks.push(path.to_path_buf());
-            }
-            if let Ok(Some(live)) = entry.live() {
-                extra_masks.push(live);
-            }
+    // Drop the protection lock before performing host filesystem lookups in `live()`.
+    let registered = inner
+        .protection()
+        .map(|guard| guard.snapshot())
+        .unwrap_or_default();
+    for entry in &registered {
+        for path in entry.paths() {
+            extra_masks.push(path.to_path_buf());
+        }
+        if let Ok(Some(live)) = entry.live() {
+            extra_masks.push(live);
         }
     }
     let host_home = std::env::var_os("HOME").map(PathBuf::from);

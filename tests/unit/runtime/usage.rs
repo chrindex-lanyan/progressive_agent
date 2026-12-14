@@ -753,3 +753,103 @@ fn predicted_trigger_prefers_protocol_prompt_tokens_and_calibrates_script_v2() {
     assert_eq!(trig2["current_input_tokens"], 41_686);
     assert_eq!(trig2["current_source"], "protocol_calibrated");
 }
+
+#[test]
+fn predicted_trigger_scopes_anchors_by_projection_version() {
+    let selection = json!({"provider_id": "deepseek", "model_id": "deepseek-chat"});
+    let mut s1 = snapshot(1, Some(2_600_000));
+    s1.payload["purpose"] = json!("main");
+    s1.payload["projection_version"] = json!(2);
+    s1.payload["selection"] = selection.clone();
+    s1.payload["provider_config"] = json!({"max_output_tokens": 131_072});
+    s1.payload["context_estimator"] = json!(crate::compaction::ESTIMATOR_SCRIPT_V3);
+    s1.payload["context_estimate_tokens"] = json!(670_000 + 131_072 + 256);
+
+    let r1 = event(
+        2,
+        "model.response",
+        json!({
+            "purpose": "main",
+            "snapshot_event_id": s1.event_id,
+            "usage": {"prompt_tokens": 783_000, "completion_tokens": 50, "total_tokens": 783_050}
+        }),
+    );
+
+    let mut s2 = snapshot(3, Some(2_200_000));
+    s2.payload["purpose"] = json!("main");
+    s2.payload["projection_version"] = json!(3);
+    s2.payload["selection"] = selection.clone();
+    s2.payload["provider_config"] = json!({"max_output_tokens": 131_072});
+    s2.payload["context_estimator"] = json!(crate::compaction::ESTIMATOR_SCRIPT_V3);
+    s2.payload["context_estimate_tokens"] = json!(560_000 + 131_072 + 256);
+
+    let r2 = event(
+        4,
+        "model.response",
+        json!({
+            "purpose": "main",
+            "snapshot_event_id": s2.event_id,
+            "usage": {"prompt_tokens": 610_000, "completion_tokens": 50, "total_tokens": 610_050}
+        }),
+    );
+
+    // Next in-flight pv=2 snapshot must calibrate against pv=2 anchor (783K + 5K = 788K),
+    // not the pv=3 anchor (610K + 115K = 725K).
+    let mut s3 = snapshot(5, Some(2_620_000));
+    s3.payload["purpose"] = json!("main");
+    s3.payload["projection_version"] = json!(2);
+    s3.payload["selection"] = selection;
+    s3.payload["provider_config"] = json!({"max_output_tokens": 131_072});
+    s3.payload["context_estimator"] = json!(crate::compaction::ESTIMATOR_SCRIPT_V3);
+    s3.payload["context_estimate_tokens"] = json!(675_000 + 131_072 + 256);
+
+    let projected = project(
+        &[s1, r1, s2, r2, s3],
+        &configuration(Some(1_000_000), "declared"),
+        &RuntimeSettings::default(),
+    );
+    let trig = &projected["compaction"]["predicted_trigger"];
+    assert_eq!(trig["current_input_tokens"], 788_000);
+    assert_eq!(trig["current_source"], "protocol_calibrated");
+}
+
+#[test]
+fn compaction_history_marks_unchanged_pv3_as_reused_and_subtracts_reserve_for_trigger() {
+    let mk_pv3 = |seq: u64, transforms: u64, replaced: u64, before_total: u64, after_total: u64| {
+        let mut s = snapshot(seq, Some(2_000_000));
+        s.payload["purpose"] = json!("main");
+        s.payload["projection_version"] = json!(3);
+        s.payload["provider_config"] = json!({"max_output_tokens": 131_072});
+        s.payload["context_estimator"] = json!(crate::compaction::ESTIMATOR_SCRIPT_V3);
+        s.payload["context_estimate_before_tokens"] = json!(before_total);
+        s.payload["context_estimate_tokens"] = json!(after_total);
+        s.payload["context_plan_summary"] = json!({
+            "l1": {"transforms": transforms, "replaced_bytes": replaced},
+            "l2": null
+        });
+        s
+    };
+    // before_total = 900_000 -> input_before = 900_000 - 131_072 - 256 = 768_672 <= strict_limit 868_672
+    // so trigger must be "soft_pressure", NOT falsely labeled "hard_gate".
+    let s1 = mk_pv3(10, 57, 250_000, 900_000, 790_000);
+    let s2 = mk_pv3(11, 57, 250_000, 902_000, 792_000);
+    let s3 = mk_pv3(12, 58, 260_000, 905_000, 793_000);
+
+    let projected = project(
+        &[s1, s2, s3],
+        &configuration(Some(1_000_000), "declared"),
+        &RuntimeSettings::default(),
+    );
+    let rows = projected["compaction"]["history"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    // Newest first: s3 (applied), s2 (reused), s1 (applied)
+    assert_eq!(rows[0]["seq"], "12");
+    assert_eq!(rows[0]["outcome"], "applied");
+    assert_eq!(rows[0]["trigger"], "soft_pressure");
+    assert_eq!(rows[1]["seq"], "11");
+    assert_eq!(rows[1]["outcome"], "reused");
+    assert_eq!(rows[1]["trigger"], "soft_pressure");
+    assert_eq!(rows[2]["seq"], "10");
+    assert_eq!(rows[2]["outcome"], "applied");
+    assert_eq!(rows[2]["trigger"], "soft_pressure");
+}

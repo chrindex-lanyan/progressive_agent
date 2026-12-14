@@ -1916,3 +1916,222 @@ async fn protocol_usage_anchor_drives_proactive_pressure_and_suppresses_overesti
         0
     );
 }
+
+async fn install_declared_window_with_tools(f: &mut Fixture, window: u32, output_tokens: u32) {
+    let mut catalog = f.runtime.registry().catalog().clone();
+    let model = catalog
+        .providers
+        .get_mut("legacy")
+        .unwrap()
+        .models
+        .get_mut("default")
+        .unwrap();
+    model.legacy_context = false;
+    model.context_window_source = crate::providers::catalog::ContextWindowSource::Declared;
+    model.context_window = window;
+    model.output_tokens = Some(output_tokens);
+    model.max_output_tokens = output_tokens;
+    model.tools = true;
+    let registry = Arc::new(
+        ProviderRegistry::with_test_lookup(
+            catalog,
+            Arc::new(|_| Some("loopback-test-only".into())),
+        )
+        .unwrap(),
+    );
+    f.runtime.shutdown();
+    f.runtime = RuntimeService::new_configured(
+        f.runtime.store.clone(),
+        f.runtime.tools.clone(),
+        registry,
+        PromptSettings::default(),
+        f.runtime.live_settings(),
+        f.runtime.events.clone(),
+    );
+    f.runtime.recover().await.unwrap();
+    f.runtime.hydrate(f.session).await.unwrap();
+    f.runtime.bind_session_model(f.session).await.unwrap();
+}
+
+#[tokio::test]
+async fn pv3_protocol_anchor_does_not_cause_pv2_compaction_ping_pong() {
+    // Reproduce the 2-step compaction ping-pong:
+    // Turn 1 (`pv=2`): produces a large tool result; provider reports real prompt_tokens
+    // above soft pressure (~210K vs ~204.8K soft limit on a 256K window) even though
+    // script_v3 heuristic is lower (high-density code).
+    // Turn 2 (`pv=3`): L1 strips the tool output; provider reports much lower prompt_tokens
+    // (155K) because the stripped tool output had higher token density than script_v3.
+    // Turn 3: must calibrate raw `pv=2` against the `pv=2` anchor (not the `pv=3` anchor!)
+    // so it stays compacted (`pv=3`) instead of bouncing back to raw `pv=2`.
+    let mut t1_done = text("listed");
+    t1_done.1["__mock_usage"] =
+        json!({"prompt_tokens": 212_000, "completion_tokens": 10, "total_tokens": 212_010});
+    let mut t2_compacted = text("turn 2 compacted");
+    t2_compacted.1["__mock_usage"] =
+        json!({"prompt_tokens": 155_000, "completion_tokens": 10, "total_tokens": 155_010});
+    let mut t3_stays_compacted = text("turn 3 stays compacted");
+    t3_stays_compacted.1["__mock_usage"] =
+        json!({"prompt_tokens": 156_000, "completion_tokens": 10, "total_tokens": 156_010});
+    let mut f = fixture(
+        vec![
+            calls(&[("big_list", "file.list", json!({"path":"big","limit":256}))]),
+            t1_done,
+            t2_compacted,
+            t3_stays_compacted,
+        ],
+        RuntimeSettings {
+            compaction: crate::compaction::CompactionSettings {
+                enabled: true,
+                l1_enabled: true,
+                l2_enabled: false,
+                l1_max_transforms: 8,
+                l1_min_result_bytes: 2_048,
+                l1_preview_bytes: 2_048,
+                l1_min_savings_bytes: 1_024,
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    let dir = f.workspace.join("big");
+    std::fs::create_dir(&dir).unwrap();
+    for idx in 0..200usize {
+        std::fs::write(dir.join(format!("{idx:04}-{}", "f".repeat(150))), b"").unwrap();
+    }
+    install_declared_window_with_tools(&mut f, 256_000, 4_096).await;
+    f.runtime.activate();
+
+    // Turn 1: creates big tool.result (~34 KB), final reply seeds pv=2 anchor at 212K.
+    context_turn(&f, "list big", false).await;
+    // Push tool.result outside keep_recent_messages = 2.
+    for msg in ["pad-1", "pad-2"] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(msg.into()))
+            .await
+            .unwrap();
+    }
+    // Turn 2: calibrated raw pv=2 >= 204.8K -> compacts with L1 (pv=3), seeds pv=3 anchor at 155K.
+    context_turn(&f, "turn 2", false).await;
+    // Turn 3: must NOT bounce back to pv=2 despite low pv=3 prompt_tokens!
+    context_turn(&f, "turn 3", false).await;
+
+    let main_pvs: Vec<u64> = events(&f)
+        .await
+        .into_iter()
+        .filter(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+        .filter_map(|e| e.payload["projection_version"].as_u64())
+        .collect();
+    assert_eq!(
+        main_pvs,
+        vec![2, 2, 3, 3],
+        "turn 3 must stay on pv=3 instead of ping-ponging back to pv=2"
+    );
+}
+
+#[tokio::test]
+async fn l1_only_pv3_pins_transforms_against_larger_tail_outputs() {
+    // With l2_enabled=false and l1_max_transforms=1, once pv=3 pins tool result A,
+    // a subsequent larger tool result B must not evict A while pinned pv=3 still fits.
+    let mut t1_done = text("small listed");
+    t1_done.1["__mock_usage"] =
+        json!({"prompt_tokens": 212_000, "completion_tokens": 10, "total_tokens": 212_010});
+    let mut t2_pv3 = text("turn 2 pv3");
+    t2_pv3.1["__mock_usage"] =
+        json!({"prompt_tokens": 190_000, "completion_tokens": 10, "total_tokens": 190_010});
+    let mut t3_done = text("large listed");
+    t3_done.1["__mock_usage"] =
+        json!({"prompt_tokens": 195_000, "completion_tokens": 10, "total_tokens": 195_010});
+    let mut t4_pv3 = text("turn 4 pinned");
+    t4_pv3.1["__mock_usage"] =
+        json!({"prompt_tokens": 196_000, "completion_tokens": 10, "total_tokens": 196_010});
+    let mut f = fixture(
+        vec![
+            calls(&[(
+                "small_list",
+                "file.list",
+                json!({"path":"small","limit":256}),
+            )]),
+            t1_done,
+            t2_pv3,
+            calls(&[(
+                "large_list",
+                "file.list",
+                json!({"path":"large","limit":256}),
+            )]),
+            t3_done,
+            t4_pv3,
+        ],
+        RuntimeSettings {
+            compaction: crate::compaction::CompactionSettings {
+                enabled: true,
+                l1_enabled: true,
+                l2_enabled: false,
+                l1_max_transforms: 1,
+                l1_min_result_bytes: 2_048,
+                l1_preview_bytes: 2_048,
+                l1_min_savings_bytes: 1_024,
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    for (dir_name, count) in [("small", 80usize), ("large", 200usize)] {
+        let dir = f.workspace.join(dir_name);
+        std::fs::create_dir(&dir).unwrap();
+        for idx in 0..count {
+            std::fs::write(dir.join(format!("{idx:04}-{}", "f".repeat(150))), b"").unwrap();
+        }
+    }
+    install_declared_window_with_tools(&mut f, 256_000, 4_096).await;
+    f.runtime.activate();
+
+    context_turn(&f, "list small", false).await;
+    let small_tool_id = events(&f)
+        .await
+        .into_iter()
+        .find(|e| e.kind == "tool.result")
+        .expect("small tool.result")
+        .event_id;
+    for msg in ["pad-1", "pad-2"] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(msg.into()))
+            .await
+            .unwrap();
+    }
+    context_turn(&f, "turn 2 compacts small", false).await;
+    context_turn(&f, "list large", false).await;
+    for msg in ["after-1", "after-2"] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(msg.into()))
+            .await
+            .unwrap();
+    }
+    context_turn(&f, "turn 4 keeps small pinned", false).await;
+
+    let last_snap = events(&f)
+        .await
+        .into_iter()
+        .rev()
+        .find(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+        .expect("final main snapshot");
+    assert_eq!(last_snap.payload["projection_version"], 3);
+    let plan_ref: crate::journal::AssetRef =
+        serde_json::from_value(last_snap.payload["context_plan_asset"].clone()).unwrap();
+    let plan_bytes = f
+        .runtime
+        .store
+        .lock()
+        .unwrap()
+        .read_asset(&plan_ref)
+        .unwrap();
+    let plan = crate::compaction::decode_plan(&plan_bytes).unwrap();
+    assert_eq!(plan.l1.transforms.len(), 1);
+    assert_eq!(
+        plan.l1.transforms[0].target_event_id, small_tool_id,
+        "pv=3 must keep earlier L1 transform pinned instead of evicting it for a larger tail output"
+    );
+}

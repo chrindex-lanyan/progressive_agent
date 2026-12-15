@@ -40,11 +40,11 @@ pub const PLAN_FORMAT_VERSION_V3: u32 = 3;
 /// The same v4 projection with bounded window fallback reserving output tokens
 /// under the unified effective window (`min(model_window, operator_cap)`).
 pub const PLAN_FORMAT_VERSION_V4: u32 = 4;
-/// L1-only v3 projection under the script-aware token estimator (`ESTIMATOR_SCRIPT_V2`).
+/// L1-only v3 projection under token-unit estimation (`ESTIMATOR_BYTES_V4`, plus v2/v3 replay).
 pub const PLAN_FORMAT_VERSION_V5: u32 = 5;
-/// L2 strict v4 projection under the script-aware token estimator (`ESTIMATOR_SCRIPT_V2`).
+/// L2 strict v4 projection under token-unit estimation (`ESTIMATOR_BYTES_V4`, plus v2/v3 replay).
 pub const PLAN_FORMAT_VERSION_V6: u32 = 6;
-/// L2 v4 projection with bounded 1% window fallback under `ESTIMATOR_SCRIPT_V2`.
+/// L2 v4 projection with bounded 1% window fallback under token-unit estimation.
 pub const PLAN_FORMAT_VERSION_V7: u32 = 7;
 
 pub(crate) fn supports_plan_format(projection: u64, format: u64) -> bool {
@@ -145,15 +145,21 @@ pub fn estimate_script_tokens_v3(bytes: &[u8]) -> u64 {
     u64::try_from(units.div_ceil(112)).unwrap_or(u64::MAX)
 }
 
+/// Active deterministic byte-ratio token estimator for a byte length:
+/// 4.1 bytes = 1 token (`ceil(byte_len * 10 / 41)`). Pure integer arithmetic, O(1).
+pub fn estimate_tokens_for_bytes(byte_len: u64) -> u64 {
+    u64::try_from(u128::from(byte_len).saturating_mul(10).div_ceil(41)).unwrap_or(u64::MAX)
+}
+
 /// Active deterministic byte-ratio token estimator: 4.1 bytes = 1 token
 /// (`ceil(bytes * 10 / 41)`). Pure integer arithmetic, O(1), calibrated once
 /// the first provider `usage.prompt_tokens` response arrives.
 pub fn estimate_tokens(bytes: &[u8]) -> u64 {
-    u64::try_from((bytes.len() as u128).saturating_mul(10).div_ceil(41)).unwrap_or(u64::MAX)
+    estimate_tokens_for_bytes(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
 }
 
 /// Authoritative provider `usage.prompt_tokens` paired with the deterministic
-/// `estimate_script_tokens` of that same frozen main request body.
+/// `estimate_tokens` of that same frozen main request body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProtocolTokenAnchor {
     pub prompt_tokens: u64,

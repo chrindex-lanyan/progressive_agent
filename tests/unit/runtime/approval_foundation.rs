@@ -353,10 +353,28 @@ async fn web_read_session_grant_remembers_and_resets_on_read_only_mode() {
         .await
         .unwrap_err();
     assert_eq!(bad.code, -32602);
-    f.runtime
+    let decided1 = f
+        .runtime
         .approve_with_options(session, approval1, true, "remember web".into(), true, true)
         .await
         .unwrap();
+    assert_eq!(decided1["effective"], true);
+    assert_eq!(decided1["remembered"], true);
+    // Replaying an already-decided approval must report remembered=false.
+    let replay1 = f
+        .runtime
+        .approve_with_options(
+            session,
+            approval1,
+            true,
+            "replay remember".into(),
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay1["already_decided"], true);
+    assert_eq!(replay1["remembered"], false);
     t1.await.unwrap().unwrap();
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 
@@ -582,4 +600,32 @@ async fn session_archive_and_restore_clears_remembered_grants() {
         .await
         .unwrap();
     assert!(!has_grant());
+
+    // Simulate a lifecycle write committed to SQLite before adopt_metadata ran:
+    // in-memory metadata is still Active and holds a session grant, then a retry
+    // with the same operation_id hits the already_recorded path.
+    f.runtime
+        .lock()
+        .sessions
+        .get_mut(&f.session)
+        .unwrap()
+        .session_grants
+        .insert(key.clone());
+    assert!(has_grant());
+    let archive_op = Uuid::new_v4();
+    let sid = f.session;
+    f.runtime
+        .db(move |store| store.apply_session_action(sid, archive_op, SessionAction::Archive))
+        .await
+        .unwrap();
+    let replayed = f
+        .runtime
+        .lifecycle(f.session, archive_op, SessionAction::Archive)
+        .await
+        .unwrap();
+    assert_eq!(replayed["already_recorded"], true);
+    assert!(
+        !has_grant(),
+        "idempotent lifecycle replay must call adopt_metadata and clear session grants"
+    );
 }

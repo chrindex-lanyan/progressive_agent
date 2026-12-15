@@ -113,19 +113,29 @@ impl DesktopPaths {
 /// Extract an optional `data_dir` (or `[workspaces].data_dir`) from a Core TOML
 /// configuration file, anchoring relative paths to the configuration file's
 /// parent directory just like Core's `Config::load`.
-pub fn read_config_data_dir(config_path: &Path) -> Result<Option<PathBuf>> {
+fn parse_config_data_dirs(config_path: &Path) -> Result<ConfigDataDirs> {
     let text = fs::read_to_string(config_path).map_err(|error| {
         Error::message(format!(
             "cannot read --config file {}: {error}",
             config_path.display()
         ))
     })?;
-    let parsed: ConfigDataDirs = toml::from_str(&text).map_err(|error| {
+    toml::from_str(&text).map_err(|error| {
         Error::message(format!(
             "cannot parse --config TOML {}: {error}",
             config_path.display()
         ))
-    })?;
+    })
+}
+
+/// Validate that a `--config` file is readable and parses as TOML.
+pub fn validate_config_toml(config_path: &Path) -> Result<()> {
+    let _ = parse_config_data_dirs(config_path)?;
+    Ok(())
+}
+
+pub fn read_config_data_dir(config_path: &Path) -> Result<Option<PathBuf>> {
+    let parsed = parse_config_data_dirs(config_path)?;
     let ws_raw = parsed
         .workspaces
         .and_then(|workspaces| workspaces.data_dir)

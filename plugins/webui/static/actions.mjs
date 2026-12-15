@@ -342,7 +342,7 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
       state.approvalMutation++;
       state.approvals=state.approvals.map(a=>a.id!==id?a:state.capabilities.has('approval.window')
         ?{...a,status:record.status,updated_at:record.updated_at}:record);
-      status('approvals-status',result.already_decided?'已处理':result.effective?(rememberSession?'已记录（本会话记住允许）':'已记录'):'已记录（未生效）','is-ok');
+      status('approvals-status',result.already_decided?'已处理':result.effective?(rememberSession&&result.remembered!==false?'已记录（本会话记住允许）':'已记录'):'已记录（未生效）','is-ok');
       // A successful decision proves the link is healthy; drop a stale
       // "无法连接本地 Core" banner left by an earlier failure (PA-RA-3).
       {const b=$('chat-status');if(b&&(b.dataset?.transient==='true'||isNetworkUnreachableText(b.textContent)||isTransientBannerText(b.textContent))){b.title='';status('chat-status','');}}

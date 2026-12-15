@@ -8,6 +8,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use crate::paths::validate_config_toml;
 use crate::{Error, Result, read_config_data_dir};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -117,6 +118,14 @@ where
 
 /// Validate parsed CLI paths before opening the GUI window.
 pub fn validate_launch_options(options: &LaunchOptions) -> Result<()> {
+    validate_launch_options_with_env(options, |name| std::env::var_os(name))
+}
+
+/// Testable form of [`validate_launch_options`] with an injected environment lookup.
+pub fn validate_launch_options_with_env(
+    options: &LaunchOptions,
+    env: impl Fn(&str) -> Option<OsString>,
+) -> Result<()> {
     if let Some(config_path) = &options.config_path {
         let metadata = fs::metadata(config_path).map_err(|error| {
             Error::message(format!(
@@ -130,9 +139,13 @@ pub fn validate_launch_options(options: &LaunchOptions) -> Result<()> {
                 config_path.display()
             )));
         }
-        // Validate TOML syntax and readability upfront so broken configs fail
-        // fast with an actionable CLI message.
-        let _ = read_config_data_dir(config_path)?;
+        // Always validate readability and TOML syntax upfront so broken configs
+        // fail fast, but only enforce config-derived data_dir rules when neither
+        // --data-dir nor PA_DATA_DIR overrides them.
+        validate_config_toml(config_path)?;
+        if options.data_dir.is_none() && env("PA_DATA_DIR").is_none() {
+            let _ = read_config_data_dir(config_path)?;
+        }
     }
 
     if let Some(data_dir) = &options.data_dir {
@@ -378,6 +391,59 @@ mod tests {
             data_dir: Some(cfg),
         };
         assert!(validate_launch_options(&file_as_data).is_err());
+
+        // Relative [workspaces].data_dir in --config fails when un-overridden,
+        // but succeeds when overridden by --data-dir or PA_DATA_DIR.
+        let rel_ws_cfg = dir.path().join("rel-ws.toml");
+        fs::write(
+            &rel_ws_cfg,
+            format!(
+                "[workspaces]\ndata_dir = \"./ws-state\"\nallowed_roots = [\"{}\"]\n",
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+        assert!(
+            validate_launch_options_with_env(
+                &LaunchOptions {
+                    config_path: Some(rel_ws_cfg.clone()),
+                    data_dir: None,
+                },
+                |_| None,
+            )
+            .is_err()
+        );
+        validate_launch_options_with_env(
+            &LaunchOptions {
+                config_path: Some(rel_ws_cfg.clone()),
+                data_dir: Some(dir.path().join("cli-override")),
+            },
+            |_| None,
+        )
+        .unwrap();
+        let env_override = dir.path().join("env-override");
+        validate_launch_options_with_env(
+            &LaunchOptions {
+                config_path: Some(rel_ws_cfg),
+                data_dir: None,
+            },
+            |name| (name == "PA_DATA_DIR").then(|| env_override.as_os_str().to_owned()),
+        )
+        .unwrap();
+
+        // Broken TOML syntax still fails even when --data-dir is supplied.
+        let broken_with_override = dir.path().join("broken2.toml");
+        fs::write(&broken_with_override, "[workspaces\n").unwrap();
+        assert!(
+            validate_launch_options_with_env(
+                &LaunchOptions {
+                    config_path: Some(broken_with_override),
+                    data_dir: Some(dir.path().join("override")),
+                },
+                |_| None,
+            )
+            .is_err()
+        );
     }
 
     #[test]

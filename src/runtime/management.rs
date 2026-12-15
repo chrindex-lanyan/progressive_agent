@@ -156,6 +156,7 @@ impl RuntimeService {
             let metadata = self
                 .db(move |store| store.session_metadata(session))
                 .await?;
+            self.adopt_metadata(metadata.clone());
             return Ok(
                 json!({"session_id":session,"operation":record,"metadata":metadata,"already_recorded":true}),
             );

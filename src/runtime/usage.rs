@@ -359,7 +359,10 @@ fn resolve_current_input_tokens<'a>(
         return (Some(prompt), Some("protocol"));
     }
     if let Some(bytes) = last_main_request_bytes {
-        return (Some(bytes.div_ceil(4)), Some("byte_heuristic"));
+        return (
+            Some(crate::compaction::estimate_tokens_for_bytes(bytes)),
+            Some("byte_heuristic"),
+        );
     }
     (None, None)
 }

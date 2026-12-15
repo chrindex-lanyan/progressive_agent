@@ -872,7 +872,7 @@ impl RuntimeService {
                 ));
             }
             return Ok(
-                json!({"approval":response_record(record),"effective":false,"already_decided":true}),
+                json!({"approval":response_record(record),"effective":false,"already_decided":true,"remembered":false}),
             );
         }
 
@@ -936,7 +936,7 @@ impl RuntimeService {
         }
         self.append(session, "approval.decided", decided_payload)
             .await?;
-        let effective = {
+        let (effective, remembered) = {
             let mut c = self.lock();
             if let Some(s) = c.sessions.get_mut(&session) {
                 let granted = s
@@ -950,22 +950,27 @@ impl RuntimeService {
                         true
                     })
                     .unwrap_or(false);
+                let mut remembered = false;
                 if granted
                     && approved
                     && let Some(key) = grant_key
                     && s.permission_mode() != crate::permission::PermissionMode::ReadOnly
                     && !s.force_manual
-                    && s.session_grants.len() < MAX_SESSION_GRANTS
+                    && (s.session_grants.contains(&key)
+                        || s.session_grants.len() < MAX_SESSION_GRANTS)
                 {
                     s.session_grants.insert(key);
+                    remembered = true;
                 }
-                granted
+                (granted, remembered)
             } else {
-                false
+                (false, false)
             }
         };
         self.changed.notify_waiters();
-        Ok(json!({"approval":response_record(&record),"effective":effective}))
+        Ok(
+            json!({"approval":response_record(&record),"effective":effective,"remembered":remembered}),
+        )
     }
 
     pub(super) async fn record_approval(

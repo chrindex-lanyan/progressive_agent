@@ -43,16 +43,49 @@ export function usableThinkingLevel(policy, id, mapping, maxOutput) {
 }
 
 function thinkingHint(policy) {
+  const seed = '开启时预填最多 4 个可用挡位。';
   if (policy.mode !== 'chat_effort' && policy.mode !== 'responses_effort') {
-    return '仅添加端点和模型实际支持的选项。保存后，会话只能选择 Core 验证通过的挡位。';
+    return '仅添加端点和模型实际支持的选项。' + seed + '保存后由 Core 校验。';
   }
   const mapping = policy.implicit.length
-    ? '这些挡位可默认同名映射：' + policy.implicit.join('、') + '；其余挡位须明确选择推理强度。'
-    : '当前 Core 未声明同名默认映射；请为每个挡位明确选择推理强度。';
-  if (policy.mode === 'chat_effort') return mapping + '未指定默认挡位时，使用端点自己的默认行为。';
-  return mapping + (policy.implicit.includes('none')
-    ? '未指定默认挡位或使用协议默认 none 时，已声明思考的模型使用文本模式。'
-    : '未指定默认挡位时，已声明思考的模型使用文本模式。');
+    ? '可默认同名映射：' + policy.implicit.join('、') + '；其余每个挡位明确选择推理强度。'
+    : '每个挡位明确选择推理强度；Core 未声明同名默认映射。';
+  if (policy.mode === 'chat_effort') return mapping + seed + '未指定默认时用端点默认行为。';
+  return mapping + seed + (policy.implicit.includes('none')
+    ? '使用协议默认 none 时，已声明思考的模型使用文本模式。'
+    : '未指定默认时，已声明思考的模型使用文本模式。');
+}
+
+function defaultLevelSeed(policy, maxLevels) {
+  const limit = Math.max(0, Math.min(4, Number.isSafeInteger(maxLevels) ? maxLevels : 4));
+  if (!limit) return [];
+  if (policy.mode === 'anthropic_thinking') {
+    const preferred = ['low','medium','high','max'].filter(id => policy.efforts.includes(id));
+    const ids = [...preferred];
+    for (const id of policy.efforts) if (ids.length < limit && !ids.includes(id)) ids.push(id);
+    if (!ids.length) {
+      const id = policy.modes.includes('adaptive') ? 'adaptive' : policy.modes[0];
+      if (!id) return [];
+      return [{id, mapping:id === 'adaptive' ? {anthropic_thinking:{type:'adaptive'}} : null, manualBudget:id !== 'adaptive'}];
+    }
+    const adaptive = policy.modes.includes('adaptive');
+    return ids.slice(0, limit).map(id => ({
+      id,
+      mapping:adaptive
+        ? {anthropic_thinking:{type:'adaptive'}, ...(policy.efforts.includes(id) ? {reasoning_effort:id} : {})}
+        : null,
+      manualBudget:!adaptive,
+    }));
+  }
+  const preferred = policy.mode === 'deepseek'
+    ? ['none','low','high','max']
+    : ['none','low','medium','high'];
+  const ids = preferred.filter(id => policy.efforts.includes(id));
+  for (const id of policy.efforts) if (ids.length < limit && !ids.includes(id)) ids.push(id);
+  return ids.slice(0, limit).map(id => ({
+    id,
+    mapping:policy.efforts.includes(id) && !policy.implicit.includes(id) ? {reasoning_effort:id} : null,
+  }));
 }
 
 export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit, update, maxLevels, maxOutput}) {
@@ -83,12 +116,17 @@ export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit
   const mappings = new Map(Object.entries(initial.map));
   const pendingBudgets = new Map();
   const incompleteBadges = new Map();
-  const rows = el('div'); rows.id = prefix+'-rows';
+  const rows = el('div');
+  rows.id = prefix+'-rows';
+  rows.className = 'settings-thinking-rows'
+    + ((policy.mode === 'chat_effort' || policy.mode === 'responses_effort') ? ' is-single-control' : '');
   const checkbox = el('input','settings-toggle-input'); checkbox.type = 'checkbox'; checkbox.setAttribute('role','switch'); checkbox.id = prefix+'-thinking'; checkbox.checked = enabled;
   const enableLabel = el('label','check'); enableLabel.setAttribute('for',checkbox.id);
   enableLabel.append(checkbox, doc.createTextNode('声明模型支持配置思考挡位'));
-  const pane = el('div');
+  const pane = el('div', 'settings-thinking-pane');
   const addGrid = el('div','settings-thinking-controls');
+  const addBox = el('details','settings-advanced settings-thinking-add');
+  addBox.append(el('summary','','添加更多挡位'));
   const preset = el('select'); preset.id = prefix+'-preset';
   const alias = el('input'); alias.id = prefix+'-alias'; alias.placeholder = '例如 high 或 careful'; alias.maxLength = 128;
   const defaultSelect = el('select'); defaultSelect.id = prefix+'-default_thinking_level';
@@ -107,12 +145,24 @@ export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit
     if (add(id,mapping)) alias.value = '';
   });
   addGrid.append(field('添加协议支持的挡位', preset, addPreset),field('自定义挡位名',alias,addAlias));
-  pane.append(addGrid,rows,field('模型默认挡位',defaultSelect),status);
+  addBox.append(addGrid);
+  const defaultField = field('模型默认挡位', defaultSelect);
+  defaultField.className += ' settings-thinking-default';
+  pane.append(rows,addBox,defaultField,status);
   section.append(enableLabel,el('p','hint',thinkingHint(policy)),pane);
   checkbox.onchange = event => {
     if (!canEdit()) { checkbox.checked = enabled; return; }
     enabled = !!event.target.checked;
     if (!enabled) { levels = []; mappings.clear(); pendingBudgets.clear(); defaultLevel = ''; }
+    else if (!levels.length) {
+      levels = []; mappings.clear(); pendingBudgets.clear(); defaultLevel = '';
+      for (const seed of defaultLevelSeed(policy, maxLevels)) {
+        if (!ELIGIBLE.test(seed.id) || levels.includes(seed.id) || levels.length >= maxLevels) continue;
+        levels.push(seed.id);
+        if (seed.mapping) mappings.set(seed.id, seed.mapping);
+        if (seed.manualBudget) pendingBudgets.set(seed.id, '');
+      }
+    }
     publish(); render();
   };
   defaultSelect.onchange = event => {

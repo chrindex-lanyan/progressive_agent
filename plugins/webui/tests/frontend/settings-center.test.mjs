@@ -435,6 +435,20 @@ test('provider-only capabilities hide every harness panel and never call harness
   assert.equal(f.view.activeTab(), 'provider');
   assert.equal(f.calls.length, 1);
 });
+test('provider rail is visible only on the provider tab', async t => {
+  const f = fixture(t, [...SETTINGS_CAPABILITIES, ...HARNESS_CAPABILITIES]);
+  f.view.sync();
+  assert.equal(f.node('settings-provider-rail').hidden, true);
+  f.view.open();
+  await settle();
+  assert.equal(f.node('settings-provider-rail').hidden, false);
+  assert.equal(f.node('settings-sidebar').hidden, false);
+  await f.view.selectTab('runtime');
+  await settle();
+  assert.equal(f.node('settings-provider-rail').hidden, true);
+  assert.equal(f.node('settings-sidebar').hidden, false);
+});
+
 test('harness-only capabilities keep the entry, hide Provider and load harness on open', async t => {
   const f = fixture(t, [...HARNESS_CAPABILITIES]);
   f.view.sync();

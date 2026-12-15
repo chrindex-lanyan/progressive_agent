@@ -242,7 +242,11 @@ async fn run(arguments: Arguments) -> Result<()> {
         let (mut config, explicit_workspace) =
             Config::load_tracking_workspace(config_path, |name| std::env::var_os(name))?;
         if let Some(data_dir) = &arguments.data_dir {
-            config.data_dir = resolve_cli_data_dir(data_dir)?;
+            let resolved = resolve_cli_data_dir(data_dir)?;
+            config.data_dir = resolved.clone();
+            if let Some(workspaces) = &mut config.workspaces {
+                workspaces.data_dir = resolved;
+            }
         }
         (config, explicit_workspace)
     };
@@ -726,7 +730,6 @@ fn standalone_workspace_binding(
     })
 }
 
-#[cfg(target_os = "linux")]
 fn resolve_cli_data_dir(path: &std::path::Path) -> Result<PathBuf> {
     use std::path::Component;
 
@@ -751,6 +754,7 @@ fn resolve_cli_data_dir(path: &std::path::Path) -> Result<PathBuf> {
     Ok(normalized)
 }
 
+#[cfg(target_os = "linux")]
 fn normalize_dir_path(path: &std::path::Path) -> PathBuf {
     use std::path::Component;
 

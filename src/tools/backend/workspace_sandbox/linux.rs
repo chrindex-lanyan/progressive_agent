@@ -121,6 +121,7 @@ const SENSITIVE_HOME_DIRS: &[&str] = &[
     ".local/share/kwalletd",
     ".local/share/kcookiejar",
     ".local/share/app.progressiveagent.desktop",
+    ".local/state/progressive-agent",
     ".progressive-agent",
     ".progressive_agent",
 ];
@@ -157,22 +158,61 @@ const USER_BIN_FALLBACKS: &[&str] = &[
     ".local/share/mise/shims",
 ];
 
-fn usable_host_home(raw: Option<&Path>) -> Option<PathBuf> {
-    let home = raw?;
-    if !home.is_absolute()
-        || home == Path::new("/")
-        || home == Path::new("/tmp")
-        || home.starts_with("/tmp/home")
+struct ResolvedHostHome {
+    raw: PathBuf,
+    canon: PathBuf,
+}
+
+fn is_disallowed_home_path(path: &Path) -> bool {
+    !path.is_absolute()
+        || path == Path::new("/")
+        || path == Path::new("/tmp")
+        || path == Path::new("/var")
+        || path.starts_with("/tmp/home")
         || [
-            "/usr", "/bin", "/lib", "/lib64", "/etc", "/var", "/dev", "/proc", "/opt",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/lib",
+            "/lib64",
+            "/lib32",
+            "/etc",
+            "/dev",
+            "/proc",
+            "/sys",
+            "/run",
+            "/opt",
+            "/workspace",
         ]
         .iter()
         .map(Path::new)
-        .any(|sys| home == sys)
-    {
+        .any(|sys| path.starts_with(sys))
+}
+
+fn usable_host_home(raw: Option<&Path>) -> Option<ResolvedHostHome> {
+    let raw = raw?;
+    if is_disallowed_home_path(raw) || !raw.is_dir() {
         return None;
     }
-    home.is_dir().then(|| home.to_path_buf())
+    let canon = std::fs::canonicalize(raw).ok()?;
+    if is_disallowed_home_path(&canon) || !canon.is_dir() {
+        return None;
+    }
+    Some(ResolvedHostHome {
+        raw: raw.to_path_buf(),
+        canon,
+    })
+}
+
+fn canonicalize_masks(extra_masks: &[PathBuf]) -> Vec<PathBuf> {
+    let mut masks = Vec::with_capacity(extra_masks.len());
+    for mask in extra_masks {
+        let canon = std::fs::canonicalize(mask).unwrap_or_else(|_| mask.clone());
+        if !masks.contains(&canon) {
+            masks.push(canon);
+        }
+    }
+    masks
 }
 
 fn is_under_mounted_ro_root(path: &Path, ro_roots: &[PathBuf]) -> bool {
@@ -181,64 +221,70 @@ fn is_under_mounted_ro_root(path: &Path, ro_roots: &[PathBuf]) -> bool {
         .any(|root| path != root && path.starts_with(root))
 }
 
+fn mount_ro_tree(cmd: &mut std::process::Command, raw: &Path, canon: &Path) {
+    cmd.arg("--ro-bind").arg(canon).arg(canon);
+    if raw != canon
+        && !raw.starts_with(canon)
+        && !raw
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        cmd.arg("--symlink").arg(canon).arg(raw);
+    }
+}
+
 fn apply_ro_blacklist_and_masks(
     cmd: &mut std::process::Command,
-    host_home: Option<&Path>,
-    extra_masks: &[PathBuf],
+    host_home: Option<&ResolvedHostHome>,
+    canonical_masks: &[PathBuf],
+    mount_opt: Option<&Path>,
 ) {
     let mut ro_roots: Vec<PathBuf> = Vec::new();
-    for sys_root in ["/usr/local", "/opt"] {
-        let p = Path::new(sys_root);
-        if p.is_dir() {
-            ro_roots.push(p.to_path_buf());
-        }
+    if let Ok(usr_local) = std::fs::canonicalize("/usr/local")
+        && usr_local.is_dir()
+    {
+        ro_roots.push(usr_local);
+    }
+    if let Some(opt_canon) = mount_opt {
+        mount_ro_tree(cmd, Path::new("/opt"), opt_canon);
+        ro_roots.push(opt_canon.to_path_buf());
     }
     if let Some(home) = host_home {
-        cmd.arg("--ro-bind").arg(home).arg(home);
-        ro_roots.push(home.to_path_buf());
+        mount_ro_tree(cmd, &home.raw, &home.canon);
+        ro_roots.push(home.canon.clone());
     }
 
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(home) = host_home {
         for rel in SENSITIVE_HOME_DIRS {
-            candidates.push(home.join(rel));
+            candidates.push(home.canon.join(rel));
         }
         for rel in SENSITIVE_HOME_FILES {
-            candidates.push(home.join(rel));
+            candidates.push(home.canon.join(rel));
         }
     }
-    for mask in extra_masks {
-        candidates.push(mask.clone());
-        if let Ok(canon) = std::fs::canonicalize(mask)
-            && canon != *mask
-        {
-            candidates.push(canon);
-        }
-    }
+    candidates.extend(canonical_masks.iter().cloned());
 
+    // Canonicalize every candidate against canonical mounted RO roots so
+    // symlinked sensitive directories (e.g. ~/.docker -> ~/dotfiles/docker) and
+    // external-symlink parents (e.g. ~/.cargo -> /data/cargo) never emit
+    // invalid child mounts or bypass workspace/protected-path masking.
     let mut dir_masks: Vec<PathBuf> = Vec::new();
     let mut file_masks: Vec<PathBuf> = Vec::new();
     for candidate in candidates {
-        if !is_under_mounted_ro_root(&candidate, &ro_roots) {
+        let Ok(canon) = std::fs::canonicalize(&candidate) else {
+            continue;
+        };
+        if !is_under_mounted_ro_root(&canon, &ro_roots) {
             continue;
         }
-        let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
+        let Ok(meta) = std::fs::metadata(&canon) else {
             continue;
         };
         if meta.is_dir() {
-            dir_masks.push(candidate);
+            dir_masks.push(canon);
         } else if meta.is_file() {
-            file_masks.push(candidate);
-        } else if meta.file_type().is_symlink()
-            && let Ok(target) = std::fs::canonicalize(&candidate)
-            && is_under_mounted_ro_root(&target, &ro_roots)
-            && let Ok(target_meta) = std::fs::metadata(&target)
-        {
-            if target_meta.is_dir() {
-                dir_masks.push(target);
-            } else if target_meta.is_file() {
-                file_masks.push(target);
-            }
+            file_masks.push(canon);
         }
     }
 
@@ -271,10 +317,19 @@ fn apply_ro_blacklist_and_masks(
 }
 
 fn build_sandbox_path(
-    host_home: Option<&Path>,
+    host_home: Option<&ResolvedHostHome>,
     host_path: Option<&OsStr>,
-    extra_masks: &[PathBuf],
+    canonical_masks: &[PathBuf],
+    mount_opt: Option<&Path>,
 ) -> String {
+    let sensitive_dir_canons: Vec<PathBuf> = host_home
+        .into_iter()
+        .flat_map(|home| {
+            SENSITIVE_HOME_DIRS
+                .iter()
+                .filter_map(move |rel| std::fs::canonicalize(home.canon.join(rel)).ok())
+        })
+        .collect();
     let mut entries: Vec<String> = Vec::new();
     let mut push_if_valid = |dir: &Path| {
         if !dir.is_absolute() || !dir.is_dir() {
@@ -283,23 +338,29 @@ fn build_sandbox_path(
         let Some(text) = dir.to_str() else {
             return;
         };
-        if text.is_empty() || text.contains(':') || text.contains(' ') {
+        if text.is_empty() || text.contains(':') || text.contains('\0') {
             return;
         }
+        let Ok(canon) = std::fs::canonicalize(dir) else {
+            return;
+        };
         let mounted = dir.starts_with("/usr")
             || dir == Path::new("/bin")
-            || dir.starts_with("/opt")
-            || host_home.is_some_and(|home| dir.starts_with(home));
+            || mount_opt.is_some_and(|opt| dir.starts_with("/opt") || canon.starts_with(opt))
+            || host_home.is_some_and(|home| {
+                dir.starts_with(&home.raw)
+                    || dir.starts_with(&home.canon)
+                    || canon.starts_with(&home.canon)
+            });
         if !mounted {
             return;
         }
-        if extra_masks.iter().any(|mask| dir.starts_with(mask)) {
+        if canonical_masks.iter().any(|mask| canon.starts_with(mask)) {
             return;
         }
-        if let Some(home) = host_home
-            && SENSITIVE_HOME_DIRS
-                .iter()
-                .any(|rel| dir.starts_with(home.join(rel)))
+        if sensitive_dir_canons
+            .iter()
+            .any(|sens| canon.starts_with(sens))
         {
             return;
         }
@@ -320,7 +381,7 @@ fn build_sandbox_path(
     }
     if let Some(home) = host_home {
         for rel in USER_BIN_FALLBACKS {
-            push_if_valid(&home.join(rel));
+            push_if_valid(&home.raw.join(rel));
         }
     }
     if Path::new("/usr/local/bin").is_dir() && !entries.iter().any(|e| e == "/usr/local/bin") {
@@ -349,8 +410,18 @@ fn base_with_host_env(
     if !m.is_file() || m.uid() != 0 || m.mode() & 0o6022 != 0 || m.mode() & 0o111 == 0 {
         return Err(err("workspace_sandbox_unavailable"));
     }
-    let host_home = usable_host_home(raw_home);
-    let sandbox_path = build_sandbox_path(host_home.as_deref(), host_path, extra_masks);
+    let canonical_masks = canonicalize_masks(extra_masks);
+    let host_home = usable_host_home(raw_home)
+        .filter(|home| !canonical_masks.iter().any(|m| home.canon.starts_with(m)));
+    let mount_opt = std::fs::canonicalize("/opt")
+        .ok()
+        .filter(|opt| opt.is_dir() && !canonical_masks.iter().any(|m| opt.starts_with(m)));
+    let sandbox_path = build_sandbox_path(
+        host_home.as_ref(),
+        host_path,
+        &canonical_masks,
+        mount_opt.as_deref(),
+    );
     let mut cmd = std::process::Command::new(BWRAP);
     cmd.env_clear().current_dir("/").args([
         "--unshare-user",
@@ -389,9 +460,6 @@ fn base_with_host_env(
         "/usr/local",
         "/usr/local",
         "--ro-bind-try",
-        "/opt",
-        "/opt",
-        "--ro-bind-try",
         "/etc/alternatives",
         "/etc/alternatives",
         "--ro-bind-try",
@@ -427,7 +495,12 @@ fn base_with_host_env(
         "--dir",
         "/tmp/home",
     ]);
-    apply_ro_blacklist_and_masks(&mut cmd, host_home.as_deref(), extra_masks);
+    apply_ro_blacklist_and_masks(
+        &mut cmd,
+        host_home.as_ref(),
+        &canonical_masks,
+        mount_opt.as_deref(),
+    );
     cmd.arg("--setenv").arg("PATH").arg(&sandbox_path).args([
         "--setenv",
         "HOME",
@@ -442,10 +515,14 @@ fn base_with_host_env(
         "GIT_CONFIG_NOSYSTEM",
         "1",
     ]);
-    if let Some(home) = host_home.as_deref() {
-        let rustup = home.join(".rustup");
-        if rustup.is_dir() && !extra_masks.iter().any(|m| rustup.starts_with(m)) {
-            cmd.arg("--setenv").arg("RUSTUP_HOME").arg(&rustup);
+    if let Some(home) = host_home.as_ref() {
+        let rustup = home.canon.join(".rustup");
+        if let Ok(canon_rustup) = std::fs::canonicalize(&rustup)
+            && canon_rustup.is_dir()
+            && canon_rustup.starts_with(&home.canon)
+            && !canonical_masks.iter().any(|m| canon_rustup.starts_with(m))
+        {
+            cmd.arg("--setenv").arg("RUSTUP_HOME").arg(&canon_rustup);
         }
     }
     Ok(cmd)
@@ -914,7 +991,7 @@ impl Inner {
                     return Err(err("workspace_sandbox_protected_workspace_overlap"));
                 }
                 // The readonly runtime tree must not expose protected files either.
-                if overlaps(path, Path::new("/usr")) {
+                if overlaps(path, Path::new("/usr")) || overlaps(path, Path::new("/opt")) {
                     return Err(err("workspace_sandbox_protected_runtime_overlap"));
                 }
             }
@@ -951,14 +1028,19 @@ impl Inner {
         let mut excluded = BTreeSet::new();
         self.verify_sandbox_protected_paths_for(root, view.then_some(&mut excluded), check)?;
         if let Some(root) = root {
+            let home_covered = std::env::var_os("HOME").is_some_and(|home| {
+                let raw = PathBuf::from(&home);
+                raw.starts_with(root)
+                    || std::fs::canonicalize(&raw).is_ok_and(|canon| canon.starts_with(root))
+            });
             if [
                 "/usr", "/bin", "/lib", "/lib64", "/etc", "/dev", "/proc", "/sys", "/run", "/var",
-                "/root",
+                "/root", "/opt",
             ]
             .iter()
             .map(Path::new)
             .any(|p| p.starts_with(root) || root.starts_with(p))
-                || std::env::var_os("HOME").is_some_and(|home| Path::new(&home).starts_with(root))
+                || home_covered
             {
                 return Err(unsupported());
             }
@@ -1419,5 +1501,99 @@ echo ALL_OK
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(String::from_utf8_lossy(&output.stdout).contains("ALL_OK"));
+    }
+
+    #[test]
+    fn symlinked_home_and_symlinked_sensitive_entries_never_crash_or_bypass_masks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        if !available() {
+            eprintln!("skipped: no verified local OS sandbox on this platform");
+            return;
+        }
+        let sandbox_tmp = tempfile::tempdir().unwrap();
+        let real_home = sandbox_tmp.path().join("real-home");
+        let link_home = sandbox_tmp.path().join("link-home");
+        let outside = sandbox_tmp.path().join("outside-cargo");
+        std::fs::create_dir_all(real_home.join(".local/bin")).unwrap();
+        std::fs::create_dir_all(real_home.join("dotfiles/docker")).unwrap();
+        std::fs::write(
+            real_home.join("dotfiles/docker/config.json"),
+            "DOCKER-SECRET",
+        )
+        .unwrap();
+        std::fs::create_dir_all(real_home.join(".local/state/progressive-agent")).unwrap();
+        std::fs::write(
+            real_home.join(".local/state/progressive-agent/pa.db"),
+            "PA-DB",
+        )
+        .unwrap();
+        let ws = real_home.join("repo");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("ws-secret.txt"), "WS-SECRET").unwrap();
+        let tool = real_home.join(".local/bin/sym-tool");
+        std::fs::write(&tool, "#!/bin/sh\necho sym-tool-ok\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Symlinked sensitive dir containing blacklisted child file (~/.docker/config.json)
+        symlink(real_home.join("dotfiles/docker"), real_home.join(".docker")).unwrap();
+        // External-symlink parent (~/.cargo -> outside) containing blacklisted file
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("credentials.toml"), "OUTSIDE-CARGO").unwrap();
+        symlink(&outside, real_home.join(".cargo")).unwrap();
+        // Symlinked $HOME itself
+        symlink(&real_home, &link_home).unwrap();
+
+        let script = format!(
+            r#"
+set -euo pipefail
+[[ "$(sym-tool)" == "sym-tool-ok" ]]
+[[ -z "$(ls -A "{link}/.docker")" ]]
+[[ -z "$(ls -A "{real}/.local/state/progressive-agent")" ]]
+[[ -z "$(ls -A "{link}/repo")" ]]
+[[ ! -e "{link}/.cargo/credentials.toml" ]]
+echo SYM_OK
+"#,
+            link = link_home.display(),
+            real = real_home.display(),
+        );
+        let output = base_with_host_env(
+            Some(&link_home),
+            Some(OsStr::new("/usr/bin:/bin")),
+            &[std::fs::canonicalize(&ws).unwrap()],
+        )
+        .unwrap()
+        .args(["--", "/usr/bin/bash", "-c", &script])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("SYM_OK"));
+
+        // When workspace equals $HOME, host $HOME must not be mounted at all.
+        let home_ws_script = format!(
+            "[[ ! -e \"{}\" ]] && echo HOME_SUPPRESSED",
+            real_home.display()
+        );
+        let output2 = base_with_host_env(
+            Some(&link_home),
+            Some(OsStr::new("/usr/bin:/bin")),
+            &[std::fs::canonicalize(&real_home).unwrap()],
+        )
+        .unwrap()
+        .args(["--", "/usr/bin/bash", "-c", &home_ws_script])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+        assert!(
+            output2.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&output2.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output2.stdout).contains("HOME_SUPPRESSED"));
     }
 }

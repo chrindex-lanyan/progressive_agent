@@ -388,16 +388,23 @@ impl Config {
                 (config, configuration_base(path)?, explicit)
             }
         };
+        let mut env_data_dir = false;
         config.apply_environment(|name| {
             let value = lookup(name);
             if name == "PA_WORKSPACE_DIR" && value.is_some() {
                 explicit_workspace = true;
+            }
+            if name == "PA_DATA_DIR" && value.is_some() {
+                env_data_dir = true;
             }
             value
         })?;
         // A single anchoring pass over the merged result: relative values from
         // the file and from the environment share one base.
         config.anchor(&base);
+        if env_data_dir && let Some(workspaces) = config.workspaces.as_mut() {
+            workspaces.data_dir = config.data_dir.clone();
+        }
         config.catalog.downgrade_loaded_legacy_search_allow();
         Ok((config, explicit_workspace))
     }

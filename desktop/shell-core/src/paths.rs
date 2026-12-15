@@ -126,14 +126,23 @@ pub fn read_config_data_dir(config_path: &Path) -> Result<Option<PathBuf>> {
             config_path.display()
         ))
     })?;
-    let raw = parsed
+    let ws_raw = parsed
         .workspaces
         .and_then(|workspaces| workspaces.data_dir)
-        .filter(|path| !path.as_os_str().is_empty())
-        .or_else(|| parsed.data_dir.filter(|path| !path.as_os_str().is_empty()));
-    let Some(raw) = raw else {
-        return Ok(None);
+        .filter(|path| !path.as_os_str().is_empty());
+    let (raw, from_workspaces) = match ws_raw {
+        Some(path) => (path, true),
+        None => match parsed.data_dir.filter(|path| !path.as_os_str().is_empty()) {
+            Some(path) => (path, false),
+            None => return Ok(None),
+        },
     };
+    if from_workspaces && !raw.is_absolute() {
+        return Err(Error::message(format!(
+            "[workspaces].data_dir in --config {} must be an absolute path",
+            config_path.display()
+        )));
+    }
     let base = config_path.parent().filter(|p| !p.as_os_str().is_empty());
     let resolved = if raw.is_absolute() {
         normalize_against(&raw, Path::new("/"))
@@ -374,6 +383,26 @@ mod tests {
         })
         .unwrap();
         assert_eq!(paths.data_dir, ws_dir);
+
+        // Relative [workspaces].data_dir must be rejected up front to match Core validation.
+        let rel_cfg = dir.path().join("rel-ws.toml");
+        fs::write(
+            &rel_cfg,
+            format!(
+                "[workspaces]\ndata_dir = \"./ws-state\"\nallowed_roots = [\"{}\"]\n",
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+        let err = DesktopPaths::resolve(
+            &LaunchOptions {
+                config_path: Some(rel_cfg),
+                data_dir: None,
+            },
+            |name| (name == "HOME").then(|| dir.path().as_os_str().to_owned()),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("[workspaces].data_dir"));
     }
 
     #[test]

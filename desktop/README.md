@@ -23,7 +23,7 @@ AppImage 打包。完整方案见
 - 启动参数：支持 `-c, --config <PATH>`（透传给 Core）、`-d, --data-dir <DIR>`
   （相对路径按调用方当前工作目录解析）、`-h, --help` 与 `-V, --version`。
 - 数据目录解析：`--data-dir` → 显式 `PA_DATA_DIR` → `--config` 中的
-  `[workspaces].data_dir` / `data_dir`（相对路径按配置文件所在目录锚定）→
+  `[workspaces].data_dir`（须为绝对路径）/ 顶层 `data_dir`（相对路径按配置文件所在目录锚定）→
   已有 `~/.progressive-agent` → `XDG_STATE_HOME/progressive-agent` →
   `~/.local/state/progressive-agent`。
 - 启动前探测 `workspaces/registry.lock`（Linux 默认多工作区模式）、`registry.lock`

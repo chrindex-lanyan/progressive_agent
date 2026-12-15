@@ -36,6 +36,60 @@ class PortablePackTests(unittest.TestCase):
             )
             self.assertNotEqual(result.returncode, 0)
 
+    def test_appimage_runtime_download_validates_arch_and_is_cached_once(self):
+        import pack_release
+        from unittest import mock
+
+        runtime, _ = PackTests._fake_type2_plugin_image()
+        with tempfile.TemporaryDirectory() as work:
+            source = Path(work) / "type2-runtime"
+            source.write_bytes(runtime)
+            self.assertEqual(
+                pack_release._download_appimage_runtime(source.as_uri(), "x86_64"),
+                runtime,
+            )
+            self.assertIsNone(
+                pack_release._download_appimage_runtime(source.as_uri(), "aarch64")
+            )
+            original_urls = pack_release.APPIMAGE_RUNTIME_DOWNLOAD_URLS
+            pack_release.APPIMAGE_RUNTIME_DOWNLOAD_URLS = {
+                **original_urls,
+                "x86_64": source.as_uri(),
+            }
+            try:
+                with (
+                    mock.patch.dict(
+                        os.environ,
+                        {
+                            "HOME": work,
+                            "XDG_CACHE_HOME": "",
+                            "APPIMAGETOOL_RUNTIME_FILE": "",
+                        },
+                        clear=True,
+                    ),
+                    mock.patch.object(
+                        pack_release,
+                        "_download_appimage_runtime",
+                        wraps=pack_release._download_appimage_runtime,
+                    ) as download,
+                ):
+                    first = pack_release._prepare_appimage_runtime(
+                        Path(work), Path(work) / "bundle", "x86_64"
+                    )
+                    self.assertEqual(download.call_count, 1)
+                    self.assertEqual(
+                        first,
+                        Path(work) / ".cache/progressive-agent/appimage-runtime-x86_64",
+                    )
+                    self.assertEqual(first.read_bytes(), runtime)
+                    second = pack_release._prepare_appimage_runtime(
+                        Path(work), Path(work) / "bundle", "x86_64"
+                    )
+                    self.assertEqual(second, first)
+                    self.assertEqual(download.call_count, 1)
+            finally:
+                pack_release.APPIMAGE_RUNTIME_DOWNLOAD_URLS = original_urls
+
     def test_archive_equal_size_content_tampering_is_rejected(self):
         import pack_release
 
@@ -118,7 +172,7 @@ class PackTests(unittest.TestCase):
         self.fake.mkdir()
         self.write_fake(
             "cargo",
-            r'''import json,os,pathlib,sys
+            r'''import hashlib,json,os,pathlib,sys
 root=pathlib.Path(os.environ['FIXTURE_ROOT'])
 target=pathlib.Path(os.environ['FIXTURE_TARGET'])
 desktop_target=pathlib.Path(os.environ['FIXTURE_DESKTOP_TARGET'])
@@ -140,8 +194,17 @@ if args and args[0]=='tauri':
    (root/'untracked-tauri-change').write_text('dirty during tauri build')
   cfg_path=args[args.index('--config')+1]
   cfg=json.loads(pathlib.Path(cfg_path).read_text(encoding='utf-8'))
+  runtime_file=os.environ.get('APPIMAGETOOL_RUNTIME_FILE')
+  runtime_info=None
+  if runtime_file:
+   rp=pathlib.Path(runtime_file)
+   runtime_info={'path':runtime_file,'exists':rp.is_file()}
+   if rp.is_file():
+    data=rp.read_bytes()
+    runtime_info['size']=len(data)
+    runtime_info['sha256']=hashlib.sha256(data).hexdigest()
   with open(os.environ['FIXTURE_TAURI_CALLS'],'a') as f:
-   f.write(json.dumps({'args':args,'cwd':os.getcwd(),'config':cfg})+'\n')
+   f.write(json.dumps({'args':args,'cwd':os.getcwd(),'config':cfg,'runtime':runtime_info})+'\n')
   manifest_file=root/'desktop'/'runtime'/'runtime-manifest.json'
   if not manifest_file.is_file():
    sys.stderr.write('missing staged desktop runtime-manifest.json\n')
@@ -229,6 +292,9 @@ raise SystemExit(0)
             "FIXTURE_CALLS": str(self.base / "cargo-calls.jsonl"),
             "FIXTURE_TAURI_CALLS": str(self.base / "tauri-calls.jsonl"),
         }
+        fixture_runtime = self.base / "fixture-appimage-runtime"
+        fixture_runtime.write_bytes(b"fixture appimage runtime")
+        self.env["APPIMAGETOOL_RUNTIME_FILE"] = str(fixture_runtime)
         self.git("init", "-q")
         self.git(
             "add",
@@ -928,6 +994,77 @@ os.execv({real_git!r},['git',*sys.argv[1:]])
                 self.assertEqual(len(self.calls()), calls_before)
                 self.assertEqual(self.archives(), [])
                 sentinel.unlink()
+
+    @staticmethod
+    def _fake_type2_plugin_image(runtime_machine: int = 62) -> tuple[bytes, bytes]:
+        header = bytearray(64)
+        header[:4] = b"\x7fELF"
+        header[4] = 2
+        header[5] = 1
+        header[6] = 1
+        header[18:20] = runtime_machine.to_bytes(2, "little")
+        header[0x28:0x30] = (64).to_bytes(8, "little")
+        header[0x3A:0x3C] = (64).to_bytes(2, "little")
+        header[0x3C:0x3E] = (2).to_bytes(2, "little")
+        runtime = bytes(header) + b"\0" * (64 * 2)
+        return runtime, runtime + b"hsqs1" + b"fake squashfs"
+
+    def test_cached_plugin_image_seeds_persistent_appimage_runtime_cache(self):
+        self.git("tag", "v1.2.3")
+        runtime, image = self._fake_type2_plugin_image()
+        cache_image = (
+            self.base
+            / ".cache/tauri/linuxdeploy-plugin-appimage-x86_64/linuxdeploy-plugin-appimage.AppImage"
+        )
+        cache_image.parent.mkdir(parents=True, exist_ok=True)
+        cache_image.write_bytes(image)
+        self.successful(
+            "linux",
+            "x86_64",
+            "--package",
+            "desktop",
+            APPIMAGETOOL_RUNTIME_FILE="",
+        )
+        runtime_info = self.tauri_calls()[0]["runtime"]
+        self.assertIsNotNone(runtime_info)
+        self.assertTrue(runtime_info["exists"])
+        self.assertEqual(runtime_info["size"], len(runtime))
+        self.assertEqual(runtime_info["sha256"], hashlib.sha256(runtime).hexdigest())
+        cached = self.base / ".cache/progressive-agent/appimage-runtime-x86_64"
+        self.assertEqual(cached.read_bytes(), runtime)
+
+    def test_persistent_appimage_runtime_cache_avoids_plugin_extraction(self):
+        self.git("tag", "v1.2.3")
+        runtime, _ = self._fake_type2_plugin_image()
+        cached = self.base / ".cache/progressive-agent/appimage-runtime-x86_64"
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        cached.write_bytes(runtime)
+        self.successful(
+            "linux",
+            "x86_64",
+            "--package",
+            "desktop",
+            APPIMAGETOOL_RUNTIME_FILE="",
+        )
+        runtime_info = self.tauri_calls()[0]["runtime"]
+        self.assertTrue(runtime_info["exists"])
+        self.assertEqual(runtime_info["sha256"], hashlib.sha256(runtime).hexdigest())
+
+    def test_appimage_runtime_env_override_is_preserved(self):
+        self.git("tag", "v1.2.3")
+        runtime, _ = self._fake_type2_plugin_image()
+        fixture_runtime = self.base / "custom-runtime"
+        fixture_runtime.write_bytes(runtime)
+        self.successful(
+            "linux",
+            "x86_64",
+            "--package",
+            "desktop",
+            APPIMAGETOOL_RUNTIME_FILE=str(fixture_runtime),
+        )
+        runtime_info = self.tauri_calls()[0]["runtime"]
+        self.assertTrue(runtime_info["exists"])
+        self.assertEqual(runtime_info["sha256"], hashlib.sha256(runtime).hexdigest())
 
     def test_stale_appimage_in_bundle_dir_is_cleaned_before_tauri_build(self):
         self.git("tag", "v1.2.3")

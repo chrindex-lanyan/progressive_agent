@@ -33,6 +33,8 @@ import sys
 import tarfile
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -83,6 +85,21 @@ DESKTOP_APT_INSTALL_HINT = (
     "libjavascriptcoregtk-4.1-dev libwebkit2gtk-4.1-dev "
     "libayatana-appindicator3-dev librsvg2-dev patchelf libfuse2"
 )
+
+APPIMAGE_RUNTIME_ENV = "APPIMAGETOOL_RUNTIME_FILE"
+APPIMAGE_RUNTIME_PLUGIN_IMAGES = (
+    "tauri/linuxdeploy-plugin-appimage-x86_64/linuxdeploy-plugin-appimage.AppImage",
+)
+APPIMAGE_RUNTIME_DOWNLOAD_URLS = {
+    "x86_64": "https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64",
+    "aarch64": "https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-aarch64",
+}
+APPIMAGE_RUNTIME_ELF_MACHINES = {
+    "x86_64": 62,
+    "aarch64": 183,
+}
+APPIMAGE_RUNTIME_MAX_BYTES = 16 * 1024 * 1024
+APPIMAGE_RUNTIME_DOWNLOAD_TIMEOUT_SECONDS = 20
 
 # A conservative subset of the official semver 2.0.0 grammar.  The tag may
 # optionally start with a single lowercase v; the normalized release always
@@ -451,6 +468,7 @@ def _run(
             root,
             desktop_target_dir,
             desktop_target,
+            arch,
             normalized_version,
             debug,
         )
@@ -1304,10 +1322,187 @@ def _clear_stale_appimages(bundle_dir: Path) -> None:
                 ) from exc
 
 
+def _runtime_machine(data: bytes) -> int | None:
+    if (
+        len(data) < 64
+        or data[:4] != b"\x7fELF"
+        or data[4] != 2
+        or data[5] != 1
+    ):
+        return None
+    return int.from_bytes(data[18:20], "little")
+
+
+def _runtime_bytes_match_arch(data: bytes, arch: str) -> bool:
+    return _runtime_machine(data) == APPIMAGE_RUNTIME_ELF_MACHINES.get(arch)
+
+
+def _appimage_runtime_cache_path(arch: str) -> Path:
+    xdg_cache = os.environ.get("XDG_CACHE_HOME")
+    cache_root = (
+        Path(xdg_cache).expanduser()
+        if xdg_cache
+        else Path.home() / ".cache"
+    )
+    return cache_root / "progressive-agent" / f"appimage-runtime-{arch}"
+
+
+def _read_appimage_runtime_from_plugin(image: Path, arch: str) -> bytes | None:
+    """Extract the type2 runtime ELF prefix from a cached linuxdeploy plugin AppImage.
+
+    appimagetool downloads `type2-runtime/runtime-<arch>` at bundle time when no
+    runtime file is supplied. Reusing the runtime already embedded in Tauri's
+    cached plugin AppImage avoids that network dependency. The type2 runtime ELF
+    ends exactly at the end of its section header table, immediately before the
+    appended squashfs image (`hsqs`).
+    """
+    expected_machine = APPIMAGE_RUNTIME_ELF_MACHINES.get(arch)
+    if expected_machine is None:
+        return None
+    try:
+        with image.open("rb") as handle:
+            header = handle.read(64)
+            if (
+                len(header) < 64
+                or header[:4] != b"\x7fELF"
+                or header[4] != 2
+                or header[5] != 1
+            ):
+                return None
+            machine = int.from_bytes(header[18:20], "little")
+            if machine != expected_machine:
+                return None
+            e_shoff = int.from_bytes(header[0x28:0x30], "little")
+            e_shentsize = int.from_bytes(header[0x3A:0x3C], "little")
+            e_shnum = int.from_bytes(header[0x3C:0x3E], "little")
+            if e_shentsize != 64 or e_shnum == 0:
+                return None
+            runtime_len = e_shoff + e_shentsize * e_shnum
+            if runtime_len <= 0 or runtime_len >= image.stat().st_size:
+                return None
+            handle.seek(runtime_len)
+            if handle.read(4) != b"hsqs":
+                return None
+            handle.seek(0)
+            runtime = handle.read(runtime_len)
+    except OSError:
+        return None
+    return runtime if len(runtime) == runtime_len else None
+
+
+def _download_appimage_runtime(url: str, arch: str) -> bytes | None:
+    try:
+        request = urllib.request.Request(
+            url, headers={"User-Agent": "progressive-agent-packager/1"}
+        )
+        with urllib.request.urlopen(
+            request, timeout=APPIMAGE_RUNTIME_DOWNLOAD_TIMEOUT_SECONDS
+        ) as response:
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = response.read(64 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > APPIMAGE_RUNTIME_MAX_BYTES:
+                    return None
+                chunks.append(chunk)
+        runtime = b"".join(chunks)
+    except (OSError, ValueError, urllib.error.URLError):
+        return None
+    return runtime if _runtime_bytes_match_arch(runtime, arch) else None
+
+
+def _store_appimage_runtime(
+    cache_path: Path, tmp_dir: Path, arch: str, runtime: bytes
+) -> Path:
+    tmp_path: Path | None = None
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            prefix=f".{cache_path.name}.",
+            suffix=".tmp",
+            dir=cache_path.parent,
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(runtime)
+            handle.flush()
+            os.fsync(handle.fileno())
+        tmp_path.chmod(0o755)
+        os.replace(tmp_path, cache_path)
+        return cache_path
+    except OSError:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        fallback = tmp_dir / f"appimage-runtime-{arch}"
+        fallback.write_bytes(runtime)
+        fallback.chmod(0o755)
+        return fallback
+
+
+def _prepare_appimage_runtime(
+    tmp_dir: Path, bundle_dir: Path, arch: str
+) -> Path | None:
+    explicit = os.environ.get(APPIMAGE_RUNTIME_ENV)
+    if explicit:
+        candidate = Path(explicit).expanduser()
+        if candidate.is_file():
+            return candidate.resolve()
+    cache_path = _appimage_runtime_cache_path(arch)
+    if cache_path.is_file():
+        try:
+            cached = cache_path.read_bytes()
+        except OSError:
+            cached = b""
+        if _runtime_bytes_match_arch(cached, arch):
+            return cache_path
+    cache_roots: list[Path] = []
+    xdg_cache = os.environ.get("XDG_CACHE_HOME")
+    if xdg_cache:
+        cache_roots.append(Path(xdg_cache).expanduser())
+    cache_roots.append(Path.home() / ".cache")
+    candidates: list[Path] = []
+    for cache_root in cache_roots:
+        for rel in APPIMAGE_RUNTIME_PLUGIN_IMAGES:
+            candidates.append(cache_root / rel)
+    candidates.append(bundle_dir / "tools" / "linuxdeploy-plugin-appimage.AppImage")
+    seen: set[Path] = set()
+    for image in candidates:
+        try:
+            resolved = image.resolve()
+        except OSError:
+            resolved = image
+        if resolved in seen or not image.is_file():
+            continue
+        seen.add(resolved)
+        runtime = _read_appimage_runtime_from_plugin(image, arch)
+        if runtime is not None:
+            return _store_appimage_runtime(cache_path, tmp_dir, arch, runtime)
+    url = APPIMAGE_RUNTIME_DOWNLOAD_URLS.get(arch)
+    if url is None:
+        return None
+    runtime = None
+    for attempt in range(2):
+        runtime = _download_appimage_runtime(url, arch)
+        if runtime is not None:
+            break
+        if attempt == 0:
+            time.sleep(1)
+    if runtime is None:
+        return None
+    return _store_appimage_runtime(cache_path, tmp_dir, arch, runtime)
+
+
 def _build_desktop_appimage(
     root: Path,
     desktop_target_dir: Path,
     desktop_target: str | None,
+    arch: str,
     normalized_version: str,
     debug: bool,
 ) -> Path:
@@ -1341,6 +1536,9 @@ def _build_desktop_appimage(
         tauri_env = os.environ.copy()
         if desktop_target is None:
             tauri_env.pop("CARGO_BUILD_TARGET", None)
+        runtime_file = _prepare_appimage_runtime(Path(tmp_dir), bundle_dir, arch)
+        if runtime_file is not None:
+            tauri_env[APPIMAGE_RUNTIME_ENV] = str(runtime_file)
         print("building desktop:", " ".join(command), file=sys.stderr)
         try:
             completed = subprocess.run(
@@ -1357,7 +1555,9 @@ def _build_desktop_appimage(
                 f"cargo tauri build failed with exit code {completed.returncode}; "
                 "no release output was published. Ensure Linux Tauri/WebKitGTK "
                 "dependencies are installed (see desktop/README.md) or pass "
-                "`--package webui` to build only the WebUI tar.gz archive."
+                "`--package webui` to build only the WebUI tar.gz archive. "
+                "For appimagetool runtime download failures, set "
+                "APPIMAGETOOL_RUNTIME_FILE to a local type2 runtime file."
             )
 
     if not os.path.lexists(bundle_dir) or bundle_dir.is_symlink() or not bundle_dir.is_dir():

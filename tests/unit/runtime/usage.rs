@@ -876,7 +876,7 @@ fn predicted_trigger_never_falls_back_from_pv2_to_compacted_pv4_anchor() {
     );
 
     // An in-flight raw pv=2 snapshot with no prior pv=2 anchor must NOT subtract 25K
-    // using the pv=4 anchor; it stays on the uncalibrated byte_heuristic (210_000).
+    // using the pv=4 anchor; it stays on the uncalibrated script_heuristic (210_000).
     let mut s2 = snapshot(3, Some(861_000));
     s2.payload["purpose"] = json!("main");
     s2.payload["projection_version"] = json!(2);
@@ -892,5 +892,5 @@ fn predicted_trigger_never_falls_back_from_pv2_to_compacted_pv4_anchor() {
     );
     let trig = &projected["compaction"]["predicted_trigger"];
     assert_eq!(trig["current_input_tokens"], 210_000);
-    assert_eq!(trig["current_source"], "byte_heuristic");
+    assert_eq!(trig["current_source"], "script_heuristic");
 }

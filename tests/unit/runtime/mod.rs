@@ -87,7 +87,7 @@ mod title_tool_tests;
 pub(super) mod tool_labels;
 mod wire_help;
 
-// The estimator charges one token per 3.2 request JSON bytes. This test-only
+// The estimator charges script-weighted tokens for request JSON bytes. This test-only
 // allowance covers the two H-06 schemas and their composed guidance without
 // changing the large-history boundary or any negative-budget fixture.
 const H06_TOOL_SCHEMA_BUDGET_DELTA: usize = 4096;
@@ -2633,7 +2633,7 @@ async fn operator_cap_above_model_window_cannot_expand_the_window() {
         .append(
             f.session,
             "user.message",
-            old_user_payload("中".repeat(185_000)),
+            old_user_payload("中".repeat(277_500)),
         )
         .await
         .unwrap();

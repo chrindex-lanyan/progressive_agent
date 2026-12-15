@@ -708,7 +708,7 @@ impl RuntimeService {
             }
         };
         let body_bytes = encode(&body)?;
-        // Deterministic 3.2 bytes/token estimate plus explicit output reserve and 256-token margin.
+        // Deterministic script-aware token estimate plus explicit output reserve and 256-token margin.
         let input_tokens = crate::compaction::estimate_tokens(&body_bytes);
         let estimate = usize::try_from(
             input_tokens

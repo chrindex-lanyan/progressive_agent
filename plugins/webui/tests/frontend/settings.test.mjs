@@ -491,6 +491,239 @@ test('DeepSeek shows all four confirmed same-name efforts without overriding Cor
   assert.deepEqual(JSON.parse(draftModel.thinking_level_mapText),{});
 });
 
+test('enabling thinking seeds four protocol-aware DeepSeek levels without implicit mappings', async t => {
+  const catalog=clone(editable), model=catalog.providers.legacy.models.default;
+  Object.assign(model,{thinking:false,thinking_levels:[],thinking_level_map:{},default_thinking_level:null});
+  const a=thinkingFixture(t,catalog,thinkingMatrix); await a.f.view.load();
+  const checkbox=a.field('reasoning-thinking');
+  assert.equal(checkbox.checked,false);
+  checkbox.checked=true; checkbox.onchange({target:checkbox});
+  const draftModel=a.f.view.draft().providers[0].models[0];
+  assert.equal(draftModel.thinking,true);
+  assert.equal(draftModel.thinking_levels,'none, low, high, max');
+  assert.deepEqual(JSON.parse(draftModel.thinking_level_mapText),{});
+  assert.match(a.field('reasoning-status').textContent,/已配为会话挡位：none、low、high、max/);
+  assert.doesNotMatch(a.field('reasoning-status').textContent,/待补配置/);
+  assert.deepEqual(validateDraft(a.f.view.draft(),providerLimits,thinkingMatrix),[]);
+  // Disabling still clears declarations; enabling again restores the same four defaults.
+  const off=a.field('reasoning-thinking'); off.checked=false; off.onchange({target:off});
+  assert.equal(a.f.view.draft().providers[0].models[0].thinking_levels,'');
+  const on=a.field('reasoning-thinking'); on.checked=true; on.onchange({target:on});
+  assert.equal(a.f.view.draft().providers[0].models[0].thinking_levels,'none, low, high, max');
+});
+
+test('enabling thinking seeds advertised effort ladders and explicit mappings when implicit mapping is absent', async t => {
+  for (const profile of ['open_ai','open_ai_responses']) {
+    const catalog=dynamicCatalog(false), provider=catalog.providers.legacy, model=provider.models.default;
+    provider.profile=profile;
+    Object.assign(model,{thinking:false,thinking_levels:[],thinking_level_map:{},default_thinking_level:null});
+    const a=thinkingFixture(t,catalog,openAIThinkingMatrix); await a.f.view.load();
+    const checkbox=a.field('reasoning-thinking');
+    checkbox.checked=true; checkbox.onchange({target:checkbox});
+    const draftModel=a.f.view.draft().providers[0].models[0];
+    assert.equal(draftModel.thinking_levels,'none, low, medium, high');
+    assert.deepEqual(JSON.parse(draftModel.thinking_level_mapText),{});
+    assert.doesNotMatch(a.field('reasoning-status').textContent,/待补配置/);
+    assert.deepEqual(validateDraft(a.f.view.draft(),providerLimits,openAIThinkingMatrix),[]);
+    await a.f.view.save();
+    assert.deepEqual(a.model().thinking_level_map,{});
+    assert.deepEqual(a.model().thinking_levels,['none','low','medium','high']);
+  }
+  const catalog=dynamicCatalog(false), model=catalog.providers.legacy.models.default;
+  Object.assign(model,{thinking:false,thinking_levels:[],thinking_level_map:{},default_thinking_level:null});
+  const matrix={version:1,scope:'adapter_implementation',profiles:[{profile:'open_ai_responses',thinking:{
+    mode:'responses_effort',efforts:['low','medium','high','xhigh'],mapping:{implicit_efforts:[]},
+  }}]};
+  const a=thinkingFixture(t,catalog,matrix); await a.f.view.load();
+  const checkbox=a.field('reasoning-thinking'); checkbox.checked=true; checkbox.onchange({target:checkbox});
+  const draftModel=a.f.view.draft().providers[0].models[0];
+  assert.equal(draftModel.thinking_levels,'low, medium, high, xhigh');
+  assert.deepEqual(JSON.parse(draftModel.thinking_level_mapText),{
+    low:{reasoning_effort:'low'},medium:{reasoning_effort:'medium'},
+    high:{reasoning_effort:'high'},xhigh:{reasoning_effort:'xhigh'},
+  });
+  assert.doesNotMatch(a.field('reasoning-status').textContent,/待补配置/);
+});
+
+test('enabling thinking seeds the available Anthropic ladder with adaptive effort mappings', async t => {
+  const catalog=clone(editable), provider=catalog.providers.legacy, model=provider.models.default;
+  provider.profile='anthropic_messages';
+  Object.assign(model,{thinking:false,thinking_levels:[],thinking_level_map:{},default_thinking_level:null});
+  const matrix={version:1,scope:'adapter_implementation',profiles:[{profile:'anthropic_messages',thinking:{
+    mode:'anthropic_thinking',efforts:['low','medium','high','xhigh','max'],
+    mapping:{modes:['adaptive','enabled'],budget_min_tokens:1024},
+  }}]};
+  const a=thinkingFixture(t,catalog,matrix); await a.f.view.load();
+  const checkbox=a.field('reasoning-thinking'); checkbox.checked=true; checkbox.onchange({target:checkbox});
+  const draftModel=a.f.view.draft().providers[0].models[0];
+  assert.equal(draftModel.thinking_levels,'low, medium, high, max');
+  assert.deepEqual(JSON.parse(draftModel.thinking_level_mapText),{
+    low:{anthropic_thinking:{type:'adaptive'},reasoning_effort:'low'},
+    medium:{anthropic_thinking:{type:'adaptive'},reasoning_effort:'medium'},
+    high:{anthropic_thinking:{type:'adaptive'},reasoning_effort:'high'},
+    max:{anthropic_thinking:{type:'adaptive'},reasoning_effort:'max'},
+  });
+  assert.match(a.field('reasoning-status').textContent,/已配为会话挡位：low、medium、high、max/);
+  assert.doesNotMatch(a.field('reasoning-status').textContent,/待补配置/);
+  assert.deepEqual(validateDraft(a.f.view.draft(),providerLimits,matrix),[]);
+});
+
+test('enabling Anthropic thinking without adaptive mode keeps mappings pending instead of writing invalid JSON', async t => {
+  const catalog=clone(editable), provider=catalog.providers.legacy, model=provider.models.default;
+  provider.profile='anthropic_messages';
+  Object.assign(model,{thinking:false,thinking_levels:[],thinking_level_map:{},default_thinking_level:null});
+  const matrix={version:1,scope:'adapter_implementation',profiles:[{profile:'anthropic_messages',thinking:{
+    mode:'anthropic_thinking',efforts:['low','high'],
+    mapping:{modes:['enabled'],budget_min_tokens:1024},
+  }}]};
+  const a=thinkingFixture(t,catalog,matrix); await a.f.view.load();
+  const checkbox=a.field('reasoning-thinking'); checkbox.checked=true; checkbox.onchange({target:checkbox});
+  const draftModel=a.f.view.draft().providers[0].models[0];
+  assert.equal(draftModel.thinking_levels,'low, high');
+  assert.deepEqual(JSON.parse(draftModel.thinking_level_mapText),{},'pending enabled levels must not serialize an invalid mapping');
+  assert.equal(a.field('mode-low').value,'enabled');
+  assert.equal(a.field('budget-low').value,'');
+  assert.match(a.field('reasoning-status').textContent,/待补配置：low、high/);
+  const pendingErrors=validateDraft(a.f.view.draft(),providerLimits,matrix);
+  assert.ok(pendingErrors.some(error=>error.includes('尚未配置有效的协议选项')));
+  assert.ok(!pendingErrors.some(error=>error.includes('思考挡位配置无效')));
+  for (const id of ['low','high']) {
+    const budget=a.field('budget-'+id); budget.value='2048'; budget.oninput({target:budget});
+  }
+  assert.deepEqual(validateDraft(a.f.view.draft(),providerLimits,matrix),[]);
+  assert.deepEqual(JSON.parse(a.f.view.draft().providers[0].models[0].thinking_level_mapText),{
+    low:{anthropic_thinking:{type:'enabled',budget_tokens:2048}},
+    high:{anthropic_thinking:{type:'enabled',budget_tokens:2048}},
+  });
+});
+
+test('enabling thinking does not overwrite existing levels or exceed advertised options', async t => {
+  const catalog=dynamicCatalog(false), model=catalog.providers.legacy.models.default;
+  Object.assign(model,{thinking:false,thinking_levels:['custom'],thinking_level_map:{},default_thinking_level:null});
+  const a=thinkingFixture(t,catalog,openAIThinkingMatrix); await a.f.view.load();
+  const checkbox=a.field('reasoning-thinking'); checkbox.checked=true; checkbox.onchange({target:checkbox});
+  assert.equal(a.f.view.draft().providers[0].models[0].thinking_levels,'custom');
+  const partial=dynamicCatalog(false), partialModel=partial.providers.legacy.models.default;
+  Object.assign(partialModel,{thinking:false,thinking_levels:[],thinking_level_map:{},default_thinking_level:null});
+  const matrix={version:1,scope:'adapter_implementation',profiles:[{profile:'open_ai_responses',thinking:{
+    mode:'responses_effort',efforts:['none','high'],mapping:{implicit_efforts:[]},
+  }}]};
+  const b=thinkingFixture(t,partial,matrix); await b.f.view.load();
+  const box=b.field('reasoning-thinking'); box.checked=true; box.onchange({target:box});
+  const seeded=b.f.view.draft().providers[0].models[0];
+  assert.equal(seeded.thinking_levels,'none, high');
+  assert.deepEqual(JSON.parse(seeded.thinking_level_mapText),{
+    none:{reasoning_effort:'none'},high:{reasoning_effort:'high'},
+  });
+});
+
+test('sidebar provider rail expands providers and navigates models without re-rendering the catalog', async t => {
+  const a=thinkingFixture(t,anthropicCatalog()); await a.f.view.load();
+  const rail=a.f.node('settings-provider-rail');
+  assert.equal(rail.hidden,false,'provider tab exposes the sidebar rail');
+  assert.equal(a.f.node('settings-sidebar').hidden,false);
+  const list=()=>descendants(a.f.node('settings-provider-rail-list'));
+  const provider=a.f.view.draft().providers[0];
+  const model=provider.models[0];
+  const body=()=>descendants(a.f.node('settings-providers')).find(n=>n.id==='settings-provider-body-'+provider.key);
+  const modelBody=()=>descendants(a.f.node('settings-providers')).find(n=>n.id==='settings-model-body-'+model.key);
+  assert.equal(body().hidden,true);
+  const item=()=>list().find(n=>n.className.split(' ').includes('settings-provider-rail-item'));
+  assert.match(item().textContent,/Legacy provider/);
+  assert.match(item().textContent,/1 模型/);
+  assert.equal(item().className.includes('is-active'),true);
+  item().onclick();
+  assert.equal(body().hidden,false);
+  assert.equal(a.field('provider-'+provider.key+'-toggle').getAttribute('aria-expanded'),'true');
+  assert.ok(list().find(n=>n.className.includes('settings-provider-rail-models')));
+  const modelButton=list().find(n=>n.className.split(' ').includes('settings-provider-rail-model'));
+  assert.ok(modelButton);
+  assert.match(modelButton.textContent,/DeepSeek Chat/);
+  const card=descendants(a.f.node('settings-providers')).find(n=>n.className==='settings-model');
+  let scrollOptions=null;
+  card.scrollIntoView=options=>{scrollOptions=options;};
+  modelButton.onclick();
+  assert.equal(modelBody().hidden,false);
+  assert.equal(a.field('model-'+model.key+'-toggle').getAttribute('aria-expanded'),'true');
+  assert.equal(a.field('model-'+model.key+'-toggle').focused,true,'model rail navigation moves focus to the model toggle');
+  assert.equal(scrollOptions?.block,'start');
+  assert.equal(list().find(n=>n.className.split(' ').includes('settings-provider-rail-model')).className.includes('is-active'),true);
+  a.f.view.clear();
+  assert.equal(a.f.node('settings-provider-rail').hidden,true);
+});
+
+test('sidebar rail switches the active provider and only the active card is shown', async t => {
+  const f=fixture(t); await f.view.load();
+  f.view.addProvider();
+  const [first,second]=f.view.draft().providers;
+  const cards=()=>descendants(f.node('settings-providers')).filter(n=>n.className.split(' ').includes('settings-provider'));
+  const rail=()=>descendants(f.node('settings-provider-rail-list'));
+  const activeCard=()=>cards().find(n=>n.className.includes('is-active'));
+  assert.equal(activeCard().dataset.providerKey,second.key);
+  const railItem=key=>rail().find(n=>n.className.split(' ').includes('settings-provider-rail-item') && n.dataset.providerKey===key);
+  railItem(first.key).onclick();
+  assert.equal(activeCard().dataset.providerKey,first.key);
+  assert.equal(cards().find(n=>n.dataset.providerKey===second.key).className.includes('is-active'),false);
+  assert.equal(f.node('settings-provider-body-'+first.key).hidden,false);
+  const before=f.calls.length;
+  railItem(second.key).onclick();
+  assert.equal(activeCard().dataset.providerKey,second.key);
+  assert.equal(f.calls.length,before,'switching providers stays local');
+});
+
+test('model tabs switch base, thinking and advanced panes and preserve the selected pane', async t => {
+  const catalog=dynamicCatalog(true);
+  const {f,field}=thinkingFixture(t,catalog);
+  await f.view.load();
+  const provider=f.view.draft().providers[0], model=provider.models[0];
+  const card=()=>descendants(f.node('settings-providers')).find(n=>n.className==='settings-model');
+  const tab=name=>descendants(card()).find(n=>n.className.split(' ').includes('settings-model-tab') && n.textContent===name);
+  const panel=name=>descendants(card()).find(n=>n.id==='settings-model-'+model.key+'-pane-panel-'+name);
+  assert.equal(tab('基础配置').getAttribute('aria-selected'),'true');
+  assert.equal(panel('base').hidden,false);
+  assert.equal(panel('thinking').hidden,true);
+  assert.equal(panel('advanced').hidden,true);
+  assert.equal(tab('高级').hidden,false);
+  const tabsHost=descendants(card()).find(n=>n.className==='settings-model-tabs');
+  let prevented=false;
+  tabsHost.onkeydown({key:'ArrowRight',target:tab('基础配置'),preventDefault(){prevented=true;}});
+  assert.equal(prevented,true);
+  assert.equal(panel('base').hidden,true);
+  assert.equal(panel('thinking').hidden,false);
+  assert.equal(tab('思考挡位').focused,true);
+  tabsHost.onkeydown({key:'End',target:tab('思考挡位'),preventDefault(){}});
+  assert.equal(panel('advanced').hidden,false);
+  assert.equal(tab('高级').focused,true);
+  tabsHost.onkeydown({key:'Home',target:tab('高级'),preventDefault(){}});
+  assert.equal(panel('base').hidden,false);
+  assert.equal(tab('基础配置').focused,true);
+  tabsHost.onkeydown({key:'ArrowLeft',target:tab('基础配置'),preventDefault(){}});
+  assert.equal(panel('advanced').hidden,false,'ArrowLeft wraps to the last available tab');
+  assert.equal(tab('高级').focused,true);
+  tab('思考挡位').onclick();
+  assert.equal(panel('base').hidden,true);
+  assert.equal(panel('thinking').hidden,false);
+  assert.equal(panel('advanced').hidden,true);
+  assert.equal(tab('思考挡位').getAttribute('aria-selected'),'true');
+  const toggle=field('model-'+model.key+'-toggle');
+  toggle.onclick(); toggle.onclick();
+  assert.equal(panel('thinking').hidden,false,'collapse/expand keeps the selected pane');
+  f.view.updateProviderField(provider.key,'profile','open_ai_responses');
+  assert.equal(panel('thinking').hidden,false,'provider re-render keeps the selected pane for the same model key');
+  assert.equal(tab('思考挡位').getAttribute('aria-selected'),'true');
+  tab('高级').onclick();
+  assert.equal(panel('advanced').hidden,false);
+  assert.equal(panel('thinking').hidden,true);
+});
+
+test('models without optional advanced fields hide the advanced tab', async t => {
+  const catalog=clone(editable); catalog.providers.legacy.profile='open_ai_responses';
+  const a=thinkingFixture(t,catalog,openAIThinkingMatrix); await a.f.view.load();
+  const tabs=descendants(a.f.node('settings-providers')).filter(n=>n.className.split(' ').includes('settings-model-tab'));
+  assert.deepEqual(tabs.filter(tab=>!tab.hidden).map(tab=>tab.textContent),['基础配置','思考挡位']);
+  assert.equal(tabs.find(tab=>tab.textContent==='高级').hidden,true);
+});
+
 test('model fields keep numeric controls together and each checkbox with its clickable label', async t => {
   const a=thinkingFixture(t,anthropicCatalog()); await a.f.view.load();
   const card=descendants(a.f.node('settings-providers')).find(node=>node.className==='settings-model');
@@ -510,6 +743,51 @@ test('model fields keep numeric controls together and each checkbox with its cli
     assert.ok(label?.textContent.trim());
     assert.ok(contains(label,checkbox));
   }
+});
+
+test('thinking add controls open in a full-width panel with the default level control', async t => {
+  const a=thinkingFixture(t,anthropicCatalog()); await a.f.view.load();
+  const toggle=a.field('reasoning-add-toggle'), panel=a.field('reasoning-add-panel');
+  assert.equal(toggle.getAttribute('aria-expanded'),'false');
+  assert.equal(panel.hidden,true);
+  assert.equal(a.field('reasoning-add-preset').textContent,'添加选项');
+  assert.equal(a.field('reasoning-add-alias').textContent,'添加名称');
+  toggle.onclick();
+  assert.equal(panel.hidden,false);
+  assert.equal(toggle.getAttribute('aria-expanded'),'true');
+  assert.equal(toggle.textContent,'收起添加');
+  assert.ok(descendants(panel).find(node=>node.id?.endsWith('-preset')));
+  assert.ok(descendants(panel).find(node=>node.id?.endsWith('-alias')));
+  toggle.onclick();
+  assert.equal(panel.hidden,true);
+  assert.equal(toggle.getAttribute('aria-expanded'),'false');
+  assert.equal(toggle.textContent,'＋ 添加更多挡位');
+});
+
+test('thinking rows keep level and remove action on one compact header row', async t => {
+  const a=thinkingFixture(t,anthropicCatalog()); await a.f.view.load();
+  const section=a.field('reasoning');
+  const row=descendants(section).find(node=>node.tagName==='FIELDSET' && node.getAttribute('aria-label')==='思考挡位 high');
+  assert.ok(row);
+  assert.equal(descendants(row).some(node=>node.tagName==='LEGEND'),false);
+  const head=descendants(row).find(node=>node.className==='settings-thinking-row-head');
+  assert.ok(head);
+  assert.equal(descendants(head).find(node=>node.className==='settings-thinking-level')?.textContent,'high');
+  assert.ok(descendants(head).find(node=>node.id?.endsWith('-remove-high')));
+  assert.ok(descendants(row).find(node=>node.className==='settings-thinking-controls'));
+});
+
+test('incomplete thinking rows flag the missing strength beside their level', async t => {
+  const catalog=dynamicCatalog(false), model=catalog.providers.legacy.models.default;
+  model.thinking_levels=['high']; model.thinking_level_map={};
+  const matrix={...thinkingMatrix,profiles:[{profile:'open_ai_responses',thinking:{
+    mode:'responses_effort',efforts:['none','high'],mapping:{implicit_efforts:[]},
+  }}]};
+  const a=thinkingFixture(t,catalog,matrix); await a.f.view.load();
+  const head=()=>descendants(a.field('reasoning')).find(node=>node.className==='settings-thinking-row-head');
+  assert.match(head().textContent,/high.*待补配置/);
+  a.select('effort-high','high');
+  assert.doesNotMatch(head().textContent,/待补配置/);
 });
 
 test('model cards start collapsed, toggle in place, and collapse-all closes them', async t => {
@@ -2359,7 +2637,9 @@ function credentialSummaryNode(f) {
   return found;
 }
 function assertNoPendingClaim(f, message) {
-  assert.doesNotMatch(credentialSummaryNode(f).textContent, /保存时写入|保存时将清除/, message);
+  const summary = credentialSummaryNode(f);
+  assert.doesNotMatch(summary.textContent, /保存时写入|保存时将清除/, message);
+  assert.equal(summary.title, summary.textContent, 'credential summary tooltip stays in sync');
 }
 
 test('provider save and reset report the committed read-back wait before the authoritative GET settles', async t => {

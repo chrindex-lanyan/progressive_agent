@@ -939,6 +939,8 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
   let lastSystemSignature = null;
   const pendingKeys = new Map(), clearCredentialKeys = new Set(), newProviderKeys = new Map();
   const collapsedProviders = new Set(), collapsedModels = new Set(), deletedProviders = [], probeStates = new Map();
+  const providerViews = new Map(), modelViews = new Map(), modelPanes = new Map();
+  let railProviderKey = null, railModelKey = null;
   const doc = globalThis.document;
   const settingsScrollBody = () => doc?.querySelector?.('#settings-dialog > .settings-body');
   const callGlobalOrScoped = (method, params, timeout) => callGlobalOrScopedRpc(state, rpc, method, params, timeout, SETTINGS_CAPABILITIES);
@@ -1539,6 +1541,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       return false;
     }
     collapsedProviders.delete(provider.key);
+    railProviderKey = provider.key; railModelKey = null;
     recomputeDirty();
     closeDiscovery({silent: true});
     renderProviders(); renderDefaults();
@@ -1570,7 +1573,10 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     for (const provider of draft?.providers ?? []) {
       if (ids && !ids.has(provider.id)) continue;
       const summary = $('settings-provider-' + provider.key + '-credential-summary');
-      if (summary) summary.textContent = '凭据：本次写入已提交，正在等待服务端目录确认凭据来源。';
+      if (summary) {
+        summary.textContent = '凭据：本次写入已提交，正在等待服务端目录确认凭据来源。';
+        summary.title = summary.textContent;
+      }
     }
   }
   function requireProviderRefresh() {
@@ -1610,7 +1616,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     if (maxLength !== null) input.maxLength = maxLength;
     input.oninput = event => onInput(event.target.value);
     wrap.append(label, input);
-    if (hint) wrap.append(el(doc, 'p', 'hint', hint));
+    if (hint) { wrap.append(el(doc, 'p', 'hint', hint)); input.title = hint; }
     parent.append(wrap); return input;
   }
   function textareaField(parent, id, labelText, value, onInput, hint = '') {
@@ -1619,7 +1625,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     const input = el(doc, 'textarea'); input.id = id; input.value = value; input.rows = 4;
     input.autocomplete = 'off'; input.oninput = event => onInput(event.target.value);
     wrap.append(label, input);
-    if (hint) wrap.append(el(doc, 'p', 'hint', hint));
+    if (hint) { wrap.append(el(doc, 'p', 'hint', hint)); input.title = hint; }
     parent.append(wrap); return input;
   }
   function checkField(parent, id, labelText, checked, onChange) {
@@ -1658,7 +1664,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     select.value = value;
     select.onchange = event => onChange(event.target.value);
     wrap.append(label, select);
-    if (hint) wrap.append(el(doc, 'p', 'hint', hint));
+    if (hint) { wrap.append(el(doc, 'p', 'hint', hint)); select.title = hint; }
     parent.append(wrap); return select;
   }
   function searchReviewFor(provider) {
@@ -1720,7 +1726,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     }
     if (previousCredentials) {
       const summary = $('settings-provider-' + provider.key + '-credential-summary');
-      if (summary) summary.textContent = credentialSummary(provider);
+      if (summary) { summary.textContent = credentialSummary(provider); summary.title = summary.textContent; }
     }
     recomputeDirty();
     if (field === 'name') renderDefaults();
@@ -1771,7 +1777,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     recomputeDirty();
   }
   function providerNode(provider, {canEditCredentials, canDiscoverModels}) {
-    const card = el(doc, 'section', 'settings-provider');
+    const card = el(doc, 'section', 'settings-provider' + (provider.key === railProviderKey ? ' is-active' : ''));
     card.dataset.providerKey = provider.key;
     const collapsed = collapsedProviders.has(provider.key);
     const head = el(doc, 'header', 'settings-provider-head');
@@ -1779,6 +1785,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     const title = el(doc, 'h3', '', '服务商 ' + (provider.name || provider.id || '（新）'));
     const summary = el(doc, 'p', 'hint settings-credential-summary', credentialSummary(provider));
     summary.id = 'settings-provider-' + provider.key + '-credential-summary';
+    summary.title = summary.textContent;
     identity.append(title, summary);
     const badges = el(doc, 'div', 'settings-provider-badges');
     const stateValue = credentialStates[provider.id];
@@ -1808,7 +1815,12 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       toggle.setAttribute('aria-expanded', String(!next));
       body.hidden = next;
     }
-    toggle.onclick = () => setCollapsed(!body.hidden);
+    toggle.onclick = () => {
+      const next = !body.hidden;
+      setCollapsed(next);
+      if (!next) selectRailProvider(provider.key);
+      renderProviderRail();
+    };
     actions.append(toggle);
     const discover = el(doc, 'button', 'settings-discovery-open', '发现模型');
     discover.type = 'button';
@@ -1854,7 +1866,9 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     const body = el(doc, 'div', 'settings-provider-body');
     body.id = 'settings-provider-body-' + provider.key;
     body.hidden = collapsed;
-    const grid = el(doc, 'div', 'settings-grid'); body.append(grid);
+    const setup = el(doc, 'div', 'settings-provider-setup');
+    const modelsColumn = el(doc, 'div', 'settings-provider-models');
+    const grid = el(doc, 'div', 'settings-grid');
     textField(grid, fieldId(provider, 'id'), '服务商 ID', provider.id,
       value => updateProviderField(provider.key, 'id', value), {hint: '字母、数字、点、下划线或连字符；长度上限由 Core 决定。', maxLength: limitValue(providerLimits, 'max_id_bytes')});
     textField(grid, fieldId(provider, 'name'), '显示名称', provider.name,
@@ -1876,7 +1890,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
         if (value) { pendingKeys.set(provider.key, value); clearCredentialKeys.delete(provider.key); }
         else pendingKeys.delete(provider.key);
         const note = $('settings-provider-' + provider.key + '-credential-summary');
-        if (note) note.textContent = credentialSummary(provider);
+        if (note) { note.textContent = credentialSummary(provider); note.title = note.textContent; }
         recomputeDirty();
       },
       {type: 'password', placeholder: '直接粘贴 API 密钥（服务端私有文件 0600，不回显）',
@@ -1910,7 +1924,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
         choice.disabled = providerRefreshRequired || (!review && !policy);
       }
     }
-    body.append(behaviors);
+    setup.append(grid, behaviors);
     const advanced = el(doc, 'details', 'settings-advanced');
     advanced.append(el(doc, 'summary', '', '高级：超时、环境变量/文件来源与代理（可选）'));
     const timeoutGrid = el(doc, 'div', 'settings-grid');
@@ -1933,16 +1947,16 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     textareaField(advanced, fieldId(provider, 'proxyText'), '代理 JSON', provider.proxyText,
       value => updateProviderField(provider.key, 'proxyText', value),
       '只能是 { "url": "http://..." }、{ "url_env": "环境变量名" } 或 null。');
-    body.append(advanced);
+    setup.append(advanced);
     const support = renderAdapterCapabilities(doc, adapterCapabilities, provider.profile);
-    if (support) body.append(support);
+    if (support) setup.append(support);
     const modelsHead = el(doc, 'div', 'settings-models-head');
     modelsHead.append(el(doc, 'h4', '', '模型'));
     const addModelBtn = el(doc, 'button', '', '＋ 添加模型');
     addModelBtn.type = 'button'; addModelBtn.onclick = () => addModel(provider.key);
     addModelBtn.disabled = !plain(providerDefaults?.model);
     addModelBtn.title = addModelBtn.disabled ? 'Core 未提供默认模型模板' : '';
-    modelsHead.append(addModelBtn); body.append(modelsHead);
+    modelsHead.append(addModelBtn); modelsColumn.append(modelsHead);
     const modelsHost = el(doc, 'div', 'settings-models');
     if (!provider.models.length) modelsHost.append(el(doc, 'p', 'empty', '[空]'));
     for (const model of provider.models) modelsHost.append(modelNode(provider, model));
@@ -1951,9 +1965,12 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     collapse.type = 'button';
     collapse.id = fieldId(provider, 'collapse-bottom');
     collapse.setAttribute('aria-controls', body.id);
-    collapse.onclick = () => { setCollapsed(true); toggle.focus(); };
+    collapse.onclick = () => { setCollapsed(true); toggle.focus(); renderProviderRail(); };
     footer.append(collapse);
-    body.append(modelsHost, footer); card.append(body);
+    modelsColumn.append(modelsHost);
+    body.append(setup, modelsColumn, footer);
+    providerViews.set(provider.key, {card, body, toggle, setCollapsed});
+    card.append(body);
     return card;
   }
   function modelNode(provider, model) {
@@ -1965,6 +1982,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     identity.append(el(doc, 'h4', '', '模型 ' + (model.label || model.id || '（新）')));
     const summary = el(doc, 'p', 'hint settings-model-summary', modelSummary(model));
     summary.id = 'settings-model-' + model.key + '-summary';
+    summary.title = summary.textContent;
     identity.append(summary);
     const actions = el(doc, 'div', 'settings-model-actions');
     const body = el(doc, 'div', 'settings-model-body');
@@ -1982,14 +2000,68 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       toggle.setAttribute('aria-expanded', String(!next));
       body.hidden = next;
     }
-    toggle.onclick = () => setCollapsed(!body.hidden);
+    toggle.onclick = () => {
+      const next = !body.hidden;
+      setCollapsed(next);
+      if (!next) selectRailProvider(provider.key, model.key);
+      renderProviderRail();
+    };
+    modelViews.set(provider.key + '\u0000' + model.key, {card, body, toggle, setCollapsed});
     const remove = el(doc, 'button', 'danger settings-delete', '删除模型');
     remove.type = 'button'; remove.setAttribute('aria-label', '删除模型 ' + (model.label || model.id || '未命名'));
     remove.onclick = () => deleteModel(provider.key, model.key);
     actions.append(toggle, remove);
     head.append(identity, actions);
     card.append(head, body);
-    const grid = el(doc, 'div', 'settings-grid'); body.append(grid);
+    const paneTabs = el(doc, 'div', 'settings-model-tabs');
+    paneTabs.setAttribute('role', 'tablist');
+    paneTabs.setAttribute('aria-label', '模型配置分区');
+    const paneHost = el(doc, 'div', 'settings-model-panes');
+    const panes = {}, tabButtons = {};
+    let activePane = modelPanes.get(model.key) ?? 'base';
+    function addPane(name, label) {
+      const tab = el(doc, 'button', 'settings-model-tab', label);
+      tab.type = 'button';
+      tab.hidden = false;
+      tab.id = fieldId(model, 'pane-' + name);
+      tab.setAttribute('role', 'tab');
+      tab.setAttribute('aria-controls', fieldId(model, 'pane-panel-' + name));
+      const panel = el(doc, 'div', 'settings-model-pane');
+      panel.id = fieldId(model, 'pane-panel-' + name);
+      panel.setAttribute('role', 'tabpanel');
+      panel.setAttribute('aria-labelledby', tab.id);
+      tab.onclick = () => selectPane(name);
+      tabButtons[name] = tab; panes[name] = panel;
+      paneTabs.append(tab); paneHost.append(panel);
+    }
+    function selectPane(name) {
+      if (!panes[name] || tabButtons[name]?.hidden) name = 'base';
+      activePane = name; modelPanes.set(model.key, name);
+      for (const [key, tab] of Object.entries(tabButtons)) {
+        const selected = key === activePane;
+        tab.setAttribute('aria-selected', String(selected));
+        tab.tabIndex = selected ? 0 : -1;
+        tab.className = 'settings-model-tab' + (selected ? ' is-active' : '');
+        panes[key].hidden = !selected;
+      }
+    }
+    paneTabs.onkeydown = event => {
+      const names = Object.keys(tabButtons).filter(name => !tabButtons[name].hidden);
+      const current = names.findIndex(name => tabButtons[name] === event.target);
+      if (current < 0) return;
+      let next = null;
+      if (event.key === 'ArrowRight') next = names[(current + 1) % names.length];
+      else if (event.key === 'ArrowLeft') next = names[(current - 1 + names.length) % names.length];
+      else if (event.key === 'Home') next = names[0];
+      else if (event.key === 'End') next = names[names.length - 1];
+      else return;
+      event.preventDefault?.();
+      selectPane(next);
+      tabButtons[next]?.focus?.();
+    };
+    addPane('base', '基础配置'); addPane('thinking', '思考挡位'); addPane('advanced', '高级');
+    body.append(paneTabs, paneHost);
+    const grid = el(doc, 'div', 'settings-grid'); panes.base.append(grid);
     textField(grid, fieldId(model, 'id'), '模型 ID', model.id,
       value => updateModelField(provider.key, model.key, 'id', value), {hint: '会话选择与默认模型使用的稳定标识。', maxLength: limitValue(providerLimits, 'max_id_bytes')});
     textField(grid, fieldId(model, 'wire_model'), '请求模型名', model.wire_model,
@@ -2012,7 +2084,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
           placeholder: outputBudgetPlaceholder(model, outputCap),
           hint: '浅色为窗口 1/4 建议值；留空默认取 ' + (limitValue(providerLimits, 'default_output_tokens') ?? 4096) + '（受窗口与最大输出限制）。'});
     }
-    const checks = el(doc, 'div', 'settings-model-checks'); body.append(checks);
+    const checks = el(doc, 'div', 'settings-model-checks'); panes.base.append(checks);
     checkField(checks, fieldId(model, 'enabled'), '启用该模型', model.enabled,
       checked => updateModelField(provider.key, model.key, 'enabled', checked));
     checkField(checks, fieldId(model, 'vision'), '声明视觉能力', model.vision,
@@ -2025,7 +2097,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     }
     let mappings = {};
     try { mappings = parseThinkingMap(model.thinking_level_mapText); } catch { /* preserve the draft until explicitly edited */ }
-    body.append(createModelThinkingEditor(doc, {
+    panes.thinking.append(createModelThinkingEditor(doc, {
       prefix:fieldId(model,'reasoning'),policy:adapterThinkingPolicy(adapterCapabilities,provider.profile),
       initial:{enabled:model.thinking,levels:levelList(model.thinking_levels),map:mappings,defaultLevel:model.default_thinking_level},
       canEdit:()=>!busy,maxLevels:limitValue(providerLimits,'max_levels')??32,
@@ -2072,7 +2144,9 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       input.setAttribute('aria-describedby', hint.id);
       advanced.append(hint);
     }
-    body.append(advanced);
+    panes.advanced.append(advanced);
+    if (advanced.childNodes.length <= 1) tabButtons.advanced.hidden = true;
+    selectPane(activePane);
     return card;
   }
   function modelSummary(model) {
@@ -2114,16 +2188,103 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     renderProviders();
     status('settings-status', '保存时将清除该服务商已保存的密钥；不会删除外部文件。', 'is-ok');
   }
+  function selectRailProvider(key, modelKey = null) {
+    railProviderKey = key; railModelKey = modelKey;
+    for (const [providerKey, view] of providerViews) {
+      view.card.className = 'settings-provider' + (providerKey === key ? ' is-active' : '');
+    }
+  }
+  function revealProviderCard(node) {
+    if (!node || typeof node.scrollIntoView !== 'function') return;
+    node.scrollIntoView({block:'start', behavior:'smooth'});
+  }
+  function syncProviderRail() {
+    const rail = $('settings-provider-rail'), sidebar = $('settings-sidebar'), nav = $('settings-tabs');
+    const show = activeTab === 'provider' && availableTabs().includes('provider') && !!draft;
+    if (rail) rail.hidden = !show;
+    if (sidebar) sidebar.hidden = (nav ? nav.hidden : true) && !show;
+    if (show) renderProviderRail();
+  }
+  function renderProviderRail() {
+    const rail = $('settings-provider-rail'), list = $('settings-provider-rail-list');
+    if (!rail || !list) return;
+    const count = $('settings-provider-rail-count');
+    const providers = draft?.providers ?? [];
+    if (count) count.textContent = providers.length ? String(providers.length) : '';
+    if (!providers.length) {
+      list.replaceChildren(el(doc, 'p', 'hint settings-provider-rail-empty', draft ? '暂无服务商' : '加载中…'));
+      return;
+    }
+    if (!providers.some(provider => provider.key === railProviderKey)) {
+      const preferred = providers.find(provider => provider.id === draft?.default?.provider_id) ?? providers[0];
+      selectRailProvider(preferred?.key ?? null);
+    }
+    const rows = [];
+    for (const provider of providers) {
+      const active = provider.key === railProviderKey;
+      const expanded = !collapsedProviders.has(provider.key);
+      const item = el(doc, 'button', 'settings-provider-rail-item' + (active ? ' is-active' : '')
+        + (provider.enabled === false ? ' is-disabled' : ''));
+      item.type = 'button';
+      item.dataset.providerKey = provider.key;
+      item.setAttribute('aria-current', active ? 'true' : 'false');
+      item.title = (provider.name || provider.id || '未命名服务商')
+        + (provider.id ? ' · ' + provider.id : '');
+      item.append(el(doc, 'span', 'settings-provider-rail-name', provider.name || provider.id || '未命名服务商'),
+        el(doc, 'span', 'settings-provider-rail-meta', provider.models.length + ' 模型'));
+      item.onclick = () => {
+        selectRailProvider(provider.key);
+        const view = providerViews.get(provider.key);
+        view?.setCollapsed(false);
+        renderProviderRail();
+        revealProviderCard(view?.card);
+        view?.toggle?.focus?.();
+      };
+      rows.push(item);
+      if (!expanded || !provider.models.length) continue;
+      const sub = el(doc, 'div', 'settings-provider-rail-models');
+      for (const model of provider.models) {
+        const activeModel = active && railModelKey === model.key;
+        const modelButton = el(doc, 'button', 'settings-provider-rail-model' + (activeModel ? ' is-active' : ''));
+        modelButton.type = 'button';
+        modelButton.dataset.providerKey = provider.key;
+        modelButton.dataset.modelKey = model.key;
+        modelButton.textContent = model.label || model.id || '未命名模型';
+        modelButton.title = '定位到模型 ' + (model.label || model.id || '未命名模型');
+        modelButton.onclick = () => {
+          const providerView = providerViews.get(provider.key);
+          const modelView = modelViews.get(provider.key + '\u0000' + model.key);
+          selectRailProvider(provider.key, model.key);
+          providerView?.setCollapsed(false);
+          modelView?.setCollapsed(false);
+          renderProviderRail();
+          revealProviderCard(modelView?.card ?? providerView?.card);
+          modelView?.toggle?.focus?.();
+        };
+        sub.append(modelButton);
+      }
+      rows.push(sub);
+    }
+    list.replaceChildren(...rows);
+  }
   function renderProviders() {
-    const host = $('settings-providers'); if (!host) return;
-    if (!draft) { host.replaceChildren(el(doc, 'p', 'empty', '—')); return; }
-    if (!draft.providers.length) { host.replaceChildren(el(doc, 'p', 'empty', '[空]')); return; }
+    const host = $('settings-providers');
+    providerViews.clear(); modelViews.clear();
+    if (!host) { syncProviderRail(); return; }
+    if (!draft) { host.replaceChildren(el(doc, 'p', 'empty', '—')); syncProviderRail(); return; }
+    if (!draft.providers.length) { host.replaceChildren(el(doc, 'p', 'empty', '[空]')); syncProviderRail(); return; }
     const keys = new Set(draft.providers.map(provider => provider.key));
     for (const key of [...collapsedProviders]) if (!keys.has(key)) collapsedProviders.delete(key);
     const modelKeys = new Set(draft.providers.flatMap(provider => provider.models.map(model => model.key)));
     for (const key of [...collapsedModels]) if (!modelKeys.has(key)) collapsedModels.delete(key);
+    for (const key of [...modelPanes.keys()]) if (!modelKeys.has(key)) modelPanes.delete(key);
+    if (!draft.providers.some(provider => provider.key === railProviderKey)) {
+      const preferred = draft.providers.find(provider => provider.id === draft.default?.provider_id) ?? draft.providers[0];
+      railProviderKey = preferred?.key ?? null; railModelKey = null;
+    }
     const cardCapabilities = {canEditCredentials: credentialsAvailable(), canDiscoverModels: modelDiscoverySupported(state)};
     host.replaceChildren(...draft.providers.map(provider => providerNode(provider, cardCapabilities)));
+    syncProviderRail();
   }
   function renderProviderWarnings() {
     const node = $('settings-provider-warnings'); if (!node) return;
@@ -2165,6 +2326,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     if (entry.pendingKey) pendingKeys.set(entry.provider.key, entry.pendingKey);
     if (entry.clearCred) clearCredentialKeys.add(entry.provider.key);
     if (!draft.default && entry.defaultWas) draft.default = {...entry.defaultWas};
+    railProviderKey = entry.provider.key; railModelKey = null;
     recomputeDirty(); renderProviders(); renderDefaults(); renderUndoBanner();
     status('settings-status', `已恢复「${entry.provider.name || entry.provider.id}」到草稿。`, 'is-ok');
   }
@@ -2206,6 +2368,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     if (provider.models[0]) provider.models[0].label = preset.model_label;
     newProviderKeys.set(provider.key, {defaultBefore: draft.default ? {...draft.default} : null});
     collapsedProviders.delete(provider.key);
+    railProviderKey = provider.key; railModelKey = null;
     for (const model of provider.models) collapsedModels.add(model.key);
     draft.providers.push(provider);
     if (!draft.default) draft.default = {provider_id: provider.id, model_id: provider.models[0].id};
@@ -2229,6 +2392,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     const provider = emptyProviderDraft(providerDefaults.provider, providerDefaults.model, providerId, modelId, nextKey('p'), nextKey('m'));
     newProviderKeys.set(provider.key, {defaultBefore: draft.default ? {...draft.default} : null});
     collapsedProviders.delete(provider.key);
+    railProviderKey = provider.key; railModelKey = provider.models[0]?.key ?? null;
     for (const model of provider.models) collapsedModels.delete(model.key);
     draft.providers.push(provider);
     if (!draft.default) draft.default = {provider_id: provider.id, model_id: provider.models[0].id};
@@ -2248,6 +2412,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     const model = emptyModelDraft(providerDefaults.model, modelId, nextKey('m'));
     provider.models.push(model);
     collapsedModels.delete(model.key);
+    railProviderKey = provider.key; railModelKey = model.key;
     recomputeDirty(); renderProviders(); renderDefaults();
     const input = $('settings-model-' + model.key + '-id');
     input?.focus?.(); input?.select?.();
@@ -2347,6 +2512,17 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     // Model keys are regenerated on every read, so the collapsed state has to
     // travel by the stable provider/model ids instead of the draft key.
     const collapsedModelsBefore = preserveExpansion ? collapsedModelIdentities() : null;
+    const activeProviderBefore = preserveExpansion ? draft?.providers?.find(provider => provider.key === railProviderKey) : null;
+    const activeModelBefore = activeProviderBefore?.models?.find(model => model.key === railModelKey) ?? null;
+    const panesBefore = new Map();
+    if (preserveExpansion) {
+      for (const provider of draft?.providers ?? []) {
+        for (const model of provider.models ?? []) {
+          const pane = modelPanes.get(model.key);
+          if (pane) panesBefore.set(provider.id + '\u0000' + model.id, pane);
+        }
+      }
+    }
     draft = fromEditableCatalog(catalog, providerDefaults ?? {});
     savedSearchReview = null;
     searchPolicySupported = searchPolicyReview !== undefined;
@@ -2373,6 +2549,22 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       for (const provider of draft.providers) {
         for (const model of provider.models) {
           if (collapsedModelsBefore.has(provider.id + '\u0000' + model.id)) collapsedModels.add(model.key);
+        }
+      }
+    }
+    if (preserveExpansion) {
+      modelPanes.clear();
+      for (const provider of draft.providers) {
+        for (const model of provider.models) {
+          const pane = panesBefore.get(provider.id + '\u0000' + model.id);
+          if (pane) modelPanes.set(model.key, pane);
+        }
+      }
+      if (activeProviderBefore) {
+        const provider = draft.providers.find(item => item.id === activeProviderBefore.id);
+        if (provider) {
+          railProviderKey = provider.key;
+          railModelKey = provider.models.find(model => model.id === activeModelBefore?.id)?.key ?? null;
         }
       }
     }
@@ -2598,7 +2790,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       const input = $('settings-provider-' + provider.key + '-api-key');
       if (input) input.value = '';
       const summary = $('settings-provider-' + provider.key + '-credential-summary');
-      if (summary) summary.textContent = credentialSummary(provider);
+      if (summary) { summary.textContent = credentialSummary(provider); summary.title = summary.textContent; }
     }
     recomputeDirty();
     $('settings-btn')?.setAttribute('aria-expanded', 'false');
@@ -2641,6 +2833,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     if (hostGroup) hostGroup.hidden = !tabs.includes('global');
     const locked = tabs.includes('global') && needsWorkspace();
     const nav = $('settings-tabs'); if (nav) nav.hidden = !locked && tabs.length <= 1;
+    syncProviderRail();
     const workspaceNote = $('settings-no-workspace');
     if (workspaceNote) {
       workspaceNote.hidden = !locked;
@@ -2755,6 +2948,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     requestSequence++; busy = null; draft = null; loaded = false; dirty = false; providerRevision = null;
     source = null; sourceFile = null; activeTab = 'provider'; hasOpened = false; baseline = null; credentialsSupported = false; providerRefreshRequired = false;
     pendingKeys.clear(); clearCredentialKeys.clear(); deletedProviders.length = 0; probeStates.clear(); renderUndoBanner(); newProviderKeys.clear(); collapsedProviders.clear(); collapsedModels.clear();
+    providerViews.clear(); modelViews.clear(); modelPanes.clear(); railProviderKey = null; railModelKey = null;
     providerDefaults = null; providerLimits = null; adapterCapabilities = null;
     savedProviderTargets = new Map(); savedSearchReview = null; searchPolicySupported = false; lastDiscoveryCapability = null; lastConnectionEpoch = null; lastSystemSignature = null;
     if (discovery) closeDiscovery({silent: true});
@@ -2803,6 +2997,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       draft = null; loaded = false; dirty = false; source = null; sourceFile = null;
       providerRevision = null; credentialStates = {}; providerWarnings = []; credentialsSupported = false; baseline = null; providerRefreshRequired = false;
       pendingKeys.clear(); clearCredentialKeys.clear(); deletedProviders.length = 0; probeStates.clear(); renderUndoBanner(); newProviderKeys.clear(); collapsedProviders.clear();
+      providerViews.clear(); modelViews.clear(); modelPanes.clear(); railProviderKey = null; railModelKey = null;
       providerDefaults = null; providerLimits = null; adapterCapabilities = null; savedProviderTargets = new Map();
       if (discovery) closeDiscovery({silent: true});
       activeTab = 'provider';

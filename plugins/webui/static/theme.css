@@ -250,7 +250,7 @@ button.primary:disabled { background: var(--soft); color: var(--muted); border-c
 
 /* Elevated & layered surfaces */
 .login-shell { background: radial-gradient(ellipse at 50% 0%, var(--tint), transparent 62%), var(--canvas); }
-.topbar, .sidebar, .session-sidebar-head, .settings-dialog > .settings-tabs {
+.topbar, .sidebar, .session-sidebar-head, .settings-sidebar {
   background: var(--canvas);
   border-color: var(--line);
 }

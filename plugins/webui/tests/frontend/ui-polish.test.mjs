@@ -62,6 +62,29 @@ test('provider switches share one grouped, aligned control surface', () => {
   assert.match(styles, /\.settings-toggle-input\[type=checkbox\]:checked\{background:var\(--blue\)/);
 });
 
+test('provider settings stay compact, measurable in browser and WebKitGTK, and enlarge the dialog', () => {
+  assert.match(styles, /\.settings-dialog\[open\]:not\(\.settings-discovery-dialog,\.team-observer\)\{[^}]*grid-template-columns:auto minmax\(0,1fr\)/);
+  assert.match(styles, /\.settings-dialog\[open\]:not\(\.settings-discovery-dialog,\.team-observer\)\{[^}]*width:min\(1320px,calc\(100vw - 40px\)\)/);
+  assert.match(styles, /\.settings-dialog\[open\]:not\(\.settings-discovery-dialog,\.team-observer\)\{[^}]*height:min\(900px,94dvh\)/);
+  assert.match(styles, /\.settings-sidebar\{[^}]*width:208px/);
+  assert.match(styles, /\.settings-provider-body\{[^}]*grid-template-columns:minmax\(270px,\.85fr\) minmax\(0,1\.15fr\)/);
+  assert.match(styles, /\.settings-provider-rail-item\{[^}]*min-height:30px/);
+  assert.match(styles, /\.settings-providers>\.settings-provider:not\(\.is-active\)\{display:none\}/);
+  assert.match(styles, /@media\(max-width:700px\)\{[\s\S]*?\.settings-providers>\.settings-provider:not\(\.is-active\)\{display:block\}/);
+  assert.match(styles, /\.settings-model-tabs\{[^}]*display:flex/);
+  assert.match(styles, /\.settings-model-pane\[hidden\],\.settings-model-tab\[hidden\]\{display:none!important\}/);
+  assert.match(styles, /\.settings-dialog select\{height:36px;padding-top:0;padding-bottom:0\}/);
+  assert.match(styles, /\.settings-discovery-dialog>\.settings-head\{flex:none\}/);
+  assert.match(styles, /\.settings-discovery-dialog>\.settings-body\{flex:0 1 auto;min-height:0\}/);
+  assert.match(styles, /\.settings-thinking-mapping fieldset\{[^}]*display:grid;grid-template-columns:minmax\(64px,auto\) minmax\(0,1fr\)/);
+  assert.match(styles, /\.settings-thinking-row-head\{display:flex;flex-direction:column;align-items:flex-start;justify-content:flex-end/);
+  assert.match(styles, /\.settings-thinking-actions\{display:flex;flex-wrap:wrap;justify-content:flex-start;gap:4px;flex:none\}/);
+  assert.match(styles, /\.settings-thinking-add-toggle\{[^}]*border-radius:999px/);
+  assert.match(styles, /\.settings-thinking-add-panel\{[^}]*border:1px solid var\(--line-soft\)/);
+  assert.match(styles, /\.settings-thinking-add-panel \.settings-field>select,/);
+  assert.match(html, /<div id="settings-sidebar" class="settings-sidebar">[\s\S]*?<nav id="settings-tabs"[\s\S]*?<aside id="settings-provider-rail"/);
+});
+
 test('verbose workspace guidance moves into secondary help', () => {
   for (const [trigger, panel] of [
     ['workspace-archive-help', 'workspace-archive-help'],

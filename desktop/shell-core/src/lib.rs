@@ -7,6 +7,7 @@
 pub mod auth;
 pub mod cli;
 pub mod external;
+pub mod graphics;
 pub mod ingress;
 pub mod instance;
 pub mod logging;
@@ -29,6 +30,9 @@ pub use cli::{
 };
 pub use external::{
     OpenFailure, OpenTargetKind, format_open_failure, open_with_xdg_open, run_open_command,
+};
+pub use graphics::{
+    WEBKIT_DISABLE_DMABUF_RENDERER, nvidia_drm_active, should_disable_dmabuf_renderer,
 };
 pub use ingress::{DEFAULT_IDLE_TIMEOUT_SECONDS, build_ingress_json};
 pub use instance::{InstanceState, probe_instance_lock, stderr_indicates_instance_in_use};

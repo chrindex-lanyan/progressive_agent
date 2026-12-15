@@ -37,14 +37,16 @@ fn main() -> ExitCode {
     }
 
     #[cfg(target_os = "linux")]
-    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none()
-        && std::env::var_os("WAYLAND_DISPLAY").is_some()
-    {
+    if shell::should_disable_dmabuf_renderer(
+        |name| std::env::var_os(name),
+        shell::nvidia_drm_active(),
+    ) {
         // SAFETY: Called at process entry before any threads or GTK/WebKitGTK
         // subsystems are initialized. Mitigates WebKitGTK 4.1 DMABUF compositing
-        // corruption on Wayland while still honoring explicit user overrides.
+        // corruption on Wayland and GBM allocation failures on NVIDIA drivers
+        // while still honoring explicit user overrides.
         unsafe {
-            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+            std::env::set_var(shell::WEBKIT_DISABLE_DMABUF_RENDERER, "1");
         }
     }
 

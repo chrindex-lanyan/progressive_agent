@@ -5,6 +5,7 @@
 //! policy live here so they can be tested without a graphical session.
 
 pub mod auth;
+pub mod cli;
 pub mod external;
 pub mod ingress;
 pub mod instance;
@@ -18,8 +19,13 @@ pub mod supervisor;
 pub mod token;
 
 pub use auth::{
-    LoginStatus, SESSION_COOKIE_NAMES, SessionCookie, build_fallback_login_script,
-    classify_login_status, login_body, login_origin, parse_health, session_cookie_from_headers,
+    DESKTOP_BOOT_CLOAK_SCRIPT, LoginStatus, SESSION_COOKIE_NAMES, SessionCookie,
+    build_fallback_login_script, classify_login_status, login_body, login_origin, parse_health,
+    session_cookie_from_headers,
+};
+pub use cli::{
+    CliAction, LaunchOptions, parse_args, single_instance_conflict_notice, usage_text,
+    validate_launch_options,
 };
 pub use external::{
     OpenFailure, OpenTargetKind, format_open_failure, open_with_xdg_open, run_open_command,
@@ -32,11 +38,13 @@ pub use navigation::{
     is_app_asset_url, navigation_decision, origin_for, sanitize_window_title,
     suggested_download_filename,
 };
-pub use paths::{DesktopPaths, ensure_private_dir, resolve_data_dir, resolve_data_home};
+pub use paths::{
+    DesktopPaths, ensure_private_dir, read_config_data_dir, resolve_data_dir, resolve_data_home,
+};
 pub use port::reserve_loopback_port;
 pub use restart::RestartBudget;
 pub use runtime::{CORE_REL, MANIFEST_FILE, PreparedRuntime, WEBUI_REL, prepare_runtime};
-pub use supervisor::{CoreProcess, CoreSpec, DESKTOP_CORE_ARGS};
+pub use supervisor::{CoreProcess, CoreSpec, DESKTOP_CORE_ARGS, build_core_args};
 pub use token::{SecretToken, TOKEN_BYTES};
 
 /// Errors shared by the shell-core modules.

@@ -22,6 +22,19 @@ use crate::{Error, Result, ensure_private_dir};
 /// `ingress-settings.json` from hijacking the shell's loopback port/token.
 pub const DESKTOP_CORE_ARGS: [&str; 1] = ["--no-ingress-overlay"];
 
+/// Build the CLI argument list passed to the bundled Core process.
+pub fn build_core_args(config_path: Option<&std::path::Path>) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = DESKTOP_CORE_ARGS
+        .iter()
+        .map(std::ffi::OsString::from)
+        .collect();
+    if let Some(config_path) = config_path {
+        args.push(std::ffi::OsString::from("--config"));
+        args.push(config_path.as_os_str().to_owned());
+    }
+    args
+}
+
 pub struct CoreSpec<'a> {
     pub executable: PathBuf,
     pub args: Vec<std::ffi::OsString>,
@@ -426,5 +439,21 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         panic!("orphan {orphan} survived post-exit process-group shutdown");
+    }
+
+    #[test]
+    fn build_core_args_forwards_optional_config_path() {
+        assert_eq!(
+            build_core_args(None),
+            vec![std::ffi::OsString::from("--no-ingress-overlay")]
+        );
+        assert_eq!(
+            build_core_args(Some(std::path::Path::new("/etc/pa/local.toml"))),
+            vec![
+                std::ffi::OsString::from("--no-ingress-overlay"),
+                std::ffi::OsString::from("--config"),
+                std::ffi::OsString::from("/etc/pa/local.toml"),
+            ]
+        );
     }
 }

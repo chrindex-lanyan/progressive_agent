@@ -9,7 +9,24 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use serde::Deserialize;
+
+use crate::cli::{LaunchOptions, normalize_against};
 use crate::{Error, Result};
+
+#[derive(Deserialize)]
+struct ConfigDataDirs {
+    #[serde(default)]
+    data_dir: Option<PathBuf>,
+    #[serde(default)]
+    workspaces: Option<ConfigWorkspacesDir>,
+}
+
+#[derive(Deserialize)]
+struct ConfigWorkspacesDir {
+    #[serde(default)]
+    data_dir: Option<PathBuf>,
+}
 
 #[derive(Clone, Debug)]
 pub struct DesktopPaths {
@@ -19,7 +36,10 @@ pub struct DesktopPaths {
 }
 
 impl DesktopPaths {
-    pub fn from_environment(env: impl Fn(&str) -> Option<OsString>) -> Result<Self> {
+    pub fn resolve(
+        options: &LaunchOptions,
+        env: impl Fn(&str) -> Option<OsString>,
+    ) -> Result<Self> {
         let home = env("HOME")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute());
@@ -29,27 +49,51 @@ impl DesktopPaths {
         let xdg_data = env("XDG_DATA_HOME")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute());
-        let requested = env("PA_DATA_DIR").map(PathBuf::from);
-        if requested.as_ref().is_some_and(|path| !path.is_absolute()) {
+
+        let env_data_dir = env("PA_DATA_DIR").map(PathBuf::from);
+        if options.data_dir.is_none()
+            && env_data_dir
+                .as_ref()
+                .is_some_and(|path| !path.is_absolute())
+        {
             return Err(Error::message("PA_DATA_DIR must be an absolute path"));
         }
+
+        let config_data_dir = if options.data_dir.is_none() && env_data_dir.is_none() {
+            match options.config_path.as_deref() {
+                Some(config_path) => read_config_data_dir(config_path)?,
+                None => None,
+            }
+        } else {
+            None
+        };
+
+        let explicit = options
+            .data_dir
+            .as_deref()
+            .or(env_data_dir.as_deref())
+            .or(config_data_dir.as_deref());
         let legacy = home.as_ref().map(|home| home.join(".progressive-agent"));
         let data_dir = resolve_data_dir(
-            requested.as_deref(),
+            explicit,
             home.as_deref(),
             xdg_state.as_deref(),
             legacy.as_deref(),
         )?;
-        let data_home = xdg_data
-            .or_else(|| home.map(|home| home.join(".local/share")))
-            .ok_or_else(|| {
-                Error::message("cannot resolve a data home: set XDG_DATA_HOME or HOME")
-            })?;
+        let data_home = resolve_data_home(home.as_deref(), xdg_data.as_deref())?;
         Ok(Self {
             log_file: data_dir.join("desktop.log"),
             data_dir,
             data_home,
         })
+    }
+
+    pub fn from_launch_options(options: &LaunchOptions) -> Result<Self> {
+        Self::resolve(options, |name| std::env::var_os(name))
+    }
+
+    pub fn from_environment(env: impl Fn(&str) -> Option<OsString>) -> Result<Self> {
+        Self::resolve(&LaunchOptions::default(), env)
     }
 
     pub fn from_process_environment() -> Result<Self> {
@@ -66,10 +110,49 @@ impl DesktopPaths {
     }
 }
 
+/// Extract an optional `data_dir` (or `[workspaces].data_dir`) from a Core TOML
+/// configuration file, anchoring relative paths to the configuration file's
+/// parent directory just like Core's `Config::load`.
+pub fn read_config_data_dir(config_path: &Path) -> Result<Option<PathBuf>> {
+    let text = fs::read_to_string(config_path).map_err(|error| {
+        Error::message(format!(
+            "cannot read --config file {}: {error}",
+            config_path.display()
+        ))
+    })?;
+    let parsed: ConfigDataDirs = toml::from_str(&text).map_err(|error| {
+        Error::message(format!(
+            "cannot parse --config TOML {}: {error}",
+            config_path.display()
+        ))
+    })?;
+    let raw = parsed
+        .workspaces
+        .and_then(|workspaces| workspaces.data_dir)
+        .filter(|path| !path.as_os_str().is_empty())
+        .or_else(|| parsed.data_dir.filter(|path| !path.as_os_str().is_empty()));
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let base = config_path.parent().filter(|p| !p.as_os_str().is_empty());
+    let resolved = if raw.is_absolute() {
+        normalize_against(&raw, Path::new("/"))
+    } else if let Some(base) = base.filter(|p| p.is_absolute()) {
+        normalize_against(&raw, base)
+    } else {
+        return Err(Error::message(format!(
+            "cannot anchor relative data_dir in --config {}",
+            config_path.display()
+        )));
+    };
+    Ok(Some(resolved))
+}
+
 /// Resolve the state directory without creating it.
 ///
-/// Precedence mirrors Core: an explicit absolute `PA_DATA_DIR`, then an
-/// existing legacy `.progressive-agent`, then the account's XDG state home.
+/// Precedence mirrors Core: an explicit absolute override (`--data-dir`,
+/// `PA_DATA_DIR`, or `data_dir` in `--config`), then an existing legacy
+/// `.progressive-agent`, then the account's XDG state home.
 pub fn resolve_data_dir(
     explicit: Option<&Path>,
     home: Option<&Path>,
@@ -94,7 +177,7 @@ pub fn resolve_data_dir(
         return Ok(home.join(".local/state/progressive-agent"));
     }
     Err(Error::message(
-        "cannot resolve the Core data directory: set PA_DATA_DIR, XDG_STATE_HOME or HOME",
+        "cannot resolve the Core data directory: set --data-dir, PA_DATA_DIR, XDG_STATE_HOME or HOME",
     ))
 }
 
@@ -222,5 +305,94 @@ mod tests {
             _ => None,
         });
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn cli_data_dir_overrides_pa_data_dir_and_config_data_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config/local.toml");
+        fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        fs::write(&cfg, "data_dir = \"../toml-data\"\n").unwrap();
+
+        let cli_dir = dir.path().join("cli-data");
+        let env_dir = dir.path().join("env-data");
+        let options = LaunchOptions {
+            config_path: Some(cfg.clone()),
+            data_dir: Some(cli_dir.clone()),
+        };
+        let paths = DesktopPaths::resolve(&options, |name| match name {
+            "HOME" => Some(dir.path().as_os_str().to_owned()),
+            "PA_DATA_DIR" => Some(env_dir.as_os_str().to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(paths.data_dir, cli_dir);
+
+        // Without CLI --data-dir, PA_DATA_DIR wins over TOML data_dir.
+        let options_no_cli_dir = LaunchOptions {
+            config_path: Some(cfg.clone()),
+            data_dir: None,
+        };
+        let paths_env = DesktopPaths::resolve(&options_no_cli_dir, |name| match name {
+            "HOME" => Some(dir.path().as_os_str().to_owned()),
+            "PA_DATA_DIR" => Some(env_dir.as_os_str().to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(paths_env.data_dir, env_dir);
+
+        // Without CLI --data-dir or PA_DATA_DIR, TOML data_dir is anchored to the config dir.
+        let paths_toml = DesktopPaths::resolve(&options_no_cli_dir, |name| match name {
+            "HOME" => Some(dir.path().as_os_str().to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(paths_toml.data_dir, dir.path().join("toml-data"));
+    }
+
+    #[test]
+    fn config_workspaces_data_dir_takes_precedence_over_top_level_data_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("local.toml");
+        let ws_dir = dir.path().join("ws-state");
+        fs::write(
+            &cfg,
+            format!(
+                "data_dir = \"../.progressive-agent\"\n[workspaces]\ndata_dir = \"{}\"\nallowed_roots = [\"{}\"]\n",
+                ws_dir.display(),
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+        let options = LaunchOptions {
+            config_path: Some(cfg),
+            data_dir: None,
+        };
+        let paths = DesktopPaths::resolve(&options, |name| match name {
+            "HOME" => Some(dir.path().as_os_str().to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(paths.data_dir, ws_dir);
+    }
+
+    #[test]
+    fn config_without_data_dir_falls_back_to_default_desktop_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("provider-only.toml");
+        fs::write(&cfg, "log_level = \"debug\"\n").unwrap();
+        let options = LaunchOptions {
+            config_path: Some(cfg),
+            data_dir: None,
+        };
+        let paths = DesktopPaths::resolve(&options, |name| match name {
+            "HOME" => Some(dir.path().as_os_str().to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            paths.data_dir,
+            dir.path().join(".local/state/progressive-agent")
+        );
     }
 }

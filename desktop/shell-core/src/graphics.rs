@@ -1,0 +1,149 @@
+//! Linux graphics-environment detection for the WebView runtime.
+//!
+//! WebKitGTK 4.1's DMA-BUF renderer fails to allocate GBM buffers on the
+//! NVIDIA proprietary driver (`nv_common_gbm_create_device failed`, then the
+//! DRM dumb-buffer fallback is rejected with EACCES), leaving the WebView
+//! blank. It also causes compositing glitches on Wayland. When either
+//! condition is detected and the user has not set an explicit value, the
+//! shell exports `WEBKIT_DISABLE_DMABUF_RENDERER=1`; other systems keep the
+//! default accelerated path.
+
+use std::ffi::OsString;
+use std::fs;
+use std::path::Path;
+
+pub const WEBKIT_DISABLE_DMABUF_RENDERER: &str = "WEBKIT_DISABLE_DMABUF_RENDERER";
+
+/// Decide whether the shell should export `WEBKIT_DISABLE_DMABUF_RENDERER=1`.
+///
+/// An explicit value from the caller's environment always wins. Otherwise the
+/// workaround applies on Wayland sessions and whenever NVIDIA's DRM driver is
+/// active, including X11 sessions where the same GBM failure reproduces.
+pub fn should_disable_dmabuf_renderer(
+    env: impl Fn(&str) -> Option<OsString>,
+    nvidia_drm: bool,
+) -> bool {
+    if env(WEBKIT_DISABLE_DMABUF_RENDERER).is_some() {
+        return false;
+    }
+    let wayland = env("WAYLAND_DISPLAY").is_some_and(|display| !display.is_empty());
+    wayland || nvidia_drm
+}
+
+/// Detect whether the NVIDIA proprietary kernel DRM driver is in use.
+pub fn nvidia_drm_active() -> bool {
+    nvidia_drm_active_in(Path::new("/sys"))
+}
+
+/// Testable sysfs probe used by [`nvidia_drm_active`].
+///
+/// Checks DRM nodes for the `nvidia-drm` driver first, then falls back to the
+/// loaded kernel module entry for setups where nodes are not exposed yet.
+pub fn nvidia_drm_active_in(sys_root: &Path) -> bool {
+    let drm_class = sys_root.join("class/drm");
+    if let Ok(entries) = fs::read_dir(drm_class) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !(name.starts_with("card") || name.starts_with("renderD")) {
+                continue;
+            }
+            if let Ok(driver) = fs::read_link(entry.path().join("device/driver"))
+                && driver
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|driver| driver == "nvidia-drm" || driver == "nvidia_drm")
+            {
+                return true;
+            }
+        }
+    }
+    ["nvidia_drm", "nvidia"]
+        .iter()
+        .any(|module| sys_root.join("module").join(module).is_dir())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::fs;
+
+    use super::{nvidia_drm_active_in, should_disable_dmabuf_renderer};
+
+    fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
+        move |name| {
+            pairs
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| OsString::from(value))
+        }
+    }
+
+    #[test]
+    fn explicit_user_setting_is_never_overridden() {
+        let vars = env(&[
+            ("WEBKIT_DISABLE_DMABUF_RENDERER", "0"),
+            ("WAYLAND_DISPLAY", "wayland-0"),
+        ]);
+        assert!(!should_disable_dmabuf_renderer(vars, true));
+    }
+
+    #[test]
+    fn wayland_session_disables_dmabuf_renderer() {
+        assert!(should_disable_dmabuf_renderer(
+            env(&[("WAYLAND_DISPLAY", "wayland-0")]),
+            false
+        ));
+        assert!(!should_disable_dmabuf_renderer(
+            env(&[("WAYLAND_DISPLAY", "")]),
+            false
+        ));
+    }
+
+    #[test]
+    fn nvidia_drm_disables_dmabuf_renderer_on_x11() {
+        assert!(should_disable_dmabuf_renderer(env(&[]), true));
+        assert!(!should_disable_dmabuf_renderer(env(&[]), false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detects_nvidia_drm_from_drm_node_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let sys = tempfile::tempdir().unwrap();
+        let render = sys.path().join("class/drm/renderD128/device");
+        fs::create_dir_all(&render).unwrap();
+        symlink(
+            "../../../../bus/pci/drivers/nvidia-drm",
+            render.join("driver"),
+        )
+        .unwrap();
+        assert!(nvidia_drm_active_in(sys.path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ignores_non_nvidia_drm_drivers() {
+        use std::os::unix::fs::symlink;
+
+        let sys = tempfile::tempdir().unwrap();
+        let card = sys.path().join("class/drm/card0/device");
+        let render = sys.path().join("class/drm/renderD128/device");
+        fs::create_dir_all(&card).unwrap();
+        fs::create_dir_all(&render).unwrap();
+        symlink("../../../../bus/pci/drivers/i915", card.join("driver")).unwrap();
+        symlink("../../../../bus/pci/drivers/vmwgfx", render.join("driver")).unwrap();
+        assert!(!nvidia_drm_active_in(sys.path()));
+    }
+
+    #[test]
+    fn falls_back_to_nvidia_kernel_module() {
+        let sys = tempfile::tempdir().unwrap();
+        fs::create_dir_all(sys.path().join("module/nvidia")).unwrap();
+        assert!(nvidia_drm_active_in(sys.path()));
+
+        let empty = tempfile::tempdir().unwrap();
+        assert!(!nvidia_drm_active_in(empty.path()));
+    }
+}

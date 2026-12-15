@@ -63,6 +63,11 @@ AppImage 打包。完整方案见
     取消即中止下载，下载失败弹原生错误提示）。
   - 禁用 Tauri 拖拽拦截（让 HTML5 拖拽直达 WebUI）、启用剪贴板访问、同步 `document.title`
     到原生窗口标题。
+- Linux 图形兼容：进程入口在检测到 Wayland 会话或 NVIDIA 专有驱动
+  （`nvidia-drm`/`nvidia` 内核模块）且用户未显式设置 `WEBKIT_DISABLE_DMABUF_RENDERER`
+  时，自动设置 `WEBKIT_DISABLE_DMABUF_RENDERER=1`，规避 WebKitGTK 4.1 DMA-BUF 渲染器在
+  NVIDIA 上的 GBM 分配失败（`Failed to create GBM buffer ... 权限不够`，窗口空白）及
+  Wayland 合成异常；其他环境保留默认渲染路径，显式设置始终优先。
 - `withGlobalTauri=false`，不注册任何 JS command；页面没有 Tauri IPC。
 - 壳层日志写在数据目录的 `desktop.log`（0600，1 MiB 轮转）；Core 的
   stdout/stderr 分别写入 `core.stdout.log`/`core.stderr.log`（0600）。
@@ -187,6 +192,17 @@ PA_DESKTOP_RUNTIME_DIR="$PWD/../runtime" cargo run
 - `-c, --config <PATH>`：指定 Core TOML 配置文件（支持相对路径，按调用方当前目录解析）。
 - `-d, --data-dir <DIR>`：覆盖 Core 状态/数据目录（优先级高于 `PA_DATA_DIR` 与配置文件内 `data_dir`）。
 - 若未传 `--data-dir` 且未设 `PA_DATA_DIR`，但传入了 `--config`，桌面端会沿用配置文件内的 `[workspaces].data_dir` 或 `data_dir`。
+
+## 常见运行提示
+
+- `Gtk-Message: Failed to load module "canberra-gtk-module"`：系统缺少可选的 GTK 声音事件模块，
+  不影响界面与功能；需要消除警告时可安装 `libcanberra-gtk3-module`。
+- 启动时出现 `nv_common_gbm_create_device failed`、`DRM_IOCTL_MODE_CREATE_DUMB failed`
+  或 `Failed to create GBM buffer of size ...`：这是 WebKitGTK DMA-BUF 渲染器与 NVIDIA
+  专有驱动的兼容问题，壳层会在检测到 NVIDIA 驱动时自动设置
+  `WEBKIT_DISABLE_DMABUF_RENDERER=1`；如仍遇到异常，可显式运行
+  `WEBKIT_DISABLE_DMABUF_RENDERER=1 ./release-vX.Y.Z-progressive_agent-desktop-x86_64.AppImage`
+  确认（显式设置优先于自动判断）。
 
 ## 许可证清单
 

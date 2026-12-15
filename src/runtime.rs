@@ -1298,6 +1298,7 @@ impl RuntimeService {
                         state.team_read_only = true;
                         state.ever_direct = false;
                         state.history_len = None;
+                        state.session_grants.clear();
                     }
                     return Err(error);
                 }
@@ -1610,6 +1611,7 @@ impl RuntimeService {
                             "context_estimate_before_tokens",
                             "context_estimate_tokens",
                             "selection",
+                            crate::projection::CHECKPOINT_FIELD,
                         ],
                     );
                     view["request_body_asset"] = fields(&p["request_body_asset"], &["bytes"]);
@@ -1717,12 +1719,14 @@ impl RuntimeService {
                             "risk",
                             "run_id",
                             "step_id",
+                            "tool_source",
+                            "grant_scope",
                         ],
                     )
                 }
                 "tool.result" if p["format_error"] == true => fields(p, &["format_error"]),
                 "tool.intent" => {
-                    json!({"call_id":p["call_id"],"run_id":p["run_id"],"step_id":p["step_id"],"plan":fields(&p["plan"], &["name", "risk"])})
+                    json!({"call_id":p["call_id"],"run_id":p["run_id"],"step_id":p["step_id"],"plan":fields(&p["plan"], &["name", "risk", "tool_source"])})
                 }
                 "approval.requested" => Value::Null,
                 "approval.decided" => fields(p, &["approved"]),
@@ -2576,6 +2580,10 @@ fn transcript_preview_budgets_utf8_and_wire_escapes() {
 use crate::storage::TranscriptCursor;
 
 fn synthetic(code: &str, effect: &str) -> ToolOutcome {
+    let mut result = json!({"code":code,"not_executed":effect=="none"});
+    if code == "approval_denied" {
+        result["message"] = json!(approval::APPROVAL_DENIED_MESSAGE);
+    }
     ToolOutcome {
         status: if effect == "unknown" {
             "unknown"
@@ -2583,7 +2591,7 @@ fn synthetic(code: &str, effect: &str) -> ToolOutcome {
             "interrupted"
         }
         .into(),
-        result: json!({"code":code,"not_executed":effect=="none"}),
+        result,
         effect: effect.into(),
         artifacts: Vec::new(),
     }

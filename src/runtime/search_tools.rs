@@ -58,7 +58,8 @@ pub(super) async fn call(
         json!({"queries":request.queries(),"count":request.count(),"provider_id":provider_id});
     let hash = format!("{:x}", Sha256::digest(arguments.to_string().as_bytes()));
     let mut plan = json!({"call_id":slot.call_id,"name":"web.search","arguments":arguments,"risk":"ask",
-        "risk_reasons":["external_search_query"],"summary":APPROVAL_SUMMARY,"plan_hash":hash});
+        "risk_reasons":["external_search_query"],"summary":APPROVAL_SUMMARY,"plan_hash":hash,
+        "tool_source":super::approval::tool_source_value("internal",&format!("web_search:{provider_id}"),"external")});
     let allow = registry.search_allow_binding(provider_id);
     let force_manual = || {
         runtime
@@ -205,10 +206,15 @@ pub(super) async fn call(
 }
 
 fn outcome(code: &str, status: &str) -> ToolOutcome {
+    let mut result = json!({"code":code,"format_error":false});
+    if code == "approval_denied" {
+        result["not_executed"] = json!(true);
+        result["message"] = json!(super::approval::APPROVAL_DENIED_MESSAGE);
+    }
     ToolOutcome {
         status: status.into(),
         effect: "none".into(),
-        result: json!({"code":code,"format_error":false}),
+        result,
         artifacts: vec![],
     }
 }

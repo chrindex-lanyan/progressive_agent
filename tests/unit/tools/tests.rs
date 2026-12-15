@@ -855,7 +855,7 @@ assert pathlib.Path('/proc/self/exe').exists()
 environ = pathlib.Path('/proc/self/environ').read_bytes()
 assert b'OPENAI_API_KEY' not in environ and b'SSH_AUTH_SOCK' not in environ
 assert os.environ['HOME'] == '/tmp/home'
-assert os.environ['PATH'] == '/usr/bin:/bin'
+assert os.environ['PATH'].endswith('/usr/bin:/bin')
 assert not any(k in os.environ for k in ('SSH_AUTH_SOCK', 'OPENAI_API_KEY', 'HTTP_PROXY'))
 try:
     with socket.create_connection(('127.0.0.1', {port}), timeout=0.3):

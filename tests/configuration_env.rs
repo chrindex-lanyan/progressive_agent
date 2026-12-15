@@ -770,3 +770,36 @@ fn shipped_example_passes_check_config_with_python3_and_sh_executors() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("Core configuration valid"));
 }
+
+#[test]
+fn pa_data_dir_overrides_workspaces_data_dir_after_anchoring() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("allowed");
+    let toml_ws = dir.path().join("toml-ws");
+    let env_abs = dir.path().join("env-abs");
+    let cfg_path = dir.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "[workspaces]\ndata_dir = \"{}\"\nallowed_roots = [\"{}\"]\n",
+            toml_ws.display(),
+            root.display()
+        ),
+    )
+    .expect("write config");
+
+    let cfg_abs = load_env_file(&cfg_path, &[("PA_DATA_DIR", env_abs.to_str().unwrap())])
+        .expect("absolute PA_DATA_DIR should load");
+    assert_eq!(cfg_abs.data_dir, env_abs);
+    assert_eq!(cfg_abs.workspaces.as_ref().unwrap().data_dir, env_abs);
+    cfg_abs.validate().expect("absolute override must validate");
+
+    let cfg_rel = load_env_file(&cfg_path, &[("PA_DATA_DIR", "env-rel")])
+        .expect("relative PA_DATA_DIR should load");
+    let expected_rel = dir.path().join("env-rel");
+    assert_eq!(cfg_rel.data_dir, expected_rel);
+    assert_eq!(cfg_rel.workspaces.as_ref().unwrap().data_dir, expected_rel);
+    cfg_rel
+        .validate()
+        .expect("anchored relative override must validate");
+}

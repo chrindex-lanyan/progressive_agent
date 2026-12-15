@@ -55,6 +55,7 @@ pub fn probe_instance_lock(data_dir: &Path) -> Result<InstanceState> {
     let mut saw_unknown = false;
     for path in [
         data_dir.join("workspaces").join("registry.lock"),
+        data_dir.join("registry.lock"),
         data_dir.join("instance.lock"),
     ] {
         match probe_single_lock(&path)? {
@@ -145,5 +146,22 @@ mod tests {
         assert!(!stderr_indicates_instance_in_use(
             b"progressive-agent: bind failed: address already in use\n"
         ));
+    }
+
+    #[test]
+    fn held_direct_registry_lock_is_reported_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry.lock");
+        let holder = File::create(&path).unwrap();
+        FileExt::lock_exclusive(&holder).unwrap();
+        assert_eq!(
+            probe_instance_lock(dir.path()).unwrap(),
+            InstanceState::InUse
+        );
+        drop(holder);
+        assert_eq!(
+            probe_instance_lock(dir.path()).unwrap(),
+            InstanceState::Available
+        );
     }
 }

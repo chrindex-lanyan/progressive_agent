@@ -29,6 +29,21 @@ struct Arguments {
     /// Load a TOML configuration. Linux first-time setup can use the WebUI instead.
     #[arg(short, long)]
     config: Option<PathBuf>,
+    /// Override the Core state/data directory (e.g. ./.progressive-agent).
+    #[arg(
+        short = 'd',
+        long,
+        value_name = "DIR",
+        conflicts_with_all = [
+            "workspace_state",
+            "workbench_worker",
+            "asset_gc",
+            "workspace_relocate",
+            "workspace_identities",
+            "workspace_rpc",
+        ]
+    )]
+    data_dir: Option<PathBuf>,
     /// Check the startup configuration without starting the service.
     #[arg(long)]
     check_config: bool,
@@ -224,7 +239,16 @@ async fn run(arguments: Arguments) -> Result<()> {
         worker.apply(&mut config);
         (config, true)
     } else {
-        Config::load_tracking_workspace(config_path, |name| std::env::var_os(name))?
+        let (mut config, explicit_workspace) =
+            Config::load_tracking_workspace(config_path, |name| std::env::var_os(name))?;
+        if let Some(data_dir) = &arguments.data_dir {
+            let resolved = resolve_cli_data_dir(data_dir)?;
+            config.data_dir = resolved.clone();
+            if let Some(workspaces) = &mut config.workspaces {
+                workspaces.data_dir = resolved;
+            }
+        }
+        (config, explicit_workspace)
     };
     if let Some(data) = &arguments.workspace_state {
         anyhow::ensure!(
@@ -251,6 +275,7 @@ async fn run(arguments: Arguments) -> Result<()> {
     if socket_layout == WorkspaceSocketPath::Implicit
         && config_path.is_none()
         && !explicit_workspace
+        && arguments.data_dir.is_none()
         && std::env::var_os("PA_DATA_DIR").is_none()
         && !workspace_state_exists(&config.data_dir)?
     {
@@ -705,6 +730,30 @@ fn standalone_workspace_binding(
     })
 }
 
+fn resolve_cli_data_dir(path: &std::path::Path) -> Result<PathBuf> {
+    use std::path::Component;
+
+    anyhow::ensure!(!path.as_os_str().is_empty(), "--data-dir must not be empty");
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("cannot resolve relative --data-dir against current working directory")?
+            .join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    Ok(normalized)
+}
+
 #[cfg(target_os = "linux")]
 fn normalize_dir_path(path: &std::path::Path) -> PathBuf {
     use std::path::Component;
@@ -1096,6 +1145,59 @@ async fn wait_for_signal() -> Result<()> {
         tokio::signal::ctrl_c().await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::{Arguments, resolve_cli_data_dir};
+    use clap::Parser;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn cli_parses_config_and_data_dir() {
+        let parsed = Arguments::try_parse_from([
+            "progressive-agent",
+            "-c",
+            "config/local.toml",
+            "--data-dir",
+            "./.progressive-agent",
+        ])
+        .unwrap();
+        assert_eq!(parsed.config, Some(PathBuf::from("config/local.toml")));
+        assert_eq!(parsed.data_dir, Some(PathBuf::from("./.progressive-agent")));
+
+        let short =
+            Arguments::try_parse_from(["progressive-agent", "-d", "/tmp/pa-state"]).unwrap();
+        assert_eq!(short.data_dir, Some(PathBuf::from("/tmp/pa-state")));
+    }
+
+    #[test]
+    fn cli_rejects_data_dir_with_workspace_state() {
+        let err = Arguments::try_parse_from([
+            "progressive-agent",
+            "--data-dir",
+            "/tmp/pa-state",
+            "--workspace-state",
+            "/tmp/ws-state",
+            "--workspace-allow-root",
+            "/tmp",
+        ]);
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn resolve_cli_data_dir_anchors_and_normalizes_paths() {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            resolve_cli_data_dir(Path::new("./.progressive-agent")).unwrap(),
+            cwd.join(".progressive-agent")
+        );
+        assert_eq!(
+            resolve_cli_data_dir(Path::new("/tmp/a/../b/.progressive-agent")).unwrap(),
+            PathBuf::from("/tmp/b/.progressive-agent")
+        );
+        assert!(resolve_cli_data_dir(Path::new("")).is_err());
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

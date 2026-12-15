@@ -16,24 +16,195 @@ pub(super) struct ApprovalOutcome {
     pub format_rejected: bool,
 }
 
+pub(super) const APPROVAL_DENIED_MESSAGE: &str = "Operator denied this operation. It was not executed. Do not retry the same or an equivalent action; wait for the user's direction or adjust based on user feedback.";
+
+const MAX_SESSION_GRANTS: usize = 128;
+const MAX_TOOL_SOURCE_ID_BYTES: usize = 160;
+const MAX_EXTERNAL_INSPECT_DEPTH: usize = 8;
+const MAX_EXTERNAL_INSPECT_ITEMS: usize = 64;
+
+/// Runtime-authoritative tool origin metadata attached to plans and audits.
+/// Never derived from model tool arguments and distinct from approval decision `source`.
+pub(super) fn tool_source_value(kind: &str, id: &str, location: &str) -> Value {
+    json!({
+        "kind": kind,
+        "id": id,
+        "location": location,
+    })
+}
+
+pub(super) fn is_external_tool_name(name: &str) -> bool {
+    (name.starts_with("plugin_") && name.contains("__"))
+        || (name.starts_with("mcp__") && name.len() > 5)
+}
+
 // Explicit operator inspection only. These are exact values, not redacted
 // strings. Never use this DTO in a push, session state or a bulk response.
 const INSPECTION_BYTES: usize = 48 * 1024;
 
-fn inspect_text(value: &Value, allow_lines: bool) -> Option<&str> {
-    let text = value.as_str()?;
+fn inspect_str(text: &str, allow_lines: bool) -> Option<&str> {
     (text.len() <= INSPECTION_BYTES && !text.chars().any(|c| {
         (c.is_control() && !(allow_lines && matches!(c, '\n' | '\t')))
             || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
     })).then_some(text)
 }
 
-fn inspection(plan: &Value) -> Option<Value> {
+fn inspect_text(value: &Value, allow_lines: bool) -> Option<&str> {
+    inspect_str(value.as_str()?, allow_lines)
+}
+
+fn validate_tool_source(value: &Value) -> Option<Value> {
+    let obj = value.as_object()?;
+    if obj.len() != 3 {
+        return None;
+    }
+    let kind = obj
+        .get("kind")?
+        .as_str()
+        .filter(|kind| matches!(*kind, "workspace" | "internal" | "plugin" | "mcp"))?;
+    let id = inspect_text(obj.get("id")?, false)
+        .filter(|id| !id.trim().is_empty() && id.len() <= MAX_TOOL_SOURCE_ID_BYTES)?;
+    let location = obj
+        .get("location")?
+        .as_str()
+        .filter(|location| matches!(*location, "local" | "remote" | "external"))?;
+    Some(tool_source_value(kind, id, location))
+}
+
+fn inspect_json_value(value: &Value, remaining: &mut usize, depth: usize) -> Option<Value> {
+    if depth > MAX_EXTERNAL_INSPECT_DEPTH {
+        return None;
+    }
+    match value {
+        Value::Null => {
+            *remaining = remaining.checked_sub(4)?;
+            Some(Value::Null)
+        }
+        Value::Bool(b) => {
+            *remaining = remaining.checked_sub(if *b { 4 } else { 5 })?;
+            Some(Value::Bool(*b))
+        }
+        Value::Number(n) => {
+            let encoded = n.to_string();
+            *remaining = remaining.checked_sub(encoded.len() + 1)?;
+            Some(Value::Number(n.clone()))
+        }
+        Value::String(_) => {
+            let text = inspect_text(value, true)?;
+            *remaining = remaining.checked_sub(text.len() + 3)?;
+            Some(Value::String(text.to_owned()))
+        }
+        Value::Array(items) => {
+            if items.len() > MAX_EXTERNAL_INSPECT_ITEMS {
+                return None;
+            }
+            *remaining = remaining.checked_sub(2)?;
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(inspect_json_value(item, remaining, depth + 1)?);
+            }
+            Some(Value::Array(out))
+        }
+        Value::Object(map) => {
+            if map.len() > MAX_EXTERNAL_INSPECT_ITEMS {
+                return None;
+            }
+            *remaining = remaining.checked_sub(2)?;
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                let key =
+                    inspect_str(k, false).filter(|key| !key.is_empty() && key.len() <= 128)?;
+                *remaining = remaining.checked_sub(key.len() + 4)?;
+                out.insert(key.to_owned(), inspect_json_value(v, remaining, depth + 1)?);
+            }
+            Some(Value::Object(out))
+        }
+    }
+}
+
+fn session_grant_key_for_plan(plan: &Value) -> Option<super::state::SessionGrantKey> {
+    let tool_name = plan.get("name")?.as_str()?;
+    let source = validate_tool_source(plan.get("tool_source")?)?;
+    let source_kind = source["kind"].as_str()?;
+    let source_id = source["id"].as_str()?;
+    match tool_name {
+        "web.read" if source_kind == "internal" && source_id == "web_read" => {
+            Some(super::state::SessionGrantKey {
+                source_kind: source_kind.to_owned(),
+                source_id: source_id.to_owned(),
+                tool_name: tool_name.to_owned(),
+            })
+        }
+        "web.search" if source_kind == "internal" && source_id.starts_with("web_search:") => {
+            Some(super::state::SessionGrantKey {
+                source_kind: source_kind.to_owned(),
+                source_id: source_id.to_owned(),
+                tool_name: tool_name.to_owned(),
+            })
+        }
+        name if name.starts_with("mcp__")
+            && name.len() > 5
+            && source_kind == "mcp"
+            && plan
+                .get("mcp")
+                .and_then(|meta| meta.get("read_only"))
+                .and_then(Value::as_bool)
+                == Some(true) =>
+        {
+            Some(super::state::SessionGrantKey {
+                source_kind: source_kind.to_owned(),
+                source_id: source_id.to_owned(),
+                tool_name: name.to_owned(),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn session_grant_fallback_allowed(reason: Option<&str>) -> bool {
+    matches!(
+        reason,
+        Some("human_approval_required" | "session_permission_policy" | "mcp_approval_policy")
+    )
+}
+
+fn session_grant_key_for_route(
+    plan: &Value,
+    mode: crate::permission::PermissionMode,
+    reason: &str,
+) -> Option<super::state::SessionGrantKey> {
+    if mode == crate::permission::PermissionMode::ReadOnly
+        || plan.get("risk").and_then(Value::as_str) == Some("manual")
+        || !session_grant_fallback_allowed(Some(reason))
+    {
+        return None;
+    }
+    session_grant_key_for_plan(plan)
+}
+
+fn session_grant_key_for_request(
+    request: &Value,
+    mode: crate::permission::PermissionMode,
+) -> Option<super::state::SessionGrantKey> {
+    if mode == crate::permission::PermissionMode::ReadOnly
+        || request.get("force_manual").and_then(Value::as_bool) == Some(true)
+        || request["plan"].get("risk").and_then(Value::as_str) == Some("manual")
+        || !session_grant_fallback_allowed(request.get("fallback_reason").and_then(Value::as_str))
+    {
+        return None;
+    }
+    session_grant_key_for_plan(&request["plan"])
+}
+
+pub(super) fn inspection(plan: &Value) -> Option<Value> {
     let args = plan.get("arguments")?.as_object()?;
     let text = |key: &str| inspect_text(args.get(key)?, false).filter(|s| !s.trim().is_empty());
     let wire_name = plan["name"].as_str()?;
     let name = wire_name.strip_prefix("root.").unwrap_or(wire_name);
     let mut display = json!({});
+    if let Some(source) = plan.get("tool_source").filter(|value| !value.is_null()) {
+        display["tool_source"] = validate_tool_source(source)?;
+    }
     if let Some(root) = plan.get("root") {
         let id = Uuid::parse_str(root["root_id"].as_str()?).ok()?;
         let path = inspect_text(&root["root_path"], false)?;
@@ -164,6 +335,56 @@ fn inspection(plan: &Value) -> Option<Value> {
             display["arguments"] = json!({"queries":queries,"provider":text("provider_id")?});
         }
         "help" | "document.capabilities" => {}
+        external if is_external_tool_name(external) => {
+            let (kind, source_id) = {
+                let source = display.get("tool_source")?.as_object()?;
+                (
+                    source.get("kind")?.as_str()?.to_owned(),
+                    source.get("id")?.as_str()?.to_owned(),
+                )
+            };
+            let expected_kind = if external.starts_with("plugin_") {
+                "plugin"
+            } else {
+                "mcp"
+            };
+            if kind != expected_kind {
+                return None;
+            }
+            let meta = plan.get(expected_kind).and_then(Value::as_object);
+            let tool_name = match meta.and_then(|m| m.get("tool")) {
+                Some(raw) => inspect_text(raw, false)
+                    .filter(|s| !s.trim().is_empty() && s.len() <= 120)?
+                    .to_owned(),
+                None => {
+                    let rest = if expected_kind == "mcp" {
+                        external.rsplit_once("__").map(|(_, rest)| rest)?
+                    } else {
+                        external.split_once("__").map(|(_, rest)| rest)?
+                    };
+                    inspect_text(&Value::String(rest.to_owned()), false)
+                        .filter(|s| !s.trim().is_empty() && s.len() <= 120)?;
+                    rest.to_owned()
+                }
+            };
+            let read_only = meta
+                .and_then(|m| m.get("read_only"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut remaining = INSPECTION_BYTES / 2;
+            let sanitized_args =
+                inspect_json_value(&Value::Object(args.clone()), &mut remaining, 0)?;
+            display["external_tool"] = json!({
+                "kind": kind,
+                "source_id": source_id,
+                "tool_name": tool_name,
+                "read_only": read_only,
+            });
+            if kind == "plugin" {
+                display["execution_boundary"] = json!("host_plugin_no_os_sandbox");
+            }
+            display["arguments"] = sanitized_args;
+        }
         _ => return None,
     }
     // Check the combined encoded size, not only raw argv or individual fields.
@@ -304,6 +525,8 @@ fn direct_human_fallback(code: &str) -> bool {
             | "session_permission_policy"
             | "human_approval_required"
             | "ai_approval_disabled"
+            | "plugin_write_policy"
+            | "mcp_approval_policy"
     )
 }
 
@@ -354,6 +577,11 @@ fn public_risks(value: &Value) -> Vec<&str> {
                         | "external_web_request"
                         | "workspace_read_only"
                         | "force_manual"
+                        | "plugin_read_only"
+                        | "plugin_write_requires_approval"
+                        | "plugin_without_os_sandbox"
+                        | "read_only_plugin_write_requires_approval"
+                        | "external_mcp_tool"
                 )
             })
         })
@@ -363,13 +591,27 @@ fn public_risks(value: &Value) -> Vec<&str> {
 
 fn approval_summary(record: &crate::journal::ApprovalRecord) -> Value {
     let request = &record.request;
-    let summary = json!({"id":record.id,"session_id":record.session_id,"call_id":record.call_id,
-        "status":record.status,"created_at":record.created_at,"updated_at":record.updated_at,
-        "source":"human","request":{"tool":request["plan"]["name"].as_str().filter(|name| name.len() <= 120),
-            "risk":request["plan"]["risk"].as_str().filter(|risk| risk.len() <= 16),"phase":"human",
-            "fallback_reason":public_fallback(&request["fallback_reason"]), "risk_reasons":public_risks(&request["risk_reasons"]),
-            "deadline_utc":request["deadline_utc"].as_str().filter(|deadline| deadline.len() <= 80)}});
-    summary
+    let mut request_summary = json!({
+        "tool": request["plan"]["name"].as_str().filter(|name| name.len() <= 120),
+        "risk": request["plan"]["risk"].as_str().filter(|risk| risk.len() <= 16),
+        "phase": "human",
+        "fallback_reason": public_fallback(&request["fallback_reason"]),
+        "risk_reasons": public_risks(&request["risk_reasons"]),
+        "deadline_utc": request["deadline_utc"].as_str().filter(|deadline| deadline.len() <= 80),
+    });
+    if let Some(tool_source) = validate_tool_source(&request["plan"]["tool_source"]) {
+        request_summary["tool_source"] = tool_source;
+    }
+    json!({
+        "id": record.id,
+        "session_id": record.session_id,
+        "call_id": record.call_id,
+        "status": record.status,
+        "created_at": record.created_at,
+        "updated_at": record.updated_at,
+        "source": "human",
+        "request": request_summary,
+    })
 }
 
 // Bulk automatic history contains only policy facts; arbitrary rationale and
@@ -418,10 +660,19 @@ pub(super) fn approval_evaluations(history: &[JournalEvent]) -> Vec<Value> {
                 None if p["decision"] == "allow" => "allowed",
                 None => "unknown",
             };
-            json!({"event_id":event.event_id,"created_at":event.created_at,"call_id":p["call_id"],
+            let mut row = json!({"event_id":event.event_id,"created_at":event.created_at,"call_id":p["call_id"],
             "tool":p["tool"].as_str().or_else(|| identity?["name"].as_str()),
             "risk":p["risk"].as_str().or_else(|| identity?["risk"].as_str()),"outcome":outcome,
-            "source":p["source"],"category":p["category"],"fallback_reason":public_fallback(&p["fallback_reason"]),"risk_reasons":public_risks(&p["risk_reasons"])})
+            "source":p["source"],"category":p["category"],"fallback_reason":public_fallback(&p["fallback_reason"]),"risk_reasons":public_risks(&p["risk_reasons"])});
+            if let Some(tool_source) = validate_tool_source(&p["tool_source"])
+                .or_else(|| identity.and_then(|plan| validate_tool_source(&plan["tool_source"])))
+            {
+                row["tool_source"] = tool_source;
+            }
+            if let Some(scope) = p["grant_scope"].as_str().filter(|scope| *scope == "session") {
+                row["grant_scope"] = json!(scope);
+            }
+            row
         })
         .collect()
 }
@@ -510,9 +761,20 @@ impl RuntimeService {
                 }
             }
         }
-        Ok(
-            json!({"session_id":session,"approval_id":id,"can_allow":record.status == "pending" && display.is_some(),"display":display}),
-        )
+        let can_allow = record.status == "pending" && display.is_some();
+        let can_remember_session = can_allow
+            && session_grant_key_for_request(
+                &record.request,
+                self.session_permission_mode(session),
+            )
+            .is_some();
+        Ok(json!({
+            "session_id": session,
+            "approval_id": id,
+            "can_allow": can_allow,
+            "can_remember_session": can_remember_session,
+            "display": display,
+        }))
     }
 
     pub async fn inspect_approval_evaluation(
@@ -545,10 +807,32 @@ impl RuntimeService {
         reason: String,
         summary: bool,
     ) -> Result<Value, RpcError> {
-        self.decide_approval(session, approval_id, approved, reason, summary, false)
+        self.approve_with_options(session, approval_id, approved, reason, summary, false)
             .await
     }
 
+    pub(crate) async fn approve_with_options(
+        self: &Arc<Self>,
+        session: Uuid,
+        approval_id: Uuid,
+        approved: bool,
+        reason: String,
+        summary: bool,
+        remember_session: bool,
+    ) -> Result<Value, RpcError> {
+        self.decide_approval(
+            session,
+            approval_id,
+            approved,
+            reason,
+            summary,
+            false,
+            remember_session,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn decide_approval(
         self: &Arc<Self>,
         session: Uuid,
@@ -557,6 +841,7 @@ impl RuntimeService {
         reason: String,
         summary: bool,
         context_choice: bool,
+        remember_session: bool,
     ) -> Result<Value, RpcError> {
         let response_record = |record: &crate::journal::ApprovalRecord| {
             if summary {
@@ -567,6 +852,11 @@ impl RuntimeService {
         };
         if reason.len() > 16384 {
             return Err(RpcError::invalid_params("approval reason is too long"));
+        }
+        if remember_session && !approved {
+            return Err(RpcError::invalid_params(
+                "remember_session requires approved=true",
+            ));
         }
         let existing = self
             .db(move |store| store.approval_in_session(session, approval_id))
@@ -582,7 +872,7 @@ impl RuntimeService {
                 ));
             }
             return Ok(
-                json!({"approval":response_record(record),"effective":false,"already_decided":true}),
+                json!({"approval":response_record(record),"effective":false,"already_decided":true,"remembered":false}),
             );
         }
 
@@ -609,7 +899,8 @@ impl RuntimeService {
             }
             o.run
         };
-        let record = self
+        let mode = self.session_permission_mode(session);
+        let (record, grant_key) = self
             .db(move |s| {
                 let pending = s
                     .approval_in_session(session, approval_id)?
@@ -623,31 +914,63 @@ impl RuntimeService {
                         "essential approval details are unavailable; only denial is permitted",
                     ));
                 }
-                s.decide_approval(approval_id, approved, &reason)
+                let grant_key = if remember_session {
+                    Some(
+                        session_grant_key_for_request(&pending.request, mode).ok_or_else(|| {
+                            RpcError::invalid_params(
+                                "this approval is not eligible for session-level remember",
+                            )
+                        })?,
+                    )
+                } else {
+                    None
+                };
+                let record = s.decide_approval(approval_id, approved, &reason)?;
+                Ok((record, grant_key))
             })
             .await?;
-        self.append(
-            session,
-            "approval.decided",
-            json!({"approval_id":approval_id,"run_id":run,"approved":approved,"record":record}),
-        )
-        .await?;
-        let effective = {
+        let mut decided_payload =
+            json!({"approval_id":approval_id,"run_id":run,"approved":approved,"record":record});
+        if remember_session {
+            decided_payload["remember_session"] = json!(true);
+        }
+        self.append(session, "approval.decided", decided_payload)
+            .await?;
+        let (effective, remembered) = {
             let mut c = self.lock();
-            c.sessions
-                .get_mut(&session)
-                .and_then(|s| s.owner.as_mut())
-                .filter(|o| o.run == run && !o.cancel.is_cancelled())
-                .and_then(|o| o.waiting.as_mut())
-                .filter(|w| w.id == approval_id && w.deadline > Instant::now())
-                .map(|w| {
-                    w.decision = Some(approved);
-                    true
-                })
-                .unwrap_or(false)
+            if let Some(s) = c.sessions.get_mut(&session) {
+                let granted = s
+                    .owner
+                    .as_mut()
+                    .filter(|o| o.run == run && !o.cancel.is_cancelled())
+                    .and_then(|o| o.waiting.as_mut())
+                    .filter(|w| w.id == approval_id && w.deadline > Instant::now())
+                    .map(|w| {
+                        w.decision = Some(approved);
+                        true
+                    })
+                    .unwrap_or(false);
+                let mut remembered = false;
+                if granted
+                    && approved
+                    && let Some(key) = grant_key
+                    && s.permission_mode() != crate::permission::PermissionMode::ReadOnly
+                    && !s.force_manual
+                    && (s.session_grants.contains(&key)
+                        || s.session_grants.len() < MAX_SESSION_GRANTS)
+                {
+                    s.session_grants.insert(key);
+                    remembered = true;
+                }
+                (granted, remembered)
+            } else {
+                (false, false)
+            }
         };
         self.changed.notify_waiters();
-        Ok(json!({"approval":response_record(&record),"effective":effective}))
+        Ok(
+            json!({"approval":response_record(&record),"effective":effective,"remembered":remembered}),
+        )
     }
 
     pub(super) async fn record_approval(
@@ -670,24 +993,23 @@ impl RuntimeService {
                 .saturating_add(u32::from(format_failure));
             (formats, state.force_manual || formats >= 3)
         };
-        self.append(
-            session,
-            "audit.note",
-            json!({
-                "action":"approval_evaluation", "run_id":run, "step_id":step.id,
-                "call_id":plan["call_id"], "tool":plan["name"], "risk":plan["risk"],
-                "phase":"human",
-                "source":"human",
-                "decision":Value::Null,
-                "reason":fallback,
-                "category":if format_failure { "format_error" } else { "uncertain" },
-                "fallback_reason":fallback,"risk_reasons":plan["risk_reasons"],
-                "format_failure":format_failure,"format_failures":formats,"force_manual":manual,
-                "format_streak_reset":false,
-                "selection":step.model.selection,"audit_only":true
-            }),
-        )
-        .await?;
+        let mut audit = json!({
+            "action":"approval_evaluation", "run_id":run, "step_id":step.id,
+            "call_id":plan["call_id"], "tool":plan["name"], "risk":plan["risk"],
+            "phase":"human",
+            "source":"human",
+            "decision":Value::Null,
+            "reason":fallback,
+            "category":if format_failure { "format_error" } else { "uncertain" },
+            "fallback_reason":fallback,"risk_reasons":plan["risk_reasons"],
+            "format_failure":format_failure,"format_failures":formats,"force_manual":manual,
+            "format_streak_reset":false,
+            "selection":step.model.selection,"audit_only":true
+        });
+        if let Some(tool_source) = validate_tool_source(&plan["tool_source"]) {
+            audit["tool_source"] = tool_source;
+        }
+        self.append(session, "audit.note", audit).await?;
         if format_failure {
             let mut c = self.lock();
             let state = c
@@ -726,22 +1048,52 @@ impl RuntimeService {
             human: false,
             format_rejected: false,
         };
+        let mut grant_scope: Option<&'static str> = None;
+        let route = match route {
+            ApprovalRoute::Human(reason) => {
+                let mode = self.session_permission_mode(session);
+                if let Some(grant_key) = session_grant_key_for_route(plan, mode, reason) {
+                    let remembered = {
+                        let c = self.lock();
+                        c.sessions.get(&session).is_some_and(|s| {
+                            s.permission_mode() != crate::permission::PermissionMode::ReadOnly
+                                && !s.force_manual
+                                && s.session_grants.contains(&grant_key)
+                        })
+                    };
+                    if remembered {
+                        grant_scope = Some("session");
+                        ApprovalRoute::Rule {
+                            category: "session_grant_policy",
+                            reason: "session_remembered_approval",
+                        }
+                    } else {
+                        ApprovalRoute::Human(reason)
+                    }
+                } else {
+                    ApprovalRoute::Human(reason)
+                }
+            }
+            other => other,
+        };
         match route {
             ApprovalRoute::Allow => {}
             ApprovalRoute::Rule { category, reason } => {
                 self.wait_control(session, run, step.id).await?;
-                self.append(
-                    session,
-                    "audit.note",
-                    json!({
-                        "action":"approval_evaluation", "run_id":run, "step_id":step.id,
-                        "call_id":slot.call_id, "plan_hash":plan["plan_hash"],
-                        "phase":"automatic_decided", "source":"policy", "decision":"allow",
-                        "category":category, "reason":reason, "risk_reasons":plan["risk_reasons"],
-                        "audit_only":true
-                    }),
-                )
-                .await?;
+                let mut audit = json!({
+                    "action":"approval_evaluation", "run_id":run, "step_id":step.id,
+                    "call_id":slot.call_id, "plan_hash":plan["plan_hash"],
+                    "phase":"automatic_decided", "source":"policy", "decision":"allow",
+                    "category":category, "reason":reason, "risk_reasons":plan["risk_reasons"],
+                    "audit_only":true
+                });
+                if let Some(tool_source) = validate_tool_source(&plan["tool_source"]) {
+                    audit["tool_source"] = tool_source;
+                }
+                if let Some(scope) = grant_scope {
+                    audit["grant_scope"] = json!(scope);
+                }
+                self.append(session, "audit.note", audit).await?;
             }
             ApprovalRoute::Human(reason) => {
                 self.record_approval((session, run), step, plan, Some(reason), false)

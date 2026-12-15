@@ -2578,7 +2578,7 @@ async fn operator_cap_above_model_window_cannot_expand_the_window() {
         .append(
             f.session,
             "user.message",
-            old_user_payload("中".repeat(155_000)),
+            old_user_payload("中".repeat(185_000)),
         )
         .await
         .unwrap();
@@ -2873,6 +2873,7 @@ async fn context_limit_blocks_before_model_without_truncation() {
         && event.payload["action"] == "context_blocked"));
 }
 
+mod approval_foundation;
 mod audit_regressions;
 
 #[tokio::test]
@@ -4072,9 +4073,9 @@ async fn l1_plus_l2_plan_can_supersede_an_l1_target_and_replays() {
         .payload["context_estimate_tokens"]
         .as_u64()
         .unwrap() as usize;
-    let recall_schema_tokens = crate::compaction::estimate_script_tokens(
-        &encode(&super::recall_tools::definitions()).unwrap(),
-    ) as usize;
+    let recall_schema_tokens =
+        crate::compaction::estimate_tokens(&encode(&super::recall_tools::definitions()).unwrap())
+            as usize;
     f.runtime.install_runtime_settings(RuntimeSettings {
         // The first request freezes the real system, tools and estimator
         // overhead. Leave room for recall schemas and a short L2 summary,

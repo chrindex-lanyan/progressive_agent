@@ -398,7 +398,7 @@ button.danger:hover:not(:disabled) {
 .status-chip.is-ok { background: var(--soft); border-color: var(--line-soft); color: var(--muted) !important; }
 #activity-state[data-state="running"] { color: var(--blue); background: var(--tint); border-color: var(--line); }
 #activity-state[data-state="failed"] { color: var(--danger); background: var(--danger-bg); border-color: var(--danger-line); }
-.badge.is-warn, .status-chip.is-warn, .settings-restart-note, .pending-approval-dock,
+.badge.is-warn, .status-chip.is-warn, .settings-restart-note,
 .composer-blocked-note, .preview-interrupted {
   background: var(--warn-bg);
   color: var(--warn);

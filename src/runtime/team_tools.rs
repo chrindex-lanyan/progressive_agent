@@ -316,7 +316,7 @@ impl Engine {
             })?;
         let encoded = encode(&request)?;
         let bytes = encoded.len();
-        let input_tokens = crate::compaction::estimate_script_tokens(&encoded);
+        let input_tokens = crate::compaction::estimate_tokens(&encoded);
         let budget = crate::compaction::ContextBudget::new(
             self.model.capabilities.context_window,
             self.model.config.max_output_tokens,

@@ -277,7 +277,7 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
   function cancelQuestion(id){if(!questionActionable(id))return;
     return action('question.cancel',{question_id:id},{busy:'question:'+id,target:'questions-status',accept:acceptQuestion,
       message:result=>result.already_closed===true?'问题已关闭（'+String(result.question?.status??'终态')+'）':'已取消'});}
-  async function decide(id,approved,reason,contextLifetime){
+  async function decide(id,approved,reason,options){
     let e=eligibility(state),pending=pendingApprovalId(state);
     let scope=approvalScope(state),lifetime=state.approvalChecks;
     let checks=approvalChecks(state,scope);
@@ -319,24 +319,30 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
       if(guard()){refuse();return;}
     }
     if(!checks){checks=new Map();lifetime.set(scope,checks);}
-    const local=feedback?.start('approval',id,{verb:approved?'批准':'拒绝'});
-    checks.set(id,{id,inFlight:true,approved,result:null});
+    const rememberSession=approved===true&&options?.rememberSession===true&&state.capabilities.has('approval.session_grant');
+    const local=feedback?.start('approval',id,{verb:rememberSession?'本会话允许':approved?'批准':'拒绝'});
+    checks.set(id,{id,inFlight:true,approved,rememberSession,result:null});
     state.approvalMutation++;
     state.busy.add('action');render();status('approvals-status','提交中…');
     const selected=()=>state.authenticated&&state.approvalChecks===lifetime&&approvalScope(state)===scope;
     try {
       const decision={session_id:ctx.session_id,approval_id:id,reason};
-      const result=await rpc.call('approval.decide',{...decision,approved,...state.capabilities.has('approval.window')?{summary:true}:{}});
+      const result=await rpc.call('approval.decide',{
+        ...decision,
+        approved,
+        ...(state.capabilities.has('approval.window')?{summary:true}:{}),
+        ...(rememberSession?{remember_session:true}:{}),
+      });
       const record=result?.approval;
       if(record?.id!==id||record.status!==(approved?'approved':'denied'))throw Error('审批响应未确认决定');
       feedback?.update(local,result.effective===true?'effective':'recorded');
       if(!current(state,ctx)||!selected())return;
-      checks.set(id,{id,result:record.status});
+      checks.set(id,{id,result:record.status,direct:true});
       for(const [older,check] of checks)if(older!==id&&isTerminalApprovalStatus(check.result))checks.delete(older);
       state.approvalMutation++;
       state.approvals=state.approvals.map(a=>a.id!==id?a:state.capabilities.has('approval.window')
         ?{...a,status:record.status,updated_at:record.updated_at}:record);
-      status('approvals-status',result.already_decided?'已处理':result.effective?'已记录':'已记录（未生效）','is-ok');
+      status('approvals-status',result.already_decided?'已处理':result.effective?(rememberSession&&result.remembered!==false?'已记录（本会话记住允许）':'已记录'):'已记录（未生效）','is-ok');
       // A successful decision proves the link is healthy; drop a stale
       // "无法连接本地 Core" banner left by an earlier failure (PA-RA-3).
       {const b=$('chat-status');if(b&&(b.dataset?.transient==='true'||isNetworkUnreachableText(b.textContent)||isTransientBannerText(b.textContent))){b.title='';status('chat-status','');}}

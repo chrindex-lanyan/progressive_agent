@@ -17,12 +17,13 @@ use std::time::{Duration, Instant};
 use progressive_agent_desktop_core as shell;
 use reqwest::blocking::Client;
 use shell::{
-    CoreProcess, CoreSpec, DEFAULT_IDLE_TIMEOUT_SECONDS, DESKTOP_CORE_ARGS, DesktopLogger,
-    DesktopPaths, InstanceState, LoginStatus, OpenTargetKind, PreparedRuntime, RestartBudget,
-    SecretToken, SessionCookie, build_fallback_login_script, classify_login_status,
-    file_len_or_zero, format_open_failure, login_body, login_origin, open_with_xdg_open,
-    origin_for, parse_health, probe_instance_lock, read_tail_since, reserve_loopback_port,
-    sanitize_window_title, session_cookie_from_headers, stderr_indicates_instance_in_use,
+    CliAction, CoreProcess, CoreSpec, DEFAULT_IDLE_TIMEOUT_SECONDS, DESKTOP_BOOT_CLOAK_SCRIPT,
+    DesktopLogger, DesktopPaths, InstanceState, LaunchOptions, LoginStatus, OpenTargetKind,
+    PreparedRuntime, RestartBudget, SecretToken, SessionCookie, build_core_args,
+    build_fallback_login_script, classify_login_status, file_len_or_zero, format_open_failure,
+    login_body, login_origin, open_with_xdg_open, origin_for, parse_args, parse_health,
+    probe_instance_lock, read_tail_since, reserve_loopback_port, sanitize_window_title,
+    session_cookie_from_headers, single_instance_conflict_notice, stderr_indicates_instance_in_use,
     suggested_download_filename,
 };
 #[cfg(not(target_os = "linux"))]
@@ -40,8 +41,8 @@ const STARTUP_RETRY_GRACE: Duration = Duration::from_secs(5);
 const CRASH_ATTEMPTS: usize = 3;
 const STDERR_SCAN_LIMIT: u64 = 64 * 1024;
 
-#[derive(Default)]
 struct ShellState {
+    launch: LaunchOptions,
     origin: Mutex<Option<String>>,
     data_dir: Mutex<Option<PathBuf>>,
     process: Mutex<Option<CoreProcess>>,
@@ -51,11 +52,29 @@ struct ShellState {
     cancelled_downloads: Mutex<Vec<String>>,
     splash_ready: AtomicBool,
     webui_loaded: AtomicBool,
+    fatal_error: AtomicBool,
     confirming_close: AtomicBool,
     shutting_down: AtomicBool,
 }
 
 impl ShellState {
+    fn new(launch: LaunchOptions) -> Self {
+        Self {
+            launch,
+            origin: Mutex::new(None),
+            data_dir: Mutex::new(None),
+            process: Mutex::new(None),
+            logger: Mutex::new(None),
+            pending_startup_error: Mutex::new(None),
+            fallback_login: Mutex::new(None),
+            cancelled_downloads: Mutex::new(Vec::new()),
+            splash_ready: AtomicBool::new(false),
+            webui_loaded: AtomicBool::new(false),
+            fatal_error: AtomicBool::new(false),
+            confirming_close: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
+        }
+    }
     fn set_logger(&self, logger: Arc<DesktopLogger>) {
         if let Ok(mut slot) = self.logger.lock() {
             *slot = Some(logger);
@@ -82,7 +101,7 @@ impl ShellState {
             .ok()
             .and_then(|slot| slot.clone())
             .or_else(|| {
-                DesktopPaths::from_process_environment()
+                DesktopPaths::from_launch_options(&self.launch)
                     .ok()
                     .map(|paths| paths.data_dir)
             })
@@ -200,6 +219,22 @@ impl ShellState {
         self.process.lock().ok().and_then(|mut slot| slot.take())
     }
 
+    fn has_active_core(&self) -> bool {
+        self.process.lock().ok().is_some_and(|slot| slot.is_some())
+    }
+
+    fn mark_fatal_error(&self) {
+        self.fatal_error.store(true, Ordering::SeqCst);
+    }
+
+    fn clear_fatal_error(&self) {
+        self.fatal_error.store(false, Ordering::SeqCst);
+    }
+
+    fn fatal_error(&self) -> bool {
+        self.fatal_error.load(Ordering::SeqCst)
+    }
+
     fn poll_exit(&self) -> Result<Option<std::process::ExitStatus>, String> {
         let mut slot = self
             .process
@@ -227,8 +262,9 @@ impl ShellState {
     }
 }
 
-pub fn run() {
-    let state = Arc::new(ShellState::default());
+pub fn run(launch: LaunchOptions) {
+    let state = Arc::new(ShellState::new(launch));
+    let single_instance_state = state.clone();
     let setup_state = state.clone();
     let close_state = state.clone();
     let tray_available = Arc::new(AtomicBool::new(false));
@@ -236,8 +272,24 @@ pub fn run() {
     let app = tauri::Builder::default()
         // Must be registered before any other plugin. A second launch only
         // focuses the existing window; it never starts another Core.
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+        .plugin(tauri_plugin_single_instance::init(move |app, argv, cwd| {
             show_main_window(app);
+            if let Ok(CliAction::Run(second)) = parse_args(argv, Path::new(&cwd))
+                && let Some(notice) = single_instance_conflict_notice(
+                    &single_instance_state.launch,
+                    single_instance_state.data_dir().as_deref(),
+                    &second,
+                )
+            {
+                show_native_error(
+                    app,
+                    &single_instance_state,
+                    "桌面端已在运行",
+                    &notice,
+                    None,
+                    None,
+                );
+            }
         }))
         .manage(state.clone())
         .on_window_event(move |window, event| {
@@ -245,6 +297,14 @@ pub fn run() {
                 return;
             };
             if close_state.shutting_down() {
+                return;
+            }
+            if close_state.fatal_error() && !close_state.has_active_core() {
+                // Startup or recovery already gave up with no running Core;
+                // exit cleanly instead of hiding a dead error screen to tray
+                // and blocking subsequent single-instance launches.
+                close_state.shutdown();
+                window.app_handle().exit(0);
                 return;
             }
             if close_tray_available.load(Ordering::SeqCst) && tray_host_visible() {
@@ -291,6 +351,9 @@ pub fn run() {
                     .disable_drag_drop_handler()
                     // Allow WebUI's copy buttons to write to the system clipboard.
                     .enable_clipboard_access()
+                    // Seed WebUI's pre-paint boot cloak before `theme.js` runs on
+                    // the loopback origin so cold launches never flash `#login-view`.
+                    .initialization_script(DESKTOP_BOOT_CLOAK_SCRIPT)
                     .on_document_title_changed(|window, title| {
                         let _ = window.set_title(&sanitize_window_title(&title));
                     })
@@ -750,7 +813,7 @@ fn show_main_window(app: &AppHandle) {
 }
 
 fn start_backend(handle: AppHandle, state: Arc<ShellState>) {
-    let paths = match DesktopPaths::from_process_environment() {
+    let paths = match DesktopPaths::from_launch_options(&state.launch) {
         Ok(paths) => paths,
         Err(error) => {
             show_error(&handle, &state, &format!("无法确定 Core 数据目录：{error}"));
@@ -766,10 +829,16 @@ fn start_backend(handle: AppHandle, state: Arc<ShellState>) {
         Ok(logger) => state.set_logger(Arc::new(logger)),
         Err(error) => eprintln!("desktop: cannot open desktop.log: {error}"),
     }
+    let config_note = state
+        .launch
+        .config_path
+        .as_deref()
+        .map(|path| format!(" config={}", path.display()))
+        .unwrap_or_default();
     state.log(
         "info",
         &format!(
-            "desktop shell starting; data_dir={} version={}",
+            "desktop shell starting; data_dir={}{config_note} version={}",
             paths.data_dir.display(),
             handle.package_info().version
         ),
@@ -865,10 +934,10 @@ fn start_backend(handle: AppHandle, state: Arc<ShellState>) {
                 }
                 Err(StartupError::Fatal(message)) => {
                     state.log("error", &message);
+                    stop_process(&state);
                     if !state.shutting_down() {
                         show_error(&handle, &state, &message);
                     }
-                    stop_process(&state);
                     return;
                 }
                 Err(StartupError::Retry(message)) => {
@@ -901,8 +970,8 @@ fn start_backend(handle: AppHandle, state: Arc<ShellState>) {
             MonitorOutcome::ShuttingDown => return,
             MonitorOutcome::Error(message) => {
                 state.log("error", &message);
-                show_error(&handle, &state, &message);
                 stop_process(&state);
+                show_error(&handle, &state, &message);
                 return;
             }
             MonitorOutcome::Exited(status) => {
@@ -979,7 +1048,7 @@ fn start_once(
     let stderr_offset = file_len_or_zero(&stderr_log);
     let spec = CoreSpec {
         executable: runtime.core.clone(),
-        args: DESKTOP_CORE_ARGS.iter().map(OsString::from).collect(),
+        args: build_core_args(state.launch.config_path.as_deref()),
         data_dir: paths.data_dir.clone(),
         current_dir,
         port,
@@ -1154,6 +1223,7 @@ fn start_once(
     }
     match rx.recv() {
         Ok(Ok(())) => {
+            state.clear_fatal_error();
             state.log("info", "session established; WebUI navigation started");
             Ok(())
         }
@@ -1366,6 +1436,7 @@ fn spawn_system_open(
 }
 
 fn show_error(handle: &AppHandle, state: &Arc<ShellState>, message: &str) {
+    state.mark_fatal_error();
     state.log("error", message);
     if !state.webui_loaded() {
         state.set_pending_startup_error(message.to_owned());

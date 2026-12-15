@@ -20,12 +20,16 @@ AppImage 打包。完整方案见
 
 ## 已实现（Phase 1 + Phase 2 代码 + Phase 3 配置准备）
 
-- 数据目录解析：显式 `PA_DATA_DIR` → 已有 `~/.progressive-agent` →
-  `XDG_STATE_HOME/progressive-agent` → `~/.local/state/progressive-agent`。
-- 启动前探测 `workspaces/registry.lock`（Linux 默认多工作区模式）和 `instance.lock`
-  （单工作区模式），不创建锁文件；启动失败时按本次启动的 `core.stderr.log` 偏移
-  识别两种锁冲突并直接提示退出，不进入崩溃重启。
-- 启动 Core 时传入 `--no-ingress-overlay`，防止已有浏览器模式保存的
+- 启动参数：支持 `-c, --config <PATH>`（透传给 Core）、`-d, --data-dir <DIR>`
+  （相对路径按调用方当前工作目录解析）、`-h, --help` 与 `-V, --version`。
+- 数据目录解析：`--data-dir` → 显式 `PA_DATA_DIR` → `--config` 中的
+  `[workspaces].data_dir`（须为绝对路径）/ 顶层 `data_dir`（相对路径按配置文件所在目录锚定）→
+  已有 `~/.progressive-agent` → `XDG_STATE_HOME/progressive-agent` →
+  `~/.local/state/progressive-agent`。
+- 启动前探测 `workspaces/registry.lock`（Linux 默认多工作区模式）、`registry.lock`
+  （显式 `[workspaces]` 模式）和 `instance.lock`（单工作区模式），不创建锁文件；
+  启动失败时按本次启动的 `core.stderr.log` 偏移识别锁冲突并直接提示退出，不进入崩溃重启。
+- 启动 Core 时传入 `--no-ingress-overlay`（以及可选 `--config <ABS_PATH>`），防止已有浏览器模式保存的
   `ingress-settings.json` 覆盖桌面端分配的 loopback 端口与一次性 token。
 - runtime manifest 校验、SHA-256 校验，以及资源无执行位时复制到
   `$XDG_DATA_HOME/progressive-agent/desktop-runtime/<version>/`（0700 目录；
@@ -36,18 +40,21 @@ AppImage 打包。完整方案见
 - Core 独立进程组启动，`PR_SET_PDEATHSIG=SIGTERM`；退出时 SIGTERM 进程组，
   超时 SIGKILL；即使 Core 领导进程已提前崩溃退出，也会继续清理同进程组残余子进程。
 - 单实例：第二次启动只恢复并聚焦已有窗口，不启动第二个 Core
-  （`tauri-plugin-single-instance`；Linux 依赖 DBus）。
+  （`tauri-plugin-single-instance`；Linux 依赖 DBus）；若二次启动传入了与当前实例不同的
+  `--config` / `--data-dir`，会弹出明确提示，避免静默忽略参数。
 - 托盘菜单与可见性探测：通过会话 DBus 探测 `org.kde.StatusNotifierWatcher` 的
   `IsStatusNotifierHostRegistered` 确认系统托盘宿主存在；菜单提供显示主窗口、
   打开日志目录、版本信息、退出（Linux AppIndicator 点击通常展开菜单，菜单首项可唤起主窗口）；
-  仅在检测到托盘宿主时关闭窗口隐藏到托盘，否则弹出原生退出确认对话框，确认后再停止 Core 并退出。
+  仅在检测到托盘宿主且 Core 未陷入致命错误时关闭窗口隐藏到托盘；若启动或恢复已彻底失败且无活动 Core，
+  关闭窗口会直接退出进程，避免残留空壳阻塞后续单实例启动；无托盘宿主时弹出原生退出确认对话框。
 - Core 运行期意外退出时按 1s/2s/4s 重启，最多 3 次；耗尽后自动唤起主窗口并弹出
   包含日志目录复制入口的原生错误对话框，不静默丢弃。
 - 轮询 `GET /healthz`（仅 2xx 才解析就绪状态，忽略启动期 503）就绪后 `POST /api/login`，
   从 `Set-Cookie` 解析 `pa_workbench_session` 或 `pa_session`；Linux 上直接通过 WebKitGTK
   `CookieManager::add_cookie` 并在其 GIO 完成回调中确认写入后再执行 `load_uri` 导航到
   `http://127.0.0.1:<port>/`（避免与异步导航竞态），失败时保留一次性同源
-  `fetch('/api/login')` 回退（token 不进 URL、用后立即清零）。
+  `fetch('/api/login')` 回退（token 不进 URL、用后立即清零）。主窗口同时注册文档起始初始化脚本，
+  在 loopback origin 首次加载 `theme.js` 前写入 `progressive-agent.ui-boot-hint`，消除冷启动短暂闪烁登录页。
 - 主窗口导航、下载与窗口集成：
   - 只允许精确的 loopback origin；`on_navigation` 与 `on_new_window` 均拒绝新建窗口
     并将其他 HTTP(S) 链接交给 `xdg-open`；`file:`、`javascript:`、`data:` 一律拒绝。
@@ -165,6 +172,21 @@ PA_DESKTOP_RUNTIME_DIR="$PWD/../runtime" cargo run
 
 发布流程不做应用内更新：退出应用，用新 AppImage 替换旧文件，再启动。
 壳层不访问更新服务器，也不集成 updater。
+
+## 命令行参数
+
+桌面端可执行文件与 AppImage 支持按项目或环境指定配置文件和数据目录：
+
+```bash
+./release-v0.1.0-progressive_agent-desktop-x86_64.AppImage --help
+./release-v0.1.0-progressive_agent-desktop-x86_64.AppImage \
+  --config ./config/local.toml \
+  --data-dir ./.progressive-agent
+```
+
+- `-c, --config <PATH>`：指定 Core TOML 配置文件（支持相对路径，按调用方当前目录解析）。
+- `-d, --data-dir <DIR>`：覆盖 Core 状态/数据目录（优先级高于 `PA_DATA_DIR` 与配置文件内 `data_dir`）。
+- 若未传 `--data-dir` 且未设 `PA_DATA_DIR`，但传入了 `--config`，桌面端会沿用配置文件内的 `[workspaces].data_dir` 或 `data_dir`。
 
 ## 许可证清单
 

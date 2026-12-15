@@ -2292,6 +2292,7 @@ impl Core {
                         "session.blackboard.set",
                         "tool.verification.acknowledge",
                         "session.disk_usage",
+                        "approval.session_grant",
                     ]);
                 }
                 if operator && Self::observation_client(&self.clients, subject).is_ok() {
@@ -3196,15 +3197,19 @@ impl Core {
             }
             "approval.decide" => {
                 let args: ApprovalDecision = object(params)?;
+                if args.remember_session && !operator {
+                    return Err(RpcError::new(wire::NOT_FOUND, "session grant unavailable"));
+                }
                 let runtime = self.runtime()?;
-                if args.summary {
+                if args.summary || args.remember_session {
                     runtime
-                        .approve_with_summary(
+                        .approve_with_options(
                             args.session_id,
                             args.approval_id,
                             args.approved,
                             args.reason,
-                            true,
+                            args.summary,
+                            args.remember_session,
                         )
                         .await
                 } else {
@@ -4528,6 +4533,8 @@ struct ApprovalDecision {
     reason: String,
     #[serde(default)]
     summary: bool,
+    #[serde(default)]
+    remember_session: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

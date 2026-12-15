@@ -708,9 +708,8 @@ impl RuntimeService {
             }
         };
         let body_bytes = encode(&body)?;
-        // Deterministic script-aware token estimate (CJK 3.5 B/tok, ASCII 4.0 B/tok,
-        // other UTF-8 3.2 B/tok) plus explicit output reserve and 256-token margin.
-        let input_tokens = crate::compaction::estimate_script_tokens(&body_bytes);
+        // Deterministic 4.1 bytes/token estimate plus explicit output reserve and 256-token margin.
+        let input_tokens = crate::compaction::estimate_tokens(&body_bytes);
         let estimate = usize::try_from(
             input_tokens
                 .saturating_add(u64::from(config.max_output_tokens))
@@ -752,15 +751,60 @@ impl RuntimeService {
             .saturating_sub(256)
     }
 
+    fn checkpoint_id_for_view(ids: &[Uuid], history: &[JournalEvent]) -> Option<Uuid> {
+        let id = *ids.first()?;
+        history
+            .iter()
+            .find(|e| e.event_id == id)
+            .filter(|e| e.kind == "request.snapshot")
+            .map(|_| id)
+    }
+
+    fn snapshot_checkpoint_id(snapshot: &JournalEvent) -> Option<Uuid> {
+        snapshot
+            .payload
+            .get(crate::projection::CHECKPOINT_FIELD)
+            .and_then(Value::as_str)
+            .and_then(|raw| Uuid::parse_str(raw).ok())
+    }
+
+    fn last_main_snapshot_pv(
+        history: &[JournalEvent],
+        step: &Step,
+        checkpoint_id: Option<Uuid>,
+    ) -> Option<u64> {
+        let selection = json!(step.model.selection);
+        history
+            .iter()
+            .rev()
+            .find(|e| {
+                e.kind == "request.snapshot"
+                    && e.payload["purpose"] == "main"
+                    && e.payload["selection"] == selection
+                    && Self::snapshot_checkpoint_id(e) == checkpoint_id
+            })
+            .map(|snap| snap.payload["projection_version"].as_u64().unwrap_or(2))
+    }
+
     /// Pure synchronous lookup of the newest matching main-model protocol anchor.
-    /// Returns either a ready anchor (zero IO for `script_v2` snapshots) or a
-    /// legacy `v1` `(prompt_tokens, request_body_asset)` pair to read once.
+    ///
+    /// Anchors are scoped by `(selection, checkpoint_id, projection_version)` so a
+    /// compacted `pv=3`/`pv=4` response (whose stripped tool outputs have a very
+    /// different tokenization density) cannot poison calibration of raw `pv=2`
+    /// requests and cause compaction ping-pong. When no anchor exists yet for
+    /// `target_projection_version`, falls back to the newest anchor with the same
+    /// `selection` and `checkpoint_id`.
     fn scan_protocol_anchor(
         history: &[JournalEvent],
         step: &Step,
+        target_projection_version: Option<u64>,
+        checkpoint_id: Option<Uuid>,
     ) -> Result<Option<crate::compaction::ProtocolTokenAnchor>, (u64, crate::journal::AssetRef)>
     {
         let selection = json!(step.model.selection);
+        let mut fallback: Option<
+            Result<Option<crate::compaction::ProtocolTokenAnchor>, (u64, crate::journal::AssetRef)>,
+        > = None;
         for event in history.iter().rev() {
             if event.kind != "model.response" || event.payload["purpose"] != "main" {
                 continue;
@@ -787,11 +831,13 @@ impl RuntimeService {
             else {
                 continue;
             };
-            if snapshot.payload["selection"] != selection {
+            if snapshot.payload["selection"] != selection
+                || Self::snapshot_checkpoint_id(snapshot) != checkpoint_id
+            {
                 continue;
             }
-            if snapshot.payload["context_estimator"].as_str()
-                == Some(crate::compaction::ESTIMATOR_SCRIPT_V3)
+            let candidate = if snapshot.payload["context_estimator"].as_str()
+                == Some(crate::compaction::ESTIMATOR_BYTES_V4)
             {
                 let Some(total_est) = snapshot.payload["context_estimate_tokens"].as_u64() else {
                     continue;
@@ -800,21 +846,33 @@ impl RuntimeService {
                     .as_u64()
                     .unwrap_or(u64::from(step.model.config.max_output_tokens));
                 let body_est = total_est.saturating_sub(reserve).saturating_sub(256);
-                if body_est > 0 {
-                    return Ok(Some(crate::compaction::ProtocolTokenAnchor {
-                        prompt_tokens,
-                        body_estimate_tokens: body_est,
-                    }));
+                if body_est == 0 {
+                    continue;
                 }
-                continue;
-            }
-            if let Ok(reference) = serde_json::from_value::<crate::journal::AssetRef>(
+                Ok(Some(crate::compaction::ProtocolTokenAnchor {
+                    prompt_tokens,
+                    body_estimate_tokens: body_est,
+                }))
+            } else if let Ok(reference) = serde_json::from_value::<crate::journal::AssetRef>(
                 snapshot.payload["request_body_asset"].clone(),
             ) {
-                return Err((prompt_tokens, reference));
+                Err((prompt_tokens, reference))
+            } else {
+                continue;
+            };
+            let snap_pv = snapshot.payload["projection_version"].as_u64().unwrap_or(2);
+            if target_projection_version.is_none_or(|want| snap_pv == want) {
+                return candidate;
+            }
+            // Only fall back from a higher projection version to a lower one
+            // (`pv=3 -> pv=2`, `pv=4 -> pv=3/2`), never from raw `pv=2` to a
+            // compacted `pv=3`/`pv=4` anchor whose lower density could
+            // under-calibrate raw requests past soft pressure or the hard gate.
+            if fallback.is_none() && target_projection_version.is_none_or(|want| snap_pv < want) {
+                fallback = Some(candidate);
             }
         }
-        Ok(None)
+        fallback.unwrap_or(Ok(None))
     }
 
     async fn read_legacy_protocol_anchor(
@@ -826,7 +884,7 @@ impl RuntimeService {
             .db(move |store| store.read_asset(&reference))
             .await
             .ok()?;
-        let body_est = crate::compaction::estimate_script_tokens(&bytes);
+        let body_est = crate::compaction::estimate_tokens(&bytes);
         (body_est > 0).then_some(crate::compaction::ProtocolTokenAnchor {
             prompt_tokens,
             body_estimate_tokens: body_est,
@@ -837,6 +895,8 @@ impl RuntimeService {
         &self,
         history: &[JournalEvent],
         step: &Step,
+        target_projection_version: Option<u64>,
+        checkpoint_id: Option<Uuid>,
     ) -> std::pin::Pin<
         Box<
             dyn std::future::Future<Output = Option<crate::compaction::ProtocolTokenAnchor>>
@@ -844,7 +904,7 @@ impl RuntimeService {
                 + '_,
         >,
     > {
-        match Self::scan_protocol_anchor(history, step) {
+        match Self::scan_protocol_anchor(history, step, target_projection_version, checkpoint_id) {
             Ok(anchor) => Box::pin(std::future::ready(anchor)),
             Err((prompt_tokens, reference)) => {
                 Box::pin(self.read_legacy_protocol_anchor(prompt_tokens, reference))
@@ -1051,19 +1111,29 @@ impl RuntimeService {
         let mut view = Vec::with_capacity(context.len() + 1);
         view.push(crate::projection::stable_system_message(&prefix.system));
         view.extend(context);
+        let checkpoint_id = Self::checkpoint_id_for_view(&ids, &history);
         let (body_bytes, estimate) =
             Self::measure_main_body(step, &mut view, &prefix.tools, auxiliary)?;
-        let anchor = self.resolve_protocol_anchor(&history, step).await;
+        let raw_anchor = self
+            .resolve_protocol_anchor(&history, step, Some(2), checkpoint_id)
+            .await;
         let body_input_tokens = Self::body_input_tokens(&step.model.config, estimate);
-        let gate = Self::gate_failure(step, body_bytes, body_input_tokens, anchor);
+        let gate = Self::gate_failure(step, body_bytes, body_input_tokens, raw_anchor);
         let raw_fits = gate.is_none();
         let non_blocking = raw_fits || overflow_recovery;
+        let budget = Self::context_budget(step);
         let (under_pressure, threshold, calibrated_input, calibrated_source) =
-            Self::compaction_pressure(step, body_input_tokens, anchor);
-        if raw_fits && !manual && !under_pressure && !overflow_recovery {
+            Self::compaction_pressure(step, body_input_tokens, raw_anchor);
+        let effective_soft_limit = threshold.map_or(budget.soft_pressure_token_limit(), |limit| {
+            (limit as u64).min(budget.soft_pressure_token_limit())
+        });
+        let prev_main_pv = Self::last_main_snapshot_pv(&history, step, checkpoint_id);
+        let stay_compacted = matches!(prev_main_pv, Some(3 | 4))
+            && calibrated_input >= effective_soft_limit.saturating_mul(95) / 100;
+        let stay_l2 = prev_main_pv == Some(4) && stay_compacted;
+        if raw_fits && !manual && !under_pressure && !stay_compacted && !overflow_recovery {
             return Ok(None);
         }
-        let budget = Self::context_budget(step);
         let failure = gate.unwrap_or(GateFailure::Budget);
         let base_detail = json!({
             "before_body_bytes": body_bytes as u64,
@@ -1111,7 +1181,7 @@ impl RuntimeService {
             // Manual compaction with a fitting raw request (or L1 disabled)
             // skips L1 and asks L2 to summarize the oldest legal prefix. If L2
             // cannot be produced, the untouched raw request is the fallback.
-            let (sources, _, _) = self
+            let (sources, _, _, _) = self
                 .l1_plan(
                     session,
                     step,
@@ -1120,6 +1190,7 @@ impl RuntimeService {
                     &view,
                     settings,
                     keep_recent_messages,
+                    false,
                     None,
                 )
                 .await?;
@@ -1162,12 +1233,15 @@ impl RuntimeService {
             .get(&session)
             .and_then(|state| state.owner.as_ref())
             .map_or(0, |owner| owner.requests);
-        let mut use_l2_pins = settings.l2_enabled;
+        let l1_anchor = self
+            .resolve_protocol_anchor(&history, step, Some(3), checkpoint_id)
+            .await;
+        let mut use_l1_pins = true;
         let mut prior_l2_failure: Option<DeferredL2Failure> = None;
         let mut pass_history = history;
         let mut pass_view = view;
         loop {
-            let (sources, draft, pinned_evicted) = self
+            let (sources, draft, pinned_evicted, pinned_from_l2) = self
                 .l1_plan(
                     session,
                     step,
@@ -1176,15 +1250,16 @@ impl RuntimeService {
                     &pass_view,
                     settings,
                     keep_recent_messages,
-                    use_l2_pins.then(|| budget.summary_input_budget()),
+                    use_l1_pins,
+                    settings.l2_enabled.then(|| budget.summary_input_budget()),
                 )
                 .await?;
-            // Only clone history/view if active L2 pins actually filled
-            // `max_transforms` while extra candidates existed; if pinned L1+L2
+            // Only clone history/view if active pins actually filled
+            // `max_transforms` while extra candidates existed; if pinned L1/L2
             // cannot admit the gate (e.g. JSON double-escaping or parallel
             // multi-tool groups), retry once with pure unpinned top-K before
             // pausing with `context_blocked`.
-            let can_retry_unpinned = use_l2_pins && pinned_evicted;
+            let can_retry_unpinned = use_l1_pins && pinned_evicted;
             let saved_for_unpinned = if can_retry_unpinned {
                 Some((pass_history.clone(), pass_view.clone()))
             } else {
@@ -1249,7 +1324,8 @@ impl RuntimeService {
                     let after_input_tokens =
                         Self::body_input_tokens(&step.model.config, after_estimate);
                     let l1_needs_l2 =
-                        Self::gate_failure(step, after_bytes, after_input_tokens, anchor).is_some()
+                        Self::gate_failure(step, after_bytes, after_input_tokens, l1_anchor)
+                            .is_some()
                             || after_input_tokens > budget.main_strict_limit();
                     if l1_needs_l2 {
                         if !settings.l2_enabled {
@@ -1298,8 +1374,13 @@ impl RuntimeService {
                             && (manual
                                 || overflow_recovery
                                 || (raw_fits
-                                    && Self::compaction_pressure(step, after_input_tokens, anchor)
-                                        .0))
+                                    && (stay_l2
+                                        || Self::compaction_pressure(
+                                            step,
+                                            after_input_tokens,
+                                            l1_anchor,
+                                        )
+                                        .0)))
                         {
                             let pending = self
                                 .prepare_l2(
@@ -1346,7 +1427,7 @@ impl RuntimeService {
                                     after_body_bytes: after_bytes as u64,
                                     before_estimate_tokens: estimate as u64,
                                     after_estimate_tokens: after_estimate as u64,
-                                    estimator: crate::compaction::ESTIMATOR_SCRIPT_V3.into(),
+                                    estimator: crate::compaction::ESTIMATOR_BYTES_V4.into(),
                                     window_fallback: None,
                                 };
                                 let contract = crate::compaction::chat_completions_v1();
@@ -1415,8 +1496,10 @@ impl RuntimeService {
                 return Ok(Some(pending));
             }
             // Do not churn the cached L2 prefix solely for soft pressure when
-            // the untouched raw request already fits the local hard gate.
-            if raw_fits && !manual && !overflow_recovery {
+            // the untouched raw request already fits the local hard gate, but
+            // allow pinned `pv=3` L1-only failures to retry unpinned Pass 2.
+            if raw_fits && !manual && !overflow_recovery && (!can_retry_unpinned || pinned_from_l2)
+            {
                 return Ok(None);
             }
             let Some((next_history, next_view)) = saved_for_unpinned else {
@@ -1433,7 +1516,7 @@ impl RuntimeService {
             }
             pass_history = next_history;
             pass_view = next_view;
-            use_l2_pins = false;
+            use_l1_pins = false;
         }
     }
 
@@ -1899,7 +1982,10 @@ impl RuntimeService {
         mut deferred_failure: Option<&mut Option<DeferredL2Failure>>,
     ) -> Result<Option<PendingCompaction>, RpcError> {
         let keep = l1.keep_recent_messages;
-        let anchor = self.resolve_protocol_anchor(&history, step).await;
+        let checkpoint_id = Self::checkpoint_id_for_view(ids, &history);
+        let anchor = self
+            .resolve_protocol_anchor(&history, step, Some(4), checkpoint_id)
+            .await;
         let before_input = Self::body_input_tokens(&step.model.config, before_estimate);
         let fail_non_blocking = fallback_raw || defer_block;
         let fail_manual = manual && !defer_block;
@@ -2372,7 +2458,7 @@ impl RuntimeService {
             after_body_bytes: after_bytes as u64,
             before_estimate_tokens: before_estimate as u64,
             after_estimate_tokens: after_estimate as u64,
-            estimator: crate::compaction::ESTIMATOR_SCRIPT_V3.into(),
+            estimator: crate::compaction::ESTIMATOR_BYTES_V4.into(),
             window_fallback,
         };
         let summary_bytes_len = summary_bytes.len() as u64;
@@ -2483,33 +2569,65 @@ impl RuntimeService {
         }))
     }
 
-    /// Reads L1 transforms inside the latest applied v4 main snapshot's L2
-    /// covered prefix (for the same model selection and summary config) so new
-    /// tail tool results do not unnecessarily churn the cached L2 prefix hash.
-    async fn latest_l2_pinned_l1(
+    /// Reads L1 transforms from the latest compacted (`pv=3` or `pv=4`) main
+    /// snapshot for the same model selection and checkpoint so new tail tool
+    /// results do not churn the cached prompt prefix or L2 prefix hash.
+    ///
+    /// For `pv=4`, pins L1 transforms inside the L2 covered prefix and returns
+    /// the prior summary size (`Some(bytes)`) so L2 oversize preemption stays
+    /// exact. For `pv=3`, pins all active L1 transforms and returns `None`.
+    async fn latest_pinned_l1(
         &self,
         history: &[JournalEvent],
         step: &Step,
-    ) -> Result<Option<(std::collections::BTreeMap<Uuid, String>, usize)>, RpcError> {
+        checkpoint_id: Option<Uuid>,
+        allow_l2_pins: bool,
+    ) -> Result<Option<(std::collections::BTreeMap<Uuid, String>, Option<usize>)>, RpcError> {
         let selection = json!(step.model.selection);
         let summary_config = json!(crate::compaction::l2_summary_provider_config(
             &step.model.config
         ));
-        let Some(reference) = history.iter().rev().find_map(|event| {
-            if event.kind != "request.snapshot"
-                || event.payload["purpose"] != "main"
-                || event.payload["projection_version"].as_u64() != Some(4)
-                || event.payload["selection"] != selection
-                || !event.payload["context_plan_summary"]["l2"].is_object()
-            {
-                return None;
+        let Some(latest_compacted) = history.iter().rev().find(|event| {
+            event.kind == "request.snapshot"
+                && event.payload["purpose"] == "main"
+                && event.payload["selection"] == selection
+                && Self::snapshot_checkpoint_id(event) == checkpoint_id
+                && matches!(event.payload["projection_version"].as_u64(), Some(3 | 4))
+        }) else {
+            return Ok(None);
+        };
+        let pv = latest_compacted.payload["projection_version"]
+            .as_u64()
+            .unwrap_or(0);
+        let Some(reference) = (match pv {
+            4 if allow_l2_pins => {
+                if !latest_compacted.payload["context_plan_summary"]["l2"].is_object() {
+                    None
+                } else {
+                    serde_json::from_value::<chat::ProviderConfig>(
+                        latest_compacted.payload["provider_config"].clone(),
+                    )
+                    .ok()
+                    .filter(|cfg| {
+                        json!(crate::compaction::l2_summary_provider_config(cfg)) == summary_config
+                    })
+                    .and_then(|_| {
+                        serde_json::from_value::<crate::journal::AssetRef>(
+                            latest_compacted.payload.get("context_plan_asset")?.clone(),
+                        )
+                        .ok()
+                    })
+                }
             }
-            let cfg: chat::ProviderConfig =
-                serde_json::from_value(event.payload["provider_config"].clone()).ok()?;
-            if json!(crate::compaction::l2_summary_provider_config(&cfg)) != summary_config {
-                return None;
-            }
-            serde_json::from_value(event.payload.get("context_plan_asset")?.clone()).ok()
+            3 => serde_json::from_value::<crate::journal::AssetRef>(
+                latest_compacted
+                    .payload
+                    .get("context_plan_asset")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            )
+            .ok(),
+            _ => None,
         }) else {
             return Ok(None);
         };
@@ -2531,26 +2649,36 @@ impl RuntimeService {
         let Ok(plan) = crate::compaction::decode_plan(&bytes) else {
             return Ok(None);
         };
-        let Some(l2) = plan.l2 else {
-            return Ok(None);
-        };
-        let covered: std::collections::BTreeSet<Uuid> = l2
-            .covered
-            .messages
-            .iter()
-            .map(|message| message.event_id)
-            .collect();
+        if pv == 4 {
+            let Some(l2) = plan.l2 else {
+                return Ok(None);
+            };
+            let covered: std::collections::BTreeSet<Uuid> = l2
+                .covered
+                .messages
+                .iter()
+                .map(|message| message.event_id)
+                .collect();
+            let mut pinned = std::collections::BTreeMap::new();
+            for transform in plan.l1.transforms {
+                if covered.contains(&transform.target_event_id) {
+                    pinned.insert(
+                        transform.target_event_id,
+                        transform.replacement_asset.sha256,
+                    );
+                }
+            }
+            let prior_summary_bytes = usize::try_from(l2.summary_asset.bytes).unwrap_or(usize::MAX);
+            return Ok(Some((pinned, Some(prior_summary_bytes))));
+        }
         let mut pinned = std::collections::BTreeMap::new();
         for transform in plan.l1.transforms {
-            if covered.contains(&transform.target_event_id) {
-                pinned.insert(
-                    transform.target_event_id,
-                    transform.replacement_asset.sha256,
-                );
-            }
+            pinned.insert(
+                transform.target_event_id,
+                transform.replacement_asset.sha256,
+            );
         }
-        let prior_summary_bytes = usize::try_from(l2.summary_asset.bytes).unwrap_or(usize::MAX);
-        Ok(Some((pinned, prior_summary_bytes)))
+        Ok(Some((pinned, None)))
     }
 
     /// Builds frozen message sources from the main-view events and asks the
@@ -2565,11 +2693,13 @@ impl RuntimeService {
         view: &[Value],
         settings: &crate::compaction::CompactionSettings,
         keep_recent_messages: usize,
+        use_pins: bool,
         l2_pin_budget: Option<usize>,
     ) -> Result<
         (
             Vec<crate::compaction::MessageSource>,
             Option<crate::compaction::L1Draft>,
+            bool,
             bool,
         ),
         RpcError,
@@ -2641,22 +2771,37 @@ impl RuntimeService {
         let mut limits = settings.l1_limits();
         limits.keep_recent_messages = keep_recent_messages;
         const ENTRY_WRAPPER_MARGIN_BYTES: usize = 512;
-        let (pinned, oversized_limit) = match l2_pin_budget {
-            Some(summary_budget) if summary_budget > ENTRY_WRAPPER_MARGIN_BYTES => {
-                match self.latest_l2_pinned_l1(history, step).await? {
-                    Some((pinned, prior_summary_bytes))
-                        if !pinned.is_empty()
-                            && prior_summary_bytes.saturating_add(ENTRY_WRAPPER_MARGIN_BYTES)
+        let checkpoint_id = Self::checkpoint_id_for_view(ids, history);
+        let (pinned, oversized_limit, pinned_from_l2) = if use_pins {
+            let allow_l2_pins = l2_pin_budget
+                .is_some_and(|summary_budget| summary_budget > ENTRY_WRAPPER_MARGIN_BYTES);
+            match self
+                .latest_pinned_l1(history, step, checkpoint_id, allow_l2_pins)
+                .await?
+            {
+                Some((pinned, Some(prior_summary_bytes))) if !pinned.is_empty() => {
+                    match l2_pin_budget {
+                        Some(summary_budget)
+                            if prior_summary_bytes.saturating_add(ENTRY_WRAPPER_MARGIN_BYTES)
                                 < summary_budget =>
-                    {
-                        let limit =
-                            summary_budget - prior_summary_bytes - ENTRY_WRAPPER_MARGIN_BYTES;
-                        (pinned, Some(limit))
+                        {
+                            let limit =
+                                summary_budget - prior_summary_bytes - ENTRY_WRAPPER_MARGIN_BYTES;
+                            (pinned, Some(limit), true)
+                        }
+                        _ => (std::collections::BTreeMap::new(), None, false),
                     }
-                    _ => (std::collections::BTreeMap::new(), None),
                 }
+                Some((pinned, None)) if !pinned.is_empty() => {
+                    let limit = l2_pin_budget
+                        .filter(|&summary_budget| summary_budget > ENTRY_WRAPPER_MARGIN_BYTES)
+                        .map(|summary_budget| summary_budget - ENTRY_WRAPPER_MARGIN_BYTES);
+                    (pinned, limit, false)
+                }
+                _ => (std::collections::BTreeMap::new(), None, false),
             }
-            _ => (std::collections::BTreeMap::new(), None),
+        } else {
+            (std::collections::BTreeMap::new(), None, false)
         };
         let (draft, altered_selection) = match crate::compaction::plan_l1_with_pinned(
             view,
@@ -2672,7 +2817,7 @@ impl RuntimeService {
             Some((draft, altered)) => (Some(draft), altered),
             None => (None, false),
         };
-        Ok((sources, draft, altered_selection))
+        Ok((sources, draft, altered_selection, pinned_from_l2))
     }
 
     pub(super) async fn snapshot_main(
@@ -2984,17 +3129,15 @@ impl RuntimeService {
         // Build the same full view the planner measured: system at index 0,
         // then one message per frozen context event. apply_transforms maps a
         // target event to messages[index + 1], so it must run on the full view.
-        let checkpoint_id = main_view.as_ref().and_then(|(ids, _, history, _)| {
-            let id = *ids.first()?;
-            history
-                .iter()
-                .find(|e| e.event_id == id)
-                .filter(|e| e.kind == "request.snapshot")
-                .map(|_| id)
-        });
+        let checkpoint_id = main_view
+            .as_ref()
+            .and_then(|(ids, _, history, _)| Self::checkpoint_id_for_view(ids, history));
         let main_anchor = if compaction.is_none() && purpose == "main" {
             match main_view.as_ref() {
-                Some((_, _, history, _)) => self.resolve_protocol_anchor(history, step).await,
+                Some((_, _, history, _)) => {
+                    self.resolve_protocol_anchor(history, step, Some(2), checkpoint_id)
+                        .await
+                }
                 None => None,
             }
         } else {
@@ -3103,7 +3246,7 @@ impl RuntimeService {
             },"system_asset":system_asset,"tools_asset":tools_asset,"tool_registry_asset":tool_registry_asset,
             "tool_name_mapping":Self::tool_name_mapping(&prefix.tools),"context_event_ids":context_ids,
             "input_ids":input_ids,"step_clock":step.clock,"projection_version":projection_version,
-            "request_sha256":request_sha256,"context_estimate_tokens":estimate,"context_estimator":crate::compaction::ESTIMATOR_SCRIPT_V3});
+            "request_sha256":request_sha256,"context_estimate_tokens":estimate,"context_estimator":crate::compaction::ESTIMATOR_BYTES_V4});
         if let Some(id) = checkpoint_id {
             payload[crate::projection::CHECKPOINT_FIELD] = json!(id);
         }

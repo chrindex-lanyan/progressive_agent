@@ -130,6 +130,14 @@ pub(super) struct RepeatReminder {
     pub(super) repeat_id: Uuid,
     pub(super) count: u32,
 }
+/// Process-local session grant identity; never persisted across restarts and
+/// cleared whenever session permission mode or lifecycle changes.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct SessionGrantKey {
+    pub(super) source_kind: String,
+    pub(super) source_id: String,
+    pub(super) tool_name: String,
+}
 #[derive(Default)]
 pub(super) struct Session {
     pub(super) controls: SessionControls,
@@ -174,6 +182,8 @@ pub(super) struct Session {
     /// Reminders earned during the current tool batch, flushed before the next
     /// model request so protocol tool-result ordering is never interrupted.
     pub(super) pending_repeat_reminders: Vec<RepeatReminder>,
+    /// Process-local remembered approvals for eligible low-risk tools in this session.
+    pub(super) session_grants: HashSet<SessionGrantKey>,
 }
 impl Session {
     pub(super) fn is_active(&self) -> bool {
@@ -181,7 +191,7 @@ impl Session {
             .as_ref()
             .is_some_and(|metadata| matches!(metadata.lifecycle, SessionLifecycle::Active))
     }
-    fn permission_mode(&self) -> PermissionMode {
+    pub(super) fn permission_mode(&self) -> PermissionMode {
         if !self.hydrated || self.team_read_only {
             return PermissionMode::ReadOnly;
         }

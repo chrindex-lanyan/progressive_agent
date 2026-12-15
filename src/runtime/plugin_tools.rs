@@ -1,7 +1,28 @@
 //! Core Adaptor API bridge exposing enabled `kind == "tool"` plugin tools to the main model.
+use super::approval::{ApprovalOutcome, ApprovalRoute, tool_source_value};
 use super::*;
+use crate::permission::PermissionMode;
 use crate::runtime::plan_tools::plan_hash;
 use crate::tools::ToolOutcome;
+
+pub(super) fn plugin_approval_route(
+    read_only: bool,
+    mode: PermissionMode,
+    force_manual: bool,
+) -> ApprovalRoute {
+    if force_manual {
+        ApprovalRoute::Human("format_failure_escalation")
+    } else if read_only {
+        ApprovalRoute::Rule {
+            category: "plugin_readonly_policy",
+            reason: "enabled_readonly_plugin",
+        }
+    } else if mode == PermissionMode::ReadOnly {
+        ApprovalRoute::Human("session_permission_policy")
+    } else {
+        ApprovalRoute::Human("plugin_write_policy")
+    }
+}
 
 pub(super) fn definitions(runtime: &RuntimeService) -> Vec<(String, Value)> {
     let Some(supervisor) = runtime.plugin_supervisor.get() else {
@@ -85,6 +106,45 @@ pub(super) async fn call(
     let call_id = slot.call_id;
     let hash = plan_hash(&slot.name, &args);
     let effect_label = if meta.read_only { "read" } else { "write" };
+    let mode = runtime.session_permission_mode(session);
+    let force_manual = runtime.session_force_manual(session);
+    let (risk, risk_reasons) = if meta.read_only {
+        ("allow", vec!["plugin_read_only"])
+    } else if mode == PermissionMode::ReadOnly {
+        (
+            "manual",
+            vec![
+                "read_only_plugin_write_requires_approval",
+                "plugin_write_requires_approval",
+                "plugin_without_os_sandbox",
+            ],
+        )
+    } else {
+        (
+            "ask",
+            vec![
+                "plugin_write_requires_approval",
+                "plugin_without_os_sandbox",
+            ],
+        )
+    };
+    let plan = json!({
+        "call_id": call_id,
+        "name": slot.name,
+        "arguments": args,
+        "risk": risk,
+        "risk_reasons": risk_reasons,
+        "summary": format!("Invoke plugin tool {}.{}", meta.plugin_id, meta.tool_name),
+        "plan_hash": hash,
+        "permission_mode": mode,
+        "location": runtime.backend.location().wire_location(),
+        "tool_source": tool_source_value("plugin", &meta.plugin_id, "external"),
+        "plugin": {
+            "id": meta.plugin_id,
+            "tool": meta.tool_name,
+            "read_only": meta.read_only,
+        },
+    });
     runtime
         .append(
             session,
@@ -93,19 +153,54 @@ pub(super) async fn call(
                 "run_id": run,
                 "step_id": step_id,
                 "call_id": call_id,
-                "plan": {
-                    "call_id": call_id,
-                    "name": slot.name,
-                    "arguments": args,
-                    "risk": if meta.read_only { "allow" } else { "plugin_write" },
-                    "risk_reasons": [format!("plugin adaptor {}", meta.plugin_id)],
-                    "summary": format!("Invoke plugin tool {}.{}", meta.plugin_id, meta.tool_name),
-                    "plan_hash": hash,
-                },
+                "plan": plan,
                 "plan_hash": hash,
             }),
         )
         .await?;
+
+    let route = plugin_approval_route(meta.read_only, mode, force_manual);
+    let ApprovalOutcome {
+        allowed,
+        human,
+        format_rejected,
+    } = runtime
+        .approve_plan(session, run, step, slot, &plan, route)
+        .await?;
+    if !allowed {
+        return runtime
+            .settle(
+                session,
+                slot,
+                synthetic(
+                    if format_rejected {
+                        "approval_format_rejected"
+                    } else {
+                        "approval_denied"
+                    },
+                    "none",
+                ),
+                format_rejected,
+                false,
+            )
+            .await;
+    }
+    if human && runtime.session_force_manual(session) {
+        runtime
+            .append(
+                session,
+                "audit.note",
+                json!({"action":"manual_escalation_cleared","call_id":call_id,"run_id":run}),
+            )
+            .await?;
+        let mut control = runtime.lock();
+        if let Some(state) = control.sessions.get_mut(&session) {
+            state.force_manual = false;
+            state.format_failures = 0;
+        }
+    }
+    runtime.wait_control(session, run, step_id).await?;
+
     runtime
         .append(
             session,
@@ -116,13 +211,21 @@ pub(super) async fn call(
                 "call_id": call_id,
                 "generation": runtime.generation,
                 "plan_hash": hash,
-                "meaning": "plugin adaptor invocation",
+                "meaning": "durable_admission_may_start_not_effect_proof",
             }),
         )
         .await?;
-    let workspace_dir = runtime.tools.workspace_root().to_path_buf();
+    runtime.wait_control(session, run, step_id).await?;
+
+    // Only pass a host workspace root for local workspaces; SSH workspaces do
+    // not expose a matching local directory to host plugins.
+    let workspace_dir = runtime
+        .backend
+        .location()
+        .local_root()
+        .map(std::path::Path::to_path_buf);
     let invoke_res = supervisor
-        .invoke_tool(&slot.name, args, Some(workspace_dir.as_path()))
+        .invoke_tool(&slot.name, args, workspace_dir.as_deref())
         .await;
     let outcome = match invoke_res {
         Ok(result) => ToolOutcome {

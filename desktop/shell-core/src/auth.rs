@@ -9,6 +9,18 @@ use crate::Result;
 /// running Core actually returned instead of assuming one mode.
 pub const SESSION_COOKIE_NAMES: [&str; 2] = ["pa_workbench_session", "pa_session"];
 
+/// Document-start initialization script injected by the desktop WebView before
+/// the WebUI's parser-blocking `theme.js` executes.
+///
+/// The desktop shell pre-authenticates via `POST /api/login` and injects the
+/// `HttpOnly` session cookie before navigating to `http://127.0.0.1:<port>/`.
+/// On a cold WebView launch, `sessionStorage` is empty, so `theme.js` would
+/// otherwise render `#login-view` briefly before `app.mjs` finishes its first
+/// authenticated bootstrap request. Seeding `progressive-agent.ui-boot-hint`
+/// once per origin activates WebUI's existing pre-paint cloak (with its 1500ms
+/// failsafe) without re-hiding `#login-view` after an explicit logout.
+pub const DESKTOP_BOOT_CLOAK_SCRIPT: &str = r#"(function(){if(window.location.protocol!=="http:"||window.location.hostname!=="127.0.0.1")return;try{if(!window.sessionStorage.getItem("progressive-agent.desktop-boot-seeded")){window.sessionStorage.setItem("progressive-agent.desktop-boot-seeded","1");window.sessionStorage.setItem("progressive-agent.ui-boot-hint","1");}}catch(_){}})();"#;
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct Health {
     pub ready: bool,
@@ -119,7 +131,7 @@ pub fn build_fallback_login_script(expected_origin: &str, token: &str) -> Result
     let origin_literal = serde_json::to_string(&canonical_origin)?.replace("</", "<\\/");
     let token_literal = serde_json::to_string(token)?.replace("</", "<\\/");
     Ok(format!(
-        "(function(){{if(window.location.origin!=={origin_literal})return;fetch(\"/api/login\",{{method:\"POST\",credentials:\"same-origin\",headers:{{\"Content-Type\":\"application/json\"}},body:JSON.stringify({{token:{token_literal}}})}}).then(function(res){{if(res.ok){{window.location.reload();}}}}).catch(function(){{}});}})();"
+        "(function(){{if(window.location.origin!=={origin_literal})return;fetch(\"/api/login\",{{method:\"POST\",credentials:\"same-origin\",headers:{{\"Content-Type\":\"application/json\"}},body:JSON.stringify({{token:{token_literal}}})}}).then(function(res){{if(res.ok){{try{{window.sessionStorage.setItem(\"progressive-agent.ui-boot-hint\",\"1\");}}catch(_){{}}window.location.reload();}}}}).catch(function(){{}});}})();"
     ))
 }
 
@@ -218,5 +230,14 @@ mod tests {
         assert!(!script.contains("</script>"));
         assert!(build_fallback_login_script("https://example.com", "abc").is_err());
         assert!(build_fallback_login_script("http://127.0.0.1:45123", "").is_err());
+    }
+
+    #[test]
+    fn desktop_boot_cloak_script_guards_loopback_origin_and_seeds_once() {
+        assert!(DESKTOP_BOOT_CLOAK_SCRIPT.contains(r#"window.location.protocol!=="http:""#));
+        assert!(DESKTOP_BOOT_CLOAK_SCRIPT.contains(r#"window.location.hostname!=="127.0.0.1""#));
+        assert!(DESKTOP_BOOT_CLOAK_SCRIPT.contains("progressive-agent.desktop-boot-seeded"));
+        assert!(DESKTOP_BOOT_CLOAK_SCRIPT.contains("progressive-agent.ui-boot-hint"));
+        assert!(!DESKTOP_BOOT_CLOAK_SCRIPT.contains("</script>"));
     }
 }

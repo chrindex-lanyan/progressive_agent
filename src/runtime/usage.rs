@@ -39,6 +39,8 @@ pub(super) fn project(
     let mut request_input_estimates: HashMap<Uuid, u64> = HashMap::new();
     let mut request_estimators: HashMap<Uuid, &str> = HashMap::new();
     let mut request_selections: HashMap<Uuid, &Value> = HashMap::new();
+    let mut request_pvs: HashMap<Uuid, u64> = HashMap::new();
+    let mut request_checkpoints: HashMap<Uuid, Option<Uuid>> = HashMap::new();
     let mut request_timestamps: HashMap<Uuid, i64> = HashMap::new();
     let mut last_main_request_bytes: Option<u64> = None;
     let mut last_main_output_reserve: Option<u64> = None;
@@ -46,6 +48,8 @@ pub(super) fn project(
     let mut last_main_input_estimate: Option<u64> = None;
     let mut last_main_estimator: Option<&str> = None;
     let mut last_main_selection: Option<&Value> = None;
+    let mut last_main_pv: Option<u64> = None;
+    let mut last_main_checkpoint: Option<Uuid> = None;
     for event in history {
         if event.kind != "request.snapshot" {
             continue;
@@ -57,7 +61,17 @@ pub(super) fn project(
             .is_none_or(|purpose| purpose == "main");
         let reserve = event.payload["provider_config"]["max_output_tokens"].as_u64();
         if is_main {
+            let pv = event.payload["projection_version"].as_u64().unwrap_or(2);
+            let checkpoint = event
+                .payload
+                .get(crate::projection::CHECKPOINT_FIELD)
+                .and_then(Value::as_str)
+                .and_then(|raw| Uuid::parse_str(raw).ok());
+            request_pvs.insert(event.event_id, pv);
+            request_checkpoints.insert(event.event_id, checkpoint);
             last_main_snapshot_id = Some(event.event_id);
+            last_main_pv = Some(pv);
+            last_main_checkpoint = checkpoint;
             if let Some(reserve) = reserve {
                 last_main_output_reserve = Some(reserve);
             }
@@ -102,7 +116,14 @@ pub(super) fn project(
     let mut totals = Totals::default();
     let mut last_prompt_tokens: Option<u64> = None;
     let mut last_main_response_snapshot_id: Option<Uuid> = None;
-    let mut last_main_anchor: Option<(&Value, &str, crate::compaction::ProtocolTokenAnchor)> = None;
+    type UsageAnchor<'a> = (
+        u64,
+        &'a Value,
+        &'a str,
+        Option<Uuid>,
+        crate::compaction::ProtocolTokenAnchor,
+    );
+    let mut main_anchors: Vec<UsageAnchor<'_>> = Vec::new();
     let mut steps: Vec<Value> = Vec::new();
     let mut last_usage: Option<Value> = None;
 
@@ -151,9 +172,13 @@ pub(super) fn project(
                     request_input_estimates.get(&snap_id),
                 ) && body_est > 0
                 {
-                    last_main_anchor = Some((
+                    let checkpoint = request_checkpoints.get(&snap_id).copied().flatten();
+                    let pv = request_pvs.get(&snap_id).copied().unwrap_or(2);
+                    main_anchors.push((
+                        pv,
                         selection,
                         estimator,
+                        checkpoint,
                         crate::compaction::ProtocolTokenAnchor {
                             prompt_tokens: prompt,
                             body_estimate_tokens: body_est,
@@ -246,7 +271,9 @@ pub(super) fn project(
                     last_main_input_estimate,
                     last_main_estimator,
                     last_main_selection,
-                    last_main_anchor,
+                    last_main_pv,
+                    last_main_checkpoint,
+                    &main_anchors,
                     last_main_request_bytes,
                 ),
                 settings.compaction.enabled,
@@ -267,14 +294,22 @@ fn capability_source(source: Option<&str>) -> &'static str {
 /// Read-only compaction projection. It uses only frozen event payloads, never
 /// reads a summary/plan asset body and never repeats summary text.
 #[allow(clippy::too_many_arguments)]
-fn resolve_current_input_tokens(
+fn resolve_current_input_tokens<'a>(
     last_prompt_tokens: Option<u64>,
     last_main_snapshot_id: Option<Uuid>,
     last_main_response_snapshot_id: Option<Uuid>,
     last_main_input_estimate: Option<u64>,
     last_main_estimator: Option<&str>,
     last_main_selection: Option<&Value>,
-    last_main_anchor: Option<(&Value, &str, crate::compaction::ProtocolTokenAnchor)>,
+    last_main_pv: Option<u64>,
+    last_main_checkpoint: Option<Uuid>,
+    main_anchors: &[(
+        u64,
+        &'a Value,
+        &'a str,
+        Option<Uuid>,
+        crate::compaction::ProtocolTokenAnchor,
+    )],
     last_main_request_bytes: Option<u64>,
 ) -> (Option<u64>, Option<&'static str>) {
     if let Some(prompt) = last_prompt_tokens.filter(|&v| v > 0)
@@ -294,10 +329,29 @@ fn resolve_current_input_tokens(
         return (Some(prompt), Some("protocol"));
     }
     if let Some(est) = last_main_input_estimate {
-        let matching_anchor = last_main_anchor.and_then(|(sel, est_name, anchor)| {
-            (last_main_selection == Some(sel) && last_main_estimator == Some(est_name))
-                .then_some(anchor)
-        });
+        let matches_regime = |entry: &(
+            u64,
+            &Value,
+            &str,
+            Option<Uuid>,
+            crate::compaction::ProtocolTokenAnchor,
+        )| {
+            last_main_selection == Some(entry.1)
+                && last_main_estimator == Some(entry.2)
+                && last_main_checkpoint == entry.3
+        };
+        let want_pv = last_main_pv.unwrap_or(2);
+        let matching_anchor = main_anchors
+            .iter()
+            .rev()
+            .find(|entry| matches_regime(entry) && entry.0 == want_pv)
+            .or_else(|| {
+                main_anchors
+                    .iter()
+                    .rev()
+                    .find(|entry| matches_regime(entry) && entry.0 < want_pv)
+            })
+            .map(|entry| entry.4);
         let (calibrated, source) = crate::compaction::calibrate_input_tokens(est, matching_anchor);
         return (Some(calibrated), Some(source));
     }
@@ -305,7 +359,10 @@ fn resolve_current_input_tokens(
         return (Some(prompt), Some("protocol"));
     }
     if let Some(bytes) = last_main_request_bytes {
-        return (Some(bytes.div_ceil(4)), Some("byte_heuristic"));
+        return (
+            Some(crate::compaction::estimate_tokens_for_bytes(bytes)),
+            Some("byte_heuristic"),
+        );
     }
     (None, None)
 }
@@ -392,6 +449,7 @@ fn compaction_projection(history: &[JournalEvent], predicted: Option<(u64, Value
         }
     }
     let mut history_rows: Vec<Value> = Vec::new();
+    let mut last_pv3_signature: Option<(Option<u64>, Option<u64>)> = None;
     for event in history {
         if event.kind == "request.snapshot" && event.payload["purpose"] == "context_summary" {
             summary_requests = summary_requests.saturating_add(1);
@@ -399,8 +457,16 @@ fn compaction_projection(history: &[JournalEvent], predicted: Option<(u64, Value
         if event.kind != "request.snapshot" {
             continue;
         }
+        let is_main = event
+            .payload
+            .get("purpose")
+            .and_then(Value::as_str)
+            .is_none_or(|purpose| purpose == "main");
         let version = event.payload["projection_version"].as_u64();
         if !matches!(version, Some(3 | 4)) {
+            if is_main {
+                last_pv3_signature = None;
+            }
             continue;
         }
         let summary = &event.payload["context_plan_summary"];
@@ -446,18 +512,11 @@ fn compaction_projection(history: &[JournalEvent], predicted: Option<(u64, Value
         } else {
             ("automatic", None)
         };
-        let trigger = if row_mode == "manual" {
-            "manual"
-        } else if matches!((before_bytes, strict_limit_bytes), (Some(b), Some(limit)) if limit > 0 && b > limit)
-        {
-            "hard_gate"
-        } else {
-            "soft_pressure"
-        };
         let l1_transforms = summary["l1"]["transforms"]
             .as_array()
             .map(|items| items.len() as u64)
             .or_else(|| summary["l1"]["transforms"].as_u64());
+        let l1_replaced_bytes = summary["l1"]["replaced_bytes"].as_u64();
         let row_unit = if event.payload["context_estimator"]
             .as_str()
             .is_some_and(crate::compaction::is_script_estimator)
@@ -466,19 +525,45 @@ fn compaction_projection(history: &[JournalEvent], predicted: Option<(u64, Value
         } else {
             "bytes"
         };
+        let before_input_for_gate = if row_unit == "tokens" {
+            let reserve = event.payload["provider_config"]["max_output_tokens"]
+                .as_u64()
+                .unwrap_or(0);
+            before_bytes.map(|b| b.saturating_sub(reserve).saturating_sub(256))
+        } else {
+            before_bytes
+        };
+        let trigger = if row_mode == "manual" {
+            "manual"
+        } else if matches!((before_input_for_gate, strict_limit_bytes), (Some(b), Some(limit)) if limit > 0 && b > limit)
+        {
+            "hard_gate"
+        } else {
+            "soft_pressure"
+        };
+        let l1_reused = if version == Some(3) {
+            let sig = (l1_transforms, l1_replaced_bytes);
+            let reused = last_pv3_signature
+                .is_some_and(|prev| prev == sig && l1_transforms.is_some_and(|n| n > 0));
+            last_pv3_signature = Some(sig);
+            reused
+        } else {
+            last_pv3_signature = None;
+            false
+        };
         history_rows.push(json!({
             "seq": event.seq,
             "created_at": event.created_at,
             "projection_version": version,
             "mode": row_mode,
             "trigger": trigger,
-            "outcome": if l2_reused == Some(true) { "reused" } else { "applied" },
+            "outcome": if l2_reused == Some(true) || l1_reused { "reused" } else { "applied" },
             "unit": row_unit,
             "before_bytes": before_bytes,
             "after_bytes": after_bytes,
             "saved_bytes": saved_bytes,
             "l1_transforms": l1_transforms,
-            "l1_replaced_bytes": summary["l1"]["replaced_bytes"].as_u64(),
+            "l1_replaced_bytes": l1_replaced_bytes,
             "l2_covered_count": if version == Some(4) { summary["l2"]["covered"]["count"].as_u64() } else { None },
             "l2_reused": l2_reused,
         }));

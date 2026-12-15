@@ -156,6 +156,7 @@ impl RuntimeService {
             let metadata = self
                 .db(move |store| store.session_metadata(session))
                 .await?;
+            self.adopt_metadata(metadata.clone());
             return Ok(
                 json!({"session_id":session,"operation":record,"metadata":metadata,"already_recorded":true}),
             );
@@ -188,12 +189,7 @@ impl RuntimeService {
         let metadata = self
             .db(move |store| store.session_metadata(session))
             .await?;
-        {
-            let mut coordinator = self.lock();
-            if let Some(state) = coordinator.sessions.get_mut(&session) {
-                state.metadata = Some(metadata.clone());
-            }
-        }
+        self.adopt_metadata(metadata.clone());
         self.publish_management_event(session, record.event_id)
             .await?;
         drop(guard);

@@ -343,7 +343,7 @@ impl RuntimeService {
         Ok(self.configuration_for_metadata_with(&metadata, &live))
     }
 
-    fn adopt_metadata(&self, metadata: SessionMetadata) {
+    pub(super) fn adopt_metadata(&self, metadata: SessionMetadata) {
         let mut coord = self.lock();
         if let Some(state) = coord.sessions.get_mut(&metadata.session_id) {
             // A delayed submit/read must never overwrite a newer operator selection.
@@ -352,6 +352,12 @@ impl RuntimeService {
                 .as_ref()
                 .is_none_or(|old| old.revision <= metadata.revision)
             {
+                if state.metadata.as_ref().is_some_and(|old| {
+                    old.permission_mode != metadata.permission_mode
+                        || old.lifecycle != metadata.lifecycle
+                }) {
+                    state.session_grants.clear();
+                }
                 state.metadata = Some(metadata);
             }
         }

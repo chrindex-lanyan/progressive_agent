@@ -1725,6 +1725,9 @@ impl RuntimeService {
                     )
                 }
                 "tool.result" if p["format_error"] == true => fields(p, &["format_error"]),
+                "tool.result" if p["format_streak_reset"] == true => {
+                    fields(p, &["format_streak_reset"])
+                }
                 "tool.intent" => {
                     json!({"call_id":p["call_id"],"run_id":p["run_id"],"step_id":p["step_id"],"plan":fields(&p["plan"], &["name", "risk", "tool_source"])})
                 }
@@ -2652,13 +2655,14 @@ impl ApprovalStreak {
         // audits retain their historical interpretation and never undo a
         // previously established requirement for human approval.
         if !self.manual
-            && event.kind == "audit.note"
-            && p["action"] == "approval_evaluation"
-            && p["format_streak_reset"] == true
-            && p["phase"] == "automatic_decided"
-            && p["format_failure"] == false
-            && matches!(p["decision"].as_str(), Some("allow" | "deny"))
-            && p["category"] != "format_error"
+            && ((event.kind == "tool.result" && p["format_streak_reset"] == true)
+                || (event.kind == "audit.note"
+                    && p["action"] == "approval_evaluation"
+                    && p["format_streak_reset"] == true
+                    && p["phase"] == "automatic_decided"
+                    && p["format_failure"] == false
+                    && matches!(p["decision"].as_str(), Some("allow" | "deny"))
+                    && p["category"] != "format_error"))
         {
             self.formats = 0;
         }
@@ -2668,7 +2672,7 @@ impl ApprovalStreak {
                 && p["format_failure"] == true)
         {
             self.formats = self.formats.saturating_add(1);
-            self.manual |= self.formats >= 3;
+            self.manual |= self.formats >= approval::FORMAT_FAILURE_ESCALATION_THRESHOLD;
         }
         if event.kind == "audit.note" && p["action"] == "manual_escalation_cleared" {
             self.formats = 0;

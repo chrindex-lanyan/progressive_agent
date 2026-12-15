@@ -1073,6 +1073,7 @@ impl RuntimeService {
             assets.push(json!({"asset":reference,"media_type":artifact.media_type}));
         }
         let result = outcome.result;
+        let approval_format_rejected = result["code"] == "approval_format_rejected";
         let instruction_scopes = result.pointer("/project_instructions/scope_dirs").cloned();
         let normalized = json!({"status":outcome.status,"effect":outcome.effect,"result":result,"artifacts":assets});
         if let Some(existing) = existing {
@@ -1093,10 +1094,18 @@ impl RuntimeService {
             }
             return Ok(());
         }
+        let reset_format_streak = !format_error
+            && !approval_format_rejected
+            && self
+                .lock()
+                .sessions
+                .get(&session)
+                .is_some_and(|s| !s.force_manual && s.format_failures > 0);
         let message = json!({"role":"tool","tool_call_id":slot.provider_tool_id,
             "content":serde_json::to_string(&normalized).map_err(|_|problem("result encoding"))?});
         let mut payload = json!({"call_id":slot.call_id,"primary_result_event_id":id,"provider_tool_id":slot.provider_tool_id,
-            "status":outcome.status,"effect":outcome.effect,"tool_layer_failure":layer_failure,"format_error":format_error});
+            "status":outcome.status,"effect":outcome.effect,"tool_layer_failure":layer_failure,"format_error":format_error,
+            "format_streak_reset":reset_format_streak});
         if let Some(scopes) = instruction_scopes {
             payload["instruction_scopes"] = scopes;
         }
@@ -1127,9 +1136,11 @@ impl RuntimeService {
             }
             if format_error {
                 s.format_failures = s.format_failures.saturating_add(1);
-                if s.format_failures >= 3 {
+                if s.format_failures >= super::approval::FORMAT_FAILURE_ESCALATION_THRESHOLD {
                     s.force_manual = true;
                 }
+            } else if !s.force_manual && s.format_failures > 0 {
+                s.format_failures = 0;
             }
         }
         if outcome.effect == "unknown" {

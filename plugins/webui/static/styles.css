@@ -501,7 +501,7 @@ pre{font-family:var(--font-mono);white-space:pre-wrap;overflow-wrap:anywhere;max
 #approvals-status.is-error{position:static;width:min(var(--measure-chat),calc(100% - var(--pad-x,16px) * 2));margin:6px auto 0;padding:6px 12px;border-radius:var(--radius-sm);background:var(--danger-bg);border:1px solid var(--danger-line);color:var(--danger);font-size:var(--text-sm);flex:none}
 .approval-operation{min-width:0}
 .approval-operation .approval-facts{overflow-wrap:anywhere}
-.approval-command{margin:2px 0 0;padding:8px 10px;border:1px solid var(--line);border-radius:var(--radius-xs);background:var(--code-bg);color:var(--code-text);font-family:var(--font-mono);font-size:var(--text-xs);line-height:1.45;max-width:100%;max-height:18dvh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;direction:ltr;unicode-bidi:isolate}
+.approval-command,.cards pre.approval-command,.pending-approval-dock .approval-command{margin:2px 0 0;padding:8px 10px;border:1px solid var(--line);border-radius:var(--radius-xs);background:var(--code-bg);color:var(--code-text);font-family:var(--font-mono);font-size:var(--text-xs);line-height:1.45;max-width:100%;max-height:18dvh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;direction:ltr;unicode-bidi:isolate}
 
 /* Inline structured questions */
 .questions-panel{max-width:var(--measure-chat);margin:14px auto;min-width:0;width:100%}
@@ -3949,12 +3949,48 @@ details[open]>summary{margin-bottom:8px}
 :root[data-style="material-design"] .pending-approval-dock{
   width:min(var(--measure-chat),calc(100% - var(--pad-x) * 2));
   margin:8px auto 0;
-  padding:12px 14px;
+  padding:12px 14px max(12px,env(safe-area-inset-bottom));
   border:1px solid var(--line-strong);
   border-inline-start:3px solid var(--warn);
   border-radius:12px;
   background:var(--card-bg);
+  color:var(--text);
   box-shadow:var(--card-edge-shadow);
+}
+:root[data-style="material-design"] #pending-approval-dock .cards>li.approval-item{
+  padding:0;
+  background:transparent;
+  border:0;
+  border-radius:0;
+  box-shadow:none;
+}
+:root[data-style="material-design"] .pending-approval-dock .approval-toggle{
+  min-height:26px;
+  padding:2px 8px;
+  font-size:var(--text-xs);
+  background:transparent;
+  border-color:var(--line);
+  color:var(--muted-strong);
+}
+:root[data-style="material-design"] .pending-approval-dock .approval-toggle:hover:not(:disabled){
+  background:var(--soft);
+  border-color:var(--line-strong);
+  color:var(--text-strong);
+}
+:root[data-style="material-design"] .pending-approval-dock .approval-actions button{
+  min-height:32px;
+  padding:4px 12px;
+  font-size:var(--text-sm);
+}
+:root[data-style="material-design"] .pending-approval-dock .approval-actions button.danger:not(:disabled){
+  background:var(--control-bg);
+  border-color:var(--danger-line);
+  color:var(--danger);
+}
+:root[data-style="material-design"] .pending-approval-dock .approval-actions button.danger:hover:not(:disabled){
+  background:var(--danger-bg);
+  border-color:var(--danger);
+  color:var(--danger);
 }
 
 /* Single crisp desktop pane seam with generous 7px hit area and subtle hover grip. */

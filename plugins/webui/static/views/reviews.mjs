@@ -418,6 +418,7 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
     const statusKey=JSON.stringify([state.epoch,state.workbench,state.session?.id,state.workspaceId,state.authenticated]);
     const sameStatusScope=statusScope===statusKey;
     statusScope=statusKey;
+    const clearedPending=!!previousPending&&!pending;
     if(!sameApprovalEpoch||(previousPending&&previousPending!==pending))invalidateHistory();
     previousPending=pending;
     const paged=state.capabilities.has('approval.window')&&typeof loadApprovalHistory==='function';
@@ -436,11 +437,14 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
     if(!sameStatusScope){
       shownCheck=null;
       if(!activeApproval){status('approvals-status','');announcedPending=null;}
+    }else if(clearedPending&&check?.result==='pending'){
+      status('approvals-status','');
     }
     if(check!==shownCheck){
       shownCheck=check;
-      if(check?.result==='pending')status('approvals-status','已核对：审批仍待处理。请确认后再提交。','is-error');
-      else if(check?.result){
+      if(check?.result==='pending'){
+        if(check.id===pending)status('approvals-status','已核对：审批仍待处理。请确认后再提交。','is-error');
+      }else if(check?.result){
         if(!check.direct&&!seenTerminalChecks.has(check)){
           seenTerminalChecks.add(check);
           status('approvals-status','已核对：审批不再待处理。请查看审批历史确认结果。','is-ok');
@@ -553,7 +557,8 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
     }
     for(const row of approvalRows.values())if(row.active){
       const actions=row.node.querySelector('.approval-actions');
-      const allowRemember=row.node.dataset.inspected==='true'&&row.node.dataset.canRememberSession==='true'&&state.capabilities.has('approval.session_grant');
+      const submittingRemember=pendingCheck?.inFlight===true&&pendingCheck.approved===true&&pendingCheck.rememberSession===true;
+      const allowRemember=submittingRemember||(row.node.dataset.inspected==='true'&&row.node.dataset.canRememberSession==='true'&&state.capabilities.has('approval.session_grant'));
       const actionButtons=buttonsOf(actions);
       let rememberBtn=actionButtons.find(b=>b.dataset?.decision==='allow_session')??null;
       if(actions&&allowRemember&&!rememberBtn){
@@ -568,6 +573,7 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
         };
         actions.insertBefore(rememberBtn,denyBtn??null);
       }else if(!allowRemember&&rememberBtn){
+        if(rememberBtn===focusBefore)lostFocus='allow_session';
         rememberBtn.remove();
       }
       for(const button of row.node.querySelectorAll('button')){

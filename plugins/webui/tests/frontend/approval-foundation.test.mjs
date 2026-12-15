@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createState} from '../../static/state.mjs';
+import {createState, approvalScope} from '../../static/state.mjs';
 import {createReviewsView} from '../../static/views/reviews.mjs';
 import {createActions} from '../../static/actions.mjs';
 import {Node, descendants} from './fake-dom.mjs';
@@ -338,4 +338,92 @@ test('active approval card groups header badges, tucks metadata into collapsed d
   assert.ok(!raw.open, 'verbose metadata starts collapsed');
   assert.match(raw.textContent, /风险：需审批/);
   assert.match(raw.textContent, /来源：人工审批/);
+});
+
+
+test('clicking allow_session keeps button mounted with submitting spinner and restores focus to dock landmark', async t => {
+  let resolveDecide;
+  const f = makeFixture(t, {
+    inspectApproval: async id => ({
+      session_id: 'session-1',
+      approval_id: id,
+      can_allow: true,
+      can_remember_session: true,
+      display: {
+        tool_source: {kind: 'internal', id: 'web_read', location: 'external'},
+        arguments: {url: 'https://example.com/docs'},
+      },
+    }),
+  });
+  const rpc = {
+    call: () => new Promise(resolve => { resolveDecide = resolve; }),
+  };
+  let actions;
+  const view = createReviewsView(f.state, {
+    decide: (id, approved, reason, options) => actions.decide(id, approved, reason, options),
+    inspectApproval: async id => ({
+      session_id: 'session-1',
+      approval_id: id,
+      can_allow: true,
+      can_remember_session: true,
+      display: {
+        tool_source: {kind: 'internal', id: 'web_read', location: 'external'},
+        arguments: {url: 'https://example.com/docs'},
+      },
+    }),
+  });
+  actions = createActions({
+    state: f.state,
+    rpc,
+    render: () => view(),
+    refresh: () => {},
+    loadSessions: () => {},
+    onError: err => { throw err; },
+  });
+
+  view();
+  for (let i = 0; i < 4; i++) await Promise.resolve();
+  const row = f.node('pending-approval-list').childNodes[0];
+  const rememberBtn = row.querySelectorAll('button').find(b => b.dataset.decision === 'allow_session');
+  assert.ok(rememberBtn, 'allow_session button mounted after inspection');
+  rememberBtn.focus();
+  rememberBtn.onclick();
+
+  // Button must stay mounted (disabled + data-submitting="true") and focus must not drop to BODY.
+  const during = row.querySelectorAll('button').find(b => b.dataset.decision === 'allow_session');
+  assert.ok(during, 'allow_session button stays mounted during in-flight submit');
+  assert.equal(during.disabled, true);
+  assert.equal(during.dataset.submitting, 'true');
+  assert.equal(document.activeElement, f.node('pending-approval-dock'));
+
+  resolveDecide({
+    effective: true,
+    approval: {id: 'approval-1', status: 'approved', updated_at: '2026-12-14T00:00:01Z'},
+  });
+  for (let i = 0; i < 4; i++) await Promise.resolve();
+});
+
+test('stale pending check does not replay error banner after approval clears across A->B->A', t => {
+  const f = makeFixture(t);
+  f.view();
+  const scope = approvalScope(f.state);
+  const checks = new Map([['approval-1', {id: 'approval-1', result: 'pending'}]]);
+  f.state.approvalChecks.set(scope, checks);
+
+  // While approval-1 is still pending, reconciliation error banner shows.
+  f.view();
+  assert.match(f.node('approvals-status').textContent, /审批仍待处理/);
+  assert.equal(f.node('approvals-status').className.includes('is-error'), true);
+
+  // Approval clears elsewhere -> banner clears and does not replay across A->B->A.
+  f.state.data.pending_approval_id = null;
+  f.state.approvals = [];
+  f.view();
+  assert.equal(f.node('approvals-status').textContent, '');
+
+  f.state.session = {id: 'session-2'};
+  f.view();
+  f.state.session = {id: 'session-1'};
+  f.view();
+  assert.equal(f.node('approvals-status').textContent, '');
 });

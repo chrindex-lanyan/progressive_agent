@@ -397,7 +397,7 @@ export function createUsageView(state) {
     const totals = usage.totals && typeof usage.totals === 'object' && !Array.isArray(usage.totals) ? usage.totals : {};
     const budget = usage.budget && typeof usage.budget === 'object' && !Array.isArray(usage.budget) ? usage.budget : {};
     const lastUsage = usage.last && typeof usage.last === 'object' && usage.last.usage && typeof usage.last.usage === 'object' ? usage.last.usage : {};
-    // estimated_input_tokens is approximate (request bytes / 4) and may be null; never fake a value.
+    // estimated_input_tokens is an approximate script-aware heuristic and may be null; never fake a value.
     const lastPrompt = Number.isSafeInteger(budget.last_prompt_tokens) ? budget.last_prompt_tokens
       : (Number.isSafeInteger(lastUsage.prompt_tokens) ? lastUsage.prompt_tokens : null);
     setMetric('usage-last-input', tokenText(lastPrompt));

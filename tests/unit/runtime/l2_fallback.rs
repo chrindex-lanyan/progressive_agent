@@ -1,7 +1,7 @@
 use super::*;
 
 const WINDOW: u32 = 256_000;
-const QUOTES: usize = 218_500;
+const QUOTES: usize = 245_800;
 
 fn req_tokens(request: &Value) -> usize {
     crate::compaction::estimate_tokens(&encode(request).unwrap()) as usize
@@ -218,8 +218,8 @@ async fn local_summary_wire_over_window_shrinks_to_the_longest_fitting_prefix() 
     // Three old entries fit the canonical input bound; the quote-heavy third
     // entry overruns the provider window when the input JSON is escaped again.
     for content in [
-        "a".repeat(40_000),
-        "b".repeat(35_000),
+        "a".repeat(45_000),
+        "b".repeat(39_375),
         quotes.clone(),
         "protected one".into(),
         "protected two".into(),
@@ -278,8 +278,8 @@ async fn local_summary_wire_over_window_shrinks_a_carried_prefix_extension() {
     ])
     .await;
     for content in [
-        "a".repeat(480_000),
-        "b".repeat(295_000),
+        "a".repeat(900_000),
+        "b".repeat(331_875),
         "\"".repeat(QUOTES),
         "short tail".into(),
     ] {
@@ -294,7 +294,7 @@ async fn local_summary_wire_over_window_shrinks_a_carried_prefix_extension() {
     // With the first summary alone, b + quotes + this recent tail still
     // exceed the main window. The whole next delta cannot fit either, but
     // summarizing just b makes enough room without cutting any recent text.
-    context_turn(&f, &"中".repeat(32_800), false).await;
+    context_turn(&f, &"x".repeat(111_000), false).await;
     assert!(
         !controls(&f).await.budget_exhausted,
         "the shorter extension should admit main"
@@ -332,7 +332,7 @@ async fn local_summary_wire_over_window_shrinks_a_carried_prefix_extension() {
         );
         let entries = data["messages"].as_array().unwrap();
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0]["message"]["content"], "b".repeat(295_000));
+        assert_eq!(entries[0]["message"]["content"], "b".repeat(331_875));
     }
     check_frozen_export(&f);
 
@@ -443,7 +443,7 @@ async fn ctx04_no_new_legal_end_keeps_the_first_candidate_for_window_fallback() 
             l2_reply("only bounded summary"),
             text("main within provider window"),
         ],
-        &[132_000, 217_500, 1_000, 1_000, 1_000],
+        &[132_000, 217_850, 1_000, 1_000, 1_000],
     )
     .await;
     context_turn(&f, "no legal extension end", false).await;
@@ -518,10 +518,10 @@ async fn l2_plan_uses_the_same_adaptive_recent_keep_as_l1() {
     // The configured window is 3, but the tail already exceeds 16% of the
     // 256K input budget, so the floor of two is the effective value.
     for content in [
-        "a".repeat(40_000),
-        "b".repeat(35_000),
+        "a".repeat(45_000),
+        "b".repeat(39_375),
         "\"".repeat(QUOTES),
-        "p".repeat(200_000),
+        "p".repeat(225_000),
         "protected two".into(),
     ] {
         f.runtime
@@ -555,10 +555,10 @@ async fn l2_plan_uses_the_same_adaptive_recent_keep_as_l1() {
 }
 
 const DECLARED_WINDOW: u32 = 220_000;
-// With a 220K token window, 234_000 3-byte hiragana chars ('あ' = 702 KB < 1 MiB journal
-// line) estimate as ~220K tokens under the 3.2 B/tok estimator and land inside the exact
-// 1% window fallback band (strict 219_616 ..= fallback 221_816).
-const NEAR_TAIL: usize = 234_000;
+// With a 220K token window, 292_500 3-byte hiragana chars ('あ' = 877.5 KB < 1 MiB journal
+// line) estimate as ~220K tokens under the 4.0 B/tok other-script estimator and land inside
+// the exact 1% window fallback band (strict 219_616 ..= fallback 221_816).
+const NEAR_TAIL: usize = 292_500;
 const CJK_MARKERS: [char; 10] = ['甲', '乙', '丙', '丁', '戊', '己', '庚', '辛', '壬', '癸'];
 
 async fn install_declared_deepseek(f: &mut Fixture, output_tokens: u32) {
@@ -605,7 +605,7 @@ async fn deepseek_fixture(
     let Some(tail) = tail else {
         return deepseek_fixture_with_sizes(replies, cap, &[10_000, 8_000]).await;
     };
-    let f = deepseek_fixture_with_sizes(replies, cap, &[140_000, 130_000]).await;
+    let f = deepseek_fixture_with_sizes(replies, cap, &[157_500, 146_250]).await;
     f.runtime
         .append(
             f.session,
@@ -618,7 +618,7 @@ async fn deepseek_fixture(
 }
 
 fn cjk_chars_for_tokens(tokens: usize) -> usize {
-    tokens.saturating_mul(16).div_ceil(15)
+    tokens.saturating_mul(8).div_ceil(5)
 }
 
 async fn deepseek_fixture_cjk_tokens(
@@ -1145,10 +1145,10 @@ async fn l1_pins_transforms_inside_l2_prefix_against_larger_tail_outputs() {
     // Exceed strict main limit (245_000 - output - 256) even after L1 truncates
     // A so L2 summarizes the prefix containing truncated A in a single call.
     for content in [
-        "甲".repeat(80_000),
-        "乙".repeat(80_000),
-        "丙".repeat(55_000),
-        "丁".repeat(30_000),
+        "甲".repeat(120_000),
+        "乙".repeat(120_000),
+        "丙".repeat(82_500),
+        "丁".repeat(45_000),
         "recent".into(),
     ] {
         f.runtime
@@ -1470,7 +1470,7 @@ async fn provider_overflow_skips_same_step_candidate_when_coverage_cannot_grow()
     f.runtime.bind_session_model(f.session).await.unwrap();
     // Only one message lies outside keep_recent_messages = 2, so snapshot #1
     // already covers all legal history in this same (run_id, step_id).
-    for content in ["中".repeat(108_000), "recent".into()] {
+    for content in ["中".repeat(162_000), "recent".into()] {
         f.runtime
             .append(f.session, "user.message", old_user_payload(content))
             .await
@@ -1567,7 +1567,7 @@ async fn l1_pinning_falls_back_to_unpinned_when_parallel_tail_group_blocks_l2() 
     let mut cap175 = f.runtime.live_settings();
     cap175.context_budget_tokens = Some(32_000);
     f.runtime.install_runtime_settings(cap175);
-    for content in ["甲".repeat(20_000), "乙".repeat(19_000), "recent".into()] {
+    for content in ["甲".repeat(30_000), "乙".repeat(28_500), "recent".into()] {
         f.runtime
             .append(f.session, "user.message", old_user_payload(content))
             .await
@@ -1743,9 +1743,9 @@ async fn l1_pinning_preserves_pass1_l2_summary_insufficient_when_summary_capacit
     context_turn(&f, "list small", false).await;
     // Turn 2: pin `small` inside L2 covered prefix.
     for content in [
-        "甲".repeat(95_000),
-        "乙".repeat(95_000),
-        "戊".repeat(35_000),
+        "甲".repeat(142_500),
+        "乙".repeat(142_500),
+        "戊".repeat(52_500),
         "recent".into(),
     ] {
         f.runtime
@@ -1761,9 +1761,9 @@ async fn l1_pinning_preserves_pass1_l2_summary_insufficient_when_summary_capacit
     assert!(!controls(&f).await.budget_exhausted);
 
     // Turn 4: add un-summarized chunks + an un-compactable recent message
-    // (230 KB inside keep_recent_messages = 2) so Pass 1 spends C1 and C2 and
+    // (960 KB inside keep_recent_messages = 2) so Pass 1 spends C1 and C2 and
     // still fails `l2_summary_insufficient`; Pass 2 has no new summary capacity.
-    for chunk in ["丙".repeat(110_000), "丁".repeat(110_000)] {
+    for chunk in ["丙".repeat(165_000), "丁".repeat(165_000)] {
         f.runtime
             .append(f.session, "user.message", old_user_payload(chunk))
             .await
@@ -1773,7 +1773,7 @@ async fn l1_pinning_preserves_pass1_l2_summary_insufficient_when_summary_capacit
         .append(
             f.session,
             "user.message",
-            old_user_payload("己".repeat(275_000)),
+            old_user_payload("己".repeat(320_000)),
         )
         .await
         .unwrap();
@@ -1810,8 +1810,8 @@ async fn l1_pinning_preserves_pass1_l2_summary_insufficient_when_summary_capacit
 async fn estimator_800kb_ascii_in_1m_window_does_not_trigger_compaction() {
     let mut f = summary_window_fixture(vec![text("fits comfortably")]).await;
     install_declared_window(&mut f, 1_000_000, 131_072).await;
-    // 800 KB ASCII code/JSON (~200K tok) + 10K Chinese chars (10K tok) ~= 210K tok,
-    // which used to trip the old 1-byte-per-token hard gate on 1M / 131K (strict 868K).
+    // 800 KB ASCII code/JSON (~222K tok) + 10K Chinese chars (~6.25K tok) plus
+    // framing/reserve stays well below the 1M minus 131K output window gate.
     f.runtime
         .append(
             f.session,
@@ -1839,7 +1839,7 @@ async fn estimator_800kb_ascii_in_1m_window_does_not_trigger_compaction() {
     );
     let est_input = snap.payload["context_estimate_tokens"].as_u64().unwrap() - 131_072 - 256;
     assert!(
-        (257_500..=264_000).contains(&est_input),
+        (228_000..=232_000).contains(&est_input),
         "est_input={est_input}"
     );
 }

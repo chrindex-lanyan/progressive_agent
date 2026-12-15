@@ -63,23 +63,63 @@ pub const MAX_TRANSFORMS: usize = 64;
 pub const MAX_REPLACEMENT_BYTES: u64 = 64 * 1024;
 pub const MAX_TOOL_NAME_BYTES: usize = 256;
 
-/// Deterministic byte-ratio token estimator:
-/// 3.2 UTF-8 bytes = 1 token (`ceil(bytes * 10 / 32)`), plus output reserve + 256.
-pub const ESTIMATOR: &str = "bytes_3_2_plus_output_plus_256";
+/// Script-aware deterministic token estimator:
+/// ASCII / code / JSON ~3.6 bytes per token, CJK Han and fullwidth forms
+/// ~4.8 bytes per token, other UTF-8 scripts ~4.0 bytes per token, 4-byte
+/// symbols/emoji ~3.0 bytes per token, invalid UTF-8 fail-closed 1 byte per
+/// token, plus output reserve + 256. Pure integer arithmetic in 1/360-token
+/// units, calibrated once the first provider `usage.prompt_tokens` arrives.
+pub const ESTIMATOR: &str = "scripts_ascii3_6_cjk4_8_other4_emoji3_plus_output_plus_256";
 /// Hard serialized request-body ceiling (12 MiB, safely below `storage::MAX_ASSET_BYTES` = 16 MiB).
 pub const MAX_MAIN_REQUEST_WIRE_BYTES: u64 = 12 * 1024 * 1024;
 
-/// Deterministic byte-ratio token estimator for a byte length:
-/// 3.2 bytes = 1 token (`ceil(byte_len * 10 / 32)`). Pure integer arithmetic, O(1).
+/// Legacy bytes-only fallback for snapshots without a script estimate. Uses the
+/// ASCII/JSON baseline (3.6 bytes/token, `ceil(byte_len * 5 / 18)`).
 pub fn estimate_tokens_for_bytes(byte_len: u64) -> u64 {
-    u64::try_from(u128::from(byte_len).saturating_mul(10).div_ceil(32)).unwrap_or(u64::MAX)
+    u64::try_from(u128::from(byte_len).saturating_mul(5).div_ceil(18)).unwrap_or(u64::MAX)
 }
 
-/// Deterministic byte-ratio token estimator: 3.2 bytes = 1 token
-/// (`ceil(bytes * 10 / 32)`). Pure integer arithmetic, O(1), calibrated once
-/// the first provider `usage.prompt_tokens` response arrives.
+/// Returns `true` for Chinese / CJK Unified Ideographs, compatibility forms,
+/// CJK punctuation and fullwidth forms.
+pub fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3000..=0x303F
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0xFF00..=0xFFEF
+            | 0x20000..=0x2EBEF
+            | 0x2F800..=0x2FA1F
+            | 0x30000..=0x323AF
+    )
+}
+
+const TOKEN_UNITS: u128 = 360;
+
+fn char_token_units(ch: char) -> u128 {
+    let bytes = ch.len_utf8() as u128;
+    if ch.is_ascii() {
+        100 // 3.6 bytes/token
+    } else if is_cjk_char(ch) {
+        75 * bytes // 4.8 bytes/token (3-byte Han = 0.625 token)
+    } else if bytes == 4 {
+        120 * bytes // 3.0 bytes/token for emoji and other 4-byte symbols
+    } else {
+        90 * bytes // 4.0 bytes/token for kana, Hangul, Cyrillic, Arabic, etc.
+    }
+}
+
+/// Deterministic script-weighted token estimate (`ceil(units / 360)`).
 pub fn estimate_tokens(bytes: &[u8]) -> u64 {
-    estimate_tokens_for_bytes(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
+    let mut units: u128 = 0;
+    for chunk in bytes.utf8_chunks() {
+        for ch in chunk.valid().chars() {
+            units = units.saturating_add(char_token_units(ch));
+        }
+        units = units.saturating_add(TOKEN_UNITS * (chunk.invalid().len() as u128));
+    }
+    u64::try_from(units.div_ceil(TOKEN_UNITS)).unwrap_or(u64::MAX)
 }
 
 /// Authoritative provider `usage.prompt_tokens` paired with the deterministic
@@ -98,7 +138,7 @@ pub struct ProtocolTokenAnchor {
 /// * Shrink (`body < anchor.body`, e.g. after compaction): preserves upward
 ///   density ratios clamped to `[0.5, 2.5]` and never drops below `body` until
 ///   the next provider response re-anchors (`"protocol_calibrated"`).
-/// * Missing or zero anchor: `(body, "byte_heuristic")`.
+/// * Missing or zero anchor: `(body, "script_heuristic")`.
 pub fn calibrate_input_tokens(
     body_estimate_tokens: u64,
     anchor: Option<ProtocolTokenAnchor>,
@@ -108,7 +148,7 @@ pub fn calibrate_input_tokens(
             && a.body_estimate_tokens > 0
             && u128::from(a.prompt_tokens).saturating_mul(3) >= u128::from(a.body_estimate_tokens)
     }) else {
-        return (body_estimate_tokens, "byte_heuristic");
+        return (body_estimate_tokens, "script_heuristic");
     };
     if body_estimate_tokens == anchor.body_estimate_tokens {
         return (anchor.prompt_tokens, "protocol");
@@ -774,7 +814,7 @@ pub const L2_SUMMARY_INPUT_PREFIX: &str =
 pub const L2_SUMMARY_INPUT_MAX_BYTES: usize = 1024 * 1024;
 
 const FIXED_WIRE_MARGIN_BYTES: u64 = 256;
-const L2_SUMMARY_ENVELOPE_BYTES: u64 = 2048;
+const L2_SUMMARY_ENVELOPE_TOKENS: u64 = 2048;
 const MAX_WINDOW_FALLBACK_OVERRUN_BYTES: u64 = 16 * 1024;
 const MAX_WINDOW_FALLBACK_WIRE_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -864,15 +904,15 @@ impl ContextBudget {
     }
 
     /// Canonical L2 summary-input byte ceiling constrained by `effective_window`
-    /// and `output_reserve` (at 3 UTF-8 bytes per token, capped at 1 MiB); zero
-    /// means L2 must not send a summary request. `summary_wire_fits` enforces the
-    /// exact post-escape wire estimate.
+    /// and `output_reserve` (at 4.8 bytes per token, the densest script rate,
+    /// capped at 1 MiB); zero means L2 must not send a summary request.
+    /// `summary_wire_fits` enforces the exact post-escape wire estimate.
     pub(crate) fn summary_input_budget(self) -> usize {
         let available = self
             .input_budget_tokens()
-            .saturating_sub(L2_SUMMARY_ENVELOPE_BYTES)
-            .saturating_mul(3);
-        L2_SUMMARY_INPUT_MAX_BYTES.min(usize::try_from(available).unwrap_or(usize::MAX))
+            .saturating_sub(L2_SUMMARY_ENVELOPE_TOKENS);
+        let bytes = u128::from(available).saturating_mul(24) / 5;
+        L2_SUMMARY_INPUT_MAX_BYTES.min(usize::try_from(bytes).unwrap_or(usize::MAX))
     }
 
     /// Wire admission check for a frozen L2 summary request body using script tokens

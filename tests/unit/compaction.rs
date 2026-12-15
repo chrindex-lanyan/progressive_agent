@@ -1392,15 +1392,15 @@ fn l2_summary_budget_and_wire_limits_are_exact() {
     );
     assert_eq!(
         ContextBudget::new(1_000_000, 64_000, Some(256_000)).summary_input_budget(),
-        189_952 * 3
+        189_952 * 24 / 5
     );
     assert_eq!(
         ContextBudget::new(256 * 1024, 8_192, None).summary_input_budget(),
-        251_904 * 3
+        L2_SUMMARY_INPUT_MAX_BYTES
     );
     assert_eq!(
         ContextBudget::new(64 * 1024, 8_192, None).summary_input_budget(),
-        55_296 * 3
+        55_296 * 24 / 5
     );
     assert_eq!(
         ContextBudget::new(4_000_000, 120_000, None).summary_input_budget(),
@@ -1468,7 +1468,7 @@ fn context_budget_scheme_a_derives_consistent_monotone_limits() {
     let capped = ContextBudget::new(256_000, 64_000, Some(150_000));
     assert_eq!(capped.effective_window(), 150_000);
     assert_eq!(capped.main_strict_limit(), 85_744);
-    assert_eq!(capped.summary_input_budget(), 83_952 * 3);
+    assert_eq!(capped.summary_input_budget(), 83_952 * 24 / 5);
     assert_eq!(capped.window_fallback_limit(), None);
 
     let b500 = ContextBudget::new(500_000, 64_000, None);
@@ -1942,17 +1942,40 @@ fn plan_l1_with_pinned_preserves_l2_prefix_drops_stale_hash_and_yields_to_oversi
 }
 
 #[test]
-fn token_estimator_uses_3_2_bytes_per_token() {
-    // 3.2 bytes = 1 token (ceil(bytes * 10 / 32)).
+fn token_estimator_weights_scripts() {
+    // ASCII / code / JSON: 3.6 bytes = 1 token (ceil(units / 360)).
     assert_eq!(estimate_tokens(b""), 0);
     assert_eq!(estimate_tokens(b"a"), 1);
     assert_eq!(estimate_tokens(b"abc"), 1);
     assert_eq!(estimate_tokens(b"abcd"), 2);
-    assert_eq!(estimate_tokens(&[b'x'; 32]), 10);
-    assert_eq!(estimate_tokens(&[b'x'; 33]), 11);
-    assert_eq!(estimate_tokens(&vec![b'x'; 820_000]), 256_250);
-    // 320 Chinese chars = 960 UTF-8 bytes -> 960 / 3.2 = 300 tokens exact.
-    assert_eq!(estimate_tokens("中".repeat(320).as_bytes()), 300);
+    assert_eq!(estimate_tokens(&[b'x'; 36]), 10);
+    assert_eq!(estimate_tokens(&[b'x'; 37]), 11);
+    assert_eq!(estimate_tokens(&vec![b'x'; 820_000]), 227_778);
+
+    // CJK Han and fullwidth forms: 4.8 UTF-8 bytes = 1 token.
+    // 320 Chinese chars = 960 UTF-8 bytes -> 960 / 4.8 = 200 tokens exact.
+    assert_eq!(estimate_tokens("中".repeat(320).as_bytes()), 200);
+    assert_eq!(estimate_tokens("你好，世界！".as_bytes()), 4);
+
+    // Kana / Hangul / Cyrillic / other scripts: 4.0 bytes = 1 token.
+    // 16 hiragana = 48 bytes -> 12 tokens; 8 Cyrillic chars = 16 bytes -> 4 tokens.
+    assert_eq!(estimate_tokens("あ".repeat(16).as_bytes()), 12);
+    assert_eq!(estimate_tokens("Д".repeat(8).as_bytes()), 4);
+
+    // 4-byte symbols/emoji: 3.0 bytes = 1 token.
+    assert_eq!(estimate_tokens("🚀".as_bytes()), 2);
+    assert_eq!(estimate_tokens("🚀🚀🚀".as_bytes()), 4);
+
+    // Mixed ASCII (4 bytes = 400 units) + 7 Han (7 * 225 = 1575 units) = 1975 units -> 6 tokens.
+    assert_eq!(estimate_tokens("rust你好世界一二三".as_bytes()), 6);
+
+    // Invalid UTF-8 bytes fail closed at 1 byte = 1 token.
+    assert_eq!(estimate_tokens(&[0xff, 0xfe, b'a']), 3);
+
+    // Bytes-only fallback keeps the ASCII baseline.
+    assert_eq!(estimate_tokens_for_bytes(0), 0);
+    assert_eq!(estimate_tokens_for_bytes(36), 10);
+    assert_eq!(estimate_tokens_for_bytes(37), 11);
 }
 
 #[test]
@@ -1960,7 +1983,7 @@ fn protocol_token_anchor_calibrates_exact_growth_and_shrink() {
     // Missing or zero anchor falls back to script heuristic.
     assert_eq!(
         calibrate_input_tokens(50_000, None),
-        (50_000, "byte_heuristic")
+        (50_000, "script_heuristic")
     );
     assert_eq!(
         calibrate_input_tokens(
@@ -1970,7 +1993,7 @@ fn protocol_token_anchor_calibrates_exact_growth_and_shrink() {
                 body_estimate_tokens: 50_000
             })
         ),
-        (50_000, "byte_heuristic")
+        (50_000, "script_heuristic")
     );
     assert_eq!(
         calibrate_input_tokens(
@@ -1980,7 +2003,7 @@ fn protocol_token_anchor_calibrates_exact_growth_and_shrink() {
                 body_estimate_tokens: 0
             })
         ),
-        (50_000, "byte_heuristic")
+        (50_000, "script_heuristic")
     );
 
     // Exact match returns authoritative protocol count.
@@ -2026,14 +2049,14 @@ fn protocol_token_anchor_calibrates_exact_growth_and_shrink() {
     );
 
     // Implausibly low prompt_tokens (< 1/3 heuristic, e.g. stub relay returning 1 or
-    // uncached-only count) must fall back to byte_heuristic instead of disarming compaction.
+    // uncached-only count) must fall back to the script heuristic instead of disarming compaction.
     let stub = ProtocolTokenAnchor {
         prompt_tokens: 1,
         body_estimate_tokens: 100_000,
     };
     assert_eq!(
         calibrate_input_tokens(120_000, Some(stub)),
-        (120_000, "byte_heuristic")
+        (120_000, "script_heuristic")
     );
     let uncached_only = ProtocolTokenAnchor {
         prompt_tokens: 10_000,
@@ -2041,7 +2064,7 @@ fn protocol_token_anchor_calibrates_exact_growth_and_shrink() {
     };
     assert_eq!(
         calibrate_input_tokens(205_000, Some(uncached_only)),
-        (205_000, "byte_heuristic")
+        (205_000, "script_heuristic")
     );
 }
 

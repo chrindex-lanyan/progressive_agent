@@ -493,6 +493,33 @@ fn external_mcp_inspection_and_plugin_routing_fail_closed() {
     });
     assert!(approval::inspection(&bad_ctrl).is_none());
 
+    // Bidi/control characters in external tool metadata or fallback suffix fail closed.
+    let bad_meta_tool = json!({
+        "name": "mcp__docs__search",
+        "arguments": {"query": "ok"},
+        "tool_source": {"kind": "mcp", "id": "docs", "location": "external"},
+        "mcp": {"tool": "evil\u{202e}gnp", "read_only": true}
+    });
+    assert!(approval::inspection(&bad_meta_tool).is_none());
+
+    let bad_suffix_tool = json!({
+        "name": "plugin_demo__bad\u{0007}name",
+        "arguments": {"x": 1},
+        "tool_source": {"kind": "plugin", "id": "demo", "location": "external"}
+    });
+    assert!(approval::inspection(&bad_suffix_tool).is_none());
+
+    // MCP fallback suffix without explicit mcp.tool extracts the final tool segment.
+    let mcp_no_meta = json!({
+        "name": "mcp__docs__search",
+        "arguments": {"query": "ok"},
+        "tool_source": {"kind": "mcp", "id": "docs", "location": "external"}
+    });
+    assert_eq!(
+        approval::inspection(&mcp_no_meta).unwrap()["external_tool"]["tool_name"],
+        "search"
+    );
+
     // Plugin routing honors force_manual, ReadOnly, and WorkspaceWrite boundaries.
     assert!(matches!(
         super::plugin_tools::plugin_approval_route(true, PermissionMode::ReadOnly, true),
@@ -513,4 +540,46 @@ fn external_mcp_inspection_and_plugin_routing_fail_closed() {
         super::plugin_tools::plugin_approval_route(false, PermissionMode::WorkspaceWrite, false),
         approval::ApprovalRoute::Human("plugin_write_policy")
     ));
+}
+
+#[tokio::test]
+async fn session_archive_and_restore_clears_remembered_grants() {
+    use crate::storage::SessionAction;
+    let f = fixture(vec![], RuntimeSettings::default()).await;
+    f.runtime.hydrate(f.session).await.unwrap();
+    let key = super::state::SessionGrantKey {
+        source_kind: "internal".into(),
+        source_id: "web_read".into(),
+        tool_name: "web.read".into(),
+    };
+    {
+        let mut coord = f.runtime.lock();
+        coord
+            .sessions
+            .get_mut(&f.session)
+            .unwrap()
+            .session_grants
+            .insert(key.clone());
+    }
+    let has_grant = || {
+        f.runtime
+            .lock()
+            .sessions
+            .get(&f.session)
+            .is_some_and(|s| s.session_grants.contains(&key))
+    };
+    assert!(has_grant());
+    f.runtime
+        .lifecycle(f.session, Uuid::new_v4(), SessionAction::Archive)
+        .await
+        .unwrap();
+    assert!(
+        !has_grant(),
+        "archiving a session must clear in-memory session approval grants"
+    );
+    f.runtime
+        .lifecycle(f.session, Uuid::new_v4(), SessionAction::Restore)
+        .await
+        .unwrap();
+    assert!(!has_grant());
 }

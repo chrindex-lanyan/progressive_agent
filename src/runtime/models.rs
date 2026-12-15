@@ -343,7 +343,7 @@ impl RuntimeService {
         Ok(self.configuration_for_metadata_with(&metadata, &live))
     }
 
-    fn adopt_metadata(&self, metadata: SessionMetadata) {
+    pub(super) fn adopt_metadata(&self, metadata: SessionMetadata) {
         let mut coord = self.lock();
         if let Some(state) = coord.sessions.get_mut(&metadata.session_id) {
             // A delayed submit/read must never overwrite a newer operator selection.

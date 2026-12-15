@@ -352,13 +352,21 @@ pub(super) fn inspection(plan: &Value) -> Option<Value> {
                 return None;
             }
             let meta = plan.get(expected_kind).and_then(Value::as_object);
-            let tool_name = meta
-                .and_then(|m| m.get("tool"))
-                .and_then(|v| inspect_text(v, false))
-                .filter(|s| !s.trim().is_empty() && s.len() <= 120)
-                .or_else(|| external.split_once("__").map(|(_, rest)| rest))
-                .filter(|s| !s.trim().is_empty() && s.len() <= 120)?
-                .to_owned();
+            let tool_name = match meta.and_then(|m| m.get("tool")) {
+                Some(raw) => inspect_text(raw, false)
+                    .filter(|s| !s.trim().is_empty() && s.len() <= 120)?
+                    .to_owned(),
+                None => {
+                    let rest = if expected_kind == "mcp" {
+                        external.rsplit_once("__").map(|(_, rest)| rest)?
+                    } else {
+                        external.split_once("__").map(|(_, rest)| rest)?
+                    };
+                    inspect_text(&Value::String(rest.to_owned()), false)
+                        .filter(|s| !s.trim().is_empty() && s.len() <= 120)?;
+                    rest.to_owned()
+                }
+            };
             let read_only = meta
                 .and_then(|m| m.get("read_only"))
                 .and_then(Value::as_bool)

@@ -853,3 +853,44 @@ fn compaction_history_marks_unchanged_pv3_as_reused_and_subtracts_reserve_for_tr
     assert_eq!(rows[2]["outcome"], "applied");
     assert_eq!(rows[2]["trigger"], "soft_pressure");
 }
+
+#[test]
+fn predicted_trigger_never_falls_back_from_pv2_to_compacted_pv4_anchor() {
+    let selection = json!({"provider_id": "deepseek", "model_id": "deepseek-chat"});
+    let mut s1 = snapshot(1, Some(400_000));
+    s1.payload["purpose"] = json!("main");
+    s1.payload["projection_version"] = json!(4);
+    s1.payload["selection"] = selection.clone();
+    s1.payload["provider_config"] = json!({"max_output_tokens": 131_072});
+    s1.payload["context_estimator"] = json!(crate::compaction::ESTIMATOR_BYTES_V4);
+    s1.payload["context_estimate_tokens"] = json!(100_000 + 131_072 + 256);
+
+    let r1 = event(
+        2,
+        "model.response",
+        json!({
+            "purpose": "main",
+            "snapshot_event_id": s1.event_id,
+            "usage": {"prompt_tokens": 75_000, "completion_tokens": 50, "total_tokens": 75_050}
+        }),
+    );
+
+    // An in-flight raw pv=2 snapshot with no prior pv=2 anchor must NOT subtract 25K
+    // using the pv=4 anchor; it stays on the uncalibrated byte_heuristic (210_000).
+    let mut s2 = snapshot(3, Some(861_000));
+    s2.payload["purpose"] = json!("main");
+    s2.payload["projection_version"] = json!(2);
+    s2.payload["selection"] = selection;
+    s2.payload["provider_config"] = json!({"max_output_tokens": 131_072});
+    s2.payload["context_estimator"] = json!(crate::compaction::ESTIMATOR_BYTES_V4);
+    s2.payload["context_estimate_tokens"] = json!(210_000 + 131_072 + 256);
+
+    let projected = project(
+        &[s1, r1, s2],
+        &configuration(Some(1_000_000), "declared"),
+        &RuntimeSettings::default(),
+    );
+    let trig = &projected["compaction"]["predicted_trigger"];
+    assert_eq!(trig["current_input_tokens"], 210_000);
+    assert_eq!(trig["current_source"], "byte_heuristic");
+}

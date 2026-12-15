@@ -1298,6 +1298,7 @@ impl RuntimeService {
                         state.team_read_only = true;
                         state.ever_direct = false;
                         state.history_len = None;
+                        state.session_grants.clear();
                     }
                     return Err(error);
                 }
@@ -1610,6 +1611,7 @@ impl RuntimeService {
                             "context_estimate_before_tokens",
                             "context_estimate_tokens",
                             "selection",
+                            crate::projection::CHECKPOINT_FIELD,
                         ],
                     );
                     view["request_body_asset"] = fields(&p["request_body_asset"], &["bytes"]);

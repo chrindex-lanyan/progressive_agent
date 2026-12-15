@@ -117,13 +117,13 @@ pub(super) fn project(
     let mut last_prompt_tokens: Option<u64> = None;
     let mut last_main_response_snapshot_id: Option<Uuid> = None;
     type UsageAnchor<'a> = (
+        u64,
         &'a Value,
         &'a str,
         Option<Uuid>,
         crate::compaction::ProtocolTokenAnchor,
     );
-    let mut last_main_anchor: Option<UsageAnchor<'_>> = None;
-    let mut last_main_anchors_by_pv: HashMap<u64, UsageAnchor<'_>> = HashMap::new();
+    let mut main_anchors: Vec<UsageAnchor<'_>> = Vec::new();
     let mut steps: Vec<Value> = Vec::new();
     let mut last_usage: Option<Value> = None;
 
@@ -173,7 +173,9 @@ pub(super) fn project(
                 ) && body_est > 0
                 {
                     let checkpoint = request_checkpoints.get(&snap_id).copied().flatten();
-                    let entry = (
+                    let pv = request_pvs.get(&snap_id).copied().unwrap_or(2);
+                    main_anchors.push((
+                        pv,
                         selection,
                         estimator,
                         checkpoint,
@@ -181,11 +183,7 @@ pub(super) fn project(
                             prompt_tokens: prompt,
                             body_estimate_tokens: body_est,
                         },
-                    );
-                    last_main_anchor = Some(entry);
-                    if let Some(&pv) = request_pvs.get(&snap_id) {
-                        last_main_anchors_by_pv.insert(pv, entry);
-                    }
+                    ));
                 }
             }
         }
@@ -275,8 +273,7 @@ pub(super) fn project(
                     last_main_selection,
                     last_main_pv,
                     last_main_checkpoint,
-                    last_main_anchor,
-                    &last_main_anchors_by_pv,
+                    &main_anchors,
                     last_main_request_bytes,
                 ),
                 settings.compaction.enabled,
@@ -306,21 +303,13 @@ fn resolve_current_input_tokens<'a>(
     last_main_selection: Option<&Value>,
     last_main_pv: Option<u64>,
     last_main_checkpoint: Option<Uuid>,
-    last_main_anchor: Option<(
+    main_anchors: &[(
+        u64,
         &'a Value,
         &'a str,
         Option<Uuid>,
         crate::compaction::ProtocolTokenAnchor,
-    )>,
-    last_main_anchors_by_pv: &HashMap<
-        u64,
-        (
-            &'a Value,
-            &'a str,
-            Option<Uuid>,
-            crate::compaction::ProtocolTokenAnchor,
-        ),
-    >,
+    )],
     last_main_request_bytes: Option<u64>,
 ) -> (Option<u64>, Option<&'static str>) {
     if let Some(prompt) = last_prompt_tokens.filter(|&v| v > 0)
@@ -341,24 +330,28 @@ fn resolve_current_input_tokens<'a>(
     }
     if let Some(est) = last_main_input_estimate {
         let matches_regime = |entry: &(
+            u64,
             &Value,
             &str,
             Option<Uuid>,
             crate::compaction::ProtocolTokenAnchor,
         )| {
-            last_main_selection == Some(entry.0)
-                && last_main_estimator == Some(entry.1)
-                && last_main_checkpoint == entry.2
+            last_main_selection == Some(entry.1)
+                && last_main_estimator == Some(entry.2)
+                && last_main_checkpoint == entry.3
         };
-        let matching_anchor = last_main_pv
-            .and_then(|pv| last_main_anchors_by_pv.get(&pv))
-            .filter(|entry| matches_regime(entry))
+        let want_pv = last_main_pv.unwrap_or(2);
+        let matching_anchor = main_anchors
+            .iter()
+            .rev()
+            .find(|entry| matches_regime(entry) && entry.0 == want_pv)
             .or_else(|| {
-                last_main_anchor
-                    .as_ref()
-                    .filter(|entry| matches_regime(entry))
+                main_anchors
+                    .iter()
+                    .rev()
+                    .find(|entry| matches_regime(entry) && entry.0 < want_pv)
             })
-            .map(|entry| entry.3);
+            .map(|entry| entry.4);
         let (calibrated, source) = crate::compaction::calibrate_input_tokens(est, matching_anchor);
         return (Some(calibrated), Some(source));
     }

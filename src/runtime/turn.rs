@@ -768,11 +768,11 @@ impl RuntimeService {
             .and_then(|raw| Uuid::parse_str(raw).ok())
     }
 
-    fn last_main_snapshot_compacted(
+    fn last_main_snapshot_pv(
         history: &[JournalEvent],
         step: &Step,
         checkpoint_id: Option<Uuid>,
-    ) -> bool {
+    ) -> Option<u64> {
         let selection = json!(step.model.selection);
         history
             .iter()
@@ -783,7 +783,7 @@ impl RuntimeService {
                     && e.payload["selection"] == selection
                     && Self::snapshot_checkpoint_id(e) == checkpoint_id
             })
-            .is_some_and(|snap| matches!(snap.payload["projection_version"].as_u64(), Some(3 | 4)))
+            .map(|snap| snap.payload["projection_version"].as_u64().unwrap_or(2))
     }
 
     /// Pure synchronous lookup of the newest matching main-model protocol anchor.
@@ -864,7 +864,11 @@ impl RuntimeService {
             if target_projection_version.is_none_or(|want| snap_pv == want) {
                 return candidate;
             }
-            if fallback.is_none() {
+            // Only fall back from a higher projection version to a lower one
+            // (`pv=3 -> pv=2`, `pv=4 -> pv=3/2`), never from raw `pv=2` to a
+            // compacted `pv=3`/`pv=4` anchor whose lower density could
+            // under-calibrate raw requests past soft pressure or the hard gate.
+            if fallback.is_none() && target_projection_version.is_none_or(|want| snap_pv < want) {
                 fallback = Some(candidate);
             }
         }
@@ -1123,8 +1127,10 @@ impl RuntimeService {
         let effective_soft_limit = threshold.map_or(budget.soft_pressure_token_limit(), |limit| {
             (limit as u64).min(budget.soft_pressure_token_limit())
         });
-        let stay_compacted = Self::last_main_snapshot_compacted(&history, step, checkpoint_id)
+        let prev_main_pv = Self::last_main_snapshot_pv(&history, step, checkpoint_id);
+        let stay_compacted = matches!(prev_main_pv, Some(3 | 4))
             && calibrated_input >= effective_soft_limit.saturating_mul(95) / 100;
+        let stay_l2 = prev_main_pv == Some(4) && stay_compacted;
         if raw_fits && !manual && !under_pressure && !stay_compacted && !overflow_recovery {
             return Ok(None);
         }
@@ -1175,7 +1181,7 @@ impl RuntimeService {
             // Manual compaction with a fitting raw request (or L1 disabled)
             // skips L1 and asks L2 to summarize the oldest legal prefix. If L2
             // cannot be produced, the untouched raw request is the fallback.
-            let (sources, _, _) = self
+            let (sources, _, _, _) = self
                 .l1_plan(
                     session,
                     step,
@@ -1235,7 +1241,7 @@ impl RuntimeService {
         let mut pass_history = history;
         let mut pass_view = view;
         loop {
-            let (sources, draft, pinned_evicted) = self
+            let (sources, draft, pinned_evicted, pinned_from_l2) = self
                 .l1_plan(
                     session,
                     step,
@@ -1368,12 +1374,13 @@ impl RuntimeService {
                             && (manual
                                 || overflow_recovery
                                 || (raw_fits
-                                    && Self::compaction_pressure(
-                                        step,
-                                        after_input_tokens,
-                                        l1_anchor,
-                                    )
-                                    .0))
+                                    && (stay_l2
+                                        || Self::compaction_pressure(
+                                            step,
+                                            after_input_tokens,
+                                            l1_anchor,
+                                        )
+                                        .0)))
                         {
                             let pending = self
                                 .prepare_l2(
@@ -1489,8 +1496,10 @@ impl RuntimeService {
                 return Ok(Some(pending));
             }
             // Do not churn the cached L2 prefix solely for soft pressure when
-            // the untouched raw request already fits the local hard gate.
-            if raw_fits && !manual && !overflow_recovery {
+            // the untouched raw request already fits the local hard gate, but
+            // allow pinned `pv=3` L1-only failures to retry unpinned Pass 2.
+            if raw_fits && !manual && !overflow_recovery && (!can_retry_unpinned || pinned_from_l2)
+            {
                 return Ok(None);
             }
             let Some((next_history, next_view)) = saved_for_unpinned else {
@@ -2578,39 +2587,47 @@ impl RuntimeService {
         let summary_config = json!(crate::compaction::l2_summary_provider_config(
             &step.model.config
         ));
-        let Some((pv, reference)) = history.iter().rev().find_map(|event| {
-            if event.kind != "request.snapshot"
-                || event.payload["purpose"] != "main"
-                || event.payload["selection"] != selection
-                || Self::snapshot_checkpoint_id(event) != checkpoint_id
-            {
-                return None;
-            }
-            let pv = event.payload["projection_version"].as_u64()?;
-            match pv {
-                4 if allow_l2_pins => {
-                    if !event.payload["context_plan_summary"]["l2"].is_object() {
-                        return None;
-                    }
-                    let cfg: chat::ProviderConfig =
-                        serde_json::from_value(event.payload["provider_config"].clone()).ok()?;
-                    if json!(crate::compaction::l2_summary_provider_config(&cfg)) != summary_config
-                    {
-                        return None;
-                    }
-                    let reference: crate::journal::AssetRef =
-                        serde_json::from_value(event.payload.get("context_plan_asset")?.clone())
-                            .ok()?;
-                    Some((4u64, reference))
+        let Some(latest_compacted) = history.iter().rev().find(|event| {
+            event.kind == "request.snapshot"
+                && event.payload["purpose"] == "main"
+                && event.payload["selection"] == selection
+                && Self::snapshot_checkpoint_id(event) == checkpoint_id
+                && matches!(event.payload["projection_version"].as_u64(), Some(3 | 4))
+        }) else {
+            return Ok(None);
+        };
+        let pv = latest_compacted.payload["projection_version"]
+            .as_u64()
+            .unwrap_or(0);
+        let Some(reference) = (match pv {
+            4 if allow_l2_pins => {
+                if !latest_compacted.payload["context_plan_summary"]["l2"].is_object() {
+                    None
+                } else {
+                    serde_json::from_value::<chat::ProviderConfig>(
+                        latest_compacted.payload["provider_config"].clone(),
+                    )
+                    .ok()
+                    .filter(|cfg| {
+                        json!(crate::compaction::l2_summary_provider_config(cfg)) == summary_config
+                    })
+                    .and_then(|_| {
+                        serde_json::from_value::<crate::journal::AssetRef>(
+                            latest_compacted.payload.get("context_plan_asset")?.clone(),
+                        )
+                        .ok()
+                    })
                 }
-                3 => {
-                    let reference: crate::journal::AssetRef =
-                        serde_json::from_value(event.payload.get("context_plan_asset")?.clone())
-                            .ok()?;
-                    Some((3u64, reference))
-                }
-                _ => None,
             }
+            3 => serde_json::from_value::<crate::journal::AssetRef>(
+                latest_compacted
+                    .payload
+                    .get("context_plan_asset")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            )
+            .ok(),
+            _ => None,
         }) else {
             return Ok(None);
         };
@@ -2683,6 +2700,7 @@ impl RuntimeService {
             Vec<crate::compaction::MessageSource>,
             Option<crate::compaction::L1Draft>,
             bool,
+            bool,
         ),
         RpcError,
     > {
@@ -2754,7 +2772,7 @@ impl RuntimeService {
         limits.keep_recent_messages = keep_recent_messages;
         const ENTRY_WRAPPER_MARGIN_BYTES: usize = 512;
         let checkpoint_id = Self::checkpoint_id_for_view(ids, history);
-        let (pinned, oversized_limit) = if use_pins {
+        let (pinned, oversized_limit, pinned_from_l2) = if use_pins {
             let allow_l2_pins = l2_pin_budget
                 .is_some_and(|summary_budget| summary_budget > ENTRY_WRAPPER_MARGIN_BYTES);
             match self
@@ -2769,21 +2787,21 @@ impl RuntimeService {
                         {
                             let limit =
                                 summary_budget - prior_summary_bytes - ENTRY_WRAPPER_MARGIN_BYTES;
-                            (pinned, Some(limit))
+                            (pinned, Some(limit), true)
                         }
-                        _ => (std::collections::BTreeMap::new(), None),
+                        _ => (std::collections::BTreeMap::new(), None, false),
                     }
                 }
                 Some((pinned, None)) if !pinned.is_empty() => {
                     let limit = l2_pin_budget
                         .filter(|&summary_budget| summary_budget > ENTRY_WRAPPER_MARGIN_BYTES)
                         .map(|summary_budget| summary_budget - ENTRY_WRAPPER_MARGIN_BYTES);
-                    (pinned, limit)
+                    (pinned, limit, false)
                 }
-                _ => (std::collections::BTreeMap::new(), None),
+                _ => (std::collections::BTreeMap::new(), None, false),
             }
         } else {
-            (std::collections::BTreeMap::new(), None)
+            (std::collections::BTreeMap::new(), None, false)
         };
         let (draft, altered_selection) = match crate::compaction::plan_l1_with_pinned(
             view,
@@ -2799,7 +2817,7 @@ impl RuntimeService {
             Some((draft, altered)) => (Some(draft), altered),
             None => (None, false),
         };
-        Ok((sources, draft, altered_selection))
+        Ok((sources, draft, altered_selection, pinned_from_l2))
     }
 
     pub(super) async fn snapshot_main(

@@ -84,7 +84,7 @@ pub(super) fn project(
         }
         if let Some(estimator) = event.payload["context_estimator"]
             .as_str()
-            .filter(|e| crate::compaction::is_script_estimator(e))
+            .filter(|e| *e == crate::compaction::ESTIMATOR)
             && let Some(total_est) = event.payload["context_estimate_tokens"].as_u64()
         {
             let input_est = total_est
@@ -517,22 +517,12 @@ fn compaction_projection(history: &[JournalEvent], predicted: Option<(u64, Value
             .map(|items| items.len() as u64)
             .or_else(|| summary["l1"]["transforms"].as_u64());
         let l1_replaced_bytes = summary["l1"]["replaced_bytes"].as_u64();
-        let row_unit = if event.payload["context_estimator"]
-            .as_str()
-            .is_some_and(crate::compaction::is_script_estimator)
-        {
-            "tokens"
-        } else {
-            "bytes"
-        };
-        let before_input_for_gate = if row_unit == "tokens" {
-            let reserve = event.payload["provider_config"]["max_output_tokens"]
-                .as_u64()
-                .unwrap_or(0);
-            before_bytes.map(|b| b.saturating_sub(reserve).saturating_sub(256))
-        } else {
-            before_bytes
-        };
+        let row_unit = "tokens";
+        let reserve = event.payload["provider_config"]["max_output_tokens"]
+            .as_u64()
+            .unwrap_or(0);
+        let before_input_for_gate =
+            before_bytes.map(|b| b.saturating_sub(reserve).saturating_sub(256));
         let trigger = if row_mode == "manual" {
             "manual"
         } else if matches!((before_input_for_gate, strict_limit_bytes), (Some(b), Some(limit)) if limit > 0 && b > limit)

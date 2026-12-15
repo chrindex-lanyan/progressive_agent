@@ -261,7 +261,7 @@ fn effective_keep_protects_the_recent_tool_pair_and_l1_never_edits_it() {
 }
 
 #[test]
-fn legacy_l1_plan_still_decodes_and_replays() {
+fn l1_plan_decodes_and_replays() {
     let view = selectable_view(&big_content());
     let draft = plan_l1(
         &view.messages,
@@ -1014,60 +1014,13 @@ fn plan_v2_l2_summary_roundtrips_and_rejects_protected_or_inconsistent_cover() {
 }
 
 #[test]
-fn l2_v3_gate_keeps_the_operator_cap_and_an_independent_wire_ceiling() {
-    let mut plan = v2_plan();
-    plan.version = PLAN_FORMAT_VERSION_V3;
-    let reserve = 4096;
-    let window = 1_000_000;
-    let actual = 1_000_761;
-    plan.gate = gate(1_140_000, actual);
-    plan.gate.budget_tokens = window + reserve;
-    plan.gate.input_limit_bytes = l2_window_fallback_limit(window, None);
-    plan.gate.window_fallback = Some(L2WindowFallback {
-        explicit_input_cap: None,
-    });
-    plan.l2 = Some(l2_segment(&plan.gate));
-    assert_eq!(plan.gate.input_limit_bytes, 1_009_744);
-    assert_eq!(decode_plan(&encode_plan(&plan).unwrap()).unwrap(), plan);
-    assert_eq!(plan_summary(&plan)["admission"], "provider_window_fallback");
-
-    // A configured cap still wins even though it is above the model window.
-    let mut capped = plan.clone();
-    capped.gate.window_fallback = Some(L2WindowFallback {
-        explicit_input_cap: Some(1_000_900),
-    });
-    capped.gate.input_limit_bytes = l2_window_fallback_limit(window, Some(1_000_900));
-    assert_eq!(capped.gate.input_limit_bytes, 1_000_644);
-    assert!(encode_plan(&capped).is_err());
-    capped.gate.input_limit_bytes = plan.gate.input_limit_bytes;
-    assert!(
-        encode_plan(&capped).is_err(),
-        "cannot misstate the frozen wire limit"
-    );
-
-    let mut unversioned = plan.clone();
-    unversioned.version = PLAN_FORMAT_VERSION_V2;
-    assert!(encode_plan(&unversioned).is_err());
-    unversioned.gate.window_fallback = None;
-    unversioned.gate.input_limit_bytes = input_limit_bytes(window + reserve, window, reserve);
-    assert!(
-        encode_plan(&unversioned).is_err(),
-        "old gate remains strict"
-    );
-
-    assert_eq!(l2_window_fallback_limit(1_700_000, None), 1_716_128);
-    assert_eq!(l2_window_fallback_limit(2_096_000, None), 2 * 1024 * 1024);
-    assert_eq!(l2_window_fallback_limit(16_777_216, None), 2 * 1024 * 1024);
-}
-
-#[test]
-fn l2_v4_gate_eliminates_dead_zone_and_stays_monotone() {
-    let make_v4 = |window: u64, output: u64, cap: Option<u64>, after: u64| {
+fn l2_fallback_gate_eliminates_dead_zone_and_stays_monotone() {
+    let make_fallback = |window: u64, output: u64, cap: Option<u64>, after: u64| {
         let mut plan = v2_plan();
-        plan.version = PLAN_FORMAT_VERSION_V4;
+        plan.version = PLAN_FORMAT_VERSION_V3;
         let effective = cap.map_or(window, |c| c.min(window));
         plan.gate = PlanGate {
-            input_limit_bytes: l2_window_fallback_limit_v4(window, output, cap),
+            input_limit_bytes: l2_window_fallback_limit(window, output, cap),
             budget_tokens: effective,
             window_tokens: window,
             output_reserve_tokens: output,
@@ -1085,8 +1038,8 @@ fn l2_v4_gate_eliminates_dead_zone_and_stays_monotone() {
     };
 
     // 1M / 8192: strict = 991,552, fallback = 1,001,552 (no dead zone in [991_553, 999_744]).
-    let mut strict_v2 = v2_plan();
-    strict_v2.gate = PlanGate {
+    let mut strict_plan = v2_plan();
+    strict_plan.gate = PlanGate {
         input_limit_bytes: 991_552,
         budget_tokens: 1_000_000,
         window_tokens: 1_000_000,
@@ -1098,32 +1051,44 @@ fn l2_v4_gate_eliminates_dead_zone_and_stays_monotone() {
         estimator: ESTIMATOR.into(),
         window_fallback: None,
     };
-    strict_v2.l2 = Some(l2_segment(&strict_v2.gate));
-    assert!(encode_plan(&strict_v2).is_ok());
+    strict_plan.l2 = Some(l2_segment(&strict_plan.gate));
+    assert!(encode_plan(&strict_plan).is_ok());
 
     for valid_after in [991_553, 995_000, 999_744, 1_001_552] {
-        let plan = make_v4(1_000_000, 8_192, None, valid_after);
+        let plan = make_fallback(1_000_000, 8_192, None, valid_after);
         assert_eq!(decode_plan(&encode_plan(&plan).unwrap()).unwrap(), plan);
     }
-    // At or below strict must use v2, not v4.
-    assert!(encode_plan(&make_v4(1_000_000, 8_192, None, 991_552)).is_err());
+    // At or below strict must use v2, not v3.
+    assert!(encode_plan(&make_fallback(1_000_000, 8_192, None, 991_552)).is_err());
     // Above fallback (including old unreserved 1,005,000) must be rejected.
-    assert!(encode_plan(&make_v4(1_000_000, 8_192, None, 1_001_553)).is_err());
-    assert!(encode_plan(&make_v4(1_000_000, 8_192, None, 1_005_000)).is_err());
+    assert!(encode_plan(&make_fallback(1_000_000, 8_192, None, 1_001_553)).is_err());
+    assert!(encode_plan(&make_fallback(1_000_000, 8_192, None, 1_005_000)).is_err());
 
-    // Legacy budget_tokens = window + output is rejected for v4.
-    let mut bad_budget = make_v4(1_000_000, 8_192, None, 995_000);
+    // budget_tokens = window + output is rejected for fallback plans.
+    let mut bad_budget = make_fallback(1_000_000, 8_192, None, 995_000);
     bad_budget.gate.budget_tokens = 1_008_192;
     assert!(encode_plan(&bad_budget).is_err());
 
     // Large output reserves (64K / 128K) keep bounded 1% fallback.
-    assert!(encode_plan(&make_v4(256_000, 64_000, None, 194_304)).is_ok());
-    assert!(encode_plan(&make_v4(256_000, 64_000, None, 194_305)).is_err());
-    assert!(encode_plan(&make_v4(1_000_000, 128_000, None, 881_744)).is_ok());
-    assert!(encode_plan(&make_v4(1_000_000, 128_000, None, 881_745)).is_err());
+    assert!(encode_plan(&make_fallback(256_000, 64_000, None, 194_304)).is_ok());
+    assert!(encode_plan(&make_fallback(256_000, 64_000, None, 194_305)).is_err());
+    assert!(encode_plan(&make_fallback(1_000_000, 128_000, None, 881_744)).is_ok());
+    assert!(encode_plan(&make_fallback(1_000_000, 128_000, None, 881_745)).is_err());
 
-    // Zero strict room rejects v4 fallback even if margin > 256.
-    assert!(encode_plan(&make_v4(64_000, 64_000, None, 1)).is_err());
+    // Zero strict room rejects fallback even if margin > 256.
+    assert!(encode_plan(&make_fallback(64_000, 64_000, None, 1)).is_err());
+
+    // An explicit cap still wins even when it is above the model window.
+    let mut capped = make_fallback(1_000_000, 4_096, Some(1_000_900), 996_000);
+    assert_eq!(capped.gate.input_limit_bytes, 996_548);
+    assert_eq!(
+        plan_summary(&capped)["admission"],
+        "provider_window_fallback"
+    );
+    assert!(encode_plan(&capped).is_ok());
+    capped.gate.after_body_bytes = 996_549;
+    capped.gate.after_estimate_tokens = 996_549 + 4_096 + 256;
+    assert!(encode_plan(&capped).is_err());
 }
 
 #[test]
@@ -1977,36 +1942,17 @@ fn plan_l1_with_pinned_preserves_l2_prefix_drops_stale_hash_and_yields_to_oversi
 }
 
 #[test]
-fn token_estimator_uses_4_1_bytes_per_token_and_preserves_legacy_replay() {
-    // Active v4 estimator: 4.1 bytes = 1 token (ceil(bytes * 10 / 41)).
+fn token_estimator_uses_3_2_bytes_per_token() {
+    // 3.2 bytes = 1 token (ceil(bytes * 10 / 32)).
     assert_eq!(estimate_tokens(b""), 0);
     assert_eq!(estimate_tokens(b"a"), 1);
-    assert_eq!(estimate_tokens(b"abcd"), 1);
-    assert_eq!(estimate_tokens(b"abcde"), 2);
-    assert_eq!(estimate_tokens(&[b'x'; 41]), 10);
-    assert_eq!(estimate_tokens(&[b'x'; 42]), 11);
-    assert_eq!(estimate_tokens(&vec![b'x'; 820_000]), 200_000);
-    // 410 Chinese chars = 1,230 UTF-8 bytes -> 1230 / 4.1 = 300 tokens exact.
-    assert_eq!(estimate_tokens("中".repeat(410).as_bytes()), 300);
-
-    // Legacy v3 estimator remains intact for read-only replay of frozen v3 plans.
-    assert_eq!(estimate_script_tokens_v3("你好世界一二三".as_bytes()), 6);
-    assert_eq!(estimate_script_tokens_v3("中".repeat(700).as_bytes()), 600);
-    assert_eq!(estimate_script_tokens_v3("ДДДДДДДД".as_bytes()), 5);
-    assert_eq!(estimate_script_tokens_v3("あ".repeat(16).as_bytes()), 15);
-    assert_eq!(
-        estimate_script_tokens_v3(&[0xff, 0xfe, b'a', b'b', b'c', b'd']),
-        3
-    );
-
-    // Legacy v2 estimator remains intact for read-only replay of frozen v2 plans.
-    assert_eq!(estimate_script_tokens_v2("你好世界一二三".as_bytes()), 7);
-    assert_eq!(estimate_script_tokens_v2("あ".repeat(16).as_bytes()), 16);
-
-    assert!(is_script_estimator(ESTIMATOR_BYTES_V4));
-    assert!(is_script_estimator(ESTIMATOR_SCRIPT_V3));
-    assert!(is_script_estimator(ESTIMATOR_SCRIPT_V2));
-    assert!(!is_script_estimator(ESTIMATOR));
+    assert_eq!(estimate_tokens(b"abc"), 1);
+    assert_eq!(estimate_tokens(b"abcd"), 2);
+    assert_eq!(estimate_tokens(&[b'x'; 32]), 10);
+    assert_eq!(estimate_tokens(&[b'x'; 33]), 11);
+    assert_eq!(estimate_tokens(&vec![b'x'; 820_000]), 256_250);
+    // 320 Chinese chars = 960 UTF-8 bytes -> 960 / 3.2 = 300 tokens exact.
+    assert_eq!(estimate_tokens("中".repeat(320).as_bytes()), 300);
 }
 
 #[test]
@@ -2080,7 +2026,7 @@ fn protocol_token_anchor_calibrates_exact_growth_and_shrink() {
     );
 
     // Implausibly low prompt_tokens (< 1/3 heuristic, e.g. stub relay returning 1 or
-    // uncached-only count) must fall back to script_heuristic instead of disarming compaction.
+    // uncached-only count) must fall back to byte_heuristic instead of disarming compaction.
     let stub = ProtocolTokenAnchor {
         prompt_tokens: 1,
         body_estimate_tokens: 100_000,
@@ -2100,7 +2046,7 @@ fn protocol_token_anchor_calibrates_exact_growth_and_shrink() {
 }
 
 #[test]
-fn validate_plan_accepts_script_v2_v5_v6_v7_and_rejects_wire_overrun() {
+fn validate_plan_accepts_l1_l2_and_fallback_and_rejects_wire_overrun() {
     let view = selectable_view(&big_content());
     let build_draft = || {
         plan_l1(
@@ -2118,15 +2064,15 @@ fn validate_plan_accepts_script_v2_v5_v6_v7_and_rejects_wire_overrun() {
         budget_tokens: 1_000_000,
         window_tokens: 1_000_000,
         output_reserve_tokens: 131_072,
-        // 3.6 MB ASCII before (~900K tok) -> 1.2 MB ASCII after (~300K tok), strictly > input_limit_bytes in raw bytes.
+        // 3.6 MB ASCII before (~1.125M tok) -> 1.2 MB ASCII after (~375K tok), strictly > input_limit_bytes in raw bytes.
         before_body_bytes: 3_600_000,
         after_body_bytes: 1_200_000,
-        before_estimate_tokens: 900_000 + 131_072 + 256,
-        after_estimate_tokens: 300_000 + 131_072 + 256,
-        estimator: ESTIMATOR_BYTES_V4.into(),
+        before_estimate_tokens: 1_125_000 + 131_072 + 256,
+        after_estimate_tokens: 375_000 + 131_072 + 256,
+        estimator: ESTIMATOR.into(),
         window_fallback: None,
     };
-    let plan_v5 = build_draft()
+    let plan_l1 = build_draft()
         .into_plan(
             &contract(),
             PlanMeta {
@@ -2134,40 +2080,40 @@ fn validate_plan_accepts_script_v2_v5_v6_v7_and_rejects_wire_overrun() {
                 gate: gate.clone(),
             },
         )
-        .expect("v5 plan accepts 1.2 MB body when script estimate is 300K tok");
-    assert_eq!(plan_v5.version, PLAN_FORMAT_VERSION_V5);
-    assert!(supports_plan_format(3, 5));
-    assert!(supports_plan_format(4, 6));
-    assert!(supports_plan_format(4, 7));
+        .expect("L1 plan accepts 1.2 MB body when estimate is 375K tok");
+    assert_eq!(plan_l1.version, PLAN_FORMAT_VERSION);
+    assert!(supports_plan_format(3, u64::from(PLAN_FORMAT_VERSION)));
+    assert!(supports_plan_format(4, u64::from(PLAN_FORMAT_VERSION_V2)));
+    assert!(supports_plan_format(4, u64::from(PLAN_FORMAT_VERSION_V3)));
 
-    // v6: strict L2 plan under script_v2
-    let mut plan_v6 = plan_v5.clone();
-    plan_v6.version = PLAN_FORMAT_VERSION_V6;
-    plan_v6.l2 = Some(l2_segment(&gate));
-    validate_plan(&plan_v6).expect("v6 strict L2 plan is valid");
+    // v2: strict L2 plan.
+    let mut plan_v2 = plan_l1.clone();
+    plan_v2.version = PLAN_FORMAT_VERSION_V2;
+    plan_v2.l2 = Some(l2_segment(&gate));
+    validate_plan(&plan_v2).expect("v2 strict L2 plan is valid");
 
-    // v7: 1% window fallback L2 plan under script_v2
-    let fallback_limit = l2_window_fallback_limit_v4(1_000_000, 131_072, None);
+    // v3: 1% window fallback L2 plan.
+    let fallback_limit = l2_window_fallback_limit(1_000_000, 131_072, None);
     assert_eq!(fallback_limit, 868_672 + 10_000);
-    let mut gate_v7 = gate.clone();
-    gate_v7.input_limit_bytes = fallback_limit;
-    gate_v7.before_body_bytes = 4_000_000;
-    gate_v7.after_body_bytes = 3_490_000;
-    gate_v7.before_estimate_tokens = 950_000 + 131_072 + 256;
-    gate_v7.after_estimate_tokens = 872_000 + 131_072 + 256;
-    gate_v7.window_fallback = Some(L2WindowFallback {
+    let mut gate_v3 = gate.clone();
+    gate_v3.input_limit_bytes = fallback_limit;
+    gate_v3.before_body_bytes = 4_000_000;
+    gate_v3.after_body_bytes = 3_490_000;
+    gate_v3.before_estimate_tokens = 950_000 + 131_072 + 256;
+    gate_v3.after_estimate_tokens = 872_000 + 131_072 + 256;
+    gate_v3.window_fallback = Some(L2WindowFallback {
         explicit_input_cap: None,
     });
-    let mut plan_v7 = plan_v6.clone();
-    plan_v7.version = PLAN_FORMAT_VERSION_V7;
-    plan_v7.gate = gate_v7.clone();
-    plan_v7.l2 = Some(l2_segment(&gate_v7));
-    validate_plan(&plan_v7).expect("v7 1% fallback L2 plan is valid");
+    let mut plan_v3 = plan_v2.clone();
+    plan_v3.version = PLAN_FORMAT_VERSION_V3;
+    plan_v3.gate = gate_v3.clone();
+    plan_v3.l2 = Some(l2_segment(&gate_v3));
+    validate_plan(&plan_v3).expect("v3 1% fallback L2 plan is valid");
 
-    // Reject v7 if after_input actually fits strict_limit.
-    let mut bad_v7 = plan_v7;
-    bad_v7.gate.after_estimate_tokens = 800_000 + 131_072 + 256;
-    assert_eq!(validate_plan(&bad_v7).unwrap_err(), PlanError::InvalidPlan);
+    // Reject v3 if after_input actually fits strict_limit.
+    let mut bad_v3 = plan_v3;
+    bad_v3.gate.after_estimate_tokens = 800_000 + 131_072 + 256;
+    assert_eq!(validate_plan(&bad_v3).unwrap_err(), PlanError::InvalidPlan);
 
     // Reject body exceeding MAX_MAIN_REQUEST_WIRE_BYTES (12 MiB) even if tokens fit.
     let mut wire_over = gate;

@@ -703,13 +703,13 @@ fn compaction_history_and_predicted_trigger_are_projected_without_summary_body()
 }
 
 #[test]
-fn predicted_trigger_prefers_protocol_prompt_tokens_and_calibrates_script_v2() {
+fn predicted_trigger_prefers_protocol_prompt_tokens_and_calibrates() {
     let selection = json!({"provider_id": "deepseek", "model_id": "deepseek-chat"});
     let mut s1 = snapshot(1, Some(105_706));
     s1.payload["purpose"] = json!("main");
     s1.payload["selection"] = selection.clone();
     s1.payload["provider_config"] = json!({"max_output_tokens": 131_072});
-    s1.payload["context_estimator"] = json!(crate::compaction::ESTIMATOR_SCRIPT_V2);
+    s1.payload["context_estimator"] = json!(crate::compaction::ESTIMATOR);
     s1.payload["context_estimate_tokens"] = json!(28_000 + 131_072 + 256);
 
     let r1 = event(
@@ -741,7 +741,7 @@ fn predicted_trigger_prefers_protocol_prompt_tokens_and_calibrates_script_v2() {
     s2.payload["purpose"] = json!("main");
     s2.payload["selection"] = selection;
     s2.payload["provider_config"] = json!({"max_output_tokens": 131_072});
-    s2.payload["context_estimator"] = json!(crate::compaction::ESTIMATOR_SCRIPT_V2);
+    s2.payload["context_estimator"] = json!(crate::compaction::ESTIMATOR);
     s2.payload["context_estimate_tokens"] = json!(38_000 + 131_072 + 256);
 
     let projected2 = project(
@@ -762,7 +762,7 @@ fn predicted_trigger_scopes_anchors_by_projection_version() {
     s1.payload["projection_version"] = json!(2);
     s1.payload["selection"] = selection.clone();
     s1.payload["provider_config"] = json!({"max_output_tokens": 131_072});
-    s1.payload["context_estimator"] = json!(crate::compaction::ESTIMATOR_BYTES_V4);
+    s1.payload["context_estimator"] = json!(crate::compaction::ESTIMATOR);
     s1.payload["context_estimate_tokens"] = json!(670_000 + 131_072 + 256);
 
     let r1 = event(
@@ -780,7 +780,7 @@ fn predicted_trigger_scopes_anchors_by_projection_version() {
     s2.payload["projection_version"] = json!(3);
     s2.payload["selection"] = selection.clone();
     s2.payload["provider_config"] = json!({"max_output_tokens": 131_072});
-    s2.payload["context_estimator"] = json!(crate::compaction::ESTIMATOR_BYTES_V4);
+    s2.payload["context_estimator"] = json!(crate::compaction::ESTIMATOR);
     s2.payload["context_estimate_tokens"] = json!(560_000 + 131_072 + 256);
 
     let r2 = event(
@@ -800,7 +800,7 @@ fn predicted_trigger_scopes_anchors_by_projection_version() {
     s3.payload["projection_version"] = json!(2);
     s3.payload["selection"] = selection;
     s3.payload["provider_config"] = json!({"max_output_tokens": 131_072});
-    s3.payload["context_estimator"] = json!(crate::compaction::ESTIMATOR_BYTES_V4);
+    s3.payload["context_estimator"] = json!(crate::compaction::ESTIMATOR);
     s3.payload["context_estimate_tokens"] = json!(675_000 + 131_072 + 256);
 
     let projected = project(
@@ -820,7 +820,7 @@ fn compaction_history_marks_unchanged_pv3_as_reused_and_subtracts_reserve_for_tr
         s.payload["purpose"] = json!("main");
         s.payload["projection_version"] = json!(3);
         s.payload["provider_config"] = json!({"max_output_tokens": 131_072});
-        s.payload["context_estimator"] = json!(crate::compaction::ESTIMATOR_BYTES_V4);
+        s.payload["context_estimator"] = json!(crate::compaction::ESTIMATOR);
         s.payload["context_estimate_before_tokens"] = json!(before_total);
         s.payload["context_estimate_tokens"] = json!(after_total);
         s.payload["context_plan_summary"] = json!({
@@ -862,7 +862,7 @@ fn predicted_trigger_never_falls_back_from_pv2_to_compacted_pv4_anchor() {
     s1.payload["projection_version"] = json!(4);
     s1.payload["selection"] = selection.clone();
     s1.payload["provider_config"] = json!({"max_output_tokens": 131_072});
-    s1.payload["context_estimator"] = json!(crate::compaction::ESTIMATOR_BYTES_V4);
+    s1.payload["context_estimator"] = json!(crate::compaction::ESTIMATOR);
     s1.payload["context_estimate_tokens"] = json!(100_000 + 131_072 + 256);
 
     let r1 = event(
@@ -882,7 +882,7 @@ fn predicted_trigger_never_falls_back_from_pv2_to_compacted_pv4_anchor() {
     s2.payload["projection_version"] = json!(2);
     s2.payload["selection"] = selection;
     s2.payload["provider_config"] = json!({"max_output_tokens": 131_072});
-    s2.payload["context_estimator"] = json!(crate::compaction::ESTIMATOR_BYTES_V4);
+    s2.payload["context_estimator"] = json!(crate::compaction::ESTIMATOR);
     s2.payload["context_estimate_tokens"] = json!(210_000 + 131_072 + 256);
 
     let projected = project(

@@ -32,23 +32,18 @@ pub const CONTRACT_EVIDENCE_STATUS: &str = "docs_observed";
 /// Plan JSON format version and hard bounds. Per-session limits only tighten
 /// these; replay validation uses the hard bounds so a tampered plan cannot
 /// escape them.
+/// L1-only plan format.
 pub const PLAN_FORMAT_VERSION: u32 = 1;
-/// L2-capable plan format. Version 1 stays the only format the L1 writer emits.
+/// L2 strict plan format.
 pub const PLAN_FORMAT_VERSION_V2: u32 = 2;
-/// Legacy v4 projection with bounded window fallback (pre-output-reserve).
+/// L2 plan format with bounded 1% window fallback.
 pub const PLAN_FORMAT_VERSION_V3: u32 = 3;
-/// The same v4 projection with bounded window fallback reserving output tokens
-/// under the unified effective window (`min(model_window, operator_cap)`).
-pub const PLAN_FORMAT_VERSION_V4: u32 = 4;
-/// L1-only v3 projection under token-unit estimation (`ESTIMATOR_BYTES_V4`, plus v2/v3 replay).
-pub const PLAN_FORMAT_VERSION_V5: u32 = 5;
-/// L2 strict v4 projection under token-unit estimation (`ESTIMATOR_BYTES_V4`, plus v2/v3 replay).
-pub const PLAN_FORMAT_VERSION_V6: u32 = 6;
-/// L2 v4 projection with bounded 1% window fallback under token-unit estimation.
-pub const PLAN_FORMAT_VERSION_V7: u32 = 7;
 
 pub(crate) fn supports_plan_format(projection: u64, format: u64) -> bool {
-    matches!((projection, format), (3, 1 | 5) | (4, 2..=4 | 6 | 7))
+    (projection == 3 && format == u64::from(PLAN_FORMAT_VERSION))
+        || (projection == 4
+            && (format == u64::from(PLAN_FORMAT_VERSION_V2)
+                || format == u64::from(PLAN_FORMAT_VERSION_V3)))
 }
 // Up to 4,096 ordered witnesses and 4,096 protected UUIDs fit alongside L1.
 // This is the frozen audit asset size; the summary model has its own input limit.
@@ -68,91 +63,20 @@ pub const MAX_TRANSFORMS: usize = 64;
 pub const MAX_REPLACEMENT_BYTES: u64 = 64 * 1024;
 pub const MAX_TOOL_NAME_BYTES: usize = 256;
 
-/// The legacy conservative byte estimator string kept for read-only replay of v1..=v4 plans.
-pub const ESTIMATOR: &str = "utf8_json_bytes_plus_output_plus_256_v1";
-/// Previous script-aware estimator kept for read-only replay of v2 plans and snapshots:
-/// CJK 1 char = 1 token, ASCII 4 chars = 1 token, other UTF-8 3 bytes = 1 token,
-/// invalid UTF-8 1 byte = 1 token, plus output reserve + 256.
-pub const ESTIMATOR_SCRIPT_V2: &str = "script_cjk1_ascii4_other3_plus_output_plus_256_v2";
-/// Previous script-aware deterministic token estimator kept for read-only replay of v3 plans:
-/// CJK 3.5 UTF-8 bytes = 1 token, ASCII 4.0 bytes = 1 token,
-/// other valid UTF-8 3.2 bytes = 1 token, invalid UTF-8 1 byte = 1 token,
-/// plus output reserve + 256.
-pub const ESTIMATOR_SCRIPT_V3: &str = "script_cjk3_5b_ascii4b_other3_2b_plus_output_plus_256_v3";
-/// Active deterministic byte-ratio token estimator:
-/// 4.1 UTF-8 bytes = 1 token (`ceil(bytes * 10 / 41)`), plus output reserve + 256.
-pub const ESTIMATOR_BYTES_V4: &str = "bytes_4_1_plus_output_plus_256_v4";
+/// Deterministic byte-ratio token estimator:
+/// 3.2 UTF-8 bytes = 1 token (`ceil(bytes * 10 / 32)`), plus output reserve + 256.
+pub const ESTIMATOR: &str = "bytes_3_2_plus_output_plus_256";
 /// Hard serialized request-body ceiling (12 MiB, safely below `storage::MAX_ASSET_BYTES` = 16 MiB).
 pub const MAX_MAIN_REQUEST_WIRE_BYTES: u64 = 12 * 1024 * 1024;
 
-/// Returns `true` when `estimator` identifies a token-unit estimator (`v2`, `v3`, or `v4`).
-pub fn is_script_estimator(estimator: &str) -> bool {
-    matches!(
-        estimator,
-        ESTIMATOR_SCRIPT_V2 | ESTIMATOR_SCRIPT_V3 | ESTIMATOR_BYTES_V4
-    )
-}
-
-/// Returns `true` for Chinese / CJK Unified Ideographs, compatibility forms,
-/// CJK punctuation and fullwidth forms.
-pub fn is_cjk_char(ch: char) -> bool {
-    matches!(
-        ch as u32,
-        0x3000..=0x303F
-            | 0x3400..=0x4DBF
-            | 0x4E00..=0x9FFF
-            | 0xF900..=0xFAFF
-            | 0xFF00..=0xFFEF
-            | 0x20000..=0x2EBEF
-            | 0x2F800..=0x2FA1F
-            | 0x30000..=0x323AF
-    )
-}
-
-/// Legacy v2 script token estimator kept strictly for read-only replay of frozen v2 plans.
-pub fn estimate_script_tokens_v2(bytes: &[u8]) -> u64 {
-    let mut twelfths: u128 = 0;
-    for chunk in bytes.utf8_chunks() {
-        for ch in chunk.valid().chars() {
-            twelfths = twelfths.saturating_add(if ch.is_ascii() {
-                3
-            } else if is_cjk_char(ch) {
-                12
-            } else {
-                4 * (ch.len_utf8() as u128)
-            });
-        }
-        twelfths = twelfths.saturating_add(12 * (chunk.invalid().len() as u128));
-    }
-    u64::try_from(twelfths.div_ceil(12)).unwrap_or(u64::MAX)
-}
-
-/// Legacy v3 script-aware token estimator kept strictly for read-only replay of frozen v3 plans.
-pub fn estimate_script_tokens_v3(bytes: &[u8]) -> u64 {
-    let mut units: u128 = 0;
-    for chunk in bytes.utf8_chunks() {
-        for ch in chunk.valid().chars() {
-            units = units.saturating_add(if ch.is_ascii() {
-                28
-            } else if is_cjk_char(ch) {
-                32 * (ch.len_utf8() as u128)
-            } else {
-                35 * (ch.len_utf8() as u128)
-            });
-        }
-        units = units.saturating_add(112 * (chunk.invalid().len() as u128));
-    }
-    u64::try_from(units.div_ceil(112)).unwrap_or(u64::MAX)
-}
-
-/// Active deterministic byte-ratio token estimator for a byte length:
-/// 4.1 bytes = 1 token (`ceil(byte_len * 10 / 41)`). Pure integer arithmetic, O(1).
+/// Deterministic byte-ratio token estimator for a byte length:
+/// 3.2 bytes = 1 token (`ceil(byte_len * 10 / 32)`). Pure integer arithmetic, O(1).
 pub fn estimate_tokens_for_bytes(byte_len: u64) -> u64 {
-    u64::try_from(u128::from(byte_len).saturating_mul(10).div_ceil(41)).unwrap_or(u64::MAX)
+    u64::try_from(u128::from(byte_len).saturating_mul(10).div_ceil(32)).unwrap_or(u64::MAX)
 }
 
-/// Active deterministic byte-ratio token estimator: 4.1 bytes = 1 token
-/// (`ceil(bytes * 10 / 41)`). Pure integer arithmetic, O(1), calibrated once
+/// Deterministic byte-ratio token estimator: 3.2 bytes = 1 token
+/// (`ceil(bytes * 10 / 32)`). Pure integer arithmetic, O(1), calibrated once
 /// the first provider `usage.prompt_tokens` response arrives.
 pub fn estimate_tokens(bytes: &[u8]) -> u64 {
     estimate_tokens_for_bytes(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
@@ -391,11 +315,11 @@ const MIN_RECENT_KEEP: usize = 2;
 
 /// Derives the effective recent-window size from the configured upper bound
 /// and the current input budget. `messages` is the full main view whose first
-/// element is the system message; history messages are counted from the tail
-/// by their serialized byte size. The existing hard-gate convention treats one
-/// byte as one token, so 16% of the token budget is an approximate byte
-/// budget. The result never exceeds `configured` and never falls below two
-/// messages. A zero budget (no usable window) falls back to `configured`.
+/// element is the system message; history messages are estimated from the tail
+/// with the active token estimator, so 16% of the token budget is compared
+/// directly against their token counts. The result never exceeds `configured`
+/// and never falls below two messages. A zero budget (no usable window) falls
+/// back to `configured`.
 pub(crate) fn effective_keep_recent_messages(
     messages: &[Value],
     configured: usize,
@@ -704,7 +628,7 @@ pub struct PlanGate {
     pub window_fallback: Option<L2WindowFallback>,
 }
 
-/// V3/V4 gate evidence: preserve the operator cap even when above the model window.
+/// Fallback gate evidence: preserve the operator cap even when above the model window.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct L2WindowFallback {
@@ -913,7 +837,7 @@ impl ContextBudget {
         if strict == 0 {
             return None;
         }
-        let limit = l2_window_fallback_limit_v4(
+        let limit = l2_window_fallback_limit(
             u64::from(self.model_window),
             u64::from(self.output_reserve),
             self.operator_cap.map(|cap| cap as u64),
@@ -1772,13 +1696,8 @@ impl L1Draft {
     }
 
     pub fn into_plan(self, contract: &Contract, meta: PlanMeta) -> Result<Plan, PlanError> {
-        let version = if is_script_estimator(&meta.gate.estimator) {
-            PLAN_FORMAT_VERSION_V5
-        } else {
-            PLAN_FORMAT_VERSION
-        };
         let plan = Plan {
-            version,
+            version: PLAN_FORMAT_VERSION,
             created_at: meta.created_at,
             reason: REASON_BUDGET.into(),
             contract: PlanContract {
@@ -1852,24 +1771,11 @@ fn valid_hash(value: &str) -> bool {
 /// Structural and cross-field validation of a frozen plan. Used by projection,
 /// export verification and by `into_plan` before publication.
 pub fn validate_plan(plan: &Plan) -> Result<(), PlanError> {
-    let is_script_v2 = matches!(
-        plan.version,
-        PLAN_FORMAT_VERSION_V5 | PLAN_FORMAT_VERSION_V6 | PLAN_FORMAT_VERSION_V7
-    );
-    let is_l1_only = matches!(plan.version, PLAN_FORMAT_VERSION | PLAN_FORMAT_VERSION_V5);
-    let is_fallback_version = matches!(
-        plan.version,
-        PLAN_FORMAT_VERSION_V3 | PLAN_FORMAT_VERSION_V4 | PLAN_FORMAT_VERSION_V7
-    );
+    let is_l1_only = plan.version == PLAN_FORMAT_VERSION;
+    let is_fallback_version = plan.version == PLAN_FORMAT_VERSION_V3;
     if !matches!(
         plan.version,
-        PLAN_FORMAT_VERSION
-            | PLAN_FORMAT_VERSION_V2
-            | PLAN_FORMAT_VERSION_V3
-            | PLAN_FORMAT_VERSION_V4
-            | PLAN_FORMAT_VERSION_V5
-            | PLAN_FORMAT_VERSION_V6
-            | PLAN_FORMAT_VERSION_V7
+        PLAN_FORMAT_VERSION | PLAN_FORMAT_VERSION_V2 | PLAN_FORMAT_VERSION_V3
     ) || plan.reason != REASON_BUDGET
         || plan.created_at.is_empty()
         || DateTime::parse_from_rfc3339(&plan.created_at).is_err()
@@ -1888,28 +1794,22 @@ pub fn validate_plan(plan: &Plan) -> Result<(), PlanError> {
         gate.window_tokens,
         gate.output_reserve_tokens,
     );
-    let measured_after = if is_script_v2 {
-        let overhead = gate
-            .output_reserve_tokens
-            .saturating_add(FIXED_WIRE_MARGIN_BYTES);
-        let before_input = gate
-            .before_estimate_tokens
-            .checked_sub(overhead)
-            .ok_or(PlanError::InvalidPlan)?;
-        let after_input = gate
-            .after_estimate_tokens
-            .checked_sub(overhead)
-            .ok_or(PlanError::InvalidPlan)?;
-        if before_input == 0
-            || after_input == 0
-            || gate.after_body_bytes > MAX_MAIN_REQUEST_WIRE_BYTES
-        {
-            return Err(PlanError::InvalidPlan);
-        }
-        after_input
-    } else {
-        gate.after_body_bytes
-    };
+    let overhead = gate
+        .output_reserve_tokens
+        .saturating_add(FIXED_WIRE_MARGIN_BYTES);
+    let before_input = gate
+        .before_estimate_tokens
+        .checked_sub(overhead)
+        .ok_or(PlanError::InvalidPlan)?;
+    let after_input = gate
+        .after_estimate_tokens
+        .checked_sub(overhead)
+        .ok_or(PlanError::InvalidPlan)?;
+    if before_input == 0 || after_input == 0 || gate.after_body_bytes > MAX_MAIN_REQUEST_WIRE_BYTES
+    {
+        return Err(PlanError::InvalidPlan);
+    }
+    let measured_after = after_input;
     let expected_limit = if let Some(fallback) = &gate.window_fallback {
         if fallback
             .explicit_input_cap
@@ -1921,40 +1821,25 @@ pub fn validate_plan(plan: &Plan) -> Result<(), PlanError> {
             .explicit_input_cap
             .unwrap_or(gate.window_tokens)
             .min(gate.window_tokens);
-        if plan.version == PLAN_FORMAT_VERSION_V3 {
-            // Preserve legacy v3 replay where budget_tokens added output_reserve_tokens.
-            if gate.budget_tokens != effective_window.saturating_add(gate.output_reserve_tokens)
-                || gate.after_body_bytes <= strict_limit
-            {
-                return Err(PlanError::InvalidPlan);
-            }
-            l2_window_fallback_limit(gate.window_tokens, fallback.explicit_input_cap)
-        } else {
-            if gate.budget_tokens != effective_window
-                || strict_limit == 0
-                || measured_after <= strict_limit
-            {
-                return Err(PlanError::InvalidPlan);
-            }
-            let limit = l2_window_fallback_limit_v4(
-                gate.window_tokens,
-                gate.output_reserve_tokens,
-                fallback.explicit_input_cap,
-            );
-            if limit <= strict_limit {
-                return Err(PlanError::InvalidPlan);
-            }
-            limit
+        if gate.budget_tokens != effective_window
+            || strict_limit == 0
+            || measured_after <= strict_limit
+        {
+            return Err(PlanError::InvalidPlan);
         }
+        let limit = l2_window_fallback_limit(
+            gate.window_tokens,
+            gate.output_reserve_tokens,
+            fallback.explicit_input_cap,
+        );
+        if limit <= strict_limit {
+            return Err(PlanError::InvalidPlan);
+        }
+        limit
     } else {
         strict_limit
     };
-    let estimator_ok = if is_script_v2 {
-        is_script_estimator(&gate.estimator)
-    } else {
-        gate.estimator == ESTIMATOR
-    };
-    if !estimator_ok
+    if gate.estimator != ESTIMATOR
         || gate.budget_tokens == 0
         || gate.window_tokens == 0
         || gate.input_limit_bytes == 0
@@ -2154,24 +2039,11 @@ pub fn input_limit_bytes(
         .min(window_tokens.saturating_sub(256))
 }
 
-/// Legacy v3 window fallback limit kept solely for historical plan replay.
-pub(crate) fn l2_window_fallback_limit(window: u64, explicit_cap: Option<u64>) -> u64 {
-    window
-        .saturating_add((window / 100).min(MAX_WINDOW_FALLBACK_OVERRUN_BYTES))
-        .saturating_sub(FIXED_WIRE_MARGIN_BYTES)
-        .min(MAX_WINDOW_FALLBACK_WIRE_BYTES)
-        .min(explicit_cap.map_or(u64::MAX, |cap| cap.saturating_sub(FIXED_WIRE_MARGIN_BYTES)))
-}
-
-/// Output-reserving v4 window fallback limit. After a validated L2 reduction on
+/// Output-reserving window fallback limit. After a validated L2 reduction on
 /// a declared window, allows up to `min(1% * window, 16 KiB)` overrun above the
 /// strict input limit while never exceeding the operator cap (minus output and
 /// fixed margin) or the 2 MiB wire ceiling.
-pub(crate) fn l2_window_fallback_limit_v4(
-    window: u64,
-    output: u64,
-    explicit_cap: Option<u64>,
-) -> u64 {
+pub(crate) fn l2_window_fallback_limit(window: u64, output: u64, explicit_cap: Option<u64>) -> u64 {
     if window <= output.saturating_add(FIXED_WIRE_MARGIN_BYTES) {
         return 0;
     }

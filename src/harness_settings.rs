@@ -300,7 +300,7 @@ pub fn schema() -> Value {
             "runtime.approval_timeout_seconds": integer(1, 2_592_000, "seconds", "Deadline for a human approval."),
             "runtime.skills.extra_dirs": {"type":"object","max_items":8,"description":"Named additional read-only Skills roots. Save absolute paths; aliases keep identities stable."},
             "runtime.skills.disabled": {"type":"array","description":"Source-qualified skill identities disabled for new steps."},
-            "runtime.compaction.enabled": boolean("Enable context compaction for new steps (default on). Soft pressure estimates one token per four request bytes plus framing and uses min(80% of model context, window minus reserved output and 65,536 tokens, operator input cap). Compaction also starts at 90% of the conservative hard limit, even when no positive soft threshold exists. The hard limit remains unchanged."),
+            "runtime.compaction.enabled": boolean("Enable context compaction for new steps (default on). Soft pressure estimates one token per 3.2 request bytes plus framing and uses min(80% of model context, window minus reserved output and 65,536 tokens, operator input cap). Compaction also starts at 90% of the conservative hard limit, even when no positive soft threshold exists. The hard limit remains unchanged."),
             "runtime.compaction.l1_enabled": boolean("Enable L1 result truncation when compaction is enabled."),
             "runtime.compaction.l2_enabled": boolean("Enable automatic and manual L2 summary compaction when compaction is enabled; false never calls the summary model."),
             "runtime.compaction.l1_keep_recent_messages": integer(2, 64, "messages", "Recent messages never compacted."),

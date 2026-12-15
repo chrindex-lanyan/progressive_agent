@@ -125,13 +125,14 @@ export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit
   enableLabel.append(checkbox, doc.createTextNode('声明模型支持配置思考挡位'));
   const pane = el('div', 'settings-thinking-pane');
   const addGrid = el('div','settings-thinking-controls');
-  const addBox = el('details','settings-advanced settings-thinking-add');
-  addBox.append(el('summary','','添加更多挡位'));
+  const addPanel = el('div', 'settings-thinking-add-panel');
+  addPanel.id = prefix+'-add-panel';
+  addPanel.hidden = true;
   const preset = el('select'); preset.id = prefix+'-preset';
   const alias = el('input'); alias.id = prefix+'-alias'; alias.placeholder = '例如 high 或 careful'; alias.maxLength = 128;
   const defaultSelect = el('select'); defaultSelect.id = prefix+'-default_thinking_level';
   const choices = policy.mode === 'anthropic_thinking' ? policy.modes : policy.efforts;
-  const addPreset = button(prefix+'-add-preset', '添加选中的协议选项', () => {
+  const addPreset = button(prefix+'-add-preset', '添加选项', () => {
     if (!choices.includes(preset.value)) return;
     const id = preset.value;
     add(id, policy.mode === 'anthropic_thinking'
@@ -139,16 +140,27 @@ export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit
       : sameNameMapping(id), policy.mode === 'anthropic_thinking' && id === 'enabled');
   });
   preset.onchange = () => { addPreset.disabled = !choices.includes(preset.value) || levels.length >= maxLevels; };
-  const addAlias = button(prefix+'-add-alias', '添加自定义名称', () => {
+  const addAlias = button(prefix+'-add-alias', '添加名称', () => {
     const id = alias.value.trim();
     const mapping = policy.mode === 'anthropic_thinking' ? null : sameNameMapping(id);
     if (add(id,mapping)) alias.value = '';
   });
   addGrid.append(field('添加协议支持的挡位', preset, addPreset),field('自定义挡位名',alias,addAlias));
-  addBox.append(addGrid);
+  addPanel.append(addGrid);
   const defaultField = field('模型默认挡位', defaultSelect);
   defaultField.className += ' settings-thinking-default';
-  pane.append(rows,addBox,defaultField,status);
+  const bar = el('div', 'settings-thinking-bar');
+  const addToggle = button(prefix+'-add-toggle', '＋ 添加更多挡位', () => setAddPanelOpen(addPanel.hidden));
+  addToggle.className = 'settings-thinking-add-toggle';
+  addToggle.setAttribute('aria-expanded', 'false');
+  addToggle.setAttribute('aria-controls', addPanel.id);
+  function setAddPanelOpen(open) {
+    addPanel.hidden = !open;
+    addToggle.setAttribute('aria-expanded', String(open));
+    addToggle.textContent = open ? '收起添加' : '＋ 添加更多挡位';
+  }
+  bar.append(defaultField, addToggle);
+  pane.append(rows,bar,addPanel,status);
   section.append(enableLabel,el('p','hint',thinkingHint(policy)),pane);
   checkbox.onchange = event => {
     if (!canEdit()) { checkbox.checked = enabled; return; }

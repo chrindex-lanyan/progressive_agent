@@ -79,6 +79,9 @@ test('provider settings stay compact, measurable in browser and WebKitGTK, and e
   assert.match(styles, /\.settings-thinking-mapping fieldset\{[^}]*display:grid;grid-template-columns:minmax\(64px,auto\) minmax\(0,1fr\)/);
   assert.match(styles, /\.settings-thinking-row-head\{display:flex;flex-direction:column;align-items:flex-start;justify-content:flex-end/);
   assert.match(styles, /\.settings-thinking-actions\{display:flex;flex-wrap:wrap;justify-content:flex-start;gap:4px;flex:none\}/);
+  assert.match(styles, /\.settings-thinking-add-toggle\{[^}]*border-radius:999px/);
+  assert.match(styles, /\.settings-thinking-add-panel\{[^}]*border:1px solid var\(--line-soft\)/);
+  assert.match(styles, /\.settings-thinking-add-panel \.settings-field>select,/);
   assert.match(html, /<div id="settings-sidebar" class="settings-sidebar">[\s\S]*?<nav id="settings-tabs"[\s\S]*?<aside id="settings-provider-rail"/);
 });
 

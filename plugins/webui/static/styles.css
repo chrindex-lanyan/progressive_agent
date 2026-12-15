@@ -817,18 +817,23 @@ details[open]>summary{margin-bottom:8px}
 .settings-thinking-rows.is-single-control .settings-field>.hint{display:none}
 .settings-thinking-actions{display:flex;flex-wrap:wrap;justify-content:flex-start;gap:4px;flex:none}
 .settings-thinking-actions button{min-height:24px;padding:2px 7px;font-size:11.5px;border-radius:6px}
-.settings-thinking-pane{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:3px 8px}
-.settings-thinking-pane>.settings-thinking-rows{grid-column:1/-1}
-.settings-thinking-pane>.settings-thinking-default{grid-column:1;grid-row:2;margin-top:2px}
-.settings-thinking-add{margin-top:6px;border-top:1px solid var(--line-soft);padding-top:2px}
-.settings-thinking-pane>.settings-thinking-add{grid-column:2;grid-row:2;margin-top:2px;border-top:0;padding-top:0;align-self:center}
-.settings-thinking-add>summary{font-size:11.5px;padding:4px 0}
-.settings-thinking-pane>.settings-thinking-add>summary{padding:3px 0;white-space:nowrap;font-size:11px}
-.settings-thinking-add .settings-thinking-controls{margin-top:4px}
-.settings-thinking-default{display:flex;align-items:center;gap:8px;margin-top:2px;min-width:0}
-.settings-thinking-default>label{flex:none;margin:0;font-size:11.5px;white-space:nowrap}
-.settings-thinking-default>select{flex:1;min-width:0;max-width:260px}
-.settings-thinking-pane>p{grid-column:1/-1;margin:0;font-size:10.5px;line-height:1.35}
+.settings-thinking-pane{display:flex;flex-direction:column;gap:4px;min-width:0}
+.settings-thinking-bar{display:flex;align-items:center;gap:8px;min-width:0;margin-top:2px}
+.settings-thinking-default{display:flex;align-items:center;gap:6px;flex:1 1 auto;min-width:0}
+.settings-thinking-default>label{flex:none;margin:0;font-size:11px;color:var(--muted-strong);white-space:nowrap}
+.settings-thinking-default>select{flex:1;min-width:0;max-width:230px}
+.settings-thinking-add-toggle{flex:none;min-height:30px;padding:3px 10px;border:1px dashed var(--line-strong);border-radius:999px;background:transparent;color:var(--muted-strong);font-size:11px;font-weight:500;white-space:nowrap;box-shadow:none;line-height:1.2}
+.settings-thinking-add-toggle:hover:not(:disabled){border-color:var(--blue);color:var(--blue);background:var(--tint)}
+.settings-thinking-add-toggle[aria-expanded="true"]{border-style:solid;border-color:var(--blue);background:var(--tint);color:var(--blue)}
+.settings-thinking-add-panel{padding:9px 10px 10px;border:1px solid var(--line-soft);border-radius:8px;background:var(--soft);min-width:0}
+.settings-thinking-add-panel[hidden]{display:none!important}
+.settings-thinking-add-panel .settings-thinking-controls{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:8px 12px;margin:0}
+.settings-thinking-add-panel .settings-field{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:4px 6px;min-width:0}
+.settings-thinking-add-panel .settings-field>label{grid-column:1/-1;margin:0;font-size:11px}
+.settings-thinking-add-panel .settings-field>select,
+.settings-thinking-add-panel .settings-field>input{grid-column:1;width:100%;min-width:0}
+.settings-thinking-add-panel .settings-field>button{grid-column:2;min-height:32px;padding:0 10px;margin:0;white-space:nowrap;font-size:11.5px}
+.settings-thinking-pane>p{margin:0;font-size:10.5px;line-height:1.35}
 .settings-thinking-mapping #status,.settings-thinking-mapping>div>p.hint{font-size:10.5px;line-height:1.35}
 
 /* Provider toggle switch list */
@@ -1081,10 +1086,10 @@ details[open]>summary{margin-bottom:8px}
   .settings-thinking-row-head{flex-direction:row;flex-wrap:wrap;align-items:center;justify-content:space-between;padding-bottom:0}
   .settings-thinking-actions{justify-content:flex-end}
   .settings-thinking-controls{margin-top:4px}
-  .settings-thinking-pane{grid-template-columns:minmax(0,1fr)}
-  .settings-thinking-pane>.settings-thinking-default,.settings-thinking-pane>.settings-thinking-add{grid-column:1;grid-row:auto}
-  .settings-thinking-default{flex-wrap:wrap}
+  .settings-thinking-bar{flex-wrap:wrap}
+  .settings-thinking-default{flex:1 1 100%}
   .settings-thinking-default>select{max-width:none}
+  .settings-thinking-add-panel .settings-thinking-controls{grid-template-columns:minmax(0,1fr)}
   .settings-system-grid{grid-template-columns:1fr}
   .settings-default,.settings-provider{padding:12px}
   .settings-model,.settings-executor,.settings-skill-extra{padding:10px}
@@ -1329,6 +1334,23 @@ details[open]>summary{margin-bottom:8px}
   min-height:24px;
   padding:2px 7px;
   font-size:11.5px;
+}
+:root[data-style="material-design"] .settings-thinking-add-toggle{
+  min-height:30px;
+  padding:3px 10px;
+  border:1px dashed var(--line-strong);
+  border-radius:999px;
+  background:transparent;
+  color:var(--muted-strong);
+  font-size:11px;
+  font-weight:500;
+  box-shadow:none;
+}
+:root[data-style="material-design"] .settings-thinking-add-toggle[aria-expanded="true"]{
+  border-style:solid;
+  border-color:var(--blue);
+  background:var(--tint);
+  color:var(--blue);
 }
 :root[data-style="material-design"] .settings-provider-rail-item{
   min-height:30px;

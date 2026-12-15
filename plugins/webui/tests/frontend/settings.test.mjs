@@ -745,6 +745,25 @@ test('model fields keep numeric controls together and each checkbox with its cli
   }
 });
 
+test('thinking add controls open in a full-width panel with the default level control', async t => {
+  const a=thinkingFixture(t,anthropicCatalog()); await a.f.view.load();
+  const toggle=a.field('reasoning-add-toggle'), panel=a.field('reasoning-add-panel');
+  assert.equal(toggle.getAttribute('aria-expanded'),'false');
+  assert.equal(panel.hidden,true);
+  assert.equal(a.field('reasoning-add-preset').textContent,'添加选项');
+  assert.equal(a.field('reasoning-add-alias').textContent,'添加名称');
+  toggle.onclick();
+  assert.equal(panel.hidden,false);
+  assert.equal(toggle.getAttribute('aria-expanded'),'true');
+  assert.equal(toggle.textContent,'收起添加');
+  assert.ok(descendants(panel).find(node=>node.id?.endsWith('-preset')));
+  assert.ok(descendants(panel).find(node=>node.id?.endsWith('-alias')));
+  toggle.onclick();
+  assert.equal(panel.hidden,true);
+  assert.equal(toggle.getAttribute('aria-expanded'),'false');
+  assert.equal(toggle.textContent,'＋ 添加更多挡位');
+});
+
 test('thinking rows keep level and remove action on one compact header row', async t => {
   const a=thinkingFixture(t,anthropicCatalog()); await a.f.view.load();
   const section=a.field('reasoning');

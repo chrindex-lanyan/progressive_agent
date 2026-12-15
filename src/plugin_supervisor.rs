@@ -1873,7 +1873,7 @@ impl PluginSupervisor {
     }
 }
 
-fn resolve_plugin_program(source_dir: &Path, command: &str) -> std::path::PathBuf {
+pub(crate) fn resolve_plugin_program(source_dir: &Path, command: &str) -> std::path::PathBuf {
     if command.starts_with("./") || command.starts_with("../") {
         return source_dir.join(command);
     }

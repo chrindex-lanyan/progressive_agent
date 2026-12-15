@@ -729,11 +729,18 @@ impl PluginRegistry {
                         let existing_path = doc.plugins[existing_idx].source_path.as_str();
                         let existing_missing =
                             !Path::new(existing_path).join(MANIFEST_FILE).is_file();
+                        let existing_program_missing = !plugin_program_available(
+                            Path::new(existing_path),
+                            &doc.plugins[existing_idx].manifest.command,
+                        );
                         let existing_managed = existing_path.contains("/.mount_")
                             || existing_path.contains("/desktop-runtime/");
                         let target_canon = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
-                        if (existing_missing
-                            || (existing_managed && Path::new(existing_path) != target_canon))
+                        let existing_canon = fs::canonicalize(existing_path)
+                            .unwrap_or_else(|_| PathBuf::from(existing_path));
+                        let source_changed = existing_canon != target_canon;
+                        if (existing_missing || existing_program_missing || existing_managed)
+                            && source_changed
                             && let Some(path_str) = dir.to_str()
                         {
                             match load_manifest_from_path(path_str) {
@@ -747,13 +754,19 @@ impl PluginRegistry {
                                         )
                                         .is_ok() =>
                                 {
-                                    let rec = &mut doc.plugins[existing_idx];
-                                    rec.manifest = loaded.manifest;
-                                    rec.manifest_digest = loaded.digest;
-                                    rec.source_path =
+                                    let loaded_path =
                                         loaded.source_dir.to_string_lossy().into_owned();
-                                    rec.updated_at = now_rfc3339();
-                                    changed = true;
+                                    let rec = &mut doc.plugins[existing_idx];
+                                    if rec.manifest != loaded.manifest
+                                        || rec.manifest_digest != loaded.digest
+                                        || rec.source_path != loaded_path
+                                    {
+                                        rec.manifest = loaded.manifest;
+                                        rec.manifest_digest = loaded.digest;
+                                        rec.source_path = loaded_path;
+                                        rec.updated_at = now_rfc3339();
+                                        changed = true;
+                                    }
                                 }
                                 Ok(_) => {
                                     warnings
@@ -1462,6 +1475,19 @@ impl PluginRegistry {
             let _ = settings_file::sync_dir(&self.root);
         }
     }
+}
+
+fn plugin_program_available(source_dir: &Path, command: &str) -> bool {
+    let resolved = crate::plugin_supervisor::resolve_plugin_program(source_dir, command);
+    if resolved.is_file() {
+        return true;
+    }
+    if !command.contains('/') && !command.contains('\\') {
+        return std::env::var_os("PATH").is_some_and(|paths| {
+            std::env::split_paths(&paths).any(|dir| dir.join(command).is_file())
+        });
+    }
+    false
 }
 
 /// Best-effort discovery of a local `plugins/` sibling directory for bundled manifests.

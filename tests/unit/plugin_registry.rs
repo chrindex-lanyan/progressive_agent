@@ -647,6 +647,64 @@ fn workspace_plugin_manifest_validation_and_capabilities_manifest() {
 }
 
 #[test]
+fn preset_ssh_relocates_when_persisted_source_lacks_program() {
+    let data = tempdir().unwrap();
+    let stale = tempdir().unwrap();
+    let bundled = tempdir().unwrap();
+    let manifest = |version: &str| {
+        json!({
+            "id": "ssh",
+            "name": "ssh",
+            "title": "SSH 远程工作区插件",
+            "version": version,
+            "kind": "workspace",
+            "lifecycle": "daemon",
+            "command": "missing-pa-workspace-ssh",
+            "provides": {
+                "workspace": {
+                    "id": "ssh",
+                    "protocol_version": 1,
+                    "capabilities": ["fs", "exec"]
+                }
+            }
+        })
+    };
+    // First startup runs from a checkout whose plugin directory has no built binary.
+    write_manifest(&stale.path().join("ssh"), manifest("0.1.0"));
+    let reg = PluginRegistry::new(data.path().to_path_buf());
+    let snap = RuntimeSnapshot::default();
+    assert!(reg.ensure_preset_plugins(Some(stale.path())).is_empty());
+    reg.dispatch_rpc(
+        "plugin.disable",
+        json!({"id": "ssh", "expected_revision": 1}),
+        &snap,
+    )
+    .unwrap();
+
+    // AppImage startup finds the bundled directory with the real binary and must
+    // relocate the still-existing but non-runnable source path while preserving
+    // the user's enabled/config state.
+    let bundled_ssh = bundled.path().join("ssh");
+    write_manifest(&bundled_ssh, manifest("0.1.1"));
+    std::fs::write(bundled_ssh.join("missing-pa-workspace-ssh"), b"#!/bin/sh\n").unwrap();
+    assert!(reg.ensure_preset_plugins(Some(bundled.path())).is_empty());
+
+    let listed = reg.dispatch_rpc("plugin.list", json!({}), &snap).unwrap();
+    let ssh_row = listed["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "ssh")
+        .unwrap();
+    assert_eq!(ssh_row["version"], "0.1.1");
+    assert_eq!(ssh_row["enabled"], false);
+    assert_eq!(
+        std::fs::canonicalize(ssh_row["source_path"].as_str().unwrap()).unwrap(),
+        std::fs::canonicalize(&bundled_ssh).unwrap()
+    );
+}
+
+#[test]
 fn preset_ssh_seeding_is_non_fatal_idempotent_and_respects_uninstall() {
     let data = tempdir().unwrap();
     let bundled = tempdir().unwrap();

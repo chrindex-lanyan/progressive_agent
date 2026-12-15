@@ -18,6 +18,10 @@ pub(super) struct ApprovalOutcome {
 
 pub(super) const APPROVAL_DENIED_MESSAGE: &str = "Operator denied this operation. It was not executed. Do not retry the same or an equivalent action; wait for the user's direction or adjust based on user feedback.";
 
+/// Consecutive tool-call format errors tolerated before approvals are routed to
+/// the operator. Any validly parsed tool result resets the pre-escalation streak.
+pub(super) const FORMAT_FAILURE_ESCALATION_THRESHOLD: u32 = 5;
+
 const MAX_SESSION_GRANTS: usize = 128;
 const MAX_TOOL_SOURCE_ID_BYTES: usize = 160;
 const MAX_EXTERNAL_INSPECT_DEPTH: usize = 8;
@@ -991,7 +995,10 @@ impl RuntimeService {
             let formats = state
                 .format_failures
                 .saturating_add(u32::from(format_failure));
-            (formats, state.force_manual || formats >= 3)
+            (
+                formats,
+                state.force_manual || formats >= FORMAT_FAILURE_ESCALATION_THRESHOLD,
+            )
         };
         let mut audit = json!({
             "action":"approval_evaluation", "run_id":run, "step_id":step.id,

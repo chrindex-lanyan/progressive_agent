@@ -2373,6 +2373,61 @@ async fn format_failures_force_manual_and_help_does_not_clear_it() {
     );
 }
 #[tokio::test]
+async fn four_format_errors_do_not_escalate_and_valid_call_resets_streak() {
+    let settings = RuntimeSettings {
+        context_budget_tokens: Some(1_048_576),
+        ..RuntimeSettings::default()
+    };
+    let f = fixture(
+        vec![
+            calls(&[
+                ("bad1", "missing", json!({})),
+                ("bad2", "missing", json!({})),
+                ("bad3", "missing", json!({})),
+                ("bad4", "missing", json!({})),
+                ("read", "file.list", json!({"path":".","limit":1})),
+                ("bad5", "missing", json!({})),
+                ("bad6", "missing", json!({})),
+                ("bad7", "missing", json!({})),
+                ("bad8", "missing", json!({})),
+            ]),
+            calls(&[(
+                "w",
+                "file.write",
+                json!({"path":"after-reset.txt","content":"ok","create_new":true}),
+            )]),
+            text("done"),
+        ],
+        settings,
+    )
+    .await;
+    submit(&f).await;
+    done(&f).await;
+    assert!(exists(f.workspace.join("after-reset.txt")).await);
+    let history = events(&f).await;
+    assert!(!history.iter().any(|e| e.kind == "approval.requested"));
+    assert!(!f.runtime.lock().sessions[&f.session].force_manual);
+    assert_eq!(f.runtime.lock().sessions[&f.session].format_failures, 0);
+    let state = f.runtime.state(f.session).await.unwrap();
+    assert_eq!(state["approval_state"]["format_failures"], 0);
+    assert_eq!(state["approval_state"]["force_manual"], false);
+    assert_eq!(
+        history
+            .iter()
+            .filter(|e| e.kind == "tool.result" && e.payload["format_error"] == true)
+            .count(),
+        8
+    );
+    assert_eq!(
+        history
+            .iter()
+            .filter(|e| e.kind == "tool.result" && e.payload["format_streak_reset"] == true)
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
 async fn restart_does_not_restore_boundary_step_eligibility() {
     let f = fixture(vec![], RuntimeSettings::default()).await;
     f.runtime.stop(f.session, StopMode::Boundary).await.unwrap();

@@ -708,7 +708,7 @@ impl RuntimeService {
             }
         };
         let body_bytes = encode(&body)?;
-        // Deterministic 4.1 bytes/token estimate plus explicit output reserve and 256-token margin.
+        // Deterministic 3.2 bytes/token estimate plus explicit output reserve and 256-token margin.
         let input_tokens = crate::compaction::estimate_tokens(&body_bytes);
         let estimate = usize::try_from(
             input_tokens
@@ -799,12 +799,9 @@ impl RuntimeService {
         step: &Step,
         target_projection_version: Option<u64>,
         checkpoint_id: Option<Uuid>,
-    ) -> Result<Option<crate::compaction::ProtocolTokenAnchor>, (u64, crate::journal::AssetRef)>
-    {
+    ) -> Option<crate::compaction::ProtocolTokenAnchor> {
         let selection = json!(step.model.selection);
-        let mut fallback: Option<
-            Result<Option<crate::compaction::ProtocolTokenAnchor>, (u64, crate::journal::AssetRef)>,
-        > = None;
+        let mut fallback: Option<crate::compaction::ProtocolTokenAnchor> = None;
         for event in history.iter().rev() {
             if event.kind != "model.response" || event.payload["purpose"] != "main" {
                 continue;
@@ -833,36 +830,28 @@ impl RuntimeService {
             };
             if snapshot.payload["selection"] != selection
                 || Self::snapshot_checkpoint_id(snapshot) != checkpoint_id
+                || snapshot.payload["context_estimator"].as_str()
+                    != Some(crate::compaction::ESTIMATOR)
             {
                 continue;
             }
-            let candidate = if snapshot.payload["context_estimator"].as_str()
-                == Some(crate::compaction::ESTIMATOR_BYTES_V4)
-            {
-                let Some(total_est) = snapshot.payload["context_estimate_tokens"].as_u64() else {
-                    continue;
-                };
-                let reserve = snapshot.payload["provider_config"]["max_output_tokens"]
-                    .as_u64()
-                    .unwrap_or(u64::from(step.model.config.max_output_tokens));
-                let body_est = total_est.saturating_sub(reserve).saturating_sub(256);
-                if body_est == 0 {
-                    continue;
-                }
-                Ok(Some(crate::compaction::ProtocolTokenAnchor {
-                    prompt_tokens,
-                    body_estimate_tokens: body_est,
-                }))
-            } else if let Ok(reference) = serde_json::from_value::<crate::journal::AssetRef>(
-                snapshot.payload["request_body_asset"].clone(),
-            ) {
-                Err((prompt_tokens, reference))
-            } else {
+            let Some(total_est) = snapshot.payload["context_estimate_tokens"].as_u64() else {
                 continue;
+            };
+            let reserve = snapshot.payload["provider_config"]["max_output_tokens"]
+                .as_u64()
+                .unwrap_or(u64::from(step.model.config.max_output_tokens));
+            let body_est = total_est.saturating_sub(reserve).saturating_sub(256);
+            if body_est == 0 {
+                continue;
+            }
+            let candidate = crate::compaction::ProtocolTokenAnchor {
+                prompt_tokens,
+                body_estimate_tokens: body_est,
             };
             let snap_pv = snapshot.payload["projection_version"].as_u64().unwrap_or(2);
             if target_projection_version.is_none_or(|want| snap_pv == want) {
-                return candidate;
+                return Some(candidate);
             }
             // Only fall back from a higher projection version to a lower one
             // (`pv=3 -> pv=2`, `pv=4 -> pv=3/2`), never from raw `pv=2` to a
@@ -872,44 +861,7 @@ impl RuntimeService {
                 fallback = Some(candidate);
             }
         }
-        fallback.unwrap_or(Ok(None))
-    }
-
-    async fn read_legacy_protocol_anchor(
-        &self,
-        prompt_tokens: u64,
-        reference: crate::journal::AssetRef,
-    ) -> Option<crate::compaction::ProtocolTokenAnchor> {
-        let bytes = self
-            .db(move |store| store.read_asset(&reference))
-            .await
-            .ok()?;
-        let body_est = crate::compaction::estimate_tokens(&bytes);
-        (body_est > 0).then_some(crate::compaction::ProtocolTokenAnchor {
-            prompt_tokens,
-            body_estimate_tokens: body_est,
-        })
-    }
-
-    fn resolve_protocol_anchor(
-        &self,
-        history: &[JournalEvent],
-        step: &Step,
-        target_projection_version: Option<u64>,
-        checkpoint_id: Option<Uuid>,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = Option<crate::compaction::ProtocolTokenAnchor>>
-                + Send
-                + '_,
-        >,
-    > {
-        match Self::scan_protocol_anchor(history, step, target_projection_version, checkpoint_id) {
-            Ok(anchor) => Box::pin(std::future::ready(anchor)),
-            Err((prompt_tokens, reference)) => {
-                Box::pin(self.read_legacy_protocol_anchor(prompt_tokens, reference))
-            }
-        }
+        fallback
     }
 
     fn gate_failure(
@@ -1114,9 +1066,7 @@ impl RuntimeService {
         let checkpoint_id = Self::checkpoint_id_for_view(&ids, &history);
         let (body_bytes, estimate) =
             Self::measure_main_body(step, &mut view, &prefix.tools, auxiliary)?;
-        let raw_anchor = self
-            .resolve_protocol_anchor(&history, step, Some(2), checkpoint_id)
-            .await;
+        let raw_anchor = Self::scan_protocol_anchor(&history, step, Some(2), checkpoint_id);
         let body_input_tokens = Self::body_input_tokens(&step.model.config, estimate);
         let gate = Self::gate_failure(step, body_bytes, body_input_tokens, raw_anchor);
         let raw_fits = gate.is_none();
@@ -1233,9 +1183,7 @@ impl RuntimeService {
             .get(&session)
             .and_then(|state| state.owner.as_ref())
             .map_or(0, |owner| owner.requests);
-        let l1_anchor = self
-            .resolve_protocol_anchor(&history, step, Some(3), checkpoint_id)
-            .await;
+        let l1_anchor = Self::scan_protocol_anchor(&history, step, Some(3), checkpoint_id);
         let mut use_l1_pins = true;
         let mut prior_l2_failure: Option<DeferredL2Failure> = None;
         let mut pass_history = history;
@@ -1427,7 +1375,7 @@ impl RuntimeService {
                                     after_body_bytes: after_bytes as u64,
                                     before_estimate_tokens: estimate as u64,
                                     after_estimate_tokens: after_estimate as u64,
-                                    estimator: crate::compaction::ESTIMATOR_BYTES_V4.into(),
+                                    estimator: crate::compaction::ESTIMATOR.into(),
                                     window_fallback: None,
                                 };
                                 let contract = crate::compaction::chat_completions_v1();
@@ -1983,9 +1931,7 @@ impl RuntimeService {
     ) -> Result<Option<PendingCompaction>, RpcError> {
         let keep = l1.keep_recent_messages;
         let checkpoint_id = Self::checkpoint_id_for_view(ids, &history);
-        let anchor = self
-            .resolve_protocol_anchor(&history, step, Some(4), checkpoint_id)
-            .await;
+        let anchor = Self::scan_protocol_anchor(&history, step, Some(4), checkpoint_id);
         let before_input = Self::body_input_tokens(&step.model.config, before_estimate);
         let fail_non_blocking = fallback_raw || defer_block;
         let fail_manual = manual && !defer_block;
@@ -2458,15 +2404,15 @@ impl RuntimeService {
             after_body_bytes: after_bytes as u64,
             before_estimate_tokens: before_estimate as u64,
             after_estimate_tokens: after_estimate as u64,
-            estimator: crate::compaction::ESTIMATOR_BYTES_V4.into(),
+            estimator: crate::compaction::ESTIMATOR.into(),
             window_fallback,
         };
         let summary_bytes_len = summary_bytes.len() as u64;
         let plan = crate::compaction::Plan {
             version: if gate.window_fallback.is_some() {
-                crate::compaction::PLAN_FORMAT_VERSION_V7
+                crate::compaction::PLAN_FORMAT_VERSION_V3
             } else {
-                crate::compaction::PLAN_FORMAT_VERSION_V6
+                crate::compaction::PLAN_FORMAT_VERSION_V2
             },
             created_at: now(),
             reason: crate::compaction::REASON_BUDGET.into(),
@@ -3135,8 +3081,7 @@ impl RuntimeService {
         let main_anchor = if compaction.is_none() && purpose == "main" {
             match main_view.as_ref() {
                 Some((_, _, history, _)) => {
-                    self.resolve_protocol_anchor(history, step, Some(2), checkpoint_id)
-                        .await
+                    Self::scan_protocol_anchor(history, step, Some(2), checkpoint_id)
                 }
                 None => None,
             }
@@ -3246,7 +3191,7 @@ impl RuntimeService {
             },"system_asset":system_asset,"tools_asset":tools_asset,"tool_registry_asset":tool_registry_asset,
             "tool_name_mapping":Self::tool_name_mapping(&prefix.tools),"context_event_ids":context_ids,
             "input_ids":input_ids,"step_clock":step.clock,"projection_version":projection_version,
-            "request_sha256":request_sha256,"context_estimate_tokens":estimate,"context_estimator":crate::compaction::ESTIMATOR_BYTES_V4});
+            "request_sha256":request_sha256,"context_estimate_tokens":estimate,"context_estimator":crate::compaction::ESTIMATOR});
         if let Some(id) = checkpoint_id {
             payload[crate::projection::CHECKPOINT_FIELD] = json!(id);
         }

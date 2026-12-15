@@ -87,7 +87,7 @@ mod title_tool_tests;
 pub(super) mod tool_labels;
 mod wire_help;
 
-// The estimator charges one token per request JSON byte. This test-only
+// The estimator charges one token per 3.2 request JSON bytes. This test-only
 // allowance covers the two H-06 schemas and their composed guidance without
 // changing the large-history boundary or any negative-budget fixture.
 const H06_TOOL_SCHEMA_BUDGET_DELTA: usize = 4096;
@@ -3126,7 +3126,7 @@ async fn l1_compacts_only_a_blocking_request_and_replays_exactly() {
     let v3 = snapshots[3];
     assert_eq!(
         v3.payload["context_plan_format_version"],
-        crate::compaction::PLAN_FORMAT_VERSION_V5
+        crate::compaction::PLAN_FORMAT_VERSION
     );
     assert_eq!(v3.payload["context_plan_summary"]["l1"]["transforms"], 1);
     assert!(
@@ -3496,7 +3496,7 @@ async fn l2_summarizes_a_blocking_request_and_next_main_request_replays_as_v4() 
     assert_eq!(snapshots[1].payload["projection_version"], 4);
     assert_eq!(
         snapshots[1].payload["context_plan_format_version"],
-        crate::compaction::PLAN_FORMAT_VERSION_V6
+        crate::compaction::PLAN_FORMAT_VERSION_V2
     );
 
     let assets = journal_asset_map(&f).await;
@@ -3684,8 +3684,8 @@ async fn l2_frozen_l1_keep_eight_never_covers_the_recent_window() {
     f.runtime.hydrate(f.session).await.unwrap();
     f.runtime.bind_session_model(f.session).await.unwrap();
     for content in [
-        "old-large".repeat(5800),
-        "old-large".repeat(5800),
+        "old-large".repeat(4527),
+        "old-large".repeat(4527),
         "small".into(),
         "small".into(),
         "small".into(),

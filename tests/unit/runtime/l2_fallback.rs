@@ -1,7 +1,7 @@
 use super::*;
 
 const WINDOW: u32 = 256_000;
-const QUOTES: usize = 280_000;
+const QUOTES: usize = 218_500;
 
 fn req_tokens(request: &Value) -> usize {
     crate::compaction::estimate_tokens(&encode(request).unwrap()) as usize
@@ -278,8 +278,8 @@ async fn local_summary_wire_over_window_shrinks_a_carried_prefix_extension() {
     ])
     .await;
     for content in [
-        "a".repeat(600_000),
-        "b".repeat(370_000),
+        "a".repeat(480_000),
+        "b".repeat(295_000),
         "\"".repeat(QUOTES),
         "short tail".into(),
     ] {
@@ -294,7 +294,7 @@ async fn local_summary_wire_over_window_shrinks_a_carried_prefix_extension() {
     // With the first summary alone, b + quotes + this recent tail still
     // exceed the main window. The whole next delta cannot fit either, but
     // summarizing just b makes enough room without cutting any recent text.
-    context_turn(&f, &"中".repeat(42_000), false).await;
+    context_turn(&f, &"中".repeat(32_800), false).await;
     assert!(
         !controls(&f).await.budget_exhausted,
         "the shorter extension should admit main"
@@ -332,7 +332,7 @@ async fn local_summary_wire_over_window_shrinks_a_carried_prefix_extension() {
         );
         let entries = data["messages"].as_array().unwrap();
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0]["message"]["content"], "b".repeat(370_000));
+        assert_eq!(entries[0]["message"]["content"], "b".repeat(295_000));
     }
     check_frozen_export(&f);
 
@@ -472,7 +472,7 @@ async fn ctx04_extension_failure_keeps_the_first_candidate_without_a_third_call(
             text("not a summary output"),
             text("main after rejected extension"),
         ],
-        &[132_000, 102_000, 117_000, 1_000, 1_000],
+        &[132_000, 102_000, 116_500, 1_000, 1_000],
     )
     .await;
     context_turn(&f, "extension output is invalid", false).await;
@@ -555,10 +555,10 @@ async fn l2_plan_uses_the_same_adaptive_recent_keep_as_l1() {
 }
 
 const DECLARED_WINDOW: u32 = 220_000;
-// With a 220K token window, 300_700 3-byte hiragana chars ('あ' = 902 KB < 1 MiB journal
-// line) estimate as 220_025 tokens under bytes_v4 (4.1 B/tok) and land inside the exact
-// 1% window fallback band (strict 219_616 ..= fallback 221_812).
-const NEAR_TAIL: usize = 300_700;
+// With a 220K token window, 234_000 3-byte hiragana chars ('あ' = 702 KB < 1 MiB journal
+// line) estimate as ~220K tokens under the 3.2 B/tok estimator and land inside the exact
+// 1% window fallback band (strict 219_616 ..= fallback 221_816).
+const NEAR_TAIL: usize = 234_000;
 const CJK_MARKERS: [char; 10] = ['甲', '乙', '丙', '丁', '戊', '己', '庚', '辛', '壬', '癸'];
 
 async fn install_declared_deepseek(f: &mut Fixture, output_tokens: u32) {
@@ -618,7 +618,7 @@ async fn deepseek_fixture(
 }
 
 fn cjk_chars_for_tokens(tokens: usize) -> usize {
-    tokens.saturating_mul(41).div_ceil(30)
+    tokens.saturating_mul(16).div_ceil(15)
 }
 
 async fn deepseek_fixture_cjk_tokens(
@@ -712,11 +712,11 @@ async fn ctx01_recall_accepts_plan_v4_window_fallback_snapshot() {
     let main = context_events(&history, "request.snapshot")
         .filter(|e| e.payload["purpose"] == "main")
         .last()
-        .expect("plan v4 main snapshot");
+        .expect("L2 fallback main snapshot");
     assert_eq!(main.payload["projection_version"], 4);
     assert_eq!(
         main.payload["context_plan_format_version"],
-        crate::compaction::PLAN_FORMAT_VERSION_V7
+        crate::compaction::PLAN_FORMAT_VERSION_V3
     );
 
     let run: Uuid = serde_json::from_value(main.payload["run_id"].clone()).unwrap();
@@ -736,7 +736,7 @@ async fn ctx01_recall_accepts_plan_v4_window_fallback_snapshot() {
         &[],
         &|| Ok(()),
     )
-    .expect("recall must accept projection_version=4 with context_plan_format_version=3");
+    .expect("recall must accept projection_version=4 with L2 fallback plan format");
     let matches = search["matches"].as_array().unwrap();
     assert!(!matches.is_empty());
     assert_eq!(matches[0]["representation"], "summary_only");
@@ -1807,7 +1807,7 @@ async fn l1_pinning_preserves_pass1_l2_summary_insufficient_when_summary_capacit
 }
 
 #[tokio::test]
-async fn script_v2_800kb_ascii_in_1m_window_does_not_trigger_compaction() {
+async fn estimator_800kb_ascii_in_1m_window_does_not_trigger_compaction() {
     let mut f = summary_window_fixture(vec![text("fits comfortably")]).await;
     install_declared_window(&mut f, 1_000_000, 131_072).await;
     // 800 KB ASCII code/JSON (~200K tok) + 10K Chinese chars (10K tok) ~= 210K tok,
@@ -1835,11 +1835,11 @@ async fn script_v2_800kb_ascii_in_1m_window_does_not_trigger_compaction() {
         .expect("main snapshot");
     assert_eq!(
         snap.payload["context_estimator"],
-        crate::compaction::ESTIMATOR_BYTES_V4
+        crate::compaction::ESTIMATOR
     );
     let est_input = snap.payload["context_estimate_tokens"].as_u64().unwrap() - 131_072 - 256;
     assert!(
-        (201_000..=206_000).contains(&est_input),
+        (257_500..=264_000).contains(&est_input),
         "est_input={est_input}"
     );
 }
@@ -1847,7 +1847,7 @@ async fn script_v2_800kb_ascii_in_1m_window_does_not_trigger_compaction() {
 #[tokio::test]
 async fn protocol_usage_anchor_drives_proactive_pressure_and_suppresses_overestimate() {
     // Direction A: provider reports real prompt_tokens above soft pressure (90% of strict)
-    // even though script_v2 heuristic is much lower -> next turn proactively compacts.
+    // even though the byte heuristic is much lower -> next turn proactively compacts.
     let mut turn1_high_usage = text("turn 1 ok");
     turn1_high_usage.1["__mock_usage"] =
         json!({"prompt_tokens": 235_000, "completion_tokens": 10, "total_tokens": 235_010});
@@ -1958,9 +1958,9 @@ async fn pv3_protocol_anchor_does_not_cause_pv2_compaction_ping_pong() {
     // Reproduce the 2-step compaction ping-pong:
     // Turn 1 (`pv=2`): produces a large tool result; provider reports real prompt_tokens
     // above soft pressure (~210K vs ~204.8K soft limit on a 256K window) even though
-    // script_v3 heuristic is lower (high-density code).
+    // the byte heuristic is lower (high-density code).
     // Turn 2 (`pv=3`): L1 strips the tool output; provider reports much lower prompt_tokens
-    // (155K) because the stripped tool output had higher token density than script_v3.
+    // (155K) because the stripped tool output had higher token density than the heuristic.
     // Turn 3: must calibrate raw `pv=2` against the `pv=2` anchor (not the `pv=3` anchor!)
     // so it stays compacted (`pv=3`) instead of bouncing back to raw `pv=2`.
     let mut t1_done = text("listed");

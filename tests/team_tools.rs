@@ -3229,8 +3229,8 @@ async fn live_inbox_overflow_defers_delivery_without_failing_the_current_run() {
     )]));
     f.mock.push(text_message("Manual work still finished."));
     f.mock.push(text_message("Deferred message now handled."));
-    let current_input = format!("Manual work: {}", "a".repeat(13_000));
-    let pending_text = format!("Deferred paragraph: {}", "b".repeat(23_000));
+    let current_input = format!("Manual work: {}", "a".repeat(10_000));
+    let pending_text = format!("Deferred paragraph: {}", "b".repeat(14_000));
     let invoke = f.call(
         "team.member.invoke",
         json!({"session_id":session,"member_id":member,

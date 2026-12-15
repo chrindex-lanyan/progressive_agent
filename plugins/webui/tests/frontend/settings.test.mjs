@@ -512,6 +512,32 @@ test('model fields keep numeric controls together and each checkbox with its cli
   }
 });
 
+test('thinking rows keep level and remove action on one compact header row', async t => {
+  const a=thinkingFixture(t,anthropicCatalog()); await a.f.view.load();
+  const section=a.field('reasoning');
+  const row=descendants(section).find(node=>node.tagName==='FIELDSET' && node.getAttribute('aria-label')==='思考挡位 high');
+  assert.ok(row);
+  assert.equal(descendants(row).some(node=>node.tagName==='LEGEND'),false);
+  const head=descendants(row).find(node=>node.className==='settings-thinking-row-head');
+  assert.ok(head);
+  assert.equal(descendants(head).find(node=>node.className==='settings-thinking-level')?.textContent,'high');
+  assert.ok(descendants(head).find(node=>node.id?.endsWith('-remove-high')));
+  assert.ok(descendants(row).find(node=>node.className==='settings-thinking-controls'));
+});
+
+test('incomplete thinking rows flag the missing strength beside their level', async t => {
+  const catalog=dynamicCatalog(false), model=catalog.providers.legacy.models.default;
+  model.thinking_levels=['high']; model.thinking_level_map={};
+  const matrix={...thinkingMatrix,profiles:[{profile:'open_ai_responses',thinking:{
+    mode:'responses_effort',efforts:['none','high'],mapping:{implicit_efforts:[]},
+  }}]};
+  const a=thinkingFixture(t,catalog,matrix); await a.f.view.load();
+  const head=()=>descendants(a.field('reasoning')).find(node=>node.className==='settings-thinking-row-head');
+  assert.match(head().textContent,/high.*待补配置/);
+  a.select('effort-high','high');
+  assert.doesNotMatch(head().textContent,/待补配置/);
+});
+
 test('model cards start collapsed, toggle in place, and collapse-all closes them', async t => {
   const a=thinkingFixture(t,anthropicCatalog()); await a.f.view.load();
   const cards=()=>descendants(a.f.node('settings-providers')).filter(node=>node.className==='settings-model');

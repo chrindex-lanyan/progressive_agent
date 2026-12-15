@@ -62,6 +62,16 @@ test('provider switches share one grouped, aligned control surface', () => {
   assert.match(styles, /\.settings-toggle-input\[type=checkbox\]:checked\{background:var\(--blue\)/);
 });
 
+test('provider settings stay measurable in both browser and WebKitGTK', () => {
+  assert.match(styles, /\.settings-dialog\[open\]:not\(\.settings-discovery-dialog,\.team-observer\)\{[^}]*grid-template-columns:auto minmax\(0,1fr\)/);
+  assert.match(styles, /\.settings-dialog>\.settings-tabs\{[^}]*width:184px/);
+  assert.match(styles, /\.settings-dialog select\{height:36px;padding-top:0;padding-bottom:0\}/);
+  assert.match(styles, /\.settings-discovery-dialog>\.settings-head\{flex:none\}/);
+  assert.match(styles, /\.settings-discovery-dialog>\.settings-body\{flex:0 1 auto;min-height:0\}/);
+  assert.match(styles, /\.settings-thinking-row-head\{display:flex;align-items:center;justify-content:space-between/);
+  assert.match(styles, /\.settings-thinking-actions\{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px;flex:none\}/);
+});
+
 test('verbose workspace guidance moves into secondary help', () => {
   for (const [trigger, panel] of [
     ['workspace-archive-help', 'workspace-archive-help'],

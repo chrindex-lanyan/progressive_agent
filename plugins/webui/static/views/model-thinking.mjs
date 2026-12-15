@@ -82,6 +82,7 @@ export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit
   let enabled = initial.enabled, levels = [...initial.levels], defaultLevel = initial.defaultLevel;
   const mappings = new Map(Object.entries(initial.map));
   const pendingBudgets = new Map();
+  const incompleteBadges = new Map();
   const rows = el('div'); rows.id = prefix+'-rows';
   const checkbox = el('input','settings-toggle-input'); checkbox.type = 'checkbox'; checkbox.setAttribute('role','switch'); checkbox.id = prefix+'-thinking'; checkbox.checked = enabled;
   const enableLabel = el('label','check'); enableLabel.setAttribute('for',checkbox.id);
@@ -163,12 +164,21 @@ export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit
     input.value = existing; return input;
   }
   function render() {
+    incompleteBadges.clear();
     rows.replaceChildren(...levels.map((id,index) => {
       const row = el('fieldset');
+      const header = el('div','settings-thinking-row-head');
+      const heading = el('div','settings-thinking-row-title');
       const controls = el('div','settings-thinking-controls');
       const actions = el('div','settings-thinking-actions');
       const existing = mappings.get(id);
       const implicit = !mappings.has(id) && policy.implicit.includes(id);
+      heading.append(el('span','settings-thinking-level',id));
+      const incomplete = el('span','badge is-warn','待补配置');
+      incomplete.hidden = true;
+      heading.append(incomplete);
+      incompleteBadges.set(id, incomplete);
+      header.append(heading);
       const effort = selectFor(id,'effort',policy.efforts,existing?.reasoning_effort,value=>value,
         implicit ? id+'（协议默认）' : '未指定');
       const remove = button(prefix+'-remove-'+id,'移除',()=>{
@@ -231,7 +241,9 @@ export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit
         }));
       }
       actions.append(remove);
-      row.append(el('legend','',id),controls,actions);
+      header.append(actions);
+      row.setAttribute('aria-label','思考挡位 '+id);
+      row.append(header,controls);
       return row;
     }));
     sync();
@@ -239,6 +251,11 @@ export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit
   function sync() {
     pane.hidden = !enabled;
     const available = usable(), missing = levels.filter(id=>!available.includes(id));
+    for (const [id,badge] of incompleteBadges) {
+      const valid = available.includes(id);
+      badge.hidden = valid;
+      badge.textContent = valid ? '' : '待补配置';
+    }
     const addable = choices.filter(value=>!levels.includes(value));
     const selected = preset.value;
     options(preset,['',...addable],value=>value?(MODE_LABELS[value]??value):'请选择');

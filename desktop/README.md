@@ -161,6 +161,12 @@ cd desktop/src-tauri
 cargo tauri build --bundles appimage
 ```
 
+> **AppImage 打包偶发失败**：`linuxdeploy` 末尾的 `appimagetool` 在未提供 runtime 文件时每次都会联网下载 `AppImage/type2-runtime`，网络抖动会报 `failed to run linuxdeploy` / `Failed to download runtime`。`./pack.sh` 会优先复用持久缓存 `~/.cache/progressive-agent/appimage-runtime-<arch>`；缓存缺失时先尝试从 Tauri 缓存的 `~/.cache/tauri/linuxdeploy-plugin-appimage-x86_64/linuxdeploy-plugin-appimage.AppImage` 提取匹配架构的 type2 runtime，否则联网下载一次并写入缓存，后续打包离线复用，并通过 `APPIMAGETOOL_RUNTIME_FILE` 传给 `appimagetool`。手工执行上面的 `cargo tauri build` 时也可显式指定本地 runtime：
+>
+> ```bash
+> APPIMAGETOOL_RUNTIME_FILE=/path/to/runtime-x86_64 cargo tauri build --bundles appimage
+> ```
+
 开发运行（不打包）：
 
 ```bash

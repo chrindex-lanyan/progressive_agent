@@ -513,3 +513,33 @@ test('team cards show member model/thinking, drop legacy task queue UI, and sett
   assert.match(hsJs,/runtime\.max_team_members/);
   assert.match(teamJs,/settings-team-member-model/);
 });
+
+test('member history renders durable run steps with the main reasoning and tool card components', async()=>{
+  const f=fixture(); await f.team.load(); f.entry('a').onclick();
+  const run={run_id:'run-1',status:'completed',truncated:false,steps:[
+    {index:1,status:'responded',created_at:'2026-11-24T04:00:01Z',completed_at:'2026-11-24T04:00:02Z',
+      finish_reason:'tool_calls',content:'先检查文件',reasoning_content:'内部思考',content_truncated:false,
+      reasoning_truncated:false,failure:null,truncated:false,tools:[
+        {provider_tool_id:'call-1',name:'file_read',arguments:'{"path":"note.txt"}',result:'{"content":"hello"}',
+          status:'completed',effect:null,created_at:'2026-11-24T04:00:01Z',started_at:'2026-11-24T04:00:01Z',
+          finished_at:'2026-11-24T04:00:02Z',arguments_truncated:false,result_truncated:false},
+      ]},
+    {index:2,status:'responded',created_at:'2026-11-24T04:00:03Z',completed_at:'2026-11-24T04:00:04Z',
+      finish_reason:'stop',content:'最终回答',reasoning_content:null,content_truncated:false,
+      reasoning_truncated:false,failure:null,truncated:false,tools:[]},
+  ]};
+  const final={...message('a1','最终回答'),run};
+  f.reads[0].resolve(dto({messages:[final]})); await settle();
+  const history=f.get('history');
+  const timeline=descendants(history).find(node=>node.className==='team-observer-run-steps-timeline');
+  assert.ok(timeline, 'run steps timeline is rendered');
+  assert.equal(timeline.dataset.runId,'run-1');
+  const fold=descendants(timeline).find(node=>node.tagName==='DETAILS'&&node.className==='message-reasoning');
+  assert.ok(fold); assert.match(fold.textContent,/内部思考/);
+  assert.match(timeline.textContent,/先检查文件/);
+  const card=descendants(timeline).find(node=>node.className.includes('tool-card'));
+  assert.ok(card); assert.match(card.textContent,/读取文件：note\.txt/);
+  assert.match(card.textContent,/hello/);
+  assert.doesNotMatch(timeline.textContent,/最终回答/,'final content is shown in the answer card, not duplicated in history');
+  assert.match(history.textContent,/最终回答/);
+});

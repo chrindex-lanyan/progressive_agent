@@ -81,8 +81,16 @@ test('provider settings stay compact, measurable in browser and WebKitGTK, and e
   assert.match(styles, /\.settings-thinking-actions\{display:flex;flex-wrap:wrap;justify-content:flex-start;gap:4px;flex:none\}/);
   assert.match(styles, /\.settings-thinking-add-toggle\{[^}]*border-radius:999px/);
   assert.match(styles, /\.settings-thinking-add-panel\{[^}]*border:1px solid var\(--line-soft\)/);
-  assert.match(styles, /\.settings-thinking-add-panel \.settings-field>select,/);
+  assert.match(styles, /\.settings-thinking-add-row>select,/);
   assert.match(html, /<div id="settings-sidebar" class="settings-sidebar">[\s\S]*?<nav id="settings-tabs"[\s\S]*?<aside id="settings-provider-rail"/);
+});
+
+test('WebKitGTK fallbacks normalize native select heights without overlaying field hints', () => {
+  assert.match(styles, /@supports not \(field-sizing:\s*content\)\{\s*select\{height:38px;padding-top:0;padding-bottom:0\}/);
+  assert.doesNotMatch(styles, /\.settings-field:focus-within>\.hint\{[^}]*position:absolute/);
+  assert.match(styles, /\.settings-field:focus-within>\.hint\{[^}]*position:static|margin:4px 0 0/);
+  assert.match(read('composer-sizing.mjs'), /supportsFieldSizing/);
+  assert.match(read('index.html'), /<textarea id="composer-input" rows="2"/);
 });
 
 test('verbose workspace guidance moves into secondary help', () => {

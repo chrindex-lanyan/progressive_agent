@@ -30,6 +30,11 @@ button.primary{background:var(--blue-fill);border-color:var(--blue-fill);color:v
 button.primary:hover:not(:disabled){background:var(--fill-hover);border-color:var(--fill-hover)}
 .danger:not(:disabled){color:var(--danger);border-color:var(--danger-line)}
 input,select,textarea{width:100%;min-width:0;border:1px solid var(--field-line);border-radius:var(--radius-sm);background:var(--field-bg);padding:7px 10px;color:var(--text);transition:border-color .11s ease,box-shadow .11s ease,background .11s ease}
+/* WebKitGTK gives native selects an extra ~8px intrinsic height; keep them
+   aligned with text inputs when CSS field sizing is unavailable. */
+@supports not (field-sizing:content){
+  select{height:38px;padding-top:0;padding-bottom:0}
+}
 textarea{resize:vertical;line-height:1.6}
 input[type=checkbox]{width:auto;accent-color:var(--blue)}
 label{display:block;font-size:12px;font-weight:500;margin:8px 0 4px;color:var(--muted-strong)}
@@ -331,6 +336,37 @@ pre{font-family:var(--font-mono);white-space:pre-wrap;overflow-wrap:anywhere;max
 .reasoning-viewport{max-height:36rem;max-height:min(64dvh,36rem);overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.62;color:var(--muted);font-size:12.5px;margin:8px 0 0;padding:10px 4px 2px 0;border:0;border-top:1px solid var(--line-soft);border-radius:0;background:transparent}
 .reasoning-meta+.reasoning-viewport{margin-top:0;padding-top:2px;border-top:0}
 .message-reasoning[open]+.markdown{padding-top:2px}
+
+/* Turn work history: completed turns fold process rows above the final answer. */
+.turn-work{width:100%;max-width:var(--measure-chat);margin:0 auto 12px;min-width:0}
+.turn-work-details{display:block;width:100%;min-width:0}
+.turn-work-summary{display:inline-flex;align-items:center;gap:6px;max-width:100%;min-height:30px;margin:0;padding:3px 2px;border:0;border-radius:var(--radius-xs);background:transparent;color:var(--muted);font-size:var(--text-sm);font-weight:500;line-height:1.4;list-style:none;cursor:pointer;user-select:none;transition:color var(--duration,140ms) var(--ease,ease)}
+.turn-work-summary::-webkit-details-marker{display:none}
+.turn-work-summary::marker{content:""}
+.turn-work-summary:hover{color:var(--text-strong)}
+.turn-work-summary:focus-visible{outline:2px solid var(--focus,var(--blue));outline-offset:2px}
+.turn-work-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.turn-work-chevron{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;flex:none;color:var(--muted)}
+.turn-work-chevron::before{content:"▸";display:inline-block;font-size:12px;line-height:1;transition:transform var(--duration,140ms) var(--ease,ease)}
+.turn-work-details[open] .turn-work-chevron::before{transform:rotate(90deg)}
+.turn-work-details[data-collapsible="false"] .turn-work-summary{cursor:default}
+.turn-work-details[data-collapsible="false"] .turn-work-summary:hover{color:var(--muted)}
+.turn-work-details[data-collapsible="false"] .turn-work-chevron{display:none}
+.turn-work-details:not([open])>.turn-work-body{display:none}
+.turn-work-body{display:flex;flex-direction:column;gap:8px;min-width:0;margin:2px 0 0 6px;padding:2px 0 4px 14px;border-left:2px solid var(--line-soft)}
+.turn-work-body>.msg-row,.turn-work-body>.msg-row.msg-assistant,.turn-work-body>.msg-row.msg-tool,.turn-work-body>.msg-row.tool-card,.turn-work-body>.msg-row.msg-system,.turn-work-body>.message-reasoning{width:100%;max-width:100%;margin:0}
+.turn-work-body>.msg-row.msg-assistant{padding:2px 0}
+.turn-work-body>.msg-row.msg-assistant>:not(.message-reasoning){margin-inline:0}
+.turn-work-body>.msg-row.msg-assistant.has-reasoning{margin:0;padding:0}
+.turn-work-body>.msg-row.msg-tool,.turn-work-body>.msg-row.tool-card{padding:7px 14px}
+.turn-work-body>.message-reasoning{margin:0}
+.turn-work-body>.msg-row.msg-system{padding:9px 12px}
+@media (max-width:720px){
+  .turn-work-body{margin-left:2px;padding-left:10px}
+}
+@media (prefers-reduced-motion:reduce){
+  .turn-work-summary,.turn-work-chevron::before{transition:none}
+}
 
 .transcript-long-body{margin:.35rem 0}
 .transcript-expanded-text{max-height:16rem;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;white-space:pre-wrap;overflow-wrap:anywhere}
@@ -782,7 +818,7 @@ details[open]>summary{margin-bottom:8px}
 .settings-model .settings-grid{grid-template-columns:repeat(auto-fit,minmax(146px,1fr));gap:8px 10px}
 .settings-provider-setup>.settings-grid .settings-field,.settings-model-pane .settings-grid .settings-field{position:relative}
 .settings-provider-setup>.settings-grid .settings-field>.hint,.settings-model-pane .settings-grid .settings-field>.hint{display:none}
-.settings-provider-setup>.settings-grid .settings-field:focus-within>.hint,.settings-model-pane .settings-grid .settings-field:focus-within>.hint{display:block;position:absolute;left:0;right:0;top:100%;z-index:4;margin:2px 0 0;padding:5px 8px;border:1px solid var(--line);border-radius:6px;background:var(--card-bg);box-shadow:var(--shadow-sm);font-size:11px;line-height:1.4;white-space:normal}
+.settings-provider-setup>.settings-grid .settings-field:focus-within>.hint,.settings-model-pane .settings-grid .settings-field:focus-within>.hint{display:block;margin:4px 0 0;padding:4px 7px;border:1px solid var(--line-soft);border-radius:6px;background:var(--card-bg);font-size:10.5px;line-height:1.4;white-space:normal}
 .settings-provider .settings-field>.hint,.settings-model .settings-field>.hint{font-size:10.5px;line-height:1.35;margin:3px 0 0}
 .settings-advanced{margin-top:2px;border-top:1px solid var(--line-soft);padding-top:4px}
 .settings-advanced summary{font-size:11.5px;padding:4px 0;color:var(--muted-strong)}
@@ -825,14 +861,21 @@ details[open]>summary{margin-bottom:8px}
 .settings-thinking-add-toggle{flex:none;min-height:30px;padding:3px 10px;border:1px dashed var(--line-strong);border-radius:999px;background:transparent;color:var(--muted-strong);font-size:11px;font-weight:500;white-space:nowrap;box-shadow:none;line-height:1.2}
 .settings-thinking-add-toggle:hover:not(:disabled){border-color:var(--blue);color:var(--blue);background:var(--tint)}
 .settings-thinking-add-toggle[aria-expanded="true"]{border-style:solid;border-color:var(--blue);background:var(--tint);color:var(--blue)}
-.settings-thinking-add-panel{padding:9px 10px 10px;border:1px solid var(--line-soft);border-radius:8px;background:var(--soft);min-width:0}
+.settings-thinking-add-panel{display:flex;flex-direction:column;gap:5px;padding:8px 10px 9px;border:1px solid var(--line-soft);border-radius:8px;background:var(--soft);min-width:0}
 .settings-thinking-add-panel[hidden]{display:none!important}
-.settings-thinking-add-panel .settings-thinking-controls{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:8px 12px;margin:0}
-.settings-thinking-add-panel .settings-field{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:4px 6px;min-width:0}
-.settings-thinking-add-panel .settings-field>label{grid-column:1/-1;margin:0;font-size:11px}
-.settings-thinking-add-panel .settings-field>select,
-.settings-thinking-add-panel .settings-field>input{grid-column:1;width:100%;min-width:0}
-.settings-thinking-add-panel .settings-field>button{grid-column:2;min-height:32px;padding:0 10px;margin:0;white-space:nowrap;font-size:11.5px}
+.settings-thinking-add-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;min-width:0}
+.settings-thinking-add-head>strong{font-size:11.5px;font-weight:600;color:var(--muted-strong)}
+.settings-thinking-add-sub{font-size:10.5px;line-height:1.35;color:var(--muted);text-align:right}
+.settings-thinking-add-row{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:6px;min-width:0}
+.settings-thinking-add-row[hidden]{display:none!important}
+.settings-thinking-add-row>label{margin:0;flex:none;font-size:11px;color:var(--muted-strong);white-space:nowrap}
+.settings-thinking-add-row>select,
+.settings-thinking-add-row>input{width:100%;min-width:0;height:30px;min-height:30px;font-size:12px;padding:3px 8px}
+.settings-thinking-add-row>button{min-height:30px;padding:0 12px;margin:0;white-space:nowrap;font-size:11.5px;border-radius:7px}
+.settings-thinking-add-empty{margin:0;font-size:10.5px;line-height:1.35}
+.settings-thinking-add-note{margin:0;font-size:10.5px;line-height:1.35}
+.settings-thinking-add-note:empty{display:none}
+.settings-thinking-add-note.is-error{color:var(--danger)}
 .settings-thinking-pane>p{margin:0;font-size:10.5px;line-height:1.35}
 .settings-thinking-mapping #status,.settings-thinking-mapping>div>p.hint{font-size:10.5px;line-height:1.35}
 
@@ -1089,7 +1132,6 @@ details[open]>summary{margin-bottom:8px}
   .settings-thinking-bar{flex-wrap:wrap}
   .settings-thinking-default{flex:1 1 100%}
   .settings-thinking-default>select{max-width:none}
-  .settings-thinking-add-panel .settings-thinking-controls{grid-template-columns:minmax(0,1fr)}
   .settings-system-grid{grid-template-columns:1fr}
   .settings-default,.settings-provider{padding:12px}
   .settings-model,.settings-executor,.settings-skill-extra{padding:10px}
@@ -5148,6 +5190,30 @@ button.list-fold-toggle.list-fold-toggle-inline{
 .subagent-session-page .team-observer-transcript{
   display:block;
   min-width:0;
+}
+.subagent-session-page .team-observer-run-steps-timeline{
+  display:flex;
+  flex-direction:column;
+  gap:8px;
+  min-width:0;
+  margin:0 0 14px;
+  padding:2px 0 2px 14px;
+  border-left:2px solid var(--line-soft);
+}
+.subagent-session-page .team-observer-run-steps-timeline>.msg-row,
+.subagent-session-page .team-observer-run-steps-timeline>.msg-row.msg-assistant,
+.subagent-session-page .team-observer-run-steps-timeline>.msg-row.msg-tool,
+.subagent-session-page .team-observer-run-steps-timeline>.msg-row.tool-card,
+.subagent-session-page .team-observer-run-steps-timeline>.message-reasoning{
+  width:100%;
+  max-width:100%;
+  margin:0;
+}
+.subagent-session-page .team-observer-run-steps-timeline>.msg-row.msg-assistant{padding:2px 0}
+.subagent-session-page .team-observer-run-steps-timeline>.msg-row.msg-assistant>:not(.message-reasoning){margin-inline:0}
+.subagent-session-page .team-observer-run-steps-timeline>.team-observer-step-failure{margin:0;font-size:12px;line-height:1.5}
+@media (max-width:720px){
+  .subagent-session-page .team-observer-run-steps-timeline{padding-left:10px}
 }
 .subagent-session-page .team-observer-transcript .team-observer-msg.msg-user{
   width:fit-content;

@@ -772,59 +772,97 @@ impl RuntimeService {
                 }),
             )
         })?;
-        let request_id = Uuid::new_v4();
-        if cancel.is_cancelled() {
-            return Err(problem("member invocation stopped"));
-        }
-        self.admit_budget(session, run, request_id, "member", &model, &body)
-            .await?;
-        if cancel.is_cancelled() || !self.member_send_allowed(session) {
-            self.settle_budget(session, request_id, "not_sent", None)
-                .await?;
-            return Err(problem("member invocation stopped"));
-        }
-        let admission = || {
-            if cancel.is_cancelled() || !self.member_send_allowed(session) {
-                return Err(chat::ProviderError::admission_refused());
+        // Non-tool members use the same bounded retry policy as the main
+        // conversation path. Every replay keeps the frozen body, is freshly
+        // admitted, and can be interrupted while waiting for backoff.
+        let attempts = self.live_settings().model_retry_limit.saturating_add(1);
+        let mut protocol_retry_used = false;
+        let mut attempt = 0u32;
+        loop {
+            let request_id = Uuid::new_v4();
+            if cancel.is_cancelled() {
+                return Err(problem("member invocation stopped"));
             }
-            Ok(())
-        };
-        let result = model
-            .client
-            .complete_with_admission(body, cancel.clone(), None, Some(&admission))
-            .await;
-        self.settle_budget(
-            session,
-            request_id,
-            if result.is_ok() {
-                "completed"
-            } else if result
-                .as_ref()
-                .err()
-                .is_some_and(|error| error.code() == "model_admission_refused")
-            {
-                "not_sent"
-            } else {
-                "failed"
-            },
-            match &result {
-                Ok(c) => c.usage.clone(),
-                Err(error) => error
-                    .partial()
-                    .and_then(|value| value.get("usage"))
-                    .filter(|value| value.is_object())
-                    .cloned(),
-            },
-        )
-        .await?;
-        let completion = result.map_err(|error| {
-            RpcError::new(NOT_READY, "member provider invocation failed").with_data(json!({
-                "kind": error.kind(),
-                "code": error.code(),
-                "http_status": error.http_status(),
-            }))
-        })?;
-        Ok((model.selection.clone(), completion))
+            self.admit_budget(session, run, request_id, "member", &model, &body)
+                .await?;
+            if cancel.is_cancelled() || !self.member_send_allowed(session) {
+                self.settle_budget(session, request_id, "not_sent", None)
+                    .await?;
+                return Err(problem("member invocation stopped"));
+            }
+            let admission = || {
+                if cancel.is_cancelled() || !self.member_send_allowed(session) {
+                    return Err(chat::ProviderError::admission_refused());
+                }
+                Ok(())
+            };
+            let result = model
+                .client
+                .complete_with_admission(body.clone(), cancel.clone(), None, Some(&admission))
+                .await;
+            self.settle_budget(
+                session,
+                request_id,
+                if result.is_ok() {
+                    "completed"
+                } else if result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|error| error.code() == "model_admission_refused")
+                {
+                    "not_sent"
+                } else {
+                    "failed"
+                },
+                match &result {
+                    Ok(c) => c.usage.clone(),
+                    Err(error) => error
+                        .partial()
+                        .and_then(|value| value.get("usage"))
+                        .filter(|value| value.is_object())
+                        .cloned(),
+                },
+            )
+            .await?;
+            match result {
+                Ok(completion) => return Ok((model.selection.clone(), completion)),
+                Err(error) => {
+                    if error.code() == "model_admission_refused" {
+                        return Err(
+                            RpcError::new(NOT_READY, "member provider invocation failed")
+                                .with_data(json!({
+                                    "kind": error.kind(),
+                                    "code": error.code(),
+                                    "http_status": error.http_status(),
+                                })),
+                        );
+                    }
+                    let retryable = super::retry::should_retry_provider(
+                        &error,
+                        attempt,
+                        attempts,
+                        &mut protocol_retry_used,
+                    );
+                    if !retryable {
+                        return Err(
+                            RpcError::new(NOT_READY, "member provider invocation failed")
+                                .with_data(json!({
+                                    "kind": error.kind(),
+                                    "code": error.code(),
+                                    "http_status": error.http_status(),
+                                })),
+                        );
+                    }
+                    if super::retry::wait_retry_backoff(&cancel, attempt)
+                        .await
+                        .is_err()
+                    {
+                        return Err(problem("member invocation stopped"));
+                    }
+                    attempt = attempt.saturating_add(1);
+                }
+            }
+        }
     }
 }
 

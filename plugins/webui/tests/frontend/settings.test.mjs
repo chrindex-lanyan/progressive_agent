@@ -750,18 +750,98 @@ test('thinking add controls open in a full-width panel with the default level co
   const toggle=a.field('reasoning-add-toggle'), panel=a.field('reasoning-add-panel');
   assert.equal(toggle.getAttribute('aria-expanded'),'false');
   assert.equal(panel.hidden,true);
-  assert.equal(a.field('reasoning-add-preset').textContent,'添加选项');
-  assert.equal(a.field('reasoning-add-alias').textContent,'添加名称');
+  assert.equal(a.field('reasoning-add-preset').textContent,'添加');
+  assert.equal(a.field('reasoning-add-alias').textContent,'添加');
   toggle.onclick();
   assert.equal(panel.hidden,false);
   assert.equal(toggle.getAttribute('aria-expanded'),'true');
-  assert.equal(toggle.textContent,'收起添加');
+  assert.equal(toggle.textContent,'收起');
   assert.ok(descendants(panel).find(node=>node.id?.endsWith('-preset')));
   assert.ok(descendants(panel).find(node=>node.id?.endsWith('-alias')));
   toggle.onclick();
   assert.equal(panel.hidden,true);
   assert.equal(toggle.getAttribute('aria-expanded'),'false');
-  assert.equal(toggle.textContent,'＋ 添加更多挡位');
+  assert.equal(toggle.textContent,'＋ 添加挡位');
+});
+
+test('thinking add panel exhausts presets, validates inline, and submits custom levels with Enter', async t => {
+  const catalog=dynamicCatalog(false), provider=catalog.providers.legacy, model=provider.models.default;
+  provider.profile='open_ai_responses';
+  model.thinking_levels=['low','high']; model.thinking_level_map={}; model.default_thinking_level=null;
+  const a=thinkingFixture(t,catalog,openAIThinkingMatrix); await a.f.view.load();
+  const toggle=a.field('reasoning-add-toggle'),panel=a.field('reasoning-add-panel');
+  const preset=a.field('reasoning-preset'),addPreset=a.field('reasoning-add-preset');
+  const alias=a.field('reasoning-alias'),addAlias=a.field('reasoning-add-alias'),note=a.field('reasoning-add-note');
+  assert.equal(addPreset.disabled,true,'preset add starts disabled until a choice is selected');
+  toggle.onclick();
+  assert.equal(panel.hidden,false);
+  for (const level of ['none','medium','minimal','xhigh','max']) {
+    preset.value=level;preset.onchange();
+    assert.equal(addPreset.disabled,false,'selected protocol level enables add');
+    addPreset.onclick();
+    assert.ok(a.field('effort-'+level),'added level renders its row');
+  }
+  assert.equal(a.field('reasoning-preset').value,'');
+  assert.equal(a.field('reasoning-add-preset').disabled,true);
+  const presetRow=descendants(panel).find(node=>node.className==='settings-thinking-add-row');
+  assert.equal(a.field('reasoning-preset').disabled,true);
+  assert.equal(a.field('reasoning-add-empty').hidden,false);
+  assert.equal(a.field('reasoning-add-empty').textContent,'协议声明的挡位已全部添加。');
+  // The preset row itself is hidden once every protocol level is in use,
+  // while the custom row remains available.
+  assert.ok(descendants(panel).filter(node=>node.className==='settings-thinking-add-row').some(row=>row.hidden));
+
+  alias.value='bad name';alias.oninput();
+  assert.equal(note.textContent,'挡位名只能包含字母、数字、点、下划线和连字符。');
+  assert.match(note.className,/is-error/);
+  assert.equal(addAlias.disabled,true);
+  let prevented=false;alias.onkeydown({key:'Enter',preventDefault(){prevented=true;}});
+  assert.equal(prevented,true);
+  assert.equal(a.field('effort-bad name'),undefined,'invalid custom name is not added on Enter');
+  alias.value='low';alias.oninput();
+  assert.equal(note.textContent,'挡位「low」已存在。');
+  assert.equal(addAlias.disabled,true);
+  alias.value='careful';alias.oninput();
+  assert.equal(note.textContent,'');
+  assert.equal(addAlias.disabled,false);
+  alias.onkeydown({key:'Enter',preventDefault(){prevented=true;}});
+  assert.equal(alias.value,'');
+  assert.ok(a.field('effort-careful'));
+  assert.match(a.field('reasoning-status').textContent,/已配为会话挡位：.*careful/);
+});
+
+test('thinking add panel disables adding at the Core limit and recovers after removal', async t => {
+  const catalog=dynamicCatalog(false), provider=catalog.providers.legacy, model=provider.models.default;
+  provider.profile='open_ai_responses';
+  model.thinking_levels=['none','low']; model.thinking_level_map={}; model.default_thinking_level=null;
+  const limits={...providerLimits,max_levels:3};
+  const f=fixture(t,(method,params)=>{
+    if(method==='provider.settings.get')return {catalog:clone(catalog),source:'config',defaults:providerDefaults,limits,adapter_capabilities:openAIThinkingMatrix};
+    if(method==='provider.settings.save')return {catalog:clone(sanitized),source:'settings',defaults:providerDefaults,limits,adapter_capabilities:openAIThinkingMatrix};
+    throw Error('unexpected '+method);
+  });
+  await f.view.load();
+  const field=suffix=>descendants(f.node('settings-providers')).find(node=>node.id?.endsWith('-'+suffix));
+  const preset=field('reasoning-preset'),addPreset=field('reasoning-add-preset'),note=field('reasoning-add-note');
+  field('reasoning-add-toggle').onclick();
+  preset.value='medium';preset.onchange();addPreset.onclick();
+  assert.ok(field('effort-medium'));
+  assert.equal(field('reasoning-add-empty').hidden,false);
+  assert.equal(field('reasoning-add-empty').textContent,'已达到挡位数量上限（3）。');
+  assert.equal(field('reasoning-add-note').textContent,'移除已有挡位后可继续添加。');
+  assert.equal(field('reasoning-preset').disabled,true);
+  assert.equal(field('reasoning-alias').disabled,true);
+  assert.equal(field('reasoning-add-toggle').title,'已达到挡位数量上限');
+  field('remove-medium').onclick();
+  assert.equal(field('effort-medium'),undefined);
+  assert.equal(field('reasoning-alias').disabled,false);
+  assert.equal(field('reasoning-preset').disabled,false);
+  assert.equal(field('reasoning-add-note').textContent,'');
+  assert.equal(field('reasoning-add-toggle').title,'');
+  preset.value='high';preset.onchange();
+  assert.equal(field('reasoning-add-preset').disabled,false);
+  // A fresh probe node confirms the limit message clears once the panel is no longer maxed.
+  assert.equal(field('reasoning-add-empty').hidden,true);
 });
 
 test('thinking rows keep level and remove action on one compact header row', async t => {

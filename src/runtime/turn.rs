@@ -3467,15 +3467,12 @@ impl RuntimeService {
                     // malformed response tool call may use one additional
                     // recovery attempt because no assistant message or tool was
                     // committed. Both reuse the same frozen request.
-                    let policy = error.retry_policy();
-                    let retryable = match policy {
-                        chat::RetryPolicy::Never => false,
-                        chat::RetryPolicy::Bounded => attempt + 1 < attempts,
-                        chat::RetryPolicy::Once => !protocol_retry_used && attempt + 1 < attempts,
-                    };
-                    if retryable && policy == chat::RetryPolicy::Once {
-                        protocol_retry_used = true;
-                    }
+                    let retryable = retry::should_retry_provider(
+                        &error,
+                        attempt,
+                        attempts,
+                        &mut protocol_retry_used,
+                    );
                     let partial = match error.partial() {
                         Some(value) => Some(self.asset(encode(value)?).await?),
                         None => None,
@@ -3492,9 +3489,7 @@ impl RuntimeService {
                     }
                     // A retry is the same frozen body/clock, a new admission and
                     // budgeted attempt. Cancellation interrupts backoff immediately.
-                    let backoff =
-                        Duration::from_millis(100u64.saturating_mul(1u64 << attempt.min(6)));
-                    tokio::select! { biased; _=cancel.cancelled()=>return Err(problem("retry cancelled")), _=tokio::time::sleep(backoff)=>{} }
+                    retry::wait_retry_backoff(&cancel, attempt).await?;
                 }
             }
         }

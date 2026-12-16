@@ -5,6 +5,14 @@ use serde::{Deserialize, Serialize};
 pub(crate) const METHOD: &str = "team.member.observe";
 const PAGE_BYTES: usize = 96 * 1024;
 const MESSAGE_BYTES: usize = 32 * 1024;
+// Display-only step detail attached to recent member messages. The projection
+// never includes raw request bodies, system prompts, continuation carriers,
+// signatures, tool internals or provider usage metadata.
+const MESSAGE_RUN_MAX_STEPS: usize = 64;
+const MESSAGE_RUN_TEXT_BYTES: usize = 8 * 1024;
+const MESSAGE_RUN_TOOL_BYTES: usize = 8 * 1024;
+const MESSAGE_RUN_RUN_BYTES: usize = 128 * 1024;
+const MESSAGE_RUN_PAGE_BYTES: usize = 256 * 1024;
 // Legacy child-to-child records remain in the audit log, but must not be
 // projected as the recipient's assistant output.
 const VISIBLE_ROLE: &str = "role IN ('user','assistant') AND
@@ -186,6 +194,48 @@ struct Message {
     content: String,
     created_at: String,
     truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run: Option<MessageRun>,
+}
+
+#[derive(Serialize)]
+struct MessageRun {
+    run_id: Uuid,
+    status: String,
+    steps: Vec<MessageStep>,
+    truncated: bool,
+}
+
+#[derive(Serialize)]
+struct MessageStep {
+    index: u32,
+    status: String,
+    created_at: String,
+    completed_at: Option<String>,
+    finish_reason: Option<String>,
+    content: Option<String>,
+    reasoning_content: Option<String>,
+    content_truncated: bool,
+    reasoning_truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure: Option<Failure>,
+    tools: Vec<MessageTool>,
+    truncated: bool,
+}
+
+#[derive(Serialize)]
+struct MessageTool {
+    provider_tool_id: String,
+    name: String,
+    arguments: String,
+    result: Option<String>,
+    status: String,
+    effect: Option<String>,
+    created_at: String,
+    started_at: Option<String>,
+    finished_at: Option<String>,
+    arguments_truncated: bool,
+    result_truncated: bool,
 }
 
 #[derive(Serialize)]
@@ -218,6 +268,27 @@ struct Tool {
     status: String,
     created_at: String,
     finished_at: Option<String>,
+}
+
+/// Convert a bounded SQLite BLOB preview into UTF-8 without splitting a
+/// multi-byte scalar. The query fetches `max + 1` bytes so truncation is exact.
+fn bounded_utf8_column(bytes: Option<Vec<u8>>, max: usize) -> (Option<String>, bool) {
+    let Some(mut bytes) = bytes else {
+        return (None, false);
+    };
+    let truncated = bytes.len() > max;
+    bytes.truncate(max);
+    if let Err(error) = std::str::from_utf8(&bytes) {
+        if !truncated || error.error_len().is_some() {
+            return (None, truncated);
+        }
+        bytes.truncate(error.valid_up_to());
+    }
+    if bytes.is_empty() {
+        (None, truncated)
+    } else {
+        (String::from_utf8(bytes).ok(), truncated)
+    }
 }
 
 impl Storage {
@@ -478,6 +549,7 @@ impl Storage {
                 content: String::from_utf8(prefix).map_err(storage_error)?,
                 created_at: row.get(3).map_err(storage_error)?,
                 truncated,
+                run: None,
             });
         }
         let before_message_id = if has_earlier {
@@ -486,10 +558,377 @@ impl Storage {
             None
         };
         messages.reverse();
+        self.attach_member_message_runs(team_id, member_id, &mut messages)?;
         Ok(History {
             messages,
             before_message_id,
         })
+    }
+
+    /// Attach bounded, display-only step timelines to the latest messages in a
+    /// history page. Assistant messages own completed runs; a running or failed
+    /// run without a final assistant message attaches to its user message.
+    fn attach_member_message_runs(
+        &self,
+        team_id: &str,
+        member_id: &str,
+        messages: &mut [Message],
+    ) -> Result<(), RpcError> {
+        if messages.is_empty() {
+            return Ok(());
+        }
+        let placeholders = (0..messages.len())
+            .map(|index| format!("?{}", index + 3))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut linked = std::collections::HashMap::new();
+        {
+            let mut stmt = self
+                .db
+                .prepare(&format!(
+                    "SELECT id,status,COALESCE(assistant_message_id,user_message_id)
+                     FROM team_member_runs
+                     WHERE team_id=?1 AND member_id=?2
+                       AND COALESCE(assistant_message_id,user_message_id) IN ({placeholders})
+                     ORDER BY created_at,id"
+                ))
+                .map_err(storage_error)?;
+            let mut values = vec![team_id.to_owned(), member_id.to_owned()];
+            values.extend(messages.iter().map(|message| message.id.to_string()));
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(values.iter()), |row| {
+                    Ok((
+                        uuid_column(row, 0)?,
+                        row.get::<_, String>(1)?,
+                        uuid_column(row, 2)?,
+                    ))
+                })
+                .map_err(storage_error)?;
+            for row in rows {
+                let (run_id, status, message_id) = row.map_err(storage_error)?;
+                linked.insert(message_id, (run_id, status));
+            }
+        }
+        if linked.is_empty() {
+            return Ok(());
+        }
+        let mut budget = MESSAGE_RUN_PAGE_BYTES;
+        // Newest messages get the detail budget first; older repeats in the
+        // same page fall back to the plain text projection.
+        for index in (0..messages.len()).rev() {
+            let message_id = messages[index].id;
+            let Some((run_id, status)) = linked.get(&message_id) else {
+                continue;
+            };
+            let Some(mut detail) =
+                self.observed_message_run(team_id, member_id, *run_id, status)?
+            else {
+                continue;
+            };
+            // Respect the per-run byte cap while building steps.
+            if let Ok(encoded) = serde_json::to_vec(&detail)
+                && encoded.len() > MESSAGE_RUN_RUN_BYTES
+            {
+                detail.steps.truncate(1);
+                if let Ok(first) = serde_json::to_vec(&detail)
+                    && first.len() > MESSAGE_RUN_RUN_BYTES
+                {
+                    detail.steps.clear();
+                }
+                detail.truncated = true;
+            }
+            let mut encoded = serde_json::to_vec(&detail).map_err(storage_error)?;
+            if encoded.len() > budget {
+                let marker = MessageRun {
+                    run_id: *run_id,
+                    status: status.clone(),
+                    steps: Vec::new(),
+                    truncated: true,
+                };
+                encoded = serde_json::to_vec(&marker).map_err(storage_error)?;
+                if encoded.len() > budget {
+                    continue;
+                }
+                messages[index].run = Some(marker);
+            } else {
+                messages[index].run = Some(detail);
+            }
+            budget = budget.saturating_sub(encoded.len());
+        }
+        Ok(())
+    }
+
+    fn observed_message_run(
+        &self,
+        team_id: &str,
+        member_id: &str,
+        run_id: Uuid,
+        status: &str,
+    ) -> Result<Option<MessageRun>, RpcError> {
+        let run_id_text = run_id.to_string();
+        let max_bytes = i64::try_from(MESSAGE_RUN_TEXT_BYTES + 1).unwrap_or(i64::MAX);
+        let mut stmt = self
+            .db
+            .prepare(
+                "SELECT id,step_index,
+                    CASE WHEN response_json IS NOT NULL AND json_valid(response_json)
+                         THEN substr(CAST(COALESCE(
+                           json_extract(response_json,'$.message.content'),
+                           json_extract(response_json,'$.content')) AS BLOB),1,?4)
+                    END,
+                    CASE WHEN response_json IS NOT NULL AND json_valid(response_json)
+                         THEN substr(CAST(COALESCE(
+                           json_extract(response_json,'$.message.reasoning_content'),
+                           json_extract(response_json,'$.reasoning_content')) AS BLOB),1,?4)
+                    END,
+                    finish_reason,error_kind,error_code,http_status,created_at,completed_at,
+                    response_json IS NOT NULL
+                 FROM team_member_steps
+                 WHERE team_id=?1 AND member_id=?2 AND run_id=?3
+                 ORDER BY step_index LIMIT ?5",
+            )
+            .map_err(storage_error)?;
+        let rows = stmt
+            .query_map(
+                params![
+                    team_id,
+                    member_id,
+                    run_id_text,
+                    max_bytes,
+                    i64::try_from(MESSAGE_RUN_MAX_STEPS + 1).unwrap_or(i64::MAX)
+                ],
+                |row| {
+                    Ok((
+                        uuid_column(row, 0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Option<Vec<u8>>>(2)?,
+                        row.get::<_, Option<Vec<u8>>>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, Option<i64>>(7)?,
+                        row.get::<_, String>(8)?,
+                        row.get::<_, Option<String>>(9)?,
+                        row.get::<_, bool>(10)?,
+                    ))
+                },
+            )
+            .map_err(storage_error)?;
+        let mut steps = Vec::new();
+        let mut truncated = false;
+        let mut total_bytes = 0usize;
+        for row in rows {
+            let (
+                step_id,
+                index,
+                content_blob,
+                reasoning_blob,
+                finish_reason,
+                error_kind,
+                error_code,
+                http_status,
+                created_at,
+                completed_at,
+                has_response,
+            ) = row.map_err(storage_error)?;
+            if steps.len() >= MESSAGE_RUN_MAX_STEPS {
+                truncated = true;
+                break;
+            }
+            let (content, content_truncated) =
+                bounded_utf8_column(content_blob, MESSAGE_RUN_TEXT_BYTES);
+            let (reasoning_content, reasoning_truncated) =
+                bounded_utf8_column(reasoning_blob, MESSAGE_RUN_TEXT_BYTES);
+            let failed = error_kind.is_some() || error_code.is_some() || http_status.is_some();
+            let step_status = if failed {
+                "failed"
+            } else if has_response {
+                "responded"
+            } else {
+                "prepared"
+            };
+            let failure = if failed {
+                Some(Failure {
+                    record_id: step_id,
+                    kind: error_kind.filter(|value| {
+                        matches!(
+                            value.as_str(),
+                            "budget"
+                                | "cancelled"
+                                | "configuration"
+                                | "http"
+                                | "incomplete"
+                                | "orphaned"
+                                | "policy"
+                                | "protocol"
+                                | "provider"
+                                | "rate_limit"
+                                | "server"
+                                | "timeout"
+                                | "tool"
+                                | "transport"
+                                | "unsupported"
+                        )
+                    }),
+                    code: error_code.filter(|value| {
+                        matches!(
+                            value.as_str(),
+                            "http_status"
+                                | "http_transport"
+                                | "transport_timeout"
+                                | "total_deadline"
+                                | "stream_idle"
+                                | "response_headers_idle"
+                                | "provider_rate_limit"
+                                | "provider_server_error"
+                                | "provider_error"
+                                | "provider_error_event"
+                                | "member_provider_error"
+                                | "model_admission_refused"
+                                | "member_stopped"
+                                | "cancelled"
+                                | "startup_recovery"
+                                | "member_step_budget"
+                                | "member_request_budget"
+                                | "member_tool_budget"
+                                | "member_context_budget"
+                                | "member_time_budget"
+                                | "member_tool_outcome_unknown"
+                                | "member_empty_output"
+                                | "member_no_text"
+                                | "output_length"
+                                | "restricted_output"
+                                | "tool_call_batch_limit"
+                        )
+                    }),
+                    http_status: http_status
+                        .filter(|value| (100..=599).contains(value))
+                        .map(|value| value as u16),
+                })
+            } else {
+                None
+            };
+            let tools =
+                self.observed_message_step_tools(team_id, member_id, &run_id_text, index)?;
+            let truncated_tools = tools.0;
+            let tools = tools.1;
+            let step_truncated = content_truncated || reasoning_truncated || truncated_tools;
+            let step = MessageStep {
+                index: u32::try_from(index).unwrap_or(0),
+                status: step_status.to_owned(),
+                created_at,
+                completed_at,
+                finish_reason,
+                content,
+                reasoning_content,
+                content_truncated,
+                reasoning_truncated,
+                failure,
+                tools,
+                truncated: step_truncated,
+            };
+            let size = serde_json::to_vec(&step).map_err(storage_error)?.len();
+            if total_bytes.saturating_add(size) > MESSAGE_RUN_RUN_BYTES {
+                truncated = true;
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(size);
+            if step_truncated {
+                truncated = true;
+            }
+            steps.push(step);
+        }
+        if steps.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(MessageRun {
+            run_id,
+            status: status.to_owned(),
+            steps,
+            truncated,
+        }))
+    }
+
+    fn observed_message_step_tools(
+        &self,
+        team_id: &str,
+        member_id: &str,
+        run_id: &str,
+        step_index: i64,
+    ) -> Result<(bool, Vec<MessageTool>), RpcError> {
+        let max_bytes = i64::try_from(MESSAGE_RUN_TOOL_BYTES + 1).unwrap_or(i64::MAX);
+        let mut stmt = self
+            .db
+            .prepare(
+                "SELECT provider_tool_id,tool_name,
+                    substr(CAST(arguments_raw AS BLOB),1,?5),
+                    status,effect,
+                    CASE WHEN result_json IS NOT NULL
+                         THEN substr(CAST(result_json AS BLOB),1,?6) END,
+                    created_at,started_at,finished_at
+                 FROM team_member_tool_calls
+                 WHERE team_id=?1 AND member_id=?2 AND run_id=?3 AND step_index=?4
+                 ORDER BY created_at,rowid LIMIT 65",
+            )
+            .map_err(storage_error)?;
+        let rows = stmt
+            .query_map(
+                params![team_id, member_id, run_id, step_index, max_bytes, max_bytes],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<Vec<u8>>>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<Vec<u8>>>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                        row.get::<_, Option<String>>(8)?,
+                    ))
+                },
+            )
+            .map_err(storage_error)?;
+        let mut tools = Vec::new();
+        let mut truncated = false;
+        for row in rows {
+            let (
+                provider_tool_id,
+                name,
+                arguments_blob,
+                status,
+                effect,
+                result_blob,
+                created_at,
+                started_at,
+                finished_at,
+            ) = row.map_err(storage_error)?;
+            if tools.len() >= 64 {
+                truncated = true;
+                break;
+            }
+            let (arguments, arguments_truncated) =
+                bounded_utf8_column(arguments_blob, MESSAGE_RUN_TOOL_BYTES);
+            let (result, result_truncated) =
+                bounded_utf8_column(result_blob, MESSAGE_RUN_TOOL_BYTES);
+            if arguments_truncated || result_truncated {
+                truncated = true;
+            }
+            tools.push(MessageTool {
+                provider_tool_id,
+                name,
+                arguments: arguments.unwrap_or_default(),
+                result,
+                status,
+                effect,
+                created_at,
+                started_at,
+                finished_at,
+                arguments_truncated,
+                result_truncated,
+            });
+        }
+        Ok((truncated, tools))
     }
 
     fn observed_team_runs(&self, team_id: &str, member_id: &str) -> Result<Vec<Run>, RpcError> {

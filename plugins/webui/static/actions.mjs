@@ -4,6 +4,7 @@ import {isNetworkUnreachableText,isTransientBannerText} from './rpc.mjs';
 import {$,status} from './views/dom.mjs';
 import {questionOperationId} from './views/questions.mjs';
 import {imageInputAvailable,imageSources} from './images.mjs';
+import {fitComposerTextarea} from './composer-sizing.mjs';
 
 const HASH=/^[0-9a-f]{64}$/;
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -99,7 +100,7 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
         if(feedback&&!matches(result))throw Error('发送响应身份不匹配，请核对上次发送');
         if(state.pendingSubmissions.get(session)===pending)state.pendingSubmissions.delete(session);
         imageUploads?.accept(pending.params.images);
-                if($('composer-input').value===pending.text){$('composer-input').value='';state.drafts.set(session,'');}
+                if($('composer-input').value===pending.text){$('composer-input').value='';state.drafts.set(session,'');fitComposerTextarea($('composer-input'),undefined,{force:true});}
         if($('composer-images')?.value===pending.paths){$('composer-images').value='';state.imageDrafts.set(session,'');}
         // The send button is re-rendered after submit; keep the caret in the
         // composer instead of dropping focus to BODY (WDC-006).
@@ -141,7 +142,7 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
       if(spec.method==='session.command'){
         return action(spec.method,spec.params,{message:'命令已处理',accept(){
           state.pendingSubmissions.delete(state.session.id);
-          if($('composer-input').value===text){$('composer-input').value='';state.drafts.set(state.session.id,'');}
+          if($('composer-input').value===text){$('composer-input').value='';state.drafts.set(state.session.id,'');fitComposerTextarea($('composer-input'),undefined,{force:true});}
           if($('composer-images')?.value===paths){$('composer-images').value='';state.imageDrafts.set(state.session.id,'');}
           if(/^\/stop\b/.test(text.trim()))retainInterruptedPreview(state);
           clearPreview(state);
@@ -372,7 +373,7 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
       if(inputTimeout?.operation===pending.operation){
         clearInputBanner(inputTimeout.node);inputTimeout=null;
       }
-      if($('composer-input').value===pending.text){$('composer-input').value='';state.drafts.set(session,'');}
+      if($('composer-input').value===pending.text){$('composer-input').value='';state.drafts.set(session,'');fitComposerTextarea($('composer-input'),undefined,{force:true});}
       if($('composer-images')?.value===pending.paths){$('composer-images').value='';state.imageDrafts.set(session,'');}
       return;
     }

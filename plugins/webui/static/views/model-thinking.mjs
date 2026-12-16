@@ -124,40 +124,65 @@ export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit
   const enableLabel = el('label','check'); enableLabel.setAttribute('for',checkbox.id);
   enableLabel.append(checkbox, doc.createTextNode('声明模型支持配置思考挡位'));
   const pane = el('div', 'settings-thinking-pane');
-  const addGrid = el('div','settings-thinking-controls');
   const addPanel = el('div', 'settings-thinking-add-panel');
   addPanel.id = prefix+'-add-panel';
   addPanel.hidden = true;
+  const addHead = el('div','settings-thinking-add-head');
+  addHead.append(el('strong','','添加挡位'),el('span','settings-thinking-add-sub','选择协议挡位或输入自定义名称'));
   const preset = el('select'); preset.id = prefix+'-preset';
-  const alias = el('input'); alias.id = prefix+'-alias'; alias.placeholder = '例如 high 或 careful'; alias.maxLength = 128;
+  const alias = el('input'); alias.id = prefix+'-alias'; alias.placeholder = '如 careful'; alias.maxLength = 128;
   const defaultSelect = el('select'); defaultSelect.id = prefix+'-default_thinking_level';
   const choices = policy.mode === 'anthropic_thinking' ? policy.modes : policy.efforts;
-  const addPreset = button(prefix+'-add-preset', '添加选项', () => {
-    if (!choices.includes(preset.value)) return;
+  const addNote = el('p','hint settings-thinking-add-note');
+  addNote.id = prefix+'-add-note';
+  addNote.setAttribute('role','status'); addNote.setAttribute('aria-live','polite');
+  const setAddNote = (text, tone='') => {
+    addNote.textContent = text;
+    addNote.className = 'hint settings-thinking-add-note' + (tone ? ' ' + tone : '');
+  };
+  const presetRow = el('div','settings-thinking-add-row');
+  const presetLabel = el('label','','协议挡位'); presetLabel.setAttribute('for',preset.id);
+  const addPreset = button(prefix+'-add-preset', '添加', () => {
+    if (!choices.includes(preset.value)) { setAddNote('请选择要添加的协议挡位。','is-error'); return; }
     const id = preset.value;
     add(id, policy.mode === 'anthropic_thinking'
       ? (id === 'adaptive' ? {anthropic_thinking:{type:id}} : null)
       : sameNameMapping(id), policy.mode === 'anthropic_thinking' && id === 'enabled');
   });
-  preset.onchange = () => { addPreset.disabled = !choices.includes(preset.value) || levels.length >= maxLevels; };
-  const addAlias = button(prefix+'-add-alias', '添加名称', () => {
+  addPreset.setAttribute('aria-label','添加协议挡位');
+  presetRow.append(presetLabel,preset,addPreset);
+  const presetEmpty = el('p','hint settings-thinking-add-empty','协议声明的挡位已全部添加。');
+  presetEmpty.id = prefix+'-add-empty';
+  presetEmpty.hidden = true;
+  const aliasRow = el('div','settings-thinking-add-row');
+  const aliasLabel = el('label','','自定义'); aliasLabel.setAttribute('for',alias.id);
+  const addAlias = button(prefix+'-add-alias', '添加', () => {
     const id = alias.value.trim();
     const mapping = policy.mode === 'anthropic_thinking' ? null : sameNameMapping(id);
-    if (add(id,mapping)) alias.value = '';
+    if (add(id,mapping)) { alias.value = ''; alias.oninput(); }
   });
-  addGrid.append(field('添加协议支持的挡位', preset, addPreset),field('自定义挡位名',alias,addAlias));
-  addPanel.append(addGrid);
+  addAlias.setAttribute('aria-label','添加自定义挡位');
+  aliasRow.append(aliasLabel,alias,addAlias);
+  preset.onchange = () => { setAddNote(''); updateAddState(); };
+  alias.oninput = () => { setAddNote(''); updateAddState(); };
+  alias.onkeydown = event => {
+    if (event.key !== 'Enter') return;
+    event.preventDefault?.();
+    addAlias.onclick?.();
+  };
+  addPanel.append(addHead,presetRow,presetEmpty,aliasRow,addNote);
   const defaultField = field('模型默认挡位', defaultSelect);
   defaultField.className += ' settings-thinking-default';
   const bar = el('div', 'settings-thinking-bar');
-  const addToggle = button(prefix+'-add-toggle', '＋ 添加更多挡位', () => setAddPanelOpen(addPanel.hidden));
+  const addToggle = button(prefix+'-add-toggle', '＋ 添加挡位', () => setAddPanelOpen(addPanel.hidden));
   addToggle.className = 'settings-thinking-add-toggle';
   addToggle.setAttribute('aria-expanded', 'false');
   addToggle.setAttribute('aria-controls', addPanel.id);
   function setAddPanelOpen(open) {
     addPanel.hidden = !open;
     addToggle.setAttribute('aria-expanded', String(open));
-    addToggle.textContent = open ? '收起添加' : '＋ 添加更多挡位';
+    addToggle.textContent = open ? '收起' : '＋ 添加挡位';
+    if (open) updateAddState();
   }
   bar.append(defaultField, addToggle);
   pane.append(rows,bar,addPanel,status);
@@ -205,15 +230,34 @@ export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit
     return policy.efforts.includes(id) && !policy.implicit.includes(id) ? {reasoning_effort:id} : null;
   }
   function add(id,mapping,manualBudget = false) {
-    if (!enabled || !ELIGIBLE.test(id) || levels.includes(id) || levels.length >= maxLevels) {
-      status.textContent = '挡位名为空、重复、超出数量上限，或含字母、数字、点、下划线、连字符以外的字符。';
-      return false;
-    }
+    if (!enabled) { setAddNote('请先开启思考挡位。','is-error'); return false; }
+    if (!id) { setAddNote('请输入挡位名。','is-error'); return false; }
+    if (!ELIGIBLE.test(id)) { setAddNote('挡位名只能包含字母、数字、点、下划线和连字符。','is-error'); return false; }
+    if (levels.includes(id)) { setAddNote('挡位「'+id+'」已存在。','is-error'); return false; }
+    if (levels.length >= maxLevels) { setAddNote('已达到挡位数量上限（'+maxLevels+'）。','is-error'); return false; }
     levels.push(id); if (mapping) mappings.set(id,mapping);
     if (manualBudget) pendingBudgets.set(id,'');
     publish(); render();
     if (manualBudget) doc.getElementById(prefix+'-budget-'+id)?.focus();
     return true;
+  }
+  function updateAddState() {
+    const addable = choices.filter(value => !levels.includes(value));
+    const maxed = levels.length >= maxLevels;
+    presetRow.hidden = maxed || addable.length === 0;
+    presetEmpty.hidden = !maxed && addable.length > 0;
+    presetEmpty.textContent = maxed ? '已达到挡位数量上限（'+maxLevels+'）。' : '协议声明的挡位已全部添加。';
+    preset.disabled = maxed || addable.length === 0;
+    alias.disabled = maxed;
+    aliasRow.hidden = maxed;
+    addPreset.disabled = maxed || addable.length === 0 || !addable.includes(preset.value);
+    const value = alias.value.trim();
+    addAlias.disabled = maxed || !value || !ELIGIBLE.test(value) || levels.includes(value);
+    addToggle.title = maxed ? '已达到挡位数量上限' : '';
+    if (maxed) setAddNote('移除已有挡位后可继续添加。');
+    else if (addNote.textContent === '移除已有挡位后可继续添加。') setAddNote('');
+    if (!maxed && value && !ELIGIBLE.test(value)) setAddNote('挡位名只能包含字母、数字、点、下划线和连字符。','is-error');
+    else if (!maxed && value && levels.includes(value)) setAddNote('挡位「'+value+'」已存在。','is-error');
   }
   function writeMapping(id,mapping) {
     mappings.set(id,mapping); publish(); sync();
@@ -320,15 +364,14 @@ export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit
     }
     const addable = choices.filter(value=>!levels.includes(value));
     const selected = preset.value;
-    options(preset,['',...addable],value=>value?(MODE_LABELS[value]??value):'请选择');
+    options(preset,['',...addable],value=>value?(MODE_LABELS[value]??value):'选择协议挡位');
     preset.value = addable.includes(selected)?selected:'';
-    addPreset.disabled=!addable.includes(preset.value)||levels.length>=maxLevels;
-    addAlias.disabled=levels.length>=maxLevels;
     const invalidDefault = defaultLevel && !available.includes(defaultLevel);
     options(defaultSelect,['',...available,...(invalidDefault?[defaultLevel]:[])],
       value=>value===invalidDefault&&value?'原默认尚未配置：'+value:value||'不设置默认挡位');
     if (invalidDefault) defaultSelect.childNodes[defaultSelect.childNodes.length-1].disabled=true;
     defaultSelect.value=defaultLevel;
+    updateAddState();
     status.textContent = '已配为会话挡位：'+(available.join('、')||'无')
       +(missing.length?'。待补配置：'+missing.join('、'):'')+'。';
   }

@@ -1395,71 +1395,117 @@ impl Engine {
         loop {
             self.control()?;
             let (request, inbox) = self.request_with_deliveries().await?;
-            step_index = step_index.checked_add(1).ok_or_else(|| {
-                member_error("member_step_overflow", "internal", "member step overflow")
-            })?;
-            let request_id = Uuid::new_v4();
-            self.runtime
-                .admit_budget(
-                    self.session,
-                    self.run_id,
-                    request_id,
-                    "member",
-                    &self.model,
-                    &request,
-                )
-                .await?;
-            if let Err(error) = self.prepare_step(step_index, &request, inbox.clone()).await {
-                self.settle_unsent_step(request_id, inbox).await?;
-                return Err(error);
-            }
-            self.steps = self.steps.saturating_add(1);
-            self.requests = self.requests.saturating_add(1);
-
-            if self.control().is_err() || !self.runtime.member_send_allowed(self.session) {
-                self.settle_unsent_step(request_id, inbox).await?;
-                return Err(problem("session stopped before member send"));
-            }
-            let admission = || {
-                if self.control().is_err() || !self.runtime.member_send_allowed(self.session) {
-                    return Err(chat::ProviderError::admission_refused());
-                }
-                Ok(())
-            };
-            let completion = match self
-                .model
-                .client
-                .complete_with_admission(request, self.token.clone(), None, Some(&admission))
-                .await
-            {
-                Ok(completion) => completion,
-                Err(error) => {
-                    if error.code() == "model_admission_refused" {
-                        self.settle_unsent_step(request_id, inbox).await?;
-                    } else {
-                        let usage = error
-                            .partial()
-                            .and_then(|value| value.get("usage"))
-                            .filter(|value| value.is_object())
-                            .cloned();
-                        self.runtime
-                            .settle_budget(self.session, request_id, "failed", usage)
-                            .await?;
+            let attempts = self.settings.model_retry_limit.saturating_add(1);
+            let mut protocol_retry_used = false;
+            let mut attempt = 0u32;
+            let completion = loop {
+                self.control()?;
+                step_index = step_index.checked_add(1).ok_or_else(|| {
+                    member_error("member_step_overflow", "internal", "member step overflow")
+                })?;
+                let request_id = Uuid::new_v4();
+                self.runtime
+                    .admit_budget(
+                        self.session,
+                        self.run_id,
+                        request_id,
+                        "member",
+                        &self.model,
+                        &request,
+                    )
+                    .await?;
+                // The first attempt owns the durable delivery receipts. Retry
+                // attempts reuse the exact frozen request, so the delivered
+                // messages remain attached to the first attempt's evidence.
+                let attempt_inbox = if attempt == 0 {
+                    inbox.clone()
+                } else {
+                    InboxBatch {
+                        ids: Vec::new(),
+                        injected_at: inbox.injected_at.clone(),
                     }
-                    let error = provider_error(error);
-                    self.record_step(step_index, None, Some(&error)).await?;
+                };
+                if let Err(error) = self
+                    .prepare_step(step_index, &request, attempt_inbox.clone())
+                    .await
+                {
+                    self.settle_unsent_step(request_id, attempt_inbox).await?;
                     return Err(error);
                 }
+                self.steps = self.steps.saturating_add(1);
+                self.requests = self.requests.saturating_add(1);
+
+                if self.control().is_err() || !self.runtime.member_send_allowed(self.session) {
+                    self.settle_unsent_step(request_id, attempt_inbox).await?;
+                    return Err(problem("session stopped before member send"));
+                }
+                let admission = || {
+                    if self.control().is_err() || !self.runtime.member_send_allowed(self.session) {
+                        return Err(chat::ProviderError::admission_refused());
+                    }
+                    Ok(())
+                };
+                match self
+                    .model
+                    .client
+                    .complete_with_admission(
+                        request.clone(),
+                        self.token.clone(),
+                        None,
+                        Some(&admission),
+                    )
+                    .await
+                {
+                    Ok(completion) => {
+                        self.runtime
+                            .settle_budget(
+                                self.session,
+                                request_id,
+                                "completed",
+                                completion.usage.clone(),
+                            )
+                            .await?;
+                        break completion;
+                    }
+                    Err(error) => {
+                        if error.code() == "model_admission_refused" {
+                            self.settle_unsent_step(request_id, attempt_inbox).await?;
+                        } else {
+                            let usage = error
+                                .partial()
+                                .and_then(|value| value.get("usage"))
+                                .filter(|value| value.is_object())
+                                .cloned();
+                            self.runtime
+                                .settle_budget(self.session, request_id, "failed", usage)
+                                .await?;
+                        }
+                        let retryable = super::retry::should_retry_provider(
+                            &error,
+                            attempt,
+                            attempts,
+                            &mut protocol_retry_used,
+                        );
+                        let error = provider_error(error);
+                        self.record_step(step_index, None, Some(&error)).await?;
+                        if !retryable {
+                            return Err(error);
+                        }
+                        if super::retry::wait_retry_backoff(&self.token, attempt)
+                            .await
+                            .is_err()
+                        {
+                            return Err(member_error(
+                                "member_stopped",
+                                "cancelled",
+                                "member run was stopped",
+                            ));
+                        }
+                        attempt = attempt.saturating_add(1);
+                    }
+                }
             };
 
-            self.runtime
-                .settle_budget(
-                    self.session,
-                    request_id,
-                    "completed",
-                    completion.usage.clone(),
-                )
-                .await?;
             let parsed = member_call_slots(&completion.message);
             let slots = match parsed {
                 Ok(slots) => slots,

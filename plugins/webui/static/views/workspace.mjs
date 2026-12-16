@@ -1,5 +1,5 @@
 import {el,boundedPre,clipped,patchChildren} from '../renderers/safe.mjs';
-import {messageNode,renderPreview,followReasoningOnOpen,transcriptRows,toolCard} from '../renderers/messages.mjs';
+import {messageNode,messageReasoningNode,renderPreview,followReasoningOnOpen,transcriptRows,toolCard} from '../renderers/messages.mjs';
 import {decimal,mergeRecords,TRANSCRIPT_WINDOW,eligibility,workspaceWritable,context,current,operationId,activeSession,pendingApprovalId,permissionScope,outcomeAcknowledgementSupported,outcomeAcknowledgementEligible,sessionSettingBlock,LIVE_SESSION_SETTINGS,SESSION_PERMISSION_SET} from '../state.mjs';
 import {$,status,option,capabilityControls} from './dom.mjs';
 import {formatLocalTime,formatTimeRange} from '../time.mjs';
@@ -527,6 +527,121 @@ const zonedMillis = value => {
   // Date.parse truncates to milliseconds; the Core's durable time has microseconds.
   return match?Date.parse(value)+Number('0.'+(match[1]?.slice(3)||'0')):NaN;
 };
+function transcriptRowKey(row) {
+  return JSON.stringify([row.item?'item':row.source?'call':'result',
+    row.item?.event_id??row.source?.event_id??row.result?.event_id,row.index??null]);
+}
+function isDirectUserRow(row) {
+  return !!(row.item?.type==='user.message'
+    &&(!row.item.injection?.origin||row.item.injection.origin==='user'));
+}
+function isTurnWorkRow(row) {
+  if(row.call||row.result)return true;
+  return row.item?.message?.role==='assistant';
+}
+function itemAnswerText(item) {
+  if(typeof item?.display_content==='string')return item.display_content;
+  return typeof item?.message?.content==='string'?item.message.content:'';
+}
+function hasReasoningContent(item,canExpand) {
+  const reasoning=typeof item?.message?.reasoning_content==='string'&&item.message.reasoning_content.trim();
+  return !!(reasoning||(canExpand&&item?.thinking_truncated===true));
+}
+function formatWorkDuration(ms) {
+  if(typeof ms!=='number'||!Number.isFinite(ms)||ms<0)return '';
+  const seconds=Math.max(1,Math.round(ms/1000));
+  if(seconds<60)return seconds+' 秒';
+  const minutes=Math.floor(seconds/60),rest=seconds%60;
+  if(minutes<60)return minutes+' 分'+(rest?' '+rest+' 秒':'');
+  const hours=Math.floor(minutes/60),mins=minutes%60;
+  return hours+' 小时'+(mins?' '+mins+' 分':'');
+}
+function turnWorkDuration(rows,workRegion,finalIndex) {
+  let start=Infinity,end=-Infinity,total=0;
+  const observe=index=>{
+    if(index<0)return;
+    const row=rows[index];
+    if(!row||(!isTurnWorkRow(row)&&index!==finalIndex))return;
+    const item=row.item??row.result;
+    if(!item)return;
+    const assistant=item.message?.role==='assistant';
+    const rawDuration=assistant?item.request_duration_ms:item.duration_ms;
+    const duration=Number.isSafeInteger(rawDuration)&&rawDuration>=0?rawDuration:null;
+    if(duration!==null)total+=duration;
+    const endAt=zonedMillis(item.created_at);
+    if(Number.isFinite(endAt)){
+      end=Math.max(end,endAt);
+      if(duration!==null)start=Math.min(start,endAt-duration);
+      else if(assistant)start=Math.min(start,endAt);
+    }
+  };
+  for(const index of workRegion)observe(index);
+  observe(finalIndex);
+  if(Number.isFinite(start)&&Number.isFinite(end)&&end>=start)return Math.max(0,end-start);
+  return total>0?total:null;
+}
+function turnRunOutcome(state,older,runIds,isLastTurn) {
+  if(!older&&isLastTurn&&state.data?.active_run_id)return state.data?.controls?.user_stopped?'stopping':'running';
+  const runs=Array.isArray(state.data?.runs)?state.data.runs:[];
+  const byId=new Map(runs.map(run=>[run?.id,run]));
+  let latest=null;
+  for(const id of runIds){const run=byId.get(id);if(run)latest=run;}
+  if(latest){
+    if(latest.status==='active'||latest.status==='waiting_approval')return 'running';
+    if(['stopped','cancelled','interrupted'].includes(latest.status)||latest.reason==='stopped')return 'stopped';
+    if(['failed','needs_review','orphaned'].includes(latest.status))return 'failed';
+    if(latest.status==='completed')return 'completed';
+  }
+  if(!older&&isLastTurn&&state.data?.controls?.user_stopped)return 'stopped';
+  return null;
+}
+function annotateTranscriptTurns(rows,{state,older,canExpand}) {
+  const annotations=new Map();
+  const userIndexes=[];
+  rows.forEach((row,index)=>{if(isDirectUserRow(row))userIndexes.push(index);});
+  if(!userIndexes.length)return annotations;
+  for(let u=0;u<userIndexes.length;u++){
+    const userIndex=userIndexes[u],end=userIndexes[u+1]??rows.length;
+    const isLastTurn=u===userIndexes.length-1;
+    const body=[];
+    for(let index=userIndex+1;index<end;index++)body.push(index);
+    let lastWork=-1;
+    for(let at=body.length-1;at>=0;at--){
+      if(isTurnWorkRow(rows[body[at]])){lastWork=at;break;}
+    }
+    let finalPos=-1;
+    if(lastWork>=0){
+      const row=rows[body[lastWork]],calls=row.item?.message?.tool_calls;
+      if(row.item?.message?.role==='assistant'&&!(Array.isArray(calls)&&calls.length)
+        &&itemAnswerText(row.item).trim())finalPos=lastWork;
+    }
+    const hasFinal=finalPos>=0;
+    const workRegion=body.slice(0,hasFinal?finalPos:body.length);
+    const finalIndex=hasFinal?body[finalPos]:-1;
+    const finalItem=hasFinal?rows[finalIndex].item:null;
+    const hasWorkRow=workRegion.some(index=>isTurnWorkRow(rows[index]));
+    const splitReasoning=hasFinal&&hasReasoningContent(finalItem,canExpand);
+    if(!hasWorkRow&&!splitReasoning)continue;
+    const runIds=[];
+    for(const index of body){
+      for(const candidate of [rows[index].item,rows[index].source,rows[index].result]){
+        const id=candidate?.run_id;
+        if(typeof id==='string'&&id&&!runIds.includes(id))runIds.push(id);
+      }
+    }
+    let status;
+    if(!older&&isLastTurn&&state.data?.active_run_id)status=state.data?.controls?.user_stopped?'stopping':'running';
+    else status=turnRunOutcome(state,older,runIds,isLastTurn)??(hasFinal?'completed':'stopped');
+    const collapsible=hasFinal&&status==='completed';
+    const durationMs=collapsible?turnWorkDuration(rows,workRegion,finalIndex):null;
+    const spec={key:'turn-work:'+transcriptRowKey(rows[userIndex]),
+      finalRowKey:hasFinal?transcriptRowKey(rows[finalIndex]):null,
+      finalItem,splitReasoning,status,collapsible,durationMs};
+    for(const index of workRegion)annotations.set(index,{group:spec,role:'work'});
+    if(finalIndex>=0)annotations.set(finalIndex,{group:spec,role:'final',omitReasoning:splitReasoning});
+  }
+  return annotations;
+}
 export function activityStatus(data, life = 'active', pendingApproval = data?.pending_approval_id ?? data?.session?.pending_approval_id) {
   if (!data) return {state: 'unavailable', label: '—', warning: false, title: '选择会话后显示活动状态。'};
   const controls = data.controls ?? {};
@@ -759,7 +874,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
   const runActivity=createRunActivityView(state);
   const activityScroller=()=>{const panel=$('activity-details');return panel?.dataset.tabActive==='true' ? $('inspector') : null;};
   const rowLimit=300;
-  let rowsByKey=new Map(),dividersByKey=new Map(),shownWindow,pendingLiveTop=false,historyNavigation,initialNotice,earlierRowEnd=0;
+  let rowsByKey=new Map(),dividersByKey=new Map(),turnGroupsByKey=new Map(),reasoningNodesByKey=new Map(),turnFoldOpen=new Map(),shownWindow,pendingLiveTop=false,historyNavigation,initialNotice,earlierRowEnd=0;
   const scroller=$('conversation-scroll');
   const lazyPreview=createTranscriptPreview(state,scroller,{rpc:previewRpc,onUnauthorized:onPreviewUnauthorized});
   const previewBox=$('preview-box'),previewReply=$('preview-text'),previewMeta=$('preview-meta');
@@ -855,7 +970,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     if(event.target===scroller&&event.key==='End'&&atBottom()&&!state.timeline.older){follow();syncHistoryControls();rememberScroll();}
     else if(['Enter',' ','Home','End','ArrowUp','ArrowDown','PageUp','PageDown'].includes(event.key))holdCard(event);
   });
-  function clearTranscript(){runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();shownWindow=undefined;pendingLiveTop=false;earlierRowEnd=0;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
+  function clearTranscript(){runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();turnGroupsByKey.clear();reasoningNodesByKey.clear();turnFoldOpen.clear();shownWindow=undefined;pendingLiveTop=false;earlierRowEnd=0;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
   function initialHistory(scroller,transcript,session){
     const welcome=$('transcript-empty');
     welcome.hidden=!!session||rowsByKey.size>0;
@@ -995,12 +1110,15 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const variant=JSON.stringify([imageInputAvailable(state),artifactDeliveryAvailable(state),state.capabilities.has('session.asset')]);
     const canExpand=lazyPreview.available();
     lazyPreview.sync();
-    const signature=JSON.stringify([state.epoch,state.connectionEpoch,!!older,older?.rowEnd,variant,canExpand,records.map(record=>[record.event_id,effects.get(record.event_id),record.request_duration_ms??null,record.duration_ms??null])]);
+    const turnState=JSON.stringify([state.data?.active_run_id??null,state.data?.controls?.user_stopped===true,
+      (Array.isArray(state.data?.runs)?state.data.runs:[]).map(run=>[run?.id??null,run?.status??null,run?.reason??null,run?.finished_at??null])]);
+    const signature=JSON.stringify([state.epoch,state.connectionEpoch,!!older,older?.rowEnd,variant,canExpand,turnState,records.map(record=>[record.event_id,effects.get(record.event_id),record.request_duration_ms??null,record.duration_ms??null])]);
     if(signature!==transcriptSignature){
       const modeChanged=older!==shownWindow;
       if(modeChanged)reader=null;
       const options={imageNodes:imageViews?.nodes,artifactNodes:artifactViews?.nodes,toolEffect:id=>effects.get(id),expandTranscript:canExpand?lazyPreview.bind:null,fileLink:typeof openFile==='function'?(path=>void openFile(path)):null};
       const rows=transcriptRows(records),next=new Map();
+      const annotations=annotateTranscriptTurns(rows,{state,older,canExpand});
       const active=document.activeElement,focusSelector='button,summary,a[href],[tabindex]';
       const pane=scroller.getBoundingClientRect?.();
       const reading=reader&&scroller.contains(reader)&&disclosureOf(reader)?.open?reader:null;
@@ -1024,9 +1142,11 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       for(let i=Math.min(older?.rowEnd??rows.length,rows.length)-1;i>=0;i--){
         if(next.size===rowLimit){earlierRowEnd=i+1;break;}
         const row=rows[i],item=row.item??row.result??row.source;
-        const key=JSON.stringify([row.item?'item':row.source?'call':'result',row.item?.event_id??row.source?.event_id??row.result?.event_id,row.index??null]);
+        const key=transcriptRowKey(row);
+        const annotation=annotations.get(i);
+        const omitReasoning=annotation?.omitReasoning===true;
         const attachments=item?.images?.length||item?.documents?.length||item?.artifact_display?.items?.length;
-        const token=JSON.stringify([row.result?.event_id,effects.get(row.result?.event_id),row.item?.request_duration_ms??null,row.result?.duration_ms??null,attachments?variant:null,attachments?state.connectionEpoch:null,canExpand]);
+        const token=JSON.stringify([row.result?.event_id,effects.get(row.result?.event_id),row.item?.request_duration_ms??null,row.result?.duration_ms??null,attachments?variant:null,attachments?state.connectionEpoch:null,canExpand,omitReasoning]);
         // A result may gain a late invocation or lose its invocation when
         // retention trims it. Preserve that result's open viewport either way.
         const resultId=row.result?.event_id;
@@ -1035,24 +1155,128 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         const oldKey=!rowsByKey.has(key)&&priorResultKey&&(key===orphanKey||priorResultKey===orphanKey)?priorResultKey:key;
         const old=rowsByKey.get(oldKey);
         if(oldKey!==key)rekeyed.set(oldKey,key);
-        const node=oldKey===key&&old?.token===token?old.node:row.item?messageNode(document,row.item,options):toolCard(document,row,options,old?.node);
+        const rowOptions=omitReasoning?{...options,omitReasoning:true}:options;
+        const node=oldKey===key&&old?.token===token?old.node:row.item?messageNode(document,row.item,rowOptions):toolCard(document,row,options,old?.node);
         if(!node)continue;
         if(old&&node!==old.node){
           const open=new Set([...old.node.querySelectorAll?.('details[data-fold-key][open]')??[]].map(fold=>fold.dataset.foldKey));
           for(const fold of node.querySelectorAll?.('details[data-fold-key]')??[])if(fold.dataset.lazyPreview!=='true'&&open.has(fold.dataset.foldKey))fold.open=true;
         }
         if(activeKey===oldKey)replacementFocus=node.contains(active)?active:node.querySelectorAll?.(focusSelector)?.[activeIndex];
-        next.set(key,{node,token,resultId,turnMeta:{userTurn:!!(row.item?.type==='user.message'&&(!row.item.injection?.origin||row.item.injection.origin==='user')),createdAt:item?.created_at??null,turnIndex:Number.isSafeInteger(item?.turn_index)&&item.turn_index>0?item.turn_index:null}});
+        next.set(key,{node,token,resultId,row,rowIndex:i,annotation,turnMeta:{userTurn:isDirectUserRow(row),createdAt:item?.created_at??null,turnIndex:Number.isSafeInteger(item?.turn_index)&&item.turn_index>0?item.turn_index:null}});
       }
       const ordered=[...next].reverse();
+      const includedKeys=new Set(ordered.map(([entryKey])=>entryKey));
+      const buckets=new Map();
+      for(const [entryKey,entry] of ordered){
+        const annotation=entry.annotation;
+        if(!annotation)continue;
+        const spec=annotation.group;
+        let bucket=buckets.get(spec.key);
+        if(!bucket){bucket={spec,work:[]};buckets.set(spec.key,bucket);}
+        if(annotation.role==='work')bucket.work.push(entry);
+      }
+      const usedGroupKeys=new Set(),usedReasoningKeys=new Set();
+      const buildReasoningNode=(cacheKey,item)=>{
+        const token=JSON.stringify([item.event_id,item.seq??null,item.created_at??null,item.thinking_truncated===true,canExpand]);
+        const old=reasoningNodesByKey.get(cacheKey);
+        if(old&&old.token===token)return old.node;
+        const node=messageReasoningNode(document,item,options);
+        if(node&&old?.node){
+          const open=new Set([...old.node.querySelectorAll?.('details[data-fold-key][open]')??[]].map(fold=>fold.dataset.foldKey));
+          for(const fold of node.querySelectorAll?.('details[data-fold-key]')??[])if(open.has(fold.dataset.foldKey))fold.open=true;
+        }
+        if(node)reasoningNodesByKey.set(cacheKey,{node,token});
+        else reasoningNodesByKey.delete(cacheKey);
+        usedReasoningKeys.add(cacheKey);
+        return node;
+      };
+      const buildTurnGroup=(spec,bucket)=>{
+        const hasFinalVisible=spec.finalRowKey!==null&&includedKeys.has(spec.finalRowKey);
+        let cached=turnGroupsByKey.get(spec.key);
+        if(!cached){
+          const node=el(document,'section','turn-work');
+          node.dataset.turnKey=spec.key;
+          const details=el(document,'details','turn-work-details');
+          const summary=el(document,'summary','turn-work-summary');
+          const label=el(document,'span','turn-work-label');
+          const chevron=el(document,'span','turn-work-chevron');
+          chevron.setAttribute('aria-hidden','true');
+          summary.append(label,chevron);
+          const body=el(document,'div','turn-work-body');
+          details.append(summary,body);
+          node.append(details);
+          cached={node,details,summary,label,body,groupKey:spec.key};
+          summary.onclick=event=>{if(details.dataset.collapsible!=='true')event.preventDefault?.();};
+          details.addEventListener('toggle',()=>{
+            if(details.dataset.collapsible==='true'){
+              turnFoldOpen.set(cached.groupKey,details.open===true);
+              summary.setAttribute('aria-expanded',String(details.open===true));
+            }else if(details.open!==true)details.open=true;
+          });
+          turnGroupsByKey.set(spec.key,cached);
+        }
+        const collapsible=spec.collapsible&&hasFinalVisible;
+        let labelText;
+        if(spec.status==='running')labelText='正在工作';
+        else if(spec.status==='stopping')labelText='正在停止';
+        else if(spec.status==='stopped')labelText='已停止';
+        else if(spec.status==='failed')labelText='本轮失败';
+        else if(!hasFinalVisible)labelText='过程';
+        else {
+          const duration=formatWorkDuration(spec.durationMs);
+          labelText=duration?`已工作 ${duration}`:'已工作';
+        }
+        cached.node.dataset.turnKey=spec.key;
+        cached.node.dataset.turnStatus=spec.status;
+        cached.details.dataset.collapsible=String(collapsible);
+        cached.details.dataset.status=spec.status;
+        cached.details.dataset.foldKey=JSON.stringify([spec.key,'work']);
+        if(cached.label.textContent!==labelText)cached.label.textContent=labelText;
+        cached.summary.setAttribute('aria-disabled',String(!collapsible));
+        const open=collapsible?turnFoldOpen.get(spec.key)===true:true;
+        cached.details.open=open;
+        cached.summary.setAttribute('aria-expanded',String(open));
+        cached.summary.setAttribute('title',collapsible?'展开或收起本轮过程':'本轮尚未正常完成，过程保持展开');
+        const children=bucket.work.map(entry=>entry.node);
+        if(spec.splitReasoning&&spec.finalItem){
+          const cacheKey='turn-reasoning:'+spec.finalItem.event_id;
+          const node=buildReasoningNode(cacheKey,spec.finalItem);
+          if(node)children.push(node);
+        }
+        if(!children.length)return null;
+        patchChildren(cached.body,children);
+        cached.node.dataset.workSteps=String(bucket.work.length);
+        usedGroupKeys.add(spec.key);
+        return cached.node;
+      };
       const shortClock=raw=>{
         const label=formatLocalTime(raw);
         const m=label&&label.match(/\b(\d{2}:\d{2})(?::\d{2})?\b/);
         return m?m[1]:'';
       };
-      const nextDividers=new Map(),painted=[];
+      const nextDividers=new Map(),painted=[],emittedGroups=new Set();
       for(let idx=0;idx<ordered.length;idx++){
-        const [rowKey,entry]=ordered[idx];
+        const [entryKey,entry]=ordered[idx];
+        const annotation=entry.annotation;
+        if(annotation?.role==='work'){
+          const spec=annotation.group;
+          if(emittedGroups.has(spec.key))continue;
+          emittedGroups.add(spec.key);
+          const bucket=buckets.get(spec.key)??{spec,work:[]};
+          const groupNode=buildTurnGroup(spec,bucket);
+          if(groupNode)painted.push(groupNode);
+          continue;
+        }
+        if(annotation?.role==='final'){
+          const spec=annotation.group;
+          if(!emittedGroups.has(spec.key)){
+            emittedGroups.add(spec.key);
+            const bucket=buckets.get(spec.key)??{spec,work:[]};
+            const groupNode=buildTurnGroup(spec,bucket);
+            if(groupNode)painted.push(groupNode);
+          }
+        }
         const meta=entry.turnMeta;
         const userStart=!!meta?.userTurn;
         const backendTurn=Number.isSafeInteger(meta?.turnIndex)&&meta.turnIndex>0?meta.turnIndex:null;
@@ -1060,7 +1284,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
           const labelBase=backendTurn?`第 ${backendTurn} 轮开始`:'新一轮对话';
           const clock=shortClock(meta?.createdAt);
           const label=clock?`${labelBase} · ${clock}`:labelBase;
-          const divKey='div:'+rowKey;
+          const divKey='div:'+entryKey;
           let div=dividersByKey.get(divKey);
           if(!div){
             div=el(document,'div','turn-divider');
@@ -1075,6 +1299,8 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         }
         painted.push(entry.node);
       }
+      for(const groupKey of [...turnGroupsByKey.keys()])if(!usedGroupKeys.has(groupKey))turnGroupsByKey.delete(groupKey);
+      for(const cacheKey of [...reasoningNodesByKey.keys()])if(!usedReasoningKeys.has(cacheKey))reasoningNodesByKey.delete(cacheKey);
       dividersByKey=nextDividers;
       patchChildren(transcript,painted);
       lazyPreview.sync();

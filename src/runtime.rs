@@ -47,6 +47,7 @@ mod recovery;
 #[cfg(test)]
 #[path = "../tests/unit/runtime/responses_vertical.rs"]
 mod responses_vertical_tests;
+mod retry;
 mod runner;
 mod search_tools;
 mod settings;
@@ -152,7 +153,7 @@ impl Default for RuntimeSettings {
             context_budget_tokens: None,
             cumulative: crate::budget::BudgetSettings::default(),
             empty_reply_limit: 3,
-            model_retry_limit: 2,
+            model_retry_limit: 5,
             tool_failure_help_threshold: 5,
             clock_notice_enabled: false,
             clock_notice_interval_minutes: crate::context::DEFAULT_REMINDER_MINUTES,

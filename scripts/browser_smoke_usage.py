@@ -71,11 +71,12 @@ def exercise_history_usage(ui: Browser, fixture: base.Fixture, report: dict[str,
         })()""")
         ui.panel('#usage-panel')
         ui.check('usage panel metrics readable', "['#usage-last-input','#usage-estimated-input','#usage-remaining','#usage-total'].every(s=>{const e=document.querySelector(s);if(!e)return false;const r=e.getBoundingClientRect();return r.width>=40&&r.height>=12&&getComputedStyle(e).fontSize!=='0px';})")
-        ui.check('usage help triggers stay compact 18px circles', """(() => {
-          const triggers=[...document.querySelectorAll('#usage-panel .field-help-trigger')].filter(b=>b.getClientRects().length);
+        ui.check('session tool help triggers stay compact 18px circles', """(() => {
+          const triggers=[...document.querySelectorAll('#inspector-session-space .field-help-trigger')]
+            .filter(b=>b.getClientRects().length);
           return triggers.length>0 && triggers.every(trigger => {
             const rect=trigger.getBoundingClientRect();
-            return Math.abs(rect.width-rect.height)<=1 && rect.width>=16 && rect.width<=22;
+            return Math.abs(rect.width-18)<=0.5 && Math.abs(rect.height-18)<=0.5;
           });
         })()""")
         ui.close_inspector()

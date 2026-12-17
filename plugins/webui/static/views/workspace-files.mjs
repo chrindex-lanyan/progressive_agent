@@ -86,11 +86,9 @@ export function createInspectorSpaceController({
   sessionSpace,
   filesSpace,
   terminalSpace = null,
-  moreBtn = null,
   onChange = () => {},
 } = {}) {
   let active = 'files';
-  let rememberedMoreHidden = false;
 
   function visibleSpaces() {
     const list = ['files', 'session'];
@@ -121,14 +119,6 @@ export function createInspectorSpaceController({
     if (sessionSpace) sessionSpace.hidden = !isSession;
     if (filesSpace) filesSpace.hidden = !isFiles;
     if (terminalSpace) terminalSpace.hidden = !isTerminal;
-    if (moreBtn) {
-      if (!isSession) {
-        rememberedMoreHidden = !!moreBtn.hidden;
-        moreBtn.hidden = true;
-      } else {
-        moreBtn.hidden = rememberedMoreHidden;
-      }
-    }
     if (notify) onChange(active);
   }
 

@@ -55,17 +55,16 @@ test('brand mark uses PA monogram, shared SVG favicon and zero hardcoded hex in 
   assert.match(styles, /\.brand-mark\{[^}]*width:42px;height:42px;[^}]*font-size:16px;/);
   assert.match(styles, /\.brand-mark\.small\{width:26px;height:26px;border-radius:7px;font-size:11\.5px;box-shadow:none\}/);
   assert.match(styles, /:root\[data-style="material-design"\] \.brand-mark::after\{[^}]*background:var\(--brand-accent\)/);
-  assert.match(styles, /\.inspector-nav\[data-unified="true"\]\{display:grid;grid-template-columns:repeat\(auto-fit,minmax\(86px,1fr\)\)/);
-  assert.match(styles, /\.inspector-nav\[data-unified="true"\] button\{min-width:0;min-height:30px;padding:6px 4px;font-size:12px;white-space:nowrap;/);
-  assert.match(styles, /\.inspector-nav\[data-unified="true"\] \.inspector-extra-tabs\{display:contents\}/);
-  assert.match(styles, /\.inspector-extra-tabs button\{min-width:0;min-height:28px;padding:4px;font-size:var\(--text-xs\);white-space:nowrap;/);
-  assert.match(styles, /@media\(max-width:700px\)\{[\s\S]*?\.inspector-nav button,\.inspector-nav\[data-unified="true"\] button\{min-height:36px\}/);
+  assert.match(styles, /\.inspector-nav\{display:flex;flex:1 1 auto;flex-wrap:nowrap;[\s\S]*?overflow-x:auto/);
+  assert.match(styles, /\.inspector-nav>button\{flex:1 0 auto;min-width:max-content;/);
+  assert.match(styles, /\.inspector-nav-scroll\{[^}]*width:24px;min-width:24px/);
+  assert.match(styles, /@media\(max-width:700px\)\{[\s\S]*?\.inspector-nav button,\.inspector-nav-scroll\{min-height:36px\}/);
   assert.match(styles, /\.settings-panel>h3,\.settings-panel>section:not\(\.settings-default\):not\(\.settings-detected\)>h3\{font-size:16px;/);
   assert.match(styles, /#settings-panel-global>section\{margin-block-start:22px;padding-block-start:16px;border-top:1px solid var\(--line-soft\)\}/);
   assert.doesNotMatch(styles, /\.settings-panel>section:not\(:first-child\)/);
   assert.doesNotMatch(styles, /#[0-9a-fA-F]{3,8}\b/, 'styles.css must rely on theme.css tokens, never hardcoded hex');
   assert.doesNotMatch(theme, /--shadow-xs/, 'theme.css must not define redundant --shadow-xs');
-  assert.doesNotMatch(theme, /\.inspector-nav\[data-unified="true"\]\s+button\[aria-selected="true"\]/, 'unified active rule must not duplicate .inspector-nav active rule');
+  assert.doesNotMatch(theme + styles, /inspector-extra-tabs|data-unified/, 'removed tab overflow grouping must not remain in selectors');
 });
 
 test('reads dark before DOM ready, synchronizes the settings control, and persists changes', () => {

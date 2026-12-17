@@ -1,5 +1,5 @@
 // Local navigation only: selecting a panel preserves its draft and never sends RPC.
-export function createPanelTabs(nav, entries, {document: doc = globalThis.document, more = null, fallback = null, minPrimary = 1} = {}) {
+export function createPanelTabs(nav, entries, {document: doc = globalThis.document, fallback = null, scrollPrev = null, scrollNext = null} = {}) {
   if (!nav) return {sync() {}, select() { return false; }};
   const panels = entries.map(entry => {
     const members = (entry.ids ?? [entry.id]).map(id => doc.getElementById(id)).filter(Boolean);
@@ -12,22 +12,7 @@ export function createPanelTabs(nav, entries, {document: doc = globalThis.docume
   const expandedState = new WeakMap();
   nav.setAttribute('role', 'tablist');
   nav.replaceChildren();
-  const extras = more && doc.createElement('div');
-  let userExpanded = false;
-  let unified = false;
-  let expanded = false;
-  let lastPrimary;
-  if (extras) {
-    extras.id = more.getAttribute('aria-controls');
-    extras.className = 'inspector-extra-tabs';
-    extras.setAttribute('role', 'presentation');
-    more.onclick = () => {
-      userExpanded = !expanded;
-      if (!userExpanded && panels.some(entry => entry.id === selected && entry.extra)) selected = lastPrimary;
-      sync();
-    };
-  }
-  const visible = entry => !entryHidden(entry) && (!extras || !entry.extra || expanded);
+  const visible = entry => !entryHidden(entry);
   for (const entry of panels) {
     const button = doc.createElement('button');
     button.type = 'button';
@@ -68,32 +53,56 @@ export function createPanelTabs(nav, entries, {document: doc = globalThis.docume
         else if (!collapsible(panel) && selected === entry.id && !panel.hidden && !panel.open) sync();
       });
     }
-    (extras && entry.extra ? extras : nav).append(button);
+    nav.append(button);
   }
-  if (extras) nav.append(extras);
+
+  function updateScrollButtons() {
+    if (!scrollPrev && !scrollNext) return;
+    const width = Number(nav.clientWidth) || 0;
+    const content = Number(nav.scrollWidth) || 0;
+    const overflow = width > 0 && content > width + 1;
+    const left = Number(nav.scrollLeft) || 0;
+    const max = Math.max(0, content - width);
+    for (const [button, disabled] of [[scrollPrev, !overflow || left <= 1],
+      [scrollNext, !overflow || left >= max - 1]]) {
+      if (!button) continue;
+      button.hidden = !overflow;
+      button.disabled = disabled;
+      button.setAttribute('aria-disabled', String(disabled));
+    }
+  }
+
+  function scrollTabs(direction) {
+    const width = Number(nav.clientWidth) || 0;
+    const step = Math.max(96, Math.floor(width * 0.7));
+    if (typeof nav.scrollBy === 'function') nav.scrollBy({left: direction * step, behavior: 'smooth'});
+    else if (typeof nav.scrollLeft === 'number') {
+      const max = Math.max(0, (Number(nav.scrollWidth) || 0) - width);
+      nav.scrollLeft = Math.max(0, Math.min(max, (Number(nav.scrollLeft) || 0) + direction * step));
+    }
+    updateScrollButtons();
+  }
+
+  function revealSelected(target) {
+    const button = target ?? panels.find(entry => entry.id === selected && !entryHidden(entry))?.button;
+    if (!button) return;
+    const navRect = nav.getBoundingClientRect?.();
+    const buttonRect = button.getBoundingClientRect?.();
+    if (!navRect || !buttonRect || !navRect.width || !buttonRect.width) return;
+    const padding = 8;
+    if (buttonRect.left < navRect.left + padding) {
+      nav.scrollLeft = Math.max(0, (Number(nav.scrollLeft) || 0) - (navRect.left + padding - buttonRect.left));
+    } else if (buttonRect.right > navRect.right - padding) {
+      nav.scrollLeft = (Number(nav.scrollLeft) || 0) + (buttonRect.right - navRect.right + padding);
+    }
+  }
+
   function sync() {
     const focused=doc.activeElement;
     const owner=panels.find(entry=>focused===entry.button||entry.members.some(panel=>panel.contains?.(focused)));
-    if (extras) {
-      const visibleExtras = panels.filter(entry => entry.extra && !entryHidden(entry));
-      const visiblePrimary = panels.filter(entry => !entry.extra && !entryHidden(entry));
-      const hasExtras = visibleExtras.length > 0;
-      const hasPrimary = visiblePrimary.length > 0;
-      unified = hasExtras && visiblePrimary.length < minPrimary;
-      if (!hasExtras) userExpanded = false;
-      const selectedExtraVisible = visibleExtras.some(entry => entry.id === selected);
-      expanded = hasExtras && (unified || userExpanded || selectedExtraVisible);
-      if (unified) nav.dataset.unified = 'true';
-      else delete nav.dataset.unified;
-      more.hidden = !hasExtras || !hasPrimary || unified;
-      more.setAttribute('aria-expanded', String(expanded));
-      more.setAttribute('aria-label', expanded ? '收起更多工具' : '展开更多工具，共 ' + visibleExtras.length + ' 项');
-      more.textContent = expanded ? '收起' : '更多 ' + visibleExtras.length;
-      extras.hidden = !expanded;
-    }
+    const previous = selected;
     const available = panels.filter(visible);
     if (!available.some(entry => entry.id === selected)) selected = available[0]?.id;
-    if (available.some(entry => entry.id === selected && !entry.extra)) lastPrimary = selected;
     for (const entry of panels) {
       const active = visible(entry) && entry.id === selected;
       entry.button.hidden = entryHidden(entry);
@@ -112,19 +121,31 @@ export function createPanelTabs(nav, entries, {document: doc = globalThis.docume
       }
     }
     nav.hidden = available.length === 0;
+    if (selected !== previous) revealSelected();
+    updateScrollButtons();
     const lostOwner=owner&&(!visible(owner)||(owner.panel.contains?.(focused)&&owner.id!==selected));
-    if(lostOwner||(more&&focused===more&&more.hidden)) {
+    const scrollFocusLost=[scrollPrev, scrollNext].some(button => button && focused === button && (button.hidden || button.disabled));
+    if(lostOwner||scrollFocusLost) {
       (available.find(entry=>entry.id===selected)?.button??fallback)?.focus({preventScroll:true});
     }
   }
   function select(id, {focus = false} = {}) {
     const entry = panels.find(item => owns(item, id) && !entryHidden(item));
     if (!entry) return false;
-    if (extras && entry.extra && !unified) userExpanded = true;
     selected = entry.id;
     sync();
+    revealSelected(entry.button);
+    updateScrollButtons();
     if (focus) entry.button.focus();
     return true;
+  }
+  if (scrollPrev) scrollPrev.onclick = () => scrollTabs(-1);
+  if (scrollNext) scrollNext.onclick = () => scrollTabs(1);
+  if (scrollPrev || scrollNext) {
+    nav.addEventListener?.('scroll', updateScrollButtons, {passive: true});
+    if (typeof globalThis.ResizeObserver === 'function') {
+      new globalThis.ResizeObserver(updateScrollButtons).observe(nav);
+    } else globalThis.addEventListener?.('resize', updateScrollButtons);
   }
   // Capability and scope changes use hidden independently of tab selection.
   const observer = typeof globalThis.MutationObserver === 'function'

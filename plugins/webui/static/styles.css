@@ -643,16 +643,16 @@ pre{font-family:var(--font-mono);white-space:pre-wrap;overflow-wrap:anywhere;max
 .inspector>.section-heading{margin-bottom:12px;border:0;padding-bottom:0}
 .inspector>.section-heading h2{font-size:14.5px;font-weight:650;letter-spacing:.01em;color:var(--text-strong)}
 .inspector-head-actions{display:flex;gap:6px;align-items:center}
-#inspector-more{font-size:var(--text-xs);font-variant-numeric:tabular-nums;padding:3px 9px;min-height:28px;border-radius:999px;white-space:nowrap}
-#inspector-more::after{content:"";display:inline-block;vertical-align:middle;flex:none;width:8px;height:6px;margin-left:5px;background:currentColor;clip-path:polygon(0 0,100% 0,50% 100%);transition:transform var(--duration) var(--ease)}
-#inspector-more[aria-expanded="true"]::after{transform:rotate(180deg)}
-.inspector-nav{display:flex;flex-wrap:wrap;gap:3px;align-content:start;padding:3px;margin:0 0 12px;border:1px solid var(--line-soft);border-radius:9px;background:var(--canvas)}
-.inspector-nav>button{flex:1 1 0;min-width:0;padding:5px 4px;min-height:30px;border:1px solid transparent;border-radius:6px;font-size:12px;white-space:nowrap}
-.inspector-nav[data-unified="true"]{display:grid;grid-template-columns:repeat(auto-fit,minmax(86px,1fr));gap:4px;padding:4px}
-.inspector-nav[data-unified="true"] button{min-width:0;min-height:30px;padding:6px 4px;font-size:12px;white-space:nowrap;border-radius:6px;border:1px solid transparent}
-.inspector-nav[data-unified="true"] .inspector-extra-tabs{display:contents}
-.inspector-extra-tabs{grid-column:1/-1;flex:0 0 100%;display:grid;grid-template-columns:repeat(auto-fit,minmax(74px,1fr));gap:3px;padding-top:4px;margin-top:3px;border-top:1px solid var(--line-soft)}
-.inspector-extra-tabs button{min-width:0;min-height:28px;padding:4px;font-size:var(--text-xs);white-space:nowrap;border-radius:6px;border:1px solid transparent}
+.inspector-nav-shell{display:flex;align-items:center;gap:4px;min-width:0;margin:0 0 12px}
+.inspector-nav{display:flex;flex:1 1 auto;flex-wrap:nowrap;align-items:stretch;gap:3px;min-width:0;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;padding:3px;margin:0;border:1px solid var(--line-soft);border-radius:9px;background:var(--canvas)}
+.inspector-nav::-webkit-scrollbar{display:none}
+.inspector-nav>button{flex:1 0 auto;min-width:max-content;padding:5px 6px;min-height:30px;border:1px solid transparent;border-radius:6px;font-size:12px;white-space:nowrap}
+.inspector-nav-scroll{flex:none;display:inline-flex;align-items:center;justify-content:center;width:24px;min-width:24px;height:32px;min-height:32px;padding:0;border:1px solid var(--line-soft);border-radius:8px;background:var(--canvas);color:var(--muted-strong)}
+.inspector-nav-scroll[hidden]{display:none!important}
+.inspector-nav-scroll:hover:not(:disabled){background:var(--state-hover);border-color:var(--line);color:var(--text-strong)}
+.inspector-nav-scroll:disabled{opacity:.38;cursor:default}
+.inspector-nav-scroll::before{content:"";display:block;width:7px;height:9px;background:currentColor;clip-path:polygon(100% 0,0 50%,100% 100%)}
+.inspector-nav-scroll.is-next::before{clip-path:polygon(0 0,100% 50%,0 100%)}
 .inspector-session-hint{margin:-4px 0 14px;font-size:12px;line-height:1.45;color:var(--muted)}
 .section-tabs{display:flex;flex-wrap:wrap;gap:4px;align-content:start;border-bottom:1px solid var(--line);padding:0 0 10px;margin:18px 0}
 .section-tabs button{flex:0 0 auto;min-height:32px;border:0;border-radius:6px;background:transparent;color:var(--muted);font-size:12.5px;padding:6px 10px}
@@ -1123,7 +1123,7 @@ div.settings-toggle-row{cursor:default}
   #session-sidebar{width:min(19rem,100vw);flex-basis:auto;min-width:0;max-width:none}
   #sidebar-resizer{display:none}
   .inspector{left:0;right:0;top:var(--topbar-h);width:100%;max-width:100%;border-left:0;padding:14px 16px}
-  .inspector-nav button,.inspector-nav[data-unified="true"] button{min-height:36px}
+  .inspector-nav button,.inspector-nav-scroll{min-height:36px}
   .chat-header{padding:10px var(--pad-x) 8px;gap:10px}
   .chat-header h1{font-size:16px}
   .chat-header button{font-size:12px;padding:6px 9px}
@@ -1356,13 +1356,13 @@ div.settings-toggle-row{cursor:default}
 }
 
 /* Ghost navigation, list rows and text controls share the same state layer. */
-:root[data-style="material-design"] :is(.session-item,.app-menu button,.settings-tab,.settings-collapse-all,.inspector-nav>button,.inspector-extra-tabs button,.section-tabs button,.workbench-project-row button,.workbench-branch-actions button,[data-workspace-sessions] li button){
+:root[data-style="material-design"] :is(.session-item,.app-menu button,.settings-tab,.settings-collapse-all,.inspector-nav>button,.section-tabs button,.workbench-project-row button,.workbench-branch-actions button,[data-workspace-sessions] li button){
   background:transparent;
   border-color:transparent;
   border-radius:var(--radius-sm);
   box-shadow:none;
 }
-:root[data-style="material-design"] :is(.session-item,.app-menu button,.settings-tab,.settings-collapse-all,.inspector-nav>button,.inspector-extra-tabs button,.section-tabs button,.workbench-project-row button,.workbench-branch-actions button,[data-workspace-sessions] li button):hover:not(:disabled){
+:root[data-style="material-design"] :is(.session-item,.app-menu button,.settings-tab,.settings-collapse-all,.inspector-nav>button,.section-tabs button,.workbench-project-row button,.workbench-branch-actions button,[data-workspace-sessions] li button):hover:not(:disabled){
   background:var(--state-hover);
   border-color:transparent;
   color:var(--text-strong);
@@ -1383,7 +1383,7 @@ div.settings-toggle-row{cursor:default}
 :root[data-style="material-design"] .settings-tab[aria-selected="true"]:active{
   background:var(--state-pressed);
 }
-:root[data-style="material-design"] :is(.session-item,.app-menu button,.settings-tab,.settings-collapse-all,.inspector-nav>button,.inspector-extra-tabs button,.section-tabs button,.workbench-project-row button,.workbench-branch-actions button,[data-workspace-sessions] li button):focus-visible{
+:root[data-style="material-design"] :is(.session-item,.app-menu button,.settings-tab,.settings-collapse-all,.inspector-nav>button,.section-tabs button,.workbench-project-row button,.workbench-branch-actions button,[data-workspace-sessions] li button):focus-visible{
   outline:2px solid var(--focus);
   outline-offset:2px;
   background:var(--state-hover);
@@ -1416,17 +1416,16 @@ div.settings-toggle-row{cursor:default}
   padding:0;
   border-radius:7px;
 }
-:root[data-style="material-design"] .inspector-extra-tabs button{
-  min-height:28px;
-  padding:4px;
-}
 :root[data-style="material-design"] .inspector-nav>button{
   min-height:30px;
-  padding:5px 4px;
+  padding:5px 6px;
 }
-:root[data-style="material-design"] .inspector-nav[data-unified="true"] button{
-  min-height:30px;
-  padding:6px 4px;
+:root[data-style="material-design"] .inspector-nav-scroll{
+  width:28px;
+  min-width:28px;
+  height:32px;
+  min-height:32px;
+  border-radius:9px;
 }
 :root[data-style="material-design"] :is(.settings-model-toggle,.settings-delete,.settings-executor-toggle,.settings-models-head button,.settings-provider-actions button,.settings-add-model,.settings-provider-toggle,.settings-cancel-new,.settings-clear-credentials,.settings-discovery-open,.run-actions button){
   min-height:32px;
@@ -2378,7 +2377,7 @@ div.settings-toggle-row{cursor:default}
 /* Tighter floating history rail and tool rows at narrow widths. */
 @media(max-width:700px){
   :root[data-style="material-design"] .inspector-nav button,
-  :root[data-style="material-design"] .inspector-nav[data-unified="true"] button{
+  :root[data-style="material-design"] .inspector-nav-scroll{
     min-height:36px;
   }
   .transcript-navigation,
@@ -2473,23 +2472,6 @@ div.settings-toggle-row{cursor:default}
 :root[data-style="material-design"] .inspector-head-actions{
   gap:8px;
 }
-:root[data-style="material-design"] #inspector-more{
-  display:inline-flex;
-  align-items:center;
-  justify-content:center;
-  width:auto;
-  height:32px;
-  min-height:32px;
-  padding:0 10px;
-  border-radius:9px;
-  border-color:var(--line);
-  background:var(--card-bg);
-  font-size:12px;
-  font-weight:500;
-  line-height:1;
-  white-space:nowrap;
-}
-:root[data-style="material-design"] #inspector-more:hover:not(:disabled),
 :root[data-style="material-design"] .session-nav-actions button:hover:not(:disabled),
 :root[data-style="material-design"] .session-nav-actions .icon-button:hover:not(:disabled),
 :root[data-style="material-design"] .section-heading button:hover:not(:disabled){
@@ -3301,11 +3283,6 @@ div.settings-toggle-row{cursor:default}
 }
 :root[data-style="material-design"] #activity-details[data-tab-group-member="true"] > summary{
   display:none;
-}
-:root[data-style="material-design"] #inspector-nav .inspector-extra-tabs{
-  padding-top:4px;
-  margin-top:4px;
-  border-top:1px solid var(--line-soft);
 }
 
 /* Phase C2: Plugin Manager card list, install inspect panel, and schema config form. Zero hex. */
@@ -6347,16 +6324,15 @@ button.list-fold-toggle.list-fold-toggle-inline{
   padding:3px;
 }
 :root[data-style="material-design"] .inspector-nav{
-  display:grid;
-  grid-template-columns:repeat(auto-fit,minmax(72px,1fr));
+  display:flex;
+  flex-wrap:nowrap;
   gap:4px;
 }
 :root[data-style="material-design"] .inspector-nav > button{
-  min-width:0;
+  min-width:max-content;
 }
 :root[data-style="material-design"] .inspector-space-switch button,
-:root[data-style="material-design"] .inspector-nav > button,
-:root[data-style="material-design"] .inspector-extra-tabs button{
+:root[data-style="material-design"] .inspector-nav > button{
   min-height:32px;
   border-radius:8px;
   font-size:12px;

@@ -299,7 +299,8 @@ test('WebUI draws disclosure triangles instead of embedding triangle characters'
     /\.message-reasoning>summary:not\(\.reasoning-summary\)::before\{content:"";[^}]*clip-path:polygon\(0 0,100% 0,50% 100%\)/,
     /\.turn-work-chevron::before\{content:"";[^}]*clip-path:polygon\(0 0,100% 0,50% 100%\)/,
     /\.pending-approval-dock \.approval-raw>summary::before\{content:"";[^}]*clip-path:polygon\(0 0,100% 0,50% 100%\)/,
-    /#inspector-more::after\{content:"";[^}]*clip-path:polygon\(0 0,100% 0,50% 100%\)/,
+    /\.inspector-nav-scroll::before\{content:"";[^}]*clip-path:polygon\(100% 0,0 50%,100% 100%\)/,
+    /\.inspector-nav-scroll\.is-next::before\{[^}]*clip-path:polygon\(0 0,100% 50%,0 100%\)/,
     /\.question-summary::before\{[^}]*clip-path:polygon\(0 0,100% 0,50% 100%\)/,
     /\.questions-history-summary::before\{[^}]*clip-path:polygon\(0 0,100% 0,50% 100%\)/,
     /button\.list-fold-toggle::after\{[^}]*clip-path:polygon\(0 0,100% 0,50% 100%\)/,
@@ -442,7 +443,7 @@ test('settings and session tools share a centered measure and consistent disclos
   assert.match(styles, /\.settings-dialog\[open\]:not\(\.settings-discovery-dialog,\.team-observer\) \.settings-body > \*\{[^}]*max-width:900px/);
   assert.match(styles, /:root\[data-style="material-design"\] \.settings-dialog details,\s*:root\[data-style="material-design"\] #inspector-session-space details\{[^}]*border-radius:12px/);
   assert.match(styles, /:root\[data-style="material-design"\] \.settings-dialog details > summary,\s*:root\[data-style="material-design"\] #inspector-session-space details > summary\{[^}]*display:flex[^}]*list-style:none/);
-  assert.match(styles, /:root\[data-style="material-design"\] \.inspector-nav\{[^}]*display:grid/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.inspector-nav\{[^}]*display:flex;[^}]*flex-wrap:nowrap/);
   assert.match(styles, /#inspector-session-space \.actions button:not\(\.field-help-trigger\),\s*:root\[data-style="material-design"\] #inspector-session-space > details button:not\(\.field-help-trigger\)\{[^}]*min-height:32px/);
   assert.match(styles, /:root\[data-style="material-design"\] \.field-help-trigger\{[^}]*width:18px;\s*height:18px;/);
   assert.match(styles, /:root\[data-style="material-design"\] \.field-help-trigger::before\{[^}]*transform:translateY\(1px\)/);
@@ -459,4 +460,19 @@ test('audit removes redundant status suffixes and moves thinking guidance into h
   assert.doesNotMatch(read('views/settings.mjs'), /输出词元预算（可选）/);
   assert.doesNotMatch(read('views/harness-settings.mjs'), /已锁定（含未保存草稿）/);
   assert.doesNotMatch(read('views/task-plan.mjs'), /'未启用'/);
+});
+
+
+test('inspector tabs show all categories and use scroll arrows only on overflow', () => {
+  assert.doesNotMatch(html, /id="inspector-more"|inspector-extra-tabs/);
+  assert.match(html, /id="inspector-nav-prev"[^>]*class="inspector-nav-scroll/);
+  assert.match(html, /id="inspector-nav-next"[^>]*class="inspector-nav-scroll/);
+  assert.match(html, /id="inspector-nav-prev"[^>]*aria-label="向左滚动工具标签"/);
+  assert.match(html, /id="inspector-nav-next"[^>]*aria-label="向右滚动工具标签"/);
+  const app = read('app.mjs');
+  assert.doesNotMatch(app, /inspector-more|minPrimary|extra:true/);
+  assert.match(app, /scrollPrev:\$\('inspector-nav-prev'\),scrollNext:\$\('inspector-nav-next'\)/);
+  assert.match(styles, /\.inspector-nav\{[^}]*overflow-x:auto;overflow-y:hidden;scrollbar-width:none/);
+  assert.match(styles, /\.inspector-nav>button\{[^}]*flex:1 0 auto;min-width:max-content/);
+  assert.match(styles, /\.inspector-nav-scroll\[hidden\]\{display:none!important\}/);
 });

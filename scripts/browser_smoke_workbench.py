@@ -911,8 +911,6 @@ def exercise(driver, api, endpoint, token, projects, a, b, model, config, state_
     if ui.js("return document.querySelector('#inspector-toggle').getAttribute('aria-expanded') !== 'true'"):
         ui.click('#inspector-toggle')
     manage = '[data-panel-target=management-panel]'
-    if not ui.js("return !!document.querySelector(arguments[0])?.getClientRects().length;", manage):
-        ui.click('#inspector-more')
     ui.click(manage)
     from marionette_driver.by import By
     title_input = '#manage-session-title'

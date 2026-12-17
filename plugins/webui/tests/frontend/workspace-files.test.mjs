@@ -53,7 +53,6 @@ function buildFixture(caps = ['workspace.files.list', 'workspace.files.read', 'w
   const ids = [
     ['button', 'inspector-space-session'],
     ['button', 'inspector-space-files'],
-    ['button', 'inspector-more'],
     ['div', 'inspector-session-space'],
     ['section', 'inspector-files-space'],
     ['p', 'wf-unavailable'],
@@ -124,7 +123,7 @@ function findButtons(root, predicate) {
   return out;
 }
 
-test('inspector space controller switches in memory and hides inspector-more on files space', () => {
+test('inspector space controller switches in memory without touching detached controls', () => {
   const {doc} = buildFixture();
   const seen = [];
   const ctrl = createInspectorSpaceController({
@@ -132,26 +131,22 @@ test('inspector space controller switches in memory and hides inspector-more on 
     filesBtn: doc.getElementById('inspector-space-files'),
     sessionSpace: doc.getElementById('inspector-session-space'),
     filesSpace: doc.getElementById('inspector-files-space'),
-    moreBtn: doc.getElementById('inspector-more'),
     onChange: space => seen.push(space),
   });
   assert.equal(ctrl.current(), 'files');
   assert.equal(doc.getElementById('inspector-session-space').hidden, true);
   assert.equal(doc.getElementById('inspector-files-space').hidden, false);
-  assert.equal(doc.getElementById('inspector-more').hidden, true);
 
   ctrl.select('session');
   assert.equal(ctrl.current(), 'session');
   assert.equal(doc.getElementById('inspector-session-space').hidden, false);
   assert.equal(doc.getElementById('inspector-files-space').hidden, true);
-  assert.equal(doc.getElementById('inspector-more').hidden, false);
 
   ctrl.select('files');
   assert.equal(ctrl.current(), 'files');
-  assert.equal(doc.getElementById('inspector-more').hidden, true);
   assert.deepEqual(seen, ['session', 'files']);
 
-  // Keyboard ArrowLeft returns to session space and restores inspector-more.
+  // Keyboard ArrowLeft returns to session space.
   let prevented = false;
   doc.getElementById('inspector-space-files').dispatchEvent({
     type: 'keydown',
@@ -160,7 +155,6 @@ test('inspector space controller switches in memory and hides inspector-more on 
   });
   assert.equal(prevented, true);
   assert.equal(ctrl.current(), 'session');
-  assert.equal(doc.getElementById('inspector-more').hidden, false);
 });
 
 test('workspace files lists, filters, edits with SHA-256 CAS, handles conflict, and never probes python for text files', async () => {

@@ -66,7 +66,7 @@ const workbench=createWorkbenchView({client:workbenchClient,live:()=>state.authe
   isSessionRunning:(wid,sid)=>state.workspaceId===wid&&state.session?.id===sid&&!!state.data?.active_run_id}).bind();
 let rendering=false,lastWorkbenchRunId;
 function renderTimelineAdjuncts({following}){actions.reconcileLocalInput();feedback.render();questions({autoScroll:following});}
-function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});runActionsMenu.sync();syncSessionManagement();auditExport.render();thinking.sync();renderImageUploads();renderUploadSubmission();composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();jobs.render();autoContinue.sync();plan.sync();blackboard.sync();usage.render();syncComposerModelBar();composerPickers.sync();fitComposerTextarea($('composer-input'));settings.sync();syncTeam();syncInspectorHint();if(inspectorSpace.current()!=='session')$('inspector-more').hidden=true;workspaceFiles.syncCapabilities();emergencyTerminal.sync();reviews();navigation.sync();syncWorkbenchChrome();
+function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});runActionsMenu.sync();syncSessionManagement();auditExport.render();thinking.sync();renderImageUploads();renderUploadSubmission();composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();jobs.render();autoContinue.sync();plan.sync();blackboard.sync();usage.render();syncComposerModelBar();composerPickers.sync();fitComposerTextarea($('composer-input'));settings.sync();syncTeam();syncInspectorHint();workspaceFiles.syncCapabilities();emergencyTerminal.sync();reviews();navigation.sync();syncWorkbenchChrome();
     const workbenchRunId=state.data?.active_run_id??null;
     if(workbenchRunId!==lastWorkbenchRunId){lastWorkbenchRunId=workbenchRunId;workbench.refreshSessionStatus();}
   }finally{rendering=false;}}
@@ -499,7 +499,6 @@ const inspectorSpace=createInspectorSpaceController({
   sessionSpace:$('inspector-session-space'),
   filesSpace:$('inspector-files-space'),
   terminalSpace:$('inspector-terminal-space'),
-  moreBtn:$('inspector-more'),
   onChange:space=>{
     if(space==='files')workspaceFiles.ensureLoaded();
     else if(space==='terminal')emergencyTerminal.sync();
@@ -518,6 +517,7 @@ $('inspector-toggle').onclick=()=>{
   if(!$('inspector').hidden){closeInspector();return;}
   inspectorTrigger=$('inspector-toggle');toggleInspector(true);
   if(inspectorSpace.current()==='files')workspaceFiles.ensureLoaded();
+  else inspectorTabs.sync();
   syncTeam();
 };
 $('inspector-close').onclick=closeInspector;
@@ -526,9 +526,9 @@ const inspectorTabs=createPanelTabs($('inspector-nav'), [
   {id:'task-panel',label:'任务'},
   {id:'session-team-panel',label:'团队'},
   {id:'blackboard-panel',label:'大黑板'},
-  {id:'management-panel',ids:['management-panel','export-panel','model-panel'],label:'会话',extra:true},
-  {id:'history-panel',label:'搜索',extra:true},
-], {more:$('inspector-more'),fallback:$('inspector-close'),minPrimary:2});
+  {id:'management-panel',ids:['management-panel','export-panel','model-panel'],label:'会话'},
+  {id:'history-panel',label:'搜索'},
+], {fallback:$('inspector-close'),scrollPrev:$('inspector-nav-prev'),scrollNext:$('inspector-nav-next')});
 function openSessionTitleEditor(workspaceId,sessionId,session){
   if(state.workspaceId!==workspaceId)return;
   if(state.session?.id!==sessionId){

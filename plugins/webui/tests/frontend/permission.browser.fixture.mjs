@@ -297,18 +297,18 @@ async function exercisePermission(resume) {
   }
   const input=$('composer-input'), send=$('send-btn'), resumeButton=$('resume-btn'), stop=$('stop-immediate-btn');
   const draft='browser fixture draft'; input.value=draft; input.dispatchEvent(new Event('input',{bubbles:true}));
-  check(!send.disabled && resumeButton.disabled && !$('reset-budget').checked, 'idle fixture cannot send or resume without budget reset');
+  check(!send.disabled && !resumeButton.disabled && !$('reset-budget').checked, 'idle fixture cannot send or resume');
   $('reset-budget').click();
-  await until(() => !resumeButton.disabled && stop.disabled && $('reset-budget').checked, 'budget reset switch did not gate resume and stop');
+  await until(() => !resumeButton.disabled && stop.disabled && $('reset-budget').checked, 'budget reset switch did not gate stop while keeping resume');
   $('reset-budget').click();
-  await until(() => resumeButton.disabled && !stop.disabled && !$('reset-budget').checked, 'clearing budget reset did not restore stop actions');
+  await until(() => !resumeButton.disabled && !stop.disabled && !$('reset-budget').checked, 'clearing budget reset did not restore stop actions');
   await exerciseSidebarNames();
   await exerciseTaskLayout(input,draft);
   losePermissionReply=true; choose(read);
   await until(() => select.value==='' && !select.disabled && $('composer-permission-note').textContent.includes('上次权限更新待确认'), 'missing receipt did not offer explicit recovery');
   check(send.disabled && resumeButton.disabled && !stop.disabled && !input.disabled && input.value===draft, 'uncertain permission changed draft or left an execution path enabled');
   choose(write);
-  await until(() => select.value===write && !send.disabled && resumeButton.disabled, 'fresh CAS did not restore execution');
+  await until(() => select.value===write && !send.disabled && !resumeButton.disabled, 'fresh CAS did not restore execution');
   check(permissionCalls.length===2 && permissionCalls[0].expected_revision===permissionCalls[1].expected_revision
     && permissionCalls[0].operation_id!==permissionCalls[1].operation_id && input.value===draft, 'recovery reused an operation or dropped the draft');
   choose(read); await until(() => select.value===read, 'read-only selection did not commit');

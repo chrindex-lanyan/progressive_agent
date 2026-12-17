@@ -126,7 +126,7 @@ def _confirm_unknown(ui, api, scope):
 
     accepted_at = ui.click_with_native_confirmation(selector, accept=True, expected_text=warning)
     base.require(observed(cancelled_at, accepted_at) == cancelled, 'late request before acknowledgement confirmation')
-    ui.check('review cleared but remains stopped', "document.querySelector('#control-chips').textContent.includes('未知结果待处理：否')&&document.querySelector('#control-chips').textContent.includes('用户停止：是')&&document.querySelector('#composer-resume-btn').getClientRects().length>0&&document.querySelector('#resume-btn').disabled&&!document.querySelector('#reset-budget').checked")
+    ui.check('review cleared but remains stopped', "document.querySelector('#control-chips').textContent.includes('未知结果待处理：否')&&document.querySelector('#control-chips').textContent.includes('用户停止：是')&&document.querySelector('#composer-resume-btn').getClientRects().length>0&&!document.querySelector('#resume-btn').disabled&&!document.querySelector('#reset-budget').checked")
     base.wait_for('native acknowledgement response', lambda: any(
         row.get('http') is not None or row.get('transportError') for row in observed(accepted_at)[1:]))
     reviewed = api.rpc(method, scope)

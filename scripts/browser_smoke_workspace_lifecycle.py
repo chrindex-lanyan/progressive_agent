@@ -215,7 +215,7 @@ def exercise_workspace_lifecycle(ui, endpoint, token, workspace, fixture, output
     ui.click('#root-grant-refresh')
     ui.check('workspace restore does not restore attached authority', "document.querySelectorAll('#root-grant-list li').length===0&&!document.querySelector('#root-grant-create').disabled")
     ui.close_inspector()
-    ui.check('workspace restored session remains stopped and idle', "document.querySelector('#control-chips').textContent.includes('用户停止：是')&&document.querySelector('#run-active').textContent==='—'&&!document.querySelector('#composer-resume-btn').hidden&&document.querySelector('#resume-btn').disabled&&!document.querySelector('#reset-budget').checked")
+    ui.check('workspace restored session remains stopped and idle', "document.querySelector('#control-chips').textContent.includes('用户停止：是')&&document.querySelector('#run-active').textContent==='—'&&!document.querySelector('#composer-resume-btn').hidden&&!document.querySelector('#resume-btn').disabled&&!document.querySelector('#reset-budget').checked")
     exercise_session_replay(ui, session_id, 0, note.parent, fixture, api=api,
                             expected_posts=0, fixture_name=note.name)
     report['checks'].append('workspace preserved history remains replayable')

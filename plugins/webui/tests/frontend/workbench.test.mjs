@@ -684,3 +684,31 @@ test('local run fallback repaints when active_run_id clears', async () => {
   f.view.refreshSessionStatus();
   assert.equal(showing(),0,'clearing the local run must repaint the session row');
 });
+
+test('session rows show compact last activity beside the title and refresh relative labels', async () => {
+  const S2 = A.slice(0, -1) + '4', S3 = A.slice(0, -1) + '5';
+  const now = {value: Date.parse('2026-12-17T12:00:00Z')};
+  const recent = new Date(now.value - 30_000).toISOString();
+  const older = new Date(now.value - 3 * 86_400_000).toISOString();
+  const f = picker({
+    sessions: async () => ({sessions: [
+      {id: S, title: '最近会话', updated_at: recent},
+      {id: S2, title: '较早会话', updated_at: older},
+      {id: S3, title: '旧版会话'},
+    ], next_cursor: null, has_more: false}),
+  }, {}, {now: () => now.value});
+  f.view.initialize([row(A)], row(A)); await settle();
+  const branch = f.get('workbench-list').children[0];
+  const open = id => descendants(branch).find(node => node.dataset.sessionId === id);
+  const time = id => descendants(open(id)).find(node => node.tagName === 'TIME');
+  assert.equal(time(S).textContent, '刚刚');
+  assert.equal(time(S).hidden, false);
+  assert.match(time(S).getAttribute('datetime'), /^2026-12-17T/);
+  assert.match(time(S).title, /^最后活动：\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+  assert.equal(time(S2).textContent, '3天');
+  assert.equal(time(S3).hidden, true);
+  assert.equal(time(S3).textContent, '');
+  now.value += 2 * 60_000;
+  f.tick(); await settle();
+  assert.equal(time(S).textContent, '2分钟');
+});

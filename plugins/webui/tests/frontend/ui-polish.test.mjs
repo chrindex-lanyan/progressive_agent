@@ -487,4 +487,6 @@ test('workspace tree uses one compact spacing layer per row', () => {
   assert.match(styles, /\[data-workspace-sessions\]\{margin-inline-start:14px;padding-inline-start:9px;[^}]*margin-top:2px;margin-bottom:4px\}/);
   assert.match(styles, /\[data-workspace-sessions\] li button\{[^}]*padding:5px 7px;/);
   assert.match(styles, /\[data-workspace-sessions\] li\.workbench-session-row::before\{[^}]*left:-9px;[^}]*width:7px/);
+  assert.match(styles, /\[data-workspace-sessions\] li button\.workbench-session-open\{[^}]*display:flex;[^}]*gap:6px/);
+  assert.match(styles, /\.workbench-session-time\{[^}]*font-size:11px;[^}]*white-space:nowrap/);
 });

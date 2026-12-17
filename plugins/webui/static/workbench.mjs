@@ -2,6 +2,7 @@ import {memberPageFromHash,operationId,sessionIdFromHash} from './state.mjs';
 import {humanizeError} from './rpc.mjs';
 import {bindDialogFocusTrap} from './dialog-focus.mjs';
 import {MISSING_WORKSPACE_ID,WORKSPACE_OPEN_FAILED} from './workspace-copy.mjs';
+import {formatLocalTime,formatRelativeTime} from './time.mjs';
 
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const workspaceId=value=>typeof value==='string'&&UUID.test(value)?value.toLowerCase():null;
@@ -76,6 +77,7 @@ const note=value=>humanizeError(value).slice(0,450);
 // Leave room on the same Core client for chat, picker and event traffic.
 const BRANCH_LOAD_LIMIT=4;
 const ACTIVITY_INTERVAL=3000;
+const TIME_REFRESH_INTERVAL=60000;
 export const isArchivedWorkspace=row=>row?.archived===true||row?.status==='archived';
 const labels={starting:'启动中',failed:'启动失败'};
 const validConnection=row=>row.status==='ready'||row.status==='archived'||row.archived===true;
@@ -220,11 +222,11 @@ function createNameTooltip(doc,clock){
   return {bind,close,position};
 }
 
-export function createWorkbenchView({document:doc=globalThis.document,client,onSelect,beforeSelect=()=>{},onError=()=>{},live,newOperation=operationId,defaultTitle=()=>'',onListChange=()=>{},onSessionsChange=()=>{},onSessionArchive=null,onSessionStop=null,onSessionFixTitle=null,isSessionRunning=null,clock=globalThis,storage=browserTabStorage()}){
+export function createWorkbenchView({document:doc=globalThis.document,client,onSelect,beforeSelect=()=>{},onError=()=>{},live,newOperation=operationId,defaultTitle=()=>'',onListChange=()=>{},onSessionsChange=()=>{},onSessionArchive=null,onSessionStop=null,onSessionFixTitle=null,isSessionRunning=null,clock=globalThis,now=()=>Date.now(),storage=browserTabStorage()}){
   const $=id=>doc.getElementById(id);
   const dialog=$('workbench-directory-dialog'),pathInput=$('workbench-directory-path');
   const currentLabel=$('workbench-current'),tooltip=createNameTooltip(doc,clock);
-  let currentName=null,currentSuffix=null,activityTimer=null;
+  let currentName=null,currentSuffix=null,activityTimer=null,timeTimer=null;
   // WDA-005: the picker already restores its own trigger on close, so only the
   // Tab/Shift+Tab boundary is generic here.
   bindDialogFocusTrap(dialog,{document:doc});
@@ -266,6 +268,24 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     return branch.runningSessions.has(id)||!!isSessionRunning?.(branch.item.id,id);
   }
   function refreshSessionStatus(){for(const branch of branches.values())mark(branch);}
+  function setSessionTime(time,session){
+    if(!time)return;
+    const stamp=session?.updated_at??session?.created_at;
+    const label=formatRelativeTime(stamp,now()),full=formatLocalTime(stamp);
+    if(!label||!full){time.hidden=true;time.textContent='';time.removeAttribute?.('title');time.removeAttribute?.('aria-label');time.removeAttribute?.('datetime');return;}
+    time.hidden=false;
+    if(time.textContent!==label)time.textContent=label;
+    const description='最后活动：'+full;
+    if(time.title!==description)time.title=description;
+    if(time.getAttribute?.('aria-label')!==description)time.setAttribute('aria-label',description);
+    if(time.getAttribute?.('datetime')!==stamp)time.setAttribute('datetime',stamp);
+  }
+  function refreshSessionTimes(){
+    if(doc.hidden)return;
+    for(const branch of branches.values()){
+      for(const [id,{time}] of branch.sessionButtons)setSessionTime(time,branch.sessions.get(id));
+    }
+  }
   function closeSessionMenu({restoreFocus=false}={}){
     if(!menuState)return;
     const prev=menuState.trigger;
@@ -632,14 +652,14 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     for(const branch of branches.values())mark(branch);
   }
   function button(text,label){const b=doc.createElement('button');b.type='button';b.textContent=text;if(label){b.setAttribute('aria-label',label);b.title=label;}return b;}
-  function nameLabel(className='',trigger){
+  function nameLabel(className='',trigger,bindToNode=false){
     const node=doc.createElement('span'),label=doc.createElement('span'),spinner=doc.createElement('span');
     node.className='workbench-name'+(className?' '+className:'');label.className='workbench-name-text';
     spinner.className='operation-spinner workbench-running-spinner';spinner.hidden=true;
     spinner.setAttribute('role','img');spinner.setAttribute('aria-label','运行中');
     node.append(label,spinner);
     if(!trigger)node.tabIndex=0;
-    tooltip.bind(trigger??node,label);
+    tooltip.bind(bindToNode?node:(trigger??node),label);
     return {node,set(value,running){if(label.textContent!==value)label.textContent=value;spinner.hidden=!running;}};
   }
   function markCurrent(){
@@ -684,9 +704,10 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     add.disabled=selecting;manage.disabled=selecting;
     add.setAttribute('aria-label','在 '+item.name+' 新建会话');manage.setAttribute('aria-label','管理 '+item.name);
     add.title='在 '+item.name+' 新建会话';manage.title='管理 '+item.name;
-    for(const [id,{open,name,menu}] of branch.sessionButtons){
-      const title=branch.sessions.get(id).title||'未命名会话';
+    for(const [id,{open,name,menu,time}] of branch.sessionButtons){
+      const session=branch.sessions.get(id),title=session.title||'未命名会话';
       name.set(title,sessionRunning(branch,id));
+      setSessionTime(time,session);
       const active=item.id===selected?.id&&id===sessionId;
       if(active)open.setAttribute('aria-current','page');else open.removeAttribute('aria-current');
       if(menu){
@@ -703,15 +724,16 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     const focused=branch.sessionButtons.get(id)?.open===doc.activeElement?id:null;
     const list=[],buttons=new Map();
     for(const s of branch.sessions.values()){
-      const entry=doc.createElement('li'),open=button(''),name=nameLabel('',open);
+      const entry=doc.createElement('li'),open=button(''),name=nameLabel('',open,true),time=doc.createElement('time');
       entry.className='workbench-session-row';
       open.className='workbench-session-open';open.dataset.sessionId=s.id;
-      open.onclick=()=>void switchTo(branch.item.id,s.id);open.append(name.node);
+      open.onclick=()=>void switchTo(branch.item.id,s.id);
+      time.className='workbench-session-time';time.hidden=true;open.append(name.node,time);
       const menu=button('⋯','会话操作');menu.className='workbench-session-menu-btn';
       menu.dataset.sessionMenu=s.id;menu.setAttribute('aria-haspopup','menu');menu.setAttribute('aria-expanded','false');
       menu.title='会话操作';
       menu.onclick=event=>{event?.stopPropagation?.();openSessionMenu(branch,s.id,menu);};
-      entry.append(open,menu);list.push(entry);buttons.set(s.id,{open,name,menu});
+      entry.append(open,menu);list.push(entry);buttons.set(s.id,{open,name,menu,time});
     }
     if(menuState?.branch===branch){
       const nextBtn=buttons.get(menuState.id)?.menu;
@@ -879,6 +901,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     for(const branch of branches.values())load(branch);
     bindCurrentBranch();
     activityTimer??=clock.setInterval(refreshActivity,ACTIVITY_INTERVAL);
+    timeTimer??=clock.setInterval(refreshSessionTimes,TIME_REFRESH_INTERVAL);
   }
   function bindCurrentBranch(){
     const branch=branches.get(selected?.id);
@@ -895,7 +918,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
   function reset(){sshState.busy=false;resetSshProbe(sshDom());
     scopeGeneration++;browseGeneration++;selecting=false;browsing=false;selected=null;sessionId=null;rows=[];filterQuery='';
     const search=$('workbench-search');if(search)search.value='';
-    clock.clearInterval(activityTimer);activityTimer=null;tooltip.close();closeSessionMenu();
+    clock.clearInterval(activityTimer);activityTimer=null;clock.clearInterval(timeTimer);timeTimer=null;tooltip.close();closeSessionMenu();
     pendingLoads.clear();createOperations.clear();opening.clear();renderList();
     if(dialog.open)dialog.close();
     $('workbench-add').hidden=true;$('workbench-managed').hidden=true;$('workbench-main-empty').hidden=true;$('workbench-legacy-note').hidden=true;message('');
@@ -994,7 +1017,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
   }
   function bind(){
     bindSearch();
-    doc.addEventListener('visibilitychange',()=>refreshActivity());
+    doc.addEventListener('visibilitychange',()=>{refreshActivity();refreshSessionTimes();});
     $('workbench-add').onclick=()=>{if(dialog.open||selecting)return;origin=doc.activeElement;setPickerMode('local');resetSshProbe(sshDom());dialog.showModal();$('workbench-directory-cancel').focus();void browse(null);};
     $('workbench-directory-cancel').onclick=close;
     $('workbench-directory-up').onclick=()=>void browse(folder?.parent??null);

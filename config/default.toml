@@ -1,0 +1,292 @@
+# Progressive Agent core configuration example.
+#
+# Copy this file somewhere writable and adjust it. Relative paths in this file
+# are anchored to the directory that contains the file, never to the directory
+# the process happens to be started from. Loading this file only reads it: the
+# host creates the data directory and starts the ingress plugin later.
+#
+# Startup precedence (limited to each field's allowed scope):
+#   built-in defaults < this TOML file < environment overrides < session settings
+#
+# Environment overrides are an explicit allowlist. A variable that is not set
+# leaves the TOML/default value unchanged; there is no implicit PA_* prefix
+# parsing. The supported names are:
+#   PA_DATA_DIR, PA_WORKSPACE_DIR, PA_MAX_CLIENTS, PA_LOG_LEVEL
+#   PA_RUNTIME_CONTEXT_BUDGET_TOKENS,
+#   PA_RUNTIME_APPROVAL_TIMEOUT_SECONDS
+#   PA_PROMPT_GLOBAL, PA_PROMPT_WORKSPACE
+#   PA_PROVIDER_PROFILE, PA_PROVIDER_BASE_URL, PA_PROVIDER_MODEL,
+#   PA_PROVIDER_API_KEY_ENV, PA_PROVIDER_CONNECT_TIMEOUT_MS,
+#   PA_PROVIDER_IDLE_TIMEOUT_MS, PA_PROVIDER_TOTAL_TIMEOUT_MS
+#   PA_MODEL_PROVIDER, PA_MODEL_ID
+#   PA_INGRESS_CONFIG_JSON
+#   PA_EXPORTS_TTL_SECONDS
+#   PA_STORAGE_JOURNAL_CACHE_MAX_BYTES
+#
+# A relative path supplied through an environment variable is anchored to the
+# same base as a relative path in this file: this file's directory. When the
+# process is started without a configuration file, that base is the current
+# working directory. Configuration is merged first and anchored once.
+#
+# Credential values are not configuration: PA_PROVIDER_API_KEY and
+# PA_DEBUG_UI_TOKEN are never read while loading or validating configuration.
+# Only reference names (for example PA_PROVIDER_API_KEY_ENV) enter the config.
+
+# Core-owned persistent state.
+# This example keeps its data beside the package. To use the same workbench
+# as a fresh config-free launch, set this to its absolute data directory
+# ($XDG_STATE_HOME/progressive-agent, or $HOME/.local/state/progressive-agent).
+data_dir = "../.progressive-agent"
+
+# Optional explicit legacy workspace root. Omit on Linux to start with an
+# empty Workbench when no existing workspace is bound to data_dir.
+# workspace_dir = ".."
+
+# max_clients and log_level are omitted unless this deployment needs non-defaults.
+
+# ---------------------------------------------------------------------------
+# By default the Linux Workbench lets the Core account browse its home.
+# Use this block for a separate registry and explicit browsing roots.
+# [workspaces]
+# data_dir = "/absolute/private/workspaces"
+# allowed_roots = ["/absolute/projects"]
+#
+# Per-workspace decoded journal cache for appends and live session observation
+# (startup only). Both the four-journal LRU limit and this accounted-byte budget
+# apply. Zero disables caching; oversized journals always use full verification.
+# This is NOT a total heap/RSS limit; see docs/03-详细设计/开发运维与发布指南.md, "Journal cache budget".
+# [storage]
+# journal_cache_max_bytes = 67108864  # 64 MiB, default
+#
+# Optional model provider
+# ---------------------------------------------------------------------------
+#
+# Without this section the core runs in M0 mode: no provider is configured, no
+# network request is made and no API key is read. The key value is never stored
+# in this file. api_key_env names an environment variable that the host process
+# must provide; its value is read only when execution actually starts, and the
+# variable may be absent while this file is loaded or validated.
+#
+# Enabling a provider is an explicit operator choice. Uncomment ONE complete
+# section below (the section header included). The single legacy provider can
+# also be enabled or adjusted through the PA_PROVIDER_* variables listed at the
+# top; PA_PROVIDER_API_KEY_ENV names a variable, it does not carry the key
+# value.
+#
+# DeepSeek example:
+#
+# [provider]
+# profile = "deep_seek"
+# base_url = "https://api.deepseek.com"
+# model = "deepseek-flash"
+# api_key_env = "PA_PROVIDER_API_KEY"
+# max_output_tokens = 128000
+#
+# OpenAI-compatible example. base_url must include the /v1 prefix:
+#
+# [provider]
+# profile = "open_ai"
+# base_url = "https://api.openai.com/v1"
+# model = "gpt-4.1"
+# api_key_env = "PA_PROVIDER_API_KEY"
+# max_output_tokens = 128000
+#
+# OpenAI Responses example (text/function tools by default):
+# [provider]
+# profile = "open_ai_responses"
+# base_url = "https://api.openai.com/v1"
+# model = "gpt-5"
+# api_key_env = "PA_PROVIDER_API_KEY"
+# max_output_tokens = 128000
+#
+# To activate encrypted continuation, explicitly configure an effort supported
+# by the selected model; do not set the DeepSeek thinking boolean.
+# reasoning_effort = "medium"
+# History then binds the request prefix; incompatible edits fail closed.
+#
+# Anthropic Messages example (text/function tools; no thinking replay):
+# [provider]
+# profile = "anthropic_messages"
+# base_url = "https://api.anthropic.com/v1"
+# model = "claude-sonnet-4-5"
+# api_key_env = "PA_PROVIDER_API_KEY"
+# max_output_tokens = 128000
+
+# ---------------------------------------------------------------------------
+# Runtime execution budgets
+# ---------------------------------------------------------------------------
+#
+# Step, tool, request and wall-clock turn limits are retired. Counts remain
+# observational; provider and tool timeouts, cancellation, approvals and the
+# optional cumulative budget are the real boundaries.
+# Sessions start in workspace-write; session.permission.set changes the stored
+# mode. Optional AI approval defaults off and is managed at the global
+# workbench.settings.get/save endpoint, not in TOML or the environment.
+# [runtime]
+# Optional extra input cap: reduces, never enlarges, the selected model window.
+# context_budget_tokens = 524288
+
+# L1/L2 context compaction is enabled by default. Automatic compaction may run
+# before a request would be rejected: pressure uses a four-bytes-per-token
+# estimate and min(80% of model window, window - output reserve - 65536 tokens,
+# operator input cap). A separate 90% hard-gate pressure check also covers small routes.
+# L1 truncates older tool results; L2 summarizes the oldest legal prefix.
+# Raw events remain intact; the compacted request uses a replayable plan.
+# To opt out, uncomment both lines below:
+# [runtime.compaction]
+# enabled = false
+
+# ---------------------------------------------------------------------------
+# Tool limits and executors
+# ---------------------------------------------------------------------------
+#
+# Validation here is pure syntax and bounds checking. It does not resolve the
+# configured program, does not inspect the filesystem and does not create a
+# ToolHost; the real files, executor policy and sensitive environment policy
+# are rechecked when the ToolHost starts.
+[tools]
+# Tool byte/time limits are omitted unless this deployment needs tighter limits.
+
+# Linux example executor. Registering an executor does not spawn anything.
+# A command is allowed by policy only when it matches a prepared bubblewrap
+# rule; any other command is Manual and always requires human review
+# (high-risk patterns, no usable OS sandbox, attached roots and remote plans).
+# Other Ask plans, such as workspace writes, reach the global AI approval only
+# in a workspace-write session with that switch enabled (off by default) and
+# otherwise require a human. Unavailable or invalid automatic approval falls
+# back to human review; an explicit deny never executes. Arguments are passed
+# verbatim as argv: there is no implicit shell, so shell syntax is interpreted
+# only if the program you register is itself a shell. Environment variables not
+# listed in env_allowlist are removed from the child process.
+# Replace /bin/sh with an absolute path that exists on this host.
+# Python is listed first for callers that prefer it when available. This only
+# configures the packaged example; ToolSettings::default() keeps no executor
+# and requires no filesystem path until an operator opts in.
+[tools.executors.python3]
+program = "/usr/bin/python3"
+env_allowlist = ["PATH"]
+
+# POSIX shell remains available as a fallback for environments without python3.
+[tools.executors.sh]
+program = "/bin/sh"
+env_allowlist = ["PATH"]
+
+[ingress]
+# Trusted ingress plugin managed by the host as a child process.
+# A strict 0600 <data_dir>/ingress-settings.json overlay, loaded before startup,
+# can override this section; ingress.settings.save/reset only take effect after
+# a restart (no hot reload). Environment entries are variable names, never values.
+name = "webui"
+
+# The control transport is chosen only here, not by the settings overlay.
+# The default is "stdio". Run Core and its managed plugin from the same build.
+# Choosing "loopback" does not change the HTTP port.
+# transport = "loopback"
+
+# With no command override, the host selects plugins/webui/webui in a release
+# or a sibling webui Cargo artifact. Startup fails if WebUI is missing or not
+# executable; there is no alternate UI fallback.
+# command = "/absolute/path/to/plugins/webui/webui"
+
+# Extra command line arguments for the plugin. Empty by default.
+# args = []
+
+# Working directory for the plugin process. Omitted means the host decides.
+# cwd = "."
+
+# Environment variables passed through to the plugin. Anything not listed is
+# removed from the child environment; do not add unrelated secrets here.
+env_allowlist = ["PATH", "HOME", "PA_DEBUG_UI_TOKEN"]
+
+# Readiness and shutdown budgets, in milliseconds.
+startup_timeout_ms = 10000
+shutdown_timeout_ms = 3000
+
+# Restart attempts after an unexpected plugin exit.
+restart_attempts = 3
+
+[ingress.config]
+# Opaque plugin configuration. The core passes this object through unchanged
+# and never interprets the plugin's authentication semantics; it only reads
+# token_env to provide the auto-managed token and enforce the minimum token
+# strength. Authentication is the plugin's job.
+# The whole object can be replaced from the environment through the bounded
+# PA_INGRESS_CONFIG_JSON variable (a JSON object, at most 64 KiB). The core
+# parses only enough to prove it is an object; token/auth meanings stay opaque.
+# There is deliberately no separate PA_BIND variable that would let the core
+# interpret plugin binding.
+#
+# bind/port: the Linux ingress plugin listens only on loopback by default.
+# Set 0.0.0.0 (all IPv4 interfaces) only when remote access is intended, and
+# make sure firewall/TLS policy allows it; the token is the only authentication.
+bind = "127.0.0.1"
+port = 8787
+
+# Name of the environment variable that carries the ingress plugin token.
+# The token is never stored in this file. If the variable is unset, the core
+# generates a random token on first start, stores it in <data_dir>/ingress-token
+# (mode 0600) and prints only that file path; later starts reuse it. Read the
+# token from the file. Set PA_DEBUG_UI_TOKEN to override the automatic token;
+# an override must contain at least 32 printable ASCII characters (128 bits),
+# otherwise startup fails closed. Login failures are rate-limited per source IP
+# (5 failures per 60 seconds, cleared by a success). There is no hard-coded
+# default password and no unauthenticated fallback.
+token_env = "PA_DEBUG_UI_TOKEN"
+
+# Idle timeout for a browser session, in seconds.
+idle_timeout_seconds = 1800
+
+# M1手工多Provider目录：与上面的旧[provider]二选一，不同时启用。
+# 启动后也可在 WebUI“设置”里在线添加/编辑 Provider 与模型；保存内容位于
+# <data_dir>/provider-catalog.json（0600），优先于本文件，reset 后回到 TOML。
+# 以下仅示例，不会自动启用；能力限额须按实际模型核对。
+# 默认模型也可由 PA_MODEL_PROVIDER + PA_MODEL_ID 成对覆盖（缺一报错），
+# 且只能选择这里已声明并启用的 provider/model；与旧[provider]/PA_PROVIDER_*
+# 混用会被静态拒绝，不会悄悄忽略其中一层。
+# [catalog]
+# default = { provider_id = "deepseek", model_id = "flash" }
+# [catalog.providers.deepseek]
+# plugin = "deepseek" # Python 3 预置插件模型传输；省略则使用 Core 传输
+# web_search = true # 独立 Search API；同时仅启用一个搜索服务商
+# name = "DeepSeek"
+# enabled = true
+# profile = "deep_seek"
+# base_url = "https://api.deepseek.com"
+# api_key_env = "PA_PROVIDER_API_KEY"
+# 也可改用 0600 绝对路径文件；env 非空时优先，否则读文件。
+# api_key_file = "/absolute/path/to/provider.key"
+# [catalog.providers.deepseek.models.flash]
+# wire_model = "deepseek-flash"
+# enabled = true
+# Set both ceilings to the capabilities of the actual endpoint/model.
+# context_window = 1000000
+# max_output_tokens = 131072
+# output_tokens = 32768 # optional; otherwise min(131072, max_output_tokens)
+# vision = false
+# thinking = true
+# thinking_levels = ["none", "low", "high", "max"]
+# default_thinking_level = "high"
+# tools = true
+# [catalog.providers.deepseek.headers.X-Request-Source]
+# value_env = "PA_REQUEST_SOURCE"
+# 所有自定义头只用 value_env；静态 value 不再接受，也不自动迁移。
+# 不得覆盖 Authorization/Cookie/Host 等受控头；只保存引用，不读取或保存 ENV 值。
+# [catalog.providers.deepseek.proxy]
+# url_env = "PA_PROVIDER_PROXY"
+#
+# 系统提示正文可按全局/当前工作区覆盖；Some空串为有效空覆盖，省略则继承。
+# PA_PROMPT_GLOBAL / PA_PROMPT_WORKSPACE 也可覆盖这两级：值按原始字节读取，
+# 空串是有效空覆盖而不是“未设置”。会话覆盖仍优先于这里的全局/工作区默认值，
+# 且通过session.prompt.set在闲置安全边界保存；历史system快照不改。
+# [prompts]
+# global = "Your global system instruction."
+# workspace = "Workspace-specific system instruction."
+
+# 临时导出缓存，重启失效；不清理历史回放资产，不是完整备份。
+# PA_EXPORTS_TTL_SECONDS 可覆盖 ttl_seconds。
+# [exports]
+# ttl_seconds = 3600
+# max_concurrent = 2
+# max_cached_exports = 32
+# max_cache_bytes = 67108864
+# max_build_seconds = 60

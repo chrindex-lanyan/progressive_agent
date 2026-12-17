@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
     about = "Start the local coding workbench. On Linux, run without arguments for the WebUI."
 )]
 struct Arguments {
-    /// Load a TOML configuration. Linux first-time setup can use the WebUI instead.
+    /// Load a TOML configuration (uses config/default.toml when present).
     #[arg(short, long)]
     config: Option<PathBuf>,
     /// Override the Core state/data directory (e.g. ./.progressive-agent).
@@ -194,19 +194,26 @@ async fn run(arguments: Arguments) -> Result<()> {
     // values (PA_PROVIDER_API_KEY, PA_DEBUG_UI_TOKEN) are never read, and
     // --check-config below performs no filesystem creation, network access or
     // service startup.
+    // With no explicit --config, local command-line launches pick up
+    // config/default.toml when it exists in the working directory. Internal
+    // workbench workers only load the base config explicitly supplied by their
+    // parent host.
+    let default_config_path = (arguments.config.is_none() && arguments.workbench_worker.is_none())
+        .then(|| PathBuf::from("config/default.toml"))
+        .filter(|path| path.is_file());
+    let selected_config_path = arguments
+        .config
+        .as_deref()
+        .or(default_config_path.as_deref());
     let worker_config_path = if arguments.workbench_worker.is_some() {
-        arguments
-            .config
-            .as_deref()
+        selected_config_path
             .map(std::fs::canonicalize)
             .transpose()
             .context("cannot resolve worker base configuration")?
     } else {
         None
     };
-    let config_path = worker_config_path
-        .as_deref()
-        .or(arguments.config.as_deref());
+    let config_path = worker_config_path.as_deref().or(selected_config_path);
     let worker = if let Some(data) = arguments.workbench_worker.as_deref() {
         let ws = arguments
             .worker_workspace

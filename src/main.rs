@@ -198,9 +198,20 @@ async fn run(arguments: Arguments) -> Result<()> {
     // config/default.toml when it exists in the working directory. Internal
     // workbench workers only load the base config explicitly supplied by their
     // parent host.
-    let default_config_path = (arguments.config.is_none() && arguments.workbench_worker.is_none())
-        .then(|| PathBuf::from("config/default.toml"))
-        .filter(|path| path.is_file());
+    let default_config_path = if arguments.config.is_none() && arguments.workbench_worker.is_none()
+    {
+        let path = PathBuf::from("config/default.toml");
+        match std::fs::metadata(&path) {
+            Ok(metadata) if metadata.is_file() => Some(path),
+            Ok(_) => None,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot inspect {}", path.display()));
+            }
+        }
+    } else {
+        None
+    };
     let selected_config_path = arguments
         .config
         .as_deref()

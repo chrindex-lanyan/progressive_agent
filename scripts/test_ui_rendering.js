@@ -28,12 +28,12 @@ const document = {
     const text = '  const x = "<img src=https://invalid.test onerror=alert(1)>";\n// comment\n42\n  ';
     const code = safe.highlight(document, text, lang);
     assert.equal(code.textContent, text);
-    assert(code.children.length <= 401);
+    assert(code.children.length <= 2 * safe.HIGHLIGHT_MAX_TOKENS + 1);
     for (const child of code.children.filter(n => n.tag === 'span')) assert(/^code-(keyword|string|number|literal|comment)$/.test(child.className) || child.className === 'code-keyword');
     if (lang === 'js') assert(code.children.some(n => n.className === 'code-keyword'));
     assert(!code.children.some(n => /^(img|script|iframe|object|embed)$/.test(n.tag)));
   }
-  for (const text of ['let x = 1;\n'.repeat(4000), 'x'.repeat(100000), '\u0000"unterminated\\']) {
+  for (const text of ['let x = 1;\n'.repeat(Math.ceil(safe.MAX_CHARS / 11) + 1), 'x'.repeat(100000), '\u0000"unterminated\\']) {
     const code = safe.highlight(document, text, 'javascript');
     assert.equal(code.textContent, text);
     assert(code.children.length <= 1);

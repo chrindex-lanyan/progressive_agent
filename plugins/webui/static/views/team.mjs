@@ -10,7 +10,8 @@ const TEAM_MODE_SET = 'team.mode.set';
 const TEAM_MEMBER_STOP = 'team.member.stop';
 const TEAM_COMPLETION_LIST = 'team.completion.list';
 const TEAM_COMPLETION_REPORT = 'team.completion.report';
-const COMPLETION_LIMIT = 50;
+const COMPLETION_LIMIT = 100;
+const TEAM_MESSAGE_LIMIT = 1000;
 const COMPLETION_STATUSES = ['completed', 'failed', 'stopped', 'orphaned'];
 const MEMBER_ACTIVITY_STATES = ['idle', 'busy', 'stopped'];
 export const TEAM_MEMBER_TOOLS_CAPABILITY = 'team.member.tools';
@@ -404,7 +405,7 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     list.replaceChildren();
     if (messagesError) { list.append(el(document, 'li', 'empty', '消息读取失败：' + messagesError)); return; }
     if (!messages.length) { list.append(el(document, 'li', 'empty', '[空]')); return; }
-    for (const message of messages.slice(-100).reverse()) {
+    for (const message of messages.slice(-TEAM_MESSAGE_LIMIT).reverse()) {
       const li = el(document, 'li', 'card settings-team-message');
       const senderMember = message.sender_member_id ? messageMember(message.sender_member_id) : null;
       const recipientMember = message.recipient_member_id ? messageMember(message.recipient_member_id) : null;
@@ -786,7 +787,7 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
       onMembersLoaded?.();
       let list = [], listError = '';
       if (state.capabilities?.has?.('team.message.list')) try {
-        const result = await rpc.call('team.message.list', {session_id: id, limit: 100});
+        const result = await rpc.call('team.message.list', {session_id: id, limit: TEAM_MESSAGE_LIMIT});
         list = Array.isArray(result) ? result : (Array.isArray(result?.messages) ? result.messages : []);
       } catch (error) { list = []; listError = humanizeError(error).slice(0, 500); }
       if (!current(request, id)) return false;

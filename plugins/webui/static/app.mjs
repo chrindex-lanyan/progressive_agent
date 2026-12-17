@@ -164,7 +164,7 @@ function renderUploadSubmission(){
   if(pending||imageUploads.hasIncomplete())$('send-btn').disabled=true;
 }
 const artifactViews=createArtifactViews(state,{rpc});
-const workspace=createWorkspaceView(state,choose,imageViews,artifactViews,{loadOlder:()=>events.loadOlder(),loadNewer:()=>events.loadNewer(),showLatest:()=>events.showLatest(),retryHistory:()=>events.retryHistory(),
+const workspace=createWorkspaceView(state,choose,imageViews,artifactViews,{loadOlder:()=>events.loadOlder(),loadNewer:()=>events.loadNewer(),loadEarliest:()=>events.loadEarliest(),showLatest:()=>events.showLatest(),retryHistory:()=>events.retryHistory(),
   titleRpc:rpc,refreshTitle:()=>{events.schedule();void loadSessions();},onTitleError:onError,previewRpc:rpc,onPreviewUnauthorized:onError,
   openFile:openWorkspacePath});
 const runActionsMenu=createRunActionsMenu(undefined,{onChange:()=>workspace.syncRunActions()});
@@ -690,7 +690,7 @@ function syncComposerModelBar(){
   const binding=state.data?.metadata?.selection??state.data?.configuration?.selection;
   const items=[];
   for(const [pid,p] of providers){
-    for(const [mid,m] of Object.entries(p.models??{}).slice(0,300)){
+    for(const [mid,m] of Object.entries(p.models??{})){
       if(m?.enabled===false)continue;
       items.push({pid,mid,label:m?.label||mid,providerLabel:p.label||pid});
     }

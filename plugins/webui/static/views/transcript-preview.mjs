@@ -2,7 +2,8 @@ import {context,current} from '../state.mjs';
 import {el,patchChildren} from '../renderers/safe.mjs';
 
 export const TRANSCRIPT_PREVIEW='session.transcript.preview';
-const WINDOW_BYTES=64*1024, RETAINED_WINDOWS=3, EDGE=96;
+const WINDOW_BYTES=64*1024, RETAINED_WINDOWS=8, EDGE=192;
+export const TRANSCRIPT_PREVIEW_RETAINED_WINDOWS=RETAINED_WINDOWS;
 const byteCount=new Intl.NumberFormat();
 
 function readWindow(value,direction,cursor,total,thinking){
@@ -17,8 +18,8 @@ function readWindow(value,direction,cursor,total,thinking){
   return {content,start,end,size};
 }
 
-// At most three adjacent windows across all disclosures, owned by the one
-// currently open viewport. The transcript cache never keeps the large text.
+// Keep a bounded run of adjacent windows for the one open viewport. The
+// transcript cache never keeps the large text.
 export function createTranscriptPreview(state,root,{rpc,onUnauthorized}){
   let active=null;
   const bindings=new WeakMap();

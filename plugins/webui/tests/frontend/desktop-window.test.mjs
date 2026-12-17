@@ -44,4 +44,9 @@ test('desktop bridge exposes only fixed window actions and draggable titlebar',(
   assert.equal(prevented,false,'interactive children never start a window drag');
   login.dispatch('mousedown',{button:0,detail:1,target:{closest:()=>null},preventDefault(){}});
   assert.equal(sent.at(-1),'drag');
+  let cardPrevented=false;
+  login.dispatch('mousedown',{button:0,detail:1,
+    target:{closest:selector=>selector.includes('.login-card')?{}:null},
+    preventDefault(){cardPrevented=true;}});
+  assert.equal(cardPrevented,false,'login card text remains selectable instead of dragging the window');
 });

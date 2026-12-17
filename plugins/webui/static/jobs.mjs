@@ -4,7 +4,7 @@ import {$,status} from './views/dom.mjs';
 import {formatTimeRange} from './time.mjs';
 
 const ACTIVE=new Set(['starting','running','cancelling']);
-const MAX_OUTPUT_CHARS=65536;
+const MAX_OUTPUT_CHARS=1024*1024;
 const MAX_REFRESH_JOBS=8;
 export const JOBS_INITIAL_LIMIT=3;
 export function selectVisibleJobs(jobs,openJobs,expanded=false,limit=JOBS_INITIAL_LIMIT) {
@@ -70,7 +70,7 @@ export function jobOutputText(record) {
 ${joinedChunks(record,'stdout')}
 标准错误
 ${joinedChunks(record,'stderr')}`;
-  if(text.length>MAX_OUTPUT_CHARS)text=`…（仅显示末尾 64 KiB）…
+  if(text.length>MAX_OUTPUT_CHARS)text=`…（仅显示末尾 1 MiB）…
 ${text.slice(-MAX_OUTPUT_CHARS)}`;
   return text;
 }

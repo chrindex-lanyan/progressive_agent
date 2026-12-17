@@ -22,6 +22,7 @@ function fixture(t,handler){
 test('history search is explicit and renders literal snippets with event references',async t=>{
   const f=fixture(t,()=>page());assert.equal(f.calls.length,0);await f.view.search();
   assert.equal(f.calls[0].method,'session.search');assert.equal(f.calls[0].params.session_id,'s');
+  assert.equal(f.calls[0].params.limit,50);assert.equal(f.calls[0].params.snippet_bytes,1024);
   assert.match(f.node('history-results').textContent,/<img src=x/);
   assert.equal(descendants(f.node('history-results')).some(node=>node.tagName==='IMG'),false);
   assert.match(f.node('history-results').textContent,/UTF-8 7–13/);
@@ -37,6 +38,7 @@ test('zero-hit scan page remains resumable and sends the exact cursor',async t=>
 test('read uses the source fingerprint and UTF-8 continuation without accumulating unbounded text',async t=>{
   const replies=[chunk('中文',0,6),chunk(original.slice(2),6,bytes)];const f=fixture(t,()=>replies.shift());
   await f.view.read(hit,0);assert.equal(f.calls[0].method,'session.event.get');assert.equal(f.calls[0].params.expected_text_sha256,ref.text_sha256);
+  assert.equal(f.calls[0].params.max_bytes,4096);
   assert.equal(f.node('history-read-text').textContent,'中文');assert.equal(f.node('history-read-more').hidden,false);
   await f.view.read(hit,6);assert.equal(f.calls[1].params.offset,6);assert.equal(f.node('history-read-text').textContent,original.slice(2));
   assert.equal(f.node('history-read-more').hidden,true);assert.equal(f.errors.length,0);

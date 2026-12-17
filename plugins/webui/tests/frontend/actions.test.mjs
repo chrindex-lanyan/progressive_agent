@@ -41,6 +41,26 @@ function fixture(handler=async()=>({}),imageUploads=null,documentUploads=null,co
   },imageUploads,documentUploads,confirm});
   return {state,node,calls,errors,refreshes,actions,rpc};
 }
+test('resume without resetting reports a preserved budget stop and keeps context retry success',async()=>{
+  const budgets=[true,false];
+  for(const exhausted of budgets){
+    const f=fixture(async(method)=>method==='session.resume'
+      ? {session:{id:'a'},controls:{user_stopped:false,budget_exhausted:exhausted}}:{});
+    f.state.data.controls={user_stopped:true};
+    f.node('reset-budget').checked=false;
+    await f.actions.resume();
+    assert.equal(f.calls.at(-1).method,'session.resume');
+    assert.equal(f.calls.at(-1).params.reset_budget,false);
+    if(exhausted){
+      assert.equal(f.errors.length,1);
+      assert.match(f.errors[0].message,/预算仍然耗尽/);
+      assert.match(f.node('chat-status').textContent,/预算仍然耗尽/);
+    }else{
+      assert.equal(f.errors.length,0);
+      assert.equal(f.node('chat-status').textContent,'恢复请求已记录');
+    }
+  }
+});
 test('actual send action keeps unknown slash draft and never submits it as model input',async()=>{
   const f=fixture(async()=>{throw new Error('unknown command');});f.node('composer-input').value='  /unknown preserve  ';
   await f.actions.send();assert.equal(f.calls.length,1);assert.equal(f.calls[0].method,'session.command');assert.equal(f.node('composer-input').value,'  /unknown preserve  ');assert.equal(f.errors.length,1);

@@ -3,6 +3,7 @@ import {$,status} from './views/dom.mjs';
 import {el} from './renderers/safe.mjs';
 import {formatLocalTime} from './time.mjs';
 
+const PAGE_LIMIT=50,SNIPPET_BYTES=1024,EXCERPT_LIMIT=SNIPPET_BYTES,READ_MAX_BYTES=4096;
 const integer=value=>Number.isSafeInteger(value)&&value>=0;
 function validReference(row,session) {
   if(!row||row.session_id!==session||typeof row.event_id!=='string'||!row.event_id
@@ -42,7 +43,7 @@ export function createSessionHistory(state,{rpc,onError}) {
     }
     $('history-workspace-option').disabled=!workspaceSupported();
     $('history-lifecycle').hidden=scope()!=='workspace';$('history-lifecycle-label').hidden=scope()!=='workspace';
-    $('history-scope-hint').textContent=scope()==='workspace'?'不含已删除会话 · 每页 ≤ 20 条':'';
+    $('history-scope-hint').textContent=scope()==='workspace'?'不含已删除会话 · 每页 ≤ '+PAGE_LIMIT+' 条':'';
     $('history-controls').hidden=!supported();$('history-unavailable').hidden=!!supported();
     $('history-unavailable').textContent=scope()==='workspace'?'工作区搜索暂不可用':'请先选择会话';
     $('history-search').disabled=!supported()||searching;
@@ -69,7 +70,7 @@ export function createSessionHistory(state,{rpc,onError}) {
   }
   async function checkSources(list,valid) {
     const sources=[...new Map(list.map(row=>[row.session_id,row])).values()];
-    // One workspace page has at most 20 sources; limit concurrent metadata RPCs.
+    // A workspace page has a bounded source count; limit concurrent metadata RPCs.
     for(let at=0;at<sources.length;at+=4) {
       if(!valid())return false;
       const chunk=sources.slice(at,at+4);
@@ -93,14 +94,14 @@ export function createSessionHistory(state,{rpc,onError}) {
     searching=true;render();status('history-status','正在搜索…');
     try {
       const result=await rpc.call(mode==='workspace'?'session.search.page':'session.search',{
-        ...(mode==='workspace'?{lifecycle:filter}:{session_id:ctx.session_id}),query,case_mode,limit:20,snippet_bytes:512,...(after?{cursor:after}:{})});
+        ...(mode==='workspace'?{lifecycle:filter}:{session_id:ctx.session_id}),query,case_mode,limit:PAGE_LIMIT,snippet_bytes:SNIPPET_BYTES,...(after?{cursor:after}:{})});
       if(!valid())return;
-      if((mode==='workspace'?result?.workspace_id!==space:result?.session_id!==ctx.session_id)||result.text_version!=='visible_text_v1'||!Array.isArray(result.matches)||result.matches.length>20
+      if((mode==='workspace'?result?.workspace_id!==space:result?.session_id!==ctx.session_id)||result.text_version!=='visible_text_v1'||!Array.isArray(result.matches)||result.matches.length>PAGE_LIMIT
         ||typeof result.has_more!=='boolean'||(result.has_more&&(typeof result.next_cursor!=='string'||!result.next_cursor||result.next_cursor===after||result.next_cursor.length>(mode==='workspace'?8192:4096)))
         ||(!result.has_more&&result.next_cursor!==null)||result.matches.some(row=>!validReference(row,mode==='workspace'?row.session_id:ctx.session_id)
           ||(mode==='workspace'&&(!validSource(row)||(filter!=='all'&&row.session_lifecycle!==filter)))
           ||![row.match_start,row.match_end,row.excerpt_start,row.excerpt_end].every(integer)
-          ||row.match_start>=row.match_end||row.excerpt_start>row.match_start||row.excerpt_end<row.match_end||row.excerpt_end>row.text_bytes||row.excerpt_end-row.excerpt_start>1024
+          ||row.match_start>=row.match_end||row.excerpt_start>row.match_start||row.excerpt_end<row.match_end||row.excerpt_end>row.text_bytes||row.excerpt_end-row.excerpt_start>EXCERPT_LIMIT
           ||new TextEncoder().encode(row.text).length!==row.excerpt_end-row.excerpt_start))throw Error('历史搜索响应无效');
       if(mode==='workspace'&&!await checkSources(result.matches,valid))return;
       rows=mode==='session'&&more?[...rows,...result.matches]:result.matches;cursor=result.has_more?result.next_cursor:null;draw();
@@ -117,11 +118,11 @@ export function createSessionHistory(state,{rpc,onError}) {
     reading=true;render();status('history-read-status','正在读取原文…');
     try {
       if(mode==='workspace'&&!await checkSources([row],valid))return;
-      const result=await rpc.call('session.event.get',{session_id:source,event_id:row.event_id,offset,max_bytes:2048,expected_text_sha256:row.text_sha256});
+      const result=await rpc.call('session.event.get',{session_id:source,event_id:row.event_id,offset,max_bytes:READ_MAX_BYTES,expected_text_sha256:row.text_sha256});
       if(!valid())return;
       if(!validReference(result,source)||result.event_id!==row.event_id||result.text_sha256!==row.text_sha256
         ||result.start_offset!==offset||!integer(result.next_offset)||result.next_offset<offset||result.next_offset>result.text_bytes
-        ||new TextEncoder().encode(result.text).length!==result.next_offset-offset||result.next_offset-offset>2048
+        ||new TextEncoder().encode(result.text).length!==result.next_offset-offset||result.next_offset-offset>READ_MAX_BYTES
         ||typeof result.end_of_event!=='boolean'||result.end_of_event!==(result.next_offset===result.text_bytes)
         ||(!result.end_of_event&&result.next_offset===offset))throw Error('历史原文响应无效');
       selected=row;nextOffset=result.end_of_event?null:result.next_offset;

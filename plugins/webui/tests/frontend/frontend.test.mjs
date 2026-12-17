@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {webcrypto,createHash} from 'node:crypto';
 import {createState,context,current,selectSession,LIVE_EVENTS,operationId,decimal,mergeRecords,submission,acceptPreview,clearPreview,eligibility} from '../../static/state.mjs';
-import {markdown,highlight,safeUrl,clipped,MAX_CHARS,MAX_NODES} from '../../static/renderers/safe.mjs';
+import {markdown,highlight,safeUrl,clipped,MAX_CHARS,MAX_NODES,HIGHLIGHT_MAX_TOKENS} from '../../static/renderers/safe.mjs';
 import {messageNode} from '../../static/renderers/messages.mjs';
 import {readPages} from '../../static/events.mjs';
 import {createRpc} from '../../static/rpc.mjs';
@@ -26,7 +26,7 @@ test('local highlighting never changes code text and unknown languages are plain
   const source='def f():\n    print("<safe>")\n    return 1';
   const code=highlight(doc,source,'python');assert.equal(code.textContent,source);assert.ok(descendants(code).some(n=>n.className==='code-keyword'));
   assert.equal(highlight(doc,source,'unknown').childNodes.length,0);
-  assert.equal(highlight(doc,'return '.repeat(3000),'python').childNodes.length,0);
+  assert.equal(highlight(doc,'return '.repeat(Math.ceil(MAX_CHARS/7)+1),'python').childNodes.length,0);
 });
 test('syntax aliases tokenize strings and comments before keywords, preserving raw source',()=>{
   for(const [aliases,source,keyword,string,comment] of [
@@ -41,9 +41,9 @@ test('syntax aliases tokenize strings and comments before keywords, preserving r
     assert.ok(tokens('keyword').includes(keyword));assert.ok(tokens('string').includes(string));
     assert.deepEqual(tokens('comment'),comment===null?[]:[comment]);
   }
-  const crowded=highlight(doc,'return '.repeat(600),'py');
-  assert.equal(descendants(crowded).filter(n=>n.className==='code-keyword').length,400);
-  assert.equal(crowded.textContent,'return '.repeat(600));
+  const crowded=highlight(doc,'return '.repeat(HIGHLIGHT_MAX_TOKENS+200),'py');
+  assert.equal(descendants(crowded).filter(n=>n.className==='code-keyword').length,HIGHLIGHT_MAX_TOKENS);
+  assert.equal(crowded.textContent,'return '.repeat(HIGHLIGHT_MAX_TOKENS+200));
 });
 test('Markdown tables and flat lists use safe inline rendering and bounded nodes',()=>{
   const tree=markdown(doc,'- **one**\r\n- [safe](https://example.org)\r\n\r\n3. `three`\r\n\r\n| Name | Value |\r\n| --- | :---: |\r\n| <script> | [x](data:text/html,x) |');
@@ -52,7 +52,7 @@ test('Markdown tables and flat lists use safe inline rendering and bounded nodes
   assert.equal(tag('TABLE').length,1);assert.equal(tag('TH').length,2);assert.equal(tag('TD')[0].textContent,'<script>');
   assert.equal(tag('TD')[1].textContent,'[x](data:text/html,x)');assert.equal(tag('SCRIPT').length,0);
   assert.equal(tag('A').length,1);assert.equal(tag('STRONG')[0].textContent,'one');
-  const huge=markdown(doc,'| a | b |\n| --- | --- |\n'+'| **a** | b |\n'.repeat(1000)+'- final');
+  const huge=markdown(doc,'| a | b |\n| --- | --- |\n'+'| **a** | b |\n'.repeat(Math.ceil(MAX_NODES/2))+'- final');
   const count=n=>1+(n.childNodes.length?n.childNodes.reduce((sum,child)=>sum+count(child),0):n.nodeType===1&&n.textContent?1:0);
   assert.ok(count(huge)<=MAX_NODES);assert.match(huge.textContent,/- final/);
 });
@@ -65,7 +65,7 @@ test('fenced code and original whitespace remain exact',()=>{
 });
 test('long content has an explicit truncation note and bounded formatting nodes',()=>{
   assert.ok(clipped('x'.repeat(MAX_CHARS+1)).includes('已截断'));
-  const tree=markdown(doc,('**a** '.repeat(300)+'\n').repeat(30));
+  const tree=markdown(doc,('**a** '+'x'.repeat(2000)+'\n').repeat(600));
   assert.ok(descendants(tree).length<=MAX_NODES+15,'formatting nodes bounded');
   assert.ok(tree.textContent.includes('上限')||tree.textContent.includes('截断'));
 });
@@ -142,7 +142,7 @@ test('large history pages are bounded per pass and resume without gaps',async()=
     const page=all.slice(start,start+100);
     return {events:page,next_seq:page.length?page.at(-1).seq:String(base+BigInt(all.length))};}};
   const args={rpc,state:s,ctx,method:'session.events',field:'events',map:'events',cursor:'eventCursor'};
-  assert.equal(await readPages(args),true);assert.equal(calls,8);assert.equal(s.events.size,LIVE_EVENTS.count);
+  assert.equal(await readPages(args),true);assert.equal(calls,8);assert.equal(s.events.size,Math.min(800,LIVE_EVENTS.count));
   assert.equal(await readPages(args),true);assert.equal(calls,16);assert.equal(s.events.size,LIVE_EVENTS.count);
   assert.equal(await readPages(args),false);assert.equal(calls,21);assert.equal(s.events.size,LIVE_EVENTS.count);
   assert.equal([...s.events.keys()][0],'e'+(2000-LIVE_EVENTS.count));assert.equal([...s.events.keys()].at(-1),'e1999');
@@ -297,4 +297,15 @@ test('markdown renders thematic breaks as hr without affecting fences, tables, o
   const paragraphs=descendants(tree).filter(n=>n.tagName==='P').map(n=>n.textContent);
   assert.deepEqual(paragraphs,['    ---','--','--- text']);
   assert.equal(descendants(tree).filter(n=>n.tagName==='TABLE').length,1);
+});
+
+test('long markdown answers near 1 MiB render fully instead of falling back to plain text',()=>{
+  const lines=Array.from({length:3000},(_,i)=>`- **item ${i}** with \`code-${i}\` and an explanation that keeps the answer readable. ${'detail '.repeat(35)}`);
+  const source=lines.join('\n');
+  assert.ok(source.length>960*1024&&source.length<=MAX_CHARS,'fixture should sit just under the 1 MiB answer budget');
+  const tree=markdown(doc,source);
+  assert.doesNotMatch(tree.textContent,/格式节点达到上限|已截断/);
+  assert.match(tree.textContent,/item 2999/);
+  const count=n=>1+(n.childNodes.length?n.childNodes.reduce((sum,child)=>sum+count(child),0):n.nodeType===1&&n.textContent?1:0);
+  assert.ok(count(tree)<=MAX_NODES);
 });

@@ -4,7 +4,7 @@ import {createEvents} from '../../static/events.mjs';
 import {createWorkspaceView} from '../../static/views/workspace.mjs';
 import {formatLocalTime} from '../../static/time.mjs';
 import {Node,doc,descendants} from './fake-dom.mjs';
-import {createState,selectSession,acceptPreview,clearPreview,TRANSCRIPT_WINDOW,LIVE_EVENTS,LIVE_MESSAGES} from '../../static/state.mjs';
+import {createState,selectSession,acceptPreview,clearPreview,TRANSCRIPT_WINDOW,LIVE_EVENTS,LIVE_MESSAGES,HISTORY_MESSAGES,RETIRED_PREVIEW_LIMIT} from '../../static/state.mjs';
 
 const base=9007199254740995n;
 const seq=n=>String(base+BigInt(n));
@@ -49,36 +49,39 @@ test('tail hydration skips 10k records; another 10k live events saturate bytes w
   // would cost well over this allowance after the initial warm-up period.
   if(heap!==undefined){global.gc();const growth=process.memoryUsage().heapUsed-heap;t.diagnostic('post-GC heap growth after warmup: '+growth+' bytes');assert.ok(growth<12*1024*1024);}
   else t.diagnostic('Run with --expose-gc for the heap plateau assertion.');
-  for(let n=0;n<500;n++){
+  for(let n=0;n<RETIRED_PREVIEW_LIMIT+500;n++){
     assert.ok(acceptPreview(f.state,{session_id:'session-a',run_id:'run',step_id:'retired'+n,attempt_id:'a',preview:{message:{content:'preview'}}}));clearPreview(f.state);
   }
-  assert.ok(f.state.retiredPreviewKeys.size<=256);assert.deepEqual(f.errors,[]);
+  assert.ok(f.state.retiredPreviewKeys.size<=RETIRED_PREVIEW_LIMIT);assert.deepEqual(f.errors,[]);
 });
 
-test('old pages use exclusive cursors and do not race live reconciliation or session generations',async()=>{
+test('old pages extend one bounded archive with exclusive cursors and ignore stale responses',async()=>{
   const f=fixture();await f.controller.reconcile();
   const first=f.state.messages.values().next().value.seq;
   const pending=deferred();f.history.set(first,pending);
   const started=f.controller.loadOlder();await f.controller.loadOlder();
   assert.equal(f.requests.filter(([,p])=>p.before_seq).length,1);
   f.advance(10_500);await f.controller.reconcile();
-  assert.equal(f.state.transcriptCursor,seq(10_500));assert.equal(f.state.timeline.older,null);
+  assert.equal(f.state.transcriptCursor,seq(10_500));assert.equal(f.state.timeline.archive,null);
   pending.resolve(f.oldPage(index(first)));await started;
-  const older=f.state.timeline.older;
-  assert.deepEqual([...older.messages.values()].map(v=>index(v.seq)),[9992,9993,9994,9995]);
-  assert.equal(older.before,seq(9992));assert.equal(f.state.transcriptCursor,seq(10_500));
-  f.advance(10_900);await f.controller.reconcile();assert.equal(f.state.timeline.older,older);
-  const stale=deferred();f.history.set(older.before,stale);
-  const step=f.controller.loadOlder();f.controller.showLatest();stale.resolve(f.oldPage(index(older.before)));await step;
-  assert.equal(f.state.timeline.older,null);assert.equal(f.state.timeline.request,null);
+  const archive=f.state.timeline.archive;
+  assert.deepEqual([...archive.messages.values()].map(v=>index(v.seq)),[9992,9993,9994,9995]);
+  assert.equal(archive.before,seq(9992));assert.equal(archive.after,null);
+  assert.equal(f.state.transcriptCursor,seq(10_500));
+  f.advance(10_900);await f.controller.reconcile();assert.equal(f.state.timeline.archive,archive);
+  await f.controller.loadOlder();
+  assert.deepEqual([...f.state.timeline.archive.messages.values()].map(v=>index(v.seq)),[9988,9989,9990,9991,9992,9993,9994,9995]);
+  assert.equal(f.state.timeline.archive.before,seq(9988));
+  const stale=deferred();f.history.set(seq(9988),stale);
+  const step=f.controller.loadOlder();f.controller.showLatest();stale.resolve(f.oldPage(9988));await step;
+  assert.equal(f.state.timeline.archive,null);assert.equal(f.state.timeline.request,null);
   const newBoundary=f.state.messages.values().next().value.seq;
   const obsolete=deferred();f.history.set(newBoundary,obsolete);
   const next=f.controller.loadOlder();selectSession(f.state,{id:'session-b'});
   obsolete.resolve(f.oldPage(index(newBoundary)));await next;
-  assert.equal(f.state.timeline.older,null);assert.equal(f.state.messages.size,0);
+  assert.equal(f.state.timeline.archive,null);assert.equal(f.state.messages.size,0);
   await f.controller.reconcile();assert.equal(f.state.transcriptCursor,seq(10_900));assert.deepEqual(f.errors,[]);
 });
-
 test('legacy Core catches up a 100+ record backlog slowly, then continues receiving live messages',async()=>{
   const state=createState();state.authenticated=true;selectSession(state,{id:'legacy'});
   let now=0,head=301;
@@ -105,7 +108,7 @@ test('legacy Core catches up a 100+ record backlog slowly, then continues receiv
   assert.equal(state.eventCursor,'302');assert.equal(state.transcriptCursor,'302');assert.ok(state.messages.has('evt302'));
 });
 
-test('More history browses all 5×64 tool cards in an oversized transcript page before requesting another page',async t=>{
+test('history navigation jumps to earliest and back to latest without page buttons',async t=>{
   const nodes=new Map(),node=id=>{
     if(!nodes.has(id))nodes.set(id,Object.assign(new Node('div'),{id,scrollTop:0,scrollHeight:0,clientHeight:0}));
     return nodes.get(id);
@@ -124,60 +127,43 @@ test('More history browses all 5×64 tool cards in an oversized transcript page 
     if(method==='session.state')return {session:{id:'s'}};
     if(method==='session.events')return {events:[],next_seq:'7'};
     if(args.tail)return {messages:[record(7)],next_seq:'7',prev_seq:'7',has_older:true};
-    requests.push(args.before_seq);
-    return args.before_seq==='7'?{messages:dense,prev_seq:'2',has_older:true}:{messages:[record(1)],has_older:false};
+    if(args.before_seq){requests.push(args.before_seq);return args.before_seq==='7'?{messages:dense,prev_seq:'2',has_older:true}:{messages:[record(1)],prev_seq:'1',has_older:false};}
+    throw Error('unexpected '+JSON.stringify(args));
   }},onChange:()=>view.render(),onError:e=>assert.fail(e)});
-  view=createWorkspaceView(state,()=>{},null,null,{loadOlder:controller.loadOlder,loadNewer:controller.loadNewer,showLatest:controller.showLatest});
+  view=createWorkspaceView(state,()=>{},null,null,{loadOlder:controller.loadOlder,loadNewer:controller.loadNewer,loadEarliest:controller.loadEarliest,showLatest:controller.showLatest});
   await controller.reconcile();
-  const [older,newer,latest,notice]=nav.children,transcript=node('transcript-list');
-  assert.match(older.className,/(^|\s)history-nav-button(\s|$)/);
-  assert.match(older.className,/(^|\s)history-older(\s|$)/);
-  assert.match(newer.className,/(^|\s)history-nav-button(\s|$)/);
-  assert.match(newer.className,/(^|\s)history-newer(\s|$)/);
+  const [earliest,latest,notice]=nav.children,transcript=node('transcript-list');
+  assert.match(earliest.className,/(^|\s)history-nav-button(\s|$)/);
+  assert.match(earliest.className,/(^|\s)history-earliest(\s|$)/);
   assert.match(latest.className,/(^|\s)history-nav-button(\s|$)/);
   assert.match(latest.className,/(^|\s)history-latest(\s|$)/);
-  assert.equal(older.getAttribute('aria-controls'),'transcript-list');
-  assert.equal(newer.getAttribute('aria-controls'),'transcript-list');
+  assert.equal(earliest.getAttribute('aria-controls'),'transcript-list');
   assert.equal(latest.getAttribute('aria-controls'),'transcript-list');
-  assert.equal(older.getAttribute('aria-label'),'上一页（更早消息）');
-  assert.equal(newer.getAttribute('aria-label'),'下一页（较新消息）');
+  assert.equal(earliest.getAttribute('aria-label'),'回到最早');
   assert.equal(latest.getAttribute('aria-label'),'回到最新');
-  assert.equal(older.children[0].tagName,'SVG');
-  assert.equal(newer.children[0].tagName,'SVG');
+  assert.equal(earliest.children[0].tagName,'SVG');
   assert.equal(latest.children[0].tagName,'SVG');
-  assert.equal(newer.hidden,true,'next-page button stays hidden on the live window');
-  assert.equal(notice.dataset.level,'quiet');
-  assert.equal(nav.hidden,false);await older.onclick();assert.deepEqual(requests,['7']);
-  assert.equal(newer.hidden,false,'next-page button appears on historical pages');
-  assert.equal(newer.getAttribute('aria-disabled'),'false');
-  assert.equal(transcript.children.length,300);
-  const findCalls=()=>transcript.children.filter(row=>row.className.includes('tool-card')).map(row=>{
-    const nodes=descendants(row);
-    return [nodes.find(child=>child.tagName==='H3').textContent,nodes.find(child=>child.className==='badge').textContent];
-  });
-  const newerCalls=findCalls();await older.onclick();
-  assert.equal(transcript.children.length,25);assert.deepEqual(requests,['7']);
-  const expected=dense.flatMap(row=>row.message.tool_calls.map(call=>[call.id,`调用记录 · 序号 ${row.seq} · ${formatLocalTime(row.created_at)}`]));
-  assert.deepEqual([...findCalls(),...newerCalls],expected);
-  await older.onclick();assert.deepEqual(requests,['7','2']);assert.match(transcript.textContent,/reply 1/);
-  assert.equal(older.getAttribute('aria-disabled'),'true');assert.equal(newer.getAttribute('aria-disabled'),'false');assert.equal(notice.dataset.level,'info');
-  // Stepping forward one page at a time reverses both server pages and local slices without jumping straight to live.
-  await newer.onclick();assert.deepEqual(requests,['7','2','7']);assert.equal(transcript.children.length,25);
-  await newer.onclick();assert.deepEqual(requests,['7','2','7']);assert.equal(transcript.children.length,300);
-  assert.equal(older.getAttribute('aria-disabled'),'false');
-  // Stepping backward again and clicking latest jumps directly to the live tail.
-  await older.onclick();assert.equal(transcript.children.length,25);
-  latest.onclick();assert.match(transcript.textContent,/reply 7/);assert.equal(newer.hidden,true);assert.equal(notice.dataset.level,'quiet');
-  // Stepping forward from page 1 returns to live at the top of a tall viewport instead of snapping to bottom.
-  scroller.scrollHeight=2000;scroller.clientHeight=400;scroller.scrollTop=1600;
-  await older.onclick();assert.equal(transcript.children.length,300);
-  await newer.onclick();assert.match(transcript.textContent,/reply 7/);
-  assert.equal(scroller.scrollTop,0,'next page from page 1 opens live window from the top');
-  assert.equal(latest.hidden,false,'jump-to-latest stays available when live viewport is not at bottom');
-  latest.onclick();assert.equal(scroller.scrollTop,1600,'jump-to-latest scrolls directly to the live bottom');
+  assert.equal(earliest.children[1].textContent,'回到最早');
+  assert.equal(latest.children[1].textContent,'回到最新');
+  assert.equal(earliest.hidden,false);
   assert.equal(latest.hidden,true);
+  assert.equal(earliest.getAttribute('aria-disabled'),'false');
+  assert.equal(notice.dataset.level,'quiet');
+  await earliest.onclick();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(requests,['7','2']);
+  assert.equal(state.timeline.archive.before,null);
+  assert.equal(earliest.getAttribute('aria-disabled'),'true');
+  assert.equal(latest.hidden,false,'jump to latest appears while viewing earliest');
+  assert.match(transcript.textContent,/reply 1/);
+  assert.equal(descendants(transcript).filter(row=>row.className.includes('tool-card')).length,0,'folded tool calls stay unmaterialized');
+  latest.onclick();
+  assert.match(transcript.textContent,/reply 7/);
+  assert.doesNotMatch(transcript.textContent,/reply 1/);
+  assert.equal(state.timeline.archive,null);
+  assert.equal(latest.hidden,true);
+  assert.equal(earliest.getAttribute('aria-disabled'),'false');
 });
-
 test('completed model steps replace live thinking with a closed, reopenable transcript card',async t=>{
   const nodes=new Map([['live-reasoning',doc.createElement('details')],['preview-reasoning',doc.createElement('pre')]]);
   const node=id=>{if(!nodes.has(id))nodes.set(id,doc.createElement('div'));return nodes.get(id);};
@@ -300,14 +286,15 @@ test('late transcript patches merge in sequence without moving live or open hist
     if(method==='session.state')return {session:{id:'s'}};
     if(method==='session.events')return {events:[],next_seq:'101'};
     if(args.tail)return {messages:[row(98)],next_seq:'100',prev_seq:'92',has_older:true};
-    if(args.before_seq){historyRequests.push(args.before_seq);return {messages:[row(85)],has_older:false};}
+    if(args.before_seq){historyRequests.push(args.before_seq);return {messages:[row(85)],prev_seq:'85',has_older:false};}
     return response;
   }},onChange(){},onError:e=>errors.push(e)});
   await controller.reconcile();await controller.loadOlder();
-  const historical=state.timeline.older;
+  const archive=state.timeline.archive;
   assert.deepEqual(historyRequests,['92']);
   await controller.reconcile();
-  assert.equal(state.timeline.older,historical);assert.deepEqual([...historical.messages.keys()],['evt85']);
+  assert.equal(state.timeline.archive,archive);assert.deepEqual([...archive.messages.keys()],['evt85']);
+  assert.equal(archive.before,null);assert.equal(archive.after,null);
   assert.deepEqual([...state.messages.keys()].sort(),['evt101','evt94','evt98']);
   assert.equal(state.transcriptCursor,'101');assert.equal(state.timeline.liveBefore,'92');assert.equal(state.timeline.lateLimited,true);
   response={messages:[],next_seq:'101',late_messages:[row(94)]};await controller.reconcile();
@@ -315,44 +302,171 @@ test('late transcript patches merge in sequence without moving live or open hist
   response={messages:[],next_seq:'101',late_messages:[row(102)]};await controller.reconcile();
   assert.equal(state.messages.size,3);assert.match(errors[0]?.message,/游标范围/);
 });
-
-test('malformed or foreign historical results leave the current page and live cursor untouched',async()=>{
+test('malformed or foreign historical results leave the archive and live cursor untouched',async()=>{
   const f=fixture();await f.controller.reconcile();
   const first=f.state.messages.values().next().value.seq;
   const bad=deferred();f.history.set(first,bad);
   const pending=f.controller.loadOlder();
   bad.resolve({...f.oldPage(index(first)),session_id:'other-session'});await pending;
-  assert.match(f.state.timeline.error,/请重试/);assert.equal(f.state.timeline.older,null);
+  assert.match(f.state.timeline.error,/请重试/);assert.equal(f.state.timeline.archive,null);
   assert.equal(f.state.transcriptCursor,seq(10_000));
   f.history.delete(first);await f.controller.loadOlder();
-  assert.equal(f.state.timeline.older.before,seq(9992));assert.equal(f.state.timeline.error,'');
+  assert.equal(f.state.timeline.archive.before,seq(9992));assert.equal(f.state.timeline.error,'');
 });
+function longFixture(){
+  const base=1000,seq=n=>String(n),index=s=>Number(s);
+  const head=1000,state=createState(),errors=[],deferredAfter=new Map();
+  state.authenticated=true;state.capabilities.add(TRANSCRIPT_WINDOW);selectSession(state,{id:'s'});
+  const record=n=>({seq:seq(n),event_id:'m'+n,type:'model.response',message:{role:'assistant',content:'reply '+n}});
+  const page=(first,last)=>Array.from({length:Math.max(0,last-first+1)},(_,i)=>record(first+i));
+  const rpc={async call(method,args){
+    if(method==='session.state')return {session:{id:'s'}};
+    if(method==='session.events')return {events:[],next_seq:String(head)};
+    if(method!=='session.transcript')throw Error('unexpected '+method);
+    const m=method==='session.transcript';
+    if(args.tail)return {messages:page(head-4,head),prev_seq:String(head-4),has_older:true,next_seq:String(head)};
+    if(args.before_seq){
+      if(deferredAfter.has('before:'+args.before_seq))return deferredAfter.get('before:'+args.before_seq).promise;
+      const boundary=index(args.before_seq),first=Math.max(1,boundary-100);
+      return {messages:page(first,boundary-1),prev_seq:String(first),has_older:first>1,next_seq:String(head)};
+    }
+    if(args.after_seq){
+      if(deferredAfter.has('after:'+args.after_seq))return deferredAfter.get('after:'+args.after_seq).promise;
+      const after=index(args.after_seq),last=Math.min(head,after+100);
+      return {messages:page(after+1,last),next_seq:String(last),has_more:last<head};
+    }
+    throw Error('unexpected transcript args');
+  }};
+  const controller=createEvents({state,rpc,onChange(){},onError:e=>errors.push(e)});
+  return {state,errors,controller,deferredAfter,record,page};
+}
 
-test('loadNewer preserves trail on failure for retry and discards stale responses after showLatest',async()=>{
-  const f=fixture();await f.controller.reconcile();
-  const first=f.state.messages.values().next().value.seq;
-  await f.controller.loadOlder();
-  const second=f.state.timeline.older.before;
-  await f.controller.loadOlder();
-  assert.deepEqual([...f.state.timeline.older.messages.values()].map(v=>index(v.seq)),[9988,9989,9990,9991]);
-  // Failure keeps the current older page and trail intact so retry succeeds.
-  const bad=deferred();f.history.set(first,bad);
-  const failedStep=f.controller.loadNewer();
-  bad.resolve({...f.oldPage(index(first)),session_id:'other-session'});await failedStep;
+test('loadNewer refills a trimmed archive gap, retries failures, and showLatest discards stale work',async()=>{
+  const f=longFixture();await f.controller.reconcile();
+  const pagesToTrim=Math.floor(HISTORY_MESSAGES.count/100)+1;
+  for(let i=0;i<pagesToTrim;i++)await f.controller.loadOlder();
+  let archive=f.state.timeline.archive;
+  assert.equal(archive.messages.size,HISTORY_MESSAGES.count);
+  assert.equal(archive.after,'895','trimmed newest history opens a refill gap');
+  assert.equal(archive.before,'96');
+  const failed=deferred();f.deferredAfter.set('after:895',failed);
+  const step=f.controller.loadNewer();
+  failed.resolve({...f.page(896,1000),session_id:'other-session'});await step;
   assert.match(f.state.timeline.error,/请重试/);
-  assert.deepEqual([...f.state.timeline.older.messages.values()].map(v=>index(v.seq)),[9988,9989,9990,9991]);
-  f.history.delete(first);
+  assert.equal(f.state.timeline.archive,archive);
+  f.deferredAfter.delete('after:895');
   await f.controller.loadNewer();
+  archive=f.state.timeline.archive;
   assert.equal(f.state.timeline.error,'');
-  assert.deepEqual([...f.state.timeline.older.messages.values()].map(v=>index(v.seq)),[9992,9993,9994,9995]);
-  // Step back again, start loadNewer, then cancel via showLatest: stale resolution must be ignored.
+  assert.equal(archive.after,null,'archive is contiguous with the live tail again');
+  assert.equal(archive.before,'196','oldest side was trimmed to keep the newest '+HISTORY_MESSAGES.count+' rows');
+  assert.equal(archive.messages.size,HISTORY_MESSAGES.count);
+  assert.equal(f.state.messages.size,5,'live tail remains independent of the archive window');
+  // Create another gap, then cancel the in-flight newer page with showLatest.
   await f.controller.loadOlder();
-  const stale=deferred();f.history.set(first,stale);
+  assert.equal(f.state.timeline.archive.after,'895');
+  const stale=deferred();f.deferredAfter.set('after:895',stale);
   const inflight=f.controller.loadNewer();
   f.controller.showLatest();
-  stale.resolve(f.oldPage(index(first)));await inflight;
-  assert.equal(f.state.timeline.older,null);
-  assert.equal(f.state.timeline.olderTrail.length,0);
+  stale.resolve(f.page(896,1000));await inflight;
+  assert.equal(f.state.timeline.archive,null);
   assert.equal(f.state.timeline.request,null);
-  assert.equal(second,seq(9992));
+  assert.deepEqual(f.errors,[]);
+});
+
+test('loadEarliest walks bounded pages to the true start and keeps the archive bounded',async()=>{
+  const f=longFixture();await f.controller.reconcile();
+  await f.controller.loadEarliest();
+  const archive=f.state.timeline.archive;
+  assert.equal(archive.before,null);
+  assert.equal(archive.after,String(HISTORY_MESSAGES.count));
+  assert.equal(archive.messages.size,HISTORY_MESSAGES.count);
+  const seqs=[...archive.messages.values()].map(row=>Number(row.seq)).sort((a,b)=>a-b);
+  assert.equal(seqs[0],1);assert.equal(seqs.at(-1),HISTORY_MESSAGES.count);
+  assert.deepEqual(f.errors,[]);
+  f.controller.showLatest();
+  assert.equal(f.state.timeline.archive,null);
+});
+
+test('live retention trimming while the first older page is pending opens the archive gap instead of dropping rows',async()=>{
+  const f=fixture();await f.controller.reconcile();
+  const before=f.state.messages.values().next().value.seq;
+  const pending=deferred();f.history.set(before,pending);
+  const loading=f.controller.loadOlder();
+  f.advance(10_900);await f.controller.reconcile();
+  assert.ok(f.state.timeline.liveBefore!==before,'live retention advanced while the older page was pending');
+  pending.resolve(f.oldPage(index(before)));await loading;
+  const archive=f.state.timeline.archive;
+  assert.ok(archive);
+  assert.equal(archive.after,seq(9995),'newly created archive marks the trimmed live boundary as a gap');
+  assert.equal(archive.before,seq(9992));
+  assert.deepEqual(f.errors,[]);
+});
+
+test('live retention trimming during loadEarliest also exposes a refill gap',async()=>{
+  const f=fixture();await f.controller.reconcile();
+  const before=f.state.messages.values().next().value.seq;
+  const pending=deferred();f.history.set(before,pending);
+  const loading=f.controller.loadEarliest();
+  f.advance(10_900);await f.controller.reconcile();
+  assert.ok(f.state.timeline.liveBefore!==before);
+  const page=f.oldPage(index(before));page.has_older=false;
+  pending.resolve(page);await loading;
+  const archive=f.state.timeline.archive;
+  assert.ok(archive);
+  assert.equal(archive.after,seq(9995));
+  assert.equal(archive.before,null,'the single page reached the true start');
+  assert.deepEqual(f.errors,[]);
+});
+
+test('later older pages on an existing contiguous archive do not synthesize a false gap',async()=>{
+  const state=createState();state.authenticated=true;state.capabilities.add(TRANSCRIPT_WINDOW);selectSession(state,{id:'s'});
+  const message=n=>({seq:String(n),event_id:'m'+n,type:'model.response',message:{role:'assistant',content:'reply '+n}});
+  const page=(first,last)=>Array.from({length:last-first+1},(_,i)=>message(first+i));
+  const rpc={async call(method,args){
+    if(method==='session.state')return {session:{id:'s'}};
+    if(method==='session.events')return {events:[],next_seq:args.after_seq??'0'};
+    if(method!=='session.transcript')throw Error('unexpected '+method);
+    if(args.tail)return {messages:page(100,101),prev_seq:'100',has_older:true,next_seq:'101'};
+    if(args.before_seq==='100')return {messages:page(90,99),prev_seq:'90',has_older:true,next_seq:'101'};
+    if(args.before_seq==='90')return {messages:page(80,89),prev_seq:'80',has_older:true,next_seq:'101'};
+    throw Error('unexpected cursor');
+  }};
+  const controller=createEvents({state,rpc,onChange(){},onError:e=>assert.fail(e)});
+  await controller.reconcile();
+  await controller.loadOlder();
+  assert.equal(state.timeline.archive.after,null);
+  await controller.loadOlder();
+  assert.equal(state.timeline.archive.before,'80');
+  assert.equal(state.timeline.archive.after,null,'contiguous archive stays contiguous as older pages extend it');
+});
+
+test('a stale newer snapshot with has_more=false cannot close a gap below the live floor',async()=>{
+  const state=createState();state.authenticated=true;state.capabilities.add(TRANSCRIPT_WINDOW);selectSession(state,{id:'s'});
+  const message=n=>({seq:String(n),event_id:'m'+n,type:'model.response',message:{role:'assistant',content:'reply '+n}});
+  let reply=null;
+  const rpc={async call(method,args){
+    if(method==='session.state')return {session:{id:'s'}};
+    if(method==='session.events')return {events:[],next_seq:args.after_seq??'0'};
+    if(method!=='session.transcript')throw Error('unexpected '+method);
+    if(args.tail)return {messages:[message(100),message(101)],prev_seq:'100',has_older:true,next_seq:'101'};
+    if(args.after_seq)return reply;
+    throw Error('unexpected cursor '+JSON.stringify(args));
+  }};
+  const controller=createEvents({state,rpc,onChange(){},onError:e=>assert.fail(e)});
+  await controller.reconcile();
+  assert.equal(state.timeline.liveBefore,'100');
+  state.timeline.archive={messages:new Map([[ 'm80',message(80) ]]),before:null,after:'80'};
+  reply={messages:[message(81),message(82),message(83),message(84),message(85),message(86),message(87),message(88),message(89),message(90)],next_seq:'90',has_more:true};
+  await controller.loadNewer();
+  assert.equal(state.timeline.archive.after,'90','page ended before live floor: gap remains');
+  reply={messages:[message(91),message(92),message(93),message(94),message(95)],next_seq:'95',has_more:false};
+  await controller.loadNewer();
+  assert.equal(state.timeline.archive.after,'95','stale has_more=false snapshot still leaves 96..99 missing');
+  const seqs=[...state.timeline.archive.messages.values()].map(row=>Number(row.seq));
+  assert.deepEqual(seqs,[80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95]);
+  reply={messages:[message(96),message(97),message(98),message(99)],next_seq:'99',has_more:false};
+  await controller.loadNewer();
+  assert.equal(state.timeline.archive.after,null,'reaches the live floor and closes the gap');
+  assert.equal(state.timeline.archive.messages.size,20);
 });

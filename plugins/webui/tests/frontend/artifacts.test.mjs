@@ -7,7 +7,7 @@ import {createEvents} from '../../static/events.mjs';
 import {messageNode,toolCard} from '../../static/renderers/messages.mjs';
 import {doc,descendants} from './fake-dom.mjs';
 
-const data=Buffer.from('<script>untrusted</script>\n'+ '中文成果\n'.repeat(13000));
+const data=Buffer.from('<script>untrusted</script>\n'+ '中文成果\n'.repeat(70000));
 function record(bytes=data,media='text/plain; charset=utf-8'){
   return {type:'tool.result',event_id:'event',seq:'8',message:{role:'tool',content:'truncated result'},
     artifact_display:{version:1,tool:'command.execute',items:[{artifact_index:0,asset:{bytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')},
@@ -33,7 +33,7 @@ test('download is explicit, paged, hash verified and text preview cannot execute
   assert.equal(f.created[0].type,'application/octet-stream');assert.deepEqual(Buffer.from(await f.created[0].arrayBuffer()),data);
   assert.equal(descendants(f.root).some(node=>node.tagName==='PRE'),false);
   find(f.root,'预览文本').onclick();assert.ok(descendants(f.root).some(node=>node.tagName==='PRE'&&node.textContent.startsWith('<script>')));
-  assert.equal(descendants(f.root).some(node=>node.tagName==='SCRIPT'),false);assert.match(f.root.textContent,/32 KiB/);
+  assert.equal(descendants(f.root).some(node=>node.tagName==='SCRIPT'),false);assert.match(f.root.textContent,/256 KiB/);
   assert.equal(descendants(f.root).find(node=>node.tagName==='A').download,'command-execute-123-1.txt');
   find(f.root,'收起成果').onclick();assert.deepEqual(f.revoked,['blob:artifact-1']);assert.equal(f.button.disabled,false);
 });

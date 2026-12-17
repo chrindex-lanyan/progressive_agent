@@ -25,6 +25,28 @@ test('session hash helper only accepts UUID session ids and never secrets', () =
   assert.equal(sessionFromHash('', sessions), null);
   assert.equal(sessionFromHash('#session=' + id, null), null);
 });
+test('model pickers keep every Core-allowed provider and model', t => {
+  const node = installFakeDocument(t);
+  const state = createState();
+  const providers = {};
+  for (let p = 0; p < 101; p++) {
+    const models = {};
+    for (let m = 0; m < 4; m++) models['m' + m] = {label: 'Model ' + m};
+    providers['p' + p] = {name: 'Provider ' + p, models};
+  }
+  state.catalog = {providers};
+  state.authenticated = true;
+  state.capabilities = new Set(['session.model.select']);
+  state.session = sessions[0];
+  state.data = {session:sessions[0], metadata:{lifecycle:'active'}, configuration:{configured:true,ready:true}, controls:{}};
+  const view = createWorkspaceView(state, () => {});
+  view.catalog();
+  assert.equal(node('model-provider').children.length, 101 + 1, 'placeholder plus all providers');
+  assert.equal(node('create-selection').children.length, 101 * 4 + 1, 'placeholder plus all models');
+  node('model-provider').value = 'p100';
+  view.models();
+  assert.equal(node('model-select').children.length, 4 + 1);
+});
 test('session filter matches title or id, case-insensitively and with blank query', () => {
   assert.deepEqual(filterSessions(sessions, '').map(item => item.id), sessions.map(item => item.id));
   assert.deepEqual(filterSessions(sessions, '  ALPHA ').map(item => item.title), ['Alpha release']);

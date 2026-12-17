@@ -1,0 +1,132 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {setImmediate as tick} from 'node:timers/promises';
+import {createEvents} from '../../static/events.mjs';
+import {createState,selectSession,TRANSCRIPT_WINDOW,HISTORY_MESSAGES} from '../../static/state.mjs';
+import {createWorkspaceView,TRANSCRIPT_ROW_LIMIT} from '../../static/views/workspace.mjs';
+import {Node,doc,descendants} from './fake-dom.mjs';
+
+function installDocument(t,node){
+  const previous=Object.getOwnPropertyDescriptor(globalThis,'document');
+  Object.defineProperty(globalThis,'document',{configurable:true,value:{...doc,getElementById:node,querySelectorAll:()=>[]}});
+  t.after(()=>{if(previous)Object.defineProperty(globalThis,'document',previous);else delete globalThis.document;});
+}
+
+function localFixture(t){
+  const nodes=new Map(),node=id=>{
+    if(!nodes.has(id))nodes.set(id,Object.assign(new Node('div'),{id,scrollTop:0,scrollHeight:20000,clientHeight:400}));
+    return nodes.get(id);
+  };
+  const scroller=node('conversation-scroll'),transcript=node('transcript-list');
+  let nav;
+  scroller.parentNode={insertBefore:n=>{nav=n;}};
+  const state=createState();state.authenticated=true;state.capabilities.add(TRANSCRIPT_WINDOW);selectSession(state,{id:'slide'});
+  state.data={session:{id:'slide'},active_run_id:null,controls:{},runs:[]};
+  for(let i=1;i<=TRANSCRIPT_ROW_LIMIT+400;i++)state.messages.set('m'+i,{seq:String(i),event_id:'m'+i,type:'model.response',message:{role:'assistant',content:'message '+i}});
+  installDocument(t,node);
+  const view=createWorkspaceView(state,()=>{});
+  view.render();
+  return {state,scroller,transcript,nav,view};
+}
+
+test('main transcript slides its DOM window with scroll direction and resumes live follow only at the tail',t=>{
+  const f=localFixture(t),total=TRANSCRIPT_ROW_LIMIT+400,tailStart=total-TRANSCRIPT_ROW_LIMIT+1;
+  assert.equal(f.transcript.children.length,TRANSCRIPT_ROW_LIMIT);
+  assert.match(f.transcript.children[0].textContent,new RegExp(`message ${tailStart}\\b`));
+  assert.match(f.transcript.children.at(-1).textContent,new RegExp(`message ${total}\\b`));
+  assert.equal(f.scroller.scrollTop,19600);
+  // Scroll to the top of the rendered window: older rows already in memory
+  // slide into the window while the visible content is anchored.
+  f.scroller.scrollTop=0;f.scroller.dispatch('scroll',{target:f.scroller});
+  assert.equal(f.transcript.children.length,TRANSCRIPT_ROW_LIMIT);
+  const shiftedStart=Number(f.transcript.children[0].textContent.match(/message (\d+)/)[1]);
+  const shiftedEnd=Number(f.transcript.children.at(-1).textContent.match(/message (\d+)/)[1]);
+  assert.ok(shiftedStart<tailStart&&shiftedEnd<total,'scrolling up moves the local window earlier');
+  assert.equal(f.nav.children[1].hidden,false,'jump to latest appears while reading history');
+  // Repeated bottom scrolling converges back onto the live tail without
+  // jumping straight to the newest rows on the first step.
+  for(let step=0;step<10&&!f.nav.children[1].hidden;step++){
+    f.scroller.scrollTop=19600;f.scroller.dispatch('scroll',{target:f.scroller});
+  }
+  assert.match(f.transcript.children[0].textContent,new RegExp(`message ${tailStart}\\b`));
+  assert.match(f.transcript.children.at(-1).textContent,new RegExp(`message ${total}\\b`));
+  assert.equal(f.nav.children[1].hidden,true,'latest button hides again once following live tail');
+});
+
+function serverFixture(t){
+  const nodes=new Map(),node=id=>{
+    if(!nodes.has(id))nodes.set(id,Object.assign(new Node('div'),{id,scrollTop:0,scrollHeight:2000,clientHeight:400}));
+    return nodes.get(id);
+  };
+  const scroller=node('conversation-scroll'),transcript=node('transcript-list');
+  let nav;
+  scroller.parentNode={insertBefore:n=>{nav=n;}};
+  const state=createState(),errors=[],requests=[];
+  state.authenticated=true;state.capabilities.add(TRANSCRIPT_WINDOW);selectSession(state,{id:'server'});
+  state.data={session:{id:'server'},active_run_id:null,controls:{},runs:[]};
+  const head=1200;
+  const message=n=>({seq:String(n),event_id:'m'+n,type:'model.response',message:{role:'assistant',content:'message '+n}});
+  const page=(first,last)=>Array.from({length:Math.max(0,last-first+1)},(_,i)=>message(first+i));
+  const rpc={async call(method,args){
+    if(method==='session.state')return {session:{id:'server'}};
+    if(method==='session.events')return {events:[],next_seq:String(head),has_more:false};
+    if(method!=='session.transcript')throw Error('unexpected '+method);
+    requests.push(args);
+    if(args.tail)return {messages:page(head-49,head),prev_seq:String(head-49),has_older:true,next_seq:String(head)};
+    if(args.before_seq){const boundary=Number(args.before_seq),first=Math.max(1,boundary-100);return {messages:page(first,boundary-1),prev_seq:String(first),has_older:first>1,next_seq:String(head)};}
+    if(args.after_seq){const after=Number(args.after_seq),last=Math.min(head,after+100);return {messages:page(after+1,last),next_seq:String(last),has_more:last<head};}
+    throw Error('unexpected transcript cursor');
+  }};
+  installDocument(t,node);
+  let view;
+  const controller=createEvents({state,rpc,onChange:()=>view?.render(),onError:e=>errors.push(e)});
+  view=createWorkspaceView(state,()=>{},null,null,{loadOlder:controller.loadOlder,loadNewer:controller.loadNewer,loadEarliest:controller.loadEarliest,showLatest:controller.showLatest});
+  return {state,errors,requests,controller,view,scroller,transcript,get nav(){return nav;}};
+}
+
+test('scrolling to the top loads older pages continuously, keeps memory bounded, and the gap refills on demand',async t=>{
+  const f=serverFixture(t);
+  await f.controller.reconcile();
+  assert.equal(f.transcript.children.length,50);
+  f.scroller.scrollTop=0;f.scroller.dispatch('scroll',{target:f.scroller});
+  await tick();await tick();
+  assert.ok(f.requests.some(args=>args.before_seq==='1151'));
+  assert.equal(f.state.timeline.archive.messages.size,100);
+  assert.match(f.transcript.textContent,/message 1051/);
+  assert.match(f.transcript.textContent,/message 1200/);
+  // Keep pulling older pages until the bounded archive trims newest history.
+  const pagesToTrim=Math.floor(HISTORY_MESSAGES.count/100)+1;
+  for(let next=1;next<pagesToTrim;next++){
+    f.scroller.scrollTop=0;f.scroller.dispatch('scroll',{target:f.scroller});await tick();await tick();
+  }
+  assert.equal(f.state.timeline.archive.messages.size,HISTORY_MESSAGES.count);
+  const trimmedAfter=f.state.timeline.archive.after;
+  assert.ok(trimmedAfter,'archive trimming exposes a refill gap');
+  assert.equal(f.state.timeline.archive.before,'251');
+  let gap=descendants(f.transcript).find(node=>node.className==='history-gap');
+  for(let step=0;step<10&&!gap;step++){
+    f.scroller.scrollTop=f.scroller.scrollHeight;f.scroller.dispatch('scroll',{target:f.scroller});
+    gap=descendants(f.transcript).find(node=>node.className==='history-gap');
+  }
+  assert.ok(gap,'gap marker renders between archive and live rows');
+  assert.match(gap.textContent,/继续向下查看较新消息/);
+  gap.children[1].click();
+  await tick();await tick();
+  assert.equal(f.state.timeline.error,'');
+  assert.equal(f.state.timeline.archive.after,null,'gap refilled to the live tail');
+  assert.equal(f.state.timeline.archive.before,'351');
+  assert.equal(descendants(f.transcript).find(node=>node.className==='history-gap'),undefined);
+  assert.match(f.transcript.textContent,/message 1051/);
+  assert.deepEqual(f.errors,[]);
+  // Reading upward re-exposes jump-to-latest; clicking it drops the archive
+  // and follows the live tail again.
+  f.scroller.scrollTop=0;f.scroller.dispatch('scroll',{target:f.scroller});
+  const latest=f.nav.children.find(node=>node.className.includes('history-latest'));
+  assert.equal(latest.hidden,false);
+  latest.onclick();
+  assert.equal(f.state.timeline.archive,null);
+  assert.equal(latest.hidden,true);
+  assert.doesNotMatch(f.transcript.textContent,/message 1051/);
+  assert.match(f.transcript.textContent,/message 1151/);
+  assert.match(f.transcript.textContent,/message 1200/);
+});

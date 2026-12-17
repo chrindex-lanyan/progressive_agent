@@ -1,4 +1,4 @@
-import {context,current,decimal,retainRecords,acceptPreview,clearPreview,retainInterruptedPreview,publishedResponse,committedModelResponse,approvalChecks,pendingApprovalId,isTerminalApprovalStatus,TRANSCRIPT_WINDOW,LIVE_EVENTS,LIVE_MESSAGES} from './state.mjs';
+import {context,current,decimal,mergeRecords,retainRecords,acceptPreview,clearPreview,retainInterruptedPreview,publishedResponse,committedModelResponse,approvalChecks,pendingApprovalId,isTerminalApprovalStatus,TRANSCRIPT_WINDOW,LIVE_EVENTS,LIVE_MESSAGES,HISTORY_MESSAGES} from './state.mjs';
 const PAGE_LIMIT=100;
 const POLL_INTERVAL=5000;
 // A reconnect usually completes in a few seconds. Do not flash a technical
@@ -52,13 +52,26 @@ export async function readPages({rpc,state,ctx,method,field,map,cursor,maxPages=
       ?pageRecords(result,'late_messages',0n,low):[];
     const floor=timeline.liveBefore;
     const patch=floor===null?late:late.filter(record=>decimal(record.seq)>=decimal(floor));
+    const priorLiveBefore=timeline.liveBefore;
     const retained=retainRecords(state[map],[...records,...patch],limits);
     state[cursor]=result.next_seq;
     timeline[ready]=true;
     if(transcript){
       if(windowed&&result.late_messages_truncated===true)timeline.lateLimited=true;
       if(tail)timeline.liveBefore=before;
-      if(retained.dropped)timeline.liveBefore=retained.firstSeq??String(high+1n);
+      if(retained.dropped){
+        const nextBoundary=retained.firstSeq??String(high+1n);
+        timeline.liveBefore=nextBoundary;
+        // Live retention can discard the oldest live rows while the operator
+        // is browsing an archive. Open a refill gap instead of silently losing
+        // the records between the archive and the remaining live tail.
+        const archive=timeline.archive;
+        if(archive&&archive.after===null&&priorLiveBefore!==null&&decimal(nextBoundary)>decimal(priorLiveBefore)){
+          const newestArchive=mergeRecords(archive.messages,[]).at(-1)?.seq;
+          if(newestArchive!==undefined)archive.after=newestArchive;
+          else if(decimal(priorLiveBefore)>0n)archive.after=String(decimal(priorLiveBefore)-1n);
+        }
+      }
     }
     // Legacy Core can only walk forward. Advance one page per round and
     // throttle while catching up, even if notifications trigger faster rounds.
@@ -139,14 +152,90 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
     }
     onError(error);
   }
-  const MAX_HISTORY_TRAIL=512;
+  const historyWeights=new WeakMap();
+  function historyWeight(record){
+    let size=historyWeights.get(record);
+    if(size===undefined){size=JSON.stringify(record).length*3+128;historyWeights.set(record,size);}
+    return size;
+  }
+  // Sliding archives retain the side nearest the requested direction: loading
+  // older pages keeps the oldest rows, loading newer pages keeps the newest.
+  function trimOldest(messages,limits){
+    const sorted=mergeHistory(messages);
+    const kept=[];let bytes=0;
+    for(let i=sorted.length-1;i>=0&&kept.length<limits.count;i--){
+      const size=historyWeight(sorted[i]);
+      if(bytes+size>limits.bytes)break;
+      bytes+=size;kept.push(sorted[i]);
+    }
+    kept.reverse();
+    return {messages:new Map(kept.map(record=>[record.event_id,record])),dropped:sorted.length-kept.length};
+  }
+  function trimNewest(messages,limits){
+    const sorted=mergeHistory(messages);
+    const kept=[];let bytes=0;
+    for(let i=0;i<sorted.length&&kept.length<limits.count;i++){
+      const size=historyWeight(sorted[i]);
+      if(bytes+size>limits.bytes)break;
+      bytes+=size;kept.push(sorted[i]);
+    }
+    return {messages:new Map(kept.map(record=>[record.event_id,record])),dropped:sorted.length-kept.length};
+  }
+  function mergeHistory(messages){
+    const list=messages instanceof Map?[...messages.values()]:messages;
+    return list.sort((a,b)=>decimal(a.seq)<decimal(b.seq)?-1:decimal(a.seq)>decimal(b.seq)?1:0);
+  }
+  function mergeArchive(archive,records){
+    const messages=new Map(archive?.messages??[]);
+    for(const record of records)messages.set(record.event_id,record);
+    return messages;
+  }
+  function openArchiveGap(timeline,boundary){
+    const archive=timeline.archive;
+    if(!archive||archive.after!==null||boundary===null||timeline.liveBefore===null
+      ||decimal(timeline.liveBefore)<=boundary)return;
+    const newest=mergeRecords(archive.messages,[]).at(-1)?.seq;
+    if(newest!==undefined&&decimal(newest)<decimal(timeline.liveBefore))archive.after=newest;
+    else if(boundary>0n)archive.after=String(boundary-1n);
+  }
+  function applyOlderArchive(archive,records,next){
+    const exact=mergeHistory(mergeArchive(archive,records));
+    const trimmed=trimNewest(exact,HISTORY_MESSAGES);
+    let after=archive?.after??null;
+    if(trimmed.dropped){
+      const newest=trimmed.messages.size?[...trimmed.messages.values()].reduce((a,b)=>decimal(a.seq)>decimal(b.seq)?a:b).seq:null;
+      after=newest;
+    }
+    return {messages:trimmed.messages,before:next,after};
+  }
+  function applyNewerArchive(archive,records,result,liveBefore,after){
+    const floor=liveBefore===null?null:decimal(liveBefore);
+    const incoming=floor===null?records:records.filter(record=>decimal(record.seq)<floor);
+    // has_more=false only proves the server snapshot reached its end; older
+    // live rows may already have advanced past that snapshot's cursor. Close
+    // the gap only when this page overlaps live or truly reaches its boundary.
+    const reachedLive=floor===null
+      ? result.has_more!==true
+      : records.some(record=>decimal(record.seq)>=floor)
+        ||decimal(result.next_seq)+1n>=floor;
+    const exact=mergeHistory(mergeArchive(archive,incoming));
+    const trimmed=trimOldest(exact,HISTORY_MESSAGES);
+    let before=archive?.before??null;
+    if(trimmed.dropped){
+      const oldest=trimmed.messages.size?[...trimmed.messages.values()].reduce((a,b)=>decimal(a.seq)<decimal(b.seq)?a:b).seq:null;
+      before=oldest;
+    }
+    if(!reachedLive&&(typeof result.next_seq!=='string'||result.next_seq===after))throw new Error('分页游标未推进');
+    return {messages:trimmed.messages,before,after:reachedLive?null:result.next_seq};
+  }
   async function loadOlder(){
     const ctx=readingContext(), timeline=state.timeline;
     if(!ctx.session_id||!observing(ctx)||!state.capabilities.has(TRANSCRIPT_WINDOW)||timeline.request)return;
-    const previous=timeline.older;
-    const before=previous?previous.before:timeline.liveBefore;
-    if(before===null)return;
-    const request={};timeline.request=request;timeline.requestDirection='older';timeline.error='';onChange();
+    const initialArchive=!!timeline.archive;
+    const archive=timeline.archive;
+    const before=archive?archive.before:timeline.liveBefore;
+    if(before===null||before===undefined)return;
+    const request={};timeline.request=request;timeline.requestDirection='older';timeline.error='';timeline.errorDirection=null;onChange();
     try{
       const result=await rpc.call('session.transcript',{session_id:ctx.session_id,before_seq:before,limit:PAGE_LIMIT});
       if(!observing(ctx)||timeline.request!==request)return;
@@ -154,17 +243,14 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
       const boundary=decimal(before);
       const records=pageRecords(result,'messages',0n,boundary-1n);
       const next=olderCursor(result,boundary-1n);
-      const messages=new Map();const retained=retainRecords(messages,records,LIVE_MESSAGES);
-      const trail=(timeline.olderTrail??=[]);
-      const entry=previous?(!previous.fromLive&&previous.fetchedBefore?{kind:'page',beforeSeq:previous.fetchedBefore,rowEnd:previous.rowEnd}:null):{kind:'live'};
-      if(entry){
-        if(trail.length>=MAX_HISTORY_TRAIL)trail.shift();
-        trail.push(entry);
-      }
-      timeline.older={messages,before:retained.dropped?(retained.firstSeq??records[0].seq):next,fetchedBefore:before};
+      timeline.archive=applyOlderArchive(timeline.archive,records,next);
+      // Live retention may trim the oldest live rows while this first archive
+      // page is in flight. Open the refill gap once the archive now exists so
+      // the dropped rows are never silently skipped between archive and live.
+      if(!initialArchive)openArchiveGap(timeline,boundary);
     }catch(error){
       if(observing(ctx)&&timeline.request===request){
-        timeline.error='无法加载更早的消息，请重试。';
+        timeline.error='无法加载更早的消息，请重试。';timeline.errorDirection='older';
         if(error?.status===401)readError(ctx,error);
       }
     }finally{
@@ -173,39 +259,51 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
   }
   async function loadNewer(){
     const ctx=readingContext(), timeline=state.timeline;
-    if(!ctx.session_id||!observing(ctx)||!state.capabilities.has(TRANSCRIPT_WINDOW)||timeline.request||!timeline.older)return;
-    const trail=(timeline.olderTrail??=[]);
-    const top=trail.at(-1);
-    if(!top||top.kind==='live'){
-      trail.length=0;
-      timeline.older=null;timeline.error='';onChange();
-      return;
-    }
-    if(top.kind==='slice'){
-      trail.pop();
-      const nextOlder={...timeline.older};
-      if(top.rowEnd===undefined)delete nextOlder.rowEnd;
-      else nextOlder.rowEnd=top.rowEnd;
-      timeline.older=nextOlder;timeline.error='';onChange();
-      return;
-    }
-    const before=top.beforeSeq;
-    const request={};timeline.request=request;timeline.requestDirection='newer';timeline.error='';onChange();
+    if(!ctx.session_id||!observing(ctx)||!state.capabilities.has(TRANSCRIPT_WINDOW)||timeline.request||!timeline.archive||timeline.archive.after===null)return;
+    const archive=timeline.archive,after=archive.after;
+    const request={};timeline.request=request;timeline.requestDirection='newer';timeline.error='';timeline.errorDirection=null;onChange();
     try{
-      const result=await rpc.call('session.transcript',{session_id:ctx.session_id,before_seq:before,limit:PAGE_LIMIT});
+      const result=await rpc.call('session.transcript',{session_id:ctx.session_id,after_seq:after,limit:PAGE_LIMIT});
       if(!observing(ctx)||timeline.request!==request)return;
       if(result.session_id!==undefined&&result.session_id!==ctx.session_id)throw new Error('会话响应不匹配');
-      const boundary=decimal(before);
-      const records=pageRecords(result,'messages',0n,boundary-1n);
-      const next=olderCursor(result,boundary-1n);
-      const messages=new Map();const retained=retainRecords(messages,records,LIVE_MESSAGES);
-      trail.pop();
-      const nextOlder={messages,before:retained.dropped?(retained.firstSeq??records[0].seq):next,fetchedBefore:before};
-      if(top.rowEnd!==undefined)nextOlder.rowEnd=top.rowEnd;
-      timeline.older=nextOlder;
+      const low=decimal(after),high=decimal(result.next_seq);
+      if(high<low||(Array.isArray(result.messages)&&result.messages.length&&high===low))throw new Error('分页游标未推进');
+      const records=pageRecords(result,'messages',low,high);
+      timeline.archive=applyNewerArchive(timeline.archive,records,result,timeline.liveBefore,after);
     }catch(error){
       if(observing(ctx)&&timeline.request===request){
-        timeline.error='无法加载较新的消息，请重试。';
+        timeline.error='无法加载较新的消息，请重试。';timeline.errorDirection='newer';
+        if(error?.status===401)readError(ctx,error);
+      }
+    }finally{
+      if(observing(ctx)&&timeline.request===request){timeline.request=null;timeline.requestDirection=null;onChange();}
+    }
+  }
+  async function loadEarliest(){
+    const ctx=readingContext(), timeline=state.timeline;
+    if(!ctx.session_id||!observing(ctx)||!state.capabilities.has(TRANSCRIPT_WINDOW)||timeline.request)return;
+    const start=timeline.archive?timeline.archive.before:timeline.liveBefore;
+    if(start===null||start===undefined)return;
+    const request={};timeline.request=request;timeline.requestDirection='earliest';timeline.error='';timeline.errorDirection=null;onChange();
+    try{
+      for(let guard=0;guard<100000;guard++){
+        const initialArchive=!!timeline.archive;
+        const archive=timeline.archive;
+        const before=archive?archive.before:timeline.liveBefore;
+        if(before===null||before===undefined)break;
+        const result=await rpc.call('session.transcript',{session_id:ctx.session_id,before_seq:before,limit:PAGE_LIMIT});
+        if(!observing(ctx)||timeline.request!==request)return;
+        if(result.session_id!==undefined&&result.session_id!==ctx.session_id)throw new Error('会话响应不匹配');
+        const boundary=decimal(before);
+        const records=pageRecords(result,'messages',0n,boundary-1n);
+        const next=olderCursor(result,boundary-1n);
+        timeline.archive=applyOlderArchive(timeline.archive,records,next);
+        if(!initialArchive)openArchiveGap(timeline,boundary);
+        if(next===null)break;
+      }
+    }catch(error){
+      if(observing(ctx)&&timeline.request===request){
+        timeline.error='无法加载更早的消息，请重试。';timeline.errorDirection='earliest';
         if(error?.status===401)readError(ctx,error);
       }
     }finally{
@@ -214,9 +312,8 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
   }
   function showLatest(){
     const timeline=state.timeline;
-    timeline.request=null;timeline.requestDirection=null;timeline.older=null;
-    if(Array.isArray(timeline.olderTrail))timeline.olderTrail.length=0;
-    timeline.error='';onChange();
+    timeline.request=null;timeline.requestDirection=null;timeline.archive=null;
+    timeline.error='';timeline.errorDirection=null;onChange();
   }
   const readTranscript=(ctx,maxPages)=>readPages({rpc,state,ctx,method:'session.transcript',field:'messages',map:'messages',cursor:'transcriptCursor',legacyBounded:true,now,maxPages,isCurrent:()=>observing(ctx)});
   function settlePreviewHandoff(){
@@ -505,7 +602,7 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
       scheduleReconnect();
     };
   }
-  return {reconcile,schedule,loadOlder,loadNewer,showLatest,retryHistory,start(){if(!stopped)return;stopped=false;connect();tick=clock.setInterval(reconcile,POLL_INTERVAL);},
+  return {reconcile,schedule,loadOlder,loadNewer,loadEarliest,showLatest,retryHistory,start(){if(!stopped)return;stopped=false;connect();tick=clock.setInterval(reconcile,POLL_INTERVAL);},
     stop(){
       stopped=true;clock.clearInterval(tick);
       for(const timer of [reconnect,debounce,statusRetry,backgroundRetry,disconnectNotice])if(timer!==null)clock.clearTimeout(timer);

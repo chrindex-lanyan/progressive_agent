@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createState,selectSession} from '../../static/state.mjs';
-import {createWorkspaceView} from '../../static/views/workspace.mjs';
+import {createWorkspaceView,TURN_FOLD_BATCH,TURN_FOLD_WINDOW} from '../../static/views/workspace.mjs';
 import {Node,doc,descendants} from './fake-dom.mjs';
 
 function fixture(t){
@@ -50,20 +50,24 @@ test('completed turns collapse non-answer work above the final answer and preser
   assert.equal(details[0].dataset.status,'completed');
   assert.match(details[0].children[0].textContent,/^已工作 7 秒$/);
   assert.equal(details[0].children[0].getAttribute('aria-expanded'),'false');
+  assert.equal(body[0].children.length,0,'collapsed work is not materialized');
+  const final=transcript.children[3];
+  assert.match(final.className,/msg-assistant/);
+  assert.match(final.textContent,/最终答案/);
+  assert.doesNotMatch(final.textContent,/最终思考/,'final reasoning belongs to the work fold');
+  const groupsNode=groups[0],detailsNode=details[0],finalNode=final;
+  // Expanding materializes the process on demand.
+  details[0].open=true;details[0].dispatch('toggle');
   const bodyChildren=body[0].children;
   assert.deepEqual(bodyChildren.map(child=>child.tagName==='DETAILS'?'reasoning':child.className),[
     'msg-row msg-assistant has-reasoning','msg-row msg-tool tool-card','reasoning',
   ]);
   assert.match(body[0].textContent,/先读取文件/);
   assert.match(body[0].textContent,/最终思考/);
-  const final=transcript.children[3];
-  assert.match(final.className,/msg-assistant/);
-  assert.match(final.textContent,/最终答案/);
-  assert.doesNotMatch(final.textContent,/最终思考/,'final reasoning belongs to the work fold');
   assert.match(body[0].textContent,/准备调用工具/);
-  const groupsNode=groups[0],detailsNode=details[0],finalNode=final,bodyNode=body[0].children[0];
+  const bodyNode=bodyChildren[0];
   // User expansion survives reconciliation and keeps the same DOM nodes.
-  details[0].open=true;details[0].dispatch('toggle');
+  f.state.data.runs[0].finished_at='2026-11-24T10:00:10.000000Z';
   const next=f.render();
   const after=f.work(next);
   assert.equal(after.details[0],detailsNode);
@@ -72,6 +76,14 @@ test('completed turns collapse non-answer work above the final answer and preser
   assert.equal(after.groups[0],groupsNode);
   assert.equal(after.body[0].children[0],bodyNode);
   assert.equal(next.children[3],finalNode);
+  // Collapsing releases the materialized process DOM again.
+  details[0].open=false;details[0].dispatch('toggle');
+  assert.equal(body[0].children.length,0,'collapsing releases process DOM');
+  assert.equal(details[0].children[0].getAttribute('aria-expanded'),'false');
+  const collapsed=f.render();
+  const afterCollapse=f.work(collapsed);
+  assert.equal(afterCollapse.details[0].open,false);
+  assert.equal(afterCollapse.body[0].children.length,0);
 });
 
 test('running and failed turns stay expanded without collapsing control',t=>{
@@ -131,6 +143,8 @@ test('a tail window without the user row still folds completed work',t=>{
   assert.equal(groups.length,1);
   assert.equal(details[0].open,false);
   assert.equal(details[0].dataset.collapsible,'true');
+  assert.equal(body[0].children.length,0,'tail-window fold is lazy');
+  details[0].open=true;details[0].dispatch('toggle');
   assert.match(body[0].textContent,/准备调用工具/);
   assert.match(transcript.children[1].textContent,/最终答案/);
 });
@@ -151,8 +165,11 @@ test('intermediate answers stay visible between separate work folds',t=>{
   assert.deepEqual(transcript.children.map(child=>child.className),[
     'turn-divider','msg-row msg-user','turn-work','msg-row msg-assistant','turn-work','msg-row msg-assistant',
   ]);
-  const {groups,body}=f.work(transcript);
+  const {groups,details,body}=f.work(transcript);
   assert.equal(groups.length,2);
+  assert.equal(body[0].children.length,0);
+  assert.equal(body[1].children.length,0);
+  for(const item of details){item.open=true;item.dispatch('toggle');}
   assert.match(body[0].textContent,/第一段思考/);
   assert.match(body[0].textContent,/A/);
   assert.doesNotMatch(body[0].textContent,/中间回答/);
@@ -160,4 +177,112 @@ test('intermediate answers stay visible between separate work folds',t=>{
   assert.match(body[1].textContent,/第二段思考/);
   assert.match(body[1].textContent,/B/);
   assert.match(transcript.children[5].textContent,/最终回答/);
+});
+
+test('older history merges with live rows while preserving live fold expansion and lazy older work',t=>{
+  const f=fixture(t);addWorkTurn(f);
+  for(const row of f.state.messages.values())row.seq=String(Number(row.seq)+100);
+  const live=f.render();
+  const liveWork=f.work(live);
+  liveWork.details[0].open=true;liveWork.details[0].dispatch('toggle');
+  const liveGroup=liveWork.groups[0],liveBody=liveWork.body[0];
+  assert.match(liveBody.textContent,/准备调用工具/);
+  const page=new Map([
+    ['u0',{event_id:'u0',seq:'1',type:'user.message',turn_index:1,created_at:'2026-11-24T09:00:00.000000Z',message:{role:'user',content:'更早的问题'}}],
+    ['m0',{event_id:'m0',seq:'2',type:'model.response',run_id:'run-0',created_at:'2026-11-24T09:00:01.000000Z',message:{role:'assistant',reasoning_content:'更早思考',content:'更早过程',tool_calls:[{id:'call-0',function:{name:'file_read',arguments:'{"path":"old.txt"}'}}]}}],
+    ['r0',{event_id:'r0',seq:'3',type:'tool.result',duration_ms:500,message:{role:'tool',tool_call_id:'call-0',content:'旧结果'}}],
+    ['a0',{event_id:'a0',seq:'4',type:'model.response',run_id:'run-0',created_at:'2026-11-24T09:00:02.000000Z',message:{role:'assistant',content:'更早回答'}}],
+  ]);
+  f.state.timeline.archive={messages:page,before:null,after:null};
+  const next=f.render();
+  const work=f.work(next);
+  assert.equal(work.groups.length,2);
+  assert.ok(work.groups.includes(liveGroup),'live fold node stays connected');
+  assert.match(liveBody.textContent,/准备调用工具/);
+  const older=work.groups.find(group=>group!==liveGroup),olderIndex=work.groups.indexOf(older);
+  assert.equal(work.details[olderIndex].open,false,'older completed work starts folded');
+  assert.equal(work.body[olderIndex].children.length,0,'older fold stays lazy');
+  assert.match(next.textContent,/更早回答/);
+  assert.match(next.textContent,/请检查文件/);
+  // Returning to the live tail drops the archive rows and unfolds nothing stale.
+  f.state.timeline.archive=null;
+  const back=f.render();
+  assert.equal(f.work(back).groups.length,1);
+  assert.ok(f.work(back).groups.includes(liveGroup));
+  assert.match(liveBody.textContent,/准备调用工具/);
+  assert.doesNotMatch(back.textContent,/更早回答/);
+});
+
+test('a long expanded turn materializes process in sliding batches and releases on collapse',t=>{
+  const f=fixture(t);
+  f.state.messages.clear();
+  f.set('u1','user.message',1,{turn_index:1,message:{role:'user',content:'批量检查'}});
+  const pairs=120,total=pairs*2,last=pairs-1;
+  let seq=2;
+  for(let i=0;i<pairs;i++){
+    f.set('m'+i,'model.response',seq++,{run_id:'run-1',request_duration_ms:100,message:{role:'assistant',reasoning_content:'思考 '+i,content:'',
+      tool_calls:[{id:'call-'+i,function:{name:'file_read',arguments:JSON.stringify({path:'f'+i+'.txt'})}}]}});
+    f.set('r'+i,'tool.result',seq++,{duration_ms:100,message:{role:'tool',tool_call_id:'call-'+i,content:'结果 '+i}});
+  }
+  f.set('a1','model.response',seq,{run_id:'run-1',request_duration_ms:100,message:{role:'assistant',content:'全部完成'}});
+  f.state.data={session:{id:'turn-session'},active_run_id:null,controls:{},runs:[{id:'run-1',status:'completed'}]};
+  const transcript=f.render();
+  const work=f.work(transcript);
+  assert.equal(work.groups.length,1);
+  assert.equal(work.body[0].children.length,0,'completed fold starts unmaterialized');
+  work.details[0].open=true;work.details[0].dispatch('toggle');
+  const body=work.body[0];
+  const edge=kind=>descendants(body).find(node=>node.tagName==='BUTTON'&&node.className.includes('turn-work-'+kind));
+  assert.ok(body.children.length<=TURN_FOLD_BATCH+2,'only the first batch is materialized');
+  assert.match(body.textContent,/思考 0\b/);
+  assert.doesNotMatch(body.textContent,new RegExp(`思考 ${last}\\b`),'far batch is not materialized');
+  const later=edge('later');
+  assert.ok(later);assert.match(later.textContent,new RegExp(`还有 ${total-TURN_FOLD_BATCH} 步`));
+  later.onclick();
+  assert.match(body.textContent,new RegExp(`思考 ${TURN_FOLD_BATCH/2}\\b`),'next batch appended after expanding');
+  for(let step=0;step<10;step++){const next=edge('later');if(!next)break;next.onclick();}
+  assert.match(body.textContent,new RegExp(`思考 ${last}\\b`),'tail batch becomes reachable');
+  const earlier=edge('earlier');
+  assert.ok(earlier,'trimmed head offers reloading earlier work');
+  assert.ok(body.children.length<=TURN_FOLD_WINDOW+2,'fold DOM stays inside the sliding window');
+  assert.doesNotMatch(body.textContent,/思考 0\b/,'oldest batch was trimmed from DOM');
+  for(let step=0;step<5&&!/思考 0\b/.test(body.textContent);step++){
+    const next=edge('earlier');if(!next)break;next.onclick();
+  }
+  assert.match(body.textContent,/思考 0\b/,'scrolling back reloads earlier work');
+  work.details[0].open=false;work.details[0].dispatch('toggle');
+  assert.equal(body.children.length,0,'collapsing releases the fold window');
+});
+
+test('a trailing plain-answer turn does not make the completed work turn look active',t=>{
+  const f=fixture(t);addWorkTurn(f);
+  f.set('u2','user.message',10,{turn_index:2,message:{role:'user',content:'再补充一个问题'}});
+  f.set('a2','model.response',11,{run_id:'run-2',message:{role:'assistant',content:'第二轮直接回答'}});
+  f.state.data={session:{id:'turn-session'},active_run_id:'run-2',controls:{},runs:[
+    {id:'run-1',status:'completed'},{id:'run-2',status:'active'}]};
+  const transcript=f.render();
+  const {groups,details,body}=f.work(transcript);
+  assert.equal(groups.length,1);
+  assert.equal(details[0].open,false,'earlier completed work stays folded while a later turn runs');
+  assert.equal(details[0].dataset.status,'completed');
+  assert.equal(details[0].children[0].textContent,'已工作 7 秒');
+  assert.equal(details[0].dataset.collapsible,'true');
+  assert.equal(body[0].children.length,0);
+  assert.match(transcript.children.at(-1).textContent,/第二轮直接回答/);
+});
+
+test('reopening a collapsed fold after a late tool-effect update uses the current render',t=>{
+  const f=fixture(t);addWorkTurn(f);
+  const result=f.state.messages.get('r1');
+  result.truncated=true;delete result.tool_effect;
+  const collapsed=f.render();
+  const details=f.work(collapsed).details[0],body=f.work(collapsed).body[0];
+  assert.equal(details.open,false);
+  assert.equal(body.children.length,0,'completed fold is lazy while collapsed');
+  // The effect arrives while the fold stays collapsed; the persistent toggle
+  // listener must not retain the first render's options/effects closure.
+  f.state.events.set('r1',{event_id:'r1',seq:'3',type:'tool.result',session_id:'turn-session',payload:{effect:'unknown'}});
+  f.render();
+  details.open=true;details.dispatch('toggle');
+  assert.match(body.textContent,/结果未确认/,'expanded work reflects the late tool effect');
 });

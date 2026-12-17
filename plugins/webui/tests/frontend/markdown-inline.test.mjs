@@ -81,11 +81,12 @@ test('many different unpaired backtick runs remain literal in a long strong span
 });
 
 test('a crowded strong span honors the shared node budget and retains the text remainder',()=>{
-  const tree=renderLines('1. **'+'`x` '.repeat(900)+'tail** end','2. next');
+  const spans=Math.ceil(MAX_NODES/3)+200;
+  const tree=renderLines('1. **'+'`x` '.repeat(spans)+'tail** end','2. next');
   const codes=ofTag(tree,'CODE');
   const realCount=descendants(tree).reduce((n,child)=>n+1+(child.nodeType===1&&child.value!==''?1:0),0);
   assert.ok(realCount<=MAX_NODES);
-  assert.ok(codes.length>0&&codes.length<900);
+  assert.ok(codes.length>0&&codes.length<spans);
   assert.ok(codes.every(code=>code.textContent==='x'));
   assert.match(tree.textContent,/`x` tail end/);
   assert.match(tree.textContent,/next/);

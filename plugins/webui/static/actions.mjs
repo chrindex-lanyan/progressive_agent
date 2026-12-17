@@ -165,7 +165,18 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
     if(pending?.hasUploads)return submitDraft(pending,true);
   }
   function stop(mode){const e=eligibility(state);if(!e.active||!e.settled)return;return action('session.stop',{mode},{busy:'stop',accept:()=>{retainInterruptedPreview(state);clearPreview(state);},message:'停止请求已记录 · '+mode});}
-  function resume(){if(!eligibility(state).resume)return;return action('session.resume',{reset_budget:$('reset-budget').checked},{accept(){clearPreview(state);$('reset-budget').checked=false;},message:'恢复请求已记录'});}
+  function resume(){
+    if(!eligibility(state).resume)return;
+    const reset=$('reset-budget').checked;
+    return action('session.resume',{reset_budget:reset},{accept(result){
+      clearPreview(state);$('reset-budget').checked=false;
+      // A context retry can resume without resetting the budget, but a plain
+      // non-context budget stop preserves budget_exhausted and never starts a
+      // run. Report that no-op honestly instead of claiming the run resumed.
+      if(!reset&&result?.controls?.budget_exhausted===true)
+        throw Error('预算仍然耗尽，运行未恢复；请开启「重置预算」后再恢复');
+    },message:'恢复请求已记录'});
+  }
   function acknowledgeUnknown(){
     if(!outcomeAcknowledgementEligible(state)||state.busy.has('action'))return;
     let request, receipt;

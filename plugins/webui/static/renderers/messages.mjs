@@ -1,4 +1,5 @@
 import {el,clipped,markdown,boundedPre,codePreview,patchChildren,MAX_CHARS} from './safe.mjs';
+const MESSAGE_PREVIEW_CHARS=64*1024;
 import {canRenderPretty,renderToolPretty} from './tool-pretty.mjs';
 import {formatLocalTime,formatDuration} from '../time.mjs';
 
@@ -372,7 +373,7 @@ export function messageNode(doc,item,options) {
       const fold=el(doc,'details','transcript-long-body'),body=el(doc,'pre','transcript-expanded-text');
       fold.dataset.foldKey=JSON.stringify([item.event_id,'body']);
       body.setAttribute('tabindex','0');body.setAttribute('aria-label','消息正文，可滚动');
-      if(typeof value==='string'&&value)bodyHost.append(boundedPre(doc,clipped(value,4000),'message-text'));
+      if(typeof value==='string'&&value)bodyHost.append(boundedPre(doc,clipped(value,MESSAGE_PREVIEW_CHARS),'message-text'));
       fold.append(el(doc,'summary','','展开正文（按需读取）'),body);
       options.expandTranscript(doc,fold,body,{event_id:item.event_id,section:'body'});bodyHost.append(fold);
     }else if(role!=='assistant'||value)bodyHost.append(role==='assistant'?markdown(doc,value,options):boundedPre(doc,value,'message-text'));

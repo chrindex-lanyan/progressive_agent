@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createWorkspaceView} from '../../static/views/workspace.mjs';
+import {createWorkspaceView,TRANSCRIPT_ROW_LIMIT} from '../../static/views/workspace.mjs';
 import {createState,selectSession} from '../../static/state.mjs';
 import {Node,doc} from './fake-dom.mjs';
 
@@ -212,16 +212,18 @@ test('sibling resize follows live but layout clamping never reactivates a held v
   assert.equal(f.latest().hidden,true);assert.equal(outer.scrollTop,f.end());
 });
 
-test('row retention anchors the next visible survivor instead of jumping when the first visible row is trimmed',t=>{
+test('live appends while reading keep the visible anchor in place inside the sliding window',t=>{
   const f=fixture(t),outer=f.scroller;
-  for(let id=4;id<=301;id++)f.reply(id);
-  f.render();assert.equal(f.transcript.children.length,300);
+  for(let id=4;id<=TRANSCRIPT_ROW_LIMIT+1;id++)f.reply(id);
+  f.render();assert.equal(f.transcript.children.length,TRANSCRIPT_ROW_LIMIT);
   outer.scrollTop=990;
   for(const row of f.transcript.children)row.readTop=()=>1000+f.transcript.children.indexOf(row)*55-outer.scrollTop;
   outer.dispatch('scroll',{target:outer});
   const survivor=f.transcript.children[1],y=survivor.getBoundingClientRect().top;
-  f.reply(302);f.render();assert.equal(f.transcript.children.length,300);
-  assert.equal(survivor,f.transcript.children[0]);assert.equal(survivor.getBoundingClientRect().top,y);
+  f.reply(TRANSCRIPT_ROW_LIMIT+2);f.render();
+  assert.equal(f.transcript.children.length,TRANSCRIPT_ROW_LIMIT);
+  assert.ok(f.transcript.children.includes(survivor));
+  assert.equal(survivor.getBoundingClientRect().top,y);
   outer.dispatch('scroll',{target:outer});
   assert.equal(f.latest().hidden,false);
 });
@@ -280,7 +282,7 @@ test('local preview shares live follow and does not pull away from pending quest
   paint('one');assert.ok(f.end()>tail);assert.equal(outer.scrollTop,tail);
   delete f.state.data.pending_question_id;
   paint('two');assert.equal(outer.scrollTop,f.end());
-  f.state.timeline.older={messages:new Map(f.state.messages),before:null};
+  f.state.timeline.archive={messages:new Map(f.state.messages),before:null,after:null};
   f.render();outer.scrollTop=123;
   const rows=[...f.transcript.children];
   paint('three');assert.equal(outer.scrollTop,123);
@@ -310,9 +312,9 @@ test('history page dividers use backend global turn indexes', t => {
   f.state.messages.clear();
   const user = (seq, turn) => ({seq:String(seq),event_id:'u'+seq,type:'user.message',turn_index:turn,message:{role:'user',content:'turn '+turn}});
   const reply = seq => ({seq:String(seq),event_id:'a'+seq,type:'model.response',message:{role:'assistant',content:'reply '+seq}});
-  f.state.timeline.older = {messages:new Map([
+  f.state.timeline.archive = {messages:new Map([
     ['u1',user(1,7)],['a1',reply(2)],['u2',user(3,8)],['a2',reply(4)],['u3',user(5,9)],['a3',reply(6)],
-  ]),before:null};
+  ]),before:null,after:null};
   f.render();
   const divs = f.transcript.children.filter(n => n.className === 'turn-divider');
   assert.equal(divs.length, 3);

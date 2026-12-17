@@ -58,7 +58,7 @@ export function createSessionNavigation() {
 export function createSessionSidebar({onToggle} = {}) {
   const viewport = matchMedia('(max-width:700px)');
   const sidebar = $('session-sidebar'), toggle = $('sidebar-toggle');
-  const close = $('sidebar-close'), resizer = $('sidebar-resizer');
+  const resizer = $('sidebar-resizer');
   const isOpen = () => !sidebar.classList.contains('collapsed');
   function setOpen(open) {
     const restoreFocus = !open && sidebar.contains(document.activeElement);
@@ -73,7 +73,6 @@ export function createSessionSidebar({onToggle} = {}) {
   function reset() { setOpen(!viewport.matches); }
   function bind() {
     toggle.onclick = () => setOpen(!isOpen());
-    close.onclick = () => { setOpen(false); toggle.focus(); };
     viewport.addEventListener('change', reset);
     reset();
   }

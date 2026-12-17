@@ -390,7 +390,7 @@ export function createPluginManagerView(state, {
     if (toggle) {
       toggle.hidden = !pluginRegistryOperationSupported(state, 'inspect');
       toggle.setAttribute('aria-expanded', String(installOpen));
-      toggle.textContent = installOpen ? '收起安装' : '＋ 安装插件';
+      toggle.textContent = installOpen ? '收起安装' : '安装插件';
     }
     const inspectBtn = $('pm-inspect-btn');
     if (inspectBtn) inspectBtn.disabled = busy !== null || !pluginRegistryOperationSupported(state, 'inspect');

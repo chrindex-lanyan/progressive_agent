@@ -242,7 +242,7 @@ async function exerciseTaskLayout(input,draft) {
   $('stop-immediate-btn').click();await until(()=>!$('composer-resume-btn').hidden && $('chat-meta').textContent.includes('已停止'),'stopped state lost from chat');
   const note=$('composer-blocked-note');check(note.closest('.composer-controls') && note.getBoundingClientRect().top>=input.getBoundingClientRect().bottom,'stopped hint squeezed the message field');
   check(primary[1].getAttribute('aria-selected')==='true' && !$('activity-details').open,'switching tabs did not keep the task pane active');
-  $('inspector-close').click();$('composer-resume-btn').click();await until(()=>$('composer-resume-btn').hidden,'composer resume did not settle');
+  $('inspector-toggle').click();$('composer-resume-btn').click();await until(()=>$('composer-resume-btn').hidden,'composer resume did not settle');
   check(controls.join(',')==='job.wait,job.cancel,session.stop,session.resume','unexpected operation');
   check($('inspector').hidden && !$('activity-details').open && $('queue-heading').getBoundingClientRect().height===0, 'activity remained visible after closing session tools');
   bar.open=false;input.focus();check(document.activeElement===input && input.value===draft,'task tools discarded the focused draft');

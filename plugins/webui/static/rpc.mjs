@@ -51,7 +51,7 @@ const CODE_MESSAGES=new Map([
   ['network_error',NETWORK_UNREACHABLE],
   ['timeout',TIMEOUT_TEXT],
   ['invalid_cookie','浏览器登录 cookie 已失效或格式异常；请清除本站数据后重新登录。'],
-  ['invalid_login_request','登录请求格式不正确；请刷新页面后重新输入 token。'],
+  ['invalid_login_request','登录请求格式不正确；请刷新页面后重新输入登录令牌。'],
   ['authentication_required','登录已失效，请重新登录。'],
   ['origin_rejected','请求被拒绝：来源不被允许。请通过本机 WebUI 地址访问。'],
   ['client_capacity_full','工作台客户端数量已达上限；请关闭其他页面后重试。'],
@@ -95,7 +95,7 @@ const CODE_MESSAGES=new Map([
 ]);
 const MESSAGE_PATTERNS=[
   [/^invalid cookie$/i,'浏览器登录 cookie 已失效或格式异常；请清除本站数据后重新登录。'],
-  [/^invalid login request$/i,'登录请求格式不正确；请刷新页面后重新输入 token。'],
+  [/^invalid login request$/i,'登录请求格式不正确；请刷新页面后重新输入登录令牌。'],
   [/^authentication required$/i,'登录已失效，请重新登录。'],
   [/^origin rejected$/i,'请求被拒绝：来源不被允许。请通过本机 WebUI 地址访问。'],
   [/^client capacity full$/i,'工作台客户端数量已达上限；请关闭其他页面后重试。'],
@@ -133,7 +133,7 @@ export function errorDiagnostic(error){
 // not an expired login. Return '' when the caller should stay silent.
 export function loginFailureText(error,{login=false,authenticated=false}={}){
   if(error?.status!==401)return null;
-  if(login)return '登录 token 不正确，请检查后重新输入。';
+  if(login)return '登录令牌不正确，请检查后重新输入。';
   return authenticated?'登录已失效，请重新登录。':'';
 }
 export function humanizeError(error,{login=false}={}){
@@ -148,7 +148,7 @@ export function humanizeError(error,{login=false}={}){
     return NETWORK_UNREACHABLE;
   if(error?.name==='AbortError'||(/请求超时/.test(message)&&codesOf(error).includes('timeout')))return TIMEOUT_TEXT;
   if(status===401)
-    return login?'登录 token 不正确，请检查后重新输入。':'登录已失效，请重新登录。';
+    return login?'登录令牌不正确，请检查后重新输入。':'登录已失效，请重新登录。';
   if(status===403)return '请求被拒绝：来源或权限不被允许。请通过本机 WebUI 地址访问后重试。';
   for(const code of codesOf(error)){
     const mapped=CODE_MESSAGES.get(code);

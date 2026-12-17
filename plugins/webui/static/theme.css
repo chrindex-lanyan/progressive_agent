@@ -40,8 +40,6 @@
   --blue-fill: #5158cc;
   --fill-hover: #4248b5;
   --on-fill: #fafbff;
-  --brand-gradient: linear-gradient(135deg, #5158cc 0%, #7060d6 100%);
-  --brand-accent: #9cf0e4;
   --accent-rail: #a6ace4;
   --tool-accent: #66b3a6;
   --focus: #5158cc;
@@ -134,8 +132,6 @@
   --blue-fill: #545bcc;
   --fill-hover: #5f66dc;
   --on-fill: #fafbff;
-  --brand-gradient: linear-gradient(135deg, #585fd4 0%, #7c6ae0 100%);
-  --brand-accent: #a5f3ea;
   --accent-rail: #5e65a8;
   --tool-accent: #79c7ba;
   --focus: #a8b1ff;
@@ -234,14 +230,10 @@ button:hover:not(:disabled),
 }
 button:disabled { opacity: 1; color: var(--muted); background: var(--soft); border-color: var(--line); }
 
-button.primary, .brand-mark {
+button.primary {
   background: var(--blue-fill);
   color: var(--on-fill);
   border-color: var(--blue-fill);
-}
-.brand-mark {
-  background: var(--brand-gradient);
-  border-color: transparent;
 }
 button.primary:hover:not(:disabled) {
   background: var(--fill-hover);

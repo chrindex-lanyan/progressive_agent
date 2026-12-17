@@ -119,12 +119,12 @@ function syncWorkbenchChrome(){
   const main=$('workbench-main-empty'),meta=$('chat-meta');
   let text,empty;
   if(!chrome.total){
-    text='点击左栏 ＋ 添加工作区。';
+    text='点击左栏的添加按钮，添加工作区。';
     empty=text;
   }else if(!chrome.current){
     const names=chrome.names.slice(0,2).join('、');
-    text='已登记 '+chrome.total+' 个工作区'+(names?'：'+names:'')+'。点工作区旁的 ＋ 打开或新建会话。';
-    empty='从左栏工作区旁的 ＋ 打开或新建会话。';
+    text='已登记 '+chrome.total+' 个工作区'+(names?'：'+names:'')+'。点击工作区旁的添加按钮打开或新建会话。';
+    empty='从左栏工作区旁的添加按钮打开或新建会话。';
   }else{
     const stateText=chrome.current.archived?'已归档':'活动';
     text=chrome.current.name+'（'+stateText+'）· 选择或新建会话';
@@ -520,7 +520,6 @@ $('inspector-toggle').onclick=()=>{
   else inspectorTabs.sync();
   syncTeam();
 };
-$('inspector-close').onclick=closeInspector;
 const inspectorTabs=createPanelTabs($('inspector-nav'), [
   {id:'usage-panel',ids:['usage-panel','activity-details','approvals-panel'],label:'用量与运行'},
   {id:'task-panel',label:'任务'},
@@ -528,7 +527,7 @@ const inspectorTabs=createPanelTabs($('inspector-nav'), [
   {id:'blackboard-panel',label:'大黑板'},
   {id:'management-panel',ids:['management-panel','export-panel','model-panel'],label:'会话'},
   {id:'history-panel',label:'搜索'},
-], {fallback:$('inspector-close'),scrollPrev:$('inspector-nav-prev'),scrollNext:$('inspector-nav-next')});
+], {fallback:$('inspector-toggle'),scrollPrev:$('inspector-nav-prev'),scrollNext:$('inspector-nav-next')});
 function openSessionTitleEditor(workspaceId,sessionId,session){
   if(state.workspaceId!==workspaceId)return;
   if(state.session?.id!==sessionId){

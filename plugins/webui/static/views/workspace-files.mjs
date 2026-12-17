@@ -195,6 +195,7 @@ export function createWorkspaceFilesView(state, {
     copyBtn: byId('wf-copy'),
     downloadBtn: byId('wf-download'),
     newBtn: byId('wf-new-btn'),
+    treeToggle: byId('wf-tree-toggle'),
     newBar: byId('wf-new-bar'),
     newForm: byId('wf-new-form'),
     newPath: byId('wf-new-path'),
@@ -210,6 +211,7 @@ export function createWorkspaceFilesView(state, {
     viewerMeta: byId('wf-viewer-meta'),
     viewerDirty: byId('wf-viewer-dirty'),
     viewerActions: byId('wf-viewer-actions'),
+    viewerToggle: byId('wf-viewer-toggle'),
     conflictBanner: byId('wf-conflict-banner'),
     conflictText: byId('wf-conflict-text'),
     conflictReload: byId('wf-conflict-reload'),
@@ -234,6 +236,8 @@ export function createWorkspaceFilesView(state, {
   let editing = false;
   let markdownRaw = false;
   let svgRaw = false;
+  let treeCollapsed = false;
+  let viewerCollapsed = false;
   let wordWrap = false;
   let imageActualSize = false;
   let imageDimensions = null; // {width, height} | null
@@ -277,6 +281,35 @@ export function createWorkspaceFilesView(state, {
 
   function hasDirty() {
     return editing && currentFile !== null && draftText !== (currentFile.content ?? '');
+  }
+
+  function setPaneToggle(button, expanded, collapseLabel, expandLabel) {
+    if (!button) return;
+    const label = expanded ? collapseLabel : expandLabel;
+    button.setAttribute('aria-expanded', String(expanded));
+    button.title = label;
+    button.setAttribute('aria-label', label);
+  }
+
+  function applyPaneLayout() {
+    if (refs.shell) {
+      refs.shell.classList.toggle('is-tree-collapsed', treeCollapsed);
+      refs.shell.classList.toggle('is-viewer-collapsed', viewerCollapsed);
+    }
+    if (refs.viewer) refs.viewer.classList.toggle('is-collapsed', viewerCollapsed);
+    setPaneToggle(refs.treeToggle, !treeCollapsed, '折叠文件列表', '展开文件列表');
+    setPaneToggle(refs.viewerToggle, !viewerCollapsed, '折叠预览与编辑', '展开预览与编辑');
+  }
+
+  function toggleTreePane() {
+    treeCollapsed = !treeCollapsed;
+    applyPaneLayout();
+  }
+
+  function toggleViewerPane() {
+    if (!currentFile && !viewerCollapsed) return;
+    viewerCollapsed = !viewerCollapsed;
+    applyPaneLayout();
   }
 
   function guardDirty(reason) {
@@ -545,6 +578,10 @@ export function createWorkspaceFilesView(state, {
         const built = textToSvgBlobUrl(String(res.content ?? ''), urlApi);
         if (built.revoke) activeObjectUrl = built.url;
         currentFile = {...currentFile, _imageUrl: built.url};
+      }
+      if (viewerCollapsed) {
+        viewerCollapsed = false;
+        applyPaneLayout();
       }
       setStatus('');
       renderTree();
@@ -1129,6 +1166,8 @@ export function createWorkspaceFilesView(state, {
         void createEntry(refs.newPath?.value || '', refs.newKind?.value || 'file');
       };
     }
+    if (refs.treeToggle) refs.treeToggle.onclick = toggleTreePane;
+    if (refs.viewerToggle) refs.viewerToggle.onclick = toggleViewerPane;
     if (refs.copyBtn) refs.copyBtn.onclick = () => void copyCurrentFile();
     if (refs.downloadBtn) refs.downloadBtn.onclick = () => void downloadCurrentFile();
     if (refs.conflictReload) {
@@ -1203,6 +1242,8 @@ export function createWorkspaceFilesView(state, {
     editing = false;
     markdownRaw = false;
     svgRaw = false;
+    treeCollapsed = false;
+    viewerCollapsed = false;
     imageActualSize = false;
     imageDimensions = null;
     imageLoadError = false;
@@ -1214,11 +1255,13 @@ export function createWorkspaceFilesView(state, {
     if (refs.newPath) refs.newPath.value = '';
     if (refs.tree) refs.tree.replaceChildren();
     setStatus('');
+    applyPaneLayout();
     renderViewer();
   }
 
   bind();
   syncCapabilities();
+  applyPaneLayout();
   renderViewer();
 
   return {
@@ -1239,6 +1282,8 @@ export function createWorkspaceFilesView(state, {
       editing,
       draftText,
       conflictActive,
+      treeCollapsed,
+      viewerCollapsed,
     }),
   };
 }

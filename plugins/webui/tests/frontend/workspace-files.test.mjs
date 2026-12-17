@@ -62,6 +62,8 @@ function buildFixture(caps = ['workspace.files.list', 'workspace.files.read', 'w
     ['button', 'wf-download'],
     ['button', 'wf-refresh'],
     ['button', 'wf-new-btn'],
+    ['button', 'wf-tree-toggle'],
+    ['button', 'wf-viewer-toggle'],
     ['button', 'wf-venv-toggle'],
     ['div', 'wf-new-bar'],
     ['form', 'wf-new-form'],
@@ -419,4 +421,131 @@ test('workspace files downloads through base64 chunks and creates one object URL
   assert.deepEqual(blobs, [{size: 5, type: 'text/plain'}]);
   assert.ok(calls.some(([method, params]) => method === 'workspace.files.read' && params.encoding === 'base64'));
   assert.equal(doc.getElementById('wf-download').disabled, false);
+});
+
+
+test('workspace file panes collapse symmetrically and preserve drafts', async () => {
+  const {doc, state} = buildFixture();
+  const files = {'a.txt': 'alpha\n', 'b.txt': 'beta\n'};
+  const rpc = {
+    async call(method, params) {
+      if (method === 'workspace.files.list') {
+        return {
+          path: '',
+          entries: [
+            {name: 'a.txt', path: 'a.txt', kind: 'file', bytes: 6, extension: 'txt', media_kind: 'text', mime: 'text/plain'},
+            {name: 'b.txt', path: 'b.txt', kind: 'file', bytes: 5, extension: 'txt', media_kind: 'text', mime: 'text/plain'},
+          ],
+          truncated: false,
+          total_seen: 2,
+        };
+      }
+      if (method === 'workspace.files.read') {
+        const content = files[params.path] ?? 'x';
+        return {
+          path: params.path, bytes: content.length, offset: 0, chunk_bytes: content.length,
+          next_offset: content.length, has_more: false, sha256: 'a'.repeat(64), encoding: 'utf8',
+          content, binary: false, truncated: false, writable: true,
+          media: {extension: 'txt', kind: 'text', mime: 'text/plain', display_aware: false},
+        };
+      }
+      throw new Error('unexpected rpc ' + method);
+    },
+    async host() { return {}; },
+  };
+  const view = createWorkspaceFilesView(state, {document: doc, rpc, confirmDiscard: () => true});
+  await view.fetchDirectory('');
+  const shell = doc.getElementById('wf-shell');
+  const viewer = doc.getElementById('wf-viewer');
+  const treeToggle = doc.getElementById('wf-tree-toggle');
+  const viewerToggle = doc.getElementById('wf-viewer-toggle');
+
+  assert.equal(view.state().treeCollapsed, false);
+  assert.equal(view.state().viewerCollapsed, false);
+  assert.equal(treeToggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(viewerToggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(treeToggle.title, '折叠文件列表');
+  assert.equal(viewerToggle.title, '折叠预览与编辑');
+
+  // With no selected file there is no viewer body to collapse.
+  viewerToggle.onclick();
+  assert.equal(view.state().viewerCollapsed, false);
+
+  await view.openEntry('a.txt');
+  treeToggle.onclick();
+  assert.equal(view.state().treeCollapsed, true);
+  assert.equal(view.state().viewerCollapsed, false);
+  assert.equal(shell.classList.contains('is-tree-collapsed'), true);
+  assert.equal(treeToggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(treeToggle.title, '展开文件列表');
+  assert.equal(treeToggle.getAttribute('aria-label'), '展开文件列表');
+  assert.ok(doc.getElementById('wf-tree').childNodes.length > 0, 'tree content stays rendered while folded');
+
+  treeToggle.onclick();
+  assert.equal(view.state().treeCollapsed, false);
+  assert.equal(treeToggle.getAttribute('aria-expanded'), 'true');
+
+  viewerToggle.onclick();
+  assert.equal(view.state().viewerCollapsed, true);
+  assert.equal(shell.classList.contains('is-viewer-collapsed'), true);
+  assert.equal(viewer.classList.contains('is-collapsed'), true);
+  assert.equal(viewerToggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(viewerToggle.title, '展开预览与编辑');
+  viewerToggle.onclick();
+  assert.equal(view.state().viewerCollapsed, false);
+  assert.equal(viewer.classList.contains('is-collapsed'), false);
+
+  // Both panes can be folded independently and stay folded together.
+  treeToggle.onclick();
+  viewerToggle.onclick();
+  assert.equal(view.state().treeCollapsed, true);
+  assert.equal(view.state().viewerCollapsed, true);
+  assert.equal(shell.classList.contains('is-tree-collapsed'), true);
+  assert.equal(shell.classList.contains('is-viewer-collapsed'), true);
+  assert.equal(viewer.classList.contains('is-collapsed'), true);
+  treeToggle.onclick();
+  assert.equal(view.state().treeCollapsed, false);
+  assert.equal(view.state().viewerCollapsed, true);
+  assert.equal(shell.classList.contains('is-tree-collapsed'), false);
+  assert.equal(shell.classList.contains('is-viewer-collapsed'), true);
+  viewerToggle.onclick();
+  assert.equal(view.state().treeCollapsed, false);
+  assert.equal(view.state().viewerCollapsed, false);
+
+  // Opening another file reveals the collapsed viewer.
+  treeToggle.onclick();
+  viewerToggle.onclick();
+  assert.equal(view.state().treeCollapsed, true);
+  assert.equal(view.state().viewerCollapsed, true);
+  assert.equal(await view.openEntry('b.txt'), true);
+  assert.equal(view.state().treeCollapsed, true);
+  assert.equal(view.state().viewerCollapsed, false);
+  assert.equal(viewer.classList.contains('is-collapsed'), false);
+  assert.equal(view.state().currentFile.path, 'b.txt');
+
+  // A dirty draft survives folding and restoring the editor.
+  doc.getElementById('wf-edit-btn').onclick();
+  doc.getElementById('wf-editor').value = 'beta changed\n';
+  doc.getElementById('wf-editor').oninput();
+  assert.equal(view.hasDirty(), true);
+  viewerToggle.onclick();
+  assert.equal(view.state().viewerCollapsed, true);
+  assert.equal(view.hasDirty(), true);
+  assert.equal(view.state().draftText, 'beta changed\n');
+  viewerToggle.onclick();
+  assert.equal(view.state().viewerCollapsed, false);
+  assert.equal(view.state().editing, true);
+  assert.equal(doc.getElementById('wf-editor').value, 'beta changed\n');
+
+  // Workspace reset restores the default expanded layout.
+  viewerToggle.onclick();
+  assert.equal(view.state().viewerCollapsed, true);
+  view.reset();
+  assert.equal(view.state().treeCollapsed, false);
+  assert.equal(view.state().viewerCollapsed, false);
+  assert.equal(shell.classList.contains('is-tree-collapsed'), false);
+  assert.equal(shell.classList.contains('is-viewer-collapsed'), false);
+  assert.equal(viewer.classList.contains('is-collapsed'), false);
+  assert.equal(treeToggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(viewerToggle.getAttribute('aria-expanded'), 'true');
 });

@@ -50,7 +50,7 @@ function svgEl(doc,tag,attrs) {
   return node;
 }
 function copyIcon(doc,copied) {
-  const svg=svgEl(doc,'svg',{class:'msg-copy-icon',viewBox:'0 0 16 16',width:14,height:14,fill:'none',stroke:'currentColor','stroke-width':1.5,'stroke-linecap':'round','stroke-linejoin':'round','aria-hidden':'true'});
+  const svg=svgEl(doc,'svg',{class:'ui-icon msg-copy-icon',viewBox:'0 0 16 16','aria-hidden':'true'});
   if(copied)svg.append(svgEl(doc,'path',{d:'M3.2 8.4 6.5 11.7 12.8 4.8'}));
   else svg.append(
     svgEl(doc,'rect',{x:5.5,y:5.5,width:8,height:8,rx:1.5}),

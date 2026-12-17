@@ -1,6 +1,7 @@
 // Custom composer chips/popovers and the discrete thinking slider. Hidden
 // native selects stay authoritative for Core state, permissions and save
 // handlers; this module only projects them into the compact visual controls.
+import {uiIcon} from './ui-icons.mjs';
 
 const PERMISSION_HINTS = {
   'read-only': '只读取工作区内容',
@@ -165,7 +166,7 @@ function createPicker(doc, config, controls) {
         const check = doc.createElement('span');
         check.className = 'composer-picker-check';
         check.setAttribute?.('aria-hidden', 'true');
-        check.textContent = '✓';
+        check.append(uiIcon(doc, 'check'));
         button.append(check);
         if (config.dangerValue && option.value === config.dangerValue) {
           button.dataset.danger = 'true';

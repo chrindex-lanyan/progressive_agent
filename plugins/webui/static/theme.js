@@ -84,7 +84,6 @@
       const dark = root.dataset.theme === 'dark';
       if (select) select.value = root.dataset.theme;
       if (!toggle) return;
-      toggle.textContent = dark ? '☀' : '☾';
       toggle.setAttribute('aria-pressed', String(dark));
       toggle.setAttribute('aria-label', dark ? '切换到浅色主题' : '切换到深色主题');
       toggle.title = dark ? '切换到浅色主题' : '切换到深色主题';

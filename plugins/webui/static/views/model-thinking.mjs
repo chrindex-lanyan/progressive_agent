@@ -190,14 +190,14 @@ export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit
   defaultLabel.setAttribute('for', defaultSelect.id);
   const bar = el('div', 'settings-thinking-bar');
   const barControls = el('div', 'settings-thinking-bar-controls');
-  const addToggle = button(prefix+'-add-toggle', '＋ 添加挡位', () => setAddPanelOpen(addPanel.hidden));
+  const addToggle = button(prefix+'-add-toggle', '添加挡位', () => setAddPanelOpen(addPanel.hidden));
   addToggle.className = 'settings-thinking-add-toggle';
   addToggle.setAttribute('aria-expanded', 'false');
   addToggle.setAttribute('aria-controls', addPanel.id);
   function setAddPanelOpen(open) {
     addPanel.hidden = !open;
     addToggle.setAttribute('aria-expanded', String(open));
-    addToggle.textContent = open ? '收起' : '＋ 添加挡位';
+    addToggle.textContent = open ? '收起' : '添加挡位';
     if (open) updateAddState();
   }
   barControls.append(defaultSelect, addToggle);

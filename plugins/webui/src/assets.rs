@@ -2,6 +2,11 @@ use crate::transport::StaticAsset;
 
 pub const ASSETS: &[StaticAsset] = &[
     StaticAsset {
+        path: "/static/vendor/katex.min.js",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../static/vendor/katex.min.js"),
+    },
+    StaticAsset {
         path: "/static/renderers/code-highlight.mjs",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../static/renderers/code-highlight.mjs"),
@@ -25,6 +30,11 @@ pub const ASSETS: &[StaticAsset] = &[
         path: "/static/time.mjs",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../static/time.mjs"),
+    },
+    StaticAsset {
+        path: "/static/ui-icons.mjs",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../static/ui-icons.mjs"),
     },
     StaticAsset {
         path: "/static/views/task-plan.mjs",

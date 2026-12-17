@@ -2013,7 +2013,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     if (support) setup.append(support);
     const modelsHead = el(doc, 'div', 'settings-models-head');
     modelsHead.append(el(doc, 'h4', '', '模型'));
-    const addModelBtn = el(doc, 'button', '', '＋ 添加模型');
+    const addModelBtn = el(doc, 'button', '', '添加模型');
     addModelBtn.type = 'button'; addModelBtn.onclick = () => addModel(provider.key);
     addModelBtn.disabled = !plain(providerDefaults?.model);
     addModelBtn.title = addModelBtn.disabled ? 'Core 未提供默认模型模板' : '';
@@ -2651,7 +2651,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       source = typeof result.source === 'string' ? result.source : null;
       sourceFile = typeof result.settings_file === 'string' ? result.settings_file : null;
       setBaseline(); dirty = false; providerRefreshRequired = false; renderAll();
-      status('settings-status', '已读取服务商设置；密钥不回显。', 'is-ok');
+      status('settings-status', '');
     } catch (error) {
       if (current(request)) onError(error, 'settings-status');
     } finally {

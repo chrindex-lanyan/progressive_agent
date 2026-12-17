@@ -306,7 +306,7 @@ class Browser:
 
     def close_inspector(self):
         if not self.js("return document.querySelector('#inspector').hidden;"):
-            self.click('#inspector-close')
+            self.click('#inspector-toggle')
 
     def text(self, selector):
         return self.js('return document.querySelector(arguments[0]).textContent;', selector)

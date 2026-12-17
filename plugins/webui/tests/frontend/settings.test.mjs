@@ -761,7 +761,7 @@ test('thinking add controls open in a full-width panel with the default level co
   toggle.onclick();
   assert.equal(panel.hidden,true);
   assert.equal(toggle.getAttribute('aria-expanded'),'false');
-  assert.equal(toggle.textContent,'＋ 添加挡位');
+  assert.equal(toggle.textContent,'添加挡位');
 });
 
 test('thinking add panel exhausts presets, validates inline, and submits custom levels with Enter', async t => {
@@ -1459,7 +1459,7 @@ test('settings get loads editable catalog without overwriting provider.catalog',
   await f.view.load();
   assert.deepEqual(f.calls.map(call => call.method), ['provider.settings.get']);
   assert.equal(f.state.catalog, null);
-  assert.equal(f.node('settings-status').className, 'status is-ok');
+  assert.equal(f.node('settings-status').textContent, '');
   assert.match(f.node('settings-source').textContent, /provider-catalog\.json/);
   assert.equal(f.node('settings-default-provider').value, 'legacy');
   assert.ok(f.node('settings-providers').childNodes.length > 0);

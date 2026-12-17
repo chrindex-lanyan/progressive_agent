@@ -1184,7 +1184,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       const result = await callGlobalOrScoped('harness.settings.get', {});
       if (!current(request)) return;
       applyResponse(validResponse(result, 'harness.settings.get'));
-      setStatus('已读取 Harness 设置；运行参数和系统提示从下一步生效，工具设置重启后生效。', 'is-ok');
+      setStatus('');
     } catch (error) {
       if (current(request)) onError(error, 'settings-status');
     } finally {
@@ -1224,7 +1224,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       applyResponse(validResponse(result, 'harness.settings.save'), retainedRuntime);
       const restart = Array.isArray(response?.restart_required) && response.restart_required.includes('tools');
       const saved = retainedRuntime ? '已保存 Harness 设置；运行参数草稿仍保留，解锁后可单独保存。'
-        : '已保存 Harness 设置；运行参数和系统提示从下一步生效。';
+        : '已保存 Harness 设置。';
       setStatus(saved + (restart ? '工具设置需重启 Core 后生效。' : ''), 'is-ok');
     } catch (error) {
       if (current(request)) {
@@ -1252,7 +1252,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       const result = await callGlobalOrScoped('harness.settings.reset', params);
       if (!current(request)) return;
       applyResponse(validResponse(result, 'harness.settings.reset'));
-      setStatus('已恢复服务端启动 Harness 配置；运行参数和系统提示从下一步生效。', 'is-ok');
+      setStatus('已恢复服务端启动 Harness 配置。', 'is-ok');
     } catch (error) {
       if (current(request)) {
         if (isRevisionConflict(error)) setStatus('设置已在其他窗口更新，请重新读取后再恢复；本地草稿保留，不会自动覆盖。', 'is-error');

@@ -343,6 +343,7 @@ test('view loads, renders fields, save payload and restart hint', async t => {
   assert.deepEqual(f.calls[0].params, {});
   assert.equal(f.view.isLoaded(), true);
   assert.equal(f.view.isDirty(), false);
+  assert.equal(f.node('settings-status').textContent, '', 'successful load should not inflate the footer');
   assert.equal(f.node('settings-runtime-empty-reply-limit').value, '2');
   assert.equal(f.node('settings-runtime-empty-reply-limit').title, '允许范围：1–100 次');
   const capabilities = f.node('settings-system-capabilities');

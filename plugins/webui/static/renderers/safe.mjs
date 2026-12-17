@@ -35,6 +35,175 @@ export function safeUrl(value) {
   try {const u=new URL(value); return ['http:','https:','mailto:'].includes(u.protocol)?u.href:null;} catch {return null;}
 }
 
+// Math is converted to native MathML by the locally served KaTeX engine. The
+// virtual tree is materialized element by element: no HTML parser, innerHTML,
+// or inline style attributes are involved, so the strict CSP stays intact.
+const MATH_NS='http://www.w3.org/1998/Math/MathML';
+const MATH_MAX_CHARS=8192;
+const MATH_MAX_NODES=4096;
+function mathEngine() {
+  const engine=globalThis.katex;
+  return engine&&typeof engine.__renderToDomTree==='function'?engine:null;
+}
+function mathParses(tex,display=false) {
+  const engine=mathEngine();
+  if(!engine || typeof engine.__parse!=='function' || typeof tex!=='string'
+    || !tex.trim() || tex.length>MATH_MAX_CHARS) return false;
+  try {
+    engine.__parse(tex,{throwOnError:true,strict:'ignore',displayMode:display});
+    return true;
+  } catch { return false; }
+}
+function materializeMath(doc,vnode,budget) {
+  if(!vnode) return null;
+  if(vnode.text!==undefined) {
+    if(++budget.count>budget.limit) return null;
+    return doc.createTextNode(String(vnode.text));
+  }
+  if(++budget.count>budget.limit) return null;
+  const tag=vnode.type||'span';
+  const node=vnode.type && typeof doc.createElementNS==='function'
+    ? doc.createElementNS(MATH_NS,tag)
+    : doc.createElement(tag);
+  if(vnode.classes?.length) node.className=vnode.classes.join(' ');
+  for(const [name,value] of Object.entries(vnode.attributes||{})) {
+    // MathML output carries no style attributes; ignore any from other output modes.
+    if(name==='style' || /^on/i.test(name)) continue;
+    node.setAttribute(name,String(value));
+  }
+  for(const child of vnode.children||[]) {
+    const materialized=materializeMath(doc,child,budget);
+    if(!materialized) return null;
+    node.append(materialized);
+  }
+  return node;
+}
+function renderMath(doc,tex,display,remaining) {
+  const engine=mathEngine();
+  if(!engine || typeof tex!=='string' || !tex.trim() || tex.length>MATH_MAX_CHARS || remaining<8) return null;
+  let virtual;
+  try {
+    virtual=engine.__renderToDomTree(tex,{output:'mathml',displayMode:display,throwOnError:true,strict:'ignore'});
+  } catch { return null; }
+  const budget={count:0,limit:Math.min(remaining-1,MATH_MAX_NODES)};
+  const body=materializeMath(doc,virtual,budget);
+  if(!body) return null;
+  const wrap=el(doc,display?'div':'span',display?'math-block':'math-inline');
+  wrap.append(body);
+  return {node:wrap,count:budget.count+1};
+}
+function dollarMathAt(source,start,len) {
+  if(start>0 && source[start-1]==='$') return null;
+  if(source[start+len]==='$') return null;
+  if(len===1 && start>0 && /[A-Za-z0-9`\\]/.test(source[start-1])) return null;
+  const first=source[start+len];
+  if(first===undefined || (len===1 && /\s/.test(first))) return null;
+  let p=start+len;
+  while(p<source.length) {
+    const ch=source[p];
+    if(ch==='\\') { p+=2; continue; }
+    if(ch==='$') {
+      let q=p;
+      while(source[q]==='$') q++;
+      const run=q-p;
+      if(run>len) return null;
+      if(run===len) {
+        const tex=source.slice(start+len,p);
+        if(!tex.trim() || (len===1 && /\s/.test(tex[tex.length-1]))) return null;
+        if(len===1) {
+          const after=source[q]??'';
+          if(/[A-Za-z0-9`\\]/.test(after)) return null;
+        }
+        return mathParses(tex,false)?{end:q,tex}:null;
+      }
+      p=q;
+      continue;
+    }
+    p++;
+  }
+  return null;
+}
+function parenMathAt(source,start) {
+  let p=start+2;
+  while(p<source.length) {
+    const ch=source[p];
+    if(ch==='\\') {
+      const next=source[p+1];
+      if(next===')') {
+        const tex=source.slice(start+2,p);
+        return tex.trim() && mathParses(tex,false)?{end:p+2,tex}:null;
+      }
+      if(next==='(') return null;
+      p+=2;
+      continue;
+    }
+    p++;
+  }
+  return null;
+}
+function displayMathOpen(block) {
+  if(block.startsWith('$$') && block[2]!=='$') return {kind:'dollar',rest:block.slice(2)};
+  if(block.startsWith('\\[')) return {kind:'bracket',rest:block.slice(2)};
+  return null;
+}
+function findDisplayMath(lines,index,block,base) {
+  const open=displayMathOpen(block);
+  if(!open) return null;
+  const parts=[];
+  let total=open.rest.length;
+  for(let li=index;li<lines.length;li++) {
+    let lineContent;
+    if(li===index) lineContent=open.rest;
+    else {
+      const next=lines[li], prefix=indentPrefix(next), indent=indentPosition(prefix).column;
+      if(indent<base && next.trim()) return null;
+      lineContent=stripIndent(next,prefix,base);
+      total+=lineContent.length+1;
+    }
+    if(total>MATH_MAX_CHARS) return null;
+    if(open.kind==='dollar') {
+      for(let p=0;p<lineContent.length;) {
+        const ch=lineContent[p];
+        if(ch==='\\') { p+=2; continue; }
+        if(ch==='$') {
+          let q=p;
+          while(lineContent[q]==='$') q++;
+          const run=q-p;
+          if(run>2) return null;
+          if(run===2) {
+            if(lineContent.slice(q).trim()) return null;
+            parts.push(lineContent.slice(0,p));
+            const tex=parts.join('\n').trim();
+            return mathParses(tex,true)?{tex,next:li+1}:null;
+          }
+          p=q;
+          continue;
+        }
+        p++;
+      }
+    } else {
+      for(let p=0;p<lineContent.length;) {
+        const ch=lineContent[p];
+        if(ch==='\\') {
+          const next=lineContent[p+1];
+          if(next===']') {
+            if(lineContent.slice(p+2).trim()) return null;
+            parts.push(lineContent.slice(0,p));
+            const tex=parts.join('\n').trim();
+            return mathParses(tex,true)?{tex,next:li+1}:null;
+          }
+          if(next==='[') return null;
+          p+=2;
+          continue;
+        }
+        p++;
+      }
+    }
+    parts.push(lineContent);
+  }
+  return null;
+}
+
 const aliases=new Map(Object.entries({md:'markdown',markdown:'markdown',py:'python',python:'python',json:'json',
   sh:'bash',bash:'bash',shell:'bash',bat:'batch',cmd:'batch',batch:'batch',ps1:'powershell',pwsh:'powershell',powershell:'powershell',
   js:'javascript',javascript:'javascript',ts:'javascript',typescript:'javascript',rs:'rust',rust:'rust'}));
@@ -89,12 +258,18 @@ function inlineSpans(source) {
     if(!runs.has(width))runs.set(width,{starts:[],cursor:0});
     runs.get(width).starts.push(m.index);
   }
-  const markers=/\\([\\`*\[\]])|\[([^\]\n]{1,500})\]\(([^)\n]{1,2048})\)|(`+)|\*\*/g;
+  const markers=/\\([\\`*\[\]$])|\\\(|\$\$|\$|\[([^\]\n]{1,500})\]\(([^)\n]{1,2048})\)|(`+)|\*\*/g;
   const spans=[]; let strongStart=-1,strongIndex=0;
   for(let m;(m=markers.exec(source))!==null;) {
     const start=m.index, end=markers.lastIndex;
     if(m[1]!==undefined)spans.push({start,end,text:m[1]});
-    else if(m[2]!==undefined)spans.push({start,end,text:m[2],url:m[3]});
+    else if(m[0]==='\\(') {
+      const math=parenMathAt(source,start);
+      if(math){spans.push({start,end:math.end,math:true,tex:math.tex,display:false});markers.lastIndex=math.end;}
+    } else if(m[0][0]==='$') {
+      const math=dollarMathAt(source,start,m[0].length);
+      if(math){spans.push({start,end:math.end,math:true,tex:math.tex,display:false});markers.lastIndex=math.end;}
+    } else if(m[2]!==undefined)spans.push({start,end,text:m[2],url:m[3]});
     else if(m[4]!==undefined) {
       const run=runs.get(m[4].length);
       while(run?.starts[run.cursor]<end)run.cursor++;
@@ -122,6 +297,13 @@ function appendInline(doc,node,source,spans,budget,reserve,offset=0,end=source.l
   for(const span of spans) {
     if(budget.count+4+reserve>formatLimit)break;
     if(span.start>offset){node.append(doc.createTextNode(source.slice(offset,span.start))); budget.count++;}
+    if(span.math) {
+      const rendered=renderMath(doc,span.tex,span.display,formatLimit-budget.count-reserve);
+      if(rendered){node.append(rendered.node);budget.count+=rendered.count;}
+      else{node.append(doc.createTextNode(source.slice(span.start,span.end)));budget.count++;}
+      offset=span.end;
+      continue;
+    }
     if(span.children) {
       const strong=el(doc,'strong'); node.append(strong); budget.count++;
       // Retain enough room for the outer line's unformatted remainder too.
@@ -203,6 +385,10 @@ export function markdown(doc,value,{codeHighlight=true,fileLink=null}={}) {
     }
     const pre=el(doc,'pre'), content=body.join('\n');
     const language=info.trim().split(/\s+/,1)[0];
+    if(String(language).toLowerCase()==='math') {
+      const rendered=renderMath(doc,content.trim(),true,formatLimit-budget.count);
+      if(rendered){parent.append(rendered.node);budget.count+=rendered.count;return i;}
+    }
     const code=codeHighlight&&budget.count+highlightReserve<=formatLimit?highlight(doc,content,language):el(doc,'code','',content);
     pre.append(code); parent.append(pre);
     budget.count+=2+(code.childNodes.length?[...code.childNodes].reduce((n,child)=>n+(child.nodeType===1?2:1),0):1);
@@ -233,6 +419,17 @@ export function markdown(doc,value,{codeHighlight=true,fileLink=null}={}) {
       budget.count++;
       i++;
       continue;
+    }
+    const display=findDisplayMath(lines,i,block,base);
+    if(display) {
+      const rendered=renderMath(doc,display.tex,true,formatLimit-budget.count);
+      if(rendered) {
+        lists.length=depth;
+        parent.append(rendered.node);
+        budget.count+=rendered.count;
+        i=display.next;
+        continue;
+      }
     }
     const line=stripIndent(raw,prefix,base);
     const item=listItem.exec(block), itemFence=item&&fenceAt(item[4]);

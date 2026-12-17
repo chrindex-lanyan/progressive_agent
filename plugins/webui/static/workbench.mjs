@@ -3,6 +3,7 @@ import {humanizeError} from './rpc.mjs';
 import {bindDialogFocusTrap} from './dialog-focus.mjs';
 import {MISSING_WORKSPACE_ID,WORKSPACE_OPEN_FAILED} from './workspace-copy.mjs';
 import {formatLocalTime,formatRelativeTime} from './time.mjs';
+import {uiIcon} from './ui-icons.mjs';
 
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const workspaceId=value=>typeof value==='string'&&UUID.test(value)?value.toLowerCase():null;
@@ -652,6 +653,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     for(const branch of branches.values())mark(branch);
   }
   function button(text,label){const b=doc.createElement('button');b.type='button';b.textContent=text;if(label){b.setAttribute('aria-label',label);b.title=label;}return b;}
+  function iconButton(name,label){const b=button('',label);b.append(uiIcon(doc,name));return b;}
   function nameLabel(className='',trigger,bindToNode=false){
     const node=doc.createElement('span'),label=doc.createElement('span'),spinner=doc.createElement('span');
     node.className='workbench-name'+(className?' '+className:'');label.className='workbench-name-text';
@@ -729,7 +731,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
       open.className='workbench-session-open';open.dataset.sessionId=s.id;
       open.onclick=()=>void switchTo(branch.item.id,s.id);
       time.className='workbench-session-time';time.hidden=true;open.append(name.node,time);
-      const menu=button('⋯','会话操作');menu.className='workbench-session-menu-btn';
+      const menu=iconButton('more','会话操作');menu.className='workbench-session-menu-btn';
       menu.dataset.sessionMenu=s.id;menu.setAttribute('aria-haspopup','menu');menu.setAttribute('aria-expanded','false');
       menu.title='会话操作';
       menu.onclick=event=>{event?.stopPropagation?.();openSessionMenu(branch,s.id,menu);};
@@ -847,7 +849,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     const name=nameLabel('workbench-project-name',toggle),path=doc.createElement('span'),status=doc.createElement('span');
     path.className='workbench-project-path';status.className='workbench-project-status';
     headingBody.append(name.node,path);toggle.append(chevron,headingBody);
-    const add=button('＋'),manage=button('⋯');add.dataset.workspaceNewSession='';manage.dataset.workspaceManage='';
+    const add=iconButton('add'),manage=iconButton('more');add.dataset.workspaceNewSession='';manage.dataset.workspaceManage='';
     const tools=doc.createElement('div');tools.className='workbench-project-actions';tools.append(add,manage);
     manage.setAttribute('aria-haspopup','dialog');manage.setAttribute('aria-controls','workbench-management-dialog');
     const panel=doc.createElement('div');panel.dataset.workspaceSessions='';

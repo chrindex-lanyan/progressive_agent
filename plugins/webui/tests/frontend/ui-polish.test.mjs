@@ -216,15 +216,50 @@ test('sidebar and inspector toggles share the chat header and ghost style', () =
   assert.ok(header.indexOf('id="sidebar-toggle"') < header.indexOf('id="chat-title"'));
   assert.ok(header.indexOf('id="inspector-toggle"') > header.indexOf('id="chat-title"'));
   assert.match(styles, /#sidebar-toggle,#inspector-toggle\{[^}]*width:34px;height:34px;min-height:34px/);
-  assert.match(styles, /\.app-menu-root \.app-menu-btn\{width:34px;height:34px;min-height:34px;padding:0;font-size:19px/);
+  assert.match(styles, /\.app-menu-root \.app-menu-btn\{width:34px;height:34px;min-height:34px;padding:0;/);
+  assert.match(styles, /\.sidebar-footer #theme-toggle \.ui-icon,\.app-menu-root \.app-menu-btn \.ui-icon\{width:16px;height:16px\}/);
+  assert.doesNotMatch(html, /id="sidebar-close"|id="inspector-close"|inspector-head-actions/);
+  assert.doesNotMatch(styles + read('views/navigation.mjs') + read('app.mjs') + read('views/dom.mjs'), /sidebar-close|inspector-close|inspector-head-actions/);
+});
+
+test('icon-only controls share inline SVG geometry instead of font glyphs', () => {
+  const glyphs = /[＋✕×↻⚙☾☀⋯✓]/;
+  for (const match of html.matchAll(/<button\b[\s\S]*?<\/button>/g)) {
+    assert.doesNotMatch(match[0], glyphs, 'button uses a font glyph: ' + match[0].slice(0, 100));
+  }
+  for (const name of ['workbench.mjs', 'composer-pickers.mjs', 'theme.js', 'views/settings.mjs', 'views/model-thinking.mjs', 'views/plugin-manager.mjs']) {
+    assert.doesNotMatch(read(name), /[＋✕↻⚙☾☀⋯✓]/, name + ' still renders a font glyph');
+  }
+  for (const id of ['workbench-add', 'app-menu-btn', 'theme-toggle', 'settings-close',
+    'settings-discovery-close', 'pm-detail-close-btn', 'wf-new-submit', 'wf-new-cancel', 'copy-session-id']) {
+    const button = html.match(new RegExp('<button[^>]*id="' + id + '"[\\s\\S]*?</button>'))?.[0] ?? '';
+    assert.match(button, /<svg class="ui-icon\b/, id);
+  }
+  assert.match(styles, /\.ui-icon\{[^}]*width:14px;height:14px;[^}]*stroke-width:1\.6;/);
+  const icons = read('ui-icons.mjs');
+  assert.match(icons, /add: \[\['path', \{d: 'M8 3v10M3 8h10'\}\]\]/);
+  assert.match(icons, /close: \[\['path', \{d: 'M4 4l8 8M12 4l-8 8'\}\]\]/);
+  assert.match(icons, /check: \[\['path', \{d: 'M3\.2 8\.4 6\.5 11\.7 12\.8 4\.8'\}\]\]/);
+  assert.match(read('composer-pickers.mjs'), /check\.append\(uiIcon\(doc, 'check'\)\)/);
+  assert.match(read('workbench.mjs'), /const menu=iconButton\('more','会话操作'\)/);
+  assert.match(read('workbench.mjs'), /const add=iconButton\('add'\),manage=iconButton\('more'\)/);
+  assert.match(read('renderers/messages.mjs'), /class:'ui-icon msg-copy-icon'[\s\S]*?M3\.2 8\.4 6\.5 11\.7 12\.8 4\.8/);
+  assert.match(html, /<button id="team-observer-close"[\s\S]*?<svg class="ui-icon"[\s\S]*?返回主会话<\/button>/);
+  assert.match(html, /<strong id="composer-permission-warning"[\s\S]*?<svg class="ui-icon"[\s\S]*?>未隔离<\/strong>/);
+  assert.doesNotMatch(html, /[←⚠]/);
+  assert.doesNotMatch(html, /stroke-width="1\.4"/);
 });
 
 test('login copy distinguishes a bad token, an expired session and a first visit', () => {
   const app = read('app.mjs');
   const rpc = read('rpc.mjs');
+  assert.match(html, /<label for="token-input">登录令牌<\/label>/);
+  assert.doesNotMatch(html, /访问\s*Token/);
+  assert.doesNotMatch(html, /Token 仅用于本次会话|不写入浏览器存储/);
+  assert.doesNotMatch(html, /模型 API 密钥在登录后/);
   assert.match(app, /loginFailureText\(error,\{login,authenticated:wasAuthenticated\}\)/);
   assert.match(app, /onError\(e,'login-message',\{login:true\}\)/);
-  assert.match(rpc, /if\(login\)return '登录 token 不正确，请检查后重新输入。'/);
+  assert.match(rpc, /if\(login\)return '登录令牌不正确，请检查后重新输入。'/);
   assert.match(rpc, /return authenticated\?'登录已失效，请重新登录。':''/);
   assert.doesNotMatch(app, /'登录已失效，请重新登录'/);
 });
@@ -355,12 +390,52 @@ test('inspector uses an icon toggle and workspace files precede session tools', 
 
 test('file toolbar icons share fixed SVG geometry instead of font glyphs', () => {
   const toolbar = html.match(/<div class="wf-toolbar">[\s\S]*?<\/div>/)[0];
-  for (const id of ['wf-copy', 'wf-download', 'wf-refresh', 'wf-new-btn']) {
+  for (const id of ['wf-tree-toggle', 'wf-copy', 'wf-download', 'wf-refresh', 'wf-new-btn']) {
     const button = toolbar.match(new RegExp('<button id="' + id + '"[\\s\\S]*?<\\/button>'))[0];
     assert.match(button, /<svg class="wf-icon" viewBox="0 0 16 16" aria-hidden="true">/);
     assert.doesNotMatch(button, /[⧉↓↻＋]/);
   }
   assert.match(styles, /\.wf-icon\{[\s\S]*?width:14px;[\s\S]*?height:14px;[\s\S]*?stroke-width:1\.6;/);
+});
+
+test('workspace file panes expose symmetric collapse toggles with matching styles', () => {
+  const toolbar = html.match(/<div class="wf-toolbar">[\s\S]*?<\/div>/)[0];
+  const treeToggle = toolbar.match(/<button id="wf-tree-toggle"[\s\S]*?<\/button>/)[0];
+  assert.match(treeToggle, /class="icon-button wf-pane-toggle"/);
+  assert.match(treeToggle, /aria-controls="wf-tree"/);
+  assert.match(treeToggle, /aria-expanded="true"/);
+  assert.match(treeToggle, /title="折叠文件列表"/);
+  assert.match(treeToggle, /<svg class="wf-icon"/);
+  const viewerHead = html.match(/<header id="wf-viewer-head"[\s\S]*?<\/header>/)[0];
+  const viewerToggle = viewerHead.match(/<button id="wf-viewer-toggle"[\s\S]*?<\/button>/)[0];
+  assert.match(viewerToggle, /class="icon-button wf-pane-toggle"/);
+  assert.match(viewerToggle, /aria-controls="wf-viewer-body wf-editor-wrap"/);
+  assert.match(viewerToggle, /aria-expanded="true"/);
+  assert.match(viewerToggle, /title="折叠预览与编辑"/);
+  assert.match(viewerToggle, /<svg class="wf-icon"/);
+  assert.ok(viewerHead.indexOf('id="wf-viewer-toggle"') < viewerHead.indexOf('id="wf-viewer-path"'), 'viewer toggle sits left of the filename');
+  assert.match(styles, /#wf-shell\.is-tree-collapsed \.wf-tree\{[^}]*display:none/);
+  assert.match(styles, /#wf-shell\.is-tree-collapsed \.wf-toolbar input\[type="search"\]\{[^}]*display:none/);
+  assert.match(styles, /#wf-shell\.is-viewer-collapsed \.wf-tree\{[^}]*flex:1 1 0;[^}]*max-height:none/);
+  assert.match(styles, /\.wf-viewer\.is-collapsed\{[^}]*flex:0 0 auto;[^}]*min-height:0/);
+  assert.match(treeToggle, /<path d="m4 10 4-4 4 4"\/>/);
+  assert.match(viewerToggle, /<path d="m4 10 4-4 4 4"\/>/);
+  assert.match(styles, /\.wf-pane-toggle\[aria-expanded="false"\] \.wf-icon\{[^}]*transform:rotate\(180deg\)/);
+  assert.match(styles, /\.wf-toolbar \.icon-button\{[^}]*width:24px;[^}]*height:24px;[^}]*border-radius:6px/);
+  assert.match(styles, /\.wf-toolbar \.wf-icon\{[^}]*width:12px;[^}]*height:12px/);
+  assert.match(styles, /\.wf-viewer-title-row \.wf-pane-toggle\{[^}]*width:24px;[^}]*height:24px;[^}]*border-radius:6px/);
+  assert.match(styles, /\.wf-viewer-head\{[^}]*gap:4px;[^}]*padding:0;[^}]*border:0;[^}]*background:transparent/);
+  assert.match(styles, /\.wf-viewer-meta\{[^}]*font-size:10\.5px;[^}]*line-height:1/);
+  assert.match(styles, /\.wf-viewer-actions button\{[^}]*height:24px;[^}]*font-size:10\.5px/);
+  assert.match(styles, /\.wf-viewer-actions button\.icon-button\{[^}]*width:24px;[^}]*height:24px/);
+  assert.match(styles, /\.wf-pane-toggle\[aria-expanded="false"\]\{[^}]*background:var\(--tint\)/);
+});
+
+test('Markdown math uses the locally embedded KaTeX engine and scrollable MathML blocks', () => {
+  assert.match(html, /<script src="\/static\/vendor\/katex\.min\.js"><\/script><\/body>/);
+  assert.match(styles, /\.markdown \.math-inline\{display:inline-block/);
+  assert.match(styles, /\.markdown \.math-block\{[^}]*overflow-x:auto/);
+  assert.match(styles, /\.markdown \.math-block math\{display:block math/);
 });
 
 test('session ID is rendered as selectable text, not an input', () => {

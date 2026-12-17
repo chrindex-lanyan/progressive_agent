@@ -79,7 +79,10 @@ test('form keeps the textarea full-width and puts submit and the blocked note in
   assert.match(formHtml,/<div class="composer-entry-row"><textarea id="composer-input"[^>]*><\/textarea><\/div>/);
   const toolbar=formHtml.split('<div class="composer-controls">')[1].split('<div id="composer-attachment-area"')[0];
   for(const id of ['composer-permission','composer-blocked-note','send-btn','composer-resume-btn'])assert.ok(toolbar.includes('id="'+id+'"'),id);
-  assert.match(formHtml,/<button id="composer-attachment-toggle"[^>]*>.*?＋.*?附件(?:<\/span>)?<\/button>/);
+  const attachmentToggle=formHtml.match(/<button id="composer-attachment-toggle"[\s\S]*?<\/button>/)?.[0]??'';
+  assert.match(attachmentToggle,/<svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"\/><\/svg>/);
+  assert.match(attachmentToggle,/class="sr-only">附件<\/span>/);
+  assert.doesNotMatch(attachmentToggle,/＋/);
   const feedback=formHtml.split('<div class="composer-attachment-feedback">')[1];
   for(const id of ['image-upload-status','composer-image-upload-list','composer-upload-pending','composer-upload-retry'])assert.ok(feedback.includes(`id="${id}"`),id);
 });

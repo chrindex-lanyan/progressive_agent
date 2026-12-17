@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {createRpc,humanizeError,errorDiagnostic,loginFailureText,isNetworkUnreachableText,isTransientError,isTransientBannerText} from '../../static/rpc.mjs';
 
 test('a rejected login token is not reported as an expired session', () => {
-  assert.equal(humanizeError({status: 401}, {login: true}), '登录 token 不正确，请检查后重新输入。');
+  assert.equal(humanizeError({status: 401}, {login: true}), '登录令牌不正确，请检查后重新输入。');
   assert.equal(humanizeError({status: 401}), '登录已失效，请重新登录。');
 });
 
@@ -12,7 +12,7 @@ test('an unauthenticated bootstrap 401 stays silent instead of claiming an expir
   assert.equal(loginFailureText(bootstrap), '');
   assert.equal(loginFailureText(bootstrap, {authenticated: false}), '');
   assert.equal(loginFailureText(bootstrap, {authenticated: true}), '登录已失效，请重新登录。');
-  assert.equal(loginFailureText(bootstrap, {login: true}), '登录 token 不正确，请检查后重新输入。');
+  assert.equal(loginFailureText(bootstrap, {login: true}), '登录令牌不正确，请检查后重新输入。');
   assert.doesNotMatch(loginFailureText(bootstrap) || '', /失效/);
   assert.equal(loginFailureText({status: 500}), null);
 });

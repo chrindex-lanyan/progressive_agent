@@ -491,7 +491,7 @@ def exercise_approval_dock(ui, endpoint, token, workspace, fixture, report, obse
         handle.focus();
         handle.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowLeft',bubbles:true,cancelable:true}));
         const after=panel.getBoundingClientRect().width;
-        document.querySelector('#inspector-close').click();
+        document.querySelector('#inspector-toggle').click();
         return open && after>=before+15 && panel.hidden && handle.hidden;
     })()""")
     ui.click('#inspector-toggle')
@@ -511,7 +511,7 @@ def exercise_approval_dock(ui, endpoint, token, workspace, fixture, report, obse
         return !panel.hidden && trigger.getAttribute('aria-expanded')==='true' && panel.textContent.includes('不会跳过审批');
     })()""")
     ui.snapshot(output, 'pane-resizers-desktop', 1440, 1000)
-    ui.click('#inspector-close')
+    ui.click('#inspector-toggle')
     report['approval_dock'] = {'bottom': True, 'permission_mode_reason_visible': True, 'purpose_and_path_visible': True,
                                'default_no_kb_wrapup': True, 'loopback_requests': 2, 'pane_resizers': True}
 
@@ -1012,7 +1012,7 @@ def exercise_send_failure(ui, endpoint, token, fixture, output, report, observe)
     ui.check('session management group exposes export and model panels', "!!document.querySelector('#export-panel #audit-export-btn')&&!document.querySelector('#audit-panel')")
     ui.click('[data-panel-target="task-panel"]')
     ui.check('selecting task closes the management group', "document.querySelector('#task-panel').dataset.tabActive==='true'&&document.querySelector('#model-panel').dataset.tabActive==='false'")
-    ui.click('#inspector-close')
+    ui.click('#inspector-toggle')
     prompt = 'Synthetic send diagnostic'
     selected = "document.querySelector('#session-list .session-item.is-selected')?.dataset.sessionId"
     session = ui.check('selected send session has no pre-existing failure notice',

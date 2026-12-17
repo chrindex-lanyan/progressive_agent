@@ -417,3 +417,41 @@ test('only current socket and session durable board notifications invalidate the
   send('a','session.event','blackboard.updated');await f.flush();await [...f.intervals.values()][0].fn();assert.equal(count,1);
   f.controller.reconnect();send('a','session.event','blackboard.updated');assert.equal(count,1);f.controller.stop();
 });
+
+test('stopping with a queued reconcile clears the debounce gate for a later start',async t=>{
+  const f=fixture();t.after(()=>f.controller.stop());
+  f.controller.start();f.sockets[0].onopen();
+  f.setSeq(1);
+  f.sockets[0].onmessage({data:JSON.stringify({method:'session.event',params:{session_id:'a',event:{seq:'1'}}})});
+  assert.equal(f.timeouts.size,1);
+  f.controller.stop();
+  assert.equal(f.timeouts.size,0);
+  f.calls.length=0;
+  f.controller.start();f.sockets.at(-1).onopen();
+  assert.equal(f.timeouts.size,1,'a new start schedules reconciliation instead of hitting a stale debounce id');
+  await f.flush();
+  assert.ok(f.calls.some(call=>call.method==='session.events'));
+  assert.deepEqual(f.errors,[]);
+});
+test('a 401 clears the pending debounce gate so the next scheduled reconcile is not dropped',async t=>{
+  const f=fixture();t.after(()=>f.controller.stop());
+  const original=f.rpc.call;
+  let failState;
+  f.rpc.call=(method,params)=>{
+    if(method==='session.state')return new Promise((_,reject)=>{failState=reject;});
+    return original(method,params);
+  };
+  f.controller.start();f.sockets[0].onopen();
+  const pending=[...f.timeouts.entries()].find(([,value])=>value.ms===30);
+  assert.ok(pending);
+  f.timeouts.delete(pending[0]);
+  const round=pending[1].fn();
+  await setImmediate();
+  f.sockets[0].onmessage({data:JSON.stringify({method:'session.event',params:{session_id:'a',event:{seq:'1'}}})});
+  assert.equal(f.timeouts.size,1,'the notification queued a trailing reconcile while the state read was pending');
+  failState(Object.assign(new Error('expired'),{status:401}));
+  await round;
+  assert.equal(f.timeouts.size,0,'401 cancels the queued reconcile');
+  f.controller.schedule();
+  assert.equal(f.timeouts.size,1,'the debounce gate was cleared rather than left pointing at a cancelled timer');
+});

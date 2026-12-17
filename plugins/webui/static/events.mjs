@@ -152,6 +152,7 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
     if(error?.status===401){
       expired=ctx;cancelStatus();
       for(const timer of [debounce,backgroundRetry,statusRetry])if(timer!==null)clock.clearTimeout(timer);
+      debounce=backgroundRetry=statusRetry=null;
     }
     onError(error);
   }
@@ -399,9 +400,9 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
     await Promise.all([status,refreshBackground(ctx,initial)]);
   }
   async function refreshBackground(ctx,initial) {
+    if(backgroundRetry!==null){clock.clearTimeout(backgroundRetry);backgroundRetry=null;}
     if(!observing(ctx))return;
     if(sameSelection(backgroundRead?.ctx,ctx)){backgroundRead.again=true;return;}
-    if(backgroundRetry!==null){clock.clearTimeout(backgroundRetry);backgroundRetry=null;}
     const ticket={ctx,again:false};backgroundRead=ticket;
     const valid=()=>backgroundRead===ticket&&observing(ctx);
     async function read(task){
@@ -436,10 +437,10 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
     }
   }
   async function refreshStatus(ctx) {
+    if(statusRetry!==null){clock.clearTimeout(statusRetry);statusRetry=null;}
     if(!ctx.session_id||!observing(ctx))return;
     const connection=state.connectionEpoch;
     if(sameSelection(statusRead?.ctx,ctx)&&statusRead.connection===connection){statusRead.again=true;return;}
-    if(statusRetry!==null){clock.clearTimeout(statusRetry);statusRetry=null;}
     cancelStatus();
     const ticket={ctx,connection,controller:new AbortController(),again:false};statusRead=ticket;
     const signal=ticket.controller.signal;
@@ -610,9 +611,9 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
   }
   return {reconcile,schedule,loadOlder,loadNewer,loadEarliest,showLatest,retryHistory,start(){if(!stopped)return;stopped=false;connect();tick=clock.setInterval(reconcile,POLL_INTERVAL);},
     stop(){
-      stopped=true;clock.clearInterval(tick);
+      stopped=true;if(tick!==null){clock.clearInterval(tick);tick=null;}
       for(const timer of [reconnect,debounce,statusRetry,backgroundRetry,disconnectNotice])if(timer!==null)clock.clearTimeout(timer);
-      disconnectNotice=null;lossNotified=false;reconnectAttempt=0;
+      reconnect=debounce=statusRetry=backgroundRetry=disconnectNotice=null;lossNotified=false;reconnectAttempt=0;
       const ws=socket;socket=null;connected=false;ws?.close();cancelStatus();
       backgroundRead=transcriptRead=previewHandoff=planHint=expired=null;
     },

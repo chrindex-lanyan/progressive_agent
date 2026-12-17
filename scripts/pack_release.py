@@ -49,6 +49,7 @@ EXPECTED_BINS = tuple(BIN_PACKAGES)
 REQUIRED_PACKAGE_FILES = (
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",
+    "config/default.toml",
     "config/example.toml",
     "Cargo.lock",
 )
@@ -1766,7 +1767,8 @@ def _readme_text(ctx: BuildContext) -> str:
 - PDF、DOCX、XLSX、PPTX 可在 WebUI 点“下载到本机打开”，由浏览器下载到当前设备，用本机默认应用打开。
 - 包内不包含文档解析/预览插件或 Python 虚拟环境；需要领域文档处理时，通过清单式外部 tool 插件按需接入。
 - plugins/webui/webui：Rust 正式 WebUI 预置插件，静态资源已嵌入可执行文件；这是唯一的预置 UI。
-- config/example.toml：示例配置。
+- config/default.toml：默认配置；在包根目录无参数启动时自动加载。
+- config/example.toml：示例配置（内容便于复制后通过 --config 使用）。
 - LICENSE、THIRD_PARTY_NOTICES.md：项目 MIT 许可与第三方许可生成说明。
 - Cargo.lock、MANIFEST.json、SHA256SUMS：来源记录、校验和与文件清单。
 
@@ -1782,13 +1784,13 @@ WebUI 无需 Python、venv 或额外依赖。在解压目录执行：
 
 打开终端中 `WebUI ready at` 后的地址。前台终端使用回环地址时，复制 `WebUI login token:` 后的值登录。后台启动或重定向输出时，在可信终端读取 `token file:` 指向的 0600 文件 `ingress-token`。也可用至少 32 个可打印 ASCII 字符的 `PA_DEBUG_UI_TOKEN` 指定凭据。
 
-首次无配置启动使用 `$XDG_STATE_HOME/progressive-agent`，未设置时使用 `$HOME/.local/state/progressive-agent`。在新版本目录运行同一命令，会重新打开这个工作台。当前启动目录已经有 `.progressive-agent` 时继续使用该目录。升级使用旧版包示例或自备 TOML 的安装，请先停止旧进程，将原来的 `--config /绝对路径/原配置.toml` 传给新版程序，或将 `PA_DATA_DIR` 指向原有数据位置。
+在包根目录无参数执行 `./progressive-agent` 时会自动加载 `config/default.toml`；其中 `data_dir = "../.progressive-agent"` 相对配置文件目录解析为包根目录下的 `.progressive-agent`。没有 `config/default.toml` 时，首次无配置启动使用 `$XDG_STATE_HOME/progressive-agent`，未设置时使用 `$HOME/.local/state/progressive-agent`；当前启动目录已经有 `.progressive-agent` 时继续使用该目录。升级到新版本目录时，请先停止旧进程；要沿用原有数据目录，可修改 `config/default.toml` 的 `data_dir` 为绝对路径，或将原来的 `--config /绝对路径/原配置.toml`、`--data-dir` 或 `PA_DATA_DIR` 传给新版程序。
 
 1. 第一次登录看到空工作台。点左栏「＋」选中并添加项目目录，在项目行内点「＋」创建会话。
 2. 到右上角「设置 → 服务商与模型」添加服务商、Base URL 和模型，指定凭据并保存默认模型。凭据可引用环境变量或权限为 0600 的文件，也可在页面输入并保存在 Core 的 0600 权限的明文托管文件中（未加密）。显式“发现模型”读取可选模型，加入草稿并保存后才会使用。模型配置前可以浏览工作台。
 3. 在会话里发送第一个开发任务。默认权限是工作区可写；有审批请求时在聊天区核对并选择。终端按 Ctrl+C 关闭工作台。
 
-需要自定义 TOML 时可复制 `config/example.toml`。其中 `data_dir` 是显式位置，要接着使用已有工作台时填入同一数据目录的绝对路径。支持 OpenAI Chat、OpenAI Responses、Anthropic Messages 和 DeepSeek。上下文超预算时默认启用 L1+L2 压缩，保留原始事件与可回放的快照 v4。
+需要自定义 TOML 时可修改 `config/default.toml`，或复制 `config/example.toml` 为另一份本地配置并通过 `--config` 指定。其中 `data_dir` 是显式位置，要接着使用已有工作台时填入同一数据目录的绝对路径。支持 OpenAI Chat、OpenAI Responses、Anthropic Messages 和 DeepSeek。上下文超预算时默认启用 L1+L2 压缩，保留原始事件与可回放的快照 v4。
 
 默认绑定 127.0.0.1:8787，仅本机可访问；需要局域网访问时把 [ingress.config] 的 bind 改为 0.0.0.0（表示所有 IPv4 接口），并由部署层提供 TLS、防火墙与访问控制。服务端本身不实现 TLS。
 

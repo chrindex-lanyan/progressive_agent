@@ -141,7 +141,7 @@ export PA_PROVIDER_API_KEY
 
 ### 数据目录与升级
 
-- Linux 无参数启动默认写入 `$XDG_STATE_HOME/progressive-agent`（未设置时回退 `$HOME/.local/state/progressive-agent`）；当前目录若已存在 `.progressive-agent` 则自动沿用。实际路径可在 **⚙ → 系统** 查看。
+- Linux 无参数启动时，若当前目录存在 `config/default.toml` 会优先加载它（仓库与发布包内默认 `data_dir` 解析为当前目录下的 `.progressive-agent`）；没有该文件时，当前目录已有 `.progressive-agent` 则沿用，否则写入 `$XDG_STATE_HOME/progressive-agent`（未设置时回退 `$HOME/.local/state/progressive-agent`）。实际路径可在 **⚙ → 系统** 查看。
 - 因 Linux Unix Socket 路径格式限制，`data_dir` 不得超过 **80 字节**，且目录权限须为 `0700`。
 - 升级前先 `Ctrl+C` 停止旧进程并备份数据目录，再解压新版到独立目录启动；详见[停机备份与维护](docs/03-详细设计/开发运维与发布指南.md#offline-backup)。
 

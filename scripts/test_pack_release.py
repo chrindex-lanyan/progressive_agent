@@ -137,6 +137,7 @@ class PackTests(unittest.TestCase):
         (self.root / "THIRD_PARTY_NOTICES.md").write_text("fixture third party\n")
         (self.root / "config").mkdir()
         (self.root / "config/example.toml").write_text("max_clients=4\n")
+        (self.root / "config/default.toml").write_text("max_clients=4\n")
         self.write("config/local.toml", "TOKEN=NEVER_PACKAGE")
         self.write(".progressive-agent/secret", "NEVER_PACKAGE")
         self.write("tmp/cache/secret", "NEVER_PACKAGE")
@@ -306,6 +307,7 @@ raise SystemExit(0)
             "Cargo.lock",
             "LICENSE",
             "THIRD_PARTY_NOTICES.md",
+            "config/default.toml",
             "config/example.toml",
             ".gitignore",
         )
@@ -500,6 +502,7 @@ raise SystemExit(0)
             "README.md",
             "MANIFEST.json",
             "SHA256SUMS",
+            "config/default.toml",
             "config/example.toml",
         ]:
             self.assertTrue((release / name).is_file(), name)
@@ -508,6 +511,8 @@ raise SystemExit(0)
         self.assertIn("ingress-token", readme)
         self.assertIn("WebUI login token:", readme)
         self.assertIn("token file:", readme)
+        self.assertIn("config/default.toml", readme)
+        self.assertIn("config/example.toml", readme)
         self.assertIn("L1+L2", readme)
         self.assertIn("快照 v4", readme)
         self.assertNotIn("快照 v3", readme)

@@ -22,7 +22,7 @@ function fixture(questionList=null,overrides={}){
   }};
   const teamEvents=[],connection=[];
   const controller=createEvents({state,rpc,clock,random:()=>1,WebSocketClass:WS,location:{protocol:'http:',host:'localhost:8787'},onChange(){},onError:e=>errors.push(e),onConnection:value=>connection.push(value),onTeamActivity:p=>teamEvents.push(p),...overrides});
-  async function flush(ms=180){const entries=[...timeouts].filter(([,v])=>v.ms===ms);for(const [key,value]of entries){timeouts.delete(key);await value.fn();}}
+  async function flush(ms=30){const entries=[...timeouts].filter(([,v])=>v.ms===ms);for(const [key,value]of entries){timeouts.delete(key);await value.fn();}}
   return {state,rpc,controller,sockets,calls,errors,teamEvents,connection,timeouts,intervals,flush,setSeq:n=>{sequence=n;}};
 }
 test('stable WebSocket still performs periodic state transcript event reconciliation',async()=>{

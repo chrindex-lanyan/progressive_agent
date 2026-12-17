@@ -92,12 +92,32 @@ test('a live thinking save uses the prior revision and displays only the next-st
   await f.view.save();
   assert.deepEqual(f.calls,[{name:method,params:{session_id:first.id,operation_id:f.calls[0].params.operation_id,expected_revision:3,level:'high'}}]);
   assert.equal(f.state.data,before);assert.equal(f.state.data.metadata.revision,3);assert.equal(f.refreshes(),1);
+  assert.equal(f.select.value,'high','the saved level stays selected until the refresh arrives');
+  f.view.sync();
+  assert.equal(f.select.value,'high','a render before the refresh does not rewind the slider');
+  assert.equal(f.node('thinking-save-btn').disabled,true);
   assert.match(f.node('thinking-status').textContent,/已保存.*下一个推理步骤生效/);
   f.state.data={...before,metadata:saved,configuration:{...before.configuration,effective_thinking_level:'high'}};f.view.sync();
   assert.equal(f.select.value,'high');assert.equal(f.node('thinking-save-btn').disabled,true);
   assert.match(f.node('thinking-effective').textContent,/后续步骤配置：高.*已保存覆盖：高.*当前步骤的冻结挡位不可得/);
   assert.doesNotMatch(f.node('thinking-effective').textContent,/当前生效/);
   assert.match(f.node('thinking-status').textContent,/已保存/);
+});
+
+test('a live save back to inherit stays selected until the refreshed projection arrives',async t=>{
+  const f=fixture(t);f.state.capabilities.add('session.settings.live');
+  f.state.data=projection(first,'one','high');f.state.data.active_run_id='r';f.view.sync();
+  assert.equal(f.select.value,'high');
+  f.set('');
+  f.respond((_,params)=>({metadata:{...f.state.data.metadata,revision:4,thinking_level:null},operation:{operation_id:params.operation_id}}));
+  await f.view.save();
+  assert.equal(f.calls[0].params.level,null);
+  assert.equal(f.state.data.metadata.thinking_level,'high');
+  assert.equal(f.select.value,'','inherit remains displayed until the refresh arrives');
+  f.view.sync();
+  assert.equal(f.select.value,'');
+  f.state.data={...f.state.data,metadata:{...f.state.data.metadata,revision:4,thinking_level:null}};f.view.sync();
+  assert.equal(f.select.value,'');assert.equal(f.node('thinking-save-btn').disabled,true);
 });
 
 test('a live thinking draft stays revision-bound and a racing refresh does not suppress server rejection',async t=>{

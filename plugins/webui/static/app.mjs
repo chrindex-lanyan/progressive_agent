@@ -1,5 +1,5 @@
 import {createPanelTabs} from './views/tabs.mjs';
-import {createState,context,current,operationId,selectSession,activeSession,eligibility,hasUnconfirmedUploadSubmit,memberPageHash,memberPageFromHash,sessionHash,sessionFromHash,sessionIdFromHash,teamSupported} from './state.mjs';
+import {createState,context,current,operationId,selectSession,activeSession,eligibility,hasUnconfirmedUploadSubmit,memberPageHash,memberPageFromHash,sessionHash,sessionFromHash,sessionIdFromHash,teamSupported,currentModelSelection,settleModelOptimistic} from './state.mjs';
 import {createSessionList} from './session-list.mjs';
 import {createSessionHistory} from './session-history.mjs';
 import {createRpc,humanizeError,errorDiagnostic,loginFailureText,isTransientError,isTransientBannerText} from './rpc.mjs';
@@ -688,8 +688,9 @@ $('thinking-level').onchange=thinking.change;$('thinking-read-btn').onclick=thin
 function syncComposerModelBar(){
   const bar=$('composer-model-bar'),modelSel=$('composer-model-select'),thinkSel=$('composer-thinking-select');
   if(!bar||!modelSel||!thinkSel)return;
+  settleModelOptimistic(state);
   const session=state.session,providers=Object.entries(state.catalog?.providers??{}).filter(([,p])=>p&&p.enabled!==false);
-  const binding=state.data?.metadata?.selection??state.data?.configuration?.selection;
+  const binding=currentModelSelection(state);
   const items=[];
   for(const [pid,p] of providers){
     for(const [mid,m] of Object.entries(p.models??{})){

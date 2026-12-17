@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createWorkspaceView, modelBindingDisplay} from '../../static/views/workspace.mjs';
-import {createState} from '../../static/state.mjs';
+import {createState,currentModelSelection,settleModelOptimistic} from '../../static/state.mjs';
 import {installFakeDocument} from './fake-document.mjs';
 
 function documentFixture(t) {
@@ -77,4 +77,31 @@ test('model binding badge degrades with the catalog and marks next-step bindings
   const unbound = renderBinding(t, {selection: null, catalog: null});
   assert.equal(unbound.textContent, '尚未绑定模型');
   assert.equal(unbound.title, '尚未绑定模型');
+});
+
+test('optimistic model binding drives the badge and form until the durable selection matches', t => {
+  const {node, state} = documentFixture(t);
+  const session = {id: 'aaaaaaaa-1111-2222-3333-444444444444', title: 'binding'};
+  const old = {provider_id: 'p', model_id: 'old'}, next = {provider_id: 'p', model_id: 'new'};
+  state.authenticated = true;
+  state.session = session;
+  state.sessions = [session];
+  state.catalog = {providers: {p: {name: 'Provider', models: {old: {label: 'Old'}, new: {label: 'New'}}}}};
+  state.data = {session, metadata: {lifecycle: 'active', revision: 4, selection: old},
+    configuration: {configured: true, ready: true, selection: old}, controls: {}};
+  const view = createWorkspaceView(state, () => {});
+  view.render();
+  assert.equal(node('model-provider').value, 'p');
+  assert.equal(node('model-select').value, 'old');
+  state.modelOptimistic = {selection: next};
+  view.render();
+  assert.equal(currentModelSelection(state).model_id, 'new');
+  assert.equal(node('model-binding').textContent, 'New');
+  assert.equal(node('model-select').value, 'new', 'the model form follows the optimistic binding without an old-value paint');
+  state.data = {...state.data, metadata: {lifecycle: 'active', revision: 5, selection: next}};
+  assert.equal(settleModelOptimistic(state), true);
+  view.render();
+  assert.equal(state.modelOptimistic, null);
+  assert.equal(node('model-binding').textContent, 'New');
+  assert.equal(node('model-select').value, 'new');
 });

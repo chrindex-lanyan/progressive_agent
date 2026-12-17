@@ -11,7 +11,21 @@ export function createState() {
     catalog:null, sessions:[], sessionQuery:'', filter:'active', listRequest:0, data:null,
     events:new Map(), eventCursor:'0', messages:new Map(), transcriptCursor:'0', timeline:timeline(),
     preview:null, retiredPreviewKeys:new Set(), interruptedPreviews:[], drafts:new Map(), imageDrafts:new Map(), pendingSubmissions:new Map(), permissionUpdates:new Map(), promptDirty:false,
-    modelDirty:false, approvals:[], approvalMutation:0, approvalChecks:new Map(), questions:[], questionMutation:0, exportContext:null, busy:new Set()};
+    modelDirty:false, modelOptimistic:null, approvals:[], approvalMutation:0, approvalChecks:new Map(), questions:[], questionMutation:0, exportContext:null, busy:new Set()};
+}
+// Display the chosen binding immediately while its write is in flight or its
+// receipt is being published, without rewriting the durable projection early.
+export function currentModelSelection(s) {
+  return s.modelOptimistic?.selection ?? s.data?.metadata?.selection ?? s.data?.configuration?.selection;
+}
+export function settleModelOptimistic(s) {
+  const optimistic=s.modelOptimistic;
+  if(!optimistic)return false;
+  const saved=s.data?.metadata?.selection??s.data?.configuration?.selection;
+  if(saved&&saved.provider_id===optimistic.selection.provider_id&&saved.model_id===optimistic.selection.model_id){
+    s.modelOptimistic=null;return true;
+  }
+  return false;
 }
 export function context(s) { return Object.freeze({session_id:s.session?.id ?? null, epoch:s.epoch}); }
 export function current(s,c) { return s.authenticated && s.epoch===c.epoch && (s.session?.id ?? null)===c.session_id; }
@@ -129,7 +143,7 @@ export function sessionIdFromHash(hash) {
 export function selectSession(s,session) {
   s.epoch++; s.session=session; s.data=null; s.sessionStateStale=false; s.events=new Map(); s.messages=new Map();
   s.eventCursor='0'; s.transcriptCursor='0'; s.timeline=timeline(); s.preview=null; s.retiredPreviewKeys=new Set();
-  s.promptDirty=false; s.modelDirty=false; s.approvals=[]; s.approvalMutation=0; s.questions=[];
+  s.promptDirty=false; s.modelDirty=false; s.modelOptimistic=null; s.approvals=[]; s.approvalMutation=0; s.questions=[];
   s.exportContext=null; s.busy=new Set();
   return context(s);
 }

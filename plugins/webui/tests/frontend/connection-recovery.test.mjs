@@ -25,7 +25,7 @@ test('a reconnect keeps the mounted session and draft, then replaces the baselin
     setInterval(){return ++nextTimer;},
     clearInterval(){},
   };
-  async function flush(ms=180){
+  async function flush(ms=30){
     const entries=[...timeouts].filter(([,entry])=>entry.ms===ms);
     for(const [id,entry] of entries){timeouts.delete(id);await entry.fn();}
   }
@@ -59,7 +59,7 @@ test('a reconnect keeps the mounted session and draft, then replaces the baselin
   assert.equal(state.connectionEpoch,generation,'the socket is not a new generation until it opens');
   assert.equal(state.data,data,'the last confirmed baseline stays published');
 
-  await flush(180);
+  await flush(30);
   assert.equal(state.data.controls.user_stopped,undefined);
 
   await flush(500);
@@ -69,7 +69,7 @@ test('a reconnect keeps the mounted session and draft, then replaces the baselin
   assert.equal(state.connectionEpoch,generation+1,'the opened socket owns a new physical generation');
   assert.equal(state.data.controls.user_stopped,undefined,'the old baseline remains until the new read commits');
 
-  await flush(180);
+  await flush(30);
   assert.equal(state.epoch,epoch,'the session generation is unchanged');
   assert.equal(state.session.id,'reconnect-session');
   assert.equal(composer.value,'draft survives reconnect','the draft survives baseline replacement');

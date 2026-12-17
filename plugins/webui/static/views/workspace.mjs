@@ -1,6 +1,6 @@
 import {el,boundedPre,clipped,patchChildren} from '../renderers/safe.mjs';
 import {messageNode,messageReasoningNode,renderPreview,followReasoningOnOpen,transcriptRows,toolCard} from '../renderers/messages.mjs';
-import {decimal,mergeRecords,TRANSCRIPT_WINDOW,eligibility,workspaceWritable,context,current,operationId,activeSession,pendingApprovalId,permissionScope,outcomeAcknowledgementSupported,outcomeAcknowledgementEligible,sessionSettingBlock,LIVE_SESSION_SETTINGS,SESSION_PERMISSION_SET} from '../state.mjs';
+import {decimal,mergeRecords,TRANSCRIPT_WINDOW,eligibility,workspaceWritable,context,current,operationId,activeSession,pendingApprovalId,permissionScope,outcomeAcknowledgementSupported,outcomeAcknowledgementEligible,sessionSettingBlock,LIVE_SESSION_SETTINGS,SESSION_PERMISSION_SET,currentModelSelection,settleModelOptimistic} from '../state.mjs';
 import {$,status,option,capabilityControls} from './dom.mjs';
 import {formatLocalTime,formatTimeRange} from '../time.mjs';
 import {imageInputAvailable,imageMetadataNodes} from '../images.mjs';
@@ -42,7 +42,7 @@ export function modelBindingDisplay(binding,provider,model){
 }
 
 export function createThinkingControls(state,{rpc,render,onError,refresh}){
-  let panelKey, panelModel, draft, reading, options;
+  let panelKey, panelModel, draft, reading, options, optimistic;
   const supported=()=>state.capabilities.has(THINKING_SET);
   const configuration=()=>state.data?.configuration;
   const binding=()=>state.data?.metadata?.selection??configuration()?.selection;
@@ -54,6 +54,7 @@ export function createThinkingControls(state,{rpc,render,onError,refresh}){
     return Array.isArray(values)&&values.every(value=>typeof value==='string')?values:null;
   };
   const saved=()=>state.data?.metadata?.thinking_level??'';
+  const committed=()=>optimistic!==undefined?optimistic:saved();
   const writable=(block=sessionSettingBlock(state,THINKING_SET))=>{
     const available=levels();
     return !block&&!!binding()&&Number.isSafeInteger(revision())&&revision()>=0&&!!available
@@ -63,9 +64,11 @@ export function createThinkingControls(state,{rpc,render,onError,refresh}){
   const readable=()=>state.authenticated&&!!state.session&&supported()&&!state.busy.has('action')&&!settingBusy()&&reading!==key();
   function sync(){
     const nextKey=key(),nextModel=modelKey(),available=levels();
-    if(panelKey!==nextKey){panelKey=nextKey;draft=undefined;}
+    if(panelKey!==nextKey){panelKey=nextKey;draft=undefined;optimistic=undefined;}
     if(panelModel!==nextModel){panelModel=nextModel;status('thinking-status','');}
     if(draft&& !available?.includes(draft))draft=undefined;
+    if(optimistic!==undefined&&optimistic!==''&&!available?.includes(optimistic))optimistic=undefined;
+    if(optimistic!==undefined&&saved()===optimistic)optimistic=undefined;
     const select=$('thinking-level'), values=supported()?available??[]:[];
     const unavailable=supported()&&saved()&&!values.includes(saved())?saved():null;
     const nextOptions=JSON.stringify([values,unavailable]);
@@ -75,7 +78,7 @@ export function createThinkingControls(state,{rpc,render,onError,refresh}){
       if(retained)retained.disabled=true;
       select.replaceChildren(option('','继承模型默认'),...values.map(level=>option(level,thinkingLevelText(level))),...(retained?[retained]:[]));
     }
-    const value=draft??saved();
+    const value=draft??committed();
     select.value=values.includes(value)||value===unavailable?value:'';
     const block=sessionSettingBlock(state,THINKING_SET),running=!!state.data?.active_run_id;
     select.disabled=!writable(block);
@@ -116,7 +119,7 @@ export function createThinkingControls(state,{rpc,render,onError,refresh}){
   function change(){
     if(panelKey!==key()||!writable())return;
     const value=$('thinking-level').value;
-    if(value===''||levels().includes(value))draft=value===saved()?undefined:value;
+    if(value===''||levels().includes(value))draft=value===committed()?undefined:value;
     sync();
   }
   async function read(){
@@ -129,7 +132,7 @@ export function createThinkingControls(state,{rpc,render,onError,refresh}){
       if(data?.session?.id!==ctx.session_id)throw Error('会话响应不匹配');
       // An intervening reconciliation or mutation owns the newer projection.
       if(state.data===before&&!state.busy.has('action')&&!settingBusy())state.data=data;
-      draft=undefined;render();status('thinking-status','已重读会话挡位','is-ok');
+      draft=undefined;optimistic=undefined;render();status('thinking-status','已重读会话挡位','is-ok');
     }catch(error){if(current(state,ctx)&&scope===key())onError(error,'thinking-status');}
     finally{if(reading===scope)reading=undefined;if(current(state,ctx))render();}
   }
@@ -161,6 +164,12 @@ export function createThinkingControls(state,{rpc,render,onError,refresh}){
           else if(result?.metadata&&state.data)state.data.metadata=result.metadata;
         }
         if(draft===savingDraft)draft=undefined;
+        if(draft===undefined){
+          // Live receipts do not replace the projected state; keep the chosen
+          // level visible until the scheduled refresh carries the new revision.
+          const savedNow=state.data?.metadata?.thinking_level??'';
+          optimistic=savedNow===savingDraft?undefined:savingDraft;
+        }
       }
       render();
       const message=level===null?'已恢复继承模型默认':'已保存会话思考挡位';
@@ -225,12 +234,16 @@ export function createPermissionControls(state,{rpc,render,refresh,onError,confi
       (workspace==null||data.session.workspace_id===workspace)&&data.configuration?.storage_poisoned!==true?permissionView(data.configuration):null;
     let entry=state.permissionUpdates.get(scope);
     if(!entry&&observed){entry={known:null,pending:null,requiredRevision:null};state.permissionUpdates.set(scope,entry);}
-    if(entry&&adoptPermission(entry,observed))status(target,'已核对会话最新权限模式。','is-ok');
+    if(entry&&adoptPermission(entry,observed))status(target,'');
     const {known,pending,requiredRevision}=entry??{};
     selection={key,scope,entry,known,pending};
     const block=sessionSettingBlock(state,SESSION_PERMISSION_SET),checking=requiredRevision!=null;
     const waiting=!observed||!!pending&&observed.revision<pending.revision;
-    const value=observed&&!pending&&!checking?known.mode:'';
+    // A normal CAS write is nearly always accepted. Keep the chosen mode on
+    // screen while it is in flight; ambiguous or conflicted results still fall
+    // back to the placeholder and their durable warning below.
+    const optimistic=!checking&&pending?.writing===true&&PERMISSION_MODES.has(pending.mode)?pending.mode:null;
+    const value=optimistic??(observed&&!pending&&!checking?known.mode:'');
     wrap.hidden=!state.session;
     if(placeholderShown!==!value){
       placeholderShown=!value;select.replaceChildren(...(placeholderShown?[placeholder,...choices]:choices));
@@ -241,7 +254,7 @@ export function createPermissionControls(state,{rpc,render,refresh,onError,confi
     const blockedTitle=PERMISSION_BLOCK_TITLE[block]??(!observed?'当前权限模式未确认':select.disabled?'当前不可切换权限':'');
     select.title=select.disabled?blockedTitle:'';
     note.textContent=checking?'核对权限中…'
-      :pending?.writing?'切换中…'
+      :pending?.writing?''
       :pending?'上次权限更新待确认，请重新选择'
       :block==='needs_review'?'需先确认待核对结果'
       :'';
@@ -266,9 +279,9 @@ export function createPermissionControls(state,{rpc,render,refresh,onError,confi
     }
     let operation_id;
     try{operation_id=operationId();}catch(error){onError(error,target);return;}
-    const attempt={revision:known.revision,writing:true};
+    const attempt={revision:known.revision,writing:true,mode};
     const selected=()=>state.authenticated&&permissionScope(state)===scope;
-    entry.pending=attempt;render();status(target,'切换中…');
+    entry.pending=attempt;render();status(target,'');
     try{
       const result=await rpc.call(SESSION_PERMISSION_SET,{session_id,operation_id,expected_revision:attempt.revision,mode,
         ...(dangerous?{confirm_dangerous:true}:{})});
@@ -278,7 +291,7 @@ export function createPermissionControls(state,{rpc,render,refresh,onError,confi
       // CAS commits exactly the selected mode at the next revision.
       const receipt=permissionView(result);
       if(receipt?.mode!==mode||receipt.revision!==attempt.revision+1)throw Error('权限切换回执不匹配，请核对会话权限');
-      if(adoptPermission(entry,receipt)&&selected())status(target,'权限模式已更新。','is-ok');
+      if(adoptPermission(entry,receipt)&&selected())status(target,'');
     }catch(error){
       if(selected())sync();
       const ownAttempt=entry.pending===attempt;
@@ -1813,6 +1826,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
   }
   function render({beforeTail}={}){
     capabilityControls(state);
+    settleModelOptimistic(state);
     const d=state.data,c=d?.configuration??state.info?.model_runtime,e=eligibility(state),session=state.session;
     if(sessionEpoch!==state.epoch){sessionEpoch=state.epoch;deletedNoticeEpoch=-1;runsExpanded=false;lastRunsState=null;clearTranscript();const resetNode=$('reset-budget');if(resetNode)resetNode.checked=false;activitySignature='';const viewport=activityScroller();if(viewport)viewport.scrollTop=0;$('delete-confirm').hidden=true;$('prompt-override').value='';$('model-probe-result').hidden=true;$('model-workspace').textContent='—';$('model-context-note').hidden=true;$('model-context-note').textContent='';for(const id of ['chat-status','model-status','prompt-status','model-probe-status','management-status','export-status'])status(id,'');}
     const title=d?.session?.title??session?.title??'选择或新建会话',titleNode=$('chat-title');
@@ -1823,7 +1837,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       status('chat-status','该会话在回收站（已删除），仅可查看历史；可在右侧「会话工具 → 会话管理」中恢复。','is-error');
     }
     titles?.sync();
-    const binding=d?.metadata?.selection??c?.selection;
+    const binding=currentModelSelection(state);
     const bindingProvider=binding?state.catalog?.providers?.[binding.provider_id]:null;
     const bindingModel=bindingProvider?.models?.[binding.model_id];
     const bindingScope=d?.active_run_id?'后续步骤模型：':'';
@@ -2031,7 +2045,14 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         else if(!d)noteText='';
         else if(!e.active)noteText='当前会话不可写，消息不会发送。';
         else if(!modelReady)noteText=(c?.configured===true?'模型未就绪（草稿已保留）':'未配置模型，请到「设置 → 服务商与模型」配置');
-        else if(!e.send)noteText='权限确认尚未完成，消息暂不会发送。';
+        else if(!e.send){
+          // A normal permission write disables send for a moment; keep the
+          // composer quiet while it is in flight. Ambiguous or stale CAS
+          // outcomes still surface a durable warning.
+          const update=state.permissionUpdates.get(permissionScope(state));
+          if(update?.requiredRevision!=null||update?.pending?.writing!==true)
+            noteText='权限确认尚未完成，消息暂不会发送。';
+        }
         // Transient action busy state locks controls briefly but is not a
         // durable reason to show a warning below the composer; flashing one
         // also shifts the composer layout during normal saves/requests.

@@ -6395,8 +6395,8 @@ button.list-fold-toggle.list-fold-toggle-inline{
   margin-top:10px;
   gap:8px;
 }
-:root[data-style="material-design"] #inspector-session-space .actions button,
-:root[data-style="material-design"] #inspector-session-space > details button{
+:root[data-style="material-design"] #inspector-session-space .actions button:not(.field-help-trigger),
+:root[data-style="material-design"] #inspector-session-space > details button:not(.field-help-trigger){
   min-height:32px;
   padding:4px 10px;
   border-radius:9px;

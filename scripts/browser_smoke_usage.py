@@ -71,6 +71,13 @@ def exercise_history_usage(ui: Browser, fixture: base.Fixture, report: dict[str,
         })()""")
         ui.panel('#usage-panel')
         ui.check('usage panel metrics readable', "['#usage-last-input','#usage-estimated-input','#usage-remaining','#usage-total'].every(s=>{const e=document.querySelector(s);if(!e)return false;const r=e.getBoundingClientRect();return r.width>=40&&r.height>=12&&getComputedStyle(e).fontSize!=='0px';})")
+        ui.check('usage help triggers stay compact 18px circles', """(() => {
+          const triggers=[...document.querySelectorAll('#usage-panel .field-help-trigger')].filter(b=>b.getClientRects().length);
+          return triggers.length>0 && triggers.every(trigger => {
+            const rect=trigger.getBoundingClientRect();
+            return Math.abs(rect.width-rect.height)<=1 && rect.width>=16 && rect.width<=22;
+          });
+        })()""")
         ui.close_inspector()
         # Default global KB probes before explicit grant return expected kb_grant_denied;
         # the UI exposes the grant entry, so this is not a page/RPC failure.

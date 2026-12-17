@@ -1,4 +1,4 @@
-import {context,current,operationId,submission,eligibility,clearPreview,retainInterruptedPreview,hasUnconfirmedUploadSubmit,outcomeAcknowledgementEligible,approvalScope,approvalChecks,pendingApprovalId,isTerminalApprovalStatus,sessionSettingBlock,LIVE_SESSION_SETTINGS} from './state.mjs';
+import {context,current,operationId,submission,eligibility,clearPreview,retainInterruptedPreview,hasUnconfirmedUploadSubmit,outcomeAcknowledgementEligible,approvalScope,approvalChecks,pendingApprovalId,isTerminalApprovalStatus,sessionSettingBlock,LIVE_SESSION_SETTINGS,settleModelOptimistic} from './state.mjs';
 import {clipped} from './renderers/safe.mjs';
 import {isNetworkUnreachableText,isTransientBannerText} from './rpc.mjs';
 import {$,status} from './views/dom.mjs';
@@ -68,7 +68,7 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
         if(projection&&(!state.capabilities.has('session.state.window')||projection.window))state.data=projection;
         else if(result?.metadata&&state.data)state.data.metadata=result.metadata;
       }
-      if(accept)accept(result);status(target,typeof message==='function'?message(result):message,'is-ok');refresh();return result;
+      if(accept)accept(result,ctx);status(target,typeof message==='function'?message(result):message,'is-ok');refresh();return result;
     }catch(error){
       observe?.(null,error);
       if(current(state,ctx)){if(reject)reject(error,target,submittingNode);else onError(error,target);}
@@ -246,17 +246,43 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
   async function lifecycle(kind){const e=eligibility(state);if(!e.manage||!['archive','restore','delete'].includes(kind)||(kind==='archive'&&!e.active)||(kind==='restore'&&e.active)||(kind==='delete'&&e.life==='deleted'))return;if(kind==='delete'&&$('delete-confirm').hidden)return;
     return action('session.'+kind,{}, {operation:true,lifecycleChange:true,target:'management-status',accept(){ $('delete-confirm').hidden=true;loadSessions();},message:result=>kind==='restore'?(result?.requires_resume?'会话已恢复；仍需显式 Resume，停止、预算与 unknown 不会自动清除':'会话已恢复'):'生命周期操作已记录'});
   }
+  function projectModelReceipt(result,ctx){
+    if(!current(state,ctx)||!state.data)return false;
+    const projection=result?.state?.session?result.state:result?.session?result:null;
+    const validProjection=!!projection&&projection.session?.id===ctx.session_id;
+    const metadata=validProjection?(projection.metadata??result?.metadata):result?.metadata;
+    const selection=metadata?.selection;
+    if(!metadata||typeof metadata!=='object'
+      ||typeof selection?.provider_id!=='string'||typeof selection?.model_id!=='string')return false;
+    const currentRevision=state.data.metadata?.revision,revision=metadata.revision;
+    if(Number.isSafeInteger(currentRevision)&&Number.isSafeInteger(revision)&&revision<currentRevision)
+      return true; // A newer projection already won; the receipt is still authoritative.
+    if(validProjection&&(!state.capabilities.has('session.state.window')||projection.window))
+      state.data=projection;
+    else
+      state.data.metadata=metadata;
+    return true;
+  }
   function model(){
     const method='session.model.select';
     if(sessionSettingBlock(state,method)||state.busy.has('thinking'))return;
     const pid=$('model-provider').value,mid=$('model-select').value,p=state.catalog?.providers?.[pid],m=p?.models?.[mid];
     if(!p||!m||p.enabled===false||m.enabled===false)return status('model-status','请选择目录中已启用的服务商和模型','is-error');
     const live=state.capabilities.has(LIVE_SESSION_SETTINGS);
+    state.modelOptimistic={selection:{provider_id:pid,model_id:mid}};
     // Model/thinking saves stay out of the global action gate so the composer
     // and its floating pickers do not flash the blocked warning or close.
-    // The live receipt can race a newer view or omit configuration. Refresh both together.
+    // The live receipt carries enough metadata to project immediately; a newer
+    // read still wins because it has a strictly later revision.
     return action(method,{selection:{provider_id:pid,model_id:mid}},{operation:true,busy:'model',target:'model-status',project:!live,
-      accept:()=>{if($('model-provider').value===pid&&$('model-select').value===mid)state.modelDirty=false;},message:live?'模型已保存（下一步生效）':'模型已保存'});
+      accept:(result,ctx)=>{
+        if(!live)state.modelOptimistic=null;
+        else if(projectModelReceipt(result,ctx))state.modelOptimistic=null;
+        settleModelOptimistic(state);
+        if($('model-provider').value===pid&&$('model-select').value===mid)state.modelDirty=false;
+      },
+      reject:(error,target,submittingNode)=>{state.modelOptimistic=null;onError(error,target);},
+      message:live?'模型已保存（下一步生效）':'模型已保存'});
   }
   function prompt(clear){const e=eligibility(state);if(!e.manage||!e.active||state.busy.has('action'))return;const beforeValue=$('prompt-override').value,beforeMode=$('prompt-mode').value;const value=clear?null:beforeValue,mode=clear?'override':beforeMode;const params=mode==='append'?{prompt:value,mode:'append'}:{prompt:value};return action('session.prompt.set',params,{operation:true,busy:'prompt',target:'prompt-status',accept(result){if(result.metadata&&state.data)state.data.metadata=result.metadata;if($('prompt-override').value===beforeValue&&$('prompt-mode').value===beforeMode)state.promptDirty=false;},message:clear?'已清除会话提示（null），恢复继承':mode==='append'?(value===''?'已保存空追加：继承提示不变，来源为 session_append':'已保存继承提示 + 空行 + 会话追加原文'):'已保存原文覆盖（空字符串也是有效覆盖）'});}
   function acceptQuestion(result){

@@ -1,6 +1,9 @@
 import {context,current,decimal,mergeRecords,retainRecords,acceptPreview,clearPreview,retainInterruptedPreview,publishedResponse,committedModelResponse,approvalChecks,pendingApprovalId,isTerminalApprovalStatus,TRANSCRIPT_WINDOW,LIVE_EVENTS,LIVE_MESSAGES,HISTORY_MESSAGES} from './state.mjs';
 const PAGE_LIMIT=100;
 const POLL_INTERVAL=5000;
+// Coalesce same-tick bursts without adding a perceptible pause before
+// reconciling a mutation or a durable notification.
+const RECONCILE_DELAY_MS=30;
 // A reconnect usually completes in a few seconds. Do not flash a technical
 // disconnect message for that window; the dialog and polling keep working.
 const DISCONNECT_NOTICE_DELAY=3000;
@@ -428,7 +431,7 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
     } finally {
       if(backgroundRead===ticket){
         backgroundRead=null;
-        if(ticket.again&&!stopped&&observing(ctx))backgroundRetry=clock.setTimeout(()=>refreshBackground(ctx,!state.timeline.messageReady),180);
+        if(ticket.again&&!stopped&&observing(ctx))backgroundRetry=clock.setTimeout(()=>refreshBackground(ctx,!state.timeline.messageReady),RECONCILE_DELAY_MS);
       }
     }
   }
@@ -521,11 +524,14 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
     finally {
       if(statusRead===ticket){
         statusRead=null;
-        if(ticket.again&&!stopped&&observing(ctx)&&connection===state.connectionEpoch)statusRetry=clock.setTimeout(()=>refreshStatus(ctx),180);
+        if(ticket.again&&!stopped&&observing(ctx)&&connection===state.connectionEpoch)statusRetry=clock.setTimeout(()=>refreshStatus(ctx),RECONCILE_DELAY_MS);
       }
     }
   }
-  function schedule() {if(stopped)return;clock.clearTimeout(debounce);debounce=clock.setTimeout(reconcile,180);}
+  function schedule() {
+    if(stopped||debounce!==null)return;
+    debounce=clock.setTimeout(()=>{debounce=null;return reconcile();},RECONCILE_DELAY_MS);
+  }
   function bumpConnection(){
     state.connectionEpoch=(Number.isSafeInteger(state.connectionEpoch)?state.connectionEpoch:0)+1;
     if(statusRetry!==null){clock.clearTimeout(statusRetry);statusRetry=null;}

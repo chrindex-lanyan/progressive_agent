@@ -350,6 +350,7 @@ dialog::backdrop, .settings-dialog::backdrop,
 /* Text hierarchy */
 .msg-head strong, .chat-header h1, .settings-head h2, .task-plan-item-head strong,
 .conversation-empty strong, .settings-panel > h3, .settings-panel > section:not(.settings-default):not(.settings-detected) > h3, #settings-panel-global h4 { color: var(--text-strong); }
+.settings-nav-group { color: var(--text); }
 label, summary, .settings-dialog label, .inspector label, .inspector > details > summary,
 .settings-model-head h4, .settings-models-head h4, .settings-executor-head h4,
 .settings-thinking-mapping h5, #model-config-diagnostics h3, #model-config-diagnostics h4,
@@ -359,7 +360,7 @@ label, summary, .settings-dialog label, .inspector label, .inspector > details >
 .sidebar-foot, .control-strip, .status, .conversation-empty, .conversation-empty span,
 .chat-header .muted, .msg-head, .composer-footer span, .approval-meta, .empty,
 .queue-meta, .run-meta, .run-id, .run-reason, .queue-ids summary, .queue-ids p,
-.job-meta, .inspector .hint, .settings-nav-group,
+.job-meta, .inspector .hint,
 .settings-system-grid dt, .settings-tab, .settings-help > summary, .settings-advanced summary,
 .settings-team-context, .settings-team-task-description,
 .question-options legend, .reasoning-viewport, .tool-card-controls summary,

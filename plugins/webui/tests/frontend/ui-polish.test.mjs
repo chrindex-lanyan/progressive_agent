@@ -113,6 +113,10 @@ test('provider settings stay compact, measurable in browser and WebKitGTK, and e
   assert.match(styles, /\.settings-dialog\[open\]:not\(\.settings-discovery-dialog,\.team-observer\)\{[^}]*width:min\(1320px,calc\(100vw - 40px\)\)/);
   assert.match(styles, /\.settings-dialog\[open\]:not\(\.settings-discovery-dialog,\.team-observer\)\{[^}]*height:min\(900px,94dvh\)/);
   assert.match(styles, /\.settings-sidebar\{[^}]*width:208px/);
+  assert.match(styles, /\.settings-nav-group\{[^}]*color:var\(--text\);font-size:13px;font-weight:700/);
+  assert.match(styles, /\.settings-tab\{[^}]*padding:7px 10px 7px 20px;[^}]*font-size:12\.5px;font-weight:400/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.settings-nav-group\{[^}]*font-size:13px;[^}]*font-weight:700/);
+  assert.match(theme, /\.settings-nav-group \{ color: var\(--text\); \}/);
   assert.match(styles, /\.settings-provider-body\{[^}]*grid-template-columns:minmax\(270px,\.85fr\) minmax\(0,1\.15fr\)/);
   assert.match(styles, /\.settings-provider-rail-item\{[^}]*min-height:30px/);
   assert.match(styles, /\.settings-providers>\.settings-provider:not\(\.is-active\)\{display:none\}/);

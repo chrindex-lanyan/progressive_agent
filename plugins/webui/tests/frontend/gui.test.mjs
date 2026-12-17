@@ -223,7 +223,7 @@ test('an announcement started before logout cannot overwrite a new login', async
 test('advanced session and runtime settings start collapsed', () => {
   const html = readFileSync(new URL('../../static/index.html', import.meta.url), 'utf8');
   for (const id of ['model-diagnostics', 'session-prompt-details', 'settings-runtime-advanced',
-    'settings-compaction-advanced', 'settings-skills-advanced']) {
+    'settings-compaction-advanced', 'settings-compaction-fine-tune', 'settings-skills-advanced']) {
     const tag = html.match(new RegExp('<details id="' + id + '"([^>]*)>'));
     assert.ok(tag, id + ' is missing');
     assert.doesNotMatch(tag[1], /\bopen\b/, id + ' must start collapsed');

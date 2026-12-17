@@ -289,3 +289,12 @@ test('disabled lifecycle icon buttons have CSS tooltips', () => {
   }
   assert.match(styles, /session-management-action\[data-tooltip\]:hover::after/);
 });
+
+
+test('settings and session tools share a centered measure and consistent disclosure cards', () => {
+  assert.match(styles, /\.settings-dialog\[open\]:not\(\.settings-discovery-dialog,\.team-observer\) \.settings-body > \*\{[^}]*max-width:900px/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.settings-dialog details,\s*:root\[data-style="material-design"\] #inspector-session-space details\{[^}]*border-radius:12px/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.settings-dialog details > summary,\s*:root\[data-style="material-design"\] #inspector-session-space details > summary\{[^}]*display:flex[^}]*list-style:none/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.inspector-nav\{[^}]*display:grid/);
+  assert.match(html, /<details id="settings-compaction-fine-tune" class="settings-subadvanced">/);
+});

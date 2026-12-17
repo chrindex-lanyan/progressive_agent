@@ -574,7 +574,7 @@ test('settings center markup has labels for every harness control and no passwor
   assert.ok(body.indexOf('settings-restart-banner') < body.indexOf('id="settings-panel-runtime"'));
   assert.ok(body.indexOf('settings-restart-banner') < body.indexOf('id="settings-panel-tools"'));
   assert.match(dialog, /id="settings-runtime-context-budget"[^>]*placeholder="跟随当前模型"/);
-  assert.match(dialog, /留空跟随模型的输入窗口。填写时取人工上限与模型窗口中较小的一个。/);
+  assert.match(dialog, /留空跟随模型窗口；填写时取与窗口的较小值。/);
 });
 
 test('prompt help explains choices without changing wire values', () => {

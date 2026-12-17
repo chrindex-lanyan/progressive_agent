@@ -59,7 +59,8 @@ export function createThinkingControls(state,{rpc,render,onError,refresh}){
     return !block&&!!binding()&&Number.isSafeInteger(revision())&&revision()>=0&&!!available
       &&(available.length>0||!!saved())&&reading!==key();
   };
-  const readable=()=>state.authenticated&&!!state.session&&supported()&&!state.busy.has('action')&&reading!==key();
+  const settingBusy=()=>state.busy.has('model')||state.busy.has('thinking');
+  const readable=()=>state.authenticated&&!!state.session&&supported()&&!state.busy.has('action')&&!settingBusy()&&reading!==key();
   function sync(){
     const nextKey=key(),nextModel=modelKey(),available=levels();
     if(panelKey!==nextKey){panelKey=nextKey;draft=undefined;}
@@ -79,7 +80,7 @@ export function createThinkingControls(state,{rpc,render,onError,refresh}){
     const block=sessionSettingBlock(state,THINKING_SET),running=!!state.data?.active_run_id;
     select.disabled=!writable(block);
     $('thinking-read-btn').disabled=!readable();
-    $('thinking-save-btn').disabled=select.disabled||draft===undefined||draft===saved();
+    $('thinking-save-btn').disabled=select.disabled||settingBusy()||draft===undefined||draft===saved();
     const effective=configuration()?.effective_thinking_level;
     const provider=state.catalog?.providers?.[binding()?.provider_id];
     const authority=configuration()?.thinking;
@@ -127,7 +128,7 @@ export function createThinkingControls(state,{rpc,render,onError,refresh}){
       if(!current(state,ctx)||scope!==key())return;
       if(data?.session?.id!==ctx.session_id)throw Error('会话响应不匹配');
       // An intervening reconciliation or mutation owns the newer projection.
-      if(state.data===before&&!state.busy.has('action'))state.data=data;
+      if(state.data===before&&!state.busy.has('action')&&!settingBusy())state.data=data;
       draft=undefined;render();status('thinking-status','已重读会话挡位','is-ok');
     }catch(error){if(current(state,ctx)&&scope===key())onError(error,'thinking-status');}
     finally{if(reading===scope)reading=undefined;if(current(state,ctx))render();}
@@ -138,12 +139,12 @@ export function createThinkingControls(state,{rpc,render,onError,refresh}){
     return null;
   }
   async function save(){
-    if(panelKey!==key()||!writable()||draft===undefined||draft===saved())return;
+    if(panelKey!==key()||!writable()||settingBusy()||state.busy.has('action')||draft===undefined||draft===saved())return;
     if(draft!==''&&!levels().includes(draft))return;
-    const ctx=context(state),scope=key(),level=draft||null,expected_revision=revision();
+    const ctx=context(state),scope=key(),level=draft||null,expected_revision=revision(),savingDraft=draft;
     const connection=state.connectionEpoch,live=state.capabilities.has(LIVE_SESSION_SETTINGS);
     const sameSession=()=>current(state,ctx)&&connection===state.connectionEpoch;
-    state.busy.add('action');render();status('thinking-status','保存中…');
+    state.busy.add('thinking');render();status('thinking-status','保存中…');
     try{
       const result=await rpc.call(THINKING_SET,{session_id:ctx.session_id,operation_id:operationId(),expected_revision,level});
       if(!sameSession())return;
@@ -159,7 +160,7 @@ export function createThinkingControls(state,{rpc,render,onError,refresh}){
           }
           else if(result?.metadata&&state.data)state.data.metadata=result.metadata;
         }
-        draft=undefined;
+        if(draft===savingDraft)draft=undefined;
       }
       render();
       const message=level===null?'已恢复继承模型默认':'已保存会话思考挡位';
@@ -174,7 +175,7 @@ export function createThinkingControls(state,{rpc,render,onError,refresh}){
         status('thinking-status',hint+'（Core 返回：'+detail+'） 没有自动重试。','is-error');
       }
     }
-    finally{if(current(state,ctx)){state.busy.delete('action');render();}}
+    finally{if(current(state,ctx)){state.busy.delete('thinking');render();}}
   }
   return {sync,change,read,save};
 }
@@ -848,10 +849,11 @@ export function createTitleControls(state,{rpc,refresh,render,onError,document})
       :!workspaceWritable(state)?'当前工作区不可写，不能修改标题。'
       :!activeSession(state)?'只有活跃会话可以修改标题。'
       :state.data?.configuration?.storage_poisoned?'存储需要恢复，不能修改标题。'
-      :state.data?.management_pending||state.busy.has('action')?'会话管理操作正在进行。':'';
+      :state.data?.management_pending?'会话管理操作正在进行。':'';
+    const busy=state.busy.has('action');
     const changed=draft!==undefined&&base!==title;
     form.hidden=!available();
-    input.disabled=!!blocked||!!pending||needsRead;
+    input.disabled=!!blocked||busy||!!pending||needsRead;
     save.disabled=input.disabled||!valid()||draft.trim()===base||changed;
     reload.disabled=!readable();
     note.textContent=blocked||(needsRead?'请先重读标题核对结果'
@@ -1995,10 +1997,10 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       if(body&&lastScroll)body.scrollTop=lastScroll;
       activitySignature=nextActivity;
     }
-    const blocked=state.busy.has('action');
+    const blocked=state.busy.has('action'),promptBusy=state.busy.has('prompt');
     $('create-session-btn').disabled=!state.capabilities.has('session.create')||state.busy.has('create')||!workspaceWritable(state);
     $('create-session-toggle').disabled=$('create-session-btn').disabled;
-    for(const id of ['prompt-override','prompt-mode'])$(id).disabled=!e.active||!e.manage||blocked||!state.capabilities.has('session.prompt.set');
+    for(const id of ['prompt-override','prompt-mode'])$(id).disabled=!e.active||!e.manage||blocked||promptBusy||!state.capabilities.has('session.prompt.set');
     const modelBlock=sessionSettingBlock(state,'session.model.select',e);
     const modelSwitchNote={no_session:'选择会话后可切换模型。',unsupported:'当前 Core 不支持会话模型切换。',
       loading:'正在读取会话状态。',workspace:'当前工作区不可写，无法切换模型。',inactive:'只有活跃会话才能切换模型。',
@@ -2030,7 +2032,9 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         else if(!e.active)noteText='当前会话不可写，消息不会发送。';
         else if(!modelReady)noteText=(c?.configured===true?'模型未就绪（草稿已保留）':'未配置模型，请到「设置 → 服务商与模型」配置');
         else if(!e.send)noteText='权限确认尚未完成，消息暂不会发送。';
-        else if(blocked)noteText='正在处理其他操作，消息暂不会发送。';
+        // Transient action busy state locks controls briefly but is not a
+        // durable reason to show a warning below the composer; flashing one
+        // also shifts the composer layout during normal saves/requests.
       }
       composerBlocked.textContent=noteText;composerBlocked.hidden=!noteText;
       const sendNode=$('send-btn');
@@ -2044,7 +2048,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     if($('composer-image-options'))$('composer-image-options').hidden=!imageInputAvailable(state)&&!imageUploadSupported(state)&&!state.imageDrafts.get(session?.id);
     if($('composer-images'))$('composer-images').disabled=$('composer-input').disabled;
     syncRunActions();
-    for(const id of ['prompt-save-btn','prompt-clear-btn'])$(id).disabled=!state.capabilities.has('session.prompt.set')||!e.manage||!e.active||blocked;
+    for(const id of ['prompt-save-btn','prompt-clear-btn'])$(id).disabled=!state.capabilities.has('session.prompt.set')||!e.manage||!e.active||blocked||promptBusy;
     $('archive-btn').disabled=!state.capabilities.has('session.archive')||!e.manage||!e.active||blocked;
     $('delete-btn').disabled=!state.capabilities.has('session.delete')||!e.manage||e.life==='deleted'||blocked;
     $('restore-btn').disabled=!state.capabilities.has('session.restore')||!e.manage||e.active||blocked;

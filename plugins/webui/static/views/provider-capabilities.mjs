@@ -62,7 +62,7 @@ export function renderAdapterCapabilities(doc, matrix, profile) {
   const details = element('details');
   details.className = 'settings-advanced settings-adapter-capabilities';
   details.append(element('summary', '接入能力与限制'));
-  const note = element('p', '以上为客户端接入范围，实际能力以模型与端点为准。');
+  const note = element('p', '实际能力以模型与端点为准。');
   note.className = 'settings-note'; details.append(note);
   const table = element('table');
   table.setAttribute('aria-label', '当前协议接入能力');

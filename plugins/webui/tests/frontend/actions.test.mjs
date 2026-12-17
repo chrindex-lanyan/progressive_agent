@@ -123,6 +123,23 @@ test('live model admission keeps legacy and stop-only gates and displays a serve
   assert.equal(f.node('model-status').textContent,failure.message);
   assert.match(f.node('model-status').className,/is-error/);
 });
+test('model saves use a non-blocking busy key and suppress duplicate clicks',async()=>{
+  let finish;
+  const f=fixture(async(method)=>{
+    if(method==='session.model.select')return new Promise(resolve=>{finish=resolve;});
+    return {};
+  });
+  modelDraft(f);
+  const pending=f.actions.model();
+  assert.equal(f.state.busy.has('model'),true);
+  assert.equal(f.state.busy.has('action'),false,'composer must not enter the blocked state');
+  await f.actions.model();
+  assert.equal(f.calls.length,1,'duplicate model save is suppressed');
+  finish({state:{session:{id:'a'},metadata:{lifecycle:'active'}}});
+  await pending;
+  assert.equal(f.state.busy.has('model'),false);
+  assert.equal(f.state.modelDirty,false);
+});
 test('a live model receipt arriving after an operation hint cannot replace active preview or the newer projection',async()=>{
   const session={id:'a'},event={event_id:'e1',seq:'1',type:'audit.note',payload:{}};
   const metadata=(revision,model_id)=>({lifecycle:'active',revision,selection:{provider_id:'p',model_id}});
@@ -170,6 +187,25 @@ test('prompt save distinguishes empty override from null clearing',async()=>{
   const f=fixture();f.node('prompt-override').value='';await f.actions.prompt(false);await f.actions.prompt(true);
   assert.equal(f.calls[0].params.prompt,'');assert.equal(f.calls[1].params.prompt,null);assert.ok(f.calls.every(c=>c.method==='session.prompt.set'));
   assert.ok(f.calls.every(c=>!Object.hasOwn(c.params,'mode')),'legacy override/clear request shape must stay unchanged');
+});
+test('prompt saves use a non-blocking busy key and preserve a newer edit',async()=>{
+  let finish;
+  const f=fixture(async(method)=>{
+    if(method==='session.prompt.set')return new Promise(resolve=>{finish=resolve;});
+    return {};
+  });
+  f.node('prompt-mode').value='override';f.node('prompt-override').value='first';f.state.promptDirty=true;
+  const pending=f.actions.prompt(false);
+  assert.equal(f.state.busy.has('prompt'),true);
+  assert.equal(f.state.busy.has('action'),false,'composer must not enter the blocked state');
+  f.node('prompt-override').value='edited during save';
+  finish({metadata:{system_prompt:'first'}});
+  await pending;
+  assert.equal(f.state.promptDirty,true,'newer edit keeps the dirty flag');
+  const unchanged=fixture(async()=>({metadata:{system_prompt:'second'}}));
+  unchanged.node('prompt-mode').value='override';unchanged.node('prompt-override').value='second';unchanged.state.promptDirty=true;
+  await unchanged.actions.prompt(false);
+  assert.equal(unchanged.state.promptDirty,false);
 });
 test('prompt append sends exact suffix and explicit mode without frontend concatenation',async()=>{
   const f=fixture();f.node('prompt-mode').value='append';f.node('prompt-override').value='  追加原文\n';await f.actions.prompt(false);

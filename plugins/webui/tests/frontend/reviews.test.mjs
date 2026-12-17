@@ -266,15 +266,15 @@ test('remaining time is a countdown, past deadline is explicit, absent is unavai
   assert.equal(remainingText('not-a-date', now), '剩余时间不可得');
   assert.match(remainingText('2026-11-03T02:03:04Z', now), /^剩余 1 天 2 小时 3 分 4 秒$/);
 });
-test('approval dock and action status are outside the transcript and inspector', () => {
+test('approval card and action status sit above the composer outside transcript and inspector', () => {
   const html = readFileSync(new URL('../../static/index.html', import.meta.url), 'utf8');
   const chat = html.indexOf('id="chat-section"');
   const dock = html.indexOf('id="pending-approval-dock"');
   const scroller = html.indexOf('id="conversation-scroll"');
   const composer = html.indexOf('id="composer-form"');
   const chatEnd = html.indexOf('</main>', chat);
-  assert.ok(chat >= 0 && chat < scroller && scroller < composer && composer < dock && dock < chatEnd);
-  assert.match(html.slice(dock, chatEnd), /id="pending-approval-list".*?<\/section>\s*<p id="approvals-status"/s);
+  assert.ok(chat >= 0 && chat < scroller && scroller < dock && dock < composer && composer < chatEnd);
+  assert.match(html.slice(dock, composer), /id="pending-approval-list".*?<\/section>.*?<p id="approvals-status"/s);
   assert.match(html, /<details id="approvals-panel">[^\n]*id="approvals-list"/);
 });
 test('approval renders human facts without raw JSON and keeps controls working', async t => {

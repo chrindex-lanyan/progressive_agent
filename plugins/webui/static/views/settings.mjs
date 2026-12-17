@@ -1596,18 +1596,18 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     }
   }
   function credentialSummary(provider) {
-    if (clearCredentialKeys.has(provider.key)) return '凭据：保存时将清除该服务商已保存的密钥。';
-    if (pendingKeys.has(provider.key)) return '凭据：已输入新密钥，保存时写入服务端托管文件（不回显）。';
+    if (clearCredentialKeys.has(provider.key)) return '凭据：保存时将清除已保存密钥。';
+    if (pendingKeys.has(provider.key)) return '凭据：已输入新密钥（不回显）。';
     const env = typeof provider.api_key_env === 'string' ? provider.api_key_env : '';
     const file = typeof provider.api_key_file === 'string' ? provider.api_key_file : '';
-    if (!env && !file) return '凭据未配置：可直接填写 API 密钥，或使用高级环境变量/文件来源；二者皆空时运行时会 NOT_READY。';
+    if (!env && !file) return '凭据未配置：可直填密钥或配置高级来源（NOT_READY）。';
     const parts = [];
     if (env) parts.push('环境变量：' + env);
-    if (file) parts.push('凭据文件：已配置（不读取内容）');
-    return '凭据：' + parts.join(' · ') + '；直填密钥优先于环境变量和文件。';
+    if (file) parts.push('凭据文件：已配置');
+    return '凭据：' + parts.join(' · ');
   }
-  function textField(parent, id, labelText, value, onInput, {type = 'text', placeholder = '', hint = '', min = null, max = null, maxLength = null} = {}) {
-    const wrap = el(doc, 'div', 'settings-field');
+  function textField(parent, id, labelText, value, onInput, {type = 'text', placeholder = '', hint = '', min = null, max = null, maxLength = null, className = ''} = {}) {
+    const wrap = el(doc, 'div', 'settings-field' + (className ? ' ' + className : ''));
     const label = el(doc, 'label', '', labelText); label.setAttribute('for', id);
     const input = el(doc, 'input'); input.id = id; input.type = type; input.value = value;
     input.placeholder = placeholder; input.autocomplete = 'off';
@@ -1870,7 +1870,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     const modelsColumn = el(doc, 'div', 'settings-provider-models');
     const grid = el(doc, 'div', 'settings-grid');
     textField(grid, fieldId(provider, 'id'), '服务商 ID', provider.id,
-      value => updateProviderField(provider.key, 'id', value), {hint: '字母、数字、点、下划线或连字符；长度上限由 Core 决定。', maxLength: limitValue(providerLimits, 'max_id_bytes')});
+      value => updateProviderField(provider.key, 'id', value), {hint: '字母、数字、点、下划线或连字符。', maxLength: limitValue(providerLimits, 'max_id_bytes')});
     textField(grid, fieldId(provider, 'name'), '显示名称', provider.name,
       value => updateProviderField(provider.key, 'name', value), {maxLength: limitValue(providerLimits, 'max_label_bytes')});
     const profileChoices = [['deep_seek', 'DeepSeek 原生'], ['open_ai', 'OpenAI 兼容'],
@@ -1883,7 +1883,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     textField(grid, fieldId(provider, 'base_url'), '接口地址', provider.base_url,
       value => updateProviderField(provider.key, 'base_url', value),
       {placeholder: 'https://api.example.com/v1', maxLength: limitValue(providerLimits, 'max_base_url_bytes'),
-       hint: 'Anthropic 仅填域名默认补 /v1；自定义网关请填完整路径。'});
+       hint: 'Anthropic 可只填域名；自定义网关填完整路径。'});
     const apiKey = textField(grid, fieldId(provider, 'api-key'), 'API 密钥（直填，服务端托管）', '',
       value => {
         if (!credentialsAvailable()) return;
@@ -1895,8 +1895,9 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       },
       {type: 'password', placeholder: '直接粘贴 API 密钥（服务端私有文件 0600，不回显）',
        hint: canEditCredentials
-         ? '仅保存到服务端托管文件，不回显；留空不覆盖已有密钥。'
-         : '当前 Core 不支持托管密钥，请在下方高级选项配置环境变量或文件。'});
+         ? '只写保存到服务端，不回显；留空不覆盖已有密钥。'
+         : '当前 Core 不支持托管密钥，请在下方高级选项配置环境变量或文件。',
+       className: 'settings-field-wide'});
     apiKey.autocomplete = 'new-password';
     apiKey.disabled = !canEditCredentials;
     apiKey.value = '';
@@ -1906,14 +1907,14 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     behaviors.append(behaviorsTitle);
     toggleField(behaviors, fieldId(provider, 'enabled'), '启用该服务商', provider.enabled,
       checked => updateProviderField(provider.key, 'enabled', checked),
-      {hint: '停用后不会进入新的会话模型选择。'});
+      {hint: '停用后不可用于新会话。'});
     if (provider.profile === 'deep_seek' && (providerDefaults?.preset_plugins?.includes('deepseek') || provider.plugin === 'deepseek' || provider.web_search)) {
       selectField(grid, fieldId(provider, 'plugin'), 'DeepSeek 调用方式', provider.plugin || '',
         [['', '内置 Chat 适配'], ['deepseek', 'DeepSeek 预置插件（Python 3）']],
         value => updateProviderField(provider.key, 'plugin', value));
       toggleField(behaviors, fieldId(provider, 'web_search'), '用作网页搜索服务（DeepSeek Search）', provider.web_search,
         checked => updateProviderField(provider.key, 'web_search', checked),
-        {hint: '允许模型通过该服务商发起网页搜索。'});
+        {hint: '允许通过该服务商搜索网页。'});
       if (searchPolicySupported && (searchPolicy(provider.web_search_policy) || provider.web_search)) {
         const review = searchReviewFor(provider);
         const policy = searchPolicy(provider.web_search_policy);
@@ -1926,7 +1927,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     }
     setup.append(grid, behaviors);
     const advanced = el(doc, 'details', 'settings-advanced');
-    advanced.append(el(doc, 'summary', '', '高级：超时、环境变量/文件来源与代理（可选）'));
+    advanced.append(el(doc, 'summary', '', '高级：超时与凭据来源'));
     const timeoutGrid = el(doc, 'div', 'settings-grid');
     for (const [field, label] of [['connect_timeout_ms', '连接超时（毫秒）'],
       ['idle_timeout_ms', '空闲超时（毫秒）'], ['total_timeout_ms', '总超时（毫秒）']]) {
@@ -1934,19 +1935,22 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
         value => updateProviderField(provider.key, field, value), {type: 'number', min: 1, max: limitValue(providerLimits, 'max_timeout_ms')});
     }
     advanced.append(timeoutGrid);
-    textField(advanced, fieldId(provider, 'api_key_env'), 'API 密钥 环境变量名', provider.api_key_env,
+    const credentialAdvanced = el(doc, 'details', 'settings-advanced settings-subadvanced');
+    credentialAdvanced.append(el(doc, 'summary', '', '环境变量/文件来源与代理'));
+    textField(credentialAdvanced, fieldId(provider, 'api_key_env'), 'API 密钥 环境变量名', provider.api_key_env,
       value => updateProviderField(provider.key, 'api_key_env', value),
-      {hint: '只保存变量名，不保存变量值；直填密钥优先于环境变量和文件。'});
-    textField(advanced, fieldId(provider, 'api_key_file'), 'API 密钥 文件（0600，绝对路径，可选）', provider.api_key_file,
+      {hint: '只存变量名；直填密钥优先。'});
+    textField(credentialAdvanced, fieldId(provider, 'api_key_file'), 'API 密钥 文件（0600，绝对路径，可选）', provider.api_key_file,
       value => updateProviderField(provider.key, 'api_key_file', value),
       {placeholder: '/run/secrets/provider.key', maxLength: limitValue(providerLimits, 'max_api_key_file_bytes'),
-       hint: '只保存路径，不读取、不显示文件内容；直填密钥优先，其次环境变量，最后才是 0600 文件。'});
-    textareaField(advanced, fieldId(provider, 'headersText'), '请求头 JSON', provider.headersText,
+       hint: '只存路径，权限须为 0600；直填密钥优先。'});
+    textareaField(credentialAdvanced, fieldId(provider, 'headersText'), '请求头 JSON', provider.headersText,
       value => updateProviderField(provider.key, 'headersText', value),
-      '每个条目只能是 { "value_env": "环境变量名" }；不保存静态值。');
-    textareaField(advanced, fieldId(provider, 'proxyText'), '代理 JSON', provider.proxyText,
+      '仅支持 { "value_env": "变量名" }。');
+    textareaField(credentialAdvanced, fieldId(provider, 'proxyText'), '代理 JSON', provider.proxyText,
       value => updateProviderField(provider.key, 'proxyText', value),
-      '只能是 { "url": "http://..." }、{ "url_env": "环境变量名" } 或 null。');
+      '支持 url 或 url_env；null 表示不用代理。');
+    advanced.append(credentialAdvanced);
     setup.append(advanced);
     const support = renderAdapterCapabilities(doc, adapterCapabilities, provider.profile);
     if (support) setup.append(support);
@@ -2063,7 +2067,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     body.append(paneTabs, paneHost);
     const grid = el(doc, 'div', 'settings-grid'); panes.base.append(grid);
     textField(grid, fieldId(model, 'id'), '模型 ID', model.id,
-      value => updateModelField(provider.key, model.key, 'id', value), {hint: '会话选择与默认模型使用的稳定标识。', maxLength: limitValue(providerLimits, 'max_id_bytes')});
+      value => updateModelField(provider.key, model.key, 'id', value), {hint: '模型稳定标识。', maxLength: limitValue(providerLimits, 'max_id_bytes')});
     textField(grid, fieldId(model, 'wire_model'), '请求模型名', model.wire_model,
       value => updateModelField(provider.key, model.key, 'wire_model', value));
     textField(grid, fieldId(model, 'label'), '显示名称', model.label,
@@ -2082,7 +2086,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
         value => updateModelField(provider.key, model.key, 'output_tokens', value),
         {type: 'number', min: 1, max: limitValue(providerLimits, 'max_tokens'),
           placeholder: outputBudgetPlaceholder(model, outputCap),
-          hint: '浅色为窗口 1/4 建议值；留空默认取 ' + (limitValue(providerLimits, 'default_output_tokens') ?? 4096) + '（受窗口与最大输出限制）。'});
+          hint: '留空取默认值（' + (limitValue(providerLimits, 'default_output_tokens') ?? 4096) + '，受窗口与最大输出限制）。'});
     }
     const checks = el(doc, 'div', 'settings-model-checks'); panes.base.append(checks);
     checkField(checks, fieldId(model, 'enabled'), '启用该模型', model.enabled,
@@ -2109,25 +2113,25 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       },
     }));
     const advanced = el(doc, 'details', 'settings-advanced');
-    advanced.append(el(doc, 'summary', '', '高级模型配置'));
+    advanced.append(el(doc, 'summary', '', '高级兼容选项'));
     if (Object.hasOwn(model.extra, 'responses_dynamic_tools')
         && (provider.profile === 'open_ai_responses' || model.extra.responses_dynamic_tools)) {
       checkField(advanced, fieldId(model, 'responses_dynamic_tools'), '启用 Responses 动态工具续接', model.extra.responses_dynamic_tools,
         checked => updateModelField(provider.key, model.key, 'responses_dynamic_tools', checked));
-      advanced.append(el(doc, 'p', 'settings-note', '仅在端点和模型支持追加工具及工具范围限制时启用；需要显式选择思考挡位，同名工具定义变化仍会阻断。'));
+      advanced.append(el(doc, 'p', 'settings-note', '端点和模型支持追加工具时启用；需显式选择思考挡位，同名工具变化会阻断。'));
     }
     if (Object.hasOwn(model.extra, 'responses_configuration_updates')
         && (provider.profile === 'open_ai_responses' || model.extra.responses_configuration_updates)) {
       checkField(advanced, fieldId(model, 'responses_configuration_updates'), '启用 Responses 思考挡位续接', model.extra.responses_configuration_updates,
         checked => updateModelField(provider.key, model.key, 'responses_configuration_updates', checked));
-      advanced.append(el(doc, 'p', 'settings-note', '仅在端点和模型支持会话内调整思考挡位时启用；变更须在新的用户输入前生效，工具结果单独续接时仍可能阻断。'));
+      advanced.append(el(doc, 'p', 'settings-note', '端点支持会话内调整思考挡位时启用；须在新的用户输入前生效。'));
     }
     if (Object.hasOwn(model.extra, 'responses_unencrypted_reasoning_replay')
         && (provider.profile === 'open_ai_responses' || model.extra.responses_unencrypted_reasoning_replay)) {
       const field = 'responses_unencrypted_reasoning_replay';
       const input = checkField(advanced, fieldId(model, field), '允许 Responses 回放未加密推理', model.extra[field],
         checked => updateModelField(provider.key, model.key, field, checked));
-      const hint = el(doc, 'p', 'settings-note', '仅对推理强度不是 none 的 Responses 推理请求生效，可能将未加密的推理原文回放给服务商；这不等同于加密续接状态。配置变更需新建会话后生效。');
+      const hint = el(doc, 'p', 'settings-note', '仅用于推理强度不是 none 的 Responses 推理请求，可能回放未加密的推理原文；不等同于加密续接状态。保存后新建会话生效。');
       hint.id = fieldId(model, field + '-hint');
       input.setAttribute('aria-describedby', hint.id);
       advanced.append(hint);
@@ -2139,7 +2143,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       const field = ANTHROPIC_EMPTY_SIGNATURE;
       const input = checkField(advanced, fieldId(model, field), '允许 Anthropic 回放空签名思考', emptySignature,
         checked => updateModelField(provider.key, model.key, field, checked));
-      const hint = el(doc, 'p', 'settings-note', '默认关闭，严格要求思考签名。仅在已验证网关接受空签名回放时开启。开启后仍向网关发送 thinking 思考块；空签名不是有效签名。保存后新建会话生效。');
+      const hint = el(doc, 'p', 'settings-note', '默认关闭并严格校验签名；仅在已验证网关接受空签名时开启。开启后仍向网关发送 thinking 块，空签名不是有效签名。保存后新建会话生效。');
       hint.id = fieldId(model, field + '-hint');
       input.setAttribute('aria-describedby', hint.id);
       advanced.append(hint);

@@ -248,15 +248,17 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
   }
   function model(){
     const method='session.model.select';
-    if(sessionSettingBlock(state,method))return;
+    if(sessionSettingBlock(state,method)||state.busy.has('thinking'))return;
     const pid=$('model-provider').value,mid=$('model-select').value,p=state.catalog?.providers?.[pid],m=p?.models?.[mid];
     if(!p||!m||p.enabled===false||m.enabled===false)return status('model-status','请选择目录中已启用的服务商和模型','is-error');
     const live=state.capabilities.has(LIVE_SESSION_SETTINGS);
+    // Model/thinking saves stay out of the global action gate so the composer
+    // and its floating pickers do not flash the blocked warning or close.
     // The live receipt can race a newer view or omit configuration. Refresh both together.
-    return action(method,{selection:{provider_id:pid,model_id:mid}},{operation:true,target:'model-status',project:!live,
-      accept:()=>{state.modelDirty=false;},message:live?'模型已保存（下一步生效）':'模型已保存'});
+    return action(method,{selection:{provider_id:pid,model_id:mid}},{operation:true,busy:'model',target:'model-status',project:!live,
+      accept:()=>{if($('model-provider').value===pid&&$('model-select').value===mid)state.modelDirty=false;},message:live?'模型已保存（下一步生效）':'模型已保存'});
   }
-  function prompt(clear){const e=eligibility(state);if(!e.manage||!e.active)return;const value=clear?null:$('prompt-override').value,mode=clear?'override':$('prompt-mode').value;const params=mode==='append'?{prompt:value,mode:'append'}:{prompt:value};return action('session.prompt.set',params,{operation:true,target:'prompt-status',accept(result){state.promptDirty=false;if(result.metadata&&state.data)state.data.metadata=result.metadata;},message:clear?'已清除会话提示（null），恢复继承':mode==='append'?(value===''?'已保存空追加：继承提示不变，来源为 session_append':'已保存继承提示 + 空行 + 会话追加原文'):'已保存原文覆盖（空字符串也是有效覆盖）'});}
+  function prompt(clear){const e=eligibility(state);if(!e.manage||!e.active||state.busy.has('action'))return;const beforeValue=$('prompt-override').value,beforeMode=$('prompt-mode').value;const value=clear?null:beforeValue,mode=clear?'override':beforeMode;const params=mode==='append'?{prompt:value,mode:'append'}:{prompt:value};return action('session.prompt.set',params,{operation:true,busy:'prompt',target:'prompt-status',accept(result){if(result.metadata&&state.data)state.data.metadata=result.metadata;if($('prompt-override').value===beforeValue&&$('prompt-mode').value===beforeMode)state.promptDirty=false;},message:clear?'已清除会话提示（null），恢复继承':mode==='append'?(value===''?'已保存空追加：继承提示不变，来源为 session_append':'已保存继承提示 + 空行 + 会话追加原文'):'已保存原文覆盖（空字符串也是有效覆盖）'});}
   function acceptQuestion(result){
     const question=result?.question;if(!question||typeof question.id!=='string'||typeof question.status!=='string')return;
     state.questionMutation=(state.questionMutation??0)+1;

@@ -709,13 +709,13 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       executorField(grid, 'settings-executor-' + executor.key + '-name', '执行器名称', executor.name,
         value => { executor.name = value; markDirty(); }, 'python3');
       executorField(grid, 'settings-executor-' + executor.key + '-program', '程序绝对路径', executor.program,
-        value => { executor.program = value; markDirty(); }, '绝对路径，优先使用 Core 检测结果或手动填写');
+        value => { executor.program = value; markDirty(); }, '绝对路径');
       const envWrap = el(doc, 'div', 'settings-field');
       const envLabel = el(doc, 'label', '', '环境变量白名单'); envLabel.setAttribute('for', 'settings-executor-' + executor.key + '-env');
       const envInput = el(doc, 'textarea'); envInput.id = 'settings-executor-' + executor.key + '-env';
       envInput.rows = 2; envInput.value = executor.envText;
       envInput.oninput = () => { executor.envText = envInput.value; markDirty(); };
-      envWrap.append(envLabel, envInput, el(doc, 'p', 'hint', '逗号/空白分隔；只传递列出的宿主环境变量名。'));
+      envWrap.append(envLabel, envInput, el(doc, 'p', 'hint', '逗号或空白分隔。'));
       grid.append(envWrap);
       host.append(card);
     }
@@ -758,7 +758,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       if (!runtimeEditable()) return;
       row.alias = alias.value; markDirty(true); renderSkillDiagnostics();
     };
-    aliasWrap.append(aliasLabel, alias, el(doc, 'p', 'hint', '用于 extra.<alias>:name；仅字母、数字、点、下划线、连字符。'));
+    aliasWrap.append(aliasLabel, alias, el(doc, 'p', 'hint', '用于 extra.<alias>:name。'));
     grid.append(aliasWrap);
     const pathWrap = el(doc, 'div', 'settings-field');
     const pathLabel = el(doc, 'label', '', '目录绝对路径');
@@ -771,7 +771,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       if (!runtimeEditable()) return;
       row.path = path.value; markDirty(true); renderSkillDiagnostics();
     };
-    pathWrap.append(pathLabel, path, el(doc, 'p', 'hint', '技能目录仅供读取，不扩大工具的文件访问范围，不执行技能脚本。'));
+    pathWrap.append(pathLabel, path, el(doc, 'p', 'hint', '只读，不扩大文件访问范围。'));
     grid.append(pathWrap);
     parent.append(card);
     skillExtraControls.push({alias, path, remove});
@@ -826,7 +826,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       setText('settings-skills-status', '');
       return;
     }
-    note.textContent = '技能来源和停用列表从下一步生效；保存不会启动请求或执行脚本。停用列表填写带来源的标识，而非文件路径。';
+    note.textContent = '技能来源和停用列表下一步生效；不会启动请求或执行脚本。';
     setText('settings-skills-count', '附加技能目录：' + skills.extra.length + ' / ' + SKILLS_MAX_EXTRA);
     setText('settings-skills-status', '修改仅在保存后对下一步 生效。');
     const host = $('settings-skills-extra-list');

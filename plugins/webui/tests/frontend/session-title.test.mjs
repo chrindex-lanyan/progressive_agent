@@ -53,6 +53,16 @@ test('labelled native form submits an operator rename; escapes a dirty draft wit
   assert.equal(f.renders(),1);
 });
 
+test('transient action busy locks the title editor without showing a busy warning',()=>{
+  const f=fixture(async()=>({}));
+  f.state.busy.add('action');f.sync();
+  assert.equal(f.input.disabled,true);
+  assert.equal(f.note.textContent,'','a transient action must not flash an explanatory warning');
+  f.state.busy.delete('action');
+  f.state.data.management_pending=true;f.sync();
+  assert.equal(f.input.disabled,true);
+  assert.match(f.note.textContent,/会话管理操作正在进行/);
+});
 test('unsupported, archived and read-only workspace cannot submit a rename',async()=>{
   const f=fixture(assert.fail);
   f.state.capabilities.clear();f.sync();await f.submit();

@@ -408,18 +408,22 @@ def exercise_approval_dock(ui, endpoint, token, workspace, fixture, report, obse
     base.require(not target.exists(), 'write occurred before the explicit approval')
     assert_model_calls(fixture, 1)
     ui.click('#handle-approval')
-    ui.check('the approval shortcut focuses a dock after the composer without opening tools', """(() => {
+    ui.check('the approval shortcut focuses a card above the composer without opening tools', """(() => {
         const dock=document.querySelector('#pending-approval-dock');
         const composer=document.querySelector('#composer-form');
+        const shell=document.querySelector('#approval-dock-shell');
         return document.activeElement===dock && document.querySelector('#inspector').hidden
-          && composer.nextElementSibling===dock && dock.getBoundingClientRect().top>=composer.getBoundingClientRect().bottom-1;
+          && !!shell && (shell.compareDocumentPosition(composer)&Node.DOCUMENT_POSITION_FOLLOWING)!==0
+          && dock.getBoundingClientRect().bottom<=composer.getBoundingClientRect().top+1;
     })()""")
     ui.driver.set_window_rect(width=500, height=850)
-    ui.check('bottom approval and composer fit the viewport in both directions', """(() => {
+    ui.check('approval card above the composer fits the viewport in both directions', """(() => {
         const dock=document.querySelector('#pending-approval-dock'), r=dock.getBoundingClientRect();
+        const composer=document.querySelector('#composer-form').getBoundingClientRect();
         const button=dock.querySelector('button[aria-label="允许当前待审批操作"]');
         const b=button.getBoundingClientRect(), hit=document.elementFromPoint(b.x+b.width/2,b.y+b.height/2);
-        return innerWidth<=520 && r.width>0 && r.left>=0 && r.right<=innerWidth+1 && r.bottom<=innerHeight+1
+        return innerWidth<=520 && r.width>0 && r.left>=0 && r.right<=innerWidth+1 && r.top>=0
+          && r.bottom<=composer.top+1 && composer.bottom<=innerHeight+1
           && b.top>=r.top && b.bottom<=r.bottom && (hit===button||button.contains(hit))
           && document.documentElement.scrollWidth<=innerWidth+1;
     })()""")

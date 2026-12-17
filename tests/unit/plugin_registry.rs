@@ -698,9 +698,63 @@ fn preset_ssh_relocates_when_persisted_source_lacks_program() {
         .unwrap();
     assert_eq!(ssh_row["version"], "0.1.1");
     assert_eq!(ssh_row["enabled"], false);
+    assert_eq!(ssh_row["protected"], false);
+    assert_eq!(ssh_row["origin"], "preset");
     assert_eq!(
         std::fs::canonicalize(ssh_row["source_path"].as_str().unwrap()).unwrap(),
         std::fs::canonicalize(&bundled_ssh).unwrap()
+    );
+}
+
+#[test]
+fn preset_ssh_refreshes_manifest_from_current_bundled_dir() {
+    let data = tempdir().unwrap();
+    let bundled = tempdir().unwrap();
+    let reg = PluginRegistry::new(data.path().to_path_buf());
+    let snap = RuntimeSnapshot::default();
+    let manifest = |version: &str, description: &str| {
+        json!({
+            "id": "ssh",
+            "name": "ssh",
+            "title": "SSH 远程工作区插件",
+            "version": version,
+            "description": description,
+            "kind": "workspace",
+            "lifecycle": "daemon",
+            "command": "pa-workspace-ssh",
+            "provides": {
+                "workspace": {
+                    "id": "ssh",
+                    "protocol_version": 1,
+                    "capabilities": ["fs", "exec"]
+                }
+            }
+        })
+    };
+    let ssh_dir = bundled.path().join("ssh");
+    write_manifest(&ssh_dir, manifest("0.1.0", "旧说明"));
+    assert!(reg.ensure_preset_plugins(Some(bundled.path())).is_empty());
+    let first = reg.dispatch_rpc("plugin.list", json!({}), &snap).unwrap();
+    assert_eq!(first["revision"], 1);
+
+    // Same bundled path with updated manifest (e.g. app upgrade from a checkout).
+    write_manifest(&ssh_dir, manifest("0.1.2", "提供 SSH 远程 Linux 工作区后端。"));
+    assert!(reg.ensure_preset_plugins(Some(bundled.path())).is_empty());
+    let refreshed = reg.dispatch_rpc("plugin.list", json!({}), &snap).unwrap();
+    let ssh_row = refreshed["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "ssh")
+        .unwrap();
+    assert_eq!(ssh_row["version"], "0.1.2");
+    assert_eq!(ssh_row["description"], "提供 SSH 远程 Linux 工作区后端。");
+    assert_eq!(ssh_row["origin"], "preset");
+    assert_eq!(ssh_row["enabled"], true);
+    assert_eq!(refreshed["revision"], 2);
+    assert!(
+        std::fs::canonicalize(ssh_row["source_path"].as_str().unwrap()).unwrap()
+            == std::fs::canonicalize(&ssh_dir).unwrap()
     );
 }
 
@@ -746,7 +800,10 @@ fn preset_ssh_seeding_is_non_fatal_idempotent_and_respects_uninstall() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|p| p["id"] == "ssh" && p["enabled"] == true && p["protected"] == false)
+            .any(|p| p["id"] == "ssh"
+                && p["enabled"] == true
+                && p["protected"] == false
+                && p["origin"] == "preset")
     );
 
     // Second startup is idempotent (no revision bump).

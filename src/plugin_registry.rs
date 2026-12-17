@@ -445,6 +445,24 @@ impl Default for RegistryDocument {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum InstalledOrigin {
+    #[default]
+    Local,
+    /// First-party bundled plugin seeded from the packaged `plugins/` directory.
+    Preset,
+}
+
+impl InstalledOrigin {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Preset => "preset",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct InstalledPlugin {
     manifest: PluginManifest,
@@ -455,6 +473,8 @@ struct InstalledPlugin {
     updated_at: String,
     #[serde(default)]
     config_revision: u64,
+    #[serde(default)]
+    origin: InstalledOrigin,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -725,8 +745,15 @@ impl PluginRegistry {
                     .position(|record| record.manifest.id == *preset_dir_name)
                 {
                     let dir = bundled_dir.join(preset_dir_name);
+                    let existing_path = doc.plugins[existing_idx].source_path.clone();
+                    if doc.plugins[existing_idx].origin != InstalledOrigin::Preset
+                        && is_preset_source_path(&existing_path, &dir)
+                    {
+                        doc.plugins[existing_idx].origin = InstalledOrigin::Preset;
+                        changed = true;
+                    }
                     if dir.join(MANIFEST_FILE).is_file() {
-                        let existing_path = doc.plugins[existing_idx].source_path.as_str();
+                        let existing_path = existing_path.as_str();
                         let existing_missing =
                             !Path::new(existing_path).join(MANIFEST_FILE).is_file();
                         let existing_program_missing = !plugin_program_available(
@@ -739,8 +766,13 @@ impl PluginRegistry {
                         let existing_canon = fs::canonicalize(existing_path)
                             .unwrap_or_else(|_| PathBuf::from(existing_path));
                         let source_changed = existing_canon != target_canon;
-                        if (existing_missing || existing_program_missing || existing_managed)
-                            && source_changed
+                        // Refresh both relocated managed copies and the current
+                        // bundled path so app upgrades update preset metadata
+                        // without touching an operator-installed copy elsewhere.
+                        if (existing_missing
+                            || existing_program_missing
+                            || existing_managed
+                            || !source_changed)
                             && let Some(path_str) = dir.to_str()
                         {
                             match load_manifest_from_path(path_str) {
@@ -760,10 +792,12 @@ impl PluginRegistry {
                                     if rec.manifest != loaded.manifest
                                         || rec.manifest_digest != loaded.digest
                                         || rec.source_path != loaded_path
+                                        || rec.origin != InstalledOrigin::Preset
                                     {
                                         rec.manifest = loaded.manifest;
                                         rec.manifest_digest = loaded.digest;
                                         rec.source_path = loaded_path;
+                                        rec.origin = InstalledOrigin::Preset;
                                         rec.updated_at = now_rfc3339();
                                         changed = true;
                                     }
@@ -825,6 +859,7 @@ impl PluginRegistry {
                 installed_at: now.clone(),
                 updated_at: now,
                 config_revision: 0,
+                origin: InstalledOrigin::Preset,
             });
             doc.seeded_presets.push((*preset_dir_name).to_string());
             changed = true;
@@ -940,7 +975,7 @@ impl PluginRegistry {
                 "id": record.manifest.id,
                 "title": view["title"],
                 "kind": record.manifest.kind,
-                "origin": "local",
+                "origin": record.origin.as_str(),
                 "enabled": record.enabled,
                 "lifecycle": record.manifest.lifecycle.as_str(),
                 "runtime_state": view["runtime_state"],
@@ -1142,6 +1177,7 @@ impl PluginRegistry {
             installed_at: now.clone(),
             updated_at: now,
             config_revision: 0,
+            origin: InstalledOrigin::Local,
         };
         doc.revision = doc
             .revision
@@ -1509,6 +1545,16 @@ pub fn default_bundled_plugins_dir() -> Option<PathBuf> {
     None
 }
 
+fn is_preset_source_path(source_path: &str, bundled_preset_dir: &Path) -> bool {
+    let source = Path::new(source_path);
+    let target = fs::canonicalize(bundled_preset_dir)
+        .unwrap_or_else(|_| bundled_preset_dir.to_path_buf());
+    let existing = fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
+    existing == target
+        || source_path.contains("/.mount_")
+        || source_path.contains("/desktop-runtime/")
+}
+
 fn discover_bundled(dir: Option<&Path>, installed: &HashSet<String>) -> Vec<Value> {
     let Some(dir) = dir else {
         return Vec::new();
@@ -1644,7 +1690,7 @@ fn installed_view_with_status(
         "kind": record.manifest.kind,
         "description": record.manifest.description.as_deref().unwrap_or(""),
         "platform": record.manifest.platform,
-        "origin": "local",
+        "origin": record.origin.as_str(),
         "lifecycle": record.manifest.lifecycle.as_str(),
         "autostart": record.manifest.autostart,
         "restart_policy": record.manifest.restart_policy.as_str(),

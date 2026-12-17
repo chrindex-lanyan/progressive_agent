@@ -62,7 +62,7 @@ const DEMO_SCHEMA = {
   properties: {
     endpoint: {type: 'string', title: '地址', default: 'https://example.test'},
     retries: {type: 'integer', title: '重试', minimum: 0, maximum: 5, default: 2},
-    cache: {type: 'boolean', title: '缓存', default: true},
+    cache: {type: 'boolean', title: '缓存', default: true, description: '保留最近一次结果。'},
     mode: {type: 'string', title: '模式', enum: ['fast', 'safe'], default: 'fast'},
     tags: {type: 'array', title: '标签', items: {type: 'string'}},
     api_key: {type: 'string', title: '密钥', description: '用于鉴权', secret: true},
@@ -78,6 +78,46 @@ test('falls back to legacy ingress accordion when Core lacks plugin.list', () =>
   view.render();
   assert.equal(doc.getElementById('settings-plugin-manager').hidden, true);
   assert.equal(doc.getElementById('settings-ingress-legacy-details').open, true);
+});
+
+test('bundled preset plugins show built-in origin while retaining user controls', async () => {
+  const preset = {
+    id: 'ssh', name: 'ssh', title: 'SSH 远程工作区插件', version: '0.1.0', kind: 'workspace',
+    description: '提供 SSH 远程 Linux 工作区后端。', origin: 'preset', installed: true,
+    enabled: true, protected: false, lifecycle: 'daemon', runtime_state: 'running',
+    restart_required: false, command: 'pa-workspace-ssh', args: [], env_allowlist: ['PATH'], capabilities: [],
+  };
+  const local = {
+    id: 'demo', name: 'demo', title: 'Demo', version: '1.0.0', kind: 'tool', origin: 'local',
+    installed: true, enabled: true, protected: false, lifecycle: 'oneshot', runtime_state: 'ready',
+    restart_required: false, command: 'python3', args: ['run.py'], env_allowlist: ['PATH'], capabilities: [],
+  };
+  const {doc, view} = setup({
+    handler: async (method, params) => {
+      if (method === 'plugin.list') {
+        return {revision: 1, plugins: [WEBUI, preset, local], bundled: [], warnings: [], restart_required: false};
+      }
+      if (method === 'plugin.config.get') {
+        return {id: params.id, revision: 0, schema: null, values: {}, defaults: {}, configured_secrets: []};
+      }
+      throw new Error('unexpected ' + method);
+    },
+  });
+  await view.load();
+  const cards = descendants(doc.getElementById('pm-list'));
+  const presetCard = cards.find(node => node.dataset?.pluginId === 'ssh');
+  const localCard = cards.find(node => node.dataset?.pluginId === 'demo');
+  assert.ok(presetCard && localCard);
+  assert.ok(descendants(presetCard).some(node => node.className?.includes('pm-badge-builtin') && node.textContent === '内置'));
+  assert.ok(!descendants(localCard).some(node => node.className?.includes('pm-badge-builtin')));
+  const presetToggle = descendants(presetCard).find(node => node.dataset?.pluginToggle === 'ssh');
+  assert.equal(presetToggle.disabled, false);
+  assert.equal(presetToggle.checked, true);
+  assert.equal(await view.openDetail('ssh'), true);
+  const meta = descendants(doc.getElementById('pm-detail-meta'));
+  assert.ok(meta.some(node => node.textContent === '来源'));
+  assert.ok(meta.some(node => node.textContent === '内置预置'));
+  assert.ok(!meta.some(node => node.textContent === '本地目录'));
 });
 
 test('loads list in workbench host mode, protects webui, installs via inspect, toggles, configures and uninstalls', async () => {
@@ -174,14 +214,23 @@ test('loads list in workbench host mode, protects webui, installs via inspect, t
   await updBtn.onclick();
   assert.equal(installed[0].version, '1.1.0');
 
-  // Open detail & save schema-driven config with secret, plus verify inline ? help toggle.
+  // Open detail & save schema-driven config with secret, plus verify inline ? help control.
   assert.equal(await view.openDetail('demo'), true);
   const formNodes = descendants(doc.getElementById('pm-config-form'));
   const helpBtn = formNodes.find(n => n.getAttribute?.('aria-controls') === 'pm-cfg-api_key-help');
   const helpNote = formNodes.find(n => n.id === 'pm-cfg-api_key-help');
   assert.ok(helpBtn && helpNote && helpNote.hidden === true);
-  helpBtn.dispatch('click');
-  assert.equal(helpNote.hidden, false);
+  assert.equal(helpBtn.type, 'button');
+  assert.equal(helpBtn.getAttribute('data-field-help'), '');
+  assert.equal(helpBtn.getAttribute('aria-expanded'), 'false');
+  assert.equal(helpNote.getAttribute('role'), 'note');
+  assert.equal(helpNote.textContent, '用于鉴权');
+  const booleanHelpBtn = formNodes.find(n => n.getAttribute?.('aria-controls') === 'pm-cfg-cache-help');
+  const booleanHelpNote = formNodes.find(n => n.id === 'pm-cfg-cache-help');
+  assert.ok(booleanHelpBtn && booleanHelpNote && booleanHelpNote.hidden === true);
+  assert.equal(booleanHelpBtn.getAttribute('data-field-help'), '');
+  assert.equal(booleanHelpNote.textContent, '保留最近一次结果。');
+  assert.equal(formNodes.some(n => n.tagName === 'P' && n.textContent === '保留最近一次结果。'), false);
 
   formNodes.find(n => n.id === 'pm-cfg-retries').value = '4';
   formNodes.find(n => n.id === 'pm-cfg-api_key').value = 'sk-secret';

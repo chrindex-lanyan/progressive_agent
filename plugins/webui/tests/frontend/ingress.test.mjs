@@ -60,9 +60,11 @@ test('ingress panel folds startup editing and keeps the default view compact', (
   assert.ok(start>0&&end>start);
   const section=html.slice(start,end);
   assert.match(section,/^<details id="settings-ingress-legacy-details"[^>]*><summary>高级：内置 WebUI 启动设置<\/summary>/);
-  assert.match(section,/通常无需修改/);
+  assert.match(section,/改动在重启 Core 后生效/);
+  assert.doesNotMatch(section,/通常无需修改|仅配置可信程序/);
   assert.doesNotMatch(section,/启动设置在重启 Core 后生效|当前编辑来源：|状态只读；重启会断开旧连接|settings-ingress-restart-note/);
-  assert.match(section,/<details id="settings-ingress-readonly-details"[^>]*><summary>状态与诊断（只读）<\/summary>/);
+  assert.match(section,/<details id="settings-ingress-readonly-details"[^>]*><summary>状态与诊断<\/summary>/);
+  assert.doesNotMatch(section,/状态与诊断（只读）/);
   const editStart=section.indexOf('<details id="settings-ingress-edit-details"');
   assert.ok(editStart>0);
   const edit=section.slice(editStart);
@@ -71,6 +73,7 @@ test('ingress panel folds startup editing and keeps the default view compact', (
     'settings-ingress-startup-timeout-ms','settings-ingress-shutdown-timeout-ms','settings-ingress-restart-attempts',
     'settings-ingress-env','settings-ingress-config']) assert.ok(edit.includes('id="'+id+'"'),id);
   assert.match(edit,/高级：进程参数/);
+  assert.doesNotMatch(edit,/每项必须是字符串|每行一个变量名|原样传给插件/);
 });
 
 test('ingress capability gate uses get only and old cores send no ingress RPC', async t => {

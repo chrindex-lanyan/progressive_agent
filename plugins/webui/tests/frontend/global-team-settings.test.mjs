@@ -98,6 +98,7 @@ test('AI approval loads and saves via host with no selected workspace, preservin
   assert.equal(f.field.checked, true);
   assert.equal(f.approval.disabled, false);
   assert.equal(f.approval.checked, false);
+  assert.equal(f.message.textContent, '', 'clean switch state must not repeat as status copy');
   assert.equal(f.submit.disabled, true);
   f.changeApproval(true);
   assert.equal(f.view.hasDirty(), true);
@@ -368,7 +369,7 @@ test('logout and a new login ignore a late response from the previous global set
   assert.equal(await pending, false);
   assert.equal(f.field.checked, false);
   assert.equal(f.approval.checked, false);
-  assert.match(f.message.textContent, /AI 自动审批：关闭/);
+  assert.equal(f.message.textContent, '', 'switches show their own clean state without status copy');
 });
 
 test('host global capabilities unlock provider, harness, ingress and system without a workspace while keeping only kb workspace-gated', async t => {

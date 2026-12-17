@@ -254,13 +254,18 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
       draft = {...latest.values, ...Object.fromEntries(retained)};
       if (latest.source === 'global') applyReminders = false;
       needsRead = false;
-      const setting = value => value ? '开启' : '关闭';
-      const actual = '新会话默认启用团队：' + setting(latest.values.team_enabled_by_default)
-        + (Object.hasOwn(latest.values, 'ai_approval') ? '；AI 自动审批：' + setting(latest.values.ai_approval) : '') + '。';
-      const saved = patch.reminders ? '提醒设置从下一次尚未准备的主模型请求起生效。' : '';
-      note(saving ? '通用设置已保存。' + saved + (Object.hasOwn(patch, 'team_enabled_by_default') ? '团队默认值仅对新会话生效。' : '')
-        + (Object.hasOwn(patch, 'ai_approval') ? 'AI 自动审批从下一模型步骤生效。' : '')
-        : hasDirty() ? '服务端当前：' + actual + '草稿已保留，请核对后保存或放弃。' : actual, 'is-ok');
+      if (saving) {
+        const saved = patch.reminders ? '提醒设置从下一次尚未准备的主模型请求起生效。' : '';
+        note('通用设置已保存。' + saved + (Object.hasOwn(patch, 'team_enabled_by_default') ? '团队默认值仅对新会话生效。' : '')
+          + (Object.hasOwn(patch, 'ai_approval') ? 'AI 自动审批从下一模型步骤生效。' : ''), 'is-ok');
+      } else if (hasDirty()) {
+        const setting = value => value ? '开启' : '关闭';
+        const actual = '新会话默认启用团队：' + setting(latest.values.team_enabled_by_default)
+          + (Object.hasOwn(latest.values, 'ai_approval') ? '；AI 自动审批：' + setting(latest.values.ai_approval) : '') + '。';
+        note('服务端当前：' + actual + '草稿已保留，请核对后保存或放弃。', 'is-ok');
+      } else {
+        note();
+      }
       return true;
     } catch (error) {
       if (current()) handleFailure(error, saving);
@@ -431,12 +436,19 @@ function reviewedTransportIdentity(transport) {
   const sources = Object.fromEntries(Object.entries(transport.headers).map(([name, value]) => [name, {value_env:value}]));
   return searchTransportIdentity(JSON.stringify(sources), JSON.stringify(transport.proxy));
 }
-function searchReviewHint(review) {
-  if (!review) return '先以 Ask 保存搜索目标并重新读取，再核对端点、请求头 ENV 引用和代理并启用 Allow。';
+function searchReviewHelp(review) {
+  if (!review) return '尚未核对可信任的搜索配置。\n请先以 Ask 保存搜索目标并重新读取，核对端点、请求头 ENV 引用和代理后再开启。';
   const headers = Object.entries(review.transport.headers).map(([name, ref]) => name + ' → ' + ref).join('；') || '无';
   const proxy = review.transport.proxy?.url_env ? 'ENV ' + review.transport.proxy.url_env : review.transport.proxy?.url || '无';
-  return '已保存的搜索端点：' + review.endpoint + '。请求头 ENV 引用：' + headers + '；代理：' + proxy
-    + '。信任后，本次搜索可跳过通常的审批；相同 ENV 引用的值由服务启动环境管理。';
+  return [
+    '已保存的搜索端点：' + review.endpoint,
+    '请求头 ENV 引用：' + headers,
+    '代理：' + proxy,
+    '',
+    '开启后，该服务商的网页搜索可跳过常规审批。',
+    '此信任仅对应以上已保存配置；修改端点、请求头或代理后，需要重新保存并核对。',
+    'ENV 引用的实际值由服务启动环境管理，仅更换值不会取消信任。',
+  ].join('\n');
 }
 function parseThinkingMap(value) {
   const parsed = parseJsonText(value, {});
@@ -1189,9 +1201,9 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     return oneTimeKey ? message.split(oneTimeKey).join('[one-time key omitted]') : message;
   }
   function discoveryKeyError(value) {
-    if (typeof value !== 'string' || !value.trim()) return '新或变更目标需要显式输入一次性 API 密钥（不会保存）。';
-    if (bytes(value) > DISCOVERY_KEY_MAX_BYTES) return '一次性 API 密钥 不能超过 ' + DISCOVERY_KEY_MAX_BYTES + ' 字节（不会保存）。';
-    if (/[\u0000-\u001f\u007f]/.test(value)) return '一次性 API 密钥 不能包含控制字符（不会保存）。';
+    if (typeof value !== 'string' || !value.trim()) return '新或变更目标需要显式输入一次性 API 密钥。';
+    if (bytes(value) > DISCOVERY_KEY_MAX_BYTES) return '一次性 API 密钥不能超过 ' + DISCOVERY_KEY_MAX_BYTES + ' 字节。';
+    if (/[\u0000-\u001f\u007f]/.test(value)) return '一次性 API 密钥不能包含控制字符。';
     return '';
   }
   function openDiscoveryDialog(dialog) {
@@ -1322,8 +1334,8 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     if (keyInput) { keyInput.value = ''; keyInput.disabled = false; }
     const targetNote = $('settings-discovery-target-note');
     if (targetNote) targetNote.textContent = needsKey
-      ? '新或变更目标：开始前必须显式输入一次性 API 密钥。它只用于本次请求，请求结束后立即清空，不会保存，也不会写入服务商保存密钥、目录、凭据文件或日志。'
-      : '目标与已保存的服务商完全一致：复用已保存凭据；本页不会显示、复制或重新输入已保存密钥。';
+      ? '新或变更目标：开始前需输入一次性 API 密钥，不会保存。'
+      : '目标与已保存的服务商完全一致：复用已保存凭据。';
     const list = $('settings-discovery-list');
     if (list) list.replaceChildren();
     const empty = $('settings-discovery-empty');
@@ -1664,24 +1676,48 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     label.append(input, doc.createTextNode(' ' + labelText));
     wrap.append(label); parent.append(wrap); return input;
   }
-  function toggleField(parent, id, labelText, checked, onChange, {hint = '', hintId = id+'-hint', confirmation = false} = {}) {
-    const row = el(doc, 'label', 'settings-toggle-row');
-    row.setAttribute('for', id);
+  function toggleField(parent, id, labelText, checked, onChange, {hint = '', hintId = id+'-hint', help = '', helpId = id+'-help'} = {}) {
+    const row = el(doc, help ? 'div' : 'label', 'settings-toggle-row');
+    if (!help) row.setAttribute('for', id);
     const copy = el(doc, 'span', 'settings-toggle-copy');
-    const name = el(doc, 'span', 'settings-toggle-label', labelText); name.id = id+'-label'; copy.append(name);
-    if (hint) {
-      const note = el(doc, 'span', 'settings-toggle-hint', hint);
-      if (hintId) note.id = hintId;
-      copy.append(note);
+    const name = el(doc, help ? 'label' : 'span', 'settings-toggle-label', labelText); name.id = id+'-label';
+    if (help) {
+      name.setAttribute('for', id);
+      const line = el(doc, 'span', 'settings-toggle-label-line');
+      const trigger = el(doc, 'button', 'field-help-trigger', '说明');
+      trigger.type = 'button';
+      trigger.id = id + '-help-trigger';
+      trigger.setAttribute('data-field-help', '');
+      trigger.setAttribute('aria-label', '说明：' + labelText);
+      trigger.setAttribute('aria-controls', helpId);
+      trigger.setAttribute('aria-expanded', 'false');
+      line.append(name, trigger);
+      copy.append(line);
+    } else {
+      copy.append(name);
+      if (hint) {
+        const note = el(doc, 'span', 'settings-toggle-hint', hint);
+        if (hintId) note.id = hintId;
+        copy.append(note);
+      }
     }
-    const input = el(doc, 'input', confirmation ? '' : 'settings-toggle-input');
+    const input = el(doc, 'input', 'settings-toggle-input');
     input.id = id; input.type = 'checkbox'; input.checked = !!checked;
-    if (!confirmation) input.setAttribute('role','switch');
+    input.setAttribute('role','switch');
     input.setAttribute('aria-labelledby',name.id);
-    if (hint) input.setAttribute('aria-describedby',hintId);
+    if (help) input.setAttribute('aria-describedby',helpId);
+    else if (hint) input.setAttribute('aria-describedby',hintId);
     input.onchange = event => onChange(!!event.target.checked);
     row.append(copy, input);
-    parent.append(row); return input;
+    if (help) {
+      const note = el(doc, 'span', 'field-help-panel', help);
+      if (helpId) note.id = helpId;
+      note.setAttribute('role', 'note');
+      note.hidden = true;
+      row.append(note);
+    }
+    parent.append(row);
+    return input;
   }
   function selectField(parent, id, labelText, value, choices, onChange, hint = '') {
     const wrap = el(doc, 'div', 'settings-field');
@@ -1703,14 +1739,14 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
   }
   function syncSearchPolicyControl(provider) {
     const choice = $(fieldId(provider, 'web_search_policy'));
-    const hint = $(fieldId(provider, 'web_search_policy_hint'));
+    const help = $(fieldId(provider, 'web_search_policy_hint'));
     const review = searchReviewFor(provider);
     const policy = searchPolicy(provider.web_search_policy);
     if (choice) {
       choice.checked = policy !== null;
       choice.disabled = providerRefreshRequired || (!review && !policy);
     }
-    if (hint) hint.textContent = searchReviewHint(review);
+    if (help) help.textContent = searchReviewHelp(review);
   }
   function updateSearchPolicy(provider, checked) {
     if (busy || !draft?.providers.includes(provider)) return;
@@ -1906,7 +1942,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       value => updateProviderField(provider.key, 'base_url', value),
       {placeholder: 'https://api.example.com/v1', maxLength: limitValue(providerLimits, 'max_base_url_bytes'),
        hint: 'Anthropic 可只填域名；自定义网关填完整路径。'});
-    const apiKey = textField(grid, fieldId(provider, 'api-key'), 'API 密钥（直填，服务端托管）', '',
+    const apiKey = textField(grid, fieldId(provider, 'api-key'), 'API 密钥（直填）', '',
       value => {
         if (!credentialsAvailable()) return;
         if (value) { pendingKeys.set(provider.key, value); clearCredentialKeys.delete(provider.key); }
@@ -1914,9 +1950,9 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
         syncCredentialDot(provider);
         recomputeDirty();
       },
-      {type: 'password', placeholder: '直接粘贴 API 密钥（服务端私有文件 0600，不回显）',
+      {type: 'password', placeholder: '直接粘贴 API 密钥',
        hint: canEditCredentials
-         ? '只写保存到服务端，不回显；留空不覆盖已有密钥。'
+         ? '只写保存到服务端私有文件（0600），不回显；留空不覆盖已有密钥。'
          : '当前 Core 不支持托管密钥，请在下方高级选项配置环境变量或文件。',
        className: 'settings-field-wide'});
     apiKey.autocomplete = 'new-password';
@@ -1928,21 +1964,21 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     behaviors.append(behaviorsTitle);
     toggleField(behaviors, fieldId(provider, 'enabled'), '启用该服务商', provider.enabled,
       checked => updateProviderField(provider.key, 'enabled', checked),
-      {hint: '停用后不可用于新会话。'});
+      {help: '停用后不可用于新会话。'});
     if (provider.profile === 'deep_seek' && (providerDefaults?.preset_plugins?.includes('deepseek') || provider.plugin === 'deepseek' || provider.web_search)) {
       selectField(grid, fieldId(provider, 'plugin'), 'DeepSeek 调用方式', provider.plugin || '',
         [['', '内置 Chat 适配'], ['deepseek', 'DeepSeek 预置插件（Python 3）']],
         value => updateProviderField(provider.key, 'plugin', value));
       toggleField(behaviors, fieldId(provider, 'web_search'), '用作网页搜索服务（DeepSeek Search）', provider.web_search,
         checked => updateProviderField(provider.key, 'web_search', checked),
-        {hint: '允许通过该服务商搜索网页。'});
+        {help: '允许通过该服务商搜索网页。'});
       if (searchPolicySupported && (searchPolicy(provider.web_search_policy) || provider.web_search)) {
         const review = searchReviewFor(provider);
         const policy = searchPolicy(provider.web_search_policy);
         const choice = toggleField(behaviors, fieldId(provider, 'web_search_policy'), '信任已核对的搜索端点与传输配置',
           policy !== null, checked => updateSearchPolicy(provider, checked),
-          {hint: searchReviewHint(review),
-           hintId: fieldId(provider, 'web_search_policy_hint'), confirmation:true});
+          {help: searchReviewHelp(review),
+           helpId: fieldId(provider, 'web_search_policy_hint')});
         choice.disabled = providerRefreshRequired || (!review && !policy);
       }
     }
@@ -1961,10 +1997,10 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     textField(credentialAdvanced, fieldId(provider, 'api_key_env'), 'API 密钥 环境变量名', provider.api_key_env,
       value => updateProviderField(provider.key, 'api_key_env', value),
       {hint: '只存变量名；直填密钥优先。'});
-    textField(credentialAdvanced, fieldId(provider, 'api_key_file'), 'API 密钥 文件（0600，绝对路径，可选）', provider.api_key_file,
+    textField(credentialAdvanced, fieldId(provider, 'api_key_file'), 'API 密钥 文件', provider.api_key_file,
       value => updateProviderField(provider.key, 'api_key_file', value),
       {placeholder: '/run/secrets/provider.key', maxLength: limitValue(providerLimits, 'max_api_key_file_bytes'),
-       hint: '只存路径，权限须为 0600；直填密钥优先。'});
+       hint: '只存绝对路径，权限须为 0600；直填密钥优先。'});
     textareaField(credentialAdvanced, fieldId(provider, 'headersText'), '请求头 JSON', provider.headersText,
       value => updateProviderField(provider.key, 'headersText', value),
       '仅支持 { "value_env": "变量名" }。');
@@ -2102,7 +2138,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       {type: 'number', min: 1, max: limitValue(providerLimits, 'max_tokens'),
         placeholder: suggestedOutputTokens(model.context_window, outputCap)});
     if (Object.hasOwn(model.extra, 'output_tokens')) {
-      textField(grid, fieldId(model, 'output_tokens'), '输出词元预算（可选）',
+      textField(grid, fieldId(model, 'output_tokens'), '输出词元预算',
         model.extra.output_tokens === null ? '' : String(model.extra.output_tokens),
         value => updateModelField(provider.key, model.key, 'output_tokens', value),
         {type: 'number', min: 1, max: limitValue(providerLimits, 'max_tokens'),

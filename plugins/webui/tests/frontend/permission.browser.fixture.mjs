@@ -332,7 +332,7 @@ async function exercisePermission(resume) {
   $('inspector-more').click(); document.querySelector('#inspector-nav [aria-controls="approvals-panel"]').click();
   await until(() => $('approvals-list').textContent.includes('人工审批 · 已拒绝'), 'human denial history not rendered');
   const history = $('approvals-list').textContent;
-  check(history.includes('规则判定 · 已允许') && history.includes('AI 评审 · 已拒绝') && evaluationCalls.length===1, 'rule, AI and human history not distinct');
+  check(history.includes('规则判定 · 已允许') && history.includes('自动判定 · 已拒绝') && evaluationCalls.length===1, 'rule, automatic and human history not distinct');
   sessionStorage.setItem('permission-fixture-phase','resumed'); location.reload();
 }
 try {

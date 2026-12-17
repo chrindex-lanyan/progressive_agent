@@ -113,6 +113,13 @@ function lifecycleLabel(plugin) {
   return Object.hasOwn(LIFECYCLE_LABELS, key) ? LIFECYCLE_LABELS[key] : '常驻';
 }
 
+function originLabel(plugin) {
+  if (plugin?.protected) return '内置受保护';
+  if (plugin?.origin === 'preset') return '内置预置';
+  if (plugin?.origin === 'builtin') return '内置';
+  return '本地目录';
+}
+
 function isDaemonActive(plugin) {
   return plugin?.runtime_state === 'running' || plugin?.runtime_state === 'starting' || plugin?.runtime_state === 'backoff';
 }
@@ -434,44 +441,38 @@ export function createPluginManagerView(state, {
         const labelText = text(prop.title, key) + (required.has(key) ? ' *' : '');
         const label = el(document, 'label', '', labelText);
         label.setAttribute('for', inputId);
+        let trigger = null;
+        let helpNote = null;
+        const helpId = inputId + '-help';
         if (prop.description) {
-          const helpId = inputId + '-help';
-          const trigger = el(document, 'button', 'field-help-trigger', '说明');
+          trigger = el(document, 'button', 'field-help-trigger', '说明');
           trigger.type = 'button';
           trigger.setAttribute('data-field-help', '');
           trigger.setAttribute('aria-label', '说明：' + text(prop.title, key));
           trigger.setAttribute('aria-controls', helpId);
           trigger.setAttribute('aria-expanded', 'false');
-          trigger.title = prop.description;
-          const note = el(document, 'span', 'field-help-panel', prop.description);
-          note.id = helpId;
-          note.setAttribute('role', 'note');
-          note.hidden = true;
-          let pinned = false;
-          const setOpen = open => {
-            note.hidden = !open;
-            trigger.setAttribute('aria-expanded', String(open));
-            if (open && trigger.getBoundingClientRect && note.getBoundingClientRect && document.documentElement) {
-              const r = trigger.getBoundingClientRect();
-              const b = note.getBoundingClientRect();
-              const w = document.documentElement.clientWidth || 1024;
-              const h = document.documentElement.clientHeight || 768;
-              note.style.left = Math.max(6, Math.min(r.left, w - b.width - 6)) + 'px';
-              note.style.top = Math.max(6, r.bottom + 6 + b.height <= h ? r.bottom + 6 : r.top - b.height - 6) + 'px';
-            }
-          };
-          trigger.addEventListener?.('pointerenter', e => { if (e?.pointerType !== 'touch' && !pinned) setOpen(true); });
-          trigger.addEventListener?.('pointerleave', () => { if (!pinned) setOpen(false); });
-          trigger.addEventListener?.('click', e => { e?.preventDefault?.(); pinned = !pinned; setOpen(pinned); });
-          trigger.addEventListener?.('blur', () => { pinned = false; setOpen(false); });
-          label.append(trigger, note);
+          helpNote = el(document, 'span', 'field-help-panel', prop.description);
+          helpNote.id = helpId;
+          helpNote.setAttribute('role', 'note');
+          helpNote.hidden = true;
         }
+        const heading = () => {
+          const element = el(document, 'div', 'settings-field-heading');
+          element.append(label);
+          if (trigger) element.append(trigger);
+          return element;
+        };
         const currentValue = Object.hasOwn(saved, key) && saved[key] !== null ? saved[key] : undefined;
         const defValue = Object.hasOwn(defaults, key) ? defaults[key] : prop.default;
 
         if (prop.type === 'boolean') {
-          const row = el(document, 'label', 'check settings-toggle-row');
-          row.setAttribute('for', inputId);
+          const row = el(document, 'div', 'settings-toggle-row');
+          const copy = el(document, 'span', 'settings-toggle-copy');
+          const line = el(document, 'span', 'settings-toggle-label-line');
+          label.className = 'settings-toggle-label';
+          line.append(label);
+          if (trigger) line.append(trigger);
+          copy.append(line);
           const input = document.createElement('input');
           input.id = inputId;
           input.type = 'checkbox';
@@ -479,10 +480,10 @@ export function createPluginManagerView(state, {
           input.setAttribute('role', 'switch');
           input.checked = currentValue !== undefined ? !!currentValue : !!defValue;
           input.disabled = !canSave || busy !== null;
+          if (helpNote) input.setAttribute('aria-describedby', helpId);
           configControls.set(key, input);
-          row.append(input, el(document, 'span', '', labelText));
+          row.append(copy, input);
           field.append(row);
-          if (prop.description) field.append(el(document, 'p', 'hint', prop.description));
         } else if (Array.isArray(prop.enum) && prop.enum.length) {
           const select = document.createElement('select');
           select.id = inputId;
@@ -500,7 +501,7 @@ export function createPluginManagerView(state, {
           const active = currentValue !== undefined ? currentValue : defValue;
           select.value = active !== undefined ? String(active) : '';
           configControls.set(key, select);
-          field.append(label, select);
+          field.append(heading(), select);
         } else if (prop.type === 'array') {
           const area = document.createElement('textarea');
           area.id = inputId;
@@ -510,7 +511,7 @@ export function createPluginManagerView(state, {
             : Array.isArray(defValue) ? defValue.join('\n') : '';
           area.disabled = !canSave || busy !== null;
           configControls.set(key, area);
-          field.append(label, area);
+          field.append(heading(), area);
         } else {
           const input = document.createElement('input');
           input.id = inputId;
@@ -533,7 +534,7 @@ export function createPluginManagerView(state, {
           }
           input.disabled = !canSave || busy !== null;
           configControls.set(key, input);
-          field.append(label, input);
+          field.append(heading(), input);
           if (prop.secret === true && configuredSecrets.has(key)) {
             const clearRow = el(document, 'label', 'check pm-secret-clear');
             const box = document.createElement('input');
@@ -544,6 +545,7 @@ export function createPluginManagerView(state, {
             field.append(clearRow);
           }
         }
+        if (helpNote) field.append(helpNote);
         grid.append(field);
       }
       container.append(grid);
@@ -608,7 +610,7 @@ export function createPluginManagerView(state, {
         ['标识', plugin.id],
         ['类型', kindLabel(plugin.kind)],
         ['运行模式', plugin.lifecycle === 'oneshot' ? '按次调用（oneshot）' : '常驻托管（daemon）'],
-        ['来源', plugin.origin === 'builtin' ? '内置受保护' : '本地目录'],
+        ['来源', originLabel(plugin)],
         ['状态', `${runtimeLabel(plugin)} · ${plugin.enabled ? '已启用' : '已禁用'}${plugin.restart_required ? ' · 待重启' : ''}`],
         ['命令', text(plugin.command) + (Array.isArray(plugin.args) && plugin.args.length ? ' ' + plugin.args.join(' ') : '')],
         ['环境变量', Array.isArray(plugin.env_allowlist) && plugin.env_allowlist.length ? plugin.env_allowlist.join(', ') : '无'],
@@ -695,6 +697,7 @@ export function createPluginManagerView(state, {
       const head = el(document, 'div', 'pm-card-head');
       head.append(el(document, 'strong', '', text(plugin.title, plugin.name)));
       head.append(el(document, 'span', 'badge', 'v' + text(plugin.version)));
+      if (plugin.origin === 'preset') head.append(el(document, 'span', 'badge pm-badge-builtin', '内置'));
       head.append(el(document, 'span', 'badge', kindLabel(plugin.kind)));
       if (!plugin.protected && plugin.lifecycle) {
         head.append(el(document, 'span', 'badge', lifecycleLabel(plugin)));
@@ -703,8 +706,6 @@ export function createPluginManagerView(state, {
       head.append(el(document, 'span', rtTone ? 'badge ' + rtTone : 'badge', runtimeLabel(plugin)));
       if (plugin.protected) {
         head.append(el(document, 'span', 'badge pm-badge-protected', '内置保护'));
-      } else {
-        head.append(el(document, 'span', 'badge', plugin.enabled ? '已启用' : '已禁用'));
       }
       if (plugin.restart_required) {
         head.append(el(document, 'span', 'badge pm-badge-restart', '待重启'));

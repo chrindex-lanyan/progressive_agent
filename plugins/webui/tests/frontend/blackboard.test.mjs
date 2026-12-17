@@ -96,7 +96,7 @@ test('blackboard toggles enabled and supports inline editing via session.blackbo
   const {view,toggle,editBtn,saveBtn,cancelBtn,editor,preview,status,reads}=fixture();
   const ready=view.sync();
   reads[0].resolve(board('a','',false)); await ready;
-  assert.equal(toggle.checked,false); assert.equal(editBtn.hidden,true); assert.equal(status.textContent,'未启用');
+  assert.equal(toggle.checked,false); assert.equal(editBtn.hidden,true); assert.equal(status.textContent,'');
 
   toggle.checked=true; toggle.onchange();
   assert.equal(toggle.checked,true,'checkbox stays at target state while saving (no flicker)');

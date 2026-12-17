@@ -275,9 +275,16 @@ class Browser:
     def panel(self, selector):
         if self.js("return document.querySelector('#inspector').hidden;"):
             self.click('#inspector-toggle')
+        if self.js("const e=document.querySelector(arguments[0]);return !!e&&e.dataset.tabActive!=='true';", selector):
+            # Grouped panels share their owner tab's aria-controls list.
+            self.click('#inspector-nav [aria-controls~=' + json.dumps(selector[1:]) + ']')
         if not self.js('return document.querySelector(arguments[0]).open;', selector):
-            # The target may live in the primary navigation or under More tools.
-            self.click('[data-panel-target=' + json.dumps(selector[1:]) + ']')
+            # Collapsible sections open through their own summary.
+            if self.js("const e=document.querySelector(arguments[0]);const s=e?.querySelector(':scope > summary');return !!s&&!s.hidden&&s.getClientRects().length>0;", selector):
+                self.click(selector + ' > summary')
+            else:
+                # The target may live in the primary navigation or under More tools.
+                self.click('[data-panel-target=' + json.dumps(selector[1:]) + ']')
 
     def inspect_pending_approval(self):
         def inspect():

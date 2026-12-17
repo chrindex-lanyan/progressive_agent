@@ -99,11 +99,13 @@ def exercise_catalog_settings(ui, fixture, report, count, caps_now, tabs):
           const labels=[...document.querySelectorAll('#settings-providers label')].map(x=>x.textContent).join(' ');
           const input=document.querySelector('#settings-providers input[type=password]');
           const note=document.querySelector('#settings-note').textContent;
+          const fieldText=input?.closest('.settings-field')?.textContent||'';
           return labels.includes('服务商 ID') && labels.includes('协议类型') && labels.includes('接口地址') &&
             !labels.includes('Provider ID') && !labels.includes('Base URL') &&
             !!input && input.getAttribute('autocomplete')==='new-password' && input.value==='' &&
-            input.placeholder.includes('服务端私有文件 0600，不回显') &&
-            note.includes('只写') && note.includes('不回显');
+            input.placeholder.includes('直接粘贴 API 密钥') &&
+            note.includes('只写') && note.includes('不回显') &&
+            fieldText.includes('0600') && fieldText.includes('不回显');
         })()""")
     ui.check('provider profile choices include OpenAI Responses without changing the draft', """(() => {
           const select=document.querySelector('#settings-providers select[id$="-profile"]');
@@ -286,7 +288,7 @@ def exercise_catalog_settings(ui, fixture, report, count, caps_now, tabs):
               const current=panel.querySelector('section[aria-labelledby="settings-ingress-current-title"]')?.textContent||'';
               const controls=[...panel.querySelectorAll('input[id],textarea[id],select[id]')];
               const labels=[...panel.querySelectorAll('label')].map(x=>x.textContent).join(' ');
-              return !panel.hidden && current.includes('当前进程信息（只读）')
+              return !panel.hidden && current.includes('当前进程信息')
                 && /\\d+/.test(document.querySelector('#settings-ingress-current-args-count').textContent)
                 && !document.querySelector('#settings-ingress-current-args')
                 && controls.every(control => document.querySelector('label[for="'+control.id+'"]'))

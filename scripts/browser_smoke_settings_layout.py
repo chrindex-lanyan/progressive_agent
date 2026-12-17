@@ -91,9 +91,7 @@ def _exercise_settings_layout(ui, name, tabs, layout_tabs, caps_now, narrow, cap
                 label, expected_top = 'settings body retains scroll on active tab', active_top
             ui.check(label + ' (' + name + '-' + tab + ')', """(() => {
               const body=document.querySelector('#settings-dialog > .settings-body');
-              return body.clientHeight>0 && body.scrollTop===""" + json.dumps(expected_top) + """
-                && !document.querySelector('#settings-center-note').textContent.includes('write-only')
-                && !document.querySelector('#settings-center-note').textContent.includes('TOML/ENV');
+              return body.clientHeight>0 && body.scrollTop===""" + json.dumps(expected_top) + """;
             })()""")
         if tab == 'ingress' and 'ingress.settings.get' in caps_now:
             ui.check('plugin settings fold manual editing and diagnostics by default (' + name + ')', """(() => {
@@ -144,10 +142,11 @@ def exercise_form_alignment(ui, endpoint, token, fixture, output, report, observ
     ui.js("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));return true;")
     ui.check('Escape dismisses field help without closing settings', "document.querySelector('#settings-runtime-context-budget-help').hidden&&document.querySelector('#settings-dialog').open")
     ui.js("document.querySelector('#settings-compaction-advanced').open=true;return true;")
-    ui.check('advanced compaction checkboxes are grouped and keep native size', """(() => {
+    ui.check('advanced compaction switches are grouped and use sliding switches', """(() => {
       const a=document.querySelector('#settings-compaction-l1-enabled'),b=document.querySelector('#settings-compaction-l2-enabled');
       const r=a.getBoundingClientRect();return a.closest('.settings-inline-checks')===b.closest('.settings-inline-checks')
-        &&r.width>0&&Math.abs(r.width-r.height)<=1;
+        &&r.width>=36&&r.width>r.height&&a.className.includes('settings-toggle-input')&&a.getAttribute('role')==='switch'
+        &&b.getAttribute('role')==='switch';
     })()""")
     ui.click('#settings-tab-kb')
     ui.js("document.querySelector('#settings-kb-audit-details').open=true;return true;")
@@ -186,4 +185,4 @@ def exercise_form_alignment(ui, endpoint, token, fixture, output, report, observ
     assert_model_calls(fixture, 0)
     report['form_alignment'] = {'budget_geometry': dimensions, 'provider_switch_viewports': {'desktop': desktop, 'narrow': narrow},
                                 'audit_actor_and_item_aligned': True,
-                                'checkbox_native_size': True, 'provider_requests': 0}
+                                'switches_sliding': True, 'provider_requests': 0}

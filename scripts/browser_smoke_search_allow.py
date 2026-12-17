@@ -22,6 +22,7 @@ def exercise_search_allow(ui, endpoint, token, fixture, output, report, observe)
 
     choice = field('web_search_policy')
     hint = card + ' [id$="-web_search_policy_hint"]'
+    help_trigger = card + ' button[id$="-web_search_policy-help-trigger"]'
     search = field('web_search')
     origin = f'http://127.0.0.1:{fixture.server_port}'
     first_endpoint = origin + '/v1/tools/search'
@@ -86,10 +87,10 @@ def exercise_search_allow(ui, endpoint, token, fixture, output, report, observe)
             ui.js("document.querySelector(arguments[0]).scrollIntoView({block:'center',inline:'nearest'});", selector)
             expression = """(([selector,companion]) => {
               const input=document.querySelector(selector), dialog=input?.closest('#settings-dialog');
-              const body=input?.closest('.settings-body'), label=input?.closest('label');
-              const hint=companion?document.querySelector(companion):null;
+              const body=input?.closest('.settings-body'), row=input?.closest('.settings-toggle-row');
+              const companionNode=companion?document.querySelector(companion):null;
               const d=dialog?.getBoundingClientRect(), b=body?.getBoundingClientRect();
-              if(!d||!b||!label||(companion&&!hint))return false;
+              if(!d||!b||!row||(companion&&!companionNode))return false;
               const reachable=node=>{
                 const box=node.getBoundingClientRect();
                 return box.width>0&&box.height>0&&box.left>=Math.max(0,d.left,b.left)
@@ -97,9 +98,9 @@ def exercise_search_allow(ui, endpoint, token, fixture, output, report, observe)
                   &&box.bottom<=Math.min(innerHeight,d.bottom,b.bottom)
                   &&node.contains(document.elementFromPoint(box.x+box.width/2,box.y+box.height/2));
               };
-              return innerWidth===450&&!input.disabled&&reachable(input)&&reachable(label)
+              return innerWidth===450&&!input.disabled&&reachable(input)&&reachable(row)
                 &&dialog.scrollWidth<=dialog.clientWidth+1&&body.scrollWidth<=body.clientWidth+1
-                &&(!hint||reachable(hint));
+                &&(!companionNode||reachable(companionNode));
             })(""" + json.dumps([selector, companion]) + ')'
             ui.check(label, expression)
             ui.snapshot(output, screenshot, 450, 900, preserve_scroll=True)
@@ -129,8 +130,26 @@ def exercise_search_allow(ui, endpoint, token, fixture, output, report, observe)
     ui.click(search)
     blocked('unsaved search supplier defaults to Ask')
     first = save('saved search supplier is Ask and Core supplies canonical endpoint', 'legacy', origin, first_endpoint)
+    ui.check('search trust explanation stays collapsed behind a question-mark trigger', """(() => {
+      const trigger=document.querySelector(""" + json.dumps(help_trigger) + """), hint=document.querySelector(""" + json.dumps(hint) + """);
+      return trigger?.tagName==='BUTTON'&&trigger.type==='button'&&trigger.hasAttribute('data-field-help')
+        &&trigger.getAttribute('aria-controls')===hint?.id&&trigger.getAttribute('aria-expanded')==='false'
+        &&hint?.hidden===true&&hint.getAttribute('role')==='note'
+        &&hint.textContent.includes(""" + json.dumps(first_endpoint) + """);
+    })()""")
+    ui.click(help_trigger)
+    ui.check('search trust help shows reviewed endpoint and transport on demand without toggling trust', """(() => {
+      const trigger=document.querySelector(""" + json.dumps(help_trigger) + """), hint=document.querySelector(""" + json.dumps(hint) + """);
+      const choice=document.querySelector(""" + json.dumps(choice) + """), rect=hint?.getBoundingClientRect();
+      return trigger?.getAttribute('aria-expanded')==='true'&&hint?.hidden===false
+        &&rect.width>0&&rect.left>=0&&rect.right<=innerWidth
+        &&hint.textContent.includes('请求头 ENV 引用：无')&&hint.textContent.includes('代理：无')
+        &&hint.textContent.includes('可跳过常规审批')&&!choice.checked;
+    })()""")
+    ui.click(help_trigger)
+    ui.check('search trust help collapses again', f"document.querySelector({json.dumps(hint)}).hidden===true")
 
-    with narrow_reachable(choice, 'review and Allow control reachable at 450px', 'search-allow-review-narrow', hint):
+    with narrow_reachable(choice, 'review and Allow control reachable at 450px', 'search-allow-review-narrow', help_trigger):
         ui.click(choice)
         save('explicit Allow persists the reviewed binding on readback', 'legacy', origin, first_endpoint,
              first['binding_sha256'])

@@ -544,8 +544,8 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       runtimeToggle.textContent = runtimeUnlocked ? '锁定编辑' : '解锁编辑';
     }
     const hint = runtimeUnlocked ? '运行参数已解锁。离开此页后会自动锁定。'
-      : runtimeDirty ? '已锁定（含未保存草稿）'
-      : '已锁定（解锁后可编辑）';
+      : runtimeDirty ? '已锁定，含未保存草稿'
+      : '已锁定';
     const note = $('settings-runtime-edit-status');
     if (note && note.textContent !== hint) note.textContent = hint;
   }
@@ -658,7 +658,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     if (caps) {
       const list = Array.isArray(response?.prompt_capabilities) ? response.prompt_capabilities : [];
       caps.textContent = 'Core 提示能力：' + (list.length ? list.join('、') : '不可得')
-        + '。工具定义 与当前上下文由 Core 在每次请求中注入；本页不编辑、重建或授权工具。';
+        + '。工具定义与当前上下文由 Core 在每次请求中注入；本页不编辑、重建或授权工具。';
     }
   }
   function restoreBuiltin(level) {
@@ -748,7 +748,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     head.append(remove); card.append(head);
     const grid = el(doc, 'div', 'settings-grid'); card.append(grid);
     const aliasWrap = el(doc, 'div', 'settings-field');
-    const aliasLabel = el(doc, 'label', '', '别名（稳定来源名）');
+    const aliasLabel = el(doc, 'label', '', '别名');
     const aliasId = 'settings-skill-extra-' + row.key + '-alias';
     aliasLabel.setAttribute('for', aliasId);
     const alias = el(doc, 'input'); alias.id = aliasId; alias.value = row.alias;
@@ -758,7 +758,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       if (!runtimeEditable()) return;
       row.alias = alias.value; markDirty(true); renderSkillDiagnostics();
     };
-    aliasWrap.append(aliasLabel, alias, el(doc, 'p', 'hint', '用于 extra.<alias>:name。'));
+    aliasWrap.append(aliasLabel, alias, el(doc, 'p', 'hint', '稳定来源名，用于 extra.<alias>:name。'));
     grid.append(aliasWrap);
     const pathWrap = el(doc, 'div', 'settings-field');
     const pathLabel = el(doc, 'label', '', '目录绝对路径');
@@ -828,7 +828,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     }
     note.textContent = '技能来源和停用列表下一步生效；不会启动请求或执行脚本。';
     setText('settings-skills-count', '附加技能目录：' + skills.extra.length + ' / ' + SKILLS_MAX_EXTRA);
-    setText('settings-skills-status', '修改仅在保存后对下一步 生效。');
+    setText('settings-skills-status', '');
     const host = $('settings-skills-extra-list');
     if (host) {
       host.replaceChildren();
@@ -1096,12 +1096,12 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     const restartNote = $('settings-tools-restart-note');
     if (restartNote) {
       restartNote.hidden = !toolsRestart;
-      restartNote.textContent = toolsRestart ? '工具配置已保存，需要重启 Core 后生效；当前运行中的轮次 不受影响。' : '';
+      restartNote.textContent = toolsRestart ? '工具配置已保存，需要重启 Core 后生效；当前运行中的轮次不受影响。' : '';
     }
     const banner = $('settings-restart-banner');
     if (banner) {
       banner.hidden = !toolsRestart;
-      banner.textContent = toolsRestart ? '工具配置已保存，需要重启 Core 后生效；当前运行中的轮次 不受影响。在重启前，本页会持续显示此提示。' : '';
+      banner.textContent = toolsRestart ? '工具配置已保存，需要重启 Core 后生效；当前运行中的轮次不受影响。在重启前，本页会持续显示此提示。' : '';
     }
   }
   function render() {

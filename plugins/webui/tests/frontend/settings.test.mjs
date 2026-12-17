@@ -1315,7 +1315,7 @@ test('api key file path stays a labeled text input while direct key is a passwor
   const secret=nodes.find(n=>n.tagName==='INPUT'&&n.type==='password');
   assert.ok(secret, 'direct API key password input missing');
   assert.match(secret.id,/settings-provider-.*-api-key$/);
-  assert.equal(secret.placeholder,'直接粘贴 API 密钥（服务端私有文件 0600，不回显）');
+  assert.equal(secret.placeholder,'直接粘贴 API 密钥');
   assert.equal(secret.autocomplete,'new-password');
   assert.equal(secret.value,'');
   assert.ok(nodes.some(n=>n.tagName==='P'&&n.textContent.includes('直填密钥优先')), 'direct-key precedence hint missing');
@@ -1871,7 +1871,7 @@ test('provider and model labels use Chinese business names, not raw keys', async
   await f.view.load();
   const labels = descendants(f.node('settings-providers'))
     .filter(node => node.tagName === 'LABEL').map(node => node.textContent);
-  for (const text of ['服务商 ID', '显示名称', '协议类型', '接口地址', 'API 密钥（直填，服务端托管）',
+  for (const text of ['服务商 ID', '显示名称', '协议类型', '接口地址', 'API 密钥（直填）',
     '连接超时（毫秒）', '上下文窗口（输入上限）', '最大输出词元数', '请求模型名']) {
     assert.ok(labels.some(label => label.includes(text)), 'missing label ' + text);
   }
@@ -1987,7 +1987,7 @@ test('direct API key is write-only, sent in credentials and cleared without DOM 
   assert.equal(input.type, 'password');
   assert.equal(input.disabled, false);
   assert.equal(input.autocomplete, 'new-password');
-  assert.match(input.placeholder, /服务端私有文件 0600，不回显/);
+  assert.match(input.placeholder, /直接粘贴 API 密钥/);
   const secret = 'sk-test-only-not-real';
   input.value = secret;
   input.oninput({target: input});
@@ -2581,7 +2581,27 @@ test('search Allow can only be staged after reviewing the saved target', async t
     ['enabled', 'web_search', 'web_search_policy']);
   assert.equal(field('web_search_policy').disabled, false);
   assert.equal(field('web_search_policy').checked, false);
-  assert.match(field('web_search_policy_hint').textContent, /https:\/\/api\.deepseek\.com\/v1\/tools\/search/);
+  assert.equal(field('web_search_policy').className, 'settings-toggle-input');
+  assert.equal(field('web_search_policy').getAttribute('role'), 'switch');
+  const helpTrigger = field('web_search_policy-help-trigger');
+  const helpNote = field('web_search_policy_hint');
+  assert.ok(helpTrigger && helpNote);
+  assert.equal(helpTrigger.type, 'button');
+  assert.equal(helpTrigger.getAttribute('data-field-help'), '');
+  assert.equal(helpTrigger.getAttribute('aria-controls'), helpNote.id);
+  assert.equal(helpTrigger.getAttribute('aria-expanded'), 'false');
+  assert.match(helpTrigger.getAttribute('aria-label'), /信任已核对的搜索端点与传输配置/);
+  assert.equal(helpNote.hidden, true);
+  assert.equal(helpNote.getAttribute('role'), 'note');
+  assert.equal(field('web_search_policy').getAttribute('aria-describedby'), helpNote.id);
+  const policyRow = rows.find(row => descendants(row).includes(helpTrigger));
+  assert.ok(policyRow);
+  assert.ok(descendants(policyRow).includes(helpNote), 'help panel stays inside the toggle row');
+  assert.equal(descendants(policyRow).some(node => node.className?.includes('settings-toggle-hint')), false);
+  assert.match(helpNote.textContent, /https:\/\/api\.deepseek\.com\/v1\/tools\/search/);
+  assert.match(helpNote.textContent, /请求头 ENV 引用：x-org → ORG_ENV；x-trace → TRACE_ENV/);
+  assert.match(helpNote.textContent, /代理：ENV HTTPS_PROXY/);
+  assert.match(helpNote.textContent, /可跳过常规审批/);
   pick(field('web_search_policy'), true);
   await f.view.save();
   assert.deepEqual(writes[0].providers.legacy.web_search_policy, {mode:'allow',binding_sha256:'a'.repeat(64)});
@@ -2707,7 +2727,13 @@ test('provider behavior switches render in one aligned group with stable field i
   assert.ok(input, 'the stable provider field id is kept');
   assert.equal(input.className, 'settings-toggle-input');
   assert.equal(input.type, 'checkbox');
-  assert.equal(rows[0].tagName, 'LABEL');
+  assert.equal(input.getAttribute('role'), 'switch');
+  assert.equal(rows[0].tagName, 'DIV');
+  assert.ok(descendants(rows[0]).some(node => node.tagName === 'LABEL'
+    && node.getAttribute('for') === 'settings-provider-' + key + '-enabled'));
+  const enabledHelp = rows[0].childNodes.find(node => node.id === 'settings-provider-' + key + '-enabled-help');
+  assert.ok(enabledHelp && enabledHelp.hidden === true, 'toggle help stays inside its row to preserve group separators');
+  assert.equal(input.getAttribute('aria-describedby'), enabledHelp.id);
   assert.match(descendants(group).find(node => node.className?.includes('settings-toggle-group-title')).textContent, /行为与开关/);
 });
 

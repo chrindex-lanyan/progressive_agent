@@ -8,6 +8,8 @@ export function createPanelTabs(nav, entries, {document: doc = globalThis.docume
   const entryHidden = entry => entry.members.every(panel => panel.hidden);
   const owns = (entry, id) => entry.id === id || entry.members.some(panel => panel.id === id);
   let selected = panels.find(entry => entry.members.some(panel => panel.open && !panel.hidden))?.id;
+  const collapsible = panel => panel.dataset.tabCollapsible === 'true';
+  const expandedState = new WeakMap();
   nav.setAttribute('role', 'tablist');
   nav.replaceChildren();
   const extras = more && doc.createElement('div');
@@ -61,8 +63,9 @@ export function createPanelTabs(nav, entries, {document: doc = globalThis.docume
     // Existing views may reveal a detail after an explicit user operation.
     for (const panel of entry.members) {
       panel.addEventListener?.('toggle', () => {
+        if (collapsible(panel) && panel.dataset.tabActive === 'true' && !panel.hidden) expandedState.set(panel, panel.open);
         if (panel.open && !panel.hidden && selected !== entry.id) select(entry.id);
-        else if (selected === entry.id && !panel.hidden && !panel.open) sync();
+        else if (!collapsible(panel) && selected === entry.id && !panel.hidden && !panel.open) sync();
       });
     }
     (extras && entry.extra ? extras : nav).append(button);
@@ -85,7 +88,7 @@ export function createPanelTabs(nav, entries, {document: doc = globalThis.docume
       more.hidden = !hasExtras || !hasPrimary || unified;
       more.setAttribute('aria-expanded', String(expanded));
       more.setAttribute('aria-label', expanded ? '收起更多工具' : '展开更多工具，共 ' + visibleExtras.length + ' 项');
-      more.textContent = expanded ? '收起 ▴' : '更多 ' + visibleExtras.length + ' ▾';
+      more.textContent = expanded ? '收起' : '更多 ' + visibleExtras.length;
       extras.hidden = !expanded;
     }
     const available = panels.filter(visible);
@@ -100,7 +103,12 @@ export function createPanelTabs(nav, entries, {document: doc = globalThis.docume
         const panelActive = active && !panel.hidden;
         panel.dataset.tabActive = String(panelActive);
         panel.setAttribute('aria-hidden', String(!panelActive));
-        panel.open = panelActive;
+        if (collapsible(panel)) {
+          if (!expandedState.has(panel)) expandedState.set(panel, panel.open);
+          panel.open = panelActive && expandedState.get(panel);
+        } else {
+          panel.open = panelActive;
+        }
       }
     }
     nav.hidden = available.length === 0;

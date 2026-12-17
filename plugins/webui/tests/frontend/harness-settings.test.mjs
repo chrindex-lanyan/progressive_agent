@@ -580,7 +580,10 @@ test('settings center markup has labels for every harness control and no passwor
 test('prompt help explains choices without changing wire values', () => {
   const html = readFileSync(new URL('../../static/index.html', import.meta.url), 'utf8');
   const panel = html.match(/<section id="settings-panel-prompts"[\s\S]*?<\/section>/)[0];
-  const help = panel.match(/<ul id="settings-prompt-help"[\s\S]*?<\/ul>/)[0];
+  const help = panel.match(/<div id="settings-prompt-help"[\s\S]*?<\/div>/)[0];
+  assert.match(panel, /<button id="settings-prompt-help-trigger"[^>]*aria-controls="settings-prompt-help"[^>]*aria-expanded="false"/);
+  assert.match(help, /<ul class="settings-prompt-help">/);
+  assert.match(help, /^<div id="settings-prompt-help" class="field-help-panel" role="note" hidden>/);
   assert.doesNotMatch(help, /null|TOML|显式空串|空覆盖/);
   assert.match(help, /全局使用内置提示；工作区跟随全局提示/);
   assert.match(help, /替换默认提示，而不是追加/);

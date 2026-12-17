@@ -110,23 +110,23 @@ test('minPrimary: 2 enters unified 3x3 grid when 1 primary + 8 extras are visibl
   assert.equal(group.hidden,true);
   assert.equal(more.getAttribute('aria-expanded'),'false');
   assert.equal(more.getAttribute('aria-label'),'展开更多工具，共 8 项');
-  assert.equal(more.textContent,'更多 8 ▾');
-  // Explicit expand/collapse toggles text between 收起 ▴ and 更多 N ▾.
+  assert.equal(more.textContent,'更多 8');
+  // Explicit expand/collapse toggles text between 收起 and 更多 N; the arrow is drawn by CSS.
   more.onclick();
   assert.equal(group.hidden,false);
   assert.equal(more.getAttribute('aria-expanded'),'true');
   assert.equal(more.getAttribute('aria-label'),'收起更多工具');
-  assert.equal(more.textContent,'收起 ▴');
+  assert.equal(more.textContent,'收起');
   more.onclick();
   assert.equal(group.hidden,true);
   assert.equal(more.getAttribute('aria-expanded'),'false');
   assert.equal(more.getAttribute('aria-label'),'展开更多工具，共 8 项');
-  assert.equal(more.textContent,'更多 8 ▾');
+  assert.equal(more.textContent,'更多 8');
   // Dynamic count reflects hidden extras.
   panels.get('progress-panel').hidden=true;
   tabs.sync();
   assert.equal(more.getAttribute('aria-label'),'展开更多工具，共 7 项');
-  assert.equal(more.textContent,'更多 7 ▾');
+  assert.equal(more.textContent,'更多 7');
 });
 
 test('active extra panel stays expanded when exiting unified mode until user collapses it',()=>{
@@ -150,11 +150,11 @@ test('active extra panel stays expanded when exiting unified mode until user col
   assert.equal(nav.dataset.unified,undefined);
   assert.equal(more.hidden,false);
   assert.equal(group.hidden,false);
-  assert.equal(more.textContent,'收起 ▴');
+  assert.equal(more.textContent,'收起');
   assert.equal(tabs.selected(),'e1');
   more.onclick();
   assert.equal(group.hidden,true);
-  assert.equal(more.textContent,'更多 2 ▾');
+  assert.equal(more.textContent,'更多 2');
   assert.equal(tabs.selected(),'p1');
 });
 
@@ -184,4 +184,44 @@ test('grouped tab ids activate all visible member panels and route select by mem
   tabs.sync();
   assert.equal(g1.dataset.tabActive, 'true');
   assert.equal(g2.dataset.tabActive, 'false');
+});
+
+test('collapsible grouped panels keep their folded state across tab switches', () => {
+  const usage = new Node('details'), activity = new Node('details'),
+    approvals = new Node('details'), model = new Node('details');
+  usage.id = 'usage-panel'; usage.open = true; usage.hidden = false;
+  activity.id = 'activity-details'; activity.open = false; activity.hidden = false;
+  approvals.id = 'approvals-panel'; approvals.open = false; approvals.hidden = false;
+  approvals.dataset.tabCollapsible = 'true';
+  model.id = 'model-panel'; model.open = true; model.hidden = false;
+  const panels = {'usage-panel': usage, 'activity-details': activity, 'approvals-panel': approvals, 'model-panel': model};
+  const nav = new Node('nav'); nav.id = 'inspector-nav';
+  const tabs = createPanelTabs(nav, [
+    {id: 'usage-panel', ids: ['usage-panel', 'activity-details', 'approvals-panel'], label: '用量与运行'},
+    {id: 'model-panel', label: '模型'},
+  ], {document: {getElementById: id => panels[id], createElement: tag => new Node(tag)}});
+  assert.equal(tabs.selected(), 'usage-panel');
+  assert.equal(usage.open, true);
+  assert.equal(activity.open, true, 'non-collapsible grouped members still open with their tab');
+  assert.equal(approvals.open, false, 'collapsible group member keeps its default folded state');
+  assert.equal(approvals.dataset.tabActive, 'true');
+
+  approvals.open = true; approvals.dispatch('toggle');
+  tabs.sync();
+  assert.equal(approvals.open, true, 'opening a grouped disclosure survives sync');
+  tabs.select('model-panel');
+  assert.equal(approvals.open, false, 'inactive grouped disclosure closes with its tab');
+  assert.equal(activity.open, false);
+  assert.equal(model.open, true);
+  assert.equal(tabs.select('approvals-panel'), true);
+  assert.equal(tabs.selected(), 'usage-panel');
+  assert.equal(approvals.open, true, 'the expanded state is restored when returning');
+  assert.equal(activity.open, true);
+
+  approvals.open = false; approvals.dispatch('toggle');
+  tabs.sync();
+  assert.equal(approvals.open, false, 'closing a grouped disclosure is not undone by sync');
+  tabs.select('model-panel');
+  assert.equal(tabs.select('usage-panel'), true);
+  assert.equal(approvals.open, false, 'a folded state is preserved across tab switches');
 });

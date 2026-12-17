@@ -234,7 +234,7 @@ export function createBlackboardView(state,{rpc,onUnauthorized,document:doc=glob
   const key=()=>JSON.stringify([available(),canEdit(),state.workspaceId,state.session?.id,state.epoch,state.connectionEpoch]);
   let scope, request, pending=false, enabled=false, pendingEnabled=null, content='', lineCount=0, saving=false, editing=false, dirtyRefresh=false;
   function statusSummary() {
-    if (!enabled) return lineCount ? '未启用 · 已有 ' + lineCount + ' 行' : '未启用';
+    if (!enabled) return lineCount ? '已有 ' + lineCount + ' 行' : '';
     return lineCount ? '@blackboard.md · ' + lineCount + ' 行' : '[空] · @blackboard.md';
   }
   function resetPreviewFit() {

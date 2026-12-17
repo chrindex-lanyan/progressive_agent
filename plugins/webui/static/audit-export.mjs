@@ -1,7 +1,8 @@
 import {context, current, decimal} from './state.mjs';
 
 const PAGE_SIZE = 100;
-const MAX_PAGES = 8;
+const MAX_PAGES = 50;
+const SCAN_LIMIT = PAGE_SIZE * MAX_PAGES;
 const RPC_TIMEOUT_MS = 5000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const TIMESTAMP = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)$/;
@@ -137,7 +138,7 @@ export function createAuditExport({state, rpc, button, status, download=download
       const report = {format:'progressive-agent-audit-metadata',schema_version:1,session_id:ctx.session_id,
         workspace_id:workspaceId,scan_through_seq:after,scan_limit_reached:full,events};
       if (!download(report,'session-audit-'+ctx.session_id+'.json',valid) || !valid()) return false;
-      status.textContent = '已导出 '+events.length+' 条'+(full?'（达 800 条上限）':'');
+      status.textContent = '已导出 '+events.length+' 条'+(full?'（达 '+SCAN_LIMIT+' 条上限）':'');
       return true;
     } catch {
       if (valid()) status.textContent = '导出失败，请重试';

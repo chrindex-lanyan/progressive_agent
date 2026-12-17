@@ -565,7 +565,7 @@ def open_global_team_default(ui, enabled, workspace_path=None, revision=None):
         condition(ui, 'empty workbench exposes global settings and the shared library',
                   "document.querySelector('#settings-dialog').open && "
                   "document.querySelectorAll('#settings-btn').length === 1 && "
-                  "document.querySelector('.topbar #settings-btn') && "
+                  "document.querySelector('.sidebar-footer #settings-btn') && "
                   "!document.querySelector('#session-sidebar #settings-btn,#global-settings-btn,#global-settings-dialog') && "
                   "!document.querySelector('#settings-no-workspace').hidden && "
                   "['global','provider','ingress','runtime','prompts','tools','archive','system'].every(tab => {"

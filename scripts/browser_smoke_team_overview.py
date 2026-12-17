@@ -85,7 +85,7 @@ def exercise_initial_team_reads(ui, caps_now, scope):
               const call=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.completion.list'&&x.result);
               const get=[...window.smokeObservations.rpc].reverse().find(x=>x.method==='team.get'&&x.result);
               return !!call && Object.keys(call.params).sort().join(',')==='limit,session_id'
-                && call.params.session_id===get.result.session_id && call.params.limit===50
+                && call.params.session_id===get.result.session_id && call.params.limit===100
                 && Array.isArray(call.result) && call.result.length===0
                 && document.querySelector('#settings-team-completion-status').textContent.includes('已读取 0 条')
                 && document.querySelector('#settings-team-completion-list').textContent.includes('当前没有持久 completion')

@@ -767,6 +767,7 @@ def exercise_chrome_prune(ui, endpoint, token, workspace, downloads, fixture, re
              f"{writes}.length===1 && {writes}[0].params.session_id==={json.dumps(session_id)}"
              f" && {writes}[0].result?.verification?.resolution==='acknowledged_unknown'"
              " && document.querySelector('#tool-outcome-notice').hidden && !document.querySelector('#resume-btn').disabled"
+             " && !document.querySelector('#reset-budget').checked"
              " && document.querySelector('#control-chips').textContent.includes('用户停止：是')")
     assert_model_calls(fixture, 1)
     ui.type('#composer-input', next_prompt)
@@ -776,6 +777,10 @@ def exercise_chrome_prune(ui, endpoint, token, workspace, downloads, fixture, re
              f" && r.params.session_id==={json.dumps(session_id)} && r.params.text==={json.dumps(next_prompt)} && r.result?.queued)")
     assert_model_calls(fixture, 1)
     ui.panel('#activity-details')
+    ui.click('#run-actions-toggle')
+    ui.check('reset budget switch gates stop controls without disabling resume', "document.querySelector('#reset-budget').checked===false&&!document.querySelector('#resume-btn').disabled&&!document.querySelector('#stop-boundary-btn').disabled")
+    ui.click('#reset-budget')
+    ui.check('enabling reset budget disables stop actions while resume stays available', "document.querySelector('#reset-budget').checked&&!document.querySelector('#resume-btn').disabled&&document.querySelector('#stop-boundary-btn').disabled&&document.querySelector('#stop-immediate-btn').disabled")
     ui.click('#resume-btn')
     wait_idle(ui, 2)
     ui.check('original tool result remains visibly unknown after the distinct new task',

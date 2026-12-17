@@ -1,5 +1,5 @@
 import {el,markdown,boundedPre} from '../renderers/safe.mjs';
-import {messageCopyButton} from '../renderers/messages.mjs';
+import {messageCopyButton,messageNode,transcriptRows,toolCard} from '../renderers/messages.mjs';
 import {formatLocalTime,formatTimeRange} from '../time.mjs';
 import {context,current} from '../state.mjs';
 import {humanizeError} from '../rpc.mjs';
@@ -33,6 +33,130 @@ function stepUsageLabel(usage) {
   if (usage.prepared === 0) return '已准备步骤 0';
   const percent = Math.round(10_000 * usage.reported / usage.prepared) / 100;
   return '已准备步骤中报告总 token 的比例 ' + count(usage.reported) + '/' + count(usage.prepared) + '（' + percent + '%）';
+}
+
+const RUN_TEXT_MAX = 16 * 1024;
+const RUN_DETAIL_MAX = 512 * 1024;
+const runStatuses = new Set(['prepared','responded','failed','unknown']);
+function durationBetween(start, end) {
+  const a = typeof start === 'string' ? Date.parse(start) : NaN;
+  const b = typeof end === 'string' ? Date.parse(end) : NaN;
+  return Number.isFinite(a) && Number.isFinite(b) && b >= a ? b - a : undefined;
+}
+function textBytes(encoder, raw, limit = RUN_TEXT_MAX) {
+  if (typeof raw !== 'string' || raw.length > limit * 3) return -1;
+  const size = encoder.encode(raw).length;
+  return size <= limit ? size : -1;
+}
+function validMessageRun(run, encoder) {
+  if (!run || typeof run !== 'object' || typeof run.run_id !== 'string' || !run.run_id
+    || typeof run.status !== 'string' || !run.status || typeof run.truncated !== 'boolean'
+    || !Array.isArray(run.steps) || run.steps.length > 64) return false;
+  let bytes = 0;
+  for (const step of run.steps) {
+    if (!step || typeof step !== 'object' || !Number.isSafeInteger(step.index) || step.index <= 0
+      || !runStatuses.has(step.status) || typeof step.created_at !== 'string'
+      || !(step.completed_at === null || typeof step.completed_at === 'string')
+      || !(step.finish_reason === null || typeof step.finish_reason === 'string')
+      || !(step.content === null || typeof step.content === 'string')
+      || !(step.reasoning_content === null || typeof step.reasoning_content === 'string')
+      || typeof step.content_truncated !== 'boolean' || typeof step.reasoning_truncated !== 'boolean'
+      || typeof step.truncated !== 'boolean' || !Array.isArray(step.tools) || step.tools.length > 64) return false;
+    if (step.failure != null) {
+      if (typeof step.failure !== 'object' || typeof step.failure.record_id !== 'string'
+        || !(step.failure.kind == null || typeof step.failure.kind === 'string')
+        || !(step.failure.code == null || typeof step.failure.code === 'string')
+        || !(step.failure.http_status == null || Number.isSafeInteger(step.failure.http_status))) return false;
+    }
+    for (const raw of [step.content, step.reasoning_content]) {
+      if (raw === null) continue;
+      const size = textBytes(encoder, raw);
+      if (size < 0) return false;
+      bytes += size;
+    }
+    for (const tool of step.tools) {
+      if (!tool || typeof tool !== 'object' || typeof tool.provider_tool_id !== 'string'
+        || typeof tool.name !== 'string' || typeof tool.arguments !== 'string'
+        || !(tool.result === null || typeof tool.result === 'string')
+        || typeof tool.status !== 'string'
+        || !(tool.effect === null || typeof tool.effect === 'string')
+        || typeof tool.created_at !== 'string'
+        || !(tool.started_at === null || typeof tool.started_at === 'string')
+        || !(tool.finished_at === null || typeof tool.finished_at === 'string')
+        || typeof tool.arguments_truncated !== 'boolean' || typeof tool.result_truncated !== 'boolean') return false;
+      for (const raw of [tool.arguments, tool.result]) {
+        if (raw === null) continue;
+        const size = textBytes(encoder, raw);
+        if (size < 0) return false;
+        bytes += size;
+      }
+    }
+    if (bytes > RUN_DETAIL_MAX) return false;
+  }
+  return true;
+}
+// Render one durable member step timeline with the same transcript primitives
+// as the main conversation. Only display text/tool fields cross this boundary.
+function memberRunActivity(run, finalContent) {
+  const group = el(document, 'div', 'team-observer-run-steps-timeline');
+  group.dataset.runId = run.run_id;
+  let truncated = run.truncated === true;
+  for (const step of run.steps) {
+    if (step.truncated || step.content_truncated || step.reasoning_truncated
+      || step.tools.some(tool => tool.arguments_truncated || tool.result_truncated)) truncated = true;
+    let content = typeof step.content === 'string' ? step.content : '';
+    if (content.trim() && content === finalContent) content = '';
+    const reasoning = typeof step.reasoning_content === 'string' ? step.reasoning_content : '';
+    const toolCalls = step.tools.map(tool => ({
+      id: tool.provider_tool_id,
+      type: 'function',
+      function: {name: tool.name, arguments: tool.arguments},
+    }));
+    const records = [];
+    if (content.trim() || reasoning.trim() || toolCalls.length) {
+      const message = {role: 'assistant', content};
+      if (reasoning.trim()) message.reasoning_content = reasoning;
+      if (toolCalls.length) message.tool_calls = toolCalls;
+      records.push({
+        event_id: 'member-step:' + run.run_id + ':' + step.index + ':assistant',
+        type: 'model.response',
+        created_at: step.created_at,
+        message,
+      });
+    }
+    const effects = new Map();
+    for (const tool of step.tools) {
+      if (typeof tool.result !== 'string') continue;
+      const id = 'member-step:' + run.run_id + ':' + step.index + ':tool:' + tool.provider_tool_id;
+      effects.set(id, tool.effect ?? undefined);
+      records.push({
+        event_id: id,
+        type: 'tool.result',
+        created_at: tool.finished_at ?? tool.created_at,
+        message: {role: 'tool', tool_call_id: tool.provider_tool_id, content: tool.result},
+        tool_effect: tool.effect ?? undefined,
+        duration_ms: durationBetween(tool.started_at, tool.finished_at),
+      });
+    }
+    const options = {toolEffect: id => effects.get(id)};
+    for (const row of transcriptRows(records)) {
+      const node = row.item ? messageNode(document, row.item, options) : toolCard(document, row, options);
+      if (node) group.append(node);
+    }
+    if (step.failure) {
+      const evidence = [
+        step.failure.kind && '类别 ' + value(step.failure.kind),
+        step.failure.code && '代码 ' + value(step.failure.code),
+        step.failure.http_status != null && 'HTTP ' + count(step.failure.http_status),
+      ].filter(Boolean);
+      group.append(el(document, 'p', 'hint team-observer-step-failure',
+        '步骤 ' + count(step.index) + ' 失败' + (evidence.length ? ' · ' + evidence.join(' · ') : '')));
+    } else if (step.status === 'prepared') {
+      group.append(el(document, 'p', 'hint', '步骤 ' + count(step.index) + ' 尚未收到回执。'));
+    }
+  }
+  if (truncated) group.append(el(document, 'p', 'hint', '部分步骤内容已截断。'));
+  return group.childNodes.length ? group : null;
 }
 
 export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, onPage, onStateChange, completionReportReady, clock = globalThis}) {
@@ -380,7 +504,8 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
     }
     history.replaceChildren();
     if (stepPage && !dto.runs.some(run => run.run_id === stepPage.run)) closeSteps();
-    renderRows(history, dto.history.messages, '[空]', message => {
+    if (!dto.history.messages.length) history.append(el(document, 'p', 'empty', '[空]'));
+    for (const message of dto.history.messages) {
       const isUser = message.role === 'user';
       const item = el(document, 'article', 'msg-row ' + (isUser ? 'msg-user' : 'msg-assistant') + ' team-observer-msg is-' + message.role);
       item.dataset.role = message.role;
@@ -404,8 +529,15 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
         }
       }
       if (message.truncated) item.append(el(document, 'p', 'hint', '正文已截断。'));
-      return item;
-    });
+      const activity = message.run ? memberRunActivity(message.run, message.content) : null;
+      if (isUser) {
+        history.append(item);
+        if (activity) history.append(activity);
+      } else {
+        if (activity) history.append(activity);
+        history.append(item);
+      }
+    }
     renderObserverRunsAndTools(dto);
   }
   function valid(dto, params) {
@@ -422,6 +554,7 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
       if (typeof message?.id !== 'string' || !['user','assistant'].includes(message.role)
         || typeof message.truncated !== 'boolean' || typeof message.content !== 'string'
         || message.content.length > 32 * 1024) return false;
+      if (message.run != null && !validMessageRun(message.run, encoder)) return false;
       const size = encoder.encode(message.content).length;
       bytes += size;
       return size <= 32 * 1024 && bytes <= 96 * 1024;

@@ -2,6 +2,7 @@ import {context,current} from './state.mjs';
 import {el,filePreview,clipped} from './renderers/safe.mjs';
 import {collectArchive} from './exports.mjs';
 
+const MAX_TEXT_PREVIEW_BYTES=256*1024;
 const tools=new Map([['file.read','已保存的文件片段'],['command.execute','已保存的命令输出'],['document.inspect','文档原件'],['document.write','已生成的文档']]);
 const formats=new Map([
   ['text/plain; charset=utf-8','文本'],['application/pdf','PDF'],
@@ -60,9 +61,9 @@ export function createArtifactViews(state,{rpc,urlApi=globalThis.URL}={}){
           const show=el(doc,'button','','预览文本');show.type='button';
           show.onclick=()=>{
             if(!live(entry))return;
-            const text=new TextDecoder().decode(bytes.subarray(0,32768));
+            const text=new TextDecoder().decode(bytes.subarray(0,MAX_TEXT_PREVIEW_BYTES));
             preview.replaceChildren(filePreview(doc,text,previewPath));
-            if(bytes.length>32768)preview.append(el(doc,'p','hint','仅预览前 32 KiB，完整内容请下载。'));
+            if(bytes.length>MAX_TEXT_PREVIEW_BYTES)preview.append(el(doc,'p','hint','仅预览前 256 KiB，完整内容请下载。'));
             show.disabled=true;
           };actions.append(show);
         }

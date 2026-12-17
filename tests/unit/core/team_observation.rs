@@ -437,8 +437,8 @@ async fn team_observation_core_safe_metadata_and_no_run_side_effects() {
             VALUES(?1,?2,?3,?4,'REDACT-ME','REDACT-ME',?5,?6,?7,?8,?9,?9,?9,?10,?11,?12)",
             params![run,team.to_string(),member.to_string(),if newer_running {"running"} else {"completed"},usage,message.to_string(),AT,(!newer_running).then_some(AT),if n >= 11 {2} else {0},if n == 11 {345} else {0},(n >= 11).then_some("{}"),n>=11]).unwrap();
         f.db.execute("INSERT INTO team_member_tool_calls(id,team_id,member_id,run_id,step_index,provider_tool_id,tool_name,arguments_raw,status,result_json,created_at,finished_at)
-            VALUES(?1,?2,?3,?1,1,'REDACT-ME','test_tool','REDACT-ME','result','{\"x\":\"REDACT-ME\"}',?4,?4)",
-            params![run,team.to_string(),member.to_string(),AT]).unwrap();
+            VALUES(?1,?2,?3,?1,1,?4,'test_tool','{\"path\":\"note.txt\"}','result','{\"x\":\"visible\"}',?5,?5)",
+            params![run,team.to_string(),member.to_string(),format!("call-{n}"),AT]).unwrap();
     }
     f.db.execute("UPDATE team_member_runs SET status='failed',error_kind='http',error_code='http_status',http_status=429 WHERE id=?1",
         [Uuid::from_u128(10).to_string()]).unwrap();
@@ -540,6 +540,24 @@ async fn team_observation_core_safe_metadata_and_no_run_side_effects() {
     assert_eq!(
         calls[0],
         json!({"run_id":Uuid::from_u128(12),"name":"test_tool","status":"result","created_at":AT,"finished_at":AT})
+    );
+    let history_message = &result["history"]["messages"][0];
+    assert_eq!(history_message["run"]["run_id"], json!(Uuid::from_u128(12)));
+    assert_eq!(history_message["run"]["status"], "running");
+    assert_eq!(history_message["run"]["steps"].as_array().unwrap().len(), 2);
+    assert_eq!(history_message["run"]["steps"][0]["status"], "responded");
+    assert_eq!(history_message["run"]["steps"][1]["status"], "prepared");
+    assert_eq!(
+        history_message["run"]["steps"][0]["tools"][0]["provider_tool_id"],
+        "call-12"
+    );
+    assert_eq!(
+        history_message["run"]["steps"][0]["tools"][0]["arguments"],
+        r#"{"path":"note.txt"}"#
+    );
+    assert_eq!(
+        history_message["run"]["steps"][0]["tools"][0]["result"],
+        r#"{"x":"visible"}"#
     );
     assert!(!result.to_string().contains("REDACT-ME"));
     let details = |member_id, run, after: Option<u32>| {

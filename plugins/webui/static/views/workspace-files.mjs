@@ -8,7 +8,7 @@
 
 import {humanizeError} from '../rpc.mjs';
 import {boundedPre, el, markdown} from '../renderers/safe.mjs';
-import {buildCodeViewer, detectLanguage, indentUnitFor, renderHighlightBackdrop} from '../renderers/code-highlight.mjs';
+import {buildCodeViewer, detectLanguage, indentUnitFor, renderHighlightBackdrop, HIGHLIGHT_BACKDROP_MAX_CHARS} from '../renderers/code-highlight.mjs';
 
 const IMAGE_INLINE_EXTS = new Set(['png', 'jpeg', 'webp', 'gif', 'bmp', 'ico', 'avif']);
 const IMAGE_MIME_BY_EXT = new Map([
@@ -464,7 +464,7 @@ export function createWorkspaceFilesView(state, {
   function syncEditorHighlight() {
     if (!editing || !currentFile) return;
     const lang = detectLanguage(currentFile.path);
-    const useOverlay = !wordWrap && draftText.length <= 131_072 && !!refs.editorCode && !!refs.editorBackdrop;
+    const useOverlay = !wordWrap && draftText.length <= HIGHLIGHT_BACKDROP_MAX_CHARS && !!refs.editorCode && !!refs.editorBackdrop;
     if (refs.editorWrap) {
       refs.editorWrap.classList.toggle('is-highlighted', useOverlay);
       refs.editorWrap.classList.toggle('is-wrap', wordWrap);

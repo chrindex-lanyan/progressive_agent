@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {followReasoningOnOpen,messageNode,renderPreview,toolCard,toolTitle,transcriptRows} from '../../static/renderers/messages.mjs';
 import {formatDuration,formatTimeRange} from '../../static/time.mjs';
+import {MAX_CHARS} from '../../static/renderers/safe.mjs';
 import {doc,descendants} from './fake-dom.mjs';
 
 // This test file runs in an isolated Node test process.
@@ -253,7 +254,7 @@ test('collapsed tool and reasoning headers show titles and durations while defer
 });
 
 test('reasoning uses the bounded tail, never tool arguments or HTML',()=>{
-  const row={...message('m','assistant',{content:'最终回复',reasoning_content:'old'.repeat(35000)+'\n<script>tail</script>',tool_calls:[call('t','sample',{privateArg:'not in assistant reply'})]}),request_duration_ms:3420};
+  const row={...message('m','assistant',{content:'最终回复',reasoning_content:'old'.repeat(Math.ceil(MAX_CHARS/3)+100)+'\n<script>tail</script>',tool_calls:[call('t','sample',{privateArg:'not in assistant reply'})]}),request_duration_ms:3420};
   const card=messageNode(doc,row);
   assert.ok(card.textContent.includes('最终回复'));
   assert.ok(!card.textContent.includes('privateArg'));

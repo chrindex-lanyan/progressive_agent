@@ -1,4 +1,5 @@
 import {el,clipped,markdown,boundedPre,codePreview,patchChildren,MAX_CHARS} from './safe.mjs';
+const MESSAGE_PREVIEW_CHARS=64*1024;
 import {canRenderPretty,renderToolPretty} from './tool-pretty.mjs';
 import {formatLocalTime,formatDuration} from '../time.mjs';
 
@@ -254,6 +255,55 @@ function noticeView(doc,value,parsed,body,bar) {
   bar.append(toggle);
   body.append(pretty,raw);
 }
+function reasoningDetails(doc,item,options,{roleLabel,sourceBadge=null,stamp}) {
+  const message=item.message??{};
+  const reasoning=reasoningText(message.reasoning_content);
+  const canExpand=!!options?.expandTranscript;
+  const largeThinking=canExpand&&item.thinking_truncated===true;
+  if(!reasoning&&!largeThinking)return null;
+  const details=el(doc,'details','message-reasoning'), body=reasoningViewport(doc);
+  details.dataset.foldKey=JSON.stringify([item.event_id,'thinking']);
+  if(!largeThinking)body.textContent=reasoning;
+  const summary=el(doc,'summary','reasoning-summary');
+  const roleNode=el(doc,'strong','msg-role',roleLabel);
+  const keepSelectable=event=>{event.preventDefault();};
+  roleNode.onclick=keepSelectable;
+  const trigger=el(doc,'span','reasoning-trigger',largeThinking?'思考（展开读取）':'思考');
+  summary.append(roleNode,trigger);
+  if(sourceBadge) {
+    sourceBadge.onclick=keepSelectable;
+    summary.append(sourceBadge);
+  }
+  const elapsed=durationBadge(doc,item.request_duration_ms,'主请求耗时（请求快照至响应落盘）');
+  if(elapsed) {
+    elapsed.onclick=keepSelectable;
+    summary.append(elapsed);
+  }
+  const foldIcon=el(doc,'span','reasoning-fold-icon');
+  foldIcon.setAttribute('aria-hidden','true');
+  summary.append(foldIcon);
+  if(stamp) {
+    const meta=el(doc,'div','msg-head reasoning-meta');
+    meta.append(stamp);
+    details.append(summary,meta,body);
+  }else details.append(summary,body);
+  if(largeThinking)options.expandTranscript(doc,details,body,{event_id:item.event_id,section:'thinking'});
+  else followReasoningOnOpen(details,body);
+  return details;
+}
+// The same thinking disclosure messageNode owns, exposed so a turn can place
+// the final answer's reasoning inside its work history and keep the answer
+// itself outside the fold.
+export function messageReasoningNode(doc,item,options) {
+  const message=item?.message??{};
+  const reminderLabel={'progress.reminder':'进展提醒','kb.wrapup.reminder':'资料整理提醒','goal.round':'目标续跑','team.mode.changed':'团队工具变更'}[item?.type];
+  const injectionOrigin=typeof item?.injection?.origin==='string'?item.injection.origin:'';
+  const machineNotice=!!injectionOrigin&&injectionOrigin!=='user';
+  const role=(reminderLabel||machineNotice)?'system':['assistant','user','tool','system'].includes(message.role)?message.role:'unknown';
+  if(role!=='assistant')return null;
+  const stamp=transcriptStamp(doc,item);
+  return reasoningDetails(doc,item,options,{roleLabel:messageRoleLabels.assistant,stamp});
+}
 export function messageNode(doc,item,options) {
   const message=item.message??{};
   const reminderLabel={'progress.reminder':'进展提醒','kb.wrapup.reminder':'资料整理提醒','goal.round':'目标续跑','team.mode.changed':'团队工具变更'}[item.type];
@@ -263,11 +313,11 @@ export function messageNode(doc,item,options) {
   const value=typeof item.display_content==='string'?item.display_content:message.content??'';
   const reasoning=role==='assistant'?reasoningText(message.reasoning_content):'';
   if(role==='tool')return toolCard(doc,{result:item},options);
-  if(role==='assistant'&&!reasoning&&typeof value==='string'&&!value.trim()&&!(options?.expandTranscript&&(item.thinking_truncated||item.body_truncated)))return null;
   const canExpand=!!options?.expandTranscript;
   const bodyClipped=(message.role==='user'&&typeof item.display_content==='string'?item.display_truncated:item.body_truncated)===true;
-  const largeThinking=canExpand&&item.thinking_truncated===true;
-  const hasReasoning=!!(reasoning||largeThinking);
+  const largeThinking=role==='assistant'&&canExpand&&item.thinking_truncated===true;
+  const hasReasoning=!options?.omitReasoning&&role==='assistant'&&!!(reasoning||largeThinking);
+  if(role==='assistant'&&!hasReasoning&&typeof value==='string'&&!value.trim()&&!(canExpand&&item.body_truncated===true))return null;
   const copyableText=(role==='user'||role==='assistant')&&typeof value==='string'&&value.trim().length>0?value:null;
   const article=el(doc,'article','msg-row msg-'+role+(machineNotice?' msg-notice':'')+(hasReasoning?' has-reasoning':'')); article.dataset.eventId=item.event_id;
   const roleLabel=reminderLabel??(machineNotice?inputOriginLabel(injectionOrigin):messageRoleLabels[role]);
@@ -285,35 +335,7 @@ export function messageNode(doc,item,options) {
   }
   let noticeFold=null;
   if(hasReasoning) {
-    const details=el(doc,'details','message-reasoning'), body=reasoningViewport(doc);
-    details.dataset.foldKey=JSON.stringify([item.event_id,'thinking']);
-    if(!largeThinking)body.textContent=reasoning;
-    const summary=el(doc,'summary','reasoning-summary');
-    const roleNode=el(doc,'strong','msg-role',roleLabel);
-    const keepSelectable=event=>{event.preventDefault();};
-    roleNode.onclick=keepSelectable;
-    const trigger=el(doc,'span','reasoning-trigger',largeThinking?'思考（展开读取）':'思考');
-    summary.append(roleNode,trigger);
-    if(sourceBadge) {
-      sourceBadge.onclick=keepSelectable;
-      summary.append(sourceBadge);
-    }
-    const elapsed=durationBadge(doc,item.request_duration_ms,'主请求耗时（请求快照至响应落盘）');
-    if(elapsed) {
-      elapsed.onclick=keepSelectable;
-      summary.append(elapsed);
-    }
-    const foldIcon=el(doc,'span','reasoning-fold-icon');
-    foldIcon.setAttribute('aria-hidden','true');
-    summary.append(foldIcon);
-    if(stamp) {
-      const meta=el(doc,'div','msg-head reasoning-meta');
-      meta.append(stamp);
-      details.append(summary,meta,body);
-    }else details.append(summary,body);
-    if(largeThinking)options.expandTranscript(doc,details,body,{event_id:item.event_id,section:'thinking'});
-    else followReasoningOnOpen(details,body);
-    article.append(details);
+    article.append(reasoningDetails(doc,item,options,{roleLabel,sourceBadge,stamp}));
   }else if(machineNotice) {
     noticeFold=el(doc,'details','system-notice-fold');
     noticeFold.dataset.foldKey=JSON.stringify([item.event_id,'notice']);
@@ -351,7 +373,7 @@ export function messageNode(doc,item,options) {
       const fold=el(doc,'details','transcript-long-body'),body=el(doc,'pre','transcript-expanded-text');
       fold.dataset.foldKey=JSON.stringify([item.event_id,'body']);
       body.setAttribute('tabindex','0');body.setAttribute('aria-label','消息正文，可滚动');
-      if(typeof value==='string'&&value)bodyHost.append(boundedPre(doc,clipped(value,4000),'message-text'));
+      if(typeof value==='string'&&value)bodyHost.append(boundedPre(doc,clipped(value,MESSAGE_PREVIEW_CHARS),'message-text'));
       fold.append(el(doc,'summary','','展开正文（按需读取）'),body);
       options.expandTranscript(doc,fold,body,{event_id:item.event_id,section:'body'});bodyHost.append(fold);
     }else if(role!=='assistant'||value)bodyHost.append(role==='assistant'?markdown(doc,value,options):boundedPre(doc,value,'message-text'));

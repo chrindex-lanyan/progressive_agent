@@ -432,6 +432,10 @@ pub fn run(launch: LaunchOptions) {
                         }
                         NewWindowResponse::Deny
                     });
+            // Linux AppImage draws its own titlebar (topbar + window controls in
+            // the WebUI) so the desktop has a single native-looking surface.
+            #[cfg(target_os = "linux")]
+            let builder = builder.decorations(false);
             #[cfg(not(target_os = "linux"))]
             let builder = builder.on_download(move |_webview, event| match event {
                 DownloadEvent::Requested { url, destination } => {
@@ -496,6 +500,8 @@ pub fn run(launch: LaunchOptions) {
             let main_window = builder.build()?;
             #[cfg(target_os = "linux")]
             attach_linux_download_handler(&main_window, dl_state, dl_handle);
+            #[cfg(target_os = "linux")]
+            attach_linux_window_controls(&main_window);
             let setup_tray_state = tray_available.clone();
             if let Err(error) = setup_tray(app, &setup_tray_state, &setup_state) {
                 eprintln!("desktop: cannot create tray icon: {error}");
@@ -523,6 +529,59 @@ pub fn run(launch: LaunchOptions) {
         if matches!(event, RunEvent::Exit) {
             state.shutdown();
         }
+    });
+}
+
+/// Minimal Win32-style window controls for the frameless Linux shell.
+///
+/// The WebUI is served from the loopback origin and has no Tauri IPC access.
+/// A dedicated WebKit script message handler keeps the bridge to four fixed
+/// actions with no arguments and no page-controlled target.
+#[cfg(target_os = "linux")]
+fn attach_linux_window_controls(window: &tauri::WebviewWindow) {
+    use javascriptcore::ValueExt;
+    use webkit2gtk::{SettingsExt, UserContentManagerExt, WebViewExt};
+
+    const HANDLER: &str = "paDesktopWindow";
+    let control_window = window.clone();
+    let _ = window.with_webview(move |platform| {
+        let webview = platform.inner();
+        if let Some(settings) = WebViewExt::settings(&webview) {
+            // Native-browser wheel responsiveness: WebKitGTK animates wheel
+            // scrolling by default, which feels laggy under software/remote
+            // compositing compared with Firefox/Chromium.
+            settings.set_enable_smooth_scrolling(false);
+        }
+        let Some(manager) = webview.user_content_manager() else {
+            return;
+        };
+        if !manager.register_script_message_handler(HANDLER) {
+            return;
+        }
+        manager.connect_script_message_received(Some(HANDLER), move |_, result| {
+            let Some(value) = result.js_value() else {
+                return;
+            };
+            match value.to_str().as_str() {
+                "minimize" => {
+                    let _ = control_window.minimize();
+                }
+                "toggle-maximize" => {
+                    if control_window.is_maximized().unwrap_or(false) {
+                        let _ = control_window.unmaximize();
+                    } else {
+                        let _ = control_window.maximize();
+                    }
+                }
+                "close" => {
+                    let _ = control_window.close();
+                }
+                "drag" => {
+                    let _ = control_window.start_dragging();
+                }
+                _ => {}
+            }
+        });
     });
 }
 

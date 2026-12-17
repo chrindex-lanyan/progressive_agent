@@ -112,8 +112,11 @@ impl Default for ProviderConfig {
             responses_configuration_updates: false,
             responses_unencrypted_reasoning_replay: false,
             connect_timeout_ms: 10_000,
-            idle_timeout_ms: 30_000,
-            total_timeout_ms: 120_000,
+            // Long reasoning/model turns and buffered SSE gateways can pause
+            // well beyond 30s between chunks or need more than two minutes
+            // overall; these defaults leave headroom while remaining bounded.
+            idle_timeout_ms: 120_000,
+            total_timeout_ms: 600_000,
         }
     }
 }
@@ -412,7 +415,8 @@ impl ProviderConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RetryPolicy {
     Never,
-    /// Transient transport/rate-limit/server failures governed by `model_retry_limit`.
+    /// Transient transport/rate-limit/server/timeout failures governed by
+    /// `model_retry_limit`.
     Bounded,
     /// A malformed tool-call response that never became a committed `Completion`.
     /// It may be replayed at most once per step, within the configured attempt budget.
@@ -449,12 +453,13 @@ impl ProviderError {
     }
 
     /// Whether this failure may be attempted again. Transient transport
-    /// failures and provider throttling/overload are retryable both as an HTTP
-    /// status and as an SSE `error` event carried inside a healthy HTTP 200
-    /// stream (where no status exists). A malformed response tool-call identity
-    /// is recoverable once because no assistant message or tool dispatch was
-    /// committed. Explicit quota exhaustion, incomplete, other protocol,
-    /// unsupported, configuration and policy failures are not retried.
+    /// failures, attempt timeouts, and provider throttling/overload are
+    /// retryable both as an HTTP status and as an SSE `error` event carried
+    /// inside a healthy HTTP 200 stream (where no status exists). A malformed
+    /// response tool-call identity is recoverable once because no assistant
+    /// message or tool dispatch was committed. Explicit quota exhaustion,
+    /// incomplete, other protocol, unsupported, configuration and policy
+    /// failures are not retried.
     pub fn is_retryable(&self) -> bool {
         !matches!(self.retry, RetryPolicy::Never)
     }
@@ -522,7 +527,7 @@ pub(super) fn fail(kind: &'static str, code: &'static str) -> ProviderError {
         code,
         status: None,
         retry: match kind {
-            "transport" | "rate_limit" | "server" => RetryPolicy::Bounded,
+            "transport" | "rate_limit" | "server" | "timeout" => RetryPolicy::Bounded,
             _ => RetryPolicy::Never,
         },
         partial: None,
@@ -563,18 +568,25 @@ pub(super) fn classify_provider_error(code: Option<&str>, fallback: &'static str
         Some(code) if is_quota_exhaustion(code) => {
             fail("rate_limit", "provider_rate_limit").without_retry()
         }
-        Some("rate_limit_exceeded" | "rate_limit_error") => {
+        Some("rate_limit_exceeded" | "rate_limit_error" | "rate_limit" | "too_many_requests") => {
             fail("rate_limit", "provider_rate_limit")
         }
         Some(
             "server_error"
             | "internal_error"
+            | "internal_server_error"
             | "service_unavailable"
+            | "service_unavailable_error"
             | "overloaded"
             | "overloaded_error"
+            | "server_overloaded"
+            | "model_overloaded"
+            | "engine_overloaded"
+            | "server_busy"
             | "api_error"
             | "timeout"
-            | "timeout_error",
+            | "timeout_error"
+            | "gateway_timeout",
         ) => fail("server", "provider_server_error"),
         _ => fail("protocol", fallback),
     }
@@ -583,7 +595,7 @@ pub(super) fn classify_provider_error(code: Option<&str>, fallback: &'static str
 pub(super) fn http_error(status: u16) -> ProviderError {
     ProviderError {
         status: Some(status),
-        retry: if status == 429 || (500..=599).contains(&status) {
+        retry: if status == 408 || status == 429 || (500..=599).contains(&status) {
             RetryPolicy::Bounded
         } else {
             RetryPolicy::Never

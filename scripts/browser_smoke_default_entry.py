@@ -73,19 +73,19 @@ def exercise_default_entry(ui: Browser, endpoint: str, token: str,
     ui.check('login clears token', "!document.querySelector('#app-view').hidden&&document.querySelector('#token-input').value===''")
     ui.check('capabilities loaded', "(window.smokeObservations.rpc.findLast(c=>c.method==='system.info'&&c.result)?.result.capabilities||[]).includes('session.export')")
     ui.open_menu()
-    ui.check('topbar workbench menu owns the single settings entry', """(() => {
+    ui.check('sidebar footer workbench menu owns the single settings entry', """(() => {
       const menu=document.querySelector('#app-menu'), button=document.querySelector('#app-menu-btn');
       return button?.getAttribute('aria-label')==='工作台菜单' && button.getAttribute('aria-expanded')==='true'
         && menu && !menu.hidden && button.getAttribute('aria-controls')==='app-menu'
         && !!document.querySelector('#reconnect-btn') && !!document.querySelector('#logout-btn')
-        && button.closest('.topbar') && menu.contains(document.querySelector('#settings-btn'))
+        && button.closest('.sidebar-footer')&&document.querySelector('#session-sidebar').contains(button) && menu.contains(document.querySelector('#settings-btn'))
         && document.querySelectorAll('#settings-btn').length===1
         && !document.querySelector('#global-settings-btn,#global-settings-dialog')
         && menu.contains(document.querySelector('#reconnect-btn')) && menu.contains(document.querySelector('#logout-btn'));
     })()""")
     menu_escape = _dismiss_with_native_escape(
         ui, surface='#app-menu', focus='button:not([hidden]):not([disabled])', restore='app-menu-btn',
-        label='topbar workbench menu closes on Escape',
+        label='sidebar footer workbench menu closes on Escape',
         dismissed="document.querySelector('#app-menu').hidden===true"
                   "&&document.querySelector('#app-menu-btn').getAttribute('aria-expanded')==='false'",
     )
@@ -120,12 +120,11 @@ def exercise_default_entry(ui: Browser, endpoint: str, token: str,
     ui.click('#session-list .session-item')
     ui.check('first session selected and ready', "!!document.querySelector('#session-list .is-selected')&&!document.querySelector('#composer-input').disabled")
     session_id = ui.js("return document.querySelector('#session-list .is-selected').dataset.sessionId;")
-    ui.check('activity details and controls start folded with a compact normal state', """(() => {
-      const button=document.querySelector('#stop-boundary-btn');
-      const hidden=typeof button.checkVisibility==='function'?!button.checkVisibility({checkVisibilityCSS:true,checkOpacity:true}):button.getClientRects().length===0;
-      return document.querySelector('#activity-details').open===false&&document.querySelector('#activity-state').textContent==='空闲'&&hidden&&document.querySelector('#control-chips').textContent.includes('用户停止：否');
+    ui.check('activity details and composer run menu start folded with a compact normal state', """(() => {
+      const menu=document.querySelector('#run-actions-menu'),toggle=document.querySelector('#run-actions-toggle');
+      return document.querySelector('#activity-details').open===false&&document.querySelector('#activity-state').textContent==='空闲'&&menu.hidden&&toggle.getClientRects().length>0&&toggle.getAttribute('aria-expanded')==='false'&&document.querySelector('#control-chips').textContent.includes('用户停止：否');
     })()""")
     ui.panel('#activity-details')
-    ui.check('expanded activity exposes real queue run and control state', "document.querySelector('#activity-details').open&&document.querySelector('#queue-count').textContent.includes('待处理 0')&&document.querySelector('#queue-count').textContent.includes('运行 0')&&document.querySelector('#stop-boundary-btn').getClientRects().length>0&&document.querySelector('#control-chips').getClientRects().length>0")
+    ui.check('expanded activity exposes real queue run state and composer exposes run actions', "document.querySelector('#activity-details').open&&document.querySelector('#queue-count').textContent.includes('待处理 0')&&document.querySelector('#queue-count').textContent.includes('运行 0')&&document.querySelector('#run-actions-toggle').getClientRects().length>0&&document.querySelector('#run-actions-menu').hidden&&document.querySelector('#control-chips').getClientRects().length>0")
     ui.check('activity input queue visible and empty', "document.querySelector('#queue-empty').getClientRects().length>0&&!document.querySelector('#queue-empty').hidden&&document.querySelector('#queue-list').children.length===0")
     return session_id

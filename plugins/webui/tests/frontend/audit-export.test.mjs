@@ -51,12 +51,12 @@ test('pins workspace and session, reads durable pages, exports only allowlisted 
 test('caps the scan, explicitly marks the possible partial result, and supports standalone scope',async()=>{
   const f=fixture(({after_seq,limit})=>page(Array.from({length:limit},(_,i)=>row(Number(after_seq)+i+1))),{workbench:false});
   assert.equal(await f.ui.start(),true);
-  assert.equal(f.calls.filter(c=>c.method==='session.events').length,8);
+  assert.equal(f.calls.filter(c=>c.method==='session.events').length,50);
   assert.ok(f.calls.every(c=>c.scope===null && c.timeout===5000));
-  assert.equal(f.downloads[0].report.scan_through_seq,'800');
-  assert.equal(f.downloads[0].report.events.length,800);
+  assert.equal(f.downloads[0].report.scan_through_seq,'5000');
+  assert.equal(f.downloads[0].report.events.length,5000);
   assert.equal(f.downloads[0].report.scan_limit_reached,true);
-  assert.match(f.status.textContent,/达 800 条上限/);
+  assert.match(f.status.textContent,/达 5000 条上限/);
 });
 
 test('rejects absent authority, deleted session and inconsistent selected state without RPC',async()=>{

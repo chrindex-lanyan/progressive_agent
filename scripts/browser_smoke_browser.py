@@ -74,6 +74,9 @@ class Browser:
         panel = self.js("const e=document.querySelector(arguments[0]);const p=e?.closest('[data-tab-panel]');return p&&!p.hidden&&p.dataset.tabActive!=='true'?p.id:null;", selector)
         if panel:
             self.click('[data-panel-target=' + json.dumps(panel) + ']')
+        # Run actions live behind the composer's expander beside the send button.
+        if self.js("const e=document.querySelector(arguments[0]);const m=e?.closest('#run-actions-menu');return !!(m&&m.hidden);", selector):
+            self.click('#run-actions-toggle')
         # Advanced settings and diagnostics remain available through their real
         # disclosures. Open ancestors outside-in instead of bypassing the UI
         # with a synthetic click on an invisible control.

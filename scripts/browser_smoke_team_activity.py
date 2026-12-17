@@ -13,7 +13,7 @@ def exercise_idle_team_stop(ui, report, api, scope, fixture, team_model_before,
                  'team.activity JSON observer is unavailable')
     report['stage'] = 'check the idle member and its owned task before stopping'
     stop_scope = {**scope, 'member_id': member_id}
-    completion_scope = {**scope, 'limit': 50}
+    completion_scope = {**scope, 'limit': 100}
     before_stop = api.rpc('team.get', scope)
     before_member = next(m for m in before_stop['members'] if m['id'] == member_id)
     activity_keys = ('active_dispatches', 'active_runs', 'recent_completions')
@@ -74,7 +74,7 @@ def exercise_idle_team_stop(ui, report, api, scope, fixture, team_model_before,
                  and after_stop['tasks'] == durable_tasks
                  and stopped in after_stop['members'] and stopped in api.rpc('team.member.list', scope),
                  'idle stop must return only a queue claim, preserve an explicit assignment and match browser read-back')
-    messages = api.rpc('team.message.list', {**scope, 'limit': 100})
+    messages = api.rpc('team.message.list', {**scope, 'limit': 1000})
     release_messages = [m for m in messages if m['member_id'] == member_id and m['role'] == 'system'
                         and task_id in m['content'] and 'returned to pending by member stop' in m['content']]
     base.require(len(release_messages) == int(from_queue_claim)
@@ -86,7 +86,7 @@ def exercise_idle_team_stop(ui, report, api, scope, fixture, team_model_before,
               const calls=window.smokeObservations.rpc.slice(""" + str(rpc_mark) + """);
               const reads=calls.filter(c=>c.method==='team.completion.list');
               const call=reads[0];
-              return reads.length===1 && call.http===200 && call.params.limit===50
+              return reads.length===1 && call.http===200 && call.params.limit===100
                 && Array.isArray(call.result) && call.result.length===0
                 && document.querySelector('#settings-team-completion-status').classList.contains('is-ok')
                 && document.querySelector('#settings-team-completion-list').textContent.includes('当前没有持久 completion')
@@ -295,11 +295,11 @@ def replay_consumed_team_message(api, params, message):
 
     def observe():
         state = api.rpc('session.state', scope)
-        rows = api.rpc('team.message.list', {**scope, 'limit': 100})
+        rows = api.rpc('team.message.list', {**scope, 'limit': 1000})
         events = api.rpc('session.events', {**scope, 'limit': 100})['events']
         base.require(state['session']['id'] == scope['session_id'] and state['controls']['user_stopped'] is True
                      and state['controls']['budget_exhausted'] is False and state['controls']['needs_review'] is False
-                     and state['active_run_id'] is None and len(events) < 100 and len(rows) < 100,
+                     and state['active_run_id'] is None and len(events) < 100 and len(rows) < 1000,
                      'replay requires a stopped, ownerless session and complete fixture history')
         return rows, state['inputs'], state['runs'], state['controls'], events
 

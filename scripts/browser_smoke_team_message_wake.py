@@ -196,7 +196,7 @@ def exercise_message_wake(ui, workspace, fixture, output, count, read_fixture_te
               const rows=read?.result;
               const panel=document.querySelector('#settings-team-messages-details');
               const cards=[...panel.querySelectorAll('#settings-team-messages > .settings-team-message')];
-              return read?.http===200 && read.params.session_id===session && read.params.limit===100
+              return read?.http===200 && read.params.session_id===session && read.params.limit===1000
                 && Array.isArray(rows) && rows.length===wanted.length
                 && wanted.every((message,i)=>Object.entries(message).every(([k,v])=>rows[i][k]===v))
                 && panel.open && cards.length===wanted.length && cards.every((card,i)=>{

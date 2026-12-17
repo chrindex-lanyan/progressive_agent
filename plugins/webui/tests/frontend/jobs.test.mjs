@@ -40,12 +40,13 @@ test('invalid output page cannot partially mutate the last durable cursor',()=>{
 });
 
 test('large output display is bounded without changing persisted chunks',()=>{
-  const output=mergeJobOutput(emptyJobOutput(),page([chunk(1,'stdout',0,'x'.repeat(70000))],1,false,70000));
+  const length=1024*1024+100;
+  const output=mergeJobOutput(emptyJobOutput(),page([chunk(1,'stdout',0,'x'.repeat(length))],1,false,length));
   const rendered=jobOutputText(output);
-  assert.ok(rendered.length<66000);
-  assert.match(rendered,/仅显示末尾 64 KiB/);
-  assert.equal(output.chunks[0].bytes.length,70000);
-  assert.equal(output.output_bytes,70000);
+  assert.ok(rendered.length<1024*1024+100);
+  assert.match(rendered,/仅显示末尾 1 MiB/);
+  assert.equal(output.chunks[0].bytes.length,length);
+  assert.equal(output.output_bytes,length);
 });
 
 

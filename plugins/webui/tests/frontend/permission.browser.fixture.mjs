@@ -297,7 +297,11 @@ async function exercisePermission(resume) {
   }
   const input=$('composer-input'), send=$('send-btn'), resumeButton=$('resume-btn'), stop=$('stop-immediate-btn');
   const draft='browser fixture draft'; input.value=draft; input.dispatchEvent(new Event('input',{bubbles:true}));
-  check(!send.disabled && !resumeButton.disabled, 'idle fixture cannot send or resume');
+  check(!send.disabled && !resumeButton.disabled && !$('reset-budget').checked, 'idle fixture cannot send or resume');
+  $('reset-budget').click();
+  await until(() => !resumeButton.disabled && stop.disabled && $('reset-budget').checked, 'budget reset switch did not gate stop while keeping resume');
+  $('reset-budget').click();
+  await until(() => !resumeButton.disabled && !stop.disabled && !$('reset-budget').checked, 'clearing budget reset did not restore stop actions');
   await exerciseSidebarNames();
   await exerciseTaskLayout(input,draft);
   losePermissionReply=true; choose(read);

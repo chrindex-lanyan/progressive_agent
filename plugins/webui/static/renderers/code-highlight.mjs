@@ -2,8 +2,10 @@
 // Supports 25+ common programming, shader, markup, and config languages using Catppuccin
 // theme tokens defined in theme.css (zero hardcoded hex in styles.css, strict CSP safe).
 
-const MAX_HIGHLIGHT_CHARS = 262_144;
-const MAX_HIGHLIGHT_TOKENS = 20_000;
+export const MAX_HIGHLIGHT_CHARS = 1024 * 1024;
+export const MAX_HIGHLIGHT_TOKENS = 32_768;
+export const HIGHLIGHT_BACKDROP_MAX_CHARS = 512 * 1024;
+export const HIGHLIGHT_BACKDROP_MAX_TOKENS = 32_768;
 
 const LANG_LABELS = {
   rust: 'Rust',
@@ -717,7 +719,7 @@ export function buildCodeViewer(doc, source, filePath, {wrap = false, langId} = 
 /**
  * Populate a flat `<code>` backdrop element aligned to a monospace `<textarea>`.
  */
-export function renderHighlightBackdrop(doc, codeEl, source, langId, {maxChars = 131_072, maxTokens = 16_000} = {}) {
+export function renderHighlightBackdrop(doc, codeEl, source, langId, {maxChars = HIGHLIGHT_BACKDROP_MAX_CHARS, maxTokens = HIGHLIGHT_BACKDROP_MAX_TOKENS} = {}) {
   const text = String(source ?? '');
   const {lines, lineCount, capped} = highlightLines(doc, text, langId, {maxChars, maxTokens});
   const nodes = [];

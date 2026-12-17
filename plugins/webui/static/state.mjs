@@ -1,8 +1,9 @@
 export const TRANSCRIPT_WINDOW='session.transcript.window';
-export const LIVE_MESSAGES=Object.freeze({count:320,bytes:3*1024*1024});
-export const LIVE_EVENTS=Object.freeze({count:256,bytes:1024*1024});
+export const LIVE_MESSAGES=Object.freeze({count:800,bytes:8*1024*1024});
+export const HISTORY_MESSAGES=Object.freeze({count:800,bytes:8*1024*1024});
+export const LIVE_EVENTS=Object.freeze({count:1000,bytes:4*1024*1024});
 const timeline=()=>({eventReady:false,messageReady:false,legacyLimited:false,legacyNextRead:{},lateLimited:false,liveBefore:null,
-  initialRequest:null,initialError:false,older:null,olderTrail:[],request:null,requestDirection:null,error:''});
+  initialRequest:null,initialError:false,archive:null,request:null,requestDirection:null,error:'',errorDirection:null});
 
 // The sole owner of the selected session and its generation.
 export function createState() {
@@ -164,7 +165,8 @@ export function retainRecords(map,records,limits,idField='event_id') {
   for(let i=0;i<first;i++)map.delete(sorted[i][idField]);
   return {bytes,dropped:first,firstSeq:sorted[first]?.seq};
 }
-const RETIRED_PREVIEW_LIMIT=256;
+export const RETIRED_PREVIEW_LIMIT=1024;
+export const INTERRUPTED_PREVIEW_LIMITS=Object.freeze({content:100*1024,reasoning:50*1024,count:30});
 function retirePreview(s,key){
   s.retiredPreviewKeys.add(key);
   if(s.retiredPreviewKeys.size>RETIRED_PREVIEW_LIMIT)s.retiredPreviewKeys.delete(s.retiredPreviewKeys.values().next().value);
@@ -274,8 +276,8 @@ export function retainInterruptedPreview(s,at=Date.now()){
   const reasoning=typeof message.reasoning_content==='string'?message.reasoning_content:'';
   if(!content.trim()&&!reasoning.trim())return false;
   const row={session_id:p.session_id??s.session?.id??null,run_id:p.run_id??null,step_id:p.step_id??null,
-    content:content.slice(-40000),reasoning:reasoning.slice(-20000),at};
-  s.interruptedPreviews=[...(s.interruptedPreviews??[]),row].slice(-20);
+    content:content.slice(-INTERRUPTED_PREVIEW_LIMITS.content),reasoning:reasoning.slice(-INTERRUPTED_PREVIEW_LIMITS.reasoning),at};
+  s.interruptedPreviews=[...(s.interruptedPreviews??[]),row].slice(-INTERRUPTED_PREVIEW_LIMITS.count);
   return true;
 }
 

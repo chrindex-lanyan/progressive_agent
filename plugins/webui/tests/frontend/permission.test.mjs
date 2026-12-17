@@ -339,9 +339,18 @@ test('permission uncertainty blocks send, attachment retry and resume, not draft
   assert.equal(f.select.value, '');
   f.state.data = projection(first, mode.read, 8); f.sync();
   assert.equal(eligibility(f.state).retrySubmission, true);
-  assert.equal(f.node('resume-btn').disabled, false);
+  assert.equal(f.node('resume-btn').disabled, false, 'resume works without resetting budget');
   await f.actions.resume();
   assert.equal(f.calls.at(-1).name, 'session.resume');
+  assert.equal(f.calls.at(-1).params.reset_budget, false);
+  f.node('reset-budget').checked = true;
+  f.sync();
+  assert.equal(f.node('resume-btn').disabled, false, 'resume stays available when resetting budget');
+  assert.equal(f.node('stop-boundary-btn').disabled, true, 'budget reset switch disables stop controls');
+  assert.equal(f.node('stop-immediate-btn').disabled, true);
+  await f.actions.resume();
+  assert.equal(f.calls.at(-1).name, 'session.resume');
+  assert.equal(f.calls.at(-1).params.reset_budget, true);
 });
 
 test('a late authentication rejection settles only its request, not the current login', async t => {

@@ -63,11 +63,16 @@ AppImage 打包。完整方案见
     取消即中止下载，下载失败弹原生错误提示）。
   - 禁用 Tauri 拖拽拦截（让 HTML5 拖拽直达 WebUI）、启用剪贴板访问、同步 `document.title`
     到原生窗口标题。
-- Linux 图形兼容：进程入口在检测到 Wayland 会话或 NVIDIA 专有驱动
-  （`nvidia-drm`/`nvidia` 内核模块）且用户未显式设置 `WEBKIT_DISABLE_DMABUF_RENDERER`
-  时，自动设置 `WEBKIT_DISABLE_DMABUF_RENDERER=1`，规避 WebKitGTK 4.1 DMA-BUF 渲染器在
-  NVIDIA 上的 GBM 分配失败（`Failed to create GBM buffer ... 权限不够`，窗口空白）及
-  Wayland 合成异常；其他环境保留默认渲染路径，显式设置始终优先。
+  - Linux 无边框窗口（`decorations(false)`）：WebUI 顶栏充当自定义标题栏，右侧提供
+    最小化/最大化/关闭按钮；壳层通过 WebKit 脚本消息处理器仅接受 `minimize`、
+    `toggle-maximize`、`close`、`drag` 四个固定动作，不向页面开放 Tauri IPC。
+- Linux 图形兼容：进程入口在检测到 Wayland 会话或 NVIDIA DRM 节点（无可用 DRM 节点时
+  才回退检查 `nvidia-drm`/`nvidia` 内核模块）且用户未显式设置
+  `WEBKIT_DISABLE_DMABUF_RENDERER` 时，自动设置 `WEBKIT_DISABLE_DMABUF_RENDERER=1`，
+  规避 WebKitGTK 4.1 DMA-BUF 渲染器在 NVIDIA 上的 GBM 分配失败
+  （`Failed to create GBM buffer ... 权限不够`，窗口空白）及 Wayland 合成异常；混合显卡
+  或远程会话实际使用 iGPU/虚拟 DRM 节点时保留默认加速路径，显式设置始终优先。若 GPU
+  驱动正常，也可尝试 `WEBKIT_DISABLE_DMABUF_RENDERER=0` 强制启用 DMA-BUF 加速。
 - `withGlobalTauri=false`，不注册任何 JS command；页面没有 Tauri IPC。
 - 壳层日志写在数据目录的 `desktop.log`（0600，1 MiB 轮转）；Core 的
   stdout/stderr 分别写入 `core.stdout.log`/`core.stderr.log`（0600）。

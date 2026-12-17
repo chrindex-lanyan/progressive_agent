@@ -10,6 +10,9 @@ import {createExports} from './exports.mjs';
 import {createImageViews,imageSources} from './images.mjs';
 import {createImageUploads,canUploadImages,imageUploadSupported} from './image-uploads.mjs';
 import {bindComposerAttachments} from './composer-attachments.mjs';
+import {fitComposerSelect,fitComposerTextarea,supportsFieldSizing} from './composer-sizing.mjs';
+import {installDesktopWindowChrome} from './desktop-window.mjs';
+import {createRunActionsMenu} from './run-actions-menu.mjs';
 import {createArtifactViews} from './artifacts.mjs';
 import {createPermissionControls,createThinkingControls,createWorkspaceView} from './views/workspace.mjs';
 import {createJobsView} from './jobs.mjs';
@@ -29,6 +32,7 @@ import {createEmergencyTerminalView} from './views/emergency-terminal.mjs';
 import {bindDialogFocusTrap} from './dialog-focus.mjs';
 import {MISSING_WORKSPACE_ID,WORKSPACE_OPEN_FAILED} from './workspace-copy.mjs';
 installFieldHelp();
+installDesktopWindowChrome();
 const paneResizers=installPaneResizers();
 const state=createState(),rpc=createRpc(undefined,{workspace:()=>state.workbench?state.workspaceId:undefined});
 const diskUsagePanel=$('session-disk-usage');
@@ -60,7 +64,7 @@ const workbench=createWorkbenchView({client:workbenchClient,live:()=>state.authe
   isSessionRunning:(wid,sid)=>state.workspaceId===wid&&state.session?.id===sid&&!!state.data?.active_run_id}).bind();
 let rendering=false,lastWorkbenchRunId;
 function renderTimelineAdjuncts({following}){actions.reconcileLocalInput();feedback.render();questions({autoScroll:following});}
-function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});syncSessionManagement();auditExport.render();thinking.sync();renderImageUploads();renderUploadSubmission();composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();jobs.render();autoContinue.sync();plan.sync();blackboard.sync();usage.render();syncComposerModelBar();settings.sync();syncTeam();syncInspectorHint();if(inspectorSpace.current()!=='session')$('inspector-more').hidden=true;workspaceFiles.syncCapabilities();emergencyTerminal.sync();reviews();navigation.sync();syncWorkbenchChrome();
+function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});runActionsMenu.sync();syncSessionManagement();auditExport.render();thinking.sync();renderImageUploads();renderUploadSubmission();composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();jobs.render();autoContinue.sync();plan.sync();blackboard.sync();usage.render();syncComposerModelBar();fitComposerTextarea($('composer-input'));settings.sync();syncTeam();syncInspectorHint();if(inspectorSpace.current()!=='session')$('inspector-more').hidden=true;workspaceFiles.syncCapabilities();emergencyTerminal.sync();reviews();navigation.sync();syncWorkbenchChrome();
     const workbenchRunId=state.data?.active_run_id??null;
     if(workbenchRunId!==lastWorkbenchRunId){lastWorkbenchRunId=workbenchRunId;workbench.refreshSessionStatus();}
   }finally{rendering=false;}}
@@ -160,9 +164,10 @@ function renderUploadSubmission(){
   if(pending||imageUploads.hasIncomplete())$('send-btn').disabled=true;
 }
 const artifactViews=createArtifactViews(state,{rpc});
-const workspace=createWorkspaceView(state,choose,imageViews,artifactViews,{loadOlder:()=>events.loadOlder(),loadNewer:()=>events.loadNewer(),showLatest:()=>events.showLatest(),retryHistory:()=>events.retryHistory(),
+const workspace=createWorkspaceView(state,choose,imageViews,artifactViews,{loadOlder:()=>events.loadOlder(),loadNewer:()=>events.loadNewer(),loadEarliest:()=>events.loadEarliest(),showLatest:()=>events.showLatest(),retryHistory:()=>events.retryHistory(),
   titleRpc:rpc,refreshTitle:()=>{events.schedule();void loadSessions();},onTitleError:onError,previewRpc:rpc,onPreviewUnauthorized:onError,
   openFile:openWorkspacePath});
+const runActionsMenu=createRunActionsMenu(undefined,{onChange:()=>workspace.syncRunActions()});
 const sessionList=createSessionList(state,{rpc,onError,onChange:query=>{workspace.search(query);workspace.sessions();},onLoaded:restoreRememberedSession});
 const sessionHistory=createSessionHistory(state,{rpc,onError});
 const usage=createUsageView(state);
@@ -278,7 +283,7 @@ function choose(session){
   if(state.promptDirty&&!window.confirm('当前系统提示尚未保存。切换会话并放弃这份提示草稿？'))return false;
   navigation.close();
   if(state.session){state.drafts.set(state.session.id,$('composer-input').value);state.imageDrafts.set(state.session.id,$('composer-images').value);}
-  selectSession(state,session);rememberSession(session);render();$('composer-input').value=state.drafts.get(session.id)??'';$('composer-images').value=state.imageDrafts.get(session.id)??'';
+  selectSession(state,session);rememberSession(session);render();$('composer-input').value=state.drafts.get(session.id)??'';$('composer-images').value=state.imageDrafts.get(session.id)??'';fitComposerTextarea($('composer-input'),undefined,{force:true});
   sidebar.afterSelection();
   events.reconcile();
   return true;
@@ -453,7 +458,7 @@ function logoutLocal(){
   window.__paAuthBoot?.clear();state.workspaceLifecycleLoading=false;
   $('workbench-management-dialog').close();events.stop();state.authenticated=false;state.approvalChecks=new Map();workbench.reset();tabDrafts.clear();settings.clear();team?.clear();workspace.clearTranscript();imageUploads.clear();imageViews.clear();artifactViews.clear();selectSession(state,null);rememberSession(null);state.capabilities.clear();state.hostCapabilities.clear();state.info=null;state.catalog=null;state.sessions=[];state.workspaceId=null;syncSessionManagement();auditExport.render();state.drafts.clear();state.imageDrafts.clear();state.pendingSubmissions.clear();state.interruptedPreviews=[];$('composer-images').value='';$('composer-image-files').value='';
   permission.sync();autoContinue.sync();plan.sync();blackboard.sync();sessionHistory.render();syncInspectorHint();workspaceFiles.reset();emergencyTerminal.sync();inspectorSpace.reset();
-  $('app-view').hidden=true;$('login-view').hidden=false;$('token-input').value='';$('composer-input').value='';$('prompt-override').value='';
+  $('app-view').hidden=true;$('login-view').hidden=false;$('token-input').value='';$('composer-input').value='';fitComposerTextarea($('composer-input'),undefined,{force:true});$('prompt-override').value='';
   $('session-search').value='';workspace.search('');navigation.close();sidebar.reset();
   sessionList.clear();
   $('session-list').replaceChildren();$('transcript-list').replaceChildren();$('questions-list').replaceChildren();$('pending-approval-list').replaceChildren();$('pending-approval-dock').hidden=true;$('approvals-status').textContent='';$('approvals-list').replaceChildren();$('tool-outcome-notice').hidden=true;$('tool-outcome-message').textContent='';$('model-probe-result').textContent='';$('token-input').focus();
@@ -653,7 +658,9 @@ document.addEventListener('keydown',event=>{
 const composerAttachments=bindComposerAttachments($);
 $('composer-form').onsubmit=e=>{e.preventDefault();actions.send();};
 $('composer-permission-mode').onchange=permission.change;
-$('composer-input').oninput=()=>{if(state.session)state.drafts.set(state.session.id,$('composer-input').value);};
+$('composer-input').oninput=()=>{if(state.session)state.drafts.set(state.session.id,$('composer-input').value);fitComposerTextarea($('composer-input'),undefined,{force:true});};
+window.addEventListener('resize',()=>fitComposerTextarea($('composer-input')));
+if(typeof ResizeObserver==='function'){const input=$('composer-input');new ResizeObserver(()=>fitComposerTextarea(input)).observe(input);}
 $('composer-images').oninput=()=>{const paths=$('composer-images').value;if(state.session)state.imageDrafts.set(state.session.id,paths);composerAttachments.summarize(paths);};
 $('composer-image-files').onchange=event=>{
   const input=event.currentTarget,files=Array.from(input.files??[]);input.value='';
@@ -668,7 +675,7 @@ $('composer-upload-recovery-close').onclick=imageUploads.closeRecovery;
 
 navigation.bind();sidebar.bind();
 $('composer-input').onkeydown=e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){e.preventDefault();actions.send();}};
-$('stop-boundary-btn').onclick=()=>actions.stop('boundary');$('stop-immediate-btn').onclick=()=>actions.stop('immediate');$('resume-btn').onclick=actions.resume;$('composer-resume-btn').onclick=actions.resume;
+$('stop-boundary-btn').onclick=()=>{runActionsMenu.close({restoreFocus:true});actions.stop('boundary');};$('stop-immediate-btn').onclick=()=>{runActionsMenu.close({restoreFocus:true});actions.stop('immediate');};$('resume-btn').onclick=()=>{runActionsMenu.close({restoreFocus:true});actions.resume();};$('composer-resume-btn').onclick=actions.resume;
 $('tool-outcome-acknowledge-btn').onclick=actions.acknowledgeUnknown;
 $('archive-btn').onclick=()=>actions.lifecycle('archive');$('restore-btn').onclick=()=>actions.lifecycle('restore');
 $('delete-btn').onclick=()=>{$('delete-confirm').hidden=false;$('delete-confirm-btn').focus();};
@@ -683,7 +690,7 @@ function syncComposerModelBar(){
   const binding=state.data?.metadata?.selection??state.data?.configuration?.selection;
   const items=[];
   for(const [pid,p] of providers){
-    for(const [mid,m] of Object.entries(p.models??{}).slice(0,300)){
+    for(const [mid,m] of Object.entries(p.models??{})){
       if(m?.enabled===false)continue;
       items.push({pid,mid,label:m?.label||mid,providerLabel:p.label||pid});
     }
@@ -741,6 +748,10 @@ function syncComposerModelBar(){
     if(thinkSel.value!==srcThink.value)thinkSel.value=srcThink.value;
     thinkSel.disabled=srcThink.disabled||state.busy.has('action');
     thinkSel.title=thinkSel.value===''?'切换思考档位（继承模型默认）':'切换思考档位';
+  }
+  if(!supportsFieldSizing()){
+    fitComposerSelect(modelSel);
+    if(thinkVisible)fitComposerSelect(thinkSel);
   }
 }
 if($('composer-model-select'))$('composer-model-select').onchange=async()=>{

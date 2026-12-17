@@ -1187,6 +1187,14 @@ impl Collector {
             }
             (Some(name), _) => name,
             (None, Some(kind)) => kind,
+            // Empty JSON keepalives from compatible gateways carry no event
+            // semantics. An untyped error object is still classified through
+            // the shared provider-error whitelist instead of being mislabeled
+            // as a missing event type.
+            (None, None) if root.is_empty() => return Ok(()),
+            (None, None) if root.contains_key("error") => {
+                return Err(provider_error_map(root));
+            }
             (None, None) => return Err(fail("protocol", "missing_event_type")),
         };
         if self.continuation.is_some() {

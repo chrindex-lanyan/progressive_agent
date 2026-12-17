@@ -1,6 +1,7 @@
 // Untrusted text is never parsed by an HTML parser. No browser globals at import time.
-export const MAX_CHARS=96000;
-export const MAX_NODES=1600;
+export const MAX_CHARS=1024*1024;
+export const MAX_NODES=65536;
+export const HIGHLIGHT_MAX_TOKENS=8192;
 // A conservative file-reference shape for inline code. It only opts a token
 // into a click callback; callers still decide whether the path is in scope.
 const FILE_REFERENCE=/^(?![a-z][a-z0-9+.-]*:\/\/)(?:\.\/)?(?:[^\s/]+\/)*[^\s/]+\.[A-Za-z0-9][A-Za-z0-9._-]{0,15}(?::L?\d+(?:-L?\d+)?)?$/i;
@@ -62,7 +63,7 @@ const lexers=Object.fromEntries(Object.keys(words).map(name=>[name,new RegExp([
 export function highlight(doc,source,language) {
   const code=el(doc,'code');
   const name=aliases.get(language?.toLowerCase());
-  if(source.length>12000 || !name || !Object.hasOwn(lexers,name)) {
+  if(source.length>MAX_CHARS || !name || !Object.hasOwn(lexers,name)) {
     code.textContent=source; return code;
   }
   let offset=0,count=0;
@@ -71,7 +72,7 @@ export function highlight(doc,source,language) {
     const kind=comment!==undefined?'comment':string!==undefined?'string':
       words[name].has(name==='batch'||name==='powershell'?word.toLowerCase():word)?'keyword':null;
     if(!kind)continue;
-    if(++count>400) break;
+    if(++count>HIGHLIGHT_MAX_TOKENS) break;
     if(match.index>offset)code.append(doc.createTextNode(source.slice(offset,match.index)));
     code.append(el(doc,'span','code-'+kind,match[0]));
     offset=match.index+match[0].length;
@@ -116,6 +117,7 @@ function inlineSpans(source) {
 }
 // Reserve an element and text node each for the remainder and its notice.
 const formatLimit=MAX_NODES-4;
+const highlightReserve=3*HIGHLIGHT_MAX_TOKENS+3;
 function appendInline(doc,node,source,spans,budget,reserve,offset=0,end=source.length,fileLink=null) {
   for(const span of spans) {
     if(budget.count+4+reserve>formatLimit)break;
@@ -201,7 +203,7 @@ export function markdown(doc,value,{codeHighlight=true,fileLink=null}={}) {
     }
     const pre=el(doc,'pre'), content=body.join('\n');
     const language=info.trim().split(/\s+/,1)[0];
-    const code=codeHighlight&&budget.count+1203<=formatLimit?highlight(doc,content,language):el(doc,'code','',content);
+    const code=codeHighlight&&budget.count+highlightReserve<=formatLimit?highlight(doc,content,language):el(doc,'code','',content);
     pre.append(code); parent.append(pre);
     budget.count+=2+(code.childNodes.length?[...code.childNodes].reduce((n,child)=>n+(child.nodeType===1?2:1),0):1);
     return i;

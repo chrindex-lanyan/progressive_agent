@@ -1958,8 +1958,48 @@ async fn anthropic_thinking_member_invalid_signature_never_dispatches_tool() {
 }
 
 #[tokio::test]
+async fn transient_provider_failure_retries_same_frozen_request_and_completes() {
+    let fixture = fixture_with(RuntimeSettings {
+        model_retry_limit: 1,
+        ..RuntimeSettings::default()
+    })
+    .await;
+    fixture.start_team().await;
+    let session = fixture.session().await;
+    let member = fixture.member(session, "alpha", "tools", "alpha").await;
+    fixture.mock.push_status(503);
+    fixture.mock.push(text_message("recovered"));
+
+    let invocation = fixture
+        .call(
+            "team.member.invoke",
+            json!({"session_id":session,"member_id":member,"input":"retry me","tools":true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invocation["content"], "recovered");
+    assert_eq!(fixture.mock.count(), 2);
+    assert_eq!(fixture.mock.request(0), fixture.mock.request(1));
+    let run_id: Uuid = serde_json::from_value(invocation["run"]["id"].clone()).unwrap();
+    let evidence = fixture.run_evidence(run_id);
+    assert_eq!(evidence["status"], "completed");
+    assert_eq!(evidence["steps"], 2);
+    assert_eq!(evidence["requests"], 2);
+    let steps = fixture.steps(run_id);
+    assert_eq!(steps.len(), 2);
+    assert!(steps[0]["response"].is_null());
+    assert_eq!(steps[0]["error_kind"], "http");
+    assert!(steps[1]["response"].is_string());
+    assert!(steps[1]["error_kind"].is_null());
+}
+
+#[tokio::test]
 async fn provider_failure_after_one_tool_keeps_evidence_and_stops_requests() {
-    let fixture = fixture().await;
+    let fixture = fixture_with(RuntimeSettings {
+        model_retry_limit: 1,
+        ..RuntimeSettings::default()
+    })
+    .await;
     fixture.start_team().await;
     let session = fixture.session().await;
     let member = fixture.member(session, "alpha", "tools", "alpha").await;
@@ -1969,6 +2009,7 @@ async fn provider_failure_after_one_tool_keeps_evidence_and_stops_requests() {
         json!({}),
     )]));
     fixture.mock.push_status(500);
+    fixture.mock.push_status(500);
 
     let error = fixture
         .call(
@@ -1976,28 +2017,34 @@ async fn provider_failure_after_one_tool_keeps_evidence_and_stops_requests() {
             json!({"session_id":session,"member_id":member,"input":"then fail","tools":true}),
         )
         .await
-        .expect_err("the second provider request returns 500");
+        .expect_err("both provider attempts return 500");
     assert_eq!(error.data.as_ref().unwrap()["http_status"], 500);
     let run_id = error_run_id(&error);
     let evidence = fixture.run_evidence(run_id);
     assert_eq!(evidence["status"], "failed");
-    assert_eq!(evidence["steps"], 2, "the failed provider step is evidence");
-    assert_eq!(evidence["requests"], 2);
+    assert_eq!(
+        evidence["steps"], 3,
+        "every failed provider attempt is evidence"
+    );
+    assert_eq!(evidence["requests"], 3);
     assert_eq!(evidence["tools_used"], 1);
     let rows = fixture.tool_rows(run_id);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["name"], "file.list");
     assert_eq!(rows[0]["status"], "result");
     let steps = fixture.steps(run_id);
-    assert_eq!(steps.len(), 2);
-    assert!(steps[1]["response"].is_null());
-    assert!(!steps[1]["error_kind"].is_null());
-    assert_eq!(fixture.mock.count(), 2);
+    assert_eq!(steps.len(), 3);
+    for step in &steps[1..] {
+        assert!(step["response"].is_null());
+        assert!(!step["error_kind"].is_null());
+    }
+    assert_eq!(steps[1]["request"], steps[2]["request"]);
+    assert_eq!(fixture.mock.count(), 3);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
         fixture.mock.count(),
-        2,
-        "a failed second provider request never sends a third request"
+        3,
+        "a failed provider request never exceeds the configured retry budget"
     );
     let completions = fixture
         .call(

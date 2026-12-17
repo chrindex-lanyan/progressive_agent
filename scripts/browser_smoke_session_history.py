@@ -204,14 +204,16 @@ def exercise_history(ui, endpoint, token, fixture, output, report, observe):
       inspector.scrollTop=inspector.scrollHeight;
     """)
     ui.snapshot(output, 'history-activity-landscape', 1200, 620, preserve_scroll=True)
-    ui.check('activity has one scroll area; long history leaves the composer in place', """(() => {
-      const inspector=document.querySelector('#inspector'),panel=document.querySelector('#activity-details');
+    ui.click('#run-actions-toggle')
+    ui.check('activity has one scroll area; long history leaves composer run actions reachable', """(() => {
+      const inspector=document.querySelector('#inspector'),panel=document.querySelector('#activity-details'),menu=document.querySelector('#run-actions-menu');
       const send=document.querySelector('#send-btn').getBoundingClientRect();
       return panel.open && inspector.scrollTop>300 && getComputedStyle(inspector).overflowY==='auto'
         && ['#activity-content','#runs-list'].every(s=>getComputedStyle(document.querySelector(s)).overflowY!=='auto')
-        && ['#stop-immediate-btn','#resume-btn'].every(s=>{const r=document.querySelector(s).getBoundingClientRect();
+        && !menu.hidden && ['#stop-immediate-btn','#resume-btn'].every(s=>{const r=document.querySelector(s).getBoundingClientRect();
           return r.height>0 && r.top>=0 && r.bottom<=innerHeight+1;}) && send.bottom<=innerHeight+1 && send.height>0;
     })()""")
+    ui.js("document.querySelector('#run-actions-toggle').click();return true;")
     ui.close_inspector()
     ui.check('activity can be closed after scrolling', "document.querySelector('#inspector').hidden&&!document.querySelector('#composer-input').disabled")
     ui.driver.set_window_rect(width=1440, height=1000)
@@ -255,8 +257,8 @@ def exercise_history(ui, endpoint, token, fixture, output, report, observe):
     ui.check('history session tools open without horizontal overflow', "!document.querySelector('#inspector').hidden&&document.documentElement.scrollWidth<=innerWidth")
     ui.snapshot(output, 'history-tools-landscape', 1100, 700, follow_bottom=False)
     ui.click('#inspector-close')
-    ui.check('history workbench menu is in the topbar outside of the scrolling list',
-             "!!document.querySelector('.topbar #app-menu-btn')&&!document.querySelector('#session-sidebar').contains(document.querySelector('#app-menu-btn'))")
+    ui.check('history workbench menu is in the sidebar footer outside of the scrolling list',
+             "!!document.querySelector('.sidebar-footer #app-menu-btn')&&document.querySelector('#session-sidebar').contains(document.querySelector('#app-menu-btn'))")
     ui.open_workspace_settings(js=True)
     ui.check('history settings show a provider configuration entry', "document.querySelector('#settings-dialog').open&&document.querySelector('#settings-tab-provider').offsetWidth>0")
     ui.click('#settings-tab-provider')

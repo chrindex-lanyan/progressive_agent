@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createState,selectSession} from '../../static/state.mjs';
 import {createRpc} from '../../static/rpc.mjs';
-import {createTranscriptPreview,TRANSCRIPT_PREVIEW} from '../../static/views/transcript-preview.mjs';
+import {createTranscriptPreview,TRANSCRIPT_PREVIEW,TRANSCRIPT_PREVIEW_RETAINED_WINDOWS} from '../../static/views/transcript-preview.mjs';
 import {messageNode,toolCard} from '../../static/renderers/messages.mjs';
 import {Node,doc,descendants} from './fake-dom.mjs';
 
@@ -44,37 +44,54 @@ test('long sections read only after disclosure and discard the text on close',as
 test('scrolling loads adjacent UTF-8 windows, evicts the far end and can read it again',async()=>{
   const f=fixture(),[,body]=f.add(messageNode(doc,assistant,f.options)),pre=box(body);
   pre.scrollHeight=500;pre.clientHeight=50;
-  await resolve(f,fold(body,true),payload('甲',0,15));
+  await resolve(f,fold(body,true),payload('甲',0,30));
   pre.scrollTop=200;await pre.dispatch('wheel',{deltaY:50});assert.equal(f.reads.length,1);
-  for(const [at,text] of [[3,'乙'],[6,'丙'],[9,'丁'],[12,'戊']]){
+  const glyphs=['甲','乙','丙','丁','戊','己','庚','辛','壬','癸'];
+  const total=glyphs.length*3;
+  for(const [page,text] of glyphs.slice(1).entries()){
+    const at=(page+1)*3;
     pre.scrollTop=450;const pending=pre.dispatch('wheel',{deltaY:50});
     const count=f.reads.length;await pre.dispatch('wheel',{deltaY:50});assert.equal(f.reads.length,count);
     assert.equal(f.reads.at(-1).params.from_byte,at);
-    await resolve(f,pending,payload(text,at,15));
-    assert.ok(pre.children.length<=3);
+    await resolve(f,pending,payload(text,at,total));
+    assert.ok(pre.children.length<=TRANSCRIPT_PREVIEW_RETAINED_WINDOWS);
   }
-  assert.equal(pre.textContent,'丙丁戊');
+  assert.equal(pre.textContent,glyphs.slice(glyphs.length-TRANSCRIPT_PREVIEW_RETAINED_WINDOWS).join(''));
   assert.equal(buttons(body)[1].getAttribute('aria-disabled'),'true');
   pre.scrollTop=0;const back=pre.dispatch('wheel',{deltaY:-50});
-  assert.equal(f.reads.at(-1).params.before_byte,6);
-  await resolve(f,back,payload('乙',3,15));assert.equal(pre.textContent,'乙丙丁');
+  const oldestStart=(glyphs.length-TRANSCRIPT_PREVIEW_RETAINED_WINDOWS)*3;
+  assert.equal(f.reads.at(-1).params.before_byte,oldestStart);
+  await resolve(f,back,payload('乙',3,total));
+  assert.equal(pre.textContent,'乙'+glyphs.slice(glyphs.length-TRANSCRIPT_PREVIEW_RETAINED_WINDOWS,-1).join(''));
 });
 
 test('discard a speculative result on reversal and retry a broken adjacent page explicitly',async()=>{
   const f=fixture(),[thinking]=f.add(messageNode(doc,assistant,f.options)),pre=box(thinking);
   pre.scrollHeight=500;pre.clientHeight=50;
-  await resolve(f,fold(thinking,true),payload('e',4,5));
-  for(const [at,text] of [[4,'d'],[3,'c']]){
-    const pending=buttons(thinking)[0].onclick();assert.equal(f.reads.at(-1).params.before_byte,at);
-    await resolve(f,pending,payload(text,at-1,5));
+  const retained=TRANSCRIPT_PREVIEW_RETAINED_WINDOWS,total=retained+5;
+  const charAt=n=>String.fromCharCode(65+n);
+  await resolve(f,fold(thinking,true),payload(charAt(total-1),total-1,total));
+  for(let remaining=1;remaining<retained;remaining++){
+    const cursor=total-remaining;
+    const pending=buttons(thinking)[0].onclick();
+    assert.equal(f.reads.at(-1).params.before_byte,cursor);
+    await resolve(f,pending,payload(charAt(cursor-1),cursor-1,total));
   }
+  assert.equal(pre.children.length,retained);
+  const beforeSpeculation=pre.textContent;
   pre.scrollTop=0;const speculate=pre.dispatch('wheel',{deltaY:-50});pre.scrollTop=300;
-  await resolve(f,speculate,payload('b',1,5));assert.equal(pre.textContent,'cde');
+  const cursor=total-retained;
+  assert.equal(f.reads.at(-1).params.before_byte,cursor);
+  await resolve(f,speculate,payload(charAt(cursor-1),cursor-1,total));
+  assert.equal(pre.textContent,beforeSpeculation,'speculative result is discarded on reversal');
   pre.scrollTop=0;let pending=pre.dispatch('wheel',{deltaY:-50});
-  await resolve(f,pending,payload('abc',0,9));assert.match(thinking.textContent,/可用上方按钮重试/);
+  await resolve(f,pending,payload('abc',0,total));
+  assert.match(thinking.textContent,/可用上方按钮重试/);
   const count=f.reads.length;await pre.dispatch('wheel',{deltaY:-50});assert.equal(f.reads.length,count);
-  pending=buttons(thinking)[0].onclick();await resolve(f,pending,payload('b',1,5));
-  assert.equal(pre.textContent,'bcd');
+  pending=buttons(thinking)[0].onclick();assert.equal(f.reads.at(-1).params.before_byte,cursor);
+  await resolve(f,pending,payload(charAt(cursor-1),cursor-1,total));
+  assert.equal(pre.children.length,retained);
+  assert.equal(pre.textContent,Array.from({length:retained},(_,i)=>charAt(cursor-1+i)).join(''));
 });
 
 test('one tool disclosure loads the result first, marks dual truncation, and keeps a call-only fallback',async()=>{

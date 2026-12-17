@@ -3,14 +3,14 @@
 // Explicit account-level permission boundary ("账号权限边界，不是工作区沙箱"):
 // - Shown only for remote workspaces.
 // - Requires explicit operator confirmation before opening a remote PTY.
-// - Polls monotonic output deltas (256 KiB bounded ring), stops immediately on
+// - Polls monotonic output deltas (1 MiB bounded local ring), stops immediately on
 //   close/disconnect/error with NO auto-reconnect, and cleans up timers on reset.
 
 import {humanizeError} from '../rpc.mjs';
 
 export const ACCOUNT_SHELL_WARNING = '账号权限边界，不是工作区沙箱';
 const POLL_INTERVAL_MS = 150;
-const MAX_BUFFER_CHARS = 256 * 1024;
+const MAX_BUFFER_CHARS = 1024 * 1024;
 const DEFAULT_COLS = 100;
 const DEFAULT_ROWS = 28;
 

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {setImmediate} from 'node:timers/promises';
 import {createEvents} from '../../static/events.mjs';
 import {createState,selectSession,TRANSCRIPT_WINDOW} from '../../static/state.mjs';
-import {createWorkspaceView} from '../../static/views/workspace.mjs';
+import {createWorkspaceView,TRANSCRIPT_ROW_LIMIT} from '../../static/views/workspace.mjs';
 import {Node,doc} from './fake-dom.mjs';
 
 class CountedMap extends Map {
@@ -52,11 +52,12 @@ const modelPreview=(n,extra={})=>({run_id:'run',step_id:'step',attempt_id:'try',
 
 test('accepted frames update synchronously without rendering or sorting the retained transcript',async t=>{
   const f=fixture(t);await f.events.reconcile();
-  f.state.messages=new CountedMap(Array.from({length:320},(_,i)=>['m'+i,{seq:String(i+1),event_id:'m'+i,type:'model.response',message:{role:'assistant',content:'Synthetic '+i}}]));
-  f.state.events=new CountedMap(Array.from({length:256},(_,i)=>['e'+i,{seq:String(i+1),event_id:'e'+i,type:'audit.note'}]));
+  const messageCount=TRANSCRIPT_ROW_LIMIT+200,eventCount=256;
+  f.state.messages=new CountedMap(Array.from({length:messageCount},(_,i)=>['m'+i,{seq:String(i+1),event_id:'m'+i,type:'model.response',message:{role:'assistant',content:'Synthetic '+i}}]));
+  f.state.events=new CountedMap(Array.from({length:eventCount},(_,i)=>['e'+i,{seq:String(i+1),event_id:'e'+i,type:'audit.note'}]));
   f.view.render();
   f.state.messages.visits=f.state.events.visits=0;
-  const children=[...f.node('transcript-list').children];assert.equal(children.length,300);
+  const children=[...f.node('transcript-list').children];assert.equal(children.length,TRANSCRIPT_ROW_LIMIT);
   const full=f.renders.length,chips=f.replaces.get('control-chips'),calls=f.calls.length;
   for(let n=1;n<=12;n++){
     f.frame('model.preview',modelPreview(n));
@@ -68,8 +69,8 @@ test('accepted frames update synchronously without rendering or sorting the reta
   assert.equal(f.calls.length,calls);
   assert.ok(children.every((child,i)=>child===f.node('transcript-list').children[i]));
   // acceptPreview itself still visits the bounded rings, exactly once per frame.
-  assert.equal(f.state.messages.visits,320*12);
-  assert.equal(f.state.events.visits,256*12);
+  assert.equal(f.state.messages.visits,messageCount*12);
+  assert.equal(f.state.events.visits,eventCount*12);
   assert.deepEqual(f.errors,[]);
 });
 

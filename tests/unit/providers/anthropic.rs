@@ -914,6 +914,7 @@ fn stream_text_appends_blocks_and_normalizes_usage_without_aliases() {
         event(None, json!({ "type": "future.event" })),
         raw(None, "[DONE]"),
         raw(None, ""),
+        raw(None, "{}"),
         text_start(0),
         text_delta(0, "ok"),
         block_stop(0),
@@ -1299,7 +1300,6 @@ fn stream_strict_block_pairing_and_event_types_fail_closed() {
             "protocol",
             "invalid_usage",
         ),
-        (vec![raw(None, "{}")], "protocol", "missing_event_type"),
     ];
     for (events, kind, code) in cases {
         let error = collect(events).unwrap_failure();
@@ -1640,6 +1640,20 @@ fn stream_error_events_are_static_non_secret_categories() {
     assert_eq!(malformed.code(), "provider_error");
     assert!(!malformed.is_retryable());
     assert!(!format!("{malformed:?}").contains("secret"));
+
+    let untyped = collect(vec![
+        start(json!({ "input_tokens": 1 })),
+        raw(
+            None,
+            &json!({"error":{"type":"overloaded_error","message":"secret provider message"}})
+                .to_string(),
+        ),
+    ])
+    .unwrap_failure();
+    assert_eq!(untyped.kind(), "server");
+    assert_eq!(untyped.code(), "provider_server_error");
+    assert!(untyped.is_retryable());
+    assert!(!format!("{untyped} {untyped:?}").contains("secret"));
 }
 
 #[test]

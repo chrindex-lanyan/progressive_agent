@@ -128,7 +128,7 @@ fn config_defaults_serde_and_validation_are_pure() {
             config.idle_timeout_ms,
             config.total_timeout_ms
         ),
-        (10_000, 30_000, 120_000)
+        (10_000, 120_000, 600_000)
     );
     assert!(config.thinking.is_none() && config.reasoning_effort.is_none());
     config.validate().unwrap();
@@ -1135,7 +1135,7 @@ async fn loopback_success_has_one_canonical_post_and_usage_tail() {
 
 #[tokio::test]
 async fn loopback_http_errors_and_redirects_keep_status_based_diagnostics() {
-    for status in [400, 401, 402, 429, 503, 302] {
+    for status in [400, 401, 402, 408, 429, 503, 302] {
         let body = if status == 429 {
             b"fake-loopback-secret response-private".to_vec()
         } else {
@@ -1162,7 +1162,7 @@ async fn loopback_http_errors_and_redirects_keep_status_based_diagnostics() {
             .unwrap();
         assert_eq!(error.kind(), "http");
         assert_eq!(error.http_status(), Some(status));
-        assert_eq!(error.is_retryable(), matches!(status, 429 | 503));
+        assert_eq!(error.is_retryable(), matches!(status, 408 | 429 | 503));
         assert!(error.partial().is_none());
         let diagnostic = format!("{error} {error:?}");
         assert!(!diagnostic.contains("private") && !diagnostic.contains("secret"));
@@ -1438,6 +1438,16 @@ fn retryable_classification_covers_http_and_stream_error_channels() {
         (fail("transport", "transport_error"), "transport"),
         (fail("rate_limit", "provider_rate_limit"), "rate_limit"),
         (fail("server", "provider_server_error"), "server"),
+        (fail("timeout", "transport_timeout"), "transport timeout"),
+        (
+            fail("timeout", "response_headers_idle"),
+            "response headers idle",
+        ),
+        (fail("timeout", "stream_idle"), "stream idle"),
+        (fail("timeout", "total_deadline"), "total deadline"),
+        (fail("timeout", "plugin_idle"), "plugin idle"),
+        (fail("timeout", "plugin_timeout"), "plugin timeout"),
+        (http_error(408), "http 408"),
         (http_error(429), "http 429"),
         (http_error(500), "http 500"),
         (http_error(503), "http 503"),
@@ -1460,18 +1470,36 @@ fn retryable_classification_covers_http_and_stream_error_channels() {
         (fail("unsupported", "response_status"), "unsupported"),
         (fail("configuration", "invalid_base_url"), "configuration"),
         (fail("policy", "model_admission_refused"), "policy"),
-        (fail("timeout", "total_deadline"), "timeout"),
         (http_error(400), "http 400"),
         (http_error(401), "http 401"),
         (http_error(403), "http 403"),
         (http_error(404), "http 404"),
-        (http_error(408), "http 408"),
         (http_error(422), "http 422"),
     ] {
         assert!(
             !error.is_retryable(),
             "{label} must not be retryable: {error}"
         );
+    }
+}
+
+#[test]
+fn common_transient_provider_error_codes_retry_without_reading_messages() {
+    for code in [
+        "rate_limit",
+        "too_many_requests",
+        "internal_server_error",
+        "service_unavailable_error",
+        "server_overloaded",
+        "model_overloaded",
+        "engine_overloaded",
+        "server_busy",
+        "gateway_timeout",
+        "timeout",
+        "timeout_error",
+    ] {
+        let error = classify_provider_error(Some(code), "provider_error");
+        assert!(error.is_retryable(), "{code} must be retryable: {error}");
     }
 }
 

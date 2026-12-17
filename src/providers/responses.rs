@@ -970,10 +970,15 @@ impl Collector {
         // payload wins when both are present because it carries the envelope.
         let kind = match root.get("type").and_then(Value::as_str) {
             Some(kind) => kind,
-            None => event
-                .event
-                .as_deref()
-                .ok_or_else(|| fail("protocol", "missing_event_type"))?,
+            None => match event.event.as_deref() {
+                Some(name) => name,
+                // Empty keepalive objects carry no event semantics; an
+                // untyped error object still uses the shared static classifier
+                // instead of being mislabeled as a missing event type.
+                None if root.is_empty() => return Ok(()),
+                None if root.contains_key("error") => return Err(error_event(root)),
+                None => return Err(fail("protocol", "missing_event_type")),
+            },
         };
         self.handle(kind, root)
     }

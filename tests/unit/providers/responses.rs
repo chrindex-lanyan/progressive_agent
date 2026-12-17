@@ -1023,6 +1023,16 @@ fn terminal_incomplete_failed_and_error_categories_are_static() {
     assert_eq!(named.kind(), "server");
     assert_eq!(named.code(), "provider_server_error");
     assert!(named.is_retryable());
+
+    let untyped = collect(vec![event(
+        None,
+        json!({"error":{"type":"overloaded_error","message":"secret-message"}}),
+    )])
+    .unwrap_failure();
+    assert_eq!(untyped.kind(), "server");
+    assert_eq!(untyped.code(), "provider_server_error");
+    assert!(untyped.is_retryable());
+    assert!(!format!("{untyped} {untyped:?}").contains("secret"));
 }
 
 #[test]
@@ -1454,6 +1464,7 @@ fn event_names_types_unknown_events_and_trailing_tail_are_tolerated() {
             json!({ "type": "response.unknown.event", "payload": 1 }),
         ),
         event(None, json!({ "type": "vendor.custom.event", "payload": 2 })),
+        event(None, json!({})),
         SseEvent {
             event: None,
             data: "[DONE]".into(),

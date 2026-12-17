@@ -54,6 +54,18 @@ function emitChange(select) {
   else select?.onchange?.(event);
 }
 
+function fitFloatingToViewport(doc, menu) {
+  if (menu?.style) menu.style.transform = '';
+  const rect = menu?.getBoundingClientRect?.();
+  const viewportWidth = doc?.defaultView?.innerWidth ?? 0;
+  if (!rect?.width || !viewportWidth) return;
+  const margin = 8;
+  let delta = 0;
+  if (rect.left < margin) delta = margin - rect.left;
+  else if (rect.right > viewportWidth - margin) delta = viewportWidth - margin - rect.right;
+  if (delta && menu.style) menu.style.transform = `translateX(${delta}px)`;
+}
+
 function createPicker(doc, config, controls) {
   const source = doc?.getElementById?.(config.sourceId);
   const trigger = doc?.getElementById?.(config.triggerId);
@@ -72,18 +84,6 @@ function createPicker(doc, config, controls) {
 
   const contains = target =>
     !!trigger.contains?.(target) || !!menu.contains?.(target) || !!wrapper?.contains?.(target);
-
-  function fitMenuToViewport() {
-    if (menu.style) menu.style.transform = '';
-    const rect = menu.getBoundingClientRect?.();
-    const viewportWidth = doc?.defaultView?.innerWidth ?? 0;
-    if (!rect?.width || !viewportWidth) return;
-    const margin = 8;
-    let delta = 0;
-    if (rect.left < margin) delta = margin - rect.left;
-    else if (rect.right > viewportWidth - margin) delta = viewportWidth - margin - rect.right;
-    if (delta && menu.style) menu.style.transform = `translateX(${delta}px)`;
-  }
 
   function close({restoreFocus = false} = {}) {
     if (menu.style) menu.style.transform = '';
@@ -115,7 +115,7 @@ function createPicker(doc, config, controls) {
     menu.hidden = false;
     trigger.setAttribute?.('aria-expanded', 'true');
     controls.remember(api);
-    fitMenuToViewport();
+    fitFloatingToViewport(doc, menu);
     focusOption(focus);
   }
 
@@ -217,7 +217,7 @@ function createPicker(doc, config, controls) {
     }
     if ((trigger.disabled || hidden) && open) close();
     if (rebuilt && open) {
-      fitMenuToViewport();
+      fitFloatingToViewport(doc, menu);
       focusOption();
     }
   }
@@ -264,25 +264,60 @@ function createPicker(doc, config, controls) {
   return api;
 }
 
-function createThinkingSlider(doc) {
+function createThinkingSlider(doc, controls) {
   const source = doc?.getElementById?.('composer-thinking-select');
   const control = doc?.getElementById?.('composer-thinking-control');
+  const trigger = doc?.getElementById?.('composer-thinking-trigger');
+  const popover = doc?.getElementById?.('composer-thinking-popover');
   const valueNode = doc?.getElementById?.('composer-thinking-value');
+  const popoverValue = doc?.getElementById?.('composer-thinking-popover-value');
   const slider = doc?.getElementById?.('composer-thinking-slider');
   const fill = doc?.getElementById?.('composer-thinking-fill');
   const stops = doc?.getElementById?.('composer-thinking-stops');
   const thumb = doc?.getElementById?.('composer-thinking-thumb');
-  if (!source || !control || !slider) return {sync() {}};
+  const minLabel = doc?.getElementById?.('composer-thinking-min');
+  const maxLabel = doc?.getElementById?.('composer-thinking-max');
+  if (!source || !control || !trigger || !popover || !slider) {
+    return {sync() {}, close() {}, isOpen: () => false, contains: () => false};
+  }
 
   let options = [];
   let stopsNodes = [];
   let signature = null;
   let preview = null;
+  let open = false;
 
   const clampIndex = index => Math.max(0, Math.min(options.length - 1, index));
+  const contains = target =>
+    !!control.contains?.(target) || !!trigger.contains?.(target) || !!popover.contains?.(target);
 
   function optionAt(index) {
     return options[clampIndex(index)];
+  }
+
+  function close({restoreFocus = false} = {}) {
+    if (popover.style) popover.style.transform = '';
+    if (!open) {
+      popover.hidden = true;
+      trigger.setAttribute?.('aria-expanded', 'false');
+      return;
+    }
+    open = false;
+    popover.hidden = true;
+    trigger.setAttribute?.('aria-expanded', 'false');
+    controls?.forget?.(api);
+    if (restoreFocus) trigger.focus?.({preventScroll: true});
+  }
+
+  function openPopover() {
+    if (trigger.disabled || control.hidden) return;
+    controls?.forgetAll?.();
+    open = true;
+    popover.hidden = false;
+    trigger.setAttribute?.('aria-expanded', 'true');
+    controls?.remember?.(api);
+    fitFloatingToViewport(doc, popover);
+    slider.focus?.({preventScroll: true});
   }
 
   function buildStops() {
@@ -306,7 +341,10 @@ function createThinkingSlider(doc) {
   function paint(index) {
     if (!options.length) return;
     const current = optionAt(index);
-    if (valueNode) valueNode.textContent = current?.label || '默认';
+    const label = current?.label || '默认';
+    if (valueNode) valueNode.textContent = label;
+    if (popoverValue) popoverValue.textContent = label;
+    trigger.title = current?.label ? `思考档位：${current.label}` : '思考档位';
     const progress = options.length > 1 ? clampIndex(index) / (options.length - 1) : 0;
     if (fill) {
       fill.dataset.progress = String(progress);
@@ -338,6 +376,8 @@ function createThinkingSlider(doc) {
       options = nextOptions;
       preview = null;
       buildStops();
+      if (minLabel) minLabel.textContent = options[0]?.label || '默认';
+      if (maxLabel) maxLabel.textContent = options.at(-1)?.label || '';
     } else {
       options = nextOptions;
     }
@@ -346,9 +386,13 @@ function createThinkingSlider(doc) {
     if (!shown) {
       preview = null;
       slider.disabled = true;
+      trigger.disabled = true;
       if (control.dataset) control.dataset.disabled = 'true';
+      close();
       return;
     }
+    trigger.disabled = false;
+    trigger.setAttribute?.('aria-expanded', String(open));
     const selectedIndex = options.findIndex(option => option.value === String(source.value ?? ''));
     const index = preview !== null && options[preview] ? preview : Math.max(0, selectedIndex);
     slider.min = '0';
@@ -358,8 +402,32 @@ function createThinkingSlider(doc) {
     slider.disabled = false;
     if (control.dataset) control.dataset.disabled = 'false';
     paint(index);
+    if (open) fitFloatingToViewport(doc, popover);
   }
 
+  trigger.addEventListener?.('click', event => {
+    event?.preventDefault?.();
+    if (trigger.disabled || control.hidden) return;
+    if (open) close({restoreFocus: true});
+    else openPopover();
+  });
+  trigger.addEventListener?.('keydown', event => {
+    if (event?.key === 'ArrowDown' && !open) {
+      event.preventDefault?.();
+      openPopover();
+    } else if (event?.key === 'Escape' && open) {
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      close({restoreFocus: true});
+    }
+  });
+  popover.addEventListener?.('keydown', event => {
+    if (event?.key === 'Escape') {
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      close({restoreFocus: true});
+    }
+  });
   slider.addEventListener?.('input', () => {
     if (slider.disabled) return;
     const index = Number(slider.value);
@@ -380,7 +448,8 @@ function createThinkingSlider(doc) {
     sync();
   });
 
-  return {sync};
+  const api = {sync, close, isOpen: () => open, contains};
+  return api;
 }
 
 export function createComposerPickers(doc = globalThis.document) {
@@ -424,7 +493,7 @@ export function createComposerPickers(doc = globalThis.document) {
     emptyLabel: '选择模型',
     title: '切换当前会话模型',
   }, controls);
-  const thinking = createThinkingSlider(doc);
+  const thinking = createThinkingSlider(doc, controls);
   doc?.addEventListener?.('click', event => {
     if (!openPicker) return;
     if (openPicker.contains(event?.target)) return;

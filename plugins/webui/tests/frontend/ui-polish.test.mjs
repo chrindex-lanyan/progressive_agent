@@ -209,8 +209,11 @@ test('composer uses custom chip pickers and a discrete thinking slider', () => {
   assert.match(styles, /\.composer-thinking-range\{[^}]*opacity:0/);
   assert.match(app, /composerPickers\.sync\(\)/);
   assert.match(app, /o\.value===''&&o\.textContent==='继承模型默认'\?'默认':o\.textContent/);
+  assert.match(styles, /\.composer-thinking-popover\[hidden\]\{[^}]*display:none!important/);
+  assert.match(styles, /\.composer-thinking-control button\.composer-thinking-trigger\{[^}]*height:30px/);
   assert.match(pickers, /createComposerPickers/);
   assert.match(pickers, /composer-thinking-slider/);
+  assert.match(pickers, /composer-thinking-popover/);
 });
 
 test('tool cards use a lighter teal rail distinct from reasoning accents', () => {

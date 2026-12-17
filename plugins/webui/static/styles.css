@@ -2892,16 +2892,53 @@ details[open]>summary{margin-bottom:8px}
   max-width:100%;
 }
 :root[data-style="material-design"] .composer-thinking-control{
+  position:relative;
   display:inline-flex;
   align-items:center;
-  gap:6px;
   min-width:0;
+  max-width:100%;
   height:30px;
-  padding:0 2px 0 4px;
   color:var(--muted);
 }
 :root[data-style="material-design"] .composer-thinking-control[hidden]{
   display:none!important;
+}
+:root[data-style="material-design"] .composer-thinking-control button.composer-thinking-trigger{
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+  max-width:min(12rem,44vw);
+  min-width:0;
+  height:30px;
+  min-height:30px;
+  padding:0 6px 0 7px;
+  border:1px solid transparent;
+  border-radius:9px;
+  background:transparent;
+  color:var(--muted-strong);
+  font-size:12.5px;
+  font-weight:520;
+  line-height:1;
+  box-shadow:none;
+  cursor:pointer;
+  white-space:nowrap;
+  transition:background .12s ease,border-color .12s ease,color .12s ease;
+}
+:root[data-style="material-design"] .composer-thinking-trigger:hover:not(:disabled),
+:root[data-style="material-design"] .composer-thinking-trigger[aria-expanded="true"]{
+  background:var(--state-hover);
+  border-color:transparent;
+  color:var(--text-strong);
+}
+:root[data-style="material-design"] .composer-thinking-trigger:focus-visible{
+  outline:2px solid var(--focus);
+  outline-offset:2px;
+}
+:root[data-style="material-design"] .composer-thinking-trigger:disabled{
+  background:transparent;
+  border-color:transparent;
+  color:var(--muted);
+  opacity:.62;
 }
 :root[data-style="material-design"] .composer-thinking-icon{
   flex:none;
@@ -2923,12 +2960,70 @@ details[open]>summary{margin-bottom:8px}
   color:var(--text-strong);
   white-space:nowrap;
 }
+:root[data-style="material-design"] .composer-thinking-chevron{
+  flex:none;
+  width:12px;
+  height:12px;
+  color:var(--muted);
+  transition:transform .12s ease;
+}
+:root[data-style="material-design"] .composer-thinking-trigger[aria-expanded="true"] .composer-thinking-chevron{
+  transform:rotate(180deg);
+}
+:root[data-style="material-design"] .composer-thinking-popover{
+  position:absolute;
+  right:0;
+  bottom:calc(100% + 8px);
+  z-index:70;
+  width:232px;
+  max-width:calc(100vw - 24px);
+  padding:10px 12px 9px;
+  border:1px solid var(--line);
+  border-radius:12px;
+  background:var(--card-bg);
+  color:var(--text);
+  box-shadow:var(--shadow-lg);
+}
+:root[data-style="material-design"] .composer-thinking-popover[hidden]{
+  display:none!important;
+}
+:root[data-style="material-design"] .composer-thinking-popover-head{
+  display:flex;
+  align-items:baseline;
+  justify-content:space-between;
+  gap:8px;
+  margin-bottom:6px;
+}
+:root[data-style="material-design"] .composer-thinking-popover-title{
+  font-size:11px;
+  font-weight:500;
+  color:var(--muted);
+  white-space:nowrap;
+}
+:root[data-style="material-design"] .composer-thinking-popover-value{
+  font-size:12px;
+  font-weight:650;
+  color:var(--text-strong);
+  white-space:nowrap;
+}
+:root[data-style="material-design"] .composer-thinking-scale{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:8px;
+  margin-top:3px;
+}
+:root[data-style="material-design"] .composer-thinking-scale span{
+  font-size:10.5px;
+  line-height:1.3;
+  color:var(--muted);
+  white-space:nowrap;
+}
 :root[data-style="material-design"] .composer-thinking-slider{
   position:relative;
-  display:inline-flex;
+  display:flex;
   align-items:center;
-  flex:none;
-  width:clamp(88px,11vw,140px);
+  width:100%;
   height:24px;
 }
 :root[data-style="material-design"] .composer-thinking-track{

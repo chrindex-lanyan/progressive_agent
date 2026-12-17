@@ -480,3 +480,11 @@ test('inspector tabs show all categories and use scroll arrows only on overflow'
   assert.match(styles, /\.inspector-nav>button\{[^}]*flex:1 0 auto;min-width:max-content/);
   assert.match(styles, /\.inspector-nav-scroll\[hidden\]\{display:none!important\}/);
 });
+
+test('workspace tree uses one compact spacing layer per row', () => {
+  assert.match(styles, /\.workbench-project-row\{[^}]*gap:2px;[^}]*padding:0;/);
+  assert.match(styles, /\.workbench-project-row button\.workbench-project-toggle\{\s*flex:1 1 auto;[\s\S]*?padding:3px 6px 3px 4px;/);
+  assert.match(styles, /\[data-workspace-sessions\]\{margin-inline-start:14px;padding-inline-start:9px;[^}]*margin-top:2px;margin-bottom:4px\}/);
+  assert.match(styles, /\[data-workspace-sessions\] li button\{[^}]*padding:5px 7px;/);
+  assert.match(styles, /\[data-workspace-sessions\] li\.workbench-session-row::before\{[^}]*left:-9px;[^}]*width:7px/);
+});

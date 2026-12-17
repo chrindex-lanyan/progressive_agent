@@ -184,6 +184,7 @@ test('sidebar footer theme toggle switches directly and stays in sync with setti
   const toggleIndex = html.indexOf('id="theme-toggle"');
   assert.ok(menu > 0 && toggleIndex > menu, 'theme toggle sits to the right of the settings menu button');
   assert.match(asset('styles.css'), /\.sidebar-footer #theme-toggle\{[^}]*width:34px;height:34px;min-height:34px;[^}]*font-size:19px;/);
+  assert.match(asset('styles.css'), /\.sidebar-footer \.connection\{[^}]*flex:0 1 auto\}/);
   assert.match(asset('styles.css'), /:root\[data-style="material-design"\] \.sidebar-footer #theme-toggle,/);
   const {dataset, select, toggle, listeners, saved} = page('light');
   listeners.DOMContentLoaded();

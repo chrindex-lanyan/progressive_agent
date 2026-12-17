@@ -595,51 +595,83 @@ function turnRunOutcome(state,older,runIds,isLastTurn) {
   if(!older&&isLastTurn&&state.data?.controls?.user_stopped)return 'stopped';
   return null;
 }
+function isAnswerRow(row) {
+  if(row.call||row.result)return false;
+  if(row.item?.message?.role!=='assistant')return false;
+  const calls=row.item.message?.tool_calls;
+  if(Array.isArray(calls)&&calls.length)return false;
+  return !!itemAnswerText(row.item).trim();
+}
+function transcriptRunIds(rows,indexes) {
+  const runIds=[];
+  for(const index of indexes){
+    const row=rows[index];
+    if(!row)continue;
+    for(const candidate of [row.item,row.source,row.result]){
+      const id=candidate?.run_id;
+      if(typeof id==='string'&&id&&!runIds.includes(id))runIds.push(id);
+    }
+  }
+  return runIds;
+}
 function annotateTranscriptTurns(rows,{state,older,canExpand}) {
   const annotations=new Map();
-  const userIndexes=[];
-  rows.forEach((row,index)=>{if(isDirectUserRow(row))userIndexes.push(index);});
-  if(!userIndexes.length)return annotations;
-  for(let u=0;u<userIndexes.length;u++){
-    const userIndex=userIndexes[u],end=userIndexes[u+1]??rows.length;
-    const isLastTurn=u===userIndexes.length-1;
-    const body=[];
-    for(let index=userIndex+1;index<end;index++)body.push(index);
-    let lastWork=-1;
-    for(let at=body.length-1;at>=0;at--){
-      if(isTurnWorkRow(rows[body[at]])){lastWork=at;break;}
+  const hasUserRow=rows.some(isDirectUserRow);
+  const segments=[];
+  let open=null;
+  const closeSegment=finalIndex=>{
+    if(!open)return;
+    segments.push({work:open.work,finalIndex});
+    open=null;
+  };
+  rows.forEach((row,index)=>{
+    if(isDirectUserRow(row)){closeSegment(-1);return;}
+    if(isAnswerRow(row)){
+      if(!open&&hasReasoningContent(row.item,canExpand))open={work:[]};
+      if(open)closeSegment(index);
+      return;
     }
-    let finalPos=-1;
-    if(lastWork>=0){
-      const row=rows[body[lastWork]],calls=row.item?.message?.tool_calls;
-      if(row.item?.message?.role==='assistant'&&!(Array.isArray(calls)&&calls.length)
-        &&itemAnswerText(row.item).trim())finalPos=lastWork;
+    if(isTurnWorkRow(row)){
+      if(!open)open={work:[]};
+      open.work.push(index);
+      return;
     }
-    const hasFinal=finalPos>=0;
-    const workRegion=body.slice(0,hasFinal?finalPos:body.length);
-    const finalIndex=hasFinal?body[finalPos]:-1;
-    const finalItem=hasFinal?rows[finalIndex].item:null;
-    const hasWorkRow=workRegion.some(index=>isTurnWorkRow(rows[index]));
+    // A notice between process rows stays with that process, but a trailing
+    // notice after an answer remains an ordinary transcript row.
+    if(open)open.work.push(index);
+  });
+  closeSegment(-1);
+  segments.forEach((segment,segmentIndex)=>{
+    const {work,finalIndex}=segment;
+    const hasFinal=finalIndex>=0;
+    const finalRow=hasFinal?rows[finalIndex]:null;
+    const finalItem=finalRow?.item??null;
+    const hasWorkRow=work.some(index=>isTurnWorkRow(rows[index]));
     const splitReasoning=hasFinal&&hasReasoningContent(finalItem,canExpand);
-    if(!hasWorkRow&&!splitReasoning)continue;
-    const runIds=[];
-    for(const index of body){
-      for(const candidate of [rows[index].item,rows[index].source,rows[index].result]){
-        const id=candidate?.run_id;
-        if(typeof id==='string'&&id&&!runIds.includes(id))runIds.push(id);
-      }
-    }
+    if(!hasWorkRow&&!splitReasoning)return;
+    const allIndexes=hasFinal?[...work,finalIndex]:work;
+    const runIds=transcriptRunIds(rows,allIndexes);
+    const isLastSegment=segmentIndex===segments.length-1;
     let status;
-    if(!older&&isLastTurn&&state.data?.active_run_id)status=state.data?.controls?.user_stopped?'stopping':'running';
-    else status=turnRunOutcome(state,older,runIds,isLastTurn)??(hasFinal?'completed':'stopped');
-    const collapsible=hasFinal&&status==='completed';
-    const durationMs=collapsible?turnWorkDuration(rows,workRegion,finalIndex):null;
-    const spec={key:'turn-work:'+transcriptRowKey(rows[userIndex]),
-      finalRowKey:hasFinal?transcriptRowKey(rows[finalIndex]):null,
+    if(!older&&isLastSegment&&state.data?.active_run_id)status=state.data?.controls?.user_stopped?'stopping':'running';
+    else status=turnRunOutcome(state,older,runIds,isLastSegment)??(hasFinal?'completed':'stopped');
+    const collapsible=status==='completed';
+    // In a tail/history window that starts mid-turn there is no user boundary.
+    // Keep live/failed work flat until it completes; completed work segments
+    // (including those in a tail window) fold below their assistant answer.
+    if(!collapsible&&!hasUserRow)return;
+    const durationMs=turnWorkDuration(rows,work,finalIndex);
+    const anchorIndex=work.find(index=>isTurnWorkRow(rows[index]))??finalIndex;
+    const spec={key:'turn-work:'+transcriptRowKey(rows[anchorIndex]),
+      finalRowKey:hasFinal?transcriptRowKey(finalRow):null,
       finalItem,splitReasoning,status,collapsible,durationMs};
-    for(const index of workRegion)annotations.set(index,{group:spec,role:'work'});
-    if(finalIndex>=0)annotations.set(finalIndex,{group:spec,role:'final',omitReasoning:splitReasoning});
-  }
+    for(const index of work){
+      // The final answer's reasoning is rendered inside this fold; the answer
+      // row itself is annotated below as the visible final row.
+      annotations.set(index,{group:spec,role:'work'});
+    }
+    if(hasFinal)annotations.set(finalIndex,{group:spec,role:'final',omitReasoning:splitReasoning});
+  });
   return annotations;
 }
 export function activityStatus(data, life = 'active', pendingApproval = data?.pending_approval_id ?? data?.session?.pending_approval_id) {
@@ -1192,7 +1224,8 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         return node;
       };
       const buildTurnGroup=(spec,bucket)=>{
-        const hasFinalVisible=spec.finalRowKey!==null&&includedKeys.has(spec.finalRowKey);
+        const hasFinal=spec.finalRowKey!==null;
+        const hasFinalVisible=!hasFinal||includedKeys.has(spec.finalRowKey);
         let cached=turnGroupsByKey.get(spec.key);
         if(!cached){
           const node=el(document,'section','turn-work');
@@ -1222,11 +1255,11 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         else if(spec.status==='stopping')labelText='正在停止';
         else if(spec.status==='stopped')labelText='已停止';
         else if(spec.status==='failed')labelText='本轮失败';
-        else if(!hasFinalVisible)labelText='过程';
-        else {
+        else if(spec.status==='completed'||hasFinalVisible){
           const duration=formatWorkDuration(spec.durationMs);
           labelText=duration?`已工作 ${duration}`:'已工作';
         }
+        else labelText='过程';
         cached.node.dataset.turnKey=spec.key;
         cached.node.dataset.turnStatus=spec.status;
         cached.details.dataset.collapsible=String(collapsible);
@@ -1424,10 +1457,26 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       ? '模型能力来自已解析的配置；未知扩展字段按原始协议名称只读展示。'
       : '当前 Core 未提供模型能力；不推断图像输入、思考、工具调用或上下文窗口。';
   }
+  function syncRunActions(){
+    const session=state.session,d=state.data,e=eligibility(state),blocked=state.busy.has('action');
+    const reset=!!$('reset-budget')?.checked;
+    const runActionsControl=$('run-actions-control');
+    if(runActionsControl)runActionsControl.hidden=!session;
+    const runActionsToggle=$('run-actions-toggle');
+    if(runActionsToggle){
+      const stateKey=!session?'idle':d?.active_run_id?(d?.controls?.user_stopped?'stopping':'running')
+        :(d?.controls?.needs_review?'review':(e.resume?'resumable':'idle'));
+      if(runActionsToggle.dataset){runActionsToggle.dataset.state=stateKey;runActionsToggle.dataset.reset=String(reset);}
+    }
+    const stopDisabled=!state.capabilities.has('session.stop')||!e.active||!e.settled||state.busy.has('stop');
+    for(const id of ['stop-boundary-btn','stop-immediate-btn']){const node=$(id);if(node)node.disabled=stopDisabled||reset;}
+    const resumeNode=$('resume-btn');
+    if(resumeNode)resumeNode.disabled=!state.capabilities.has('session.resume')||!e.resume||blocked||!reset;
+  }
   function render({beforeTail}={}){
     capabilityControls(state);
     const d=state.data,c=d?.configuration??state.info?.model_runtime,e=eligibility(state),session=state.session;
-    if(sessionEpoch!==state.epoch){sessionEpoch=state.epoch;deletedNoticeEpoch=-1;runsExpanded=false;lastRunsState=null;clearTranscript();activitySignature='';const viewport=activityScroller();if(viewport)viewport.scrollTop=0;$('delete-confirm').hidden=true;$('prompt-override').value='';$('model-probe-result').hidden=true;$('model-workspace').textContent='—';$('model-context-note').hidden=true;$('model-context-note').textContent='';for(const id of ['chat-status','model-status','prompt-status','model-probe-status','management-status','export-status'])status(id,'');}
+    if(sessionEpoch!==state.epoch){sessionEpoch=state.epoch;deletedNoticeEpoch=-1;runsExpanded=false;lastRunsState=null;clearTranscript();const resetNode=$('reset-budget');if(resetNode)resetNode.checked=false;activitySignature='';const viewport=activityScroller();if(viewport)viewport.scrollTop=0;$('delete-confirm').hidden=true;$('prompt-override').value='';$('model-probe-result').hidden=true;$('model-workspace').textContent='—';$('model-context-note').hidden=true;$('model-context-note').textContent='';for(const id of ['chat-status','model-status','prompt-status','model-probe-status','management-status','export-status'])status(id,'');}
     const title=d?.session?.title??session?.title??'选择或新建会话',titleNode=$('chat-title');
     if(titleNode.textContent!==title){titleNode.textContent=title;titleNode.title=title;}
     $('manage-lifecycle').textContent=session?lifecycleText(e.life):'—';
@@ -1658,8 +1707,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     }
     if($('composer-image-options'))$('composer-image-options').hidden=!imageInputAvailable(state)&&!imageUploadSupported(state)&&!state.imageDrafts.get(session?.id);
     if($('composer-images'))$('composer-images').disabled=$('composer-input').disabled;
-    for(const id of ['stop-boundary-btn','stop-immediate-btn'])$(id).disabled=!state.capabilities.has('session.stop')||!e.active||!e.settled||state.busy.has('stop');
-    $('resume-btn').disabled=!state.capabilities.has('session.resume')||!e.resume||blocked;
+    syncRunActions();
     for(const id of ['prompt-save-btn','prompt-clear-btn'])$(id).disabled=!state.capabilities.has('session.prompt.set')||!e.manage||!e.active||blocked;
     $('archive-btn').disabled=!state.capabilities.has('session.archive')||!e.manage||!e.active||blocked;
     $('delete-btn').disabled=!state.capabilities.has('session.delete')||!e.manage||e.life==='deleted'||blocked;
@@ -1669,5 +1717,5 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     renderConfiguration();
     sessions(header);
   }
-  return {render,renderPreviewFrame,sessions,search,catalog,models,clearTranscript,focusTitle:()=>titles?.focus()};
+  return {render,renderPreviewFrame,syncRunActions,sessions,search,catalog,models,clearTranscript,focusTitle:()=>titles?.focus()};
 }

@@ -76,7 +76,7 @@ test('provider settings stay compact, measurable in browser and WebKitGTK, and e
   assert.match(styles, /\.settings-dialog select\{height:36px;padding-top:0;padding-bottom:0\}/);
   assert.match(styles, /\.settings-discovery-dialog>\.settings-head\{flex:none\}/);
   assert.match(styles, /\.settings-discovery-dialog>\.settings-body\{flex:0 1 auto;min-height:0\}/);
-  assert.match(styles, /\.settings-thinking-mapping fieldset\{[^}]*display:grid;grid-template-columns:minmax\(64px,auto\) minmax\(0,1fr\)/);
+  assert.match(styles, /\.settings-thinking-mapping\{[^}]*--thinking-label-col:84px[\.\s\S]*?\.settings-thinking-mapping fieldset\{[^}]*display:grid;grid-template-columns:var\(--thinking-label-col\) minmax\(0,1fr\)/);
   assert.match(styles, /\.settings-thinking-row-head\{display:flex;flex-direction:column;align-items:flex-start;justify-content:flex-end/);
   assert.match(styles, /\.settings-thinking-actions\{display:flex;flex-wrap:wrap;justify-content:flex-start;gap:4px;flex:none\}/);
   assert.match(styles, /\.settings-thinking-add-toggle\{[^}]*border-radius:999px/);

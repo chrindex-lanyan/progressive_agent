@@ -41,6 +41,7 @@ pub fn nvidia_drm_active() -> bool {
 /// loaded kernel module entry for setups where nodes are not exposed yet.
 pub fn nvidia_drm_active_in(sys_root: &Path) -> bool {
     let drm_class = sys_root.join("class/drm");
+    let mut saw_drm_node = false;
     if let Ok(entries) = fs::read_dir(drm_class) {
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -48,6 +49,7 @@ pub fn nvidia_drm_active_in(sys_root: &Path) -> bool {
             if !(name.starts_with("card") || name.starts_with("renderD")) {
                 continue;
             }
+            saw_drm_node = true;
             if let Ok(driver) = fs::read_link(entry.path().join("device/driver"))
                 && driver
                     .file_name()
@@ -57,6 +59,13 @@ pub fn nvidia_drm_active_in(sys_root: &Path) -> bool {
                 return true;
             }
         }
+    }
+    // Hybrid systems (or remote sessions) can have the nvidia module loaded
+    // while an iGPU/virtual DRM node is the active renderer; keep the
+    // accelerated path there. Only fall back to module presence when sysfs
+    // exposes no DRM nodes at all.
+    if saw_drm_node {
+        return false;
     }
     ["nvidia_drm", "nvidia"]
         .iter()
@@ -134,6 +143,19 @@ mod tests {
         fs::create_dir_all(&render).unwrap();
         symlink("../../../../bus/pci/drivers/i915", card.join("driver")).unwrap();
         symlink("../../../../bus/pci/drivers/vmwgfx", render.join("driver")).unwrap();
+        assert!(!nvidia_drm_active_in(sys.path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn active_non_nvidia_drm_node_wins_over_loaded_nvidia_module() {
+        use std::os::unix::fs::symlink;
+
+        let sys = tempfile::tempdir().unwrap();
+        let card = sys.path().join("class/drm/card0/device");
+        fs::create_dir_all(&card).unwrap();
+        symlink("../../../../bus/pci/drivers/i915", card.join("driver")).unwrap();
+        fs::create_dir_all(sys.path().join("module/nvidia")).unwrap();
         assert!(!nvidia_drm_active_in(sys.path()));
     }
 

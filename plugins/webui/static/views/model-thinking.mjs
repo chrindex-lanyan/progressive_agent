@@ -171,9 +171,10 @@ export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit
     addAlias.onclick?.();
   };
   addPanel.append(addHead,presetRow,presetEmpty,aliasRow,addNote);
-  const defaultField = field('模型默认挡位', defaultSelect);
-  defaultField.className += ' settings-thinking-default';
+  const defaultLabel = el('label', 'settings-thinking-default-label', '模型默认挡位');
+  defaultLabel.setAttribute('for', defaultSelect.id);
   const bar = el('div', 'settings-thinking-bar');
+  const barControls = el('div', 'settings-thinking-bar-controls');
   const addToggle = button(prefix+'-add-toggle', '＋ 添加挡位', () => setAddPanelOpen(addPanel.hidden));
   addToggle.className = 'settings-thinking-add-toggle';
   addToggle.setAttribute('aria-expanded', 'false');
@@ -184,7 +185,8 @@ export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit
     addToggle.textContent = open ? '收起' : '＋ 添加挡位';
     if (open) updateAddState();
   }
-  bar.append(defaultField, addToggle);
+  barControls.append(defaultSelect, addToggle);
+  bar.append(defaultLabel, barControls);
   pane.append(rows,bar,addPanel,status);
   section.append(enableLabel,el('p','hint',thinkingHint(policy)),pane);
   checkbox.onchange = event => {

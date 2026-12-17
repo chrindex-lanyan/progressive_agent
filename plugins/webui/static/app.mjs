@@ -11,6 +11,8 @@ import {createImageViews,imageSources} from './images.mjs';
 import {createImageUploads,canUploadImages,imageUploadSupported} from './image-uploads.mjs';
 import {bindComposerAttachments} from './composer-attachments.mjs';
 import {fitComposerSelect,fitComposerTextarea,supportsFieldSizing} from './composer-sizing.mjs';
+import {installDesktopWindowChrome} from './desktop-window.mjs';
+import {createRunActionsMenu} from './run-actions-menu.mjs';
 import {createArtifactViews} from './artifacts.mjs';
 import {createPermissionControls,createThinkingControls,createWorkspaceView} from './views/workspace.mjs';
 import {createJobsView} from './jobs.mjs';
@@ -30,6 +32,7 @@ import {createEmergencyTerminalView} from './views/emergency-terminal.mjs';
 import {bindDialogFocusTrap} from './dialog-focus.mjs';
 import {MISSING_WORKSPACE_ID,WORKSPACE_OPEN_FAILED} from './workspace-copy.mjs';
 installFieldHelp();
+installDesktopWindowChrome();
 const paneResizers=installPaneResizers();
 const state=createState(),rpc=createRpc(undefined,{workspace:()=>state.workbench?state.workspaceId:undefined});
 const diskUsagePanel=$('session-disk-usage');
@@ -61,7 +64,7 @@ const workbench=createWorkbenchView({client:workbenchClient,live:()=>state.authe
   isSessionRunning:(wid,sid)=>state.workspaceId===wid&&state.session?.id===sid&&!!state.data?.active_run_id}).bind();
 let rendering=false,lastWorkbenchRunId;
 function renderTimelineAdjuncts({following}){actions.reconcileLocalInput();feedback.render();questions({autoScroll:following});}
-function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});syncSessionManagement();auditExport.render();thinking.sync();renderImageUploads();renderUploadSubmission();composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();jobs.render();autoContinue.sync();plan.sync();blackboard.sync();usage.render();syncComposerModelBar();fitComposerTextarea($('composer-input'));settings.sync();syncTeam();syncInspectorHint();if(inspectorSpace.current()!=='session')$('inspector-more').hidden=true;workspaceFiles.syncCapabilities();emergencyTerminal.sync();reviews();navigation.sync();syncWorkbenchChrome();
+function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});runActionsMenu.sync();syncSessionManagement();auditExport.render();thinking.sync();renderImageUploads();renderUploadSubmission();composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();jobs.render();autoContinue.sync();plan.sync();blackboard.sync();usage.render();syncComposerModelBar();fitComposerTextarea($('composer-input'));settings.sync();syncTeam();syncInspectorHint();if(inspectorSpace.current()!=='session')$('inspector-more').hidden=true;workspaceFiles.syncCapabilities();emergencyTerminal.sync();reviews();navigation.sync();syncWorkbenchChrome();
     const workbenchRunId=state.data?.active_run_id??null;
     if(workbenchRunId!==lastWorkbenchRunId){lastWorkbenchRunId=workbenchRunId;workbench.refreshSessionStatus();}
   }finally{rendering=false;}}
@@ -164,6 +167,7 @@ const artifactViews=createArtifactViews(state,{rpc});
 const workspace=createWorkspaceView(state,choose,imageViews,artifactViews,{loadOlder:()=>events.loadOlder(),loadNewer:()=>events.loadNewer(),showLatest:()=>events.showLatest(),retryHistory:()=>events.retryHistory(),
   titleRpc:rpc,refreshTitle:()=>{events.schedule();void loadSessions();},onTitleError:onError,previewRpc:rpc,onPreviewUnauthorized:onError,
   openFile:openWorkspacePath});
+const runActionsMenu=createRunActionsMenu(undefined,{onChange:()=>workspace.syncRunActions()});
 const sessionList=createSessionList(state,{rpc,onError,onChange:query=>{workspace.search(query);workspace.sessions();},onLoaded:restoreRememberedSession});
 const sessionHistory=createSessionHistory(state,{rpc,onError});
 const usage=createUsageView(state);
@@ -671,7 +675,7 @@ $('composer-upload-recovery-close').onclick=imageUploads.closeRecovery;
 
 navigation.bind();sidebar.bind();
 $('composer-input').onkeydown=e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){e.preventDefault();actions.send();}};
-$('stop-boundary-btn').onclick=()=>actions.stop('boundary');$('stop-immediate-btn').onclick=()=>actions.stop('immediate');$('resume-btn').onclick=actions.resume;$('composer-resume-btn').onclick=actions.resume;
+$('stop-boundary-btn').onclick=()=>{runActionsMenu.close({restoreFocus:true});actions.stop('boundary');};$('stop-immediate-btn').onclick=()=>{runActionsMenu.close({restoreFocus:true});actions.stop('immediate');};$('resume-btn').onclick=()=>{runActionsMenu.close({restoreFocus:true});actions.resume();};$('composer-resume-btn').onclick=actions.resume;
 $('tool-outcome-acknowledge-btn').onclick=actions.acknowledgeUnknown;
 $('archive-btn').onclick=()=>actions.lifecycle('archive');$('restore-btn').onclick=()=>actions.lifecycle('restore');
 $('delete-btn').onclick=()=>{$('delete-confirm').hidden=false;$('delete-confirm-btn').focus();};

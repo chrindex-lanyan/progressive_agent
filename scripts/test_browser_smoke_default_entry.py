@@ -39,9 +39,9 @@ class DefaultBrowserEntryTests(unittest.TestCase):
             call.ui.check('login clears token', ANY),
             call.ui.check('capabilities loaded', ANY),
             call.ui.open_menu(),
-            call.ui.check('topbar workbench menu owns the single settings entry', ANY),
+            call.ui.check('sidebar footer workbench menu owns the single settings entry', ANY),
             call.dismiss(ui, surface='#app-menu', focus='button:not([hidden]):not([disabled])',
-                         restore='app-menu-btn', label='topbar workbench menu closes on Escape', dismissed=ANY),
+                         restore='app-menu-btn', label='sidebar footer workbench menu closes on Escape', dismissed=ANY),
             call.count(0, 'boot performs no provider calls', 0),
             call.ui.check('create and search start collapsed', ANY),
             call.ui.click('#create-session-toggle'),
@@ -60,9 +60,9 @@ class DefaultBrowserEntryTests(unittest.TestCase):
             call.ui.click('#session-list .session-item'),
             call.ui.check('first session selected and ready', ANY),
             call.ui.js("return document.querySelector('#session-list .is-selected').dataset.sessionId;"),
-            call.ui.check('activity details and controls start folded with a compact normal state', ANY),
+            call.ui.check('activity details and composer run menu start folded with a compact normal state', ANY),
             call.ui.panel('#activity-details'),
-            call.ui.check('expanded activity exposes real queue run and control state', ANY),
+            call.ui.check('expanded activity exposes real queue run state and composer exposes run actions', ANY),
             call.ui.check('activity input queue visible and empty', ANY),
         ])
 

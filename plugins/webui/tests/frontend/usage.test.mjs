@@ -369,9 +369,27 @@ test('composer centers quick usage before send while activity keeps run controls
     assert.equal(html.split('id="'+id+'"').length-1,1,id+' stays unique');
   }
   assert.ok(composerForm.indexOf('id="send-btn"')<composerForm.indexOf('id="session-pulse"'));
-  for (const id of ['queue-heading','activity-state','activity-content','jobs-list','jobs-refresh-btn','queue-list','runs-list','stop-boundary-btn','stop-immediate-btn','reset-budget','resume-btn']) {
+  for (const id of ['queue-heading','activity-state','activity-content','jobs-list','jobs-refresh-btn','queue-list','runs-list']) {
     assert.ok(activity.includes('id="'+id+'"'),id);assert.ok(!chat.includes('id="'+id+'"'),id+' must not remain in chat');
   }
+  const sidebar = html.slice(html.indexOf('<aside id="session-sidebar"'), html.indexOf('</aside>', html.indexOf('<aside id="session-sidebar"')));
+  const sidebarFooter = sidebar.slice(sidebar.indexOf('<div class="sidebar-footer"'));
+  for (const id of ['connection-status','app-menu-btn','theme-toggle']) {
+    assert.ok(sidebarFooter.includes('id="'+id+'"'),id+' belongs in the sidebar footer row');
+    assert.ok(!chat.includes('id="'+id+'"'),id+' must not remain in the composer');
+    assert.ok(!activity.includes('id="'+id+'"'),id+' must not require scrolling inspector');
+  }
+  const runMenu = composerForm.slice(composerForm.indexOf('id="run-actions-menu"'));
+  for (const id of ['stop-boundary-btn','stop-immediate-btn','reset-budget','resume-btn']) {
+    assert.ok(runMenu.includes('id="'+id+'"'),id+' belongs in the send-button run-actions popover');
+    assert.ok(!activity.includes('id="'+id+'"'),id+' must not require scrolling inspector');
+  }
+  assert.ok(composerForm.includes('id="run-actions-toggle"'),'composer exposes the run-action expander');
+  assert.match(runMenu,/class="settings-toggle-row run-budget-toggle"/,'budget reset uses the shared switch row');
+  assert.match(runMenu,/id="reset-budget"[^>]*class="settings-toggle-input"[^>]*type="checkbox"[^>]*role="switch"/,'budget reset is a shared toggle switch');
+  assert.ok(runMenu.indexOf('id="reset-budget"')<runMenu.indexOf('id="stop-boundary-btn"'),'budget switch sits above the action buttons');
+  assert.ok(!runMenu.includes('run-budget-hint')&&!runMenu.includes('run-action-hint'),'popover keeps action labels concise without explanatory copy');
+  assert.ok(!html.includes('id="app-bottom-bar"'),'no dedicated bottom bar consumes vertical space');
   assert.ok(footer.includes('id="composer-resume-btn"'));assert.ok(chat.includes('/stop'));
   const css = readFileSync(new URL('../../static/styles.css',import.meta.url),'utf8');
   assert.match(css,/\.session-pulse\{display:flex;[^}]*flex-wrap:wrap/);

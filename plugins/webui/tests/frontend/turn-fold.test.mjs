@@ -119,3 +119,45 @@ test('single-answer turns and trailing notices remain outside any work fold',t=>
   assert.equal(children.at(-1).className,'msg-row msg-system msg-notice');
   assert.match(children.at(-1).textContent,/尾随通知/);
 });
+
+test('a tail window without the user row still folds completed work',t=>{
+  const f=fixture(t);addWorkTurn(f);
+  f.state.messages.delete('u1');
+  const transcript=f.render();
+  assert.deepEqual(transcript.children.map(child=>child.className),[
+    'turn-work','msg-row msg-assistant',
+  ]);
+  const {groups,details,body}=f.work(transcript);
+  assert.equal(groups.length,1);
+  assert.equal(details[0].open,false);
+  assert.equal(details[0].dataset.collapsible,'true');
+  assert.match(body[0].textContent,/准备调用工具/);
+  assert.match(transcript.children[1].textContent,/最终答案/);
+});
+
+test('intermediate answers stay visible between separate work folds',t=>{
+  const f=fixture(t);
+  f.set('u1','user.message',1,{turn_index:1,message:{role:'user',content:'继续检查'}});
+  f.set('m1','model.response',2,{run_id:'run-1',request_duration_ms:1000,message:{role:'assistant',reasoning_content:'第一段思考',content:'',
+    tool_calls:[{id:'call-1',function:{name:'file_read',arguments:'{"path":"a.txt"}'}}]}});
+  f.set('r1','tool.result',3,{duration_ms:1000,message:{role:'tool',tool_call_id:'call-1',content:'A'}});
+  f.set('a1','model.response',5,{run_id:'run-1',request_duration_ms:1000,message:{role:'assistant',content:'中间回答'}});
+  f.set('m2','model.response',6,{run_id:'run-1',request_duration_ms:1000,message:{role:'assistant',reasoning_content:'第二段思考',content:'',
+    tool_calls:[{id:'call-2',function:{name:'file_read',arguments:'{"path":"b.txt"}'}}]}});
+  f.set('r2','tool.result',7,{duration_ms:1000,message:{role:'tool',tool_call_id:'call-2',content:'B'}});
+  f.set('a2','model.response',9,{run_id:'run-1',request_duration_ms:1000,message:{role:'assistant',content:'最终回答'}});
+  f.state.data={session:{id:'turn-session'},active_run_id:null,controls:{},runs:[{id:'run-1',status:'completed'}]};
+  const transcript=f.render();
+  assert.deepEqual(transcript.children.map(child=>child.className),[
+    'turn-divider','msg-row msg-user','turn-work','msg-row msg-assistant','turn-work','msg-row msg-assistant',
+  ]);
+  const {groups,body}=f.work(transcript);
+  assert.equal(groups.length,2);
+  assert.match(body[0].textContent,/第一段思考/);
+  assert.match(body[0].textContent,/A/);
+  assert.doesNotMatch(body[0].textContent,/中间回答/);
+  assert.match(transcript.children[3].textContent,/中间回答/);
+  assert.match(body[1].textContent,/第二段思考/);
+  assert.match(body[1].textContent,/B/);
+  assert.match(transcript.children[5].textContent,/最终回答/);
+});

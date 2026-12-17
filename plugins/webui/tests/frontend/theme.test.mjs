@@ -173,13 +173,13 @@ test('interactive theme switching sets transient data-theme-switching and clears
   assert.equal(timers.size, 0);
 });
 
-test('topbar theme toggle switches directly and stays in sync with settings', () => {
+test('sidebar footer theme toggle switches directly and stays in sync with settings', () => {
   const html = asset('index.html');
   const menu = html.indexOf('id="app-menu-root"');
   const toggleIndex = html.indexOf('id="theme-toggle"');
   assert.ok(menu > 0 && toggleIndex > menu, 'theme toggle sits to the right of the settings menu button');
-  assert.match(asset('styles.css'), /\.topbar #theme-toggle\{[^}]*width:34px;height:34px;min-height:34px;[^}]*font-size:19px;/);
-  assert.match(asset('styles.css'), /:root\[data-style="material-design"\] \.topbar #theme-toggle,/);
+  assert.match(asset('styles.css'), /\.sidebar-footer #theme-toggle\{[^}]*width:34px;height:34px;min-height:34px;[^}]*font-size:19px;/);
+  assert.match(asset('styles.css'), /:root\[data-style="material-design"\] \.sidebar-footer #theme-toggle,/);
   const {dataset, select, toggle, listeners, saved} = page('light');
   listeners.DOMContentLoaded();
   assert.equal(toggle.textContent, '☾');

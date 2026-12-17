@@ -52,6 +52,16 @@ pub const ASSETS: &[StaticAsset] = &[
         body: include_str!("../static/composer-sizing.mjs"),
     },
     StaticAsset {
+        path: "/static/desktop-window.mjs",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../static/desktop-window.mjs"),
+    },
+    StaticAsset {
+        path: "/static/run-actions-menu.mjs",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../static/run-actions-menu.mjs"),
+    },
+    StaticAsset {
         path: "/static/image-uploads.mjs",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../static/image-uploads.mjs"),

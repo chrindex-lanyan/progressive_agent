@@ -1,0 +1,47 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {desktopWindowHandler,installDesktopWindowChrome} from '../../static/desktop-window.mjs';
+
+function fakeNode(id){
+  const listeners=new Map();
+  return {id,hidden:true,attrs:{},dataset:{},
+    addEventListener(type,fn){listeners.set(type,fn);},
+    dispatch(type,event={}){listeners.get(type)?.(event);},
+    closest(selector){return this.interactive&&selector.includes('button')?this:null;}};
+}
+
+test('plain browsers keep the native titlebar and no window controls',()=>{
+  const doc={documentElement:{dataset:{}},getElementById:()=>null};
+  assert.equal(desktopWindowHandler({webkit:{}}),null);
+  assert.equal(installDesktopWindowChrome(doc,{webkit:{}}),null);
+  assert.equal(doc.documentElement.dataset.desktopShell,undefined);
+});
+
+test('desktop bridge exposes only fixed window actions and draggable titlebar',()=>{
+  const sent=[];
+  const handler={postMessage:action=>sent.push(action)};
+  const controls=fakeNode('window-controls');
+  const minimize=fakeNode('window-minimize-btn'),maximize=fakeNode('window-maximize-btn'),close=fakeNode('window-close-btn');
+  const topbar=fakeNode('app-topbar'),login=fakeNode('login-view');
+  const byId={ 'window-controls':controls,'window-minimize-btn':minimize,'window-maximize-btn':maximize,'window-close-btn':close,'app-topbar':topbar,'login-view':login };
+  const doc={documentElement:{dataset:{}},getElementById:id=>byId[id]??null};
+  const win={webkit:{messageHandlers:{paDesktopWindow:handler}}};
+  installDesktopWindowChrome(doc,win);
+  assert.equal(doc.documentElement.dataset.desktopShell,'true');
+  assert.equal(controls.hidden,false);
+  for(const [node,action] of [[minimize,'minimize'],[maximize,'toggle-maximize'],[close,'close']]){
+    let prevented=false,stopped=false;
+    node.dispatch('click',{preventDefault(){prevented=true;},stopPropagation(){stopped=true;}});
+    assert.equal(sent.at(-1),action);
+    assert.equal(prevented,true);assert.equal(stopped,true);
+  }
+  topbar.dispatch('mousedown',{button:0,detail:1,target:{closest:()=>null},preventDefault(){}});
+  assert.equal(sent.at(-1),'drag');
+  topbar.dispatch('mousedown',{button:0,detail:2,target:{closest:()=>null},preventDefault(){}});
+  assert.equal(sent.at(-1),'toggle-maximize');
+  let prevented=false;
+  topbar.dispatch('mousedown',{button:0,detail:1,target:{closest:()=>({})},preventDefault(){prevented=true;}});
+  assert.equal(prevented,false,'interactive children never start a window drag');
+  login.dispatch('mousedown',{button:0,detail:1,target:{closest:()=>null},preventDefault(){}});
+  assert.equal(sent.at(-1),'drag');
+});

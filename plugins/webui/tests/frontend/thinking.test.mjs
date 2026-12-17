@@ -60,6 +60,30 @@ test('old Core and busy states block writes; re-read does not request the catalo
   assert.match(f.node('thinking-effective').textContent,/当前生效：未设置/);
 });
 
+test('thinking saves keep composer controls enabled and preserve a newer draft',async t=>{
+  const f=fixture(t);
+  f.set('high');
+  let deliver;
+  f.respond(()=>new Promise(resolve=>{deliver=resolve;}));
+  const pending=f.view.save();
+  assert.equal(f.state.busy.has('thinking'),true);
+  assert.equal(f.state.busy.has('action'),false,'composer must not enter the blocked state');
+  assert.equal(f.select.disabled,false,'thinking control stays enabled while saving');
+  assert.doesNotMatch(f.node('thinking-note').textContent,/暂不可|等待当前操作/);
+  assert.equal(f.node('thinking-save-btn').disabled,true);
+  f.set('none');
+  assert.equal(f.calls.length,1);
+  await f.view.save();
+  assert.equal(f.calls.length,1,'duplicate save is suppressed while the first is pending');
+  const response=projection(first,'one','high');
+  response.metadata.revision=4;
+  deliver({state:response});
+  await pending;
+  assert.equal(f.state.data.metadata.revision,4);
+  assert.equal(f.state.busy.has('thinking'),false);
+  assert.equal(f.select.value,'none','newer draft selected during the save is preserved across the own revision bump');
+  assert.equal(f.node('thinking-save-btn').disabled,false);
+});
 test('a live thinking save uses the prior revision and displays only the next-step configuration',async t=>{
   const f=fixture(t);f.state.capabilities.add('session.settings.live');
   const before=f.state.data;before.active_run_id='r';f.view.sync();
@@ -71,6 +95,10 @@ test('a live thinking save uses the prior revision and displays only the next-st
   await f.view.save();
   assert.deepEqual(f.calls,[{name:method,params:{session_id:first.id,operation_id:f.calls[0].params.operation_id,expected_revision:3,level:'high'}}]);
   assert.equal(f.state.data,before);assert.equal(f.state.data.metadata.revision,3);assert.equal(f.refreshes(),1);
+  assert.equal(f.select.value,'high','the saved level stays selected until the refresh arrives');
+  f.view.sync();
+  assert.equal(f.select.value,'high','a render before the refresh does not rewind the slider');
+  assert.equal(f.node('thinking-save-btn').disabled,true);
   assert.match(f.node('thinking-status').textContent,/已保存.*下一个推理步骤生效/);
   f.state.data={...before,metadata:saved,configuration:{...before.configuration,effective_thinking_level:'high'}};f.view.sync();
   assert.equal(f.select.value,'high');assert.equal(f.node('thinking-save-btn').disabled,true);
@@ -79,6 +107,52 @@ test('a live thinking save uses the prior revision and displays only the next-st
   assert.match(f.node('thinking-status').textContent,/已保存/);
 });
 
+test('a live save back to inherit stays selected until the refreshed projection arrives',async t=>{
+  const f=fixture(t);f.state.capabilities.add('session.settings.live');
+  f.state.data=projection(first,'one','high');f.state.data.active_run_id='r';f.view.sync();
+  assert.equal(f.select.value,'high');
+  f.set('');
+  f.respond((_,params)=>({metadata:{...f.state.data.metadata,revision:4,thinking_level:null},operation:{operation_id:params.operation_id}}));
+  await f.view.save();
+  assert.equal(f.calls[0].params.level,null);
+  assert.equal(f.state.data.metadata.thinking_level,'high');
+  assert.equal(f.select.value,'','inherit remains displayed until the refresh arrives');
+  f.view.sync();
+  assert.equal(f.select.value,'');
+  f.state.data={...f.state.data,metadata:{...f.state.data.metadata,revision:4,thinking_level:null}};f.view.sync();
+  assert.equal(f.select.value,'');assert.equal(f.node('thinking-save-btn').disabled,true);
+});
+
+test('a live save keeps a newer draft across the refresh carrying its own revision',async t=>{
+  const f=fixture(t);f.state.capabilities.add('session.settings.live');
+  const before=f.state.data;before.active_run_id='r';f.view.sync();
+  f.set('high');
+  const saved={...before.metadata,revision:4,thinking_level:'high'};
+  f.respond(()=>({metadata:saved,operation:{operation_id:'op'}}));
+  await f.view.save();
+  assert.equal(f.select.value,'high');
+  f.set('none');
+  f.state.data={...before,metadata:saved,configuration:{...before.configuration,effective_thinking_level:'high'}};f.view.sync();
+  assert.equal(f.select.value,'none','the refresh from the own save must not discard the newer draft');
+  assert.equal(f.node('thinking-save-btn').disabled,false);
+});
+test('a model switch in flight locks thinking writes without blocking its own save UI',async t=>{
+  const f=fixture(t);
+  f.state.busy.add('model');f.view.sync();
+  assert.equal(f.select.disabled,true);
+  assert.match(f.node('thinking-note').textContent,/等待模型切换/);
+  f.set('high');await f.view.save();
+  assert.equal(f.calls.length,0);
+  f.state.busy.delete('model');f.view.sync();
+  assert.equal(f.select.disabled,false);
+  f.set('high');
+  let deliver;f.respond(()=>new Promise(resolve=>{deliver=resolve;}));
+  const pending=f.view.save();
+  assert.equal(f.state.busy.has('thinking'),true);
+  assert.equal(f.select.disabled,false,'own thinking save keeps the control editable for a newer draft');
+  deliver({state:projection(first,'one','high')});
+  await pending;
+});
 test('a live thinking draft stays revision-bound and a racing refresh does not suppress server rejection',async t=>{
   const f=fixture(t);f.state.capabilities.add('session.settings.live');f.state.data.active_run_id='r';
   f.state.data.controls.needs_review=true;f.view.sync();

@@ -469,18 +469,18 @@ test('no settings capabilities hide the entry and refuse to open', async t => {
   assert.equal(f.calls.length, 0);
   assert.match(f.node('settings-status').textContent, /未声明/);
 });
-test('tab switch clears shared status but keeps the real dirty draft', async t => {
+test('successful load and tab switch leave footer status clear while keeping the real dirty draft', async t => {
   const f = fixture(t, [...SETTINGS_CAPABILITIES, ...HARNESS_CAPABILITIES]);
   f.view.open();
   await settle();
-  assert.match(f.node('settings-status').textContent, /已读取服务商/);
+  assert.equal(f.node('settings-status').textContent, '');
   await f.view.selectTab('prompts');
-  assert.doesNotMatch(f.node('settings-status').textContent, /已读取服务商/);
+  assert.equal(f.node('settings-status').textContent, '');
   f.node('settings-prompt-global-mode').value = 'empty';
   f.node('settings-prompt-global-mode').onchange();
   assert.match(f.node('settings-dirty').textContent, /有未保存修改/);
   await f.view.selectTab('system');
-  assert.doesNotMatch(f.node('settings-status').textContent, /已读取服务商/);
+  assert.equal(f.node('settings-status').textContent, '');
   assert.match(f.node('settings-dirty').textContent, /有未保存修改/);
 });
 

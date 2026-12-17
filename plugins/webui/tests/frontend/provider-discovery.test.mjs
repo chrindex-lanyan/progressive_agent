@@ -785,7 +785,7 @@ test('static HTML and CSS expose the explicit discovery surface without inline s
     'settings-discovery-status']) {
     assert.match(html, new RegExp('id="' + id + '"'), 'missing ' + id);
   }
-  for (const text of ['一次性 API 密钥', '不保存', '/models', '加入草稿', '不会自动保存']) {
+  for (const text of ['一次性 API 密钥', '不保存', '/models', '加入草稿', '使用默认模型模板']) {
     assert.ok(html.includes(text), 'missing discovery copy ' + text);
   }
   for (const id of ['settings-discovery-dialog', 'settings-discovery-key', 'settings-discovery-start',

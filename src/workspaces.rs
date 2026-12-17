@@ -21,6 +21,7 @@ use crate::core::{
     ResetHarnessSettings, ResetIngressSettings, ResetProviderSettings, SaveIngressSettings,
     SaveProviderSettings,
 };
+use crate::priority_stream::PriorityReceiver;
 use bridge::{Bridge, OutputFrame, dispatch_timeout, offline};
 use pa_plugin_protocol::{self as wire, ClientReference, CoreEvent, RpcError};
 use registry::{Lifecycle, Record, Registry};
@@ -1724,20 +1725,45 @@ pub async fn run(
     outcome
 }
 
-type Output = mpsc::Sender<Vec<u8>>;
+#[derive(Clone, Copy)]
+enum OutputPriority {
+    Control,
+    Event,
+}
+#[derive(Clone)]
+struct Output {
+    control: mpsc::Sender<Vec<u8>>,
+    events: mpsc::Sender<Vec<u8>>,
+}
+impl Output {
+    fn new() -> (Self, PriorityReceiver<Vec<u8>>) {
+        let (control, control_rx) = mpsc::channel::<Vec<u8>>(CONNECTION_OUTPUT_LIMIT);
+        let (events, event_rx) = mpsc::channel::<Vec<u8>>(CONNECTION_OUTPUT_LIMIT);
+        (
+            Self { control, events },
+            PriorityReceiver::new(control_rx, event_rx),
+        )
+    }
+    fn enqueue(&self, closed: &CancellationToken, priority: OutputPriority, frame: Value) -> bool {
+        let Some(data) = encode(frame) else {
+            closed.cancel();
+            return false;
+        };
+        let sender = match priority {
+            OutputPriority::Control => &self.control,
+            OutputPriority::Event => &self.events,
+        };
+        if sender.try_send(data).is_ok() {
+            return true;
+        }
+        closed.cancel();
+        false
+    }
+}
 fn encode(frame: Value) -> Option<Vec<u8>> {
     let mut data = crate::workbench_worker::output_line(frame)?.into_bytes();
     data.push(b'\n');
     Some(data)
-}
-fn enqueue(output: &Output, closed: &CancellationToken, frame: Value) -> bool {
-    if let Some(data) = encode(frame)
-        && output.try_send(data).is_ok()
-    {
-        return true;
-    }
-    closed.cancel();
-    false
 }
 
 async fn serve(stream: UnixStream, host: Arc<Host>) {
@@ -1753,7 +1779,7 @@ async fn serve(stream: UnixStream, host: Arc<Host>) {
         .lock()
         .unwrap()
         .insert(client.id, Arc::downgrade(&client));
-    let (output, mut frames) = mpsc::channel::<Vec<u8>>(CONNECTION_OUTPUT_LIMIT);
+    let (output, mut frames) = Output::new();
     let writer_closed = closed.clone();
     let writer_task = tokio::spawn(async move {
         loop {
@@ -1789,9 +1815,9 @@ async fn serve(stream: UnixStream, host: Arc<Host>) {
         };
         while requests.try_join_next().is_some() {}
         let Ok(value) = strict_json::parse(&frame) else {
-            enqueue(
-                &output,
+            output.enqueue(
                 &closed,
+                OutputPriority::Control,
                 wire::failure(Value::Null, RpcError::new(-32700, "parse error")),
             );
             continue;
@@ -1802,9 +1828,9 @@ async fn serve(stream: UnixStream, host: Arc<Host>) {
                     .any(|k| !matches!(k.as_str(), "jsonrpc" | "method" | "id" | "params"))
             })
         {
-            enqueue(
-                &output,
+            output.enqueue(
                 &closed,
+                OutputPriority::Control,
                 scoped_failure(&value, RpcError::new(-32600, "invalid workbench envelope")),
             );
             continue;
@@ -1818,7 +1844,7 @@ async fn serve(stream: UnixStream, host: Arc<Host>) {
             limit.clone().try_acquire_owned(),
             host.operations.clone().try_acquire_owned(),
         ) else {
-            enqueue(&output, &closed, wire::failure(id, busy()));
+            output.enqueue(&closed, OutputPriority::Control, wire::failure(id, busy()));
             continue;
         };
         let host = host.clone();
@@ -1860,8 +1886,11 @@ async fn handle(
         },
         Some("workbench.subscribe") => match subscribe(host, client, params).await {
             Ok(subscribed) => {
-                if enqueue(output, &client.closed, wire::success(id, json!({})))
-                    && let Some((id, worker, rx)) = subscribed
+                if output.enqueue(
+                    &client.closed,
+                    OutputPriority::Control,
+                    wire::success(id, json!({})),
+                ) && let Some((id, worker, rx)) = subscribed
                 {
                     tokio::spawn(send_events(
                         id,
@@ -1881,7 +1910,7 @@ async fn handle(
         Ok(value) => wire::success(id, value),
         Err(error) => wire::failure(id, error),
     };
-    enqueue(output, &client.closed, frame);
+    output.enqueue(&client.closed, OutputPriority::Control, frame);
 }
 
 async fn subscribe(
@@ -1926,9 +1955,9 @@ async fn send_events(
                 Err(broadcast::error::RecvError::Closed) => break,
             },
         };
-        if !enqueue(
-            &output,
+        if !output.enqueue(
             &closed,
+            OutputPriority::Event,
             wire::notification("workbench.event", json!({"workspace_id":id,"event":event})),
         ) {
             break;

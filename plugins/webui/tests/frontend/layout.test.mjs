@@ -22,7 +22,7 @@ function node(id = '') {
 
 function fixture(stored = null, {workspaceWidth = 1000, includeSidebar = false} = {}) {
   const elements = new Map();
-  const ids = ['sidebar-resizer', 'inspector-resizer', 'inspector', 'inspector-toggle', 'inspector-close'];
+  const ids = ['sidebar-resizer', 'inspector-resizer', 'inspector', 'inspector-toggle'];
   if (includeSidebar) ids.push('session-sidebar');
   for (const id of ids) {
     elements.set(id, node(id));

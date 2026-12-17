@@ -40,6 +40,7 @@ def _base_files() -> dict[str, tuple[bytes, int]]:
         "README.md": (b"# Progressive Agent RC\n\nSafe packaged documentation.\n", 0o644),
         "LICENSE": (b"MIT License\n", 0o644),
         "THIRD_PARTY_NOTICES.md": (b"Third-party notices.\n", 0o644),
+        "config/default.toml": (b"[ingress]\nport = 8787\n", 0o644),
         "config/example.toml": (b"[ingress]\nport = 8787\n", 0o644),
         "Cargo.lock": (b"# lock\n", 0o644),
         "plugins/webui/webui": (b"#!/bin/sh\n", 0o755),
@@ -276,6 +277,7 @@ class ArchiveAcceptanceTests(unittest.TestCase):
             acceptance.verify_archive(archive, self._output(), HEAD, VERSION)
 
     def test_webui_is_the_only_required_preset_ui(self) -> None:
+        self.assertIn("config/default.toml", acceptance.REQUIRED_FILES)
         self.assertIn("plugins/webui/webui", acceptance.REQUIRED_FILES)
         self.assertIn("plugins/webui/webui", acceptance.EXECUTABLE_FILES)
         self.assertNotIn("plugins/debug-ui/debug-ui", acceptance.REQUIRED_FILES)
@@ -285,9 +287,12 @@ class ArchiveAcceptanceTests(unittest.TestCase):
         self.assertTrue((details["package_root"] / "plugins/webui/webui").is_file())
 
     def test_missing_required_file_is_rejected(self) -> None:
-        archive = make_archive(self.root / "missing.tar.gz", omit={"plugins/webui/webui"})
-        with self.assertRaisesRegex(acceptance.AcceptanceError, "required package file"):
-            acceptance.verify_archive(archive, self._output(), HEAD, VERSION)
+        for rel in ("plugins/webui/webui", "config/default.toml"):
+            with self.subTest(rel=rel):
+                archive = make_archive(self.root / ("missing-" + rel.replace("/", "-") + ".tar.gz"),
+                                       omit={rel})
+                with self.assertRaisesRegex(acceptance.AcceptanceError, "required package file"):
+                    acceptance.verify_archive(archive, self._output(rel.replace("/", "-")), HEAD, VERSION)
 
     def test_retired_python_plugins_are_not_required(self) -> None:
         for rel in (

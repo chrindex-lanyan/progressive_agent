@@ -186,7 +186,7 @@ function approvalStatus(a) {
   return typeof value === 'string' && value ? value : 'unknown';
 }
 const riskLabels = new Map(Object.entries({allow:'直接允许',ask:'需审批',manual:'仅人工'}));
-const sourceLabels = new Map(Object.entries({policy:'规则判定',ai:'AI 评审',human:'人工审批'}));
+const sourceLabels = new Map(Object.entries({policy:'规则判定',ai:'自动判定',human:'人工审批'}));
 const approvalSource = row => sourceLabels.get(row?.source) ?? '来源未知';
 const statusLabels = new Map(Object.entries({pending:'待处理',approved:'已允许',allowed:'已允许',denied:'已拒绝',expired:'已过期',cancelled:'已取消'}));
 const reasonLabels = new Map(Object.entries({
@@ -212,27 +212,31 @@ function namedRiskReasons(values){
 }
 const fallbackLabels = new Map(Object.entries({
   core_manual_policy: '核心策略要求人工审批',
-  core_policy_not_ask: '核心策略未将操作列为可评审',
+  core_policy_not_ask: '核心策略要求人工审批',
   format_failure_escalation: '连续格式异常，已切换为人工审批',
   cross_workspace_policy: '跨工作区操作要求人工审批',
   human_approval_required: '需要人工审批',
-  ai_approval_disabled: 'AI 自动审批未开启',
+  ai_approval_disabled: '需要人工审批',
   session_permission_policy: '当前会话权限模式要求人工审批',
   plugin_write_policy: '外部插件写入要求人工审批',
   mcp_approval_policy: '外部 MCP 工具要求人工审批',
   session_remembered_approval: '本会话已记住允许',
-  approval_snapshot_unavailable: '无法准备评审请求',
-  approval_request_failed_or_admission_refused: '评审请求失败或未获准发起',
-  auto_approval_tool_calls_forbidden: '评审响应包含不允许的工具调用',
-  invalid_approval_output: '评审响应格式无效',
-  approval_high_risk: '评审判定为高风险',
-  approval_uncertain: '评审无法确定风险',
+  approval_snapshot_unavailable: '无法准备审批信息',
+  approval_request_failed_or_admission_refused: '审批请求失败或未获准发起',
+  auto_approval_tool_calls_forbidden: '审批结果包含不允许的工具调用',
+  invalid_approval_output: '审批结果格式无效',
+  approval_high_risk: '操作风险较高',
+  approval_uncertain: '无法确定操作风险',
   owner_generation_ended: '本轮运行已结束',
 }));
 const outcomeLabels = new Map(Object.entries({
   allowed: '已允许', denied: '已拒绝', format_rejected: '格式异常，已拒绝',
-  not_attempted: '未发起 AI 评审', human_fallback: '转人工审批',
+  human_fallback: '转人工审批',
 }));
+function outcomeLabel(outcome) {
+  if (outcome === 'not_attempted') return '';
+  return outcomeLabels.get(outcome) ?? '状态未知';
+}
 function approvalReason(a) {
   const fallback = typeof a?.fallback_reason === 'string' ? a.fallback_reason : '';
   const reason = typeof a?.reason === 'string' ? a.reason.trim() : '';
@@ -613,7 +617,7 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
       const raw=el(document,'details','approval-raw');
       raw.dataset.approvalKey='evaluation:'+evaluation.event_id;
       if(old?.node.querySelector('details')?.open) raw.open=true;
-      const label=outcomeLabels.get(evaluation.outcome)??'状态未知';
+      const label=outcomeLabel(evaluation.outcome);
       const evalSource=formatToolSource(evaluation.tool_source);
       const grantLabel=evaluation.grant_scope==='session'?'本会话记住允许':'';
       raw.append(el(document,'summary','',[approvalTitle(evaluation),evalSource,approvalSource(evaluation),label,grantLabel,approvalReason(evaluation)].filter(Boolean).join(' · ')));

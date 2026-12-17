@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import {createState,INGRESS_CAPABILITIES,ingressSupported,ingressOperationSupported} from '../../static/state.mjs';
 import {
   fromIngressResponse, ingressDraftFrom, ingressEnvFromText,
@@ -52,6 +53,29 @@ function fixture(t, {capabilities = [...INGRESS_CAPABILITIES], handler = method 
   return {state, view, calls, statuses, errors, dirty, node};
 }
 
+test('ingress panel folds startup editing and keeps the default view compact', () => {
+  const html=readFileSync(new URL('../../static/index.html', import.meta.url),'utf8');
+  const start=html.indexOf('<details id="settings-ingress-legacy-details"');
+  const end=html.indexOf('<section id="settings-panel-archive"',start);
+  assert.ok(start>0&&end>start);
+  const section=html.slice(start,end);
+  assert.match(section,/^<details id="settings-ingress-legacy-details"[^>]*><summary>高级：内置 WebUI 启动设置<\/summary>/);
+  assert.match(section,/改动在重启 Core 后生效/);
+  assert.doesNotMatch(section,/通常无需修改|仅配置可信程序/);
+  assert.doesNotMatch(section,/启动设置在重启 Core 后生效|当前编辑来源：|状态只读；重启会断开旧连接|settings-ingress-restart-note/);
+  assert.match(section,/<details id="settings-ingress-readonly-details"[^>]*><summary>状态与诊断<\/summary>/);
+  assert.doesNotMatch(section,/状态与诊断（只读）/);
+  const editStart=section.indexOf('<details id="settings-ingress-edit-details"');
+  assert.ok(editStart>0);
+  const edit=section.slice(editStart);
+  assert.match(edit,/^<details id="settings-ingress-edit-details" class="settings-advanced"><summary>编辑启动配置<\/summary>/);
+  for(const id of ['settings-ingress-name','settings-ingress-command','settings-ingress-args','settings-ingress-cwd',
+    'settings-ingress-startup-timeout-ms','settings-ingress-shutdown-timeout-ms','settings-ingress-restart-attempts',
+    'settings-ingress-env','settings-ingress-config']) assert.ok(edit.includes('id="'+id+'"'),id);
+  assert.match(edit,/高级：进程参数/);
+  assert.doesNotMatch(edit,/每项必须是字符串|每行一个变量名|原样传给插件/);
+});
+
 test('ingress capability gate uses get only and old cores send no ingress RPC', async t => {
   assert.equal(ingressSupported({authenticated: true, capabilities: new Set(['ingress.settings.get'])}), true);
   assert.equal(ingressSupported({authenticated: true, capabilities: new Set()}), false);
@@ -91,7 +115,8 @@ test('ingress transport is shown as startup-only and excluded from saves', async
   payload.effective.transport = 'loopback';
   const f = fixture(t, {handler: () => payload});
   await f.view.load();
-  assert.match(f.node('settings-ingress-source').textContent, /loopback（仅由启动 TOML 决定）/);
+  assert.match(f.node('settings-ingress-source').textContent, /来源：服务端启动配置/);
+  assert.match(f.node('settings-ingress-source').title, /loopback（仅由启动 TOML 决定）/);
   assert.equal(Object.hasOwn(ingressPayload(ingressDraftFrom(fromIngressResponse(payload))).ingress, 'transport'), false);
 });
 
@@ -139,7 +164,6 @@ test('ingress view loads, tracks dirty, saves full object/CAS and keeps draft on
   assert.equal(f.calls[1].params.ingress.config.mode, 'safe');
   assert.equal(f.view.isDirty(), false);
   assert.ok(f.statuses.some(entry => /必须重启 Core/.test(entry.text)));
-  assert.equal(f.node('settings-ingress-restart-note').hidden, false);
   const conflict = new Error('revision mismatch');
   conflict.code = -32020; conflict.data = {code: 'ingress_settings_revision_mismatch', current_revision: 4};
   const g = fixture(t, {handler(method) {
@@ -162,7 +186,6 @@ test('ingress reset confirms, sends CAS and reports restart-only', async t => {
   assert.equal(f.calls.at(-1).method, 'ingress.settings.reset');
   assert.equal(f.calls.at(-1).params.expected_revision, 0);
   assert.match(f.statuses.at(-1).text, /需重启 Core/);
-  assert.equal(f.node('settings-ingress-restart-note').hidden, false);
 });
 
 test('rejected ingress overlay shows startup settings and saves with the rejected revision', async t => {
@@ -227,7 +250,7 @@ test('ingress can reread, save repeatedly and reset after large rejected overlay
   await f.view.load();
   await f.view.save();
   assert.equal(saved[1].revision, 9007199254740992, 'JSON Number has rounded the legacy field');
-  assert.match(f.node('settings-ingress-source').textContent, /版本 9007199254740993/);
+  assert.match(f.node('settings-ingress-source').title, /版本 9007199254740993/);
   await f.view.save();
   await f.view.reset();
   assert.deepEqual(f.calls.map(({method, params}) => [method, params.expected_revision]), [
@@ -247,7 +270,7 @@ test('ingress can send an exact CAS reset for u64::MAX', async t => {
     ...JSON.parse('{"revision":18446744073709551615,"revision_token":{"effective":"18446744073709551615"}}')};
   const f = fixture(t, {handler: method => clone(method === 'ingress.settings.get' ? current : getResult)});
   await f.view.load();
-  assert.match(f.node('settings-ingress-source').textContent, /版本 18446744073709551615/);
+  assert.match(f.node('settings-ingress-source').title, /版本 18446744073709551615/);
   await f.view.reset();
   assert.deepEqual(f.calls.at(-1), {method: 'ingress.settings.reset',
     params: {expected_revision: {effective: '18446744073709551615'}}});

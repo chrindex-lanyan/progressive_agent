@@ -440,6 +440,31 @@ test('a transient reconnect keeps the composer note and run glyph stable until a
   assert.equal(headerIcon().dataset.kind,'stopped');
 });
 
+test('session setting saves keep the composer usable while global actions stay silent but locked',t=>{
+  const node=installFakeDocument(t);
+  const state=createState();
+  state.authenticated=true;
+  state.capabilities=new Set(['workspace.get','session.submit','session.model.select','session.thinking.set']);
+  const session={id,title:'live',status:'idle'};
+  state.session=session;state.sessions=[session];
+  state.data={session,metadata:{lifecycle:'active',revision:3,selection:{provider_id:'p',model_id:'m'}},controls:{},
+    configuration:{configured:true,ready:true}};
+  state.workspaceLifecycle=item('active',1);
+  const workspace=createWorkspaceView(state,()=>{});
+  const note=()=>node('composer-blocked-note'),input=()=>node('composer-input'),send=()=>node('send-btn');
+  for(const key of ['thinking','model','prompt']){
+    state.busy.add(key);workspace.render();
+    assert.equal(note().hidden,true,key+' save must not show the blocked warning');
+    assert.equal(input().disabled,false,key+' save keeps the draft editable');
+    assert.equal(send().disabled,false,key+' save keeps send available');
+    state.busy.delete(key);
+  }
+  state.busy.add('action');workspace.render();
+  assert.equal(note().hidden,true,'transient global actions do not flash a warning');
+  assert.equal(input().disabled,true,'global actions still lock the composer');
+  state.busy.delete('action');
+});
+
 test('workspace lifecycle renders unified local/remote location and rejects invalid location values', async t => {
   const f = fixture(t);
   f.set({...item('active', 1), location: 'local'});

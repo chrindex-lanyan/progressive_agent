@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {webcrypto} from 'node:crypto';
-import {createState,selectSession,approvalChecks} from '../../static/state.mjs';
+import {createState,selectSession,approvalChecks,currentModelSelection} from '../../static/state.mjs';
 import {createActions,confirmLogout} from '../../static/actions.mjs';
 import {applyApprovalList,createEvents} from '../../static/events.mjs';
 import {Node,doc} from './fake-dom.mjs';
@@ -120,8 +120,69 @@ test('live model admission keeps legacy and stop-only gates and displays a serve
   assert.deepEqual(f.calls.map(call=>call.method),['session.model.select']);
   assert.deepEqual(f.errors,[failure]);assert.deepEqual(f.refreshes,[]);
   assert.equal(f.state.modelDirty,true);
+  assert.equal(f.state.modelOptimistic,null,'a rejected model save rolls back the optimistic binding');
   assert.equal(f.node('model-status').textContent,failure.message);
   assert.match(f.node('model-status').className,/is-error/);
+});
+test('model saves use a non-blocking busy key and suppress duplicate clicks',async()=>{
+  let finish;
+  const f=fixture(async(method)=>{
+    if(method==='session.model.select')return new Promise(resolve=>{finish=resolve;});
+    return {};
+  });
+  modelDraft(f);
+  const pending=f.actions.model();
+  assert.equal(f.state.busy.has('model'),true);
+  assert.equal(f.state.busy.has('action'),false,'composer must not enter the blocked state');
+  await f.actions.model();
+  assert.equal(f.calls.length,1,'duplicate model save is suppressed');
+  finish({state:{session:{id:'a'},metadata:{lifecycle:'active'}}});
+  await pending;
+  assert.equal(f.state.busy.has('model'),false);
+  assert.equal(f.state.modelDirty,false);
+});
+test('a model change attempted while a model write is in flight is ignored without overwriting the optimistic selection',async()=>{
+  let finish;
+  const f=fixture(async(method)=>{
+    if(method==='session.model.select')return new Promise(resolve=>{finish=resolve;});
+    return {};
+  });
+  f.state.capabilities.add('session.settings.live');
+  f.state.data={session:{id:'a'},metadata:{lifecycle:'active',revision:4,selection:{provider_id:'p',model_id:'old'}},controls:{}};
+  modelDraft(f);
+  f.state.catalog.providers.p.models.other={};
+  const pending=f.actions.model();
+  assert.equal(f.state.modelOptimistic?.selection.model_id,'new');
+  f.node('model-select').value='other';
+  await f.actions.model();
+  assert.equal(f.calls.length,1,'a second model write is suppressed while the first is pending');
+  assert.equal(f.state.modelOptimistic?.selection.model_id,'new','the pending optimistic selection is not overwritten');
+  finish({metadata:{lifecycle:'active',revision:5,selection:{provider_id:'p',model_id:'new'}}});
+  await pending;
+  assert.equal(f.state.modelOptimistic,null);
+  assert.equal(currentModelSelection(f.state).model_id,'new');
+});
+test('live model selection shows the chosen binding immediately and projects its receipt without waiting for a refresh',async()=>{
+  const session={id:'a'},metadata=(revision,model_id)=>({session_id:'a',lifecycle:'active',revision,selection:{provider_id:'p',model_id}});
+  let finish;
+  const f=fixture(async(method)=>{
+    if(method==='session.model.select')return new Promise(resolve=>{finish=resolve;});
+    return {};
+  });
+  f.state.capabilities.add('session.settings.live');
+  f.state.data={session,metadata:metadata(4,'old'),configuration:{selection:{provider_id:'p',model_id:'old'}},controls:{}};
+  modelDraft(f);
+  const pending=f.actions.model();
+  assert.equal(f.state.modelOptimistic?.selection.model_id,'new','the picker can render the chosen model synchronously');
+  assert.equal(currentModelSelection(f.state).model_id,'new');
+  finish({metadata:metadata(5,'new'),operation:{operation_id:'op'}});
+  await pending;
+  assert.equal(f.state.data.metadata.revision,5);
+  assert.equal(f.state.data.metadata.selection.model_id,'new');
+  assert.equal(f.state.modelOptimistic,null,'the projected receipt settles the optimistic display');
+  assert.equal(currentModelSelection(f.state).model_id,'new');
+  assert.equal(f.state.modelDirty,false);
+  assert.deepEqual(f.refreshes,['reconcile']);
 });
 test('a live model receipt arriving after an operation hint cannot replace active preview or the newer projection',async()=>{
   const session={id:'a'},event={event_id:'e1',seq:'1',type:'audit.note',payload:{}};
@@ -154,10 +215,14 @@ test('a live model receipt arriving after an operation hint cannot replace activ
     data={...data,metadata:metadata(3,'later')};
     notice('session.state',{session_id:'a',operation_id:params.operation_id,metadata:saved});
     assert.equal(f.state.data.metadata.revision,1,'the notice is not a session state');
+    assert.equal(currentModelSelection(f.state).model_id,'new','the optimistic selection stays visible while the write is pending');
     await scheduled();
     assert.equal(f.state.data,data);
+    assert.equal(currentModelSelection(f.state).model_id,'new','a stale projection does not rewind the pending choice');
     finish({metadata:saved,operation:{operation_id:params.operation_id}});await pending;
     assert.equal(f.state.data,data);assert.equal(f.state.data.metadata.revision,3);
+    assert.equal(f.state.modelOptimistic,null,'the late receipt yields to the newer durable projection');
+    assert.equal(currentModelSelection(f.state).model_id,'later');
     assert.equal(f.state.preview,preview);assert.deepEqual([...f.state.events.values()],[event]);
     assert.equal(f.state.eventCursor,'1');assert.equal(f.state.modelDirty,false);
     assert.deepEqual(f.refreshes,['reconcile']);assert.deepEqual(f.errors,[]);
@@ -166,10 +231,48 @@ test('a live model receipt arriving after an operation hint cannot replace activ
     assert.equal(stateReads.length,2);assert.deepEqual(stateReads.at(-1),{method:'session.state',params:{session_id:'a',window:true}});
   }finally{controller.stop();}
 });
+test('an older prompt metadata receipt cannot overwrite a newer projected revision',async()=>{
+  const f=fixture(async(method)=>method==='session.prompt.set'?{metadata:{lifecycle:'active',revision:10,system_prompt:'old'}}:{});
+  const current={session:{id:'a'},metadata:{lifecycle:'active',revision:11,system_prompt:'new',selection:{provider_id:'p',model_id:'m'}},controls:{}};
+  f.state.data=current;
+  f.node('prompt-mode').value='override';f.node('prompt-override').value='x';f.state.promptDirty=true;
+  await f.actions.prompt(false);
+  assert.equal(f.state.data.metadata,current.metadata);
+  assert.equal(f.state.data.metadata.system_prompt,'new');
+  assert.equal(f.state.promptDirty,false);
+});
+test('a stale complete-state action reply cannot erase a newer revision',async()=>{
+  const f=fixture(async(method)=>method==='session.archive'?{state:{session:{id:'a'},metadata:{lifecycle:'archived',revision:10},window:{rounds:1}}}:{});
+  f.state.capabilities.add('session.state.window');
+  const current={session:{id:'a'},metadata:{lifecycle:'active',revision:11,selection:{provider_id:'p',model_id:'m'}},controls:{}};
+  f.state.data=current;
+  await f.actions.lifecycle('archive');
+  assert.equal(f.state.data,current);
+  assert.equal(f.state.data.metadata.selection.model_id,'m');
+});
 test('prompt save distinguishes empty override from null clearing',async()=>{
   const f=fixture();f.node('prompt-override').value='';await f.actions.prompt(false);await f.actions.prompt(true);
   assert.equal(f.calls[0].params.prompt,'');assert.equal(f.calls[1].params.prompt,null);assert.ok(f.calls.every(c=>c.method==='session.prompt.set'));
   assert.ok(f.calls.every(c=>!Object.hasOwn(c.params,'mode')),'legacy override/clear request shape must stay unchanged');
+});
+test('prompt saves use a non-blocking busy key and preserve a newer edit',async()=>{
+  let finish;
+  const f=fixture(async(method)=>{
+    if(method==='session.prompt.set')return new Promise(resolve=>{finish=resolve;});
+    return {};
+  });
+  f.node('prompt-mode').value='override';f.node('prompt-override').value='first';f.state.promptDirty=true;
+  const pending=f.actions.prompt(false);
+  assert.equal(f.state.busy.has('prompt'),true);
+  assert.equal(f.state.busy.has('action'),false,'composer must not enter the blocked state');
+  f.node('prompt-override').value='edited during save';
+  finish({metadata:{system_prompt:'first'}});
+  await pending;
+  assert.equal(f.state.promptDirty,true,'newer edit keeps the dirty flag');
+  const unchanged=fixture(async()=>({metadata:{system_prompt:'second'}}));
+  unchanged.node('prompt-mode').value='override';unchanged.node('prompt-override').value='second';unchanged.state.promptDirty=true;
+  await unchanged.actions.prompt(false);
+  assert.equal(unchanged.state.promptDirty,false);
 });
 test('prompt append sends exact suffix and explicit mode without frontend concatenation',async()=>{
   const f=fixture();f.node('prompt-mode').value='append';f.node('prompt-override').value='  追加原文\n';await f.actions.prompt(false);
@@ -350,7 +453,7 @@ test('an acknowledgement state hint makes another tab read the bounded projectio
     socket.onmessage({data:JSON.stringify({method:'session.state',params:{session_id:'other'}})});
     assert.equal(scheduled,null);
     socket.onmessage({data:JSON.stringify({method:'session.state',params:{session_id:'a'}})});
-    assert.equal(scheduled.ms,180);assert.equal(f.calls.length,before);
+    assert.equal(scheduled.ms,30);assert.equal(f.calls.length,before);
     await scheduled.fn();
     assert.deepEqual(f.calls.slice(before).filter(call=>call.method==='session.state'),[{method:'session.state',params:{session_id:'a',window:true}}]);
     assert.deepEqual(f.state.data.controls,pausedAfterReview);assert.deepEqual(f.errors,[]);

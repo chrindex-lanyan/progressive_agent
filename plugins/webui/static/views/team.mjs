@@ -469,7 +469,7 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     const notice = completionNoticeMeta(row);
     if (notice.id) li.setAttribute('data-notice-input-id', notice.id);
     const noticeNode = el(document, 'p', 'hint settings-team-completion-notice', notice.text);
-    if (notice.id) noticeNode.title = '已入队通知 ID（只读）';
+    if (notice.id) noticeNode.title = '已入队通知 ID';
     li.append(noticeNode);
     li.append(el(document, 'p', 'settings-team-activity-summary', clipped(text(row.summary), 2000)));
     if (row.has_full_report === true && completionReportReady()) li.append(completionReportEntry(row));

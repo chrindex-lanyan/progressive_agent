@@ -343,6 +343,7 @@ test('view loads, renders fields, save payload and restart hint', async t => {
   assert.deepEqual(f.calls[0].params, {});
   assert.equal(f.view.isLoaded(), true);
   assert.equal(f.view.isDirty(), false);
+  assert.equal(f.node('settings-status').textContent, '', 'successful load should not inflate the footer');
   assert.equal(f.node('settings-runtime-empty-reply-limit').value, '2');
   assert.equal(f.node('settings-runtime-empty-reply-limit').title, '允许范围：1–100 次');
   const capabilities = f.node('settings-system-capabilities');
@@ -574,13 +575,16 @@ test('settings center markup has labels for every harness control and no passwor
   assert.ok(body.indexOf('settings-restart-banner') < body.indexOf('id="settings-panel-runtime"'));
   assert.ok(body.indexOf('settings-restart-banner') < body.indexOf('id="settings-panel-tools"'));
   assert.match(dialog, /id="settings-runtime-context-budget"[^>]*placeholder="跟随当前模型"/);
-  assert.match(dialog, /留空跟随模型的输入窗口。填写时取人工上限与模型窗口中较小的一个。/);
+  assert.match(dialog, /留空跟随模型窗口；填写时取与窗口的较小值。/);
 });
 
 test('prompt help explains choices without changing wire values', () => {
   const html = readFileSync(new URL('../../static/index.html', import.meta.url), 'utf8');
   const panel = html.match(/<section id="settings-panel-prompts"[\s\S]*?<\/section>/)[0];
-  const help = panel.match(/<ul id="settings-prompt-help"[\s\S]*?<\/ul>/)[0];
+  const help = panel.match(/<div id="settings-prompt-help"[\s\S]*?<\/div>/)[0];
+  assert.match(panel, /<button id="settings-prompt-help-trigger"[^>]*aria-controls="settings-prompt-help"[^>]*aria-expanded="false"/);
+  assert.match(help, /<ul class="settings-prompt-help">/);
+  assert.match(help, /^<div id="settings-prompt-help" class="field-help-panel" role="note" hidden>/);
   assert.doesNotMatch(help, /null|TOML|显式空串|空覆盖/);
   assert.match(help, /全局使用内置提示；工作区跟随全局提示/);
   assert.match(help, /替换默认提示，而不是追加/);

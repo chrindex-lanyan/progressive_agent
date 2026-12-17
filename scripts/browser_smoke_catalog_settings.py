@@ -99,11 +99,13 @@ def exercise_catalog_settings(ui, fixture, report, count, caps_now, tabs):
           const labels=[...document.querySelectorAll('#settings-providers label')].map(x=>x.textContent).join(' ');
           const input=document.querySelector('#settings-providers input[type=password]');
           const note=document.querySelector('#settings-note').textContent;
+          const fieldText=input?.closest('.settings-field')?.textContent||'';
           return labels.includes('服务商 ID') && labels.includes('协议类型') && labels.includes('接口地址') &&
             !labels.includes('Provider ID') && !labels.includes('Base URL') &&
             !!input && input.getAttribute('autocomplete')==='new-password' && input.value==='' &&
-            input.placeholder.includes('服务端私有文件 0600，不回显') &&
-            note.includes('只写') && note.includes('不回显');
+            input.placeholder.includes('直接粘贴 API 密钥') &&
+            note.includes('只写') && note.includes('不回显') &&
+            fieldText.includes('0600') && fieldText.includes('不回显');
         })()""")
     ui.check('provider profile choices include OpenAI Responses without changing the draft', """(() => {
           const select=document.querySelector('#settings-providers select[id$="-profile"]');
@@ -164,10 +166,11 @@ def exercise_catalog_settings(ui, fixture, report, count, caps_now, tabs):
         })()""")
     ui.driver.set_window_rect(width=1440, height=1000)
     ui.check('provider diagnostics expose credential state without secret values', """(() => {
-          const badges=[...document.querySelectorAll('#settings-providers .settings-provider .badge')]
-            .map(x=>x.textContent);
+          const dots=[...document.querySelectorAll('#settings-providers .settings-provider .settings-credential-dot')];
+          const labels=dots.map(x=>(x.getAttribute('aria-label')||x.title||''));
           const text=document.querySelector('#settings-dialog').textContent;
-          return badges.some(x=>x.includes('读取时凭据')) &&
+          return dots.length>0 && labels.some(x=>x.includes('读取时凭据')) &&
+            !labels.some(x=>/\\bsk-[A-Za-z0-9]{8,}/.test(x)) &&
             !/\\bsk-[A-Za-z0-9]{8,}/.test(text) &&
             !/api[_-]?key\\s*[:=]\\s*[^\\s]/.test(text);
         })()""")
@@ -285,13 +288,13 @@ def exercise_catalog_settings(ui, fixture, report, count, caps_now, tabs):
               const current=panel.querySelector('section[aria-labelledby="settings-ingress-current-title"]')?.textContent||'';
               const controls=[...panel.querySelectorAll('input[id],textarea[id],select[id]')];
               const labels=[...panel.querySelectorAll('label')].map(x=>x.textContent).join(' ');
-              return !panel.hidden && current.includes('当前进程信息（只读）')
+              return !panel.hidden && current.includes('当前进程信息')
                 && /\\d+/.test(document.querySelector('#settings-ingress-current-args-count').textContent)
                 && !document.querySelector('#settings-ingress-current-args')
                 && controls.every(control => document.querySelector('label[for="'+control.id+'"]'))
-                && labels.includes('启动参数（JSON 字符串数组，原样传递）')
+                && labels.includes('启动参数（JSON 数组）')
                 && (() => { try { const args=JSON.parse(document.querySelector('#settings-ingress-args').value); return Array.isArray(args)&&args.every(item=>typeof item==='string'); } catch { return false; } })()
-                && labels.includes('环境变量白名单（一行一个变量名）')
+                && labels.includes('环境变量白名单')
                 && document.querySelector('#settings-save').textContent==='保存插件'
                 && document.querySelector('#settings-reset').textContent==='恢复启动配置'
                 && !!document.querySelector('#settings-ingress-config')

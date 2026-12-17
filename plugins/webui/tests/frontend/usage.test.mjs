@@ -394,7 +394,7 @@ test('composer centers quick usage before send while activity keeps run controls
   const css = readFileSync(new URL('../../static/styles.css',import.meta.url),'utf8');
   assert.match(css,/\.session-pulse\{display:flex;[^}]*flex-wrap:wrap/);
   assert.match(css,/\.composer-controls>\.composer-footer\{[^}]*flex:1 1 28rem;min-width:0/);
-  assert.match(css,/\.composer-footer>\.session-pulse\{flex:1 1 0;justify-content:center\}/);
+  assert.match(css,/#composer-form>#session-pulse\{width:100%;max-width:var\(--measure-chat\);margin:2px auto 0;justify-content:center;text-align:center\}/);
   assert.doesNotMatch(css,/#activity-details \.session-pulse/);
   assert.doesNotMatch(css,/#activity-content\{[^}]*height:/,'inspector scrolls as one page');
 });

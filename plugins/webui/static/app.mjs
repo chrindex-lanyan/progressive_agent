@@ -1,5 +1,5 @@
 import {createPanelTabs} from './views/tabs.mjs';
-import {createState,context,current,operationId,selectSession,activeSession,eligibility,hasUnconfirmedUploadSubmit,memberPageHash,memberPageFromHash,sessionHash,sessionFromHash,sessionIdFromHash,teamSupported} from './state.mjs';
+import {createState,context,current,operationId,selectSession,activeSession,eligibility,hasUnconfirmedUploadSubmit,memberPageHash,memberPageFromHash,sessionHash,sessionFromHash,sessionIdFromHash,teamSupported,currentModelSelection,settleModelOptimistic} from './state.mjs';
 import {createSessionList} from './session-list.mjs';
 import {createSessionHistory} from './session-history.mjs';
 import {createRpc,humanizeError,errorDiagnostic,loginFailureText,isTransientError,isTransientBannerText} from './rpc.mjs';
@@ -10,7 +10,8 @@ import {createExports} from './exports.mjs';
 import {createImageViews,imageSources} from './images.mjs';
 import {createImageUploads,canUploadImages,imageUploadSupported} from './image-uploads.mjs';
 import {bindComposerAttachments} from './composer-attachments.mjs';
-import {fitComposerSelect,fitComposerTextarea,supportsFieldSizing} from './composer-sizing.mjs';
+import {createComposerPickers} from './composer-pickers.mjs';
+import {fitComposerTextarea} from './composer-sizing.mjs';
 import {installDesktopWindowChrome} from './desktop-window.mjs';
 import {createRunActionsMenu} from './run-actions-menu.mjs';
 import {createArtifactViews} from './artifacts.mjs';
@@ -35,6 +36,7 @@ installFieldHelp();
 installDesktopWindowChrome();
 const paneResizers=installPaneResizers();
 const state=createState(),rpc=createRpc(undefined,{workspace:()=>state.workbench?state.workspaceId:undefined});
+const composerPickers=createComposerPickers(document);
 const diskUsagePanel=$('session-disk-usage');
 const diskUsageRefresh=$('session-disk-refresh');
 let diskUsageEpoch, diskUsageRequest;
@@ -55,7 +57,7 @@ function defaultSessionTitle(){
 }
 const workbench=createWorkbenchView({client:workbenchClient,live:()=>state.authenticated&&state.workbench,
   beforeSelect:checkWorkspaceSwitch,onSelect:switchWorkspace,onError:error=>{if(error.status===401)onError(error);},
-  defaultTitle:defaultSessionTitle,onListChange:()=>syncWorkbenchChrome(),onSessionsChange:(workspaceId,sessions)=>{
+  defaultTitle:defaultSessionTitle,onSessionsChange:(workspaceId,sessions)=>{
     if(state.authenticated&&state.workspaceId===workspaceId){state.sessions=sessions;}
   },
   onSessionArchive:()=>actions.lifecycle('archive'),
@@ -64,7 +66,7 @@ const workbench=createWorkbenchView({client:workbenchClient,live:()=>state.authe
   isSessionRunning:(wid,sid)=>state.workspaceId===wid&&state.session?.id===sid&&!!state.data?.active_run_id}).bind();
 let rendering=false,lastWorkbenchRunId;
 function renderTimelineAdjuncts({following}){actions.reconcileLocalInput();feedback.render();questions({autoScroll:following});}
-function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});runActionsMenu.sync();syncSessionManagement();auditExport.render();thinking.sync();renderImageUploads();renderUploadSubmission();composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();jobs.render();autoContinue.sync();plan.sync();blackboard.sync();usage.render();syncComposerModelBar();fitComposerTextarea($('composer-input'));settings.sync();syncTeam();syncInspectorHint();if(inspectorSpace.current()!=='session')$('inspector-more').hidden=true;workspaceFiles.syncCapabilities();emergencyTerminal.sync();reviews();navigation.sync();syncWorkbenchChrome();
+function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});runActionsMenu.sync();syncSessionManagement();auditExport.render();thinking.sync();renderImageUploads();renderUploadSubmission();composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();jobs.render();autoContinue.sync();plan.sync();blackboard.sync();usage.render();syncComposerModelBar();composerPickers.sync();fitComposerTextarea($('composer-input'));settings.sync();syncTeam();syncInspectorHint();workspaceFiles.syncCapabilities();emergencyTerminal.sync();reviews();navigation.sync();
     const workbenchRunId=state.data?.active_run_id??null;
     if(workbenchRunId!==lastWorkbenchRunId){lastWorkbenchRunId=workbenchRunId;workbench.refreshSessionStatus();}
   }finally{rendering=false;}}
@@ -101,39 +103,6 @@ function onError(error,target='chat-status',{login=false,observation=false}={}){
   const detail=humanizeError(error);
   // The RPC client already distinguishes a failed read retry from an uncertain write.
   status(target,error?.status===503?detail:detail+'；没有自动重试。','is-error');
-}
-// The main empty state derives from the workbench registry, not just bootstrap.
-function syncWorkbenchChrome(){
-  if(!state.workbench)return;
-  const chrome=workbench.chrome?.();
-  if(!chrome)return;
-  // A selected session owns #chat-meta and the transcript through the
-  // conversation view; the workbench empty state must not linger above it.
-  if(state.session){
-    const selectedMain=$('workbench-main-empty');
-    if(selectedMain)selectedMain.hidden=true;
-    return;
-  }
-  const main=$('workbench-main-empty'),meta=$('chat-meta');
-  let text,empty;
-  if(!chrome.total){
-    text='点击左栏 ＋ 添加工作区。';
-    empty=text;
-  }else if(!chrome.current){
-    const names=chrome.names.slice(0,2).join('、');
-    text='已登记 '+chrome.total+' 个工作区'+(names?'：'+names:'')+'。点工作区旁的 ＋ 打开或新建会话。';
-    empty='从左栏工作区旁的 ＋ 打开或新建会话。';
-  }else{
-    const stateText=chrome.current.archived?'已归档':'活动';
-    text=chrome.current.name+'（'+stateText+'）· 选择或新建会话';
-    empty=text;
-  }
-  if(meta)meta.textContent=text;
-  if(main){
-    main.hidden=false;
-    const paragraph=main.querySelector?.('p');
-    if(paragraph)paragraph.textContent=empty;
-  }
 }
 const imageViews=createImageViews(state,{rpc});
 const imageUploads=createImageUploads(state,{rpc,onChange:render,onError:message=>status('image-upload-status',message,'is-error')});
@@ -415,7 +384,6 @@ async function bootstrap(){
     workbench.initialize(registered,null);render();
     const link=workbench.resolveLink(rawHash);
     $('chat-title').textContent='选择或新建会话';
-    syncWorkbenchChrome();
     $('connection-status').textContent='已登录工作台';
     if(!link){
       if(rawHash)workbench.message(MISSING_WORKSPACE_ID,true);
@@ -497,7 +465,6 @@ const inspectorSpace=createInspectorSpaceController({
   sessionSpace:$('inspector-session-space'),
   filesSpace:$('inspector-files-space'),
   terminalSpace:$('inspector-terminal-space'),
-  moreBtn:$('inspector-more'),
   onChange:space=>{
     if(space==='files')workspaceFiles.ensureLoaded();
     else if(space==='terminal')emergencyTerminal.sync();
@@ -516,17 +483,17 @@ $('inspector-toggle').onclick=()=>{
   if(!$('inspector').hidden){closeInspector();return;}
   inspectorTrigger=$('inspector-toggle');toggleInspector(true);
   if(inspectorSpace.current()==='files')workspaceFiles.ensureLoaded();
+  else inspectorTabs.sync();
   syncTeam();
 };
-$('inspector-close').onclick=closeInspector;
 const inspectorTabs=createPanelTabs($('inspector-nav'), [
   {id:'usage-panel',ids:['usage-panel','activity-details','approvals-panel'],label:'用量与运行'},
   {id:'task-panel',label:'任务'},
   {id:'session-team-panel',label:'团队'},
   {id:'blackboard-panel',label:'大黑板'},
-  {id:'management-panel',ids:['management-panel','export-panel','model-panel'],label:'会话',extra:true},
-  {id:'history-panel',label:'搜索',extra:true},
-], {more:$('inspector-more'),fallback:$('inspector-close'),minPrimary:2});
+  {id:'management-panel',ids:['management-panel','export-panel','model-panel'],label:'会话'},
+  {id:'history-panel',label:'搜索'},
+], {fallback:$('inspector-toggle'),scrollPrev:$('inspector-nav-prev'),scrollNext:$('inspector-nav-next')});
 function openSessionTitleEditor(workspaceId,sessionId,session){
   if(state.workspaceId!==workspaceId)return;
   if(state.session?.id!==sessionId){
@@ -659,7 +626,7 @@ const composerAttachments=bindComposerAttachments($);
 $('composer-form').onsubmit=e=>{e.preventDefault();actions.send();};
 $('composer-permission-mode').onchange=permission.change;
 $('composer-input').oninput=()=>{if(state.session)state.drafts.set(state.session.id,$('composer-input').value);fitComposerTextarea($('composer-input'),undefined,{force:true});};
-window.addEventListener('resize',()=>fitComposerTextarea($('composer-input')));
+window.addEventListener('resize',()=>{fitComposerTextarea($('composer-input'));composerPickers.refit();});
 if(typeof ResizeObserver==='function'){const input=$('composer-input');new ResizeObserver(()=>fitComposerTextarea(input)).observe(input);}
 $('composer-images').oninput=()=>{const paths=$('composer-images').value;if(state.session)state.imageDrafts.set(state.session.id,paths);composerAttachments.summarize(paths);};
 $('composer-image-files').onchange=event=>{
@@ -686,8 +653,9 @@ $('thinking-level').onchange=thinking.change;$('thinking-read-btn').onclick=thin
 function syncComposerModelBar(){
   const bar=$('composer-model-bar'),modelSel=$('composer-model-select'),thinkSel=$('composer-thinking-select');
   if(!bar||!modelSel||!thinkSel)return;
+  settleModelOptimistic(state);
   const session=state.session,providers=Object.entries(state.catalog?.providers??{}).filter(([,p])=>p&&p.enabled!==false);
-  const binding=state.data?.metadata?.selection??state.data?.configuration?.selection;
+  const binding=currentModelSelection(state);
   const items=[];
   for(const [pid,p] of providers){
     for(const [mid,m] of Object.entries(p.models??{})){
@@ -731,7 +699,7 @@ function syncComposerModelBar(){
     modelSel.replaceChildren(...nodes);
   }
   if(modelSel.value!==activeKey)modelSel.value=activeKey;
-  modelSel.disabled=!state.capabilities.has('session.model.select')||$('model-save-btn')?.disabled||state.busy.has('action');
+  modelSel.disabled=!state.capabilities.has('session.model.select')||$('model-save-btn')?.disabled||state.busy.has('action')||state.busy.has('model')||state.busy.has('thinking');
   modelSel.title=hasBinding?binding.provider_id+' / '+binding.model_id:'切换当前会话模型';
   const srcThink=$('thinking-level');
   const opts=[...(srcThink?.options??[])];
@@ -749,10 +717,6 @@ function syncComposerModelBar(){
     thinkSel.disabled=srcThink.disabled||state.busy.has('action');
     thinkSel.title=thinkSel.value===''?'切换思考档位（继承模型默认）':'切换思考档位';
   }
-  if(!supportsFieldSizing()){
-    fitComposerSelect(modelSel);
-    if(thinkVisible)fitComposerSelect(thinkSel);
-  }
 }
 if($('composer-model-select'))$('composer-model-select').onchange=async()=>{
   const raw=$('composer-model-select').value;
@@ -762,6 +726,7 @@ if($('composer-model-select'))$('composer-model-select').onchange=async()=>{
   await actions.model();
   if($('model-status')?.classList?.contains('is-error'))status('chat-status',$('model-status').textContent,'is-error');
   syncComposerModelBar();
+  composerPickers.sync();
 };
 if($('composer-thinking-select'))$('composer-thinking-select').onchange=async()=>{
   const src=$('thinking-level');if(!src)return;
@@ -770,6 +735,7 @@ if($('composer-thinking-select'))$('composer-thinking-select').onchange=async()=
   await thinking.save();
   if($('thinking-status')?.classList?.contains('is-error'))status('chat-status',$('thinking-status').textContent,'is-error');
   syncComposerModelBar();
+  composerPickers.sync();
 };
 const appMenu=createAppMenu({onSettings:()=>settings.open(),onReconnect:()=>{
   if(workbenchHydrating)return;

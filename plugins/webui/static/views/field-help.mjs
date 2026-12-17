@@ -1,5 +1,6 @@
 // Secondary help is separate from validation messages and warnings. Hover and
 // keyboard focus are temporary; a click keeps it open for mouse or touch.
+// Delegated events also cover help triggers rendered after app startup.
 export function installFieldHelp(root=document, view=window){
   let current=null, pinned=false, leaveTimer;
   const cancelLeave=()=>{clearTimeout(leaveTimer);leaveTimer=undefined;};
@@ -9,6 +10,12 @@ export function installFieldHelp(root=document, view=window){
     current.panel.hidden=true;
     current.button.setAttribute('aria-expanded','false');
     current=null;pinned=false;
+  }
+  function itemFor(target){
+    const button=target?.closest?.('[data-field-help]');
+    if(!button||!root.contains?.(button))return null;
+    const panel=root.getElementById(button.getAttribute('aria-controls'));
+    return panel?{button,panel}:null;
   }
   function position(){
     if(!current)return;
@@ -27,32 +34,45 @@ export function installFieldHelp(root=document, view=window){
     if(current!==item){close();current=item;item.panel.hidden=false;item.button.setAttribute('aria-expanded','true');}
     position();
   }
-  for(const button of root.querySelectorAll('[data-field-help]')){
-    const panel=root.getElementById(button.getAttribute('aria-controls'));
-    if(!panel)continue;
-    const item={button,panel};
-    const schedule=()=>{
-      if(current!==item||pinned)return;
-      cancelLeave();
-      leaveTimer=setTimeout(()=>{if(current===item&&!pinned&&!button.matches(':focus-visible'))close();},150);
-    };
-    button.addEventListener('pointerenter',e=>{if(e.pointerType!=='touch'&&!pinned)open(item);});
-    button.addEventListener('pointerleave',schedule);
-    panel.addEventListener('pointerenter',cancelLeave);
-    panel.addEventListener('pointerleave',schedule);
-    button.addEventListener('focus',()=>{if(button.matches(':focus-visible'))open(item);});
-    button.addEventListener('blur',()=>{if(current===item&&!pinned)close();});
-    button.addEventListener('click',()=>{
-      if(current===item&&pinned){close();return;}
-      open(item);if(current===item)pinned=true;
-    });
+  function schedule(item){
+    if(current!==item||pinned)return;
+    cancelLeave();
+    leaveTimer=setTimeout(()=>{if(current===item&&!pinned&&!item.button.matches?.(':focus-visible'))close();},150);
   }
-  root.addEventListener('click',e=>{
-    if(current&&!current.button.contains(e.target)&&!current.panel.contains(e.target))close();
+  root.addEventListener('pointerover',event=>{
+    if(current?.panel.contains?.(event.target)){cancelLeave();return;}
+    const item=itemFor(event.target);
+    if(!item||event.pointerType==='touch')return;
+    if(pinned){cancelLeave();return;}
+    open(item);
   });
-  root.addEventListener('keydown',e=>{
-    if(current&&e.key==='Escape'){e.preventDefault();e.stopPropagation();close();}
+  root.addEventListener('pointerout',event=>{
+    if(!current)return;
+    const next=event.relatedTarget;
+    if(next&&(current.button.contains?.(next)||current.panel.contains?.(next)))return;
+    if(current.button.contains?.(event.target)||current.panel.contains?.(event.target))schedule(current);
+  });
+  root.addEventListener('focusin',event=>{
+    const item=itemFor(event.target);
+    if(item&&item.button.matches?.(':focus-visible'))open(item);
+  });
+  root.addEventListener('focusout',event=>{
+    if(current&&current.button===event.target&&!pinned)close();
+  });
+  root.addEventListener('click',event=>{
+    const item=itemFor(event.target);
+    if(item){
+      event.preventDefault?.();
+      if(current?.button===item.button&&current.panel===item.panel&&pinned){close();return;}
+      open(item);
+      if(current?.button===item.button)pinned=true;
+      return;
+    }
+    if(current&&!current.button.contains(event.target)&&!current.panel.contains(event.target))close();
+  });
+  root.addEventListener('keydown',event=>{
+    if(current&&event.key==='Escape'){event.preventDefault();event.stopPropagation();close();}
   },true);
   root.addEventListener('scroll',position,true);
-  view.addEventListener('resize',position);
+  view?.addEventListener?.('resize',position);
 }

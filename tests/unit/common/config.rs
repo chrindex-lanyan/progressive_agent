@@ -840,6 +840,23 @@ fn shipped_example_configuration_remains_valid_without_a_provider() {
 }
 
 #[test]
+fn shipped_default_configuration_remains_valid_without_a_provider() {
+    let text = include_str!("../../../config/default.toml");
+    let mut config = from_toml(text).expect("default configuration should parse");
+    assert!(
+        config.provider.is_none(),
+        "the shipped default must stay in M0 mode"
+    );
+    // Relative paths in config/default.toml stay anchored to config/.
+    config.anchor(Path::new("/srv/progressive-agent/config"));
+    assert!(config.validate().is_ok());
+    assert_eq!(
+        config.data_dir,
+        PathBuf::from("/srv/progressive-agent/.progressive-agent")
+    );
+}
+
+#[test]
 fn compaction_l2_enabled_defaults_true_and_parses_explicit_false() {
     let old = parse("[runtime.compaction]\nenabled = true\nl1_enabled = true");
     assert!(old.runtime.compaction.l2_enabled);

@@ -175,9 +175,6 @@ test('app.mjs loads cleanly and auto-reenters on refresh when cookie session is 
       }
     }
   }
-  // Wire workbench-main-empty paragraph child
-  const emptyBox = byId.get('workbench-main-empty');
-  if (emptyBox) emptyBox.querySelector = () => createFakeElement('p', {}, doc);
   // Wire settings-tabs querySelectorAll('.settings-tab')
   const settingsTabs = byId.get('settings-tabs');
   if (settingsTabs) settingsTabs.querySelectorAll = sel => doc.querySelectorAll(sel);

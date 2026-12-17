@@ -1,0 +1,4 @@
+# Keep this directory present: tauri-build emits rerun-if-changed for
+# src-tauri/capabilities even when it contains no capability files. A missing
+# watched path marks the build script dirty on every Cargo invocation and
+# recompiles the desktop shell chain each time.

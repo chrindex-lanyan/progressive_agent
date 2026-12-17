@@ -57,6 +57,7 @@ REQUIRED_FILES = (
     "README.md",
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",
+    "config/default.toml",
     "config/example.toml",
     "Cargo.lock",
     "MANIFEST.json",

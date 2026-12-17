@@ -239,6 +239,23 @@ test('failed or unavailable detail cannot enable Allow but Deny stays reachable'
   assert.equal(deny.disabled,false);deny.onclick();assert.equal(f.decisions[0].approved,false);
 });
 
+test('folded approvals panel loads history only after it is toggled open', async t=>{
+  const calls=[];
+  const f=fixture(t,{loadApprovalHistory:async (before,{signal})=>{
+    calls.push({before,signal});
+    return {session_id:'session-1',approvals:[],next_before:null};
+  }});
+  f.state.capabilities.add('approval.window');
+  const panel=f.node('approvals-panel');
+  f.view();
+  for(let n=0;n<4;n++)await Promise.resolve();
+  assert.ok(!panel.open);
+  assert.equal(calls.length,0,'a folded approvals section must not request history');
+  panel.open=true; panel.ontoggle();
+  for(let n=0;n<4;n++)await Promise.resolve();
+  assert.deepEqual(calls.map(c=>c.before),[undefined]);
+});
+
 test('history pages only while the approvals inspector is visible', async t=>{
   const calls=[];
   const f=fixture(t,{loadApprovalHistory:async (before,{signal})=>{
@@ -266,16 +283,16 @@ test('remaining time is a countdown, past deadline is explicit, absent is unavai
   assert.equal(remainingText('not-a-date', now), '剩余时间不可得');
   assert.match(remainingText('2026-11-03T02:03:04Z', now), /^剩余 1 天 2 小时 3 分 4 秒$/);
 });
-test('approval dock and action status are outside the transcript and inspector', () => {
+test('approval card and action status sit above the composer outside transcript and inspector', () => {
   const html = readFileSync(new URL('../../static/index.html', import.meta.url), 'utf8');
   const chat = html.indexOf('id="chat-section"');
   const dock = html.indexOf('id="pending-approval-dock"');
   const scroller = html.indexOf('id="conversation-scroll"');
   const composer = html.indexOf('id="composer-form"');
   const chatEnd = html.indexOf('</main>', chat);
-  assert.ok(chat >= 0 && chat < scroller && scroller < composer && composer < dock && dock < chatEnd);
-  assert.match(html.slice(dock, chatEnd), /id="pending-approval-list".*?<\/section>\s*<p id="approvals-status"/s);
-  assert.match(html, /<details id="approvals-panel">[^\n]*id="approvals-list"/);
+  assert.ok(chat >= 0 && chat < scroller && scroller < dock && dock < composer && composer < chatEnd);
+  assert.match(html.slice(dock, composer), /id="pending-approval-list".*?<\/section>.*?<p id="approvals-status"/s);
+  assert.match(html, /<details id="approvals-panel"[^>]*>[^\n]*id="approvals-list"/);
 });
 test('approval renders human facts without raw JSON and keeps controls working', async t => {
   const f = fixture(t,{inspectApproval:async id=>({session_id:'session-1',approval_id:id,can_allow:true,display:{arguments:{path:'/tmp/doc.txt'}}})});
@@ -371,7 +388,7 @@ test('processed approvals move to collapsed read-only history without closing ma
   f.view();
   assert.ok(details().every(row => !row.open), 'open state is scoped to the selected session generation');
 });
-test('rule, AI and human sources are distinct without adding actionable history', t => {
+test('rule, automatic and human sources remain distinct without retired review wording', t => {
   const f = fixture(t);
   f.view();
   f.state.data.approval_state = {evaluations: [
@@ -386,10 +403,11 @@ test('rule, AI and human sources are distinct without adding actionable history'
   const summaries = history.querySelectorAll('summary').map(node => node.textContent);
   assert.deepEqual(summaries, [
     '调用 edit_file · 规则判定 · 已允许 · 工作区规则',
-    '调用 run_scripts · AI 评审 · 已拒绝 · 合成拒绝原因',
-    '调用 read_url · AI 评审 · 转人工审批 · 评审响应格式无效',
-    '调用 run_scripts · 人工审批 · 未发起 AI 评审 · 核心策略要求人工审批',
+    '调用 run_scripts · 自动判定 · 已拒绝 · 合成拒绝原因',
+    '调用 read_url · 自动判定 · 转人工审批 · 审批结果格式无效',
+    '调用 run_scripts · 人工审批 · 核心策略要求人工审批',
   ]);
+  assert.ok(summaries.every(text => !/AI|评审/.test(text)), 'approval history must not mention the retired AI review feature');
   assert.match(history.querySelector('.approval-facts').textContent, /命令没有操作系统隔离/);
   assert.equal(history.querySelector('button'), null);
   assert.equal(f.node('approvals-count').textContent, '1');
@@ -432,7 +450,7 @@ test('incoming evaluations keep focused review controls connected, expanded, and
     assert.equal(pending.querySelector('[aria-label="拒绝当前待审批操作"]').disabled, index === 2);
     assert.ok([approvalDetails, firstEvaluation, pending.querySelector('details')].every(details => details.open));
     assert.equal(history.querySelectorAll('summary').length, 3 + index);
-    assert.match(history.querySelectorAll('summary')[1].textContent, /write_file · 人工审批 · 未发起 AI 评审/);
+    assert.equal(history.querySelectorAll('summary')[1].textContent, '调用 write_file · 人工审批');
   }
   assert.equal(reason.value, '审批草稿');
   assert.deepEqual([reason.selectionStart, reason.selectionEnd, reason.selectionDirection], [0, 2, 'backward']);

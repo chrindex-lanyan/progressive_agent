@@ -23,6 +23,7 @@ pub mod permission;
 pub mod plan;
 pub mod plugin_registry;
 pub mod plugin_supervisor;
+mod priority_stream;
 pub(crate) mod projection;
 pub mod prompts;
 pub mod provider_settings;

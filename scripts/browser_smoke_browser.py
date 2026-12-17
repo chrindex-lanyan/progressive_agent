@@ -70,6 +70,8 @@ class Browser:
         # Controls moved into the inspector must be reached through the visible drawer and tab.
         if self.js("return document.querySelector(arguments[0])?.closest('#inspector')?.hidden===true;", selector):
             self.click('#inspector-toggle')
+        if self.js("const e=document.querySelector(arguments[0]);return !!(e?.closest('#inspector-session-space')&&document.querySelector('#inspector-session-space')?.hidden);", selector):
+            self.click('#inspector-space-session')
         # A control in an inactive subtab is reached through its real tab button.
         panel = self.js("const e=document.querySelector(arguments[0]);const p=e?.closest('[data-tab-panel]');return p&&!p.hidden&&p.dataset.tabActive!=='true'?p.id:null;", selector)
         if panel:
@@ -95,8 +97,11 @@ class Browser:
             self.driver.find_element(By.CSS_SELECTOR, summary).click()
 
     def reveal_extra_tab(self, selector):
-        if self.js("return document.querySelector(arguments[0])?.closest('#inspector-extra-tabs')?.hidden === true;", selector):
-            self.click('#inspector-more')
+        # Inspector tabs share a horizontal rail; bring any clipped tab into view
+        # before clicking instead of opening a separate More menu.
+        self.js("""const e=document.querySelector(arguments[0]);
+          if(e&&e.closest('#inspector-nav'))e.scrollIntoView({block:'nearest',inline:'nearest'});
+          return true;""", selector)
 
     def click(self, selector):
         self.navigate_panel(selector)
@@ -275,9 +280,16 @@ class Browser:
     def panel(self, selector):
         if self.js("return document.querySelector('#inspector').hidden;"):
             self.click('#inspector-toggle')
+        if self.js("const e=document.querySelector(arguments[0]);return !!e&&e.dataset.tabActive!=='true';", selector):
+            # Grouped panels share their owner tab's aria-controls list.
+            self.click('#inspector-nav [aria-controls~=' + json.dumps(selector[1:]) + ']')
         if not self.js('return document.querySelector(arguments[0]).open;', selector):
-            # The target may live in the primary navigation or under More tools.
-            self.click('[data-panel-target=' + json.dumps(selector[1:]) + ']')
+            # Collapsible sections open through their own summary.
+            if self.js("const e=document.querySelector(arguments[0]);const s=e?.querySelector(':scope > summary');return !!s&&!s.hidden&&s.getClientRects().length>0;", selector):
+                self.click(selector + ' > summary')
+            else:
+                # The target may live in a grouped panel owned by its tab.
+                self.click('[data-panel-target=' + json.dumps(selector[1:]) + ']')
 
     def inspect_pending_approval(self):
         def inspect():
@@ -294,7 +306,7 @@ class Browser:
 
     def close_inspector(self):
         if not self.js("return document.querySelector('#inspector').hidden;"):
-            self.click('#inspector-close')
+            self.click('#inspector-toggle')
 
     def text(self, selector):
         return self.js('return document.querySelector(arguments[0]).textContent;', selector)

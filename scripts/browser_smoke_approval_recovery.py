@@ -213,9 +213,9 @@ def exercise_approval_recovery(ui, api, scope, workspace, fixture, count, *, dee
       const nav=document.querySelector('#inspector-nav');
       const approvals=document.querySelector('#approvals-panel');
       const model=document.querySelector('#model-panel');
-      const approvalTab=nav?.querySelector('#inspector-extra-tabs [aria-controls=approvals-panel]');
+      const approvalTab=nav?.querySelector('[aria-controls~="approvals-panel"]');
       if(!approvalTab?.getClientRects().length||!approvals?.open||model?.open)return false;
-      const button=nav.querySelector('[data-panel-target="model-panel"]');
+      const button=nav.querySelector('[aria-controls~="model-panel"]');
       button.click(); button.click();
       const selected=model.open&&!approvals.open&&button.getAttribute('aria-selected')==='true';
       approvalTab.click();

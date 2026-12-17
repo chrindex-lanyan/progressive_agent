@@ -120,7 +120,7 @@ export function createPluginStatusView(state, {rpc, onStatus = (value, kind) => 
   }
   async function load() {
     if (accepted) {
-      setStatus('重启请求已接受；旧连接尚未断开，未重新读取旧实例 快照。请重新连接后刷新。', '');
+      setStatus('重启请求已接受；旧连接尚未断开，未重新读取旧实例快照。请重新连接后刷新。', '');
       render();
       return false;
     }

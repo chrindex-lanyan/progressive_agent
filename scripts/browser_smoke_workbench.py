@@ -866,7 +866,7 @@ def exercise(driver, api, endpoint, token, projects, a, b, model, config, state_
               + " && document.querySelector('#team-observer-status').textContent.includes('最新一页')"
               + " && document.querySelector('#composer-input').value === 'A isolated draft'")
     ui.click('#team-observer-close')
-    ui.click('#inspector-close')
+    ui.click('#inspector-toggle')
     ui.click(workspace_row(aid) + ' button[data-workspace-manage]')
     base.wait_for('current branch management opens for A', lambda: ui.js(
         "return document.querySelector('#workbench-management-dialog')?.open && "
@@ -911,8 +911,6 @@ def exercise(driver, api, endpoint, token, projects, a, b, model, config, state_
     if ui.js("return document.querySelector('#inspector-toggle').getAttribute('aria-expanded') !== 'true'"):
         ui.click('#inspector-toggle')
     manage = '[data-panel-target=management-panel]'
-    if not ui.js("return !!document.querySelector(arguments[0])?.getClientRects().length;", manage):
-        ui.click('#inspector-more')
     ui.click(manage)
     from marionette_driver.by import By
     title_input = '#manage-session-title'

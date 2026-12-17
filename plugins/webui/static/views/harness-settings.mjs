@@ -544,8 +544,8 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       runtimeToggle.textContent = runtimeUnlocked ? '锁定编辑' : '解锁编辑';
     }
     const hint = runtimeUnlocked ? '运行参数已解锁。离开此页后会自动锁定。'
-      : runtimeDirty ? '已锁定（含未保存草稿）'
-      : '已锁定（解锁后可编辑）';
+      : runtimeDirty ? '已锁定，含未保存草稿'
+      : '已锁定';
     const note = $('settings-runtime-edit-status');
     if (note && note.textContent !== hint) note.textContent = hint;
   }
@@ -658,7 +658,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     if (caps) {
       const list = Array.isArray(response?.prompt_capabilities) ? response.prompt_capabilities : [];
       caps.textContent = 'Core 提示能力：' + (list.length ? list.join('、') : '不可得')
-        + '。工具定义 与当前上下文由 Core 在每次请求中注入；本页不编辑、重建或授权工具。';
+        + '。工具定义与当前上下文由 Core 在每次请求中注入；本页不编辑、重建或授权工具。';
     }
   }
   function restoreBuiltin(level) {
@@ -709,13 +709,13 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       executorField(grid, 'settings-executor-' + executor.key + '-name', '执行器名称', executor.name,
         value => { executor.name = value; markDirty(); }, 'python3');
       executorField(grid, 'settings-executor-' + executor.key + '-program', '程序绝对路径', executor.program,
-        value => { executor.program = value; markDirty(); }, '绝对路径，优先使用 Core 检测结果或手动填写');
+        value => { executor.program = value; markDirty(); }, '绝对路径');
       const envWrap = el(doc, 'div', 'settings-field');
       const envLabel = el(doc, 'label', '', '环境变量白名单'); envLabel.setAttribute('for', 'settings-executor-' + executor.key + '-env');
       const envInput = el(doc, 'textarea'); envInput.id = 'settings-executor-' + executor.key + '-env';
       envInput.rows = 2; envInput.value = executor.envText;
       envInput.oninput = () => { executor.envText = envInput.value; markDirty(); };
-      envWrap.append(envLabel, envInput, el(doc, 'p', 'hint', '逗号/空白分隔；只传递列出的宿主环境变量名。'));
+      envWrap.append(envLabel, envInput, el(doc, 'p', 'hint', '逗号或空白分隔。'));
       grid.append(envWrap);
       host.append(card);
     }
@@ -748,7 +748,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     head.append(remove); card.append(head);
     const grid = el(doc, 'div', 'settings-grid'); card.append(grid);
     const aliasWrap = el(doc, 'div', 'settings-field');
-    const aliasLabel = el(doc, 'label', '', '别名（稳定来源名）');
+    const aliasLabel = el(doc, 'label', '', '别名');
     const aliasId = 'settings-skill-extra-' + row.key + '-alias';
     aliasLabel.setAttribute('for', aliasId);
     const alias = el(doc, 'input'); alias.id = aliasId; alias.value = row.alias;
@@ -758,7 +758,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       if (!runtimeEditable()) return;
       row.alias = alias.value; markDirty(true); renderSkillDiagnostics();
     };
-    aliasWrap.append(aliasLabel, alias, el(doc, 'p', 'hint', '用于 extra.<alias>:name；仅字母、数字、点、下划线、连字符。'));
+    aliasWrap.append(aliasLabel, alias, el(doc, 'p', 'hint', '稳定来源名，用于 extra.<alias>:name。'));
     grid.append(aliasWrap);
     const pathWrap = el(doc, 'div', 'settings-field');
     const pathLabel = el(doc, 'label', '', '目录绝对路径');
@@ -771,7 +771,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       if (!runtimeEditable()) return;
       row.path = path.value; markDirty(true); renderSkillDiagnostics();
     };
-    pathWrap.append(pathLabel, path, el(doc, 'p', 'hint', '技能目录仅供读取，不扩大工具的文件访问范围，不执行技能脚本。'));
+    pathWrap.append(pathLabel, path, el(doc, 'p', 'hint', '只读，不扩大文件访问范围。'));
     grid.append(pathWrap);
     parent.append(card);
     skillExtraControls.push({alias, path, remove});
@@ -826,9 +826,9 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       setText('settings-skills-status', '');
       return;
     }
-    note.textContent = '技能来源和停用列表从下一步生效；保存不会启动请求或执行脚本。停用列表填写带来源的标识，而非文件路径。';
+    note.textContent = '技能来源和停用列表下一步生效；不会启动请求或执行脚本。';
     setText('settings-skills-count', '附加技能目录：' + skills.extra.length + ' / ' + SKILLS_MAX_EXTRA);
-    setText('settings-skills-status', '修改仅在保存后对下一步 生效。');
+    setText('settings-skills-status', '');
     const host = $('settings-skills-extra-list');
     if (host) {
       host.replaceChildren();
@@ -1096,12 +1096,12 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     const restartNote = $('settings-tools-restart-note');
     if (restartNote) {
       restartNote.hidden = !toolsRestart;
-      restartNote.textContent = toolsRestart ? '工具配置已保存，需要重启 Core 后生效；当前运行中的轮次 不受影响。' : '';
+      restartNote.textContent = toolsRestart ? '工具配置已保存，需要重启 Core 后生效；当前运行中的轮次不受影响。' : '';
     }
     const banner = $('settings-restart-banner');
     if (banner) {
       banner.hidden = !toolsRestart;
-      banner.textContent = toolsRestart ? '工具配置已保存，需要重启 Core 后生效；当前运行中的轮次 不受影响。在重启前，本页会持续显示此提示。' : '';
+      banner.textContent = toolsRestart ? '工具配置已保存，需要重启 Core 后生效；当前运行中的轮次不受影响。在重启前，本页会持续显示此提示。' : '';
     }
   }
   function render() {
@@ -1184,7 +1184,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       const result = await callGlobalOrScoped('harness.settings.get', {});
       if (!current(request)) return;
       applyResponse(validResponse(result, 'harness.settings.get'));
-      setStatus('已读取 Harness 设置；运行参数和系统提示从下一步生效，工具设置重启后生效。', 'is-ok');
+      setStatus('');
     } catch (error) {
       if (current(request)) onError(error, 'settings-status');
     } finally {
@@ -1224,7 +1224,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       applyResponse(validResponse(result, 'harness.settings.save'), retainedRuntime);
       const restart = Array.isArray(response?.restart_required) && response.restart_required.includes('tools');
       const saved = retainedRuntime ? '已保存 Harness 设置；运行参数草稿仍保留，解锁后可单独保存。'
-        : '已保存 Harness 设置；运行参数和系统提示从下一步生效。';
+        : '已保存 Harness 设置。';
       setStatus(saved + (restart ? '工具设置需重启 Core 后生效。' : ''), 'is-ok');
     } catch (error) {
       if (current(request)) {
@@ -1252,7 +1252,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       const result = await callGlobalOrScoped('harness.settings.reset', params);
       if (!current(request)) return;
       applyResponse(validResponse(result, 'harness.settings.reset'));
-      setStatus('已恢复服务端启动 Harness 配置；运行参数和系统提示从下一步生效。', 'is-ok');
+      setStatus('已恢复服务端启动 Harness 配置。', 'is-ok');
     } catch (error) {
       if (current(request)) {
         if (isRevisionConflict(error)) setStatus('设置已在其他窗口更新，请重新读取后再恢复；本地草稿保留，不会自动覆盖。', 'is-error');
@@ -1536,18 +1536,19 @@ export function createIngressView(state, {rpc, onError = fallbackOnError,
   function render() {
     renderCurrent();
     renderWarnings();
-    const note = $('settings-ingress-restart-note');
-    if (note) {
-      note.hidden = !loaded || !response?.restart_required;
-      note.textContent = loaded ? '保存或恢复只写入持久设置；当前进程未改变，需重启 Core 后才生效。' : '';
-    }
     const sourceNode = $('settings-ingress-source');
     if (sourceNode) {
-      const mode = response?.effective?.transport;
-      const transportNote = mode ? ' Core 与插件通信：' + mode + '（仅由启动 TOML 决定）。' : '';
-      sourceNode.textContent = loaded
-        ? '当前编辑来源：' + sourceLabel(response.source) + ' · 版本 ' + (response.revision ?? '不可得') + '；重启后生效。' + transportNote
-        : '—';
+      if (!loaded) {
+        sourceNode.textContent = '—';
+        sourceNode.title = '';
+      } else {
+        const sourceText = sourceLabel(response.source);
+        const mode = response?.effective?.transport;
+        const transportNote = mode ? ' Core 与插件通信：' + mode + '（仅由启动 TOML 决定）。' : '';
+        sourceNode.textContent = '来源：' + sourceText;
+        sourceNode.title = '当前编辑来源：' + sourceText + ' · 版本 ' + (response.revision ?? '不可得')
+          + '；重启后生效。' + transportNote;
+      }
     }
     if (!draft) {
       for (const id of Object.values(fieldIds)) setValue(id, '');
@@ -1585,8 +1586,7 @@ export function createIngressView(state, {rpc, onError = fallbackOnError,
     if (busy) return;
     owner = readSource();
     if (!owner) return;
-    return send('get', {}, '正在读取插件启动设置… 不会自动重试。',
-      '已读取插件设置；当前进程信息只读，参数与环境变量值不显示。');
+    return send('get', {}, '正在读取插件启动设置… 不会自动重试。', '已读取插件设置。');
   }
   function checkedRevision() {
     const revision = response?.expected_revision ?? null;

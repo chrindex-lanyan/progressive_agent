@@ -2,6 +2,11 @@ use crate::transport::StaticAsset;
 
 pub const ASSETS: &[StaticAsset] = &[
     StaticAsset {
+        path: "/static/vendor/katex.min.js",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../static/vendor/katex.min.js"),
+    },
+    StaticAsset {
         path: "/static/renderers/code-highlight.mjs",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../static/renderers/code-highlight.mjs"),
@@ -27,6 +32,11 @@ pub const ASSETS: &[StaticAsset] = &[
         body: include_str!("../static/time.mjs"),
     },
     StaticAsset {
+        path: "/static/ui-icons.mjs",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../static/ui-icons.mjs"),
+    },
+    StaticAsset {
         path: "/static/views/task-plan.mjs",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../static/views/task-plan.mjs"),
@@ -47,9 +57,19 @@ pub const ASSETS: &[StaticAsset] = &[
         body: include_str!("../static/composer-attachments.mjs"),
     },
     StaticAsset {
+        path: "/static/composer-pickers.mjs",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../static/composer-pickers.mjs"),
+    },
+    StaticAsset {
         path: "/static/composer-sizing.mjs",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../static/composer-sizing.mjs"),
+    },
+    StaticAsset {
+        path: "/static/icon.svg",
+        content_type: "image/svg+xml; charset=utf-8",
+        body: include_str!("../static/icon.svg"),
     },
     StaticAsset {
         path: "/static/desktop-window.mjs",

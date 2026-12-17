@@ -6,6 +6,7 @@ pub(crate) mod credential_frame;
 use crate::{
     config::Config,
     core::Core,
+    priority_stream::PriorityReceiver,
     storage::Storage,
     wire::{self, RpcError},
 };
@@ -712,13 +713,20 @@ async fn serve(
     .await
     .context("worker ready write timed out")?
     .context("worker ready write failed")?;
-    let (tx, mut rx) = mpsc::channel::<Value>(64);
+    let (control_tx, control_rx) = mpsc::channel::<Value>(64);
+    let (event_tx, event_rx) = mpsc::channel::<Value>(64);
+    let mut queue = PriorityReceiver::new(control_rx, event_rx);
     let disconnected = CancellationToken::new();
     let writer_cancel = disconnected.clone();
     let writer = tokio::spawn(async move {
-        while let Some(value) =
-            tokio::select! { _ = writer_cancel.cancelled() => None, value = rx.recv() => value }
-        {
+        loop {
+            let next = tokio::select! { biased;
+                _ = writer_cancel.cancelled() => None,
+                value = queue.recv() => value,
+            };
+            let Some(value) = next else {
+                break;
+            };
             let Some(line) = output_line(value) else {
                 continue;
             };
@@ -736,15 +744,13 @@ async fn serve(
             _ = shutdown.cancelled() => break Ok(()),
             _ = disconnected.cancelled() => break Err(anyhow::anyhow!("worker output connection closed")),
             joined = pending.join_next(), if !pending.is_empty() => {
-                match joined {
-                    Some(Ok(value)) => {
-                        let sent = tx.send(value).await;
-                        if sent.is_err() {
-                            break Err(anyhow::anyhow!("worker output connection closed"));
-                        }
-                    }
+                let value = match joined {
+                    Some(Ok(value)) => value,
                     Some(Err(_)) => break Err(anyhow::anyhow!("worker request task failed")),
-                    None => {}
+                    None => continue,
+                };
+                if control_tx.send(value).await.is_err() {
+                    break Err(anyhow::anyhow!("worker output connection closed"));
                 }
             }
             event = global.recv() => {
@@ -752,13 +758,13 @@ async fn serve(
                     // The private workbench transport only forwards operator clients.
                     crate::providers::anthropic::scope_preview_event(&mut event, true);
                     for client_ref in core.references(instance) {
-                        let _ = tx.try_send(wire::notification("workbench.event", json!(wire::CoreEvent { client_ref, event:event.clone() })));
+                        let _ = event_tx.try_send(wire::notification("workbench.event", json!(wire::CoreEvent { client_ref, event:event.clone() })));
                     }
                 }
             }
             event = targeted.recv() => {
                 if let Ok(event) = event && core.references(instance).contains(&event.client_ref) {
-                    let _ = tx.try_send(wire::notification("workbench.event", json!(event)));
+                    let _ = event_tx.try_send(wire::notification("workbench.event", json!(event)));
                 }
             }
             frame = input.next() => {
@@ -797,7 +803,7 @@ async fn serve(
                         )
                     }
                 };
-                if tx.send(value).await.is_err() { break Err(anyhow::anyhow!("worker output connection closed")); }
+                if control_tx.send(value).await.is_err() { break Err(anyhow::anyhow!("worker output connection closed")); }
             }
         }
     };

@@ -109,6 +109,11 @@ test('workspace search filters the rendered list and explains an empty result', 
   assert.equal(node('resume-btn').disabled, true);
   state.data.controls.needs_review = false;
   checkSwitch(false, /不兼容时请新建会话/);
+  for (const busy of ['model','thinking']) {
+    state.busy.add(busy);
+    checkSwitch(true, /不兼容时请新建会话/);
+    state.busy.delete(busy);
+  }
   assert.equal(node('tool-outcome-notice').hidden, true);
   state.capabilities.delete('session.model.select');
   checkSwitch(true, /当前 Core 不支持/);
@@ -223,7 +228,7 @@ test('an announcement started before logout cannot overwrite a new login', async
 test('advanced session and runtime settings start collapsed', () => {
   const html = readFileSync(new URL('../../static/index.html', import.meta.url), 'utf8');
   for (const id of ['model-diagnostics', 'session-prompt-details', 'settings-runtime-advanced',
-    'settings-compaction-advanced', 'settings-skills-advanced']) {
+    'settings-compaction-advanced', 'settings-compaction-fine-tune', 'settings-skills-advanced']) {
     const tag = html.match(new RegExp('<details id="' + id + '"([^>]*)>'));
     assert.ok(tag, id + ' is missing');
     assert.doesNotMatch(tag[1], /\bopen\b/, id + ' must start collapsed');

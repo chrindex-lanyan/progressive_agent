@@ -408,18 +408,22 @@ def exercise_approval_dock(ui, endpoint, token, workspace, fixture, report, obse
     base.require(not target.exists(), 'write occurred before the explicit approval')
     assert_model_calls(fixture, 1)
     ui.click('#handle-approval')
-    ui.check('the approval shortcut focuses a dock after the composer without opening tools', """(() => {
+    ui.check('the approval shortcut focuses a card above the composer without opening tools', """(() => {
         const dock=document.querySelector('#pending-approval-dock');
         const composer=document.querySelector('#composer-form');
+        const shell=document.querySelector('#approval-dock-shell');
         return document.activeElement===dock && document.querySelector('#inspector').hidden
-          && composer.nextElementSibling===dock && dock.getBoundingClientRect().top>=composer.getBoundingClientRect().bottom-1;
+          && !!shell && (shell.compareDocumentPosition(composer)&Node.DOCUMENT_POSITION_FOLLOWING)!==0
+          && dock.getBoundingClientRect().bottom<=composer.getBoundingClientRect().top+1;
     })()""")
     ui.driver.set_window_rect(width=500, height=850)
-    ui.check('bottom approval and composer fit the viewport in both directions', """(() => {
+    ui.check('approval card above the composer fits the viewport in both directions', """(() => {
         const dock=document.querySelector('#pending-approval-dock'), r=dock.getBoundingClientRect();
+        const composer=document.querySelector('#composer-form').getBoundingClientRect();
         const button=dock.querySelector('button[aria-label="允许当前待审批操作"]');
         const b=button.getBoundingClientRect(), hit=document.elementFromPoint(b.x+b.width/2,b.y+b.height/2);
-        return innerWidth<=520 && r.width>0 && r.left>=0 && r.right<=innerWidth+1 && r.bottom<=innerHeight+1
+        return innerWidth<=520 && r.width>0 && r.left>=0 && r.right<=innerWidth+1 && r.top>=0
+          && r.bottom<=composer.top+1 && composer.bottom<=innerHeight+1
           && b.top>=r.top && b.bottom<=r.bottom && (hit===button||button.contains(hit))
           && document.documentElement.scrollWidth<=innerWidth+1;
     })()""")
@@ -458,9 +462,9 @@ def exercise_approval_dock(ui, endpoint, token, workspace, fixture, report, obse
         const bar=document.querySelector('.composer-attachment-bar');
         const toggle=document.querySelector('#composer-attachment-toggle');
         const permission=document.querySelector('#composer-permission');
-        const select=document.querySelector('#composer-permission-mode');
-        if (toggle.hidden || permission.hidden || select.offsetParent===null) return true;
-        const a=bar.getBoundingClientRect(), b=select.getBoundingClientRect();
+        const trigger=document.querySelector('#composer-permission-trigger');
+        if (toggle.hidden || permission.hidden || !trigger || trigger.offsetParent===null) return true;
+        const a=bar.getBoundingClientRect(), b=trigger.getBoundingClientRect();
         const send=document.querySelector('#send-btn').getBoundingClientRect();
         return Math.abs(a.height-send.height)<=1
           && Math.abs((a.top+a.bottom)/2-(b.top+b.bottom)/2)<=1.5 && a.right<=b.left;
@@ -487,7 +491,7 @@ def exercise_approval_dock(ui, endpoint, token, workspace, fixture, report, obse
         handle.focus();
         handle.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowLeft',bubbles:true,cancelable:true}));
         const after=panel.getBoundingClientRect().width;
-        document.querySelector('#inspector-close').click();
+        document.querySelector('#inspector-toggle').click();
         return open && after>=before+15 && panel.hidden && handle.hidden;
     })()""")
     ui.click('#inspector-toggle')
@@ -507,7 +511,7 @@ def exercise_approval_dock(ui, endpoint, token, workspace, fixture, report, obse
         return !panel.hidden && trigger.getAttribute('aria-expanded')==='true' && panel.textContent.includes('不会跳过审批');
     })()""")
     ui.snapshot(output, 'pane-resizers-desktop', 1440, 1000)
-    ui.click('#inspector-close')
+    ui.click('#inspector-toggle')
     report['approval_dock'] = {'bottom': True, 'permission_mode_reason_visible': True, 'purpose_and_path_visible': True,
                                'default_no_kb_wrapup': True, 'loopback_requests': 2, 'pane_resizers': True}
 
@@ -1000,15 +1004,15 @@ def exercise_send_failure(ui, endpoint, token, fixture, output, report, observe)
     ui.click('#create-session-btn')
     ui.check('session model ready', "!document.querySelector('#send-btn').disabled")
     ui.click('#inspector-toggle')
-    ui.check('right sidebar exposes primary tools and collapses extras', "[...document.querySelectorAll('#inspector-nav > [role=tab]')].map(b=>b.textContent).join('、')==='模型、团队、目标、任务、授权'&&document.querySelector('#inspector-nav-task-panel').getClientRects().length>0&&document.querySelector('#inspector-extra-tabs').hidden&&['approvals-panel','activity-details'].every(id=>document.querySelector('#inspector-extra-tabs [aria-controls='+id+']'))")
+    if ui.js("return document.querySelector('#inspector-space-session').getAttribute('aria-selected')!=='true';"):
+        ui.click('#inspector-space-session')
+    ui.check('right sidebar exposes every session tool without a more toggle', "[...document.querySelectorAll('#inspector-nav > [role=tab]')].map(b=>b.textContent).join('、')==='用量与运行、任务、团队、大黑板、会话、搜索'&&[...document.querySelectorAll('#inspector-nav > [role=tab]')].every(b=>b.getClientRects().length>0)&&!document.querySelector('#inspector-more')&&!document.querySelector('#inspector-extra-tabs')")
     ui.snapshot(output,'session-tools-primary',1440,1000,preserve_scroll=True)
-    ui.click('#inspector-more')
-    ui.check('an extra tool is visible after opening more', "document.querySelector('[data-panel-target=export-panel]').getClientRects().length>0")
-    ui.click('[data-panel-target=export-panel]')
-    ui.check('audit export is in the export panel', "!!document.querySelector('#export-panel #audit-export-btn')&&!document.querySelector('#audit-panel')")
-    ui.click('#inspector-more')
-    ui.check('collapsing extra tools returns to the primary tab', "document.querySelector('#inspector-extra-tabs').hidden&&document.querySelector('#model-panel').dataset.tabActive==='true'")
-    ui.click('#inspector-close')
+    ui.click('[data-panel-target="management-panel"]')
+    ui.check('session management group exposes export and model panels', "!!document.querySelector('#export-panel #audit-export-btn')&&!document.querySelector('#audit-panel')")
+    ui.click('[data-panel-target="task-panel"]')
+    ui.check('selecting task closes the management group', "document.querySelector('#task-panel').dataset.tabActive==='true'&&document.querySelector('#model-panel').dataset.tabActive==='false'")
+    ui.click('#inspector-toggle')
     prompt = 'Synthetic send diagnostic'
     selected = "document.querySelector('#session-list .session-item.is-selected')?.dataset.sessionId"
     session = ui.check('selected send session has no pre-existing failure notice',

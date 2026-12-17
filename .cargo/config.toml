@@ -1,3 +1,11 @@
+# Core, WebUI, SSH plugin and helper do not link against host system libraries:
+# default the root workspace to the same musl target used by release packaging
+# so `cargo build --release` and `./pack.sh` share one Cargo target cache.
+# The desktop crate overrides this in desktop/.cargo/config.toml because GTK3
+# and WebKitGTK are glibc system libraries.
+[build]
+target = "x86_64-unknown-linux-musl"
+
 # Use the Rust target default final linker.
 # musl-gcc remains available to cc-rs for bundled C dependencies.
 # Forcing the distro musl-gcc as final linker failed a minimal Rust thread probe.

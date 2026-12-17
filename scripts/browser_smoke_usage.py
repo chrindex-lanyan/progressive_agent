@@ -70,7 +70,25 @@ def exercise_history_usage(ui: Browser, fixture: base.Fixture, report: dict[str,
               .every(s=>body.querySelector(s)?.textContent?.length>0);
         })()""")
         ui.panel('#usage-panel')
+        ui.check('usage panel keeps card padding aligned with session tool panels', """(() => {
+          const panel=document.querySelector('#usage-panel');
+          const body=panel?.querySelector('#usage-body');
+          if(!panel||!body||body.hidden)return true;
+          const style=getComputedStyle(panel), pr=panel.getBoundingClientRect(), br=body.getBoundingClientRect();
+          const left=parseFloat(style.paddingLeft), right=parseFloat(style.paddingRight);
+          const borderLeft=parseFloat(style.borderLeftWidth), borderRight=parseFloat(style.borderRightWidth);
+          return left>=12 && right>=12 && borderLeft>=1
+            && br.left>=pr.left+borderLeft+left-0.5 && br.right<=pr.right-borderRight-right+0.5;
+        })()""")
         ui.check('usage panel metrics readable', "['#usage-last-input','#usage-estimated-input','#usage-remaining','#usage-total'].every(s=>{const e=document.querySelector(s);if(!e)return false;const r=e.getBoundingClientRect();return r.width>=40&&r.height>=12&&getComputedStyle(e).fontSize!=='0px';})")
+        ui.check('session tool help triggers stay compact 18px circles', """(() => {
+          const triggers=[...document.querySelectorAll('#inspector-session-space .field-help-trigger')]
+            .filter(b=>b.getClientRects().length);
+          return triggers.length>0 && triggers.every(trigger => {
+            const rect=trigger.getBoundingClientRect();
+            return Math.abs(rect.width-18)<=0.5 && Math.abs(rect.height-18)<=0.5;
+          });
+        })()""")
         ui.close_inspector()
         # Default global KB probes before explicit grant return expected kb_grant_denied;
         # the UI exposes the grant entry, so this is not a page/RPC failure.

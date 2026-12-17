@@ -69,10 +69,12 @@ test('only a committed mode and revision drive the combobox; normal changes send
   const save = deferred(); f.respond(() => save.promise);
   const pending = f.choose(mode.read);
   assert.equal(f.select.disabled, true);
-  assert.equal(f.select.value, '');
-  assert.equal(f.select.dataset.mode, '');
-  assert.equal(f.select.children[0].disabled, true);
-  assert.equal(f.select.children[0].value, '');
+  assert.equal(f.select.value, mode.read, 'the chosen mode stays visible while the write is in flight');
+  assert.equal(f.select.dataset.mode, mode.read);
+  assert.deepEqual(f.select.children.map(option=>option.value), Object.values(mode));
+  assert.equal(f.note.textContent, '', 'no placeholder confirmation text is shown during a normal write');
+  assert.equal(f.feedback.textContent, '', 'normal permission changes stay quiet');
+  assert.equal(f.node('composer-blocked-note').hidden, true, 'an in-flight permission change does not flash a warning');
   await f.choose(mode.full);
   assert.deepEqual(f.confirms, []);
   assert.equal(f.calls.length, 1);
@@ -83,6 +85,9 @@ test('only a committed mode and revision drive the combobox; normal changes send
   assert.equal(f.select.value, mode.read);
   assert.equal(f.select.disabled, false);
   assert.deepEqual(f.select.children.map(option=>option.value), Object.values(mode));
+  assert.equal(f.feedback.textContent, '', 'successful permission changes do not show a redundant notice');
+  assert.doesNotMatch(f.feedback.className, /is-ok/);
+  assert.equal(f.node('composer-blocked-note').hidden, true);
   assert.equal(f.refreshes(), 1);
   f.state.data = projection(first); f.sync();
   assert.equal(f.select.value, mode.read, 'late state read does not rewind the confirmed mode');
@@ -186,9 +191,10 @@ test('an ambiguous result stays blocked across reconnect and switching back unti
   const loss = deferred(); f.respond(() => loss.promise);
   const writing = f.choose(mode.write);
   f.state.connectionEpoch++; f.sync();
-  assert.equal(f.select.value, '');
+  assert.equal(f.select.value, mode.write, 'an in-flight selection survives a notification reconnect');
   assert.equal(f.warning.hidden, true);
   assert.equal(f.select.disabled, true);
+  assert.equal(f.note.textContent, '');
   selectSession(f.state, second); f.state.data = projection({...second,workspace_id:'w1'}, mode.read, 20); f.sync();
   assert.equal(f.select.value, mode.read);
   assert.equal(eligibility(f.state).send, true);
@@ -319,7 +325,16 @@ test('permission uncertainty blocks send, attachment retry and resume, not draft
   const save = deferred(); f.respond(() => save.promise);
   const pending = f.choose(mode.read);
   for (const phase of ['writing','ambiguous']) {
-    if(phase==='ambiguous'){save.reject(new RpcError('timeout'));await pending;}
+    if(phase==='ambiguous'){
+      save.reject(new RpcError('timeout'));await pending;
+      assert.equal(f.select.value,'','an ambiguous result returns to the unconfirmed placeholder');
+      assert.equal(f.node('composer-blocked-note').hidden,false,'an ambiguous permission result keeps the durable warning');
+      assert.match(f.node('composer-blocked-note').textContent,/权限确认尚未完成/);
+    } else {
+      assert.equal(f.select.value,mode.read,'the optimistic selection is visible during the normal in-flight write');
+      assert.equal(f.note.textContent,'','normal permission switching does not show a confirmation placeholder');
+      assert.equal(f.node('composer-blocked-note').hidden,true,'a normal in-flight permission write keeps the composer quiet');
+    }
     assert.equal(f.node('send-btn').disabled, true);
     assert.equal(f.node('resume-btn').disabled, true);
     assert.equal(eligibility(f.state).retrySubmission, false);
@@ -396,6 +411,7 @@ test('reconnect and notifications only schedule reads; an advancing durable proj
   await events.reconcile();
   assert.equal(f.select.value,mode.full);
   assert.equal(f.warning.hidden,false);
+  assert.equal(f.feedback.textContent,'','reconciliation clears the stale failure status');
   assert.equal(eligibility(f.state).send,true);
   assert.equal(readState,3);
   assert.equal(f.calls.length,1, 'polling never resubmits the permission write');

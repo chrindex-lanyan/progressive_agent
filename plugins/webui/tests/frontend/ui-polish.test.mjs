@@ -1,8 +1,22 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {readFileSync} from 'node:fs';
+import {readFileSync, readdirSync} from 'node:fs';
+import {fileURLToPath} from 'node:url';
 
 const read = name => readFileSync(new URL(`../../static/${name}`, import.meta.url), 'utf8');
+const staticFiles = (() => {
+  const root = fileURLToPath(new URL('../../static/', import.meta.url));
+  const files = [];
+  const walk = dir => {
+    for (const entry of readdirSync(dir, {withFileTypes: true})) {
+      const path = dir.replace(/[\\/]$/, '') + '/' + entry.name;
+      if (entry.isDirectory()) walk(path);
+      else if (/\.(?:html|css|m?js)$/.test(entry.name)) files.push([path, readFileSync(path, 'utf8')]);
+    }
+  };
+  walk(root);
+  return files;
+})();
 const styles = read('styles.css');
 const theme = read('theme.css');
 const html = read('index.html');
@@ -62,11 +76,47 @@ test('provider switches share one grouped, aligned control surface', () => {
   assert.match(styles, /\.settings-toggle-input\[type=checkbox\]:checked\{background:var\(--blue\)/);
 });
 
+test('every boolean switch uses the shared sliding switch, not a native checkbox', () => {
+  const staticCheckboxes = [...html.matchAll(/<input[^>]*type="checkbox"[^>]*>/g)].map(match => match[0]);
+  assert.ok(staticCheckboxes.length >= 8);
+  for (const tag of staticCheckboxes) {
+    if (tag.includes('id="et-confirm-check"')) {
+      assert.doesNotMatch(tag, /settings-toggle-input/, 'terminal risk acknowledgement stays a checkbox');
+      continue;
+    }
+    assert.match(tag, /class="[^"]*settings-toggle-input[^"]*"/, tag);
+    assert.match(tag, /role="switch"/, tag);
+  }
+  assert.doesNotMatch(styles, /#settings-compaction-l1-enabled[^{]*\{[^}]*appearance:auto/);
+  assert.doesNotMatch(styles, /#settings-compaction-l2-enabled[^{]*\{[^}]*appearance:auto/);
+  assert.match(styles, /\.settings-toggle-input\[type=checkbox\]\{[^}]*width:38px;height:22px/);
+  assert.match(styles, /\.blackboard-head-actions \.check\{[^}]*align-items:center/);
+  assert.match(styles, /#history-form>\.history-actions \.check\{[^}]*align-items:center/);
+  const settingsView = read('views/settings.mjs');
+  assert.doesNotMatch(settingsView, /confirmation \? '' : 'settings-toggle-input'/);
+  assert.match(settingsView, /const input = el\(doc, 'input', 'settings-toggle-input'\);/);
+  assert.match(settingsView, /input\.setAttribute\('role','switch'\)/);
+  for (const name of ['views/plugin-manager.mjs', 'views/model-thinking.mjs']) {
+    const source = read(name);
+    if (name.includes('plugin-manager')) {
+      assert.match(source, /input\.className = 'settings-toggle-input';/);
+      assert.match(source, /toggle\.className = 'settings-toggle-input';/);
+    } else {
+      assert.match(source, /el\('input','settings-toggle-input'\)/);
+      assert.match(source, /setAttribute\('role','switch'\)/);
+    }
+  }
+});
+
 test('provider settings stay compact, measurable in browser and WebKitGTK, and enlarge the dialog', () => {
   assert.match(styles, /\.settings-dialog\[open\]:not\(\.settings-discovery-dialog,\.team-observer\)\{[^}]*grid-template-columns:auto minmax\(0,1fr\)/);
   assert.match(styles, /\.settings-dialog\[open\]:not\(\.settings-discovery-dialog,\.team-observer\)\{[^}]*width:min\(1320px,calc\(100vw - 40px\)\)/);
   assert.match(styles, /\.settings-dialog\[open\]:not\(\.settings-discovery-dialog,\.team-observer\)\{[^}]*height:min\(900px,94dvh\)/);
   assert.match(styles, /\.settings-sidebar\{[^}]*width:208px/);
+  assert.match(styles, /\.settings-nav-group\{[^}]*color:var\(--text\);font-size:13px;font-weight:700/);
+  assert.match(styles, /\.settings-tab\{[^}]*padding:7px 10px 7px 20px;[^}]*font-size:12\.5px;font-weight:400/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.settings-nav-group\{[^}]*font-size:13px;[^}]*font-weight:700/);
+  assert.match(theme, /\.settings-nav-group \{ color: var\(--text\); \}/);
   assert.match(styles, /\.settings-provider-body\{[^}]*grid-template-columns:minmax\(270px,\.85fr\) minmax\(0,1\.15fr\)/);
   assert.match(styles, /\.settings-provider-rail-item\{[^}]*min-height:30px/);
   assert.match(styles, /\.settings-providers>\.settings-provider:not\(\.is-active\)\{display:none\}/);
@@ -108,6 +158,37 @@ test('verbose workspace guidance moves into secondary help', () => {
   }
 });
 
+test('settings explanatory copy stays available through hidden help panels', () => {
+  const visibleHints = [...html.matchAll(/<p[^>]*class="[^"]*hint[^"]*"[^>]*>([\s\S]*?)<\/p>/g)]
+    .map(match => match[1]);
+  for (const [id, text] of [
+    ['settings-default-help', '仅影响新会话，留空不指定。'],
+    ['settings-runtime-budget-help', '下一步生效。'],
+    ['settings-cumulative-price-help', '每项含 selection、version、currency、input_per_million、output_per_million、cached_input_per_million（无则 null）。缺价格或用量时费用未知。'],
+    ['settings-tools-executors-help', '未显式配置时使用自动检测结果；显式配置优先。不读取密钥值。'],
+    ['settings-ingress-current-help', '只读快照；不显示参数或环境变量值。'],
+    ['settings-archive-help', '归档工作区不显示在主导航，可在对应管理面板恢复。'],
+  ]) {
+    const panel = html.match(new RegExp('<span id="' + id + '" class="field-help-panel"[^>]*hidden>([\\s\\S]*?)<\\/span>'));
+    assert.ok(panel, 'missing help panel ' + id);
+    assert.equal(panel[1], text);
+    if (id === 'settings-runtime-budget-help') {
+      const start = html.indexOf('<h3>预算与重试');
+      const end = html.indexOf('<div class="settings-grid settings-grid-aligned">', start);
+      const budget = html.slice(start, end);
+      assert.doesNotMatch(budget, /<p[^>]*class="[^"]*hint[^"]*"[^>]*>\s*下一步生效。\s*<\/p>/);
+    } else {
+      assert.ok(!visibleHints.some(hint => hint.includes(text)), text + ' should not remain visible');
+    }
+    const trigger = [...html.matchAll(/<button[^>]*aria-controls="[^"]+"[^>]*>/g)]
+      .find(match => match[0].includes('aria-controls="' + id + '"'));
+    assert.ok(trigger, 'missing trigger for ' + id);
+    assert.match(trigger[0], /class="field-help-trigger"/);
+    assert.match(trigger[0], /aria-expanded="false"/);
+  }
+  assert.doesNotMatch(html, /class="hint authorization-summary"/);
+});
+
 test('both sidebars expose keyboard-operable width separators', () => {
   for (const [id, panel, min, max] of [
     ['sidebar-resizer', 'session-sidebar', '208', '480'],
@@ -135,15 +216,50 @@ test('sidebar and inspector toggles share the chat header and ghost style', () =
   assert.ok(header.indexOf('id="sidebar-toggle"') < header.indexOf('id="chat-title"'));
   assert.ok(header.indexOf('id="inspector-toggle"') > header.indexOf('id="chat-title"'));
   assert.match(styles, /#sidebar-toggle,#inspector-toggle\{[^}]*width:34px;height:34px;min-height:34px/);
-  assert.match(styles, /\.app-menu-root \.app-menu-btn\{width:34px;height:34px;min-height:34px;padding:0;font-size:19px/);
+  assert.match(styles, /\.app-menu-root \.app-menu-btn\{width:34px;height:34px;min-height:34px;padding:0;/);
+  assert.match(styles, /\.sidebar-footer #theme-toggle \.ui-icon,\.app-menu-root \.app-menu-btn \.ui-icon\{width:16px;height:16px\}/);
+  assert.doesNotMatch(html, /id="sidebar-close"|id="inspector-close"|inspector-head-actions/);
+  assert.doesNotMatch(styles + read('views/navigation.mjs') + read('app.mjs') + read('views/dom.mjs'), /sidebar-close|inspector-close|inspector-head-actions/);
+});
+
+test('icon-only controls share inline SVG geometry instead of font glyphs', () => {
+  const glyphs = /[＋✕×↻⚙☾☀⋯✓]/;
+  for (const match of html.matchAll(/<button\b[\s\S]*?<\/button>/g)) {
+    assert.doesNotMatch(match[0], glyphs, 'button uses a font glyph: ' + match[0].slice(0, 100));
+  }
+  for (const name of ['workbench.mjs', 'composer-pickers.mjs', 'theme.js', 'views/settings.mjs', 'views/model-thinking.mjs', 'views/plugin-manager.mjs']) {
+    assert.doesNotMatch(read(name), /[＋✕↻⚙☾☀⋯✓]/, name + ' still renders a font glyph');
+  }
+  for (const id of ['workbench-add', 'app-menu-btn', 'theme-toggle', 'settings-close',
+    'settings-discovery-close', 'pm-detail-close-btn', 'wf-new-submit', 'wf-new-cancel', 'copy-session-id']) {
+    const button = html.match(new RegExp('<button[^>]*id="' + id + '"[\\s\\S]*?</button>'))?.[0] ?? '';
+    assert.match(button, /<svg class="ui-icon\b/, id);
+  }
+  assert.match(styles, /\.ui-icon\{[^}]*width:14px;height:14px;[^}]*stroke-width:1\.6;/);
+  const icons = read('ui-icons.mjs');
+  assert.match(icons, /add: \[\['path', \{d: 'M8 3v10M3 8h10'\}\]\]/);
+  assert.match(icons, /close: \[\['path', \{d: 'M4 4l8 8M12 4l-8 8'\}\]\]/);
+  assert.match(icons, /check: \[\['path', \{d: 'M3\.2 8\.4 6\.5 11\.7 12\.8 4\.8'\}\]\]/);
+  assert.match(read('composer-pickers.mjs'), /check\.append\(uiIcon\(doc, 'check'\)\)/);
+  assert.match(read('workbench.mjs'), /const menu=iconButton\('more','会话操作'\)/);
+  assert.match(read('workbench.mjs'), /const add=iconButton\('add'\),manage=iconButton\('more'\)/);
+  assert.match(read('renderers/messages.mjs'), /class:'ui-icon msg-copy-icon'[\s\S]*?M3\.2 8\.4 6\.5 11\.7 12\.8 4\.8/);
+  assert.match(html, /<button id="team-observer-close"[\s\S]*?<svg class="ui-icon"[\s\S]*?返回主会话<\/button>/);
+  assert.match(html, /<strong id="composer-permission-warning"[\s\S]*?<svg class="ui-icon"[\s\S]*?>未隔离<\/strong>/);
+  assert.doesNotMatch(html, /[←⚠]/);
+  assert.doesNotMatch(html, /stroke-width="1\.4"/);
 });
 
 test('login copy distinguishes a bad token, an expired session and a first visit', () => {
   const app = read('app.mjs');
   const rpc = read('rpc.mjs');
+  assert.match(html, /<label for="token-input">登录令牌<\/label>/);
+  assert.doesNotMatch(html, /访问\s*Token/);
+  assert.doesNotMatch(html, /Token 仅用于本次会话|不写入浏览器存储/);
+  assert.doesNotMatch(html, /模型 API 密钥在登录后/);
   assert.match(app, /loginFailureText\(error,\{login,authenticated:wasAuthenticated\}\)/);
   assert.match(app, /onError\(e,'login-message',\{login:true\}\)/);
-  assert.match(rpc, /if\(login\)return '登录 token 不正确，请检查后重新输入。'/);
+  assert.match(rpc, /if\(login\)return '登录令牌不正确，请检查后重新输入。'/);
   assert.match(rpc, /return authenticated\?'登录已失效，请重新登录。':''/);
   assert.doesNotMatch(app, /'登录已失效，请重新登录'/);
 });
@@ -198,13 +314,56 @@ test('minimal harness WebUI consolidates usage/run inspector tab and removes dea
   assert.match(styles, /\[data-tab-panel="true"\]:not\(\[data-tab-group-member="true"\]\)>summary\{display:none!important\}/);
 });
 
-test('composer model selector gets wider budget while thinking selector stays compact', () => {
+test('composer run menu trigger is a circular button with a legible triangle icon', () => {
+  const toggle = html.match(/<button id="run-actions-toggle"[\s\S]*?<\/button>/)?.[0] ?? '';
+  assert.match(toggle, /<svg class="composer-run-toggle-icon" viewBox="0 0 16 16" width="16" height="16" fill="currentColor"/);
+  assert.match(toggle, /<path d="M2\.8 5h10\.4L8 11\.8Z"\/>/);
+  assert.doesNotMatch(toggle, /▾/);
+  assert.match(styles, /\.composer-run-toggle\{[^}]*width:34px;min-width:34px;height:34px;min-height:34px;[^}]*border-radius:999px/);
+  assert.match(styles, /\.composer-footer button#run-actions-toggle\{[^}]*min-width:34px;width:34px;min-height:34px;height:34px;padding:0;border:0;border-radius:999px/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.composer-footer button#run-actions-toggle\{[^}]*min-width:34px;width:34px;min-height:34px;height:34px;padding:0;border-radius:999px/);
+  assert.match(styles, /\.composer-run-toggle svg\{[^}]*width:16px;height:16px/);
+  assert.match(styles, /\.composer-run-toggle\[aria-expanded="true"\] svg\{transform:rotate\(180deg\)\}/);
+});
+
+test('WebUI draws disclosure triangles instead of embedding triangle characters', () => {
+  const triangle = /[▴▾▸▹◂◃◀▶►△▽▲▼▵▿]/u;
+  for (const [path, source] of staticFiles) {
+    assert.doesNotMatch(source, triangle, `${path} embeds a triangle glyph`);
+  }
+  for (const selector of [
+    /\.system-notice-chevron::before\{content:"";[^}]*clip-path:polygon\(0 0,100% 0,50% 100%\)/,
+    /\.tool-card-fold>summary\.fold-icon::before\{content:"";[^}]*clip-path:polygon\(0 0,100% 0,50% 100%\)/,
+    /\.reasoning-fold-icon::before\{content:"";[^}]*clip-path:polygon\(0 0,100% 0,50% 100%\)/,
+    /\.message-reasoning>summary:not\(\.reasoning-summary\)::before\{content:"";[^}]*clip-path:polygon\(0 0,100% 0,50% 100%\)/,
+    /\.turn-work-chevron::before\{content:"";[^}]*clip-path:polygon\(0 0,100% 0,50% 100%\)/,
+    /\.pending-approval-dock \.approval-raw>summary::before\{content:"";[^}]*clip-path:polygon\(0 0,100% 0,50% 100%\)/,
+    /\.inspector-nav-scroll::before\{content:"";[^}]*clip-path:polygon\(100% 0,0 50%,100% 100%\)/,
+    /\.inspector-nav-scroll\.is-next::before\{[^}]*clip-path:polygon\(0 0,100% 50%,0 100%\)/,
+    /\.question-summary::before\{[^}]*clip-path:polygon\(0 0,100% 0,50% 100%\)/,
+    /\.questions-history-summary::before\{[^}]*clip-path:polygon\(0 0,100% 0,50% 100%\)/,
+    /button\.list-fold-toggle::after\{[^}]*clip-path:polygon\(0 0,100% 0,50% 100%\)/,
+    /\.wf-tree-icon\[data-state\]::before\{[^}]*clip-path:polygon\(0 0,100% 0,50% 100%\)/,
+    /details\[data-fold-kind="call"\]>summary\.fold-icon::before\{[\s\S]*?width:auto;\s*height:auto;\s*background:none;\s*clip-path:none;/,
+  ]) assert.match(styles, selector);
+});
+
+test('composer uses custom chip pickers and a discrete thinking slider', () => {
   const styles = read('styles.css');
   const app = read('app.mjs');
-  assert.match(styles, /#composer-form \.composer-model-bar select\{[^}]*field-sizing:content/);
-  assert.match(styles, /#composer-form \.composer-model-bar select#composer-model-select\{[^}]*min-width:min\(9rem,44vw\);[^}]*max-width:min\(22rem,58vw\)/);
-  assert.match(styles, /#composer-form \.composer-model-bar select#composer-thinking-select\{[^}]*max-width:5\.25rem/);
+  const pickers = read('composer-pickers.mjs');
+  assert.match(styles, /\.composer-native-select\{display:none!important\}/);
+  assert.match(styles, /\.composer-picker-trigger\{[^}]*height:30px/);
+  assert.match(styles, /\.composer-picker-menu\{[^}]*box-shadow:var\(--shadow-lg\)/);
+  assert.match(styles, /\.composer-thinking-thumb\{[^}]*border:2px solid var\(--blue-fill\)/);
+  assert.match(styles, /\.composer-thinking-range\{[^}]*opacity:0/);
+  assert.match(app, /composerPickers\.sync\(\)/);
   assert.match(app, /o\.value===''&&o\.textContent==='继承模型默认'\?'默认':o\.textContent/);
+  assert.match(styles, /\.composer-thinking-popover\[hidden\]\{[^}]*display:none!important/);
+  assert.match(styles, /\.composer-thinking-control button\.composer-thinking-trigger\{[^}]*height:30px/);
+  assert.match(pickers, /createComposerPickers/);
+  assert.match(pickers, /composer-thinking-slider/);
+  assert.match(pickers, /composer-thinking-popover/);
 });
 
 test('tool cards use a lighter teal rail distinct from reasoning accents', () => {
@@ -231,12 +390,52 @@ test('inspector uses an icon toggle and workspace files precede session tools', 
 
 test('file toolbar icons share fixed SVG geometry instead of font glyphs', () => {
   const toolbar = html.match(/<div class="wf-toolbar">[\s\S]*?<\/div>/)[0];
-  for (const id of ['wf-copy', 'wf-download', 'wf-refresh', 'wf-new-btn']) {
+  for (const id of ['wf-tree-toggle', 'wf-copy', 'wf-download', 'wf-refresh', 'wf-new-btn']) {
     const button = toolbar.match(new RegExp('<button id="' + id + '"[\\s\\S]*?<\\/button>'))[0];
     assert.match(button, /<svg class="wf-icon" viewBox="0 0 16 16" aria-hidden="true">/);
     assert.doesNotMatch(button, /[⧉↓↻＋]/);
   }
   assert.match(styles, /\.wf-icon\{[\s\S]*?width:14px;[\s\S]*?height:14px;[\s\S]*?stroke-width:1\.6;/);
+});
+
+test('workspace file panes expose symmetric collapse toggles with matching styles', () => {
+  const toolbar = html.match(/<div class="wf-toolbar">[\s\S]*?<\/div>/)[0];
+  const treeToggle = toolbar.match(/<button id="wf-tree-toggle"[\s\S]*?<\/button>/)[0];
+  assert.match(treeToggle, /class="icon-button wf-pane-toggle"/);
+  assert.match(treeToggle, /aria-controls="wf-tree"/);
+  assert.match(treeToggle, /aria-expanded="true"/);
+  assert.match(treeToggle, /title="折叠文件列表"/);
+  assert.match(treeToggle, /<svg class="wf-icon"/);
+  const viewerHead = html.match(/<header id="wf-viewer-head"[\s\S]*?<\/header>/)[0];
+  const viewerToggle = viewerHead.match(/<button id="wf-viewer-toggle"[\s\S]*?<\/button>/)[0];
+  assert.match(viewerToggle, /class="icon-button wf-pane-toggle"/);
+  assert.match(viewerToggle, /aria-controls="wf-viewer-body wf-editor-wrap"/);
+  assert.match(viewerToggle, /aria-expanded="true"/);
+  assert.match(viewerToggle, /title="折叠预览与编辑"/);
+  assert.match(viewerToggle, /<svg class="wf-icon"/);
+  assert.ok(viewerHead.indexOf('id="wf-viewer-toggle"') < viewerHead.indexOf('id="wf-viewer-path"'), 'viewer toggle sits left of the filename');
+  assert.match(styles, /#wf-shell\.is-tree-collapsed \.wf-tree\{[^}]*display:none/);
+  assert.match(styles, /#wf-shell\.is-tree-collapsed \.wf-toolbar input\[type="search"\]\{[^}]*display:none/);
+  assert.match(styles, /#wf-shell\.is-viewer-collapsed \.wf-tree\{[^}]*flex:1 1 0;[^}]*max-height:none/);
+  assert.match(styles, /\.wf-viewer\.is-collapsed\{[^}]*flex:0 0 auto;[^}]*min-height:0/);
+  assert.match(treeToggle, /<path d="m4 10 4-4 4 4"\/>/);
+  assert.match(viewerToggle, /<path d="m4 10 4-4 4 4"\/>/);
+  assert.match(styles, /\.wf-pane-toggle\[aria-expanded="false"\] \.wf-icon\{[^}]*transform:rotate\(180deg\)/);
+  assert.match(styles, /\.wf-toolbar \.icon-button\{[^}]*width:24px;[^}]*height:24px;[^}]*border-radius:6px/);
+  assert.match(styles, /\.wf-toolbar \.wf-icon\{[^}]*width:12px;[^}]*height:12px/);
+  assert.match(styles, /\.wf-viewer-title-row \.wf-pane-toggle\{[^}]*width:24px;[^}]*height:24px;[^}]*border-radius:6px/);
+  assert.match(styles, /\.wf-viewer-head\{[^}]*gap:4px;[^}]*padding:0;[^}]*border:0;[^}]*background:transparent/);
+  assert.match(styles, /\.wf-viewer-meta\{[^}]*font-size:10\.5px;[^}]*line-height:1/);
+  assert.match(styles, /\.wf-viewer-actions button\{[^}]*height:24px;[^}]*font-size:10\.5px/);
+  assert.match(styles, /\.wf-viewer-actions button\.icon-button\{[^}]*width:24px;[^}]*height:24px/);
+  assert.match(styles, /\.wf-pane-toggle\[aria-expanded="false"\]\{[^}]*background:var\(--tint\)/);
+});
+
+test('Markdown math uses the locally embedded KaTeX engine and scrollable MathML blocks', () => {
+  assert.match(html, /<script src="\/static\/vendor\/katex\.min\.js"><\/script><\/body>/);
+  assert.match(styles, /\.markdown \.math-inline\{display:inline-block/);
+  assert.match(styles, /\.markdown \.math-block\{[^}]*overflow-x:auto/);
+  assert.match(styles, /\.markdown \.math-block math\{display:block math/);
 });
 
 test('session ID is rendered as selectable text, not an input', () => {
@@ -279,4 +478,90 @@ test('disabled lifecycle icon buttons have CSS tooltips', () => {
     assert.match(tag, new RegExp('title="' + label + '"'));
   }
   assert.match(styles, /session-management-action\[data-tooltip\]:hover::after/);
+});
+
+
+test('approvals panel is a clickable grouped disclosure that starts folded', () => {
+  const tabs = read('views/tabs.mjs');
+  assert.match(html, /<details id="approvals-panel" data-tab-collapsible="true">/);
+  assert.doesNotMatch(html, /<details id="approvals-panel"[^>]*\bopen\b/);
+  assert.match(styles, /details\[data-tab-group-member="true"\]:not\(\[data-tab-collapsible="true"\]\) > summary\{\s*pointer-events:none;\s*cursor:default;/);
+  assert.match(styles, /details\[data-tab-group-member="true"\]:not\(\[data-tab-collapsible="true"\]\) > summary::after\{\s*display:none;/);
+  assert.match(styles, /details\[data-tab-collapsible="true"\] > summary\{\s*pointer-events:auto;\s*cursor:pointer;/);
+  assert.match(tabs, /const collapsible = panel => panel\.dataset\.tabCollapsible === 'true';/);
+});
+
+test('session tool cards keep inner padding and turn-work rows share one flex gap', () => {
+  assert.doesNotMatch(styles, /#inspector-session-space > \[data-tab-panel\]\{[^}]*padding:0/);
+  assert.match(styles, /#inspector-session-space > details,\s*:root\[data-style="material-design"\] #inspector-session-space > #history-panel\{\s*margin:0;\s*padding:0 12px;/);
+  assert.match(styles, /#inspector-session-space > details\[data-tab-panel="true"\]:not\(\[data-tab-group-member="true"\]\),\s*:root\[data-style="material-design"\] #inspector-session-space > #activity-details\[data-tab-group-member="true"\]\{\s*padding-top:12px;/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.turn-work \.turn-work-body > :is\(\.msg-row,\.message-reasoning\)\{\s*margin:0;/);
+});
+
+test('session tool lists align card padding and keep embedded disclosures inline', () => {
+  assert.doesNotMatch(styles, /#inspector-session-space \.queue-item,\s*:root\[data-style="material-design"\] #inspector-session-space \.run-item\{/);
+  assert.match(styles, /#inspector-session-space \.queue-item\{\s*padding:8px 0;/);
+  assert.match(styles, /#runs-list > \.run-item\{\s*padding:7px 9px;/);
+  assert.match(styles, /#runs-list > \.run-item\.is-active\{[^}]*padding-left:7px;/);
+  assert.match(styles, /#runs-list > \.run-item\.is-failed\{[^}]*padding-left:7px;/);
+  assert.match(styles, /#jobs-list > \.job-item\.is-active\{[^}]*padding-left:8px;/);
+  assert.match(styles, /#jobs-list > \.job-item\.is-failed\{[^}]*padding-left:8px;/);
+  assert.match(styles, /#task-plan-items > \.task-plan-item\.is-active\{[^}]*padding-left:8px;/);
+  assert.match(styles, /#task-plan-items > \.task-plan-item\.is-blocked\{[^}]*padding-left:8px;/);
+  assert.match(styles, /#settings-team-members > \.settings-team-member\.is-running\{[^}]*padding-left:9px;/);
+  for (const selector of ['.queue-ids','.job-output-details','.approval-raw','.team-member-meta','.settings-team-completion-report','.history-results .card > details']) {
+    assert.ok(styles.includes(selector), 'embedded disclosure selector missing: ' + selector);
+  }
+  assert.match(styles, /#inspector-session-space :is\(\.queue-ids,\.job-output-details,\.approval-raw,\.team-member-meta,\.settings-team-completion-report,\.history-results \.card > details\)\{\s*margin:6px 0 0;\s*padding:0;\s*border:0;/);
+  assert.match(styles, /#inspector-session-space :is\([^)]*\.history-results \.card > details\) > summary\{\s*display:flex;[\s\S]*?min-height:0;[\s\S]*?margin:0;[\s\S]*?padding:3px 0;/);
+  assert.match(styles, /#approvals-panel \.approval-item > \.approval-raw\{\s*margin-top:0;/);
+  assert.match(styles, /#approvals-panel \.approval-item > \.approval-raw > summary\{\s*padding-top:0;/);
+});
+
+test('settings and session tools share a centered measure and consistent disclosure cards', () => {
+  assert.match(styles, /\.settings-dialog\[open\]:not\(\.settings-discovery-dialog,\.team-observer\) \.settings-body > \*\{[^}]*max-width:900px/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.settings-dialog details,\s*:root\[data-style="material-design"\] #inspector-session-space details\{[^}]*border-radius:12px/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.settings-dialog details > summary,\s*:root\[data-style="material-design"\] #inspector-session-space details > summary\{[^}]*display:flex[^}]*list-style:none/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.inspector-nav\{[^}]*display:flex;[^}]*flex-wrap:nowrap/);
+  assert.match(styles, /#inspector-session-space \.actions button:not\(\.field-help-trigger\),\s*:root\[data-style="material-design"\] #inspector-session-space > details button:not\(\.field-help-trigger\)\{[^}]*min-height:32px/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.field-help-trigger\{[^}]*width:18px;\s*height:18px;/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.field-help-trigger::before\{[^}]*transform:translateY\(1px\)/);
+  assert.match(styles, /:root\[data-style="material-design"\] :is\(h1,h2,h3,h4,h5,h6,dt\):has\(> \.field-help-trigger\)\{[^}]*display:flex;[^}]*align-items:center/);
+  assert.match(styles, /\.field-help-heading\{[^}]*display:inline-flex;[^}]*align-items:center/);
+  assert.match(html, /<details id="settings-compaction-fine-tune" class="settings-subadvanced">/);
+});
+
+test('audit removes redundant status suffixes and moves thinking guidance into help', () => {
+  assert.doesNotMatch(html, /(?:检测结果|当前进程信息|当前会话已加载技能|内置提示)（只读）/);
+  const thinking = read('views/model-thinking.mjs');
+  assert.match(thinking, /el\('span', 'field-help-panel', thinkingHint\(policy\)\)/);
+  assert.doesNotMatch(thinking, /推理强度（可选）/);
+  assert.doesNotMatch(read('views/settings.mjs'), /输出词元预算（可选）/);
+  assert.doesNotMatch(read('views/harness-settings.mjs'), /已锁定（含未保存草稿）/);
+  assert.doesNotMatch(read('views/task-plan.mjs'), /'未启用'/);
+});
+
+
+test('inspector tabs show all categories and use scroll arrows only on overflow', () => {
+  assert.doesNotMatch(html, /id="inspector-more"|inspector-extra-tabs/);
+  assert.match(html, /id="inspector-nav-prev"[^>]*class="inspector-nav-scroll/);
+  assert.match(html, /id="inspector-nav-next"[^>]*class="inspector-nav-scroll/);
+  assert.match(html, /id="inspector-nav-prev"[^>]*aria-label="向左滚动工具标签"/);
+  assert.match(html, /id="inspector-nav-next"[^>]*aria-label="向右滚动工具标签"/);
+  const app = read('app.mjs');
+  assert.doesNotMatch(app, /inspector-more|minPrimary|extra:true/);
+  assert.match(app, /scrollPrev:\$\('inspector-nav-prev'\),scrollNext:\$\('inspector-nav-next'\)/);
+  assert.match(styles, /\.inspector-nav\{[^}]*overflow-x:auto;overflow-y:hidden;scrollbar-width:none/);
+  assert.match(styles, /\.inspector-nav>button\{[^}]*flex:1 0 auto;min-width:max-content/);
+  assert.match(styles, /\.inspector-nav-scroll\[hidden\]\{display:none!important\}/);
+});
+
+test('workspace tree uses one compact spacing layer per row', () => {
+  assert.match(styles, /\.workbench-project-row\{[^}]*gap:2px;[^}]*padding:0;/);
+  assert.match(styles, /\.workbench-project-row button\.workbench-project-toggle\{\s*flex:1 1 auto;[\s\S]*?padding:3px 6px 3px 4px;/);
+  assert.match(styles, /\[data-workspace-sessions\]\{margin-inline-start:14px;padding-inline-start:9px;[^}]*margin-top:2px;margin-bottom:4px\}/);
+  assert.match(styles, /\[data-workspace-sessions\] li button\{[^}]*padding:5px 7px;/);
+  assert.match(styles, /\[data-workspace-sessions\] li\.workbench-session-row::before\{[^}]*left:-9px;[^}]*width:7px/);
+  assert.match(styles, /\[data-workspace-sessions\] li button\.workbench-session-open\{[^}]*display:flex;[^}]*gap:6px/);
+  assert.match(styles, /\.workbench-session-time\{[^}]*font-size:11px;[^}]*white-space:nowrap/);
 });

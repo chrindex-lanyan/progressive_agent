@@ -22,7 +22,7 @@ function fixture(questionList=null,overrides={}){
   }};
   const teamEvents=[],connection=[];
   const controller=createEvents({state,rpc,clock,random:()=>1,WebSocketClass:WS,location:{protocol:'http:',host:'localhost:8787'},onChange(){},onError:e=>errors.push(e),onConnection:value=>connection.push(value),onTeamActivity:p=>teamEvents.push(p),...overrides});
-  async function flush(ms=180){const entries=[...timeouts].filter(([,v])=>v.ms===ms);for(const [key,value]of entries){timeouts.delete(key);await value.fn();}}
+  async function flush(ms=30){const entries=[...timeouts].filter(([,v])=>v.ms===ms);for(const [key,value]of entries){timeouts.delete(key);await value.fn();}}
   return {state,rpc,controller,sockets,calls,errors,teamEvents,connection,timeouts,intervals,flush,setSeq:n=>{sequence=n;}};
 }
 test('stable WebSocket still performs periodic state transcript event reconciliation',async()=>{
@@ -416,4 +416,42 @@ test('only current socket and session durable board notifications invalidate the
   send('other','session.event','blackboard.updated');send('a','blackboard.updated','blackboard.updated');send('a','session.event','other');assert.equal(count,0);
   send('a','session.event','blackboard.updated');await f.flush();await [...f.intervals.values()][0].fn();assert.equal(count,1);
   f.controller.reconnect();send('a','session.event','blackboard.updated');assert.equal(count,1);f.controller.stop();
+});
+
+test('stopping with a queued reconcile clears the debounce gate for a later start',async t=>{
+  const f=fixture();t.after(()=>f.controller.stop());
+  f.controller.start();f.sockets[0].onopen();
+  f.setSeq(1);
+  f.sockets[0].onmessage({data:JSON.stringify({method:'session.event',params:{session_id:'a',event:{seq:'1'}}})});
+  assert.equal(f.timeouts.size,1);
+  f.controller.stop();
+  assert.equal(f.timeouts.size,0);
+  f.calls.length=0;
+  f.controller.start();f.sockets.at(-1).onopen();
+  assert.equal(f.timeouts.size,1,'a new start schedules reconciliation instead of hitting a stale debounce id');
+  await f.flush();
+  assert.ok(f.calls.some(call=>call.method==='session.events'));
+  assert.deepEqual(f.errors,[]);
+});
+test('a 401 clears the pending debounce gate so the next scheduled reconcile is not dropped',async t=>{
+  const f=fixture();t.after(()=>f.controller.stop());
+  const original=f.rpc.call;
+  let failState;
+  f.rpc.call=(method,params)=>{
+    if(method==='session.state')return new Promise((_,reject)=>{failState=reject;});
+    return original(method,params);
+  };
+  f.controller.start();f.sockets[0].onopen();
+  const pending=[...f.timeouts.entries()].find(([,value])=>value.ms===30);
+  assert.ok(pending);
+  f.timeouts.delete(pending[0]);
+  const round=pending[1].fn();
+  await setImmediate();
+  f.sockets[0].onmessage({data:JSON.stringify({method:'session.event',params:{session_id:'a',event:{seq:'1'}}})});
+  assert.equal(f.timeouts.size,1,'the notification queued a trailing reconcile while the state read was pending');
+  failState(Object.assign(new Error('expired'),{status:401}));
+  await round;
+  assert.equal(f.timeouts.size,0,'401 cancels the queued reconcile');
+  f.controller.schedule();
+  assert.equal(f.timeouts.size,1,'the debounce gate was cleared rather than left pointing at a cancelled timer');
 });

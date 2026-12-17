@@ -72,9 +72,9 @@ def exercise(driver, endpoint, token, _workspace, _downloads, _core, _temp, fixt
         &&document.querySelector('#settings-save').disabled;
     })()""")
     ui.click('#settings-reload')
-    ui.check('explicit reload reads the persisted setting',
+    ui.check('explicit reload reads the persisted setting and clears footer status',
              "window.smokeObservations.rpc.filter(c=>c.method==='harness.settings.get'&&c.result).length===2"
-             "&&document.querySelector('#settings-status').textContent.includes('已读取 Harness')"
+             "&&document.querySelector('#settings-status').textContent===''"
              "&&" + field + ".value===" + json.dumps(changed))
 
     ui.click('#settings-tab-ingress')

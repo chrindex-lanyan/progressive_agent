@@ -97,7 +97,8 @@ export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit
   }
   const section = el('section', 'settings-thinking-mapping');
   section.id = prefix;
-  section.append(el('h5', '', policy && Object.hasOwn(LABELS, policy.mode) ? LABELS[policy.mode] : '思考与推理'));
+  const heading = el('h5', '', policy && Object.hasOwn(LABELS, policy.mode) ? LABELS[policy.mode] : '思考与推理');
+  section.append(heading);
   const status = el('p','hint'); status.id = prefix+'-status'; status.setAttribute('role','status');
   if (!policy || policy.mode === 'unsupported') {
     section.append(el('p','hint', policy ? '所选协议不提供可配置的思考或推理挡位。' : '当前 Core 未提供该协议的可视配置数据；原有设置不变。'));
@@ -110,6 +111,20 @@ export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit
     }
     return section;
   }
+
+  const helpId = prefix + '-thinking-help';
+  const helpTrigger = el('button', 'field-help-trigger', '说明');
+  helpTrigger.type = 'button';
+  helpTrigger.id = helpId + '-trigger';
+  helpTrigger.setAttribute('data-field-help', '');
+  helpTrigger.setAttribute('aria-label', '说明：思考挡位配置');
+  helpTrigger.setAttribute('aria-controls', helpId);
+  helpTrigger.setAttribute('aria-expanded', 'false');
+  const helpPanel = el('span', 'field-help-panel', thinkingHint(policy));
+  helpPanel.id = helpId;
+  helpPanel.setAttribute('role', 'note');
+  helpPanel.hidden = true;
+  heading.append(helpTrigger, helpPanel);
 
   // Map avoids inherited keys and preserves display order of logical IDs.
   let enabled = initial.enabled, levels = [...initial.levels], defaultLevel = initial.defaultLevel;
@@ -175,20 +190,20 @@ export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit
   defaultLabel.setAttribute('for', defaultSelect.id);
   const bar = el('div', 'settings-thinking-bar');
   const barControls = el('div', 'settings-thinking-bar-controls');
-  const addToggle = button(prefix+'-add-toggle', '＋ 添加挡位', () => setAddPanelOpen(addPanel.hidden));
+  const addToggle = button(prefix+'-add-toggle', '添加挡位', () => setAddPanelOpen(addPanel.hidden));
   addToggle.className = 'settings-thinking-add-toggle';
   addToggle.setAttribute('aria-expanded', 'false');
   addToggle.setAttribute('aria-controls', addPanel.id);
   function setAddPanelOpen(open) {
     addPanel.hidden = !open;
     addToggle.setAttribute('aria-expanded', String(open));
-    addToggle.textContent = open ? '收起' : '＋ 添加挡位';
+    addToggle.textContent = open ? '收起' : '添加挡位';
     if (open) updateAddState();
   }
   barControls.append(defaultSelect, addToggle);
   bar.append(defaultLabel, barControls);
   pane.append(rows,bar,addPanel,status);
-  section.append(enableLabel,el('p','hint',thinkingHint(policy)),pane);
+  section.append(enableLabel,pane);
   checkbox.onchange = event => {
     if (!canEdit()) { checkbox.checked = enabled; return; }
     enabled = !!event.target.checked;
@@ -319,7 +334,7 @@ export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit
           writeMapping(id,mapping);
         };
         mode.onchange = effort.onchange = budget.oninput = edit;
-        controls.append(field('思考模式',mode),field('推理强度（可选）',effort),budgetField);
+        controls.append(field('思考模式',mode),field('推理强度',effort),budgetField);
       } else if (policy.mode === 'deepseek') {
         const mode = selectFor(id,'mode',['on','off'],typeof existing?.thinking==='boolean'?(existing.thinking?'on':'off'):'',value=>value==='on'?'显式开启':'显式关闭');
         const edit = () => {

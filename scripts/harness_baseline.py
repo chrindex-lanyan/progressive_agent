@@ -2409,8 +2409,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--manifest", default=str(MANIFEST_DEFAULT))
     parser.add_argument("--mode", choices=("loopback", "real"), default="loopback")
     parser.add_argument("--output")
-    parser.add_argument("--core", default=str(ROOT / "target" / "debug" / "progressive-agent"))
-    parser.add_argument("--webui", default=str(ROOT / "target" / "debug" / "webui"))
+    parser.add_argument(
+        "--core",
+        default=str(
+            ROOT / "target" / "x86_64-unknown-linux-musl" / "debug" / "progressive-agent"
+        ),
+    )
+    parser.add_argument(
+        "--webui",
+        default=str(
+            ROOT / "target" / "x86_64-unknown-linux-musl" / "debug" / "webui"
+        ),
+    )
     parser.add_argument("--task", choices=("single-file-fix", "cross-file-edit"))
     parser.add_argument("--authorize-real", action="store_true")
     parser.add_argument("--execute-real", action="store_true", help="allow the approved real transport to send requests")

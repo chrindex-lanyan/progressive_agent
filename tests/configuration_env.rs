@@ -803,3 +803,62 @@ fn pa_data_dir_overrides_workspaces_data_dir_after_anchoring() {
         .validate()
         .expect("anchored relative override must validate");
 }
+
+#[test]
+fn no_config_argument_loads_config_default_toml_when_present() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let config_dir = temporary.path().join("config");
+    std::fs::create_dir_all(&config_dir).expect("create config directory");
+    std::fs::write(config_dir.join("default.toml"), "max_clients = 7\n")
+        .expect("write default config");
+
+    let output = run_agent(temporary.path(), &["--check-config"], &[]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("logical client limit=7"),
+        "stdout: {stdout}"
+    );
+
+    let explicit = temporary.path().join("explicit.toml");
+    std::fs::write(&explicit, "max_clients = 5\n").expect("write explicit config");
+    let output = run_agent(
+        temporary.path(),
+        &[
+            "--config",
+            explicit.to_str().expect("UTF-8 fixture path"),
+            "--check-config",
+        ],
+        &[],
+    );
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("logical client limit=5"),
+        "stdout: {stdout}"
+    );
+}
+
+#[test]
+fn missing_config_default_toml_keeps_builtin_defaults() {
+    let temporary = tempfile::tempdir().expect("temporary directory");
+    let output = run_agent(temporary.path(), &["--check-config"], &[]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("logical client limit=4"),
+        "stdout: {stdout}"
+    );
+}

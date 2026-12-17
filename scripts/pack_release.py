@@ -20,7 +20,6 @@ or exporting them on demand. No Git tags or commits are created.
 from __future__ import annotations
 
 import argparse
-import errno
 import hashlib
 import json
 import os
@@ -139,15 +138,6 @@ ARCH_ALIASES = {
     "x64": "x86_64",
     "aarch64": "aarch64",
     "arm64": "aarch64",
-}
-HARDLINK_FALLBACK_ERRNOS = {
-    errno.EXDEV,
-    errno.EPERM,
-    errno.EACCES,
-    errno.EMLINK,
-    errno.ENOSYS,
-    errno.EOPNOTSUPP,
-    errno.ENOTSUP,
 }
 
 
@@ -281,8 +271,10 @@ def _build_parser() -> argparse.ArgumentParser:
             "PACK_OUT_DIR selects the output parent directory. A relative "
             "PACK_OUT_DIR is resolved against the process current working "
             "directory (not the project root); when unset, output goes to the "
-            "project root. Existing release directories, archives, or "
-            "AppImage packages are never overwritten or deleted."
+            "project root. Re-running with the same version and target "
+            "replaces only the packaging outputs created by this script "
+            "(release directory, archive, AppImage and checksum); a failed "
+            "build leaves previous outputs untouched."
         ),
     )
     parser.add_argument(
@@ -418,11 +410,13 @@ def _run(
     appimage_path = out_dir / appimage_name
     appimage_sha256_path = out_dir / appimage_sha256_name
 
-    expected_outputs: list[Path] = []
+    expected_outputs: list[tuple[Path, bool]] = []
     if include_webui:
-        expected_outputs.extend((release_dir, archive_path))
+        expected_outputs.extend(((release_dir, True), (archive_path, False)))
     if include_desktop:
-        expected_outputs.extend((appimage_path, appimage_sha256_path))
+        expected_outputs.extend(
+            ((appimage_path, False), (appimage_sha256_path, False))
+        )
     _preflight_output(out_dir, expected_outputs)
 
     sources = _collect_package_sources(root, warnings) if include_webui else None
@@ -431,9 +425,9 @@ def _run(
     desktop_target_dir: Path | None = None
     desktop_target: str | None = None
     if include_desktop:
-        desktop_target = _resolve_desktop_target(arch, host_triple)
+        desktop_target = _resolve_desktop_target(arch)
         desktop_target_dir = _preflight_desktop(
-            root, normalized_version, desktop_target
+            root, normalized_version, desktop_target, host_triple
         )
 
     cross_compile = bool(host_triple) and host_triple != target
@@ -445,7 +439,13 @@ def _run(
             "suitable C linker. This script never installs them.",
             file=sys.stderr,
         )
-    if include_desktop and desktop_target is not None:
+    host_arch_raw = (
+        host_triple.split("-", 1)[0] if host_triple else host_platform.machine()
+    )
+    host_arch = ARCH_ALIASES.get(
+        host_arch_raw.strip().lower(), host_arch_raw.strip().lower()
+    )
+    if include_desktop and desktop_target is not None and arch != host_arch:
         print(
             "note: desktop shell target "
             f"{desktop_target} differs from the rustc host {host_triple}. "
@@ -480,78 +480,116 @@ def _run(
     _ensure_out_dir(out_dir)
     _preflight_output(out_dir, expected_outputs)
 
+    temp_paths: list[Path] = []
+    replacements: list[tuple[Path, Path, bool]] = []
     archive_sha256: str | None = None
-    if include_webui:
-        assert sources is not None
-        try:
-            release_dir.mkdir(mode=0o755)
-        except FileExistsError as exc:
-            raise PackError(
-                "refusing to overwrite a release directory that appeared during "
-                f"packaging: {release_dir}; nothing was deleted"
-            ) from exc
-        except OSError as exc:
-            raise PackError(
-                f"cannot create release directory {release_dir}: {exc}"
-            ) from exc
-        try:
-            os.chmod(release_dir, 0o755)
-        except OSError as exc:
-            raise PackError(
-                f"cannot set permissions on {release_dir}: {exc}"
-            ) from exc
-
-        ctx = BuildContext(
-            root=root,
-            release_dir=release_dir,
-            release_dir_name=release_dir_name,
-            archive_path=archive_path,
-            archive_name=archive_name,
-            git=git,
-            normalized_version=normalized_version,
-            release_version=release_version,
-            version_source=version_source,
-            plat=plat,
-            flavor=flavor,
-            arch=arch,
-            target=target,
-            host_triple=host_triple,
-            rustc_version=rustc_version,
-            cross_compile=cross_compile,
-            debug=debug,
-            sources=sources,
-            binary_paths=binary_paths,
-            warnings=warnings,
-        )
-
-        try:
-            staged = _stage_package(ctx)
-            _recheck_explicit_rc_head(
-                root, rc_version, git.head_commit, "during staging"
-            )
-            _normalize_directory_modes(release_dir)
-            _verify_release_tree(release_dir, staged)
-            _fsync_release_tree(release_dir)
-            archive_sha256 = _create_archive(ctx, staged)
-        except PackError as exc:
-            raise PackError(
-                f"{exc}\npackage directory left in place for diagnosis: {release_dir}"
-            ) from exc
-        except OSError as exc:
-            raise PackError(
-                f"filesystem error while packaging: {exc}\n"
-                f"package directory left in place for diagnosis: {release_dir}"
-            ) from exc
-
     appimage_sha256: str | None = None
-    if include_desktop:
-        assert built_appimage is not None
-        appimage_sha256 = _publish_desktop_appimage(
-            built_appimage,
-            appimage_path,
-            appimage_sha256_path,
-            warnings,
-        )
+    try:
+        if include_webui:
+            assert sources is not None
+            try:
+                staged_release_dir = Path(
+                    tempfile.mkdtemp(
+                        prefix=f".{release_dir_name}.pack-",
+                        dir=str(out_dir),
+                    )
+                )
+            except OSError as exc:
+                raise PackError(
+                    f"cannot create temporary release directory in {out_dir}: {exc}"
+                ) from exc
+            temp_paths.append(staged_release_dir)
+
+            ctx = BuildContext(
+                root=root,
+                release_dir=staged_release_dir,
+                release_dir_name=release_dir_name,
+                archive_path=archive_path,
+                archive_name=archive_name,
+                git=git,
+                normalized_version=normalized_version,
+                release_version=release_version,
+                version_source=version_source,
+                plat=plat,
+                flavor=flavor,
+                arch=arch,
+                target=target,
+                host_triple=host_triple,
+                rustc_version=rustc_version,
+                cross_compile=cross_compile,
+                debug=debug,
+                sources=sources,
+                binary_paths=binary_paths,
+                warnings=warnings,
+            )
+
+            try:
+                staged = _stage_package(ctx)
+                _recheck_explicit_rc_head(
+                    root,
+                    rc_version,
+                    git.head_commit,
+                    "during staging",
+                    ignore_paths=temp_paths,
+                )
+                _normalize_directory_modes(staged_release_dir)
+                _verify_release_tree(staged_release_dir, staged)
+                _fsync_release_tree(staged_release_dir)
+                temp_archive, archive_sha256 = _create_archive(ctx, staged)
+            except PackError:
+                raise
+            except OSError as exc:
+                raise PackError(
+                    f"filesystem error while packaging: {exc}"
+                ) from exc
+            temp_paths.append(temp_archive)
+            replacements.extend(
+                (
+                    (staged_release_dir, release_dir, True),
+                    (temp_archive, archive_path, False),
+                )
+            )
+
+        if include_desktop:
+            assert built_appimage is not None
+            tmp_appimage, tmp_sha_path, appimage_sha256 = (
+                _stage_desktop_appimage(
+                    built_appimage,
+                    appimage_path,
+                    appimage_sha256_path,
+                    warnings,
+                )
+            )
+            temp_paths.extend((tmp_appimage, tmp_sha_path))
+            replacements.extend(
+                (
+                    (tmp_appimage, appimage_path, False),
+                    (tmp_sha_path, appimage_sha256_path, False),
+                )
+            )
+
+        _preflight_output(out_dir, expected_outputs)
+        _publish_outputs(replacements, warnings)
+        try:
+            _fsync_dir(out_dir)
+        except (OSError, PackError) as exc:
+            warnings.add(
+                f"release outputs were published but {out_dir} could not be "
+                f"fsynced: {exc}"
+            )
+    finally:
+        for temp_path in temp_paths:
+            try:
+                if not os.path.lexists(temp_path):
+                    continue
+                if temp_path.is_dir() and not temp_path.is_symlink():
+                    shutil.rmtree(temp_path)
+                else:
+                    os.unlink(temp_path)
+            except OSError as exc:
+                warnings.add(
+                    f"could not remove temporary path {temp_path}: {exc}"
+                )
 
     if include_webui:
         print(f"release directory: {release_dir}")
@@ -657,11 +695,15 @@ def _collect_git_info(root: Path, warnings: WarningSink) -> GitInfo:
     )
 
 
-def _collect_explicit_rc_git_info(root: Path) -> GitInfo:
+def _collect_explicit_rc_git_info(
+    root: Path, ignore_paths: Sequence[Path] = ()
+) -> GitInfo:
     """Record exact HEAD for the explicit RC path and require a clean tree.
 
     There is deliberately no tag lookup here: an RC must not reuse a reachable
     stable tag, and this script never creates, moves or deletes a Git tag.
+    ``ignore_paths`` excludes this packager's own temporary staging paths,
+    which may live inside the worktree while an RC package is being staged.
     """
     try:
         _run_capture(
@@ -707,7 +749,34 @@ def _collect_explicit_rc_git_info(root: Path) -> GitInfo:
             f"cannot read Git working-tree status for explicit RC: {exc}"
         ) from exc
 
-    dirty_status = tuple(line for line in status_text.splitlines() if line.strip())
+    ignored_rel: set[str] = set()
+    try:
+        root_resolved = root.resolve()
+    except OSError:
+        root_resolved = root
+    for path in ignore_paths:
+        try:
+            path_resolved = path.resolve()
+            rel = path_resolved.relative_to(root_resolved).as_posix()
+        except (OSError, ValueError):
+            continue
+        if rel:
+            ignored_rel.add(rel.rstrip("/"))
+
+    dirty_status_list: list[str] = []
+    for line in status_text.splitlines():
+        if not line.strip():
+            continue
+        if line.startswith("?? ") and ignored_rel:
+            status_path = line[3:].strip().rstrip("/")
+            if any(
+                status_path == ignored
+                or status_path.startswith(ignored + "/")
+                for ignored in ignored_rel
+            ):
+                continue
+        dirty_status_list.append(line)
+    dirty_status = tuple(dirty_status_list)
     if dirty_status:
         raise PackError(
             "explicit RC version requires a clean Git worktree; found "
@@ -726,12 +795,17 @@ def _collect_explicit_rc_git_info(root: Path) -> GitInfo:
 
 
 def _recheck_explicit_rc_head(
-    root: Path, rc_version: str | None, expected_head: str, stage: str
+    root: Path,
+    rc_version: str | None,
+    expected_head: str,
+    stage: str,
+    *,
+    ignore_paths: Sequence[Path] = (),
 ) -> None:
     """Fail before archive publication if the exact clean source changed."""
     if rc_version is None:
         return
-    current = _collect_explicit_rc_git_info(root)
+    current = _collect_explicit_rc_git_info(root, ignore_paths)
     if current.head_commit != expected_head:
         raise PackError(
             f"Git HEAD changed {stage} from {expected_head} to "
@@ -842,24 +916,52 @@ def _resolve_out_dir(root: Path) -> Path:
         raise PackError(f"cannot resolve PACK_OUT_DIR {raw!r}: {exc}") from exc
 
 
-def _preflight_output(out_dir: Path, expected_paths: Sequence[Path]) -> None:
+def _preflight_output(
+    out_dir: Path, expected_outputs: Sequence[tuple[Path, bool]]
+) -> None:
     if os.path.lexists(out_dir) and not out_dir.is_dir():
         raise PackError(
             f"output parent is not a directory (including a dangling symlink): "
             f"{out_dir}; nothing was deleted"
         )
-    existing = [
-        str(path)
-        for path in expected_paths
-        if os.path.lexists(path)
-    ]
-    if existing:
-        raise PackError(
-            "refusing to overwrite existing release output (including symlinks): "
-            + ", ".join(existing)
-            + ". Move or remove that output yourself; this script never deletes "
-            "existing release directories, archives, or AppImage packages."
-        )
+    for path, is_dir in expected_outputs:
+        if not os.path.lexists(path):
+            continue
+        try:
+            existing_stat = os.lstat(path)
+        except OSError as exc:
+            raise PackError(
+                f"cannot inspect existing release output {path}: {exc}"
+            ) from exc
+        if stat.S_ISLNK(existing_stat.st_mode):
+            raise PackError(
+                f"refusing to replace a symlink at release output path: {path}"
+            )
+        if is_dir:
+            if not stat.S_ISDIR(existing_stat.st_mode):
+                raise PackError(
+                    "refusing to replace release directory path that is not a "
+                    f"directory: {path}"
+                )
+            manifest = path / "MANIFEST.json"
+            try:
+                manifest_stat = os.lstat(manifest)
+            except FileNotFoundError:
+                manifest_stat = None
+            except OSError as exc:
+                raise PackError(
+                    f"cannot inspect previous package manifest {manifest}: {exc}"
+                ) from exc
+            if manifest_stat is None or not stat.S_ISREG(manifest_stat.st_mode):
+                raise PackError(
+                    f"refusing to replace non-package directory {path}: "
+                    "MANIFEST.json is missing. Move or remove that directory yourself."
+                )
+        elif not stat.S_ISREG(existing_stat.st_mode):
+            raise PackError(
+                "refusing to replace release output path that is not a regular "
+                f"file: {path}"
+            )
 
 
 def _ensure_out_dir(out_dir: Path) -> None:
@@ -1072,18 +1174,21 @@ def _locate_binaries(
         paths[name] = path
     return paths
 
-def _resolve_desktop_target(arch: str, host_triple: str) -> str | None:
-    host_arch_raw = (
-        host_triple.split("-", 1)[0] if host_triple else host_platform.machine()
-    )
-    host_arch = ARCH_ALIASES.get(host_arch_raw.strip().lower())
-    if host_arch == arch:
-        return None
+def _resolve_desktop_target(arch: str) -> str:
     return f"{arch}-unknown-linux-gnu"
 
 
-def _preflight_desktop_linux_libs(root: Path, desktop_target: str | None) -> None:
-    if desktop_target is not None:
+def _preflight_desktop_linux_libs(
+    root: Path, desktop_target: str, host_triple: str
+) -> None:
+    host_arch_raw = (
+        host_triple.split("-", 1)[0] if host_triple else host_platform.machine()
+    )
+    host_arch = ARCH_ALIASES.get(
+        host_arch_raw.strip().lower(), host_arch_raw.strip().lower()
+    )
+    target_arch = desktop_target.split("-", 1)[0]
+    if target_arch != host_arch:
         return
     pkg_config = os.environ.get("PKG_CONFIG") or "pkg-config"
     try:
@@ -1125,14 +1230,15 @@ def _preflight_desktop_linux_libs(root: Path, desktop_target: str | None) -> Non
             + ", ".join(missing)
             + "\nInstall all required packages on Debian/Ubuntu in one step:\n"
             + f"  {DESKTOP_APT_INSTALL_HINT}\n"
-            + "If a previous desktop build failed before installing these libraries, clean the desktop shell cache first:\n"
-            + "  cargo clean --manifest-path desktop/src-tauri/Cargo.toml\n"
             + "See desktop/README.md for the full package table, or pass `--package webui` to build only the WebUI tar.gz archive."
         )
 
 
 def _preflight_desktop(
-    root: Path, normalized_version: str, desktop_target: str | None = None
+    root: Path,
+    normalized_version: str,
+    desktop_target: str,
+    host_triple: str,
 ) -> Path:
     if not normalized_version or len(normalized_version) > DESKTOP_MAX_VERSION_LEN:
         raise PackError(
@@ -1163,7 +1269,7 @@ def _preflight_desktop(
             f"the WebUI tar.gz archive. Details: {exc}"
         ) from exc
 
-    _preflight_desktop_linux_libs(root, desktop_target)
+    _preflight_desktop_linux_libs(root, desktop_target, host_triple)
     return _desktop_cargo_target_directory(root)
 
 
@@ -1285,15 +1391,10 @@ def _stage_desktop_runtime(
 
 
 def _desktop_appimage_bundle_dir(
-    desktop_target_dir: Path, desktop_target: str | None, debug: bool
+    desktop_target_dir: Path, desktop_target: str, debug: bool
 ) -> Path:
     profile = "debug" if debug else "release"
-    base = (
-        desktop_target_dir / desktop_target
-        if desktop_target is not None
-        else desktop_target_dir
-    )
-    return base / profile / "bundle" / "appimage"
+    return desktop_target_dir / desktop_target / profile / "bundle" / "appimage"
 
 
 def _clear_stale_appimages(bundle_dir: Path) -> None:
@@ -1502,7 +1603,7 @@ def _prepare_appimage_runtime(
 def _build_desktop_appimage(
     root: Path,
     desktop_target_dir: Path,
-    desktop_target: str | None,
+    desktop_target: str,
     arch: str,
     normalized_version: str,
     debug: bool,
@@ -1530,13 +1631,12 @@ def _build_desktop_appimage(
         ]
         if debug:
             command.append("--debug")
-        if desktop_target is not None:
-            command.extend(["--target", desktop_target])
+        command.extend(["--target", desktop_target])
         command.extend(["--", "--locked"])
 
         tauri_env = os.environ.copy()
-        if desktop_target is None:
-            tauri_env.pop("CARGO_BUILD_TARGET", None)
+        # The GNU desktop target is explicit; ignore ambient target overrides.
+        tauri_env.pop("CARGO_BUILD_TARGET", None)
         runtime_file = _prepare_appimage_runtime(Path(tmp_dir), bundle_dir, arch)
         if runtime_file is not None:
             tauri_env[APPIMAGE_RUNTIME_ENV] = str(runtime_file)
@@ -1585,26 +1685,27 @@ def _build_desktop_appimage(
     return appimage
 
 
-def _publish_desktop_appimage(
+def _stage_desktop_appimage(
     built_appimage: Path,
     appimage_path: Path,
     sha256_path: Path,
     warnings: WarningSink,
-) -> str:
+) -> tuple[Path, Path, str]:
     out_dir = appimage_path.parent
-    try:
-        tmp_fd, tmp_name = tempfile.mkstemp(
-            prefix=".pack-appimage-", suffix=".tmp", dir=str(out_dir)
-        )
-    except OSError as exc:
-        raise PackError(
-            f"cannot create temporary desktop AppImage in {out_dir}: {exc}"
-        ) from exc
-    os.close(tmp_fd)
-    tmp_appimage = Path(tmp_name)
-
+    tmp_appimage: Path | None = None
     tmp_sha_path: Path | None = None
     try:
+        try:
+            tmp_fd, tmp_name = tempfile.mkstemp(
+                prefix=".pack-appimage-", suffix=".tmp", dir=str(out_dir)
+            )
+        except OSError as exc:
+            raise PackError(
+                f"cannot create temporary desktop AppImage in {out_dir}: {exc}"
+            ) from exc
+        os.close(tmp_fd)
+        tmp_appimage = Path(tmp_name)
+
         digest = hashlib.sha256()
         total = 0
         try:
@@ -1629,14 +1730,6 @@ def _publish_desktop_appimage(
             ) from exc
 
         appimage_digest = digest.hexdigest()
-        _publish_no_clobber(
-            tmp_appimage,
-            appimage_path,
-            warnings,
-            mode=0o755,
-            label="desktop AppImage",
-        )
-
         try:
             sha_fd, sha_name = tempfile.mkstemp(
                 prefix=".pack-appimage-sha256-", suffix=".tmp", dir=str(out_dir)
@@ -1658,23 +1751,8 @@ def _publish_desktop_appimage(
             raise PackError(
                 f"cannot finalize temporary AppImage checksum {tmp_sha_path}: {exc}"
             ) from exc
-
-        _publish_no_clobber(
-            tmp_sha_path,
-            sha256_path,
-            warnings,
-            mode=0o644,
-            label="desktop AppImage checksum",
-        )
-        try:
-            _fsync_dir(out_dir)
-        except (OSError, PackError) as exc:
-            warnings.add(
-                f"desktop AppImage was published but its parent directory "
-                f"could not be fsynced: {exc}"
-            )
-        return appimage_digest
-    finally:
+        return tmp_appimage, tmp_sha_path, appimage_digest
+    except BaseException:
         for temp_path in (tmp_appimage, tmp_sha_path):
             if temp_path is None:
                 continue
@@ -1683,6 +1761,108 @@ def _publish_desktop_appimage(
                     os.unlink(temp_path)
             except OSError as exc:
                 warnings.add(f"could not remove temporary file {temp_path}: {exc}")
+        raise
+
+
+def _backup_path(final_path: Path) -> Path:
+    parent = final_path.parent
+    prefix = f".{final_path.name}.pack-old-{os.getpid()}-{time.time_ns()}-"
+    for attempt in range(100):
+        candidate = parent / f"{prefix}{attempt}"
+        if not os.path.lexists(candidate):
+            return candidate
+    raise PackError(f"cannot allocate a backup path for {final_path}")
+
+
+def _publish_outputs(
+    replacements: Sequence[tuple[Path, Path, bool]],
+    warnings: WarningSink,
+) -> None:
+    """Replace prior packaging outputs from staged files/directories.
+
+    Existing outputs are moved aside only after every new output has been
+    fully staged and verified. If any rename fails, already-published entries
+    are removed and the previous outputs are restored from backup.
+    """
+    backups: list[tuple[Path, Path]] = []
+    published: list[Path] = []
+    try:
+        for _source, final_path, is_dir in replacements:
+            if not os.path.lexists(final_path):
+                continue
+            existing_stat = os.lstat(final_path)
+            if stat.S_ISLNK(existing_stat.st_mode):
+                raise PackError(
+                    f"refusing to replace a symlink at release output path: "
+                    f"{final_path}"
+                )
+            if is_dir and not stat.S_ISDIR(existing_stat.st_mode):
+                raise PackError(
+                    f"existing release directory path is not a directory: "
+                    f"{final_path}"
+                )
+            if not is_dir and not stat.S_ISREG(existing_stat.st_mode):
+                raise PackError(
+                    f"existing release output path is not a regular file: "
+                    f"{final_path}"
+                )
+            backup = _backup_path(final_path)
+            os.rename(final_path, backup)
+            backups.append((final_path, backup))
+
+        for source, final_path, is_dir in replacements:
+            if is_dir:
+                os.rename(source, final_path)
+            else:
+                os.replace(source, final_path)
+            published.append(final_path)
+    except BaseException as exc:
+        for path in reversed(published):
+            try:
+                if path.is_dir() and not path.is_symlink():
+                    shutil.rmtree(path)
+                elif os.path.lexists(path):
+                    os.unlink(path)
+            except OSError as rollback_exc:
+                warnings.add(
+                    f"could not remove partially published output {path}: "
+                    f"{rollback_exc}"
+                )
+        for final_path, backup in reversed(backups):
+            try:
+                if os.path.lexists(final_path):
+                    warnings.add(
+                        f"could not restore previous output {final_path}: "
+                        f"new output is still present"
+                    )
+                    continue
+                os.rename(backup, final_path)
+            except OSError as rollback_exc:
+                warnings.add(
+                    f"could not restore previous output {final_path} from "
+                    f"{backup}: {rollback_exc}"
+                )
+        if isinstance(exc, PackError):
+            raise
+        if isinstance(exc, OSError):
+            raise PackError(
+                f"cannot publish release output: {exc}"
+            ) from exc
+        raise
+    else:
+        for _final_path, backup in backups:
+            try:
+                backup_stat = os.lstat(backup)
+                if stat.S_ISDIR(backup_stat.st_mode) and not stat.S_ISLNK(
+                    backup_stat.st_mode
+                ):
+                    shutil.rmtree(backup)
+                else:
+                    os.unlink(backup)
+            except OSError as exc:
+                warnings.add(
+                    f"could not remove previous output backup {backup}: {exc}"
+                )
 
 
 def _stage_package(ctx: BuildContext) -> dict[str, StagedFile]:
@@ -2142,7 +2322,9 @@ def _archive_epoch() -> int:
     return value
 
 
-def _create_archive(ctx: BuildContext, staged: dict[str, StagedFile]) -> str:
+def _create_archive(
+    ctx: BuildContext, staged: dict[str, StagedFile]
+) -> tuple[Path, str]:
     out_dir = ctx.archive_path.parent
     try:
         tmp_fd, tmp_name = tempfile.mkstemp(
@@ -2163,21 +2345,14 @@ def _create_archive(ctx: BuildContext, staged: dict[str, StagedFile]) -> str:
             _fsync_file(tmp_path)
         except OSError as exc:
             raise PackError(f"cannot finalize temporary archive {tmp_path}: {exc}") from exc
-        _publish_no_clobber(tmp_path, ctx.archive_path, warnings)
-        try:
-            _fsync_dir(out_dir)
-        except (OSError, PackError) as exc:
-            warnings.add(
-                f"archive was published but its parent directory could not be "
-                f"fsynced: {exc}"
-            )
-        return archive_digest
-    finally:
+        return tmp_path, archive_digest
+    except BaseException:
         try:
             if os.path.lexists(tmp_path):
                 os.unlink(tmp_path)
         except OSError as exc:
             warnings.add(f"could not remove temporary archive {tmp_path}: {exc}")
+        raise
 
 
 def _write_tar(
@@ -2313,78 +2488,6 @@ def _verify_tar(
                     raise PackError(f"archive content SHA-256 mismatch: {rel}")
     except (OSError, tarfile.TarError) as exc:
         raise PackError(f"cannot verify archive contents: {exc}") from exc
-
-
-def _publish_no_clobber(
-    tmp_path: Path,
-    final_path: Path,
-    warnings: WarningSink,
-    mode: int = 0o644,
-    label: str = "archive",
-) -> None:
-    if os.path.lexists(final_path):
-        raise PackError(
-            f"{label} appeared during packaging; refusing to overwrite it: "
-            f"{final_path}"
-        )
-    try:
-        os.link(tmp_path, final_path)
-        return
-    except FileExistsError as exc:
-        raise PackError(
-            f"{label} appeared during packaging; refusing to overwrite it: "
-            f"{final_path}"
-        ) from exc
-    except OSError as exc:
-        if exc.errno not in HARDLINK_FALLBACK_ERRNOS:
-            raise PackError(
-                f"cannot publish {label} {final_path}: {exc}"
-            ) from exc
-        warnings.add(
-            "hardlink publication is unavailable in the output directory; "
-            "using an exclusive-create copy fallback (still no-clobber)"
-        )
-        _copy_no_clobber(tmp_path, final_path, mode=mode, label=label)
-
-
-def _copy_no_clobber(
-    tmp_path: Path,
-    final_path: Path,
-    mode: int = 0o644,
-    label: str = "archive",
-) -> None:
-    try:
-        fd = os.open(
-            final_path,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-            mode,
-        )
-    except FileExistsError as exc:
-        raise PackError(
-            f"{label} appeared during packaging; refusing to overwrite it: "
-            f"{final_path}"
-        ) from exc
-    except OSError as exc:
-        raise PackError(f"cannot create {label} {final_path}: {exc}") from exc
-
-    try:
-        with os.fdopen(fd, "wb", closefd=True) as destination, open(tmp_path, "rb") as source:
-            shutil.copyfileobj(source, destination, length=CHUNK_SIZE)
-            destination.flush()
-            os.fsync(destination.fileno())
-        os.chmod(final_path, mode)
-    except OSError as exc:
-        try:
-            os.unlink(final_path)
-        except OSError:
-            pass
-        raise PackError(f"failed to copy {label} into {final_path}: {exc}") from exc
-    except BaseException:
-        try:
-            os.unlink(final_path)
-        except OSError:
-            pass
-        raise
 
 
 def _validate_rel(value: object, label: str) -> PurePosixPath:

@@ -380,7 +380,10 @@ def main():
     if args.output is None:
         sys.argv.extend(['--output', str(output)])
     if not any(x == '--ingress' or x.startswith('--ingress=') for x in sys.argv[1:]):
-        sys.argv.extend(['--ingress', str(base.ROOT / 'target/debug/webui')])
+        sys.argv.extend([
+            '--ingress',
+            str(base.ROOT / 'target/x86_64-unknown-linux-musl/debug/webui'),
+        ])
 
     # Only log handling is extended; ownership/readiness/deadlines/stop remain base.
     class LoggedProcess(base.OwnedProcess):

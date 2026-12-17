@@ -24,12 +24,12 @@ version=${3:-$(awk -F'"' '/^version = "/ { print $2; exit }' "$repo_dir/Cargo.to
 
 if [[ ! -x "$core" ]]; then
     printf 'error: Core binary is missing or not executable: %s\n' "$core" >&2
-    printf 'build it with: cargo build --release --target x86_64-unknown-linux-musl\n' >&2
+    printf 'build it with: cargo build --release\n' >&2
     exit 1
 fi
 if [[ ! -x "$webui" ]]; then
     printf 'error: WebUI binary is missing or not executable: %s\n' "$webui" >&2
-    printf 'build it with: cargo build --release --target x86_64-unknown-linux-musl -p pa-webui --bin webui\n' >&2
+    printf 'build it with: cargo build --release -p pa-webui --bin webui\n' >&2
     exit 1
 fi
 if [[ ! "$version" =~ ^[0-9A-Za-z._+-]+$ ]]; then

@@ -23,8 +23,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import harness_baseline as baseline  # noqa: E402
 
 MANIFEST = ROOT / "scripts" / "baseline_tasks.json"
-CORE = ROOT / "target" / "debug" / "progressive-agent"
-WEBUI = ROOT / "target" / "debug" / "webui"
+CORE = ROOT / "target" / "x86_64-unknown-linux-musl" / "debug" / "progressive-agent"
+WEBUI = ROOT / "target" / "x86_64-unknown-linux-musl" / "debug" / "webui"
 
 
 def _new_output() -> Path:
@@ -432,7 +432,7 @@ class UnitTests(unittest.TestCase):
     def test_account_limit_requires_closed_bound_attestation_before_credentials(self) -> None:
         root = _new_output()
         self.addCleanup(shutil.rmtree, root, ignore_errors=True)
-        artifact_dir = root / "target" / "debug"
+        artifact_dir = root / "target" / "x86_64-unknown-linux-musl" / "debug"
         artifact_dir.mkdir(parents=True)
         core, webui = artifact_dir / "progressive-agent", artifact_dir / "webui"
         for binary in (core, webui):
@@ -487,7 +487,7 @@ class UnitTests(unittest.TestCase):
     def test_same_account_different_plan_is_busy_without_consuming_approval(self) -> None:
         root = _new_output()
         self.addCleanup(shutil.rmtree, root, ignore_errors=True)
-        artifact_dir = root / "target" / "debug"
+        artifact_dir = root / "target" / "x86_64-unknown-linux-musl" / "debug"
         artifact_dir.mkdir(parents=True)
         core, webui = artifact_dir / "progressive-agent", artifact_dir / "webui"
         for binary in (core, webui):
@@ -595,7 +595,7 @@ class UnitTests(unittest.TestCase):
     def test_v3_preflight_and_execution_bind_default_artifact_bytes(self) -> None:
         root = _new_output()
         self.addCleanup(shutil.rmtree, root, ignore_errors=True)
-        core = root / "target/debug/progressive-agent"
+        core = root / "target/x86_64-unknown-linux-musl/debug/progressive-agent"
         core.parent.mkdir(parents=True)
         webui = core.with_name("webui")
         for artifact in (core, webui):
@@ -662,7 +662,7 @@ class UnitTests(unittest.TestCase):
     def test_invalid_real_output_does_not_consume_plan_approval(self) -> None:
         root = _new_output()
         self.addCleanup(shutil.rmtree, root, ignore_errors=True)
-        artifact_dir = root / "target" / "debug"
+        artifact_dir = root / "target" / "x86_64-unknown-linux-musl" / "debug"
         artifact_dir.mkdir(parents=True)
         core, webui = artifact_dir / "progressive-agent", artifact_dir / "webui"
         for binary in (core, webui):
@@ -1063,7 +1063,10 @@ class UnitTests(unittest.TestCase):
         self.assertIn("[REDACTED]", text)
 
 
-@unittest.skipUnless(CORE.is_file() and WEBUI.is_file(), "requires target/debug Core and WebUI")
+@unittest.skipUnless(
+    CORE.is_file() and WEBUI.is_file(),
+    "requires target/x86_64-unknown-linux-musl/debug Core and WebUI",
+)
 class LoopbackTests(unittest.TestCase):
     def setUp(self) -> None:
         # Linux Unix-domain sockets have a small pathname limit. Keep the

@@ -136,12 +136,6 @@ pkg-config --exists \
   dbus-1 ayatana-appindicator3-0.1 && echo "OK"
 ```
 
-> **补装系统依赖后请清理桌面壳缓存**：如果此前在缺少系统库时已经执行过编译，`x11-dl` 及部分 `*-sys` crate 的构建脚本可能已将空探测结果或残缺产物缓存到 `desktop/src-tauri/target`。补齐上述系统库后，请先执行一次仅针对桌面壳的清理再重编（不会清除根工作区已编好的 Core/WebUI）：
->
-> ```bash
-> cargo clean --manifest-path desktop/src-tauri/Cargo.toml
-> ```
->
 > 在容器或无 `/dev/fuse` 环境中打包 AppImage 时，可附加 `APPIMAGE_EXTRACT_AND_RUN=1 ./pack.sh`。
 
 在仓库根目录直接运行统一打包入口（Linux 默认同时生成 WebUI `.tar.gz` 与桌面 `.AppImage` + `.sha256`）：
@@ -152,15 +146,15 @@ pkg-config --exists \
 ./pack.sh --debug --package desktop
 ```
 
-若需要分步手工构建 musl Core/WebUI 再暂存 runtime：
+若需要分步手工构建 musl Core/WebUI 再暂存 runtime（仓库根 `.cargo/config.toml` 已默认指定 musl，与 `./pack.sh` 共用 `target/x86_64-unknown-linux-musl` 缓存）：
 
 ```bash
-cargo build --release --target x86_64-unknown-linux-musl
-cargo build --release --target x86_64-unknown-linux-musl -p pa-webui --bin webui
+cargo build --release
+cargo build --release -p pa-webui --bin webui
 desktop/scripts/stage-runtime.sh
 ```
 
-构建壳：
+构建壳（`desktop/.cargo/config.toml` 已为桌面壳指定 GNU 目标 `x86_64-unknown-linux-gnu`，与 `./pack.sh` 共用 `desktop/src-tauri/target/x86_64-unknown-linux-gnu` 缓存；请在 `desktop/` 或其子目录运行 Cargo，不要在仓库根用 `--manifest-path`，否则会读取根目录的 musl 默认配置）：
 
 ```bash
 cd desktop/src-tauri

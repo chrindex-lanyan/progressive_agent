@@ -51,10 +51,10 @@ cargo build --workspace --locked --bins
 
 # 2. 复制并校验本地配置
 cp -n config/example.toml config/local.toml
-./target/debug/progressive-agent --check-config --config config/local.toml
+./target/x86_64-unknown-linux-musl/debug/progressive-agent --check-config --config config/local.toml
 
 # 3. 启动服务
-./target/debug/progressive-agent --config config/local.toml
+./target/x86_64-unknown-linux-musl/debug/progressive-agent --config config/local.toml
 ~~~
 
 <a id="login"></a>

@@ -90,6 +90,26 @@ class PortablePackTests(unittest.TestCase):
             finally:
                 pack_release.APPIMAGE_RUNTIME_DOWNLOAD_URLS = original_urls
 
+    def test_cargo_default_targets_match_musl_and_desktop_gnu(self):
+        import tomllib
+
+        root_config = tomllib.loads(
+            (ROOT / ".cargo/config.toml").read_text(encoding="utf-8")
+        )
+        desktop_config = tomllib.loads(
+            (ROOT / "desktop/.cargo/config.toml").read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            root_config["build"]["target"], "x86_64-unknown-linux-musl"
+        )
+        self.assertEqual(
+            desktop_config["build"]["target"], "x86_64-unknown-linux-gnu"
+        )
+        self.assertTrue(
+            (ROOT / "desktop/src-tauri/capabilities").is_dir(),
+            "Tauri build script must not watch a missing capabilities path",
+        )
+
     def test_archive_equal_size_content_tampering_is_rejected(self):
         import pack_release
 
@@ -478,7 +498,10 @@ raise SystemExit(0)
             "release-v1.2.3-progressive_agent-desktop-x86_64.AppImage",
         )
         self.assert_appimage_checksum(appimages[0], checksums[0])
-        self.assertIn(b"fixture appimage release 1.2.3 native", appimages[0].read_bytes())
+        self.assertIn(
+            b"fixture appimage release 1.2.3 x86_64-unknown-linux-gnu",
+            appimages[0].read_bytes(),
+        )
 
         runtime_manifest = json.loads(
             (self.root / "desktop/runtime/runtime-manifest.json").read_text()
@@ -571,7 +594,12 @@ raise SystemExit(0)
         self.assertIn("--bundles", tauri_builds[0]["args"])
         self.assertIn("appimage", tauri_builds[0]["args"])
         self.assertIn("--locked", tauri_builds[0]["args"])
-        self.assertNotIn("--target", tauri_builds[0]["args"])
+        self.assertEqual(
+            tauri_builds[0]["args"][
+                tauri_builds[0]["args"].index("--target") + 1
+            ],
+            "x86_64-unknown-linux-gnu",
+        )
         self.assertNotIn("--debug", tauri_builds[0]["args"])
         self.assertFalse((self.root / "target/license-inventory").exists())
 
@@ -590,7 +618,10 @@ raise SystemExit(0)
             "release-v1.2.3-progressive_agent-debug-desktop-x86_64.AppImage",
         )
         self.assert_appimage_checksum(appimages[0], self.appimage_checksums()[0])
-        self.assertIn(b"fixture appimage debug 1.2.3 native", appimages[0].read_bytes())
+        self.assertIn(
+            b"fixture appimage debug 1.2.3 x86_64-unknown-linux-gnu",
+            appimages[0].read_bytes(),
+        )
         self.assertIn(
             b"fixture binary debug progressive-agent",
             (release / "progressive-agent").read_bytes(),
@@ -617,27 +648,71 @@ raise SystemExit(0)
         self.assertEqual(self.appimages(), [])
         self.assertFalse((self.base / "cargo-calls.jsonl").exists())
 
-    def test_existing_directory_never_deleted_or_overwritten(self):
+    def test_non_package_directory_is_never_deleted_or_overwritten(self):
         self.git("tag", "v1.2.3")
         out = self.release("release")
         out.mkdir()
         (out / "sentinel").write_text("keep")
-        self.assertNotEqual(self.run_pack("linux", "x86_64").returncode, 0)
+        result = self.run_pack("linux", "x86_64")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("MANIFEST.json", result.stderr)
         self.assertEqual((out / "sentinel").read_text(), "keep")
         self.assertEqual(self.archives(), [])
         self.assertEqual(self.appimages(), [])
 
-    def test_repeat_keeps_both_existing_outputs(self):
+    def test_repeat_replaces_previous_outputs(self):
         self.git("tag", "v1.2.3")
         self.successful("linux", "x86_64")
+        release = self.release("release")
         archive = self.archives()[0]
         appimage = self.appimages()[0]
-        before = self.sha(archive)
-        before_appimage = self.sha(appimage)
-        self.assertNotEqual(self.run_pack("linux", "x86_64").returncode, 0)
-        self.assertEqual(self.sha(archive), before)
-        self.assertEqual(self.sha(appimage), before_appimage)
-        self.assertTrue((self.release("release") / "plugins/webui/webui").is_file())
+        checksum = self.appimage_checksums()[0]
+        (release / "stale-file").write_text("old package")
+        archive.write_bytes(b"old archive")
+        appimage.write_bytes(b"old appimage")
+        checksum.write_text("old checksum")
+        self.successful("linux", "x86_64")
+        self.assertFalse((release / "stale-file").exists())
+        self.assertTrue((release / "plugins/webui/webui").is_file())
+        self.assert_appimage_checksum(appimage, checksum)
+        with tarfile.open(archive) as tar:
+            self.assertIn(
+                release.name + "/plugins/webui/webui", tar.getnames()
+            )
+        self.assertEqual(len(self.archives()), 1)
+        self.assertEqual(len(self.appimages()), 1)
+
+    def test_failed_rebuild_preserves_previous_outputs(self):
+        self.git("tag", "v1.2.3")
+        self.successful("linux", "x86_64")
+        release = self.release("release")
+        (release / "sentinel").write_text("keep")
+        archive = self.archives()[0]
+        appimage = self.appimages()[0]
+        checksum = self.appimage_checksums()[0]
+        before = (self.sha(archive), self.sha(appimage), checksum.read_text())
+        result = self.run_pack("linux", "x86_64", FAKE_BUILD_FAIL="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((release / "sentinel").read_text(), "keep")
+        self.assertEqual(
+            (self.sha(archive), self.sha(appimage), checksum.read_text()), before
+        )
+
+    def test_existing_output_symlink_is_refused(self):
+        self.git("tag", "v1.2.3")
+        sentinel = self.base / "sentinel"
+        sentinel.write_text("keep")
+        link = (
+            self.root
+            / "release-v1.2.3-progressive_agent-x86_64-unknown-linux-musl.tar.gz"
+        )
+        link.symlink_to(sentinel)
+        result = self.run_pack("linux", "x86_64")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("symlink", result.stderr.lower())
+        self.assertEqual(sentinel.read_text(), "keep")
+        self.assertTrue(link.is_symlink())
+        self.assertFalse(any(call[0] == "build" for call in self.calls()))
 
     def test_debug_and_release_names_do_not_collide(self):
         self.git("tag", "v1.2.3")
@@ -921,23 +996,24 @@ os.execv({real_git!r},['git',*sys.argv[1:]])
         self.assertEqual(self.git("tag", "--list"), "v9.9.9")
         self.assertFalse((self.root / "release-v9.9.9-progressive_agent").exists())
 
-    def test_explicit_rc_no_overwrite_keeps_directory_and_archive(self):
+    def test_explicit_rc_repeat_replaces_outputs(self):
         self.successful("linux", "x86_64", "--rc-version", "0.2.0-rc.1")
         release = self.rc_release()
         archive = self.archives()[0]
         appimage = self.appimages()[0]
-        before = self.sha(archive)
-        before_appimage = self.sha(appimage)
-        calls_before = len(self.calls())
-        result = self.run_pack("linux", "x86_64", "--rc-version", "0.2.0-rc.1")
-        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("overwrite", (result.stdout + result.stderr).lower())
-        self.assertEqual(self.sha(archive), before)
-        self.assertEqual(self.sha(appimage), before_appimage)
+        checksum = self.appimage_checksums()[0]
+        (release / "stale-file").write_text("old rc package")
+        archive.write_bytes(b"old rc archive")
+        result = self.successful(
+            "linux", "x86_64", "--rc-version", "0.2.0-rc.1"
+        )
+        self.assertFalse((release / "stale-file").exists())
         self.assertTrue((release / "plugins/webui/webui").is_file())
+        self.assert_appimage_checksum(appimage, checksum)
         self.assertEqual(len(self.archives()), 1)
         self.assertEqual(len(self.appimages()), 1)
-        self.assertEqual(len(self.calls()), calls_before)
+        self.assertEqual(len(self.calls()) > 0, True)
+        self.assertIn("release directory:", result.stdout)
 
     def test_package_webui_skips_desktop_and_works_without_tauri(self):
         self.git("tag", "v1.2.3")
@@ -982,7 +1058,7 @@ os.execv({real_git!r},['git',*sys.argv[1:]])
         self.assertEqual(self.appimages(), [])
         self.assertEqual(self.appimage_checksums(), [])
 
-    def test_existing_appimage_or_checksum_refuses_overwrite_without_deleting(self):
+    def test_existing_appimage_or_checksum_files_are_replaced(self):
         self.git("tag", "v1.2.3")
         for existing_name in [
             "release-v1.2.3-progressive_agent-desktop-x86_64.AppImage",
@@ -990,15 +1066,17 @@ os.execv({real_git!r},['git',*sys.argv[1:]])
         ]:
             with self.subTest(existing=existing_name):
                 sentinel = self.root / existing_name
-                sentinel.write_text("keep-me")
-                calls_before = len(self.calls())
-                result = self.run_pack("linux", "x86_64")
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("overwrite", result.stderr.lower())
-                self.assertEqual(sentinel.read_text(), "keep-me")
-                self.assertEqual(len(self.calls()), calls_before)
-                self.assertEqual(self.archives(), [])
-                sentinel.unlink()
+                sentinel.write_text("old output")
+                self.successful("linux", "x86_64", "--package", "desktop")
+                self.assertNotEqual(sentinel.read_text(), "old output")
+                self.assert_appimage_checksum(
+                    self.appimages()[0], self.appimage_checksums()[0]
+                )
+                for path in (
+                    *self.appimages(),
+                    *self.appimage_checksums(),
+                ):
+                    path.unlink()
 
     @staticmethod
     def _fake_type2_plugin_image(runtime_machine: int = 62) -> tuple[bytes, bytes]:
@@ -1073,14 +1151,20 @@ os.execv({real_git!r},['git',*sys.argv[1:]])
 
     def test_stale_appimage_in_bundle_dir_is_cleaned_before_tauri_build(self):
         self.git("tag", "v1.2.3")
-        bundle_dir = self.desktop_target / "release" / "bundle" / "appimage"
+        bundle_dir = (
+            self.desktop_target
+            / "x86_64-unknown-linux-gnu"
+            / "release"
+            / "bundle"
+            / "appimage"
+        )
         bundle_dir.mkdir(parents=True, exist_ok=True)
         stale = bundle_dir / "Progressive Agent_0.1.0_amd64.AppImage"
         stale.write_bytes(b"stale old version")
         self.successful("linux", "x86_64")
         self.assertFalse(stale.exists())
         self.assertIn(
-            b"fixture appimage release 1.2.3 native",
+            b"fixture appimage release 1.2.3 x86_64-unknown-linux-gnu",
             self.appimages()[0].read_bytes(),
         )
 
@@ -1181,7 +1265,6 @@ os.execv({real_git!r},['git',*sys.argv[1:]])
             self.assertIn(mod, result.stderr)
         self.assertIn("libgtk-3-dev", result.stderr)
         self.assertIn("libdbus-1-dev", result.stderr)
-        self.assertIn("cargo clean --manifest-path desktop/src-tauri/Cargo.toml", result.stderr)
         self.assertIn("--package webui", result.stderr)
         self.assertFalse(any(call[0] == "build" for call in self.calls()))
         self.assertEqual(self.archives(), [])

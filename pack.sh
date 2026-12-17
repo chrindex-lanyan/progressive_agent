@@ -6,6 +6,10 @@
 # `--package desktop` to build only one artifact. Other operating systems will
 # be added later.
 #
+# Re-running with the same version and target replaces only the previous
+# packaging outputs produced by this script after the new package is fully
+# built and verified; a failed build leaves previous outputs untouched.
+#
 # This script is independent of the caller's working directory: it resolves its
 # own location (including a symlinked entry point) and then execs the Python
 # helper with the original arguments.

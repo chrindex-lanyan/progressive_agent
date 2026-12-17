@@ -898,7 +898,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
   function initialize(workspaces,current){
     rows=workspaces;selected=current;selecting=false;filterQuery='';
     const search=$('workbench-search');if(search)search.value='';
-    $('workbench-add').hidden=false;$('workbench-sessions').hidden=true;$('workbench-main-empty').hidden=!!current;$('workbench-managed').hidden=false;$('workbench-legacy-note').hidden=true;
+    $('workbench-add').hidden=false;$('workbench-sessions').hidden=true;$('workbench-managed').hidden=false;$('workbench-legacy-note').hidden=true;
     renderList();busy();
     for(const branch of branches.values())load(branch);
     bindCurrentBranch();
@@ -923,7 +923,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     clock.clearInterval(activityTimer);activityTimer=null;clock.clearInterval(timeTimer);timeTimer=null;tooltip.close();closeSessionMenu();
     pendingLoads.clear();createOperations.clear();opening.clear();renderList();
     if(dialog.open)dialog.close();
-    $('workbench-add').hidden=true;$('workbench-managed').hidden=true;$('workbench-main-empty').hidden=true;$('workbench-legacy-note').hidden=true;message('');
+    $('workbench-add').hidden=true;$('workbench-managed').hidden=true;$('workbench-legacy-note').hidden=true;message('');
   }
   function showLegacy(){reset();$('workbench-sessions').hidden=false;$('workbench-legacy-note').hidden=false;}
   function setSession(id){if(id===sessionId)return;sessionId=id;for(const branch of branches.values())mark(branch);}

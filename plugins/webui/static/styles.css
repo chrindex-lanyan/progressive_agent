@@ -181,9 +181,6 @@ html[data-desktop-shell="true"] .window-controls{display:flex}
 .workbench-management{margin:8px 0;border:1px solid var(--line);border-radius:var(--radius-sm);padding:7px 9px;background:var(--soft)}
 .workbench-management .settings-system-grid{grid-template-columns:1fr}
 .workbench-management summary{cursor:pointer}
-#workbench-main-empty.workbench-main-empty{max-width:var(--measure-chat);width:calc(100% - var(--pad-x) * 2);margin:20px auto 0;padding:18px 20px;border-radius:12px}
-.workbench-main-empty p{margin:0;line-height:1.6}
-#workbench-main-empty:not([hidden]) ~ .conversation-scroll #transcript-empty{display:none}
 .workbench-directory-dialog,.workbench-management-dialog{border:1px solid var(--line);border-radius:var(--radius-lg);padding:20px;width:min(520px,calc(100vw - 28px));max-height:min(680px,calc(100dvh - 26px));overflow:auto;color:inherit;box-shadow:var(--shadow-lg)}
 .workbench-management-dialog header{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px}
 .workbench-management-dialog h2{margin:0}
@@ -1154,7 +1151,7 @@ div.settings-toggle-row{cursor:default}
   .pulse-metric dt,.pulse-metric dd{font-size:11px}
   .workbench-project-actions button{inline-size:32px;block-size:32px}
   .conversation-empty{padding:48px 10px}
-  .notice:not(#workbench-main-empty){margin:7px var(--pad-x)}
+  .notice{margin:7px var(--pad-x)}
   .login-card{padding:24px}
   .sidebar-foot{padding-top:14px}
   .questions-panel{margin:10px 0}

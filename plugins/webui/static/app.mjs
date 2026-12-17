@@ -57,7 +57,7 @@ function defaultSessionTitle(){
 }
 const workbench=createWorkbenchView({client:workbenchClient,live:()=>state.authenticated&&state.workbench,
   beforeSelect:checkWorkspaceSwitch,onSelect:switchWorkspace,onError:error=>{if(error.status===401)onError(error);},
-  defaultTitle:defaultSessionTitle,onListChange:()=>syncWorkbenchChrome(),onSessionsChange:(workspaceId,sessions)=>{
+  defaultTitle:defaultSessionTitle,onSessionsChange:(workspaceId,sessions)=>{
     if(state.authenticated&&state.workspaceId===workspaceId){state.sessions=sessions;}
   },
   onSessionArchive:()=>actions.lifecycle('archive'),
@@ -66,7 +66,7 @@ const workbench=createWorkbenchView({client:workbenchClient,live:()=>state.authe
   isSessionRunning:(wid,sid)=>state.workspaceId===wid&&state.session?.id===sid&&!!state.data?.active_run_id}).bind();
 let rendering=false,lastWorkbenchRunId;
 function renderTimelineAdjuncts({following}){actions.reconcileLocalInput();feedback.render();questions({autoScroll:following});}
-function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});runActionsMenu.sync();syncSessionManagement();auditExport.render();thinking.sync();renderImageUploads();renderUploadSubmission();composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();jobs.render();autoContinue.sync();plan.sync();blackboard.sync();usage.render();syncComposerModelBar();composerPickers.sync();fitComposerTextarea($('composer-input'));settings.sync();syncTeam();syncInspectorHint();workspaceFiles.syncCapabilities();emergencyTerminal.sync();reviews();navigation.sync();syncWorkbenchChrome();
+function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});runActionsMenu.sync();syncSessionManagement();auditExport.render();thinking.sync();renderImageUploads();renderUploadSubmission();composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();jobs.render();autoContinue.sync();plan.sync();blackboard.sync();usage.render();syncComposerModelBar();composerPickers.sync();fitComposerTextarea($('composer-input'));settings.sync();syncTeam();syncInspectorHint();workspaceFiles.syncCapabilities();emergencyTerminal.sync();reviews();navigation.sync();
     const workbenchRunId=state.data?.active_run_id??null;
     if(workbenchRunId!==lastWorkbenchRunId){lastWorkbenchRunId=workbenchRunId;workbench.refreshSessionStatus();}
   }finally{rendering=false;}}
@@ -103,39 +103,6 @@ function onError(error,target='chat-status',{login=false,observation=false}={}){
   const detail=humanizeError(error);
   // The RPC client already distinguishes a failed read retry from an uncertain write.
   status(target,error?.status===503?detail:detail+'；没有自动重试。','is-error');
-}
-// The main empty state derives from the workbench registry, not just bootstrap.
-function syncWorkbenchChrome(){
-  if(!state.workbench)return;
-  const chrome=workbench.chrome?.();
-  if(!chrome)return;
-  // A selected session owns #chat-meta and the transcript through the
-  // conversation view; the workbench empty state must not linger above it.
-  if(state.session){
-    const selectedMain=$('workbench-main-empty');
-    if(selectedMain)selectedMain.hidden=true;
-    return;
-  }
-  const main=$('workbench-main-empty'),meta=$('chat-meta');
-  let text,empty;
-  if(!chrome.total){
-    text='点击左栏的添加按钮，添加工作区。';
-    empty=text;
-  }else if(!chrome.current){
-    const names=chrome.names.slice(0,2).join('、');
-    text='已登记 '+chrome.total+' 个工作区'+(names?'：'+names:'')+'。点击工作区旁的添加按钮打开或新建会话。';
-    empty='从左栏工作区旁的添加按钮打开或新建会话。';
-  }else{
-    const stateText=chrome.current.archived?'已归档':'活动';
-    text=chrome.current.name+'（'+stateText+'）· 选择或新建会话';
-    empty=text;
-  }
-  if(meta)meta.textContent=text;
-  if(main){
-    main.hidden=false;
-    const paragraph=main.querySelector?.('p');
-    if(paragraph)paragraph.textContent=empty;
-  }
 }
 const imageViews=createImageViews(state,{rpc});
 const imageUploads=createImageUploads(state,{rpc,onChange:render,onError:message=>status('image-upload-status',message,'is-error')});
@@ -417,7 +384,6 @@ async function bootstrap(){
     workbench.initialize(registered,null);render();
     const link=workbench.resolveLink(rawHash);
     $('chat-title').textContent='选择或新建会话';
-    syncWorkbenchChrome();
     $('connection-status').textContent='已登录工作台';
     if(!link){
       if(rawHash)workbench.message(MISSING_WORKSPACE_ID,true);

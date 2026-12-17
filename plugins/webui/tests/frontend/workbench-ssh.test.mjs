@@ -50,7 +50,7 @@ function makeFakeDoc() {
     'workbench-directory-list', 'workbench-directory-form', 'workbench-directory-status',
     'workbench-directory-current', 'workbench-add', 'workbench-status', 'workbench-current',
     'workbench-list', 'workbench-empty', 'workbench-search', 'workbench-managed',
-    'workbench-legacy-note', 'workbench-sessions', 'workbench-main-empty',
+    'workbench-legacy-note', 'workbench-sessions',
     'workbench-mode-local', 'workbench-mode-ssh', 'workbench-local-pane', 'workbench-ssh-pane',
     'workbench-ssh-host', 'workbench-ssh-port', 'workbench-ssh-user', 'workbench-ssh-id',
     'workbench-ssh-root', 'workbench-ssh-auth-kind', 'workbench-ssh-key-wrap', 'workbench-ssh-key-path',

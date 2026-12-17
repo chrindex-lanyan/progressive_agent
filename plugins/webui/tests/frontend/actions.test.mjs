@@ -141,6 +141,27 @@ test('model saves use a non-blocking busy key and suppress duplicate clicks',asy
   assert.equal(f.state.busy.has('model'),false);
   assert.equal(f.state.modelDirty,false);
 });
+test('a model change attempted while a model write is in flight is ignored without overwriting the optimistic selection',async()=>{
+  let finish;
+  const f=fixture(async(method)=>{
+    if(method==='session.model.select')return new Promise(resolve=>{finish=resolve;});
+    return {};
+  });
+  f.state.capabilities.add('session.settings.live');
+  f.state.data={session:{id:'a'},metadata:{lifecycle:'active',revision:4,selection:{provider_id:'p',model_id:'old'}},controls:{}};
+  modelDraft(f);
+  f.state.catalog.providers.p.models.other={};
+  const pending=f.actions.model();
+  assert.equal(f.state.modelOptimistic?.selection.model_id,'new');
+  f.node('model-select').value='other';
+  await f.actions.model();
+  assert.equal(f.calls.length,1,'a second model write is suppressed while the first is pending');
+  assert.equal(f.state.modelOptimistic?.selection.model_id,'new','the pending optimistic selection is not overwritten');
+  finish({metadata:{lifecycle:'active',revision:5,selection:{provider_id:'p',model_id:'new'}}});
+  await pending;
+  assert.equal(f.state.modelOptimistic,null);
+  assert.equal(currentModelSelection(f.state).model_id,'new');
+});
 test('live model selection shows the chosen binding immediately and projects its receipt without waiting for a refresh',async()=>{
   const session={id:'a'},metadata=(revision,model_id)=>({session_id:'a',lifecycle:'active',revision,selection:{provider_id:'p',model_id}});
   let finish;
@@ -209,6 +230,25 @@ test('a live model receipt arriving after an operation hint cannot replace activ
     const stateReads=f.calls.filter(call=>call.method==='session.state');
     assert.equal(stateReads.length,2);assert.deepEqual(stateReads.at(-1),{method:'session.state',params:{session_id:'a',window:true}});
   }finally{controller.stop();}
+});
+test('an older prompt metadata receipt cannot overwrite a newer projected revision',async()=>{
+  const f=fixture(async(method)=>method==='session.prompt.set'?{metadata:{lifecycle:'active',revision:10,system_prompt:'old'}}:{});
+  const current={session:{id:'a'},metadata:{lifecycle:'active',revision:11,system_prompt:'new',selection:{provider_id:'p',model_id:'m'}},controls:{}};
+  f.state.data=current;
+  f.node('prompt-mode').value='override';f.node('prompt-override').value='x';f.state.promptDirty=true;
+  await f.actions.prompt(false);
+  assert.equal(f.state.data.metadata,current.metadata);
+  assert.equal(f.state.data.metadata.system_prompt,'new');
+  assert.equal(f.state.promptDirty,false);
+});
+test('a stale complete-state action reply cannot erase a newer revision',async()=>{
+  const f=fixture(async(method)=>method==='session.archive'?{state:{session:{id:'a'},metadata:{lifecycle:'archived',revision:10},window:{rounds:1}}}:{});
+  f.state.capabilities.add('session.state.window');
+  const current={session:{id:'a'},metadata:{lifecycle:'active',revision:11,selection:{provider_id:'p',model_id:'m'}},controls:{}};
+  f.state.data=current;
+  await f.actions.lifecycle('archive');
+  assert.equal(f.state.data,current);
+  assert.equal(f.state.data.metadata.selection.model_id,'m');
 });
 test('prompt save distinguishes empty override from null clearing',async()=>{
   const f=fixture();f.node('prompt-override').value='';await f.actions.prompt(false);await f.actions.prompt(true);

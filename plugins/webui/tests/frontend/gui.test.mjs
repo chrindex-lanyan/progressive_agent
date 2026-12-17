@@ -109,6 +109,11 @@ test('workspace search filters the rendered list and explains an empty result', 
   assert.equal(node('resume-btn').disabled, true);
   state.data.controls.needs_review = false;
   checkSwitch(false, /不兼容时请新建会话/);
+  for (const busy of ['model','thinking']) {
+    state.busy.add(busy);
+    checkSwitch(true, /不兼容时请新建会话/);
+    state.busy.delete(busy);
+  }
   assert.equal(node('tool-outcome-notice').hidden, true);
   state.capabilities.delete('session.model.select');
   checkSwitch(true, /当前 Core 不支持/);

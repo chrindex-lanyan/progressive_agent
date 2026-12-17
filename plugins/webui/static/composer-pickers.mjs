@@ -74,7 +74,7 @@ function createPicker(doc, config, controls) {
   const container = doc?.getElementById?.(config.containerId);
   const wrapper = doc?.getElementById?.(config.wrapperId);
   if (!source || !trigger || !menu) {
-    return {sync() {}, close() {}, isOpen: () => false, contains: () => false};
+    return {sync() {}, close() {}, refit() {}, isOpen: () => false, contains: () => false};
   }
 
   let groups = [];
@@ -121,11 +121,12 @@ function createPicker(doc, config, controls) {
 
   function choose(value) {
     if (source.disabled) return;
-    if (source.value !== value) {
-      source.value = value;
-      emitChange(source);
-    }
+    const changed = source.value !== value;
+    if (changed) source.value = value;
+    // Close and restore focus before the change handler runs: a synchronous
+    // render may disable the source while the permission/model write starts.
     close({restoreFocus: true});
+    if (changed) emitChange(source);
     sync();
   }
 
@@ -216,9 +217,9 @@ function createPicker(doc, config, controls) {
       button.dataset.selected = String(selectedNow);
     }
     if ((trigger.disabled || hidden) && open) close();
-    if (rebuilt && open) {
+    if (open) {
       fitFloatingToViewport(doc, menu);
-      focusOption();
+      if (rebuilt) focusOption();
     }
   }
 
@@ -260,7 +261,7 @@ function createPicker(doc, config, controls) {
     }
   });
 
-  const api = {sync, close, isOpen: () => open, contains};
+  const api = {sync, close, refit() { if (open) fitFloatingToViewport(doc, menu); }, isOpen: () => open, contains};
   return api;
 }
 
@@ -278,7 +279,7 @@ function createThinkingSlider(doc, controls) {
   const minLabel = doc?.getElementById?.('composer-thinking-min');
   const maxLabel = doc?.getElementById?.('composer-thinking-max');
   if (!source || !control || !trigger || !popover || !slider) {
-    return {sync() {}, close() {}, isOpen: () => false, contains: () => false};
+    return {sync() {}, close() {}, refit() {}, isOpen: () => false, contains: () => false};
   }
 
   let options = [];
@@ -448,7 +449,7 @@ function createThinkingSlider(doc, controls) {
     sync();
   });
 
-  const api = {sync, close, isOpen: () => open, contains};
+  const api = {sync, close, refit() { if (open) fitFloatingToViewport(doc, popover); }, isOpen: () => open, contains};
   return api;
 }
 
@@ -507,6 +508,11 @@ export function createComposerPickers(doc = globalThis.document) {
     },
     close() {
       controls.forgetAll();
+    },
+    refit() {
+      permission.refit();
+      model.refit();
+      thinking.refit();
     },
     permission,
     model,

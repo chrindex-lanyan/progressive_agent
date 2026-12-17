@@ -42,7 +42,7 @@ export function modelBindingDisplay(binding,provider,model){
 }
 
 export function createThinkingControls(state,{rpc,render,onError,refresh}){
-  let panelKey, panelModel, draft, reading, options, optimistic;
+  let panelKey, panelModel, draft, reading, options, optimistic, rebaseRevision;
   const supported=()=>state.capabilities.has(THINKING_SET);
   const configuration=()=>state.data?.configuration;
   const binding=()=>state.data?.metadata?.selection??configuration()?.selection;
@@ -58,13 +58,20 @@ export function createThinkingControls(state,{rpc,render,onError,refresh}){
   const writable=(block=sessionSettingBlock(state,THINKING_SET))=>{
     const available=levels();
     return !block&&!!binding()&&Number.isSafeInteger(revision())&&revision()>=0&&!!available
-      &&(available.length>0||!!saved())&&reading!==key();
+      &&(available.length>0||!!saved())&&!state.busy.has('model')&&reading!==key();
   };
   const settingBusy=()=>state.busy.has('model')||state.busy.has('thinking');
   const readable=()=>state.authenticated&&!!state.session&&supported()&&!state.busy.has('action')&&!settingBusy()&&reading!==key();
   function sync(){
     const nextKey=key(),nextModel=modelKey(),available=levels();
-    if(panelKey!==nextKey){panelKey=nextKey;draft=undefined;optimistic=undefined;}
+    if(panelKey!==nextKey){
+      // A save advances the session revision itself. Keep a newer draft only
+      // for that exact own revision; an external or model change still drops it.
+      const keepDraft=rebaseRevision!==null&&panelModel===nextModel&&revision()===rebaseRevision;
+      if(!keepDraft){draft=undefined;optimistic=undefined;}
+      rebaseRevision=null;
+      panelKey=nextKey;
+    }
     if(panelModel!==nextModel){panelModel=nextModel;status('thinking-status','');}
     if(draft&& !available?.includes(draft))draft=undefined;
     if(optimistic!==undefined&&optimistic!==''&&!available?.includes(optimistic))optimistic=undefined;
@@ -112,6 +119,7 @@ export function createThinkingControls(state,{rpc,render,onError,refresh}){
       :unavailable?'已保存挡位不再可用，请选择「继承模型默认」或有效挡位后保存。'
       :!available.length?(authority?.mode==='unsupported'?'当前会话模型使用的协议不提供思考挡位。当前会话模型：'+modelName+'。'
         :'当前模型没有通过 Core 校验的挡位。'+mappingHelp)
+      :state.busy.has('model')?'请等待模型切换完成后再设置思考挡位。'
       :select.disabled?'当前会话暂不可保存思考挡位。'
       :'挡位只应用于当前已保存的模型；切换模型会恢复继承。'+(missing.length?' 未提供给会话的挡位：'+missing.map(thinkingLevelText).join('、')+'。'+mappingHelp:'');
     $('thinking-note').textContent=note+(running&&!select.disabled?' 保存从下一个推理步骤生效，不改变已冻结的请求。':'');
@@ -154,12 +162,13 @@ export function createThinkingControls(state,{rpc,render,onError,refresh}){
       // A notice can reconcile before the RPC resolves. Do not rewind the
       // form or project a live receipt over an independently refreshed state.
       if(scope===key()){
+        const response=result?.state??result;
+        const savedRevision=live?result?.metadata?.revision:(response?.metadata?.revision??result?.metadata?.revision);
         if(!live){
-          const data=result?.state??result;
-          if(data?.session?.id===ctx.session_id){
-            if(state.capabilities.has('session.state.window')&&!data.window){
-              state.data={...state.data,metadata:data.metadata,configuration:data.configuration};
-            }else state.data=data;
+          if(response?.session?.id===ctx.session_id){
+            if(state.capabilities.has('session.state.window')&&!response.window){
+              state.data={...state.data,metadata:response.metadata,configuration:response.configuration};
+            }else state.data=response;
           }
           else if(result?.metadata&&state.data)state.data.metadata=result.metadata;
         }
@@ -170,6 +179,7 @@ export function createThinkingControls(state,{rpc,render,onError,refresh}){
           const savedNow=state.data?.metadata?.thinking_level??'';
           optimistic=savedNow===savingDraft?undefined:savingDraft;
         }
+        if(Number.isSafeInteger(savedRevision))rebaseRevision=savedRevision;
       }
       render();
       const message=level===null?'已恢复继承模型默认':'已保存会话思考挡位';
@@ -2016,11 +2026,12 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     $('create-session-toggle').disabled=$('create-session-btn').disabled;
     for(const id of ['prompt-override','prompt-mode'])$(id).disabled=!e.active||!e.manage||blocked||promptBusy||!state.capabilities.has('session.prompt.set');
     const modelBlock=sessionSettingBlock(state,'session.model.select',e);
+    const modelBusy=state.busy.has('model')||state.busy.has('thinking');
     const modelSwitchNote={no_session:'选择会话后可切换模型。',unsupported:'当前 Core 不支持会话模型切换。',
       loading:'正在读取会话状态。',workspace:'当前工作区不可写，无法切换模型。',inactive:'只有活跃会话才能切换模型。',
       needs_review:'先处理未确认的工具结果，再切换模型。',legacy_active:'运行期间不能切换模型，请等待本次运行结束。',
       busy:'会话尚不可接受模型切换，请等待操作完成或检查服务状态。'}[modelBlock];
-    for(const id of ['model-provider','model-select','model-save-btn'])$(id).disabled=!!modelBlock;
+    for(const id of ['model-provider','model-select','model-save-btn'])$(id).disabled=!!modelBlock||modelBusy;
     const switchNote=$('model-switch-note');
     if(switchNote)switchNote.textContent=modelSwitchNote||(d?.active_run_id?'保存从下一个推理步骤生效，不改变已冻结的请求。':'')
       +'保存时 Core 会检查模型能否保留现有历史；不兼容时请新建会话。';

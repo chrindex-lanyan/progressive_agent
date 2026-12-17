@@ -302,3 +302,38 @@ test('thinking control opens a floating discrete slider that previews and commit
   assert.equal(slider.disabled, true);
   assert.equal(popover.hidden, true);
 });
+
+test('permission choice closes and restores focus before dispatching change', () => {
+  const f = fixture();
+  const trigger = f.nodes.get('composer-permission-trigger');
+  const menu = f.nodes.get('composer-permission-menu');
+  let hiddenAtChange = null;
+  let focusedAtChange = null;
+  f.permission.onchange = () => {
+    hiddenAtChange = menu.hidden;
+    focusedAtChange = trigger.focused;
+  };
+  click(trigger);
+  const option = descendants(menu).find(item => item.dataset?.value === 'read-only');
+  click(option);
+  assert.equal(hiddenAtChange, true, 'the menu is already closed when change handlers re-render');
+  assert.equal(focusedAtChange, true, 'focus returns to the trigger before the source can be disabled');
+  assert.equal(trigger.focused, true);
+});
+
+test('open picker menus refit on resize and on sync without rebuilding options', () => {
+  const f = fixture();
+  const trigger = f.nodes.get('composer-model-trigger');
+  const menu = f.nodes.get('composer-model-menu');
+  f.doc.defaultView = {innerWidth: 320};
+  let rect = {left: 280, right: 480, width: 200};
+  menu.getBoundingClientRect = () => rect;
+  click(trigger);
+  assert.equal(menu.style.transform, 'translateX(-168px)');
+  rect = {left: 40, right: 240, width: 200};
+  f.pickers.refit();
+  assert.equal(menu.style.transform, '');
+  rect = {left: 280, right: 480, width: 200};
+  f.pickers.sync();
+  assert.equal(menu.style.transform, 'translateX(-168px)');
+});

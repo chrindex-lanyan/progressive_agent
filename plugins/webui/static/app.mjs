@@ -661,7 +661,7 @@ const composerAttachments=bindComposerAttachments($);
 $('composer-form').onsubmit=e=>{e.preventDefault();actions.send();};
 $('composer-permission-mode').onchange=permission.change;
 $('composer-input').oninput=()=>{if(state.session)state.drafts.set(state.session.id,$('composer-input').value);fitComposerTextarea($('composer-input'),undefined,{force:true});};
-window.addEventListener('resize',()=>fitComposerTextarea($('composer-input')));
+window.addEventListener('resize',()=>{fitComposerTextarea($('composer-input'));composerPickers.refit();});
 if(typeof ResizeObserver==='function'){const input=$('composer-input');new ResizeObserver(()=>fitComposerTextarea(input)).observe(input);}
 $('composer-images').oninput=()=>{const paths=$('composer-images').value;if(state.session)state.imageDrafts.set(state.session.id,paths);composerAttachments.summarize(paths);};
 $('composer-image-files').onchange=event=>{
@@ -734,7 +734,7 @@ function syncComposerModelBar(){
     modelSel.replaceChildren(...nodes);
   }
   if(modelSel.value!==activeKey)modelSel.value=activeKey;
-  modelSel.disabled=!state.capabilities.has('session.model.select')||$('model-save-btn')?.disabled||state.busy.has('action');
+  modelSel.disabled=!state.capabilities.has('session.model.select')||$('model-save-btn')?.disabled||state.busy.has('action')||state.busy.has('model')||state.busy.has('thinking');
   modelSel.title=hasBinding?binding.provider_id+' / '+binding.model_id:'切换当前会话模型';
   const srcThink=$('thinking-level');
   const opts=[...(srcThink?.options??[])];

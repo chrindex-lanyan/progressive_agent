@@ -87,7 +87,8 @@ AppImage 打包。完整方案见
 - 实机验收：`WebviewWindow::set_cookie` 行为与回退路径、GNOME/KDE 托盘可见性
   （含 GNOME 未装 AppIndicator 扩展时的关闭行为）、DBus 单实例、原生下载/拖拽/剪贴板、
   AppImage 手动替换升级和进程回收。
-- 正式品牌图标资产（当前 `src-tauri/icons/` 为占位 PNG）与发布说明/SHA-256 清单。
+- 发布说明与 SHA-256 清单；品牌图标已与 WebUI 共用 `icon.svg` 并重新生成
+  `src-tauri/icons/` PNG，打包前需在目标系统复核 AppImage/托盘显示效果。
 - 基于桌面锁文件补齐第三方许可证核对材料（含 WebKitGTK/GTK 等系统运行库声明）。
 
 ## 构建

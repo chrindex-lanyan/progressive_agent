@@ -10,7 +10,8 @@ import {createExports} from './exports.mjs';
 import {createImageViews,imageSources} from './images.mjs';
 import {createImageUploads,canUploadImages,imageUploadSupported} from './image-uploads.mjs';
 import {bindComposerAttachments} from './composer-attachments.mjs';
-import {fitComposerSelect,fitComposerTextarea,supportsFieldSizing} from './composer-sizing.mjs';
+import {createComposerPickers} from './composer-pickers.mjs';
+import {fitComposerTextarea} from './composer-sizing.mjs';
 import {installDesktopWindowChrome} from './desktop-window.mjs';
 import {createRunActionsMenu} from './run-actions-menu.mjs';
 import {createArtifactViews} from './artifacts.mjs';
@@ -35,6 +36,7 @@ installFieldHelp();
 installDesktopWindowChrome();
 const paneResizers=installPaneResizers();
 const state=createState(),rpc=createRpc(undefined,{workspace:()=>state.workbench?state.workspaceId:undefined});
+const composerPickers=createComposerPickers(document);
 const diskUsagePanel=$('session-disk-usage');
 const diskUsageRefresh=$('session-disk-refresh');
 let diskUsageEpoch, diskUsageRequest;
@@ -64,7 +66,7 @@ const workbench=createWorkbenchView({client:workbenchClient,live:()=>state.authe
   isSessionRunning:(wid,sid)=>state.workspaceId===wid&&state.session?.id===sid&&!!state.data?.active_run_id}).bind();
 let rendering=false,lastWorkbenchRunId;
 function renderTimelineAdjuncts({following}){actions.reconcileLocalInput();feedback.render();questions({autoScroll:following});}
-function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});runActionsMenu.sync();syncSessionManagement();auditExport.render();thinking.sync();renderImageUploads();renderUploadSubmission();composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();jobs.render();autoContinue.sync();plan.sync();blackboard.sync();usage.render();syncComposerModelBar();fitComposerTextarea($('composer-input'));settings.sync();syncTeam();syncInspectorHint();if(inspectorSpace.current()!=='session')$('inspector-more').hidden=true;workspaceFiles.syncCapabilities();emergencyTerminal.sync();reviews();navigation.sync();syncWorkbenchChrome();
+function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});runActionsMenu.sync();syncSessionManagement();auditExport.render();thinking.sync();renderImageUploads();renderUploadSubmission();composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();jobs.render();autoContinue.sync();plan.sync();blackboard.sync();usage.render();syncComposerModelBar();composerPickers.sync();fitComposerTextarea($('composer-input'));settings.sync();syncTeam();syncInspectorHint();if(inspectorSpace.current()!=='session')$('inspector-more').hidden=true;workspaceFiles.syncCapabilities();emergencyTerminal.sync();reviews();navigation.sync();syncWorkbenchChrome();
     const workbenchRunId=state.data?.active_run_id??null;
     if(workbenchRunId!==lastWorkbenchRunId){lastWorkbenchRunId=workbenchRunId;workbench.refreshSessionStatus();}
   }finally{rendering=false;}}
@@ -749,10 +751,6 @@ function syncComposerModelBar(){
     thinkSel.disabled=srcThink.disabled||state.busy.has('action');
     thinkSel.title=thinkSel.value===''?'切换思考档位（继承模型默认）':'切换思考档位';
   }
-  if(!supportsFieldSizing()){
-    fitComposerSelect(modelSel);
-    if(thinkVisible)fitComposerSelect(thinkSel);
-  }
 }
 if($('composer-model-select'))$('composer-model-select').onchange=async()=>{
   const raw=$('composer-model-select').value;
@@ -762,6 +760,7 @@ if($('composer-model-select'))$('composer-model-select').onchange=async()=>{
   await actions.model();
   if($('model-status')?.classList?.contains('is-error'))status('chat-status',$('model-status').textContent,'is-error');
   syncComposerModelBar();
+  composerPickers.sync();
 };
 if($('composer-thinking-select'))$('composer-thinking-select').onchange=async()=>{
   const src=$('thinking-level');if(!src)return;
@@ -770,6 +769,7 @@ if($('composer-thinking-select'))$('composer-thinking-select').onchange=async()=
   await thinking.save();
   if($('thinking-status')?.classList?.contains('is-error'))status('chat-status',$('thinking-status').textContent,'is-error');
   syncComposerModelBar();
+  composerPickers.sync();
 };
 const appMenu=createAppMenu({onSettings:()=>settings.open(),onReconnect:()=>{
   if(workbenchHydrating)return;

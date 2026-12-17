@@ -231,9 +231,9 @@ async function exerciseTaskLayout(input,draft) {
   check($('inspector-extra-tabs').hidden,'secondary tabs visible by default');$('inspector-more').click();
   const tab=id=>document.querySelector('#inspector-nav [aria-controls="'+id+'"]');
   tab('approvals-panel').focus();key(tab('approvals-panel'),'ArrowRight');check(document.activeElement===tab('activity-details') && $('activity-details').open,'activity inaccessible from approvals by keyboard');
-  check($('session-pulse').closest('.composer-footer') && !$('activity-details').contains($('session-pulse')) && $('queue-list').textContent.includes('后台任务通知') && $('queue-list').textContent.includes('不是用户指令或团队授权'),'lost composer metrics or machine origin');
-  const pulseRect=$('session-pulse').getBoundingClientRect(),sendRect=$('send-btn').getBoundingClientRect();
-  check(pulseRect.width>0 && pulseRect.right<=sendRect.left && Math.abs(pulseRect.top+pulseRect.height/2-sendRect.top-sendRect.height/2)<2,'quick usage is not beside the send action');
+  check($('session-pulse').parentElement?.id==='composer-form' && !$('activity-details').contains($('session-pulse')) && $('queue-list').textContent.includes('后台任务通知') && $('queue-list').textContent.includes('不是用户指令或团队授权'),'lost composer metrics or machine origin');
+  const pulseRect=$('session-pulse').getBoundingClientRect(),cardRect=$('composer-form .composer-card').getBoundingClientRect();
+  check(pulseRect.width>0 && Math.abs((pulseRect.left+pulseRect.right)/2-(cardRect.left+cardRect.right)/2)<=2 && pulseRect.top>=cardRect.bottom-1 && pulseRect.bottom<=innerHeight+1,'quick usage is not centered below the composer input');
   const jobButton=cap=>$('jobs-list').querySelector('[data-cap="'+cap+'"]');
   await until(()=>jobButton('job.wait') && !jobButton('job.wait').disabled,'job unavailable on activity page');
   jobButton('job.wait').click();await until(()=>controls.includes('job.wait')&&!jobButton('job.cancel').disabled,'job wait did not settle');

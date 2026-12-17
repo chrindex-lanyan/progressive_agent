@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="pa-icon-title pa-icon-desc">
+  <title id="pa-icon-title">PA — Progressive Agent</title>
+  <desc id="pa-icon-desc">Indigo-to-violet rounded tile with a geometric PA monogram and an ascending progress arc.</desc>
+  <defs>
+    <linearGradient id="pa-bg" x1="80" y1="40" x2="440" y2="472" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#4B4FD8"/>
+      <stop offset="0.55" stop-color="#5B4EE0"/>
+      <stop offset="1" stop-color="#7A4AD6"/>
+    </linearGradient>
+    <linearGradient id="pa-ink" x1="100" y1="130" x2="420" y2="390" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#E9E8FF"/>
+    </linearGradient>
+    <radialGradient id="pa-glow" cx="0.28" cy="0.18" r="0.72">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.32"/>
+      <stop offset="0.55" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="20" y="20" width="472" height="472" rx="116" fill="url(#pa-bg)"/>
+  <rect x="20" y="20" width="472" height="472" rx="116" fill="url(#pa-glow)"/>
+  <rect x="28" y="28" width="456" height="456" rx="108" fill="none" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="4"/>
+  <path d="M94 418 C176 464 330 466 414 410" fill="none" stroke="#9BF0E3" stroke-width="16" stroke-linecap="round" opacity="0.9"/>
+  <circle cx="424" cy="400" r="14" fill="#D9FFF8"/>
+  <g fill="none" stroke="url(#pa-ink)" stroke-width="46" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M104 365 V147 H188 C238 147 270 180 270 222 C270 264 238 296 188 296 H104"/>
+    <path d="M300 365 L356 155 L412 365"/>
+    <path d="M316 295 H394" stroke-width="32"/>
+  </g>
+</svg>

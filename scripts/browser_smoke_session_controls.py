@@ -458,9 +458,9 @@ def exercise_approval_dock(ui, endpoint, token, workspace, fixture, report, obse
         const bar=document.querySelector('.composer-attachment-bar');
         const toggle=document.querySelector('#composer-attachment-toggle');
         const permission=document.querySelector('#composer-permission');
-        const select=document.querySelector('#composer-permission-mode');
-        if (toggle.hidden || permission.hidden || select.offsetParent===null) return true;
-        const a=bar.getBoundingClientRect(), b=select.getBoundingClientRect();
+        const trigger=document.querySelector('#composer-permission-trigger');
+        if (toggle.hidden || permission.hidden || !trigger || trigger.offsetParent===null) return true;
+        const a=bar.getBoundingClientRect(), b=trigger.getBoundingClientRect();
         const send=document.querySelector('#send-btn').getBoundingClientRect();
         return Math.abs(a.height-send.height)<=1
           && Math.abs((a.top+a.bottom)/2-(b.top+b.bottom)/2)<=1.5 && a.right<=b.left;

@@ -41,6 +41,7 @@
   --fill-hover: #4248b5;
   --on-fill: #fafbff;
   --brand-gradient: linear-gradient(135deg, #5158cc 0%, #7060d6 100%);
+  --brand-accent: #9cf0e4;
   --accent-rail: #a6ace4;
   --tool-accent: #66b3a6;
   --focus: #5158cc;
@@ -134,6 +135,7 @@
   --fill-hover: #5f66dc;
   --on-fill: #fafbff;
   --brand-gradient: linear-gradient(135deg, #585fd4 0%, #7c6ae0 100%);
+  --brand-accent: #a5f3ea;
   --accent-rail: #5e65a8;
   --tool-accent: #79c7ba;
   --focus: #a8b1ff;

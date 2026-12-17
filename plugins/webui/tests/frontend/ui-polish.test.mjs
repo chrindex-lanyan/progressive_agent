@@ -198,13 +198,19 @@ test('minimal harness WebUI consolidates usage/run inspector tab and removes dea
   assert.match(styles, /\[data-tab-panel="true"\]:not\(\[data-tab-group-member="true"\]\)>summary\{display:none!important\}/);
 });
 
-test('composer model selector gets wider budget while thinking selector stays compact', () => {
+test('composer uses custom chip pickers and a discrete thinking slider', () => {
   const styles = read('styles.css');
   const app = read('app.mjs');
-  assert.match(styles, /#composer-form \.composer-model-bar select\{[^}]*field-sizing:content/);
-  assert.match(styles, /#composer-form \.composer-model-bar select#composer-model-select\{[^}]*min-width:min\(9rem,44vw\);[^}]*max-width:min\(22rem,58vw\)/);
-  assert.match(styles, /#composer-form \.composer-model-bar select#composer-thinking-select\{[^}]*max-width:5\.25rem/);
+  const pickers = read('composer-pickers.mjs');
+  assert.match(styles, /\.composer-native-select\{display:none!important\}/);
+  assert.match(styles, /\.composer-picker-trigger\{[^}]*height:30px/);
+  assert.match(styles, /\.composer-picker-menu\{[^}]*box-shadow:var\(--shadow-lg\)/);
+  assert.match(styles, /\.composer-thinking-thumb\{[^}]*border:2px solid var\(--blue-fill\)/);
+  assert.match(styles, /\.composer-thinking-range\{[^}]*opacity:0/);
+  assert.match(app, /composerPickers\.sync\(\)/);
   assert.match(app, /o\.value===''&&o\.textContent==='继承模型默认'\?'默认':o\.textContent/);
+  assert.match(pickers, /createComposerPickers/);
+  assert.match(pickers, /composer-thinking-slider/);
 });
 
 test('tool cards use a lighter teal rail distinct from reasoning accents', () => {

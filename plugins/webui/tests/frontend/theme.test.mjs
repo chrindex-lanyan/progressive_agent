@@ -38,17 +38,23 @@ test('same-origin parser-blocking bootstrap and both styles precede the app', ()
   assert.match(head, /<script src="\/static\/theme\.js"><\/script><link rel="stylesheet" href="\/static\/styles\.css"><link rel="stylesheet" href="\/static\/theme\.css"><script type="module" src="\/static\/app\.mjs">/);
 });
 
-test('brand mark uses PA monogram with inline SVG favicon and zero hardcoded hex in styles.css', () => {
+test('brand mark uses PA monogram, shared SVG favicon and zero hardcoded hex in styles.css', () => {
   const html = asset('index.html');
   const head = html.split('</head>')[0];
   const styles = asset('styles.css');
   const theme = asset('theme.css');
-  assert.match(head, /<\/title><link rel="icon" type="image\/svg\+xml" href="data:image\/svg\+xml,[^"]*PA[^"]*"><script src="\/static\/theme\.js"><\/script>/);
+  const icon = asset('icon.svg');
+  assert.match(head, /<\/title><link rel="icon" type="image\/svg\+xml" href="\/static\/icon\.svg"><script src="\/static\/theme\.js"><\/script>/);
+  assert.match(icon, /<title id="pa-icon-title">PA — Progressive Agent<\/title>/);
+  assert.match(icon, /<path d="M94 418 C176 464 330 466 414 410"/);
+  assert.match(icon, /<path d="M104 365 V147 H188 C238 147 270 180 270 222 C270 264 238 296 188 296 H104"/);
+  assert.equal(readFileSync(new URL('../../../../desktop/src-tauri/icons/icon.svg', import.meta.url), 'utf8'), icon);
   assert.match(html, /<div class="brand-mark" aria-hidden="true">PA<\/div>/);
   assert.match(html, /<span class="brand-mark small" aria-hidden="true">PA<\/span>/);
   assert.doesNotMatch(html, /class="brand-mark[^"]*"[^>]*>P</);
   assert.match(styles, /\.brand-mark\{[^}]*width:42px;height:42px;[^}]*font-size:16px;/);
   assert.match(styles, /\.brand-mark\.small\{width:26px;height:26px;border-radius:7px;font-size:11\.5px;box-shadow:none\}/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.brand-mark::after\{[^}]*background:var\(--brand-accent\)/);
   assert.match(styles, /\.inspector-nav\[data-unified="true"\]\{display:grid;grid-template-columns:repeat\(auto-fit,minmax\(86px,1fr\)\)/);
   assert.match(styles, /\.inspector-nav\[data-unified="true"\] button\{min-width:0;min-height:30px;padding:6px 4px;font-size:12px;white-space:nowrap;/);
   assert.match(styles, /\.inspector-nav\[data-unified="true"\] \.inspector-extra-tabs\{display:contents\}/);

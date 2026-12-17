@@ -938,6 +938,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
   let lastConnectionEpoch = Number.isSafeInteger(state.connectionEpoch) ? state.connectionEpoch : 0;
   let lastSystemSignature = null;
   const pendingKeys = new Map(), clearCredentialKeys = new Set(), newProviderKeys = new Map();
+  const CREDENTIAL_STATE_LABELS = Object.freeze({configured:'读取时凭据可用',missing:'读取时缺少凭据',unreadable:'读取时凭据文件不可读/权限不符',not_referenced:'读取时未引用凭据'});
   const collapsedProviders = new Set(), collapsedModels = new Set(), deletedProviders = [], probeStates = new Map();
   const providerViews = new Map(), modelViews = new Map(), modelPanes = new Map();
   let railProviderKey = null, railModelKey = null;
@@ -1568,15 +1569,12 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
   // Between an accepted receipt and the authoritative catalog GET the credential
   // source is not known yet: neither "pending write" nor "pending clear" may
   // survive that window, and the pre-save draft is not an authoritative source.
-  // Only the affected summaries change; the dialog is not rebuilt.
+  // Only the affected credential dots change; the dialog is not rebuilt.
   function showCredentialReadBackWait(ids = null) {
     for (const provider of draft?.providers ?? []) {
       if (ids && !ids.has(provider.id)) continue;
-      const summary = $('settings-provider-' + provider.key + '-credential-summary');
-      if (summary) {
-        summary.textContent = '凭据：本次写入已提交，正在等待服务端目录确认凭据来源。';
-        summary.title = summary.textContent;
-      }
+      const dot = $('settings-provider-' + provider.key + '-credential-summary');
+      applyCredentialDot(dot, 'is-warn', '凭据：本次写入已提交，正在等待服务端目录确认凭据来源。');
     }
   }
   function requireProviderRefresh() {
@@ -1600,11 +1598,40 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     if (pendingKeys.has(provider.key)) return '凭据：已输入新密钥（不回显）。';
     const env = typeof provider.api_key_env === 'string' ? provider.api_key_env : '';
     const file = typeof provider.api_key_file === 'string' ? provider.api_key_file : '';
-    if (!env && !file) return '凭据未配置：可直填密钥或配置高级来源（NOT_READY）。';
+    if (!env && !file) return '凭据未配置：可直填密钥或配置高级来源。';
     const parts = [];
     if (env) parts.push('环境变量：' + env);
     if (file) parts.push('凭据文件：已配置');
     return '凭据：' + parts.join(' · ');
+  }
+  function credentialIndicator(provider) {
+    const stateValue = credentialStates[provider.id];
+    const readTime = stateValue ? (CREDENTIAL_STATE_LABELS[stateValue] ?? String(stateValue)) : '';
+    const summary = credentialSummary(provider);
+    const detail = summary.startsWith('凭据未配置') && stateValue === 'configured' ? '' : summary;
+    const label = [detail, readTime].filter(Boolean).join(' · ') || summary;
+    let tone = 'is-warn';
+    if (clearCredentialKeys.has(provider.key)) tone = 'is-warn';
+    else if (pendingKeys.has(provider.key)) tone = 'is-ok';
+    else if (stateValue) tone = stateValue === 'configured' ? 'is-ok' : 'is-error';
+    else {
+      const env = typeof provider.api_key_env === 'string' ? provider.api_key_env.trim() : '';
+      const file = typeof provider.api_key_file === 'string' ? provider.api_key_file.trim() : '';
+      tone = env || file ? 'is-ok' : 'is-error';
+    }
+    return {tone, label};
+  }
+  function applyCredentialDot(dot, tone, label) {
+    if (!dot) return;
+    dot.className = 'settings-credential-dot ' + tone;
+    dot.title = label;
+    dot.setAttribute?.('aria-label', label);
+    dot.dataset.tone = tone === 'is-ok' ? 'ok' : tone === 'is-error' ? 'error' : 'warn';
+  }
+  function syncCredentialDot(provider, dot = $('settings-provider-' + provider.key + '-credential-summary')) {
+    if (!dot) return;
+    const {tone, label} = credentialIndicator(provider);
+    applyCredentialDot(dot, tone, label);
   }
   function textField(parent, id, labelText, value, onInput, {type = 'text', placeholder = '', hint = '', min = null, max = null, maxLength = null, className = ''} = {}) {
     const wrap = el(doc, 'div', 'settings-field' + (className ? ' ' + className : ''));
@@ -1724,10 +1751,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
         status('settings-status', '服务商目标已编辑；请重新打开“发现模型”。', 'is-ok');
       }
     }
-    if (previousCredentials) {
-      const summary = $('settings-provider-' + provider.key + '-credential-summary');
-      if (summary) { summary.textContent = credentialSummary(provider); summary.title = summary.textContent; }
-    }
+    if (previousCredentials) syncCredentialDot(provider);
     recomputeDirty();
     if (field === 'name') renderDefaults();
     if (field === 'profile' || field === 'web_search') renderProviders();
@@ -1783,16 +1807,14 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     const head = el(doc, 'header', 'settings-provider-head');
     const identity = el(doc, 'div', 'settings-provider-identity');
     const title = el(doc, 'h3', '', '服务商 ' + (provider.name || provider.id || '（新）'));
-    const summary = el(doc, 'p', 'hint settings-credential-summary', credentialSummary(provider));
-    summary.id = 'settings-provider-' + provider.key + '-credential-summary';
-    summary.title = summary.textContent;
-    identity.append(title, summary);
+    const dot = el(doc, 'span', 'settings-credential-dot');
+    dot.id = 'settings-provider-' + provider.key + '-credential-summary';
+    dot.setAttribute?.('role', 'img');
+    syncCredentialDot(provider, dot);
+    const titleRow = el(doc, 'div', 'settings-provider-title');
+    titleRow.append(title, dot);
+    identity.append(titleRow);
     const badges = el(doc, 'div', 'settings-provider-badges');
-    const stateValue = credentialStates[provider.id];
-    const stateLabels = {configured: '读取时凭据可用', missing: '读取时缺少凭据', unreadable: '读取时凭据文件不可读/权限不符', not_referenced: '读取时未引用凭据'};
-    if (pendingKeys.has(provider.key)) badges.append(el(doc, 'span', 'badge is-ok', '新密钥待保存'));
-    else if (clearCredentialKeys.has(provider.key)) badges.append(el(doc, 'span', 'badge is-warn', '将清除密钥'));
-    else if (stateValue) badges.append(el(doc, 'span', 'badge ' + (stateValue === 'configured' ? 'is-ok' : 'is-warn'), stateLabels[stateValue] ?? stateValue));
     if (provider.enabled === false) badges.append(el(doc, 'span', 'badge is-warn', '已停用'));
     const profileTag = PROFILE_SHORT_LABELS[provider.profile];
     if (profileTag) badges.append(el(doc, 'span', 'badge', profileTag));
@@ -1889,8 +1911,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
         if (!credentialsAvailable()) return;
         if (value) { pendingKeys.set(provider.key, value); clearCredentialKeys.delete(provider.key); }
         else pendingKeys.delete(provider.key);
-        const note = $('settings-provider-' + provider.key + '-credential-summary');
-        if (note) { note.textContent = credentialSummary(provider); note.title = note.textContent; }
+        syncCredentialDot(provider);
         recomputeDirty();
       },
       {type: 'password', placeholder: '直接粘贴 API 密钥（服务端私有文件 0600，不回显）',
@@ -2793,8 +2814,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     for (const provider of draft?.providers ?? []) {
       const input = $('settings-provider-' + provider.key + '-api-key');
       if (input) input.value = '';
-      const summary = $('settings-provider-' + provider.key + '-credential-summary');
-      if (summary) { summary.textContent = credentialSummary(provider); summary.title = summary.textContent; }
+      syncCredentialDot(provider);
     }
     recomputeDirty();
     $('settings-btn')?.setAttribute('aria-expanded', 'false');

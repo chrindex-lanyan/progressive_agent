@@ -400,14 +400,14 @@ export function createPluginManagerView(state, {
     const canSave = pluginRegistryOperationSupported(state, 'config.set');
 
     if (plugin.id === 'webui' || plugin.config_managed_by === 'ingress.settings') {
-      container.append(el(document, 'p', 'hint', '内置 WebUI 启动参数与实时状态位于下方高级面板。'));
-      const openBtn = el(document, 'button', '', '展开启动设置');
+      container.append(el(document, 'p', 'hint', '内置 WebUI 启动配置位于下方高级面板。'));
+      const openBtn = el(document, 'button', '', '编辑启动设置');
       openBtn.type = 'button';
       openBtn.onclick = () => {
         const legacy = $('settings-ingress-legacy-details');
         if (legacy) { legacy.open = true; legacy.scrollIntoView?.({behavior: 'smooth', block: 'nearest'}); }
-        const ro = $('settings-ingress-readonly-details');
-        if (ro) ro.open = true;
+        const edit = $('settings-ingress-edit-details');
+        if (edit) edit.open = true;
         onOpenLegacyIngress?.();
       };
       container.append(openBtn);

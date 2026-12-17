@@ -1349,21 +1349,42 @@ test('api_key_env may be empty for file-only credentials and both empty remains 
   neither.providers[0].api_key_file='';
   assert.deepEqual(validateDraft(neither), []);
 });
-test('provider credential summary shows env/file state and NOT_READY without exposing the path', async t => {
+test('provider credential dot exposes env/file state and missing state without visible text or the path', async t => {
   const f=fixture(t);
   await f.view.load();
   const key=f.view.draft().providers[0].key;
   const id='settings-provider-'+key+'-credential-summary';
-  const summary=descendants(f.node('settings-providers')).find(n=>n.id===id);
-  assert.ok(summary, 'credential summary missing');
-  assert.match(summary.textContent, /环境变量：PA_PROVIDER_API_KEY/);
-  assert.match(summary.textContent, /凭据文件：已配置/);
-  assert.equal(summary.textContent.includes('/run/secrets/fake-provider.key'), false);
+  const dot=descendants(f.node('settings-providers')).find(n=>n.id===id);
+  assert.ok(dot, 'credential dot missing');
+  assert.equal(dot.textContent,'', 'credential details stay out of the visible card text');
+  assert.equal(dot.className,'settings-credential-dot is-ok');
+  assert.equal(dot.dataset.tone,'ok');
+  assert.match(dot.title, /环境变量：PA_PROVIDER_API_KEY/);
+  assert.match(dot.title, /凭据文件：已配置/);
+  assert.equal(dot.getAttribute('aria-label'),dot.title);
+  assert.equal(dot.title.includes('/run/secrets/fake-provider.key'), false);
   f.view.updateProviderField(key, 'api_key_env', '');
-  assert.match(summary.textContent, /凭据文件：已配置/);
-  assert.doesNotMatch(summary.textContent, /NOT_READY/);
+  assert.match(dot.title, /凭据文件：已配置/);
+  assert.doesNotMatch(dot.title, /未配置/);
+  assert.equal(dot.dataset.tone,'ok');
   f.view.updateProviderField(key, 'api_key_file', '');
-  assert.match(summary.textContent, /NOT_READY/);
+  assert.match(dot.title, /凭据未配置/);
+  assert.equal(dot.dataset.tone,'error');
+  assert.equal(dot.className,'settings-credential-dot is-error');
+});
+test('provider credential dot turns red for a non-configured read-time state', async t => {
+  const f=fixture(t, method => method==='provider.settings.get'
+    ? {catalog:clone(editable), credential_state:{legacy:'unreadable'}, credentials_supported:true}
+    : defaultHandler(method), {capabilities:[...SETTINGS_CAPABILITIES,'provider.settings.credentials']});
+  await f.view.load();
+  const key=f.view.draft().providers[0].key;
+  const dot=descendants(f.node('settings-providers')).find(n=>n.id==='settings-provider-'+key+'-credential-summary');
+  assert.ok(dot,'credential dot missing');
+  assert.equal(dot.textContent,'');
+  assert.equal(dot.dataset.tone,'error');
+  assert.equal(dot.className,'settings-credential-dot is-error');
+  assert.match(dot.title, /读取时凭据文件不可读\/权限不符/);
+  assert.equal(dot.title,dot.getAttribute('aria-label'));
 });
 test('file-only credential saves an empty api_key_env with the api_key_file path', async t => {
   const f=fixture(t);
@@ -1970,7 +1991,10 @@ test('direct API key is write-only, sent in credentials and cleared without DOM 
   const secret = 'sk-test-only-not-real';
   input.value = secret;
   input.oninput({target: input});
-  assert.match(providerNodes().find(node => node.id === 'settings-provider-' + key + '-credential-summary').textContent, /已输入新密钥/);
+  const pendingDot = providerNodes().find(node => node.id === 'settings-provider-' + key + '-credential-summary');
+  assert.match(pendingDot.title, /已输入新密钥/);
+  assert.equal(pendingDot.textContent, '');
+  assert.equal(pendingDot.dataset.tone, 'ok');
   assert.equal(providerNodes().some(node => node !== input && node.value === secret), false);
   await f.view.save();
   const save = f.calls.filter(call => call.method === 'provider.settings.save').at(-1);
@@ -1980,7 +2004,10 @@ test('direct API key is write-only, sent in credentials and cleared without DOM 
   const afterKey = f.view.draft().providers[0].key;
   const after = providerNodes().find(node => node.id === 'settings-provider-' + afterKey + '-api-key');
   assert.equal(after.value, '');
-  assert.match(providerNodes().map(node => node.textContent).join(' '), /读取时凭据可用/);
+  const afterDot = providerNodes().find(node => node.id === 'settings-provider-' + afterKey + '-credential-summary');
+  assert.match(afterDot.title, /读取时凭据可用/);
+  assert.equal(afterDot.textContent, '');
+  assert.equal(afterDot.dataset.tone, 'ok');
   const clear = providerNodes().find(node => node.id === 'settings-provider-' + afterKey + '-clear-credentials');
   assert.ok(clear);
   clear.onclick();
@@ -2436,7 +2463,10 @@ test('closing drops unsaved API keys while preserving ordinary edits', async t =
   input.value='fake-unsaved-key'; input.oninput({target:input});
   f.view.close();
   assert.equal(input.value,'', 'closing immediately removes the unsaved secret from the DOM');
-  assert.doesNotMatch(f.node('settings-provider-'+key+'-credential-summary').textContent,/已输入新密钥/);
+  const dot=descendants(f.node('settings-providers')).find(node=>node.id==='settings-provider-'+key+'-credential-summary');
+  assert.ok(dot,'credential dot missing after close');
+  assert.doesNotMatch(dot.title,/已输入新密钥/);
+  assert.equal(dot.dataset.tone,'ok');
   assert.equal(f.view.draft().providers[0].name,'Retained name');
   assert.equal(f.view.hasDirty(),true);
   await f.view.save();
@@ -2717,9 +2747,10 @@ function credentialSummaryNode(f) {
   return found;
 }
 function assertNoPendingClaim(f, message) {
-  const summary = credentialSummaryNode(f);
-  assert.doesNotMatch(summary.textContent, /保存时写入|保存时将清除/, message);
-  assert.equal(summary.title, summary.textContent, 'credential summary tooltip stays in sync');
+  const dot = credentialSummaryNode(f);
+  assert.doesNotMatch(dot.title, /保存时写入|保存时将清除/, message);
+  assert.equal(dot.title, dot.getAttribute('aria-label'), 'credential tooltip and label stay in sync');
+  assert.equal(dot.textContent, '', 'credential status stays a dot without visible text');
 }
 
 test('provider save and reset report the committed read-back wait before the authoritative GET settles', async t => {
@@ -2730,7 +2761,7 @@ test('provider save and reset report the committed read-back wait before the aut
     const f = fixture(sub, committedWriteHandler(action, post, readBack, committed), CREDENTIAL_CAPABILITIES);
     await f.view.load();
     const input = typeOneTimeKey(f);
-    assert.match(credentialSummaryNode(f).textContent, /已输入新密钥/, 'the pending write claim exists before the write');
+    assert.match(credentialSummaryNode(f).title, /已输入新密钥/, 'the pending write claim exists before the write');
     const pending = f.view[action]();
     assert.doesNotMatch(f.node('settings-status').textContent, /已提交/);
     post.resolve({catalog: clone(sanitized), revision: 'rev:receipt'});
@@ -2739,7 +2770,7 @@ test('provider save and reset report the committed read-back wait before the aut
     assert.equal(f.node('settings-status').className, 'status is-ok');
     assert.equal(input.value, '', 'the one-time key is cleared on the receipt, before the read-back');
     assertNoPendingClaim(f, 'the pending write claim is dropped for the read-back phase');
-    assert.match(credentialSummaryNode(f).textContent, /正在等待服务端目录确认/);
+    assert.match(credentialSummaryNode(f).title, /正在等待服务端目录确认/);
     assert.equal(f.node('settings-save').disabled, true);
     assert.equal(f.node('settings-reset').disabled, true);
     assert.match(f.node('settings-dirty').textContent, /重新读取/);
@@ -2748,7 +2779,7 @@ test('provider save and reset report the committed read-back wait before the aut
     await pending;
     assert.equal(f.view.draft().providers[0].name, fresh.providers.legacy.name);
     assert.match(f.node('settings-status').textContent, SUCCESS_COPY[action]);
-    assert.match(credentialSummaryNode(f).textContent, /环境变量：PA_PROVIDER_API_KEY/, 'the summary comes from the authoritative catalog');
+    assert.match(credentialSummaryNode(f).title, /环境变量：PA_PROVIDER_API_KEY/, 'the summary comes from the authoritative catalog');
     assertNoPendingClaim(f, 'the authoritative summary keeps no pending claim');
     assert.equal(f.node('settings-save').disabled, true);
     assert.equal(f.node('settings-reset').disabled, false);
@@ -2815,7 +2846,7 @@ test('provider writes never report a committed state for superseded, malformed o
       await pending;
       assert.doesNotMatch(f.node('settings-status').textContent, /已提交|已保存服务商设置|已恢复服务端启动配置；/);
       assert.equal(input.value, 'synthetic-one-time-key', 'a superseded write keeps the typed draft untouched');
-      assert.match(credentialSummaryNode(f).textContent, /已输入新密钥/, 'the ignored write leaves its unchanged claim alone');
+      assert.match(credentialSummaryNode(f).title, /已输入新密钥/, 'the ignored write leaves its unchanged claim alone');
       assert.equal(f.node('settings-save').disabled, true);
       assert.equal(f.calls.filter(call => call.method === 'provider.settings.get').length, 1);
     });
@@ -2870,7 +2901,7 @@ test('a late read-back GET after a generation switch neither succeeds nor unlock
     assert.equal(f.node('settings-save').disabled, true);
     assert.equal(f.node('settings-reset').disabled, true);
     assert.equal(f.view.draft().providers[0].name, 'Legacy provider', 'the late catalog is never applied');
-    assert.match(credentialSummaryNode(f).textContent, /正在等待服务端目录确认/, 'no credential source is claimed from the stale draft');
+    assert.match(credentialSummaryNode(f).title, /正在等待服务端目录确认/, 'no credential source is claimed from the stale draft');
     assert.equal(f.calls.filter(call => call.method === 'provider.settings.get').length, 2);
   });
 });
@@ -2883,12 +2914,12 @@ test('credential removal drops its pending claim while save or reset read-back w
     const key = f.view.draft().providers[0].key;
     const clear = descendants(f.node('settings-providers')).find(node => node.id === 'settings-provider-' + key + '-clear-credentials');
     assert.ok(clear); clear.onclick();
-    assert.match(credentialSummaryNode(f).textContent, /保存时将清除/);
+    assert.match(credentialSummaryNode(f).title, /保存时将清除/);
     const pending = f.view[action]();
     post.resolve({catalog: clone(sanitized), revision: 'rev:receipt'});
     await settle();
     assertNoPendingClaim(f, 'the accepted clear no longer promises a future write');
-    assert.match(credentialSummaryNode(f).textContent, /正在等待服务端目录确认/);
+    assert.match(credentialSummaryNode(f).title, /正在等待服务端目录确认/);
     assert.equal(f.node('settings-save').disabled, true);
     assert.equal(f.node('settings-reset').disabled, true);
     if (action === 'save') {
@@ -2901,7 +2932,7 @@ test('credential removal drops its pending claim while save or reset read-back w
     readBack.resolve({catalog: fresh, revision: 'rev:fresh'});
     await pending;
     assertNoPendingClaim(f);
-    assert.doesNotMatch(credentialSummaryNode(f).textContent, /等待服务端目录确认/);
+    assert.doesNotMatch(credentialSummaryNode(f).title, /等待服务端目录确认/);
     assert.equal(f.view.draft().providers[0].api_key_env, '');
     assert.equal(f.view.draft().providers[0].api_key_file, '');
   });

@@ -164,10 +164,11 @@ def exercise_catalog_settings(ui, fixture, report, count, caps_now, tabs):
         })()""")
     ui.driver.set_window_rect(width=1440, height=1000)
     ui.check('provider diagnostics expose credential state without secret values', """(() => {
-          const badges=[...document.querySelectorAll('#settings-providers .settings-provider .badge')]
-            .map(x=>x.textContent);
+          const dots=[...document.querySelectorAll('#settings-providers .settings-provider .settings-credential-dot')];
+          const labels=dots.map(x=>(x.getAttribute('aria-label')||x.title||''));
           const text=document.querySelector('#settings-dialog').textContent;
-          return badges.some(x=>x.includes('读取时凭据')) &&
+          return dots.length>0 && labels.some(x=>x.includes('读取时凭据')) &&
+            !labels.some(x=>/\\bsk-[A-Za-z0-9]{8,}/.test(x)) &&
             !/\\bsk-[A-Za-z0-9]{8,}/.test(text) &&
             !/api[_-]?key\\s*[:=]\\s*[^\\s]/.test(text);
         })()""")
@@ -289,9 +290,9 @@ def exercise_catalog_settings(ui, fixture, report, count, caps_now, tabs):
                 && /\\d+/.test(document.querySelector('#settings-ingress-current-args-count').textContent)
                 && !document.querySelector('#settings-ingress-current-args')
                 && controls.every(control => document.querySelector('label[for="'+control.id+'"]'))
-                && labels.includes('启动参数（JSON 字符串数组，原样传递）')
+                && labels.includes('启动参数（JSON 数组）')
                 && (() => { try { const args=JSON.parse(document.querySelector('#settings-ingress-args').value); return Array.isArray(args)&&args.every(item=>typeof item==='string'); } catch { return false; } })()
-                && labels.includes('环境变量白名单（一行一个变量名）')
+                && labels.includes('环境变量白名单')
                 && document.querySelector('#settings-save').textContent==='保存插件'
                 && document.querySelector('#settings-reset').textContent==='恢复启动配置'
                 && !!document.querySelector('#settings-ingress-config')

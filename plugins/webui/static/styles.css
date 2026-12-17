@@ -837,7 +837,11 @@ details[open]>summary{margin-bottom:8px}
 .settings-provider-head{margin-bottom:4px}
 .settings-provider-head h3{margin:0;font-size:14.5px;font-weight:650}
 .settings-provider-identity{min-width:0}
-.settings-credential-summary{margin:3px 0 0;font-size:11px;line-height:1.35;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.settings-provider-title{display:flex;align-items:center;gap:7px;min-width:0}
+.settings-credential-dot{flex:none;width:8px;height:8px;border-radius:50%;background:var(--warn);cursor:help}
+.settings-credential-dot.is-ok{background:var(--ok-dot)}
+.settings-credential-dot.is-error{background:var(--danger)}
+.settings-credential-dot.is-warn{background:var(--warn)}
 .settings-provider-actions{display:flex;align-items:center;justify-content:flex-end;gap:6px;flex-wrap:wrap}
 .settings-provider-actions button,.settings-add-model,.settings-provider-toggle,.settings-cancel-new,.settings-clear-credentials,.settings-discovery-open{font-size:12px;min-height:30px;padding:4px 9px}
 .settings-actions{display:flex;gap:7px;flex-wrap:wrap;margin-top:8px}

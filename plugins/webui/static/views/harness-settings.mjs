@@ -1536,18 +1536,19 @@ export function createIngressView(state, {rpc, onError = fallbackOnError,
   function render() {
     renderCurrent();
     renderWarnings();
-    const note = $('settings-ingress-restart-note');
-    if (note) {
-      note.hidden = !loaded || !response?.restart_required;
-      note.textContent = loaded ? '保存或恢复只写入持久设置；当前进程未改变，需重启 Core 后才生效。' : '';
-    }
     const sourceNode = $('settings-ingress-source');
     if (sourceNode) {
-      const mode = response?.effective?.transport;
-      const transportNote = mode ? ' Core 与插件通信：' + mode + '（仅由启动 TOML 决定）。' : '';
-      sourceNode.textContent = loaded
-        ? '当前编辑来源：' + sourceLabel(response.source) + ' · 版本 ' + (response.revision ?? '不可得') + '；重启后生效。' + transportNote
-        : '—';
+      if (!loaded) {
+        sourceNode.textContent = '—';
+        sourceNode.title = '';
+      } else {
+        const sourceText = sourceLabel(response.source);
+        const mode = response?.effective?.transport;
+        const transportNote = mode ? ' Core 与插件通信：' + mode + '（仅由启动 TOML 决定）。' : '';
+        sourceNode.textContent = '来源：' + sourceText;
+        sourceNode.title = '当前编辑来源：' + sourceText + ' · 版本 ' + (response.revision ?? '不可得')
+          + '；重启后生效。' + transportNote;
+      }
     }
     if (!draft) {
       for (const id of Object.values(fieldIds)) setValue(id, '');
@@ -1585,8 +1586,7 @@ export function createIngressView(state, {rpc, onError = fallbackOnError,
     if (busy) return;
     owner = readSource();
     if (!owner) return;
-    return send('get', {}, '正在读取插件启动设置… 不会自动重试。',
-      '已读取插件设置；当前进程信息只读，参数与环境变量值不显示。');
+    return send('get', {}, '正在读取插件启动设置… 不会自动重试。', '已读取插件设置。');
   }
   function checkedRevision() {
     const revision = response?.expected_revision ?? null;

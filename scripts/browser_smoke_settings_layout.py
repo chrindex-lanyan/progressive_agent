@@ -96,10 +96,12 @@ def _exercise_settings_layout(ui, name, tabs, layout_tabs, caps_now, narrow, cap
                 && !document.querySelector('#settings-center-note').textContent.includes('TOML/ENV');
             })()""")
         if tab == 'ingress' and 'ingress.settings.get' in caps_now:
-            ui.check('plugin editable form is reachable while read-only details are folded (' + name + ')', """(() => {
+            ui.check('plugin settings fold manual editing and diagnostics by default (' + name + ')', """(() => {
               const read=document.querySelector('#settings-ingress-readonly-details');
+              const edit=document.querySelector('#settings-ingress-edit-details');
               const form=document.querySelector('#settings-ingress-name');
-              return !!read && read.open===false && !!form && form.getBoundingClientRect().height>0;
+              return !!read && read.open===false && !!edit && edit.open===false
+                && !!form && edit.contains(form);
             })()""")
         elif tab == 'ingress':
             ui.check('status-only plugin panel exposes no settings actions (' + name + ')', """(() => {

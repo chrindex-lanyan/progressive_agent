@@ -352,7 +352,7 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
         // allow: another client may have just decided this operation, and the
         // response then carries its history. Keep it for an explicit request
         // only and leave Allow disabled.
-        if(!result.display){setNote('关键操作或目标不可验证，无法允许。');return;}
+        if(!result.display){setNote('关键操作或目标不可验证，无法允许。');inspect.disabled=false;return;}
         if(auto&&result.can_allow!==true){setNote('审批状态可能已变化；允许保持禁用。可手动查看本条详情。');inspect.disabled=false;return;}
         details.hidden=false;
         present(result);
@@ -532,8 +532,9 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
         }
         facts.textContent='风险：'+risk+' · 来源：'+source+' · 状态：'+stateLabel+' · 工具：'+approvalTool(value)+(toolSourceText?' · 工具来源：'+toolSourceText:'');
         const reason=namedRiskReasons(riskReasons);
-        reasonFacts.hidden=!(request.fallback_reason||request.reason);
-        reasonFacts.textContent=reasonFacts.hidden?'':'原因：'+approvalReason(request)+(reason?'（'+reason+'）':'');
+        const hasBaseReason=!!(request.fallback_reason||request.reason);
+        reasonFacts.hidden=!(hasBaseReason||reason);
+        reasonFacts.textContent=reasonFacts.hidden?'':(hasBaseReason?'原因：'+approvalReason(request)+(reason?'（'+reason+'）':''):'原因：'+reason);
         const deadline=approvalDeadline(value),timeout=approvalTimeoutText(value);
         times.replaceChildren((formatTimeRange(approvalCreatedAt(value),deadline)??'—')+(timeout?' · 超时 '+timeout:''));
       }

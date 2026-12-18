@@ -683,7 +683,7 @@ test('local run fallback repaints when active_run_id clears', async () => {
   f.view.setSession(S);
   await settle();
   const showing=()=>descendants(f.get('workbench-list')).filter(n=>n.getAttribute('aria-label')==='运行中'&&!n.hidden).length;
-  assert.equal(showing(),1,'the current run is visible before the activity snapshot');
+  assert.equal(showing(),2,'the current run is visible on both workspace heading and session row before the activity snapshot');
   active=false;
   f.view.refreshSessionStatus();
   assert.equal(showing(),0,'clearing the local run must repaint the session row');

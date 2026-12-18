@@ -428,7 +428,8 @@ function createThinkingSlider(doc, controls) {
   }
 
   function sync() {
-    const visible = !source.hidden && !source.disabled;
+    const visible = !source.hidden;
+    const disabled = !!source.disabled;
     const nextOptions = [...(source.children ?? [])]
       .filter(child => String(child?.tagName ?? '').toUpperCase() === 'OPTION')
       .map(optionRecord);
@@ -457,7 +458,11 @@ function createThinkingSlider(doc, controls) {
       close();
       return;
     }
-    trigger.disabled = false;
+    if (disabled) {
+      preview = null;
+      close();
+    }
+    trigger.disabled = disabled;
     trigger.setAttribute?.('aria-expanded', String(open));
     const sourceValue = String(source.value ?? '');
     if (sourceValue !== lastSourceValue) {
@@ -470,8 +475,8 @@ function createThinkingSlider(doc, controls) {
     slider.max = String(Math.max(0, options.length - 1));
     slider.step = '1';
     slider.value = String(index);
-    slider.disabled = false;
-    if (control.dataset) control.dataset.disabled = 'false';
+    slider.disabled = disabled;
+    if (control.dataset) control.dataset.disabled = String(disabled);
     paint(index);
     if (open) fitFloatingToViewport(doc, popover);
   }

@@ -243,6 +243,7 @@ export function createWorkspaceFilesView(state, {
   let creating = false;
   let draftText = '';
   let saving = false;
+  let loadingMore = false;
   let conflictActive = false;
   let activeObjectUrl = null;
 
@@ -612,11 +613,13 @@ export function createWorkspaceFilesView(state, {
   }
 
   async function loadMoreText() {
-    if (!currentFile || !currentFile.has_more || currentFile.encoding !== 'utf8') return;
+    if (!currentFile || !currentFile.has_more || currentFile.encoding !== 'utf8' || loadingMore) return;
     const myEpoch = epoch;
     const targetPath = currentFile.path;
     const offset = Number(currentFile.next_offset || 0);
+    loadingMore = true;
     setStatus('正在加载更多内容…');
+    renderViewer();
     try {
       const part = await rpc.call('workspace.files.read', {
         path: targetPath,
@@ -631,9 +634,13 @@ export function createWorkspaceFilesView(state, {
         has_more: !!part?.has_more,
       };
       setStatus('');
-      renderViewer();
     } catch (error) {
       if (myEpoch === epoch) handleError(error, '继续读取失败');
+    } finally {
+      if (myEpoch === epoch) {
+        loadingMore = false;
+        renderViewer();
+      }
     }
   }
 
@@ -684,8 +691,10 @@ export function createWorkspaceFilesView(state, {
       }
       return false;
     } finally {
-      saving = false;
-      if (myEpoch === epoch) renderViewer();
+      if (myEpoch === epoch) {
+        saving = false;
+        renderViewer();
+      }
     }
   }
 
@@ -771,7 +780,7 @@ export function createWorkspaceFilesView(state, {
       if (myEpoch === epoch) handleError(error, isFolder ? '创建文件夹失败' : '创建文件失败');
       return false;
     } finally {
-      setNewBusy(false);
+      if (myEpoch === epoch) setNewBusy(false);
     }
   }
 
@@ -781,18 +790,22 @@ export function createWorkspaceFilesView(state, {
       setStatus('浏览器不支持复制到剪贴板。', 'is-error');
       return false;
     }
+    const myEpoch = epoch;
+    const text = editing ? String(draftText ?? '') : String(currentFile.content ?? '');
     try {
-      await globalThis.navigator.clipboard.writeText(String(currentFile.content ?? ''));
+      await globalThis.navigator.clipboard.writeText(text);
+      if (myEpoch !== epoch) return false;
+      copiedPath = currentFile.path;
       setStatus('已复制文件内容', 'is-ok');
       if (copyTimer) clearTimeout(copyTimer);
       copyTimer = setTimeout(() => {
+        copyTimer = null;
         copiedPath = null;
-        if (refs.viewerActions) renderViewer();
-        setStatus('');
+        if (myEpoch === epoch && refs.status?.textContent === '已复制文件内容') setStatus('');
       }, 1500);
       return true;
     } catch (error) {
-      handleError(error, '复制失败');
+      if (myEpoch === epoch) handleError(error, '复制失败');
       return false;
     }
   }
@@ -1008,21 +1021,6 @@ export function createWorkspaceFilesView(state, {
           systemBtn.onclick = () => void openExternal(currentFile.path);
           btns.push(systemBtn);
         }
-        if (currentFile.encoding === 'utf8' && globalThis.navigator?.clipboard?.writeText) {
-          const isCopied = copiedPath === currentFile.path;
-          const copyBtn = el(doc, 'button', '', isCopied ? '已复制' : '复制');
-          copyBtn.type = 'button';
-          copyBtn.onclick = () => {
-            const p = currentFile.path;
-            void globalThis.navigator.clipboard.writeText(String(currentFile.content ?? '')).then(() => {
-              copiedPath = p;
-              if (copyTimer) clearTimeout(copyTimer);
-              copyTimer = setTimeout(() => { copiedPath = null; renderViewer(); }, 1500);
-              renderViewer();
-            }).catch(() => {});
-          };
-          btns.push(copyBtn);
-        }
         if (currentFile.writable && currentFile.encoding === 'utf8' && state?.capabilities?.has?.('workspace.files.write') === true) {
           const editBtn = viewerAction('edit', '编辑', '编辑文件');
           editBtn.id = 'wf-edit-btn';
@@ -1107,8 +1105,9 @@ export function createWorkspaceFilesView(state, {
         }
       }
       if (currentFile.has_more) {
-        const more = el(doc, 'button', 'wf-load-more', `继续加载（已读 ${formatFileBytes(currentFile.next_offset)} / ${formatFileBytes(currentFile.bytes)}）`);
+        const more = el(doc, 'button', 'wf-load-more', loadingMore ? '正在加载更多内容…' : `继续加载（已读 ${formatFileBytes(currentFile.next_offset)} / ${formatFileBytes(currentFile.bytes)}）`);
         more.type = 'button';
+        more.disabled = loadingMore;
         more.onclick = () => void loadMoreText();
         nodes.push(more);
       }
@@ -1246,9 +1245,12 @@ export function createWorkspaceFilesView(state, {
     imageLoadError = false;
     draftText = '';
     saving = false;
+    loadingMore = false;
     conflictActive = false;
+    setNewBusy(false);
     if (refs.filter) refs.filter.value = '';
     if (refs.newBar) refs.newBar.hidden = true;
+    if (refs.newBtn) refs.newBtn.setAttribute?.('aria-expanded', 'false');
     if (refs.newPath) refs.newPath.value = '';
     if (refs.tree) refs.tree.replaceChildren();
     setStatus('');

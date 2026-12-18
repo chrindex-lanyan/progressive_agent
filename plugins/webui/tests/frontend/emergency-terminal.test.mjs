@@ -195,3 +195,46 @@ test('workspace reset during in-flight open discards stale shell and closes it r
   assert.equal(view.isOpen(), false);
   assert.deepEqual(closedIds, ['stale-sh-9']);
 });
+
+test('emergency terminal idle polls preserve scrollback and only auto-scroll when pinned at bottom', async () => {
+  const doc = makeDoc();
+  const outEl = doc.getElementById('et-output');
+  outEl.clientHeight = 100;
+  outEl.scrollHeight = 500;
+  const state = { authenticated: true, workspaceLifecycle: { location: 'remote' } };
+  let intervalCb = null;
+  let pollIndex = 0;
+  const rpc = {
+    async call(method) {
+      if (method === 'workspace.terminal.open') {
+        return { shell_id: 'sh-scroll', cols: 100, rows: 28, warning: ACCOUNT_SHELL_WARNING };
+      }
+      if (method === 'workspace.terminal.output') {
+        pollIndex += 1;
+        if (pollIndex === 1) return { output: 'line1\n', next_offset: 6, lossy: false, closed: false };
+        if (pollIndex === 2) return { output: '', next_offset: 6, lossy: false, closed: false };
+        return { output: 'line2\n', next_offset: 12, lossy: false, closed: false };
+      }
+      return {};
+    },
+  };
+  const view = createEmergencyTerminalView(state, {
+    rpc,
+    document: doc,
+    setIntervalFn: fn => { intervalCb = fn; return 1; },
+    clearIntervalFn: () => {},
+  });
+  view.bind();
+  doc.getElementById('et-confirm-check').checked = true;
+  doc.getElementById('et-confirm-check').onchange();
+  assert.equal(await view.open(), true);
+
+  assert.equal(outEl.textContent, 'line1\n');
+  // User scrolls up away from the bottom.
+  outEl.scrollTop = 120;
+  await view.pollOnce();
+  assert.equal(outEl.scrollTop, 120, 'idle empty poll must not reset scrollTop');
+  await view.pollOnce();
+  assert.equal(outEl.textContent, 'line1\nline2\n');
+  assert.equal(outEl.scrollTop, 120, 'new output while scrolled up must not yank viewport');
+});

@@ -239,7 +239,9 @@ export function createComposerSlash({
     let statusText = '';
     if (canList && cache?.loading) {
       statusText = '正在读取可用技能…';
-    } else if (canList && cache && !cache.loading && !entries.length && !cache.failed) {
+    } else if (canList && cache && !cache.loading && cache.failed) {
+      statusText = '读取可用技能失败';
+    } else if (canList && cache && !cache.loading && !entries.length) {
       statusText = '当前会话暂无已加载技能';
     }
     return {
@@ -353,6 +355,7 @@ export function createComposerSlash({
     input.focus?.();
     if (item.keepOpen) {
       dismissedValue = null;
+      activeIndex = 0;
       sync();
     } else {
       dismissedValue = nextValue;
@@ -379,6 +382,7 @@ export function createComposerSlash({
       close();
       return;
     }
+    const queryChanged = !currentParsed || currentParsed.mode !== parsed.mode || currentParsed.query !== parsed.query;
     currentParsed = parsed;
     const built = buildItems(parsed);
     if (!built.items.length && !built.statusText) {
@@ -386,7 +390,7 @@ export function createComposerSlash({
       return;
     }
     items = built.items;
-    if (activeIndex >= items.length || activeIndex < 0) activeIndex = 0;
+    if (queryChanged || activeIndex >= items.length || activeIndex < 0) activeIndex = 0;
     render(built.mode, items, built.statusText);
   }
 

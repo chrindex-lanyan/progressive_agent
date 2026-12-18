@@ -44,7 +44,7 @@ function unwrapResult(raw){
   const obj=parseObject(raw);
   if(!obj)return {obj:null,payload:null,ok:null,error:null,effect:null};
   const effect=typeof obj.effect==='string'?obj.effect:null;
-  const ok=typeof obj.ok==='boolean'?obj.ok:(obj.status==='error'||obj.status==='failed'?false:obj.status==='ok'?true:null);
+  const ok=typeof obj.ok==='boolean'?obj.ok:(obj.status==='error'||obj.status==='failed'?false:(obj.status==='ok'||obj.status==='completed')?true:null);
   const error=obj.error??(ok===false?obj.result:null);
   const payload=isObject(obj.result)?obj.result:obj;
   return {obj,payload,ok,error,effect};
@@ -69,20 +69,74 @@ function appendErrorCallout(doc,parent,error,fallbackObj){
   parent.append(box);
   return true;
 }
-function appendStreamBlock(doc,parent,label,text,cls=''){
+function unpackStream(value){
+  if(typeof value==='string')return {text:value,truncated:false};
+  if(isObject(value)&&typeof value.preview==='string'){
+    return {text:value.preview,truncated:value.preview_truncated===true};
+  }
+  return {text:null,truncated:false};
+}
+function appendStreamBlock(doc,parent,label,raw,cls=''){
+  const {text,truncated}=unpackStream(raw);
   if(typeof text!=='string'||!text.length)return false;
-  appendSectionLabel(doc,parent,label,[chip(doc,text.split('\n').length+' 行')]);
+  const chips=[chip(doc,text.split('\n').length+' 行')];
+  if(truncated)chips.push(chip(doc,'已截断','is-warn'));
+  appendSectionLabel(doc,parent,label,chips);
   parent.append(boundedPre(doc,text,'tool-pretty-pre'+(cls?' '+cls:'')));
   return true;
 }
+function formatCmdParts(spec){
+  const parts=[];
+  if(typeof spec?.executor==='string'&&spec.executor)parts.push(shellQuote(spec.executor));
+  if(Array.isArray(spec?.argv))parts.push(...spec.argv.map(shellQuote));
+  else if(Array.isArray(spec?.args))parts.push(...spec.args.map(shellQuote));
+  else if(typeof spec?.command==='string'&&spec.command)parts.push(spec.command);
+  else if(Array.isArray(spec?.command))parts.push(...spec.command.map(shellQuote));
+  return parts;
+}
 function renderCommand(doc,parent,key,args,env){
   const a=parseObject(args),p=env.payload;
-  const cmdParts=[];
-  if(typeof a?.executor==='string'&&a.executor)cmdParts.push(shellQuote(a.executor));
-  if(Array.isArray(a?.argv))cmdParts.push(...a.argv.map(shellQuote));
-  else if(Array.isArray(a?.args))cmdParts.push(...a.args.map(shellQuote));
-  else if(typeof a?.command==='string'&&a.command)cmdParts.push(a.command);
-  else if(Array.isArray(a?.command))cmdParts.push(...a.command.map(shellQuote));
+  const reqScripts=Array.isArray(a?.scripts)?a.scripts.filter(isObject):null;
+  const resScripts=Array.isArray(p?.scripts)?p.scripts.filter(isObject):null;
+  if(reqScripts?.length||resScripts?.length){
+    const topChips=[];
+    if(typeof (p?.job_id??a?.job_id)==='string'&&(p?.job_id??a?.job_id))topChips.push(chip(doc,'job: '+(p?.job_id??a?.job_id)));
+    if(typeof p?.status==='string'&&key.startsWith('job_'))topChips.push(chip(doc,p.status));
+    if(Number.isFinite(a?.timeout_ms))topChips.push(chip(doc,'限时 '+Math.round(a.timeout_ms/1000)+'s'));
+    else if(Number.isFinite(a?.timeout_seconds))topChips.push(chip(doc,'限时 '+a.timeout_seconds+'s'));
+    if(p?.output_complete===false)topChips.push(chip(doc,'输出不完整','is-warn'));
+    if(topChips.length){
+      const row=el(doc,'div','tool-pretty-chips');row.append(...topChips);parent.append(row);
+    }
+    if(env.ok===false)appendErrorCallout(doc,parent,env.error,env.obj);
+    const count=Math.max(reqScripts?.length??0,resScripts?.length??0);
+    for(let i=0;i<count;i++){
+      const req=reqScripts?.[i]??null;
+      const res=resScripts?.find(r=>r.ordinal===i)??resScripts?.[i]??null;
+      if(count>1)appendSectionLabel(doc,parent,`步骤 #${i+1}`);
+      const parts=formatCmdParts(req);
+      if(parts.length){
+        const bar=el(doc,'div','tool-pretty-cmd');
+        bar.append(el(doc,'span','tool-pretty-prompt','$'),el(doc,'code','',parts.join(' ')));
+        parent.append(bar);
+      }
+      const sChips=[];
+      if(typeof req?.cwd==='string'&&req.cwd)sChips.push(chip(doc,'cwd: '+req.cwd));
+      const exitCode=Number.isSafeInteger(res?.exit_code)?res.exit_code:null;
+      if(exitCode!==null)sChips.push(chip(doc,'exit '+exitCode,exitCode===0?'is-ok':'is-error'));
+      if(typeof res?.code==='string'&&res.code)sChips.push(chip(doc,res.code,'is-warn'));
+      if(sChips.length){
+        const row=el(doc,'div','tool-pretty-chips');row.append(...sChips);parent.append(row);
+      }
+      const wroteOut=appendStreamBlock(doc,parent,'stdout',res?.stdout);
+      const wroteErr=appendStreamBlock(doc,parent,'stderr',res?.stderr,'is-stderr');
+      if(res&&!wroteOut&&!wroteErr&&exitCode!==null){
+        parent.append(el(doc,'p','tool-pretty-empty','（无标准输出）'));
+      }
+    }
+    return;
+  }
+  const cmdParts=formatCmdParts(a);
   if(cmdParts.length){
     const bar=el(doc,'div','tool-pretty-cmd');
     bar.append(el(doc,'span','tool-pretty-prompt','$'),el(doc,'code','',cmdParts.join(' ')));
@@ -123,12 +177,14 @@ function renderFileRead(doc,parent,args,env){
   if(Number.isSafeInteger(start)&&Number.isSafeInteger(end))chips.push(chip(doc,`L${start}–L${end}`));
   else if(Number.isSafeInteger(start)&&Number.isSafeInteger(limit))chips.push(chip(doc,`L${start} (+${limit})`));
   else if(Number.isSafeInteger(start))chips.push(chip(doc,`从 L${start}`));
-  if(Number.isSafeInteger(p?.total_lines))chips.push(chip(doc,`共 ${p.total_lines} 行`));
-  if(Number.isSafeInteger(p?.bytes))chips.push(chip(doc,formatBytes(p.bytes)));
-  if(p?.truncated===true)chips.push(chip(doc,'已截断','is-warn'));
+  const totalLines=Number.isSafeInteger(p?.total_lines)?p.total_lines:Number.isSafeInteger(p?.line_count)?p.line_count:null;
+  if(totalLines!==null)chips.push(chip(doc,`共 ${totalLines} 行`));
+  const byteSize=Number.isSafeInteger(p?.bytes)?p.bytes:Number.isSafeInteger(p?.size)?p.size:null;
+  if(byteSize!==null)chips.push(chip(doc,formatBytes(byteSize)));
+  if(p?.truncated===true||p?.preview_truncated===true)chips.push(chip(doc,'已截断','is-warn'));
   if(chips.length){const row=el(doc,'div','tool-pretty-chips');row.append(...chips);parent.append(row);}
   if(env.ok===false){appendErrorCallout(doc,parent,env.error,env.obj);return;}
-  const content=typeof p?.content==='string'?p.content:typeof p?.text==='string'?p.text:null;
+  const content=typeof p?.content==='string'?p.content:typeof p?.text==='string'?p.text:typeof p?.preview==='string'?p.preview:null;
   if(content!==null){
     if(!content.length)parent.append(el(doc,'p','tool-pretty-empty','（空文件）'));
     else{
@@ -146,13 +202,14 @@ function renderFileEdit(doc,parent,args,env){
   if(path)chips.push(chip(doc,String(path),'is-path'));
   if(Number.isSafeInteger(p?.replacements))chips.push(chip(doc,`替换 ${p.replacements} 处`,'is-ok'));
   else if(Number.isSafeInteger(p?.edits_applied))chips.push(chip(doc,`应用 ${p.edits_applied} 处`,'is-ok'));
+  else if(Number.isSafeInteger(p?.change_count))chips.push(chip(doc,`修改 ${p.change_count} 处`,'is-ok'));
   else if(env.ok===true)chips.push(chip(doc,'已更新','is-ok'));
   if(chips.length){const row=el(doc,'div','tool-pretty-chips');row.append(...chips);parent.append(row);}
   if(env.ok===false)appendErrorCallout(doc,parent,env.error,env.obj);
   const rawEdits=Array.isArray(a?.edits)?a.edits:a?[a]:[];
   const edits=rawEdits.filter(isObject).map(e=>({
-    old:e.old_string??e.old_text??e.target??e.search??null,
-    next:e.new_string??e.new_text??e.replacement??e.replace??null,
+    old:e.old??e.old_string??e.old_text??e.target??e.search??null,
+    next:e.new??e.new_string??e.new_text??e.replacement??e.replace??null,
   })).filter(e=>typeof e.old==='string'||typeof e.next==='string');
   for(const [idx,edit] of edits.entries()){
     const block=el(doc,'div','tool-pretty-diff');
@@ -201,12 +258,15 @@ function renderListing(doc,parent,key,args,env){
     if(!isObject(entry))return String(entry??'');
     if(key.includes('search')){
       const file=entry.path??entry.file??'';
+      if(Number.isSafeInteger(entry.count)&&entry.line===undefined&&entry.text===undefined){
+        return `${file}  (${entry.count} 处)`;
+      }
       const line=entry.line??entry.line_number;
       const text=String(entry.text??entry.line_text??entry.snippet??'').replace(/\r?\n$/,'');
-      return `${file}${line!==undefined?':'+line:''}  ${text}`;
+      return text?`${file}${line!==undefined?':'+line:''}  ${text}`:`${file}${line!==undefined?':'+line:''}`;
     }
     const name=entry.path??entry.name??'';
-    const isDir=entry.kind==='dir'||entry.type==='dir'||entry.is_dir===true;
+    const isDir=entry.kind==='dir'||entry.kind==='directory'||entry.type==='dir'||entry.type==='directory'||entry.is_dir===true;
     const size=Number.isSafeInteger(entry.bytes??entry.size)?'  '+formatBytes(entry.bytes??entry.size):'';
     return `${name}${isDir&&!String(name).endsWith('/')?'/':''}${size}`;
   });

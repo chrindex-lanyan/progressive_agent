@@ -301,9 +301,14 @@ test('thinking control opens a floating discrete slider that previews and commit
   assert.equal(fill.dataset.progress, '0');
   f.thinking.disabled = true;
   f.pickers.sync();
-  assert.equal(control.hidden, true);
+  assert.equal(control.hidden, false);
+  assert.equal(control.dataset.disabled, 'true');
+  assert.equal(trigger.disabled, true);
   assert.equal(slider.disabled, true);
   assert.equal(popover.hidden, true);
+  f.thinking.hidden = true;
+  f.pickers.sync();
+  assert.equal(control.hidden, true);
 });
 
 test('permission choice closes and restores focus before dispatching change', () => {

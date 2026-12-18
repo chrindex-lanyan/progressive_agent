@@ -1895,7 +1895,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const approvalChip=$('approval-chip');
     if(approvalChip){approvalChip.hidden=!session;approvalChip.textContent=!session?'':(pending?'待审批':'无待审批');
       approvalChip.className='badge status-chip '+(pending?'is-warn':'is-ok');
-      approvalChip.title=pending?'有审批请求待处理；可从聊天顶部跳转到输入框下方的审批卡。':'当前会话没有待审批请求。';}
+      approvalChip.title=pending?'有审批请求待处理；可从聊天顶部跳转到输入框上方的审批卡。':'当前会话没有待审批请求。';}
     $('model-state').textContent=modelStateText(c);
     $('model-workspace').textContent=d?.session?.workspace_id??'—';
     const legacyBudget=c?.capabilities?.context_window_source==='legacy_harness_budget';

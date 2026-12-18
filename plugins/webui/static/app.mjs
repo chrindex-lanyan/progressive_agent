@@ -677,7 +677,7 @@ function syncComposerModelBar(){
   for(const [pid,p] of providers){
     for(const [mid,m] of Object.entries(p.models??{})){
       if(m?.enabled===false)continue;
-      items.push({pid,mid,label:m?.label||mid,providerLabel:p.label||pid});
+      items.push({pid,mid,label:m?.label||mid,providerLabel:p.name||p.label||pid});
     }
   }
   const hasBinding=!!(binding?.provider_id&&binding?.model_id);
@@ -686,7 +686,7 @@ function syncComposerModelBar(){
   const show=!!session&&(items.length>0||hasBinding);
   bar.hidden=!show;
   if(!show)return;
-  const sig=JSON.stringify([providers.length>1,activeKey,items.map(i=>[i.pid,i.mid,i.label])]);
+  const sig=JSON.stringify([providers.length>1,activeKey,items.map(i=>[i.pid,i.mid,i.label,i.providerLabel])]);
   if(modelSel.dataset.sig!==sig){
     modelSel.dataset.sig=sig;
     const nodes=[];

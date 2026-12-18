@@ -85,50 +85,54 @@ async fn automatic_title_uses_main_loop_and_frozen_replay() {
 }
 
 #[tokio::test]
-async fn local_fallback_uses_original_body_without_a_model_request_and_survives_reopen() {
-    let mut f = fixture(vec![text("plain reply")], RuntimeSettings::default()).await;
+async fn auxiliary_title_inference_stays_out_of_context_and_falls_back_locally() {
+    // 1. Out-of-context auxiliary title inference succeeds when the model did not call set_session_title.
+    let mut f = fixture(
+        vec![
+            text("plain reply"),
+            text("  \"修复会话标题\"  "),
+            text("next reply"),
+        ],
+        RuntimeSettings::default(),
+    )
+    .await;
     f.session = create_title_session(&f, None, true).await;
-    let body = format!(" \t修复　<会话>\u{202e}\r\n{}", "界".repeat(100));
-    let expected = format!("修复 <会话> {}", "界".repeat(72));
-    f.runtime.activate();
-    f.runtime
-        .submit(f.session, Uuid::new_v4(), body)
-        .await
-        .unwrap();
+    submit(&f).await;
     done(&f).await;
 
     let history = events(&f).await;
-    let (last_index, update) = history
-        .iter()
-        .enumerate()
-        .find(|(_, e)| e.kind == TITLE_EVENT)
-        .unwrap();
-    assert_eq!(update.payload, json!({"title":expected}));
-    assert!(
-        history[..last_index]
-            .iter()
-            .any(|e| e.kind == "run.finished")
-    );
-    assert_eq!(expected.chars().count(), crate::storage::TITLE_MAX_CHARS);
+    let updates: Vec<_> = history.iter().filter(|e| e.kind == TITLE_EVENT).collect();
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].payload, json!({"title": "修复会话标题"}));
     assert_eq!(
-        f.runtime.state(f.session).await.unwrap()["session"]["title"],
-        expected
+        history
+            .iter()
+            .filter(|e| e.kind == "request.snapshot")
+            .count(),
+        1,
+        "auxiliary title request must not enter main conversation history"
     );
     {
         let requests = f.mock.requests.lock().unwrap();
-        assert_eq!(requests.len(), 1, "no auxiliary title inference request");
+        assert_eq!(
+            requests.len(),
+            2,
+            "one main turn + one out-of-context title call"
+        );
         assert!(has_title_tool(&requests[0]));
-        assert!(requests[0]["tool_choice"].is_null() || requests[0]["tool_choice"] == "auto");
+        assert!(
+            requests[1].get("tools").is_none(),
+            "auxiliary title call exposes no tools"
+        );
     }
-    assert_eq!(
-        f.runtime.replay(f.session).await.unwrap()["requests"][0]["matches"],
-        true
-    );
+    let replay = f.runtime.replay(f.session).await.unwrap();
+    assert_eq!(replay["requests"].as_array().unwrap().len(), 1);
+    assert_eq!(replay["requests"][0]["matches"], true);
+
     reopen_fixture(&mut f).await;
-    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
     assert_eq!(
         f.runtime.state(f.session).await.unwrap()["session"]["title"],
-        expected
+        "修复会话标题"
     );
     submit(&f).await;
     done(&f).await;
@@ -140,9 +144,48 @@ async fn local_fallback_uses_original_body_without_a_model_request_and_survives_
             .count(),
         1
     );
-    let requests = f.mock.requests.lock().unwrap();
-    assert_eq!(requests.len(), 2);
-    assert!(!has_title_tool(&requests[1]));
+    {
+        let requests = f.mock.requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            3,
+            "already titled session makes no second auxiliary call"
+        );
+        assert!(!has_title_tool(&requests[2]));
+    }
+
+    // 2. When auxiliary inference returns an unusable placeholder, local body fallback wins.
+    let mut fb = fixture(
+        vec![text("plain reply"), text("Untitled")],
+        RuntimeSettings::default(),
+    )
+    .await;
+    fb.session = create_title_session(&fb, None, true).await;
+    let body = format!(" \t修复　<会话>\u{202e}\r\n{}", "界".repeat(100));
+    let expected = format!("修复 <会话> {}", "界".repeat(72));
+    fb.runtime.activate();
+    fb.runtime
+        .submit(fb.session, Uuid::new_v4(), body)
+        .await
+        .unwrap();
+    done(&fb).await;
+    let history = events(&fb).await;
+    let (last_index, update) = history
+        .iter()
+        .enumerate()
+        .find(|(_, e)| e.kind == TITLE_EVENT)
+        .unwrap();
+    assert_eq!(update.payload, json!({"title": expected}));
+    assert!(
+        history[..last_index]
+            .iter()
+            .any(|e| e.kind == "run.finished")
+    );
+    assert_eq!(expected.chars().count(), crate::storage::TITLE_MAX_CHARS);
+    assert_eq!(
+        fb.runtime.state(fb.session).await.unwrap()["session"]["title"],
+        expected
+    );
 }
 
 async fn create_title_session(f: &Fixture, title: Option<&'static str>, interactive: bool) -> Uuid {
@@ -174,6 +217,8 @@ async fn untitled_is_rejected_for_new_automatic_writes_but_still_replays() {
                 json!({"title":" Untitled "}),
             )]),
             text("done"),
+            // Auxiliary title call also returns reserved placeholder -> falls back locally.
+            text("Untitled"),
         ],
         RuntimeSettings::default(),
     )
@@ -206,8 +251,8 @@ async fn untitled_is_rejected_for_new_automatic_writes_but_still_replays() {
     );
     assert_eq!(
         f.mock.requests.lock().unwrap().len(),
-        2,
-        "only the ordinary tool loop"
+        3,
+        "two main steps + one out-of-context auxiliary title attempt"
     );
 }
 

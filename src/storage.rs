@@ -1297,6 +1297,78 @@ impl Storage {
         }
         Ok(None)
     }
+
+    /// Bounded direct-user prompt + latest main assistant reply for out-of-context
+    /// automatic title inference. Returns `None` if automatic titling is no longer
+    /// pending or no direct human input was consumed in this run.
+    pub(crate) fn title_context_for_run(
+        &self,
+        session: Uuid,
+        run: Uuid,
+    ) -> std::result::Result<Option<(String, Option<String>)>, RpcError> {
+        if !self.automatic_title_pending(session)? {
+            return Ok(None);
+        }
+        let journal = self.verified_journal(session).map_err(storage_error)?;
+        let run_val = json!(run);
+        let mut answered = HashSet::new();
+        let mut latest_reply: Option<String> = None;
+        for event in journal.iter().filter(|event| {
+            event.kind == "model.response"
+                && event.payload["run_id"] == run_val
+                && event.payload["purpose"] == "main"
+        }) {
+            if let Some(snap) = event.payload["snapshot_event_id"].as_str() {
+                answered.insert(snap.to_owned());
+            }
+            if let Some(content) = event.payload["message"]["content"]
+                .as_str()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+            {
+                latest_reply = Some(content.chars().take(400).collect());
+            }
+        }
+        if answered.is_empty() {
+            return Ok(None);
+        }
+        let mut lookup = self
+            .db
+            .prepare(
+                "SELECT i.content FROM inputs i WHERE i.id=?1 AND i.session_id=?2
+               AND i.consumed_by=?3 AND i.origin='user'
+               AND NOT EXISTS (SELECT 1 FROM automation_runs a
+                               WHERE a.session_id=i.session_id AND a.input_id=i.id)",
+            )
+            .map_err(storage_error)?;
+        let session_str = session.to_string();
+        for snapshot in journal.iter().filter(|event| {
+            event.kind == "request.snapshot"
+                && event.payload["run_id"] == run_val
+                && event.payload["purpose"] == "main"
+        }) {
+            let snapshot_id = snapshot.event_id.to_string();
+            if !answered.contains(&snapshot_id) {
+                continue;
+            }
+            for input in snapshot.payload["input_ids"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                let Some(id) = input.as_str() else { continue };
+                let body: Option<String> = lookup
+                    .query_row(params![id, session_str, snapshot_id], |row| row.get(0))
+                    .optional()
+                    .map_err(storage_error)?;
+                if let Some(body) = body.filter(|text| !text.trim().is_empty()) {
+                    let clipped: String = body.chars().take(600).collect();
+                    return Ok(Some((clipped, latest_reply)));
+                }
+            }
+        }
+        Ok(None)
+    }
 }
 
 fn validate_operation(operation: &Operation, session: &SessionInfo) -> Result<()> {

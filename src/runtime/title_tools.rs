@@ -3,6 +3,10 @@ use super::*;
 use crate::storage::{TITLE_EVENT, TITLE_MAX_CHARS, normalize_automatic_title};
 
 pub(super) const NAME: &str = "set_session_title";
+/// Fire one out-of-context automatic title request when a long unnamed run reaches this step.
+pub(super) const STEP_TITLE_TRIGGER: u32 = 40;
+const TITLE_INFER_TIMEOUT: Duration = Duration::from_secs(15);
+const TITLE_INFER_SYSTEM: &str = "Generate a concise conversation title (at most 24 characters) in the same language as the user's message. Summarize the topic without personal data or secrets. Output ONLY the plain title text with no quotes, markdown, or prefix.";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,6 +71,139 @@ fn title_from_body(body: &str) -> Option<String> {
     normalize_automatic_title(&title)
 }
 
+fn clean_inferred_title(raw: &str) -> Option<String> {
+    let mut text = raw.trim();
+    // Strip leading <think>...</think> blocks if a model emits inline reasoning.
+    while let Some(rest) = text.strip_prefix("<think>") {
+        let (_, after) = rest.split_once("</think>")?;
+        text = after.trim();
+    }
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let mut candidate = line.trim_start_matches(['#', '-', '*', ' ']).trim();
+    for prefix in ["标题：", "标题:", "Title:", "TITLE:", "title:"] {
+        if let Some(rest) = candidate.strip_prefix(prefix) {
+            candidate = rest.trim();
+            break;
+        }
+    }
+    let candidate = candidate
+        .trim_matches(|ch| matches!(ch, '"' | '\'' | '`' | '“' | '”' | '「' | '」' | '《' | '》'))
+        .trim_end_matches(['。', '.', '！', '!'])
+        .trim();
+    let bounded: String = candidate.chars().take(TITLE_MAX_CHARS).collect();
+    normalize_automatic_title(&bounded)
+}
+
+async fn infer_out_of_context(
+    runtime: &RuntimeService,
+    session: Uuid,
+    run: Uuid,
+    client: Arc<ChatClient>,
+    base_config: ProviderConfig,
+) -> Option<String> {
+    let (user_text, assistant_text) = runtime
+        .db(move |store| store.title_context_for_run(session, run))
+        .await
+        .ok()??;
+    let mut excerpt = format!(
+        "User message:
+{user_text}"
+    );
+    if let Some(reply) = assistant_text {
+        excerpt.push_str(
+            "
+
+Assistant reply:
+",
+        );
+        excerpt.push_str(&reply);
+    }
+    let mut config = crate::compaction::l2_summary_provider_config(&base_config);
+    config.max_output_tokens = config.max_output_tokens.clamp(32, 128);
+    let aux_client = client.with_generation_config(config.clone()).ok()?;
+    let messages = vec![
+        json!({"role": "system", "content": TITLE_INFER_SYSTEM}),
+        json!({"role": "user", "content": excerpt}),
+    ];
+    let body = crate::providers::chat::build_request(&config, &messages, &[]).ok()?;
+    let cancel = CancellationToken::new();
+    let completion =
+        tokio::time::timeout(TITLE_INFER_TIMEOUT, aux_client.complete(body, cancel, None))
+            .await
+            .ok()?
+            .ok()?;
+    let content = completion.message["content"].as_str()?;
+    clean_inferred_title(content)
+}
+
+async fn commit_automatic_title(runtime: &RuntimeService, session: Uuid, title: String) -> bool {
+    // The same automatic append checks eligibility again under the storage
+    // lock. A manual rename or set_session_title call that won the race must
+    // never be overwritten.
+    match runtime
+        .append(session, TITLE_EVENT, json!({"title": title}))
+        .await
+    {
+        Ok(_) => true,
+        Err(error) if error.code == CONFLICT => true,
+        Err(error) => {
+            log::warn!(
+                "automatic title was not written for session {session}: {}",
+                error.message
+            );
+            false
+        }
+    }
+}
+
+pub(super) fn spawn_mid_run_inference(
+    runtime: Arc<RuntimeService>,
+    session: Uuid,
+    run: Uuid,
+    client: Arc<ChatClient>,
+    config: ProviderConfig,
+) {
+    tokio::spawn(async move {
+        if !runtime.available() {
+            return;
+        }
+        let pending = runtime
+            .db(move |store| store.automatic_title_pending(session))
+            .await
+            .unwrap_or(false);
+        if !pending {
+            return;
+        }
+        if let Some(title) = infer_out_of_context(&runtime, session, run, client, config).await
+            && runtime.available()
+        {
+            commit_automatic_title(&runtime, session, title).await;
+        }
+    });
+}
+
+pub(super) async fn finish_automatic(
+    runtime: &RuntimeService,
+    session: Uuid,
+    run: Uuid,
+    model: Option<(Arc<ChatClient>, ProviderConfig)>,
+) {
+    let pending = runtime
+        .db(move |store| store.automatic_title_pending(session))
+        .await
+        .unwrap_or(false);
+    if !pending {
+        return;
+    }
+    if let Some((client, config)) = model
+        && let Some(title) = infer_out_of_context(runtime, session, run, client, config).await
+        && commit_automatic_title(runtime, session, title).await
+    {
+        return;
+    }
+    finish_local(runtime, session, run).await;
+}
+
 pub(super) async fn finish_local(runtime: &RuntimeService, session: Uuid, run: Uuid) {
     let Ok(Some(title)) = runtime
         .db(move |store| store.local_title_for_run(session, run, title_from_body))
@@ -74,18 +211,7 @@ pub(super) async fn finish_local(runtime: &RuntimeService, session: Uuid, run: U
     else {
         return;
     };
-    // The same automatic append checks eligibility again under the storage
-    // lock. A manual rename that won the race must not be overwritten.
-    if let Err(error) = runtime
-        .append(session, TITLE_EVENT, json!({"title":title}))
-        .await
-        && error.code != CONFLICT
-    {
-        log::warn!(
-            "local automatic title was not written for session {session}: {}",
-            error.message
-        );
-    }
+    commit_automatic_title(runtime, session, title).await;
 }
 
 pub(super) fn definition() -> Value {
@@ -259,4 +385,24 @@ pub(super) async fn call(
     };
     let failed = outcome.status == "failed";
     runtime.settle(session, slot, outcome, failed, false).await
+}
+
+#[cfg(test)]
+mod clean_tests {
+    use super::clean_inferred_title;
+
+    #[test]
+    fn clean_inferred_title_strips_noise_and_rejects_placeholder() {
+        assert_eq!(
+            clean_inferred_title("  \"修复 Cargo 沙箱审批问题。\"\n补充说明").as_deref(),
+            Some("修复 Cargo 沙箱审批问题")
+        );
+        assert_eq!(
+            clean_inferred_title("<think>reasoning</think>\n标题：WebUI 自动补全").as_deref(),
+            Some("WebUI 自动补全")
+        );
+        assert_eq!(clean_inferred_title("Untitled"), None);
+        assert_eq!(clean_inferred_title("<think>unclosed"), None);
+        assert_eq!(clean_inferred_title("   "), None);
+    }
 }

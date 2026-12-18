@@ -182,7 +182,8 @@ impl RuntimeService {
     }
 
     pub(super) async fn runner(self: Arc<Self>, session: Uuid, run: Uuid) {
-        let result = self.turn(session, run).await;
+        let mut last_model: Option<(Arc<ChatClient>, ProviderConfig)> = None;
+        let result = self.turn_inner(session, run, &mut last_model).await;
         let continuation_failure = result
             .as_ref()
             .err()
@@ -300,9 +301,12 @@ impl RuntimeService {
         if finish_committed
             && reconciliation_ok
             && status == "completed"
-            && natural_outcome == Some(TurnOutcome::NaturalCompleted)
+            && matches!(
+                natural_outcome,
+                Some(TurnOutcome::NaturalCompleted | TurnOutcome::NonNaturalText)
+            )
         {
-            super::title_tools::finish_local(&self, session, run).await;
+            super::title_tools::finish_automatic(&self, session, run, last_model).await;
         }
         let (attempted_inputs, work_tools, auto_started_here) = {
             let c = self.lock();
@@ -580,10 +584,21 @@ impl RuntimeService {
         Ok(step)
     }
 
+    #[cfg(test)]
     pub(super) async fn turn(
         self: &Arc<Self>,
         session: Uuid,
         run: Uuid,
+    ) -> Result<TurnOutcome, RpcError> {
+        let mut last_model = None;
+        self.turn_inner(session, run, &mut last_model).await
+    }
+
+    async fn turn_inner(
+        self: &Arc<Self>,
+        session: Uuid,
+        run: Uuid,
+        last_model: &mut Option<(Arc<ChatClient>, ProviderConfig)>,
     ) -> Result<TurnOutcome, RpcError> {
         let pending = self.db(move |s| s.pending_inputs(session)).await?;
         {
@@ -627,12 +642,24 @@ impl RuntimeService {
         )
         .await?;
         let mut empty = 0u32;
+        let mut steps_in_run = 0u32;
         let mut first_step = Some(first_step);
         loop {
             let mut step = match first_step.take() {
                 Some(step) => step,
                 None => self.begin_step(session, run).await?,
             };
+            steps_in_run = steps_in_run.saturating_add(1);
+            *last_model = Some((step.model.client.clone(), step.model.config.clone()));
+            if steps_in_run == super::title_tools::STEP_TITLE_TRIGGER {
+                super::title_tools::spawn_mid_run_inference(
+                    self.clone(),
+                    session,
+                    run,
+                    step.model.client.clone(),
+                    step.model.config.clone(),
+                );
+            }
             let inputs = self.db(move |s| s.pending_inputs(session)).await?;
             {
                 let mut c = self.lock();

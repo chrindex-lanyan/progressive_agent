@@ -57,6 +57,7 @@
   --warn: #8a4f11;
   --warn-bg: #fdf5e8;
   --warn-line: #ebd0a0;
+  --warn-dot: #e07b16;
 
   /* Tactile state layers & smooth deceleration motion. */
   --state-hover: rgba(52, 56, 80, 0.055);
@@ -148,6 +149,7 @@
   --warn: #f5d999;
   --warn-bg: #322b1e;
   --warn-line: #856b38;
+  --warn-dot: #f5a623;
 
   --state-hover: rgba(235, 235, 235, 0.07);
   --state-pressed: rgba(235, 235, 235, 0.14);

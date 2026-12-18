@@ -288,11 +288,9 @@ test('session pulse combines durable runs and latest main request metrics', t =>
   assert.equal(f.node('pulse-total-tokens').textContent, '140');
   assert.equal(f.node('pulse-cache-rate').textContent, '30.0%');
   assert.equal(f.node('pulse-context').textContent, '~87.5%');
-  assert.match(f.node('pulse-tps-metric').getAttribute('title'), /整请求墙钟均值/);
-  assert.match(f.node('pulse-tps-metric').getAttribute('title'), /2 秒/);
-  assert.match(f.node('pulse-cache-metric').getAttribute('title'), /30 \/ 累计输入 100/);
-  assert.match(f.node('pulse-context-metric').getAttribute('title'), /700 \/ 有效上下文上限 800/);
-  assert.match(f.node('pulse-total-metric').getAttribute('title'), /1 个响应缺少/);
+  for (const id of ['pulse-rounds-metric', 'pulse-steps-metric', 'pulse-tps-metric', 'pulse-total-metric', 'pulse-cache-metric', 'pulse-context-metric']) {
+    assert.equal(f.node(id).getAttribute('title'), null, `${id} must not render hover tooltip`);
+  }
 });
 
 test('session pulse does not substitute auxiliary or stale main TPS', t => {
@@ -304,7 +302,7 @@ test('session pulse does not substitute auxiliary or stale main TPS', t => {
   ];
   const f = fixture(t, {usage});
   assert.equal(f.node('pulse-tps').textContent, '—');
-  assert.match(f.node('pulse-tps-metric').getAttribute('title'), /缺少有效/);
+  assert.equal(f.node('pulse-tps-metric').getAttribute('title'), null);
   assert.equal(sessionPulseView({usage: {steps: [{request_duration_ms: 1000, usage: {completion_tokens: 10}}]}}).tps, '—');
 });
 
@@ -463,8 +461,7 @@ test('large usage amounts show compact Chinese units with exact text-only annota
   assert.equal(exact.length, 1);assert.equal(exact[0].tagName, 'SMALL');
   assert.equal(exact[0].textContent, '（39,736,008）');
   assert.equal(f.node('pulse-total-tokens').textContent, '39.7M', 'composer quick total uses compact unit');
-  const totalTitle = f.node('pulse-total-metric').getAttribute?.('title') ?? f.node('pulse-total-metric').title ?? '';
-  assert.ok(totalTitle.includes('39,736,008'), 'exact token count stays in tooltip');
+  assert.equal(f.node('pulse-total-metric').getAttribute?.('title') ?? null, null, 'composer pulse omits hover tooltips');
   f.view.render();
   assert.equal(f.node('usage-total').textContent, '3973.6万（39,736,008）', 'rerenders do not accumulate annotations');
   for (const [value, expected] of [[9999,'9999'],[10000,'1万（10,000）'],[0,'0'],[null,'不可得'],[-1,'不可得'],[Number.MAX_SAFE_INTEGER+1,'不可得']]) {

@@ -2583,11 +2583,21 @@ impl Core {
                             workspace["capabilities"] = json!(backend.capabilities());
                         }
                     }
-                    let running_session_ids = self
-                        .runtime
-                        .get()
-                        .map_or_else(Vec::new, |runtime| runtime.running_session_ids());
-                    Ok(json!({"workspace":workspace,"running_session_ids":running_session_ids}))
+                    let (running_session_ids, pending_approval_session_ids) =
+                        self.runtime.get().map_or_else(
+                            || (Vec::new(), Vec::new()),
+                            |runtime| {
+                                (
+                                    runtime.running_session_ids(),
+                                    runtime.pending_approval_session_ids(),
+                                )
+                            },
+                        );
+                    Ok(json!({
+                        "workspace": workspace,
+                        "running_session_ids": running_session_ids,
+                        "pending_approval_session_ids": pending_approval_session_ids,
+                    }))
                 } else {
                     let args: ListWorkspaces = object(params)?;
                     self.with_store(move |store| {

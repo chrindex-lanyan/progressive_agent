@@ -433,6 +433,7 @@ async fn workspace_lifecycle_live_model_busy_then_replay_restore_and_explicit_re
     }
     let live = f.rpc("workspace.get", json!({})).await.unwrap();
     assert_eq!(live["running_session_ids"], json!([f.session]));
+    assert_eq!(live["pending_approval_session_ids"], json!([]));
     let args = f.action_args().await;
     assert_eq!(
         f.rpc("workspace.archive", args.clone())
@@ -543,4 +544,124 @@ async fn workspace_get_and_tool_context_report_unified_local_location() {
         );
     }
     core.drain_runtime(std::time::Duration::from_secs(1)).await;
+}
+
+#[tokio::test]
+async fn workspace_get_reports_pending_approval_session_ids() {
+    use axum::{Router, routing::post};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let hits = Arc::new(AtomicUsize::new(0));
+    let route_hits = hits.clone();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let route_hits = route_hits.clone();
+            async move {
+                let n = route_hits.fetch_add(1, Ordering::SeqCst);
+                let event = if n == 0 {
+                    json!({
+                        "id": "workspace-approval-fixture",
+                        "model": "workspace-approval-fixture",
+                        "choices": [{
+                            "index": 0,
+                            "delta": {
+                                "role": "assistant",
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": "call_write_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "file_write",
+                                        "arguments": json!({"path": "out.txt", "content": "hi", "create_new": true}).to_string()
+                                    }
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }]
+                    })
+                } else {
+                    json!({
+                        "id": "workspace-approval-fixture",
+                        "model": "workspace-approval-fixture",
+                        "choices": [{
+                            "index": 0,
+                            "delta": {"role": "assistant", "content": "ok"},
+                            "finish_reason": "stop"
+                        }]
+                    })
+                };
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    format!("data: {event}\n\ndata: [DONE]\n\n"),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let config = ProviderConfig {
+        base_url: format!("http://{address}/v1"),
+        model: "workspace-approval-fixture".into(),
+        ..Default::default()
+    };
+    let f = Fixture::new(Some((
+        Arc::new(ChatClient::new(config.clone(), "fixture-only".into()).unwrap()),
+        config,
+    )))
+    .await;
+    // ReadOnly mode forces a human approval gate on file.write.
+    let initial = f
+        .rpc("session.state", json!({"session_id": f.session}))
+        .await
+        .unwrap();
+    let rev = initial["metadata"]["revision"].as_u64().unwrap();
+    f.core
+        .business_with_access(
+            "session.permission.set",
+            json!({"session_id": f.session, "operation_id": Uuid::new_v4(), "expected_revision": rev, "mode": "read-only"}),
+            "operator",
+            true,
+        )
+        .await
+        .unwrap();
+    f.rpc(
+        "session.submit",
+        json!({"session_id": f.session, "operation_id": Uuid::new_v4(), "text": "write file"}),
+    )
+    .await
+    .unwrap();
+    let mut approval_id = None;
+    for _ in 0..200 {
+        let state = f
+            .rpc("session.state", json!({"session_id": f.session}))
+            .await
+            .unwrap();
+        if let Some(id) = state["pending_approval_id"].as_str() {
+            approval_id = Some(id.to_owned());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let approval_id = approval_id.expect("session should pause on pending approval");
+    let during = f.rpc("workspace.get", json!({})).await.unwrap();
+    assert_eq!(during["pending_approval_session_ids"], json!([f.session]));
+    assert_eq!(during["running_session_ids"], json!([]));
+    f.core
+        .business_with_access(
+            "approval.decide",
+            json!({"session_id": f.session, "approval_id": approval_id, "approved": false, "reason": "test"}),
+            "operator",
+            true,
+        )
+        .await
+        .unwrap();
+    idle(&f).await;
+    let after = f.rpc("workspace.get", json!({})).await.unwrap();
+    assert_eq!(after["pending_approval_session_ids"], json!([]));
+    assert_eq!(after["running_session_ids"], json!([]));
+    f.core.drain_runtime(Duration::from_secs(5)).await;
+    server.abort();
 }

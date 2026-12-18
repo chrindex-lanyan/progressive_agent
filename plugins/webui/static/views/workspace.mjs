@@ -1772,16 +1772,25 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     finishConversation(awaitingQuestion());
   }
   function sessions(header=sessionHeader(state)){
-    const signature=JSON.stringify([state.sessions,state.session?.id,sessionQuery,state.sessionQuery]);
+    const activePendingId=pendingApprovalId(state)?state.session?.id??null:null;
+    const signature=JSON.stringify([state.sessions,state.session?.id,activePendingId,sessionQuery,state.sessionQuery]);
     if(signature!==sessionSignature){
       sessionSignature=signature;selectedListMeta=null;$('session-list').replaceChildren();
       const visible=filterSessions(state.sessions,sessionQuery);
       for(const session of visible){const li=el(document,'li'),isSelected=state.session?.id===session.id;
-        const b=el(document,'button','session-item'+(isSelected?' is-selected':''));
+        const pendingApproval=session.status==='waiting_approval'||(isSelected&&!!activePendingId);
+        const b=el(document,'button','session-item'+(isSelected?' is-selected':'')+(pendingApproval?' is-pending-approval':''));
         b.dataset.sessionId=session.id;b.setAttribute('aria-pressed',String(isSelected));
         const meta=el(document,'span','session-meta',sessionStatusText(session.status)+' · '+session.id.slice(0,8));
         if(isSelected)selectedListMeta=meta;
-        b.append(el(document,'span','session-title',session.title||'无标题'),meta);
+        const titleRow=el(document,'span','session-title-row');
+        titleRow.append(el(document,'span','session-title',session.title||'无标题'));
+        if(pendingApproval){
+          const dot=el(document,'span','session-approval-dot');
+          dot.setAttribute('role','img');dot.setAttribute('aria-label','待审批');
+          titleRow.append(dot);
+        }
+        b.append(titleRow,meta);
         b.onclick=()=>onSelect(session);li.append(b);$('session-list').append(li);
       }
       $('sessions-empty').hidden=visible.length>0;

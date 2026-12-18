@@ -240,8 +240,10 @@ test('same-name workspace branches keep their own sessions; create and manage by
   control(a,'workspaceToggle').onclick();control(b,'workspaceToggle').onclick();
   await settle();
   assert.deepEqual(f.selected,[]);assert.ok(!control(a,'workspaceSessions').hidden&&!control(b,'workspaceSessions').hidden);
-  assert.ok(descendants(a).some(n=>n.title==='/a/project'&&n.textContent==='/a/project'));
-  assert.ok(descendants(b).some(n=>n.title==='/b/project'&&n.textContent==='/b/project'));
+  assert.equal(control(a,'workspaceToggle').title,'/a/project');
+  assert.equal(control(b,'workspaceToggle').title,'/b/project');
+  assert.ok(!descendants(a).some(n=>n.textContent==='/a/project'),'workspace path is hover-only, not printed inline');
+  assert.ok(!descendants(b).some(n=>n.textContent==='/b/project'),'workspace path is hover-only, not printed inline');
   assert.equal(control(a,'sessionId').textContent,'Session in A');assert.equal(control(b,'sessionId'),undefined);
   descendants(a).find(n=>n.textContent==='加载更多'&&n.tagName==='BUTTON').onclick();await settle();
   assert.ok(calls.some(x=>x[0]==='sessions'&&x[1]===A&&x[3]==='a-cursor'));
@@ -345,17 +347,19 @@ test('selecting the initial workspace shares a legacy open and preserves branch 
 
 test('workspace activity uses the scoped read and supports migrated route aliases and older workers',async()=>{
   const s='00000000-0000-4000-8000-00000000000a';
-  const seen=[];let snapshot={workspace:{workspace_id:A},running_session_ids:[s,s.toUpperCase()]};
+  const seen=[];let snapshot={workspace:{workspace_id:A},running_session_ids:[s,s.toUpperCase()],pending_approval_session_ids:[S,S.toUpperCase()]};
   const client=createWorkbenchClient({callAt:async(...args)=>{seen.push(args);return snapshot;}});
-  assert.deepEqual(await client.activity(A),new Set([s]));
+  assert.deepEqual(await client.activity(A),{running:new Set([s]),pendingApproval:new Set([S])});
   assert.deepEqual(seen,[[A,'workspace.get',{},5000]]);
   snapshot={workspace:{workspace_id:A}};
-  assert.deepEqual(await client.activity(A),new Set());
+  assert.deepEqual(await client.activity(A),{running:new Set(),pendingApproval:new Set()});
   snapshot.running_session_ids=['invalid'];
   await assert.rejects(client.activity(A),/无效的运行状态/);
+  snapshot={workspace:{workspace_id:A},pending_approval_session_ids:['invalid']};
+  await assert.rejects(client.activity(A),/无效的运行状态/);
   // The server maps the registered route A to the internal UUID B on migrated workspaces.
-  snapshot={workspace:{workspace_id:B},running_session_ids:[S]};
-  assert.deepEqual(await client.activity(A),new Set([S]));
+  snapshot={workspace:{workspace_id:B},running_session_ids:[S],pending_approval_session_ids:[]};
+  assert.deepEqual(await client.activity(A),{running:new Set([S]),pendingApproval:new Set()});
   snapshot.workspace.workspace_id='invalid';
   await assert.rejects(client.activity(A),/无效的运行状态/);
 });
@@ -730,4 +734,50 @@ test('noteSessionActivity updates cached sidebar timestamp without full session 
   const time = descendants(f.get('workbench-list')).find(n => n.tagName === 'TIME');
   assert.ok(time);
   assert.equal(time.getAttribute('datetime'), '2026-12-18T11:59:30Z');
+});
+
+test('pending approval sessions show an amber dot instead of the running spinner and keep stop enabled', async () => {
+  let activityA = {running: new Set([S]), pendingApproval: new Set()};
+  let localPending = false;
+  const f = picker({
+    sessions: async () => ({sessions: [{id: S, title: '审批中会话'}], next_cursor: null, has_more: false}),
+    activity: async id => (id === A ? activityA : {running: new Set(), pendingApproval: new Set()}),
+  }, {}, {
+    isSessionPendingApproval: (wid, sid) => localPending && wid === A && sid === S,
+  });
+  f.view.initialize([row(A)], row(A));
+  f.view.setSession(S);
+  await settle();
+  const branchA = f.get('workbench-list').children[0];
+  const open = descendants(branchA).find(n => n.dataset.sessionId === S);
+  const dot = root => descendants(root).find(n => n.getAttribute('aria-label') === '待审批');
+  const spinner = root => descendants(root).find(n => n.getAttribute('aria-label') === '运行中');
+  const current = f.get('workbench-current');
+  assert.equal(dot(open).hidden, true);
+  assert.equal(spinner(open).hidden, false);
+  // Worker reports pending approval (takes precedence over running spinner).
+  activityA = {running: new Set(), pendingApproval: new Set([S])};
+  f.view.refreshActivity(A);
+  await settle();
+  assert.equal(dot(open).hidden, false);
+  assert.equal(spinner(open).hidden, true);
+  assert.equal(dot(current).hidden, false);
+  assert.equal(open.classList.contains('is-pending-approval'), true);
+  // Session row menu still permits stopping a session blocked on approval.
+  const menuBtn = descendants(branchA).find(n => n.dataset.sessionMenu === S);
+  menuBtn.onclick({stopPropagation() {}});
+  const stopItem = descendants(f.doc.body).find(n => n.dataset.sessionAction === 'stop');
+  assert.equal(stopItem.disabled, false);
+  // Local signal works immediately before activity poll catches up.
+  activityA = {running: new Set(), pendingApproval: new Set()};
+  f.view.refreshActivity(A);
+  await settle();
+  assert.equal(dot(open).hidden, true);
+  localPending = true;
+  f.view.refreshSessionStatus();
+  assert.equal(dot(open).hidden, false);
+  assert.equal(dot(current).hidden, false);
+  localPending = false;
+  f.view.refreshSessionStatus();
+  assert.equal(dot(open).hidden, true);
 });

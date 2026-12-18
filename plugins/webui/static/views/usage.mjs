@@ -259,13 +259,9 @@ function latestMainTps(usage) {
   const step = [...steps].reverse().find(item => item?.purpose === 'main');
   const duration = integer(step?.request_duration_ms);
   const completion = integer(step?.usage?.completion_tokens);
-  if (!step || duration === null || duration <= 0 || completion === null) {
-    return {text: '—', title: '最近主请求缺少有效的输出词元 或持久化请求耗时，输出速率不可得。'};
-  }
-  const tps = completion * 1000 / duration;
-  const text = decimal(tps);
-  if (text === null) return {text: '—', title: '最近主请求的输出速率超出可表示范围。'};
-  return {text, title: '最近主请求：' + completion + ' 输出词元 ÷ ' + (duration / 1000) + ' 秒 = ' + text + ' 词元/秒。整请求墙钟均值包含准入、排队和网络，不是流式瞬时速率。'};
+  if (!step || duration === null || duration <= 0 || completion === null) return {text: '—'};
+  const text = decimal(completion * 1000 / duration);
+  return {text: text === null ? '—' : text};
 }
 function cacheRate(usage) {
   const totals = objectValue(usage?.totals) ?? {};
@@ -274,40 +270,30 @@ function cacheRate(usage) {
   const paired = Object.hasOwn(totals, 'cache_rate_tokens');
   const sample = paired ? objectValue(totals.cache_rate_tokens) ?? {} : totals;
   const cached = integer(sample.cached_tokens), prompt = integer(sample.prompt_tokens);
-  if (cached === null || prompt === null || prompt <= 0) {
-    return {text: '—', title: '累计缓存词元 或有效累计输入词元 未报告，缓存命中率不可得；未报告不按 0% 处理。'};
-  }
-  if (cached > prompt) {
-    return {text: '—', title: '服务商报告的累计缓存词元 大于累计输入词元，比例异常，缓存命中率不可得。'};
-  }
+  if (cached === null || prompt === null || prompt <= 0 || cached > prompt) return {text: '—'};
   const rate = decimal(cached * 100 / prompt);
-  if (rate === null) return {text: '—', title: '缓存命中率超出可表示范围。'};
-  return {text: rate + '%', title: '累计已报告缓存命中 ' + grouped(cached) + ' / 累计输入 ' + grouped(prompt) + ' 词元 = ' + rate + '%。' + (paired ? '仅统计同时报告两项有效计数的响应，不代表节省费用。' : '旧版 Core 仅提供独立累计值，缺失缓存计数可能压低比例。')};
+  return {text: rate === null ? '—' : rate + '%'};
 }
 function contextUse(usage) {
   const budget = objectValue(usage?.budget) ?? {};
   const configured = integer(budget.context_budget_tokens), window = integer(budget.context_window);
   const prompt = integer(budget.last_prompt_tokens);
-  if (configured === null || configured <= 0 || window === null || window <= 0 || prompt === null) {
-    return {text: '—', title: '最近请求输入词元 或有效上下文上限不可得，无法计算上下文消耗百分比；预算与模型窗口必须同时有效。'};
-  }
+  if (configured === null || configured <= 0 || window === null || window <= 0 || prompt === null) return {text: '—'};
   const capacity = Math.min(configured, window), percent = decimal(prompt * 100 / capacity);
-  if (percent === null) return {text: '—', title: '上下文消耗百分比超出可表示范围。'};
+  if (percent === null) return {text: '—'};
   const ratio = Math.max(0, Math.min(100, prompt * 100 / capacity));
-  return {text: '~' + percent + '%', ratio, title: '最近已报告请求输入 ' + grouped(prompt) + ' / 有效上下文上限 ' + grouped(capacity) + ' 词元（当前预算与模型窗口的较小值）≈ ' + percent + '%。'};
+  return {text: '~' + percent + '%', ratio};
 }
 export function sessionPulseView(data) {
   const usage = objectValue(data?.usage) ?? {}, counters = runCounters(data);
   const tps = latestMainTps(usage), cache = cacheRate(usage), context = contextUse(usage);
-  const missing = integer(usage.missing_usage);
   const totalCount = integer(usage.totals?.total_tokens);
   return {
     rounds: grouped(counters.rounds), steps: grouped(counters.steps),
-    tps: tps.text, tpsTitle: tps.title,
+    tps: tps.text,
     totalTokens: compactTokens(totalCount),
-    totalTitle: (totalCount === null ? '累计使用的词元数（按服务商报告）。' : '累计 ' + grouped(totalCount) + ' 词元（按服务商报告）。') + (missing === null ? '缺少用量数据 的响应数不可得。' : '另有 ' + missing + ' 个响应缺少可用用量数据。'),
-    cacheRate: cache.text, cacheTitle: cache.title,
-    context: context.text, contextRatio: context.ratio ?? null, contextTitle: context.title,
+    cacheRate: cache.text,
+    context: context.text, contextRatio: context.ratio ?? null,
   };
 }
 const compactAmount = new Intl.NumberFormat('zh-CN', {notation: 'compact', maximumFractionDigits: 2});
@@ -349,7 +335,6 @@ export function createUsageView(state) {
     node.append(...parts);
   }
   function setHidden(id, hidden) { const node = $(id); if (node) node.hidden = hidden; }
-  function setTitle(id, value) { const node = $(id); if (node) node.setAttribute('title', value); }
   function hideCompaction() { setHidden('usage-compaction', true); setHidden('usage-predicted-trigger', true); setHidden('usage-compaction-history', true); }
   function render() {
     const session = state.session;
@@ -360,10 +345,6 @@ export function createUsageView(state) {
       'pulse-total-tokens': pulse.totalTokens, 'pulse-cache-rate': pulse.cacheRate,
       'pulse-context': pulse.context,
     })) set(id, value);
-    for (const [id, value] of Object.entries({
-      'pulse-tps-metric': pulse.tpsTitle, 'pulse-total-metric': pulse.totalTitle,
-      'pulse-cache-metric': pulse.cacheTitle, 'pulse-context-metric': pulse.contextTitle,
-    })) setTitle(id, value);
     const ring = $('pulse-context-ring');
     if (ring?.style) {
       const pct = pulse.contextRatio;

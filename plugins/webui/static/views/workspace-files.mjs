@@ -370,6 +370,7 @@ export function createWorkspaceFilesView(state, {
       if (!record) {
         if (loadingDirs.has(dirPath)) {
           const item = el(doc, 'li', 'wf-tree-empty', '加载中…');
+          if (item.dataset) item.dataset.loading = 'true';
           item.style.paddingLeft = `${10 + depth * 14}px`;
           list.append(item);
         }

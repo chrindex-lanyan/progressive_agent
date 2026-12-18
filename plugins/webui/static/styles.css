@@ -7119,3 +7119,226 @@ button.list-fold-toggle.list-fold-toggle-inline{
   font-size:11px;
   color:var(--muted);
 }
+
+/* --------------------------------------------------------------------------
+   Tactile WebUI materiality, micro-transitions & refined loading animations
+   -------------------------------------------------------------------------- */
+@keyframes pa-popover-in{
+  from{opacity:0;transform:translateY(-4px) scale(.985)}
+  to{opacity:1;transform:none}
+}
+@keyframes pa-popover-up{
+  from{opacity:0;transform:translateY(5px) scale(.985)}
+  to{opacity:1;transform:none}
+}
+@keyframes pa-dialog-in{
+  from{opacity:0;transform:translateY(8px) scale(.985)}
+  to{opacity:1;transform:none}
+}
+@keyframes pa-panel-reveal{
+  from{opacity:0;transform:translateY(-3px)}
+  to{opacity:1;transform:none}
+}
+@keyframes pa-stream-shimmer{
+  0%{transform:translateX(-100%)}
+  100%{transform:translateX(220%)}
+}
+@keyframes pa-dot-breathe{
+  0%,100%{opacity:1;transform:scale(1)}
+  50%{opacity:.42;transform:scale(.82)}
+}
+@keyframes pa-approval-beacon{
+  0%,100%{box-shadow:0 0 0 2px var(--warn-bg)}
+  50%{box-shadow:0 0 0 4px var(--warn-bg)}
+}
+
+/* Warm ambient depth on login shell and elevated cards */
+:root[data-style="material-design"] .login-shell{
+  background:var(--ambient-glow),var(--canvas);
+}
+:root[data-style="material-design"] .login-card{
+  box-shadow:var(--card-edge-shadow),var(--shadow-lg);
+  animation:pa-dialog-in .24s var(--ease) both;
+}
+:root[data-style="material-design"] .composer-card{
+  box-shadow:var(--card-edge-shadow);
+  transition:border-color var(--duration) var(--ease),box-shadow var(--duration) var(--ease),background-color var(--duration) var(--ease);
+}
+:root[data-style="material-design"] .composer-card:hover:not(:focus-within){
+  border-color:var(--field-line);
+}
+:root[data-style="material-design"] .composer-card:focus-within{
+  border-color:var(--focus);
+  box-shadow:0 0 0 3px var(--focus-ring),var(--shadow-md);
+}
+:root[data-style="material-design"] .msg-row.msg-user{
+  border:1px solid var(--blue-line);
+  box-shadow:var(--card-edge-shadow);
+}
+:root[data-style="material-design"] #workbench-search,
+:root[data-style="material-design"] #session-search,
+:root[data-style="material-design"] .wf-toolbar input[type="search"]{
+  box-shadow:var(--recess-shadow);
+  transition:border-color var(--duration) var(--ease),box-shadow var(--duration) var(--ease),background-color var(--duration) var(--ease);
+}
+
+/* Translucent elevated popovers & floating menus with crisp entrance motion */
+:root[data-style="material-design"] .app-menu,
+:root[data-style="material-design"] .composer-picker-menu,
+:root[data-style="material-design"] .composer-slash-menu,
+:root[data-style="material-design"] .composer-thinking-popover,
+:root[data-style="material-design"] .run-actions-menu,
+.workbench-name-tooltip{
+  background:var(--glass-surface,var(--card-bg));
+  -webkit-backdrop-filter:blur(12px) saturate(1.12);
+  backdrop-filter:blur(12px) saturate(1.12);
+  box-shadow:var(--card-edge-shadow),var(--shadow-lg);
+}
+:root[data-style="material-design"] .app-menu:not([hidden]),
+.workbench-name-tooltip:not([hidden]){
+  animation:pa-popover-in .15s var(--ease) both;
+}
+:root[data-style="material-design"] .sidebar-footer .app-menu:not([hidden]),
+:root[data-style="material-design"] .composer-picker-menu:not([hidden]),
+:root[data-style="material-design"] .composer-slash-menu:not([hidden]),
+:root[data-style="material-design"] .composer-thinking-popover:not([hidden]),
+:root[data-style="material-design"] .run-actions-menu:not([hidden]){
+  animation:pa-popover-up .16s var(--ease) both;
+}
+
+/* Dialog backdrop polish & smooth open transition */
+:root[data-style="material-design"] .settings-dialog::backdrop,
+:root[data-style="material-design"] .workbench-directory-dialog::backdrop,
+:root[data-style="material-design"] .workbench-management-dialog::backdrop{
+  -webkit-backdrop-filter:blur(4px);
+  backdrop-filter:blur(4px);
+}
+:root[data-style="material-design"] .settings-dialog[open],
+:root[data-style="material-design"] .workbench-directory-dialog[open],
+:root[data-style="material-design"] .workbench-management-dialog[open]{
+  box-shadow:var(--card-edge-shadow),var(--shadow-lg);
+  animation:pa-dialog-in .18s var(--ease) both;
+}
+
+/* Workspace branch expand reveal */
+[data-workspace-sessions]:not([hidden]){
+  animation:pa-panel-reveal .16s var(--ease) both;
+}
+
+/* Tactile button press micro-interaction */
+:root[data-style="material-design"] button.primary,
+:root[data-style="material-design"] .composer-footer button#send-btn,
+:root[data-style="material-design"] .composer-attachment-bar button,
+:root[data-style="material-design"] .composer-run-toggle,
+:root[data-style="material-design"] .icon-button,
+:root[data-style="material-design"] .workbench-icon,
+:root[data-style="material-design"] .sidebar-footer #theme-toggle,
+:root[data-style="material-design"] .app-menu-root .app-menu-btn{
+  transition:background-color var(--duration) var(--ease),border-color var(--duration) var(--ease),color var(--duration) var(--ease),box-shadow var(--duration) var(--ease),transform 110ms var(--ease);
+}
+:root[data-style="material-design"] button.primary:active:not(:disabled),
+:root[data-style="material-design"] .composer-footer button#send-btn:active:not(:disabled),
+:root[data-style="material-design"] .composer-attachment-bar button:active:not(:disabled),
+:root[data-style="material-design"] .composer-run-toggle:active:not(:disabled),
+:root[data-style="material-design"] .icon-button:active:not(:disabled),
+:root[data-style="material-design"] .workbench-icon:active:not(:disabled),
+:root[data-style="material-design"] .sidebar-footer #theme-toggle:active:not(:disabled),
+:root[data-style="material-design"] .app-menu-root .app-menu-btn:active:not(:disabled){
+  transform:scale(.96);
+}
+:root[data-style="material-design"] .composer-footer button#send-btn:hover:not(:disabled){
+  box-shadow:var(--shadow-sm);
+}
+
+/* Live streaming shimmer, thinking pulse, branch loader & approval beacon */
+:root[data-style="material-design"] #preview-box:not([hidden]){
+  position:relative;
+  overflow:hidden;
+  box-shadow:var(--card-edge-shadow);
+}
+:root[data-style="material-design"] #preview-box:not([hidden])::before{
+  content:'';
+  position:absolute;
+  inset:0 0 auto 0;
+  height:2px;
+  background:linear-gradient(90deg,transparent 0%,var(--accent-rail) 45%,var(--shimmer-highlight,var(--surface-sheen)) 55%,transparent 100%);
+  width:46%;
+  pointer-events:none;
+  animation:pa-stream-shimmer 1.6s var(--ease) infinite;
+}
+:root[data-style="material-design"] #live-reasoning:not([hidden]) > summary::before{
+  content:'';
+  display:inline-block;
+  width:6px;
+  height:6px;
+  margin-inline-end:6px;
+  border-radius:50%;
+  background:var(--blue);
+  vertical-align:middle;
+  animation:pa-dot-breathe 1.4s var(--ease) infinite;
+}
+:root[data-style="material-design"] .conversation-scroll .run-activity[data-state="running"]{
+  background:var(--tint);
+  border:1px solid var(--blue-line);
+  border-radius:var(--radius-md);
+  box-shadow:var(--card-edge-shadow);
+  padding:7px 14px;
+}
+.workbench-branch-note[data-loading="true"],
+.wf-tree-empty[data-loading="true"]{
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
+  animation:pa-run-pulse 1.6s var(--ease) infinite;
+}
+.workbench-branch-note[data-loading="true"]::before,
+.wf-tree-empty[data-loading="true"]::before{
+  content:'';
+  display:inline-block;
+  flex:none;
+  width:11px;
+  height:11px;
+  background:currentColor;
+  -webkit-mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='none' stroke='black' stroke-width='1.8' stroke-opacity='0.24'/%3E%3Cpath d='M8 2a6 6 0 0 1 6 6' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round'/%3E%3C/svg%3E") center/11px 11px no-repeat;
+  mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='none' stroke='black' stroke-width='1.8' stroke-opacity='0.24'/%3E%3Cpath d='M8 2a6 6 0 0 1 6 6' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round'/%3E%3C/svg%3E") center/11px 11px no-repeat;
+  animation:operation-spin .85s linear infinite;
+}
+.workbench-approval-dot:not([hidden]),
+.session-approval-dot:not([hidden]){
+  animation:pa-approval-beacon 2.2s var(--ease) infinite;
+}
+
+@media(prefers-reduced-motion:reduce){
+  :root[data-style="material-design"] .login-card,
+  :root[data-style="material-design"] .app-menu:not([hidden]),
+  .workbench-name-tooltip:not([hidden]),
+  :root[data-style="material-design"] .sidebar-footer .app-menu:not([hidden]),
+  :root[data-style="material-design"] .composer-picker-menu:not([hidden]),
+  :root[data-style="material-design"] .composer-slash-menu:not([hidden]),
+  :root[data-style="material-design"] .composer-thinking-popover:not([hidden]),
+  :root[data-style="material-design"] .run-actions-menu:not([hidden]),
+  :root[data-style="material-design"] .settings-dialog[open],
+  :root[data-style="material-design"] .workbench-directory-dialog[open],
+  :root[data-style="material-design"] .workbench-management-dialog[open],
+  [data-workspace-sessions]:not([hidden]),
+  :root[data-style="material-design"] #preview-box:not([hidden])::before,
+  :root[data-style="material-design"] #live-reasoning:not([hidden]) > summary::before,
+  .workbench-branch-note[data-loading="true"],
+  .workbench-branch-note[data-loading="true"]::before,
+  .wf-tree-empty[data-loading="true"],
+  .wf-tree-empty[data-loading="true"]::before,
+  .workbench-approval-dot:not([hidden]),
+  .session-approval-dot:not([hidden]){
+    animation:none;
+  }
+  :root[data-style="material-design"] button.primary:active:not(:disabled),
+  :root[data-style="material-design"] .composer-footer button#send-btn:active:not(:disabled),
+  :root[data-style="material-design"] .composer-attachment-bar button:active:not(:disabled),
+  :root[data-style="material-design"] .composer-run-toggle:active:not(:disabled),
+  :root[data-style="material-design"] .icon-button:active:not(:disabled),
+  :root[data-style="material-design"] .workbench-icon:active:not(:disabled),
+  :root[data-style="material-design"] .sidebar-footer #theme-toggle:active:not(:disabled),
+  :root[data-style="material-design"] .app-menu-root .app-menu-btn:active:not(:disabled){
+    transform:none;
+  }
+}

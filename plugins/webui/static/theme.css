@@ -1,91 +1,94 @@
-/* Catppuccin-inspired Latte Indigo (Light default) & neutral graphite (Dark) tokens.
+/* Warm Sunlit Porcelain (Light default) & neutral graphite (Dark) tokens.
  * Layout, spacing, typography and responsive rules live in styles.css. */
 :root {
   color-scheme: light;
-  /* Crisp glacier-slate elevation unified with the light-blue PA brand mark. */
-  --canvas: #e9eff5;
-  --paper: #fafcfe;
-  --soft: #eff4f9;
-  --card-bg: #fdfeff;
-  --user-bubble: #e4f2fc;
-  --tint: #e1effb;
-  --panel: #fdfeff;
+  /* Warm alabaster / porcelain elevation paired with the light-blue PA brand mark. */
+  --canvas: #ece8e1;
+  --paper: #fcfaf6;
+  --soft: #f3efe8;
+  --card-bg: #fffdfa;
+  --user-bubble: #eaf2f8;
+  --tint: #e8f1f8;
+  --panel: #fffdfa;
   /* Layered material planes & tactile pane seams (chrome < rail < dock < paper < card). */
-  --topbar-bg: linear-gradient(180deg, #eff4f9 0%, #e4ecf4 100%);
-  --rail-bg: #ecf1f7;
-  --dock-bg: linear-gradient(180deg, #f3f7fb 0%, #edf2f8 100%);
-  --tray-bg: #f1f5fa;
+  --topbar-bg: linear-gradient(180deg, #f7f4ee 0%, #ede8df 100%);
+  --rail-bg: #f1ede6;
+  --dock-bg: linear-gradient(180deg, #faf7f2 0%, #f1ece4 100%);
+  --tray-bg: #f5f1ea;
+  --glass-surface: rgba(255, 253, 250, 0.90);
+  --shimmer-highlight: rgba(255, 253, 248, 0.78);
+  --ambient-glow: radial-gradient(960px 420px at 50% -120px, rgba(255, 244, 224, 0.58), transparent 70%);
 
-  /* Balanced cool slate ink (body ~11:1 on paper, muted >= 5.5:1 on every surface; zero harsh glare). */
-  --text-strong: #1c2838;
-  --text: #2c3a4c;
-  --muted-strong: #3c4d63;
-  --muted: #4d5f75;
+  /* Warm espresso-charcoal ink (body ~12.6:1 on paper, muted >= 5.6:1 on every surface; zero harsh glare). */
+  --text-strong: #231f1b;
+  --text: #352f29;
+  --muted-strong: #4e473f;
+  --muted: #61594f;
 
-  /* Cool slate hairline borders + tactile pane seams & inner specular edge tokens. */
-  --line-soft: rgba(28, 46, 68, 0.085);
-  --line: rgba(28, 46, 68, 0.14);
-  --line-strong: #b8c8d9;
-  --seam-line: rgba(24, 42, 64, 0.165);
-  --seam-line-soft: rgba(24, 42, 64, 0.105);
-  --surface-sheen: rgba(255, 255, 255, 0.82);
-  --resizer-grip: rgba(38, 60, 86, 0.28);
-  --field-bg: #fdfeff;
-  --field-line: #798da3;
-  --control-bg: #fdfeff;
+  /* Warm stone hairline borders + tactile pane seams & inner specular edge tokens. */
+  --line-soft: rgba(54, 42, 30, 0.085);
+  --line: rgba(54, 42, 30, 0.145);
+  --line-strong: #cfc7bc;
+  --seam-line: rgba(50, 38, 26, 0.165);
+  --seam-line-soft: rgba(50, 38, 26, 0.105);
+  --surface-sheen: rgba(255, 253, 248, 0.88);
+  --resizer-grip: rgba(74, 60, 46, 0.28);
+  --field-bg: #fffefb;
+  --field-line: #8c8277;
+  --control-bg: #fffdfa;
 
-  /* Light-blue / sky-azure interactive accents harmonized with PA Plan D (WCAG AA verified). */
-  --blue: #0270ad;
-  --on-accent: #fafdff;
-  --blue-fill: #0275b8;
-  --fill-hover: #025d94;
-  --on-fill: #fafdff;
-  --accent-rail: #7cc8f0;
-  --tool-accent: #4ca89c;
-  --focus: #0284c7;
-  --focus-ring: rgba(2, 132, 199, 0.22);
+  /* Sky-azure interactive accents harmonized with PA Plan D & warm paper (WCAG AA verified). */
+  --blue: #0a6ca8;
+  --on-accent: #fffefa;
+  --blue-fill: #0b73b3;
+  --fill-hover: #085c91;
+  --on-fill: #fffefa;
+  --accent-rail: #75c2ea;
+  --tool-accent: #3d998d;
+  --focus: #0c7ec2;
+  --focus-ring: rgba(12, 126, 194, 0.22);
 
-  /* Soothing Catppuccin Latte semantic states. */
-  --danger: #b8294a;
-  --danger-bg: #fdf1f4;
-  --danger-line: #eab8c5;
-  --ok: #1d6b4c;
-  --ok-bg: #ecf7f2;
-  --ok-line: #b6dec8;
-  --ok-dot: #2e9a6c;
-  --blue-line: #b2d8f0;
-  --warn: #8a4f11;
-  --warn-bg: #fdf5e8;
-  --warn-line: #ebd0a0;
-  --warn-dot: #e07b16;
+  /* Warm-harmonized semantic states. */
+  --danger: #b52b44;
+  --danger-bg: #fdf1f2;
+  --danger-line: #e9b9c1;
+  --ok: #1d6b49;
+  --ok-bg: #eef7f1;
+  --ok-line: #b7dcc5;
+  --ok-dot: #2b9465;
+  --blue-line: #b2d5eb;
+  --warn: #8c4d10;
+  --warn-bg: #fcf4e6;
+  --warn-line: #e8cca0;
+  --warn-dot: #de7814;
 
-  /* Tactile state layers & smooth deceleration motion. */
-  --state-hover: rgba(52, 56, 80, 0.055);
-  --state-pressed: rgba(52, 56, 80, 0.11);
+  /* Tactile warm state layers & smooth deceleration motion. */
+  --state-hover: rgba(62, 48, 34, 0.055);
+  --state-pressed: rgba(62, 48, 34, 0.105);
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
   --duration: 170ms;
 
-  /* Diffused ambient shadows & soft indigo scrim. */
-  --backdrop: rgba(24, 26, 44, 0.34);
-  --shadow-sm: 0 1px 2px rgba(36, 40, 68, 0.05), 0 2px 6px -1px rgba(36, 40, 68, 0.04);
-  --shadow-md: 0 4px 14px -2px rgba(36, 40, 68, 0.09), 0 2px 6px -2px rgba(36, 40, 68, 0.04);
-  --shadow-lg: 0 16px 40px -8px rgba(36, 40, 68, 0.15), 0 4px 14px -4px rgba(36, 40, 68, 0.07);
-  --seam-shadow-down: inset 0 1px 0 rgba(255, 255, 255, 0.76), 0 2px 10px -4px rgba(32, 37, 66, 0.14);
-  --header-shadow: 0 2px 8px -5px rgba(32, 37, 66, 0.13);
-  --chat-elevation: -4px 0 16px -10px rgba(32, 37, 66, 0.16), 4px 0 16px -10px rgba(32, 37, 66, 0.16);
-  --dock-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.78);
-  --recess-shadow: inset 0 1px 2px rgba(32, 37, 66, 0.065);
-  --card-edge-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.84), 0 1px 2px rgba(32, 37, 66, 0.06), 0 2px 6px -2px rgba(32, 37, 66, 0.045);
+  /* Diffused warm ambient shadows & umber scrim. */
+  --backdrop: rgba(34, 28, 22, 0.34);
+  --shadow-sm: 0 1px 2px rgba(48, 36, 24, 0.06), 0 2px 6px -1px rgba(48, 36, 24, 0.045);
+  --shadow-md: 0 6px 18px -4px rgba(48, 36, 24, 0.10), 0 2px 6px -2px rgba(48, 36, 24, 0.05);
+  --shadow-lg: 0 18px 44px -10px rgba(42, 30, 18, 0.16), 0 4px 14px -4px rgba(42, 30, 18, 0.07);
+  --seam-shadow-down: inset 0 1px 0 rgba(255, 253, 248, 0.85), 0 2px 10px -4px rgba(48, 36, 24, 0.13);
+  --header-shadow: 0 2px 8px -5px rgba(48, 36, 24, 0.12);
+  --chat-elevation: -4px 0 18px -10px rgba(48, 36, 24, 0.14), 4px 0 18px -10px rgba(48, 36, 24, 0.14);
+  --dock-shadow: inset 0 1px 0 rgba(255, 253, 248, 0.85);
+  --recess-shadow: inset 0 1px 2px rgba(48, 36, 24, 0.065);
+  --card-edge-shadow: inset 0 1px 0 rgba(255, 253, 248, 0.92), 0 1px 2px rgba(48, 36, 24, 0.06), 0 3px 8px -3px rgba(48, 36, 24, 0.05);
 
-  /* Catppuccin Mocha dark code blocks & Latte inline syntax previews. */
-  --code-bg: #1e1e2e;
-  --code-text: #cdd6f4;
+  /* Warm charcoal code blocks & balanced inline syntax previews. */
+  --code-bg: #232028;
+  --code-text: #d7d4e2;
   --code-key: #cba6f7;
   --code-string: #a6e3a1;
-  --code-comment: #9399b2;
+  --code-comment: #9d98aa;
   --preview-key: #6a3bc2;
-  --preview-string: #1d6b4c;
-  --preview-comment: #6c7089;
+  --preview-string: #1d6b49;
+  --preview-comment: #6e6760;
   --preview-type: #9a5b00;
   --preview-number: #b34712;
   --preview-fn: #1e56a8;
@@ -158,6 +161,9 @@
   --rail-bg: #161616;
   --dock-bg: linear-gradient(180deg, #1a1a1a 0%, #171717 100%);
   --tray-bg: #202020;
+  --glass-surface: rgba(34, 34, 38, 0.92);
+  --shimmer-highlight: rgba(255, 255, 255, 0.09);
+  --ambient-glow: radial-gradient(880px 380px at 50% -120px, rgba(125, 211, 252, 0.07), transparent 70%);
 
   --text-strong: #f2f2f2;
   --text: #dedede;

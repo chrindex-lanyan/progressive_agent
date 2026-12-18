@@ -574,3 +574,19 @@ test('composer slash autocomplete popover and compact chrome proportions stay in
   assert.match(styles, /:root\[data-style="material-design"\] \.wf-tree-row\{[^}]*min-height:26px/);
   assert.match(styles, /:root\[data-style="material-design"\] \.composer-card\{[^}]*padding:8px 10px 6px 12px/);
 });
+
+test('light theme uses warm porcelain surfaces/ink, translucent glass tokens, and reduced-motion-safe animations', () => {
+  const light = tokens(':root {');
+  const rgb = hex => hex.slice(1).match(/../g).map(pair => parseInt(pair, 16));
+  for (const key of ['canvas', 'paper', 'soft', 'text']) {
+    const [r, g, b] = rgb(light[key]);
+    assert.ok(r > b, `light --${key} (${light[key]}) should lean warm (R > B), not cold blue`);
+  }
+  assert.match(theme, /--glass-surface:/);
+  assert.match(theme, /--shimmer-highlight:/);
+  for (const kf of ['pa-popover-in', 'pa-popover-up', 'pa-dialog-in', 'pa-panel-reveal', 'pa-stream-shimmer', 'pa-approval-beacon']) {
+    assert.ok(styles.includes(`@keyframes ${kf}{`), `missing @keyframes ${kf}`);
+  }
+  assert.match(styles, /\.workbench-branch-note\[data-loading="true"\]::before/);
+  assert.match(styles, /@media\(prefers-reduced-motion:reduce\)\{[\s\S]*?\.workbench-approval-dot:not\(\[hidden\]\)[\s\S]*?animation:none/);
+});

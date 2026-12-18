@@ -41,7 +41,7 @@ pub fn nvidia_drm_active() -> bool {
 /// loaded kernel module entry for setups where nodes are not exposed yet.
 pub fn nvidia_drm_active_in(sys_root: &Path) -> bool {
     let drm_class = sys_root.join("class/drm");
-    let mut saw_drm_node = false;
+    let mut saw_drm_driver = false;
     if let Ok(entries) = fs::read_dir(drm_class) {
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -49,22 +49,23 @@ pub fn nvidia_drm_active_in(sys_root: &Path) -> bool {
             if !(name.starts_with("card") || name.starts_with("renderD")) {
                 continue;
             }
-            saw_drm_node = true;
-            if let Ok(driver) = fs::read_link(entry.path().join("device/driver"))
-                && driver
+            if let Ok(driver) = fs::read_link(entry.path().join("device/driver")) {
+                saw_drm_driver = true;
+                if driver
                     .file_name()
                     .and_then(|name| name.to_str())
-                    .is_some_and(|driver| driver == "nvidia-drm" || driver == "nvidia_drm")
-            {
-                return true;
+                    .is_some_and(|driver| matches!(driver, "nvidia" | "nvidia-drm" | "nvidia_drm"))
+                {
+                    return true;
+                }
             }
         }
     }
     // Hybrid systems (or remote sessions) can have the nvidia module loaded
     // while an iGPU/virtual DRM node is the active renderer; keep the
     // accelerated path there. Only fall back to module presence when sysfs
-    // exposes no DRM nodes at all.
-    if saw_drm_node {
+    // exposes no inspectable DRM device driver symlinks at all.
+    if saw_drm_driver {
         return false;
     }
     ["nvidia_drm", "nvidia"]
@@ -129,6 +130,20 @@ mod tests {
         )
         .unwrap();
         assert!(nvidia_drm_active_in(sys.path()));
+
+        // Real NVIDIA Linux PCI drivers symlink device/driver to .../drivers/nvidia.
+        let sys_pci = tempfile::tempdir().unwrap();
+        let card0 = sys_pci.path().join("class/drm/card0/device");
+        fs::create_dir_all(&card0).unwrap();
+        symlink("../../../../bus/pci/drivers/nvidia", card0.join("driver")).unwrap();
+        assert!(nvidia_drm_active_in(sys_pci.path()));
+
+        // Connector entries like card0-HDMI-A-1 have no device/driver symlink
+        // and must not suppress the /sys/module fallback.
+        let sys_conn = tempfile::tempdir().unwrap();
+        fs::create_dir_all(sys_conn.path().join("class/drm/card0-HDMI-A-1")).unwrap();
+        fs::create_dir_all(sys_conn.path().join("module/nvidia_drm")).unwrap();
+        assert!(nvidia_drm_active_in(sys_conn.path()));
     }
 
     #[cfg(unix)]

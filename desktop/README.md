@@ -212,13 +212,13 @@ PA_DESKTOP_RUNTIME_DIR="$PWD/../runtime" cargo run
 
 ## 许可证清单
 
-先确保对应锁文件的全目标 crate 缓存已完整拉取（`cargo fetch --locked`），再在仓库根目录执行：
+由于仓库根与 `desktop/` 下的 `.cargo/config.toml` 配置了默认 `build.target`，需从仓库目录外拉取全目标锁文件缓存（或按对应目录执行），再在仓库根目录运行清单生成：
 
 ```bash
-cargo fetch --manifest-path desktop/Cargo.toml --locked
+(cd /tmp && cargo fetch --manifest-path "$OLDPWD/desktop/Cargo.toml" --locked)
 python3 scripts/license_inventory.py --manifest-dir desktop
 
-cargo fetch --manifest-path desktop/src-tauri/Cargo.toml --locked
+(cd /tmp && cargo fetch --manifest-path "$OLDPWD/desktop/src-tauri/Cargo.toml" --locked)
 python3 scripts/license_inventory.py --manifest-dir desktop/src-tauri
 ```
 

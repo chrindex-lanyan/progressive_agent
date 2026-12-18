@@ -99,9 +99,49 @@
           transform: rotate(360deg);
         }
       }
+      .shell-titlebar {
+        position: fixed;
+        inset: 0 0 auto 0;
+        height: 36px;
+        display: flex;
+        align-items: stretch;
+        justify-content: flex-end;
+        user-select: none;
+        -webkit-user-select: none;
+      }
+      .shell-titlebar[hidden] {
+        display: none;
+      }
+      .shell-drag {
+        flex: 1 1 auto;
+      }
+      .shell-win-btn {
+        width: 44px;
+        height: 100%;
+        padding: 0;
+        border: 0;
+        border-radius: 0;
+        background: transparent;
+        color: #9fadbe;
+        font-size: 1rem;
+        line-height: 1;
+      }
+      .shell-win-btn:hover {
+        background: #1d2735;
+        color: #e6edf6;
+      }
+      .shell-win-btn.close:hover {
+        background: #c93c37;
+        color: #ffffff;
+      }
     </style>
   </head>
   <body>
+    <div class="shell-titlebar" id="shell-titlebar" hidden>
+      <div class="shell-drag" id="shell-drag" title="拖动窗口"></div>
+      <button class="shell-win-btn" id="shell-min" type="button" aria-label="最小化" title="最小化">−</button>
+      <button class="shell-win-btn close" id="shell-close" type="button" aria-label="关闭" title="关闭">×</button>
+    </div>
     <main>
       <h1 id="heading"><span class="spinner" id="spinner"></span>Progressive Agent 正在启动</h1>
       <p id="status">正在启动本地 Core 并准备 WebUI，请稍候。</p>
@@ -116,6 +156,21 @@
         var lastMessage = "";
         var copyBtn = document.getElementById("copy-btn");
         var copyStatus = document.getElementById("copy-status");
+        var winBridge = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.paDesktopWindow;
+        var titlebar = document.getElementById("shell-titlebar");
+        if (winBridge && typeof winBridge.postMessage === "function" && titlebar) {
+          titlebar.hidden = false;
+          var drag = document.getElementById("shell-drag");
+          var minBtn = document.getElementById("shell-min");
+          var closeBtn = document.getElementById("shell-close");
+          if (drag) {
+            drag.addEventListener("mousedown", function (ev) {
+              if (ev.button === 0) winBridge.postMessage("drag");
+            });
+          }
+          if (minBtn) minBtn.addEventListener("click", function () { winBridge.postMessage("minimize"); });
+          if (closeBtn) closeBtn.addEventListener("click", function () { winBridge.postMessage("close"); });
+        }
 
         function fallbackCopy(text) {
           var area = document.createElement("textarea");

@@ -36,6 +36,8 @@ python3 scripts/license_inventory.py --output ./target/licenses-custom --export 
 
 生成器优先使用各 crate 发布包内的许可文件；仅对发布包遗漏文本的少数精确 name/version，使用 [third_party/license-overrides/index.json](<third_party/license-overrides/index.json>) 中经人工审核、固定提交 URL 与 SHA-256 绑定的补充原文。当前登记 `r-efi` 5.3.0/6.0.0、`selectors` 0.41.0（MPL-2.0）与 `winapi-i686-pc-windows-gnu`、`winapi-x86_64-pc-windows-gnu` 0.4.0；override 不替代 crate 已有文本，也不改变其 SPDX。其他依赖缺少可用的许可/版权原文时，生成或 `--check` 会非零退出并要求人工核对，不会把所有依赖改称 MIT。
 
+WebUI 静态资源还内嵌了单文件第三方前端库 `KaTeX v0.16.47`（MIT 许可，Copyright (c) 2013-2020 Khan Academy and other contributors，随 `plugins/webui/static/vendor/katex.min.js` 打包进 `webui` 二进制）。
+
 本项目自身使用 [MIT](<LICENSE>)。Cargo 清单保守包含普通/dev/build registry 依赖（包含如 `ring` 0.17 等含混合 ISC/OpenSSL/BoringSSL/Apache-2.0 声明的原生加密组件，请保留生成器产出的原始 `LICENSE` 文本），不代表每项都链接到产物；Rust 标准库、musl、SQLite 及其他系统工具链组件的实际发行范围另行核对，不能从 Cargo 清单推定全覆盖。
 
 <a id="document-dependencies"></a>

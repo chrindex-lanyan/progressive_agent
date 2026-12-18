@@ -568,7 +568,6 @@ def _run(
                 )
             )
 
-        _preflight_output(out_dir, expected_outputs)
         _publish_outputs(replacements, warnings)
         try:
             _fsync_dir(out_dir)
@@ -916,6 +915,48 @@ def _resolve_out_dir(root: Path) -> Path:
         raise PackError(f"cannot resolve PACK_OUT_DIR {raw!r}: {exc}") from exc
 
 
+def _validate_existing_output(path: Path, is_dir: bool) -> bool:
+    """Verify an existing output path is safe to replace. Returns True if it exists."""
+    if not os.path.lexists(path):
+        return False
+    try:
+        existing_stat = os.lstat(path)
+    except OSError as exc:
+        raise PackError(
+            f"cannot inspect existing release output {path}: {exc}"
+        ) from exc
+    if stat.S_ISLNK(existing_stat.st_mode):
+        raise PackError(
+            f"refusing to replace a symlink at release output path: {path}"
+        )
+    if is_dir:
+        if not stat.S_ISDIR(existing_stat.st_mode):
+            raise PackError(
+                "refusing to replace release directory path that is not a "
+                f"directory: {path}"
+            )
+        manifest = path / "MANIFEST.json"
+        try:
+            manifest_stat = os.lstat(manifest)
+        except FileNotFoundError:
+            manifest_stat = None
+        except OSError as exc:
+            raise PackError(
+                f"cannot inspect previous package manifest {manifest}: {exc}"
+            ) from exc
+        if manifest_stat is None or not stat.S_ISREG(manifest_stat.st_mode):
+            raise PackError(
+                f"refusing to replace non-package directory {path}: "
+                "MANIFEST.json is missing. Move or remove that directory yourself."
+            )
+    elif not stat.S_ISREG(existing_stat.st_mode):
+        raise PackError(
+            "refusing to replace release output path that is not a regular "
+            f"file: {path}"
+        )
+    return True
+
+
 def _preflight_output(
     out_dir: Path, expected_outputs: Sequence[tuple[Path, bool]]
 ) -> None:
@@ -925,43 +966,7 @@ def _preflight_output(
             f"{out_dir}; nothing was deleted"
         )
     for path, is_dir in expected_outputs:
-        if not os.path.lexists(path):
-            continue
-        try:
-            existing_stat = os.lstat(path)
-        except OSError as exc:
-            raise PackError(
-                f"cannot inspect existing release output {path}: {exc}"
-            ) from exc
-        if stat.S_ISLNK(existing_stat.st_mode):
-            raise PackError(
-                f"refusing to replace a symlink at release output path: {path}"
-            )
-        if is_dir:
-            if not stat.S_ISDIR(existing_stat.st_mode):
-                raise PackError(
-                    "refusing to replace release directory path that is not a "
-                    f"directory: {path}"
-                )
-            manifest = path / "MANIFEST.json"
-            try:
-                manifest_stat = os.lstat(manifest)
-            except FileNotFoundError:
-                manifest_stat = None
-            except OSError as exc:
-                raise PackError(
-                    f"cannot inspect previous package manifest {manifest}: {exc}"
-                ) from exc
-            if manifest_stat is None or not stat.S_ISREG(manifest_stat.st_mode):
-                raise PackError(
-                    f"refusing to replace non-package directory {path}: "
-                    "MANIFEST.json is missing. Move or remove that directory yourself."
-                )
-        elif not stat.S_ISREG(existing_stat.st_mode):
-            raise PackError(
-                "refusing to replace release output path that is not a regular "
-                f"file: {path}"
-            )
+        _validate_existing_output(path, is_dir)
 
 
 def _ensure_out_dir(out_dir: Path) -> None:
@@ -1788,24 +1793,8 @@ def _publish_outputs(
     published: list[Path] = []
     try:
         for _source, final_path, is_dir in replacements:
-            if not os.path.lexists(final_path):
+            if not _validate_existing_output(final_path, is_dir):
                 continue
-            existing_stat = os.lstat(final_path)
-            if stat.S_ISLNK(existing_stat.st_mode):
-                raise PackError(
-                    f"refusing to replace a symlink at release output path: "
-                    f"{final_path}"
-                )
-            if is_dir and not stat.S_ISDIR(existing_stat.st_mode):
-                raise PackError(
-                    f"existing release directory path is not a directory: "
-                    f"{final_path}"
-                )
-            if not is_dir and not stat.S_ISREG(existing_stat.st_mode):
-                raise PackError(
-                    f"existing release output path is not a regular file: "
-                    f"{final_path}"
-                )
             backup = _backup_path(final_path)
             os.rename(final_path, backup)
             backups.append((final_path, backup))
@@ -1986,7 +1975,7 @@ python3 scripts/license_inventory.py
 python3 scripts/license_inventory.py --export target/third-party-licenses.tar.gz
 ~~~
 
-Core 与 Rust 预置插件的依赖统一由 Cargo.lock 锁定；DeepSeek 插件只依赖 Python 3 标准库。
+Core 与 Rust 预置插件的依赖统一由 Cargo.lock 锁定；WebUI 内嵌 `KaTeX v0.16.47`（MIT 许可，源文件见 `plugins/webui/static/vendor/katex.min.js`）；DeepSeek 插件只依赖 Python 3 标准库。
 
 ## 配置检查
 

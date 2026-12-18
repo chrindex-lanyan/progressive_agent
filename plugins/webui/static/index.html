@@ -98,7 +98,7 @@
   </div>
 </div>
 <p id="approvals-status" class="status pending-approval-status" aria-live="polite" aria-atomic="true" role="status"></p>
-<form id="composer-form" class="composer"><div class="composer-card"><label for="composer-input" class="sr-only">消息原文</label><div class="composer-entry-row"><textarea id="composer-input" rows="2" placeholder="输入消息，/ 调用指令…" aria-describedby="composer-note composer-blocked-note" disabled></textarea></div>
+<form id="composer-form" class="composer"><div class="composer-card"><div id="composer-slash-menu" class="composer-slash-menu" role="listbox" aria-label="斜杠指令补全" hidden></div><label for="composer-input" class="sr-only">消息原文</label><div class="composer-entry-row"><textarea id="composer-input" rows="2" placeholder="输入消息，/ 调用指令…" aria-autocomplete="list" aria-controls="composer-slash-menu" aria-expanded="false" aria-describedby="composer-note composer-blocked-note" disabled></textarea></div>
 <div class="composer-controls">
 <div class="composer-attachment-bar"><button id="composer-attachment-toggle" type="button" aria-label="添加附件" title="添加附件" aria-expanded="false" aria-controls="composer-attachment-area" hidden><svg class="ui-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg><span class="sr-only">附件</span></button></div>
 <div id="composer-permission" class="composer-permission" hidden>

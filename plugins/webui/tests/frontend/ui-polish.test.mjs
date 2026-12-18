@@ -565,3 +565,11 @@ test('workspace tree uses one compact spacing layer per row', () => {
   assert.match(styles, /\[data-workspace-sessions\] li button\.workbench-session-open\{[^}]*display:flex;[^}]*gap:6px/);
   assert.match(styles, /\.workbench-session-time\{[^}]*font-size:11px;[^}]*white-space:nowrap/);
 });
+
+test('composer slash autocomplete popover and compact chrome proportions stay intact', () => {
+  assert.match(html, /<div id="composer-slash-menu" class="composer-slash-menu" role="listbox" aria-label="斜杠指令补全" hidden><\/div>/);
+  assert.match(styles, /\.composer-slash-menu\{[^}]*position:absolute;[^}]*bottom:calc\(100% \+ 6px\)/);
+  assert.match(styles, /--topbar-h:42px/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.wf-tree-row\{[^}]*min-height:26px/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.composer-card\{[^}]*padding:8px 10px 6px 12px/);
+});

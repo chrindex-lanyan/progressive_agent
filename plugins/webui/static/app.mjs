@@ -1,5 +1,5 @@
 import {createPanelTabs} from './views/tabs.mjs';
-import {createState,context,current,operationId,selectSession,activeSession,eligibility,hasUnconfirmedUploadSubmit,memberPageHash,memberPageFromHash,sessionHash,sessionFromHash,sessionIdFromHash,teamSupported,currentModelSelection,settleModelOptimistic,pendingApprovalId} from './state.mjs';
+import {createState,context,current,operationId,selectSession,activeSession,eligibility,hasUnconfirmedUploadSubmit,hasScopedCapability,memberPageHash,memberPageFromHash,sessionHash,sessionFromHash,sessionIdFromHash,teamSupported,currentModelSelection,settleModelOptimistic,pendingApprovalId} from './state.mjs';
 import {createSessionList} from './session-list.mjs';
 import {createSessionHistory} from './session-history.mjs';
 import {createRpc,humanizeError,errorDiagnostic,loginFailureText,isTransientError,isTransientBannerText} from './rpc.mjs';
@@ -11,6 +11,7 @@ import {createImageViews,imageSources} from './images.mjs';
 import {createImageUploads,canUploadImages,imageUploadSupported} from './image-uploads.mjs';
 import {bindComposerAttachments} from './composer-attachments.mjs';
 import {createComposerPickers} from './composer-pickers.mjs';
+import {createComposerSlash} from './composer-slash.mjs';
 import {fitComposerTextarea} from './composer-sizing.mjs';
 import {installDesktopWindowChrome} from './desktop-window.mjs';
 import {createRunActionsMenu} from './run-actions-menu.mjs';
@@ -37,6 +38,15 @@ installDesktopWindowChrome();
 const paneResizers=installPaneResizers();
 const state=createState(),rpc=createRpc(undefined,{workspace:()=>state.workbench?state.workspaceId:undefined});
 const composerPickers=createComposerPickers(document);
+const composerSlash=createComposerSlash({
+  doc:document,
+  input:$('composer-input'),
+  menu:$('composer-slash-menu'),
+  state,
+  rpc,
+  hasCapability:hasScopedCapability,
+  onChange:value=>{if(state.session)state.drafts.set(state.session.id,value);fitComposerTextarea($('composer-input'),undefined,{force:true});},
+});
 const diskUsagePanel=$('session-disk-usage');
 const diskUsageRefresh=$('session-disk-refresh');
 let diskUsageEpoch, diskUsageRequest;
@@ -259,7 +269,7 @@ function choose(session){
   if(state.promptDirty&&!window.confirm('当前系统提示尚未保存。切换会话并放弃这份提示草稿？'))return false;
   navigation.close();
   if(state.session){state.drafts.set(state.session.id,$('composer-input').value);state.imageDrafts.set(state.session.id,$('composer-images').value);}
-  selectSession(state,session);rememberSession(session);render();$('composer-input').value=state.drafts.get(session.id)??'';$('composer-images').value=state.imageDrafts.get(session.id)??'';fitComposerTextarea($('composer-input'),undefined,{force:true});
+  selectSession(state,session);composerSlash.reset();rememberSession(session);render();$('composer-input').value=state.drafts.get(session.id)??'';$('composer-images').value=state.imageDrafts.get(session.id)??'';fitComposerTextarea($('composer-input'),undefined,{force:true});
   sidebar.afterSelection();
   events.reconcile();
   return true;
@@ -433,7 +443,7 @@ function logoutLocal(){
   window.__paAuthBoot?.clear();state.workspaceLifecycleLoading=false;
   $('workbench-management-dialog').close();events.stop();state.authenticated=false;state.approvalChecks=new Map();workbench.reset();tabDrafts.clear();settings.clear();team?.clear();workspace.clearTranscript();imageUploads.clear();imageViews.clear();artifactViews.clear();selectSession(state,null);rememberSession(null);state.capabilities.clear();state.hostCapabilities.clear();state.info=null;state.catalog=null;state.sessions=[];state.workspaceId=null;syncSessionManagement();auditExport.render();state.drafts.clear();state.imageDrafts.clear();state.pendingSubmissions.clear();state.interruptedPreviews=[];$('composer-images').value='';$('composer-image-files').value='';
   permission.sync();autoContinue.sync();plan.sync();blackboard.sync();sessionHistory.render();syncInspectorHint();workspaceFiles.reset();emergencyTerminal.sync();inspectorSpace.reset();
-  $('app-view').hidden=true;$('login-view').hidden=false;$('token-input').value='';$('composer-input').value='';fitComposerTextarea($('composer-input'),undefined,{force:true});$('prompt-override').value='';
+  composerSlash.reset();$('app-view').hidden=true;$('login-view').hidden=false;$('token-input').value='';$('composer-input').value='';fitComposerTextarea($('composer-input'),undefined,{force:true});$('prompt-override').value='';
   $('session-search').value='';workspace.search('');navigation.close();sidebar.reset();
   sessionList.clear();
   $('session-list').replaceChildren();$('transcript-list').replaceChildren();$('questions-list').replaceChildren();$('pending-approval-list').replaceChildren();$('pending-approval-dock').hidden=true;$('approvals-status').textContent='';$('approvals-list').replaceChildren();$('tool-outcome-notice').hidden=true;$('tool-outcome-message').textContent='';$('model-probe-result').textContent='';$('token-input').focus();
@@ -623,16 +633,16 @@ $('workbench-management').ontoggle=event=>{if(!state.workbench&&event.currentTar
 $('workbench-management-close').onclick=()=>$('workbench-management-dialog').close();
 $('settings-collapse-all').onclick=()=>settings.collapseAll();
 document.addEventListener('keydown',event=>{
-  if(event.defaultPrevented||event.key!=='Escape'||appMenu.isOpen()||settings.isOpen()||workbench.isOpen()||$('workbench-management-dialog').open||$('team-member-observer').open)return;
+  if(event.defaultPrevented||event.key!=='Escape'||composerSlash.isOpen()||appMenu.isOpen()||settings.isOpen()||workbench.isOpen()||$('workbench-management-dialog').open||$('team-member-observer').open)return;
   const focused=document.activeElement;
   if(!$('inspector').hidden&&$('inspector').contains(focused)){event.preventDefault();closeInspector();return;}
   if((sidebar.isOpen()&&$('session-sidebar').contains(focused)&&navigation.escape())||sidebar.escape()){event.preventDefault();return;}
   if(!$('inspector').hidden){event.preventDefault();closeInspector();}
 });
 const composerAttachments=bindComposerAttachments($);
-$('composer-form').onsubmit=e=>{e.preventDefault();actions.send();};
+$('composer-form').onsubmit=e=>{e.preventDefault();if(/^\s*\/skill\b/i.test($('composer-input').value))composerSlash.invalidateSkills();composerSlash.close();actions.send();};
 $('composer-permission-mode').onchange=permission.change;
-$('composer-input').oninput=()=>{if(state.session)state.drafts.set(state.session.id,$('composer-input').value);fitComposerTextarea($('composer-input'),undefined,{force:true});};
+$('composer-input').oninput=()=>{if(state.session)state.drafts.set(state.session.id,$('composer-input').value);fitComposerTextarea($('composer-input'),undefined,{force:true});composerSlash.sync();};
 window.addEventListener('resize',()=>{fitComposerTextarea($('composer-input'));composerPickers.refit();});
 if(typeof ResizeObserver==='function'){const input=$('composer-input');new ResizeObserver(()=>fitComposerTextarea(input)).observe(input);}
 $('composer-images').oninput=()=>{const paths=$('composer-images').value;if(state.session)state.imageDrafts.set(state.session.id,paths);composerAttachments.summarize(paths);};
@@ -648,7 +658,7 @@ $('composer-upload-list-btn').onclick=imageUploads.refreshRecovery;
 $('composer-upload-recovery-close').onclick=imageUploads.closeRecovery;
 
 navigation.bind();sidebar.bind();
-$('composer-input').onkeydown=e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){e.preventDefault();actions.send();}};
+$('composer-input').onkeydown=e=>{if(composerSlash.handleKeydown(e))return;if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){e.preventDefault();if(/^\s*\/skill\b/i.test($('composer-input').value))composerSlash.invalidateSkills();composerSlash.close();actions.send();}};
 $('stop-boundary-btn').onclick=()=>{runActionsMenu.close({restoreFocus:true});actions.stop('boundary');};$('stop-immediate-btn').onclick=()=>{runActionsMenu.close({restoreFocus:true});actions.stop('immediate');};$('resume-btn').onclick=()=>{runActionsMenu.close({restoreFocus:true});actions.resume();};$('composer-resume-btn').onclick=actions.resume;
 $('tool-outcome-acknowledge-btn').onclick=actions.acknowledgeUnknown;
 $('archive-btn').onclick=()=>actions.lifecycle('archive');$('restore-btn').onclick=()=>actions.lifecycle('restore');

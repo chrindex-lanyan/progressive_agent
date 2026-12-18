@@ -57,6 +57,11 @@ pub const ASSETS: &[StaticAsset] = &[
         body: include_str!("../static/composer-attachments.mjs"),
     },
     StaticAsset {
+        path: "/static/composer-slash.mjs",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../static/composer-slash.mjs"),
+    },
+    StaticAsset {
         path: "/static/composer-pickers.mjs",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../static/composer-pickers.mjs"),

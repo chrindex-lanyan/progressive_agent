@@ -50,3 +50,23 @@ test('desktop bridge exposes only fixed window actions and draggable titlebar',(
     preventDefault(){cardPrevented=true;}});
   assert.equal(cardPrevented,false,'login card text remains selectable instead of dragging the window');
 });
+
+test('desktop bridge treats unified chat-header and inspector header as drag regions',()=>{
+  const sent=[];
+  const handler={postMessage:action=>sent.push(action)};
+  const chatHead=fakeNode('chat-header'),inspHead=fakeNode('inspector-header');
+  const doc={
+    documentElement:{dataset:{}},
+    getElementById:()=>null,
+    querySelector:sel=>sel==='.chat-header'?chatHead:sel==='#inspector > header.section-heading'?inspHead:null,
+  };
+  const win={webkit:{messageHandlers:{paDesktopWindow:handler}}};
+  installDesktopWindowChrome(doc,win);
+  chatHead.dispatch('mousedown',{button:0,detail:1,target:{closest:()=>null},preventDefault(){}});
+  assert.equal(sent.at(-1),'drag');
+  inspHead.dispatch('mousedown',{button:0,detail:2,target:{closest:()=>null},preventDefault(){}});
+  assert.equal(sent.at(-1),'toggle-maximize');
+  let prevented=false;
+  chatHead.dispatch('mousedown',{button:0,detail:1,target:{closest:()=>({})},preventDefault(){prevented=true;}});
+  assert.equal(prevented,false);
+});

@@ -7,7 +7,7 @@ const timeline=()=>({eventReady:false,messageReady:false,legacyLimited:false,leg
 
 // The sole owner of the selected session and its generation.
 export function createState() {
-  return {session:null, epoch:0, connectionEpoch:0, sessionStateStale:false, sessionLifecycleRevocation:null, authenticated:false, workbench:false, workspaceId:null, workbenchArchived:false, capabilities:new Set(), hostCapabilities:new Set(), info:null, workspaceLifecycle:null, workspaceLifecycleLoading:false,
+  return {session:null, epoch:0, connectionEpoch:0, sessionStateStale:false, sessionLifecycleRevocation:null, authenticated:false, workbench:false, workspaceId:null, workbenchArchived:false, coreVersion:null, protocolVersion:null, capabilities:new Set(), hostCapabilities:new Set(), info:null, workspaceLifecycle:null, workspaceLifecycleLoading:false,
     catalog:null, sessions:[], sessionQuery:'', filter:'active', listRequest:0, data:null,
     events:new Map(), eventCursor:'0', messages:new Map(), transcriptCursor:'0', timeline:timeline(),
     preview:null, retiredPreviewKeys:new Set(), interruptedPreviews:[], drafts:new Map(), imageDrafts:new Map(), pendingSubmissions:new Map(), permissionUpdates:new Map(), promptDirty:false,

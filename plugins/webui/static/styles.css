@@ -119,7 +119,9 @@ html[data-desktop-shell="true"] .window-controls{display:flex}
 .session-meta{color:var(--muted);font-size:var(--text-xs)}
 .sidebar-foot{font-size:var(--text-xs);line-height:1.7;color:var(--muted);margin-top:auto;padding-top:20px}
 #session-search{background:var(--field-bg)}
-#session-search::-webkit-search-cancel-button{cursor:pointer}
+input[type="search"]{-webkit-appearance:none;appearance:none}
+input[type="search"]::-webkit-search-decoration{display:none}
+input[type="search"]::-webkit-search-cancel-button{cursor:pointer}
 #workspace-entry{font-size:12px;white-space:nowrap;background:var(--card-bg);color:var(--blue)}
 
 /* Workspaces & nested session tree */
@@ -241,7 +243,7 @@ body[data-resizing="true"]{cursor:col-resize;-webkit-user-select:none;user-selec
 
 /* Conversation transcript & editorial reading flow */
 .conversation-stage{position:relative;flex:1;min-height:0;display:flex;flex-direction:column}
-.conversation-scroll{flex:1;min-height:0;overflow:auto;overflow-anchor:none;padding:18px var(--pad-x) 28px;scrollbar-gutter:stable}
+.conversation-scroll{flex:1;min-height:0;overflow-x:hidden;overflow-y:auto;overflow-anchor:none;padding:18px var(--pad-x) 28px;scrollbar-gutter:stable}
 #transcript-list{max-width:var(--measure-chat);margin:0 auto;width:100%}
 .conversation-empty{max-width:34rem;margin:0 auto;text-align:center;padding:84px 16px;color:var(--muted);font-size:15px}
 .conversation-empty .eyebrow{display:block;margin:0 0 8px;font-size:var(--text-xs);letter-spacing:.12em}
@@ -559,7 +561,7 @@ pre{font-family:var(--font-mono);white-space:pre-wrap;overflow-wrap:anywhere;max
 .approval-dock-shell{display:grid;grid-template-rows:0fr;flex:none;min-width:0;transition:grid-template-rows .28s var(--ease)}
 .approval-dock-shell:has(> .approval-dock-clip > #pending-approval-dock:not([hidden])){grid-template-rows:1fr}
 .approval-dock-clip{min-height:0;overflow:hidden}
-.pending-approval-dock{width:min(var(--measure-chat),calc(100% - var(--pad-x,16px) * 2));max-height:min(46dvh,460px);margin:8px auto 0;padding:12px 14px 13px;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;scrollbar-width:thin;scrollbar-color:var(--line-strong) transparent;color:var(--text);background:linear-gradient(180deg,var(--card-bg) 0%,var(--tray-bg) 100%);border:1px solid var(--line-strong);border-radius:var(--radius-lg);box-shadow:var(--shadow-md),var(--card-edge-shadow)}
+.pending-approval-dock{width:min(var(--measure-chat),calc(100% - var(--pad-x,16px) * 2));max-height:min(46dvh,460px);margin:8px auto 0;padding:12px 14px 13px;overflow-x:hidden;overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable;scrollbar-width:thin;scrollbar-color:var(--line-strong) transparent;color:var(--text);background:linear-gradient(180deg,var(--card-bg) 0%,var(--tray-bg) 100%);border:1px solid var(--line-strong);border-radius:var(--radius-lg);box-shadow:var(--shadow-md),var(--card-edge-shadow)}
 .pending-approval-dock:not([hidden]){animation:approval-dock-in .26s var(--ease) backwards}
 @keyframes approval-dock-in{from{opacity:0;transform:translateY(14px) scale(.985)}to{opacity:1;transform:none}}
 .pending-approval-dock:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
@@ -1255,28 +1257,28 @@ div.settings-toggle-row{cursor:default}
 /* Soft, unobtrusive scrollbars inside scrolling workspace panes. Standard
    properties cover Firefox/Chromium; WebKitGTK lacks scrollbar-color, so the
    matching -webkit pseudo rules keep AppImage scrollbars compact and themed. */
-:root[data-style="material-design"] :is(.conversation-scroll,#session-sidebar,.inspector,.reasoning-viewport,.markdown pre,.tool-card-content pre,.settings-dialog>.settings-body,.settings-sidebar){
+:root[data-style="material-design"] :is(.conversation-scroll,#session-sidebar,.inspector,.reasoning-viewport,.markdown pre,.tool-card-content pre,.settings-dialog>.settings-body,.settings-sidebar,.settings-tabs,.pending-approval-dock,.composer-slash-menu,.composer-picker-menu,.wf-tree,.wf-viewer-body,.wf-editor-input,.et-output,.about-license-text){
   scrollbar-width:thin;
   scrollbar-color:var(--line-strong) transparent;
 }
-:root[data-style="material-design"] :is(.conversation-scroll,#session-sidebar,.inspector,.reasoning-viewport,.markdown pre,.tool-card-content pre,.settings-dialog>.settings-body,.settings-sidebar)::-webkit-scrollbar{
+:root[data-style="material-design"] :is(.conversation-scroll,#session-sidebar,.inspector,.reasoning-viewport,.markdown pre,.tool-card-content pre,.settings-dialog>.settings-body,.settings-sidebar,.settings-tabs,.pending-approval-dock,.composer-slash-menu,.composer-picker-menu,.wf-tree,.wf-viewer-body,.wf-editor-input,.et-output,.about-license-text)::-webkit-scrollbar{
   width:8px;
   height:8px;
 }
-:root[data-style="material-design"] :is(.conversation-scroll,#session-sidebar,.inspector,.reasoning-viewport,.markdown pre,.tool-card-content pre,.settings-dialog>.settings-body,.settings-sidebar)::-webkit-scrollbar-track{
+:root[data-style="material-design"] :is(.conversation-scroll,#session-sidebar,.inspector,.reasoning-viewport,.markdown pre,.tool-card-content pre,.settings-dialog>.settings-body,.settings-sidebar,.settings-tabs,.pending-approval-dock,.composer-slash-menu,.composer-picker-menu,.wf-tree,.wf-viewer-body,.wf-editor-input,.et-output,.about-license-text)::-webkit-scrollbar-track{
   background:transparent;
 }
-:root[data-style="material-design"] :is(.conversation-scroll,#session-sidebar,.inspector,.reasoning-viewport,.markdown pre,.tool-card-content pre,.settings-dialog>.settings-body,.settings-sidebar)::-webkit-scrollbar-thumb{
+:root[data-style="material-design"] :is(.conversation-scroll,#session-sidebar,.inspector,.reasoning-viewport,.markdown pre,.tool-card-content pre,.settings-dialog>.settings-body,.settings-sidebar,.settings-tabs,.pending-approval-dock,.composer-slash-menu,.composer-picker-menu,.wf-tree,.wf-viewer-body,.wf-editor-input,.et-output,.about-license-text)::-webkit-scrollbar-thumb{
   background:var(--line-strong);
   border-radius:999px;
   border:2px solid transparent;
   background-clip:padding-box;
 }
-:root[data-style="material-design"] :is(.conversation-scroll,#session-sidebar,.inspector,.reasoning-viewport,.markdown pre,.tool-card-content pre,.settings-dialog>.settings-body,.settings-sidebar)::-webkit-scrollbar-thumb:hover{
+:root[data-style="material-design"] :is(.conversation-scroll,#session-sidebar,.inspector,.reasoning-viewport,.markdown pre,.tool-card-content pre,.settings-dialog>.settings-body,.settings-sidebar,.settings-tabs,.pending-approval-dock,.composer-slash-menu,.composer-picker-menu,.wf-tree,.wf-viewer-body,.wf-editor-input,.et-output,.about-license-text)::-webkit-scrollbar-thumb:hover{
   background:var(--muted);
   background-clip:padding-box;
 }
-:root[data-style="material-design"] :is(.conversation-scroll,#session-sidebar,.inspector,.reasoning-viewport,.markdown pre,.tool-card-content pre,.settings-dialog>.settings-body,.settings-sidebar)::-webkit-scrollbar-corner{
+:root[data-style="material-design"] :is(.conversation-scroll,#session-sidebar,.inspector,.reasoning-viewport,.markdown pre,.tool-card-content pre,.settings-dialog>.settings-body,.settings-sidebar,.settings-tabs,.pending-approval-dock,.composer-slash-menu,.composer-picker-menu,.wf-tree,.wf-viewer-body,.wf-editor-input,.et-output,.about-license-text)::-webkit-scrollbar-corner{
   background:transparent;
 }
 
@@ -2874,7 +2876,8 @@ div.settings-toggle-row{cursor:default}
   width:max-content;
   max-width:min(280px,calc(100vw - 24px));
   max-height:min(300px,calc(100dvh - 140px));
-  overflow:auto;
+  overflow-x:hidden;
+  overflow-y:auto;
   overscroll-behavior:contain;
   padding:5px;
   border:1px solid var(--line);
@@ -4220,7 +4223,8 @@ div.settings-toggle-row{cursor:default}
 }
 :root[data-style="material-design"] .wf-tree{
   max-height:min(32dvh,240px);
-  overflow:auto;
+  overflow-x:hidden;
+  overflow-y:auto;
   border-radius:11px;
   border:1px solid var(--line);
   background:var(--card-bg);
@@ -6792,6 +6796,7 @@ button.list-fold-toggle.list-fold-toggle-inline{
   flex-direction:column;
   gap:2px;
   max-height:220px;
+  overflow-x:hidden;
   overflow-y:auto;
   padding:5px;
   border:1px solid var(--line-strong);
@@ -7548,3 +7553,236 @@ button.list-fold-toggle.list-fold-toggle-inline{
 .mcp-tool-policy.is-ro{color:var(--ok)}
 .mcp-tool-policy.is-rw{color:var(--warn)}
 .mcp-tool-desc{margin:3px 0 0;font-size:11.5px}
+/* ============================================================================
+ * Unified 3-column flush-to-top header (reclaims 42px vertical reading space)
+ * and Settings About panel layout.
+ * ============================================================================ */
+:root{
+  --window-controls-w:120px;
+}
+.workspace{
+  height:100dvh;
+}
+#app-view>.workspace{
+  height:100dvh;
+}
+:root[data-style="material-design"] #session-sidebar{
+  --sidebar-pad-x:clamp(10px,1.1vw,14px);
+  padding-inline:var(--sidebar-pad-x);
+  overflow-x:hidden;
+  overflow-y:auto;
+}
+:root[data-style="material-design"] #session-sidebar > .topbar#app-topbar{
+  position:sticky;
+  top:0;
+  z-index:4;
+  flex:none;
+  height:var(--topbar-h);
+  min-height:var(--topbar-h);
+  margin:0 calc(var(--sidebar-pad-x) * -1) 2px;
+  padding:0 var(--sidebar-pad-x);
+  background:var(--rail-bg);
+  border-bottom:1px solid var(--seam-line-soft);
+  box-shadow:none;
+  gap:8px;
+  box-sizing:border-box;
+}
+:root[data-style="material-design"] #session-sidebar > .topbar#app-topbar .brand-mark.small{
+  width:24px;
+  height:24px;
+}
+:root[data-style="material-design"] .chat-header{
+  height:var(--topbar-h);
+  min-height:var(--topbar-h);
+  padding:0 var(--pad-x);
+  box-sizing:border-box;
+}
+:root[data-style="material-design"] #inspector{
+  padding:0 12px 10px;
+  overflow-x:hidden;
+  overflow-y:auto;
+}
+:root[data-style="material-design"] #inspector > .section-heading{
+  position:sticky;
+  top:0;
+  z-index:4;
+  flex:none;
+  height:var(--topbar-h);
+  min-height:var(--topbar-h);
+  margin:0 -12px 8px;
+  padding:0 12px;
+  background:var(--rail-bg);
+  border-bottom:1px solid var(--seam-line-soft);
+  box-sizing:border-box;
+}
+:root[data-style="material-design"] #inspector-space-switch{
+  min-width:0;
+  max-width:100%;
+  overflow-x:auto;
+  scrollbar-width:none;
+  white-space:nowrap;
+}
+:root[data-style="material-design"] #inspector-space-switch::-webkit-scrollbar{
+  display:none;
+}
+html[data-desktop-shell="true"] #session-sidebar > .topbar#app-topbar{
+  padding-right:clamp(10px,1.1vw,14px);
+}
+html[data-desktop-shell="true"] .chat-header,
+html[data-desktop-shell="true"] #inspector > .section-heading{
+  -webkit-user-select:none;
+  user-select:none;
+}
+html[data-desktop-shell="true"] .chat-header h1{
+  cursor:default;
+}
+:root[data-style="material-design"] .window-controls{
+  height:calc(var(--topbar-h) - 1px);
+  background:transparent;
+  border-left:1px solid var(--seam-line-soft);
+}
+.window-control-btn,:root[data-style="material-design"] button.window-control-btn{
+  width:40px;
+  min-width:40px;
+}
+html[data-desktop-shell="true"] .workspace:has(> #inspector[hidden]) .chat-header{
+  padding-right:calc(var(--window-controls-w) + 12px);
+}
+html[data-desktop-shell="true"] #inspector > .section-heading{
+  padding-right:calc(var(--window-controls-w) + 8px);
+}
+@media(max-width:1150px){
+  html[data-desktop-shell="true"] .chat-header{
+    padding-right:calc(var(--window-controls-w) + 12px);
+  }
+  html[data-desktop-shell="true"] #inspector > .section-heading{
+    padding-right:12px;
+  }
+}
+@media(max-width:700px){
+  .workspace,#app-view>.workspace{
+    height:100dvh;
+  }
+  :root[data-style="material-design"] #session-sidebar > .topbar#app-topbar{
+    display:none;
+  }
+}
+
+/* Settings Center -> About panel */
+.about-hero{
+  display:flex;
+  align-items:center;
+  gap:16px;
+  padding:16px 18px;
+  margin-bottom:16px;
+  border:1px solid var(--seam-line-soft);
+  border-radius:var(--radius-lg);
+  background:linear-gradient(180deg,var(--card-bg) 0%,var(--soft) 100%);
+  box-shadow:var(--card-edge-shadow);
+}
+.about-logo{
+  width:56px;
+  height:56px;
+  flex:none;
+}
+.about-hero-meta{
+  min-width:0;
+  flex:1 1 auto;
+}
+.about-hero-meta h3{
+  margin:0 0 3px;
+  font-size:17px;
+  font-weight:680;
+  letter-spacing:-0.015em;
+  color:var(--text-strong);
+}
+.about-tagline{
+  margin:0 0 9px;
+  font-size:12.5px;
+  color:var(--muted);
+}
+.about-badges{
+  display:flex;
+  flex-wrap:wrap;
+  gap:6px;
+}
+.about-badge{
+  font-size:11.5px;
+  padding:2px 9px;
+  border:1px solid var(--line);
+  background:var(--card-bg);
+  color:var(--muted-strong);
+}
+.about-section-title{
+  margin:14px 0 8px;
+  font-size:13px;
+  font-weight:650;
+  color:var(--text-strong);
+}
+.about-env-grid{
+  margin-bottom:4px;
+}
+.about-license-card{
+  padding:14px 16px;
+  border:1px solid var(--seam-line-soft);
+  border-radius:var(--radius-md);
+  background:var(--card-bg);
+  box-shadow:var(--card-edge-shadow);
+}
+.about-license-summary{
+  margin:0 0 8px;
+  font-size:13px;
+  color:var(--text-strong);
+}
+.about-notices{
+  margin:0 0 10px;
+  font-size:12.5px;
+  line-height:1.6;
+  color:var(--muted);
+}
+.about-notices code{
+  font-family:var(--font-mono);
+  font-size:11.5px;
+  padding:1px 5px;
+  border-radius:4px;
+  background:var(--soft);
+  color:var(--text);
+}
+:root[data-style="material-design"] .settings-dialog .about-license-details,
+.about-license-details{
+  margin-top:4px;
+  padding:8px 0 0;
+  border:0;
+  border-top:1px solid var(--line-soft);
+  border-radius:0;
+  background:transparent;
+  box-shadow:none;
+}
+:root[data-style="material-design"] .settings-dialog .about-license-details > summary,
+.about-license-details summary{
+  min-height:32px;
+  margin:0;
+  padding:4px 2px;
+  border:0;
+  border-radius:var(--radius-xs);
+  background:transparent;
+  cursor:pointer;
+  font-size:12.5px;
+  font-weight:550;
+  color:var(--blue);
+  -webkit-user-select:none;
+  user-select:none;
+}
+.about-license-text{
+  margin:10px 0 0;
+  padding:12px 14px;
+  border-radius:var(--radius-sm);
+  border:1px solid var(--line-soft);
+  background:var(--soft);
+  color:var(--text);
+  font-family:var(--font-mono);
+  font-size:11.5px;
+  line-height:1.55;
+  white-space:pre-wrap;
+  overflow-x:auto;
+}

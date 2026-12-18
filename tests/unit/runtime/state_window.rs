@@ -276,6 +276,8 @@ async fn state_window_notification_keeps_live_command_approval() {
         RuntimeSettings::default(),
     )
     .await;
+    // Nested .git metadata keeps the command on the core_manual_policy path even with bwrap.
+    std::fs::create_dir_all(f.workspace.join("nested/.git")).unwrap();
     let mut events = f.runtime.events.subscribe();
     submit(&f).await;
     let pending = waiting(&f, None).await;

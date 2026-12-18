@@ -4,6 +4,7 @@ import {bindDialogFocusTrap} from './dialog-focus.mjs';
 import {MISSING_WORKSPACE_ID,WORKSPACE_OPEN_FAILED} from './workspace-copy.mjs';
 import {formatLocalTime,formatRelativeTime} from './time.mjs';
 import {uiIcon} from './ui-icons.mjs';
+import {matchesWorkspace,matchesWorkspaceSession} from './search-match.mjs';
 
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const workspaceId=value=>typeof value==='string'&&UUID.test(value)?value.toLowerCase():null;
@@ -126,11 +127,13 @@ export function createWorkbenchClient(rpc){
     },
     async activity(id){
       const result=await rpc.callAt(id,'workspace.get',{},5000);
-      const ids=result?.running_session_ids??[]; // Older workers don't publish run activity.
+      const runningIds=result?.running_session_ids??[]; // Older workers don't publish run activity.
+      const pendingApprovalIds=result?.pending_approval_session_ids??[];
       // The host verifies the worker's identity. Migrated routes can have a
       // different UUID from the worker's persistent workspace UUID.
-      if(!workspaceId(result?.workspace?.workspace_id)||!Array.isArray(ids)||ids.some(value=>!workspaceId(value)))throw new Error('宿主返回了无效的运行状态。');
-      return new Set(ids.map(workspaceId));
+      if(!workspaceId(result?.workspace?.workspace_id)||!Array.isArray(runningIds)||runningIds.some(value=>!workspaceId(value))
+        ||!Array.isArray(pendingApprovalIds)||pendingApprovalIds.some(value=>!workspaceId(value)))throw new Error('宿主返回了无效的运行状态。');
+      return {running:new Set(runningIds.map(workspaceId)),pendingApproval:new Set(pendingApprovalIds.map(workspaceId))};
     },
     async create(row,operation,title){
       const name=typeof title==='string'?title.trim().slice(0,200):'';
@@ -223,7 +226,7 @@ function createNameTooltip(doc,clock){
   return {bind,close,position};
 }
 
-export function createWorkbenchView({document:doc=globalThis.document,client,onSelect,beforeSelect=()=>{},onError=()=>{},live,newOperation=operationId,defaultTitle=()=>'',onListChange=()=>{},onSessionsChange=()=>{},onSessionArchive=null,onSessionStop=null,onSessionFixTitle=null,isSessionRunning=null,clock=globalThis,now=()=>Date.now(),storage=browserTabStorage()}){
+export function createWorkbenchView({document:doc=globalThis.document,client,onSelect,beforeSelect=()=>{},onError=()=>{},live,newOperation=operationId,defaultTitle=()=>'',onSessionsChange=()=>{},onSessionArchive=null,onSessionStop=null,onSessionFixTitle=null,isSessionRunning=null,isSessionPendingApproval=null,clock=globalThis,now=()=>Date.now(),storage=browserTabStorage()}){
   const $=id=>doc.getElementById(id);
   const dialog=$('workbench-directory-dialog'),pathInput=$('workbench-directory-path');
   const currentLabel=$('workbench-current'),tooltip=createNameTooltip(doc,clock);
@@ -262,13 +265,45 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
   const menuArchive=button('归档');menuArchive.setAttribute('role','menuitem');menuArchive.dataset.sessionAction='archive';
   const menuStop=button('停止');menuStop.setAttribute('role','menuitem');menuStop.dataset.sessionAction='stop';
   sessionMenu.append(menuFixTitle,menuCopyId,menuArchive,menuStop);
+  function sessionPendingApproval(branch,id){
+    return branch.pendingApprovalSessions.has(id)||!!isSessionPendingApproval?.(branch.item.id,id);
+  }
+  function workspacePendingApproval(branch){
+    return branch.pendingApprovalSessions.size>0
+      ||(branch.item.id===selected?.id&&!!sessionId&&!!isSessionPendingApproval?.(branch.item.id,sessionId));
+  }
   function sessionRunning(branch,id){
     // Older workers do not publish workspace activity, so keep the local run
     // signal as a fallback. Its owner must ask for a repaint when that local
     // signal changes; otherwise a cleared run can leave a stale spinner.
     return branch.runningSessions.has(id)||!!isSessionRunning?.(branch.item.id,id);
   }
-  function refreshSessionStatus(){for(const branch of branches.values())mark(branch);}
+  function workspaceRunning(branch){
+    return branch.runningSessions.size>0
+      ||(branch.item.id===selected?.id&&!!sessionId&&!!isSessionRunning?.(branch.item.id,sessionId));
+  }
+  function refreshSessionStatus(){for(const branch of branches.values())mark(branch);markCurrent();}
+  function noteSessionActivity(workspaceId,session){
+    if(!workspaceId||!session?.id)return;
+    const branch=branches.get(workspaceId);
+    const existing=branch?.sessions.get(session.id);
+    if(!existing)return;
+    const nextStamp=session.updated_at??session.created_at;
+    const stampChanged=!!nextStamp&&existing.updated_at!==nextStamp;
+    const titleChanged=typeof session.title==='string'&&session.title!==existing.title;
+    if(!stampChanged&&!titleChanged)return;
+    const updated={...existing,...(stampChanged?{updated_at:nextStamp}:{}),...(titleChanged?{title:session.title}:{})};
+    branch.sessions.set(session.id,updated);
+    if(branch.activeSessions.length){
+      branch.activeSessions=branch.activeSessions.map(item=>item.id===session.id?updated:item);
+    }
+    const entry=branch.sessionButtons.get(session.id);
+    if(entry&&stampChanged)setSessionTime(entry.time,updated);
+    if(titleChanged){
+      if(filterQuery.trim()){applyBranchFilter(branch);syncEmptyState();}
+      mark(branch);
+    }
+  }
   function setSessionTime(time,session){
     if(!time)return;
     const stamp=session?.updated_at??session?.created_at;
@@ -302,11 +337,11 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     const archived=branch.lifecycle==='archived'||isArchivedWorkspace(branch.item);
     const isCurrent=branch.item.id===selected?.id;
     menuFixTitle.disabled=archived||!isCurrent||selecting||menuState.busy||!onSessionFixTitle;
-    menuFixTitle.title=archived?'会话已归档':(!isCurrent?'请先切换到此工作区再修复标题':'修复会话标题');
+    menuFixTitle.title=archived?'会话已归档':(!isCurrent?'请先切换到此工作区再修改标题':'修改会话标题');
     menuArchive.textContent=archived?'已归档':'归档';
     menuArchive.disabled=archived||selecting||menuState.busy;
     menuArchive.title=archived?'会话已归档':'归档此会话';
-    const running=sessionRunning(branch,id);
+    const running=sessionRunning(branch,id)||sessionPendingApproval(branch,id);
     menuStop.disabled=!running||selecting||menuState.busy;
     menuStop.className=running?'danger':'';
     menuStop.title=running?'停止当前运行':'已停止';
@@ -655,14 +690,20 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
   function button(text,label){const b=doc.createElement('button');b.type='button';b.textContent=text;if(label){b.setAttribute('aria-label',label);b.title=label;}return b;}
   function iconButton(name,label){const b=button('',label);b.append(uiIcon(doc,name));return b;}
   function nameLabel(className='',trigger,bindToNode=false){
-    const node=doc.createElement('span'),label=doc.createElement('span'),spinner=doc.createElement('span');
+    const node=doc.createElement('span'),label=doc.createElement('span'),approvalDot=doc.createElement('span'),spinner=doc.createElement('span');
     node.className='workbench-name'+(className?' '+className:'');label.className='workbench-name-text';
+    approvalDot.className='workbench-approval-dot';approvalDot.hidden=true;
+    approvalDot.setAttribute('role','img');approvalDot.setAttribute('aria-label','待审批');
     spinner.className='operation-spinner workbench-running-spinner';spinner.hidden=true;
     spinner.setAttribute('role','img');spinner.setAttribute('aria-label','运行中');
-    node.append(label,spinner);
+    node.append(label,approvalDot,spinner);
     if(!trigger)node.tabIndex=0;
     tooltip.bind(bindToNode?node:(trigger??node),label);
-    return {node,set(value,running){if(label.textContent!==value)label.textContent=value;spinner.hidden=!running;}};
+    return {node,set(value,running,pendingApproval=false){
+      if(label.textContent!==value)label.textContent=value;
+      approvalDot.hidden=!pendingApproval;
+      spinner.hidden=pendingApproval||!running;
+    }};
   }
   function markCurrent(){
     if(!selected){
@@ -675,40 +716,71 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
       currentName=nameLabel();currentSuffix=doc.createElement('span');
       currentLabel.textContent='';currentLabel.append('当前工作区：',currentName.node,currentSuffix);
     }
-    currentName.set(selected.name,!!branches.get(selected.id)?.runningSessions.size);
+    const currentBranch=branches.get(selected.id);
+    currentName.set(selected.name,!!currentBranch&&workspaceRunning(currentBranch),!!currentBranch&&workspacePendingApproval(currentBranch));
     const loc=selected.location==='remote'?' · 远端':selected.location==='local'?' · 本地':'';currentSuffix.textContent=(isArchivedWorkspace(selected)?' · 已归档':' · 活动')+loc;
     currentLabel.dataset.workspaceId=selected.id;currentLabel.hidden=false;
   }
+  function branchCollapsed(branch){
+    if(filterQuery.trim()){
+      if(branch.searchToggleOverride!==null)return branch.searchToggleOverride;
+      if(branch.searchAutoExpanded)return false;
+    }
+    return branch.collapsed;
+  }
   function setCollapsed(branch,collapsed){
     const next=!!collapsed;
-    if(branch.collapsed===next)return;
+    branch.searchToggleOverride=null;
+    if(branch.collapsed===next){
+      const effective=branchCollapsed(branch);
+      branch.panel.hidden=effective;
+      branch.li.classList.toggle('is-collapsed',effective);
+      branch.toggle.setAttribute('aria-expanded',String(!effective));
+      return;
+    }
     branch.collapsed=next;
     collapsedByWorkspace[branch.item.id]=next;
     persistCollapsed();
-    branch.panel.hidden=next;
-    branch.li.classList.toggle('is-collapsed',next);
-    branch.toggle.setAttribute('aria-expanded',String(!next));
-    if(next&&menuState?.branch===branch)closeSessionMenu();
+    const effective=branchCollapsed(branch);
+    branch.panel.hidden=effective;
+    branch.li.classList.toggle('is-collapsed',effective);
+    branch.toggle.setAttribute('aria-expanded',String(!effective));
+    if(effective&&menuState?.branch===branch)closeSessionMenu();
     mark(branch);
     tooltip.position();
   }
+  function toggleBranch(branch){
+    if(filterQuery.trim()){
+      const next=!branchCollapsed(branch);
+      branch.searchToggleOverride=next;
+      if(next&&menuState?.branch===branch)closeSessionMenu();
+      mark(branch);
+      tooltip.position();
+      return;
+    }
+    setCollapsed(branch,!branch.collapsed);
+  }
   function mark(branch){
-    const {item,toggle,panel,add,manage,name,path,runningSessions}=branch;
-    name.set(item.name,runningSessions.size>0);path.textContent=item.path;path.title=item.path;
+    const {item,toggle,panel,add,manage,name,runningSessions}=branch;
+    const collapsed=branchCollapsed(branch);
+    name.set(item.name,workspaceRunning(branch),workspacePendingApproval(branch));
+    toggle.title=item.path;
     const isCurrent=item.id===selected?.id;
     branch.li.classList.toggle('workbench-project-current',isCurrent);
     if(isCurrent)branch.li.setAttribute('aria-current','true');else branch.li.removeAttribute('aria-current');
-    branch.li.classList.toggle('is-collapsed',branch.collapsed);
-    panel.hidden=branch.collapsed;
-    toggle.setAttribute('aria-expanded',String(!branch.collapsed));
-    toggle.setAttribute('aria-label',(branch.collapsed?'展开':'收起')+' '+item.name+' 会话');
+    branch.li.classList.toggle('is-collapsed',collapsed);
+    panel.hidden=collapsed;
+    toggle.setAttribute('aria-expanded',String(!collapsed));
+    toggle.setAttribute('aria-label',(collapsed?'展开':'收起')+' '+item.name+' 会话');
     branch.status.textContent=labels[item.status]??'';
     add.disabled=selecting;manage.disabled=selecting;
     add.setAttribute('aria-label','在 '+item.name+' 新建会话');manage.setAttribute('aria-label','管理 '+item.name);
     add.title='在 '+item.name+' 新建会话';manage.title='管理 '+item.name;
     for(const [id,{open,name,menu,time}] of branch.sessionButtons){
       const session=branch.sessions.get(id),title=session.title||'未命名会话';
-      name.set(title,sessionRunning(branch,id));
+      const pendingApproval=sessionPendingApproval(branch,id);
+      name.set(title,sessionRunning(branch,id),pendingApproval);
+      open.classList.toggle('is-pending-approval',pendingApproval);
       setSessionTime(time,session);
       const active=item.id===selected?.id&&id===sessionId;
       if(active)open.setAttribute('aria-current','page');else open.removeAttribute('aria-current');
@@ -735,19 +807,24 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
       menu.dataset.sessionMenu=s.id;menu.setAttribute('aria-haspopup','menu');menu.setAttribute('aria-expanded','false');
       menu.title='会话操作';
       menu.onclick=event=>{event?.stopPropagation?.();openSessionMenu(branch,s.id,menu);};
-      entry.append(open,menu);list.push(entry);buttons.set(s.id,{open,name,menu,time});
+      entry.append(open,menu);list.push(entry);buttons.set(s.id,{entry,open,name,menu,time});
     }
     if(menuState?.branch===branch){
       const nextBtn=buttons.get(menuState.id)?.menu;
       if(nextBtn){menuState.trigger=nextBtn;syncSessionMenu();}else closeSessionMenu();
     }
     branch.sessionButtons=buttons;items.replaceChildren(...list);
-    notice.textContent=branch.loading&&!branch.sessions.size?'正在加载会话…':branch.error?'无法读取会话：'+note(branch.error):branch.loaded&&!branch.sessions.size?(branch.lifecycle==='archived'?'没有已归档的会话':'没有会话'):'';
+    const isLoadingEmpty=branch.loading&&!branch.sessions.size;
+    notice.textContent=isLoadingEmpty?'正在加载会话…':branch.error?'无法读取会话：'+note(branch.error):branch.loaded&&!branch.sessions.size?(branch.lifecycle==='archived'?'没有已归档的会话':'没有会话'):'';
+    if(notice.dataset)notice.dataset.loading=isLoadingEmpty?'true':'false';
     retry.hidden=!branch.error;more.hidden=!branch.cursor;more.disabled=branch.loading;filter.disabled=branch.loading;
     filter.textContent=branch.lifecycle==='archived'?'返回活动会话':'已归档会话';
     filter.hidden=!branch.loaded&&!branch.error;
+    applyBranchFilter(branch);
+    syncEmptyState();
     mark(branch);
-    if(focused&&!branch.collapsed)branch.sessionButtons.get(focused)?.open.focus();
+    const focusedBtn=focused?branch.sessionButtons.get(focused):null;
+    if(focusedBtn&&!branchCollapsed(branch)&&!focusedBtn.entry.hidden)focusedBtn.open.focus();
     tooltip.position();
   }
   function load(branch,{more=false,force=false,opened=null}={}){
@@ -777,20 +854,25 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     }
     pumpLoads();
   }
+  function sameSet(a,b){return a.size===b.size&&[...a].every(value=>b.has(value));}
   async function readActivity(branch){
     if(!branch.ready)return;
     const id=branch.item.id,current=()=>live()&&branches.get(id)===branch;
-    let running;
-    try{running=await client.activity(id);}
-    catch(error){
+    let running,pendingApproval;
+    try{
+      const activity=await client.activity(id);
+      if(activity instanceof Set){running=activity;pendingApproval=new Set();}
+      else{running=activity?.running instanceof Set?activity.running:new Set();pendingApproval=activity?.pendingApproval instanceof Set?activity.pendingApproval:new Set();}
+    }catch(error){
       if(!current())return;
       if(error.status===401){onError(error);return;}
       // A directory page must never restart a worker just to draw a badge.
       if(error.code===-32012){branch.ready=false;branch.opened=null;}
-      running=new Set();
+      running=new Set();pendingApproval=new Set();
     }
-    if(!current()||(running.size===branch.runningSessions.size&&[...running].every(id=>branch.runningSessions.has(id))))return;
+    if(!current()||(sameSet(running,branch.runningSessions)&&sameSet(pendingApproval,branch.pendingApprovalSessions)))return;
     branch.runningSessions=running;
+    branch.pendingApprovalSessions=pendingApproval;
     mark(branch);if(id===selected?.id)markCurrent();
   }
   function publishCurrentSessions(){
@@ -801,7 +883,10 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     const ready=row.status==='ready'&&!isArchivedWorkspace(row);
     if(!ready){
       branch.opened=null;
-      if(branch.runningSessions.size){branch.runningSessions=new Set();if(row.id===selected?.id)markCurrent();}
+      if(branch.runningSessions.size||branch.pendingApprovalSessions.size){
+        branch.runningSessions=new Set();branch.pendingApprovalSessions=new Set();
+        if(row.id===selected?.id)markCurrent();
+      }
     }
     if(ready&&!branch.ready&&!doc.hidden&&!pendingLoads.has(branch))pendingLoads.set(branch,{activityOnly:true});
     branch.ready=ready;
@@ -846,9 +931,9 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     toggle.dataset.workspaceToggle='';toggle.setAttribute('aria-expanded','true');
     const chevron=doc.createElement('span');chevron.className='workbench-project-chevron';chevron.setAttribute('aria-hidden','true');
     const headingBody=doc.createElement('span');headingBody.className='workbench-project-heading-body';
-    const name=nameLabel('workbench-project-name',toggle),path=doc.createElement('span'),status=doc.createElement('span');
-    path.className='workbench-project-path';status.className='workbench-project-status';
-    headingBody.append(name.node,path);toggle.append(chevron,headingBody);
+    const name=nameLabel('workbench-project-name',toggle),status=doc.createElement('span');
+    status.className='workbench-project-status';
+    headingBody.append(name.node);toggle.append(chevron,headingBody);
     const add=iconButton('add'),manage=iconButton('more');add.dataset.workspaceNewSession='';manage.dataset.workspaceManage='';
     const tools=doc.createElement('div');tools.className='workbench-project-actions';tools.append(add,manage);
     manage.setAttribute('aria-haspopup','dialog');manage.setAttribute('aria-controls','workbench-management-dialog');
@@ -858,18 +943,69 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     const actions=doc.createElement('div');actions.className='workbench-branch-actions';
     const more=button('加载更多'),retry=button('重试'),filter=button('已归档会话');more.hidden=retry.hidden=filter.hidden=true;
     actions.append(retry,more,filter);panel.append(items,notice,actions);head.append(toggle,status,tools);li.append(head,panel);
-    const branch={item,li,toggle,panel,add,manage,name,path,status,items,notice,more,retry,filter,pass:0,ready:false,loading:false,inFlight:false,loaded:false,error:null,collapsed:collapsedByWorkspace[item.id]??true,
-      lifecycle:'active',cursor:null,opened:null,sessions:new Map(),activeSessions:[],sessionButtons:new Map(),runningSessions:new Set()};
-    toggle.onclick=()=>setCollapsed(branch,!branch.collapsed);
+    const branch={item,li,toggle,panel,add,manage,name,status,items,notice,more,retry,filter,pass:0,ready:false,loading:false,inFlight:false,loaded:false,error:null,collapsed:collapsedByWorkspace[item.id]??true,
+      searchAutoExpanded:false,searchToggleOverride:null,
+      lifecycle:'active',cursor:null,opened:null,sessions:new Map(),activeSessions:[],sessionButtons:new Map(),runningSessions:new Set(),pendingApprovalSessions:new Set()};
+    toggle.onclick=()=>toggleBranch(branch);
     add.onclick=()=>void run(()=>open(item.id),null,{create:true});
     manage.onclick=()=>{manageTrigger=doc.activeElement??null;void manageWorkspace(item.id);};
     more.onclick=()=>void load(branch,{more:true});retry.onclick=()=>void load(branch,{force:true});
     filter.onclick=()=>{branch.lifecycle=branch.lifecycle==='active'?'archived':'active';branch.sessions.clear();branch.cursor=null;branch.loaded=false;void load(branch,{force:true});};
     return branch;
   }
-  function workspaceMatches(row){
-    const query=filterQuery.trim().toLowerCase();
-    return !query||[row.name,row.path,row.id].some(value=>typeof value==='string'&&value.toLowerCase().includes(query));
+  function applyBranchFilter(branch){
+    const query=filterQuery.trim();
+    if(!query){
+      branch.searchAutoExpanded=false;
+      branch.searchToggleOverride=null;
+      branch.li.hidden=false;
+      branch.filter.hidden=!branch.loaded&&!branch.error;
+      for(const row of branch.sessionButtons.values())row.entry.hidden=false;
+      return true;
+    }
+    const wsDirect=matchesWorkspace(branch.item,query);
+    const matchedSessions=new Set();
+    for(const session of branch.sessions.values()){
+      if(matchesWorkspaceSession(branch.item,session,query))matchedSessions.add(session.id);
+    }
+    if(matchedSessions.size>0&&!wsDirect){
+      branch.li.hidden=false;
+      branch.searchAutoExpanded=true;
+      branch.filter.hidden=branch.lifecycle!=='archived';
+      for(const [id,row] of branch.sessionButtons)row.entry.hidden=!matchedSessions.has(id);
+      if(menuState?.branch===branch&&!matchedSessions.has(menuState.id))closeSessionMenu();
+      return true;
+    }
+    if(wsDirect){
+      branch.li.hidden=false;
+      branch.searchAutoExpanded=false;
+      branch.filter.hidden=!branch.loaded&&!branch.error;
+      for(const row of branch.sessionButtons.values())row.entry.hidden=false;
+      return true;
+    }
+    if(branch.lifecycle==='archived'&&branch.loading){
+      branch.li.hidden=false;
+      branch.searchAutoExpanded=true;
+      branch.filter.hidden=false;
+      return true;
+    }
+    branch.li.hidden=true;
+    branch.searchAutoExpanded=false;
+    for(const row of branch.sessionButtons.values())row.entry.hidden=true;
+    if(menuState?.branch===branch)closeSessionMenu();
+    return false;
+  }
+  function syncEmptyState(totalVisible=null,matchedCount=null){
+    const empty=$('workbench-empty');
+    if(!empty)return;
+    const total=totalVisible??rows.filter(row=>!isArchivedWorkspace(row)).length;
+    let matched=matchedCount;
+    if(matched===null){
+      matched=0;
+      for(const branch of branches.values())if(!branch.li.hidden)matched+=1;
+    }
+    empty.hidden=matched>0;
+    if(!empty.hidden)empty.textContent=total?'无匹配':'[空]';
   }
   function renderList(){
     const output=$('workbench-list');
@@ -878,22 +1014,18 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     // management and live in Settings -> 已归档工作区.
     const visible=rows.filter(row=>!isArchivedWorkspace(row));
     const ids=new Set(visible.map(row=>row.id));
-    for(const [id,branch] of branches)if(!ids.has(id)){branch.li.remove();branches.delete(id);pendingLoads.delete(branch);}
+    for(const [id,branch] of branches)if(!ids.has(id)){if(menuState?.branch===branch)closeSessionMenu();branch.li.remove();branches.delete(id);pendingLoads.delete(branch);}
     let matched=0;
     for(const item of visible){
       let branch=branches.get(item.id);
       if(!branch){branch=branchFor(item);branches.set(item.id,branch);output.append(branch.li);}
-      branch.item=item;branch.li.hidden=!workspaceMatches(item);
-      if(!branch.li.hidden)matched+=1;
+      branch.item=item;
+      if(applyBranchFilter(branch))matched+=1;
       mark(branch);
     }
     if(output)output.hidden=false;
-    const empty=$('workbench-empty');
-    if(empty){
-      empty.hidden=matched>0;
-      if(!empty.hidden)empty.textContent=visible.length?'无匹配':'[空]';
-    }
-    markCurrent();tooltip.position();onListChange();
+    syncEmptyState(visible.length,matched);
+    markCurrent();tooltip.position();
   }
   function initialize(workspaces,current){
     rows=workspaces;selected=current;selecting=false;filterQuery='';
@@ -1015,7 +1147,18 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
   function manageWorkspace(id,failed){return run(()=>open(id),null,{manage:true,failed});}
   function bindSearch(){
     const search=$('workbench-search');
-    if(search)search.oninput=()=>{filterQuery=search.value;renderList();};
+    if(!search)return;
+    const sync=()=>{
+      const next=search.value??'';
+      if(next!==filterQuery){
+        filterQuery=next;
+        for(const branch of branches.values())branch.searchToggleOverride=null;
+      }
+      renderList();
+    };
+    search.oninput=sync;
+    search.addEventListener?.('search',sync);
+    search.addEventListener?.('compositionend',sync);
   }
   function bind(){
     bindSearch();
@@ -1059,6 +1202,6 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     const current=selected?{...selected,archived:isArchivedWorkspace(selected)}:null;
     return {total:visible.length,names:visible.map(row=>row.name),current};
   }
-  const api={initialize,setCurrent,open,reset,showLegacy,message,switchTo,manage:manageWorkspace,setSession,refresh,refreshCurrent,refreshActivity,refreshSessionStatus,noteCurrentLifecycle,resolveLink:hash=>resolveWorkbenchLink(hash,rows),bind,isOpen:()=>dialog.open,chrome};
+  const api={initialize,setCurrent,open,reset,showLegacy,message,switchTo,manage:manageWorkspace,setSession,refresh,refreshCurrent,refreshActivity,refreshSessionStatus,noteSessionActivity,noteCurrentLifecycle,resolveLink:hash=>resolveWorkbenchLink(hash,rows),bind,isOpen:()=>dialog.open,chrome};
   return api;
 }

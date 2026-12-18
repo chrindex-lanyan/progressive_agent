@@ -647,7 +647,7 @@ export function createTeamView(state, {rpc, onStatus = (value, kind) => status('
     const savedMessage = (enabled ? '已启用团队' : '已关闭团队')
       + (noticeQueued ? '（下轮生效）' : '');
     setStatus(failure ? '设置团队模式失败：' + failure
-      : savedMessage + (read ? '' : '团队快照刷新失败。'), failure || !read ? 'is-error' : 'is-ok');
+      : savedMessage + (read ? '' : '；团队快照刷新失败。'), failure || !read ? 'is-error' : 'is-ok');
     finishAction(action);
   }
   function capabilityFact(value) { return typeof value === 'boolean' ? (value ? '支持' : '未启用') : '—'; }

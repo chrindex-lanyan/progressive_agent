@@ -323,3 +323,202 @@ test('rpc.version retries once on transient HTTP 503 during page refresh', async
   assert.equal(attempts, 2);
   assert.equal(info.workbench, true);
 });
+
+test('app.mjs automatically loads workspace files when inspector is opened during cold workbench boot', async () => {
+  const byId = new Map();
+  const byClass = new Map();
+  const doc = {
+    activeElement: null,
+    documentElement: null,
+    body: null,
+    head: null,
+    title: '',
+    createElement(tag) { return createFakeElement(tag, {}, doc); },
+    createElementNS(_ns, tag) { return createFakeElement(tag, {}, doc); },
+    createTextNode(text) { return {nodeType: 3, textContent: String(text)}; },
+    getElementById(id) { return byId.get(id) ?? null; },
+    querySelector(sel) { return this.querySelectorAll(sel)[0] ?? null; },
+    querySelectorAll(sel) {
+      if (sel.startsWith('.')) return [...(byClass.get(sel.slice(1)) ?? [])];
+      if (sel.startsWith('#')) { const n = byId.get(sel.slice(1)); return n ? [n] : []; }
+      return [];
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  doc.documentElement = createFakeElement('html', {}, doc);
+  doc.body = createFakeElement('body', {}, doc);
+  doc.head = createFakeElement('head', {}, doc);
+
+  for (const m of html.matchAll(/<([a-zA-Z0-9-]+)\b([^>]*)>/g)) {
+    const [, tag, rawAttrs] = m;
+    const attrs = {};
+    for (const am of rawAttrs.matchAll(/([a-zA-Z0-9_-]+)(?:="([^"]*)")?/g)) {
+      attrs[am[1]] = am[2] ?? '';
+    }
+    if (!attrs.id && !attrs.class) continue;
+    const el = createFakeElement(tag, attrs, doc);
+    if (attrs.id) byId.set(attrs.id, el);
+    if (attrs.class) {
+      for (const cls of attrs.class.split(/\s+/).filter(Boolean)) {
+        if (!byClass.has(cls)) byClass.set(cls, []);
+        byClass.get(cls).push(el);
+      }
+    }
+  }
+  const settingsTabs = byId.get('settings-tabs');
+  if (settingsTabs) settingsTabs.querySelectorAll = sel => doc.querySelectorAll(sel);
+
+  const wid = 'f715701d-302a-4356-9f30-f64fe33c1bef';
+  const row = {
+    id: wid,
+    name: 'andren',
+    path: '/home/lanyan/gitcode/andren',
+    location: 'local',
+    status: 'ready',
+    archived: false,
+    open: true,
+    default: true,
+  };
+  const calls = [];
+  let releaseOpen;
+  const openGate = new Promise(resolve => { releaseOpen = resolve; });
+  const rpcJson = (body, id) => ({
+    ok: true,
+    status: 200,
+    async json() { return {jsonrpc: '2.0', id, result: body}; },
+    async text() { return JSON.stringify({jsonrpc: '2.0', id, result: body}); },
+  });
+  const fakeFetch = async (url, options = {}) => {
+    if (url === '/version') {
+      calls.push('GET /version');
+      return {ok: true, status: 200, async json() { return {version: '0.1.0', protocol: {major: 1, minor: 0}, workbench: true}; }};
+    }
+    if (url === '/rpc') {
+      const payload = JSON.parse(options.body);
+      calls.push(`RPC ${payload.method}`);
+      if (payload.method === 'workbench.list') return rpcJson({workspaces: [row]}, payload.id);
+      if (payload.method === 'workbench.info') return rpcJson({capabilities: ['workbench.list', 'workbench.info', 'workbench.open']}, payload.id);
+      if (payload.method === 'workbench.open') {
+        await openGate;
+        return rpcJson({workspace: row}, payload.id);
+      }
+      if (payload.method === 'system.info') {
+        return rpcJson({
+          version: '0.1.0',
+          capabilities: ['workspace.files.list', 'workspace.files.read', 'workspace.get'],
+        }, payload.id);
+      }
+      if (payload.method === 'workspace.files.list') {
+        return rpcJson({
+          path: '',
+          entries: [
+            {name: 'src', path: 'src', kind: 'dir', bytes: 0, extension: '', media_kind: 'directory', mime: ''},
+            {name: 'README.md', path: 'README.md', kind: 'file', bytes: 16, extension: 'md', media_kind: 'text', mime: 'text/markdown'},
+          ],
+          truncated: false,
+          total_seen: 2,
+        }, payload.id);
+      }
+      if (payload.method === 'workspace.get') {
+        return rpcJson({workspace: {workspace_id: wid, lifecycle: 'active'}, running_session_ids: [], pending_approval_session_ids: []}, payload.id);
+      }
+      return rpcJson({}, payload.id);
+    }
+    if (url === '/api/logout') {
+      calls.push('POST /api/logout');
+      return {ok: true, status: 204, async text() { return ''; }};
+    }
+    throw new Error('Unexpected fetch: ' + url);
+  };
+
+  class FakeWebSocket {
+    constructor() { this.readyState = 1; }
+    close() { this.readyState = 3; }
+  }
+  const storage = () => {
+    const map = new Map();
+    return {
+      getItem: k => map.get(k) ?? null,
+      setItem: (k, v) => map.set(k, String(v)),
+      removeItem: k => map.delete(k),
+      clear: () => map.clear(),
+    };
+  };
+  const win = {
+    document: doc,
+    location: {hash: '#workspace=' + wid, pathname: '/', search: '', protocol: 'http:', host: '127.0.0.1:8787', reload() {}},
+    history: {state: null, pushState() {}, replaceState() {}},
+    localStorage: storage(),
+    sessionStorage: storage(),
+    matchMedia: () => ({matches: false, addEventListener() {}, removeEventListener() {}}),
+    addEventListener() {},
+    removeEventListener() {},
+    confirm: () => true,
+    innerWidth: 1280,
+    innerHeight: 800,
+    scrollX: 0,
+    scrollY: 0,
+    __paAuthBoot: {mark() {}, clear() {}, done() {}},
+  };
+  doc.defaultView = win;
+
+  const prev = {};
+  const globals = {
+    window: win,
+    document: doc,
+    location: win.location,
+    history: win.history,
+    localStorage: win.localStorage,
+    sessionStorage: win.sessionStorage,
+    matchMedia: win.matchMedia,
+    fetch: fakeFetch,
+    WebSocket: FakeWebSocket,
+    requestAnimationFrame: fn => setTimeout(fn, 0),
+    cancelAnimationFrame: id => clearTimeout(id),
+    Event: globalThis.Event ?? class Event { constructor(type) { this.type = type; } },
+  };
+  for (const [k, v] of Object.entries(globals)) {
+    prev[k] = Object.getOwnPropertyDescriptor(globalThis, k);
+    Object.defineProperty(globalThis, k, {value: v, configurable: true, writable: true});
+  }
+  try {
+    await import('../../static/app.mjs?wf-boot=' + Date.now());
+    for (let i = 0; i < 20; i++) {
+      await new Promise(r => setTimeout(r, 5));
+      if (calls.includes('RPC workbench.open') && !byId.get('app-view').hidden) break;
+    }
+    assert.ok(calls.includes('RPC workbench.open'), 'workbench.open should be in flight');
+
+    // User opens the right-hand inspector while workbench.open/system.info is still pending.
+    byId.get('inspector-toggle').click();
+    assert.equal(byId.get('inspector').hidden, false);
+    assert.equal(byId.get('wf-shell').hidden, true);
+    assert.equal(calls.includes('RPC workspace.files.list'), false);
+
+    // Cold boot finishes: workspace files must auto-load without clicking refresh.
+    releaseOpen();
+    for (let i = 0; i < 40; i++) {
+      await new Promise(r => setTimeout(r, 5));
+      if (calls.includes('RPC workspace.files.list') && byId.get('wf-tree').children.length > 0) break;
+    }
+    assert.ok(calls.includes('RPC workspace.files.list'), 'workspace.files.list must auto-load once workspace becomes ready');
+    assert.equal(byId.get('wf-shell').hidden, false);
+    const collectText = node => {
+      if (!node) return '';
+      if (node.nodeType === 3) return node.textContent || '';
+      return (node.textContent || '') + (node.childNodes || []).map(collectText).join(' ');
+    };
+    const treeText = collectText(byId.get('wf-tree'));
+    assert.ok(treeText.includes('src') && treeText.includes('README.md'), 'file tree should render entries without manual refresh, got: ' + treeText);
+
+  } finally {
+    // Cleanly stop timers/sockets created by events.start() even if an assertion fails.
+    try { byId.get('logout-btn')?.click(); } catch {}
+    await new Promise(r => setTimeout(r, 10));
+    for (const [k, desc] of Object.entries(prev)) {
+      if (desc) Object.defineProperty(globalThis, k, desc);
+      else delete globalThis[k];
+    }
+  }
+});

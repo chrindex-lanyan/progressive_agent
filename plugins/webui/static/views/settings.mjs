@@ -1029,7 +1029,14 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
             if (activeTab === 'ingress') status('settings-status', text, kind);
           }});
           pluginStatus = plugin.createPluginStatusView(state, {rpc});
-          pluginManager = manager.createPluginManagerView(state, {rpc});
+          pluginManager = manager.createPluginManagerView(state, {
+            rpc,
+            onOpenProviderSettings: () => selectTab('provider'),
+            onPluginsChanged: enabledProviderIds => {
+              providerDefaults = {...(providerDefaults ?? {}), preset_plugins: enabledProviderIds};
+              if (draft) renderProviders();
+            },
+          });
         } else harness = view.createHarnessView(state, {...options,
           onRender: () => { lastSystemSignature = systemRenderSignature(); }});
         status('settings-status', '');
@@ -1616,8 +1623,18 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     if (file) parts.push('凭据文件：已配置');
     return '凭据：' + parts.join(' · ');
   }
+  function isLoopbackBaseUrl(url) {
+    try {
+      const host = new URL(String(url ?? '').trim()).hostname.toLowerCase();
+      return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+    } catch { return false; }
+  }
   function credentialIndicator(provider) {
-    const stateValue = credentialStates[provider.id];
+    const env = typeof provider.api_key_env === 'string' ? provider.api_key_env.trim() : '';
+    const file = typeof provider.api_key_file === 'string' ? provider.api_key_file.trim() : '';
+    const saved = savedProviderTargets.get(provider.id);
+    const credsEdited = !!saved && (saved.api_key_env !== env || saved.api_key_file !== file);
+    const stateValue = credsEdited ? undefined : credentialStates[provider.id];
     const readTime = stateValue ? (CREDENTIAL_STATE_LABELS[stateValue] ?? String(stateValue)) : '';
     const summary = credentialSummary(provider);
     const detail = summary.startsWith('凭据未配置') && stateValue === 'configured' ? '' : summary;
@@ -1625,11 +1642,12 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     let tone = 'is-warn';
     if (clearCredentialKeys.has(provider.key)) tone = 'is-warn';
     else if (pendingKeys.has(provider.key)) tone = 'is-ok';
-    else if (stateValue) tone = stateValue === 'configured' ? 'is-ok' : 'is-error';
-    else {
-      const env = typeof provider.api_key_env === 'string' ? provider.api_key_env.trim() : '';
-      const file = typeof provider.api_key_file === 'string' ? provider.api_key_file.trim() : '';
-      tone = env || file ? 'is-ok' : 'is-error';
+    else if (stateValue) {
+      tone = stateValue === 'configured' ? 'is-ok'
+        : stateValue === 'not_referenced' ? 'is-warn'
+        : 'is-error';
+    } else {
+      tone = env || file ? 'is-ok' : (isLoopbackBaseUrl(provider.base_url) ? 'is-warn' : 'is-error');
     }
     return {tone, label};
   }
@@ -1787,7 +1805,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
         status('settings-status', '服务商目标已编辑；请重新打开“发现模型”。', 'is-ok');
       }
     }
-    if (previousCredentials) syncCredentialDot(provider);
+    if (previousCredentials || field === 'id' || field === 'base_url') syncCredentialDot(provider);
     recomputeDirty();
     if (field === 'name') renderDefaults();
     if (field === 'profile' || field === 'web_search') renderProviders();
@@ -1965,10 +1983,13 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     toggleField(behaviors, fieldId(provider, 'enabled'), '启用该服务商', provider.enabled,
       checked => updateProviderField(provider.key, 'enabled', checked),
       {help: '停用后不可用于新会话。'});
-    if (provider.profile === 'deep_seek' && (providerDefaults?.preset_plugins?.includes('deepseek') || provider.plugin === 'deepseek' || provider.web_search)) {
+    const deepseekPluginEnabled = Boolean(providerDefaults?.preset_plugins?.includes('deepseek'));
+    if (provider.profile === 'deep_seek' && (deepseekPluginEnabled || provider.plugin === 'deepseek')) {
       selectField(grid, fieldId(provider, 'plugin'), 'DeepSeek 调用方式', provider.plugin || '',
-        [['', '内置 Chat 适配'], ['deepseek', 'DeepSeek 预置插件（Python 3）']],
+        [['', '内置 Chat 适配'], ['deepseek', deepseekPluginEnabled ? 'DeepSeek 预置插件（Python 3）' : 'DeepSeek 预置插件（未安装或未启用）']],
         value => updateProviderField(provider.key, 'plugin', value));
+    }
+    if (provider.profile === 'deep_seek' && (deepseekPluginEnabled || provider.web_search)) {
       toggleField(behaviors, fieldId(provider, 'web_search'), '用作网页搜索服务（DeepSeek Search）', provider.web_search,
         checked => updateProviderField(provider.key, 'web_search', checked),
         {help: '允许通过该服务商搜索网页。'});
@@ -2396,20 +2417,25 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     const provider = draft.providers.find(item => item.key === providerKey);
     const targetModel = provider?.models?.find(m => m.enabled !== false && m.id) ?? provider?.models?.find(m => m.id);
     if (!provider || !targetModel) return;
+    const seq = requestSequence, epoch = providerEpoch();
+    const stillCurrent = () => state.authenticated && seq === requestSequence && epoch === providerEpoch()
+      && !!draft?.providers?.some(item => item.key === providerKey);
     const started = Date.now();
     probeStates.set(providerKey, {busy: true, text: '测试中…', kind: ''});
     renderProviders();
     try {
       await probeProvider({provider_id: provider.id, model_id: targetModel.id});
+      if (!stillCurrent()) return;
       const ms = Math.max(0, Date.now() - started);
       probeStates.set(providerKey, {busy: false, text: `连通 (${ms} ms)`, kind: 'is-ok'});
       status('settings-status', `${provider.name || provider.id} 连接正常（${ms} ms）。`, 'is-ok');
     } catch (error) {
       if (error?.status === 401) { onError(error, 'settings-status'); return; }
+      if (!stillCurrent()) return;
       probeStates.set(providerKey, {busy: false, text: '连接失败', kind: 'is-error'});
       status('settings-status', `${provider.name || provider.id} 连接测试失败：${humanizeError(error)}`, 'is-error');
     } finally {
-      if (draft?.providers?.some(item => item.key === providerKey)) renderProviders();
+      if (stillCurrent()) renderProviders();
     }
   }
   function addProviderPreset(presetKey) {
@@ -2631,7 +2657,12 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     }
     savedProviderTargets = new Map();
     for (const [id, value] of Object.entries(catalog.providers ?? {})) {
-      if (plain(value)) savedProviderTargets.set(id, {profile: textOf(value.profile), base_url: textOf(value.base_url)});
+      if (plain(value)) savedProviderTargets.set(id, {
+        profile: textOf(value.profile),
+        base_url: textOf(value.base_url),
+        api_key_env: textOf(value.api_key_env).trim(),
+        api_key_file: textOf(value.api_key_file).trim(),
+      });
     }
   }
   async function loadProvider() {

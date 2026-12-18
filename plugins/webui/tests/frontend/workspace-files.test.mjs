@@ -549,3 +549,180 @@ test('workspace file panes collapse symmetrically and preserve drafts', async ()
   assert.equal(treeToggle.getAttribute('aria-expanded'), 'true');
   assert.equal(viewerToggle.getAttribute('aria-expanded'), 'true');
 });
+test('switching to another file while saveEntry is in flight does not corrupt the newly opened file', async () => {
+  const {doc, state} = buildFixture();
+  let resolveWrite;
+  const rpc = {
+    async call(method, params) {
+      if (method === 'workspace.files.list') {
+        return {
+          path: '',
+          entries: [
+            {name: 'a.txt', path: 'a.txt', kind: 'file', bytes: 5, extension: 'txt', media_kind: 'text', mime: 'text/plain'},
+            {name: 'b.txt', path: 'b.txt', kind: 'file', bytes: 4, extension: 'txt', media_kind: 'text', mime: 'text/plain'},
+          ],
+          truncated: false,
+          total_seen: 2,
+        };
+      }
+      if (method === 'workspace.files.read') {
+        const isA = params.path === 'a.txt';
+        const content = isA ? 'alpha' : 'beta';
+        return {
+          path: params.path, bytes: content.length, offset: 0, chunk_bytes: content.length,
+          next_offset: content.length, has_more: false,
+          sha256: (isA ? 'a' : 'b').repeat(64), encoding: 'utf8',
+          content, binary: false, truncated: false, writable: true,
+          media: {extension: 'txt', kind: 'text', mime: 'text/plain', display_aware: false},
+        };
+      }
+      if (method === 'workspace.files.write') {
+        return new Promise(resolve => { resolveWrite = resolve; });
+      }
+      throw new Error('unexpected rpc ' + method);
+    },
+    async host() { return {}; },
+  };
+  const view = createWorkspaceFilesView(state, {document: doc, rpc, confirmDiscard: () => true});
+  await view.fetchDirectory('');
+  await view.openEntry('a.txt');
+  doc.getElementById('wf-edit-btn').onclick();
+  doc.getElementById('wf-editor').value = 'alpha-edited';
+  doc.getElementById('wf-editor').oninput();
+
+  const savePromise = view.saveEntry();
+  await view.openEntry('b.txt');
+  resolveWrite({path: 'a.txt', bytes: 12, sha256: 'c'.repeat(64)});
+  await savePromise;
+
+  assert.equal(view.state().currentFile.path, 'b.txt');
+  assert.equal(view.state().currentFile.content, 'beta');
+  assert.equal(view.state().currentFile.sha256, 'b'.repeat(64));
+  assert.equal(view.state().conflictActive, false);
+});
+
+test('opening files pane before workspace capabilities arrive auto-loads once ready without infinite error retry', async () => {
+  const {doc, state} = buildFixture([]);
+  state.workbench = true;
+  state.workspaceId = null;
+  let listCalls = 0;
+  let shouldFail = false;
+  const rpc = {
+    async call(method) {
+      if (method === 'workspace.files.list') {
+        listCalls += 1;
+        if (shouldFail) throw new Error('temporary read failure');
+        return {
+          path: '',
+          entries: [
+            {name: 'src', path: 'src', kind: 'dir', bytes: 0, extension: '', media_kind: 'directory', mime: ''},
+            {name: 'Cargo.toml', path: 'Cargo.toml', kind: 'file', bytes: 42, extension: 'toml', media_kind: 'text', mime: 'text/plain'},
+          ],
+          truncated: false,
+          total_seen: 2,
+        };
+      }
+      throw new Error('unexpected rpc ' + method);
+    },
+    async host() { return {}; },
+  };
+
+  const view = createWorkspaceFilesView(state, {document: doc, rpc});
+  // User expands inspector while workbench.open / system.info is still in flight.
+  view.ensureLoaded();
+  assert.equal(listCalls, 0);
+  assert.equal(doc.getElementById('wf-shell').hidden, true);
+
+  // Capabilities and workspaceId arrive; syncCapabilities while pane is hidden stays lazy.
+  state.workspaceId = 'f715701d-302a-4356-9f30-f64fe33c1bef';
+  state.capabilities = new Set(['workspace.files.list', 'workspace.files.read']);
+  assert.equal(view.syncCapabilities({visible: false}), true);
+  assert.equal(listCalls, 0, 'hidden files pane must not fetch in the background');
+
+  // When files pane is visible, syncCapabilities automatically fetches root directory.
+  assert.equal(view.syncCapabilities({visible: true}), true);
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(listCalls, 1);
+  assert.equal(view.state().rootLoaded, true);
+  assert.equal(findButtons(doc.getElementById('wf-tree'), b => b.dataset.path === 'Cargo.toml').length, 1);
+
+  // After reset (e.g. re-login with inspector left open), visible sync auto-loads once,
+  // and a failure does not trigger an infinite retry storm on repeated renders.
+  view.reset();
+  shouldFail = true;
+  view.syncCapabilities({visible: true});
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(listCalls, 2);
+  assert.equal(view.state().rootLoaded, false);
+  view.syncCapabilities({visible: true});
+  view.syncCapabilities({visible: true});
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(listCalls, 2, 'repeated renders must not retry a failed auto-load');
+
+  // Explicit ensureLoaded (e.g. connection recovery or reopening pane) retries cleanly.
+  shouldFail = false;
+  view.ensureLoaded();
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(listCalls, 3);
+  assert.equal(view.state().rootLoaded, true);
+  assert.equal(findButtons(doc.getElementById('wf-tree'), b => b.dataset.path === 'src').length, 1);
+});
+
+test('failed subdirectory expansion collapses cleanly and refresh failure resets rootLoaded', async () => {
+  const {doc, state} = buildFixture();
+  let failSubdir = true;
+  let failRefreshRoot = false;
+  let listCalls = 0;
+  const rpc = {
+    async call(method, params) {
+      if (method === 'workspace.files.list') {
+        listCalls += 1;
+        if (params.path === 'src') {
+          if (failSubdir) throw new Error('transient subdir failure');
+          return {
+            path: 'src',
+            entries: [{name: 'lib.rs', path: 'src/lib.rs', kind: 'file', bytes: 10, extension: 'rs', media_kind: 'text', mime: 'text/plain'}],
+            truncated: false,
+            total_seen: 1,
+          };
+        }
+        if (failRefreshRoot) throw new Error('transient root refresh failure');
+        return {
+          path: '',
+          entries: [{name: 'src', path: 'src', kind: 'dir', bytes: 0, extension: '', media_kind: 'directory', mime: ''}],
+          truncated: false,
+          total_seen: 1,
+        };
+      }
+      throw new Error('unexpected rpc ' + method);
+    },
+    async host() { return {}; },
+  };
+
+  const view = createWorkspaceFilesView(state, {document: doc, rpc});
+  assert.equal(await view.fetchDirectory(''), true);
+  assert.equal(view.state().rootLoaded, true);
+
+  // Expanding a subdir that fails must not remain visually expanded with empty children.
+  await view.toggleDir('src');
+  let srcBtn = findButtons(doc.getElementById('wf-tree'), b => b.dataset.path === 'src')[0];
+  assert.equal(srcBtn.children[0].dataset.state, 'closed', 'failed subdir expansion must collapse back');
+
+  // Next click retries expansion immediately and populates children.
+  failSubdir = false;
+  await view.toggleDir('src');
+  srcBtn = findButtons(doc.getElementById('wf-tree'), b => b.dataset.path === 'src')[0];
+  assert.equal(srcBtn.children[0].dataset.state, 'open');
+  assert.equal(findButtons(doc.getElementById('wf-tree'), b => b.dataset.path === 'src/lib.rs').length, 1);
+
+  // Clicking refresh when root fetch fails must clear rootLoaded so ensureLoaded can recover.
+  failRefreshRoot = true;
+  await doc.getElementById('wf-refresh').onclick();
+  assert.equal(view.state().rootLoaded, false);
+  failRefreshRoot = false;
+  const before = listCalls;
+  view.ensureLoaded();
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(listCalls, before + 1);
+  assert.equal(view.state().rootLoaded, true);
+});

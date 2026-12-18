@@ -544,7 +544,8 @@ fn attach_linux_window_controls(window: &tauri::WebviewWindow) {
 
     const HANDLER: &str = "paDesktopWindow";
     let control_window = window.clone();
-    let _ = window.with_webview(move |platform| {
+    let fallback_window = window.clone();
+    if let Err(error) = window.with_webview(move |platform| {
         let webview = platform.inner();
         if let Some(settings) = WebViewExt::settings(&webview) {
             // Native-browser wheel responsiveness: WebKitGTK animates wheel
@@ -553,9 +554,11 @@ fn attach_linux_window_controls(window: &tauri::WebviewWindow) {
             settings.set_enable_smooth_scrolling(false);
         }
         let Some(manager) = webview.user_content_manager() else {
+            let _ = control_window.set_decorations(true);
             return;
         };
         if !manager.register_script_message_handler(HANDLER) {
+            let _ = control_window.set_decorations(true);
             return;
         }
         manager.connect_script_message_received(Some(HANDLER), move |_, result| {
@@ -582,7 +585,10 @@ fn attach_linux_window_controls(window: &tauri::WebviewWindow) {
                 _ => {}
             }
         });
-    });
+    }) {
+        eprintln!("progressive-agent-desktop: failed to attach frameless window controls ({error}); restoring native decorations");
+        let _ = fallback_window.set_decorations(true);
+    }
 }
 
 fn setup_tray(

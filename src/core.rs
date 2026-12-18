@@ -2583,11 +2583,21 @@ impl Core {
                             workspace["capabilities"] = json!(backend.capabilities());
                         }
                     }
-                    let running_session_ids = self
-                        .runtime
-                        .get()
-                        .map_or_else(Vec::new, |runtime| runtime.running_session_ids());
-                    Ok(json!({"workspace":workspace,"running_session_ids":running_session_ids}))
+                    let (running_session_ids, pending_approval_session_ids) =
+                        self.runtime.get().map_or_else(
+                            || (Vec::new(), Vec::new()),
+                            |runtime| {
+                                (
+                                    runtime.running_session_ids(),
+                                    runtime.pending_approval_session_ids(),
+                                )
+                            },
+                        );
+                    Ok(json!({
+                        "workspace": workspace,
+                        "running_session_ids": running_session_ids,
+                        "pending_approval_session_ids": pending_approval_session_ids,
+                    }))
                 } else {
                     let args: ListWorkspaces = object(params)?;
                     self.with_store(move |store| {
@@ -2737,7 +2747,14 @@ impl Core {
             }
             "provider.settings.get" => {
                 object::<Empty>(params)?;
-                self.runtime()?.provider_settings_get().await
+                let enabled_plugins = self
+                    .plugin_registry
+                    .get()
+                    .map(|reg| reg.enabled_provider_plugin_ids())
+                    .unwrap_or_default();
+                self.runtime()?
+                    .provider_settings_get_with_plugins(&enabled_plugins)
+                    .await
             }
             "provider.settings.save" => {
                 let args: SaveProviderSettings = object(params)?;

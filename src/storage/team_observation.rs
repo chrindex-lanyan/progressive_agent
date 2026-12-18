@@ -108,6 +108,7 @@ fn observed_failure(
                 "budget"
                     | "cancelled"
                     | "configuration"
+                    | "context"
                     | "http"
                     | "incomplete"
                     | "orphaned"
@@ -131,6 +132,10 @@ fn observed_failure(
                     | "total_deadline"
                     | "stream_idle"
                     | "response_headers_idle"
+                    | "plugin_idle"
+                    | "plugin_timeout"
+                    | "plugin_transport"
+                    | "context_window_exceeded"
                     | "provider_rate_limit"
                     | "provider_server_error"
                     | "provider_error"
@@ -625,19 +630,14 @@ impl Storage {
             else {
                 continue;
             };
-            // Respect the per-run byte cap while building steps.
-            if let Ok(encoded) = serde_json::to_vec(&detail)
-                && encoded.len() > MESSAGE_RUN_RUN_BYTES
-            {
-                detail.steps.truncate(1);
-                if let Ok(first) = serde_json::to_vec(&detail)
-                    && first.len() > MESSAGE_RUN_RUN_BYTES
-                {
-                    detail.steps.clear();
-                }
-                detail.truncated = true;
-            }
             let mut encoded = serde_json::to_vec(&detail).map_err(storage_error)?;
+            // Pop only the trailing steps that push the full envelope over the
+            // per-run cap instead of discarding steps 2..N at once.
+            while encoded.len() > MESSAGE_RUN_RUN_BYTES && !detail.steps.is_empty() {
+                detail.steps.pop();
+                detail.truncated = true;
+                encoded = serde_json::to_vec(&detail).map_err(storage_error)?;
+            }
             if encoded.len() > budget {
                 let marker = MessageRun {
                     run_id: *run_id,
@@ -647,7 +647,7 @@ impl Storage {
                 };
                 encoded = serde_json::to_vec(&marker).map_err(storage_error)?;
                 if encoded.len() > budget {
-                    continue;
+                    break;
                 }
                 messages[index].run = Some(marker);
             } else {
@@ -698,15 +698,14 @@ impl Storage {
                     i64::try_from(MESSAGE_RUN_MAX_STEPS + 1).unwrap_or(i64::MAX)
                 ],
                 |row| {
+                    let step_id = uuid_column(row, 0)?;
+                    let failure = observed_failure(row, 5, step_id)?;
                     Ok((
-                        uuid_column(row, 0)?,
                         row.get::<_, i64>(1)?,
                         row.get::<_, Option<Vec<u8>>>(2)?,
                         row.get::<_, Option<Vec<u8>>>(3)?,
                         row.get::<_, Option<String>>(4)?,
-                        row.get::<_, Option<String>>(5)?,
-                        row.get::<_, Option<String>>(6)?,
-                        row.get::<_, Option<i64>>(7)?,
+                        failure,
                         row.get::<_, String>(8)?,
                         row.get::<_, Option<String>>(9)?,
                         row.get::<_, bool>(10)?,
@@ -719,14 +718,11 @@ impl Storage {
         let mut total_bytes = 0usize;
         for row in rows {
             let (
-                step_id,
                 index,
                 content_blob,
                 reasoning_blob,
                 finish_reason,
-                error_kind,
-                error_code,
-                http_status,
+                failure,
                 created_at,
                 completed_at,
                 has_response,
@@ -739,74 +735,12 @@ impl Storage {
                 bounded_utf8_column(content_blob, MESSAGE_RUN_TEXT_BYTES);
             let (reasoning_content, reasoning_truncated) =
                 bounded_utf8_column(reasoning_blob, MESSAGE_RUN_TEXT_BYTES);
-            let failed = error_kind.is_some() || error_code.is_some() || http_status.is_some();
-            let step_status = if failed {
+            let step_status = if failure.is_some() {
                 "failed"
             } else if has_response {
                 "responded"
             } else {
                 "prepared"
-            };
-            let failure = if failed {
-                Some(Failure {
-                    record_id: step_id,
-                    kind: error_kind.filter(|value| {
-                        matches!(
-                            value.as_str(),
-                            "budget"
-                                | "cancelled"
-                                | "configuration"
-                                | "http"
-                                | "incomplete"
-                                | "orphaned"
-                                | "policy"
-                                | "protocol"
-                                | "provider"
-                                | "rate_limit"
-                                | "server"
-                                | "timeout"
-                                | "tool"
-                                | "transport"
-                                | "unsupported"
-                        )
-                    }),
-                    code: error_code.filter(|value| {
-                        matches!(
-                            value.as_str(),
-                            "http_status"
-                                | "http_transport"
-                                | "transport_timeout"
-                                | "total_deadline"
-                                | "stream_idle"
-                                | "response_headers_idle"
-                                | "provider_rate_limit"
-                                | "provider_server_error"
-                                | "provider_error"
-                                | "provider_error_event"
-                                | "member_provider_error"
-                                | "model_admission_refused"
-                                | "member_stopped"
-                                | "cancelled"
-                                | "startup_recovery"
-                                | "member_step_budget"
-                                | "member_request_budget"
-                                | "member_tool_budget"
-                                | "member_context_budget"
-                                | "member_time_budget"
-                                | "member_tool_outcome_unknown"
-                                | "member_empty_output"
-                                | "member_no_text"
-                                | "output_length"
-                                | "restricted_output"
-                                | "tool_call_batch_limit"
-                        )
-                    }),
-                    http_status: http_status
-                        .filter(|value| (100..=599).contains(value))
-                        .map(|value| value as u16),
-                })
-            } else {
-                None
             };
             let tools =
                 self.observed_message_step_tools(team_id, member_id, &run_id_text, index)?;
@@ -838,7 +772,7 @@ impl Storage {
             }
             steps.push(step);
         }
-        if steps.is_empty() {
+        if steps.is_empty() && !truncated {
             return Ok(None);
         }
         Ok(Some(MessageRun {

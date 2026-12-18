@@ -383,9 +383,9 @@ export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit
     const selected = preset.value;
     options(preset,['',...addable],value=>value?(MODE_LABELS[value]??value):'选择协议挡位');
     preset.value = addable.includes(selected)?selected:'';
-    const invalidDefault = defaultLevel && !available.includes(defaultLevel);
+    const invalidDefault = Boolean(defaultLevel && !available.includes(defaultLevel));
     options(defaultSelect,['',...available,...(invalidDefault?[defaultLevel]:[])],
-      value=>value===invalidDefault&&value?'原默认尚未配置：'+value:value||'不设置默认挡位');
+      value=>invalidDefault&&value===defaultLevel?'原默认尚未配置：'+value:value||'不设置默认挡位');
     if (invalidDefault) defaultSelect.childNodes[defaultSelect.childNodes.length-1].disabled=true;
     defaultSelect.value=defaultLevel;
     updateAddState();

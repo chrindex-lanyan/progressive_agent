@@ -67,3 +67,33 @@ test('triggers added after installation use the same delegated help behavior',()
   assert.equal(dynamic.getAttribute('aria-expanded'),'false');
   root.emit('keydown',{key:'Escape',preventDefault(){},stopPropagation(){}});
 });
+
+test('clicking inside an open help panel prevents toggling ancestor disclosure without closing the panel',()=>{
+  const {root,button,note}=fixture();
+  root.emit('click',{target:button,preventDefault(){}});
+  assert.equal(note.hidden,false);
+  let prevented=false;
+  root.emit('click',{target:note,preventDefault(){prevented=true;}});
+  assert.equal(prevented,true);
+  assert.equal(note.hidden,false);
+  root.emit('click',{target:{}});
+  assert.equal(note.hidden,true);
+});
+
+test('field help compensates when an ancestor creates a transformed fixed containing block',()=>{
+  const {root,button,note}=fixture();
+  const offsetX=300, offsetY=90;
+  note.getBoundingClientRect=()=>({
+    width:160,
+    height:72,
+    left:offsetX+(parseFloat(note.style.left)||0),
+    top:offsetY+(parseFloat(note.style.top)||0),
+  });
+  root.emit('pointerover',{target:button,pointerType:'mouse'});
+  assert.equal(note.hidden,false);
+  assert.equal(note.style.left,'-146px');
+  assert.equal(note.style.top,'1px');
+  const finalRect=note.getBoundingClientRect();
+  assert.equal(finalRect.left,154);
+  assert.equal(finalRect.top,91);
+});

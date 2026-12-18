@@ -286,3 +286,21 @@ test('reopening a collapsed fold after a late tool-effect update uses the curren
   details.open=true;details.dispatch('toggle');
   assert.match(body.textContent,/结果未确认/,'expanded work reflects the late tool effect');
 });
+
+test('earlier completed work segments stay collapsed when a later run starts without a new user row', t => {
+  const f = fixture(t);
+  addWorkTurn(f, {final: 'done first run', runStatus: 'completed'});
+  f.state.data = {
+    session: {id: 'turn-session'},
+    active_run_id: 'run-2',
+    controls: {},
+    runs: [
+      {id: 'run-1', status: 'completed'},
+      {id: 'run-2', status: 'active'},
+    ],
+  };
+  const {details} = f.work(f.render());
+  assert.equal(details.length, 1);
+  assert.equal(details[0].open, false);
+  assert.doesNotMatch(details[0].children[0].textContent, /正在工作/);
+});

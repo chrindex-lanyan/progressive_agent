@@ -88,7 +88,9 @@ async fn install_foreground_jobs(f: &mut Fixture) -> Arc<crate::jobs::JobService
             env_allowlist: vec!["PATH".into()],
         },
     );
-    let tools = Arc::new(ToolHost::new(&f.workspace, settings).unwrap());
+    let mut host = ToolHost::new(&f.workspace, settings).unwrap();
+    host.disable_sandbox_for_test();
+    let tools = Arc::new(host);
     f.runtime = RuntimeService::new(
         f.runtime.store.clone(),
         tools.clone(),

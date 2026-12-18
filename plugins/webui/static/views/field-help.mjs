@@ -23,15 +23,24 @@ export function installFieldHelp(root=document, view=window){
     const r=button.getBoundingClientRect();
     const {clientWidth:w,clientHeight:h}=root.documentElement;
     if(!button.getClientRects().length||r.bottom<0||r.top>h){close();return;}
+    panel.style.left='0px';panel.style.top='0px';
     const gap=6, box=panel.getBoundingClientRect();
     const left=Math.max(gap,Math.min(r.left,w-box.width-gap));
-    const top=r.bottom+gap+box.height<=h ? r.bottom+gap : r.top-box.height-gap;
+    const top=Math.max(gap,Math.min(r.bottom+gap+box.height<=h ? r.bottom+gap : r.top-box.height-gap,h-box.height-gap));
     panel.style.left=left+'px';
-    panel.style.top=Math.max(gap,Math.min(top,h-box.height-gap))+'px';
+    panel.style.top=top+'px';
+    const placed=panel.getBoundingClientRect();
+    if(Number.isFinite(placed.left)&&Number.isFinite(placed.top)){
+      const dx=placed.left-left, dy=placed.top-top;
+      if(Math.abs(dx)>1||Math.abs(dy)>1){
+        panel.style.left=(left-dx)+'px';
+        panel.style.top=(top-dy)+'px';
+      }
+    }
   }
   function open(item){
     cancelLeave();
-    if(current!==item){close();current=item;item.panel.hidden=false;item.button.setAttribute('aria-expanded','true');}
+    if(current?.button!==item.button||current?.panel!==item.panel){close();current=item;item.panel.hidden=false;item.button.setAttribute('aria-expanded','true');}
     position();
   }
   function schedule(item){
@@ -68,7 +77,11 @@ export function installFieldHelp(root=document, view=window){
       if(current?.button===item.button)pinned=true;
       return;
     }
-    if(current&&!current.button.contains(event.target)&&!current.panel.contains(event.target))close();
+    if(current?.panel.contains?.(event.target)){
+      if(!event.target?.closest?.('a'))event.preventDefault?.();
+      return;
+    }
+    if(current&&!current.button.contains(event.target))close();
   });
   root.addEventListener('keydown',event=>{
     if(current&&event.key==='Escape'){event.preventDefault();event.stopPropagation();close();}

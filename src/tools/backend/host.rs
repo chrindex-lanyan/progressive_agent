@@ -147,6 +147,13 @@ impl ToolHost {
 
     /// Add a host-owned file/directory before sharing this ToolHost.
     /// These restrictions supplement, never replace, workspace confinement.
+    #[cfg(test)]
+    pub(crate) fn disable_sandbox_for_test(&mut self) {
+        Arc::get_mut(&mut self.inner)
+            .expect("ToolHost must be uniquely owned before disabling sandbox")
+            .sandbox_probe_ready = Some(false);
+    }
+
     pub fn protect(&mut self, path: &Path) -> Result<(), ToolError> {
         let entry = ProtectedPath::existing(path)?;
         let inner = Arc::get_mut(&mut self.inner).ok_or_else(|| err("host_already_shared"))?;
@@ -544,11 +551,16 @@ impl ToolHost {
                 }) {
                     return Err(format_err("invalid_command_description"));
                 }
+                let max_timeout_ms = if name == "job.start" {
+                    s.timeout_ms.max(crate::tools::MAX_JOB_TIMEOUT_MS)
+                } else {
+                    s.timeout_ms.max(crate::tools::MAX_TIMEOUT_MS)
+                };
                 let timeout_ms = a.timeout_ms.unwrap_or(s.timeout_ms);
                 if a.scripts.is_empty()
                     || a.scripts.len() > MAX_SCRIPTS
                     || timeout_ms == 0
-                    || timeout_ms > s.timeout_ms
+                    || timeout_ms > max_timeout_ms
                 {
                     return Err(format_err("invalid_batch"));
                 }
@@ -576,7 +588,7 @@ impl ToolHost {
                         return Err(format_err("argv_too_large"));
                     }
                     let item_timeout = script.timeout_ms.unwrap_or(timeout_ms);
-                    if item_timeout == 0 || item_timeout > s.timeout_ms {
+                    if item_timeout == 0 || item_timeout > max_timeout_ms {
                         return Err(format_err("invalid_item_timeout"));
                     }
                     let cwd = self.inner.directory(script.cwd.as_deref().unwrap_or("."))?;
@@ -592,6 +604,7 @@ impl ToolHost {
                     let program_path = std::fs::canonicalize(&spec.program)
                         .map_err(|_| err("executor_unavailable"))?;
                     let root = &self.inner.root_path;
+                    let ctx_risks = command_context_risks(&program_path, &env, root);
                     let bash = matches!(
                         mode,
                         Some(PermissionMode::ReadOnly | PermissionMode::WorkspaceWrite)
@@ -599,9 +612,14 @@ impl ToolHost {
                         &program_path,
                         &script.args,
                         &env,
-                    ) && command_context_risks(&program_path, &env, root).is_empty();
-                    let mut risk_reasons = if bash {
-                        // The selected mount, not script token heuristics, limits this Bash item.
+                    ) && ctx_risks.is_empty();
+                    let sandboxed_workspace = !bash
+                        && mode == Some(PermissionMode::WorkspaceWrite)
+                        && workspace_sandbox::workspace_write_candidate(&program_path, &env, root)
+                        && ctx_risks.is_empty();
+                    let mut risk_reasons = if bash || sandboxed_workspace {
+                        // The verified Bubblewrap mount & network namespace limits
+                        // this command rather than brittle per-tool argv heuristics.
                         Vec::new()
                     } else {
                         command_risks(
@@ -625,6 +643,11 @@ impl ToolHost {
                         } else {
                             workspace_sandbox::Scope::BashWorkspace
                         })
+                    } else if sandboxed_workspace {
+                        Some(
+                            workspace_sandbox::scope(&program_path, &script.args, &env)
+                                .unwrap_or(workspace_sandbox::Scope::Workspace),
+                        )
                     } else {
                         workspace_sandbox::scope(&program_path, &script.args, &env)
                     };

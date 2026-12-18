@@ -47,6 +47,11 @@ pub const ASSETS: &[StaticAsset] = &[
         body: include_str!("../static/workbench.mjs"),
     },
     StaticAsset {
+        path: "/static/search-match.mjs",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../static/search-match.mjs"),
+    },
+    StaticAsset {
         path: "/static/upload-drafts.mjs",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../static/upload-drafts.mjs"),
@@ -55,6 +60,11 @@ pub const ASSETS: &[StaticAsset] = &[
         path: "/static/composer-attachments.mjs",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../static/composer-attachments.mjs"),
+    },
+    StaticAsset {
+        path: "/static/composer-slash.mjs",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../static/composer-slash.mjs"),
     },
     StaticAsset {
         path: "/static/composer-pickers.mjs",

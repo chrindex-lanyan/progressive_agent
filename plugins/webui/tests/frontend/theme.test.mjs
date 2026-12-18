@@ -46,8 +46,10 @@ test('favicon, login and topbar share the same SVG brand mark with zero hardcode
   const icon = asset('icon.svg');
   assert.match(head, /<\/title><link rel="icon" type="image\/svg\+xml" href="\/static\/icon\.svg"><script src="\/static\/theme\.js"><\/script>/);
   assert.match(icon, /<title id="pa-icon-title">PA — Progressive Agent<\/title>/);
-  assert.match(icon, /<path d="M94 418 C176 464 330 466 414 410"/);
-  assert.match(icon, /<path d="M104 365 V147 H188 C238 147 270 180 270 222 C270 264 238 296 188 296 H104"/);
+  assert.match(icon, /id="pa-metal-base"/);
+  assert.match(icon, /id="pa-glint-glow"/);
+  assert.match(icon, /<path d="M96 142 H142 V370 H96 Z"\/>/);
+  assert.match(icon, /<polygon points="318,334 356,334 337,282"/);
   assert.equal(readFileSync(new URL('../../../../desktop/src-tauri/icons/icon.svg', import.meta.url), 'utf8'), icon);
   assert.match(html, /<img class="brand-mark" src="\/static\/icon\.svg" alt="" aria-hidden="true" width="42" height="42">/);
   assert.match(html, /<img class="brand-mark small" src="\/static\/icon\.svg" alt="" aria-hidden="true" width="26" height="26">/);
@@ -185,7 +187,7 @@ test('sidebar footer theme toggle switches directly and stays in sync with setti
   assert.ok(menu > 0 && toggleIndex > menu, 'theme toggle sits to the right of the settings menu button');
   assert.match(html, /<button id="theme-toggle"[\s\S]*?class="ui-icon theme-icon-moon"[\s\S]*?class="ui-icon theme-icon-sun"[\s\S]*?<\/button>/);
   const styles = asset('styles.css');
-  assert.match(styles, /\.sidebar-footer #theme-toggle\{[^}]*width:34px;height:34px;min-height:34px;/);
+  assert.match(styles, /\.sidebar-footer #theme-toggle\{[^}]*width:30px;height:30px;min-height:30px;/);
   assert.match(styles, /\.theme-toggle \.theme-icon-sun\{display:none\}/);
   assert.match(styles, /:root\[data-theme="dark"\] \.theme-toggle \.theme-icon-sun\{display:inline-block\}/);
   assert.match(styles, /:root\[data-theme="dark"\] \.theme-toggle \.theme-icon-moon\{display:none\}/);

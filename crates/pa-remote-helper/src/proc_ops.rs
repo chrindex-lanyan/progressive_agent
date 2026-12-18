@@ -623,13 +623,15 @@ fn build_bwrap_command_with_host_env(
             "1",
         ]);
     if let Some(home) = host_home.as_ref() {
-        let rustup = home.canon.join(".rustup");
-        if let Ok(canon_rustup) = std::fs::canonicalize(&rustup)
-            && canon_rustup.is_dir()
-            && canon_rustup.starts_with(&home.canon)
-            && !canonical_masks.iter().any(|m| canon_rustup.starts_with(m))
-        {
-            cmd.arg("--setenv").arg("RUSTUP_HOME").arg(&canon_rustup);
+        for (env_name, rel_dir) in [("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo")] {
+            let dir = home.canon.join(rel_dir);
+            if let Ok(canon_dir) = std::fs::canonicalize(&dir)
+                && canon_dir.is_dir()
+                && canon_dir.starts_with(&home.canon)
+                && !canonical_masks.iter().any(|m| canon_dir.starts_with(m))
+            {
+                cmd.arg("--setenv").arg(env_name).arg(&canon_dir);
+            }
         }
     }
     for (k, v) in env {
@@ -1347,6 +1349,9 @@ echo remote-tool-ok
         fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
         fs::create_dir_all(home.join(".ssh")).unwrap();
         fs::write(home.join(".ssh/id_ed25519"), "REMOTE-KEY").unwrap();
+        fs::create_dir_all(home.join(".cargo")).unwrap();
+        fs::write(home.join(".cargo/config.toml"), "REMOTE-CARGO-CFG").unwrap();
+        fs::write(home.join(".cargo/credentials.toml"), "REMOTE-CARGO-TOKEN").unwrap();
         fs::write(home.join(".netrc"), "REMOTE-NETRC").unwrap();
         let ws = home.join("project");
         fs::create_dir_all(&ws).unwrap();
@@ -1361,6 +1366,9 @@ touch "$HOME/writable"
 [ "$(cat /workspace/hello.txt)" = "hi" ]
 if touch "{home}/ro-test" 2>/dev/null; then exit 11; fi
 [ -z "$(ls -A "{home}/.ssh")" ]
+[ "$CARGO_HOME" = "{home}/.cargo" ]
+[ "$(cat "{home}/.cargo/config.toml")" = "REMOTE-CARGO-CFG" ]
+[ ! -s "{home}/.cargo/credentials.toml" ]
 [ ! -s "{home}/.netrc" ]
 [ -z "$(ls -A "{ws}")" ]
 echo REMOTE_OK

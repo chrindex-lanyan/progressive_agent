@@ -1353,11 +1353,47 @@ mod tests {
             ));
         }
         let mode = PermissionMode::WorkspaceWrite;
-        let mixed = prepare(
-            "job.start",
-            mode,
-            json!([bash, {"executor":"printf", "args":["credential"]}]),
+        // Mix sandboxed bash with a workspace-local executable outside RO runtime trees,
+        // which stays Risk::Manual and must force human approval for the whole batch.
+        let local_bin = project.path().join("local-helper");
+        std::fs::write(
+            &local_bin,
+            "#!/bin/sh
+echo hi
+",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&local_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut mixed_settings = ToolSettings::default();
+        mixed_settings.executors.insert(
+            "bash".into(),
+            ExecutorSpec {
+                program: "/usr/bin/bash".into(),
+                env_allowlist: vec![],
+            },
         );
+        mixed_settings.executors.insert(
+            "local-helper".into(),
+            ExecutorSpec {
+                program: local_bin,
+                env_allowlist: vec![],
+            },
+        );
+        let mixed_host = ToolHost::new(project.path(), mixed_settings).unwrap();
+        let mixed = mixed_host
+            .prepare_with_mode(
+                Uuid::new_v4(),
+                "job.start",
+                json!({"scripts": [bash, {"executor": "local-helper", "args": []}]}),
+                mode,
+                &CancellationToken::new(),
+                Instant::now() + Duration::from_secs(10),
+            )
+            .unwrap();
         assert!(matches!(
             route(&mixed, mode, true, false),
             ApprovalRoute::Human("core_manual_policy")
@@ -1375,12 +1411,11 @@ mod tests {
                 env_allowlist: vec![],
             },
         );
-        let host = ToolHost::new(project.path(), settings).unwrap();
+        let mut host = ToolHost::new(project.path(), settings).unwrap();
         let mode = PermissionMode::WorkspaceWrite;
-        // This expression deliberately avoids the string patterns in
-        // command_risks while still being arbitrary code. The host executor
-        // list must not turn that into an automatic approval.
         let code = "print(vars(globals()['_'+'_builtins_'+'_'])['open'](chr(47)+'etc'+chr(47)+'passwd').read())";
+        // Without an OS sandbox, host python3 remains Manual and never reaches AI review.
+        host.disable_sandbox_for_test();
         let prepared = host
             .prepare_with_mode(
                 Uuid::new_v4(),

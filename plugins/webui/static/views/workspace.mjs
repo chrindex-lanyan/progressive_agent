@@ -3,6 +3,7 @@ import {messageNode,messageReasoningNode,renderPreview,followReasoningOnOpen,tra
 import {decimal,mergeRecords,TRANSCRIPT_WINDOW,eligibility,workspaceWritable,context,current,operationId,activeSession,pendingApprovalId,permissionScope,outcomeAcknowledgementSupported,outcomeAcknowledgementEligible,sessionSettingBlock,LIVE_SESSION_SETTINGS,SESSION_PERMISSION_SET,currentModelSelection,settleModelOptimistic} from '../state.mjs';
 import {$,status,option,capabilityControls} from './dom.mjs';
 import {formatLocalTime,formatTimeRange} from '../time.mjs';
+import {matchesSession} from '../search-match.mjs';
 import {imageInputAvailable,imageMetadataNodes} from '../images.mjs';
 import {artifactDeliveryAvailable} from '../artifacts.mjs';
 import {imageUploadSupported} from '../image-uploads.mjs';
@@ -12,7 +13,7 @@ export const TURN_FOLD_BATCH=48;
 export const TURN_FOLD_WINDOW=144;
 export const HISTORY_EDGE_THRESHOLD=192;
 const THINKING_SET='session.thinking.set';
-const THINKING_LEVEL_LABELS={none:'关闭',minimal:'最低',low:'低',medium:'中',high:'高',xhigh:'很高',max:'最高'};
+const THINKING_LEVEL_LABELS={none:'关闭',minimal:'最低',low:'低',medium:'中',high:'高',xhigh:'很高',max:'最高',ultra:'极高'};
 const PROMPT_SOURCE_LABELS={builtin:'内置提示',global:'全局提示',workspace:'工作区提示',session:'会话覆盖',session_append:'会话追加'};
 const LIFECYCLE_LABELS={active:'活跃',archived:'已归档',deleted:'已删除'};
 const RUN_STATUS_LABELS={active:'运行中',running:'运行中',waiting_approval:'等待审批',waiting_question:'等待回答',completed:'已完成',stopped:'已停止',failed:'失败',cancelled:'已取消',budget_exhausted:'预算耗尽'};
@@ -42,7 +43,7 @@ export function modelBindingDisplay(binding,provider,model){
 }
 
 export function createThinkingControls(state,{rpc,render,onError,refresh}){
-  let panelKey, panelModel, draft, reading, options, optimistic, rebaseRevision;
+  let panelKey, panelModel, draft, reading, options, optimistic, rebaseRevision, queuedSave = false;
   const supported=()=>state.capabilities.has(THINKING_SET);
   const configuration=()=>state.data?.configuration;
   const binding=()=>state.data?.metadata?.selection??configuration()?.selection;
@@ -149,12 +150,18 @@ export function createThinkingControls(state,{rpc,render,onError,refresh}){
     if(code==='continuation_configuration_changed')return '该会话的受保护续接历史绑定了思考模式（不只是挡位）：服务商要求回传签名/加密的思考块，模式一变就无法在不改写历史的前提下继续。请保持原挡位，或新建会话后再选这个挡位。';
     return null;
   }
-  async function save(){
-    if(panelKey!==key()||!writable()||settingBusy()||state.busy.has('action')||draft===undefined||draft===saved())return;
+  async function save({queue=false}={}){
+    if(queue&&state.busy.has('thinking')&&!state.busy.has('model')&&!state.busy.has('action')&&panelKey===key()&&writable()&&draft!==undefined){
+      queuedSave=true;return;
+    }
+    if(panelKey!==key()||!writable()||settingBusy()||state.busy.has('action')||draft===undefined||draft===committed())return;
     if(draft!==''&&!levels().includes(draft))return;
-    const ctx=context(state),scope=key(),level=draft||null,expected_revision=revision(),savingDraft=draft;
+    const ctx=context(state),scope=key(),level=draft||null,savingDraft=draft;
+    const expected_revision=Number.isSafeInteger(rebaseRevision)&&rebaseRevision>revision()?rebaseRevision:revision();
     const connection=state.connectionEpoch,live=state.capabilities.has(LIVE_SESSION_SETTINGS);
     const sameSession=()=>current(state,ctx)&&connection===state.connectionEpoch;
+    let shouldFlushQueued=false;
+    queuedSave=false;
     state.busy.add('thinking');render();status('thinking-status','保存中…');
     try{
       const result=await rpc.call(THINKING_SET,{session_id:ctx.session_id,operation_id:operationId(),expected_revision,level});
@@ -174,8 +181,6 @@ export function createThinkingControls(state,{rpc,render,onError,refresh}){
         }
         if(draft===savingDraft)draft=undefined;
         if(draft===undefined){
-          // Live receipts do not replace the projected state; keep the chosen
-          // level visible until the scheduled refresh carries the new revision.
           const savedNow=state.data?.metadata?.thinking_level??'';
           optimistic=savedNow===savingDraft?undefined:savingDraft;
         }
@@ -185,7 +190,9 @@ export function createThinkingControls(state,{rpc,render,onError,refresh}){
       const message=level===null?'已恢复继承模型默认':'已保存会话思考挡位';
       status('thinking-status',message+(live?'；从下一个推理步骤生效，不改变已冻结的请求。':''),'is-ok');
       refresh();
+      shouldFlushQueued=queuedSave&&draft!==undefined&&draft!==committed();
     }catch(error){
+      queuedSave=false;
       if(!sameSession())return;
       const hint=saveHint(error);
       if(!hint){onError(error,'thinking-status');}
@@ -194,7 +201,10 @@ export function createThinkingControls(state,{rpc,render,onError,refresh}){
         status('thinking-status',hint+'（Core 返回：'+detail+'） 没有自动重试。','is-error');
       }
     }
-    finally{if(current(state,ctx)){state.busy.delete('thinking');render();}}
+    finally{
+      if(current(state,ctx)){state.busy.delete('thinking');render();}
+      if(shouldFlushQueued&&sameSession()){queuedSave=false;void save({queue:true});}
+    }
   }
   return {sync,change,read,save};
 }
@@ -382,10 +392,8 @@ export function configurationDiagnostics(configuration) {
 }
 export function filterSessions(sessions, query) {
   const source = Array.isArray(sessions) ? sessions : [];
-  const needle = String(query ?? '').trim().toLowerCase();
-  if (!needle) return source.slice();
-  return source.filter(session => String(session?.title ?? '').toLowerCase().includes(needle)
-    || String(session?.id ?? '').toLowerCase().includes(needle));
+  if (!String(query ?? '').trim()) return source.slice();
+  return source.filter(session => matchesSession(session, query));
 }
 export function inputOrigin(origin) {
   if (origin === 'user') return '用户';
@@ -609,13 +617,12 @@ function turnWorkDuration(rows,workRegion,finalIndex) {
   return total>0?total:null;
 }
 function turnRunOutcome(state,older,runIds,isLastTurn) {
-  if(!older&&isLastTurn&&state.data?.active_run_id)return state.data?.controls?.user_stopped?'stopping':'running';
   const runs=Array.isArray(state.data?.runs)?state.data.runs:[];
   const byId=new Map(runs.map(run=>[run?.id,run]));
   let latest=null;
   for(const id of runIds){const run=byId.get(id);if(run)latest=run;}
   if(latest){
-    if(latest.status==='active'||latest.status==='waiting_approval')return 'running';
+    if(latest.status==='active'||latest.status==='waiting_approval')return state.data?.controls?.user_stopped?'stopping':'running';
     if(['stopped','cancelled','interrupted'].includes(latest.status)||latest.reason==='stopped')return 'stopped';
     if(['failed','needs_review','orphaned'].includes(latest.status))return 'failed';
     if(latest.status==='completed')return 'completed';
@@ -694,8 +701,11 @@ function annotateTranscriptTurns(rows,{state,older,canExpand}) {
     // segment above it is not the latest turn and must not inherit active-run/
     // stop labels from a run that belongs to a later user boundary.
     const isLastTurn=!hasUserRow||allIndexes.some(index=>index>lastUserIndex);
+    const activeRunId=state.data?.active_run_id??null;
+    const matchesActiveRun=!!activeRunId&&(!runIds.length||runIds.includes(activeRunId));
     let status;
-    if(!older&&isLastSegment&&isLastTurn&&state.data?.active_run_id)status=state.data?.controls?.user_stopped?'stopping':'running';
+    if(!isLastSegment&&hasFinal)status='completed';
+    else if(!older&&isLastSegment&&isLastTurn&&matchesActiveRun)status=state.data?.controls?.user_stopped?'stopping':'running';
     else status=turnRunOutcome(state,older,runIds,isLastTurn)??(hasFinal?'completed':'stopped');
     const collapsible=status==='completed';
     // In a tail/history window that starts mid-turn there is no user boundary.
@@ -1026,10 +1036,16 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
   scroller.addEventListener('wheel',event=>{
     if(event.ctrlKey||!(event.deltaY||event.deltaX))return;
     const box=nestedViewport(event.target);
-    if(box&&(box.scrollHeight>box.clientHeight||box.scrollWidth>box.clientWidth))hold(box);
-    else if(event.deltaY<0)hold();
-    else if(event.deltaY>0&&atBottom()&&atDataTail())follow();
-    else return;
+    if(box&&(box.scrollHeight>box.clientHeight||box.scrollWidth>box.clientWidth)){
+      hold(box);
+    }else if(event.deltaY<0){
+      hold();
+      maybeScrollLoad('up');
+      maybeSlideFoldWindows('up');
+    }else if(event.deltaY>0){
+      if(atBottom()&&atDataTail())follow();
+      else{maybeScrollLoad('down');maybeSlideFoldWindows('down');}
+    }else return;
     syncHistoryControls();rememberScroll();
   },{passive:true});
   scroller.addEventListener('scroll',event=>{
@@ -1050,9 +1066,16 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
   scroller.addEventListener('keydown',event=>{
     if(event.ctrlKey||event.altKey||event.metaKey)return;
     if(event.target===scroller&&event.key==='End'&&atBottom()&&atDataTail()){follow();syncHistoryControls();rememberScroll();}
-    else if(['Enter',' ','Home','End','ArrowUp','ArrowDown','PageUp','PageDown'].includes(event.key))holdCard(event);
+    else if(['Enter',' ','Home','End','ArrowUp','ArrowDown','PageUp','PageDown'].includes(event.key)){
+      holdCard(event);
+      if(['Home','ArrowUp','PageUp'].includes(event.key)){
+        maybeScrollLoad('up');maybeSlideFoldWindows('up');
+      }else if(['End','ArrowDown','PageDown'].includes(event.key)){
+        maybeScrollLoad('down');maybeSlideFoldWindows('down');
+      }
+    }
   });
-  function clearTranscript(){runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();turnGroupsByKey.clear();reasoningNodesByKey.clear();turnFoldOpen.clear();windowRevision=0;windowUnitKeys=[];lastWindow={start:0,end:0,total:0};pendingJump=null;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
+  function clearTranscript(){runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();turnGroupsByKey.clear();reasoningNodesByKey.clear();turnFoldOpen.clear();windowRevision=0;windowUnitKeys=[];lastWindow={start:0,end:0,total:0};pendingJump=null;windowShiftDirection=null;foldOps=null;lastRunsState=null;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
   function initialHistory(scroller,transcript,session){
     const welcome=$('transcript-empty');
     welcome.hidden=!!session||rowsByKey.size>0;
@@ -1106,7 +1129,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const retry=el(document,'button','history-edge-retry','重试');retry.type='button';retry.hidden=true;
     retry.onclick=()=>{
       const dir=state.timeline.errorDirection;
-      if(dir==='earliest'&&loadEarliest)void loadEarliest();
+      if(dir==='earliest'&&loadEarliest){pendingJump='earliest';following=false;reader=null;void loadEarliest();}
       else if(loadOlder)void loadOlder();
     };
     top.append(label,retry);
@@ -1168,10 +1191,10 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         return;
       }
     }
-    if(gapAvailable()&&!timeline.request&&!(timeline.error&&timeline.errorDirection==='newer')){
-      const gapRect=historyGapNode?.getBoundingClientRect?.();
+    if(gapAvailable()&&historyGapNode&&scroller.contains?.(historyGapNode)&&!timeline.request&&!(timeline.error&&timeline.errorDirection==='newer')){
+      const gapRect=historyGapNode.getBoundingClientRect?.();
       const pane=scroller.getBoundingClientRect?.();
-      if(gapRect&&pane&&gapRect.bottom>=pane.top-threshold&&gapRect.top<=pane.bottom+threshold){
+      if(gapRect&&pane&&(gapRect.width>0||gapRect.height>0)&&gapRect.bottom>=pane.top-threshold&&gapRect.top<=pane.bottom+threshold){
         if(loadNewer)void loadNewer();
         return;
       }
@@ -1748,16 +1771,25 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     finishConversation(awaitingQuestion());
   }
   function sessions(header=sessionHeader(state)){
-    const signature=JSON.stringify([state.sessions,state.session?.id,sessionQuery,state.sessionQuery]);
+    const activePendingId=pendingApprovalId(state)?state.session?.id??null:null;
+    const signature=JSON.stringify([state.sessions,state.session?.id,activePendingId,sessionQuery,state.sessionQuery]);
     if(signature!==sessionSignature){
       sessionSignature=signature;selectedListMeta=null;$('session-list').replaceChildren();
       const visible=filterSessions(state.sessions,sessionQuery);
       for(const session of visible){const li=el(document,'li'),isSelected=state.session?.id===session.id;
-        const b=el(document,'button','session-item'+(isSelected?' is-selected':''));
+        const pendingApproval=session.status==='waiting_approval'||(isSelected&&!!activePendingId);
+        const b=el(document,'button','session-item'+(isSelected?' is-selected':'')+(pendingApproval?' is-pending-approval':''));
         b.dataset.sessionId=session.id;b.setAttribute('aria-pressed',String(isSelected));
         const meta=el(document,'span','session-meta',sessionStatusText(session.status)+' · '+session.id.slice(0,8));
         if(isSelected)selectedListMeta=meta;
-        b.append(el(document,'span','session-title',session.title||'无标题'),meta);
+        const titleRow=el(document,'span','session-title-row');
+        titleRow.append(el(document,'span','session-title',session.title||'无标题'));
+        if(pendingApproval){
+          const dot=el(document,'span','session-approval-dot');
+          dot.setAttribute('role','img');dot.setAttribute('aria-label','待审批');
+          titleRow.append(dot);
+        }
+        b.append(titleRow,meta);
         b.onclick=()=>onSelect(session);li.append(b);$('session-list').append(li);
       }
       $('sessions-empty').hidden=visible.length>0;
@@ -1863,7 +1895,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const approvalChip=$('approval-chip');
     if(approvalChip){approvalChip.hidden=!session;approvalChip.textContent=!session?'':(pending?'待审批':'无待审批');
       approvalChip.className='badge status-chip '+(pending?'is-warn':'is-ok');
-      approvalChip.title=pending?'有审批请求待处理；可从聊天顶部跳转到输入框下方的审批卡。':'当前会话没有待审批请求。';}
+      approvalChip.title=pending?'有审批请求待处理；可从聊天顶部跳转到输入框上方的审批卡。':'当前会话没有待审批请求。';}
     $('model-state').textContent=modelStateText(c);
     $('model-workspace').textContent=d?.session?.workspace_id??'—';
     const legacyBudget=c?.capabilities?.context_window_source==='legacy_harness_budget';

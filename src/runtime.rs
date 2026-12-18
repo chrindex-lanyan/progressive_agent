@@ -1430,6 +1430,25 @@ impl RuntimeService {
         sessions
     }
 
+    /// Sessions currently paused on a live human approval gate.
+    pub(crate) fn pending_approval_session_ids(&self) -> Vec<Uuid> {
+        let mut sessions: Vec<_> = self
+            .lock()
+            .sessions
+            .iter()
+            .filter_map(|(&id, session)| {
+                let owner = session.owner.as_ref()?;
+                (session.is_active()
+                    && !session.controls.user_stopped
+                    && !owner.cancel.is_cancelled()
+                    && owner.waiting.is_some())
+                .then_some(id)
+            })
+            .collect();
+        sessions.sort_unstable();
+        sessions
+    }
+
     #[cfg(debug_assertions)]
     pub fn fail_next_member_finalizer_for_test(&self, member_id: Uuid) {
         team_coordinator::FAIL_NEXT_FINALIZER

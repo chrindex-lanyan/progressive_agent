@@ -240,8 +240,10 @@ test('same-name workspace branches keep their own sessions; create and manage by
   control(a,'workspaceToggle').onclick();control(b,'workspaceToggle').onclick();
   await settle();
   assert.deepEqual(f.selected,[]);assert.ok(!control(a,'workspaceSessions').hidden&&!control(b,'workspaceSessions').hidden);
-  assert.ok(descendants(a).some(n=>n.title==='/a/project'&&n.textContent==='/a/project'));
-  assert.ok(descendants(b).some(n=>n.title==='/b/project'&&n.textContent==='/b/project'));
+  assert.equal(control(a,'workspaceToggle').title,'/a/project');
+  assert.equal(control(b,'workspaceToggle').title,'/b/project');
+  assert.ok(!descendants(a).some(n=>n.textContent==='/a/project'),'workspace path is hover-only, not printed inline');
+  assert.ok(!descendants(b).some(n=>n.textContent==='/b/project'),'workspace path is hover-only, not printed inline');
   assert.equal(control(a,'sessionId').textContent,'Session in A');assert.equal(control(b,'sessionId'),undefined);
   descendants(a).find(n=>n.textContent==='加载更多'&&n.tagName==='BUTTON').onclick();await settle();
   assert.ok(calls.some(x=>x[0]==='sessions'&&x[1]===A&&x[3]==='a-cursor'));
@@ -345,17 +347,19 @@ test('selecting the initial workspace shares a legacy open and preserves branch 
 
 test('workspace activity uses the scoped read and supports migrated route aliases and older workers',async()=>{
   const s='00000000-0000-4000-8000-00000000000a';
-  const seen=[];let snapshot={workspace:{workspace_id:A},running_session_ids:[s,s.toUpperCase()]};
+  const seen=[];let snapshot={workspace:{workspace_id:A},running_session_ids:[s,s.toUpperCase()],pending_approval_session_ids:[S,S.toUpperCase()]};
   const client=createWorkbenchClient({callAt:async(...args)=>{seen.push(args);return snapshot;}});
-  assert.deepEqual(await client.activity(A),new Set([s]));
+  assert.deepEqual(await client.activity(A),{running:new Set([s]),pendingApproval:new Set([S])});
   assert.deepEqual(seen,[[A,'workspace.get',{},5000]]);
   snapshot={workspace:{workspace_id:A}};
-  assert.deepEqual(await client.activity(A),new Set());
+  assert.deepEqual(await client.activity(A),{running:new Set(),pendingApproval:new Set()});
   snapshot.running_session_ids=['invalid'];
   await assert.rejects(client.activity(A),/无效的运行状态/);
+  snapshot={workspace:{workspace_id:A},pending_approval_session_ids:['invalid']};
+  await assert.rejects(client.activity(A),/无效的运行状态/);
   // The server maps the registered route A to the internal UUID B on migrated workspaces.
-  snapshot={workspace:{workspace_id:B},running_session_ids:[S]};
-  assert.deepEqual(await client.activity(A),new Set([S]));
+  snapshot={workspace:{workspace_id:B},running_session_ids:[S],pending_approval_session_ids:[]};
+  assert.deepEqual(await client.activity(A),{running:new Set([S]),pendingApproval:new Set()});
   snapshot.workspace.workspace_id='invalid';
   await assert.rejects(client.activity(A),/无效的运行状态/);
 });
@@ -679,7 +683,7 @@ test('local run fallback repaints when active_run_id clears', async () => {
   f.view.setSession(S);
   await settle();
   const showing=()=>descendants(f.get('workbench-list')).filter(n=>n.getAttribute('aria-label')==='运行中'&&!n.hidden).length;
-  assert.equal(showing(),1,'the current run is visible before the activity snapshot');
+  assert.equal(showing(),2,'the current run is visible on both workspace heading and session row before the activity snapshot');
   active=false;
   f.view.refreshSessionStatus();
   assert.equal(showing(),0,'clearing the local run must repaint the session row');
@@ -711,4 +715,165 @@ test('session rows show compact last activity beside the title and refresh relat
   now.value += 2 * 60_000;
   f.tick(); await settle();
   assert.equal(time(S).textContent, '2分钟');
+});
+
+test('noteSessionActivity updates cached sidebar timestamp without full session reload', async () => {
+  const a = row(A, '/host/alpha');
+  let listCalls = 0;
+  const f = picker({
+    sessions: async () => {
+      listCalls++;
+      return {sessions: [{id: S, title: 'Active chat', updated_at: '2026-12-16T12:00:00Z'}], next_cursor: null};
+    },
+  });
+  f.view.initialize([a], a);
+  await settle();
+  assert.equal(listCalls, 1);
+  f.view.noteSessionActivity(A, {id: S, updated_at: '2026-12-18T11:59:30Z'});
+  assert.equal(listCalls, 1);
+  const time = descendants(f.get('workbench-list')).find(n => n.tagName === 'TIME');
+  assert.ok(time);
+  assert.equal(time.getAttribute('datetime'), '2026-12-18T11:59:30Z');
+});
+
+test('pending approval sessions show an amber dot instead of the running spinner and keep stop enabled', async () => {
+  let activityA = {running: new Set([S]), pendingApproval: new Set()};
+  let localPending = false;
+  const f = picker({
+    sessions: async () => ({sessions: [{id: S, title: '审批中会话'}], next_cursor: null, has_more: false}),
+    activity: async id => (id === A ? activityA : {running: new Set(), pendingApproval: new Set()}),
+  }, {}, {
+    isSessionPendingApproval: (wid, sid) => localPending && wid === A && sid === S,
+  });
+  f.view.initialize([row(A)], row(A));
+  f.view.setSession(S);
+  await settle();
+  const branchA = f.get('workbench-list').children[0];
+  const open = descendants(branchA).find(n => n.dataset.sessionId === S);
+  const dot = root => descendants(root).find(n => n.getAttribute('aria-label') === '待审批');
+  const spinner = root => descendants(root).find(n => n.getAttribute('aria-label') === '运行中');
+  const current = f.get('workbench-current');
+  assert.equal(dot(open).hidden, true);
+  assert.equal(spinner(open).hidden, false);
+  // Worker reports pending approval (takes precedence over running spinner).
+  activityA = {running: new Set(), pendingApproval: new Set([S])};
+  f.view.refreshActivity(A);
+  await settle();
+  assert.equal(dot(open).hidden, false);
+  assert.equal(spinner(open).hidden, true);
+  assert.equal(dot(current).hidden, false);
+  assert.equal(open.classList.contains('is-pending-approval'), true);
+  // Session row menu still permits stopping a session blocked on approval.
+  const menuBtn = descendants(branchA).find(n => n.dataset.sessionMenu === S);
+  menuBtn.onclick({stopPropagation() {}});
+  const stopItem = descendants(f.doc.body).find(n => n.dataset.sessionAction === 'stop');
+  assert.equal(stopItem.disabled, false);
+  // Local signal works immediately before activity poll catches up.
+  activityA = {running: new Set(), pendingApproval: new Set()};
+  f.view.refreshActivity(A);
+  await settle();
+  assert.equal(dot(open).hidden, true);
+  localPending = true;
+  f.view.refreshSessionStatus();
+  assert.equal(dot(open).hidden, false);
+  assert.equal(dot(current).hidden, false);
+  localPending = false;
+  f.view.refreshSessionStatus();
+  assert.equal(dot(open).hidden, true);
+});
+
+test('workspace search matches uppercase-starting workspaces and fuzzy-searches session titles and IDs across collapsed branches', async () => {
+  const S2 = '8475b0ce-ef1a-4460-9685-115dd4e45b6b';
+  const S3 = 'c0de1234-5678-4abc-9def-0123456789ab';
+  const a = {...row(A, '/home/lanyan/gitcode/AlphaRepo'), name: 'AlphaRepo'};
+  const b = {...row(B, '/home/lanyan/gitcode/andren'), name: 'andren'};
+  const sessionsByWs = {
+    [A]: [{id: S, title: 'Initialize Core Pipeline'}],
+    [B]: [
+      {id: S2, title: '评估http、websocket实现的可行性'},
+      {id: S3, title: 'andren 多智能体代码审核'},
+    ],
+  };
+  const f = picker({
+    list: async () => [a, b],
+    open: async id => [a, b].find(item => item.id === id),
+    directorySessions: async id => ({workspace: [a, b].find(item => item.id === id), sessions: sessionsByWs[id] ?? [], next_cursor: null, has_more: false}),
+    sessions: async id => ({sessions: sessionsByWs[id] ?? [], next_cursor: null, has_more: false}),
+  });
+  f.view.initialize([a, b], null);
+  await settle();
+
+  const search = f.get('workbench-search');
+  const [branchA, branchB] = f.get('workbench-list').children;
+  const panelOf = branch => descendants(branch).find(n => 'workspaceSessions' in n.dataset);
+  const sessionRowsOf = branch => descendants(panelOf(branch)).filter(n => n.className === 'workbench-session-row');
+  const panelA = panelOf(branchA), panelB = panelOf(branchB);
+
+  // Both start collapsed by default on a fresh session.
+  assert.equal(panelA.hidden, true);
+  assert.equal(panelB.hidden, true);
+
+  // Uppercase-starting workspace matching: exact, lowercase, uppercase, full-width, CamelCase initials.
+  for (const q of ['Alpha', 'alpha', 'ALPHA', 'Ａｌｐｈａ', 'AR']) {
+    search.value = q; search.oninput();
+    assert.equal(branchA.hidden, false, `AlphaRepo should match ${q}`);
+    assert.equal(branchB.hidden, true, `andren should not match ${q}`);
+  }
+
+  // Fuzzy session title search auto-expands collapsed branchB and shows only the matching session row.
+  search.value = '多智审'; search.oninput();
+  assert.equal(branchA.hidden, true);
+  assert.equal(branchB.hidden, false);
+  assert.equal(panelB.hidden, false, 'matching session should auto-expand its collapsed branch');
+  assert.deepEqual(sessionRowsOf(branchB).map(r => r.hidden), [true, false]);
+
+  // Fuzzy / case-insensitive / hyphen-stripped session ID search.
+  search.value = '8475B0ceef1a'; search.oninput();
+  assert.equal(branchA.hidden, true);
+  assert.equal(branchB.hidden, false);
+  assert.equal(panelB.hidden, false);
+  assert.deepEqual(sessionRowsOf(branchB).map(r => r.hidden), [false, true]);
+
+  // Combined workspace + session multi-token query.
+  search.value = 'andren http'; search.oninput();
+  assert.equal(branchA.hidden, true);
+  assert.equal(branchB.hidden, false);
+  assert.equal(panelB.hidden, false);
+  assert.deepEqual(sessionRowsOf(branchB).map(r => r.hidden), [false, true]);
+
+  // Clearing search restores all branches, all session rows, and the persisted collapsed state.
+  search.value = ''; search.oninput();
+  assert.equal(branchA.hidden, false);
+  assert.equal(branchB.hidden, false);
+  assert.equal(panelA.hidden, true);
+  assert.equal(panelB.hidden, true);
+  assert.deepEqual(sessionRowsOf(branchB).map(r => r.hidden), [false, false]);
+});
+
+test('active workbench search refreshes when async sessions arrive and branch loading toggles data-loading', async () => {
+  const S2 = '8475b0ce-ef1a-4460-9685-115dd4e45b6b';
+  const a = {...row(A, '/home/lanyan/gitcode/AlphaRepo'), name: 'AlphaRepo'};
+  let resolveSessions;
+  const f = picker({
+    list: async () => [a],
+    open: async () => a,
+    directorySessions: () => new Promise(resolve => { resolveSessions = resolve; }),
+  });
+  f.view.initialize([a], null);
+  const [branchA] = f.get('workbench-list').children;
+  const noteNode = descendants(branchA).find(n => n.className === 'workbench-branch-note');
+  assert.equal(noteNode.dataset.loading, 'true', 'loading branch should mark data-loading="true"');
+
+  // Type a session ID before sessions have resolved.
+  const search = f.get('workbench-search');
+  search.value = '8475b0'; search.oninput();
+  assert.equal(branchA.hidden, true);
+  assert.equal(f.get('workbench-empty').hidden, false);
+
+  // Resolve sessions asynchronously; the active filter must reveal the match immediately.
+  resolveSessions({workspace: a, sessions: [{id: S2, title: '延迟到达的会话'}], next_cursor: null, has_more: false});
+  await settle();
+  assert.equal(noteNode.dataset.loading, 'false');
+  assert.equal(branchA.hidden, false);
+  assert.equal(f.get('workbench-empty').hidden, true);
 });

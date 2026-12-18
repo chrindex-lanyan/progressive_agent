@@ -91,9 +91,13 @@ export function createEmergencyTerminalView(state, {
     if (gateEl) gateEl.hidden = active;
     if (liveEl) liveEl.hidden = !active;
     if (openBtn) openBtn.disabled = busy || (confirmBox ? !confirmBox.checked : false);
-    if (outEl) {
+    if (outEl && outEl.textContent !== outputText) {
+      const hasClientHeight = typeof outEl.clientHeight === 'number' && outEl.clientHeight > 0;
+      const pinnedToBottom = !hasClientHeight
+        || (typeof outEl.scrollTop !== 'number' || typeof outEl.scrollHeight !== 'number')
+        || (outEl.scrollHeight - outEl.scrollTop - outEl.clientHeight <= 24);
       outEl.textContent = outputText;
-      if (typeof outEl.scrollTop === 'number' && typeof outEl.scrollHeight === 'number') {
+      if (pinnedToBottom && typeof outEl.scrollTop === 'number' && typeof outEl.scrollHeight === 'number') {
         outEl.scrollTop = outEl.scrollHeight;
       }
     }
@@ -116,9 +120,11 @@ export function createEmergencyTerminalView(state, {
         offset,
       });
       if (shellId !== currentId) return;
-      if (res?.lossy) lossy = true;
+      let dirty = false;
+      if (res?.lossy && !lossy) { lossy = true; dirty = true; }
       if (typeof res?.output === 'string' && res.output.length > 0) {
         appendOutput(res.output);
+        dirty = true;
       }
       if (typeof res?.next_offset === 'number') {
         offset = res.next_offset;
@@ -127,8 +133,9 @@ export function createEmergencyTerminalView(state, {
         closedNote = res.note || '会话已结束';
         stopPolling();
         setStatus(`已结束（${closedNote}，不会自动重连）`, false);
+        dirty = true;
       }
-      render();
+      if (dirty) render();
     } catch (err) {
       if (shellId !== currentId) return;
       // Fail closed with NO auto-reconnect per ADR-094 #5.
@@ -138,7 +145,7 @@ export function createEmergencyTerminalView(state, {
       if (err?.status === 401) onUnauthorized(err);
       render();
     } finally {
-      polling = false;
+      if (shellId === currentId) polling = false;
     }
   }
 
@@ -278,7 +285,7 @@ export function createEmergencyTerminalView(state, {
     const inputEl = byId('et-input');
     if (inputEl) {
       inputEl.addEventListener?.('keydown', event => {
-        if (event.key === 'Enter') {
+        if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) {
           event.preventDefault();
           void sendInputLine();
         }

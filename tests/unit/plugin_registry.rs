@@ -738,7 +738,10 @@ fn preset_ssh_refreshes_manifest_from_current_bundled_dir() {
     assert_eq!(first["revision"], 1);
 
     // Same bundled path with updated manifest (e.g. app upgrade from a checkout).
-    write_manifest(&ssh_dir, manifest("0.1.2", "提供 SSH 远程 Linux 工作区后端。"));
+    write_manifest(
+        &ssh_dir,
+        manifest("0.1.2", "提供 SSH 远程 Linux 工作区后端。"),
+    );
     assert!(reg.ensure_preset_plugins(Some(bundled.path())).is_empty());
     let refreshed = reg.dispatch_rpc("plugin.list", json!({}), &snap).unwrap();
     let ssh_row = refreshed["plugins"]
@@ -874,4 +877,201 @@ fn preset_ssh_seeding_is_non_fatal_idempotent_and_respects_uninstall() {
             .is_empty()
     );
     assert!(reg.workspace_plugin_for_backend("ssh").is_none());
+}
+
+#[test]
+fn preset_upgrade_relocates_versioned_tarball_without_hijacking_local_plugin() {
+    let data = tempdir().unwrap();
+    let v1 = tempdir().unwrap();
+    let v2 = tempdir().unwrap();
+    let custom = tempdir().unwrap();
+    let manifest = |version: &str| {
+        json!({
+            "id": "ssh",
+            "name": "ssh",
+            "title": "SSH",
+            "version": version,
+            "kind": "workspace",
+            "lifecycle": "daemon",
+            "command": "pa-workspace-ssh",
+            "provides": {
+                "workspace": {
+                    "id": "ssh",
+                    "protocol_version": 1,
+                    "capabilities": ["fs", "exec"]
+                }
+            }
+        })
+    };
+    let v1_ssh = v1.path().join("ssh");
+    let v2_ssh = v2.path().join("ssh");
+    write_manifest(&v1_ssh, manifest("0.2.3"));
+    std::fs::write(v1_ssh.join("pa-workspace-ssh"), b"#!/bin/sh\n").unwrap();
+    write_manifest(&v2_ssh, manifest("0.2.4"));
+    std::fs::write(v2_ssh.join("pa-workspace-ssh"), b"#!/bin/sh\n").unwrap();
+
+    let reg = PluginRegistry::new(data.path().to_path_buf());
+    let snap = RuntimeSnapshot::default();
+    assert!(reg.ensure_preset_plugins(Some(v1.path())).is_empty());
+
+    // Versioned tarball upgrade while old v1 directory still exists on disk:
+    // preset-origin record must relocate to v2.
+    assert!(reg.ensure_preset_plugins(Some(v2.path())).is_empty());
+    let listed = reg.dispatch_rpc("plugin.list", json!({}), &snap).unwrap();
+    let ssh_row = listed["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "ssh")
+        .unwrap();
+    assert_eq!(ssh_row["version"], "0.2.4");
+    assert_eq!(ssh_row["origin"], "preset");
+    assert_eq!(
+        std::fs::canonicalize(ssh_row["source_path"].as_str().unwrap()).unwrap(),
+        std::fs::canonicalize(&v2_ssh).unwrap()
+    );
+
+    // Updating with an operator override path converts origin to Local and
+    // prevents subsequent preset seeding from hijacking it even if missing.
+    let custom_ssh = custom.path().join("ssh");
+    write_manifest(&custom_ssh, manifest("0.9.0-local"));
+    let updated = reg
+        .dispatch_rpc(
+            "plugin.update",
+            json!({"id": "ssh", "path": custom_ssh.to_str().unwrap()}),
+            &snap,
+        )
+        .unwrap();
+    assert_eq!(updated["plugin"]["origin"], "local");
+    std::fs::remove_dir_all(&custom_ssh).unwrap();
+    assert!(reg.ensure_preset_plugins(Some(v2.path())).is_empty());
+    let after = reg.dispatch_rpc("plugin.list", json!({}), &snap).unwrap();
+    let after_row = after["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "ssh")
+        .unwrap();
+    assert_eq!(after_row["origin"], "local");
+    assert_eq!(after_row["version"], "0.9.0-local");
+}
+
+#[test]
+fn enabled_provider_plugin_ids_tracks_install_enable_disable_and_managed_by() {
+    let data = tempdir().unwrap();
+    let src = tempdir().unwrap();
+    let std_dir = src.path().join("python-deepseek");
+    write_manifest(
+        &std_dir,
+        json!({
+            "id": "python-deepseek",
+            "name": "python-deepseek",
+            "title": "DeepSeek 模型插件（Python）",
+            "version": "0.1.0",
+            "kind": "provider",
+            "lifecycle": "oneshot",
+            "command": "python3",
+            "args": ["run.py"],
+            "env_allowlist": ["PATH"],
+            "capabilities": ["provider.chat"],
+            "provides": {
+                "providers": [{
+                    "id": "deepseek",
+                    "protocol": "deep_seek",
+                    "default_base_url": "https://api.deepseek.com",
+                    "supports_web_search": true
+                }]
+            }
+        }),
+    );
+    let custom_dir = src.path().join("custom-proto");
+    write_manifest(
+        &custom_dir,
+        json!({
+            "id": "custom-proto",
+            "name": "custom-proto",
+            "version": "0.1.0",
+            "kind": "provider",
+            "lifecycle": "oneshot",
+            "command": "python3",
+            "args": ["run.py"],
+            "config_schema": {
+                "type": "object",
+                "properties": {
+                    "custom_endpoint": {"type": "string", "title": "自定义协议地址"},
+                    "custom_token": {"type": "string", "title": "自定义令牌", "secret": true}
+                }
+            },
+            "provides": {
+                "providers": [{
+                    "id": "custom-gw",
+                    "protocol": "custom"
+                }]
+            }
+        }),
+    );
+
+    let reg = PluginRegistry::new(data.path().to_path_buf());
+    let snap = RuntimeSnapshot::default();
+    assert!(reg.enabled_provider_plugin_ids().is_empty());
+
+    reg.dispatch_rpc(
+        "plugin.install",
+        json!({"path": std_dir.to_str().unwrap()}),
+        &snap,
+    )
+    .unwrap();
+    reg.dispatch_rpc(
+        "plugin.install",
+        json!({"path": custom_dir.to_str().unwrap()}),
+        &snap,
+    )
+    .unwrap();
+
+    let enabled = reg.enabled_provider_plugin_ids();
+    assert!(enabled.contains(&"deepseek".to_string()));
+    assert!(enabled.contains(&"custom-gw".to_string()));
+
+    let listed = reg.dispatch_rpc("plugin.list", json!({}), &snap).unwrap();
+    let plugins = listed["plugins"].as_array().unwrap();
+    let ds = plugins
+        .iter()
+        .find(|p| p["id"] == "python-deepseek")
+        .unwrap();
+    assert_eq!(ds["config_managed_by"], "provider.settings");
+    let custom = plugins.iter().find(|p| p["id"] == "custom-proto").unwrap();
+    assert!(custom.get("config_managed_by").is_none());
+
+    let ds_cfg = reg
+        .dispatch_rpc("plugin.config.get", json!({"id": "python-deepseek"}), &snap)
+        .unwrap();
+    assert_eq!(ds_cfg["managed_by"], "provider.settings");
+    let custom_cfg = reg
+        .dispatch_rpc("plugin.config.get", json!({"id": "custom-proto"}), &snap)
+        .unwrap();
+    assert!(custom_cfg.get("managed_by").is_none());
+
+    reg.dispatch_rpc("plugin.disable", json!({"id": "python-deepseek"}), &snap)
+        .unwrap();
+    let after_disable = reg.enabled_provider_plugin_ids();
+    assert!(!after_disable.contains(&"deepseek".to_string()));
+    assert!(after_disable.contains(&"custom-gw".to_string()));
+
+    reg.dispatch_rpc("plugin.enable", json!({"id": "python-deepseek"}), &snap)
+        .unwrap();
+    assert!(
+        reg.enabled_provider_plugin_ids()
+            .contains(&"deepseek".to_string())
+    );
+
+    reg.dispatch_rpc(
+        "plugin.uninstall",
+        json!({"id": "python-deepseek", "confirm": true}),
+        &snap,
+    )
+    .unwrap();
+    assert!(
+        !reg.enabled_provider_plugin_ids()
+            .contains(&"deepseek".to_string())
+    );
 }

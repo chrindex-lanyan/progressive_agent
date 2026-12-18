@@ -567,7 +567,7 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
       if(frame.method==='workspace.changed') {onWorkspaceChanged(p);onChange();schedule();return;}
       // Run observations are workspace-scoped, even when the chat is on a
       // different session. Use frames only as hints to read the live snapshot.
-      if(frame.method==='session.state'||(frame.method==='session.event'&&['run.started','run.finished'].includes(p.event?.type)))onRunActivity();
+      if(frame.method==='session.state'||(frame.method==='session.event'&&['run.started','run.finished','approval.requested','approval.decided'].includes(p.event?.type)))onRunActivity();
       if(frame.method==='session.state'){
         onHistoryState(p);
       }

@@ -109,7 +109,9 @@ fn tools(workspace: &Path) -> Arc<ToolHost> {
             env_allowlist: Vec::new(),
         },
     );
-    Arc::new(ToolHost::new(workspace, settings).unwrap())
+    let mut host = ToolHost::new(workspace, settings).unwrap();
+    host.disable_sandbox_for_test();
+    Arc::new(host)
 }
 
 fn runtime(

@@ -89,7 +89,7 @@ test('every boolean switch uses the shared sliding switch, not a native checkbox
   }
   assert.doesNotMatch(styles, /#settings-compaction-l1-enabled[^{]*\{[^}]*appearance:auto/);
   assert.doesNotMatch(styles, /#settings-compaction-l2-enabled[^{]*\{[^}]*appearance:auto/);
-  assert.match(styles, /\.settings-toggle-input\[type=checkbox\]\{[^}]*width:38px;height:22px/);
+  assert.match(styles, /\.settings-toggle-input\[type=checkbox\]\{[^}]*width:32px;height:18px/);
   assert.match(styles, /\.blackboard-head-actions \.check\{[^}]*align-items:center/);
   assert.match(styles, /#history-form>\.history-actions \.check\{[^}]*align-items:center/);
   const settingsView = read('views/settings.mjs');
@@ -215,9 +215,9 @@ test('sidebar and inspector toggles share the chat header and ghost style', () =
   assert.match(header, /<button id="sidebar-toggle"[^>]*title="收起工作区导航"[^>]*><svg class="sidebar-toggle-icon"/);
   assert.ok(header.indexOf('id="sidebar-toggle"') < header.indexOf('id="chat-title"'));
   assert.ok(header.indexOf('id="inspector-toggle"') > header.indexOf('id="chat-title"'));
-  assert.match(styles, /#sidebar-toggle,#inspector-toggle\{[^}]*width:34px;height:34px;min-height:34px/);
-  assert.match(styles, /\.app-menu-root \.app-menu-btn\{width:34px;height:34px;min-height:34px;padding:0;/);
-  assert.match(styles, /\.sidebar-footer #theme-toggle \.ui-icon,\.app-menu-root \.app-menu-btn \.ui-icon\{width:16px;height:16px\}/);
+  assert.match(styles, /#sidebar-toggle,#inspector-toggle\{[^}]*width:30px;height:30px;min-height:30px/);
+  assert.match(styles, /\.app-menu-root \.app-menu-btn\{width:30px;height:30px;min-height:30px;padding:0;/);
+  assert.match(styles, /\.sidebar-footer #theme-toggle \.ui-icon,\.app-menu-root \.app-menu-btn \.ui-icon\{width:15px;height:15px\}/);
   assert.doesNotMatch(html, /id="sidebar-close"|id="inspector-close"|inspector-head-actions/);
   assert.doesNotMatch(styles + read('views/navigation.mjs') + read('app.mjs') + read('views/dom.mjs'), /sidebar-close|inspector-close|inspector-head-actions/);
 });
@@ -319,10 +319,10 @@ test('composer run menu trigger is a circular button with a legible triangle ico
   assert.match(toggle, /<svg class="composer-run-toggle-icon" viewBox="0 0 16 16" width="16" height="16" fill="currentColor"/);
   assert.match(toggle, /<path d="M2\.8 5h10\.4L8 11\.8Z"\/>/);
   assert.doesNotMatch(toggle, /▾/);
-  assert.match(styles, /\.composer-run-toggle\{[^}]*width:34px;min-width:34px;height:34px;min-height:34px;[^}]*border-radius:999px/);
-  assert.match(styles, /\.composer-footer button#run-actions-toggle\{[^}]*min-width:34px;width:34px;min-height:34px;height:34px;padding:0;border:0;border-radius:999px/);
-  assert.match(styles, /:root\[data-style="material-design"\] \.composer-footer button#run-actions-toggle\{[^}]*min-width:34px;width:34px;min-height:34px;height:34px;padding:0;border-radius:999px/);
-  assert.match(styles, /\.composer-run-toggle svg\{[^}]*width:16px;height:16px/);
+  assert.match(styles, /\.composer-run-toggle\{[^}]*width:26px;min-width:26px;height:26px;min-height:26px;[^}]*border-radius:999px/);
+  assert.match(styles, /\.composer-footer button#run-actions-toggle\{[^}]*min-width:26px;width:26px;min-height:26px;height:26px;padding:0;border:0;border-radius:999px/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.composer-footer button#run-actions-toggle\{[^}]*min-width:26px;width:26px;min-height:26px;height:26px;padding:0;border-radius:999px/);
+  assert.match(styles, /\.composer-run-toggle svg\{[^}]*width:12px;height:12px/);
   assert.match(styles, /\.composer-run-toggle\[aria-expanded="true"\] svg\{transform:rotate\(180deg\)\}/);
 });
 
@@ -353,14 +353,15 @@ test('composer uses custom chip pickers and a discrete thinking slider', () => {
   const app = read('app.mjs');
   const pickers = read('composer-pickers.mjs');
   assert.match(styles, /\.composer-native-select\{display:none!important\}/);
-  assert.match(styles, /\.composer-picker-trigger\{[^}]*height:30px/);
+  assert.match(styles, /\.composer-picker-trigger\{[^}]*height:28px[^}]*line-height:1\.45/);
+  assert.match(styles, /\.composer-picker-value\{[^}]*line-height:1\.45;[^}]*padding-block:1px/);
   assert.match(styles, /\.composer-picker-menu\{[^}]*box-shadow:var\(--shadow-lg\)/);
   assert.match(styles, /\.composer-thinking-thumb\{[^}]*border:2px solid var\(--blue-fill\)/);
   assert.match(styles, /\.composer-thinking-range\{[^}]*opacity:0/);
   assert.match(app, /composerPickers\.sync\(\)/);
   assert.match(app, /o\.value===''&&o\.textContent==='继承模型默认'\?'默认':o\.textContent/);
   assert.match(styles, /\.composer-thinking-popover\[hidden\]\{[^}]*display:none!important/);
-  assert.match(styles, /\.composer-thinking-control button\.composer-thinking-trigger\{[^}]*height:30px/);
+  assert.match(styles, /\.composer-thinking-control button\.composer-thinking-trigger\{[^}]*height:28px[^}]*line-height:1\.45/);
   assert.match(pickers, /createComposerPickers/);
   assert.match(pickers, /composer-thinking-slider/);
   assert.match(pickers, /composer-thinking-popover/);
@@ -382,7 +383,7 @@ test('inspector uses an icon toggle and workspace files precede session tools', 
   assert.match(toggle, /inspector-toggle-icon/);
   assert.doesNotMatch(toggle, />会话工具/);
   assert.ok(html.indexOf('id="inspector-space-files"') < html.indexOf('id="inspector-space-session"'));
-  assert.match(styles, /#inspector-toggle\{[^}]*width:34px;height:34px;min-height:34px;/);
+  assert.match(styles, /#inspector-toggle\{[^}]*width:30px;height:30px;min-height:30px;/);
   assert.match(styles, /#inspector-toggle #attention-count\{[^}]*position:absolute/);
   assert.match(styles, /workbench-project-name::before\{[^}]*mask:url\("data:image\/svg\+xml/);
   assert.match(styles, /workbench-branch-actions:not\(:has\(> button:not\(\[hidden\]\)\)\)\{display:none\}/);
@@ -523,7 +524,7 @@ test('settings and session tools share a centered measure and consistent disclos
   assert.match(styles, /:root\[data-style="material-design"\] \.settings-dialog details,\s*:root\[data-style="material-design"\] #inspector-session-space details\{[^}]*border-radius:12px/);
   assert.match(styles, /:root\[data-style="material-design"\] \.settings-dialog details > summary,\s*:root\[data-style="material-design"\] #inspector-session-space details > summary\{[^}]*display:flex[^}]*list-style:none/);
   assert.match(styles, /:root\[data-style="material-design"\] \.inspector-nav\{[^}]*display:flex;[^}]*flex-wrap:nowrap/);
-  assert.match(styles, /#inspector-session-space \.actions button:not\(\.field-help-trigger\),\s*:root\[data-style="material-design"\] #inspector-session-space > details button:not\(\.field-help-trigger\)\{[^}]*min-height:32px/);
+  assert.match(styles, /#inspector-session-space \.actions button:not\(\.field-help-trigger\):not\(\.icon-button\):not\(\.list-fold-toggle\),\s*:root\[data-style="material-design"\] #inspector-session-space > details button:not\(\.field-help-trigger\):not\(\.icon-button\):not\(\.list-fold-toggle\)\{[^}]*min-height:32px/);
   assert.match(styles, /:root\[data-style="material-design"\] \.field-help-trigger\{[^}]*width:18px;\s*height:18px;/);
   assert.match(styles, /:root\[data-style="material-design"\] \.field-help-trigger::before\{[^}]*transform:translateY\(1px\)/);
   assert.match(styles, /:root\[data-style="material-design"\] :is\(h1,h2,h3,h4,h5,h6,dt\):has\(> \.field-help-trigger\)\{[^}]*display:flex;[^}]*align-items:center/);
@@ -556,12 +557,74 @@ test('inspector tabs show all categories and use scroll arrows only on overflow'
   assert.match(styles, /\.inspector-nav-scroll\[hidden\]\{display:none!important\}/);
 });
 
-test('workspace tree uses one compact spacing layer per row', () => {
-  assert.match(styles, /\.workbench-project-row\{[^}]*gap:2px;[^}]*padding:0;/);
-  assert.match(styles, /\.workbench-project-row button\.workbench-project-toggle\{\s*flex:1 1 auto;[\s\S]*?padding:3px 6px 3px 4px;/);
-  assert.match(styles, /\[data-workspace-sessions\]\{margin-inline-start:14px;padding-inline-start:9px;[^}]*margin-top:2px;margin-bottom:4px\}/);
+test('workspace tree uses uniform aligned spacing per row', () => {
+  assert.match(styles, /\.workbench-list>li\+li,\.workbench-directory-list>li\+li\{margin-top:4px\}/);
+  assert.match(styles, /\.workbench-project-row\{[^}]*gap:2px;[^}]*min-height:32px;[^}]*padding:1px 2px;/);
+  assert.match(styles, /\.workbench-project-row button\.workbench-project-toggle\{\s*flex:1 1 auto;[\s\S]*?min-height:30px;[\s\S]*?padding:4px 6px 4px 5px;/);
+  assert.match(styles, /\.workbench-project-status:empty\{display:none\}/);
+  assert.match(styles, /\[data-workspace-sessions\]\{margin-inline-start:14px;padding-inline-start:9px;[^}]*margin-top:3px;margin-bottom:6px\}/);
   assert.match(styles, /\[data-workspace-sessions\] li button\{[^}]*padding:5px 7px;/);
   assert.match(styles, /\[data-workspace-sessions\] li\.workbench-session-row::before\{[^}]*left:-9px;[^}]*width:7px/);
   assert.match(styles, /\[data-workspace-sessions\] li button\.workbench-session-open\{[^}]*display:flex;[^}]*gap:6px/);
   assert.match(styles, /\.workbench-session-time\{[^}]*font-size:11px;[^}]*white-space:nowrap/);
+});
+
+test('composer slash autocomplete popover and compact chrome proportions stay intact', () => {
+  assert.match(html, /<div id="composer-slash-menu" class="composer-slash-menu" role="listbox" aria-label="斜杠指令补全" hidden><\/div>/);
+  assert.match(styles, /\.composer-slash-menu\{[^}]*position:absolute;[^}]*bottom:calc\(100% \+ 6px\)/);
+  assert.match(styles, /--topbar-h:42px/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.wf-tree-row\{[^}]*min-height:26px/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.composer-card\{[^}]*padding:8px 10px 6px 12px/);
+});
+
+test('light theme uses warm porcelain surfaces/ink, translucent glass tokens, and reduced-motion-safe animations', () => {
+  const light = tokens(':root {');
+  const rgb = hex => hex.slice(1).match(/../g).map(pair => parseInt(pair, 16));
+  for (const key of ['canvas', 'paper', 'soft', 'text']) {
+    const [r, g, b] = rgb(light[key]);
+    assert.ok(r > b, `light --${key} (${light[key]}) should lean warm (R > B), not cold blue`);
+  }
+  assert.match(theme, /--glass-surface:/);
+  assert.match(theme, /--shimmer-highlight:/);
+  for (const kf of ['pa-popover-in', 'pa-popover-up', 'pa-dialog-in', 'pa-panel-reveal', 'pa-stream-shimmer', 'pa-approval-beacon']) {
+    assert.ok(styles.includes(`@keyframes ${kf}{`), `missing @keyframes ${kf}`);
+  }
+  assert.match(styles, /\.workbench-branch-note\[data-loading="true"\]::before/);
+  assert.match(styles, /@media\(prefers-reduced-motion:reduce\)\{[\s\S]*?\.workbench-approval-dot:not\(\[hidden\]\)[\s\S]*?animation:none/);
+});
+
+test('WebUI audit fixes eliminate undefined CSS tokens, pseudo-element collisions, dark contrast bugs, and CSS glyphs', () => {
+  assert.doesNotMatch(styles, /var\(--(?:mono|code-fg|warn-text)\b/);
+  assert.match(styles, /\.et-output\{[^}]*color:var\(--code-text/);
+  assert.match(styles, /\.et-output\{[^}]*font-family:var\(--font-mono\)/);
+  assert.match(styles, /\.blackboard-editor\{[^}]*font-family:var\(--font-mono\)/);
+  assert.match(html, /<details id="live-reasoning" class="message-reasoning" hidden><summary><span class="live-reasoning-dot" aria-hidden="true"><\/span>思考中<\/summary>/);
+  assert.doesNotMatch(styles, /#live-reasoning:not\(\[hidden\]\)\s*>\s*summary::before/);
+  assert.match(styles, /@keyframes pa-popover-up\{\s*from\{opacity:0;translate:0 5px;scale:\.985\}/);
+  assert.match(styles, /\.window-control-btn\.window-close-btn:hover:not\(:disabled\)[^{]*\{[^}]*color:var\(--on-accent\)/);
+  assert.match(styles, /\.settings-team-member button\.team-member-observe\[aria-current="page"\]\{[^}]*color:var\(--on-fill\)/);
+  assert.match(styles, /\.pending-approval-dock\{[^}]*background:linear-gradient\(180deg,var\(--card-bg\) 0%,var\(--tray-bg\) 100%\)/);
+  assert.doesNotMatch(styles, /[●↳]/);
+  assert.match(styles, /\.approval-actions button\[data-submitting=true\]::before,[\s\S]*?\.wf-new-submit\.is-busy \.wf-new-glyph\{\s*animation:none/);
+});
+
+test('deep WebUI screening fixes protect field-help triggers, active/hover specificity, and borderless code editor', () => {
+  assert.match(styles, /\.settings-thinking-mapping button:not\(\.field-help-trigger\):not\(\.settings-thinking-add-toggle\)/);
+  assert.match(styles, /:root\[data-style="material-design"\] button\.field-help-trigger\{[^}]*width:18px;\s*height:18px;[^}]*padding:0;\s*color:transparent;\s*font-size:0;/);
+  assert.match(styles, /:root\[data-style="material-design"\] button\.field-help-trigger:hover:not\(:disabled\)[\s\S]*?color:transparent;\s*font-size:0;/);
+  assert.match(styles, /\.field-help-panel\{[^}]*font-weight:400;/);
+  assert.match(styles, /:root\[data-style="material-design"\] button\.session-attention\{[^}]*min-height:26px;[^}]*background:var\(--warn-bg\);/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.tool-raw-toggle\{[^}]*min-height:22px;/);
+  assert.match(styles, /:root\[data-style="material-design"\] button\.tool-raw-toggle:hover:not\(:disabled\)/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.history-gap-action,[\s\S]*?min-height:26px;/);
+  assert.match(styles, /:root\[data-style="material-design"\] button\.wf-tree-row\.is-selected:hover:not\(:disabled\)/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.inspector-space-switch button\{[^}]*border:1px solid transparent;/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.settings-head \.icon-button\{[^}]*width:32px;\s*height:32px;/);
+  assert.doesNotMatch(styles, /:root\[data-style="material-design"\] :is\(input:not\(\[type=checkbox\]\):not\(\[type=radio\]\),textarea,select\)/);
+  assert.doesNotMatch(styles, /:is\(\.cards>li,[^)]*#preview-box\)/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.wf-editor-wrap textarea:focus,[\s\S]*?border:0;\s*box-shadow:none;/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.composer-footer \.run-actions-menu \.run-action-resume:hover:not\(:disabled\)\{background:var\(--fill-hover\)/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.composer-footer \.run-actions-menu \.run-action-danger:hover:not\(:disabled\)/);
+  assert.doesNotMatch(styles, /animation:(?:pa-dialog-in|pa-panel-reveal|approval-dock-in)[^;]*\bboth\b/);
+  assert.match(styles, /animation:pa-dialog-in \.18s var\(--ease\) backwards;/);
 });

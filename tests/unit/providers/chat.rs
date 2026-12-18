@@ -1647,3 +1647,18 @@ async fn http_400_and_413_structured_context_overflow_maps_without_leaking_body(
         assert!(!error.is_retryable());
     }
 }
+
+#[test]
+fn chat_sse_ignores_empty_json_keepalive_objects() {
+    let mut collector = Collector::new(Profile::OpenAi);
+    collector
+        .data("{}")
+        .expect("empty keepalive object should be ignored");
+    collector
+        .data(r#"{"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}"#)
+        .expect("real chunk should parse");
+    collector.data("[DONE]").expect("done marker");
+    assert!(collector.done);
+    assert_eq!(collector.finish.as_deref(), Some("stop"));
+    assert_eq!(collector.message()["content"], "ok");
+}

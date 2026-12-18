@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createComposerPickers} from '../../static/composer-pickers.mjs';
+import {createComposerPickers, thinkingToneForOption} from '../../static/composer-pickers.mjs';
 
 class FakeNode {
   constructor(tag, id = '') {
@@ -166,6 +166,9 @@ function fixture() {
     click(target) {
       for (const handler of listeners.get('click') ?? []) handler({target});
     },
+    keydown(event) {
+      for (const handler of listeners.get('keydown') ?? []) handler(event);
+    },
   };
   const changes = [];
   permission.onchange = () => changes.push(['permission', permission.value]);
@@ -298,9 +301,14 @@ test('thinking control opens a floating discrete slider that previews and commit
   assert.equal(fill.dataset.progress, '0');
   f.thinking.disabled = true;
   f.pickers.sync();
-  assert.equal(control.hidden, true);
+  assert.equal(control.hidden, false);
+  assert.equal(control.dataset.disabled, 'true');
+  assert.equal(trigger.disabled, true);
   assert.equal(slider.disabled, true);
   assert.equal(popover.hidden, true);
+  f.thinking.hidden = true;
+  f.pickers.sync();
+  assert.equal(control.hidden, true);
 });
 
 test('permission choice closes and restores focus before dispatching change', () => {
@@ -336,4 +344,98 @@ test('open picker menus refit on resize and on sync without rebuilding options',
   rect = {left: 280, right: 480, width: 200};
   f.pickers.sync();
   assert.equal(menu.style.transform, 'translateX(-168px)');
+});
+
+test('thinking slider drag back to starting stop resets preview on release/close and Escape closes at document level', () => {
+  const f = fixture();
+  const trigger = f.nodes.get('composer-thinking-trigger');
+  const popover = f.nodes.get('composer-thinking-popover');
+  const slider = f.nodes.get('composer-thinking-slider');
+  click(trigger);
+  assert.equal(popover.hidden, false);
+  assert.equal(slider.value, '1');
+
+  // Drag away to stop 2 then back to starting stop 1 without firing change.
+  slider.value = '2';
+  slider.dispatch('input');
+  slider.value = '1';
+  slider.dispatch('input');
+  slider.dispatch('pointerup');
+
+  // Subsequent external change from Inspector/server must sync instead of staying frozen on preview=1.
+  f.thinking.value = 'high';
+  f.pickers.sync();
+  assert.equal(slider.value, '2');
+
+  // Document-level Escape closes open picker even if focus moved outside trigger/popover.
+  let prevented = false, stopped = false;
+  f.doc.keydown({
+    key: 'Escape',
+    preventDefault() { prevented = true; },
+    stopImmediatePropagation() { stopped = true; },
+  });
+  assert.equal(prevented, true);
+  assert.equal(stopped, true);
+  assert.equal(popover.hidden, true);
+});
+
+test('thinking slider maps every stellar-spectrum level onto control, fill, thumb and stops', () => {
+  const cases = [
+    ['', '默认', 'default'],
+    ['none', '关闭', 'none'],
+    ['low', '低', 'low'],
+    ['middle', '中', 'medium'],
+    ['medium', '中', 'medium'],
+    ['high', '高', 'high'],
+    ['xhigh', '很高', 'xhigh'],
+    ['max', '最高', 'max'],
+    ['ultra', '极高', 'ultra'],
+  ];
+  for (const [value, label, expected] of cases) {
+    assert.equal(thinkingToneForOption({value, label}), expected, `${value} -> ${expected}`);
+  }
+
+  const f = fixture();
+  const levelOptions = [
+    ['', '默认'],
+    ['none', '关闭'],
+    ['low', '低'],
+    ['medium', '中'],
+    ['high', '高'],
+    ['xhigh', '很高'],
+    ['max', '最高'],
+    ['ultra', '极高'],
+  ].map(([value, label]) => {
+    const o = node('option');
+    o.value = value;
+    o.textContent = label;
+    return o;
+  });
+  f.thinking.replaceChildren(...levelOptions);
+  f.thinking.value = '';
+  f.pickers.sync();
+
+  const control = f.nodes.get('composer-thinking-control');
+  const popover = f.nodes.get('composer-thinking-popover');
+  const fill = f.nodes.get('composer-thinking-fill');
+  const thumb = f.nodes.get('composer-thinking-thumb');
+  const stops = f.nodes.get('composer-thinking-stops');
+  assert.deepEqual(
+    stops.childNodes.map(dot => dot.dataset.tone),
+    ['default', 'none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+  );
+  assert.equal(control.dataset.tone, 'default');
+  assert.equal(fill.dataset.tone, 'default');
+  assert.match(fill.style.width, /\* 0\)$/, 'default leaves the track uncolored without forcing full-bar fill');
+
+  const expectedTones = ['default', 'none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+  for (let i = 1; i < expectedTones.length; i++) {
+    f.slider.value = String(i);
+    f.slider.dispatch('input');
+    assert.equal(control.dataset.tone, expectedTones[i]);
+    assert.equal(popover.dataset.tone, expectedTones[i]);
+    assert.equal(fill.dataset.tone, expectedTones[i]);
+    assert.equal(thumb.dataset.tone, expectedTones[i]);
+    assert.equal(stops.childNodes[i].dataset.active, 'true');
+  }
 });

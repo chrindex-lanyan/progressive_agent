@@ -159,6 +159,7 @@ pub(crate) fn compose_system_with_command_example(
             "task_plan_set" if desc.contains("multi-step (3+)") => {
                 "For multi-step (3+) work, maintain the plan with task_plan_get/task_plan_set as steps start, finish, or block.".into()
             }
+            "set_session_title" => "When this session is still unnamed and the user's topic is clear, call set_session_title once with a short title in the user's language.".into(),
             "auto_continue" => {
                 r#"For long multi-round tasks requiring iterative execution and verification, you may call auto_continue with {"action":"start"} (default 32 rounds); call auto_continue with {"action":"stop","status":"completed"|"blocked","reason":"..."} once verified complete or genuinely stuck."#.into()
             }

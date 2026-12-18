@@ -265,6 +265,7 @@ fn build_provider_settings_view(
     source: CatalogSource,
     revision: String,
     provider_settings: Option<&ProviderSettings>,
+    enabled_provider_plugins: &[String],
 ) -> Result<Value, RpcError> {
     let catalog = serde_json::to_value(registry.catalog())
         .map_err(|_| problem("provider catalog is unavailable"))?;
@@ -287,7 +288,7 @@ fn build_provider_settings_view(
         "credential_state": credential_state,
         "credentials_supported": provider_settings.is_some(),
         "defaults": {
-            "preset_plugins": ["deepseek"],
+            "preset_plugins": enabled_provider_plugins,
             "provider": crate::providers::catalog::ProviderDefinition::default(),
             "model": crate::providers::catalog::ModelDefinition::default(),
         },
@@ -358,6 +359,13 @@ impl RuntimeService {
     /// names the environment variable to read (`api_key_env`), and header/proxy
     /// secrets are environment references as well.
     pub async fn provider_settings_get(&self) -> Result<Value, RpcError> {
+        self.provider_settings_get_with_plugins(&[]).await
+    }
+
+    pub async fn provider_settings_get_with_plugins(
+        &self,
+        enabled_provider_plugins: &[String],
+    ) -> Result<Value, RpcError> {
         let _guard = self.catalog_write.lock().await;
         // Do not pair a potentially published on-disk revision with the old
         // live registry after an uncertain save or reset.
@@ -369,6 +377,7 @@ impl RuntimeService {
             self.catalog_source(),
             revision,
             self.provider_settings.as_ref(),
+            enabled_provider_plugins,
         )
     }
 
@@ -654,11 +663,18 @@ impl RuntimeService {
         provider_settings: &ProviderSettings,
         registry: &ProviderRegistry,
         source: CatalogSource,
+        enabled_provider_plugins: &[String],
     ) -> Result<Value, RpcError> {
         let revision = provider_settings
             .revision()
             .map_err(|_| revision_problem())?;
-        build_provider_settings_view(registry, source, revision, Some(provider_settings))
+        build_provider_settings_view(
+            registry,
+            source,
+            revision,
+            Some(provider_settings),
+            enabled_provider_plugins,
+        )
     }
 
     pub(crate) fn append_provider_warning(receipt: &mut Value, code: &str) {

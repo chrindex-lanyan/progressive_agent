@@ -146,3 +146,26 @@ test('without the local math engine delimiters remain readable literal text', ()
     if (previous !== undefined) globalThis.katex = previous;
   }
 });
+
+test('shell variables, code spans with $, shell PID $$, and Chinese currency + formula stay intact', () => {
+  withKatex(() => {
+    const shellTree = markdown(doc, [
+      'Use ${HOST}:${PORT} or ${DIR}/${FILE}',
+      'Run $HOME/$(whoami) and $(a)|$(b)',
+      'PID is $$ (check /proc/$$)',
+    ].join('\n'));
+    assert.equal(ofTag(shellTree, 'MATH').length, 0);
+    assert.match(shellTree.textContent, /\$\{HOST\}:\$\{PORT\}/);
+    assert.match(shellTree.textContent, /\$HOME\/\$\(whoami\)/);
+    assert.match(shellTree.textContent, /PID is \$\$ \(check \/proc\/\$\$\)/);
+
+    const codeTree = markdown(doc, 'Price is $100, use `${VAR}` and `$(date)`');
+    assert.equal(ofTag(codeTree, 'MATH').length, 0);
+    assert.deepEqual(ofTag(codeTree, 'CODE').map(n => n.textContent), ['${VAR}', '$(date)']);
+
+    const cjkTree = markdown(doc, '价格为$100，公式为$(a+b)^2$。预算$50，差值$-x$。中文标签 $\\text{长度} \\le 10$。');
+    assert.deepEqual(annotations(cjkTree), ['(a+b)^2', '-x', '\\text{长度} \\le 10']);
+    assert.match(cjkTree.textContent, /价格为\$100，公式为/);
+    assert.match(cjkTree.textContent, /预算\$50，差值/);
+  });
+});

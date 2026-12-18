@@ -1,0 +1,130 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {renderToolPretty} from '../../static/renderers/tool-pretty.mjs';
+
+function makeDoc() {
+  function makeNode(tag) {
+    const node = {
+      tagName: tag.toUpperCase(),
+      className: '',
+      textContent: '',
+      children: [],
+      attributes: new Map(),
+      dataset: {},
+      append(...items) {
+        for (const item of items) {
+          if (typeof item === 'string') {
+            this.children.push({nodeType: 3, textContent: item, children: []});
+          } else if (item) {
+            this.children.push(item);
+          }
+        }
+      },
+      setAttribute(name, value) { this.attributes.set(name, String(value)); },
+      getAttribute(name) { return this.attributes.get(name) ?? null; },
+    };
+    return node;
+  }
+  return {
+    createElement: tag => makeNode(tag),
+    createTextNode: text => ({nodeType: 3, textContent: String(text), children: []}),
+  };
+}
+
+function allText(node) {
+  if (!node) return '';
+  const self = node.textContent || '';
+  const kids = (node.children || []).map(allText).join(' ');
+  return (self + ' ' + kids).trim();
+}
+
+test('renderToolPretty renders Core command.execute scripts and stream preview objects', () => {
+  const doc = makeDoc();
+  const root = renderToolPretty(doc, {
+    call: {function: {name: 'command.execute'}},
+    args: {
+      description: 'Run tests',
+      scripts: [{executor: 'bash', args: ['-c', 'echo hi'], cwd: 'sub'}],
+      timeout_ms: 30000,
+    },
+    hasResult: true,
+    resultValue: {
+      status: 'completed',
+      effect: 'confirmed',
+      result: {
+        business_success: true,
+        output_complete: true,
+        scripts: [{
+          ordinal: 0,
+          exit_code: 0,
+          stdout: {preview: 'hi\n', bytes: 3, preview_truncated: false},
+          stderr: {preview: '', bytes: 0, preview_truncated: false},
+        }],
+      },
+    },
+  });
+  const text = allText(root);
+  assert.match(text, /bash -c 'echo hi'/);
+  assert.match(text, /cwd: sub/);
+  assert.match(text, /exit 0/);
+  assert.match(text, /stdout/);
+  assert.match(text, /hi/);
+});
+
+test('renderToolPretty renders Core file.read preview, line_count, size, and preview_truncated', () => {
+  const doc = makeDoc();
+  const root = renderToolPretty(doc, {
+    call: {function: {name: 'file.read'}},
+    args: {path: 'src/main.rs', start_line: 1, end_line: 10},
+    hasResult: true,
+    resultValue: {
+      status: 'completed',
+      result: {
+        size: 128,
+        line_count: 42,
+        start_line: 1,
+        end_line: 10,
+        preview: 'fn main() {}',
+        preview_truncated: true,
+      },
+    },
+  });
+  const text = allText(root);
+  assert.match(text, /src\/main\.rs/);
+  assert.match(text, /共 42 行/);
+  assert.match(text, /128 B/);
+  assert.match(text, /已截断/);
+  assert.match(text, /fn main\(\) \{\}/);
+});
+
+test('renderToolPretty renders Core file.edit old/new diffs, change_count, and directory/search count listings', () => {
+  const doc = makeDoc();
+  const editRoot = renderToolPretty(doc, {
+    call: {function: {name: 'file.edit'}},
+    args: {path: 'a.txt', edits: [{old: 'before', new: 'after'}]},
+    hasResult: true,
+    resultValue: {status: 'completed', result: {change_count: 1}},
+  });
+  const editText = allText(editRoot);
+  assert.match(editText, /修改 1 处/);
+  assert.match(editText, /before/);
+  assert.match(editText, /after/);
+
+  const listRoot = renderToolPretty(doc, {
+    call: {function: {name: 'file.list'}},
+    args: {path: 'src'},
+    hasResult: true,
+    resultValue: {status: 'completed', result: {entries: [{name: 'tools', kind: 'directory'}, {name: 'lib.rs', kind: 'file', size: 64}]}},
+  });
+  const listText = allText(listRoot);
+  assert.match(listText, /tools\//);
+  assert.match(listText, /lib\.rs/);
+
+  const searchRoot = renderToolPretty(doc, {
+    call: {function: {name: 'file.search'}},
+    args: {query: 'needle', output: 'count'},
+    hasResult: true,
+    resultValue: {status: 'completed', result: {files: [{path: 'src/lib.rs', count: 3}]}},
+  });
+  assert.match(allText(searchRoot), /src\/lib\.rs\s+\(3 处\)/);
+});

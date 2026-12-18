@@ -804,23 +804,33 @@ async fn workspace_sandbox_git_build_and_process_boundaries() {
         )
         .unwrap();
     assert_eq!(git.risk, isolated_command_risk());
-    // A synthetic checkout carries protected repository metadata; do not
-    // run Git on the host just because isolation cannot expose that metadata.
+    // A root checkout .git directory is allowed inside the writable workspace sandbox,
+    // while nested repository metadata still requires explicit human approval.
     fs::create_dir(project.path().join(".git")).unwrap();
-    let with_git = host
+    let with_root_git = host
         .prepare(
             Uuid::new_v4(),
             "command.execute",
             json!({"scripts":[{"executor":"git","args":["status","--short"]}]}),
         )
         .unwrap();
-    assert_eq!(with_git.risk, Risk::Manual);
+    assert_eq!(with_root_git.risk, isolated_command_risk());
+    fs::create_dir_all(project.path().join("nested/.git")).unwrap();
+    let with_nested_git = host
+        .prepare(
+            Uuid::new_v4(),
+            "command.execute",
+            json!({"scripts":[{"executor":"git","args":["status","--short"]}]}),
+        )
+        .unwrap();
+    assert_eq!(with_nested_git.risk, Risk::Manual);
     assert!(
-        with_git
+        with_nested_git
             .risk_reasons
             .iter()
             .any(|reason| { reason == "workspace_sandbox_git_metadata_requires_approval" })
     );
+    fs::remove_dir_all(project.path().join("nested")).unwrap();
     fs::remove_dir(project.path().join(".git")).unwrap();
     if git.risk == Risk::Manual {
         return;
@@ -1212,7 +1222,7 @@ fn script_item_validation_is_all_or_nothing_and_context_never_exposes_values() {
         json!({"executor":"sh","args":[],"cwd":".."}),
         json!({"executor":"sh","args":[],"cwd":"file"}),
         json!({"executor":"sh","args":[],"timeout_ms":0}),
-        json!({"executor":"sh","args":[],"timeout_ms":5001}),
+        json!({"executor":"sh","args":[],"timeout_ms":300_001}),
         json!({"executor":"sh","args":[],"env":{"LANG":"not-allowlisted"}}),
         json!({"executor":"sh","args":[],"cwd":null}),
     ] {
@@ -3393,7 +3403,41 @@ fn command_and_job_definitions_explain_linux_bash_boundaries() {
     let description = job["description"].as_str().unwrap();
     assert!(description.contains("command.execute policy"));
     assert!(description.contains("Bash /workspace cwd rules"));
-    assert_eq!(command["parameters"], job["parameters"]);
+    assert_eq!(
+        command["parameters"]["properties"]["timeout_ms"]["maximum"],
+        300_000
+    );
+    assert_eq!(
+        job["parameters"]["properties"]["timeout_ms"]["maximum"],
+        1_800_000
+    );
+    assert_eq!(
+        command["parameters"]["properties"]["scripts"]["items"]["properties"]["timeout_ms"]["maximum"],
+        300_000
+    );
+    assert_eq!(
+        job["parameters"]["properties"]["scripts"]["items"]["properties"]["timeout_ms"]["maximum"],
+        1_800_000
+    );
+    let mut normalized_cmd = command["parameters"].clone();
+    let mut normalized_job = job["parameters"].clone();
+    normalized_cmd["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove("timeout_ms");
+    normalized_job["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove("timeout_ms");
+    normalized_cmd["properties"]["scripts"]["items"]["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove("timeout_ms");
+    normalized_job["properties"]["scripts"]["items"]["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove("timeout_ms");
+    assert_eq!(normalized_cmd, normalized_job);
 }
 
 #[path = "search_tests.rs"]

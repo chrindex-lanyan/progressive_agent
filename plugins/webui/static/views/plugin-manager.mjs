@@ -214,11 +214,15 @@ export function createPluginManagerView(state, {
   document = globalThis.document,
   confirm = message => typeof globalThis.confirm === 'function' ? globalThis.confirm(message) : true,
   onOpenLegacyIngress = null,
+  onOpenProviderSettings = null,
+  onPluginsChanged = null,
 } = {}) {
   const $ = id => document.getElementById(id);
   let loaded = false;
   let busy = null;
   let sequence = 0;
+  let detailSequence = 0;
+  let logsSequence = 0;
   let revision = 0;
   let plugins = [];
   let bundled = [];
@@ -231,10 +235,38 @@ export function createPluginManagerView(state, {
   let detailLogs = null;
   let configControls = new Map();
   let clearSecretBoxes = new Map();
+  let configActionButtons = [];
+  let renderedConfig = null;
 
   const current = token => token === sequence && state?.authenticated === true;
+  const currentDetail = token => token === detailSequence && state?.authenticated === true;
+  const currentLogs = token => token === logsSequence && state?.authenticated === true;
   const callPlugin = (op, params = {}) =>
     callGlobalOrScopedRpc(state, rpc, 'plugin.' + op, params, undefined, ['plugin.' + op]);
+
+  function isProviderManaged(plugin, config = detailConfig) {
+    if (plugin?.config_managed_by === 'provider.settings' || config?.managed_by === 'provider.settings') return true;
+    if (plugin?.kind !== 'provider' || plugin?.has_config_schema) return false;
+    if (config?.schema) return false;
+    const list = Array.isArray(plugin?.provides?.providers) ? plugin.provides.providers : [];
+    return list.length > 0 && list.every(item => typeof item?.protocol === 'string' && item.protocol && item.protocol !== 'custom');
+  }
+
+  function enabledProviderIds() {
+    const ids = [];
+    for (const plugin of plugins) {
+      if (!plugin?.enabled || plugin.kind !== 'provider') continue;
+      const list = Array.isArray(plugin.provides?.providers) ? plugin.provides.providers : [];
+      for (const item of list) {
+        if (typeof item?.id === 'string' && item.id && !ids.includes(item.id)) ids.push(item.id);
+      }
+    }
+    return ids;
+  }
+
+  function notifyPluginsChanged() {
+    onPluginsChanged?.(enabledProviderIds());
+  }
 
   function setStatus(id, message, kind = '') {
     const node = $(id);
@@ -245,6 +277,8 @@ export function createPluginManagerView(state, {
 
   function clear() {
     sequence++;
+    detailSequence++;
+    logsSequence++;
     loaded = false;
     busy = null;
     revision = 0;
@@ -259,6 +293,8 @@ export function createPluginManagerView(state, {
     detailLogs = null;
     configControls = new Map();
     clearSecretBoxes = new Map();
+    configActionButtons = [];
+    renderedConfig = null;
     setStatus('pm-status', '');
     setStatus('pm-config-status', '');
     render();
@@ -401,12 +437,28 @@ export function createPluginManagerView(state, {
   function renderConfigForm(plugin) {
     const container = $('pm-config-form');
     if (!container) return;
+    const canSave = pluginRegistryOperationSupported(state, 'config.set');
+    const managedBy = (plugin.id === 'webui' || plugin.config_managed_by === 'ingress.settings')
+      ? 'ingress'
+      : (isProviderManaged(plugin) ? 'provider' : 'schema');
+    const hasContent = (container.childNodes?.length ?? container.children?.length ?? 0) > 0;
+    if (renderedConfig && hasContent && renderedConfig.pluginId === plugin.id
+      && renderedConfig.managedBy === managedBy && renderedConfig.config === detailConfig) {
+      if (managedBy === 'schema' && detailConfig) {
+        const disabled = !canSave || busy !== null;
+        for (const node of configControls.values()) node.disabled = disabled;
+        for (const box of clearSecretBoxes.values()) box.disabled = disabled;
+        for (const btn of configActionButtons) btn.disabled = disabled;
+      }
+      return;
+    }
     container.replaceChildren();
     configControls = new Map();
     clearSecretBoxes = new Map();
-    const canSave = pluginRegistryOperationSupported(state, 'config.set');
+    configActionButtons = [];
+    renderedConfig = {pluginId: plugin.id, managedBy, config: detailConfig};
 
-    if (plugin.id === 'webui' || plugin.config_managed_by === 'ingress.settings') {
+    if (managedBy === 'ingress') {
       container.append(el(document, 'p', 'hint', '内置 WebUI 启动配置位于下方高级面板。'));
       const openBtn = el(document, 'button', '', '编辑启动设置');
       openBtn.type = 'button';
@@ -418,6 +470,17 @@ export function createPluginManagerView(state, {
         onOpenLegacyIngress?.();
       };
       container.append(openBtn);
+      return;
+    }
+
+    if (managedBy === 'provider') {
+      container.append(el(document, 'p', 'hint', '该模型插件使用标准协议，接口地址、API 密钥与超时均在「模型服务商」界面统一配置，无需在此重复设置。'));
+      if (onOpenProviderSettings) {
+        const openBtn = el(document, 'button', '', '前往模型服务商');
+        openBtn.type = 'button';
+        openBtn.onclick = () => onOpenProviderSettings();
+        container.append(openBtn);
+      }
       return;
     }
 
@@ -570,6 +633,7 @@ export function createPluginManagerView(state, {
     saveBtn.type = 'button';
     saveBtn.disabled = !canSave || busy !== null;
     saveBtn.onclick = () => saveConfig(plugin.id);
+    configActionButtons.push(saveBtn);
     actions.append(saveBtn);
 
     if (plain(schema) && plain(schema.properties)) {
@@ -587,6 +651,7 @@ export function createPluginManagerView(state, {
         }
         setStatus('pm-config-status', '已填入默认值，点击「保存配置」生效。');
       };
+      configActionButtons.push(resetBtn);
       actions.append(resetBtn);
     }
     container.append(actions);
@@ -598,6 +663,7 @@ export function createPluginManagerView(state, {
     const plugin = plugins.find(item => item.id === selectedId);
     if (!plugin) {
       panel.hidden = true;
+      renderedConfig = null;
       return;
     }
     panel.hidden = false;
@@ -828,9 +894,14 @@ export function createPluginManagerView(state, {
       restartRequired = result?.restart_required === true;
       loaded = true;
       if (selectedId && !plugins.some(item => item.id === selectedId)) {
+        detailSequence++;
+        logsSequence++;
         selectedId = null;
         detailConfig = null;
+        detailLogs = null;
+        renderedConfig = null;
       }
+      notifyPluginsChanged();
       if (!quiet) setStatus('pm-status', `共 ${plugins.length} 个已安装插件`, 'is-ok');
       return true;
     } catch (error) {
@@ -925,6 +996,7 @@ export function createPluginManagerView(state, {
         plugins = plugins.map(item => item.id === id ? result.plugin : item);
       }
       if (result?.restart_required) restartRequired = true;
+      notifyPluginsChanged();
       setStatus('pm-status', `已${enabled ? '启用' : '禁用'} ${id}${applySuffix(result)}`, result?.hot_reload_error ? 'is-error' : 'is-ok');
       return true;
     } catch (error) {
@@ -956,6 +1028,7 @@ export function createPluginManagerView(state, {
       }
       if (result?.restart_required) restartRequired = true;
       inspected = null;
+      notifyPluginsChanged();
       const cfgWarn = Array.isArray(result?.config_warnings) && result.config_warnings.length
         ? '（提示：' + result.config_warnings.map(warningText).join('；') + '）' : '';
       setStatus('pm-status', result?.changed
@@ -988,7 +1061,7 @@ export function createPluginManagerView(state, {
     try {
       const result = await callPlugin('uninstall', {id: plugin.id, confirm: true, expected_revision: revision});
       if (!current(token)) return false;
-      if (selectedId === plugin.id) { selectedId = null; detailConfig = null; detailLogs = null; }
+      if (selectedId === plugin.id) { detailSequence++; logsSequence++; selectedId = null; detailConfig = null; detailLogs = null; renderedConfig = null; }
       busy = null;
       const reloaded = await load({quiet: true});
       if (!reloaded) return true;
@@ -1081,6 +1154,7 @@ export function createPluginManagerView(state, {
           ? `热重载完成，但有 ${failed} 个插件异常。`
           : '全部插件已完成热重载。', failed ? 'is-error' : 'is-ok');
       }
+      notifyPluginsChanged();
       return true;
     } catch (error) {
       if (!current(token)) return false;
@@ -1096,16 +1170,16 @@ export function createPluginManagerView(state, {
 
   async function loadLogs(id = selectedId) {
     if (!id || !pluginRegistryOperationSupported(state, 'logs')) return false;
-    const token = ++sequence;
+    const token = ++logsSequence;
     try {
       const result = await callPlugin('logs', {id, tail: 100});
-      if (!current(token) || selectedId !== id) return false;
+      if (!currentLogs(token) || selectedId !== id) return false;
       detailLogs = {id, entries: result?.entries ?? [], dropped: result?.dropped ?? 0};
       const plugin = plugins.find(item => item.id === id);
       if (plugin) renderLogs(plugin);
       return true;
     } catch (error) {
-      if (!current(token)) return false;
+      if (!currentLogs(token)) return false;
       const meta = $('pm-logs-meta');
       if (meta) meta.textContent = formatError(error);
       return false;
@@ -1113,23 +1187,27 @@ export function createPluginManagerView(state, {
   }
 
   async function openDetail(id) {
+    detailSequence++;
+    logsSequence++;
     selectedId = id;
     detailConfig = null;
     detailLogs = null;
+    renderedConfig = null;
     const logsEl = $('pm-logs-details');
     if (logsEl) logsEl.open = false;
     setStatus('pm-config-status', '');
     render();
-    if (id === 'webui' || !pluginRegistryOperationSupported(state, 'config.get')) return true;
-    const token = ++sequence;
+    const selectedPlugin = plugins.find(item => item.id === id);
+    if (id === 'webui' || isProviderManaged(selectedPlugin, null) || !pluginRegistryOperationSupported(state, 'config.get')) return true;
+    const token = ++detailSequence;
     try {
       const result = await callPlugin('config.get', {id});
-      if (!current(token) || selectedId !== id) return false;
+      if (!currentDetail(token) || selectedId !== id) return false;
       detailConfig = result;
       renderDetail();
       return true;
     } catch (error) {
-      if (!current(token)) return false;
+      if (!currentDetail(token)) return false;
       setStatus('pm-config-status', formatError(error), 'is-error');
       return false;
     }
@@ -1188,8 +1266,12 @@ export function createPluginManagerView(state, {
   });
   $('pm-inspect-btn') && ($('pm-inspect-btn').onclick = () => void inspectPath());
   $('pm-detail-close-btn') && ($('pm-detail-close-btn').onclick = () => {
+    detailSequence++;
+    logsSequence++;
     selectedId = null;
     detailConfig = null;
+    detailLogs = null;
+    renderedConfig = null;
     setStatus('pm-config-status', '');
     render();
   });

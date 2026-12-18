@@ -752,66 +752,47 @@ impl PluginRegistry {
                         doc.plugins[existing_idx].origin = InstalledOrigin::Preset;
                         changed = true;
                     }
-                    if dir.join(MANIFEST_FILE).is_file() {
-                        let existing_path = existing_path.as_str();
-                        let existing_missing =
-                            !Path::new(existing_path).join(MANIFEST_FILE).is_file();
-                        let existing_program_missing = !plugin_program_available(
-                            Path::new(existing_path),
-                            &doc.plugins[existing_idx].manifest.command,
-                        );
-                        let existing_managed = existing_path.contains("/.mount_")
-                            || existing_path.contains("/desktop-runtime/");
-                        let target_canon = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
-                        let existing_canon = fs::canonicalize(existing_path)
-                            .unwrap_or_else(|_| PathBuf::from(existing_path));
-                        let source_changed = existing_canon != target_canon;
-                        // Refresh both relocated managed copies and the current
-                        // bundled path so app upgrades update preset metadata
-                        // without touching an operator-installed copy elsewhere.
-                        if (existing_missing
-                            || existing_program_missing
-                            || existing_managed
-                            || !source_changed)
-                            && let Some(path_str) = dir.to_str()
-                        {
-                            match load_manifest_from_path(path_str) {
-                                Ok(loaded)
-                                    if loaded.manifest.id == *preset_dir_name
-                                        && check_workspace_backend_conflict(
-                                            &doc,
-                                            Some(&doc.plugins[existing_idx].manifest.id),
-                                            &loaded.manifest,
-                                            doc.plugins[existing_idx].enabled,
-                                        )
-                                        .is_ok() =>
+                    // Only preset-origin plugins follow bundled upgrades and
+                    // relocations; operator-installed Local copies are never
+                    // overwritten even if their directory is temporarily absent.
+                    if doc.plugins[existing_idx].origin == InstalledOrigin::Preset
+                        && dir.join(MANIFEST_FILE).is_file()
+                        && let Some(path_str) = dir.to_str()
+                    {
+                        match load_manifest_from_path(path_str) {
+                            Ok(loaded)
+                                if loaded.manifest.id == *preset_dir_name
+                                    && check_workspace_backend_conflict(
+                                        &doc,
+                                        Some(&doc.plugins[existing_idx].manifest.id),
+                                        &loaded.manifest,
+                                        doc.plugins[existing_idx].enabled,
+                                    )
+                                    .is_ok() =>
+                            {
+                                let loaded_path = loaded.source_dir.to_string_lossy().into_owned();
+                                let rec = &mut doc.plugins[existing_idx];
+                                if rec.manifest != loaded.manifest
+                                    || rec.manifest_digest != loaded.digest
+                                    || rec.source_path != loaded_path
+                                    || rec.origin != InstalledOrigin::Preset
                                 {
-                                    let loaded_path =
-                                        loaded.source_dir.to_string_lossy().into_owned();
-                                    let rec = &mut doc.plugins[existing_idx];
-                                    if rec.manifest != loaded.manifest
-                                        || rec.manifest_digest != loaded.digest
-                                        || rec.source_path != loaded_path
-                                        || rec.origin != InstalledOrigin::Preset
-                                    {
-                                        rec.manifest = loaded.manifest;
-                                        rec.manifest_digest = loaded.digest;
-                                        rec.source_path = loaded_path;
-                                        rec.origin = InstalledOrigin::Preset;
-                                        rec.updated_at = now_rfc3339();
-                                        changed = true;
-                                    }
+                                    rec.manifest = loaded.manifest;
+                                    rec.manifest_digest = loaded.digest;
+                                    rec.source_path = loaded_path;
+                                    rec.origin = InstalledOrigin::Preset;
+                                    rec.updated_at = now_rfc3339();
+                                    changed = true;
                                 }
-                                Ok(_) => {
-                                    warnings
-                                        .push(format!("preset_refresh_skipped:{preset_dir_name}"));
-                                }
-                                Err(err) => {
-                                    warnings.push(format!(
-                                        "preset_refresh_invalid:{preset_dir_name}:{}",
-                                        err.message
-                                    ));
-                                }
+                            }
+                            Ok(_) => {
+                                warnings.push(format!("preset_refresh_skipped:{preset_dir_name}"));
+                            }
+                            Err(err) => {
+                                warnings.push(format!(
+                                    "preset_refresh_invalid:{preset_dir_name}:{}",
+                                    err.message
+                                ));
                             }
                         }
                     }
@@ -909,6 +890,28 @@ impl PluginRegistry {
         self.enabled_workspace_plugins()
             .into_iter()
             .find(|item| item.backend_id == backend_id)
+    }
+
+    /// Returns provider IDs declared by installed and enabled `provider` plugins.
+    pub fn enabled_provider_plugin_ids(&self) -> Vec<String> {
+        let Ok(_guard) = self.lock.lock() else {
+            return Vec::new();
+        };
+        let Ok(doc) = self.read_registry_strict() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for record in &doc.plugins {
+            if !record.enabled || record.manifest.kind != "provider" {
+                continue;
+            }
+            for provider in &record.manifest.provides.providers {
+                if !out.iter().any(|existing| existing == &provider.id) {
+                    out.push(provider.id.clone());
+                }
+            }
+        }
+        out
     }
 
     pub fn capabilities_manifest(&self, snapshot: &RuntimeSnapshot) -> Result<Value, RpcError> {
@@ -1331,12 +1334,17 @@ impl PluginRegistry {
             loaded.manifest.config_schema.as_ref(),
             &existing_cfg.values,
         );
+        let source_moved = override_path.is_some() && doc.plugins[index].source_path != source_str;
         let changed = doc.plugins[index].manifest_digest != loaded.digest
-            || doc.plugins[index].source_path != source_str;
+            || doc.plugins[index].source_path != source_str
+            || (source_moved && doc.plugins[index].origin != InstalledOrigin::Local);
         if changed {
             doc.plugins[index].manifest = loaded.manifest;
             doc.plugins[index].manifest_digest = loaded.digest;
             doc.plugins[index].source_path = source_str;
+            if source_moved {
+                doc.plugins[index].origin = InstalledOrigin::Local;
+            }
             doc.plugins[index].updated_at = now_rfc3339();
             doc.revision = doc
                 .revision
@@ -1372,11 +1380,13 @@ impl PluginRegistry {
             .find(|item| item.manifest.id == id)
             .ok_or_else(|| not_found_error(id))?;
         let config = self.read_config_rpc(id)?;
-        Ok(render_config_view(
-            id,
-            record.manifest.config_schema.as_ref(),
-            &config,
-        ))
+        let mut view = render_config_view(id, record.manifest.config_schema.as_ref(), &config);
+        if provider_config_managed_by_model_settings(&record.manifest)
+            && let Some(obj) = view.as_object_mut()
+        {
+            obj.insert("managed_by".into(), json!("provider.settings"));
+        }
+        Ok(view)
     }
 
     fn config_set(
@@ -1513,19 +1523,6 @@ impl PluginRegistry {
     }
 }
 
-fn plugin_program_available(source_dir: &Path, command: &str) -> bool {
-    let resolved = crate::plugin_supervisor::resolve_plugin_program(source_dir, command);
-    if resolved.is_file() {
-        return true;
-    }
-    if !command.contains('/') && !command.contains('\\') {
-        return std::env::var_os("PATH").is_some_and(|paths| {
-            std::env::split_paths(&paths).any(|dir| dir.join(command).is_file())
-        });
-    }
-    false
-}
-
 /// Best-effort discovery of a local `plugins/` sibling directory for bundled manifests.
 pub fn default_bundled_plugins_dir() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
@@ -1547,8 +1544,8 @@ pub fn default_bundled_plugins_dir() -> Option<PathBuf> {
 
 fn is_preset_source_path(source_path: &str, bundled_preset_dir: &Path) -> bool {
     let source = Path::new(source_path);
-    let target = fs::canonicalize(bundled_preset_dir)
-        .unwrap_or_else(|_| bundled_preset_dir.to_path_buf());
+    let target =
+        fs::canonicalize(bundled_preset_dir).unwrap_or_else(|_| bundled_preset_dir.to_path_buf());
     let existing = fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
     existing == target
         || source_path.contains("/.mount_")
@@ -1647,6 +1644,17 @@ fn builtin_webui_config_view() -> Value {
     })
 }
 
+fn provider_config_managed_by_model_settings(manifest: &PluginManifest) -> bool {
+    manifest.kind == "provider"
+        && manifest.config_schema.is_none()
+        && !manifest.provides.providers.is_empty()
+        && manifest
+            .provides
+            .providers
+            .iter()
+            .all(|provider| provider.protocol != "custom")
+}
+
 fn installed_view(record: &InstalledPlugin, restart_required: bool) -> Value {
     installed_view_with_status(record, restart_required, false, None)
 }
@@ -1727,6 +1735,9 @@ fn installed_view_with_status(
     });
     if let Some(obj) = view.as_object_mut() {
         obj.insert("provides".into(), json!(record.manifest.provides));
+        if provider_config_managed_by_model_settings(&record.manifest) {
+            obj.insert("config_managed_by".into(), json!("provider.settings"));
+        }
         if let Some(proto) = managed.and_then(|s| s.workspace_protocol.as_deref()) {
             obj.insert("workspace_protocol".into(), json!(proto));
         }

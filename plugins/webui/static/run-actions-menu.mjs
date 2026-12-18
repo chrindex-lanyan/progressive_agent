@@ -45,8 +45,7 @@ export function createRunActionsMenu(doc = document, {onChange = () => {}} = {})
   function handleMenuClick(event) {
     if (event?.target?.closest?.('button')) close({restoreFocus: true});
   }
-  toggle.addEventListener?.('click', event => {
-    event?.stopPropagation?.();
+  toggle.addEventListener?.('click', () => {
     toggleOpen();
   });
   menu.addEventListener?.('click', handleMenuClick);

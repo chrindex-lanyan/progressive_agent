@@ -2,6 +2,7 @@ import {$,status} from './dom.mjs';
 import {el} from '../renderers/safe.mjs';
 import {operationId} from '../state.mjs';
 import {humanizeError} from '../rpc.mjs';
+import {matchesWorkspace} from '../search-match.mjs';
 
 export const WORKSPACE_LIFECYCLE_CAPABILITIES = Object.freeze(['workspace.get','workspace.list','workspace.archive','workspace.restore']);
 export const workspaceStateSupported = state => !!state?.authenticated && state.capabilities?.has?.('workspace.get') === true;
@@ -249,8 +250,8 @@ export function createWorkspaceArchive({available, active, scope, list, openMana
     if (!output) return;
     reload.disabled = loading || opening;
     output.setAttribute('aria-busy',String(loading));
-    const query = search.value.trim().toLowerCase();
-    const matches = rows.filter(row => [row.name,row.path,row.id].some(value => value.toLowerCase().includes(query)));
+    const query = search.value;
+    const matches = rows.filter(row => matchesWorkspace(row, query));
     output.replaceChildren(...matches.map(row => {
       const item = el(document,'li','card');
       item.append(el(document,'strong','',row.name), el(document,'p','history-reference',row.path), el(document,'p','hint',`ID：${row.id}`));

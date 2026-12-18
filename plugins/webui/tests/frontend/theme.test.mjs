@@ -187,7 +187,7 @@ test('sidebar footer theme toggle switches directly and stays in sync with setti
   assert.ok(menu > 0 && toggleIndex > menu, 'theme toggle sits to the right of the settings menu button');
   assert.match(html, /<button id="theme-toggle"[\s\S]*?class="ui-icon theme-icon-moon"[\s\S]*?class="ui-icon theme-icon-sun"[\s\S]*?<\/button>/);
   const styles = asset('styles.css');
-  assert.match(styles, /\.sidebar-footer #theme-toggle\{[^}]*width:34px;height:34px;min-height:34px;/);
+  assert.match(styles, /\.sidebar-footer #theme-toggle\{[^}]*width:30px;height:30px;min-height:30px;/);
   assert.match(styles, /\.theme-toggle \.theme-icon-sun\{display:none\}/);
   assert.match(styles, /:root\[data-theme="dark"\] \.theme-toggle \.theme-icon-sun\{display:inline-block\}/);
   assert.match(styles, /:root\[data-theme="dark"\] \.theme-toggle \.theme-icon-moon\{display:none\}/);

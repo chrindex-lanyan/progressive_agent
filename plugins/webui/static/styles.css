@@ -8,8 +8,8 @@
   --pad-x:clamp(16px,2vw,24px);
   --text-xs:11.5px;
   --text-sm:12.5px;
-  --text-base:14px;
-  --text-body:15px;
+  --text-base:13.5px;
+  --text-body:13.5px;
   --radius-xs:5px;
   --radius-sm:7px;
   --radius-md:10px;
@@ -74,10 +74,10 @@ a{color:var(--blue);overflow-wrap:anywhere;text-decoration-thickness:1px;text-un
 .theme-toggle .theme-icon-sun{display:none}
 :root[data-theme="dark"] .theme-toggle .theme-icon-sun{display:inline-block}
 :root[data-theme="dark"] .theme-toggle .theme-icon-moon{display:none}
-.sidebar-footer #theme-toggle{display:inline-flex;align-items:center;justify-content:center;flex:none;width:34px;height:34px;min-height:34px;padding:0;border-radius:8px}
+.sidebar-footer #theme-toggle{display:inline-flex;align-items:center;justify-content:center;flex:none;width:30px;height:30px;min-height:30px;padding:0;border-radius:8px}
 .app-menu-root{position:relative;flex:none;z-index:12}
-.app-menu-root .app-menu-btn{width:34px;height:34px;min-height:34px;padding:0;display:inline-flex;align-items:center;justify-content:center;border-radius:8px}
-.sidebar-footer #theme-toggle .ui-icon,.app-menu-root .app-menu-btn .ui-icon{width:16px;height:16px}
+.app-menu-root .app-menu-btn{width:30px;height:30px;min-height:30px;padding:0;display:inline-flex;align-items:center;justify-content:center;border-radius:8px}
+.sidebar-footer #theme-toggle .ui-icon,.app-menu-root .app-menu-btn .ui-icon{width:15px;height:15px}
 .app-menu{position:absolute;right:0;top:calc(100% + 6px);min-width:176px;padding:5px;background:var(--card-bg);border:1px solid var(--line);border-radius:var(--radius-md);box-shadow:var(--shadow-md);display:flex;flex-direction:column;gap:2px}
 .sidebar-footer .app-menu{left:auto;right:2px;top:auto;bottom:calc(100% + 6px);max-width:calc(100% - 4px)}
 .app-menu button{display:block;width:100%;text-align:left;min-height:34px;padding:6px 10px;border-color:transparent;background:transparent;font-size:13px;border-radius:6px;white-space:nowrap}
@@ -222,9 +222,9 @@ body[data-resizing="true"]{cursor:col-resize;-webkit-user-select:none;user-selec
 .chat-header .muted{font-size:12px;max-width:640px;overflow-wrap:anywhere;margin-bottom:6px}
 #chat-meta{animation:none}
 .chat-header button{white-space:nowrap}
-#sidebar-toggle,#inspector-toggle{position:relative;display:inline-flex;align-items:center;justify-content:center;flex:none;width:34px;height:34px;min-height:34px;padding:0;border:1px solid transparent;border-radius:8px;background:transparent;color:var(--muted-strong);box-shadow:none;line-height:1}
+#sidebar-toggle,#inspector-toggle{position:relative;display:inline-flex;align-items:center;justify-content:center;flex:none;width:30px;height:30px;min-height:30px;padding:0;border:1px solid transparent;border-radius:8px;background:transparent;color:var(--muted-strong);box-shadow:none;line-height:1}
 #sidebar-toggle:hover:not(:disabled),#inspector-toggle:hover:not(:disabled){background:var(--state-hover);border-color:transparent;color:var(--text-strong)}
-#sidebar-toggle .sidebar-toggle-icon,#inspector-toggle .inspector-toggle-icon{display:block;width:18px;height:18px}
+#sidebar-toggle .sidebar-toggle-icon,#inspector-toggle .inspector-toggle-icon{display:block;width:16px;height:16px}
 #inspector-toggle #attention-count{position:absolute;top:-5px;right:-5px;min-width:16px;height:16px;padding:0 4px;border-radius:999px;background:var(--warn);color:var(--on-accent);font-size:10px;font-weight:600;line-height:16px;text-align:center;box-shadow:0 0 0 2px var(--paper)}
 .badge{display:inline-flex;align-items:center;gap:4px;border:1px solid var(--line);border-radius:6px;padding:2px 7px;font-size:var(--text-xs);line-height:1.35;font-weight:500;color:var(--muted-strong);background:var(--soft);overflow-wrap:anywhere}
 .source{background:var(--tint);color:var(--blue)}
@@ -976,10 +976,10 @@ div.settings-toggle-row{cursor:default}
 .session-management-action[data-tooltip]:hover::after,.session-management-action[data-tooltip]:focus-visible::after{opacity:1}
 .settings-toggle-label{font-size:12.5px;font-weight:600;line-height:1.4;overflow-wrap:anywhere}
 .settings-toggle-hint{font-size:var(--text-xs);line-height:1.45;color:var(--muted);font-weight:400;overflow-wrap:anywhere}
-.settings-toggle-input[type=checkbox]{appearance:none;-webkit-appearance:none;flex:none;width:38px;height:22px;min-height:0;margin:0;padding:0;border:1px solid var(--field-line);border-radius:999px;background:var(--field-bg);position:relative;cursor:pointer;transition:background .15s,border-color .15s}
-.settings-toggle-input[type=checkbox]::before{content:'';position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:var(--muted-strong);transition:transform .15s,background .15s}
+.settings-toggle-input[type=checkbox]{appearance:none;-webkit-appearance:none;flex:none;width:32px;height:18px;min-height:0;margin:0;padding:0;border:1px solid var(--field-line);border-radius:999px;background:var(--field-bg);position:relative;cursor:pointer;transition:background .15s,border-color .15s}
+.settings-toggle-input[type=checkbox]::before{content:'';position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:var(--muted-strong);transition:transform .15s,background .15s}
 .settings-toggle-input[type=checkbox]:checked{background:var(--blue);border-color:var(--blue)}
-.settings-toggle-input[type=checkbox]:checked::before{transform:translateX(16px);background:var(--on-accent)}
+.settings-toggle-input[type=checkbox]:checked::before{transform:translateX(14px);background:var(--on-accent)}
 .settings-toggle-input[type=checkbox]:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
 .settings-toggle-input[type=checkbox]:disabled{opacity:.5;cursor:not-allowed}
 /* Boolean switches share one sliding switch geometry across settings and inspector panels. */
@@ -1603,10 +1603,10 @@ div.settings-toggle-row{cursor:default}
   align-items:center;
   justify-content:center;
   flex:none;
-  width:34px;
-  height:34px;
-  min-height:34px;
-  max-height:34px;
+  width:30px;
+  height:30px;
+  min-height:30px;
+  max-height:30px;
   padding:0;
   border:1px solid transparent;
   border-radius:50%;
@@ -1686,15 +1686,15 @@ div.settings-toggle-row{cursor:default}
   display:inline-flex;
   align-items:center;
   justify-content:center;
-  gap:5px;
-  height:32px;
-  min-height:32px;
-  padding:0 11px 0 9px;
+  gap:4px;
+  height:28px;
+  min-height:28px;
+  padding:0 10px 0 8px;
   border:1px solid var(--line);
   border-radius:999px;
   background:var(--card-bg);
   color:var(--text);
-  font-size:12.5px;
+  font-size:12px;
   font-weight:550;
   line-height:1;
   box-shadow:var(--shadow-sm);
@@ -2644,10 +2644,10 @@ div.settings-toggle-row{cursor:default}
   gap:6px 8px;
 }
 :root[data-style="material-design"] .composer-attachment-bar button#composer-attachment-toggle{
-  width:30px;
-  height:30px;
-  min-width:30px;
-  min-height:30px;
+  width:26px;
+  height:26px;
+  min-width:26px;
+  min-height:26px;
   padding:0;
   display:inline-grid;
   place-items:center;
@@ -2655,6 +2655,10 @@ div.settings-toggle-row{cursor:default}
   border-radius:999px;
   background:var(--soft);
   color:var(--muted-strong);
+}
+:root[data-style="material-design"] .composer-attachment-bar button#composer-attachment-toggle .ui-icon{
+  width:13px;
+  height:13px;
 }
 :root[data-style="material-design"] .composer-attachment-bar button#composer-attachment-toggle:hover:not(:disabled),
 :root[data-style="material-design"] .composer-attachment-bar button#composer-attachment-toggle[aria-expanded="true"]{
@@ -2679,19 +2683,19 @@ div.settings-toggle-row{cursor:default}
 :root[data-style="material-design"] .composer-picker button.composer-picker-trigger{
   display:inline-flex;
   align-items:center;
-  gap:5px;
+  gap:4px;
   max-width:min(18rem,48vw);
   min-width:0;
-  height:30px;
-  min-height:30px;
+  height:28px;
+  min-height:28px;
   padding:0 6px 0 7px;
   border:1px solid transparent;
-  border-radius:9px;
+  border-radius:8px;
   background:transparent;
   color:var(--muted-strong);
-  font-size:12.5px;
+  font-size:12px;
   font-weight:520;
-  line-height:1;
+  line-height:1.45;
   box-shadow:none;
   cursor:pointer;
   white-space:nowrap;
@@ -2726,7 +2730,9 @@ div.settings-toggle-row{cursor:default}
   overflow:hidden;
   text-overflow:ellipsis;
   white-space:nowrap;
-  font-size:12.5px;
+  font-size:12px;
+  line-height:1.45;
+  padding-block:1px;
   color:inherit;
 }
 :root[data-style="material-design"] .composer-picker-trigger[data-placeholder="true"] .composer-picker-value{
@@ -2850,7 +2856,9 @@ div.settings-toggle-row{cursor:default}
   overflow:hidden;
   text-overflow:ellipsis;
   white-space:nowrap;
-  font-size:12.5px;
+  font-size:12px;
+  line-height:1.45;
+  padding-block:1px;
   color:inherit;
 }
 :root[data-style="material-design"] .composer-picker-option-hint{
@@ -2905,19 +2913,19 @@ div.settings-toggle-row{cursor:default}
 :root[data-style="material-design"] .composer-thinking-control button.composer-thinking-trigger{
   display:inline-flex;
   align-items:center;
-  gap:5px;
+  gap:4px;
   max-width:min(12rem,44vw);
   min-width:0;
-  height:30px;
-  min-height:30px;
+  height:28px;
+  min-height:28px;
   padding:0 6px 0 7px;
   border:1px solid transparent;
-  border-radius:9px;
+  border-radius:8px;
   background:transparent;
   color:var(--muted-strong);
-  font-size:12.5px;
+  font-size:12px;
   font-weight:520;
-  line-height:1;
+  line-height:1.45;
   box-shadow:none;
   cursor:pointer;
   white-space:nowrap;
@@ -3144,14 +3152,18 @@ div.settings-toggle-row{cursor:default}
   cursor:default;
 }
 :root[data-style="material-design"] .composer-footer button#send-btn{
-  width:34px;
-  height:34px;
-  min-width:34px;
-  min-height:34px;
+  width:28px;
+  height:28px;
+  min-width:28px;
+  min-height:28px;
   padding:0;
   display:inline-grid;
   place-items:center;
   border-radius:999px;
+}
+:root[data-style="material-design"] .composer-footer button#send-btn .composer-send-icon{
+  width:14px;
+  height:14px;
 }
 :root[data-style="material-design"] .composer-footer button#send-btn:disabled{
   background:var(--soft);
@@ -5960,15 +5972,15 @@ button.list-fold-toggle.list-fold-toggle-inline{
 .composer-send-group{position:relative;display:inline-flex;align-items:center;gap:2px;flex:none}
 .composer-run-control{position:static}
 .composer-run-control[hidden]{display:none!important}
-.composer-run-toggle{display:inline-flex;align-items:center;justify-content:center;flex:none;width:34px;min-width:34px;height:34px;min-height:34px;padding:0;border:0;border-radius:999px;background:transparent;color:var(--muted);line-height:1;box-shadow:none}
+.composer-run-toggle{display:inline-flex;align-items:center;justify-content:center;flex:none;width:26px;min-width:26px;height:26px;min-height:26px;padding:0;border:0;border-radius:999px;background:transparent;color:var(--muted);line-height:1;box-shadow:none}
 .composer-run-toggle:hover:not(:disabled),.composer-run-toggle[aria-expanded="true"]{background:var(--tint);color:var(--blue)}
 .composer-run-toggle[data-state="running"],.composer-run-toggle[data-state="resumable"],.composer-run-toggle[data-reset="true"]{color:var(--blue)}
 .composer-run-toggle[data-state="stopping"],.composer-run-toggle[data-state="review"]{color:var(--warn)}
 .composer-run-toggle:focus-visible{outline:2px solid var(--focus,var(--blue));outline-offset:2px}
-.composer-run-toggle svg{display:block;flex:none;width:16px;height:16px;transition:transform .12s ease}
+.composer-run-toggle svg{display:block;flex:none;width:12px;height:12px;transition:transform .12s ease}
 .composer-run-toggle[aria-expanded="true"] svg{transform:rotate(180deg)}
-.composer-footer button#run-actions-toggle{min-width:34px;width:34px;min-height:34px;height:34px;padding:0;border:0;border-radius:999px;flex:none}
-:root[data-style="material-design"] .composer-footer button#run-actions-toggle{min-width:34px;width:34px;min-height:34px;height:34px;padding:0;border-radius:999px;background:transparent}
+.composer-footer button#run-actions-toggle{min-width:26px;width:26px;min-height:26px;height:26px;padding:0;border:0;border-radius:999px;flex:none}
+:root[data-style="material-design"] .composer-footer button#run-actions-toggle{min-width:26px;width:26px;min-height:26px;height:26px;padding:0;border-radius:999px;background:transparent}
 :root[data-style="material-design"] .composer-footer button#run-actions-toggle:hover:not(:disabled),
 :root[data-style="material-design"] .composer-footer button#run-actions-toggle[aria-expanded="true"]{background:var(--tint);color:var(--blue)}
 .run-actions-menu{position:absolute;right:0;bottom:calc(100% + 8px);z-index:45;display:flex;flex-direction:column;gap:7px;width:max-content;min-width:128px;max-width:min(188px,calc(100vw - 24px));max-height:calc(100dvh - 96px);overflow:auto;padding:7px;border:1px solid var(--line-soft);border-radius:12px;background:var(--card-bg);color:var(--text);box-shadow:var(--shadow-lg)}
@@ -5980,7 +5992,7 @@ button.list-fold-toggle.list-fold-toggle-inline{
 .composer-footer .run-actions-menu .run-budget-toggle:has(input:checked){background:var(--tint);border-color:var(--blue)}
 .composer-footer .run-actions-menu .run-budget-toggle .settings-toggle-copy{display:flex;flex-direction:column;gap:2px;min-width:0}
 .composer-footer .run-actions-menu .run-budget-toggle .settings-toggle-label{font-size:12px;font-weight:600;line-height:1.3;color:var(--text-strong)}
-.composer-footer .run-actions-menu .run-budget-toggle .settings-toggle-input{width:38px;height:22px;min-height:0;margin:0;flex:none}
+.composer-footer .run-actions-menu .run-budget-toggle .settings-toggle-input{width:32px;height:18px;min-height:0;margin:0;flex:none}
 .composer-footer .run-actions-menu .run-action{display:flex;align-items:center;width:100%;min-width:0;min-height:30px;height:auto;padding:5px 8px;border:1px solid var(--line);border-radius:8px;background:var(--card-bg);color:var(--text-strong);text-align:left;white-space:normal;line-height:1.3;box-shadow:none;transition:background .12s ease,border-color .12s ease,color .12s ease}
 .composer-footer .run-actions-menu .run-action:hover:not(:disabled){background:var(--tint);border-color:var(--blue);color:var(--text-strong)}
 .composer-footer .run-actions-menu .run-action-label{display:block;font-size:12px;font-weight:600;line-height:1.3;color:var(--text-strong)}
@@ -6796,16 +6808,24 @@ button.list-fold-toggle.list-fold-toggle-inline{
 }
 :root[data-style="material-design"] .msg-row.msg-user{
   margin:0 0 12px auto;
-  padding:8px 13px;
+  padding:7px 12px;
   border-radius:14px 14px 4px 14px;
-  font-size:14px;
-  line-height:1.56;
+  font-size:13.5px;
+  line-height:1.58;
 }
 :root[data-style="material-design"] .msg-row.msg-assistant{
   margin:0 auto 12px;
   padding:2px 0 4px;
-  font-size:14.5px;
-  line-height:1.62;
+  font-size:13.5px;
+  line-height:1.64;
+}
+:root[data-style="material-design"] .markdown p{
+  margin:0 0 .75em;
+}
+:root[data-style="material-design"] .markdown pre{
+  padding:11px 14px;
+  font-size:12.5px;
+  line-height:1.55;
 }
 :root[data-style="material-design"] .msg-row.msg-assistant+.msg-row.msg-assistant:not(.has-reasoning){
   padding-top:10px;
@@ -6854,10 +6874,10 @@ button.list-fold-toggle.list-fold-toggle-inline{
 :root[data-style="material-design"] .composer #composer-input,
 :root[data-style="material-design"] .composer #composer-input:focus,
 :root[data-style="material-design"] .composer #composer-input:focus-visible{
-  min-height:36px;
+  min-height:34px;
   padding:1px 4px 2px 0;
-  font-size:14px;
-  line-height:1.52;
+  font-size:13.5px;
+  line-height:1.54;
 }
 :root[data-style="material-design"] .session-pulse{
   gap:2px 10px;

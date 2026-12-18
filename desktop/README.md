@@ -13,12 +13,12 @@ AppImage 打包。完整方案见
   日志轮转。无图形库依赖，可直接 `cargo test`。
 - `src-tauri/`：薄 Tauri 2 壳，独立 `Cargo.lock`，调用 `shell-core` 与 Linux GTK3
   原生对话框（复用 Tauri 已链接的 `gtk`/`gdk` crate，不注册任何 Tauri IPC 命令）。
-- `runtime/`：打包前暂存 musl Core、WebUI 和 `runtime-manifest.json` 的目录
+- `runtime/`：打包前暂存 musl Core、WebUI、可选预置 SSH 插件（`plugins/ssh/pa-workspace-ssh` 与 `helpers/*/pa-helper`）、许可文件与 `runtime-manifest.json` 的目录
   （产物被 `.gitignore` 忽略，不提交到仓库）。
 - `scripts/stage-runtime.sh`：把 musl 构建产物复制到 `runtime/` 并原子生成
   `runtime-manifest.json`。
 
-## 已实现（Phase 1 + Phase 2 代码 + Phase 3 配置准备）
+## 已实现（Phase 1–3：桌面壳、运行时托管与 AppImage 打包）
 
 - 启动参数：支持 `-c, --config <PATH>`（透传给 Core）、`-d, --data-dir <DIR>`
   （相对路径按调用方当前工作目录解析）、`-h, --help` 与 `-V, --version`。
@@ -33,7 +33,7 @@ AppImage 打包。完整方案见
   `ingress-settings.json` 覆盖桌面端分配的 loopback 端口与一次性 token。
 - runtime manifest 校验、SHA-256 校验，以及资源无执行位时复制到
   `$XDG_DATA_HOME/progressive-agent/desktop-runtime/<version>/`（0700 目录；
-  仅 Core/WebUI 设为 0755，其余文件 0644）；复用缓存前逐项核对与源 manifest 的
+  仅 Core、WebUI 与预置 SSH 插件（`plugins/ssh/pa-workspace-ssh`）设为 0755，其余文件 0644）；复用缓存前逐项核对与源 manifest 的
   SHA-256 一致，防止同版本重打包或缓存篡改沿用旧文件。
 - 选择空闲 loopback 端口；每次启动生成 32 字节随机 token，经
   `PA_DEBUG_UI_TOKEN` 注入，日志和 Debug 输出均不包含 token。
@@ -63,11 +63,11 @@ AppImage 打包。完整方案见
     取消即中止下载，下载失败弹原生错误提示）。
   - 禁用 Tauri 拖拽拦截（让 HTML5 拖拽直达 WebUI）、启用剪贴板访问、同步 `document.title`
     到原生窗口标题。
-  - Linux 无边框窗口（`decorations(false)`）：WebUI 顶栏充当自定义标题栏，右侧提供
-    最小化/最大化/关闭按钮；壳层通过 WebKit 脚本消息处理器仅接受 `minimize`、
-    `toggle-maximize`、`close`、`drag` 四个固定动作，不向页面开放 Tauri IPC。
+  - Linux 无边框窗口（`decorations(false)`）：WebUI 顶栏与启动/错误页（`frontend/index.html`）均充当自定义标题栏，提供
+    拖拽与最小化/最大化/关闭按钮；壳层通过 WebKit 脚本消息处理器仅接受 `minimize`、
+    `toggle-maximize`、`close`、`drag` 四个固定动作，不向页面开放 Tauri IPC；若脚本处理器挂载失败则自动回退原生标题栏。
 - Linux 图形兼容：进程入口在检测到 Wayland 会话或 NVIDIA DRM 节点（无可用 DRM 节点时
-  才回退检查 `nvidia-drm`/`nvidia` 内核模块）且用户未显式设置
+  才回退检查 `nvidia_drm`/`nvidia` 内核模块）且用户未显式设置
   `WEBKIT_DISABLE_DMABUF_RENDERER` 时，自动设置 `WEBKIT_DISABLE_DMABUF_RENDERER=1`，
   规避 WebKitGTK 4.1 DMA-BUF 渲染器在 NVIDIA 上的 GBM 分配失败
   （`Failed to create GBM buffer ... 权限不够`，窗口空白）及 Wayland 合成异常；混合显卡
@@ -81,15 +81,13 @@ AppImage 打包。完整方案见
   `scripts/license_inventory.py` 支持 `--manifest-dir desktop` 与
   `--manifest-dir desktop/src-tauri` 生成和核对桌面端依赖许可证清单。
 
-## 尚待实机完成（Phase 3 打包与 Ubuntu 22.04 验收）
+## 尚待目标发行版收尾（Ubuntu 22.04 基线验收）
 
-- Ubuntu 22.04（WebKitGTK 4.1 + GTK3 + AppIndicator）真实链接构建与 AppImage 打包。
-- 实机验收：`WebviewWindow::set_cookie` 行为与回退路径、GNOME/KDE 托盘可见性
+- Debian 12 已完成真实链接与 `./pack.sh` AppImage 构建（含正式品牌图标、`v0.2.4` 发布产物及 `.sha256`）；仍待在目标基线 **Ubuntu 22.04** 容器验证 glibc 兼容性构建。
+- 目标桌面环境实机复核：WebKitGTK `CookieManager::add_cookie` 写入与一次性登录回退路径、GNOME/KDE 托盘可见性
   （含 GNOME 未装 AppIndicator 扩展时的关闭行为）、DBus 单实例、原生下载/拖拽/剪贴板、
   AppImage 手动替换升级和进程回收。
-- 发布说明与 SHA-256 清单；品牌图标已与 WebUI 共用 `icon.svg` 并重新生成
-  `src-tauri/icons/` PNG，打包前需在目标系统复核 AppImage/托盘显示效果。
-- 基于桌面锁文件补齐第三方许可证核对材料（含 WebKitGTK/GTK 等系统运行库声明）。
+- 基于桌面锁文件按需导出第三方许可证核对材料（含 WebKitGTK/GTK 等系统运行库说明）。
 
 ## 构建
 
@@ -149,8 +147,8 @@ pkg-config --exists \
 若需要分步手工构建 musl Core/WebUI 再暂存 runtime（仓库根 `.cargo/config.toml` 已默认指定 musl，与 `./pack.sh` 共用 `target/x86_64-unknown-linux-musl` 缓存）：
 
 ```bash
-cargo build --release
-cargo build --release -p pa-webui --bin webui
+# 仓库根 Cargo.toml default-members 已包含 progressive-agent、webui、pa-workspace-ssh 与 pa-helper
+cargo build --release --locked --bins
 desktop/scripts/stage-runtime.sh
 ```
 
@@ -189,8 +187,8 @@ PA_DESKTOP_RUNTIME_DIR="$PWD/../runtime" cargo run
 桌面端可执行文件与 AppImage 支持按项目或环境指定配置文件和数据目录：
 
 ```bash
-./release-v0.1.0-progressive_agent-desktop-x86_64.AppImage --help
-./release-v0.1.0-progressive_agent-desktop-x86_64.AppImage \
+./release-vX.Y.Z-progressive_agent-desktop-x86_64.AppImage --help
+./release-vX.Y.Z-progressive_agent-desktop-x86_64.AppImage \
   --config ./config/local.toml \
   --data-dir ./.progressive-agent
 ```
@@ -233,8 +231,4 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-`src-tauri` 已用临时假 `pkg-config` 完成 `cargo check --all-targets` 和
-`cargo clippy --all-targets -- -D warnings`，用于捕获 Rust 类型/API 错误；
-这不等于真实链接构建。WebKitGTK `set_cookie` 行为、托盘可见性、DBus 单实例、
-AppImage 启动、原生对话框交互和进程回收必须在 Ubuntu 22.04（或等价 CI 容器）验证；
-当前开发机（Debian 12）缺少 `webkit2gtk-4.1`、GTK3、libsoup3 和 appindicator。
+`desktop/shell-core` 当前包含 78 项单元测试；Debian 12 环境下已安装完整 GTK3/WebKitGTK 4.1 依赖并跑通 `src-tauri` 真实链接与 `./pack.sh --package desktop` AppImage 构建。WebKitGTK `CookieManager::add_cookie` 写入与回退、托盘可见性、DBus 单实例、跨发行版 glibc 基线、原生对话框交互和进程回收仍需在 Ubuntu 22.04（或等价 CI 容器）与 GNOME/KDE 实机最终复核。

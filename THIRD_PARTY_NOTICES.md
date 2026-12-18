@@ -15,7 +15,7 @@ python3 scripts/license_inventory.py
 python3 scripts/license_inventory.py --check
 ~~~
 
-更新依赖后再次执行 fetch → 生成 → check；不手工修改生成文本。缺少版权/许可原文或需人工复核的条目会使命令非零退出，不能当作完成。
+更新依赖后再次执行 fetch → 生成 → check；不手工修改生成文本（桌面壳独立锁文件可用 `--manifest-dir desktop` 与 `--manifest-dir desktop/src-tauri`，详见 [desktop/README.md](desktop/README.md)）。缺少版权/许可原文或需人工复核的条目会使命令非零退出，不能当作完成。
 
 ## 单文件导出
 
@@ -34,7 +34,7 @@ python3 scripts/license_inventory.py --output ./target/licenses-custom --export 
 
 ## 缺少许可文本的依赖
 
-生成器优先使用各 crate 发布包内的许可文件；仅对发布包遗漏文本的少数精确 name/version，使用 [third_party/license-overrides/index.json](<third_party/license-overrides/index.json>) 中经人工审核、固定提交 URL 与 SHA-256 绑定的补充原文。当前登记 `r-efi` 5.3.0/6.0.0、`selectors` 0.41.0（MPL-2.0）与 `winapi-i686-pc-windows-gnu`、`winapi-x86_64-pc-windows-gnu` 0.4.0；override 不替代 crate 已有文本，也不改变其 SPDX。其他依赖缺少可用的许可/版权原文时，生成或 `--check` 会非零退出并要求人工核对，不会把所有依赖改称 MIT。
+生成器优先使用各 crate 发布包内的许可文件；仅对发布包遗漏文本的少数精确 name/version，使用 [third_party/license-overrides/index.json](<third_party/license-overrides/index.json>) 中经人工审核、固定提交 URL 与 SHA-256 绑定的补充原文。当前共登记 10 项补充：`delegate` 0.13.5、`pageant` 0.2.5、`r-efi` 5.3.0/6.0.0、`russh` 0.66.1、`russh-cryptovec` 0.66.0、`russh-util` 0.66.0、`selectors` 0.41.0（MPL-2.0）以及 `winapi-i686-pc-windows-gnu`、`winapi-x86_64-pc-windows-gnu` 0.4.0；override 不替代 crate 已有文本，也不改变其 SPDX。其他依赖缺少可用的许可/版权原文时，生成或 `--check` 会非零退出并要求人工核对，不会把所有依赖改称 MIT。
 
 WebUI 静态资源还内嵌了单文件第三方前端库 `KaTeX v0.16.47`（MIT 许可，Copyright (c) 2013-2020 Khan Academy and other contributors，随 `plugins/webui/static/vendor/katex.min.js` 打包进 `webui` 二进制）。
 

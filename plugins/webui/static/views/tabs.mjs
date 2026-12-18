@@ -132,7 +132,7 @@ export function createPanelTabs(nav, entries, {document: doc = globalThis.docume
     nav.hidden = available.length === 0;
     if (selected !== previous) revealSelected();
     updateScrollButtons();
-    const lostOwner=owner&&(!visible(owner)||(owner.panel.contains?.(focused)&&owner.id!==selected));
+    const lostOwner=owner&&(!visible(owner)||(owner.members.some(panel=>panel.contains?.(focused))&&owner.id!==selected));
     const scrollFocusLost=[scrollPrev, scrollNext].some(button => button && focused === button && (button.hidden || button.disabled));
     if(lostOwner||scrollFocusLost) {
       (available.find(entry=>entry.id===selected)?.button??fallback)?.focus({preventScroll:true});

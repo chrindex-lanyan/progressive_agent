@@ -557,10 +557,12 @@ test('inspector tabs show all categories and use scroll arrows only on overflow'
   assert.match(styles, /\.inspector-nav-scroll\[hidden\]\{display:none!important\}/);
 });
 
-test('workspace tree uses one compact spacing layer per row', () => {
-  assert.match(styles, /\.workbench-project-row\{[^}]*gap:2px;[^}]*padding:0;/);
-  assert.match(styles, /\.workbench-project-row button\.workbench-project-toggle\{\s*flex:1 1 auto;[\s\S]*?padding:3px 6px 3px 4px;/);
-  assert.match(styles, /\[data-workspace-sessions\]\{margin-inline-start:14px;padding-inline-start:9px;[^}]*margin-top:2px;margin-bottom:4px\}/);
+test('workspace tree uses uniform aligned spacing per row', () => {
+  assert.match(styles, /\.workbench-list>li\+li,\.workbench-directory-list>li\+li\{margin-top:4px\}/);
+  assert.match(styles, /\.workbench-project-row\{[^}]*gap:2px;[^}]*min-height:32px;[^}]*padding:1px 2px;/);
+  assert.match(styles, /\.workbench-project-row button\.workbench-project-toggle\{\s*flex:1 1 auto;[\s\S]*?min-height:30px;[\s\S]*?padding:4px 6px 4px 5px;/);
+  assert.match(styles, /\.workbench-project-status:empty\{display:none\}/);
+  assert.match(styles, /\[data-workspace-sessions\]\{margin-inline-start:14px;padding-inline-start:9px;[^}]*margin-top:3px;margin-bottom:6px\}/);
   assert.match(styles, /\[data-workspace-sessions\] li button\{[^}]*padding:5px 7px;/);
   assert.match(styles, /\[data-workspace-sessions\] li\.workbench-session-row::before\{[^}]*left:-9px;[^}]*width:7px/);
   assert.match(styles, /\[data-workspace-sessions\] li button\.workbench-session-open\{[^}]*display:flex;[^}]*gap:6px/);
@@ -604,4 +606,25 @@ test('WebUI audit fixes eliminate undefined CSS tokens, pseudo-element collision
   assert.match(styles, /\.pending-approval-dock\{[^}]*background:linear-gradient\(180deg,var\(--card-bg\) 0%,var\(--tray-bg\) 100%\)/);
   assert.doesNotMatch(styles, /[●↳]/);
   assert.match(styles, /\.approval-actions button\[data-submitting=true\]::before,[\s\S]*?\.wf-new-submit\.is-busy \.wf-new-glyph\{\s*animation:none/);
+});
+
+test('deep WebUI screening fixes protect field-help triggers, active/hover specificity, and borderless code editor', () => {
+  assert.match(styles, /\.settings-thinking-mapping button:not\(\.field-help-trigger\):not\(\.settings-thinking-add-toggle\)/);
+  assert.match(styles, /:root\[data-style="material-design"\] button\.field-help-trigger\{[^}]*width:18px;\s*height:18px;[^}]*padding:0;\s*color:transparent;\s*font-size:0;/);
+  assert.match(styles, /:root\[data-style="material-design"\] button\.field-help-trigger:hover:not\(:disabled\)[\s\S]*?color:transparent;\s*font-size:0;/);
+  assert.match(styles, /\.field-help-panel\{[^}]*font-weight:400;/);
+  assert.match(styles, /:root\[data-style="material-design"\] button\.session-attention\{[^}]*min-height:26px;[^}]*background:var\(--warn-bg\);/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.tool-raw-toggle\{[^}]*min-height:22px;/);
+  assert.match(styles, /:root\[data-style="material-design"\] button\.tool-raw-toggle:hover:not\(:disabled\)/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.history-gap-action,[\s\S]*?min-height:26px;/);
+  assert.match(styles, /:root\[data-style="material-design"\] button\.wf-tree-row\.is-selected:hover:not\(:disabled\)/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.inspector-space-switch button\{[^}]*border:1px solid transparent;/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.settings-head \.icon-button\{[^}]*width:32px;\s*height:32px;/);
+  assert.doesNotMatch(styles, /:root\[data-style="material-design"\] :is\(input:not\(\[type=checkbox\]\):not\(\[type=radio\]\),textarea,select\)/);
+  assert.doesNotMatch(styles, /:is\(\.cards>li,[^)]*#preview-box\)/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.wf-editor-wrap textarea:focus,[\s\S]*?border:0;\s*box-shadow:none;/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.composer-footer \.run-actions-menu \.run-action-resume:hover:not\(:disabled\)\{background:var\(--fill-hover\)/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.composer-footer \.run-actions-menu \.run-action-danger:hover:not\(:disabled\)/);
+  assert.doesNotMatch(styles, /animation:(?:pa-dialog-in|pa-panel-reveal|approval-dock-in)[^;]*\bboth\b/);
+  assert.match(styles, /animation:pa-dialog-in \.18s var\(--ease\) backwards;/);
 });

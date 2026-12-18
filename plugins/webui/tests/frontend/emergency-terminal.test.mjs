@@ -238,3 +238,58 @@ test('emergency terminal idle polls preserve scrollback and only auto-scroll whe
   assert.equal(outEl.textContent, 'line1\nline2\n');
   assert.equal(outEl.scrollTop, 120, 'new output while scrolled up must not yank viewport');
 });
+test('emergency terminal ignores Enter during IME composition and isolates polling across shell reset', async () => {
+  const doc = makeDoc();
+  const state = { authenticated: true, workspaceLifecycle: { location: 'remote' } };
+  let openCount = 0;
+  let sentInputs = [];
+  let resolveFirstPoll;
+  let pollCalls = 0;
+  const rpc = {
+    async call(method, params) {
+      if (method === 'workspace.terminal.open') {
+        openCount += 1;
+        return { shell_id: `sh-${openCount}`, cols: 100, rows: 28, warning: ACCOUNT_SHELL_WARNING };
+      }
+      if (method === 'workspace.terminal.input') {
+        sentInputs.push(params.data);
+        return {};
+      }
+      if (method === 'workspace.terminal.output') {
+        pollCalls += 1;
+        if (pollCalls === 1) return { output: '', next_offset: 0, lossy: false, closed: false };
+        if (pollCalls === 2) return new Promise(resolve => { resolveFirstPoll = resolve; });
+        return { output: 'new-shell\n', next_offset: 10, lossy: false, closed: false };
+      }
+      return {};
+    },
+  };
+  const view = createEmergencyTerminalView(state, {
+    rpc,
+    document: doc,
+    setIntervalFn: () => 1,
+    clearIntervalFn: () => {},
+  });
+  view.bind();
+  doc.getElementById('et-confirm-check').checked = true;
+  doc.getElementById('et-confirm-check').onchange();
+  assert.equal(await view.open(), true);
+
+  // IME composing Enter must NOT send input.
+  const inputEl = doc.getElementById('et-input');
+  inputEl.value = 'zhongwen';
+  let prevented = false;
+  inputEl.dispatch('keydown', { key: 'Enter', isComposing: true, preventDefault() { prevented = true; } });
+  assert.equal(prevented, false);
+  assert.deepEqual(sentInputs, []);
+
+  // Start a slow poll on sh-1, then reset and open sh-2 before sh-1 poll settles.
+  const stalePoll = view.pollOnce();
+  view.reset();
+  doc.getElementById('et-confirm-check').checked = true;
+  doc.getElementById('et-confirm-check').onchange();
+  assert.equal(await view.open(), true);
+  resolveFirstPoll({ output: 'stale', next_offset: 5, lossy: false, closed: false });
+  await stalePoll;
+  assert.equal(doc.getElementById('et-output').textContent, 'new-shell\n');
+});

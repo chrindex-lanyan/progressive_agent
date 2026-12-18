@@ -723,6 +723,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
   async function addExecutorRow() {
     if (!draft || busy) return;
     if (executorDiscoverySupported(state) && !detectedLoaded) await refreshDetectedExecutors();
+    if (!draft || busy) return;
     const detected = detectedExecutors.find(item => plain(item) && item.name === 'python3')
       ?? detectedExecutors.find(item => plain(item));
     const names = new Set(draft.tools.executors.map(executor => textOf(executor.name).trim()));

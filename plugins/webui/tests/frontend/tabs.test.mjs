@@ -185,3 +185,30 @@ test('collapsible grouped panels keep their folded state across tab switches', (
   assert.equal(tabs.select('usage-panel'), true);
   assert.equal(approvals.open, false, 'a folded state is preserved across tab switches');
 });
+
+test('switching tabs moves focus out of secondary grouped panel members', () => {
+  const usage = new Node('details'), approvals = new Node('details'), model = new Node('details');
+  usage.id = 'usage-panel'; usage.open = true; usage.hidden = false;
+  approvals.id = 'approvals-panel'; approvals.open = true; approvals.hidden = false;
+  model.id = 'model-panel'; model.open = false; model.hidden = false;
+  const childBtn = new Node('button');
+  approvals.append(childBtn);
+  approvals.contains = target => target === approvals || target === childBtn;
+  const panels = {'usage-panel': usage, 'approvals-panel': approvals, 'model-panel': model};
+  const nav = new Node('nav'); nav.id = 'inspector-nav';
+  const doc = {
+    activeElement: childBtn,
+    getElementById: id => panels[id],
+    createElement: tag => {
+      const n = new Node(tag);
+      n.focus = () => { doc.activeElement = n; };
+      return n;
+    },
+  };
+  const tabs = createPanelTabs(nav, [
+    {id: 'usage-panel', ids: ['usage-panel', 'approvals-panel'], label: '用量与运行'},
+    {id: 'model-panel', label: '模型'},
+  ], {document: doc});
+  tabs.select('model-panel');
+  assert.equal(doc.activeElement, nav.children[1], 'focus inside secondary member panel must move to the newly active tab');
+});

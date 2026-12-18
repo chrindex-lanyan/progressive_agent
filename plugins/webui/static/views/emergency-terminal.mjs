@@ -145,7 +145,7 @@ export function createEmergencyTerminalView(state, {
       if (err?.status === 401) onUnauthorized(err);
       render();
     } finally {
-      polling = false;
+      if (shellId === currentId) polling = false;
     }
   }
 
@@ -285,7 +285,7 @@ export function createEmergencyTerminalView(state, {
     const inputEl = byId('et-input');
     if (inputEl) {
       inputEl.addEventListener?.('keydown', event => {
-        if (event.key === 'Enter') {
+        if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) {
           event.preventDefault();
           void sendInputLine();
         }

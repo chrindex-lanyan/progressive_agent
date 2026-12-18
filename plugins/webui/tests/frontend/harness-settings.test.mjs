@@ -1059,4 +1059,20 @@ test('skill snapshot and body status apply semantic is-ok and is-error classes',
   f.view.clear();
   assert.equal(f.node('settings-skills-loaded-status').textContent, '');
   assert.equal(f.node('settings-skills-loaded-status').className, 'status ');
+});test('addExecutorRow returns safely without throwing when clear() runs during executor discovery', async t => {
+  let resolveDetect;
+  const f = fixture(t, method => {
+    if (method === 'harness.settings.get') return clone(getResult);
+    if (method === 'tool.executors.discover') {
+      return new Promise(resolve => { resolveDetect = resolve; });
+    }
+    throw new Error('Unexpected RPC ' + method);
+  }, {capabilities: [...HARNESS_CAPABILITIES, 'tool.executors.discover']});
+  await f.view.load();
+  const addPromise = f.node('settings-add-executor').onclick();
+  assert.equal(typeof resolveDetect, 'function', 'executor discovery RPC should be in flight');
+  f.view.clear();
+  resolveDetect({executors: [{name: 'python3', program: '/usr/bin/python3'}]});
+  await addPromise;
+  assert.equal(f.node('settings-executors').children.length, 0);
 });

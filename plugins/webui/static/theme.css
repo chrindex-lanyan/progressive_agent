@@ -2,48 +2,48 @@
  * Layout, spacing, typography and responsive rules live in styles.css. */
 :root {
   color-scheme: light;
-  /* Soft, low-glare neutral elevation: canvas (chrome) < soft (recessed) < paper (reading) < card (lifted). */
-  --canvas: #e8ebf3;
-  --paper: #fafbfe;
-  --soft: #eff2f8;
-  --card-bg: #fdfdff;
-  --user-bubble: #e8ecfa;
-  --tint: #e5e9fa;
-  --panel: #fdfdff;
+  /* Crisp glacier-slate elevation unified with the light-blue PA brand mark. */
+  --canvas: #e9eff5;
+  --paper: #fafcfe;
+  --soft: #eff4f9;
+  --card-bg: #fdfeff;
+  --user-bubble: #e4f2fc;
+  --tint: #e1effb;
+  --panel: #fdfeff;
   /* Layered material planes & tactile pane seams (chrome < rail < dock < paper < card). */
-  --topbar-bg: linear-gradient(180deg, #eff2f8 0%, #e4e8f2 100%);
-  --rail-bg: #ebeff6;
-  --dock-bg: linear-gradient(180deg, #f3f5fb 0%, #eef1f8 100%);
-  --tray-bg: #f2f4fa;
+  --topbar-bg: linear-gradient(180deg, #eff4f9 0%, #e4ecf4 100%);
+  --rail-bg: #ecf1f7;
+  --dock-bg: linear-gradient(180deg, #f3f7fb 0%, #edf2f8 100%);
+  --tray-bg: #f1f5fa;
 
-  /* Balanced indigo-slate ink (body ~11:1 on paper, muted >= 5.5:1 on every surface; zero harsh glare). */
-  --text-strong: #23263a;
-  --text: #343850;
-  --muted-strong: #464b65;
-  --muted: #545974;
+  /* Balanced cool slate ink (body ~11:1 on paper, muted >= 5.5:1 on every surface; zero harsh glare). */
+  --text-strong: #1c2838;
+  --text: #2c3a4c;
+  --muted-strong: #3c4d63;
+  --muted: #4d5f75;
 
-  /* Indigo-tinted hairline borders + tactile pane seams & inner specular edge tokens. */
-  --line-soft: rgba(44, 49, 78, 0.085);
-  --line: rgba(44, 49, 78, 0.14);
-  --line-strong: #bec3da;
-  --seam-line: rgba(38, 43, 72, 0.165);
-  --seam-line-soft: rgba(38, 43, 72, 0.105);
-  --surface-sheen: rgba(255, 255, 255, 0.80);
-  --resizer-grip: rgba(52, 58, 92, 0.28);
-  --field-bg: #fdfdff;
-  --field-line: #8186a1;
-  --control-bg: #fdfdff;
+  /* Cool slate hairline borders + tactile pane seams & inner specular edge tokens. */
+  --line-soft: rgba(28, 46, 68, 0.085);
+  --line: rgba(28, 46, 68, 0.14);
+  --line-strong: #b8c8d9;
+  --seam-line: rgba(24, 42, 64, 0.165);
+  --seam-line-soft: rgba(24, 42, 64, 0.105);
+  --surface-sheen: rgba(255, 255, 255, 0.82);
+  --resizer-grip: rgba(38, 60, 86, 0.28);
+  --field-bg: #fdfeff;
+  --field-line: #798da3;
+  --control-bg: #fdfeff;
 
-  /* Soft Lavender-Indigo interactive accent & fresh primary actions (WCAG AA verified). */
-  --blue: #4951c4;
-  --on-accent: #fafbff;
-  --blue-fill: #5158cc;
-  --fill-hover: #4248b5;
-  --on-fill: #fafbff;
-  --accent-rail: #a6ace4;
-  --tool-accent: #66b3a6;
-  --focus: #5158cc;
-  --focus-ring: rgba(81, 88, 204, 0.22);
+  /* Light-blue / sky-azure interactive accents harmonized with PA Plan D (WCAG AA verified). */
+  --blue: #0270ad;
+  --on-accent: #fafdff;
+  --blue-fill: #0275b8;
+  --fill-hover: #025d94;
+  --on-fill: #fafdff;
+  --accent-rail: #7cc8f0;
+  --tool-accent: #4ca89c;
+  --focus: #0284c7;
+  --focus-ring: rgba(2, 132, 199, 0.22);
 
   /* Soothing Catppuccin Latte semantic states. */
   --danger: #b8294a;
@@ -53,7 +53,7 @@
   --ok-bg: #ecf7f2;
   --ok-line: #b6dec8;
   --ok-dot: #2e9a6c;
-  --blue-line: #c0c6ec;
+  --blue-line: #b2d8f0;
   --warn: #8a4f11;
   --warn-bg: #fdf5e8;
   --warn-line: #ebd0a0;
@@ -93,7 +93,54 @@
   --preview-prop: #3b4fb8;
   --preview-tag: #b4264a;
 
-  /* Knowledge-base SVG graph tokens (Latte-harmonized, theme-aware). */
+  /* Stellar classification spectrum tokens for thinking effort (Default -> Ultra). */
+  --stellar-default-fill: linear-gradient(90deg, #e85d56 0%, #f29d38 18%, #e8c942 36%, #45b97c 54%, #28a8e0 72%, #5b6ee1 88%, #9b5de5 100%);
+  --stellar-default-core: conic-gradient(from 30deg, #e85d56, #f29d38, #e8c942, #45b97c, #28a8e0, #5b6ee1, #9b5de5, #e85d56);
+  --stellar-default-ring: #0275b8;
+  --stellar-default-glow: 0 0 0 3px rgba(40, 168, 224, 0.20), 0 0 10px rgba(91, 110, 225, 0.22);
+  --stellar-default-icon: #0284c7;
+
+  --stellar-none-fill: linear-gradient(90deg, #98a3b1, #798596);
+  --stellar-none-core: #8b96a5;
+  --stellar-none-ring: #5f6b7a;
+  --stellar-none-glow: 0 0 0 2px rgba(108, 120, 136, 0.16);
+  --stellar-none-icon: #798596;
+
+  --stellar-low-fill: linear-gradient(90deg, #d6452e, #f2683d);
+  --stellar-low-core: #eb5634;
+  --stellar-low-ring: #b3321e;
+  --stellar-low-glow: 0 0 0 3px rgba(235, 86, 52, 0.22), 0 0 10px rgba(235, 86, 52, 0.28);
+  --stellar-low-icon: #df4d2e;
+
+  --stellar-medium-fill: linear-gradient(90deg, #d98218, #f4b233);
+  --stellar-medium-core: #ed9f20;
+  --stellar-medium-ring: #b0660b;
+  --stellar-medium-glow: 0 0 0 3px rgba(237, 159, 32, 0.24), 0 0 10px rgba(244, 178, 51, 0.30);
+  --stellar-medium-icon: #d98218;
+
+  --stellar-high-fill: linear-gradient(90deg, #e2bb42, #faeb9e);
+  --stellar-high-core: #fbf1b8;
+  --stellar-high-ring: #a88218;
+  --stellar-high-glow: 0 0 0 3px rgba(226, 187, 66, 0.26), 0 0 11px rgba(240, 206, 94, 0.34);
+  --stellar-high-icon: #c49a20;
+
+  --stellar-xhigh-fill: linear-gradient(90deg, #b2bfcf, #eef3fa);
+  --stellar-xhigh-core: #f2f6fc;
+  --stellar-xhigh-ring: #6b7d94;
+  --stellar-xhigh-glow: 0 0 0 3px rgba(130, 148, 171, 0.24), 0 0 10px rgba(178, 191, 207, 0.38);
+  --stellar-xhigh-icon: #72849b;
+
+  --stellar-max-fill: linear-gradient(90deg, #56b6f6, #dcf3ff);
+  --stellar-max-core: #d4f0ff;
+  --stellar-max-ring: #1780c7;
+  --stellar-max-glow: 0 0 0 3px rgba(56, 189, 248, 0.28), 0 0 12px rgba(86, 182, 246, 0.38);
+  --stellar-max-icon: #1b8cd8;
+
+  --stellar-ultra-fill: linear-gradient(90deg, #2563eb, #172554);
+  --stellar-ultra-core: #1e40af;
+  --stellar-ultra-ring: #172554;
+  --stellar-ultra-glow: 0 0 0 3px rgba(29, 78, 216, 0.26), 0 0 12px rgba(30, 64, 175, 0.36);
+  --stellar-ultra-icon: #1d4ed8;
 }
 
 :root[data-theme="dark"] {
@@ -104,8 +151,8 @@
   --paper: #1b1b1b;
   --soft: #232323;
   --card-bg: #252525;
-  --user-bubble: #292929;
-  --tint: #303030;
+  --user-bubble: #242d36;
+  --tint: #26323d;
   --panel: #242424;
   --topbar-bg: linear-gradient(180deg, #191919 0%, #131313 100%);
   --rail-bg: #161616;
@@ -128,15 +175,15 @@
   --field-line: #7a7a7a;
   --control-bg: #272727;
 
-  --blue: #a8b1ff;
-  --on-accent: #171717;
-  --blue-fill: #545bcc;
-  --fill-hover: #5f66dc;
-  --on-fill: #fafbff;
-  --accent-rail: #5e65a8;
-  --tool-accent: #79c7ba;
-  --focus: #a8b1ff;
-  --focus-ring: rgba(168, 177, 255, 0.28);
+  --blue: #7dd3fc;
+  --on-accent: #101822;
+  --blue-fill: #026fb0;
+  --fill-hover: #0279c0;
+  --on-fill: #fafdff;
+  --accent-rail: #58b8eb;
+  --tool-accent: #6ec7b8;
+  --focus: #7dd3fc;
+  --focus-ring: rgba(125, 211, 252, 0.28);
 
   --danger: #f38ba8;
   --danger-bg: #36202c;
@@ -145,7 +192,7 @@
   --ok-bg: #1d3129;
   --ok-line: #34624c;
   --ok-dot: #74d18b;
-  --blue-line: #495088;
+  --blue-line: #2f5b7c;
   --warn: #f5d999;
   --warn-bg: #322b1e;
   --warn-line: #856b38;
@@ -182,6 +229,54 @@
   --preview-prop: #b4befe;
   --preview-tag: #f38ba8;
 
+  /* Stellar classification spectrum tokens for dark mode (luminous starlight). */
+  --stellar-default-fill: linear-gradient(90deg, #ff6b6b 0%, #ffa94d 18%, #ffe066 36%, #63e6be 54%, #4dabf7 72%, #748ffc 88%, #b197fc 100%);
+  --stellar-default-core: conic-gradient(from 30deg, #ff6b6b, #ffa94d, #ffe066, #63e6be, #4dabf7, #748ffc, #b197fc, #ff6b6b);
+  --stellar-default-ring: #7dd3fc;
+  --stellar-default-glow: 0 0 0 3px rgba(125, 211, 252, 0.24), 0 0 12px rgba(116, 143, 252, 0.34);
+  --stellar-default-icon: #7dd3fc;
+
+  --stellar-none-fill: linear-gradient(90deg, #626b78, #8892a0);
+  --stellar-none-core: #8892a0;
+  --stellar-none-ring: #b0b8c5;
+  --stellar-none-glow: 0 0 0 2px rgba(136, 146, 160, 0.22);
+  --stellar-none-icon: #949eab;
+
+  --stellar-low-fill: linear-gradient(90deg, #de4c35, #ff7952);
+  --stellar-low-core: #ff6b45;
+  --stellar-low-ring: #ffaa91;
+  --stellar-low-glow: 0 0 0 3px rgba(255, 107, 69, 0.26), 0 0 12px rgba(255, 107, 69, 0.44);
+  --stellar-low-icon: #ff7854;
+
+  --stellar-medium-fill: linear-gradient(90deg, #e58e1c, #ffc54d);
+  --stellar-medium-core: #ffb42e;
+  --stellar-medium-ring: #ffde91;
+  --stellar-medium-glow: 0 0 0 3px rgba(255, 180, 46, 0.26), 0 0 12px rgba(255, 197, 77, 0.44);
+  --stellar-medium-icon: #ffc045;
+
+  --stellar-high-fill: linear-gradient(90deg, #eed066, #fff7c9);
+  --stellar-high-core: #fff6c2;
+  --stellar-high-ring: #ffe58c;
+  --stellar-high-glow: 0 0 0 3px rgba(255, 240, 168, 0.28), 0 0 14px rgba(255, 244, 184, 0.50);
+  --stellar-high-icon: #fff0a6;
+
+  --stellar-xhigh-fill: linear-gradient(90deg, #c2cddc, #f6f9fe);
+  --stellar-xhigh-core: #f4f8ff;
+  --stellar-xhigh-ring: #d6e0ee;
+  --stellar-xhigh-glow: 0 0 0 3px rgba(226, 236, 248, 0.26), 0 0 14px rgba(235, 242, 252, 0.50);
+  --stellar-xhigh-icon: #e8eef7;
+
+  --stellar-max-fill: linear-gradient(90deg, #6ec8ff, #e5f6ff);
+  --stellar-max-core: #daf3ff;
+  --stellar-max-ring: #90d8ff;
+  --stellar-max-glow: 0 0 0 3px rgba(125, 211, 252, 0.30), 0 0 14px rgba(144, 216, 255, 0.58);
+  --stellar-max-icon: #bae6fd;
+
+  --stellar-ultra-fill: linear-gradient(90deg, #1d4ed8, #3b82f6);
+  --stellar-ultra-core: #2563eb;
+  --stellar-ultra-ring: #60a5fa;
+  --stellar-ultra-glow: 0 0 0 3px rgba(59, 130, 246, 0.32), 0 0 14px rgba(37, 99, 235, 0.62);
+  --stellar-ultra-icon: #60a5fa;
 }
 
 /* Suppress transition smear only during an active theme switch. */

@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="plugins/webui/static/icon.svg" alt="Progressive Agent" width="84" height="84">
+</p>
+
 # Progressive Agent
 
 Progressive Agent 是运行在自己电脑上的极简个人 AI 编程工作台（Harness）。你在浏览器中管理多个本地代码项目，让大模型在受控沙箱里读代码、改文件、跑命令；对话历史、工具回执与审计日志全部留在本地，仅将当前请求选入的上下文发往你配置的模型服务。

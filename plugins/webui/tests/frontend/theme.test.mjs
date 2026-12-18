@@ -46,8 +46,10 @@ test('favicon, login and topbar share the same SVG brand mark with zero hardcode
   const icon = asset('icon.svg');
   assert.match(head, /<\/title><link rel="icon" type="image\/svg\+xml" href="\/static\/icon\.svg"><script src="\/static\/theme\.js"><\/script>/);
   assert.match(icon, /<title id="pa-icon-title">PA — Progressive Agent<\/title>/);
-  assert.match(icon, /<path d="M94 418 C176 464 330 466 414 410"/);
-  assert.match(icon, /<path d="M104 365 V147 H188 C238 147 270 180 270 222 C270 264 238 296 188 296 H104"/);
+  assert.match(icon, /id="pa-metal-base"/);
+  assert.match(icon, /id="pa-glint-glow"/);
+  assert.match(icon, /<path d="M96 142 H142 V370 H96 Z"\/>/);
+  assert.match(icon, /<polygon points="318,334 356,334 337,282"/);
   assert.equal(readFileSync(new URL('../../../../desktop/src-tauri/icons/icon.svg', import.meta.url), 'utf8'), icon);
   assert.match(html, /<img class="brand-mark" src="\/static\/icon\.svg" alt="" aria-hidden="true" width="42" height="42">/);
   assert.match(html, /<img class="brand-mark small" src="\/static\/icon\.svg" alt="" aria-hidden="true" width="26" height="26">/);

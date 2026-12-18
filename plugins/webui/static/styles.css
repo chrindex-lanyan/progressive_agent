@@ -7032,31 +7032,31 @@ button.list-fold-toggle.list-fold-toggle-inline{
   transition:background .18s ease,box-shadow .18s ease;
 }
 :root[data-style="material-design"] .composer-thinking-slider{
-  height:28px;
+  height:32px;
 }
 :root[data-style="material-design"] .composer-thinking-track{
-  height:10px;
+  height:16px;
   border-radius:999px;
   background:var(--soft);
   box-shadow:var(--recess-shadow),inset 0 0 0 1px var(--line);
   overflow:hidden;
 }
 :root[data-style="material-design"] .composer-thinking-fill{
-  width:9px;
+  width:11px;
   border-radius:999px;
-  background:var(--thinking-fill,linear-gradient(90deg,var(--blue-fill),var(--accent-rail)));
+  background:var(--thinking-fill,linear-gradient(90deg,var(--accent-rail),var(--blue-fill)));
   transition:width .14s var(--ease),background .2s ease;
 }
 :root[data-style="material-design"] .composer-thinking-fill[data-tone="default"]{
-  opacity:.86;
+  opacity:.90;
 }
 :root[data-style="material-design"] .composer-thinking-stop{
-  width:5px;
-  height:5px;
+  width:6px;
+  height:6px;
   border-radius:50%;
   background:var(--thinking-core,var(--line-strong));
   box-shadow:0 0 0 1px var(--thinking-ring,var(--line-strong));
-  opacity:.72;
+  opacity:.76;
   transition:transform .14s ease,opacity .14s ease,background .18s ease;
 }
 :root[data-style="material-design"] .composer-thinking-stop[data-filled="true"]{
@@ -7068,24 +7068,24 @@ button.list-fold-toggle.list-fold-toggle-inline{
   opacity:0;
 }
 :root[data-style="material-design"] .composer-thinking-thumb{
-  width:18px;
-  height:18px;
+  width:22px;
+  height:22px;
   border:2.5px solid var(--thinking-ring,var(--blue-fill));
   background:var(--thinking-core,var(--card-bg));
   box-shadow:var(--thinking-glow,none),var(--shadow-sm);
   transition:left .10s var(--ease),transform .14s var(--ease),background .18s ease,border-color .18s ease,box-shadow .18s ease;
 }
 :root[data-style="material-design"] .composer-thinking-slider:hover .composer-thinking-thumb{
-  transform:translate(-50%,-50%) scale(1.07);
+  transform:translate(-50%,-50%) scale(1.06);
 }
 :root[data-style="material-design"] .composer-thinking-slider:active .composer-thinking-thumb{
-  transform:translate(-50%,-50%) scale(1.14);
+  transform:translate(-50%,-50%) scale(1.12);
 }
 :root[data-style="material-design"] .composer-thinking-range{
-  height:28px;
+  height:32px;
 }
 :root[data-style="material-design"] .composer-thinking-range::-webkit-slider-runnable-track{
-  height:28px;
+  height:32px;
 }
 :root[data-style="material-design"] .composer-thinking-scale{
   margin-top:5px;

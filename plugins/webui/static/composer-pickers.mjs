@@ -387,7 +387,7 @@ function createThinkingSlider(doc, controls) {
       dot.dataset.value = option.value;
       if (dot.style) {
         const position = options.length > 1 ? index / (options.length - 1) : 0;
-        dot.style.left = `calc(9px + (100% - 18px) * ${position})`;
+        dot.style.left = `calc(11px + (100% - 22px) * ${position})`;
       }
       stopsNodes.push(dot);
       nodes.push(dot);
@@ -415,12 +415,12 @@ function createThinkingSlider(doc, controls) {
         // stellar levels fill smoothly up to the active stop.
         fill.style.width = tone === 'default'
           ? '100%'
-          : `calc(9px + (100% - 18px) * ${progress})`;
+          : `calc(11px + (100% - 22px) * ${progress})`;
       }
     }
     if (thumb) {
       thumb.dataset.progress = String(progress);
-      if (thumb.style) thumb.style.left = `calc(9px + (100% - 18px) * ${progress})`;
+      if (thumb.style) thumb.style.left = `calc(11px + (100% - 22px) * ${progress})`;
     }
     for (const dot of stopsNodes) {
       const idx = Number(dot.dataset.index);

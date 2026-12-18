@@ -94,11 +94,11 @@
   --preview-tag: #b4264a;
 
   /* Stellar classification spectrum tokens for thinking effort (Default -> Ultra). */
-  --stellar-default-fill: linear-gradient(90deg, #e85d56 0%, #f29d38 18%, #e8c942 36%, #45b97c 54%, #28a8e0 72%, #5b6ee1 88%, #9b5de5 100%);
-  --stellar-default-core: conic-gradient(from 30deg, #e85d56, #f29d38, #e8c942, #45b97c, #28a8e0, #5b6ee1, #9b5de5, #e85d56);
-  --stellar-default-ring: #0275b8;
-  --stellar-default-glow: 0 0 0 3px rgba(40, 168, 224, 0.20), 0 0 10px rgba(91, 110, 225, 0.22);
-  --stellar-default-icon: #0284c7;
+  --stellar-default-fill: transparent;
+  --stellar-default-core: var(--card-bg);
+  --stellar-default-ring: var(--line-strong);
+  --stellar-default-glow: none;
+  --stellar-default-icon: var(--muted);
 
   --stellar-none-fill: linear-gradient(90deg, #4b525e 0%, #262b33 100%);
   --stellar-none-core: #353b45;
@@ -230,11 +230,11 @@
   --preview-tag: #f38ba8;
 
   /* Stellar classification spectrum tokens for dark mode (luminous starlight). */
-  --stellar-default-fill: linear-gradient(90deg, #ff6b6b 0%, #ffa94d 18%, #ffe066 36%, #63e6be 54%, #4dabf7 72%, #748ffc 88%, #b197fc 100%);
-  --stellar-default-core: conic-gradient(from 30deg, #ff6b6b, #ffa94d, #ffe066, #63e6be, #4dabf7, #748ffc, #b197fc, #ff6b6b);
-  --stellar-default-ring: #7dd3fc;
-  --stellar-default-glow: 0 0 0 3px rgba(125, 211, 252, 0.24), 0 0 12px rgba(116, 143, 252, 0.34);
-  --stellar-default-icon: #7dd3fc;
+  --stellar-default-fill: transparent;
+  --stellar-default-core: var(--card-bg);
+  --stellar-default-ring: var(--line-strong);
+  --stellar-default-glow: none;
+  --stellar-default-icon: var(--muted);
 
   --stellar-none-fill: linear-gradient(90deg, #525966 0%, #2c313a 100%);
   --stellar-none-core: #424954;

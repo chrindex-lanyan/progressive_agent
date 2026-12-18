@@ -411,11 +411,7 @@ function createThinkingSlider(doc, controls) {
     if (fill) {
       fill.dataset.progress = String(progress);
       if (fill.style) {
-        // 'default' renders the full prismatic spectrum across the bar; concrete
-        // stellar levels fill smoothly up to the active stop.
-        fill.style.width = tone === 'default'
-          ? '100%'
-          : `calc(13px + (100% - 26px) * ${progress})`;
+        fill.style.width = `calc(13px + (100% - 26px) * ${progress})`;
       }
     }
     if (thumb) {

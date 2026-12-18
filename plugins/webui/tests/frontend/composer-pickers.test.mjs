@@ -420,7 +420,8 @@ test('thinking slider maps every stellar-spectrum level onto control, fill, thum
     ['default', 'none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
   );
   assert.equal(control.dataset.tone, 'default');
-  assert.equal(fill.style.width, '100%', 'default spans the prismatic rainbow across the track');
+  assert.equal(fill.dataset.tone, 'default');
+  assert.match(fill.style.width, /\* 0\)$/, 'default leaves the track uncolored without forcing full-bar fill');
 
   const expectedTones = ['default', 'none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
   for (let i = 1; i < expectedTones.length; i++) {

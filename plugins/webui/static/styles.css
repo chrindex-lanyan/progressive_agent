@@ -7048,7 +7048,11 @@ button.list-fold-toggle.list-fold-toggle-inline{
   transition:width .14s var(--ease),background .2s ease;
 }
 :root[data-style="material-design"] .composer-thinking-fill[data-tone="default"]{
-  opacity:.92;
+  opacity:0;
+}
+:root[data-style="material-design"] .composer-thinking-control[data-tone="default"] .composer-thinking-value::before,
+:root[data-style="material-design"] .composer-thinking-popover[data-tone="default"] .composer-thinking-popover-value::before{
+  display:none;
 }
 :root[data-style="material-design"] .composer-thinking-stop{
   width:7px;

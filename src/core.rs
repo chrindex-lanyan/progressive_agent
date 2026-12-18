@@ -2747,7 +2747,14 @@ impl Core {
             }
             "provider.settings.get" => {
                 object::<Empty>(params)?;
-                self.runtime()?.provider_settings_get().await
+                let enabled_plugins = self
+                    .plugin_registry
+                    .get()
+                    .map(|reg| reg.enabled_provider_plugin_ids())
+                    .unwrap_or_default();
+                self.runtime()?
+                    .provider_settings_get_with_plugins(&enabled_plugins)
+                    .await
             }
             "provider.settings.save" => {
                 let args: SaveProviderSettings = object(params)?;

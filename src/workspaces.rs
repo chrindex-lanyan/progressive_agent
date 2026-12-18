@@ -549,8 +549,15 @@ impl Host {
         let owner = self.provider.owner.clone();
         let registry = self.provider.registry();
         let source = self.provider.source();
+        let plugin_registry = Arc::clone(self.plugin_supervisor.registry());
         tokio::task::spawn_blocking(move || {
-            crate::runtime::RuntimeService::host_provider_settings_get(&owner, &registry, source)
+            let enabled_plugins = plugin_registry.enabled_provider_plugin_ids();
+            crate::runtime::RuntimeService::host_provider_settings_get(
+                &owner,
+                &registry,
+                source,
+                &enabled_plugins,
+            )
         })
         .await
         .map_err(|_| RpcError::new(wire::STORAGE_ERROR, "provider settings are unavailable"))?

@@ -892,6 +892,28 @@ impl PluginRegistry {
             .find(|item| item.backend_id == backend_id)
     }
 
+    /// Returns provider IDs declared by installed and enabled `provider` plugins.
+    pub fn enabled_provider_plugin_ids(&self) -> Vec<String> {
+        let Ok(_guard) = self.lock.lock() else {
+            return Vec::new();
+        };
+        let Ok(doc) = self.read_registry_strict() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for record in &doc.plugins {
+            if !record.enabled || record.manifest.kind != "provider" {
+                continue;
+            }
+            for provider in &record.manifest.provides.providers {
+                if !out.iter().any(|existing| existing == &provider.id) {
+                    out.push(provider.id.clone());
+                }
+            }
+        }
+        out
+    }
+
     pub fn capabilities_manifest(&self, snapshot: &RuntimeSnapshot) -> Result<Value, RpcError> {
         let dirty = self
             .lock
@@ -1358,11 +1380,13 @@ impl PluginRegistry {
             .find(|item| item.manifest.id == id)
             .ok_or_else(|| not_found_error(id))?;
         let config = self.read_config_rpc(id)?;
-        Ok(render_config_view(
-            id,
-            record.manifest.config_schema.as_ref(),
-            &config,
-        ))
+        let mut view = render_config_view(id, record.manifest.config_schema.as_ref(), &config);
+        if provider_config_managed_by_model_settings(&record.manifest)
+            && let Some(obj) = view.as_object_mut()
+        {
+            obj.insert("managed_by".into(), json!("provider.settings"));
+        }
+        Ok(view)
     }
 
     fn config_set(
@@ -1620,6 +1644,17 @@ fn builtin_webui_config_view() -> Value {
     })
 }
 
+fn provider_config_managed_by_model_settings(manifest: &PluginManifest) -> bool {
+    manifest.kind == "provider"
+        && manifest.config_schema.is_none()
+        && !manifest.provides.providers.is_empty()
+        && manifest
+            .provides
+            .providers
+            .iter()
+            .all(|provider| provider.protocol != "custom")
+}
+
 fn installed_view(record: &InstalledPlugin, restart_required: bool) -> Value {
     installed_view_with_status(record, restart_required, false, None)
 }
@@ -1700,6 +1735,9 @@ fn installed_view_with_status(
     });
     if let Some(obj) = view.as_object_mut() {
         obj.insert("provides".into(), json!(record.manifest.provides));
+        if provider_config_managed_by_model_settings(&record.manifest) {
+            obj.insert("config_managed_by".into(), json!("provider.settings"));
+        }
         if let Some(proto) = managed.and_then(|s| s.workspace_protocol.as_deref()) {
             obj.insert("workspace_protocol".into(), json!(proto));
         }

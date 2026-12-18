@@ -3137,4 +3137,70 @@ test('credential dot responds to draft edits when read-time credential_state exi
   const key2 = f2.view.draft().providers[0].key;
   const dot2 = descendants(f2.node('settings-providers')).find(n => n.id === 'settings-provider-' + key2 + '-credential-summary');
   assert.equal(dot2.dataset.tone, 'warn');
+});test('model thinking editor labels unconfigured default thinking level and stale probeProvider replies are ignored after clear', async t => {
+  const catalog = dynamicCatalog(false), provider = catalog.providers.legacy, model = provider.models.default;
+  provider.profile = 'open_ai_responses';
+  model.thinking_levels = ['low', 'high'];
+  model.thinking_level_map = {};
+  model.default_thinking_level = 'ultra';
+  const a = thinkingFixture(t, catalog, openAIThinkingMatrix);
+  await a.f.view.load();
+  const defaultSelect = a.field('reasoning-default_thinking_level');
+  assert.ok(defaultSelect, 'default thinking level select should render');
+  const invalidOption = defaultSelect.childNodes.find(opt => opt.value === 'ultra');
+  assert.ok(invalidOption, 'unconfigured default option should be preserved');
+  assert.equal(invalidOption.textContent, '原默认尚未配置：ultra');
+  assert.equal(invalidOption.disabled, true);
+
+  let resolveProbe;
+  const f = fixture(t, defaultHandler, {
+    capabilities: [...SETTINGS_CAPABILITIES, 'model.probe'],
+    probeProvider: () => new Promise(resolve => { resolveProbe = resolve; }),
+  });
+  await f.view.load();
+  const testBtn = descendants(f.node('settings-providers')).find(
+    el => el.tagName === 'BUTTON' && el.textContent.includes('测试连接'),
+  );
+  assert.ok(testBtn);
+  testBtn.onclick();
+  f.view.clear();
+  assert.equal(f.node('settings-status').textContent, '');
+  resolveProbe({});
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(f.node('settings-status').textContent, '');
+});
+
+test('DeepSeek plugin selector and search toggle stay hidden unless deepseek provider plugin is installed and enabled (or already configured)', async t => {
+  // 1) Not installed / not enabled (preset_plugins: []) -> hidden for ordinary deep_seek provider.
+  const fOff = fixture(t, method => method === 'provider.settings.get'
+    ? {...defaultHandler(method), defaults: {...clone(providerDefaults), preset_plugins: []}}
+    : defaultHandler(method));
+  await fOff.view.load();
+  const keyOff = fOff.view.draft().providers[0].key;
+  const nodesOff = descendants(fOff.node('settings-providers'));
+  assert.equal(nodesOff.find(n => n.id === `settings-provider-${keyOff}-plugin`), undefined);
+  assert.equal(nodesOff.find(n => n.id === `settings-provider-${keyOff}-web_search`), undefined);
+
+  // 2) Installed & enabled (preset_plugins: ['deepseek']) -> shown.
+  const fOn = fixture(t, method => method === 'provider.settings.get'
+    ? {...defaultHandler(method), defaults: {...clone(providerDefaults), preset_plugins: ['deepseek']}}
+    : defaultHandler(method));
+  await fOn.view.load();
+  const keyOn = fOn.view.draft().providers[0].key;
+  const nodesOn = descendants(fOn.node('settings-providers'));
+  assert.ok(nodesOn.find(n => n.id === `settings-provider-${keyOn}-plugin`));
+  assert.ok(nodesOn.find(n => n.id === `settings-provider-${keyOn}-web_search`));
+
+  // 3) Previously saved plugin='deepseek' while plugin is now disabled -> still shown with inactive label so user can switch back.
+  const legacyCatalog = clone(editable);
+  legacyCatalog.providers.legacy.plugin = 'deepseek';
+  const fLegacy = fixture(t, method => method === 'provider.settings.get'
+    ? {...defaultHandler(method), catalog: legacyCatalog, defaults: {...clone(providerDefaults), preset_plugins: []}}
+    : defaultHandler(method));
+  await fLegacy.view.load();
+  const keyLegacy = fLegacy.view.draft().providers[0].key;
+  const pluginSelect = descendants(fLegacy.node('settings-providers')).find(n => n.id === `settings-provider-${keyLegacy}-plugin`);
+  assert.ok(pluginSelect, 'existing saved plugin value must remain editable to allow switching back');
+  const dsOpt = pluginSelect.childNodes.find(opt => opt.value === 'deepseek');
+  assert.match(dsOpt.textContent, /未安装或未启用/);
 });

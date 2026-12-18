@@ -955,3 +955,123 @@ fn preset_upgrade_relocates_versioned_tarball_without_hijacking_local_plugin() {
     assert_eq!(after_row["origin"], "local");
     assert_eq!(after_row["version"], "0.9.0-local");
 }
+
+#[test]
+fn enabled_provider_plugin_ids_tracks_install_enable_disable_and_managed_by() {
+    let data = tempdir().unwrap();
+    let src = tempdir().unwrap();
+    let std_dir = src.path().join("python-deepseek");
+    write_manifest(
+        &std_dir,
+        json!({
+            "id": "python-deepseek",
+            "name": "python-deepseek",
+            "title": "DeepSeek 模型插件（Python）",
+            "version": "0.1.0",
+            "kind": "provider",
+            "lifecycle": "oneshot",
+            "command": "python3",
+            "args": ["run.py"],
+            "env_allowlist": ["PATH"],
+            "capabilities": ["provider.chat"],
+            "provides": {
+                "providers": [{
+                    "id": "deepseek",
+                    "protocol": "deep_seek",
+                    "default_base_url": "https://api.deepseek.com",
+                    "supports_web_search": true
+                }]
+            }
+        }),
+    );
+    let custom_dir = src.path().join("custom-proto");
+    write_manifest(
+        &custom_dir,
+        json!({
+            "id": "custom-proto",
+            "name": "custom-proto",
+            "version": "0.1.0",
+            "kind": "provider",
+            "lifecycle": "oneshot",
+            "command": "python3",
+            "args": ["run.py"],
+            "config_schema": {
+                "type": "object",
+                "properties": {
+                    "custom_endpoint": {"type": "string", "title": "自定义协议地址"},
+                    "custom_token": {"type": "string", "title": "自定义令牌", "secret": true}
+                }
+            },
+            "provides": {
+                "providers": [{
+                    "id": "custom-gw",
+                    "protocol": "custom"
+                }]
+            }
+        }),
+    );
+
+    let reg = PluginRegistry::new(data.path().to_path_buf());
+    let snap = RuntimeSnapshot::default();
+    assert!(reg.enabled_provider_plugin_ids().is_empty());
+
+    reg.dispatch_rpc(
+        "plugin.install",
+        json!({"path": std_dir.to_str().unwrap()}),
+        &snap,
+    )
+    .unwrap();
+    reg.dispatch_rpc(
+        "plugin.install",
+        json!({"path": custom_dir.to_str().unwrap()}),
+        &snap,
+    )
+    .unwrap();
+
+    let enabled = reg.enabled_provider_plugin_ids();
+    assert!(enabled.contains(&"deepseek".to_string()));
+    assert!(enabled.contains(&"custom-gw".to_string()));
+
+    let listed = reg.dispatch_rpc("plugin.list", json!({}), &snap).unwrap();
+    let plugins = listed["plugins"].as_array().unwrap();
+    let ds = plugins
+        .iter()
+        .find(|p| p["id"] == "python-deepseek")
+        .unwrap();
+    assert_eq!(ds["config_managed_by"], "provider.settings");
+    let custom = plugins.iter().find(|p| p["id"] == "custom-proto").unwrap();
+    assert!(custom.get("config_managed_by").is_none());
+
+    let ds_cfg = reg
+        .dispatch_rpc("plugin.config.get", json!({"id": "python-deepseek"}), &snap)
+        .unwrap();
+    assert_eq!(ds_cfg["managed_by"], "provider.settings");
+    let custom_cfg = reg
+        .dispatch_rpc("plugin.config.get", json!({"id": "custom-proto"}), &snap)
+        .unwrap();
+    assert!(custom_cfg.get("managed_by").is_none());
+
+    reg.dispatch_rpc("plugin.disable", json!({"id": "python-deepseek"}), &snap)
+        .unwrap();
+    let after_disable = reg.enabled_provider_plugin_ids();
+    assert!(!after_disable.contains(&"deepseek".to_string()));
+    assert!(after_disable.contains(&"custom-gw".to_string()));
+
+    reg.dispatch_rpc("plugin.enable", json!({"id": "python-deepseek"}), &snap)
+        .unwrap();
+    assert!(
+        reg.enabled_provider_plugin_ids()
+            .contains(&"deepseek".to_string())
+    );
+
+    reg.dispatch_rpc(
+        "plugin.uninstall",
+        json!({"id": "python-deepseek", "confirm": true}),
+        &snap,
+    )
+    .unwrap();
+    assert!(
+        !reg.enabled_provider_plugin_ids()
+            .contains(&"deepseek".to_string())
+    );
+}

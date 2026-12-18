@@ -331,3 +331,125 @@ test('daemon lifecycle controls start, stop, reload, fetch logs, and oneshot hid
   await doc.getElementById('pm-reload-all-btn').onclick();
   assert.ok(seen.some(([m, p]) => m === 'plugin.reload' && p.force === false && !p.id));
 });
+test('concurrent log loading does not deadlock busy operations or drop openDetail config, and failed save preserves edits', async () => {
+  const daemon = {
+    id: 'svc', name: 'svc', title: 'Daemon Service', version: '1.0.0', kind: 'tool',
+    enabled: true, protected: false, origin: 'local', installed: true, restart_required: false,
+    lifecycle: 'daemon', runtime_state: 'running', pid: 101, generation: 1,
+  };
+  let resolveConfigGet, resolveConfigSet;
+  const {doc, view} = setup({
+    workbench: false,
+    handler: async (method) => {
+      if (method === 'plugin.list') return {revision: 1, plugins: [WEBUI, daemon], bundled: [], warnings: [], restart_required: false};
+      if (method === 'plugin.config.get') {
+        return new Promise(resolve => { resolveConfigGet = resolve; });
+      }
+      if (method === 'plugin.logs') {
+        return {id: 'svc', dropped: 0, entries: [{seq: 1, stream: 'stdout', at: '2026-12-18T00:00:00Z', text: 'ready', truncated: false}]};
+      }
+      if (method === 'plugin.config.set') {
+        return new Promise((_, reject) => { resolveConfigSet = () => reject(new Error('save failed')); });
+      }
+      throw new Error('unexpected ' + method);
+    },
+  });
+
+  await view.load();
+  const detailPromise = view.openDetail('svc');
+  // Opening logs while config.get is in flight must not cancel config.get.
+  await view.loadLogs('svc');
+  resolveConfigGet({
+    id: 'svc',
+    revision: 1,
+    values: {endpoint: 'http://old'},
+    defaults: {endpoint: 'http://default'},
+    configured_secrets: [],
+    schema: {type: 'object', properties: {endpoint: {type: 'string', title: 'Endpoint'}}},
+  });
+  assert.equal(await detailPromise, true);
+  const input = descendants(doc.getElementById('pm-config-form')).find(n => n.id === 'pm-cfg-endpoint');
+  assert.ok(input);
+  assert.equal(input.value, 'http://old');
+
+  // Edit value, start saving, load logs concurrently, then fail save:
+  // busy must still clear (no deadlock) and unsaved user edit must remain intact.
+  input.value = 'http://edited-by-user';
+  const savePromise = view.saveConfig('svc');
+  await view.loadLogs('svc');
+  resolveConfigSet();
+  assert.equal(await savePromise, false);
+  const inputAfter = descendants(doc.getElementById('pm-config-form')).find(n => n.id === 'pm-cfg-endpoint');
+  assert.equal(inputAfter, input, 'failed save must keep existing form controls intact');
+  assert.equal(inputAfter.value, 'http://edited-by-user', 'unsaved edits must survive failed save');
+  assert.equal(inputAfter.disabled, false, 'busy flag must clear even when loadLogs ran during saveConfig');
+});
+
+test('standard-protocol provider plugins delegate credentials to Model Providers while custom-protocol provider plugins keep their own schema form', async () => {
+  let deepseek = {
+    id: 'python-deepseek', name: 'python-deepseek', title: 'DeepSeek 模型插件（Python）', version: '0.1.0',
+    kind: 'provider', lifecycle: 'oneshot', origin: 'local', installed: true, enabled: true, protected: false,
+    runtime_state: 'ready', restart_required: false, command: 'python3', args: ['run.py'], env_allowlist: ['PATH'],
+    capabilities: ['provider.chat'], has_config_schema: false, config_managed_by: 'provider.settings',
+    provides: {display_aware: false, tools: [], media_types: [], providers: [{id: 'deepseek', protocol: 'deep_seek'}]},
+  };
+  const customProto = {
+    id: 'custom-proto', name: 'custom-proto', title: 'Custom Protocol Provider', version: '0.1.0',
+    kind: 'provider', lifecycle: 'oneshot', origin: 'local', installed: true, enabled: true, protected: false,
+    runtime_state: 'ready', restart_required: false, command: 'python3', args: ['run.py'], env_allowlist: ['PATH'],
+    capabilities: ['provider.chat'], has_config_schema: true,
+    provides: {display_aware: false, tools: [], media_types: [], providers: [{id: 'custom-gw', protocol: 'custom'}]},
+  };
+  let openedProviders = 0;
+  const changedEvents = [];
+  const doc = makeDoc();
+  const state = {
+    authenticated: true,
+    capabilities: new Set(['plugin.list', 'plugin.enable', 'plugin.disable', 'plugin.config.get', 'plugin.config.set']),
+    hostCapabilities: new Set(),
+  };
+  const rpc = {
+    async call(method, params) {
+      if (method === 'plugin.list') return {revision: 1, plugins: [WEBUI, deepseek, customProto], bundled: [], warnings: [], restart_required: false};
+      if (method === 'plugin.disable' && params.id === 'python-deepseek') {
+        deepseek = {...deepseek, enabled: false, runtime_state: 'stopped'};
+        return {revision: 2, plugin: deepseek, restart_required: true};
+      }
+      if (method === 'plugin.config.get' && params.id === 'custom-proto') {
+        return {
+          id: 'custom-proto', revision: 0, values: {}, defaults: {}, configured_secrets: [],
+          schema: {type: 'object', properties: {custom_token: {type: 'string', title: '自定义令牌', secret: true}}},
+        };
+      }
+      throw new Error('unexpected ' + method);
+    },
+  };
+  const view = createPluginManagerView(state, {
+    rpc, document: doc,
+    onOpenProviderSettings: () => { openedProviders += 1; },
+    onPluginsChanged: ids => changedEvents.push(ids),
+  });
+
+  await view.load();
+  assert.deepEqual(changedEvents.at(-1), ['deepseek', 'custom-gw']);
+
+  // Standard-protocol provider plugin delegates endpoint & credentials to Provider Settings.
+  await view.openDetail('python-deepseek');
+  const dsForm = doc.getElementById('pm-config-form');
+  assert.match(descendants(dsForm).map(n => n.textContent).join(' '), /模型服务商/);
+  assert.equal(descendants(dsForm).find(n => n.id === 'pm-cfg-raw'), undefined);
+  const gotoBtn = descendants(dsForm).find(n => n.tagName === 'BUTTON' && n.textContent === '前往模型服务商');
+  assert.ok(gotoBtn);
+  gotoBtn.onclick();
+  assert.equal(openedProviders, 1);
+
+  // Custom-protocol provider plugin still exposes its own config_schema inputs.
+  await view.openDetail('custom-proto');
+  assert.ok(descendants(doc.getElementById('pm-config-form')).find(n => n.id === 'pm-cfg-custom_token'));
+
+  // Disabling python-deepseek notifies Settings immediately with updated enabled provider IDs.
+  const toggle = descendants(doc.getElementById('pm-list')).find(n => n.tagName === 'INPUT' && n.type === 'checkbox' && !n.disabled);
+  toggle.checked = false;
+  await toggle.onchange();
+  assert.deepEqual(changedEvents.at(-1), ['custom-gw']);
+});

@@ -1029,7 +1029,14 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
             if (activeTab === 'ingress') status('settings-status', text, kind);
           }});
           pluginStatus = plugin.createPluginStatusView(state, {rpc});
-          pluginManager = manager.createPluginManagerView(state, {rpc});
+          pluginManager = manager.createPluginManagerView(state, {
+            rpc,
+            onOpenProviderSettings: () => selectTab('provider'),
+            onPluginsChanged: enabledProviderIds => {
+              providerDefaults = {...(providerDefaults ?? {}), preset_plugins: enabledProviderIds};
+              if (draft) renderProviders();
+            },
+          });
         } else harness = view.createHarnessView(state, {...options,
           onRender: () => { lastSystemSignature = systemRenderSignature(); }});
         status('settings-status', '');
@@ -1976,10 +1983,13 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     toggleField(behaviors, fieldId(provider, 'enabled'), '启用该服务商', provider.enabled,
       checked => updateProviderField(provider.key, 'enabled', checked),
       {help: '停用后不可用于新会话。'});
-    if (provider.profile === 'deep_seek' && (providerDefaults?.preset_plugins?.includes('deepseek') || provider.plugin === 'deepseek' || provider.web_search)) {
+    const deepseekPluginEnabled = Boolean(providerDefaults?.preset_plugins?.includes('deepseek'));
+    if (provider.profile === 'deep_seek' && (deepseekPluginEnabled || provider.plugin === 'deepseek')) {
       selectField(grid, fieldId(provider, 'plugin'), 'DeepSeek 调用方式', provider.plugin || '',
-        [['', '内置 Chat 适配'], ['deepseek', 'DeepSeek 预置插件（Python 3）']],
+        [['', '内置 Chat 适配'], ['deepseek', deepseekPluginEnabled ? 'DeepSeek 预置插件（Python 3）' : 'DeepSeek 预置插件（未安装或未启用）']],
         value => updateProviderField(provider.key, 'plugin', value));
+    }
+    if (provider.profile === 'deep_seek' && (deepseekPluginEnabled || provider.web_search)) {
       toggleField(behaviors, fieldId(provider, 'web_search'), '用作网页搜索服务（DeepSeek Search）', provider.web_search,
         checked => updateProviderField(provider.key, 'web_search', checked),
         {help: '允许通过该服务商搜索网页。'});
@@ -2407,20 +2417,25 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     const provider = draft.providers.find(item => item.key === providerKey);
     const targetModel = provider?.models?.find(m => m.enabled !== false && m.id) ?? provider?.models?.find(m => m.id);
     if (!provider || !targetModel) return;
+    const seq = requestSequence, epoch = providerEpoch();
+    const stillCurrent = () => state.authenticated && seq === requestSequence && epoch === providerEpoch()
+      && !!draft?.providers?.some(item => item.key === providerKey);
     const started = Date.now();
     probeStates.set(providerKey, {busy: true, text: '测试中…', kind: ''});
     renderProviders();
     try {
       await probeProvider({provider_id: provider.id, model_id: targetModel.id});
+      if (!stillCurrent()) return;
       const ms = Math.max(0, Date.now() - started);
       probeStates.set(providerKey, {busy: false, text: `连通 (${ms} ms)`, kind: 'is-ok'});
       status('settings-status', `${provider.name || provider.id} 连接正常（${ms} ms）。`, 'is-ok');
     } catch (error) {
       if (error?.status === 401) { onError(error, 'settings-status'); return; }
+      if (!stillCurrent()) return;
       probeStates.set(providerKey, {busy: false, text: '连接失败', kind: 'is-error'});
       status('settings-status', `${provider.name || provider.id} 连接测试失败：${humanizeError(error)}`, 'is-error');
     } finally {
-      if (draft?.providers?.some(item => item.key === providerKey)) renderProviders();
+      if (stillCurrent()) renderProviders();
     }
   }
   function addProviderPreset(presetKey) {

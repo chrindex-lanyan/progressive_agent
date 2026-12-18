@@ -554,6 +554,10 @@ async fn run(arguments: Arguments) -> Result<()> {
         .as_ref()
         .and_then(|binding| binding.provider_data())
         .unwrap_or(&config.data_dir);
+    let mcp_manager =
+        progressive_agent::mcp::McpManager::new(provider_data.to_path_buf(), config.mcp.clone());
+    mcp_manager.spawn_connect_all_enabled();
+    core.configure_mcp_manager(std::sync::Arc::clone(&mcp_manager))?;
     let mut provider_settings =
         ProviderSettings::new(provider_data.to_path_buf(), base_catalog.clone());
     let (catalog, source) = provider_settings.startup();
@@ -710,6 +714,7 @@ async fn run(arguments: Arguments) -> Result<()> {
             .saturating_add(std::time::Duration::from_secs(5)),
     )
     .await;
+    mcp_manager.shutdown().await;
     signal_task.abort();
     result
 }

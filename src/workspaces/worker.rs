@@ -462,7 +462,13 @@ impl Worker {
         }
         Ok(result)
     }
-    pub async fn reload_settings(&self, provider: bool, harness: bool) -> Result<(), RpcError> {
+    pub async fn reload_settings(
+        &self,
+        provider: bool,
+        harness: bool,
+        mcp: bool,
+        mcp_refresh_server: Option<String>,
+    ) -> Result<(), RpcError> {
         if self.bridge.stop.is_cancelled() {
             return if self.reaped.is_cancelled() {
                 Ok(())
@@ -474,7 +480,12 @@ impl Worker {
             .bridge
             .request_with_timeout(
                 "workbench.worker.reload_settings",
-                json!(WorkerReloadSettings { provider, harness }),
+                json!(WorkerReloadSettings {
+                    provider,
+                    harness,
+                    mcp,
+                    mcp_refresh_server
+                }),
                 RELOAD_TIMEOUT,
             )
             .await;

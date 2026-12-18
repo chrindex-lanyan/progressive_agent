@@ -1,0 +1,358 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {Node, descendants} from './fake-dom.mjs';
+import {
+  createState,
+  MCP_CAPABILITIES,
+  MCP_REFRESH_CAPABILITY,
+  mcpSupported,
+  mcpRefreshSupported,
+} from '../../static/state.mjs';
+import {
+  parseArgsText,
+  formatArgsText,
+  parseKeyValueLines,
+  formatKeyValueLines,
+  createMcpSettingsView,
+} from '../../static/views/mcp-settings.mjs';
+import {toolTitle} from '../../static/renderers/messages.mjs';
+
+function makeDoc() {
+  const nodes = new Map();
+  const make = tag => {
+    const n = new Node(tag);
+    n.focus = () => {};
+    return n;
+  };
+  const origSet = (id, tag = 'div') => {
+    const n = make(tag);
+    n.id = id;
+    nodes.set(id, n);
+    return n;
+  };
+  origSet('mcp-add-btn', 'button');
+  origSet('mcp-warning', 'p');
+  origSet('mcp-empty', 'p');
+  origSet('mcp-servers', 'div');
+
+  const findById = (root, id) => {
+    if (!root) return null;
+    if (root.id === id) return root;
+    for (const child of root.children ?? []) {
+      const hit = findById(child, id);
+      if (hit) return hit;
+    }
+    return null;
+  };
+
+  return {
+    getElementById: id => nodes.get(id) ?? findById(nodes.get('mcp-servers'), id),
+    createElement: make,
+    createTextNode: text => new Node('#text', String(text ?? '')),
+    nodes,
+  };
+}
+
+function setup(t, {workbench = false, handler, confirm = () => true} = {}) {
+  const doc = makeDoc();
+  const prevDoc = globalThis.document;
+  const prevConfirm = Object.getOwnPropertyDescriptor(globalThis, 'confirm');
+  globalThis.document = doc;
+  Object.defineProperty(globalThis, 'confirm', {configurable: true, writable: true, value: confirm});
+  t.after(() => {
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+    if (prevConfirm) Object.defineProperty(globalThis, 'confirm', prevConfirm);
+    else delete globalThis.confirm;
+  });
+
+  const state = createState();
+  state.authenticated = true;
+  state.workbench = workbench;
+  for (const cap of [...MCP_CAPABILITIES, MCP_REFRESH_CAPABILITY]) {
+    if (workbench) state.hostCapabilities.add('workbench.' + cap);
+    else state.capabilities.add(cap);
+  }
+  const calls = [];
+  const rpc = {
+    call: async (method, params) => {
+      calls.push({scope: 'scoped', method, params});
+      return handler(method, params);
+    },
+    host: async (method, params) => {
+      calls.push({scope: 'host', method, params});
+      return handler(method, params);
+    },
+  };
+  const statuses = [];
+  let dirtyCount = 0;
+  let busyCount = 0;
+  const view = createMcpSettingsView(state, {
+    rpc,
+    onStatus: (text, kind) => statuses.push({text, kind}),
+    onDirty: () => { dirtyCount += 1; },
+    onBusyChange: () => { busyCount += 1; },
+  });
+  return {doc, state, calls, statuses, view, counts: () => ({dirtyCount, busyCount})};
+}
+
+test('args and key-value helpers parse and format cleanly', () => {
+  const parsed = parseArgsText('-y "@scope/pkg name" \'a b\' plain');
+  assert.deepEqual(parsed, {ok: true, args: ['-y', '@scope/pkg name', 'a b', 'plain']});
+  assert.equal(formatArgsText(['-y', 'hello world']), '-y "hello world"');
+  assert.equal(parseArgsText('"unterminated').ok, false);
+
+  const env = parseKeyValueLines('FOO=bar\n\nBAZ=1=2', '=', '环境变量');
+  assert.deepEqual(env, {ok: true, map: {FOO: 'bar', BAZ: '1=2'}});
+  assert.equal(formatKeyValueLines({B: '2', A: '1'}, '='), 'A=1\nB=2');
+  assert.equal(parseKeyValueLines('bad line', '=', '环境变量').ok, false);
+
+  const hdrs = parseKeyValueLines('X-Tenant: devbox\nX-Extra: a:b', ':', '请求头');
+  assert.deepEqual(hdrs, {ok: true, map: {'X-Tenant': 'devbox', 'X-Extra': 'a:b'}});
+  assert.equal(formatKeyValueLines({'X-A': '1'}, ':'), 'X-A: 1');
+});
+
+test('capability gating supports standalone and workbench host modes', () => {
+  const s = createState();
+  assert.equal(mcpSupported(s), false);
+  s.authenticated = true;
+  for (const cap of MCP_CAPABILITIES) s.capabilities.add(cap);
+  assert.equal(mcpSupported(s), true);
+  assert.equal(mcpRefreshSupported(s), false);
+  s.capabilities.add(MCP_REFRESH_CAPABILITY);
+  assert.equal(mcpRefreshSupported(s), true);
+
+  const w = createState();
+  w.authenticated = true;
+  w.workbench = true;
+  for (const cap of MCP_CAPABILITIES) w.hostCapabilities.add('workbench.' + cap);
+  assert.equal(mcpSupported(w), true);
+});
+
+test('minimal card keeps advanced and tools collapsed, clears write-only secrets on close, and probes/saves via RPC', async t => {
+  let savedServers = [
+    {
+      id: 'devbox',
+      transport: 'http',
+      enabled: true,
+      url: 'http://127.0.0.1:8080/mcp',
+      headers: {},
+      bearer_token_env: null,
+      bearer_token_source: 'file',
+      has_bearer_token: true,
+      timeout_ms: 30000,
+      status: 'ready',
+      last_error: null,
+      tool_count: 2,
+      tools: [
+        {name: 'list_bins', wire_name: 'mcp__devbox__list_bins', description: 'List tools', read_only: true},
+        {name: 'exec_sh', wire_name: 'mcp__devbox__exec_sh', description: 'Run command', read_only: false},
+      ],
+    },
+  ];
+  let rev = 1;
+  const f = setup(t, {
+    workbench: true,
+    handler: (method, params) => {
+      if (method === 'workbench.mcp.settings.get') {
+        return {source: 'overlay', revision: rev, warning: null, servers: structuredClone(savedServers)};
+      }
+      if (method === 'workbench.mcp.server.refresh') {
+        if (params.server_id) {
+          return {ok: true, server: {...savedServers[0], status: 'ready'}};
+        }
+        return {
+          ok: true,
+          id: params.draft.id,
+          status: 'ready',
+          tool_count: 1,
+          tools: [{name: 'probe_ok', wire_name: 'mcp__new__probe_ok', description: 'Probed', read_only: true}],
+        };
+      }
+      if (method === 'workbench.mcp.settings.save') {
+        if (params.expected_revision !== rev) {
+          const err = new Error('conflict');
+          err.data = {code: 'mcp_settings_revision_mismatch'};
+          throw err;
+        }
+        rev += 1;
+        savedServers = params.servers.map(s => ({
+          ...s,
+          status: s.enabled ? 'ready' : 'disabled',
+          last_error: null,
+          has_bearer_token: !!s.bearer_token,
+          bearer_token_source: s.bearer_token ? 'file' : 'none',
+          tool_count: 0,
+          tools: [],
+        }));
+        return {source: 'overlay', revision: rev, warning: null, servers: structuredClone(savedServers)};
+      }
+      if (method === 'workbench.mcp.settings.reset') {
+        rev = 0;
+        savedServers = [];
+        return {source: 'toml', revision: 0, warning: null, servers: []};
+      }
+      throw new Error('unexpected rpc ' + method);
+    },
+  });
+
+  assert.equal(await f.view.load(), true);
+  assert.equal(f.view.isDirty(), false);
+  const host = f.doc.getElementById('mcp-servers');
+  const details = descendants(host).filter(n => n.tagName === 'DETAILS');
+  assert.equal(details.length, 2, 'advanced + discovered tools details');
+  assert.equal(details.every(d => d.open === false), true, 'advanced and tools must stay collapsed by default');
+
+  // Saved clean server probe uses server_id
+  assert.equal(await f.view.probeServer(f.view.draft()[0]), true);
+  assert.deepEqual(f.calls.at(-1).params, {server_id: 'devbox'});
+
+  // Add a new server, enter a write-only bearer token, then clearSecrets() on close
+  const added = f.view.addServer();
+  assert.equal(f.view.isDirty(), true);
+  const idInput = f.doc.getElementById(`${added.key}-id`);
+  idInput.value = 'remote_box';
+  idInput.oninput();
+  const urlInput = f.doc.getElementById(`${added.key}-url`);
+  urlInput.value = 'https://mcp.example.test/v1';
+  urlInput.oninput();
+  const tokenInput = f.doc.getElementById(`${added.key}-token`);
+  tokenInput.value = 'ephemeral-secret';
+  tokenInput.oninput();
+
+  // Unsaved draft probe sends draft payload including one-time token
+  assert.equal(await f.view.probeServer(added), true);
+  assert.equal(f.calls.at(-1).params.draft.id, 'remote_box');
+  assert.equal(f.calls.at(-1).params.draft.bearer_token, 'ephemeral-secret');
+
+  // Dialog close wipes pending write-only token from DOM & memory
+  f.view.clearSecrets();
+  assert.equal(f.doc.getElementById(`${added.key}-token`).value, '');
+
+  // Save commits both servers and resets dirty flag
+  assert.equal(await f.view.save(), true);
+  assert.equal(f.view.isDirty(), false);
+  assert.equal(f.calls.at(-1).method, 'workbench.mcp.settings.save');
+  assert.equal(f.calls.at(-1).params.servers.length, 2);
+  assert.equal(f.calls.at(-1).params.servers[1].bearer_token, undefined);
+
+  // Revision conflict detection
+  rev = 99;
+  f.view.addServer();
+  const draft2 = f.view.draft().at(-1);
+  draft2.id = 'third';
+  draft2.url = 'http://127.0.0.1:7777/mcp';
+  assert.equal(await f.view.save(), false);
+  assert.equal(f.view.hasRevisionConflict(), true);
+  assert.match(f.statuses.at(-1).text, /重新读取/);
+
+  // Reload + Reset
+  assert.equal(await f.view.load(), true);
+  assert.equal(await f.view.reset(), true);
+  assert.equal(f.view.draft().length, 0);
+  assert.equal(f.doc.getElementById('mcp-empty').hidden, false);
+});
+
+test('toolTitle formats mcp__<server>__<tool> cleanly', () => {
+  assert.equal(toolTitle({function: {name: 'mcp__devbox__run_make'}}), 'MCP（devbox）：run_make');
+  assert.equal(toolTitle({function: {name: 'mcp__ohos__list_devices'}}), 'MCP（ohos）：list_devices');
+});
+
+import fs from 'node:fs';
+import {createSettingsView} from '../../static/views/settings.mjs';
+
+test('index.html contains #settings-tab-mcp, #settings-panel-mcp and required MCP panel nodes', () => {
+  const html = fs.readFileSync(new URL('../../static/index.html', import.meta.url), 'utf8');
+  for (const id of ['settings-tab-mcp', 'settings-panel-mcp', 'mcp-add-btn', 'mcp-warning', 'mcp-empty', 'mcp-servers']) {
+    assert.match(html, new RegExp(`id="${id}"`), `index.html must contain id="${id}"`);
+  }
+});
+
+test('settings.mjs activates mcp tab via lazy import without touching harness, and clear-token checkbox stays synced', async t => {
+  const doc = makeDoc();
+  const extraIds = [
+    'settings-dialog', 'settings-btn', 'settings-tabs', 'settings-title', 'settings-status',
+    'settings-dirty', 'settings-discard', 'settings-cancel', 'settings-reload', 'settings-reset',
+    'settings-save', 'settings-close', 'settings-collapse-all', 'settings-no-workspace',
+    'settings-nav-host', 'settings-source', 'settings-providers', 'settings-provider-rail',
+    'settings-tab-mcp', 'settings-panel-mcp', 'settings-tab-provider', 'settings-panel-provider',
+  ];
+  for (const id of extraIds) {
+    const tag = id.includes('dialog') ? 'dialog' : id.includes('tab-') || id.includes('btn') || id.endsWith('-save') || id.endsWith('-reset') || id.endsWith('-reload') || id.endsWith('-cancel') || id.endsWith('-discard') || id.endsWith('-close') ? 'button' : 'div';
+    const node = doc.createElement(tag);
+    node.id = id;
+    if (tag === 'dialog') {
+      node.open = false;
+      node.showModal = () => { node.open = true; node.hidden = false; };
+      node.close = () => { node.open = false; node.hidden = true; };
+    }
+    doc.nodes.set(id, node);
+  }
+  doc.querySelectorAll = () => [];
+  const prevDoc = globalThis.document;
+  globalThis.document = doc;
+  t.after(() => {
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+  });
+
+  const state = createState();
+  state.authenticated = true;
+  for (const cap of [...MCP_CAPABILITIES, MCP_REFRESH_CAPABILITY]) state.capabilities.add(cap);
+  const rpcCalls = [];
+  const rpc = {
+    call: async (method, params) => {
+      rpcCalls.push({method, params});
+      if (method === 'mcp.settings.get') {
+        return {
+          source: 'settings',
+          revision: 1,
+          warning: null,
+          servers: [{
+            id: 'devbox',
+            transport: 'http',
+            enabled: true,
+            url: 'http://127.0.0.1:8080/mcp',
+            headers: {},
+            bearer_token_env: null,
+            bearer_token_source: 'file',
+            has_bearer_token: true,
+            timeout_ms: 30000,
+            status: 'ready',
+            last_error: null,
+            tool_count: 0,
+            tools: [],
+          }],
+        };
+      }
+      throw new Error('unexpected rpc ' + method);
+    },
+  };
+
+  const settings = createSettingsView(state, {rpc});
+  await settings.open('mcp');
+  assert.equal(settings.activeTab(), 'mcp');
+  assert.equal(doc.getElementById('settings-panel-mcp').hidden, false);
+  assert.equal(rpcCalls.some(c => c.method === 'mcp.settings.get'), true);
+  assert.equal(settings.mcpDraft().length, 1);
+
+  // Verify Fix #10: typing a token unchecks the "clear saved token" checkbox in DOM
+  const row = settings.mcpDraft()[0];
+  const host = doc.getElementById('mcp-servers');
+  const clearBox = descendants(host).find(n => n.tagName === 'INPUT' && n.type === 'checkbox' && n.getAttribute('role') !== 'switch');
+  assert.ok(clearBox, 'clear saved token checkbox should exist');
+  clearBox.checked = true;
+  clearBox.onchange();
+  assert.equal(row.clearBearerToken, true);
+
+  const tokenInput = doc.getElementById(`${row.key}-token`);
+  tokenInput.value = 'new-tok';
+  tokenInput.oninput();
+  assert.equal(row.clearBearerToken, false);
+  assert.equal(clearBox.checked, false);
+
+  tokenInput.value = '';
+  tokenInput.oninput();
+  assert.equal(row.clearBearerToken, false);
+  assert.equal(clearBox.checked, false);
+});

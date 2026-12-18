@@ -54,6 +54,17 @@ export function hasGlobalOrScopedCapability(state, method) {
   return hasHostCapability(state, method) || hasScopedCapability(state, method);
 }
 
+export const MCP_CAPABILITIES = Object.freeze([
+  'mcp.settings.get', 'mcp.settings.save', 'mcp.settings.reset',
+]);
+export const MCP_REFRESH_CAPABILITY = 'mcp.server.refresh';
+export function mcpSupported(state) {
+  return hasGlobalOrScopedCapabilities(state, MCP_CAPABILITIES);
+}
+export function mcpRefreshSupported(state) {
+  return hasGlobalOrScopedCapability(state, MCP_REFRESH_CAPABILITY);
+}
+
 export const HARNESS_CAPABILITIES = Object.freeze([
   'harness.settings.get', 'harness.settings.save', 'harness.settings.reset',
 ]);

@@ -242,6 +242,9 @@ impl RuntimeService {
         if super::plugin_tools::is_plugin_tool(&slot.name) {
             return super::plugin_tools::call(self, session, run, step, slot, snapshot, args).await;
         }
+        if super::mcp_tools::is_mcp_tool(&slot.name) {
+            return super::mcp_tools::call(self, session, run, step, slot, snapshot, args).await;
+        }
         if super::team::TEAM_MGMT_NAMES.contains(&slot.name.as_str())
             || super::team_messaging::LEADER_NAMES.contains(&slot.name.as_str())
         {

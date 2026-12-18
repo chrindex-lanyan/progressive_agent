@@ -88,6 +88,7 @@ impl RuntimeService {
             team_member_runs: OnceLock::new(),
             team_coordinator: OnceLock::new(),
             plugin_supervisor: OnceLock::new(),
+            mcp_manager: OnceLock::new(),
             registry: RwLock::new(registry),
             catalog_source: RwLock::new(source),
             provider_settings,

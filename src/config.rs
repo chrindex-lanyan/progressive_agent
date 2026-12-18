@@ -170,6 +170,8 @@ pub struct Config {
     pub runtime: crate::runtime::RuntimeSettings,
     /// Tool limits and the explicitly registered executors.
     pub tools: crate::tools::ToolSettings,
+    /// Optional MCP servers configured at startup.
+    pub mcp: crate::mcp::McpSettings,
 }
 
 /// A Core-owned workspace catalog and operator-approved local directory roots.
@@ -259,6 +261,7 @@ impl Default for Config {
             storage: crate::storage::StorageSettings::default(),
             runtime: crate::runtime::RuntimeSettings::default(),
             tools: crate::tools::ToolSettings::default(),
+            mcp: crate::mcp::McpSettings::default(),
         }
     }
 }
@@ -451,6 +454,9 @@ impl Config {
         self.exports
             .validate()
             .map_err(|_| anyhow!("export settings are invalid"))?;
+        self.mcp
+            .validate()
+            .map_err(|err| anyhow!("mcp settings are invalid: {err}"))?;
         Ok(())
     }
 

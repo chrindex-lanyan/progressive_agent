@@ -206,6 +206,9 @@ const reasonLabels = new Map(Object.entries({
   plugin_without_os_sandbox:'插件运行在宿主机，无操作系统隔离',
   read_only_plugin_write_requires_approval:'只读模式下插件写入需审批',
   external_mcp_tool:'外部 MCP 工具',
+  mcp_read_only:'只读 MCP 工具',
+  mcp_write_requires_approval:'MCP 写入或未标注只读，需人工审批',
+  mcp_without_os_sandbox:'外部 MCP 服务不在沙箱内执行',
 }));
 function namedRiskReasons(values){
   return Array.isArray(values)?values.map(value=>reasonLabels.get(value)).filter(Boolean).join('、'):'';
@@ -220,6 +223,7 @@ const fallbackLabels = new Map(Object.entries({
   session_permission_policy: '当前会话权限模式要求人工审批',
   plugin_write_policy: '外部插件写入要求人工审批',
   mcp_approval_policy: '外部 MCP 工具要求人工审批',
+  mcp_readonly_policy: '只读 MCP 工具按策略自动放行',
   session_remembered_approval: '本会话已记住允许',
   approval_snapshot_unavailable: '无法准备审批信息',
   approval_request_failed_or_admission_refused: '审批请求失败或未获准发起',
@@ -524,7 +528,7 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
         if(badges){
           badges.replaceChildren();
           if(toolSourceText)badges.append(el(document,'span','approval-chip',toolSourceText));
-          if(riskReasons.includes('command_without_os_sandbox')||riskReasons.includes('plugin_without_os_sandbox')){
+          if(riskReasons.includes('command_without_os_sandbox')||riskReasons.includes('plugin_without_os_sandbox')||riskReasons.includes('mcp_without_os_sandbox')){
             badges.append(el(document,'span','approval-chip is-warn','无沙箱'));
           }
           const remaining=deadlineNode(document,value);

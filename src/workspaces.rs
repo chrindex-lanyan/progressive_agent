@@ -294,8 +294,10 @@ struct Host {
     harness: HostHarnessState,
     ingress: HostIngressState,
     plugin_supervisor: Arc<crate::plugin_supervisor::PluginSupervisor>,
+    mcp_manager: Arc<crate::mcp::McpManager>,
     provider_gen: AtomicU64,
     harness_gen: AtomicU64,
+    mcp_gen: AtomicU64,
     credential_reservations: Vec<(PathBuf, PathBuf)>,
     remove_env: Vec<String>,
     slots: Mutex<HashMap<Uuid, Arc<Slot>>>,
@@ -361,6 +363,7 @@ impl Host {
         let _starting_guard = StartingGuard(&slot.starting);
         let mut p_seen = self.provider_gen.load(Ordering::SeqCst);
         let mut h_seen = self.harness_gen.load(Ordering::SeqCst);
+        let mut m_seen = self.mcp_gen.load(Ordering::SeqCst);
         let worker = Worker::start(self, record).await?;
         loop {
             if self.stop.is_cancelled() {
@@ -368,21 +371,22 @@ impl Host {
                 worker.reaped.cancelled().await;
                 return Err(unavailable());
             }
-            let (p_now, h_now) = {
+            let (p_now, h_now, m_now) = {
                 let mut live = slot.live.lock().unwrap();
                 let p_now = self.provider_gen.load(Ordering::SeqCst);
                 let h_now = self.harness_gen.load(Ordering::SeqCst);
-                if p_now == p_seen && h_now == h_seen {
+                let m_now = self.mcp_gen.load(Ordering::SeqCst);
+                if p_now == p_seen && h_now == h_seen && m_now == m_seen {
                     *live = Some(worker.clone());
                     *current = Some(worker.clone());
                     return Ok(worker);
                 }
-                (p_now, h_now)
+                (p_now, h_now, m_now)
             };
-            // A provider or harness write committed while this worker was starting
+            // A provider, harness, or MCP write committed while this worker was starting
             // (or reloading). Catch up BEFORE publishing into `slot.live`.
             if let Err(error) = worker
-                .reload_settings(p_now != p_seen, h_now != h_seen)
+                .reload_settings(p_now != p_seen, h_now != h_seen, m_now != m_seen, None)
                 .await
             {
                 worker.reaped.cancelled().await;
@@ -390,6 +394,7 @@ impl Host {
             }
             p_seen = p_now;
             h_seen = h_now;
+            m_seen = m_now;
         }
     }
     async fn restart_worker_if_live(&self, id: Uuid) {
@@ -471,8 +476,14 @@ impl Host {
         page["workspace"] = workspace;
         Ok(page)
     }
-    async fn broadcast_settings_reload(&self, provider: bool, harness: bool) -> bool {
-        if !provider && !harness {
+    async fn broadcast_settings_reload(
+        &self,
+        provider: bool,
+        harness: bool,
+        mcp: bool,
+        mcp_refresh_server: Option<&str>,
+    ) -> bool {
+        if !provider && !harness && !mcp {
             return true;
         }
         if self.stop.is_cancelled() {
@@ -497,7 +508,7 @@ impl Host {
                 let result = tokio::select! {
                     biased;
                     _ = self.stop.cancelled() => return false,
-                    result = worker.reload_settings(provider, harness) => result,
+                    result = worker.reload_settings(provider, harness, mcp, mcp_refresh_server.map(str::to_owned)) => result,
                 };
                 match result {
                     Ok(()) => true,
@@ -536,6 +547,7 @@ impl Host {
             "workbench.ingress.settings.reset",
         ]);
         capabilities.extend(crate::plugin_registry::WORKBENCH_CAPABILITIES);
+        capabilities.extend(crate::mcp::WORKBENCH_MCP_CAPABILITIES);
         json!({
             "ok": true,
             "data_dir": self.host_settings_dir.to_string_lossy(),
@@ -573,7 +585,10 @@ impl Host {
         self.provider.install(Arc::new(registry), source);
         self.provider_gen.fetch_add(1, Ordering::SeqCst);
         // Reload all running workers before pruning superseded managed key files.
-        if self.broadcast_settings_reload(true, false).await {
+        if self
+            .broadcast_settings_reload(true, false, false, None)
+            .await
+        {
             crate::runtime::RuntimeService::prune_managed_keys_async(
                 &self.provider.owner,
                 referenced,
@@ -712,7 +727,9 @@ impl Host {
             self.host_harness_view(&mutable, workspace_dir, saved)
         };
         self.harness_gen.fetch_add(1, Ordering::SeqCst);
-        let _ = self.broadcast_settings_reload(false, true).await;
+        let _ = self
+            .broadcast_settings_reload(false, true, false, None)
+            .await;
         view
     }
 
@@ -949,6 +966,72 @@ impl Host {
             "tool.executors.discover" => {
                 parse::<Empty>(params)?;
                 Ok(self.harness.discovered_executors.clone())
+            }
+            "mcp.settings.get" => {
+                parse::<Empty>(params)?;
+                Ok(self.mcp_manager.settings_get().await)
+            }
+            "mcp.settings.save" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct SaveMcpSettings {
+                    expected_revision: u64,
+                    servers: Vec<crate::mcp::McpServerSaveInput>,
+                }
+                let args: SaveMcpSettings = parse(params)?;
+                let view = self
+                    .mcp_manager
+                    .settings_save(args.expected_revision, args.servers)
+                    .await?;
+                self.mcp_gen.fetch_add(1, Ordering::SeqCst);
+                let _ = self
+                    .broadcast_settings_reload(false, false, true, None)
+                    .await;
+                Ok(view)
+            }
+            "mcp.settings.reset" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct ResetMcpSettings {
+                    expected_revision: u64,
+                }
+                let args: ResetMcpSettings = parse(params)?;
+                let view = self
+                    .mcp_manager
+                    .settings_reset(args.expected_revision)
+                    .await?;
+                self.mcp_gen.fetch_add(1, Ordering::SeqCst);
+                let _ = self
+                    .broadcast_settings_reload(false, false, true, None)
+                    .await;
+                Ok(view)
+            }
+            "mcp.server.refresh" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct RefreshMcpServer {
+                    #[serde(default)]
+                    server_id: Option<String>,
+                    #[serde(default)]
+                    draft: Option<crate::mcp::McpServerSaveInput>,
+                }
+                let args: RefreshMcpServer = parse(params)?;
+                let saved_id = if args.draft.is_none() {
+                    args.server_id.clone()
+                } else {
+                    None
+                };
+                let res = self
+                    .mcp_manager
+                    .refresh_or_probe(args.server_id.as_deref(), args.draft)
+                    .await?;
+                if let Some(id) = saved_id {
+                    self.mcp_gen.fetch_add(1, Ordering::SeqCst);
+                    let _ = self
+                        .broadcast_settings_reload(false, false, true, Some(id.as_str()))
+                        .await;
+                }
+                Ok(res)
             }
             _ => Err(RpcError::new(-32601, "workbench method not found")),
         }
@@ -1366,6 +1449,7 @@ impl Host {
     async fn shut_down(&self) {
         self.stop.cancel();
         self.plugin_supervisor.shutdown().await;
+        self.mcp_manager.shutdown().await;
         let slots: Vec<_> = self.slots.lock().unwrap().values().cloned().collect();
         futures_util::future::join_all(slots.into_iter().map(|slot| async move {
             if let Some(worker) = slot.worker.lock().await.take() {
@@ -1441,6 +1525,10 @@ fn is_shared_settings_method(method: &str) -> bool {
             | "harness.settings.save"
             | "harness.settings.reset"
             | "tool.executors.discover"
+            | "mcp.settings.get"
+            | "mcp.settings.save"
+            | "mcp.settings.reset"
+            | "mcp.server.refresh"
     )
 }
 fn host_intercepted_scoped(item: &Value) -> bool {
@@ -1688,12 +1776,17 @@ pub async fn run(
             }
             crate::plugin_supervisor::PluginSupervisor::new(plugin_registry)
         },
+        mcp_manager: crate::mcp::McpManager::new(
+            host_settings_dir.clone(),
+            base_config.mcp.clone(),
+        ),
         host_settings_dir,
         provider,
         harness,
         ingress,
         provider_gen: AtomicU64::new(0),
         harness_gen: AtomicU64::new(0),
+        mcp_gen: AtomicU64::new(0),
         credential_reservations,
         remove_env: options.remove_env,
         slots: Mutex::default(),
@@ -1706,6 +1799,7 @@ pub async fn run(
         return Ok(());
     }
     host.plugin_supervisor.spawn_autostart();
+    host.mcp_manager.spawn_connect_all_enabled();
     let limit = Arc::new(Semaphore::new(CONNECTION_LIMIT));
     let mut clients = JoinSet::new();
     let outcome = loop {

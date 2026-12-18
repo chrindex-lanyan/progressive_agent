@@ -198,6 +198,7 @@ impl Connection {
                     "workbench.ssh.probe" => Duration::from_secs(40),
                     "workbench.ssh.install_helper" => Duration::from_secs(95),
                     "workbench.provider.models.discover" => DISCOVERY_REQUEST_TIMEOUT,
+                    "workbench.mcp.server.refresh" => MCP_REFRESH_REQUEST_TIMEOUT,
                     _ => dispatch_timeout(&request),
                 },
             );

@@ -1516,14 +1516,15 @@ async fn h02_skills_explicit_automatic_resources_and_frozen_replay_through_real_
         let id = h.create().await;
         let live = h.rpc("session.skills", json!({"session_id":id})).await;
         assert_eq!(live["source"], "live_catalog");
-        assert_eq!(live["catalog"]["entries"].as_array().unwrap().len(), 3);
+        assert_eq!(live["catalog"]["entries"].as_array().unwrap().len(), 4);
         assert!(live["selected_id"].is_null());
         let sources = live["sources"].as_array().unwrap();
-        assert_eq!(sources.len(), 3);
+        assert_eq!(sources.len(), 4);
         assert!(sources.iter().all(|source| source["state"] == "available"));
         assert_eq!(sources[0]["source"], "user");
         assert_eq!(sources[1]["source"], "project");
         assert_eq!(sources[2]["source"], "extra.team");
+        assert_eq!(sources[3]["source"], "builtin");
         let read = h.rpc("session.skills.read", json!({"session_id":id,"id":"project:demo"})).await;
         assert_eq!(read["content"]["id"], "project:demo");
         assert_eq!(read["content"]["source"], "project");

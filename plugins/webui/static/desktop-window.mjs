@@ -36,9 +36,14 @@ export function installDesktopWindowChrome(doc = document, win = globalThis.wind
   bindButton('window-maximize-btn', 'toggle-maximize');
   bindButton('window-close-btn', 'close');
 
-  // The topbar is the custom titlebar. Login view background is also drag-safe
-  // so a frameless window remains movable before the workspace is shown.
-  const dragRegions = [doc.getElementById('app-topbar'), doc.getElementById('login-view')].filter(Boolean);
+  // All three flush-to-top column headers act as the unified custom titlebar.
+  // Login view background is also drag-safe before the workspace is shown.
+  const dragRegions = Array.from(new Set([
+    doc.getElementById('app-topbar'),
+    doc.querySelector?.('.chat-header'),
+    doc.querySelector?.('#inspector > header.section-heading'),
+    doc.getElementById('login-view'),
+  ].filter(Boolean)));
   for (const region of dragRegions) {
     region.addEventListener('mousedown', event => {
       if (event?.button !== 0) return;

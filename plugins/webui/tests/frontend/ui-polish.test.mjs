@@ -628,3 +628,52 @@ test('deep WebUI screening fixes protect field-help triggers, active/hover speci
   assert.doesNotMatch(styles, /animation:(?:pa-dialog-in|pa-panel-reveal|approval-dock-in)[^;]*\bboth\b/);
   assert.match(styles, /animation:pa-dialog-in \.18s var\(--ease\) backwards;/);
 });
+
+test('unified 3-column header reclaims topbar height, About panel ships logo/license, and light theme stays warm-white', () => {
+  // 1. #app-topbar sits inside #session-sidebar (no separate full-width topbar above .workspace)
+  const sidebarOpen = html.indexOf('<aside id="session-sidebar"');
+  const topbarPos = html.indexOf('id="app-topbar"');
+  const workspacePos = html.indexOf('<div class="workspace">');
+  assert.ok(workspacePos > 0 && sidebarOpen > workspacePos && topbarPos > sidebarOpen,
+    '#app-topbar must sit inside #session-sidebar so the chat & inspector columns reach y=0');
+  assert.match(styles, /\.workspace\{\s*height:100dvh;/);
+  assert.match(styles, /html\[data-desktop-shell="true"\] \.workspace:has\(> #inspector\[hidden\]\) \.chat-header/);
+  assert.match(styles, /:root\[data-style="material-design"\] #session-sidebar\{[^}]*overflow-x:hidden;\s*overflow-y:auto;/);
+  assert.match(styles, /:root\[data-style="material-design"\] #inspector\{[^}]*overflow-x:hidden;\s*overflow-y:auto;/);
+
+  // 2. Settings About panel has PA SVG logo, MIT License, and moved environment items
+  const aboutPanel = html.match(/<section id="settings-panel-about"[\s\S]*?<\/section>/)?.[0] ?? '';
+  assert.match(aboutPanel, /<img class="brand-mark about-logo" src="\/static\/icon\.svg"/);
+  assert.match(aboutPanel, /MIT License/);
+  assert.match(aboutPanel, /Permission is hereby granted, free of charge/);
+  for (const id of ['settings-about-version', 'settings-about-shell', 'settings-system-ingress', 'settings-system-max-clients', 'settings-system-version']) {
+    assert.ok(aboutPanel.includes(`id="${id}"`), `about panel should include #${id}`);
+  }
+  const sysPanel = html.match(/<section id="settings-panel-system"[\s\S]*?<\/section>/)?.[0] ?? '';
+  assert.ok(sysPanel.includes('id="settings-system-source"') && sysPanel.includes('id="settings-system-capabilities"'));
+  assert.ok(!sysPanel.includes('id="settings-system-ingress"'), 'ingress should move to About panel');
+
+  // 3. Light theme stays crisp warm-white (gentle R > B warmth without yellow cast)
+  const light = tokens(':root {');
+  const rgb = hex => hex.slice(1).match(/../g).map(pair => parseInt(pair, 16));
+  for (const key of ['paper', 'rail-bg', 'soft', 'canvas']) {
+    const [r, g, b] = rgb(light[key]);
+    assert.ok(r > b && (r - b) <= 6, `--${key} (${light[key]}) should stay crisp warm-white (1 <= R-B <= 6)`);
+    assert.ok(r >= 240 && g >= 240 && b >= 238, `--${key} (${light[key]}) should be bright warm-white`);
+  }
+});
+
+test('cross-engine CSS normalizes search inputs, unified scrollbars, and vertical-only scroll panes across Firefox/Chromium/WebKitGTK', () => {
+  assert.match(styles, /input\[type="search"\]\{-webkit-appearance:none;appearance:none\}/);
+  assert.match(styles, /input\[type="search"\]::-webkit-search-decoration\{display:none\}/);
+  assert.match(styles, /\.conversation-scroll\{[^}]*overflow-x:hidden;overflow-y:auto;/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.wf-tree\{[^}]*overflow-x:hidden;\s*overflow-y:auto;/);
+  assert.match(styles, /\.composer-slash-menu\{[^}]*overflow-x:hidden;\s*overflow-y:auto;/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.composer-picker-menu\{[^}]*overflow-x:hidden;\s*overflow-y:auto;/);
+  assert.match(styles, /\.pending-approval-dock\{[^}]*overflow-x:hidden;overflow-y:auto;/);
+  for (const sel of ['.wf-tree', '.wf-viewer-body', '.wf-editor-input', '.et-output', '.pending-approval-dock', '.composer-slash-menu', '.composer-picker-menu', '.about-license-text']) {
+    assert.ok(styles.includes(sel) && styles.split('::-webkit-scrollbar').some(chunk => chunk.includes(sel)),
+      `${sel} should share WebKitGTK thin scrollbar styling`);
+  }
+  assert.match(styles, /\.about-license-details summary\{[^}]*-webkit-user-select:none;\s*user-select:none;/);
+});

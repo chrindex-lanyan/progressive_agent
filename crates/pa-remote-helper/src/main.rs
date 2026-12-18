@@ -45,7 +45,7 @@ use crate::{
     shell::{SHELL_IDLE_TIMEOUT, ShellManager},
 };
 
-const HELPER_VERSION: &str = env!("CARGO_PKG_VERSION");
+const HELPER_VERSION: &str = pa_plugin_protocol::APP_VERSION;
 const MAX_CONCURRENT_EXECS: usize = 16;
 /// Default host-inactivity exit window (30 min, VS Code Server-like self-cleanup
 /// when the host disconnects silently or never sends heartbeats).

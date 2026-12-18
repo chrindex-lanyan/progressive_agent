@@ -161,7 +161,7 @@ impl PluginRuntime {
                 let result = HandshakeResult {
                     protocol: protocol_version(),
                     backend_id: BACKEND_ID.to_string(),
-                    plugin_version: env!("CARGO_PKG_VERSION").to_string(),
+                    plugin_version: pa_plugin_protocol::APP_VERSION.to_string(),
                     capabilities: declared_capabilities(),
                 };
                 Ok(json!(result))

@@ -545,6 +545,10 @@ pub(crate) struct WorkerReloadSettings {
     pub provider: bool,
     #[serde(default)]
     pub harness: bool,
+    #[serde(default)]
+    pub mcp: bool,
+    #[serde(default)]
+    pub mcp_refresh_server: Option<String>,
 }
 
 async fn client_control(
@@ -588,6 +592,10 @@ async fn client_control(
             }
             if args.harness {
                 core.reload_harness_settings_from_disk().await?;
+            }
+            if args.mcp || args.mcp_refresh_server.is_some() {
+                core.reload_mcp_settings_from_disk(args.mcp_refresh_server.as_deref())
+                    .await?;
             }
             Ok(json!({}))
         }

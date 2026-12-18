@@ -14,6 +14,7 @@ import {createComposerPickers} from './composer-pickers.mjs';
 import {createComposerSlash} from './composer-slash.mjs';
 import {fitComposerTextarea} from './composer-sizing.mjs';
 import {installDesktopWindowChrome} from './desktop-window.mjs';
+import {copyPlainText} from './renderers/messages.mjs';
 import {createRunActionsMenu} from './run-actions-menu.mjs';
 import {createArtifactViews} from './artifacts.mjs';
 import {createPermissionControls,createThinkingControls,createWorkspaceView} from './views/workspace.mjs';
@@ -387,6 +388,7 @@ async function bootstrap(){
   try{
   const version=await rpc.version();
   state.workbench=version?.workbench===true;state.workspaceId=null;state.workbenchArchived=false;
+  state.coreVersion=typeof version?.version==='string'?version.version:null;state.protocolVersion=version?.protocol??null;
   mountWorkspaceManagement();
   if(!state.workbench){const info=await rpc.call('system.info');workbench.showLegacy();await authenticated(info);return;}
   const [registered,hostCapabilities]=await Promise.all([
@@ -441,7 +443,7 @@ function logoutLocal(){
   hostInfoRequest++;
   emergencyTerminal.reset();
   window.__paAuthBoot?.clear();state.workspaceLifecycleLoading=false;
-  $('workbench-management-dialog').close();events.stop();state.authenticated=false;state.approvalChecks=new Map();workbench.reset();tabDrafts.clear();settings.clear();team?.clear();workspace.clearTranscript();imageUploads.clear();imageViews.clear();artifactViews.clear();selectSession(state,null);rememberSession(null);state.capabilities.clear();state.hostCapabilities.clear();state.info=null;state.catalog=null;state.sessions=[];state.workspaceId=null;syncSessionManagement();auditExport.render();state.drafts.clear();state.imageDrafts.clear();state.pendingSubmissions.clear();state.interruptedPreviews=[];$('composer-images').value='';$('composer-image-files').value='';
+  $('workbench-management-dialog').close();events.stop();state.authenticated=false;state.approvalChecks=new Map();workbench.reset();tabDrafts.clear();settings.clear();team?.clear();workspace.clearTranscript();imageUploads.clear();imageViews.clear();artifactViews.clear();selectSession(state,null);rememberSession(null);state.capabilities.clear();state.hostCapabilities.clear();state.info=null;state.coreVersion=null;state.protocolVersion=null;state.catalog=null;state.sessions=[];state.workspaceId=null;syncSessionManagement();auditExport.render();state.drafts.clear();state.imageDrafts.clear();state.pendingSubmissions.clear();state.interruptedPreviews=[];$('composer-images').value='';$('composer-image-files').value='';
   permission.sync();autoContinue.sync();plan.sync();blackboard.sync();sessionHistory.render();syncInspectorHint();workspaceFiles.reset();emergencyTerminal.sync();inspectorSpace.reset();
   composerSlash.reset();$('app-view').hidden=true;$('login-view').hidden=false;$('token-input').value='';$('composer-input').value='';fitComposerTextarea($('composer-input'),undefined,{force:true});$('prompt-override').value='';
   $('session-search').value='';workspace.search('');navigation.close();sidebar.reset();
@@ -613,10 +615,11 @@ diskUsageRefresh.onclick=readSessionDiskUsage;
 $('copy-session-id').onclick=async()=>{
   const node=$('manage-session-id'),id=node.textContent==='—'?'':node.textContent,ctx=context(state);
   if(!id||!current(state,ctx)||ctx.session_id!==id)return;
-  try{
-    await navigator.clipboard.writeText(id);
+  if(await copyPlainText(document,id)){
     if(current(state,ctx))status('copy-session-id-status','已复制会话 ID。','is-ok');
-  }catch{
+    return;
+  }
+  {
     if(!current(state,ctx))return;
     try{
       node.focus?.();

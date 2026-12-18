@@ -448,7 +448,7 @@ async fn generic_help_index_includes_the_leader_plan_tools() {
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect();
-    assert_eq!(names.len(), 14);
+    assert_eq!(names.len(), 15);
     assert!(names.contains(&"get_system_time"));
     assert!(names.contains(&"task_plan_get"));
     assert!(names.contains(&"task_plan_set"));

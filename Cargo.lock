@@ -1803,7 +1803,7 @@ dependencies = [
 
 [[package]]
 name = "pa-plugin-protocol"
-version = "0.1.0"
+version = "0.2.4"
 dependencies = [
  "ring",
  "serde",
@@ -1815,7 +1815,7 @@ dependencies = [
 
 [[package]]
 name = "pa-remote-helper"
-version = "0.1.0"
+version = "0.2.4"
 dependencies = [
  "base64 0.22.1",
  "libc",
@@ -1831,7 +1831,7 @@ dependencies = [
 
 [[package]]
 name = "pa-webui"
-version = "0.1.0"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -1852,7 +1852,7 @@ dependencies = [
 
 [[package]]
 name = "pa-workspace-ssh"
-version = "0.1.0"
+version = "0.2.4"
 dependencies = [
  "base64 0.22.1",
  "pa-plugin-protocol",
@@ -2155,7 +2155,7 @@ dependencies = [
 
 [[package]]
 name = "progressive_agent"
-version = "0.1.0"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "axum",

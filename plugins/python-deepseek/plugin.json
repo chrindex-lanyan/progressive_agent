@@ -2,7 +2,7 @@
   "id": "python-deepseek",
   "name": "python-deepseek",
   "title": "DeepSeek 模型插件（Python）",
-  "version": "0.1.0",
+  "version": "0.2.4",
   "kind": "provider",
   "lifecycle": "oneshot",
   "description": "通过 Python stdio 协议桥接 DeepSeek OpenAI 兼容模型接口。",

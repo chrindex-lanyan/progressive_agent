@@ -375,6 +375,9 @@ impl RuntimeService {
             for (_wire_name, definition) in super::plugin_tools::definitions(self) {
                 registry.push(definition);
             }
+            for (_wire_name, definition) in super::mcp_tools::definitions(self) {
+                registry.push(definition);
+            }
         }
         let tools = layout.wire_tools(registry.clone());
         #[cfg(test)]

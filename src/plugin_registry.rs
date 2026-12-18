@@ -1600,7 +1600,7 @@ fn builtin_webui_view(snapshot: &RuntimeSnapshot) -> Value {
         "id": BUILTIN_WEBUI_ID,
         "name": display_name,
         "title": "WebUI 接入插件",
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": pa_plugin_protocol::APP_VERSION,
         "kind": "ingress",
         "description": "内置 Web 控制台与 RPC 桥接插件，受核心保护，不可禁用或卸载。",
         "origin": "builtin",

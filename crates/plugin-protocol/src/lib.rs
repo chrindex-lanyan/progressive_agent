@@ -7,6 +7,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+/// Product & bundled-component version derived from the active Git tag
+/// (`git describe --tags --abbrev=0`, or `PA_BUILD_VERSION` during release packaging),
+/// falling back to `CARGO_PKG_VERSION` when built outside Git.
+pub const APP_VERSION: &str = env!("PA_APP_VERSION");
+
 pub const PROTOCOL_MAJOR: u16 = 1;
 pub const PROTOCOL_MINOR: u16 = 0;
 pub const MAX_FRAME_BYTES: usize = 1_048_576;

@@ -554,6 +554,10 @@ async fn run(arguments: Arguments) -> Result<()> {
         .as_ref()
         .and_then(|binding| binding.provider_data())
         .unwrap_or(&config.data_dir);
+    let mcp_manager =
+        progressive_agent::mcp::McpManager::new(provider_data.to_path_buf(), config.mcp.clone());
+    mcp_manager.spawn_connect_all_enabled();
+    core.configure_mcp_manager(std::sync::Arc::clone(&mcp_manager))?;
     let mut provider_settings =
         ProviderSettings::new(provider_data.to_path_buf(), base_catalog.clone());
     let (catalog, source) = provider_settings.startup();
@@ -575,6 +579,8 @@ async fn run(arguments: Arguments) -> Result<()> {
     }
     tool_host.reserve_workbench_credentials(&credential_reservations)?;
     tool_host.protect_credentials(provider_settings.base().credential_file_paths())?;
+    let mcp_token_files = config.mcp.bearer_token_file_paths();
+    tool_host.protect_credentials(mcp_token_files.iter().map(std::path::PathBuf::as_path))?;
     let mut worker_plugin_supervisor: Option<
         std::sync::Arc<progressive_agent::plugin_supervisor::PluginSupervisor>,
     > = None;
@@ -710,6 +716,7 @@ async fn run(arguments: Arguments) -> Result<()> {
             .saturating_add(std::time::Duration::from_secs(5)),
     )
     .await;
+    mcp_manager.shutdown().await;
     signal_task.abort();
     result
 }

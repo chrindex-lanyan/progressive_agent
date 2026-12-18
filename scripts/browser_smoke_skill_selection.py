@@ -78,8 +78,9 @@ def exercise_skill_selection(ui: Browser, endpoint: str, token: str, sid: str,
              "&&!window.smokeObservations.rpc.some(x=>x.method==='session.skills')")
     live = catalog()['catalog']
     ids = sorted(entry['id'] for entry in live['entries'])
-    base.require(ids == ['extra.team:demo', 'project:demo', 'user:demo']
-                 and all(entry['name'] == 'demo' for entry in live['entries'])
+    demo_ids = sorted(entry['id'] for entry in live['entries'] if entry['name'] == 'demo')
+    base.require(ids == ['builtin:office', 'extra.team:demo', 'project:demo', 'user:demo']
+                 and demo_ids == ['extra.team:demo', 'project:demo', 'user:demo']
                  and 'extra.team:hidden' in live['disabled'], 'unexpected live skill catalog')
     evidence.update(live_entries=[entry['id'] for entry in live['entries']], disabled=live['disabled'])
     initial = api.rpc('session.state', scope)['skills']
@@ -88,7 +89,7 @@ def exercise_skill_selection(ui: Browser, endpoint: str, token: str, sid: str,
 
     refused = command('/skill demo')
     error = refused['error']['data']
-    base.require(error['code'] == 'ambiguous' and error['candidates'] == ids, 'wrong ambiguity receipt')
+    base.require(error['code'] == 'ambiguous' and error['candidates'] == demo_ids, 'wrong ambiguity receipt')
     ui.check('ambiguous skill keeps the session and never becomes submit',
              "document.querySelector('#session-list .is-selected')?.dataset.sessionId===" + json.dumps(sid)
              + "&&!document.querySelector('#composer-input').disabled"

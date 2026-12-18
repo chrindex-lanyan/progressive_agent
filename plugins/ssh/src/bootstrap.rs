@@ -28,7 +28,7 @@ use crate::{
     ssh_client::{HelperChannel, SshConnection, SshError, shell_quote},
 };
 
-pub const EXPECTED_HELPER_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const EXPECTED_HELPER_VERSION: &str = pa_plugin_protocol::APP_VERSION;
 const MAX_PROBE_OUTPUT: usize = 64 * 1024;
 const MAX_HELPER_BINARY_BYTES: u64 = 64 * 1024 * 1024;
 const HELPER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);

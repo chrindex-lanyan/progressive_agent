@@ -586,6 +586,9 @@ fn public_risks(value: &Value) -> Vec<&str> {
                         | "plugin_without_os_sandbox"
                         | "read_only_plugin_write_requires_approval"
                         | "external_mcp_tool"
+                        | "mcp_read_only"
+                        | "mcp_write_requires_approval"
+                        | "mcp_without_os_sandbox"
                 )
             })
         })

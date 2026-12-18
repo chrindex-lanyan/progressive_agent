@@ -3,7 +3,7 @@
 // optional credential-file PATHS; secrets never enter the catalog summary.
 import {el} from '../renderers/safe.mjs';
 import {$,status,option} from './dom.mjs';
-import {displayedHarnessCapabilities,harnessSupported,ingressSupported,ingressOperationSupported,pluginStatusSupported,pluginRegistrySupported,hasHostCapability,hasScopedCapability,hasHostCapabilities,hasGlobalOrScopedCapability,hasGlobalOrScopedCapabilities} from '../state.mjs';
+import {displayedHarnessCapabilities,harnessSupported,mcpSupported,mcpRefreshSupported,ingressSupported,ingressOperationSupported,pluginStatusSupported,pluginRegistrySupported,hasHostCapability,hasScopedCapability,hasHostCapabilities,hasGlobalOrScopedCapability,hasGlobalOrScopedCapabilities} from '../state.mjs';
 import {callGlobalOrScopedRpc,humanizeError,isRevisionConflict} from '../rpc.mjs';
 import {createWorkspaceLifecycle,workspaceLifecycleSupported,createWorkspaceArchive} from './workspace-lifecycle.mjs';
 import {renderAdapterCapabilities} from './provider-capabilities.mjs';
@@ -947,6 +947,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
   let searchPolicySupported = false;
   let discovery = null, discoveryGeneration = 0;
   let lastDiscoveryCapability = modelDiscoverySupported(state);
+  let lastMcpRefreshCapability = mcpRefreshSupported(state);
   let lastConnectionEpoch = Number.isSafeInteger(state.connectionEpoch) ? state.connectionEpoch : 0;
   let lastSystemSignature = null;
   const pendingKeys = new Map(), clearCredentialKeys = new Set(), newProviderKeys = new Map();
@@ -968,7 +969,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       state.workspaceId ?? null,
     ]);
   }
-  let harness, ingress, pluginStatus, pluginManager;
+  let harness, mcp, ingress, pluginStatus, pluginManager;
   const workspaceLifecycle = createWorkspaceLifecycle(state, {rpc, onChange});
   const archive = createWorkspaceArchive({available:archiveAvailable,
     active:() => isOpen() && activeTab === 'archive',
@@ -997,12 +998,14 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
   function canResetHarnessTab() {
     return activeTab === 'runtime' && isOpen() && harness?.isRuntimeUnlocked();
   }
+  function mcpAvailable() { return mcpSupported(state); }
   function ingressAvailable() { return ingressSupported(state); }
   function archiveAvailable() {
     return state.authenticated && (state.workbench ? typeof listWorkbenchArchives === 'function' : workspaceLifecycleSupported(state));
   }
   function tabVisible(tab) { return isOpen() && activeTab === tab && availableTabs().includes(tab); }
   function panelReady(tab) {
+    if (tab === 'mcp') return !!mcp;
     if (tab === 'ingress') return !!(ingress && pluginStatus && pluginManager);
     return !HARNESS_TABS.includes(tab) || !!harness;
   }
@@ -1012,7 +1015,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       const title = TAB_TITLES[tab];
       status('settings-status', '正在加载' + title + '…');
       const modules = await Promise.all([
-        import('./harness-settings.mjs'),
+        tab === 'mcp' ? import('./mcp-settings.mjs') : import('./harness-settings.mjs'),
         tab === 'ingress' ? import('./plugin-status.mjs') : null,
         tab === 'ingress' ? import('./plugin-manager.mjs') : null,
       ]).catch(() => null);
@@ -1024,7 +1027,11 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       if (!panelReady(tab)) {
         const [view, plugin, manager] = modules;
         const options = {rpc, onError, onDirty: renderDirty, onBusyChange: syncButtons};
-        if (tab === 'ingress') {
+        if (tab === 'mcp') {
+          mcp = view.createMcpSettingsView(state, {...options, onStatus: (text, kind) => {
+            if (activeTab === 'mcp') status('settings-status', text, kind);
+          }});
+        } else if (tab === 'ingress') {
           ingress = view.createIngressView(state, {...options, onStatus: (text, kind) => {
             if (activeTab === 'ingress') status('settings-status', text, kind);
           }});
@@ -1067,7 +1074,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
   }
   function renderDirty() { updateDirtyLine(); }
   function updateDirtyLine() {
-    const unsaved = {global: globalSettings.hasDirty(), provider: !!(loaded && dirty), ingress: ingress?.isDirty() ?? false};
+    const unsaved = {global: globalSettings.hasDirty(), provider: !!(loaded && dirty), ingress: ingress?.isDirty() ?? false, mcp: mcp?.isDirty() ?? false};
     for (const tab of ['runtime','prompts','tools']) unsaved[tab] = harness?.isDirty() ?? false;
     for (const [tab, value] of Object.entries(unsaved)) $('settings-tab-' + tab)?.setAttribute('data-dirty', String(value));
     const discard = $('settings-discard');
@@ -1080,9 +1087,13 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     const node = $('settings-dirty'); if (!node) return;
     if (activeTab === 'provider') {
       node.textContent = providerRefreshRequired ? '服务商保存结果或目录尚未确认；请重新读取后再写入。' : !loaded ? '' : dirty ? '有未保存修改' : '已同步';
+    } else if (activeTab === 'mcp') {
+      node.textContent = mcp?.hasRevisionConflict()
+        ? '配置已在外部变更，请重新读取后再写入。'
+        : mcp?.isLoaded() ? (mcp.isDirty() ? '有未保存修改' : '已同步') : '';
     } else if (activeTab === 'ingress') {
       node.textContent = ingress?.isLoaded() ? (ingress.isDirty() ? '有未保存修改（重启生效）' : '已同步') : '';
-    } else if (activeTab === 'archive' || activeTab === 'global') {
+    } else if (activeTab === 'archive' || activeTab === 'global' || activeTab === 'about') {
       node.textContent = '';
     } else if (harnessAvailable()) {
       node.textContent = harness?.isLoaded() ? (harness.isDirty() ? '有未保存修改' : '已同步') : '';
@@ -1092,15 +1103,16 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     const discard = $('settings-discard');
     if (discard) discard.disabled = settingsBusy();
     const useProvider = activeTab === 'provider' && supported();
+    const useMcp = activeTab === 'mcp' && mcpAvailable();
     const useIngress = activeTab === 'ingress' && ingressAvailable();
     const useHarness = HARNESS_TABS.includes(activeTab) && harnessAvailable();
-    const panelOwnedActions = activeTab === 'global' || activeTab === 'archive'
+    const panelOwnedActions = activeTab === 'global' || activeTab === 'archive' || activeTab === 'about'
       || (activeTab === 'ingress' && !ingressAvailable());
     const footerStatus = $('settings-status');
     if (footerStatus) footerStatus.hidden = panelOwnedActions && panelReady(activeTab);
-    const labels = {provider: '保存服务商', ingress: '保存插件', runtime: '保存运行参数',
+    const labels = {provider: '保存服务商', ingress: '保存插件', mcp: '保存 MCP 服务', runtime: '保存运行参数',
       prompts: '保存提示词', tools: '保存工具', system: '系统只读'};
-    const resetLabels = {ingress: '恢复启动配置'};
+    const resetLabels = {ingress: '恢复启动配置', mcp: '恢复启动配置'};
     const saveLabel = $('settings-save');
     if (saveLabel) saveLabel.textContent = labels[activeTab] ?? '保存';
     const resetLabel = $('settings-reset');
@@ -1115,6 +1127,10 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
         // The warned recovery writes can change persisted state even with an unchanged catalog.
         if (operation === 'save') enabled = enabled && (dirty || providerWarnings.includes('provider_settings_file_invalid')
           || providerWarnings.includes('provider_key_cleanup_pending'));
+      } else if (useMcp && mcp) {
+        enabled = !mcp.isBusy();
+        if (operation === 'save') enabled = enabled && mcp.isLoaded() && mcp.isDirty() && !mcp.hasRevisionConflict();
+        if (operation === 'reset') enabled = enabled && mcp.isLoaded() && !mcp.hasRevisionConflict();
       } else if (useIngress && ingress) {
         enabled = ingressOperationSupported(state, operation) && !ingress.isBusy();
         if (operation === 'save') enabled = enabled && ingress.isLoaded() && !!ingress.draft()
@@ -2851,14 +2867,15 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
   function collapseAll({quiet = false} = {}) {
     collapseAllProviders();
     harness?.collapseDetails();
+    mcp?.collapseDetails();
     for (const details of doc?.querySelectorAll?.('#settings-dialog details') ?? []) details.open = false;
     if (draft) renderProviders();
     renderDirty(); syncButtons(); scrollSettingsTop();
     if (!quiet) collapseFeedback();
   }
-  function hasWorkspaceDirty() { return !!((loaded && dirty) || harness?.isDirty() || ingress?.isDirty()); }
+  function hasWorkspaceDirty() { return !!((loaded && dirty) || harness?.isDirty() || ingress?.isDirty() || mcp?.isDirty()); }
   function hasDirty() { return hasWorkspaceDirty() || globalSettings.hasDirty(); }
-  function settingsBusy() { return busy !== null || harness?.isBusy() || ingress?.isBusy() || workspaceLifecycle.isBusy(); }
+  function settingsBusy() { return busy !== null || harness?.isBusy() || ingress?.isBusy() || mcp?.isBusy() || workspaceLifecycle.isBusy(); }
   function discardChanges() {
     if (settingsBusy()) {
       status('settings-status', '操作仍在进行中，请等待结果后再放弃草稿。');
@@ -2876,6 +2893,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     if (dialog.open === true && typeof dialog.close === 'function') dialog.close();
     else { dialog.hidden = true; dialog.removeAttribute?.('open'); }
     harness?.lockRuntime();
+    mcp?.clearSecrets();
     pendingKeys.clear();
     // Preserve the ordinary draft/layout without retaining secrets in hidden DOM.
     for (const provider of draft?.providers ?? []) {
@@ -2901,20 +2919,68 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     if (globalSettings.available()) tabs.push('global');
     if (supported()) tabs.push('provider');
     if (ingressAvailable() || pluginStatusAvailable() || pluginManagerAvailable()) tabs.push('ingress');
+    if (mcpAvailable()) tabs.push('mcp');
     const hasHarness = harnessAvailable();
     if (hasHarness) tabs.push('runtime', 'prompts', 'tools');
     if (archiveAvailable()) tabs.push('archive');
     if (hasHarness) tabs.push('system');
+    if (tabs.length) tabs.push('about');
     return tabs;
   }
-  const TAB_IDS = {global: 'settings-tab-global', provider: 'settings-tab-provider', ingress: 'settings-tab-ingress', runtime: 'settings-tab-runtime',
+  function formatProtocolVersion(protocol) {
+    if (protocol && typeof protocol === 'object'
+      && Number.isInteger(protocol.major) && Number.isInteger(protocol.minor)) {
+      return `v${protocol.major}.${protocol.minor}`;
+    }
+    if (typeof protocol === 'string' && protocol.trim()) return protocol.trim();
+    if (Number.isInteger(protocol)) return `v${protocol}`;
+    return '不可得';
+  }
+  function renderAbout() {
+    const rawVersion = (typeof state.coreVersion === 'string' && state.coreVersion.trim())
+      ? state.coreVersion.trim()
+      : (typeof state.info?.version === 'string' && state.info.version.trim() ? state.info.version.trim() : '');
+    const versionText = rawVersion ? (rawVersion.startsWith('v') ? rawVersion : 'v' + rawVersion) : '不可得';
+    const protoText = formatProtocolVersion(state.protocolVersion ?? state.info?.protocol);
+    const isDesktop = doc?.documentElement?.dataset?.desktopShell === 'true';
+    const shellText = isDesktop
+      ? (state.workbench ? '桌面应用 · 多工作区工作台' : '桌面应用 · 独立 Core')
+      : (state.workbench ? 'WebUI · 多工作区工作台' : 'WebUI · 独立 Core');
+    const setAboutText = (id, value) => { const elNode = $(id); if (elNode) elNode.textContent = value; };
+    setAboutText('settings-about-version', rawVersion ? 'Core ' + versionText : 'Core 版本未知');
+    setAboutText('settings-about-core-version', versionText);
+    setAboutText('settings-about-protocol', '协议 ' + protoText);
+    setAboutText('settings-about-protocol-detail', protoText);
+    setAboutText('settings-about-shell', shellText);
+    const showHarness = harnessAvailable();
+    const aboutPanel = $('settings-panel-about');
+    for (const node of aboutPanel?.querySelectorAll?.('[data-about-harness]') ?? []) {
+      node.hidden = !showHarness;
+    }
+  }
+  async function ensureHarnessForAbout() {
+    if (!harnessAvailable()) return false;
+    if (!harness) {
+      const mod = await import('./harness-settings.mjs').catch(() => null);
+      if (!mod || !harnessAvailable()) return false;
+      if (!harness) {
+        const options = {rpc, onError, onDirty: renderDirty, onBusyChange: syncButtons};
+        harness = mod.createHarnessView(state, {...options,
+          onRender: () => { lastSystemSignature = systemRenderSignature(); }});
+      }
+    }
+    harness.render();
+    if (!harness.isLoaded() && !harness.isBusy()) return harness.load();
+    return true;
+  }
+  const TAB_IDS = {global: 'settings-tab-global', provider: 'settings-tab-provider', ingress: 'settings-tab-ingress', mcp: 'settings-tab-mcp', runtime: 'settings-tab-runtime',
     prompts: 'settings-tab-prompts', tools: 'settings-tab-tools', system: 'settings-tab-system',
-    archive: 'settings-tab-archive'};
-  const PANEL_IDS = {global: 'settings-panel-global', provider: 'settings-panel-provider', ingress: 'settings-panel-ingress', runtime: 'settings-panel-runtime',
+    archive: 'settings-tab-archive', about: 'settings-tab-about'};
+  const PANEL_IDS = {global: 'settings-panel-global', provider: 'settings-panel-provider', ingress: 'settings-panel-ingress', mcp: 'settings-panel-mcp', runtime: 'settings-panel-runtime',
     prompts: 'settings-panel-prompts', tools: 'settings-panel-tools', system: 'settings-panel-system',
-    archive: 'settings-panel-archive'};
-  const TAB_TITLES = {global: '通用设置', provider: '服务商与模型', ingress: '插件管理', runtime: '运行参数',
-    prompts: '提示词', tools: '工具', system: '系统', archive: '已归档工作区'};
+    archive: 'settings-panel-archive', about: 'settings-panel-about'};
+  const TAB_TITLES = {global: '通用设置', provider: '服务商与模型', ingress: '插件管理', mcp: 'MCP 服务', runtime: '运行参数',
+    prompts: '提示词', tools: '工具', system: '系统', archive: '已归档工作区', about: '关于'};
   function renderTabs(tabs = availableTabs()) {
     if (!tabs.includes(activeTab)) activeTab = tabs.includes('provider') ? 'provider' : tabs[0] ?? 'provider';
     if (activeTab !== 'runtime') harness?.lockRuntime();
@@ -2929,7 +2995,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     if (workspaceNote) {
       workspaceNote.hidden = !locked;
       if (locked) {
-        const otherTabs = Object.keys(TAB_IDS).filter(tab => tab !== 'global' && tab !== 'archive');
+        const otherTabs = Object.keys(TAB_IDS).filter(tab => tab !== 'global' && tab !== 'archive' && tab !== 'mcp' && tab !== 'about');
         const disabledTabs = otherTabs.filter(tab => !tabs.includes(tab));
         const enabledOtherTabs = otherTabs.filter(tab => tabs.includes(tab));
         workspaceNote.textContent = disabledTabs.length === 0
@@ -2943,7 +3009,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       const button = $(buttonId);
       if (button) {
         const available = tabs.includes(tab);
-        button.hidden = !available && !(locked && tab !== 'global' && tab !== 'archive');
+        button.hidden = !available && !(locked && tab !== 'global' && tab !== 'archive' && tab !== 'mcp' && tab !== 'about');
         button.disabled = !available;
         button.setAttribute('aria-selected', String(available && tab === activeTab));
         button.tabIndex = available && tab === activeTab ? 0 : -1;
@@ -2957,7 +3023,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     const sourceNode = $('settings-source');
     if (sourceNode) sourceNode.hidden = activeTab !== 'provider';
     const collapse = $('settings-collapse-all');
-    if (collapse) collapse.hidden = activeTab === 'global' || !panelReady(activeTab);
+    if (collapse) collapse.hidden = activeTab === 'global' || activeTab === 'about' || !panelReady(activeTab);
     updateDirtyLine(); syncButtons();
   }
   function revealActiveTab(tab) {
@@ -2969,6 +3035,12 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       return globalSettings.activate();
     } else if (tab === 'provider') {
       if ((!loaded || providerRefreshRequired) && busy === null) void loadProvider();
+    } else if (tab === 'mcp') {
+      return withVisiblePanel(tab, () => {
+        mcp.render();
+        if (mcpAvailable() && !mcp.isLoaded() && !mcp.isBusy()) return mcp.load();
+        return false;
+      });
     } else if (tab === 'ingress') {
       return withVisiblePanel(tab, () => {
         const reads = [];
@@ -2988,6 +3060,9 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       });
     } else if (tab === 'archive') {
       void archive.load();
+    } else if (tab === 'about') {
+      renderAbout();
+      if (harnessAvailable()) return ensureHarnessForAbout();
     } else {
       return withVisiblePanel(tab, () => {
         const reads = [];
@@ -3041,9 +3116,9 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     pendingKeys.clear(); clearCredentialKeys.clear(); deletedProviders.length = 0; probeStates.clear(); renderUndoBanner(); newProviderKeys.clear(); collapsedProviders.clear(); collapsedModels.clear();
     providerViews.clear(); modelViews.clear(); modelPanes.clear(); railProviderKey = null; railModelKey = null;
     providerDefaults = null; providerLimits = null; adapterCapabilities = null;
-    savedProviderTargets = new Map(); savedSearchReview = null; searchPolicySupported = false; lastDiscoveryCapability = null; lastConnectionEpoch = null; lastSystemSignature = null;
+    savedProviderTargets = new Map(); savedSearchReview = null; searchPolicySupported = false; lastDiscoveryCapability = null; lastMcpRefreshCapability = null; lastConnectionEpoch = null; lastSystemSignature = null;
     if (discovery) closeDiscovery({silent: true});
-    harness?.clear(); ingress?.clear();
+    harness?.clear(); ingress?.clear(); mcp?.clear();
     if (!preserveWork) { workspaceLifecycle.clear(); archive.clear(); }
     if (!preserveWork) { pluginStatus?.clear(); pluginManager?.clear(); globalSettings.clear(); }
     close(true);
@@ -3064,10 +3139,14 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       }
     }
     lastDiscoveryCapability = discoveryCapability;
+    const mcpRefreshCap = mcpRefreshSupported(state);
+    const mcpRefreshChanged = lastMcpRefreshCapability !== null && lastMcpRefreshCapability !== mcpRefreshCap;
+    lastMcpRefreshCapability = mcpRefreshCap;
     const connectionEpoch = providerEpoch();
     const connectionChanged = lastConnectionEpoch !== null && lastConnectionEpoch !== connectionEpoch;
     if (connectionChanged) {
       harness?.lockRuntime();
+      mcp?.invalidate();
       requestSequence++; busy = null;
       adapterCapabilities = null;
       // An in-flight save/reset may have committed on the previous connection.
@@ -3084,7 +3163,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       // Capabilities can disappear after a Core restart/upgrade. Invalidate any
       // in-flight provider get as well as clearing the current generation.
       requestSequence++; busy = null; lastSystemSignature = null;
-      harness?.clear(); ingress?.clear(); pluginStatus?.clear(); pluginManager?.clear();
+      harness?.clear(); ingress?.clear(); mcp?.clear(); pluginStatus?.clear(); pluginManager?.clear();
       draft = null; loaded = false; dirty = false; source = null; sourceFile = null;
       providerRevision = null; credentialStates = {}; providerWarnings = []; credentialsSupported = false; baseline = null; providerRefreshRequired = false;
       pendingKeys.clear(); clearCredentialKeys.clear(); deletedProviders.length = 0; probeStates.clear(); renderUndoBanner(); newProviderKeys.clear(); collapsedProviders.clear();
@@ -3114,7 +3193,10 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     // Ingress settings can keep the tab visible after plugin.status is revoked.
     if (!pluginStatusAvailable()) pluginStatus?.clear();
     if (!pluginManagerAvailable()) pluginManager?.clear();
+    if (!mcpAvailable()) mcp?.clear();
     if (discoveryCapabilityChanged && !connectionChanged && draft) renderProviders();
+    if (mcpRefreshChanged && mcp?.isLoaded()) mcp.render();
+    if (activeTab === 'about' && isOpen()) renderAbout();
     if (harness?.isLoaded()) {
       const nextSystemSignature = systemRenderSignature();
       if (nextSystemSignature !== lastSystemSignature) {
@@ -3132,7 +3214,9 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     if (activeTab === 'global') return globalSettings.load();
     if (activeTab === 'provider') return loadProvider();
     if (activeTab === 'archive') return archive.load();
+    if (activeTab === 'about') { renderAbout(); return harnessAvailable() ? ensureHarnessForAbout() : true; }
     return withVisiblePanel(activeTab, () => {
+      if (activeTab === 'mcp') return mcp.load();
       if (activeTab === 'ingress') return ingress.load();
       return harness.load();
     });
@@ -3141,16 +3225,18 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     if (!availableTabs().includes(activeTab)) return false;
     if (activeTab === 'global') return globalSettings.save();
     if (activeTab === 'provider') return saveProvider();
+    if (activeTab === 'mcp') return mcp?.save() ?? false;
     if (activeTab === 'ingress') return ingress?.save() ?? false;
-    if (activeTab === 'archive') return false;
+    if (activeTab === 'archive' || activeTab === 'about') return false;
     if (!canWriteHarnessTab()) return false;
     return harness?.save() ?? false;
   }
   async function reset() {
     if (!availableTabs().includes(activeTab) || activeTab === 'global') return false;
     if (activeTab === 'provider') return resetProvider();
+    if (activeTab === 'mcp') return mcp?.reset() ?? false;
     if (activeTab === 'ingress') return ingress?.reset() ?? false;
-    if (activeTab === 'archive') return false;
+    if (activeTab === 'archive' || activeTab === 'about') return false;
     if (!canResetHarnessTab()) return false;
     return harness?.reset() ?? false;
   }
@@ -3207,7 +3293,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
   return {sync, open, close, clear, discardChanges, load, save, reset, selectTab, addProvider, addProviderPreset, undoDeleteProvider, addModel, deleteProvider, deleteModel,
     updateProviderField, updateModelField, defaultProviderChanged, defaultModelChanged, isOpen, hasDirty,
     activeTab: () => activeTab, draft: () => draft, harnessDraft: () => harness?.draft() ?? null,
-    ingressDraft: () => ingress?.draft() ?? null, workspaceLifecycle,
+    ingressDraft: () => ingress?.draft() ?? null, mcpDraft: () => mcp?.draft() ?? null, workspaceLifecycle,
     get pluginStatusView() { return pluginStatus; }, get pluginManagerView() { return pluginManager; }, collapseAll,
     discoverySupported: () => modelDiscoverySupported(state), discoveryOpen: () => !!discovery,
     discoveryState: () => discovery, openDiscovery, startDiscovery, cancelDiscovery, addDiscoverySelection};

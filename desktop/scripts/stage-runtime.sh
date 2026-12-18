@@ -20,7 +20,14 @@ repo_dir=$(CDPATH= cd -P -- "$desktop_dir/.." >/dev/null 2>&1 && pwd)
 
 core=${1:-"$repo_dir/target/x86_64-unknown-linux-musl/release/progressive-agent"}
 webui=${2:-"$repo_dir/target/x86_64-unknown-linux-musl/release/webui"}
-version=${3:-$(awk -F'"' '/^version = "/ { print $2; exit }' "$repo_dir/Cargo.toml")}
+if [[ -n "${3:-}" ]]; then
+    version=$3
+else
+    version=$(git -C "$repo_dir" describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' || true)
+    if [[ -z "$version" ]]; then
+        version=$(awk -F'"' '/^version = "/ { print $2; exit }' "$repo_dir/Cargo.toml")
+    fi
+fi
 
 if [[ ! -x "$core" ]]; then
     printf 'error: Core binary is missing or not executable: %s\n' "$core" >&2
@@ -75,7 +82,19 @@ ssh_plugin=${PA_SSH_PLUGIN:-"$core_dir/pa-workspace-ssh"}
 if [[ -x "$ssh_plugin" && -f "$repo_dir/plugins/ssh/plugin.json" ]]; then
     install -d -m 0755 "$dest/plugins/ssh"
     install -m 0755 "$ssh_plugin" "$dest/plugins/ssh/pa-workspace-ssh"
-    install -m 0644 "$repo_dir/plugins/ssh/plugin.json" "$dest/plugins/ssh/plugin.json"
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$repo_dir/plugins/ssh/plugin.json" "$dest/plugins/ssh/plugin.json" "$version" <<'PY'
+import json, sys
+from pathlib import Path
+src, dst, ver = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+data = json.loads(src.read_text(encoding="utf-8"))
+data["version"] = ver
+dst.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+PY
+        chmod 0644 "$dest/plugins/ssh/plugin.json"
+    else
+        install -m 0644 "$repo_dir/plugins/ssh/plugin.json" "$dest/plugins/ssh/plugin.json"
+    fi
     staged_paths+=("plugins/ssh/pa-workspace-ssh" "plugins/ssh/plugin.json")
 
     if [[ "$no_fallback_helpers" == "1" ]]; then

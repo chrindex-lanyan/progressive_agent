@@ -454,7 +454,7 @@ def _run(
             file=sys.stderr,
         )
 
-    _build(root, target, cross_compile, debug)
+    _build(root, target, cross_compile, debug, build_version=normalized_version)
     _recheck_explicit_rc_head(root, rc_version, git.head_commit, "during build")
     binary_paths = _locate_binaries(cargo_meta.target_directory, target, debug)
 
@@ -1126,13 +1126,22 @@ def _cargo_metadata(root: Path) -> CargoMetadata:
     return CargoMetadata(target_directory=target_directory)
 
 
-def _build(root: Path, target: str, cross_compile: bool, debug: bool) -> None:
+def _build(
+    root: Path,
+    target: str,
+    cross_compile: bool,
+    debug: bool,
+    build_version: str | None = None,
+) -> None:
     command = ["cargo", "build", "--locked", "--target", target, "--workspace", "--bins"]
     if not debug:
         command.append("--release")
+    env = os.environ.copy()
+    if build_version:
+        env["PA_BUILD_VERSION"] = build_version
     print("building:", " ".join(command), file=sys.stderr)
     try:
-        completed = subprocess.run(command, cwd=str(root), check=False)
+        completed = subprocess.run(command, cwd=str(root), env=env, check=False)
     except FileNotFoundError as exc:
         raise PackError(
             "cargo was not found on PATH; cannot build the binaries"
@@ -1642,6 +1651,7 @@ def _build_desktop_appimage(
         tauri_env = os.environ.copy()
         # The GNU desktop target is explicit; ignore ambient target overrides.
         tauri_env.pop("CARGO_BUILD_TARGET", None)
+        tauri_env["PA_BUILD_VERSION"] = normalized_version
         runtime_file = _prepare_appimage_runtime(Path(tmp_dir), bundle_dir, arch)
         if runtime_file is not None:
             tauri_env[APPIMAGE_RUNTIME_ENV] = str(runtime_file)

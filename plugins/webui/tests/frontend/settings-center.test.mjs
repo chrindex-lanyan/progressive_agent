@@ -424,7 +424,8 @@ test('provider-only capabilities hide every harness panel and never call harness
   const f = fixture(t, [...SETTINGS_CAPABILITIES]);
   f.view.sync();
   assert.equal(f.node('settings-btn').hidden, false);
-  assert.equal(f.node('settings-tabs').hidden, true);
+  assert.equal(f.node('settings-tabs').hidden, false);
+  assert.equal(f.node('settings-tab-about').hidden, false);
   for (const id of ['settings-tab-runtime', 'settings-tab-prompts',
     'settings-tab-tools', 'settings-tab-system']) assert.equal(f.node(id).hidden, true);
   f.view.open();
@@ -433,7 +434,35 @@ test('provider-only capabilities hide every harness panel and never call harness
   assert.equal(f.node('settings-panel-provider').hidden, false);
   await f.view.selectTab('runtime');
   assert.equal(f.view.activeTab(), 'provider');
-  assert.equal(f.calls.length, 1);
+  await f.view.selectTab('about');
+  assert.equal(f.view.activeTab(), 'about');
+  assert.equal(f.calls.length, 1, 'opening about without harness capability must never call harness RPC');
+});
+
+test('about tab renders version, protocol, runtime mode, hides footer writes and lazily loads harness env facts', async t => {
+  const f = fixture(t, [...SETTINGS_CAPABILITIES, ...HARNESS_CAPABILITIES]);
+  f.state.coreVersion = '0.2.4';
+  f.state.protocolVersion = {major: 1, minor: 0};
+  f.state.workbench = true;
+  f.state.workspaceId = 'ws-1';
+  globalThis.document.documentElement = {dataset: {desktopShell: 'true'}};
+  await f.view.open('about');
+  await settle();
+  assert.equal(f.view.activeTab(), 'about');
+  assert.equal(f.node('settings-panel-about').hidden, false);
+  assert.equal(f.node('settings-about-version').textContent, 'Core v0.2.4');
+  assert.equal(f.node('settings-about-core-version').textContent, 'v0.2.4');
+  assert.equal(f.node('settings-about-protocol').textContent, '协议 v1.0');
+  assert.equal(f.node('settings-about-protocol-detail').textContent, 'v1.0');
+  assert.equal(f.node('settings-about-shell').textContent, '桌面应用 · 多工作区工作台');
+  assert.equal(f.node('settings-save').hidden, true);
+  assert.equal(f.node('settings-reset').hidden, true);
+  assert.equal(f.node('settings-reload').hidden, true);
+  assert.equal(f.node('settings-collapse-all').hidden, true);
+  assert.equal(await f.view.save(), false);
+  assert.equal(await f.view.reset(), false);
+  assert.ok(f.calls.some(c => c.method === 'harness.settings.get'), 'about tab loads moved harness environment facts');
+  assert.equal(f.node('settings-system-ingress').textContent, 'loopback');
 });
 test('provider rail is visible only on the provider tab', async t => {
   const f = fixture(t, [...SETTINGS_CAPABILITIES, ...HARNESS_CAPABILITIES]);

@@ -742,6 +742,10 @@ async fn projection_one_uses_frozen_bytes_and_two_requires_raw_prompt() {
         "project_instructions_asset",
         "project_instructions_sha256",
         "project_instructions",
+        "skills_version",
+        "skills_asset",
+        "skills_sha256",
+        "skills",
     ] {
         snapshot.payload.as_object_mut().unwrap().remove(field);
     }

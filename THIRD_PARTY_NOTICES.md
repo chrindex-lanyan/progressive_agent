@@ -1,44 +1,39 @@
 # 第三方依赖许可
 
-本文件是维护指引，不是全部依赖的许可证正文。依赖版本由 [Cargo.lock](<Cargo.lock>) 固定；完整声明、索引和原始许可文本由[本地生成脚本](<scripts/license_inventory.py>)生成，不提交几百份生成文件，也不需要 GitHub CI/CD。
+本项目自身采用 [MIT 许可证](LICENSE)。Rust 依赖版本锁定在 [Cargo.lock](Cargo.lock)，完整的第三方依赖清单与许可原文由 [scripts/license_inventory.py](scripts/license_inventory.py) 按需在本地生成，仓库与发布包中不直接存放数百份生成文件。
 
-## 生成与更新
+## 生成与校验
 
-~~~bash
-# 首次使用或更新依赖后，先准备锁定依赖的完整本地缓存
+```bash
+# 拉取 Cargo.lock 中锁定的全部依赖到本地缓存
 cargo fetch --locked
 
-# 离线生成；默认输出到被Git忽略的target/license-inventory/
+# 生成完整许可清单与原文（默认输出到 target/license-inventory/）
 python3 scripts/license_inventory.py
 
-# 核对锁文件、依赖集合和全部许可文本摘要，不写文件
+# 校验依赖清单与许可文本摘要是否一致
 python3 scripts/license_inventory.py --check
-~~~
+```
 
-更新依赖后再次执行 fetch → 生成 → check；不手工修改生成文本。缺少版权/许可原文或需人工复核的条目会使命令非零退出，不能当作完成。
+更新依赖后重新执行上述步骤即可。遇到缺少许可原文的依赖时，脚本会报错退出以提醒补充。
 
-## 单文件导出
+## 导出归档
 
-~~~bash
+需要分发完整第三方许可材料时，可导出为单个压缩包（解压后内部相对链接可直接浏览）：
+
+```bash
 python3 scripts/license_inventory.py --export ./target/third-party-licenses.tar.gz
 
-# 也可指定生成目录
+# 指定自定义输出目录
 python3 scripts/license_inventory.py --output ./target/licenses-custom --export ./target/licenses-custom.tar.gz
-~~~
+```
 
-导出归档只包含当前索引的声明、索引和原始文本，不混入旧缓存残留；保留生成目录，不覆盖已有导出文件。解压后的相对链接仍有效。
+## 发布包说明
 
-## 发布打包
+[pack.sh](pack.sh) 构建的发布包附带本项目的 `LICENSE` 与本文件；如需全部依赖的许可原文，在源码仓库中按上述命令生成或导出即可。
 
-[pack.sh](<pack.sh>) 不再执行 cargo fetch，也不会把自动生成的第三方许可材料放进发布包；发布包只带本项目 LICENSE 与本说明。需要完整清单、索引和原文时，在源码仓库按上面的命令生成或导出，不依赖仓库根目录预置几百个文件。
+## 补充说明
 
-## 缺少许可文本的依赖
-
-生成器优先使用各 crate 发布包内的许可文件；仅对发布包遗漏文本的少数精确 name/version，使用 [third_party/license-overrides/index.json](<third_party/license-overrides/index.json>) 中经人工审核、固定提交 URL 与 SHA-256 绑定的补充原文。当前登记 `r-efi` 5.3.0/6.0.0、`selectors` 0.41.0（MPL-2.0）与 `winapi-i686-pc-windows-gnu`、`winapi-x86_64-pc-windows-gnu` 0.4.0；override 不替代 crate 已有文本，也不改变其 SPDX。其他依赖缺少可用的许可/版权原文时，生成或 `--check` 会非零退出并要求人工核对，不会把所有依赖改称 MIT。
-
-WebUI 静态资源还内嵌了单文件第三方前端库 `KaTeX v0.16.47`（MIT 许可，Copyright (c) 2013-2020 Khan Academy and other contributors，随 `plugins/webui/static/vendor/katex.min.js` 打包进 `webui` 二进制）。
-
-本项目自身使用 [MIT](<LICENSE>)。Cargo 清单保守包含普通/dev/build registry 依赖（包含如 `ring` 0.17 等含混合 ISC/OpenSSL/BoringSSL/Apache-2.0 声明的原生加密组件，请保留生成器产出的原始 `LICENSE` 文本），不代表每项都链接到产物；Rust 标准库、musl、SQLite 及其他系统工具链组件的实际发行范围另行核对，不能从 Cargo 清单推定全覆盖。
-
-<a id="document-dependencies"></a>
-
+- **发布包遗漏许可文件的 crate**：脚本优先提取各 crate 自身携带的许可文件；对少数 crates.io 包内漏打许可文本的依赖，统一在 [third_party/license-overrides/index.json](third_party/license-overrides/index.json) 中通过上游提交链接与 SHA-256 补充原文。
+- **内嵌前端库**：WebUI 静态资源内置单文件库 `KaTeX v0.16.47`（MIT 许可，Copyright (c) 2013-2020 Khan Academy and other contributors，位于 `plugins/webui/static/vendor/katex.min.js`）。
+- **其他组件**：生成清单覆盖 `Cargo.lock` 中的全部依赖（含 `ring` 等混合许可组件及其原始 `LICENSE` 文本）。若二次分发涉及 Rust 标准库、musl、SQLite、WebKitGTK/GTK 等系统运行库或工具链组件，请结合实际发行方式一并核对。

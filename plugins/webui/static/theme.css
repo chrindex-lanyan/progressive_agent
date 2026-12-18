@@ -1,88 +1,88 @@
-/* Warm Sunlit Porcelain (Light default) & neutral graphite (Dark) tokens.
+/* Crisp Warm-White Alabaster (Light default) & neutral graphite (Dark) tokens.
  * Layout, spacing, typography and responsive rules live in styles.css. */
 :root {
   color-scheme: light;
-  /* Warm alabaster / porcelain elevation paired with the light-blue PA brand mark. */
-  --canvas: #ece8e1;
-  --paper: #fcfaf6;
-  --soft: #f3efe8;
-  --card-bg: #fffdfa;
-  --user-bubble: #eaf2f8;
-  --tint: #e8f1f8;
-  --panel: #fffdfa;
+  /* Crisp warm-white alabaster planes paired with the light-blue PA brand mark. */
+  --canvas: #f3f2f0;
+  --paper: #fdfdfc;
+  --soft: #f6f5f3;
+  --card-bg: #fffffe;
+  --user-bubble: #edf4fa;
+  --tint: #ecf4fa;
+  --panel: #fffffe;
   /* Layered material planes & tactile pane seams (chrome < rail < dock < paper < card). */
-  --topbar-bg: linear-gradient(180deg, #f7f4ee 0%, #ede8df 100%);
-  --rail-bg: #f1ede6;
-  --dock-bg: linear-gradient(180deg, #faf7f2 0%, #f1ece4 100%);
-  --tray-bg: #f5f1ea;
-  --glass-surface: rgba(255, 253, 250, 0.90);
-  --shimmer-highlight: rgba(255, 253, 248, 0.78);
-  --ambient-glow: radial-gradient(960px 420px at 50% -120px, rgba(255, 244, 224, 0.58), transparent 70%);
+  --topbar-bg: linear-gradient(180deg, #faf9f8 0%, #f4f3f1 100%);
+  --rail-bg: #f7f6f4;
+  --dock-bg: linear-gradient(180deg, #fbfbfa 0%, #f6f5f3 100%);
+  --tray-bg: #f8f7f5;
+  --glass-surface: rgba(255, 255, 254, 0.92);
+  --shimmer-highlight: rgba(255, 255, 255, 0.86);
+  --ambient-glow: radial-gradient(960px 420px at 50% -120px, rgba(250, 249, 247, 0.52), transparent 70%);
 
-  /* Warm espresso-charcoal ink (body ~12.6:1 on paper, muted >= 5.6:1 on every surface; zero harsh glare). */
-  --text-strong: #231f1b;
-  --text: #352f29;
-  --muted-strong: #4e473f;
-  --muted: #61594f;
+  /* Clean warm-neutral charcoal ink (body ~13.3:1 on paper, muted >= 5.9:1 on every surface). */
+  --text-strong: #1f1e1c;
+  --text: #312f2c;
+  --muted-strong: #4d4b47;
+  --muted: #63605b;
 
-  /* Warm stone hairline borders + tactile pane seams & inner specular edge tokens. */
-  --line-soft: rgba(54, 42, 30, 0.085);
-  --line: rgba(54, 42, 30, 0.145);
-  --line-strong: #cfc7bc;
-  --seam-line: rgba(50, 38, 26, 0.165);
-  --seam-line-soft: rgba(50, 38, 26, 0.105);
-  --surface-sheen: rgba(255, 253, 248, 0.88);
-  --resizer-grip: rgba(74, 60, 46, 0.28);
-  --field-bg: #fffefb;
-  --field-line: #8c8277;
-  --control-bg: #fffdfa;
+  /* Crisp neutral-stone hairline borders + tactile pane seams & inner specular edge tokens. */
+  --line-soft: rgba(36, 33, 29, 0.075);
+  --line: rgba(36, 33, 29, 0.125);
+  --line-strong: #cfcdc7;
+  --seam-line: rgba(36, 33, 29, 0.13);
+  --seam-line-soft: rgba(36, 33, 29, 0.085);
+  --surface-sheen: rgba(255, 255, 255, 0.92);
+  --resizer-grip: rgba(52, 48, 42, 0.24);
+  --field-bg: #fffffe;
+  --field-line: #94908a;
+  --control-bg: #fffffe;
 
-  /* Sky-azure interactive accents harmonized with PA Plan D & warm paper (WCAG AA verified). */
+  /* Sky-azure interactive accents harmonized with PA Plan D & warm-white paper (WCAG AA verified). */
   --blue: #0a6ca8;
-  --on-accent: #fffefa;
+  --on-accent: #ffffff;
   --blue-fill: #0b73b3;
   --fill-hover: #085c91;
-  --on-fill: #fffefa;
+  --on-fill: #ffffff;
   --accent-rail: #75c2ea;
   --tool-accent: #3d998d;
   --focus: #0c7ec2;
   --focus-ring: rgba(12, 126, 194, 0.22);
 
-  /* Warm-harmonized semantic states. */
+  /* Clean semantic states. */
   --danger: #b52b44;
-  --danger-bg: #fdf1f2;
-  --danger-line: #e9b9c1;
+  --danger-bg: #fdf2f3;
+  --danger-line: #eabcc4;
   --ok: #1d6b49;
-  --ok-bg: #eef7f1;
-  --ok-line: #b7dcc5;
+  --ok-bg: #eff8f2;
+  --ok-line: #b9dec8;
   --ok-dot: #2b9465;
-  --blue-line: #b2d5eb;
+  --blue-line: #b4d6ec;
   --warn: #8c4d10;
-  --warn-bg: #fcf4e6;
-  --warn-line: #e8cca0;
+  --warn-bg: #fcf6ea;
+  --warn-line: #e9d1a9;
   --warn-dot: #de7814;
 
-  /* Tactile warm state layers & smooth deceleration motion. */
-  --state-hover: rgba(62, 48, 34, 0.055);
-  --state-pressed: rgba(62, 48, 34, 0.105);
+  /* Tactile neutral-warm state layers & smooth deceleration motion. */
+  --state-hover: rgba(36, 33, 29, 0.048);
+  --state-pressed: rgba(36, 33, 29, 0.09);
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
   --duration: 170ms;
 
-  /* Diffused warm ambient shadows & umber scrim. */
-  --backdrop: rgba(34, 28, 22, 0.34);
-  --shadow-sm: 0 1px 2px rgba(48, 36, 24, 0.06), 0 2px 6px -1px rgba(48, 36, 24, 0.045);
-  --shadow-md: 0 6px 18px -4px rgba(48, 36, 24, 0.10), 0 2px 6px -2px rgba(48, 36, 24, 0.05);
-  --shadow-lg: 0 18px 44px -10px rgba(42, 30, 18, 0.16), 0 4px 14px -4px rgba(42, 30, 18, 0.07);
-  --seam-shadow-down: inset 0 1px 0 rgba(255, 253, 248, 0.85), 0 2px 10px -4px rgba(48, 36, 24, 0.13);
-  --header-shadow: 0 2px 8px -5px rgba(48, 36, 24, 0.12);
-  --chat-elevation: -4px 0 18px -10px rgba(48, 36, 24, 0.14), 4px 0 18px -10px rgba(48, 36, 24, 0.14);
-  --dock-shadow: inset 0 1px 0 rgba(255, 253, 248, 0.85);
-  --recess-shadow: inset 0 1px 2px rgba(48, 36, 24, 0.065);
-  --card-edge-shadow: inset 0 1px 0 rgba(255, 253, 248, 0.92), 0 1px 2px rgba(48, 36, 24, 0.06), 0 3px 8px -3px rgba(48, 36, 24, 0.05);
+  /* Diffused ambient shadows & clean neutral scrim. */
+  --backdrop: rgba(26, 25, 23, 0.32);
+  --shadow-sm: 0 1px 2px rgba(32, 29, 25, 0.055), 0 2px 6px -1px rgba(32, 29, 25, 0.04);
+  --shadow-md: 0 6px 18px -4px rgba(32, 29, 25, 0.09), 0 2px 6px -2px rgba(32, 29, 25, 0.045);
+  --shadow-lg: 0 18px 44px -10px rgba(28, 25, 21, 0.145), 0 4px 14px -4px rgba(28, 25, 21, 0.065);
+  --seam-shadow-down: inset 0 1px 0 rgba(255, 255, 255, 0.90), 0 2px 10px -4px rgba(32, 29, 25, 0.11);
+  --header-shadow: 0 2px 8px -5px rgba(32, 29, 25, 0.10);
+  --chat-elevation: -4px 0 18px -10px rgba(32, 29, 25, 0.12), 4px 0 18px -10px rgba(32, 29, 25, 0.12);
+  --dock-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.90);
+  --recess-shadow: inset 0 1px 2px rgba(32, 29, 25, 0.055);
+  --card-edge-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.94), 0 1px 2px rgba(32, 29, 25, 0.055), 0 3px 8px -3px rgba(32, 29, 25, 0.045);
 
-  /* Warm charcoal code blocks & balanced inline syntax previews. */
-  --code-bg: #221f1c;
-  --code-text: #e4ded5;
+  /* Neutral warm-charcoal code blocks & balanced inline syntax previews. */
+  --code-bg: #232220;
+  --code-text: #e6e3de;
   --code-key: #cba6f7;
   --code-string: #a6e3a1;
   --code-comment: #9f968b;

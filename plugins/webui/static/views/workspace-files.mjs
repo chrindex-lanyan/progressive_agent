@@ -8,6 +8,7 @@
 
 import {humanizeError} from '../rpc.mjs';
 import {boundedPre, el, markdown} from '../renderers/safe.mjs';
+import {copyPlainText} from '../renderers/messages.mjs';
 import {buildCodeViewer, detectLanguage, indentUnitFor, renderHighlightBackdrop, HIGHLIGHT_BACKDROP_MAX_CHARS} from '../renderers/code-highlight.mjs';
 
 const IMAGE_INLINE_EXTS = new Set(['png', 'jpeg', 'webp', 'gif', 'bmp', 'ico', 'avif']);
@@ -823,28 +824,23 @@ export function createWorkspaceFilesView(state, {
 
   async function copyCurrentFile() {
     if (!currentFile || currentFile.encoding !== 'utf8') return false;
-    if (!globalThis.navigator?.clipboard?.writeText) {
-      setStatus('浏览器不支持复制到剪贴板。', 'is-error');
-      return false;
-    }
     const myEpoch = epoch;
     const text = editing ? String(draftText ?? '') : String(currentFile.content ?? '');
-    try {
-      await globalThis.navigator.clipboard.writeText(text);
-      if (myEpoch !== epoch) return false;
-      copiedPath = currentFile.path;
-      setStatus('已复制文件内容', 'is-ok');
-      if (copyTimer) clearTimeout(copyTimer);
-      copyTimer = setTimeout(() => {
-        copyTimer = null;
-        copiedPath = null;
-        if (myEpoch === epoch && refs.status?.textContent === '已复制文件内容') setStatus('');
-      }, 1500);
-      return true;
-    } catch (error) {
-      if (myEpoch === epoch) handleError(error, '复制失败');
+    const copied = await copyPlainText(doc, text);
+    if (myEpoch !== epoch) return false;
+    if (!copied) {
+      setStatus('复制失败，请手动选中内容复制。', 'is-error');
       return false;
     }
+    copiedPath = currentFile.path;
+    setStatus('已复制文件内容', 'is-ok');
+    if (copyTimer) clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => {
+      copyTimer = null;
+      copiedPath = null;
+      if (myEpoch === epoch && refs.status?.textContent === '已复制文件内容') setStatus('');
+    }, 1500);
+    return true;
   }
 
   function base64Bytes(value) {

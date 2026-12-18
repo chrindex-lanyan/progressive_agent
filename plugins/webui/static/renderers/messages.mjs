@@ -458,7 +458,12 @@ export function toolTitle(call,args=callArguments(call)) {
   const optional=call?.display_title_policy==='optional_v2';
   const opaque=['command_execute','job_start'].includes(key);
   const description=(!optional||opaque?titlePart(call?.display_description):'')||(!optional&&opaque?titlePart(args?.description):'');
-  const label=toolLabels.get(key)??(name?'调用 '+name:'工具调用');
+  let label=toolLabels.get(key);
+  if(!label&&name.startsWith('mcp__')){
+    const rest=name.slice(5),sep=rest.indexOf('__');
+    label=sep>0?'MCP（'+rest.slice(0,sep)+'）：'+rest.slice(sep+2):'MCP：'+rest;
+  }
+  if(!label)label=name?'调用 '+name:'工具调用';
   // File tools keep the path in the collapsed header so readers can identify
   // the target without opening the call. CSS owns truncation; the full value
   // stays in the title attribute for hover/accessibility.

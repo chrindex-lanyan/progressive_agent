@@ -60,6 +60,7 @@ pub struct Core {
     plugin_registry: OnceLock<Arc<crate::plugin_registry::PluginRegistry>>,
     /// Optional in-process multi-plugin supervisor for non-builtin plugins.
     plugin_supervisor: OnceLock<Arc<crate::plugin_supervisor::PluginSupervisor>>,
+    mcp_manager: OnceLock<Arc<crate::mcp::McpManager>>,
     harness_write: tokio::sync::Mutex<()>,
 }
 
@@ -492,6 +493,7 @@ impl Core {
             plugins: OnceLock::new(),
             plugin_registry: OnceLock::new(),
             plugin_supervisor: OnceLock::new(),
+            mcp_manager: OnceLock::new(),
             harness_write: tokio::sync::Mutex::new(()),
         })
     }
@@ -532,6 +534,28 @@ impl Core {
         self.plugin_supervisor
             .set(supervisor)
             .map_err(|_| RpcError::new(wire::CONFLICT, "plugin supervisor is already configured"))
+    }
+
+    pub fn configure_mcp_manager(
+        &self,
+        manager: Arc<crate::mcp::McpManager>,
+    ) -> Result<(), RpcError> {
+        if let Some(runtime) = self.runtime.get() {
+            runtime.configure_mcp_manager(Arc::clone(&manager));
+        }
+        self.mcp_manager
+            .set(manager)
+            .map_err(|_| RpcError::new(wire::CONFLICT, "mcp manager is already configured"))
+    }
+
+    pub(crate) async fn reload_mcp_settings_from_disk(
+        &self,
+        refresh_server_id: Option<&str>,
+    ) -> Result<(), RpcError> {
+        if let Some(manager) = self.mcp_manager.get() {
+            manager.reload_from_disk(refresh_server_id).await?;
+        }
+        Ok(())
     }
 
     fn plugin_runtime_snapshot(&self) -> crate::plugin_registry::RuntimeSnapshot {
@@ -788,6 +812,9 @@ impl Core {
         if let Some(sup) = self.plugin_supervisor.get() {
             runtime.configure_plugin_supervisor(Arc::clone(sup));
         }
+        if let Some(mcp) = self.mcp_manager.get() {
+            runtime.configure_mcp_manager(Arc::clone(mcp));
+        }
         self.runtime
             .set(runtime)
             .map_err(|_| RpcError::new(wire::CONFLICT, "runtime is already configured"))?;
@@ -888,6 +915,12 @@ impl Core {
         runtime.install_history_access(self.history_access.clone());
         runtime.install_team_member_runs(self.team_runs.clone());
         runtime.recover().await?;
+        if let Some(sup) = self.plugin_supervisor.get() {
+            runtime.configure_plugin_supervisor(Arc::clone(sup));
+        }
+        if let Some(mcp) = self.mcp_manager.get() {
+            runtime.configure_mcp_manager(Arc::clone(mcp));
+        }
         self.runtime
             .set(runtime)
             .map_err(|_| RpcError::new(wire::CONFLICT, "runtime is already configured"))?;
@@ -1476,6 +1509,9 @@ impl Core {
         if let Some(supervisor) = self.plugin_supervisor.get() {
             supervisor.shutdown().await;
         }
+        if let Some(mcp) = self.mcp_manager.get() {
+            mcp.shutdown().await;
+        }
         if let Some(exports) = self.exports.get()
             && !exports.drain(timeout.saturating_sub(start.elapsed())).await
         {
@@ -1945,7 +1981,7 @@ impl Core {
 
     pub fn status(&self) -> Value {
         let clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-        json!({"ready":self.is_ready(),"version":env!("CARGO_PKG_VERSION"),"protocol":wire::ProtocolVersion::default(),"max_clients":clients.limit(),"active_clients":clients.len(),"implementation_stage":if self.runtime.get().is_some() { "M1" } else { "M0" }})
+        json!({"ready":self.is_ready(),"version":pa_plugin_protocol::APP_VERSION,"protocol":wire::ProtocolVersion::default(),"max_clients":clients.limit(),"active_clients":clients.len(),"implementation_stage":if self.runtime.get().is_some() { "M1" } else { "M0" }})
     }
     /// The instance is supplied by the owned subprocess channel, never by business params.
     pub async fn handle(
@@ -2365,6 +2401,9 @@ impl Core {
                 if self.plugin_supervisor.get().is_some() {
                     capabilities.extend(crate::plugin_registry::SUPERVISOR_CAPABILITIES);
                 }
+                if self.mcp_manager.get().is_some() {
+                    capabilities.extend(crate::mcp::MCP_CAPABILITIES);
+                }
                 if self.runtime.get().is_some() {
                     capabilities.push("session.transcript.artifacts");
                 }
@@ -2537,6 +2576,59 @@ impl Core {
             "tool.executors.discover" => {
                 object::<Empty>(params)?;
                 Ok(self.runtime()?.discover_executors())
+            }
+            "mcp.settings.get" => {
+                object::<Empty>(params)?;
+                let mgr = self
+                    .mcp_manager
+                    .get()
+                    .ok_or_else(|| RpcError::new(wire::NOT_READY, "mcp client is unavailable"))?;
+                Ok(mgr.settings_get().await)
+            }
+            "mcp.settings.save" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct SaveMcpSettings {
+                    expected_revision: u64,
+                    servers: Vec<crate::mcp::McpServerSaveInput>,
+                }
+                let args: SaveMcpSettings = object(params)?;
+                let mgr = self
+                    .mcp_manager
+                    .get()
+                    .ok_or_else(|| RpcError::new(wire::NOT_READY, "mcp client is unavailable"))?;
+                mgr.settings_save(args.expected_revision, args.servers)
+                    .await
+            }
+            "mcp.settings.reset" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct ResetMcpSettings {
+                    expected_revision: u64,
+                }
+                let args: ResetMcpSettings = object(params)?;
+                let mgr = self
+                    .mcp_manager
+                    .get()
+                    .ok_or_else(|| RpcError::new(wire::NOT_READY, "mcp client is unavailable"))?;
+                mgr.settings_reset(args.expected_revision).await
+            }
+            "mcp.server.refresh" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct RefreshMcpServer {
+                    #[serde(default)]
+                    server_id: Option<String>,
+                    #[serde(default)]
+                    draft: Option<crate::mcp::McpServerSaveInput>,
+                }
+                let args: RefreshMcpServer = object(params)?;
+                let mgr = self
+                    .mcp_manager
+                    .get()
+                    .ok_or_else(|| RpcError::new(wire::NOT_READY, "mcp client is unavailable"))?;
+                mgr.refresh_or_probe(args.server_id.as_deref(), args.draft)
+                    .await
             }
             "ingress.info" => {
                 object::<Empty>(params)?;

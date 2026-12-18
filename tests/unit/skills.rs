@@ -146,7 +146,15 @@ fn loads_user_project_extra_frontmatter_and_frozen_index() {
         .iter()
         .map(|entry| entry["id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids, vec!["user:beta", "project:alpha", "extra.tools:gamma"]);
+    assert_eq!(
+        ids,
+        vec![
+            "user:beta",
+            "project:alpha",
+            "extra.tools:gamma",
+            "builtin:office"
+        ]
+    );
     assert_eq!(metadata["disabled"], json!(["project:disabled"]));
     assert_eq!(entries[0]["description"], "Folded user description");
     assert_eq!(entries[1]["description"], "Project alpha quoted");
@@ -448,7 +456,7 @@ fn symlinked_skill_and_root_overlap_are_diagnostics_not_entries() {
     assert!(diagnostics.contains(&"root_overlap"));
     assert!(diagnostics.contains(&"skill_symlink"));
     let entries = metadata["entries"].as_array().unwrap();
-    assert_eq!(entries.len(), 1);
+    assert_eq!(entries.len(), 2);
 }
 
 #[test]
@@ -483,7 +491,7 @@ fn ambiguous_names_require_source_and_disabled_does_not_enter_entries() {
     assert_eq!(catalog.body("project:same").unwrap_err().code, "disabled");
     let (metadata, rendered) = catalog.frozen(None);
     validate_frozen_asset(&metadata, &rendered).unwrap();
-    assert_eq!(metadata["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(metadata["entries"].as_array().unwrap().len(), 2);
     assert_eq!(metadata["disabled"], json!(["project:same"]));
 
     let user_disabled = SkillSettings {
@@ -551,7 +559,7 @@ fn ambiguous_enabled_names_return_sorted_candidates() {
     assert_eq!(catalog.resolve("user:same").unwrap(), "user:same");
     let (metadata, rendered) = catalog.frozen(None);
     validate_frozen_asset(&metadata, &rendered).unwrap();
-    assert_eq!(metadata["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(metadata["entries"].as_array().unwrap().len(), 3);
 }
 
 #[test]
@@ -777,7 +785,7 @@ fn sources_report_available_missing_and_invalid_roots_in_order() {
     let catalog = load_ok(&workspace, Some(user.path()), &settings);
 
     let sources = catalog.sources();
-    assert_eq!(sources.len(), 5);
+    assert_eq!(sources.len(), 6);
     assert_eq!(sources[0]["source"], "user");
     assert_eq!(sources[0]["label"], "user");
     assert_eq!(sources[0]["state"], "available");
@@ -809,6 +817,8 @@ fn sources_report_available_missing_and_invalid_roots_in_order() {
     );
     assert_eq!(sources[4]["source"], "extra.z-extra");
     assert_eq!(sources[4]["state"], "available");
+    assert_eq!(sources[5]["source"], "builtin");
+    assert_eq!(sources[5]["state"], "available");
 
     let (metadata, _) = catalog.frozen(None);
     let codes: Vec<&str> = metadata["diagnostics"]
@@ -819,4 +829,90 @@ fn sources_report_available_missing_and_invalid_roots_in_order() {
         .collect();
     assert!(codes.contains(&"root_symlink"));
     assert!(codes.contains(&"root_missing"));
+}
+
+#[test]
+fn builtin_office_skill_loads_reads_script_shadows_and_disables() {
+    let workspace = TempDir::new().unwrap();
+    let catalog = load_ok(&workspace, None, &SkillSettings::default());
+    assert_eq!(catalog.resolve("office").unwrap(), "builtin:office");
+    assert_eq!(catalog.resolve("builtin:office").unwrap(), "builtin:office");
+
+    let body = catalog.body("builtin:office").unwrap();
+    assert_eq!(body.source, "builtin");
+    assert_eq!(body.path, MANIFEST_PATH);
+    assert!(body.content.contains("scripts/inspect_office.py"));
+
+    let script = catalog
+        .resource("builtin:office", "scripts/inspect_office.py")
+        .unwrap();
+    assert_eq!(script.source, "builtin");
+    assert_eq!(script.path, "scripts/inspect_office.py");
+    assert!(script.content.contains("def inspect_docx"));
+
+    // Invalid/sensitive/missing resource paths fail closed on builtin skills too.
+    assert_eq!(
+        catalog
+            .resource("builtin:office", "../SKILL.md")
+            .unwrap_err()
+            .code,
+        "invalid_resource"
+    );
+    assert_eq!(
+        catalog.resource("builtin:office", ".env").unwrap_err().code,
+        "sensitive_resource"
+    );
+    assert_eq!(
+        catalog
+            .resource("builtin:office", "scripts/missing.py")
+            .unwrap_err()
+            .code,
+        "resource_not_found"
+    );
+
+    // Offline frozen validation accepts builtin:office.
+    let (metadata, rendered) = catalog.frozen(Some("builtin:office"));
+    validate_frozen_asset(&metadata, &rendered).unwrap();
+    assert_eq!(metadata["selection"]["id"], "builtin:office");
+
+    // Project skill named "office" cleanly shadows bare "office" without ambiguity.
+    write_skill(
+        &project_skills(&workspace),
+        "office",
+        "---\nname: office\ndescription: custom project office\n---\nCUSTOM\n",
+    );
+    let shadowed = load_ok(&workspace, None, &SkillSettings::default());
+    assert_eq!(shadowed.resolve("office").unwrap(), "project:office");
+    assert_eq!(
+        shadowed.resolve("builtin:office").unwrap(),
+        "builtin:office"
+    );
+
+    // Disabling builtin:office removes it from entries and blocks body/resource reads.
+    let mut settings = SkillSettings::default();
+    settings.disabled.insert("builtin:office".into());
+    let disabled_cat = load_ok(&workspace, None, &settings);
+    assert_eq!(
+        disabled_cat.resolve("builtin:office").unwrap_err().code,
+        "disabled"
+    );
+    assert_eq!(
+        disabled_cat.body("builtin:office").unwrap_err().code,
+        "disabled"
+    );
+    assert_eq!(
+        disabled_cat
+            .resource("builtin:office", "scripts/inspect_office.py")
+            .unwrap_err()
+            .code,
+        "disabled"
+    );
+    let (dmeta, drendered) = disabled_cat.frozen(None);
+    validate_frozen_asset(&dmeta, &drendered).unwrap();
+    assert!(
+        dmeta["disabled"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("builtin:office"))
+    );
 }

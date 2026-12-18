@@ -305,7 +305,7 @@ def open_skill_settings(ui: Browser, *, cached: bool) -> int:
     ui.check(phase + ' settings visit displays live project metadata without bodies', """(() => {
       const rows=[...document.querySelectorAll('#settings-skills-entries li[data-skill-id]')];
       const project=rows.find(row=>row.dataset.skillId==='project:demo');
-      return rows.map(row=>row.dataset.skillId).sort().join(',')==='extra.team:demo,project:demo,user:demo'
+      return rows.map(row=>row.dataset.skillId).sort().join(',')==='builtin:office,extra.team:demo,project:demo,user:demo'
         && rows.every(row=>row.getClientRects().length>0) && project.textContent.includes('PROJECT-INDEX-V2')
         && document.querySelector('#settings-skills-selection').textContent.includes('已选：project:demo')
         && !document.querySelector('#settings-skills-entries .settings-skill-body');

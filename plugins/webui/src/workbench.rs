@@ -493,7 +493,7 @@ pub(super) async fn run(
         assets,
         listener,
         endpoint,
-        env!("CARGO_PKG_VERSION").into(),
+        pa_plugin_protocol::APP_VERSION.into(),
         token_hash,
         config,
         MAX_BROWSER_SESSIONS,

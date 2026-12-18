@@ -10,7 +10,7 @@ export const PROMPT_MAX_BYTES = 128 * 1024;
 const ID_PATTERN = /^[A-Za-z0-9_. -]+$/;
 const ENV_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const SKILL_ALIAS_PATTERN = /^[A-Za-z0-9_.-]{1,64}$/;
-const SKILL_ID_PATTERN = /^(?:user|project|extra\.[A-Za-z0-9_.-]{1,64}):[A-Za-z0-9_.-]{1,64}$/;
+const SKILL_ID_PATTERN = /^(?:builtin|user|project|extra\.[A-Za-z0-9_.-]{1,64}):[A-Za-z0-9_.-]{1,64}$/;
 const SKILLS_MAX_EXTRA = 8;
 const SKILLS_MAX_DISABLED = 256;
 const SKILLS_MAX_PATH_BYTES = 4096;
@@ -331,7 +331,7 @@ function validateSkillSettings(skills, fields, errors) {
   const disabled = skillDisabledLines(skills.disabledText);
   if (disabled.length > SKILLS_MAX_DISABLED) errors.push('停用技能不能超过 ' + SKILLS_MAX_DISABLED + ' 项');
   for (const id of disabled) {
-    if (!SKILL_ID_PATTERN.test(id)) errors.push('停用技能须使用带来源的标识（user:name/project:name/extra.<alias>:name）');
+    if (!SKILL_ID_PATTERN.test(id)) errors.push('停用技能须使用带来源的标识（builtin:name/user:name/project:name/extra.<alias>:name）');
   }
 }
 
@@ -860,7 +860,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
   // It only reads (session.skills / session.skills.read); it never selects a
   // skill, executes skill scripts, or changes the saved settings above.
   const SKILLS_CATALOG = 'session.skills', SKILLS_READ = 'session.skills.read';
-  const SKILL_SOURCE_LABELS = {user: '用户', project: '项目'};
+  const SKILL_SOURCE_LABELS = {user: '用户', project: '项目', builtin: '内置'};
   const SKILL_SOURCE_STATE_LABELS = {available: '可读', missing: '目录不存在', invalid: '目录不可用'};
   // A replacement catalog owns fresh bodies and pending reads, even for the same skill IDs.
   let skillsScope = null, skillsView = null, catalogRead = null;

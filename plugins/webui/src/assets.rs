@@ -12,6 +12,11 @@ pub const ASSETS: &[StaticAsset] = &[
         body: include_str!("../static/renderers/code-highlight.mjs"),
     },
     StaticAsset {
+        path: "/static/views/mcp-settings.mjs",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../static/views/mcp-settings.mjs"),
+    },
+    StaticAsset {
         path: "/static/views/workspace-files.mjs",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../static/views/workspace-files.mjs"),

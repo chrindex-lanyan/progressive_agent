@@ -18,7 +18,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Ok(shell::CliAction::Version) => {
-            println!("progressive-agent-desktop {}", env!("CARGO_PKG_VERSION"));
+            println!("progressive-agent-desktop {}", env!("PA_APP_VERSION"));
             return ExitCode::SUCCESS;
         }
         Ok(shell::CliAction::Run(options)) => options,

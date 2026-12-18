@@ -5141,7 +5141,8 @@ async fn read_only_registry_and_help_are_synced_before_any_tool_call() {
             "file_glob",
             "file_search",
             "help",
-            "task_plan_get"
+            "task_plan_get",
+            "skill_read"
         ]
     );
     let help = prefix
@@ -5164,7 +5165,8 @@ async fn read_only_registry_and_help_are_synced_before_any_tool_call() {
             "file.search",
             "get_system_time",
             "help",
-            "task.plan.get"
+            "task.plan.get",
+            "skill.read"
         ]
     );
     assert!(
@@ -5667,6 +5669,7 @@ async fn read_only_help_results_hide_write_definitions_and_sync_max_items() {
         "get_system_time",
         "help",
         "task_plan_get",
+        "skill_read",
     ];
     for result in results {
         assert_eq!(result.payload["status"], "completed");
@@ -5707,12 +5710,13 @@ async fn read_only_help_results_hide_write_definitions_and_sync_max_items() {
                     json!("file_search"),
                     json!("get_system_time"),
                     json!("help"),
-                    json!("task_plan_get")
+                    json!("task_plan_get"),
+                    json!("skill_read")
                 ]
             );
             assert_eq!(
                 help["function"]["parameters"]["properties"]["names"]["maxItems"],
-                json!(7)
+                json!(8)
             );
         }
     }

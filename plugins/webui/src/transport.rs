@@ -58,6 +58,8 @@ const MAX_BATCH_WAIT: Duration = Duration::from_secs(300);
 const JOB_CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(40);
 // Core bounds synchronous session.export builds to 60s by default.
 const EXPORT_REQUEST_TIMEOUT: Duration = Duration::from_secs(70);
+// MCP probe/refresh may wait for server handshake + tool discovery.
+pub(super) const MCP_REFRESH_REQUEST_TIMEOUT: Duration = Duration::from_secs(70);
 // A discover call can probe several model candidates; Core bounds it to 150s.
 const DISCOVERY_REQUEST_TIMEOUT: Duration = Duration::from_secs(155);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -966,6 +968,7 @@ fn dispatch_timeout(request: &Value) -> Duration {
     let timeout = |item: &Value| match item.get("method").and_then(Value::as_str) {
         Some("provider.models.discover") => DISCOVERY_REQUEST_TIMEOUT,
         Some("session.export") => EXPORT_REQUEST_TIMEOUT,
+        Some("mcp.server.refresh") => MCP_REFRESH_REQUEST_TIMEOUT,
         Some("job.wait" | "job.cancel" | "session.stop") => JOB_CONTROL_REQUEST_TIMEOUT,
         _ => REQUEST_TIMEOUT,
     };

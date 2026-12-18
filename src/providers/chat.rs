@@ -2081,6 +2081,9 @@ impl Collector {
         let value: Value =
             serde_json::from_str(data).map_err(|_| fail("protocol", "invalid_json"))?;
         let root = object(&value)?;
+        if root.is_empty() {
+            return Ok(());
+        }
         if root.contains_key("error") {
             return Err(chat_error_event(&value));
         }

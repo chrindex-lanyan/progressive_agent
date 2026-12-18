@@ -204,7 +204,14 @@ async fn run(arguments: Arguments) -> Result<()> {
         match std::fs::metadata(&path) {
             Ok(metadata) if metadata.is_file() => Some(path),
             Ok(_) => None,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                None
+            }
             Err(error) => {
                 return Err(error).with_context(|| format!("cannot inspect {}", path.display()));
             }

@@ -160,13 +160,19 @@ pub(super) fn provider_config(provider: &ProviderDefinition) -> ProviderConfig {
 
 /// New or changed draft target: default timeouts and no saved transport. The
 /// caller supplies TransportConfig::default() separately.
+const DISCOVERY_MAX_IDLE_TIMEOUT_MS: u64 = 30_000;
+const DISCOVERY_MAX_TOTAL_TIMEOUT_MS: u64 = 120_000;
+
 pub(super) fn draft_config(profile: Profile, base_url: String) -> ProviderConfig {
+    let default = ProviderConfig::default();
     ProviderConfig {
         profile,
         base_url,
         model: PLACEHOLDER_MODEL.into(),
         api_key_env: String::new(),
-        ..ProviderConfig::default()
+        idle_timeout_ms: default.idle_timeout_ms.min(DISCOVERY_MAX_IDLE_TIMEOUT_MS),
+        total_timeout_ms: default.total_timeout_ms.min(DISCOVERY_MAX_TOTAL_TIMEOUT_MS),
+        ..default
     }
 }
 
@@ -194,8 +200,12 @@ pub(crate) async fn discover(
     if cancel.is_cancelled() {
         return Err(fail("cancelled", "cancelled"));
     }
+    let total_timeout_ms = client
+        .config
+        .total_timeout_ms
+        .min(DISCOVERY_MAX_TOTAL_TIMEOUT_MS);
     let deadline = Instant::now()
-        .checked_add(Duration::from_millis(client.config.total_timeout_ms))
+        .checked_add(Duration::from_millis(total_timeout_ms))
         .ok_or_else(|| fail("configuration", "invalid_timeout"))?;
     let endpoint = models_endpoint(&client.endpoint)?;
     // Path-only projection; a credential never follows a server-controlled URL.
@@ -528,7 +538,7 @@ async fn read_page(
         biased;
         _ = cancel.cancelled() => return Err(fail("cancelled", "cancelled")),
         _ = tokio::time::sleep_until(deadline) => return Err(fail("timeout", "total_deadline")),
-        result = tokio::time::timeout(Duration::from_millis(client.config.idle_timeout_ms), request.send()) => {
+        result = tokio::time::timeout(Duration::from_millis(client.config.idle_timeout_ms.min(DISCOVERY_MAX_IDLE_TIMEOUT_MS)), request.send()) => {
             result.map_err(|_| fail("timeout", "response_headers_idle"))?.map_err(transport_error)?
         }
     };
@@ -550,7 +560,7 @@ async fn read_page(
             biased;
             _ = cancel.cancelled() => return Err(fail("cancelled", "cancelled")),
             _ = tokio::time::sleep_until(deadline) => return Err(fail("timeout", "total_deadline")),
-            result = tokio::time::timeout(Duration::from_millis(client.config.idle_timeout_ms), stream.next()) => {
+            result = tokio::time::timeout(Duration::from_millis(client.config.idle_timeout_ms.min(DISCOVERY_MAX_IDLE_TIMEOUT_MS)), stream.next()) => {
                 result.map_err(|_| fail("timeout", "stream_idle"))?
             }
         };

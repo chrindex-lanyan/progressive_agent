@@ -738,7 +738,10 @@ fn preset_ssh_refreshes_manifest_from_current_bundled_dir() {
     assert_eq!(first["revision"], 1);
 
     // Same bundled path with updated manifest (e.g. app upgrade from a checkout).
-    write_manifest(&ssh_dir, manifest("0.1.2", "提供 SSH 远程 Linux 工作区后端。"));
+    write_manifest(
+        &ssh_dir,
+        manifest("0.1.2", "提供 SSH 远程 Linux 工作区后端。"),
+    );
     assert!(reg.ensure_preset_plugins(Some(bundled.path())).is_empty());
     let refreshed = reg.dispatch_rpc("plugin.list", json!({}), &snap).unwrap();
     let ssh_row = refreshed["plugins"]
@@ -874,4 +877,81 @@ fn preset_ssh_seeding_is_non_fatal_idempotent_and_respects_uninstall() {
             .is_empty()
     );
     assert!(reg.workspace_plugin_for_backend("ssh").is_none());
+}
+
+#[test]
+fn preset_upgrade_relocates_versioned_tarball_without_hijacking_local_plugin() {
+    let data = tempdir().unwrap();
+    let v1 = tempdir().unwrap();
+    let v2 = tempdir().unwrap();
+    let custom = tempdir().unwrap();
+    let manifest = |version: &str| {
+        json!({
+            "id": "ssh",
+            "name": "ssh",
+            "title": "SSH",
+            "version": version,
+            "kind": "workspace",
+            "lifecycle": "daemon",
+            "command": "pa-workspace-ssh",
+            "provides": {
+                "workspace": {
+                    "id": "ssh",
+                    "protocol_version": 1,
+                    "capabilities": ["fs", "exec"]
+                }
+            }
+        })
+    };
+    let v1_ssh = v1.path().join("ssh");
+    let v2_ssh = v2.path().join("ssh");
+    write_manifest(&v1_ssh, manifest("0.2.3"));
+    std::fs::write(v1_ssh.join("pa-workspace-ssh"), b"#!/bin/sh\n").unwrap();
+    write_manifest(&v2_ssh, manifest("0.2.4"));
+    std::fs::write(v2_ssh.join("pa-workspace-ssh"), b"#!/bin/sh\n").unwrap();
+
+    let reg = PluginRegistry::new(data.path().to_path_buf());
+    let snap = RuntimeSnapshot::default();
+    assert!(reg.ensure_preset_plugins(Some(v1.path())).is_empty());
+
+    // Versioned tarball upgrade while old v1 directory still exists on disk:
+    // preset-origin record must relocate to v2.
+    assert!(reg.ensure_preset_plugins(Some(v2.path())).is_empty());
+    let listed = reg.dispatch_rpc("plugin.list", json!({}), &snap).unwrap();
+    let ssh_row = listed["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "ssh")
+        .unwrap();
+    assert_eq!(ssh_row["version"], "0.2.4");
+    assert_eq!(ssh_row["origin"], "preset");
+    assert_eq!(
+        std::fs::canonicalize(ssh_row["source_path"].as_str().unwrap()).unwrap(),
+        std::fs::canonicalize(&v2_ssh).unwrap()
+    );
+
+    // Updating with an operator override path converts origin to Local and
+    // prevents subsequent preset seeding from hijacking it even if missing.
+    let custom_ssh = custom.path().join("ssh");
+    write_manifest(&custom_ssh, manifest("0.9.0-local"));
+    let updated = reg
+        .dispatch_rpc(
+            "plugin.update",
+            json!({"id": "ssh", "path": custom_ssh.to_str().unwrap()}),
+            &snap,
+        )
+        .unwrap();
+    assert_eq!(updated["plugin"]["origin"], "local");
+    std::fs::remove_dir_all(&custom_ssh).unwrap();
+    assert!(reg.ensure_preset_plugins(Some(v2.path())).is_empty());
+    let after = reg.dispatch_rpc("plugin.list", json!({}), &snap).unwrap();
+    let after_row = after["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "ssh")
+        .unwrap();
+    assert_eq!(after_row["origin"], "local");
+    assert_eq!(after_row["version"], "0.9.0-local");
 }

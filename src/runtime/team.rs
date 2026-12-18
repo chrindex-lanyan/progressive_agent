@@ -827,16 +827,6 @@ impl RuntimeService {
             match result {
                 Ok(completion) => return Ok((model.selection.clone(), completion)),
                 Err(error) => {
-                    if error.code() == "model_admission_refused" {
-                        return Err(
-                            RpcError::new(NOT_READY, "member provider invocation failed")
-                                .with_data(json!({
-                                    "kind": error.kind(),
-                                    "code": error.code(),
-                                    "http_status": error.http_status(),
-                                })),
-                        );
-                    }
                     let retryable = super::retry::should_retry_provider(
                         &error,
                         attempt,

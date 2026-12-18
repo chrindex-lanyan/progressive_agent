@@ -7,8 +7,8 @@
     </clipPath>
     <!-- 1. Anodized light-blue titanium/aluminum metallic alloy base (cool silver-ice + brushed steel bands) -->
     <linearGradient id="pa-metal-base" x1="24" y1="24" x2="488" y2="488" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#DCECF7"/>
-      <stop offset="0.16" stop-color="#9BD4F5"/>
+      <stop offset="0" stop-color="#B0E0FC"/>
+      <stop offset="0.16" stop-color="#84CDF6"/>
       <stop offset="0.34" stop-color="#53B2E8"/>
       <stop offset="0.50" stop-color="#9AD8FA"/>
       <stop offset="0.64" stop-color="#2894D4"/>
@@ -35,8 +35,8 @@
     </linearGradient>
     <!-- 2. Transparent diamond-cut crystalline facet fills -->
     <linearGradient id="pa-dia-top" x1="24" y1="24" x2="260" y2="220" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.52"/>
-      <stop offset="0.55" stop-color="#E5F7FF" stop-opacity="0.18"/>
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="0.55" stop-color="#E5F7FF" stop-opacity="0.08"/>
       <stop offset="1" stop-color="#FFFFFF" stop-opacity="0.02"/>
     </linearGradient>
     <linearGradient id="pa-dia-right" x1="320" y1="24" x2="488" y2="230" gradientUnits="userSpaceOnUse">
@@ -60,7 +60,7 @@
     </linearGradient>
     <!-- Machined CNC chamfer bevel rim -->
     <linearGradient id="pa-bevel-outer" x1="24" y1="24" x2="488" y2="488" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.88"/>
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.62"/>
       <stop offset="0.30" stop-color="#BAE6FD" stop-opacity="0.42"/>
       <stop offset="0.55" stop-color="#0A4F80" stop-opacity="0.34"/>
       <stop offset="0.85" stop-color="#7DD3FC" stop-opacity="0.28"/>
@@ -79,8 +79,8 @@
     </linearGradient>
     <!-- Precision optical diamond glint halo -->
     <radialGradient id="pa-glint-glow" cx="0.5" cy="0.5" r="0.5">
-      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.92"/>
-      <stop offset="0.22" stop-color="#E8F9FF" stop-opacity="0.44"/>
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.62"/>
+      <stop offset="0.22" stop-color="#E8F9FF" stop-opacity="0.24"/>
       <stop offset="0.58" stop-color="#93DCFE" stop-opacity="0.12"/>
       <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
     </radialGradient>
@@ -140,10 +140,9 @@
 
   <!-- Layer 4: Needle-sharp diamond specular glints anchored right on facet vertices -->
   <g clip-path="url(#pa-tile-clip)">
-    <!-- Primary crystalline glint at top-left bevel-facet junction -->
-    <circle cx="96" cy="72" r="44" fill="url(#pa-glint-glow)"/>
-    <path d="M96 34 C96.8 66 102 71.2 134 72 C102 72.8 96.8 78 96 110 C95.2 78 90 72.8 58 72 C90 71.2 95.2 66 96 34 Z" fill="#FFFFFF" fill-opacity="0.96"/>
-    <path d="M96 52 L99 69 L116 72 L99 75 L96 92 L93 75 L76 72 L93 69 Z" fill="#E0F7FF" fill-opacity="0.55" transform="rotate(45 96 72)"/>
+    <!-- Primary subtle crystalline glint at top-left bevel-facet junction -->
+    <circle cx="96" cy="72" r="28" fill="url(#pa-glint-glow)" opacity="0.72"/>
+    <path d="M96 48 C96.5 68 100 71.5 120 72 C100 72.5 96.5 76 96 96 C95.5 76 92 72.5 72 72 C92 71.5 95.5 68 96 48 Z" fill="#FFFFFF" fill-opacity="0.82"/>
 
     <!-- Secondary diamond sparkle at the right diagonal facet intersection -->
     <circle cx="430" cy="190" r="32" fill="url(#pa-glint-glow)" opacity="0.82"/>

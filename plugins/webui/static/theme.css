@@ -100,47 +100,47 @@
   --stellar-default-glow: 0 0 0 3px rgba(40, 168, 224, 0.20), 0 0 10px rgba(91, 110, 225, 0.22);
   --stellar-default-icon: #0284c7;
 
-  --stellar-none-fill: linear-gradient(90deg, #bcc6d3, #5c6878);
-  --stellar-none-core: #818d9c;
-  --stellar-none-ring: #4f5b6b;
-  --stellar-none-glow: 0 0 0 2px rgba(92, 104, 120, 0.18);
-  --stellar-none-icon: #6c7888;
+  --stellar-none-fill: linear-gradient(90deg, #4b525e 0%, #262b33 100%);
+  --stellar-none-core: #353b45;
+  --stellar-none-ring: #1d2128;
+  --stellar-none-glow: 0 0 0 2px rgba(53, 59, 69, 0.22);
+  --stellar-none-icon: #565f6d;
 
-  --stellar-low-fill: linear-gradient(90deg, #ff9a7a, #cc331b);
-  --stellar-low-core: #e64d2e;
-  --stellar-low-ring: #a82814;
-  --stellar-low-glow: 0 0 0 3px rgba(230, 77, 46, 0.24), 0 0 11px rgba(204, 51, 27, 0.30);
-  --stellar-low-icon: #dc4324;
+  --stellar-low-fill: linear-gradient(90deg, #2b3038 0%, #6e2920 34%, #be2a24 68%, #e34b24 100%);
+  --stellar-low-core: #e34b24;
+  --stellar-low-ring: #a62b14;
+  --stellar-low-glow: 0 0 0 3px rgba(227, 75, 36, 0.24), 0 0 12px rgba(190, 42, 36, 0.32);
+  --stellar-low-icon: #d9431f;
 
-  --stellar-medium-fill: linear-gradient(90deg, #ffd875, #cf7708);
-  --stellar-medium-core: #e89618;
-  --stellar-medium-ring: #a65d06;
-  --stellar-medium-glow: 0 0 0 3px rgba(232, 150, 24, 0.24), 0 0 11px rgba(207, 119, 8, 0.30);
-  --stellar-medium-icon: #d47f0e;
+  --stellar-medium-fill: linear-gradient(90deg, #2b3038 0%, #6e2920 20%, #be2a24 40%, #e34b24 60%, #f07d1c 80%, #f5b224 100%);
+  --stellar-medium-core: #f5b224;
+  --stellar-medium-ring: #b36e08;
+  --stellar-medium-glow: 0 0 0 3px rgba(245, 178, 36, 0.26), 0 0 12px rgba(240, 125, 28, 0.34);
+  --stellar-medium-icon: #db8c10;
 
-  --stellar-high-fill: linear-gradient(90deg, #fffbe2, #e0b42e);
-  --stellar-high-core: #faf0b0;
-  --stellar-high-ring: #a37d14;
-  --stellar-high-glow: 0 0 0 3px rgba(224, 180, 46, 0.26), 0 0 11px rgba(224, 180, 46, 0.34);
-  --stellar-high-icon: #bd9318;
+  --stellar-high-fill: linear-gradient(90deg, #2b3038 0%, #6e2920 11%, #be2a24 22%, #e34b24 33%, #f07d1c 44%, #f5b224 56%, #f7dc48 67%, #cde67c 78%, #e3f6e4 89%, #f8fbfc 100%);
+  --stellar-high-core: #f7fbf5;
+  --stellar-high-ring: #88a878;
+  --stellar-high-glow: 0 0 0 3px rgba(182, 219, 152, 0.30), 0 0 12px rgba(205, 230, 124, 0.38);
+  --stellar-high-icon: #7fa368;
 
-  --stellar-xhigh-fill: linear-gradient(90deg, #f8fbff, #90a2b8);
-  --stellar-xhigh-core: #edf2f9;
-  --stellar-xhigh-ring: #61748c;
-  --stellar-xhigh-glow: 0 0 0 3px rgba(122, 140, 163, 0.26), 0 0 11px rgba(144, 162, 184, 0.38);
-  --stellar-xhigh-icon: #687b93;
+  --stellar-xhigh-fill: linear-gradient(90deg, #2b3038 0%, #6e2920 10%, #be2a24 20%, #e34b24 30%, #f07d1c 40%, #f5b224 50%, #f7dc48 60%, #cde67c 70%, #e3f6e4 80%, #f8fbfc 90%, #d5e0ec 100%);
+  --stellar-xhigh-core: #dbe4f0;
+  --stellar-xhigh-ring: #687b92;
+  --stellar-xhigh-glow: 0 0 0 3px rgba(132, 152, 176, 0.28), 0 0 12px rgba(180, 196, 214, 0.42);
+  --stellar-xhigh-icon: #687b92;
 
-  --stellar-max-fill: linear-gradient(90deg, #cce9ff, #248be0);
-  --stellar-max-core: #86ccff;
-  --stellar-max-ring: #126ab8;
-  --stellar-max-glow: 0 0 0 3px rgba(36, 139, 224, 0.28), 0 0 12px rgba(36, 139, 224, 0.42);
-  --stellar-max-icon: #1b80d4;
+  --stellar-max-fill: linear-gradient(90deg, #2b3038 0%, #6e2920 8%, #be2a24 15%, #e34b24 23%, #f07d1c 31%, #f5b224 38%, #f7dc48 46%, #cde67c 54%, #e3f6e4 62%, #f8fbfc 69%, #d5e0ec 77%, #abc7e3 85%, #58b4f8 92%, #1c72db 100%);
+  --stellar-max-core: #2c88eb;
+  --stellar-max-ring: #1055ad;
+  --stellar-max-glow: 0 0 0 3px rgba(44, 136, 235, 0.28), 0 0 13px rgba(28, 114, 219, 0.44);
+  --stellar-max-icon: #1c72db;
 
-  --stellar-ultra-fill: linear-gradient(90deg, #3567d4, #09174a);
-  --stellar-ultra-core: #122978;
-  --stellar-ultra-ring: #07123b;
-  --stellar-ultra-glow: 0 0 0 3px rgba(18, 41, 120, 0.28), 0 0 12px rgba(9, 23, 74, 0.44);
-  --stellar-ultra-icon: #142c7a;
+  --stellar-ultra-fill: linear-gradient(90deg, #2b3038 0%, #6e2920 7%, #be2a24 14%, #e34b24 21%, #f07d1c 29%, #f5b224 36%, #f7dc48 43%, #cde67c 50%, #e3f6e4 57%, #f8fbfc 64%, #d5e0ec 71%, #abc7e3 79%, #58b4f8 86%, #1c72db 93%, #08164a 100%);
+  --stellar-ultra-core: #0d2169;
+  --stellar-ultra-ring: #061038;
+  --stellar-ultra-glow: 0 0 0 3px rgba(13, 33, 105, 0.30), 0 0 14px rgba(8, 22, 74, 0.48);
+  --stellar-ultra-icon: #0d2169;
 }
 
 :root[data-theme="dark"] {
@@ -236,46 +236,46 @@
   --stellar-default-glow: 0 0 0 3px rgba(125, 211, 252, 0.24), 0 0 12px rgba(116, 143, 252, 0.34);
   --stellar-default-icon: #7dd3fc;
 
-  --stellar-none-fill: linear-gradient(90deg, #9ca6b4, #4c5562);
-  --stellar-none-core: #7c8694;
-  --stellar-none-ring: #adb6c4;
-  --stellar-none-glow: 0 0 0 2px rgba(124, 134, 148, 0.24);
-  --stellar-none-icon: #949eab;
+  --stellar-none-fill: linear-gradient(90deg, #525966 0%, #2c313a 100%);
+  --stellar-none-core: #424954;
+  --stellar-none-ring: #7c8594;
+  --stellar-none-glow: 0 0 0 2px rgba(102, 112, 128, 0.26);
+  --stellar-none-icon: #8a94a3;
 
-  --stellar-low-fill: linear-gradient(90deg, #ffa485, #d63a20);
-  --stellar-low-core: #f25536;
-  --stellar-low-ring: #ffa287;
-  --stellar-low-glow: 0 0 0 3px rgba(242, 85, 54, 0.28), 0 0 13px rgba(214, 58, 32, 0.48);
-  --stellar-low-icon: #ff704d;
+  --stellar-low-fill: linear-gradient(90deg, #323842 0%, #7a2e24 34%, #cf322b 68%, #ee572d 100%);
+  --stellar-low-core: #ee572d;
+  --stellar-low-ring: #ff9a7a;
+  --stellar-low-glow: 0 0 0 3px rgba(238, 87, 45, 0.28), 0 0 14px rgba(207, 50, 43, 0.48);
+  --stellar-low-icon: #ff6e45;
 
-  --stellar-medium-fill: linear-gradient(90deg, #ffe08a, #db800d);
-  --stellar-medium-core: #f5a623;
-  --stellar-medium-ring: #ffdb85;
-  --stellar-medium-glow: 0 0 0 3px rgba(245, 166, 35, 0.28), 0 0 13px rgba(219, 128, 13, 0.48);
-  --stellar-medium-icon: #ffbd42;
+  --stellar-medium-fill: linear-gradient(90deg, #323842 0%, #7a2e24 20%, #cf322b 40%, #ee572d 60%, #f78822 80%, #ffbe2e 100%);
+  --stellar-medium-core: #ffbe2e;
+  --stellar-medium-ring: #ffe08a;
+  --stellar-medium-glow: 0 0 0 3px rgba(255, 190, 46, 0.28), 0 0 14px rgba(247, 136, 34, 0.48);
+  --stellar-medium-icon: #ffc442;
 
-  --stellar-high-fill: linear-gradient(90deg, #fffef2, #e8c74a);
-  --stellar-high-core: #fff3b0;
-  --stellar-high-ring: #f2d56b;
-  --stellar-high-glow: 0 0 0 3px rgba(255, 240, 168, 0.28), 0 0 14px rgba(232, 199, 74, 0.50);
-  --stellar-high-icon: #ffefa3;
+  --stellar-high-fill: linear-gradient(90deg, #323842 0%, #7a2e24 11%, #cf322b 22%, #ee572d 33%, #f78822 44%, #ffbe2e 56%, #ffe659 67%, #d6f086 78%, #e8faea 89%, #ffffff 100%);
+  --stellar-high-core: #ffffff;
+  --stellar-high-ring: #d6f086;
+  --stellar-high-glow: 0 0 0 3px rgba(232, 250, 234, 0.30), 0 0 14px rgba(214, 240, 134, 0.48);
+  --stellar-high-icon: #e8faea;
 
-  --stellar-xhigh-fill: linear-gradient(90deg, #ffffff, #a3b2c6);
-  --stellar-xhigh-core: #eef4fc;
-  --stellar-xhigh-ring: #c6d3e3;
-  --stellar-xhigh-glow: 0 0 0 3px rgba(226, 236, 248, 0.26), 0 0 14px rgba(186, 200, 218, 0.50);
-  --stellar-xhigh-icon: #e2eaf5;
+  --stellar-xhigh-fill: linear-gradient(90deg, #323842 0%, #7a2e24 10%, #cf322b 20%, #ee572d 30%, #f78822 40%, #ffbe2e 50%, #ffe659 60%, #d6f086 70%, #e8faea 80%, #ffffff 90%, #dce6f2 100%);
+  --stellar-xhigh-core: #e2ebf6;
+  --stellar-xhigh-ring: #b8c8dc;
+  --stellar-xhigh-glow: 0 0 0 3px rgba(220, 230, 242, 0.28), 0 0 14px rgba(184, 200, 220, 0.50);
+  --stellar-xhigh-icon: #dce6f2;
 
-  --stellar-max-fill: linear-gradient(90deg, #d8f0ff, #2f96ee);
-  --stellar-max-core: #94d3ff;
-  --stellar-max-ring: #3da0f5;
-  --stellar-max-glow: 0 0 0 3px rgba(61, 160, 245, 0.32), 0 0 14px rgba(47, 150, 238, 0.58);
-  --stellar-max-icon: #7bc7ff;
+  --stellar-max-fill: linear-gradient(90deg, #323842 0%, #7a2e24 8%, #cf322b 15%, #ee572d 23%, #f78822 31%, #ffbe2e 38%, #ffe659 46%, #d6f086 54%, #e8faea 62%, #ffffff 69%, #dce6f2 77%, #b6d3ee 85%, #66beff 92%, #2580eb 100%);
+  --stellar-max-core: #3592f5;
+  --stellar-max-ring: #88ceff;
+  --stellar-max-glow: 0 0 0 3px rgba(53, 146, 245, 0.34), 0 0 15px rgba(37, 128, 235, 0.58);
+  --stellar-max-icon: #66beff;
 
-  --stellar-ultra-fill: linear-gradient(90deg, #3c70e0, #0a1b57);
-  --stellar-ultra-core: #142f8a;
+  --stellar-ultra-fill: linear-gradient(90deg, #323842 0%, #7a2e24 7%, #cf322b 14%, #ee572d 21%, #f78822 29%, #ffbe2e 36%, #ffe659 43%, #d6f086 50%, #e8faea 57%, #ffffff 64%, #dce6f2 71%, #b6d3ee 79%, #66beff 86%, #2580eb 93%, #091957 100%);
+  --stellar-ultra-core: #112a7d;
   --stellar-ultra-ring: #4d82f5;
-  --stellar-ultra-glow: 0 0 0 3px rgba(20, 47, 138, 0.38), 0 0 15px rgba(37, 86, 212, 0.62);
+  --stellar-ultra-glow: 0 0 0 3px rgba(17, 42, 125, 0.42), 0 0 16px rgba(37, 99, 235, 0.64);
   --stellar-ultra-icon: #4d82f5;
 }
 

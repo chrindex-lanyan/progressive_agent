@@ -6992,9 +6992,9 @@ button.list-fold-toggle.list-fold-toggle-inline{
   transition:background .18s ease,box-shadow .18s ease;
 }
 :root[data-style="material-design"] .composer-thinking-popover{
-  width:268px;
-  padding:12px 14px 11px;
-  border-radius:14px;
+  width:284px;
+  padding:13px 15px 12px;
+  border-radius:15px;
   border:1px solid var(--line);
   background:var(--card-bg);
   box-shadow:var(--shadow-lg),var(--card-edge-shadow);
@@ -7032,60 +7032,60 @@ button.list-fold-toggle.list-fold-toggle-inline{
   transition:background .18s ease,box-shadow .18s ease;
 }
 :root[data-style="material-design"] .composer-thinking-slider{
-  height:32px;
+  height:34px;
 }
 :root[data-style="material-design"] .composer-thinking-track{
-  height:16px;
+  height:22px;
   border-radius:999px;
   background:var(--soft);
   box-shadow:var(--recess-shadow),inset 0 0 0 1px var(--line);
   overflow:hidden;
 }
 :root[data-style="material-design"] .composer-thinking-fill{
-  width:11px;
+  width:13px;
   border-radius:999px;
   background:var(--thinking-fill,linear-gradient(90deg,var(--accent-rail),var(--blue-fill)));
   transition:width .14s var(--ease),background .2s ease;
 }
 :root[data-style="material-design"] .composer-thinking-fill[data-tone="default"]{
-  opacity:.90;
+  opacity:.92;
 }
 :root[data-style="material-design"] .composer-thinking-stop{
-  width:6px;
-  height:6px;
+  width:7px;
+  height:7px;
   border-radius:50%;
   background:var(--thinking-core,var(--line-strong));
   box-shadow:0 0 0 1px var(--thinking-ring,var(--line-strong));
-  opacity:.76;
+  opacity:.72;
   transition:transform .14s ease,opacity .14s ease,background .18s ease;
 }
 :root[data-style="material-design"] .composer-thinking-stop[data-filled="true"]{
-  opacity:.92;
+  opacity:.55;
   background:var(--card-bg);
-  box-shadow:0 0 0 1px var(--thinking-ring,var(--line-strong));
+  box-shadow:0 0 0 1px var(--line);
 }
 :root[data-style="material-design"] .composer-thinking-stop[data-active="true"]{
   opacity:0;
 }
 :root[data-style="material-design"] .composer-thinking-thumb{
-  width:22px;
-  height:22px;
-  border:2.5px solid var(--thinking-ring,var(--blue-fill));
+  width:26px;
+  height:26px;
+  border:3px solid var(--thinking-ring,var(--blue-fill));
   background:var(--thinking-core,var(--card-bg));
   box-shadow:var(--thinking-glow,none),var(--shadow-sm);
   transition:left .10s var(--ease),transform .14s var(--ease),background .18s ease,border-color .18s ease,box-shadow .18s ease;
 }
 :root[data-style="material-design"] .composer-thinking-slider:hover .composer-thinking-thumb{
-  transform:translate(-50%,-50%) scale(1.06);
+  transform:translate(-50%,-50%) scale(1.05);
 }
 :root[data-style="material-design"] .composer-thinking-slider:active .composer-thinking-thumb{
-  transform:translate(-50%,-50%) scale(1.12);
+  transform:translate(-50%,-50%) scale(1.10);
 }
 :root[data-style="material-design"] .composer-thinking-range{
-  height:32px;
+  height:34px;
 }
 :root[data-style="material-design"] .composer-thinking-range::-webkit-slider-runnable-track{
-  height:32px;
+  height:34px;
 }
 :root[data-style="material-design"] .composer-thinking-scale{
   margin-top:5px;

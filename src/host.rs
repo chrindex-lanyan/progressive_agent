@@ -679,7 +679,7 @@ async fn start(
     let initialize = Initialize {
         plugin_instance: instance,
         max_clients: config.max_clients,
-        core_version: env!("CARGO_PKG_VERSION").into(),
+        core_version: pa_plugin_protocol::APP_VERSION.into(),
         config: config.ingress.config.clone(),
     };
     let handshake = async {

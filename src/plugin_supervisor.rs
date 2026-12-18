@@ -1684,7 +1684,7 @@ impl PluginSupervisor {
     ) -> Result<HandshakeResult, String> {
         let params = json!(HandshakeParams {
             protocol: workspace_proto::protocol_version(),
-            core_version: env!("CARGO_PKG_VERSION").to_string(),
+            core_version: pa_plugin_protocol::APP_VERSION.to_string(),
         });
         let raw = self
             .call_daemon_rpc_inner(

@@ -213,7 +213,7 @@ impl McpClient {
             "capabilities": {},
             "clientInfo": {
                 "name": "progressive-agent",
-                "version": env!("CARGO_PKG_VERSION"),
+                "version": pa_plugin_protocol::APP_VERSION,
             }
         });
         let result = self

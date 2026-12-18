@@ -1981,7 +1981,7 @@ impl Core {
 
     pub fn status(&self) -> Value {
         let clients = self.clients.lock().unwrap_or_else(|e| e.into_inner());
-        json!({"ready":self.is_ready(),"version":env!("CARGO_PKG_VERSION"),"protocol":wire::ProtocolVersion::default(),"max_clients":clients.limit(),"active_clients":clients.len(),"implementation_stage":if self.runtime.get().is_some() { "M1" } else { "M0" }})
+        json!({"ready":self.is_ready(),"version":pa_plugin_protocol::APP_VERSION,"protocol":wire::ProtocolVersion::default(),"max_clients":clients.limit(),"active_clients":clients.len(),"implementation_stage":if self.runtime.get().is_some() { "M1" } else { "M0" }})
     }
     /// The instance is supplied by the owned subprocess channel, never by business params.
     pub async fn handle(

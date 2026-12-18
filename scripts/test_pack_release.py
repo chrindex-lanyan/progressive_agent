@@ -1199,6 +1199,10 @@ os.execv({real_git!r},['git',*sys.argv[1:]])
         )
         self.assertTrue(staged_helper.is_file())
         self.assertEqual(staged_helper.read_bytes(), b"fixture binary debug pa-helper")
+        staged_ssh_manifest = json.loads(
+            (self.root / "desktop/runtime/plugins/ssh/plugin.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(staged_ssh_manifest["version"], "1.2.3")
 
     def test_cross_arm64_stages_aarch64_pa_helper(self):
         self.git("tag", "v1.2.3")

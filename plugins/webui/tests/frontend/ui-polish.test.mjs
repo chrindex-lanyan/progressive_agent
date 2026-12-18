@@ -590,3 +590,18 @@ test('light theme uses warm porcelain surfaces/ink, translucent glass tokens, an
   assert.match(styles, /\.workbench-branch-note\[data-loading="true"\]::before/);
   assert.match(styles, /@media\(prefers-reduced-motion:reduce\)\{[\s\S]*?\.workbench-approval-dot:not\(\[hidden\]\)[\s\S]*?animation:none/);
 });
+
+test('WebUI audit fixes eliminate undefined CSS tokens, pseudo-element collisions, dark contrast bugs, and CSS glyphs', () => {
+  assert.doesNotMatch(styles, /var\(--(?:mono|code-fg|warn-text)\b/);
+  assert.match(styles, /\.et-output\{[^}]*color:var\(--code-text/);
+  assert.match(styles, /\.et-output\{[^}]*font-family:var\(--font-mono\)/);
+  assert.match(styles, /\.blackboard-editor\{[^}]*font-family:var\(--font-mono\)/);
+  assert.match(html, /<details id="live-reasoning" class="message-reasoning" hidden><summary><span class="live-reasoning-dot" aria-hidden="true"><\/span>思考中<\/summary>/);
+  assert.doesNotMatch(styles, /#live-reasoning:not\(\[hidden\]\)\s*>\s*summary::before/);
+  assert.match(styles, /@keyframes pa-popover-up\{\s*from\{opacity:0;translate:0 5px;scale:\.985\}/);
+  assert.match(styles, /\.window-control-btn\.window-close-btn:hover:not\(:disabled\)[^{]*\{[^}]*color:var\(--on-accent\)/);
+  assert.match(styles, /\.settings-team-member button\.team-member-observe\[aria-current="page"\]\{[^}]*color:var\(--on-fill\)/);
+  assert.match(styles, /\.pending-approval-dock\{[^}]*background:linear-gradient\(180deg,var\(--card-bg\) 0%,var\(--tray-bg\) 100%\)/);
+  assert.doesNotMatch(styles, /[●↳]/);
+  assert.match(styles, /\.approval-actions button\[data-submitting=true\]::before,[\s\S]*?\.wf-new-submit\.is-busy \.wf-new-glyph\{\s*animation:none/);
+});

@@ -81,11 +81,11 @@
   --card-edge-shadow: inset 0 1px 0 rgba(255, 253, 248, 0.92), 0 1px 2px rgba(48, 36, 24, 0.06), 0 3px 8px -3px rgba(48, 36, 24, 0.05);
 
   /* Warm charcoal code blocks & balanced inline syntax previews. */
-  --code-bg: #232028;
-  --code-text: #d7d4e2;
+  --code-bg: #221f1c;
+  --code-text: #e4ded5;
   --code-key: #cba6f7;
   --code-string: #a6e3a1;
-  --code-comment: #9d98aa;
+  --code-comment: #9f968b;
   --preview-key: #6a3bc2;
   --preview-string: #1d6b49;
   --preview-comment: #6e6760;
@@ -119,13 +119,13 @@
   --stellar-medium-core: #f5b224;
   --stellar-medium-ring: #b36e08;
   --stellar-medium-glow: 0 0 0 3px rgba(245, 178, 36, 0.26), 0 0 12px rgba(240, 125, 28, 0.34);
-  --stellar-medium-icon: #db8c10;
+  --stellar-medium-icon: #b57008;
 
   --stellar-high-fill: linear-gradient(90deg, #2b3038 0%, #6e2920 11%, #be2a24 22%, #e34b24 33%, #f07d1c 44%, #f5b224 56%, #f7dc48 67%, #cde67c 78%, #e3f6e4 89%, #f8fbfc 100%);
   --stellar-high-core: #f7fbf5;
   --stellar-high-ring: #88a878;
   --stellar-high-glow: 0 0 0 3px rgba(182, 219, 152, 0.30), 0 0 12px rgba(205, 230, 124, 0.38);
-  --stellar-high-icon: #7fa368;
+  --stellar-high-icon: #5c7f47;
 
   --stellar-xhigh-fill: linear-gradient(90deg, #2b3038 0%, #6e2920 10%, #be2a24 20%, #e34b24 30%, #f07d1c 40%, #f5b224 50%, #f7dc48 60%, #cde67c 70%, #e3f6e4 80%, #f8fbfc 90%, #d5e0ec 100%);
   --stellar-xhigh-core: #dbe4f0;
@@ -161,7 +161,7 @@
   --rail-bg: #161616;
   --dock-bg: linear-gradient(180deg, #1a1a1a 0%, #171717 100%);
   --tray-bg: #202020;
-  --glass-surface: rgba(34, 34, 38, 0.92);
+  --glass-surface: rgba(36, 36, 36, 0.92);
   --shimmer-highlight: rgba(255, 255, 255, 0.09);
   --ambient-glow: radial-gradient(880px 380px at 50% -120px, rgba(125, 211, 252, 0.07), transparent 70%);
 
@@ -397,7 +397,6 @@ dialog::backdrop, .settings-dialog::backdrop,
   background: transparent;
   border-color: transparent;
 }
-#sidebar-toggle:hover:not(:disabled),
 .app-menu-root .app-menu-btn:hover:not(:disabled),
 .app-menu button:hover:not(:disabled),
 .settings-tab:hover:not(:disabled),

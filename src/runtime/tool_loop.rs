@@ -225,7 +225,12 @@ impl RuntimeService {
         if slot.name == super::web_read_tools::NAME {
             return super::web_read_tools::call(self, session, run, step, slot).await;
         }
-        let args = match serde_json::from_str::<Value>(&business) {
+        let raw_args: &str = if super::mcp_tools::is_mcp_tool(&slot.name) && !description_required {
+            slot.raw_arguments.as_str()
+        } else {
+            business.as_ref()
+        };
+        let args = match serde_json::from_str::<Value>(raw_args) {
             Ok(v) => v,
             Err(_) => {
                 return self

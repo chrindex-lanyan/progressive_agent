@@ -4,7 +4,7 @@
 // <details class="settings-advanced">. Bearer tokens are write-only and never echoed.
 import {el, clipped} from '../renderers/safe.mjs';
 import {$, option} from './dom.mjs';
-import {MCP_CAPABILITIES, mcpRefreshSupported} from '../state.mjs';
+import {MCP_CAPABILITIES, MCP_REFRESH_CAPABILITY, mcpRefreshSupported} from '../state.mjs';
 import {callGlobalOrScopedRpc, humanizeError, isRevisionConflict} from '../rpc.mjs';
 
 const SERVER_ID_PATTERN = /^[A-Za-z0-9_-]{1,48}$/;
@@ -12,7 +12,7 @@ const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const DEFAULT_TIMEOUT_MS = 30000;
 const MIN_TIMEOUT_MS = 1000;
 const MAX_TIMEOUT_MS = 300000;
-const REFRESH_RPC_TIMEOUT_MS = 65000;
+const REFRESH_RPC_TIMEOUT_MS = 75000;
 
 const STATUS_META = Object.freeze({
   ready: {label: '已连接', cls: 'is-ready'},
@@ -230,10 +230,37 @@ export function createMcpSettingsView(state, {
   const probingKeys = new Set();
   const baselineBySavedId = new Map();
 
+  function walkControls(node, fn) {
+    if (!node) return;
+    const tag = String(node.tagName ?? '').toUpperCase();
+    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'BUTTON') {
+      fn(node);
+    }
+    for (const child of node.children ?? []) walkControls(child, fn);
+  }
+
+  function syncControlDisabled() {
+    const listHost = $('mcp-servers');
+    if (!listHost) return;
+    for (const card of listHost.children ?? []) {
+      const rowKey = card?.dataset?.rowKey;
+      const isProbing = rowKey ? probingKeys.has(rowKey) : false;
+      walkControls(card, ctrl => {
+        const cls = String(ctrl.className ?? '');
+        if (cls.includes('mcp-probe-btn')) {
+          ctrl.disabled = busy !== null || isProbing;
+        } else {
+          ctrl.disabled = busy !== null;
+        }
+      });
+    }
+  }
+
   function setBusy(next) {
     busy = next;
     onBusyChange();
     syncAddButton();
+    syncControlDisabled();
   }
 
   function notifyChange() {
@@ -242,7 +269,9 @@ export function createMcpSettingsView(state, {
   }
 
   function hasPendingToken() {
-    for (const val of pendingTokens.values()) {
+    for (const row of rows) {
+      if (row.transport !== 'http') continue;
+      const val = pendingTokens.get(row.key);
       if (typeof val === 'string' && val.trim()) return true;
     }
     return false;
@@ -256,8 +285,8 @@ export function createMcpSettingsView(state, {
   function isRowDirty(row) {
     if (!row.savedId) return true;
     if (row.id.trim() !== row.savedId) return true;
-    if ((pendingTokens.get(row.key) ?? '').trim()) return true;
-    if (row.clearBearerToken) return true;
+    if (row.transport === 'http' && (pendingTokens.get(row.key) ?? '').trim()) return true;
+    if (row.transport === 'http' && row.clearBearerToken) return true;
     return canonicalRows([row]) !== baselineBySavedId.get(row.savedId);
   }
 
@@ -434,6 +463,10 @@ export function createMcpSettingsView(state, {
     transportSelect.value = row.transport;
     transportSelect.onchange = () => {
       row.transport = transportSelect.value === 'stdio' ? 'stdio' : 'http';
+      if (row.transport === 'stdio') {
+        pendingTokens.delete(row.key);
+        row.clearBearerToken = false;
+      }
       render();
       notifyChange();
     };
@@ -705,23 +738,32 @@ export function createMcpSettingsView(state, {
     }
   }
 
+  function isCurrentRequest(seq, epoch) {
+    return seq === requestSeq && state?.authenticated === true && state?.connectionEpoch === epoch;
+  }
+
+  function handleUnauthorized(error) {
+    if (error?.status === 401) onError(error, 'settings-status');
+  }
+
   async function load() {
     const seq = ++requestSeq;
+    const epoch = state?.connectionEpoch;
     setBusy('load');
     onStatus('正在读取 MCP 服务配置…', '');
     try {
       const res = await callGlobalOrScopedRpc(state, rpc, 'mcp.settings.get', {}, undefined, MCP_CAPABILITIES);
-      if (seq !== requestSeq) return false;
+      if (!isCurrentRequest(seq, epoch)) return false;
       applyResponse(res);
       render();
       notifyChange();
       onStatus('', '');
       return true;
     } catch (error) {
-      if (seq !== requestSeq) return false;
+      if (!isCurrentRequest(seq, epoch)) return false;
       const text = humanizeError(error);
       onStatus('读取 MCP 配置失败：' + text, 'is-error');
-      onError(error);
+      handleUnauthorized(error);
       return false;
     } finally {
       if (seq === requestSeq) setBusy(null);
@@ -746,6 +788,7 @@ export function createMcpSettingsView(state, {
       payload.push(checked.payload);
     }
     const seq = ++requestSeq;
+    const epoch = state?.connectionEpoch;
     setBusy('save');
     onStatus('正在保存并连接 MCP 服务…', '');
     try {
@@ -754,10 +797,10 @@ export function createMcpSettingsView(state, {
         rpc,
         'mcp.settings.save',
         {expected_revision: revision ?? 0, servers: payload},
-        30000,
+        undefined,
         MCP_CAPABILITIES,
       );
-      if (seq !== requestSeq) return false;
+      if (!isCurrentRequest(seq, epoch)) return false;
       applyResponse(res);
       render();
       notifyChange();
@@ -771,14 +814,14 @@ export function createMcpSettingsView(state, {
       onStatus(parts.join(' · ') + '。', errCount > 0 ? 'is-error' : 'is-ok');
       return true;
     } catch (error) {
-      if (seq !== requestSeq) return false;
+      if (!isCurrentRequest(seq, epoch)) return false;
       if (isRevisionConflict(error)) {
         revisionRejected = true;
         onStatus('MCP 配置已被其他窗口修改，请点击「重新读取」后再保存。', 'is-error');
         onBusyChange();
       } else {
         onStatus('保存 MCP 配置失败：' + humanizeError(error), 'is-error');
-        onError(error);
+        handleUnauthorized(error);
       }
       return false;
     } finally {
@@ -793,6 +836,7 @@ export function createMcpSettingsView(state, {
       return false;
     }
     const seq = ++requestSeq;
+    const epoch = state?.connectionEpoch;
     setBusy('reset');
     onStatus('正在恢复 MCP 启动配置…', '');
     try {
@@ -801,24 +845,24 @@ export function createMcpSettingsView(state, {
         rpc,
         'mcp.settings.reset',
         {expected_revision: revision ?? 0},
-        30000,
+        undefined,
         MCP_CAPABILITIES,
       );
-      if (seq !== requestSeq) return false;
+      if (!isCurrentRequest(seq, epoch)) return false;
       applyResponse(res);
       render();
       notifyChange();
       onStatus('已恢复 MCP 启动配置。', 'is-ok');
       return true;
     } catch (error) {
-      if (seq !== requestSeq) return false;
+      if (!isCurrentRequest(seq, epoch)) return false;
       if (isRevisionConflict(error)) {
         revisionRejected = true;
         onStatus('MCP 配置版本已变更，请先「重新读取」。', 'is-error');
         onBusyChange();
       } else {
         onStatus('恢复 MCP 配置失败：' + humanizeError(error), 'is-error');
-        onError(error);
+        handleUnauthorized(error);
       }
       return false;
     } finally {
@@ -843,6 +887,7 @@ export function createMcpSettingsView(state, {
       params = {draft: checked.payload};
     }
     const seq = requestSeq;
+    const epoch = state?.connectionEpoch;
     probingKeys.add(row.key);
     row.lastError = null;
     row.probeNote = null;
@@ -854,9 +899,9 @@ export function createMcpSettingsView(state, {
         'mcp.server.refresh',
         params,
         REFRESH_RPC_TIMEOUT_MS,
-        MCP_CAPABILITIES,
+        [MCP_REFRESH_CAPABILITY],
       );
-      if (seq !== requestSeq) return false;
+      if (!isCurrentRequest(seq, epoch)) return false;
       const serverObj = res?.server ?? res;
       row.status = typeof serverObj?.status === 'string'
         ? serverObj.status
@@ -873,14 +918,15 @@ export function createMcpSettingsView(state, {
       render();
       return !!res?.ok;
     } catch (error) {
-      if (seq !== requestSeq) return false;
+      if (!isCurrentRequest(seq, epoch)) return false;
       row.status = 'error';
       row.lastError = humanizeError(error);
+      handleUnauthorized(error);
       render();
       return false;
     } finally {
       probingKeys.delete(row.key);
-      if (seq === requestSeq) render();
+      if (isCurrentRequest(seq, epoch)) render();
     }
   }
 
@@ -964,6 +1010,13 @@ export function createMcpSettingsView(state, {
     }
   }
 
+  function invalidate() {
+    requestSeq += 1;
+    probingKeys.clear();
+    if (busy !== null) setBusy(null);
+    else syncControlDisabled();
+  }
+
   return {
     load,
     save,
@@ -972,6 +1025,7 @@ export function createMcpSettingsView(state, {
     clear,
     clearSecrets,
     collapseDetails,
+    invalidate,
     addServer,
     probeServer,
     isLoaded: () => loaded,

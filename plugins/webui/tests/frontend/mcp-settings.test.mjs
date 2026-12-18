@@ -356,3 +356,138 @@ test('settings.mjs activates mcp tab via lazy import without touching harness, a
   assert.equal(row.clearBearerToken, false);
   assert.equal(clearBox.checked, false);
 });
+
+import {validateHarness} from '../../static/views/harness-settings.mjs';
+
+test('card controls are enabled after load/save/reset, non-401 errors stay out of chat-status, and stdio toggle clears pending token', async t => {
+  const onErrors = [];
+  const doc = makeDoc();
+  const prevDoc = globalThis.document;
+  globalThis.document = doc;
+  t.after(() => {
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+  });
+
+  const state = createState();
+  state.authenticated = true;
+  for (const cap of [...MCP_CAPABILITIES, MCP_REFRESH_CAPABILITY]) state.capabilities.add(cap);
+  let failMode = null;
+  const rpc = {
+    call: async (method, params) => {
+      if (failMode === '500') {
+        const err = new Error('boom');
+        err.status = 500;
+        throw err;
+      }
+      if (failMode === '401') {
+        const err = new Error('unauth');
+        err.status = 401;
+        throw err;
+      }
+      if (method === 'mcp.settings.get') {
+        return {
+          source: 'settings',
+          revision: 1,
+          warning: null,
+          servers: [{
+            id: 'box',
+            transport: 'http',
+            enabled: true,
+            url: 'http://127.0.0.1:8080/mcp',
+            headers: {},
+            bearer_token_env: null,
+            bearer_token_source: 'none',
+            has_bearer_token: false,
+            timeout_ms: 30000,
+            status: 'ready',
+            last_error: null,
+            tool_count: 0,
+            tools: [],
+          }],
+        };
+      }
+      if (method === 'mcp.settings.save') {
+        return {source: 'settings', revision: 2, warning: null, servers: params.servers.map(s => ({...s, status: 'ready', tools: [], tool_count: 0}))};
+      }
+      throw new Error('unexpected ' + method);
+    },
+  };
+
+  const view = createMcpSettingsView(state, {
+    rpc,
+    onError: (err, target) => onErrors.push({status: err?.status, target}),
+  });
+  assert.equal(await view.load(), true);
+
+  // B1: Every control inside #mcp-servers MUST be re-enabled (disabled === false) after load!
+  const host = doc.getElementById('mcp-servers');
+  const controls = descendants(host).filter(n => ['INPUT', 'SELECT', 'TEXTAREA', 'BUTTON'].includes(n.tagName));
+  assert.ok(controls.length >= 6);
+  for (const ctrl of controls) {
+    assert.equal(ctrl.disabled, false, `control ${ctrl.tagName}#${ctrl.id} must not stay frozen disabled after load`);
+  }
+
+  // B4: Typing a bearer token on HTTP then switching to stdio clears pending token & phantom dirty
+  const row = view.draft()[0];
+  const tokInput = doc.getElementById(`${row.key}-token`);
+  tokInput.value = 'temp-secret';
+  tokInput.oninput();
+  assert.equal(view.isDirty(), true);
+  const trSelect = doc.getElementById(`${row.key}-transport`);
+  trSelect.value = 'stdio';
+  trSelect.onchange();
+  trSelect.value = 'http';
+  trSelect.onchange();
+  assert.equal(view.isDirty(), false, 'switching http->stdio->http must not retain cleared pending token');
+
+  // B2: Non-401 error does NOT invoke onError (no #chat-status pollution); 401 invokes onError with settings-status
+  failMode = '500';
+  assert.equal(await view.load(), false);
+  assert.equal(onErrors.length, 0);
+  failMode = '401';
+  assert.equal(await view.probeServer(view.draft()[0]), false);
+  assert.deepEqual(onErrors, [{status: 401, target: 'settings-status'}]);
+});
+
+test('harness-settings validateHarness accepts builtin:office in runtime.skills.disabled', () => {
+  const draft = {
+    runtime: {
+      reminders: {},
+      context_budget_tokens: '',
+      cumulative: {supported: false, max_requests: '', max_tokens: '', pricesText: '[]'},
+      empty_reply_limit: '3',
+      model_retry_limit: '2',
+      approval_timeout_seconds: '300',
+      context_policy: {supported: false, scenario: 'off', explain_read_scope: true, inspection_reasoning_bytes: ''},
+      compaction: {enabled: true, l1_enabled: true, l2_enabled: false, l1_keep_recent_messages: '8', l1_min_result_bytes: '2048', l1_preview_bytes: '2048', l1_head_ratio_pct: '75', l1_max_transforms: '64', l1_min_savings_bytes: '1024'},
+      skills: {supported: true, extra: [], disabledText: 'builtin:office\nproject:demo'},
+    },
+    prompts: {global: {mode: 'inherit', text: ''}, workspace: {mode: 'inherit', text: ''}},
+    tools: {timeout_ms: '30000', preview_bytes: '16384', max_output_bytes: '1048576', max_file_bytes: '8388608', executors: []},
+  };
+  const schema = {
+    fields: {
+      'runtime.context_budget_tokens': {type: 'integer', min: 1, max: 16777216, nullable: true},
+      'runtime.empty_reply_limit': {type: 'integer', min: 1, max: 100},
+      'runtime.model_retry_limit': {type: 'integer', min: 0, max: 10},
+      'runtime.approval_timeout_seconds': {type: 'integer', min: 1, max: 2592000},
+      'runtime.compaction.l1_keep_recent_messages': {type: 'integer', min: 2, max: 64},
+      'runtime.compaction.l1_min_result_bytes': {type: 'integer', min: 512, max: 16777216},
+      'runtime.compaction.l1_preview_bytes': {type: 'integer', min: 256, max: 65536},
+      'runtime.compaction.l1_head_ratio_pct': {type: 'integer', min: 50, max: 90},
+      'runtime.compaction.l1_max_transforms': {type: 'integer', min: 1, max: 64},
+      'runtime.compaction.l1_min_savings_bytes': {type: 'integer', min: 1, max: 1048576},
+      'runtime.skills.extra_dirs': {type: 'object', max_items: 8},
+      'runtime.skills.disabled': {type: 'array', max_items: 256},
+      'prompts.global': {type: ['string', 'null'], max_bytes: 131072},
+      'prompts.workspace': {type: ['string', 'null'], max_bytes: 131072},
+      'tools.timeout_ms': {type: 'integer', min: 1, max: 300000},
+      'tools.preview_bytes': {type: 'integer', min: 1, max: 16777216},
+      'tools.max_output_bytes': {type: 'integer', min: 1, max: 16777216},
+      'tools.max_file_bytes': {type: 'integer', min: 1, max: 67108864},
+      'tools.executors': {type: 'object', max_entries: 64},
+    },
+  };
+  assert.deepEqual(validateHarness(draft, {schema}), []);
+});

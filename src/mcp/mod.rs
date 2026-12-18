@@ -280,10 +280,12 @@ impl McpManager {
                 .iter()
                 .filter(|(id, cfg)| {
                     cfg.enabled
-                        && (cfg.bearer_token_file.is_some()
-                            || rt
-                                .get(*id)
-                                .is_none_or(|s| s.status != McpServerStatus::Ready))
+                        && rt.get(*id).is_none_or(|s| {
+                            matches!(
+                                s.status,
+                                McpServerStatus::Disconnected | McpServerStatus::Error
+                            )
+                        })
                 })
                 .map(|(id, _)| id.clone())
                 .collect()
@@ -360,6 +362,7 @@ impl McpManager {
             self.disconnect_server(id, McpServerStatus::Disabled, None)
                 .await;
         } else {
+            self.cancel_in_flight_connect(id);
             let _ = self.reconnect_saved(id).await;
         }
         let rt = self.runtime.read().await;
@@ -382,8 +385,13 @@ impl McpManager {
         let client = self.get_or_connect_client(&meta.server_id).await?;
         let res = client.call_tool(&meta.tool_name, arguments, cancel).await;
         if let Err(McpTransportError::Closed(ref msg)) = res {
-            self.disconnect_server(&meta.server_id, McpServerStatus::Error, Some(msg.clone()))
-                .await;
+            self.disconnect_if_same_client(
+                &meta.server_id,
+                &client,
+                McpServerStatus::Error,
+                Some(msg.clone()),
+            )
+            .await;
         }
         res
     }
@@ -418,7 +426,7 @@ impl McpManager {
         {
             return Ok(client);
         }
-        self.reconnect_saved(server_id).await?;
+        self.reconnect_saved_inner(server_id, true).await?;
         self.runtime
             .read()
             .await
@@ -522,8 +530,50 @@ impl McpManager {
     }
 
     async fn reconnect_saved(self: &Arc<Self>, server_id: &str) -> Result<(), McpTransportError> {
+        self.reconnect_saved_inner(server_id, false).await
+    }
+
+    fn is_connect_current(
+        &self,
+        server_id: &str,
+        expected_cfg: &McpServerConfig,
+        cancel: &CancellationToken,
+    ) -> bool {
+        !self.stop.is_cancelled()
+            && !cancel.is_cancelled()
+            && self
+                .settings
+                .lock()
+                .ok()
+                .and_then(|store| store.effective().servers.get(server_id).cloned())
+                .is_some_and(|cur| cur.enabled && cur == *expected_cfg)
+    }
+
+    async fn reconnect_saved_inner(
+        self: &Arc<Self>,
+        server_id: &str,
+        reuse_if_ready: bool,
+    ) -> Result<(), McpTransportError> {
         let lock = self.server_connect_lock(server_id);
         let _guard = lock.lock().await;
+
+        if self.stop.is_cancelled() {
+            return Err(McpTransportError::Cancelled);
+        }
+        if reuse_if_ready
+            && self
+                .runtime
+                .read()
+                .await
+                .get(server_id)
+                .is_some_and(|s| s.client.is_some() && s.status == McpServerStatus::Ready)
+        {
+            return Ok(());
+        }
+
+        // Register per-server cancellation token BEFORE reading settings so any concurrent
+        // reconcile_servers/disconnect_server immediately cancels this attempt.
+        let cancel = self.begin_connect_token(server_id);
 
         let cfg = {
             let store = match self.settings.lock() {
@@ -547,6 +597,9 @@ impl McpManager {
 
         let old_client = {
             let mut rt = self.runtime.write().await;
+            if !self.is_connect_current(server_id, &cfg, &cancel) {
+                return Err(McpTransportError::Cancelled);
+            }
             let state = rt
                 .entry(server_id.to_owned())
                 .or_insert_with(|| ServerRuntime::new(true));
@@ -558,59 +611,54 @@ impl McpManager {
             old.close().await;
         }
 
-        if self.stop.is_cancelled() {
-            return Err(McpTransportError::Cancelled);
-        }
-        let cancel = self.begin_connect_token(server_id);
         let connect_res = McpClient::connect(&cfg, None, cancel.clone()).await;
-
-        // Re-check shutdown, per-server cancel, and current settings before mutating runtime.
-        let still_current = !self.stop.is_cancelled()
-            && !cancel.is_cancelled()
-            && self
-                .settings
-                .lock()
-                .ok()
-                .and_then(|store| store.effective().servers.get(server_id).cloned())
-                .is_some_and(|cur| cur.enabled && cur == cfg);
 
         match connect_res {
             Ok((client, init, raw_tools)) => {
-                if !still_current {
-                    client.close().await;
-                    return Err(McpTransportError::Cancelled);
-                }
                 let tools = build_exposed_tools(server_id, raw_tools);
-                {
+                let stale_client = {
                     let mut rt = self.runtime.write().await;
-                    let state = rt
-                        .entry(server_id.to_owned())
-                        .or_insert_with(|| ServerRuntime::new(true));
-                    state.status = McpServerStatus::Ready;
-                    state.last_error = None;
-                    state.protocol_version = Some(init.protocol_version);
-                    state.server_name = init.server_name;
-                    state.server_version = init.server_version;
-                    state.tools = tools;
-                    state.client = Some(Arc::new(client));
+                    if !self.is_connect_current(server_id, &cfg, &cancel) {
+                        Some(client)
+                    } else {
+                        let state = rt
+                            .entry(server_id.to_owned())
+                            .or_insert_with(|| ServerRuntime::new(true));
+                        state.status = McpServerStatus::Ready;
+                        state.last_error = None;
+                        state.protocol_version = Some(init.protocol_version);
+                        state.server_name = init.server_name;
+                        state.server_version = init.server_version;
+                        state.tools = tools;
+                        state.client = Some(Arc::new(client));
+                        None
+                    }
+                };
+                if let Some(stale) = stale_client {
+                    stale.close().await;
+                    return Err(McpTransportError::Cancelled);
                 }
                 self.rebuild_tool_cache().await;
                 Ok(())
             }
             Err(err) => {
-                if !still_current {
-                    return Err(McpTransportError::Cancelled);
-                }
-                let msg = err.to_string();
-                {
+                let updated = {
                     let mut rt = self.runtime.write().await;
-                    let state = rt
-                        .entry(server_id.to_owned())
-                        .or_insert_with(|| ServerRuntime::new(true));
-                    state.status = McpServerStatus::Error;
-                    state.last_error = Some(msg);
-                    state.tools.clear();
-                    state.client = None;
+                    if !self.is_connect_current(server_id, &cfg, &cancel) {
+                        false
+                    } else {
+                        let state = rt
+                            .entry(server_id.to_owned())
+                            .or_insert_with(|| ServerRuntime::new(true));
+                        state.status = McpServerStatus::Error;
+                        state.last_error = Some(err.to_string());
+                        state.tools.clear();
+                        state.client = None;
+                        true
+                    }
+                };
+                if !updated {
+                    return Err(McpTransportError::Cancelled);
                 }
                 self.rebuild_tool_cache().await;
                 Err(err)
@@ -640,6 +688,36 @@ impl McpManager {
             client.close().await;
         }
         self.rebuild_tool_cache().await;
+    }
+
+    async fn disconnect_if_same_client(
+        &self,
+        server_id: &str,
+        expected: &Arc<McpClient>,
+        status: McpServerStatus,
+        last_error: Option<String>,
+    ) {
+        let old = {
+            let mut rt = self.runtime.write().await;
+            match rt.get_mut(server_id) {
+                Some(state)
+                    if state
+                        .client
+                        .as_ref()
+                        .is_some_and(|cur| Arc::ptr_eq(cur, expected)) =>
+                {
+                    state.status = status;
+                    state.last_error = last_error;
+                    state.tools.clear();
+                    state.client.take()
+                }
+                _ => None,
+            }
+        };
+        if let Some(client) = old {
+            client.close().await;
+            self.rebuild_tool_cache().await;
+        }
     }
 
     async fn rebuild_tool_cache(&self) {

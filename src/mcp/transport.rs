@@ -154,6 +154,8 @@ struct LegacySseState {
 impl Drop for LegacySseState {
     fn drop(&mut self) {
         self.task.abort();
+        let empty = Arc::new(Mutex::new(String::new()));
+        mark_closed_and_fail_pending(&self.closed, &self.pending, "client shutdown", &empty);
     }
 }
 
@@ -942,6 +944,13 @@ impl HttpTransport {
     async fn close(&self) {
         if let Some(legacy) = self.legacy_sse.lock().await.take() {
             legacy.task.abort();
+            let empty = Arc::new(Mutex::new(String::new()));
+            mark_closed_and_fail_pending(
+                &legacy.closed,
+                &legacy.pending,
+                "client shutdown",
+                &empty,
+            );
         }
         if let Some(sid) = self.session_id.lock().await.take() {
             let mut headers = self.base_headers.clone();
@@ -1207,13 +1216,21 @@ fn normalize_input_schema(schema: Option<&Value>) -> Value {
     match schema {
         Some(Value::Object(map)) => {
             let mut out = map.clone();
-            if !out.contains_key("type") {
-                out.insert("type".to_owned(), json!("object"));
-            }
-            if out.get("type").and_then(Value::as_str) == Some("object")
-                && !out.contains_key("properties")
-            {
+            out.insert("type".to_owned(), json!("object"));
+            if !out.get("properties").is_some_and(Value::is_object) {
                 out.insert("properties".to_owned(), json!({}));
+            }
+            if let Some(req) = out.get("required") {
+                if let Some(arr) = req.as_array() {
+                    let clean: Vec<Value> = arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| Value::String(s.to_owned()))
+                        .collect();
+                    out.insert("required".to_owned(), Value::Array(clean));
+                } else {
+                    out.remove("required");
+                }
             }
             Value::Object(out)
         }

@@ -579,6 +579,8 @@ async fn run(arguments: Arguments) -> Result<()> {
     }
     tool_host.reserve_workbench_credentials(&credential_reservations)?;
     tool_host.protect_credentials(provider_settings.base().credential_file_paths())?;
+    let mcp_token_files = config.mcp.bearer_token_file_paths();
+    tool_host.protect_credentials(mcp_token_files.iter().map(std::path::PathBuf::as_path))?;
     let mut worker_plugin_supervisor: Option<
         std::sync::Arc<progressive_agent::plugin_supervisor::PluginSupervisor>,
     > = None;

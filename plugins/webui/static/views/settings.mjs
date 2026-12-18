@@ -3,7 +3,7 @@
 // optional credential-file PATHS; secrets never enter the catalog summary.
 import {el} from '../renderers/safe.mjs';
 import {$,status,option} from './dom.mjs';
-import {displayedHarnessCapabilities,harnessSupported,mcpSupported,ingressSupported,ingressOperationSupported,pluginStatusSupported,pluginRegistrySupported,hasHostCapability,hasScopedCapability,hasHostCapabilities,hasGlobalOrScopedCapability,hasGlobalOrScopedCapabilities} from '../state.mjs';
+import {displayedHarnessCapabilities,harnessSupported,mcpSupported,mcpRefreshSupported,ingressSupported,ingressOperationSupported,pluginStatusSupported,pluginRegistrySupported,hasHostCapability,hasScopedCapability,hasHostCapabilities,hasGlobalOrScopedCapability,hasGlobalOrScopedCapabilities} from '../state.mjs';
 import {callGlobalOrScopedRpc,humanizeError,isRevisionConflict} from '../rpc.mjs';
 import {createWorkspaceLifecycle,workspaceLifecycleSupported,createWorkspaceArchive} from './workspace-lifecycle.mjs';
 import {renderAdapterCapabilities} from './provider-capabilities.mjs';
@@ -947,6 +947,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
   let searchPolicySupported = false;
   let discovery = null, discoveryGeneration = 0;
   let lastDiscoveryCapability = modelDiscoverySupported(state);
+  let lastMcpRefreshCapability = mcpRefreshSupported(state);
   let lastConnectionEpoch = Number.isSafeInteger(state.connectionEpoch) ? state.connectionEpoch : 0;
   let lastSystemSignature = null;
   const pendingKeys = new Map(), clearCredentialKeys = new Set(), newProviderKeys = new Map();
@@ -1087,7 +1088,9 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     if (activeTab === 'provider') {
       node.textContent = providerRefreshRequired ? '服务商保存结果或目录尚未确认；请重新读取后再写入。' : !loaded ? '' : dirty ? '有未保存修改' : '已同步';
     } else if (activeTab === 'mcp') {
-      node.textContent = mcp?.isLoaded() ? (mcp.isDirty() ? '有未保存修改' : '已同步') : '';
+      node.textContent = mcp?.hasRevisionConflict()
+        ? '配置已在外部变更，请重新读取后再写入。'
+        : mcp?.isLoaded() ? (mcp.isDirty() ? '有未保存修改' : '已同步') : '';
     } else if (activeTab === 'ingress') {
       node.textContent = ingress?.isLoaded() ? (ingress.isDirty() ? '有未保存修改（重启生效）' : '已同步') : '';
     } else if (activeTab === 'archive' || activeTab === 'global') {
@@ -1126,8 +1129,8 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
           || providerWarnings.includes('provider_key_cleanup_pending'));
       } else if (useMcp && mcp) {
         enabled = !mcp.isBusy();
-        if (operation === 'save') enabled = enabled && mcp.isLoaded() && (mcp.isDirty() || mcp.hasRevisionConflict());
-        if (operation === 'reset') enabled = enabled && mcp.isLoaded();
+        if (operation === 'save') enabled = enabled && mcp.isLoaded() && mcp.isDirty() && !mcp.hasRevisionConflict();
+        if (operation === 'reset') enabled = enabled && mcp.isLoaded() && !mcp.hasRevisionConflict();
       } else if (useIngress && ingress) {
         enabled = ingressOperationSupported(state, operation) && !ingress.isBusy();
         if (operation === 'save') enabled = enabled && ingress.isLoaded() && !!ingress.draft()
@@ -3063,7 +3066,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     pendingKeys.clear(); clearCredentialKeys.clear(); deletedProviders.length = 0; probeStates.clear(); renderUndoBanner(); newProviderKeys.clear(); collapsedProviders.clear(); collapsedModels.clear();
     providerViews.clear(); modelViews.clear(); modelPanes.clear(); railProviderKey = null; railModelKey = null;
     providerDefaults = null; providerLimits = null; adapterCapabilities = null;
-    savedProviderTargets = new Map(); savedSearchReview = null; searchPolicySupported = false; lastDiscoveryCapability = null; lastConnectionEpoch = null; lastSystemSignature = null;
+    savedProviderTargets = new Map(); savedSearchReview = null; searchPolicySupported = false; lastDiscoveryCapability = null; lastMcpRefreshCapability = null; lastConnectionEpoch = null; lastSystemSignature = null;
     if (discovery) closeDiscovery({silent: true});
     harness?.clear(); ingress?.clear(); mcp?.clear();
     if (!preserveWork) { workspaceLifecycle.clear(); archive.clear(); }
@@ -3086,10 +3089,14 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       }
     }
     lastDiscoveryCapability = discoveryCapability;
+    const mcpRefreshCap = mcpRefreshSupported(state);
+    const mcpRefreshChanged = lastMcpRefreshCapability !== null && lastMcpRefreshCapability !== mcpRefreshCap;
+    lastMcpRefreshCapability = mcpRefreshCap;
     const connectionEpoch = providerEpoch();
     const connectionChanged = lastConnectionEpoch !== null && lastConnectionEpoch !== connectionEpoch;
     if (connectionChanged) {
       harness?.lockRuntime();
+      mcp?.invalidate();
       requestSequence++; busy = null;
       adapterCapabilities = null;
       // An in-flight save/reset may have committed on the previous connection.
@@ -3138,6 +3145,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     if (!pluginManagerAvailable()) pluginManager?.clear();
     if (!mcpAvailable()) mcp?.clear();
     if (discoveryCapabilityChanged && !connectionChanged && draft) renderProviders();
+    if (mcpRefreshChanged && mcp?.isLoaded()) mcp.render();
     if (harness?.isLoaded()) {
       const nextSystemSignature = systemRenderSignature();
       if (nextSystemSignature !== lastSystemSignature) {

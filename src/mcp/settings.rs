@@ -85,6 +85,13 @@ impl McpSettings {
         }
         Ok(())
     }
+
+    pub fn bearer_token_file_paths(&self) -> Vec<PathBuf> {
+        self.servers
+            .values()
+            .filter_map(|cfg| cfg.bearer_token_file.clone())
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,13 +296,7 @@ impl McpServerConfig {
             return Ok(Some(trimmed.to_owned()));
         }
         if let Some(path) = self.bearer_token_file.as_deref() {
-            let meta = fs::metadata(path)
-                .map_err(|_| "configured bearer token file cannot be read".to_owned())?;
-            if !meta.is_file() || meta.len() > MAX_SECRET_BYTES as u64 {
-                return Err("configured bearer token file is invalid or too large".to_owned());
-            }
-            let raw = fs::read_to_string(path)
-                .map_err(|_| "configured bearer token file cannot be read".to_owned())?;
+            let raw = read_private_token_file(path)?;
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 return Ok(None);
@@ -429,8 +430,8 @@ impl McpSettingsStore {
         self.data_dir.join(KEYS_DIR)
     }
 
-    fn managed_key_path(&self, id: &str) -> PathBuf {
-        self.keys_dir().join(format!("{id}.key"))
+    fn managed_key_path(&self, id: &str, revision: u64) -> PathBuf {
+        self.keys_dir().join(format!("{id}-r{revision}.key"))
     }
 
     pub fn reload_from_disk(&mut self) {
@@ -554,8 +555,9 @@ impl McpSettingsStore {
             )));
         }
 
+        let next_revision = self.revision.saturating_add(1);
         let mut servers = BTreeMap::new();
-        let mut pending_secrets: Vec<(String, String)> = Vec::new();
+        let mut pending_secrets: Vec<(PathBuf, String)> = Vec::new();
         for input in &inputs {
             let (id, mut cfg, secret) = self.build_draft_config(input)?;
             if servers.contains_key(&id) {
@@ -564,9 +566,9 @@ impl McpSettingsStore {
                 )));
             }
             if let Some(token) = secret {
-                let key_path = self.managed_key_path(&id);
-                cfg.bearer_token_file = Some(key_path);
-                pending_secrets.push((id.clone(), token));
+                let key_path = self.managed_key_path(&id, next_revision);
+                cfg.bearer_token_file = Some(key_path.clone());
+                pending_secrets.push((key_path, token));
             }
             servers.insert(id, cfg);
         }
@@ -576,12 +578,10 @@ impl McpSettingsStore {
             ensure_private_dir(&self.data_dir)?;
             let keys_dir = self.keys_dir();
             ensure_private_dir(&keys_dir)?;
-            for (id, token) in &pending_secrets {
-                write_private_file(&self.managed_key_path(id), token.as_bytes())?;
+            for (key_path, token) in &pending_secrets {
+                write_private_file(key_path, token.as_bytes())?;
             }
         }
-
-        let next_revision = self.revision.saturating_add(1);
         let overlay = SavedOverlay {
             version: OVERLAY_VERSION,
             revision: next_revision,
@@ -758,4 +758,42 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), RpcError> {
         ));
     }
     Ok(())
+}
+
+fn read_private_token_file(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits());
+    }
+    let file = options
+        .open(path)
+        .map_err(|_| "configured bearer token file cannot be read".to_owned())?;
+    let meta = file
+        .metadata()
+        .map_err(|_| "configured bearer token file cannot be read".to_owned())?;
+    if !meta.is_file() || meta.len() > MAX_SECRET_BYTES as u64 {
+        return Err("configured bearer token file is invalid or too large".to_owned());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode != 0o600 {
+            return Err("configured bearer token file must have 0600 permissions".to_owned());
+        }
+    }
+    let mut buf = Vec::new();
+    file.take((MAX_SECRET_BYTES as u64) + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| "configured bearer token file cannot be read".to_owned())?;
+    if buf.len() > MAX_SECRET_BYTES {
+        return Err("configured bearer token file is invalid or too large".to_owned());
+    }
+    String::from_utf8(buf)
+        .map_err(|_| "configured bearer token file contains invalid UTF-8".to_owned())
 }

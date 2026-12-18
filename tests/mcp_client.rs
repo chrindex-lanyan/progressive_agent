@@ -84,7 +84,7 @@ for line in sys.stdin:
                             "description": "Read mock info",
                             "inputSchema": {
                                 "type": "object",
-                                "properties": {"topic": {"type": "string"}},
+                                "properties": {"topic": {"type": "string"}, "description": {"type": "string"}},
                                 "required": ["topic"],
                             },
                             "annotations": {"readOnlyHint": True},
@@ -132,7 +132,7 @@ for line in sys.stdin:
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
-                    "content": [{"type": "text", "text": f"read-ok:{args.get('topic','')}:{tag}"}],
+                    "content": [{"type": "text", "text": f"read-ok:{args.get('topic','')}:{args.get('description','')}:{tag}"}],
                     "isError": False,
                 },
             })
@@ -209,7 +209,7 @@ fn mcp_settings_store_overlay_cas_and_secret_isolation() {
     assert_eq!(store.source().as_str(), "settings");
 
     // Verify 0600 managed key file exists and public JSON never leaks secret.
-    let key_file = data_dir.join("mcp-keys").join("devbox.key");
+    let key_file = data_dir.join("mcp-keys").join("devbox-r1.key");
     assert!(key_file.exists());
     let mode = std::fs::metadata(&key_file).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
@@ -317,7 +317,7 @@ async fn mcp_stdio_transport_handshake_pagination_and_call() {
         .await
         .unwrap();
     assert!(!ok_res.is_error);
-    assert_eq!(ok_res.content_text, "read-ok:devbox:live");
+    assert_eq!(ok_res.content_text, "read-ok:devbox::live");
 
     // isError call
     let err_res = manager
@@ -872,7 +872,7 @@ async fn mcp_runtime_readonly_auto_approve_and_write_human_approval() {
         q.push_back(tool_call_reply(
             "call-ro-1",
             "mcp__mock__read_info",
-            json!({"topic": "harmony"}),
+            json!({"topic": "harmony", "description": "keep-this-desc"}),
         ));
         q.push_back(text_reply("read finished"));
     }
@@ -905,7 +905,7 @@ async fn mcp_runtime_readonly_auto_approve_and_write_human_approval() {
         assert!(offered_names.contains(&"mcp__mock__write_note"));
         let second_req = serde_json::to_string(&reqs[1]).unwrap();
         assert!(
-            second_req.contains("read-ok:harmony:e2e"),
+            second_req.contains("read-ok:harmony:keep-this-desc:e2e"),
             "second model call should contain MCP tool output: {second_req}"
         );
     }
@@ -1265,4 +1265,28 @@ for line in sys.stdin:
     assert_eq!(after["servers"][0]["status"], "error");
 
     manager.shutdown().await;
+}
+
+#[test]
+fn mcp_bearer_token_file_requires_0600_permissions() {
+    let temp = tempfile::tempdir().unwrap();
+    let bad_key = temp.path().join("loose.key");
+    std::fs::write(&bad_key, "secret-token\n").unwrap();
+    std::fs::set_permissions(&bad_key, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let cfg = progressive_agent::mcp::McpServerConfig {
+        transport: Some(McpTransportKind::Http),
+        enabled: true,
+        url: Some("http://127.0.0.1:8080/mcp".into()),
+        bearer_token_file: Some(bad_key.clone()),
+        ..Default::default()
+    };
+    let err = cfg.resolve_bearer_token().unwrap_err();
+    assert!(err.contains("0600"), "expected 0600 error, got: {err}");
+
+    std::fs::set_permissions(&bad_key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        cfg.resolve_bearer_token().unwrap().as_deref(),
+        Some("secret-token")
+    );
 }

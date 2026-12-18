@@ -31,7 +31,7 @@ export function installFieldHelp(root=document, view=window){
   }
   function open(item){
     cancelLeave();
-    if(current!==item){close();current=item;item.panel.hidden=false;item.button.setAttribute('aria-expanded','true');}
+    if(current?.button!==item.button||current?.panel!==item.panel){close();current=item;item.panel.hidden=false;item.button.setAttribute('aria-expanded','true');}
     position();
   }
   function schedule(item){

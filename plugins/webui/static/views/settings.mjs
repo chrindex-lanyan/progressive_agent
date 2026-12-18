@@ -1616,8 +1616,18 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     if (file) parts.push('凭据文件：已配置');
     return '凭据：' + parts.join(' · ');
   }
+  function isLoopbackBaseUrl(url) {
+    try {
+      const host = new URL(String(url ?? '').trim()).hostname.toLowerCase();
+      return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+    } catch { return false; }
+  }
   function credentialIndicator(provider) {
-    const stateValue = credentialStates[provider.id];
+    const env = typeof provider.api_key_env === 'string' ? provider.api_key_env.trim() : '';
+    const file = typeof provider.api_key_file === 'string' ? provider.api_key_file.trim() : '';
+    const saved = savedProviderTargets.get(provider.id);
+    const credsEdited = !!saved && (saved.api_key_env !== env || saved.api_key_file !== file);
+    const stateValue = credsEdited ? undefined : credentialStates[provider.id];
     const readTime = stateValue ? (CREDENTIAL_STATE_LABELS[stateValue] ?? String(stateValue)) : '';
     const summary = credentialSummary(provider);
     const detail = summary.startsWith('凭据未配置') && stateValue === 'configured' ? '' : summary;
@@ -1625,11 +1635,12 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     let tone = 'is-warn';
     if (clearCredentialKeys.has(provider.key)) tone = 'is-warn';
     else if (pendingKeys.has(provider.key)) tone = 'is-ok';
-    else if (stateValue) tone = stateValue === 'configured' ? 'is-ok' : 'is-error';
-    else {
-      const env = typeof provider.api_key_env === 'string' ? provider.api_key_env.trim() : '';
-      const file = typeof provider.api_key_file === 'string' ? provider.api_key_file.trim() : '';
-      tone = env || file ? 'is-ok' : 'is-error';
+    else if (stateValue) {
+      tone = stateValue === 'configured' ? 'is-ok'
+        : stateValue === 'not_referenced' ? 'is-warn'
+        : 'is-error';
+    } else {
+      tone = env || file ? 'is-ok' : (isLoopbackBaseUrl(provider.base_url) ? 'is-warn' : 'is-error');
     }
     return {tone, label};
   }
@@ -1787,7 +1798,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
         status('settings-status', '服务商目标已编辑；请重新打开“发现模型”。', 'is-ok');
       }
     }
-    if (previousCredentials) syncCredentialDot(provider);
+    if (previousCredentials || field === 'id' || field === 'base_url') syncCredentialDot(provider);
     recomputeDirty();
     if (field === 'name') renderDefaults();
     if (field === 'profile' || field === 'web_search') renderProviders();
@@ -2631,7 +2642,12 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     }
     savedProviderTargets = new Map();
     for (const [id, value] of Object.entries(catalog.providers ?? {})) {
-      if (plain(value)) savedProviderTargets.set(id, {profile: textOf(value.profile), base_url: textOf(value.base_url)});
+      if (plain(value)) savedProviderTargets.set(id, {
+        profile: textOf(value.profile),
+        base_url: textOf(value.base_url),
+        api_key_env: textOf(value.api_key_env).trim(),
+        api_key_file: textOf(value.api_key_file).trim(),
+      });
     }
   }
   async function loadProvider() {

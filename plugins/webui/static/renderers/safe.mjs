@@ -36,7 +36,7 @@ export function safeUrl(value) {
 }
 
 // Math is converted to native MathML by the locally served KaTeX engine. The
-// virtual tree is materialized element by element: no HTML parser, innerHTML,
+// virtual tree is materialized element by element: no raw HTML parser or DOM HTML string injection,
 // or inline style attributes are involved, so the strict CSP stays intact.
 const MATH_NS='http://www.w3.org/1998/Math/MathML';
 const MATH_MAX_CHARS=8192;
@@ -45,12 +45,13 @@ function mathEngine() {
   const engine=globalThis.katex;
   return engine&&typeof engine.__renderToDomTree==='function'?engine:null;
 }
-function mathParses(tex,display=false) {
+const inlineMathStrict=code=>code==='unicodeTextInMathMode'?'error':'ignore';
+function mathParses(tex,display=false,{strictUnicode=false}={}) {
   const engine=mathEngine();
   if(!engine || typeof engine.__parse!=='function' || typeof tex!=='string'
     || !tex.trim() || tex.length>MATH_MAX_CHARS) return false;
   try {
-    engine.__parse(tex,{throwOnError:true,strict:'ignore',displayMode:display});
+    engine.__parse(tex,{throwOnError:true,strict:strictUnicode?inlineMathStrict:'ignore',displayMode:display});
     return true;
   } catch { return false; }
 }
@@ -92,10 +93,21 @@ function renderMath(doc,tex,display,remaining) {
   wrap.append(body);
   return {node:wrap,count:budget.count+1};
 }
-function dollarMathAt(source,start,len) {
+function overlapsRange(ranges,start,end) {
+  for(const [a,b] of ranges) {
+    if(b<=start) continue;
+    if(a>=end) break;
+    return true;
+  }
+  return false;
+}
+function dollarMathAt(source,start,len,codeRanges=[]) {
   if(start>0 && source[start-1]==='$') return null;
   if(source[start+len]==='$') return null;
-  if(len===1 && start>0 && /[A-Za-z0-9`\\]/.test(source[start-1])) return null;
+  if(overlapsRange(codeRanges,start,start+len)) return null;
+  const before=start>0?source[start-1]:'';
+  if(len===1 && before && /[A-Za-z0-9`\\]/.test(before)) return null;
+  if(len===2 && before && /[A-Za-z0-9/_`\\]/.test(before)) return null;
   const first=source[start+len];
   if(first===undefined || (len===1 && /\s/.test(first))) return null;
   let p=start+len;
@@ -108,13 +120,20 @@ function dollarMathAt(source,start,len) {
       const run=q-p;
       if(run>len) return null;
       if(run===len) {
+        if(overlapsRange(codeRanges,start,q)) return null;
         const tex=source.slice(start+len,p);
-        if(!tex.trim() || (len===1 && /\s/.test(tex[tex.length-1]))) return null;
-        if(len===1) {
-          const after=source[q]??'';
-          if(/[A-Za-z0-9`\\]/.test(after)) return null;
+        const last=tex[tex.length-1];
+        if(!tex.trim()) return null;
+        if(len===1 && /\s/.test(last)) return null;
+        const after=source[q]??'';
+        if(len===1 && after && /[A-Za-z0-9`\\{(]/.test(after)) return null;
+        if(len===2) {
+          // Allow symmetric `$$ a + b $$` or tight `$$a+b$$`, but reject
+          // shell PID prose like `PID is $$ (check /proc/$$)`.
+          if(after && /[A-Za-z0-9/_`\\{(]/.test(after)) return null;
+          if(/\s/.test(first) !== /\s/.test(last)) return null;
         }
-        return mathParses(tex,false)?{end:q,tex}:null;
+        return mathParses(tex,false,{strictUnicode:true})?{end:q,tex}:null;
       }
       p=q;
       continue;
@@ -123,13 +142,15 @@ function dollarMathAt(source,start,len) {
   }
   return null;
 }
-function parenMathAt(source,start) {
+function parenMathAt(source,start,codeRanges=[]) {
+  if(overlapsRange(codeRanges,start,start+2)) return null;
   let p=start+2;
   while(p<source.length) {
     const ch=source[p];
     if(ch==='\\') {
       const next=source[p+1];
       if(next===')') {
+        if(overlapsRange(codeRanges,start,p+2)) return null;
         const tex=source.slice(start+2,p);
         return tex.trim() && mathParses(tex,false)?{end:p+2,tex}:null;
       }
@@ -252,11 +273,24 @@ export function highlight(doc,source,language) {
 
 // Index runs once so repeated unmatched delimiters never rescan the rest of the line.
 function inlineSpans(source) {
-  const runs=new Map();
+  const runs=new Map(), allTicks=[];
   for(const m of source.matchAll(/`+/g)) {
     const width=m[0].length;
     if(!runs.has(width))runs.set(width,{starts:[],cursor:0});
     runs.get(width).starts.push(m.index);
+    allTicks.push([m.index,width]);
+  }
+  // Pre-compute code-span ranges so inline `$` / `\(` scanning never starts
+  // inside or crosses through backtick code spans (e.g. `$100, use `${VAR}``).
+  const codeRanges=[];
+  for(let i=0;i<allTicks.length;i++) {
+    const [tickStart,width]=allTicks[i];
+    if(codeRanges.length && tickStart<codeRanges[codeRanges.length-1][1]) continue;
+    let close=-1;
+    for(let j=i+1;j<allTicks.length;j++) {
+      if(allTicks[j][1]===width) { close=allTicks[j][0]+width; break; }
+    }
+    if(close>tickStart) codeRanges.push([tickStart,close]);
   }
   const markers=/\\([\\`*\[\]$])|\\\(|\$\$|\$|\[([^\]\n]{1,500})\]\(([^)\n]{1,2048})\)|(`+)|\*\*/g;
   const spans=[]; let strongStart=-1,strongIndex=0;
@@ -264,10 +298,10 @@ function inlineSpans(source) {
     const start=m.index, end=markers.lastIndex;
     if(m[1]!==undefined)spans.push({start,end,text:m[1]});
     else if(m[0]==='\\(') {
-      const math=parenMathAt(source,start);
+      const math=parenMathAt(source,start,codeRanges);
       if(math){spans.push({start,end:math.end,math:true,tex:math.tex,display:false});markers.lastIndex=math.end;}
     } else if(m[0][0]==='$') {
-      const math=dollarMathAt(source,start,m[0].length);
+      const math=dollarMathAt(source,start,m[0].length,codeRanges);
       if(math){spans.push({start,end:math.end,math:true,tex:math.tex,display:false});markers.lastIndex=math.end;}
     } else if(m[2]!==undefined)spans.push({start,end,text:m[2],url:m[3]});
     else if(m[4]!==undefined) {

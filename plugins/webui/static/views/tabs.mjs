@@ -58,6 +58,7 @@ export function createPanelTabs(nav, entries, {document: doc = globalThis.docume
 
   function updateScrollButtons() {
     if (!scrollPrev && !scrollNext) return;
+    const focused = doc.activeElement;
     const width = Number(nav.clientWidth) || 0;
     const content = Number(nav.scrollWidth) || 0;
     const overflow = width > 0 && content > width + 1;
@@ -69,6 +70,14 @@ export function createPanelTabs(nav, entries, {document: doc = globalThis.docume
       button.hidden = !overflow;
       button.disabled = disabled;
       button.setAttribute('aria-disabled', String(disabled));
+    }
+    const scrollFocusLost = [scrollPrev, scrollNext].some(
+      button => button && focused === button && (button.hidden || button.disabled),
+    );
+    if (scrollFocusLost) {
+      const target = panels.find(entry => entry.id === selected && !entryHidden(entry))?.button
+        ?? panels.find(entry => !entryHidden(entry))?.button ?? fallback;
+      target?.focus?.({preventScroll: true});
     }
   }
 

@@ -79,14 +79,13 @@ a{color:var(--blue);overflow-wrap:anywhere;text-decoration-thickness:1px;text-un
 .app-menu-root .app-menu-btn{width:34px;height:34px;min-height:34px;padding:0;display:inline-flex;align-items:center;justify-content:center;border-radius:8px}
 .sidebar-footer #theme-toggle .ui-icon,.app-menu-root .app-menu-btn .ui-icon{width:16px;height:16px}
 .app-menu{position:absolute;right:0;top:calc(100% + 6px);min-width:176px;padding:5px;background:var(--card-bg);border:1px solid var(--line);border-radius:var(--radius-md);box-shadow:var(--shadow-md);display:flex;flex-direction:column;gap:2px}
-.sidebar-footer .app-menu{left:auto;right:0;top:auto;bottom:calc(100% + 10px)}
+.sidebar-footer .app-menu{left:auto;right:2px;top:auto;bottom:calc(100% + 6px);max-width:calc(100% - 4px)}
 .app-menu button{display:block;width:100%;text-align:left;min-height:34px;padding:6px 10px;border-color:transparent;background:transparent;font-size:13px;border-radius:6px;white-space:nowrap}
 
 /* Sidebar footer row: connection status, workbench menu and theme toggle. */
 .sidebar-footer{display:flex;align-items:center;gap:6px;flex:none;min-width:0;margin-top:auto;padding:8px 2px max(12px,env(safe-area-inset-bottom));border-top:1px solid var(--line-soft);background:var(--canvas);position:sticky;bottom:0;z-index:4}
 .sidebar-footer .connection{margin-left:0;max-width:100%;min-width:0;flex:0 1 auto}
-.sidebar-footer .app-menu-root{margin-left:auto}
-.sidebar-footer #theme-toggle{display:inline-flex;align-items:center;justify-content:center;flex:none;width:34px;height:34px;min-height:34px;padding:0;border-radius:8px}
+.sidebar-footer .app-menu-root{position:static;margin-left:auto}
 .topbar{position:relative}
 html[data-desktop-shell="true"] .topbar{padding-right:140px;-webkit-user-select:none;user-select:none}
 html[data-desktop-shell="true"] .topbar strong{cursor:default}
@@ -6273,8 +6272,7 @@ button.list-fold-toggle.list-fold-toggle-inline{
   border-color:var(--blue);
 }
 :root[data-style="material-design"] .settings-dialog details > .settings-field,
-:root[data-style="material-design"] .settings-dialog details > .settings-grid,
-:root[data-style="material-design"] .settings-dialog details > .settings-inline-checks{
+:root[data-style="material-design"] .settings-dialog details > .settings-grid{
   margin-top:10px;
 }
 :root[data-style="material-design"] .settings-dialog details > summary + .settings-field,
@@ -6316,16 +6314,8 @@ button.list-fold-toggle.list-fold-toggle-inline{
 :root[data-style="material-design"] .settings-dialog details .settings-inline-checks{
   margin:0;
 }
-:root[data-style="material-design"] .settings-dialog details > .settings-inline-checks{
-  margin-top:0;
-}
 :root[data-style="material-design"] .settings-dialog details .settings-grid{
   margin-top:10px;
-}
-:root[data-style="material-design"] .settings-dialog details > summary + .settings-grid,
-:root[data-style="material-design"] .settings-dialog details > summary + .settings-inline-checks,
-:root[data-style="material-design"] .settings-dialog details > summary + .settings-field{
-  margin-top:0;
 }
 :root[data-style="material-design"] .settings-dialog details .settings-inline-checks + .settings-grid,
 :root[data-style="material-design"] .settings-dialog details .settings-subadvanced > .settings-grid{
@@ -6369,14 +6359,14 @@ button.list-fold-toggle.list-fold-toggle-inline{
   flex-wrap:nowrap;
   gap:4px;
 }
-:root[data-style="material-design"] .inspector-nav > button{
-  min-width:max-content;
-}
 :root[data-style="material-design"] .inspector-space-switch button,
 :root[data-style="material-design"] .inspector-nav > button{
   min-height:32px;
   border-radius:8px;
   font-size:12px;
+}
+:root[data-style="material-design"] .inspector-nav > button{
+  min-width:max-content;
 }
 :root[data-style="material-design"] #inspector-session-space{
   display:flex;
@@ -6498,12 +6488,22 @@ button.list-fold-toggle.list-fold-toggle-inline{
   margin-top:10px;
   gap:8px;
 }
-:root[data-style="material-design"] #inspector-session-space .actions button:not(.field-help-trigger),
-:root[data-style="material-design"] #inspector-session-space > details button:not(.field-help-trigger){
+:root[data-style="material-design"] #inspector-session-space .actions button:not(.field-help-trigger):not(.icon-button):not(.list-fold-toggle),
+:root[data-style="material-design"] #inspector-session-space > details button:not(.field-help-trigger):not(.icon-button):not(.list-fold-toggle){
   min-height:32px;
   padding:4px 10px;
   border-radius:9px;
   font-size:12px;
+}
+:root[data-style="material-design"] #inspector-session-space .auto-continue-actions button{
+  min-height:24px;
+  padding:2px 8px;
+  font-size:var(--text-xs);
+}
+:root[data-style="material-design"] #inspector-session-space .job-actions button{
+  min-height:28px;
+  padding:3px 10px;
+  font-size:var(--text-xs);
 }
 :root[data-style="material-design"] #inspector-session-space #management-panel .session-management-action{
   width:32px;

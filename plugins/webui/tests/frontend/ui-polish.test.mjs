@@ -523,7 +523,7 @@ test('settings and session tools share a centered measure and consistent disclos
   assert.match(styles, /:root\[data-style="material-design"\] \.settings-dialog details,\s*:root\[data-style="material-design"\] #inspector-session-space details\{[^}]*border-radius:12px/);
   assert.match(styles, /:root\[data-style="material-design"\] \.settings-dialog details > summary,\s*:root\[data-style="material-design"\] #inspector-session-space details > summary\{[^}]*display:flex[^}]*list-style:none/);
   assert.match(styles, /:root\[data-style="material-design"\] \.inspector-nav\{[^}]*display:flex;[^}]*flex-wrap:nowrap/);
-  assert.match(styles, /#inspector-session-space \.actions button:not\(\.field-help-trigger\),\s*:root\[data-style="material-design"\] #inspector-session-space > details button:not\(\.field-help-trigger\)\{[^}]*min-height:32px/);
+  assert.match(styles, /#inspector-session-space \.actions button:not\(\.field-help-trigger\):not\(\.icon-button\):not\(\.list-fold-toggle\),\s*:root\[data-style="material-design"\] #inspector-session-space > details button:not\(\.field-help-trigger\):not\(\.icon-button\):not\(\.list-fold-toggle\)\{[^}]*min-height:32px/);
   assert.match(styles, /:root\[data-style="material-design"\] \.field-help-trigger\{[^}]*width:18px;\s*height:18px;/);
   assert.match(styles, /:root\[data-style="material-design"\] \.field-help-trigger::before\{[^}]*transform:translateY\(1px\)/);
   assert.match(styles, /:root\[data-style="material-design"\] :is\(h1,h2,h3,h4,h5,h6,dt\):has\(> \.field-help-trigger\)\{[^}]*display:flex;[^}]*align-items:center/);

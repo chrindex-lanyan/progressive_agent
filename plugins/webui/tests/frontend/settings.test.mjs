@@ -3118,3 +3118,23 @@ test('probeProvider failure renders humanized error without ReferenceError', asy
   await new Promise(resolve => setTimeout(resolve, 10));
   assert.match(f.node('settings-status').textContent, /连接测试失败/);
 });
+
+test('credential dot responds to draft edits when read-time credential_state exists and uses warn for local not_referenced', async t => {
+  const f = fixture(t, method => method === 'provider.settings.get'
+    ? {catalog: clone(editable), credential_state: {legacy: 'missing'}, credentials_supported: true}
+    : defaultHandler(method), {capabilities: [...SETTINGS_CAPABILITIES, 'provider.settings.credentials']});
+  await f.view.load();
+  const key = f.view.draft().providers[0].key;
+  const dot = descendants(f.node('settings-providers')).find(n => n.id === 'settings-provider-' + key + '-credential-summary');
+  assert.equal(dot.dataset.tone, 'error');
+  f.view.updateProviderField(key, 'api_key_env', 'NEW_API_KEY');
+  assert.equal(dot.dataset.tone, 'ok');
+
+  const f2 = fixture(t, method => method === 'provider.settings.get'
+    ? {catalog: clone(editable), credential_state: {legacy: 'not_referenced'}, credentials_supported: true}
+    : defaultHandler(method), {capabilities: [...SETTINGS_CAPABILITIES, 'provider.settings.credentials']});
+  await f2.view.load();
+  const key2 = f2.view.draft().providers[0].key;
+  const dot2 = descendants(f2.node('settings-providers')).find(n => n.id === 'settings-provider-' + key2 + '-credential-summary');
+  assert.equal(dot2.dataset.tone, 'warn');
+});

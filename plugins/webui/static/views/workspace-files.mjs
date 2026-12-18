@@ -222,6 +222,8 @@ export function createWorkspaceFilesView(state, {
 
   let epoch = 0;
   let rootLoaded = false;
+  let pendingRootLoad = false;
+  let rootLoadAttempted = false;
   let filterText = '';
   const dirs = new Map(); // dirPath -> {entries, truncated, total_seen}
   const expanded = new Set(['']);
@@ -301,6 +303,7 @@ export function createWorkspaceFilesView(state, {
   function toggleTreePane() {
     treeCollapsed = !treeCollapsed;
     applyPaneLayout();
+    if (!treeCollapsed) ensureLoaded();
   }
 
   function toggleViewerPane() {
@@ -314,8 +317,11 @@ export function createWorkspaceFilesView(state, {
     return confirmDiscard(`${currentFile.path} 有未保存修改，确定放弃并${reason}？`);
   }
 
-  function syncCapabilities() {
+  function syncCapabilityDom() {
     const ready = supportsFiles() && hasWorkspaceScope();
+    if (!ready) {
+      rootLoadAttempted = false;
+    }
     if (refs.unavailable) {
       refs.unavailable.hidden = ready;
       if (!ready) {
@@ -333,12 +339,31 @@ export function createWorkspaceFilesView(state, {
     return ready;
   }
 
+  function syncCapabilities({visible} = {}) {
+    const ready = syncCapabilityDom();
+    if (ready && (!rootLoaded || !dirs.has('')) && !loadingDirs.has('')) {
+      const shouldAutoLoad = visible === true
+        ? (pendingRootLoad || !rootLoadAttempted)
+        : (visible === undefined && pendingRootLoad);
+      if (shouldAutoLoad) {
+        pendingRootLoad = false;
+        rootLoadAttempted = true;
+        void fetchDirectory('');
+      }
+    }
+    return ready;
+  }
+
   async function fetchDirectory(dirPath = '', {force = false} = {}) {
-    if (!syncCapabilities()) return false;
+    if (!syncCapabilityDom()) return false;
     if (!force && dirs.has(dirPath)) return true;
     if (loadingDirs.has(dirPath)) return false;
     const myEpoch = epoch;
     loadingDirs.add(dirPath);
+    if (dirPath === '') {
+      pendingRootLoad = false;
+      rootLoadAttempted = true;
+    }
     renderTree();
     try {
       const res = await rpc.call('workspace.files.list', dirPath ? {path: dirPath} : {});
@@ -355,8 +380,10 @@ export function createWorkspaceFilesView(state, {
       if (myEpoch === epoch) handleError(error, '读取目录失败');
       return false;
     } finally {
-      loadingDirs.delete(dirPath);
-      if (myEpoch === epoch) renderTree();
+      if (myEpoch === epoch) {
+        loadingDirs.delete(dirPath);
+        renderTree();
+      }
     }
   }
 
@@ -448,7 +475,10 @@ export function createWorkspaceFilesView(state, {
 
     const totalShown = appendDir('', 0);
     if (totalShown === 0 && !loadingDirs.has('')) {
-      list.append(el(doc, 'li', 'wf-tree-empty', query ? '无匹配' : '[空]'));
+      const emptyLabel = query
+        ? '无匹配'
+        : (dirs.has('') ? '[空]' : '目录暂未加载，请点击刷新重试');
+      list.append(el(doc, 'li', 'wf-tree-empty', emptyLabel));
     }
     refs.tree.replaceChildren(list);
   }
@@ -459,9 +489,14 @@ export function createWorkspaceFilesView(state, {
       renderTree();
       return;
     }
+    const myEpoch = epoch;
     expanded.add(dirPath);
     renderTree();
-    await fetchDirectory(dirPath);
+    const ok = await fetchDirectory(dirPath);
+    if (!ok && myEpoch === epoch && !dirs.has(dirPath) && !loadingDirs.has(dirPath)) {
+      expanded.delete(dirPath);
+      renderTree();
+    }
   }
 
   async function loadImageChunks(path, totalBytes, myEpoch, myToken) {
@@ -554,7 +589,7 @@ export function createWorkspaceFilesView(state, {
 
   async function openEntry(path, {force = false, startEdit = false, externalFallback = false} = {}) {
     if (!force && !guardDirty('切换文件')) return false;
-    if (!syncCapabilities()) return false;
+    if (!syncCapabilityDom()) return false;
     const myEpoch = epoch;
     const myToken = ++openToken;
     setStatus(`正在读取 ${path}…`);
@@ -651,6 +686,7 @@ export function createWorkspaceFilesView(state, {
       return false;
     }
     const myEpoch = epoch;
+    const myToken = openToken;
     const targetPath = currentFile.path;
     const contentToSave = draftText;
     saving = true;
@@ -664,6 +700,9 @@ export function createWorkspaceFilesView(state, {
         expected_sha256: currentFile.sha256,
       });
       if (myEpoch !== epoch) return false;
+      const dir = parentDirOf(targetPath);
+      if (dirs.has(dir)) void fetchDirectory(dir, {force: true});
+      if (myToken !== openToken || currentFile?.path !== targetPath) return true;
       const updated = {
         ...currentFile,
         content: contentToSave,
@@ -678,11 +717,9 @@ export function createWorkspaceFilesView(state, {
       }
       currentFile = updated;
       setStatus('已保存', 'is-ok');
-      const dir = parentDirOf(targetPath);
-      if (dirs.has(dir)) void fetchDirectory(dir, {force: true});
       return true;
     } catch (error) {
-      if (myEpoch !== epoch) return false;
+      if (myEpoch !== epoch || myToken !== openToken || currentFile?.path !== targetPath) return false;
       if (error?.data?.code === 'workspace_file_conflict') {
         conflictActive = true;
         setStatus('保存冲突：磁盘文件已被外部修改，已保留当前草稿。', 'is-error');
@@ -1126,9 +1163,14 @@ export function createWorkspaceFilesView(state, {
     }
     if (refs.refreshBtn) {
       refs.refreshBtn.onclick = async () => {
+        const myEpoch = epoch;
         const openDirs = Array.from(expanded);
         dirs.clear();
-        for (const d of openDirs) await fetchDirectory(d, {force: true});
+        rootLoaded = false;
+        for (const d of openDirs) {
+          if (myEpoch !== epoch) break;
+          await fetchDirectory(d, {force: true});
+        }
       };
     }
     const syncNewInput = () => {
@@ -1218,14 +1260,20 @@ export function createWorkspaceFilesView(state, {
   }
 
   function ensureLoaded() {
-    if (!syncCapabilities()) return;
-    if (!rootLoaded) void fetchDirectory('');
+    if (!syncCapabilityDom()) {
+      pendingRootLoad = true;
+      return;
+    }
+    pendingRootLoad = false;
+    if (!rootLoaded || !dirs.has('')) void fetchDirectory('');
   }
 
   function reset() {
     epoch++;
     revokeImageUrl();
     rootLoaded = false;
+    pendingRootLoad = false;
+    rootLoadAttempted = false;
     filterText = '';
     dirs.clear();
     expanded.clear();

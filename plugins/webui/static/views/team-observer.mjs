@@ -105,7 +105,11 @@ function memberRunActivity(run, finalContent) {
     if (step.truncated || step.content_truncated || step.reasoning_truncated
       || step.tools.some(tool => tool.arguments_truncated || tool.result_truncated)) truncated = true;
     let content = typeof step.content === 'string' ? step.content : '';
-    if (content.trim() && content === finalContent) content = '';
+    const isFinalStep = step === run.steps.at(-1);
+    if (content.trim() && finalContent && (content === finalContent
+      || (isFinalStep && step.content_truncated && !step.tools.length && finalContent.startsWith(content)))) {
+      content = '';
+    }
     const reasoning = typeof step.reasoning_content === 'string' ? step.reasoning_content : '';
     const toolCalls = step.tools.map(tool => ({
       id: tool.provider_tool_id,
@@ -529,7 +533,7 @@ export function createTeamObserver(state, {rpc, onClosedStatus, onUnauthorized, 
         }
       }
       if (message.truncated) item.append(el(document, 'p', 'hint', '正文已截断。'));
-      const activity = message.run ? memberRunActivity(message.run, message.content) : null;
+      const activity = message.run ? memberRunActivity(message.run, isUser ? '' : message.content) : null;
       if (isUser) {
         history.append(item);
         if (activity) history.append(activity);

@@ -712,3 +712,22 @@ test('session rows show compact last activity beside the title and refresh relat
   f.tick(); await settle();
   assert.equal(time(S).textContent, '2分钟');
 });
+
+test('noteSessionActivity updates cached sidebar timestamp without full session reload', async () => {
+  const a = row(A, '/host/alpha');
+  let listCalls = 0;
+  const f = picker({
+    sessions: async () => {
+      listCalls++;
+      return {sessions: [{id: S, title: 'Active chat', updated_at: '2026-12-16T12:00:00Z'}], next_cursor: null};
+    },
+  });
+  f.view.initialize([a], a);
+  await settle();
+  assert.equal(listCalls, 1);
+  f.view.noteSessionActivity(A, {id: S, updated_at: '2026-12-18T11:59:30Z'});
+  assert.equal(listCalls, 1);
+  const time = descendants(f.get('workbench-list')).find(n => n.tagName === 'TIME');
+  assert.ok(time);
+  assert.equal(time.getAttribute('datetime'), '2026-12-18T11:59:30Z');
+});

@@ -166,6 +166,9 @@ function fixture() {
     click(target) {
       for (const handler of listeners.get('click') ?? []) handler({target});
     },
+    keydown(event) {
+      for (const handler of listeners.get('keydown') ?? []) handler(event);
+    },
   };
   const changes = [];
   permission.onchange = () => changes.push(['permission', permission.value]);
@@ -336,4 +339,37 @@ test('open picker menus refit on resize and on sync without rebuilding options',
   rect = {left: 280, right: 480, width: 200};
   f.pickers.sync();
   assert.equal(menu.style.transform, 'translateX(-168px)');
+});
+
+test('thinking slider drag back to starting stop resets preview on release/close and Escape closes at document level', () => {
+  const f = fixture();
+  const trigger = f.nodes.get('composer-thinking-trigger');
+  const popover = f.nodes.get('composer-thinking-popover');
+  const slider = f.nodes.get('composer-thinking-slider');
+  click(trigger);
+  assert.equal(popover.hidden, false);
+  assert.equal(slider.value, '1');
+
+  // Drag away to stop 2 then back to starting stop 1 without firing change.
+  slider.value = '2';
+  slider.dispatch('input');
+  slider.value = '1';
+  slider.dispatch('input');
+  slider.dispatch('pointerup');
+
+  // Subsequent external change from Inspector/server must sync instead of staying frozen on preview=1.
+  f.thinking.value = 'high';
+  f.pickers.sync();
+  assert.equal(slider.value, '2');
+
+  // Document-level Escape closes open picker even if focus moved outside trigger/popover.
+  let prevented = false, stopped = false;
+  f.doc.keydown({
+    key: 'Escape',
+    preventDefault() { prevented = true; },
+    stopImmediatePropagation() { stopped = true; },
+  });
+  assert.equal(prevented, true);
+  assert.equal(stopped, true);
+  assert.equal(popover.hidden, true);
 });

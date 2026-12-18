@@ -223,7 +223,7 @@ function createNameTooltip(doc,clock){
   return {bind,close,position};
 }
 
-export function createWorkbenchView({document:doc=globalThis.document,client,onSelect,beforeSelect=()=>{},onError=()=>{},live,newOperation=operationId,defaultTitle=()=>'',onListChange=()=>{},onSessionsChange=()=>{},onSessionArchive=null,onSessionStop=null,onSessionFixTitle=null,isSessionRunning=null,clock=globalThis,now=()=>Date.now(),storage=browserTabStorage()}){
+export function createWorkbenchView({document:doc=globalThis.document,client,onSelect,beforeSelect=()=>{},onError=()=>{},live,newOperation=operationId,defaultTitle=()=>'',onSessionsChange=()=>{},onSessionArchive=null,onSessionStop=null,onSessionFixTitle=null,isSessionRunning=null,clock=globalThis,now=()=>Date.now(),storage=browserTabStorage()}){
   const $=id=>doc.getElementById(id);
   const dialog=$('workbench-directory-dialog'),pathInput=$('workbench-directory-path');
   const currentLabel=$('workbench-current'),tooltip=createNameTooltip(doc,clock);
@@ -269,6 +269,17 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     return branch.runningSessions.has(id)||!!isSessionRunning?.(branch.item.id,id);
   }
   function refreshSessionStatus(){for(const branch of branches.values())mark(branch);}
+  function noteSessionActivity(workspaceId,session){
+    if(!workspaceId||!session?.id)return;
+    const branch=branches.get(workspaceId);
+    const existing=branch?.sessions.get(session.id);
+    const nextStamp=session.updated_at??session.created_at;
+    if(!existing||!nextStamp||existing.updated_at===nextStamp)return;
+    const updated={...existing,updated_at:nextStamp};
+    branch.sessions.set(session.id,updated);
+    const entry=branch.sessionButtons.get(session.id);
+    if(entry)setSessionTime(entry.time,updated);
+  }
   function setSessionTime(time,session){
     if(!time)return;
     const stamp=session?.updated_at??session?.created_at;
@@ -893,7 +904,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
       empty.hidden=matched>0;
       if(!empty.hidden)empty.textContent=visible.length?'无匹配':'[空]';
     }
-    markCurrent();tooltip.position();onListChange();
+    markCurrent();tooltip.position();
   }
   function initialize(workspaces,current){
     rows=workspaces;selected=current;selecting=false;filterQuery='';
@@ -1059,6 +1070,6 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     const current=selected?{...selected,archived:isArchivedWorkspace(selected)}:null;
     return {total:visible.length,names:visible.map(row=>row.name),current};
   }
-  const api={initialize,setCurrent,open,reset,showLegacy,message,switchTo,manage:manageWorkspace,setSession,refresh,refreshCurrent,refreshActivity,refreshSessionStatus,noteCurrentLifecycle,resolveLink:hash=>resolveWorkbenchLink(hash,rows),bind,isOpen:()=>dialog.open,chrome};
+  const api={initialize,setCurrent,open,reset,showLegacy,message,switchTo,manage:manageWorkspace,setSession,refresh,refreshCurrent,refreshActivity,refreshSessionStatus,noteSessionActivity,noteCurrentLifecycle,resolveLink:hash=>resolveWorkbenchLink(hash,rows),bind,isOpen:()=>dialog.open,chrome};
   return api;
 }

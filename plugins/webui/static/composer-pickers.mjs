@@ -286,6 +286,7 @@ function createThinkingSlider(doc, controls) {
   let options = [];
   let stopsNodes = [];
   let signature = null;
+  let lastSourceValue = '';
   let preview = null;
   let open = false;
 
@@ -298,16 +299,20 @@ function createThinkingSlider(doc, controls) {
   }
 
   function close({restoreFocus = false} = {}) {
+    const hadPreview = preview !== null;
+    preview = null;
     if (popover.style) popover.style.transform = '';
     if (!open) {
       popover.hidden = true;
       trigger.setAttribute?.('aria-expanded', 'false');
+      if (hadPreview) sync();
       return;
     }
     open = false;
     popover.hidden = true;
     trigger.setAttribute?.('aria-expanded', 'false');
     controls?.forget?.(api);
+    if (hadPreview) sync();
     if (restoreFocus) trigger.focus?.({preventScroll: true});
   }
 
@@ -395,7 +400,12 @@ function createThinkingSlider(doc, controls) {
     }
     trigger.disabled = false;
     trigger.setAttribute?.('aria-expanded', String(open));
-    const selectedIndex = options.findIndex(option => option.value === String(source.value ?? ''));
+    const sourceValue = String(source.value ?? '');
+    if (sourceValue !== lastSourceValue) {
+      lastSourceValue = sourceValue;
+      preview = null;
+    }
+    const selectedIndex = options.findIndex(option => option.value === sourceValue);
     const index = preview !== null && options[preview] ? preview : Math.max(0, selectedIndex);
     slider.min = '0';
     slider.max = String(Math.max(0, options.length - 1));
@@ -437,6 +447,16 @@ function createThinkingSlider(doc, controls) {
     preview = index;
     paint(index);
   });
+  const clearPreviewOnRelease = () => {
+    if (preview === null) return;
+    const option = options[preview];
+    if (!option || option.value === String(source.value ?? '')) {
+      preview = null;
+      sync();
+    }
+  };
+  slider.addEventListener?.('pointerup', clearPreviewOnRelease);
+  slider.addEventListener?.('blur', clearPreviewOnRelease);
   slider.addEventListener?.('change', () => {
     if (slider.disabled) return;
     const index = Number(slider.value);
@@ -500,6 +520,12 @@ export function createComposerPickers(doc = globalThis.document) {
     if (!openPicker) return;
     if (openPicker.contains(event?.target)) return;
     openPicker.close();
+  });
+  doc?.addEventListener?.('keydown', event => {
+    if (!openPicker || event?.key !== 'Escape') return;
+    event.preventDefault?.();
+    event.stopImmediatePropagation?.();
+    openPicker.close({restoreFocus: true});
   });
   return {
     sync() {

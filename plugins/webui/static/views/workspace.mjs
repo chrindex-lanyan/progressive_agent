@@ -42,7 +42,7 @@ export function modelBindingDisplay(binding,provider,model){
 }
 
 export function createThinkingControls(state,{rpc,render,onError,refresh}){
-  let panelKey, panelModel, draft, reading, options, optimistic, rebaseRevision;
+  let panelKey, panelModel, draft, reading, options, optimistic, rebaseRevision, queuedSave = false;
   const supported=()=>state.capabilities.has(THINKING_SET);
   const configuration=()=>state.data?.configuration;
   const binding=()=>state.data?.metadata?.selection??configuration()?.selection;
@@ -149,12 +149,18 @@ export function createThinkingControls(state,{rpc,render,onError,refresh}){
     if(code==='continuation_configuration_changed')return '该会话的受保护续接历史绑定了思考模式（不只是挡位）：服务商要求回传签名/加密的思考块，模式一变就无法在不改写历史的前提下继续。请保持原挡位，或新建会话后再选这个挡位。';
     return null;
   }
-  async function save(){
-    if(panelKey!==key()||!writable()||settingBusy()||state.busy.has('action')||draft===undefined||draft===saved())return;
+  async function save({queue=false}={}){
+    if(queue&&state.busy.has('thinking')&&!state.busy.has('model')&&!state.busy.has('action')&&panelKey===key()&&writable()&&draft!==undefined){
+      queuedSave=true;return;
+    }
+    if(panelKey!==key()||!writable()||settingBusy()||state.busy.has('action')||draft===undefined||draft===committed())return;
     if(draft!==''&&!levels().includes(draft))return;
-    const ctx=context(state),scope=key(),level=draft||null,expected_revision=revision(),savingDraft=draft;
+    const ctx=context(state),scope=key(),level=draft||null,savingDraft=draft;
+    const expected_revision=Number.isSafeInteger(rebaseRevision)&&rebaseRevision>revision()?rebaseRevision:revision();
     const connection=state.connectionEpoch,live=state.capabilities.has(LIVE_SESSION_SETTINGS);
     const sameSession=()=>current(state,ctx)&&connection===state.connectionEpoch;
+    let shouldFlushQueued=false;
+    queuedSave=false;
     state.busy.add('thinking');render();status('thinking-status','保存中…');
     try{
       const result=await rpc.call(THINKING_SET,{session_id:ctx.session_id,operation_id:operationId(),expected_revision,level});
@@ -174,8 +180,6 @@ export function createThinkingControls(state,{rpc,render,onError,refresh}){
         }
         if(draft===savingDraft)draft=undefined;
         if(draft===undefined){
-          // Live receipts do not replace the projected state; keep the chosen
-          // level visible until the scheduled refresh carries the new revision.
           const savedNow=state.data?.metadata?.thinking_level??'';
           optimistic=savedNow===savingDraft?undefined:savingDraft;
         }
@@ -185,7 +189,9 @@ export function createThinkingControls(state,{rpc,render,onError,refresh}){
       const message=level===null?'已恢复继承模型默认':'已保存会话思考挡位';
       status('thinking-status',message+(live?'；从下一个推理步骤生效，不改变已冻结的请求。':''),'is-ok');
       refresh();
+      shouldFlushQueued=queuedSave&&draft!==undefined&&draft!==committed();
     }catch(error){
+      queuedSave=false;
       if(!sameSession())return;
       const hint=saveHint(error);
       if(!hint){onError(error,'thinking-status');}
@@ -194,7 +200,10 @@ export function createThinkingControls(state,{rpc,render,onError,refresh}){
         status('thinking-status',hint+'（Core 返回：'+detail+'） 没有自动重试。','is-error');
       }
     }
-    finally{if(current(state,ctx)){state.busy.delete('thinking');render();}}
+    finally{
+      if(current(state,ctx)){state.busy.delete('thinking');render();}
+      if(shouldFlushQueued&&sameSession()){queuedSave=false;void save({queue:true});}
+    }
   }
   return {sync,change,read,save};
 }
@@ -609,13 +618,12 @@ function turnWorkDuration(rows,workRegion,finalIndex) {
   return total>0?total:null;
 }
 function turnRunOutcome(state,older,runIds,isLastTurn) {
-  if(!older&&isLastTurn&&state.data?.active_run_id)return state.data?.controls?.user_stopped?'stopping':'running';
   const runs=Array.isArray(state.data?.runs)?state.data.runs:[];
   const byId=new Map(runs.map(run=>[run?.id,run]));
   let latest=null;
   for(const id of runIds){const run=byId.get(id);if(run)latest=run;}
   if(latest){
-    if(latest.status==='active'||latest.status==='waiting_approval')return 'running';
+    if(latest.status==='active'||latest.status==='waiting_approval')return state.data?.controls?.user_stopped?'stopping':'running';
     if(['stopped','cancelled','interrupted'].includes(latest.status)||latest.reason==='stopped')return 'stopped';
     if(['failed','needs_review','orphaned'].includes(latest.status))return 'failed';
     if(latest.status==='completed')return 'completed';
@@ -694,8 +702,11 @@ function annotateTranscriptTurns(rows,{state,older,canExpand}) {
     // segment above it is not the latest turn and must not inherit active-run/
     // stop labels from a run that belongs to a later user boundary.
     const isLastTurn=!hasUserRow||allIndexes.some(index=>index>lastUserIndex);
+    const activeRunId=state.data?.active_run_id??null;
+    const matchesActiveRun=!!activeRunId&&(!runIds.length||runIds.includes(activeRunId));
     let status;
-    if(!older&&isLastSegment&&isLastTurn&&state.data?.active_run_id)status=state.data?.controls?.user_stopped?'stopping':'running';
+    if(!isLastSegment&&hasFinal)status='completed';
+    else if(!older&&isLastSegment&&isLastTurn&&matchesActiveRun)status=state.data?.controls?.user_stopped?'stopping':'running';
     else status=turnRunOutcome(state,older,runIds,isLastTurn)??(hasFinal?'completed':'stopped');
     const collapsible=status==='completed';
     // In a tail/history window that starts mid-turn there is no user boundary.
@@ -1026,10 +1037,16 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
   scroller.addEventListener('wheel',event=>{
     if(event.ctrlKey||!(event.deltaY||event.deltaX))return;
     const box=nestedViewport(event.target);
-    if(box&&(box.scrollHeight>box.clientHeight||box.scrollWidth>box.clientWidth))hold(box);
-    else if(event.deltaY<0)hold();
-    else if(event.deltaY>0&&atBottom()&&atDataTail())follow();
-    else return;
+    if(box&&(box.scrollHeight>box.clientHeight||box.scrollWidth>box.clientWidth)){
+      hold(box);
+    }else if(event.deltaY<0){
+      hold();
+      maybeScrollLoad('up');
+      maybeSlideFoldWindows('up');
+    }else if(event.deltaY>0){
+      if(atBottom()&&atDataTail())follow();
+      else{maybeScrollLoad('down');maybeSlideFoldWindows('down');}
+    }else return;
     syncHistoryControls();rememberScroll();
   },{passive:true});
   scroller.addEventListener('scroll',event=>{
@@ -1050,9 +1067,16 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
   scroller.addEventListener('keydown',event=>{
     if(event.ctrlKey||event.altKey||event.metaKey)return;
     if(event.target===scroller&&event.key==='End'&&atBottom()&&atDataTail()){follow();syncHistoryControls();rememberScroll();}
-    else if(['Enter',' ','Home','End','ArrowUp','ArrowDown','PageUp','PageDown'].includes(event.key))holdCard(event);
+    else if(['Enter',' ','Home','End','ArrowUp','ArrowDown','PageUp','PageDown'].includes(event.key)){
+      holdCard(event);
+      if(['Home','ArrowUp','PageUp'].includes(event.key)){
+        maybeScrollLoad('up');maybeSlideFoldWindows('up');
+      }else if(['End','ArrowDown','PageDown'].includes(event.key)){
+        maybeScrollLoad('down');maybeSlideFoldWindows('down');
+      }
+    }
   });
-  function clearTranscript(){runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();turnGroupsByKey.clear();reasoningNodesByKey.clear();turnFoldOpen.clear();windowRevision=0;windowUnitKeys=[];lastWindow={start:0,end:0,total:0};pendingJump=null;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
+  function clearTranscript(){runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();turnGroupsByKey.clear();reasoningNodesByKey.clear();turnFoldOpen.clear();windowRevision=0;windowUnitKeys=[];lastWindow={start:0,end:0,total:0};pendingJump=null;windowShiftDirection=null;foldOps=null;lastRunsState=null;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
   function initialHistory(scroller,transcript,session){
     const welcome=$('transcript-empty');
     welcome.hidden=!!session||rowsByKey.size>0;
@@ -1106,7 +1130,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const retry=el(document,'button','history-edge-retry','重试');retry.type='button';retry.hidden=true;
     retry.onclick=()=>{
       const dir=state.timeline.errorDirection;
-      if(dir==='earliest'&&loadEarliest)void loadEarliest();
+      if(dir==='earliest'&&loadEarliest){pendingJump='earliest';following=false;reader=null;void loadEarliest();}
       else if(loadOlder)void loadOlder();
     };
     top.append(label,retry);
@@ -1168,10 +1192,10 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         return;
       }
     }
-    if(gapAvailable()&&!timeline.request&&!(timeline.error&&timeline.errorDirection==='newer')){
-      const gapRect=historyGapNode?.getBoundingClientRect?.();
+    if(gapAvailable()&&historyGapNode&&scroller.contains?.(historyGapNode)&&!timeline.request&&!(timeline.error&&timeline.errorDirection==='newer')){
+      const gapRect=historyGapNode.getBoundingClientRect?.();
       const pane=scroller.getBoundingClientRect?.();
-      if(gapRect&&pane&&gapRect.bottom>=pane.top-threshold&&gapRect.top<=pane.bottom+threshold){
+      if(gapRect&&pane&&(gapRect.width>0||gapRect.height>0)&&gapRect.bottom>=pane.top-threshold&&gapRect.top<=pane.bottom+threshold){
         if(loadNewer)void loadNewer();
         return;
       }

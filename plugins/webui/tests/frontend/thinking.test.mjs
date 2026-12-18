@@ -255,3 +255,32 @@ test('protected history rejections explain the protocol limit instead of retryin
   await f.view.save();
   assert.equal(f.errors.length,2);
 });
+
+test('rapid queued composer thinking saves coalesce and advance expected_revision in live mode', async t => {
+  const f = fixture(t);
+  f.state.capabilities.add('session.settings.live');
+  f.state.data.active_run_id = 'r';
+  f.view.sync();
+  let resolveFirst;
+  let callIndex = 0;
+  f.respond((_, params) => {
+    callIndex++;
+    if (callIndex === 1) {
+      return new Promise(resolve => { resolveFirst = () => resolve({metadata: {...f.state.data.metadata, revision: 4, thinking_level: params.level}, operation: {operation_id: params.operation_id}}); });
+    }
+    return {metadata: {...f.state.data.metadata, revision: 5, thinking_level: params.level}, operation: {operation_id: params.operation_id}};
+  });
+  f.set('none');
+  const firstSave = f.view.save({queue: true});
+  f.set('high');
+  await f.view.save({queue: true});
+  assert.equal(f.calls.length, 1);
+  resolveFirst();
+  await firstSave;
+  for (let i = 0; i < 4; i++) await Promise.resolve();
+  assert.equal(f.calls.length, 2);
+  assert.equal(f.calls[0].params.expected_revision, 3);
+  assert.equal(f.calls[0].params.level, 'none');
+  assert.equal(f.calls[1].params.expected_revision, 4);
+  assert.equal(f.calls[1].params.level, 'high');
+});

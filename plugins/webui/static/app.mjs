@@ -69,6 +69,7 @@ function renderTimelineAdjuncts({following}){actions.reconcileLocalInput();feedb
 function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});runActionsMenu.sync();syncSessionManagement();auditExport.render();thinking.sync();renderImageUploads();renderUploadSubmission();composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();jobs.render();autoContinue.sync();plan.sync();blackboard.sync();usage.render();syncComposerModelBar();composerPickers.sync();fitComposerTextarea($('composer-input'));settings.sync();syncTeam();syncInspectorHint();workspaceFiles.syncCapabilities();emergencyTerminal.sync();reviews();navigation.sync();
     const workbenchRunId=state.data?.active_run_id??null;
     if(workbenchRunId!==lastWorkbenchRunId){lastWorkbenchRunId=workbenchRunId;workbench.refreshSessionStatus();}
+    if(state.workbench&&state.workspaceId&&state.data?.session)workbench.noteSessionActivity(state.workspaceId,state.data.session);
   }finally{rendering=false;}}
 function clearTransientChatError(){
   const node=$('chat-status');
@@ -732,7 +733,7 @@ if($('composer-thinking-select'))$('composer-thinking-select').onchange=async()=
   const src=$('thinking-level');if(!src)return;
   src.value=$('composer-thinking-select').value;
   thinking.change();
-  await thinking.save();
+  await thinking.save({queue:true});
   if($('thinking-status')?.classList?.contains('is-error'))status('chat-status',$('thinking-status').textContent,'is-error');
   syncComposerModelBar();
   composerPickers.sync();

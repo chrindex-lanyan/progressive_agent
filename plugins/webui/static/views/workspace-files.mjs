@@ -166,10 +166,6 @@ export function createInspectorSpaceController({
   return {
     current: () => active,
     select,
-    syncMoreButton(shouldHide) {
-      rememberedMoreHidden = !!shouldHide;
-      if (moreBtn && active === 'session') moreBtn.hidden = rememberedMoreHidden;
-    },
     reset() {
       select('files', {notify: false, force: true});
     },

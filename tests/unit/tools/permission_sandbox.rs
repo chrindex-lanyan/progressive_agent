@@ -89,13 +89,28 @@ fn permission_mode_shape_is_narrow_and_distinguishes_query_from_build() {
             "{args:?}"
         );
     }
-    assert_eq!(classify("/usr/bin/cargo", &["fmt"]), None);
-    assert_eq!(classify("/usr/bin/cargo", &["check", "--release"]), None);
+    assert_eq!(classify("/usr/bin/cargo", &["fmt"]), Some(Scope::Workspace));
+    assert_eq!(
+        classify("/usr/bin/cargo", &["check", "--release"]),
+        Some(Scope::Workspace)
+    );
     assert_eq!(
         classify("/usr/bin/cargo", &["check", "--locked", "--locked"]),
+        Some(Scope::Workspace)
+    );
+    assert_eq!(
+        classify("/usr/bin/cargo", &["--version"]),
+        Some(Scope::RuntimeOnly)
+    );
+    // Reserved sandbox env keys still reject static scope classification.
+    let mut reserved_env = BTreeMap::new();
+    reserved_env.insert("TMPDIR".into(), "/tmp/other".into());
+    assert_eq!(
+        scope(Path::new("/usr/bin/cargo"), &["check".into()], &reserved_env),
         None
     );
-    assert_eq!(classify("/opt/tools/cargo", &["check", "--offline"]), None);
+    // Unmounted /tmp binaries are never classified into a runtime scope.
+    assert_eq!(classify("/tmp/custom/cargo", &["check"]), None);
 }
 
 #[test]
@@ -136,7 +151,45 @@ fn permission_mode_rule_requires_real_isolation_and_standing_authority() {
             .code,
         "read_only_command_requires_verified_sandbox",
     );
-    let default_manual = prepare("job.start", PermissionMode::WorkspaceWrite, unknown).unwrap();
+    // In WorkspaceWrite, any registered runtime executable runs inside Bubblewrap
+    // without per-flag argv whitelisting.
+    let sandboxed_make = prepare("job.start", PermissionMode::WorkspaceWrite, unknown).unwrap();
+    assert_eq!(sandboxed_make.risk, Risk::Ask);
+    assert_eq!(
+        sandboxed_make.workspace_command_rule_reason(),
+        Some("os_sandboxed_workspace_command")
+    );
+    assert_eq!(
+        host.approval_command_execution_boundaries(&sandboxed_make)
+            .unwrap(),
+        ["bubblewrap_writable_workspace"]
+    );
+    // A workspace-local executable outside read-only runtime trees remains Manual.
+    let local_bin = _project.path().join("local-tool");
+    std::fs::write(&local_bin, "#!/bin/sh
+echo local
+").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&local_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut local_cfg = ToolSettings::default();
+    local_cfg.executors.insert(
+        "local-tool".into(),
+        ExecutorSpec {
+            program: local_bin,
+            env_allowlist: vec![],
+        },
+    );
+    let mut local_host = ToolHost::new(_project.path(), local_cfg).unwrap();
+    Arc::get_mut(&mut local_host.inner).unwrap().sandbox_probe_ready = Some(true);
+    let default_manual = permission_prepare(
+        &local_host,
+        "job.start",
+        PermissionMode::WorkspaceWrite,
+        json!([{"executor":"local-tool","args":[]}]),
+    )
+    .unwrap();
     assert_eq!(default_manual.risk, Risk::Manual);
     assert_eq!(default_manual.workspace_command_rule_reason(), None);
     assert!(!default_manual.allows_full_access_host_command());
@@ -275,11 +328,26 @@ fn permission_mode_danger_still_requires_registered_executor_and_structural_limi
             std::time::Instant::now() + Duration::from_secs(10),
         )
     };
+    let valid_cmd_timeout = prepare(
+        "command.execute",
+        json!({"timeout_ms":120_000,"scripts":[{"executor":"printf","args":[]}]}),
+    );
+    assert!(valid_cmd_timeout.is_ok());
     let oversized_timeout = prepare(
         "command.execute",
-        json!({"timeout_ms":30001,"scripts":[{"executor":"printf","args":[]}]}),
+        json!({"timeout_ms":300_001,"scripts":[{"executor":"printf","args":[]}]}),
     );
     assert_eq!(oversized_timeout.unwrap_err().code, "invalid_batch");
+    let valid_job_timeout = prepare(
+        "job.start",
+        json!({"timeout_ms":1_200_000,"scripts":[{"executor":"printf","args":[]}]}),
+    );
+    assert!(valid_job_timeout.is_ok());
+    let oversized_job_timeout = prepare(
+        "job.start",
+        json!({"timeout_ms":1_800_001,"scripts":[{"executor":"printf","args":[]}]}),
+    );
+    assert_eq!(oversized_job_timeout.unwrap_err().code, "invalid_batch");
     let protected = prepare(
         "file.write",
         json!({"path":".git/config","content":"synthetic data","create_new":true}),
@@ -568,5 +636,31 @@ async fn frozen_read_only_mount_rejects_a_write_while_the_writable_control_succe
     assert_eq!(
         std::fs::read_to_string(project.path().join("blocked.txt")).unwrap(),
         "probe"
+    );
+}
+
+#[test]
+fn workspace_write_sandboxes_root_git_and_rejects_nested_git() {
+    let (project, host) = permission_host_with_probe(true);
+    let make = json!([{"executor":"make","args":["--just-print"]}]);
+
+    // Normal checkout (.git directory at repo root) stays sandboxed in WorkspaceWrite.
+    std::fs::create_dir(project.path().join(".git")).unwrap();
+    let in_git = permission_prepare(&host, "command.execute", PermissionMode::WorkspaceWrite, make.clone()).unwrap();
+    assert_eq!(in_git.risk, Risk::Ask);
+    assert_eq!(
+        host.approval_command_execution_boundaries(&in_git).unwrap(),
+        ["bubblewrap_writable_workspace"]
+    );
+
+    // Nested repository metadata (sub/.git) still requires manual approval.
+    std::fs::create_dir_all(project.path().join("sub/.git")).unwrap();
+    let nested = permission_prepare(&host, "command.execute", PermissionMode::WorkspaceWrite, make).unwrap();
+    assert_eq!(nested.risk, Risk::Manual);
+    assert!(
+        nested
+            .risk_reasons
+            .iter()
+            .any(|reason| reason == "workspace_sandbox_git_metadata_requires_approval")
     );
 }

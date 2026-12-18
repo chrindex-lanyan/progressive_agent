@@ -3,7 +3,9 @@ use super::*;
 
 mod linux;
 use linux::prepare_scope;
-pub(super) use linux::{available, bash_view_candidate, prepare_launch, scope};
+pub(super) use linux::{
+    available, bash_view_candidate, prepare_launch, scope, workspace_write_candidate,
+};
 
 pub(super) const BASH_GIT_METADATA_UNSUPPORTED: &str =
     "workspace_sandbox_bash_git_metadata_unsupported";
@@ -149,6 +151,7 @@ pub(super) fn candidate(program: &Path, args: &[String], env: &BTreeMap<String, 
 
 #[derive(Default)]
 pub(super) struct BatchPreflight {
+    read_only_workspace: Option<Result<(), ToolError>>,
     workspace: Option<Result<(), ToolError>>,
     bash_workspace: Option<Result<(), ToolError>>,
     runtime: Option<Result<(), ToolError>>,
@@ -177,7 +180,8 @@ impl BatchPreflight {
                 return Ok(scope);
             }
             Scope::RuntimeOnly => &mut self.runtime,
-            Scope::ReadOnlyWorkspace | Scope::Workspace => &mut self.workspace,
+            Scope::ReadOnlyWorkspace => &mut self.read_only_workspace,
+            Scope::Workspace => &mut self.workspace,
             Scope::BashWorkspace => &mut self.bash_workspace,
             Scope::WorkingDirectory | Scope::BashWorkingDirectory => {
                 unreachable!("only selected as a narrower fallback")

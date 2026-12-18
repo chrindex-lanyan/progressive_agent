@@ -60,6 +60,7 @@ const MAX_ARG_BYTES: usize = 131_072;
 const MAX_ENV: usize = 64;
 const MAX_ENV_BYTES: usize = 32_768;
 const MAX_TIMEOUT_MS: u64 = 300_000;
+const MAX_JOB_TIMEOUT_MS: u64 = 1_800_000;
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 const MAX_JOB_READ_WAIT_MS: u64 = 30_000;
 const REMOTE_FS_RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -606,19 +607,21 @@ pub fn remote_tool_definitions(handshake: &HandshakeResult) -> Vec<Value> {
                 }
             }
         }));
+        let mut job_script_schema = script_schema;
+        job_script_schema["properties"]["timeout_ms"]["maximum"] = json!(MAX_JOB_TIMEOUT_MS);
         defs.push(json!({
             "type": "function",
             "function": {
                 "name": "job.start",
-                "description": "Start one remote background job inside mandatory Bubblewrap (bwrap) isolation. Returns a job_id for job.read.",
+                "description": "Start one remote background job inside mandatory Bubblewrap (bwrap) isolation (optional timeout_ms up to 30 minutes for long builds or tests). Returns a job_id for job.read.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
                     "required": ["description", "scripts"],
                     "properties": {
                         "description": {"type": "string", "minLength": 1, "maxLength": 80},
-                        "scripts": {"type": "array", "minItems": 1, "maxItems": 1, "items": script_schema},
-                        "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT_MS, "default": DEFAULT_TIMEOUT_MS}
+                        "scripts": {"type": "array", "minItems": 1, "maxItems": 1, "items": job_script_schema},
+                        "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_JOB_TIMEOUT_MS, "default": DEFAULT_TIMEOUT_MS}
                     }
                 }
             }
@@ -675,11 +678,16 @@ fn prepare_scripts(
     }) {
         return Err(format_err("invalid_command_description"));
     }
+    let max_timeout = if single_only {
+        MAX_JOB_TIMEOUT_MS
+    } else {
+        MAX_TIMEOUT_MS
+    };
     let batch_timeout = args.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
     if args.scripts.is_empty()
         || args.scripts.len() > MAX_SCRIPTS
         || batch_timeout == 0
-        || batch_timeout > MAX_TIMEOUT_MS
+        || batch_timeout > max_timeout
     {
         return Err(format_err("invalid_batch"));
     }
@@ -717,7 +725,7 @@ fn prepare_scripts(
             None => None,
         };
         let item_timeout = script.timeout_ms.unwrap_or(batch_timeout);
-        if item_timeout == 0 || item_timeout > MAX_TIMEOUT_MS {
+        if item_timeout == 0 || item_timeout > max_timeout {
             return Err(format_err("invalid_item_timeout"));
         }
         let env = script.env.unwrap_or_default();
@@ -2405,6 +2413,50 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code, "remote_job_single_script_only");
+
+        // Decoupled timeout budgets: command.execute up to 300s, job.start up to 1800s.
+        assert!(
+            prepare_remote_tool(
+                &hs,
+                &loc,
+                call_id,
+                "command.execute",
+                json!({"description": "long build", "timeout_ms": 120_000, "scripts": [{"executor": "sh", "args": ["-c", "true"]}]}),
+                PermissionMode::WorkspaceWrite,
+            )
+            .is_ok()
+        );
+        let err = prepare_remote_tool(
+            &hs,
+            &loc,
+            call_id,
+            "command.execute",
+            json!({"description": "too long", "timeout_ms": 300_001, "scripts": [{"executor": "sh", "args": ["-c", "true"]}]}),
+            PermissionMode::WorkspaceWrite,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_batch");
+        assert!(
+            prepare_remote_tool(
+                &hs,
+                &loc,
+                call_id,
+                "job.start",
+                json!({"description": "bg build", "timeout_ms": 1_200_000, "scripts": [{"executor": "sh", "args": ["-c", "true"]}]}),
+                PermissionMode::WorkspaceWrite,
+            )
+            .is_ok()
+        );
+        let err = prepare_remote_tool(
+            &hs,
+            &loc,
+            call_id,
+            "job.start",
+            json!({"description": "too long bg", "timeout_ms": 1_800_001, "scripts": [{"executor": "sh", "args": ["-c", "true"]}]}),
+            PermissionMode::WorkspaceWrite,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_batch");
 
         // Missing exec capability fails closed
         let fs_only = handshake(&["fs", "search"]);

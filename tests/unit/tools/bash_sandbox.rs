@@ -78,8 +78,8 @@ fn bash_view_exact_shape_and_local_explicit_modes() {
             batch.clone(),
         )
         .unwrap();
-        assert_eq!(plan.risk, Risk::Manual, "{batch}");
-        assert_eq!(single_command_scope(&plan), None, "{batch}");
+        assert_eq!(plan.risk, Risk::Ask, "{batch}");
+        assert_eq!(single_command_scope(&plan), Some(Scope::Workspace), "{batch}");
         assert_eq!(
             permission_prepare(&host, "command.execute", PermissionMode::ReadOnly, batch)
                 .unwrap_err()
@@ -116,16 +116,16 @@ fn bash_view_exact_shape_and_local_explicit_modes() {
         assert_eq!(plan.workspace_command_rule_reason(), None);
     }
 
-    // A variable can be allowed by the host's normal executor policy yet
-    // still exclude a command from the narrower Bash view.
-    Arc::get_mut(&mut host.inner)
+    // Operator-allowlisted non-reserved env vars are forwarded inside Bubblewrap.
+    let allowlist = &mut Arc::get_mut(&mut host.inner)
         .unwrap()
         .settings
         .executors
         .get_mut("trusted-shell")
         .unwrap()
-        .env_allowlist
-        .push("PA_FIXTURE".into());
+        .env_allowlist;
+    allowlist.push("PA_FIXTURE".into());
+    allowlist.push("TMPDIR".into());
     let mut item = bash_view_item("-c", "printf fixture", ".");
     item["env"] = json!({"PA_FIXTURE":"marker"});
     let plan = permission_prepare(
@@ -135,8 +135,21 @@ fn bash_view_exact_shape_and_local_explicit_modes() {
         json!([item]),
     )
     .unwrap();
-    assert_eq!(plan.risk, Risk::Manual);
-    assert_eq!(single_command_scope(&plan), None);
+    assert_eq!(plan.risk, Risk::Ask);
+    assert_eq!(single_command_scope(&plan), Some(Scope::BashWorkspace));
+
+    // Sandbox-reserved env vars (e.g. TMPDIR) still exclude the command from Bubblewrap.
+    let mut reserved_item = bash_view_item("-c", "printf fixture", ".");
+    reserved_item["env"] = json!({"TMPDIR":"/tmp/override"});
+    let reserved_plan = permission_prepare(
+        &host,
+        "command.execute",
+        PermissionMode::WorkspaceWrite,
+        json!([reserved_item]),
+    )
+    .unwrap();
+    assert_eq!(reserved_plan.risk, Risk::Manual);
+    assert_eq!(single_command_scope(&reserved_plan), None);
 
 }
 
@@ -456,11 +469,11 @@ fn bash_writable_preflights_keep_git_builds_and_private_paths_separate() {
     for (batch, boundaries) in [
         (
             json!([bash, build]),
-            [BASH_WORKSPACE_BOUNDARY, "host_no_os_sandbox"],
+            [BASH_WORKSPACE_BOUNDARY, "bubblewrap_writable_workspace"],
         ),
         (
             json!([build, bash]),
-            ["host_no_os_sandbox", BASH_WORKSPACE_BOUNDARY],
+            ["bubblewrap_writable_workspace", BASH_WORKSPACE_BOUNDARY],
         ),
     ] {
         let plan = permission_prepare(
@@ -470,7 +483,7 @@ fn bash_writable_preflights_keep_git_builds_and_private_paths_separate() {
             batch,
         )
         .unwrap();
-        assert_eq!(plan.risk, Risk::Manual); // The unchanged build needs human approval.
+        assert_eq!(plan.risk, Risk::Ask); // Root .git dir is supported in both writable scopes.
         assert_eq!(
             host.approval_command_execution_boundaries(&plan).unwrap(),
             boundaries

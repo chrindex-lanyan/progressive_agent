@@ -24,6 +24,9 @@ pub struct ExecutorSpec {
     pub env_allowlist: Vec<String>,
 }
 
+pub(crate) const MAX_TIMEOUT_MS: u64 = 300_000;
+pub(crate) const MAX_JOB_TIMEOUT_MS: u64 = 1_800_000;
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ToolSettings {
@@ -146,7 +149,6 @@ impl ToolSettingsError {
 /// ToolHost::new. It never constructs a ToolHost or touches the filesystem.
 impl ToolSettings {
     pub fn validate(&self) -> Result<(), ToolSettingsError> {
-        const MAX_TIMEOUT_MS: u64 = 300_000;
         const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
         const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
         const MAX_EXECUTORS: usize = 64;
@@ -676,10 +678,10 @@ fn definitions_for(s: &ToolSettings) -> Vec<Value> {
                     "executor":{"type":"string","enum":executors},
                     "args":{"type":"array","maxItems":MAX_ARGS,"items":{"type":"string","maxLength":MAX_ARG},"description":"Literal argv without NUL. Batch max 131072 bytes."},
                     "cwd":directory_path,
-                    "timeout_ms":{"type":"integer","minimum":1,"maximum":s.timeout_ms,"description":"Defaults to batch timeout. Earliest deadline wins."},
+                    "timeout_ms":{"type":"integer","minimum":1,"maximum":s.timeout_ms.max(MAX_TIMEOUT_MS),"description":"Defaults to batch timeout. Earliest deadline wins."},
                     "env":{"type":"object","default":{},"maxProperties":MAX_ENV,
                         "propertyNames":{"type":"string","maxLength":128,"pattern":"^[A-Za-z_][A-Za-z0-9_]*$"},"additionalProperties":{"type":"string","maxLength":MAX_ARG},"description":"Allowlisted keys only, no host inheritance. Max 32768 bytes."}}}},
-                "timeout_ms":{"type":"integer","minimum":1,"maximum":s.timeout_ms,"default":s.timeout_ms}}}}}),
+                "timeout_ms":{"type":"integer","minimum":1,"maximum":s.timeout_ms.max(MAX_TIMEOUT_MS),"default":s.timeout_ms,"description":"Max 5m."}}}}}),
         json!({"type":"function","function":{"name":"help","description":"List visible tools. Paths are workspace-relative or absolute within it. String limits count UTF-8 bytes.",
             "parameters":{"type":"object","additionalProperties":false,"properties":{
                 "names":{"type":"array","maxItems":NAMES.len(),"items":{"type":"string","enum":NAMES}}}}}}),
@@ -689,10 +691,20 @@ fn definitions_for(s: &ToolSettings) -> Vec<Value> {
         .find(|definition| definition["function"]["name"] == "command.execute")
         .cloned()
         .expect("command definition");
+    let job_max_timeout = s.timeout_ms.max(MAX_JOB_TIMEOUT_MS);
     background["function"]["name"] = json!("job.start");
     background["function"]["description"] = json!(
-        "Start a background job using command.execute policy and execution timeout, including its Bash /workspace cwd rules. Returns a job ID for job.read; acceptance is not command completion. On completion or failure Core persists a notification and requests a wake at a safe boundary; a terminal result already read is deduplicated. Track that ID instead of starting the same work again. No PTY or stdin."
+        "Start a background job using command.execute policy and Bash /workspace cwd rules (timeout_ms up to 30m). Returns a job ID for job.read; acceptance is not command completion. On completion or failure Core persists a notification and requests a wake at a safe boundary; a terminal result already read is deduplicated. Track that ID instead of starting the same work again. No PTY or stdin."
     );
+    background["function"]["parameters"]["properties"]["timeout_ms"] = json!({
+        "type": "integer",
+        "minimum": 1,
+        "maximum": job_max_timeout,
+        "default": s.timeout_ms,
+        "description": "Max 30m."
+    });
+    background["function"]["parameters"]["properties"]["scripts"]["items"]["properties"]["timeout_ms"]
+        ["maximum"] = json!(job_max_timeout);
     let help = definitions.pop().expect("help definition");
     debug_assert_eq!(help["function"]["name"], "help");
     definitions.push(background);

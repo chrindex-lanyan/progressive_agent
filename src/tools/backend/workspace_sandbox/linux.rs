@@ -26,6 +26,50 @@ pub(super) fn boundary(scope: Scope) -> &'static str {
     }
 }
 
+/// Environment keys owned by the sandbox itself; operator-allowlisted script env
+/// never overrides these inside Bubblewrap.
+fn is_sandbox_reserved_env(key: &str) -> bool {
+    matches!(
+        key,
+        "PATH" | "HOME" | "TMPDIR" | "BASH_ENV" | "GIT_CONFIG_NOSYSTEM" | "GIT_OPTIONAL_LOCKS"
+    )
+}
+
+/// True when a canonicalized executable lives inside one of the read-only
+/// runtime trees mounted into Bubblewrap (`/usr`, `/bin`, `/opt`, or unmasked
+/// host `$HOME`), and not inside the writable workspace or masked sensitive paths.
+fn program_in_ro_runtime(program: &Path, workspace_root: Option<&Path>) -> bool {
+    if !program.is_absolute() {
+        return false;
+    }
+    if workspace_root.is_some_and(|root| program.starts_with(root)) {
+        return false;
+    }
+    if program.starts_with("/usr") || program.starts_with("/bin") {
+        return true;
+    }
+    if let Some(opt_canon) = resolve_opt_mount()
+        && (program.starts_with("/opt") || program.starts_with(&opt_canon))
+    {
+        return true;
+    }
+    let host_home = std::env::var_os("HOME").map(PathBuf::from);
+    if let Some(home) = usable_host_home(host_home.as_deref())
+        && (program.starts_with(&home.canon) || program.starts_with(&home.raw))
+    {
+        let blocked = SENSITIVE_HOME_DIRS
+            .iter()
+            .chain(SENSITIVE_HOME_FILES.iter())
+            .any(|rel| {
+                let raw = home.canon.join(rel);
+                program.starts_with(&raw)
+                    || std::fs::canonicalize(&raw).is_ok_and(|c| program.starts_with(&c))
+            });
+        return !blocked;
+    }
+    false
+}
+
 pub(in crate::tools::backend) fn bash_view_candidate(
     program: &Path,
     args: &[String],
@@ -33,7 +77,23 @@ pub(in crate::tools::backend) fn bash_view_candidate(
 ) -> bool {
     program == Path::new("/usr/bin/bash")
         && matches!(args, [flag, _] if matches!(flag.as_str(), "-c" | "-lc"))
-        && env.keys().all(|key| key == "PATH")
+        && env
+            .keys()
+            .all(|key| key == "PATH" || !is_sandbox_reserved_env(key))
+}
+
+/// General `WorkspaceWrite` sandbox eligibility: any registered executable living
+/// in a mounted read-only runtime tree (`/usr`, `/bin`, `/opt`, or unmasked host
+/// `$HOME`) can run inside Bubblewrap without per-tool argv whitelisting.
+pub(in crate::tools::backend) fn workspace_write_candidate(
+    program: &Path,
+    env: &BTreeMap<String, String>,
+    workspace_root: &Path,
+) -> bool {
+    program_in_ro_runtime(program, Some(workspace_root))
+        && env
+            .keys()
+            .all(|key| key == "PATH" || !is_sandbox_reserved_env(key))
 }
 
 pub(in crate::tools::backend) fn scope(
@@ -41,37 +101,43 @@ pub(in crate::tools::backend) fn scope(
     args: &[String],
     env: &BTreeMap<String, String>,
 ) -> Option<Scope> {
-    // PATH is replaced, not forwarded; other requested environment is manual.
-    if env.keys().any(|key| key != "PATH") {
+    if env
+        .keys()
+        .any(|key| key != "PATH" && is_sandbox_reserved_env(key))
+    {
         return None;
     }
     let args: Vec<_> = args.iter().map(String::as_str).collect();
+    let base = program.file_name().and_then(|name| name.to_str());
     let invocation = (program.to_str(), args.as_slice());
     // These exact invocations do not consume project files or depend on cwd.
     // Never reuse this profile for a workspace-reading variant of any utility.
     if matches!(
         invocation,
-        (
-            Some("/usr/bin/git" | "/usr/bin/make" | "/usr/bin/ninja" | "/usr/bin/cargo"),
-            ["--version"]
-        ) | (Some("/usr/bin/uname"), [] | ["-s" | "-m"])
-            | (Some("/usr/bin/nproc"), [])
-    ) {
+        (Some("/usr/bin/uname"), [] | ["-s" | "-m"]) | (Some("/usr/bin/nproc"), [])
+    ) || (matches!(args.as_slice(), ["--version"])
+        && matches!(base, Some("git" | "make" | "ninja" | "cargo"))
+        && program_in_ro_runtime(program, None))
+    {
         return Some(Scope::RuntimeOnly);
     }
-    if matches!(
-        invocation,
-        (
-            Some("/usr/bin/cargo"),
-            ["test" | "build" | "check"]
-                | ["test" | "build" | "check", "--offline" | "--locked"]
-                | ["test" | "build" | "check", "--offline", "--locked"]
-                | ["test" | "build" | "check", "--locked", "--offline"]
-        ) | (
-            Some("/usr/bin/make" | "/usr/bin/ninja"),
-            [] | ["all" | "build" | "test" | "check"]
+    if program_in_ro_runtime(program, None)
+        && matches!(
+            (base, args.as_slice()),
+            (Some("cargo"), [sub, ..])
+                if matches!(
+                    *sub,
+                    "test" | "build" | "check" | "clippy" | "fmt" | "doc" | "run" | "metadata" | "tree"
+                )
         )
-    ) {
+        || matches!(
+            invocation,
+            (
+                Some("/usr/bin/make" | "/usr/bin/ninja"),
+                [] | ["all" | "build" | "test" | "check"]
+            )
+        )
+    {
         return Some(Scope::Workspace);
     }
     match invocation {
@@ -192,6 +258,12 @@ fn is_disallowed_home_path(path: &Path) -> bool {
         .iter()
         .map(Path::new)
         .any(|sys| path.starts_with(sys))
+}
+
+fn resolve_opt_mount() -> Option<PathBuf> {
+    std::fs::canonicalize("/opt")
+        .ok()
+        .filter(|path| path.is_dir() && !is_disallowed_home_path(path))
 }
 
 fn usable_host_home(raw: Option<&Path>) -> Option<ResolvedHostHome> {
@@ -521,13 +593,15 @@ fn base_with_host_env(
         "1",
     ]);
     if let Some(home) = host_home.as_ref() {
-        let rustup = home.canon.join(".rustup");
-        if let Ok(canon_rustup) = std::fs::canonicalize(&rustup)
-            && canon_rustup.is_dir()
-            && canon_rustup.starts_with(&home.canon)
-            && !canonical_masks.iter().any(|m| canon_rustup.starts_with(m))
-        {
-            cmd.arg("--setenv").arg("RUSTUP_HOME").arg(&canon_rustup);
+        for (env_name, rel_dir) in [("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo")] {
+            let dir = home.canon.join(rel_dir);
+            if let Ok(canon_dir) = std::fs::canonicalize(&dir)
+                && canon_dir.is_dir()
+                && canon_dir.starts_with(&home.canon)
+                && !canonical_masks.iter().any(|m| canon_dir.starts_with(m))
+            {
+                cmd.arg("--setenv").arg(env_name).arg(&canon_dir);
+            }
         }
     }
     Ok(cmd)
@@ -1100,7 +1174,7 @@ impl Inner {
             &root_dir,
             relative,
             root_id,
-            scope == Scope::BashWorkspace,
+            scope.whole_workspace_writable(),
             &mut remaining,
             check,
         )? {
@@ -1288,6 +1362,11 @@ impl Inner {
                 cmd.args(["--chdir", "/"]);
             }
         }
+        for (key, value) in &script.env {
+            if !is_sandbox_reserved_env(key) {
+                cmd.arg("--setenv").arg(key).arg(value);
+            }
+        }
         cmd.arg("--");
         #[cfg(test)]
         if scope.bash()
@@ -1458,6 +1537,7 @@ echo user-tool-ok
         std::fs::create_dir_all(home.join(".aws")).unwrap();
         std::fs::write(home.join(".aws/credentials"), "AWS-SECRET").unwrap();
         std::fs::create_dir_all(home.join(".cargo/bin")).unwrap();
+        std::fs::write(home.join(".cargo/config.toml"), "CARGO-CFG").unwrap();
         std::fs::write(home.join(".cargo/credentials.toml"), "CARGO-TOKEN").unwrap();
         std::fs::write(home.join(".netrc"), "NETRC-PASS").unwrap();
         std::fs::create_dir_all(home.join(".docker")).unwrap();
@@ -1480,6 +1560,8 @@ if (touch "{home}/should-be-ro" 2>/dev/null); then exit 11; fi
 [[ -z "$(ls -A "{home}/.aws")" ]]
 [[ -z "$(ls -A "{home}/.docker")" ]]
 [[ ! -s "{home}/.netrc" ]]
+[[ "$CARGO_HOME" == "{home}/.cargo" ]]
+[[ "$(cat "{home}/.cargo/config.toml")" == "CARGO-CFG" ]]
 [[ ! -s "{home}/.cargo/credentials.toml" ]]
 [[ -z "$(ls -A "{ws}")" ]]
 [[ -z "$(ls -A "{pa_data}")" ]]

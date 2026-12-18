@@ -210,7 +210,7 @@ async fn selection_persists_clears_and_reports_ambiguous_and_disabled() {
     f.runtime.activate();
     let before = f.runtime.skill_catalog(f.session).await.unwrap();
     assert_eq!(before["selected_id"], Value::Null);
-    assert_eq!(before["catalog"]["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(before["catalog"]["entries"].as_array().unwrap().len(), 3);
     assert_eq!(before["catalog"]["disabled"], json!(["project:disabled"]));
 
     let selected = f
@@ -812,16 +812,49 @@ async fn old_snapshot_without_skills_fields_replays_like_before_skills() {
     .await;
     submit(&f).await;
     done(&f).await;
-    let history = events(&f).await;
-    let snapshots = main_snapshots(&history);
-    assert_eq!(snapshots.len(), 1);
-    let snapshot = snapshots[0];
+    let mut history = events(&f).await;
+    let snap_idx = history
+        .iter()
+        .position(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+        .unwrap();
+    // Simulate a legacy pre-skills snapshot recorded before built-in skills existed.
+    let mut legacy_system =
+        String::from_utf8(asset_bytes(&f, &history[snap_idx].payload["system_asset"])).unwrap();
+    let idx_pos = legacy_system
+        .find("[Harness skills index v1;")
+        .expect("system prompt should include skills index before stripping");
+    legacy_system.truncate(idx_pos);
     for field in ["skills_version", "skills_asset", "skills_sha256", "skills"] {
-        assert!(snapshot.payload.get(field).is_none());
+        history[snap_idx]
+            .payload
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
     }
-    let assets = journal_asset_map(&f).await;
+    let mut assets = journal_asset_map(&f).await;
+    let sys_sha = history[snap_idx].payload["system_asset"]["sha256"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let legacy_bytes = legacy_system.as_bytes().to_vec();
+    let new_sha = {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(&legacy_bytes))
+    };
+    assets.remove(&sys_sha);
+    assets.insert(new_sha.clone(), legacy_bytes.clone());
+    history[snap_idx].payload["system_asset"] =
+        json!({"sha256": new_sha, "bytes": legacy_bytes.len()});
+    let pre_replay = replay_with_assets(f.session, &history, assets.clone()).unwrap();
+    let legacy_req_sha = pre_replay["requests"][0]["rebuilt_sha256"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    history[snap_idx].payload["request_sha256"] = json!(legacy_req_sha);
+
     let replay = replay_with_assets(f.session, &history, assets.clone()).unwrap();
     assert_eq!(replay["replayable"], true);
+    let snapshot = &history[snap_idx];
     let assets_for_read = assets;
     let read = |reference: &AssetRef| -> Result<Vec<u8>, RpcError> {
         assets_for_read
@@ -830,14 +863,21 @@ async fn old_snapshot_without_skills_fields_replays_like_before_skills() {
             .cloned()
             .ok_or_else(|| RpcError::new(CONFLICT, "missing test asset"))
     };
-    let system = String::from_utf8(asset_bytes(&f, &snapshot.payload["system_asset"])).unwrap();
     assert!(
-        crate::projection::validate_skills(&read, &snapshot.payload, &system, &history, snapshot)
-            .is_ok()
+        crate::projection::validate_skills(
+            &read,
+            &snapshot.payload,
+            &legacy_system,
+            &history,
+            snapshot
+        )
+        .is_ok()
     );
-    let state = f.runtime.state(f.session).await.unwrap();
-    assert_eq!(state["skills"]["available"], false);
-    assert_eq!(state["skills"]["reason"], "not_recorded");
+    let proj = super::skills::projection(&f.runtime, &history)
+        .await
+        .unwrap();
+    assert_eq!(proj["available"], false);
+    assert_eq!(proj["reason"], "not_recorded");
     assert_no_command_or_approval(&history);
 }
 
@@ -1289,7 +1329,7 @@ async fn live_catalog_reports_source_states_and_reads_frozen_body() {
     assert_eq!(live["source"], "live_catalog");
     assert!(live["catalog"]["entries"].is_array());
     let sources = live["sources"].as_array().unwrap();
-    assert_eq!(sources.len(), 4);
+    assert_eq!(sources.len(), 5);
     let expected_user = std::fs::canonicalize(&user_root).unwrap();
     let expected_project = std::fs::canonicalize(&project).unwrap();
     let expected_extra = std::fs::canonicalize(&extra_root).unwrap();
@@ -1372,7 +1412,7 @@ async fn absent_project_root_is_reported_as_missing_without_a_user_root() {
     f.runtime.activate();
     let live = f.runtime.skill_catalog(f.session).await.unwrap();
     let sources = live["sources"].as_array().unwrap();
-    assert_eq!(sources.len(), 1);
+    assert_eq!(sources.len(), 2);
     let expected_project = std::fs::canonicalize(&f.workspace)
         .unwrap()
         .join(".agents/skills");

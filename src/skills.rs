@@ -127,6 +127,23 @@ impl SkillDiagnostic {
     }
 }
 
+#[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+struct BuiltinSkillDef {
+    name: &'static str,
+    manifest: &'static str,
+    resources: &'static [(&'static str, &'static str)],
+}
+
+#[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+const BUILTIN_SKILLS: &[BuiltinSkillDef] = &[BuiltinSkillDef {
+    name: "office",
+    manifest: include_str!("../skills/office/SKILL.md"),
+    resources: &[(
+        "scripts/inspect_office.py",
+        include_str!("../skills/office/scripts/inspect_office.py"),
+    )],
+}];
+
 #[derive(Clone)]
 struct SkillEntry {
     id: String,
@@ -137,11 +154,13 @@ struct SkillEntry {
     sha256: String,
     bytes: usize,
     content: String,
-    /// Direct child directory relative to its source root.
+    /// Direct child directory relative to its source root (empty for embedded built-ins).
     dir: PathBuf,
     root_index: usize,
     dir_dev: u64,
     dir_ino: u64,
+    /// Embedded read-only resources for compiled-in `builtin:*` skills (`None` for disk skills).
+    embedded_resources: Option<&'static [(&'static str, &'static str)]>,
 }
 
 #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
@@ -189,10 +208,21 @@ impl SkillCatalog {
                 }
             }
             Selector::Bare(name) => {
-                let mut matches = Vec::new();
-                for entry in self.inner.entries.values() {
-                    if entry.name == name {
-                        matches.push(entry.id.clone());
+                let mut matches: Vec<String> = self
+                    .inner
+                    .entries
+                    .values()
+                    .filter(|entry| entry.name == name)
+                    .map(|entry| entry.id.clone())
+                    .collect();
+                if matches.len() > 1 {
+                    let non_builtin: Vec<String> = matches
+                        .iter()
+                        .filter(|id| !id.starts_with("builtin:"))
+                        .cloned()
+                        .collect();
+                    if !non_builtin.is_empty() {
+                        matches = non_builtin;
                     }
                 }
                 matches.sort();
@@ -202,13 +232,23 @@ impl SkillCatalog {
                 if matches.len() > 1 {
                     return Err(SkillError::new("ambiguous", matches));
                 }
-                let disabled: Vec<String> = self
+                let mut disabled: Vec<String> = self
                     .inner
                     .disabled
                     .iter()
                     .filter(|id| id_name(id).is_some_and(|candidate| candidate == name))
                     .cloned()
                     .collect();
+                if disabled.len() > 1 {
+                    let non_builtin: Vec<String> = disabled
+                        .iter()
+                        .filter(|id| !id.starts_with("builtin:"))
+                        .cloned()
+                        .collect();
+                    if !non_builtin.is_empty() {
+                        disabled = non_builtin;
+                    }
+                }
                 if disabled.len() == 1 {
                     return Err(SkillError::new("disabled", disabled));
                 }
@@ -251,14 +291,51 @@ impl SkillCatalog {
     /// Read one resource relative to the skill directory. Runtime performs the
     /// selected/first-loaded policy before calling this method.
     pub fn resource(&self, canonical_id: &str, path: &str) -> Result<SkillContent, SkillError> {
-        #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
-        {
-            self.resource_linux(canonical_id, path)
-        }
         #[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
         {
             let _ = (canonical_id, path);
-            Err(SkillError::new("unsupported_platform", Vec::new()))
+            return Err(SkillError::new("unsupported_platform", Vec::new()));
+        }
+        #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+        {
+            let parsed = parse_selector(canonical_id)
+                .map_err(|_| SkillError::new("invalid_selector", Vec::new()))?;
+            let Selector::Canonical(id) = parsed else {
+                return Err(SkillError::new("invalid_selector", Vec::new()));
+            };
+            let entry = match self.inner.entries.get(&id) {
+                Some(entry) => entry,
+                None if self.inner.disabled.contains(&id) => {
+                    return Err(SkillError::new("disabled", vec![id]));
+                }
+                None => return Err(SkillError::new("not_found", Vec::new())),
+            };
+            if let Some(resources) = entry.embedded_resources {
+                let relative = validate_resource_path(path, crate::tools::secret_component)
+                    .map_err(|code| SkillError::new(code, Vec::new()))?;
+                let normalized = relative.to_string_lossy().replace('\\', "/");
+                let (_, body) = resources
+                    .iter()
+                    .find(|(rel, _)| *rel == normalized)
+                    .ok_or_else(|| SkillError::new("resource_not_found", Vec::new()))?;
+                if body.len() > MAX_RESOURCE_BYTES {
+                    return Err(SkillError::new("resource_too_large", Vec::new()));
+                }
+                if body.contains('\0') {
+                    return Err(SkillError::new("invalid_resource", Vec::new()));
+                }
+                return Ok(SkillContent {
+                    id: entry.id.clone(),
+                    source: entry.source.clone(),
+                    name: entry.name.clone(),
+                    manifest_sha256: entry.manifest_sha256.clone(),
+                    path: normalized,
+                    sha256: sha256(body.as_bytes()),
+                    bytes: body.len(),
+                    content: (*body).to_owned(),
+                });
+            }
+            self.resource_linux(canonical_id, path)
         }
     }
 
@@ -430,7 +507,7 @@ fn parse_selector(value: &str) -> Result<Selector, ()> {
             return Err(());
         }
         let source = match prefix {
-            "user" | "project" => prefix.to_owned(),
+            "user" | "project" | "builtin" => prefix.to_owned(),
             _ => {
                 let alias = prefix.strip_prefix("extra.").ok_or(())?;
                 if !valid_alias(alias) {
@@ -488,6 +565,8 @@ fn source_rank(source: &str) -> (u8, String) {
         (0, String::new())
     } else if source == "project" {
         (1, String::new())
+    } else if source == "builtin" {
+        (3, String::new())
     } else {
         (2, source.trim_start_matches("extra.").to_owned())
     }
@@ -652,7 +731,7 @@ fn parse_frozen_entry(value: &Value) -> Result<FrozenEntry, &'static str> {
     if canonical != id || id_name(id) != Some(name) || !valid_skill_name(name) {
         return Err("invalid_frozen_entries");
     }
-    if !matches!(source, "user" | "project") && !source.starts_with("extra.") {
+    if !matches!(source, "user" | "project" | "builtin") && !source.starts_with("extra.") {
         return Err("invalid_frozen_entries");
     }
     if id.split_once(':').map(|(prefix, _)| prefix) != Some(source) {
@@ -1475,6 +1554,77 @@ mod linux_impl {
     /// A root that opened but could not be read is not "available". Promote
     /// the state from the bounded root-level diagnostics; skill-level or
     /// capacity diagnostics never demote a usable root.
+    fn load_builtin_skills(
+        settings: &SkillSettings,
+        entries: &mut BTreeMap<String, SkillEntry>,
+        disabled: &mut BTreeSet<String>,
+        sources: &mut Vec<Value>,
+        aggregate: &mut usize,
+    ) {
+        sources.push(json!({
+            "source": "builtin",
+            "label": "builtin",
+            "path": "embedded",
+            "state": "available",
+        }));
+        for def in BUILTIN_SKILLS {
+            let id = format!("builtin:{}", def.name);
+            if settings.disabled.contains(&id) {
+                disabled.insert(id);
+                continue;
+            }
+            if entries.len() >= MAX_SKILLS || entries.contains_key(&id) {
+                continue;
+            }
+            let bytes = def.manifest.as_bytes();
+            if bytes.len() > MAX_MANIFEST_BYTES
+                || aggregate.saturating_add(bytes.len()) > MAX_AGGREGATE_BYTES
+            {
+                continue;
+            }
+            let Ok(parsed) = parse_frontmatter(def.manifest) else {
+                continue;
+            };
+            if parsed.name.as_deref().is_some_and(|n| n != def.name) {
+                continue;
+            }
+            *aggregate += bytes.len();
+            let description = normalize_description(
+                &parsed
+                    .description
+                    .clone()
+                    .unwrap_or_else(|| fallback_description(def.manifest, parsed.body_start)),
+            );
+            let body_sha = sha256(bytes);
+            let manifest_sha = manifest_sha256(
+                &id,
+                "builtin",
+                def.name,
+                &description,
+                &body_sha,
+                bytes.len(),
+            );
+            entries.insert(
+                id.clone(),
+                SkillEntry {
+                    id,
+                    source: "builtin".to_owned(),
+                    name: def.name.to_owned(),
+                    description,
+                    manifest_sha256: manifest_sha,
+                    sha256: body_sha,
+                    bytes: bytes.len(),
+                    content: def.manifest.to_owned(),
+                    dir: PathBuf::new(),
+                    root_index: usize::MAX,
+                    dir_dev: 0,
+                    dir_ino: 0,
+                    embedded_resources: Some(def.resources),
+                },
+            );
+        }
+    }
+
     fn reconcile_root_states(sources: &mut [Value], diagnostics: &[SkillDiagnostic]) {
         for source in sources.iter_mut() {
             if source["state"] != "available" {
@@ -1769,10 +1919,18 @@ mod linux_impl {
                         root_index,
                         dir_dev: directory_metadata.dev(),
                         dir_ino: directory_metadata.ino(),
+                        embedded_resources: None,
                     },
                 );
             }
         }
+        load_builtin_skills(
+            settings,
+            &mut entries,
+            &mut disabled,
+            &mut sources,
+            &mut aggregate,
+        );
         reconcile_root_states(&mut sources, &diagnostics);
         SkillCatalog {
             inner: Arc::new(CatalogInner {

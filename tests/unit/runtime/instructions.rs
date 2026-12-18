@@ -1293,6 +1293,7 @@ async fn ninth_write_target_is_denied_once_then_loadable() {
 #[tokio::test]
 async fn legacy_partial_and_offset_tampered_snapshots_are_distinguished() {
     let f = fixture(vec![text("frozen")], RuntimeSettings::default()).await;
+    std::fs::write(f.workspace.join("AGENTS.md"), "root instruction\n").unwrap();
     submit(&f).await;
     done(&f).await;
     let history = events(&f).await;

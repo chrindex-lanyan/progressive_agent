@@ -3,6 +3,7 @@ import {messageNode,messageReasoningNode,renderPreview,followReasoningOnOpen,tra
 import {decimal,mergeRecords,TRANSCRIPT_WINDOW,eligibility,workspaceWritable,context,current,operationId,activeSession,pendingApprovalId,permissionScope,outcomeAcknowledgementSupported,outcomeAcknowledgementEligible,sessionSettingBlock,LIVE_SESSION_SETTINGS,SESSION_PERMISSION_SET,currentModelSelection,settleModelOptimistic} from '../state.mjs';
 import {$,status,option,capabilityControls} from './dom.mjs';
 import {formatLocalTime,formatTimeRange} from '../time.mjs';
+import {matchesSession} from '../search-match.mjs';
 import {imageInputAvailable,imageMetadataNodes} from '../images.mjs';
 import {artifactDeliveryAvailable} from '../artifacts.mjs';
 import {imageUploadSupported} from '../image-uploads.mjs';
@@ -391,10 +392,8 @@ export function configurationDiagnostics(configuration) {
 }
 export function filterSessions(sessions, query) {
   const source = Array.isArray(sessions) ? sessions : [];
-  const needle = String(query ?? '').trim().toLowerCase();
-  if (!needle) return source.slice();
-  return source.filter(session => String(session?.title ?? '').toLowerCase().includes(needle)
-    || String(session?.id ?? '').toLowerCase().includes(needle));
+  if (!String(query ?? '').trim()) return source.slice();
+  return source.filter(session => matchesSession(session, query));
 }
 export function inputOrigin(origin) {
   if (origin === 'user') return '用户';

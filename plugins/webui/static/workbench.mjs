@@ -4,6 +4,7 @@ import {bindDialogFocusTrap} from './dialog-focus.mjs';
 import {MISSING_WORKSPACE_ID,WORKSPACE_OPEN_FAILED} from './workspace-copy.mjs';
 import {formatLocalTime,formatRelativeTime} from './time.mjs';
 import {uiIcon} from './ui-icons.mjs';
+import {matchesWorkspace,matchesWorkspaceSession} from './search-match.mjs';
 
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const workspaceId=value=>typeof value==='string'&&UUID.test(value)?value.toLowerCase():null;
@@ -282,12 +283,19 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     if(!workspaceId||!session?.id)return;
     const branch=branches.get(workspaceId);
     const existing=branch?.sessions.get(session.id);
+    if(!existing)return;
     const nextStamp=session.updated_at??session.created_at;
-    if(!existing||!nextStamp||existing.updated_at===nextStamp)return;
-    const updated={...existing,updated_at:nextStamp};
+    const stampChanged=!!nextStamp&&existing.updated_at!==nextStamp;
+    const titleChanged=typeof session.title==='string'&&session.title!==existing.title;
+    if(!stampChanged&&!titleChanged)return;
+    const updated={...existing,...(stampChanged?{updated_at:nextStamp}:{}),...(titleChanged?{title:session.title}:{})};
     branch.sessions.set(session.id,updated);
     const entry=branch.sessionButtons.get(session.id);
-    if(entry)setSessionTime(entry.time,updated);
+    if(entry&&stampChanged)setSessionTime(entry.time,updated);
+    if(titleChanged){
+      if(filterQuery.trim()){applyBranchFilter(branch);syncEmptyState();}
+      mark(branch);
+    }
   }
   function setSessionTime(time,session){
     if(!time)return;
@@ -706,30 +714,57 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     const loc=selected.location==='remote'?' · 远端':selected.location==='local'?' · 本地':'';currentSuffix.textContent=(isArchivedWorkspace(selected)?' · 已归档':' · 活动')+loc;
     currentLabel.dataset.workspaceId=selected.id;currentLabel.hidden=false;
   }
+  function branchCollapsed(branch){
+    if(filterQuery.trim()){
+      if(branch.searchToggleOverride!==null)return branch.searchToggleOverride;
+      if(branch.searchAutoExpanded)return false;
+    }
+    return branch.collapsed;
+  }
   function setCollapsed(branch,collapsed){
     const next=!!collapsed;
-    if(branch.collapsed===next)return;
+    branch.searchToggleOverride=null;
+    if(branch.collapsed===next){
+      const effective=branchCollapsed(branch);
+      branch.panel.hidden=effective;
+      branch.li.classList.toggle('is-collapsed',effective);
+      branch.toggle.setAttribute('aria-expanded',String(!effective));
+      return;
+    }
     branch.collapsed=next;
     collapsedByWorkspace[branch.item.id]=next;
     persistCollapsed();
-    branch.panel.hidden=next;
-    branch.li.classList.toggle('is-collapsed',next);
-    branch.toggle.setAttribute('aria-expanded',String(!next));
-    if(next&&menuState?.branch===branch)closeSessionMenu();
+    const effective=branchCollapsed(branch);
+    branch.panel.hidden=effective;
+    branch.li.classList.toggle('is-collapsed',effective);
+    branch.toggle.setAttribute('aria-expanded',String(!effective));
+    if(effective&&menuState?.branch===branch)closeSessionMenu();
     mark(branch);
     tooltip.position();
   }
+  function toggleBranch(branch){
+    if(filterQuery.trim()){
+      const next=!branchCollapsed(branch);
+      branch.searchToggleOverride=next;
+      if(next&&menuState?.branch===branch)closeSessionMenu();
+      mark(branch);
+      tooltip.position();
+      return;
+    }
+    setCollapsed(branch,!branch.collapsed);
+  }
   function mark(branch){
     const {item,toggle,panel,add,manage,name,runningSessions}=branch;
+    const collapsed=branchCollapsed(branch);
     name.set(item.name,runningSessions.size>0,workspacePendingApproval(branch));
     toggle.title=item.path;
     const isCurrent=item.id===selected?.id;
     branch.li.classList.toggle('workbench-project-current',isCurrent);
     if(isCurrent)branch.li.setAttribute('aria-current','true');else branch.li.removeAttribute('aria-current');
-    branch.li.classList.toggle('is-collapsed',branch.collapsed);
-    panel.hidden=branch.collapsed;
-    toggle.setAttribute('aria-expanded',String(!branch.collapsed));
-    toggle.setAttribute('aria-label',(branch.collapsed?'展开':'收起')+' '+item.name+' 会话');
+    branch.li.classList.toggle('is-collapsed',collapsed);
+    panel.hidden=collapsed;
+    toggle.setAttribute('aria-expanded',String(!collapsed));
+    toggle.setAttribute('aria-label',(collapsed?'展开':'收起')+' '+item.name+' 会话');
     branch.status.textContent=labels[item.status]??'';
     add.disabled=selecting;manage.disabled=selecting;
     add.setAttribute('aria-label','在 '+item.name+' 新建会话');manage.setAttribute('aria-label','管理 '+item.name);
@@ -765,19 +800,24 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
       menu.dataset.sessionMenu=s.id;menu.setAttribute('aria-haspopup','menu');menu.setAttribute('aria-expanded','false');
       menu.title='会话操作';
       menu.onclick=event=>{event?.stopPropagation?.();openSessionMenu(branch,s.id,menu);};
-      entry.append(open,menu);list.push(entry);buttons.set(s.id,{open,name,menu,time});
+      entry.append(open,menu);list.push(entry);buttons.set(s.id,{entry,open,name,menu,time});
     }
     if(menuState?.branch===branch){
       const nextBtn=buttons.get(menuState.id)?.menu;
       if(nextBtn){menuState.trigger=nextBtn;syncSessionMenu();}else closeSessionMenu();
     }
     branch.sessionButtons=buttons;items.replaceChildren(...list);
-    notice.textContent=branch.loading&&!branch.sessions.size?'正在加载会话…':branch.error?'无法读取会话：'+note(branch.error):branch.loaded&&!branch.sessions.size?(branch.lifecycle==='archived'?'没有已归档的会话':'没有会话'):'';
+    const isLoadingEmpty=branch.loading&&!branch.sessions.size;
+    notice.textContent=isLoadingEmpty?'正在加载会话…':branch.error?'无法读取会话：'+note(branch.error):branch.loaded&&!branch.sessions.size?(branch.lifecycle==='archived'?'没有已归档的会话':'没有会话'):'';
+    if(notice.dataset)notice.dataset.loading=isLoadingEmpty?'true':'false';
     retry.hidden=!branch.error;more.hidden=!branch.cursor;more.disabled=branch.loading;filter.disabled=branch.loading;
     filter.textContent=branch.lifecycle==='archived'?'返回活动会话':'已归档会话';
     filter.hidden=!branch.loaded&&!branch.error;
+    applyBranchFilter(branch);
+    syncEmptyState();
     mark(branch);
-    if(focused&&!branch.collapsed)branch.sessionButtons.get(focused)?.open.focus();
+    const focusedBtn=focused?branch.sessionButtons.get(focused):null;
+    if(focusedBtn&&!branchCollapsed(branch)&&!focusedBtn.entry.hidden)focusedBtn.open.focus();
     tooltip.position();
   }
   function load(branch,{more=false,force=false,opened=null}={}){
@@ -897,17 +937,59 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     const more=button('加载更多'),retry=button('重试'),filter=button('已归档会话');more.hidden=retry.hidden=filter.hidden=true;
     actions.append(retry,more,filter);panel.append(items,notice,actions);head.append(toggle,status,tools);li.append(head,panel);
     const branch={item,li,toggle,panel,add,manage,name,status,items,notice,more,retry,filter,pass:0,ready:false,loading:false,inFlight:false,loaded:false,error:null,collapsed:collapsedByWorkspace[item.id]??true,
+      searchAutoExpanded:false,searchToggleOverride:null,
       lifecycle:'active',cursor:null,opened:null,sessions:new Map(),activeSessions:[],sessionButtons:new Map(),runningSessions:new Set(),pendingApprovalSessions:new Set()};
-    toggle.onclick=()=>setCollapsed(branch,!branch.collapsed);
+    toggle.onclick=()=>toggleBranch(branch);
     add.onclick=()=>void run(()=>open(item.id),null,{create:true});
     manage.onclick=()=>{manageTrigger=doc.activeElement??null;void manageWorkspace(item.id);};
     more.onclick=()=>void load(branch,{more:true});retry.onclick=()=>void load(branch,{force:true});
     filter.onclick=()=>{branch.lifecycle=branch.lifecycle==='active'?'archived':'active';branch.sessions.clear();branch.cursor=null;branch.loaded=false;void load(branch,{force:true});};
     return branch;
   }
-  function workspaceMatches(row){
-    const query=filterQuery.trim().toLowerCase();
-    return !query||[row.name,row.path,row.id].some(value=>typeof value==='string'&&value.toLowerCase().includes(query));
+  function applyBranchFilter(branch){
+    const query=filterQuery.trim();
+    if(!query){
+      branch.searchAutoExpanded=false;
+      branch.searchToggleOverride=null;
+      branch.li.hidden=false;
+      for(const row of branch.sessionButtons.values())row.entry.hidden=false;
+      return true;
+    }
+    const wsDirect=matchesWorkspace(branch.item,query);
+    const matchedSessions=new Set();
+    for(const session of branch.sessions.values()){
+      if(matchesWorkspaceSession(branch.item,session,query))matchedSessions.add(session.id);
+    }
+    if(matchedSessions.size>0&&!wsDirect){
+      branch.li.hidden=false;
+      branch.searchAutoExpanded=true;
+      for(const [id,row] of branch.sessionButtons)row.entry.hidden=!matchedSessions.has(id);
+      if(menuState?.branch===branch&&!matchedSessions.has(menuState.id))closeSessionMenu();
+      return true;
+    }
+    if(wsDirect){
+      branch.li.hidden=false;
+      branch.searchAutoExpanded=false;
+      for(const row of branch.sessionButtons.values())row.entry.hidden=false;
+      return true;
+    }
+    branch.li.hidden=true;
+    branch.searchAutoExpanded=false;
+    for(const row of branch.sessionButtons.values())row.entry.hidden=true;
+    if(menuState?.branch===branch)closeSessionMenu();
+    return false;
+  }
+  function syncEmptyState(totalVisible=null,matchedCount=null){
+    const empty=$('workbench-empty');
+    if(!empty)return;
+    const total=totalVisible??rows.filter(row=>!isArchivedWorkspace(row)).length;
+    let matched=matchedCount;
+    if(matched===null){
+      matched=0;
+      for(const branch of branches.values())if(!branch.li.hidden)matched+=1;
+    }
+    empty.hidden=matched>0;
+    if(!empty.hidden)empty.textContent=total?'无匹配':'[空]';
   }
   function renderList(){
     const output=$('workbench-list');
@@ -921,16 +1003,12 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     for(const item of visible){
       let branch=branches.get(item.id);
       if(!branch){branch=branchFor(item);branches.set(item.id,branch);output.append(branch.li);}
-      branch.item=item;branch.li.hidden=!workspaceMatches(item);
-      if(!branch.li.hidden)matched+=1;
+      branch.item=item;
+      if(applyBranchFilter(branch))matched+=1;
       mark(branch);
     }
     if(output)output.hidden=false;
-    const empty=$('workbench-empty');
-    if(empty){
-      empty.hidden=matched>0;
-      if(!empty.hidden)empty.textContent=visible.length?'无匹配':'[空]';
-    }
+    syncEmptyState(visible.length,matched);
     markCurrent();tooltip.position();
   }
   function initialize(workspaces,current){
@@ -1053,7 +1131,18 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
   function manageWorkspace(id,failed){return run(()=>open(id),null,{manage:true,failed});}
   function bindSearch(){
     const search=$('workbench-search');
-    if(search)search.oninput=()=>{filterQuery=search.value;renderList();};
+    if(!search)return;
+    const sync=()=>{
+      const next=search.value??'';
+      if(next!==filterQuery){
+        filterQuery=next;
+        for(const branch of branches.values())branch.searchToggleOverride=null;
+      }
+      renderList();
+    };
+    search.oninput=sync;
+    search.addEventListener?.('search',sync);
+    search.addEventListener?.('compositionend',sync);
   }
   function bind(){
     bindSearch();

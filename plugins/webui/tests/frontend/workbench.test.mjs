@@ -781,3 +781,99 @@ test('pending approval sessions show an amber dot instead of the running spinner
   f.view.refreshSessionStatus();
   assert.equal(dot(open).hidden, true);
 });
+
+test('workspace search matches uppercase-starting workspaces and fuzzy-searches session titles and IDs across collapsed branches', async () => {
+  const S2 = '8475b0ce-ef1a-4460-9685-115dd4e45b6b';
+  const S3 = 'c0de1234-5678-4abc-9def-0123456789ab';
+  const a = {...row(A, '/home/lanyan/gitcode/AlphaRepo'), name: 'AlphaRepo'};
+  const b = {...row(B, '/home/lanyan/gitcode/andren'), name: 'andren'};
+  const sessionsByWs = {
+    [A]: [{id: S, title: 'Initialize Core Pipeline'}],
+    [B]: [
+      {id: S2, title: '评估http、websocket实现的可行性'},
+      {id: S3, title: 'andren 多智能体代码审核'},
+    ],
+  };
+  const f = picker({
+    list: async () => [a, b],
+    open: async id => [a, b].find(item => item.id === id),
+    directorySessions: async id => ({workspace: [a, b].find(item => item.id === id), sessions: sessionsByWs[id] ?? [], next_cursor: null, has_more: false}),
+    sessions: async id => ({sessions: sessionsByWs[id] ?? [], next_cursor: null, has_more: false}),
+  });
+  f.view.initialize([a, b], null);
+  await settle();
+
+  const search = f.get('workbench-search');
+  const [branchA, branchB] = f.get('workbench-list').children;
+  const panelOf = branch => descendants(branch).find(n => 'workspaceSessions' in n.dataset);
+  const sessionRowsOf = branch => descendants(panelOf(branch)).filter(n => n.className === 'workbench-session-row');
+  const panelA = panelOf(branchA), panelB = panelOf(branchB);
+
+  // Both start collapsed by default on a fresh session.
+  assert.equal(panelA.hidden, true);
+  assert.equal(panelB.hidden, true);
+
+  // Uppercase-starting workspace matching: exact, lowercase, uppercase, full-width, CamelCase initials.
+  for (const q of ['Alpha', 'alpha', 'ALPHA', 'Ａｌｐｈａ', 'AR']) {
+    search.value = q; search.oninput();
+    assert.equal(branchA.hidden, false, `AlphaRepo should match ${q}`);
+    assert.equal(branchB.hidden, true, `andren should not match ${q}`);
+  }
+
+  // Fuzzy session title search auto-expands collapsed branchB and shows only the matching session row.
+  search.value = '多智审'; search.oninput();
+  assert.equal(branchA.hidden, true);
+  assert.equal(branchB.hidden, false);
+  assert.equal(panelB.hidden, false, 'matching session should auto-expand its collapsed branch');
+  assert.deepEqual(sessionRowsOf(branchB).map(r => r.hidden), [true, false]);
+
+  // Fuzzy / case-insensitive / hyphen-stripped session ID search.
+  search.value = '8475B0ceef1a'; search.oninput();
+  assert.equal(branchA.hidden, true);
+  assert.equal(branchB.hidden, false);
+  assert.equal(panelB.hidden, false);
+  assert.deepEqual(sessionRowsOf(branchB).map(r => r.hidden), [false, true]);
+
+  // Combined workspace + session multi-token query.
+  search.value = 'andren http'; search.oninput();
+  assert.equal(branchA.hidden, true);
+  assert.equal(branchB.hidden, false);
+  assert.equal(panelB.hidden, false);
+  assert.deepEqual(sessionRowsOf(branchB).map(r => r.hidden), [false, true]);
+
+  // Clearing search restores all branches, all session rows, and the persisted collapsed state.
+  search.value = ''; search.oninput();
+  assert.equal(branchA.hidden, false);
+  assert.equal(branchB.hidden, false);
+  assert.equal(panelA.hidden, true);
+  assert.equal(panelB.hidden, true);
+  assert.deepEqual(sessionRowsOf(branchB).map(r => r.hidden), [false, false]);
+});
+
+test('active workbench search refreshes when async sessions arrive and branch loading toggles data-loading', async () => {
+  const S2 = '8475b0ce-ef1a-4460-9685-115dd4e45b6b';
+  const a = {...row(A, '/home/lanyan/gitcode/AlphaRepo'), name: 'AlphaRepo'};
+  let resolveSessions;
+  const f = picker({
+    list: async () => [a],
+    open: async () => a,
+    directorySessions: () => new Promise(resolve => { resolveSessions = resolve; }),
+  });
+  f.view.initialize([a], null);
+  const [branchA] = f.get('workbench-list').children;
+  const noteNode = descendants(branchA).find(n => n.className === 'workbench-branch-note');
+  assert.equal(noteNode.dataset.loading, 'true', 'loading branch should mark data-loading="true"');
+
+  // Type a session ID before sessions have resolved.
+  const search = f.get('workbench-search');
+  search.value = '8475b0'; search.oninput();
+  assert.equal(branchA.hidden, true);
+  assert.equal(f.get('workbench-empty').hidden, false);
+
+  // Resolve sessions asynchronously; the active filter must reveal the match immediately.
+  resolveSessions({workspace: a, sessions: [{id: S2, title: '延迟到达的会话'}], next_cursor: null, has_more: false});
+  await settle();
+  assert.equal(noteNode.dataset.loading, 'false');
+  assert.equal(branchA.hidden, false);
+  assert.equal(f.get('workbench-empty').hidden, true);
+});

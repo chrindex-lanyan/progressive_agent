@@ -9,6 +9,54 @@ const PERMISSION_HINTS = {
   'danger-full-access': '本地工具不受工作区隔离',
 };
 
+const THINKING_TONE_ALIASES = {
+  '': 'default',
+  default: 'default',
+  auto: 'default',
+  none: 'none',
+  off: 'none',
+  disabled: 'none',
+  minimal: 'low',
+  low: 'low',
+  medium: 'medium',
+  middle: 'medium',
+  mid: 'medium',
+  high: 'high',
+  xhigh: 'xhigh',
+  extra_high: 'xhigh',
+  'extra-high': 'xhigh',
+  very_high: 'xhigh',
+  'very-high': 'xhigh',
+  max: 'max',
+  maximum: 'max',
+  ultra: 'ultra',
+  extreme: 'ultra',
+};
+
+const THINKING_LABEL_TONES = {
+  默认: 'default',
+  继承模型默认: 'default',
+  关闭: 'none',
+  最低: 'low',
+  低: 'low',
+  中: 'medium',
+  高: 'high',
+  很高: 'xhigh',
+  最高: 'max',
+  极高: 'ultra',
+  极限: 'ultra',
+};
+
+export function thinkingToneForOption(option) {
+  const rawValue = String(option?.value ?? '').trim().toLowerCase();
+  if (Object.hasOwn(THINKING_TONE_ALIASES, rawValue)) return THINKING_TONE_ALIASES[rawValue];
+  const rawLabel = String(option?.label ?? '').trim();
+  if (Object.hasOwn(THINKING_LABEL_TONES, rawLabel)) return THINKING_LABEL_TONES[rawLabel];
+  const lowerLabel = rawLabel.toLowerCase();
+  if (Object.hasOwn(THINKING_TONE_ALIASES, lowerLabel)) return THINKING_TONE_ALIASES[lowerLabel];
+  return 'default';
+}
+
 function textOf(node) {
   return String(node?.textContent ?? '').trim();
 }
@@ -335,9 +383,11 @@ function createThinkingSlider(doc, controls) {
       const dot = doc.createElement('span');
       dot.className = 'composer-thinking-stop';
       dot.dataset.index = String(index);
+      dot.dataset.tone = thinkingToneForOption(option);
+      dot.dataset.value = option.value;
       if (dot.style) {
         const position = options.length > 1 ? index / (options.length - 1) : 0;
-        dot.style.left = `calc(7px + (100% - 14px) * ${position})`;
+        dot.style.left = `calc(9px + (100% - 18px) * ${position})`;
       }
       stopsNodes.push(dot);
       nodes.push(dot);
@@ -347,22 +397,35 @@ function createThinkingSlider(doc, controls) {
 
   function paint(index) {
     if (!options.length) return;
-    const current = optionAt(index);
+    const clamped = clampIndex(index);
+    const current = optionAt(clamped);
     const label = current?.label || '默认';
+    const tone = thinkingToneForOption(current);
     if (valueNode) valueNode.textContent = label;
     if (popoverValue) popoverValue.textContent = label;
     trigger.title = current?.label ? `思考档位：${current.label}` : '思考档位';
-    const progress = options.length > 1 ? clampIndex(index) / (options.length - 1) : 0;
+    for (const node of [control, trigger, popover, fill, thumb]) {
+      if (node?.dataset) node.dataset.tone = tone;
+    }
+    const progress = options.length > 1 ? clamped / (options.length - 1) : 0;
     if (fill) {
       fill.dataset.progress = String(progress);
-      if (fill.style) fill.style.width = `calc(7px + (100% - 14px) * ${progress})`;
+      if (fill.style) {
+        // 'default' renders the full prismatic spectrum across the bar; concrete
+        // stellar levels fill smoothly up to the active stop.
+        fill.style.width = tone === 'default'
+          ? '100%'
+          : `calc(9px + (100% - 18px) * ${progress})`;
+      }
     }
     if (thumb) {
       thumb.dataset.progress = String(progress);
-      if (thumb.style) thumb.style.left = `calc(7px + (100% - 14px) * ${progress})`;
+      if (thumb.style) thumb.style.left = `calc(9px + (100% - 18px) * ${progress})`;
     }
     for (const dot of stopsNodes) {
-      dot.dataset.filled = String(Number(dot.dataset.index) <= clampIndex(index));
+      const idx = Number(dot.dataset.index);
+      dot.dataset.filled = String(idx <= clamped);
+      dot.dataset.active = String(idx === clamped);
     }
     slider.setAttribute?.('aria-valuetext', current?.label || '');
     slider.title = current?.label ? `思考档位：${current.label}` : '思考档位';

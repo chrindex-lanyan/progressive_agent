@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createComposerPickers} from '../../static/composer-pickers.mjs';
+import {createComposerPickers, thinkingToneForOption} from '../../static/composer-pickers.mjs';
 
 class FakeNode {
   constructor(tag, id = '') {
@@ -372,4 +372,64 @@ test('thinking slider drag back to starting stop resets preview on release/close
   assert.equal(prevented, true);
   assert.equal(stopped, true);
   assert.equal(popover.hidden, true);
+});
+
+test('thinking slider maps every stellar-spectrum level onto control, fill, thumb and stops', () => {
+  const cases = [
+    ['', '默认', 'default'],
+    ['none', '关闭', 'none'],
+    ['low', '低', 'low'],
+    ['middle', '中', 'medium'],
+    ['medium', '中', 'medium'],
+    ['high', '高', 'high'],
+    ['xhigh', '很高', 'xhigh'],
+    ['max', '最高', 'max'],
+    ['ultra', '极高', 'ultra'],
+  ];
+  for (const [value, label, expected] of cases) {
+    assert.equal(thinkingToneForOption({value, label}), expected, `${value} -> ${expected}`);
+  }
+
+  const f = fixture();
+  const levelOptions = [
+    ['', '默认'],
+    ['none', '关闭'],
+    ['low', '低'],
+    ['medium', '中'],
+    ['high', '高'],
+    ['xhigh', '很高'],
+    ['max', '最高'],
+    ['ultra', '极高'],
+  ].map(([value, label]) => {
+    const o = node('option');
+    o.value = value;
+    o.textContent = label;
+    return o;
+  });
+  f.thinking.replaceChildren(...levelOptions);
+  f.thinking.value = '';
+  f.pickers.sync();
+
+  const control = f.nodes.get('composer-thinking-control');
+  const popover = f.nodes.get('composer-thinking-popover');
+  const fill = f.nodes.get('composer-thinking-fill');
+  const thumb = f.nodes.get('composer-thinking-thumb');
+  const stops = f.nodes.get('composer-thinking-stops');
+  assert.deepEqual(
+    stops.childNodes.map(dot => dot.dataset.tone),
+    ['default', 'none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+  );
+  assert.equal(control.dataset.tone, 'default');
+  assert.equal(fill.style.width, '100%', 'default spans the prismatic rainbow across the track');
+
+  const expectedTones = ['default', 'none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+  for (let i = 1; i < expectedTones.length; i++) {
+    f.slider.value = String(i);
+    f.slider.dispatch('input');
+    assert.equal(control.dataset.tone, expectedTones[i]);
+    assert.equal(popover.dataset.tone, expectedTones[i]);
+    assert.equal(fill.dataset.tone, expectedTones[i]);
+    assert.equal(thumb.dataset.tone, expectedTones[i]);
+    assert.equal(stops.childNodes[i].dataset.active, 'true');
+  }
 });

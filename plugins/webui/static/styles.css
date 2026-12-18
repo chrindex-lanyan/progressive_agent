@@ -6903,3 +6903,195 @@ button.list-fold-toggle.list-fold-toggle-inline{
   font-size:12px;
   border-radius:6px;
 }
+
+/* Stellar-spectrum thinking slider: sculpted recessed rail, luminous jewel orb
+   and Morgan-Keenan spectral tiers (Default rainbow -> None gray -> Low red-orange
+   -> Medium amber -> High yellow-white -> xhigh silver -> max blue-white -> ultra deep blue). */
+:root[data-style="material-design"] .composer-thinking-control[data-tone="default"],
+:root[data-style="material-design"] .composer-thinking-stop[data-tone="default"]{
+  --thinking-fill:var(--stellar-default-fill);
+  --thinking-core:var(--stellar-default-core);
+  --thinking-ring:var(--stellar-default-ring);
+  --thinking-glow:var(--stellar-default-glow);
+  --thinking-icon:var(--stellar-default-icon);
+}
+:root[data-style="material-design"] .composer-thinking-control[data-tone="none"],
+:root[data-style="material-design"] .composer-thinking-stop[data-tone="none"]{
+  --thinking-fill:var(--stellar-none-fill);
+  --thinking-core:var(--stellar-none-core);
+  --thinking-ring:var(--stellar-none-ring);
+  --thinking-glow:var(--stellar-none-glow);
+  --thinking-icon:var(--stellar-none-icon);
+}
+:root[data-style="material-design"] .composer-thinking-control[data-tone="low"],
+:root[data-style="material-design"] .composer-thinking-stop[data-tone="low"]{
+  --thinking-fill:var(--stellar-low-fill);
+  --thinking-core:var(--stellar-low-core);
+  --thinking-ring:var(--stellar-low-ring);
+  --thinking-glow:var(--stellar-low-glow);
+  --thinking-icon:var(--stellar-low-icon);
+}
+:root[data-style="material-design"] .composer-thinking-control[data-tone="medium"],
+:root[data-style="material-design"] .composer-thinking-stop[data-tone="medium"]{
+  --thinking-fill:var(--stellar-medium-fill);
+  --thinking-core:var(--stellar-medium-core);
+  --thinking-ring:var(--stellar-medium-ring);
+  --thinking-glow:var(--stellar-medium-glow);
+  --thinking-icon:var(--stellar-medium-icon);
+}
+:root[data-style="material-design"] .composer-thinking-control[data-tone="high"],
+:root[data-style="material-design"] .composer-thinking-stop[data-tone="high"]{
+  --thinking-fill:var(--stellar-high-fill);
+  --thinking-core:var(--stellar-high-core);
+  --thinking-ring:var(--stellar-high-ring);
+  --thinking-glow:var(--stellar-high-glow);
+  --thinking-icon:var(--stellar-high-icon);
+}
+:root[data-style="material-design"] .composer-thinking-control[data-tone="xhigh"],
+:root[data-style="material-design"] .composer-thinking-stop[data-tone="xhigh"]{
+  --thinking-fill:var(--stellar-xhigh-fill);
+  --thinking-core:var(--stellar-xhigh-core);
+  --thinking-ring:var(--stellar-xhigh-ring);
+  --thinking-glow:var(--stellar-xhigh-glow);
+  --thinking-icon:var(--stellar-xhigh-icon);
+}
+:root[data-style="material-design"] .composer-thinking-control[data-tone="max"],
+:root[data-style="material-design"] .composer-thinking-stop[data-tone="max"]{
+  --thinking-fill:var(--stellar-max-fill);
+  --thinking-core:var(--stellar-max-core);
+  --thinking-ring:var(--stellar-max-ring);
+  --thinking-glow:var(--stellar-max-glow);
+  --thinking-icon:var(--stellar-max-icon);
+}
+:root[data-style="material-design"] .composer-thinking-control[data-tone="ultra"],
+:root[data-style="material-design"] .composer-thinking-stop[data-tone="ultra"]{
+  --thinking-fill:var(--stellar-ultra-fill);
+  --thinking-core:var(--stellar-ultra-core);
+  --thinking-ring:var(--stellar-ultra-ring);
+  --thinking-glow:var(--stellar-ultra-glow);
+  --thinking-icon:var(--stellar-ultra-icon);
+}
+:root[data-style="material-design"] .composer-thinking-control[data-tone] .composer-thinking-icon{
+  color:var(--thinking-icon,var(--blue));
+  opacity:.95;
+  transition:color .16s ease;
+}
+:root[data-style="material-design"] .composer-thinking-control[data-tone] .composer-thinking-value{
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+}
+:root[data-style="material-design"] .composer-thinking-control[data-tone] .composer-thinking-value::before{
+  content:"";
+  width:7px;
+  height:7px;
+  border-radius:50%;
+  flex:none;
+  background:var(--thinking-core,var(--blue));
+  box-shadow:inset 0 0 0 1px var(--thinking-ring,var(--blue-fill));
+  transition:background .18s ease,box-shadow .18s ease;
+}
+:root[data-style="material-design"] .composer-thinking-popover{
+  width:268px;
+  padding:12px 14px 11px;
+  border-radius:14px;
+  border:1px solid var(--line);
+  background:var(--card-bg);
+  box-shadow:var(--shadow-lg),var(--card-edge-shadow);
+}
+:root[data-style="material-design"] .composer-thinking-popover-head{
+  align-items:center;
+  margin-bottom:9px;
+}
+:root[data-style="material-design"] .composer-thinking-popover-title{
+  font-size:11.5px;
+  font-weight:600;
+  color:var(--muted-strong);
+}
+:root[data-style="material-design"] .composer-thinking-popover-value{
+  display:inline-flex;
+  align-items:center;
+  gap:6px;
+  padding:2px 9px 2px 7px;
+  border-radius:999px;
+  border:1px solid var(--line-soft);
+  background:var(--soft);
+  font-size:11.5px;
+  font-weight:650;
+  line-height:1.4;
+  color:var(--text-strong);
+}
+:root[data-style="material-design"] .composer-thinking-popover[data-tone] .composer-thinking-popover-value::before{
+  content:"";
+  width:8px;
+  height:8px;
+  border-radius:50%;
+  flex:none;
+  background:var(--thinking-core,var(--blue-fill));
+  box-shadow:inset 0 0 0 1px var(--thinking-ring,var(--blue-fill)),var(--thinking-glow,none);
+  transition:background .18s ease,box-shadow .18s ease;
+}
+:root[data-style="material-design"] .composer-thinking-slider{
+  height:28px;
+}
+:root[data-style="material-design"] .composer-thinking-track{
+  height:10px;
+  border-radius:999px;
+  background:var(--soft);
+  box-shadow:var(--recess-shadow),inset 0 0 0 1px var(--line);
+  overflow:hidden;
+}
+:root[data-style="material-design"] .composer-thinking-fill{
+  width:9px;
+  border-radius:999px;
+  background:var(--thinking-fill,linear-gradient(90deg,var(--blue-fill),var(--accent-rail)));
+  transition:width .14s var(--ease),background .2s ease;
+}
+:root[data-style="material-design"] .composer-thinking-fill[data-tone="default"]{
+  opacity:.86;
+}
+:root[data-style="material-design"] .composer-thinking-stop{
+  width:5px;
+  height:5px;
+  border-radius:50%;
+  background:var(--thinking-core,var(--line-strong));
+  box-shadow:0 0 0 1px var(--thinking-ring,var(--line-strong));
+  opacity:.72;
+  transition:transform .14s ease,opacity .14s ease,background .18s ease;
+}
+:root[data-style="material-design"] .composer-thinking-stop[data-filled="true"]{
+  opacity:.92;
+  background:var(--card-bg);
+  box-shadow:0 0 0 1px var(--thinking-ring,var(--line-strong));
+}
+:root[data-style="material-design"] .composer-thinking-stop[data-active="true"]{
+  opacity:0;
+}
+:root[data-style="material-design"] .composer-thinking-thumb{
+  width:18px;
+  height:18px;
+  border:2.5px solid var(--thinking-ring,var(--blue-fill));
+  background:var(--thinking-core,var(--card-bg));
+  box-shadow:var(--thinking-glow,none),var(--shadow-sm);
+  transition:left .10s var(--ease),transform .14s var(--ease),background .18s ease,border-color .18s ease,box-shadow .18s ease;
+}
+:root[data-style="material-design"] .composer-thinking-slider:hover .composer-thinking-thumb{
+  transform:translate(-50%,-50%) scale(1.07);
+}
+:root[data-style="material-design"] .composer-thinking-slider:active .composer-thinking-thumb{
+  transform:translate(-50%,-50%) scale(1.14);
+}
+:root[data-style="material-design"] .composer-thinking-range{
+  height:28px;
+}
+:root[data-style="material-design"] .composer-thinking-range::-webkit-slider-runnable-track{
+  height:28px;
+}
+:root[data-style="material-design"] .composer-thinking-scale{
+  margin-top:5px;
+  padding:0 2px;
+}
+:root[data-style="material-design"] .composer-thinking-scale span{
+  font-size:11px;
+  color:var(--muted);
+}

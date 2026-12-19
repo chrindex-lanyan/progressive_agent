@@ -876,10 +876,47 @@ def main(argv: Sequence[str] | None = None, root: Path | None = None) -> int:
         action="store_true",
         help="Do not auto-cross-compile Linux musl pa-helper binaries with rust-lld.",
     )
+    parser.add_argument(
+        "--linux-host",
+        default=None,
+        help=(
+            "Optional SSH host (or PA_LINUX_BUILD_HOST) to also build Linux WebUI "
+            ".tar.gz and Desktop .AppImage via ./pack.sh and download them locally."
+        ),
+    )
+    parser.add_argument(
+        "--linux-repo",
+        default=None,
+        help=(
+            "Optional existing Git repo path on --linux-host to share Git objects "
+            "and Cargo build caches (falls back to PA_LINUX_BUILD_REPO or auto-detect)."
+        ),
+    )
+    parser.add_argument(
+        "--linux-only",
+        action="store_true",
+        help="Skip local Windows build and only run the remote --linux-host build.",
+    )
+    parser.add_argument(
+        "--linux-platform",
+        choices=("linux", "linux-musl", "linux-gnu"),
+        default="linux",
+        help="Platform selector forwarded to remote ./pack.sh (default: linux).",
+    )
+    parser.add_argument(
+        "--linux-arch",
+        default=None,
+        help="Optional architecture forwarded to remote ./pack.sh (e.g. x86_64, aarch64).",
+    )
     args = parser.parse_args(argv)
 
     repo_root = (root or Path(__file__).resolve().parent.parent).resolve()
     try:
+        linux_host = (args.linux_host or os.environ.get("PA_LINUX_BUILD_HOST") or "").strip() or None
+        linux_repo = (args.linux_repo or os.environ.get("PA_LINUX_BUILD_REPO") or "").strip() or None
+        if args.linux_only and not linux_host:
+            raise PackError("--linux-only requires --linux-host (or PA_LINUX_BUILD_HOST)")
+
         out_dir = Path(os.environ["PACK_OUT_DIR"]).resolve() if os.environ.get("PACK_OUT_DIR") else repo_root
         out_dir.mkdir(parents=True, exist_ok=True)
         source = _resolve_build_source(repo_root, args.rc_version)
@@ -888,90 +925,122 @@ def main(argv: Sequence[str] | None = None, root: Path | None = None) -> int:
         version_source = source.version_source
         is_rc = args.rc_version is not None
         rc_head = source.git.head_commit if is_rc else None
-        ssh_expected = _ssh_plugin_expected(repo_root)
-        helper_x86_64, helper_aarch64 = _resolve_helper_assets(
-            args.helper_x86_64 or os.environ.get("PA_HELPER_X86_64"),
-            args.helper_aarch64 or os.environ.get("PA_HELPER_AARCH64"),
-        )
-        if ssh_expected and not args.no_build_helpers:
-            helper_x86_64, helper_aarch64 = _auto_build_linux_helpers(
-                repo_root,
+
+        if not args.linux_only:
+            ssh_expected = _ssh_plugin_expected(repo_root)
+            helper_x86_64, helper_aarch64 = _resolve_helper_assets(
+                args.helper_x86_64 or os.environ.get("PA_HELPER_X86_64"),
+                args.helper_aarch64 or os.environ.get("PA_HELPER_AARCH64"),
+            )
+            if ssh_expected and not args.no_build_helpers:
+                helper_x86_64, helper_aarch64 = _auto_build_linux_helpers(
+                    repo_root,
+                    helper_x86_64,
+                    helper_aarch64,
+                    debug=args.debug,
+                    version=normalized_version,
+                )
+            helper_x86_64, helper_aarch64 = _require_ssh_helper_assets(
                 helper_x86_64,
                 helper_aarch64,
-                debug=args.debug,
-                version=normalized_version,
+                ssh_included=ssh_expected,
+                strict=is_rc,
             )
-        helper_x86_64, helper_aarch64 = _require_ssh_helper_assets(
-            helper_x86_64,
-            helper_aarch64,
-            ssh_included=ssh_expected,
-            strict=is_rc,
-        )
-        release_dir_name = f"release-{release_version}-{PRODUCT}" + ("-debug" if args.debug else "")
-        if args.package in ("all", "webui"):
-            _validate_existing_output(out_dir / release_dir_name, is_dir=True)
-            webui_zip = out_dir / f"{release_dir_name}-{args.target}.zip"
-            _validate_existing_output(webui_zip, is_dir=False)
-            _validate_existing_output(Path(f"{webui_zip}.sha256"), is_dir=False)
-        bin_dir = _cargo_build_workspace(repo_root, args.target, args.debug, normalized_version)
-        if rc_head is not None:
-            _recheck_head(repo_root, rc_head, "during workspace build", require_clean=True)
+            release_dir_name = f"release-{release_version}-{PRODUCT}" + ("-debug" if args.debug else "")
+            if args.package in ("all", "webui"):
+                _validate_existing_output(out_dir / release_dir_name, is_dir=True)
+                webui_zip = out_dir / f"{release_dir_name}-{args.target}.zip"
+                _validate_existing_output(webui_zip, is_dir=False)
+                _validate_existing_output(Path(f"{webui_zip}.sha256"), is_dir=False)
+            bin_dir = _cargo_build_workspace(repo_root, args.target, args.debug, normalized_version)
+            if rc_head is not None:
+                _recheck_head(repo_root, rc_head, "during workspace build", require_clean=True)
 
-        if args.package in ("all", "webui"):
-            rel_dir, webui_zip, webui_sha = _stage_webui_package(
-                repo_root,
-                bin_dir,
-                out_dir,
-                release_dir_name,
-                args.target,
-                normalized_version,
-                release_version,
-                version_source,
-                args.debug,
-                helper_x86_64=helper_x86_64,
-                helper_aarch64=helper_aarch64,
-                git_state=source.git,
-                strict_helpers=is_rc,
-            )
-            print(f"webui release directory: {rel_dir}")
-            print(f"webui archive: {webui_zip}")
-            print(f"webui archive sha256: {webui_sha}")
-
-        if args.package in ("all", "desktop"):
-            if args.desktop_bundle == "nsis":
-                installer, sha = _build_desktop_nsis(
+            if args.package in ("all", "webui"):
+                rel_dir, webui_zip, webui_sha = _stage_webui_package(
                     repo_root,
                     bin_dir,
                     out_dir,
                     release_dir_name,
                     args.target,
                     normalized_version,
+                    release_version,
+                    version_source,
                     args.debug,
                     helper_x86_64=helper_x86_64,
                     helper_aarch64=helper_aarch64,
+                    git_state=source.git,
                     strict_helpers=is_rc,
-                    rc_head=rc_head,
                 )
-                print(f"desktop installer: {installer}")
-                print(f"desktop installer sha256: {sha}")
-            else:
-                desktop_exe = _cargo_build_desktop_binary(repo_root, args.target, args.debug, normalized_version)
-                if rc_head is not None:
-                    _recheck_head(repo_root, rc_head, "during desktop build", require_clean=True)
-                desktop_zip, sha = _stage_desktop_portable(
+                print(f"webui release directory: {rel_dir}")
+                print(f"webui archive: {webui_zip}")
+                print(f"webui archive sha256: {webui_sha}")
+
+            if args.package in ("all", "desktop"):
+                if args.desktop_bundle == "nsis":
+                    installer, sha = _build_desktop_nsis(
+                        repo_root,
+                        bin_dir,
+                        out_dir,
+                        release_dir_name,
+                        args.target,
+                        normalized_version,
+                        args.debug,
+                        helper_x86_64=helper_x86_64,
+                        helper_aarch64=helper_aarch64,
+                        strict_helpers=is_rc,
+                        rc_head=rc_head,
+                    )
+                    print(f"desktop installer: {installer}")
+                    print(f"desktop installer sha256: {sha}")
+                else:
+                    desktop_exe = _cargo_build_desktop_binary(repo_root, args.target, args.debug, normalized_version)
+                    if rc_head is not None:
+                        _recheck_head(repo_root, rc_head, "during desktop build", require_clean=True)
+                    desktop_zip, sha = _stage_desktop_portable(
+                        repo_root,
+                        bin_dir,
+                        desktop_exe,
+                        out_dir,
+                        release_dir_name,
+                        normalized_version,
+                        helper_x86_64=helper_x86_64,
+                        helper_aarch64=helper_aarch64,
+                        strict_helpers=is_rc,
+                        rc_head=rc_head,
+                    )
+                    print(f"desktop portable archive: {desktop_zip}")
+                    print(f"desktop portable sha256: {sha}")
+
+        if linux_host:
+            import importlib.util
+
+            remote_script = Path(__file__).resolve().with_name("pack_remote_linux.py")
+            spec = importlib.util.spec_from_file_location("pack_remote_linux", remote_script)
+            if spec is None or spec.loader is None:
+                raise PackError(f"cannot load remote Linux packager module: {remote_script}")
+            remote_mod = importlib.util.module_from_spec(spec)
+            sys.modules["pack_remote_linux"] = remote_mod
+            spec.loader.exec_module(remote_mod)
+            try:
+                linux_artifacts = remote_mod.build_remote_linux(
                     repo_root,
-                    bin_dir,
-                    desktop_exe,
                     out_dir,
-                    release_dir_name,
-                    normalized_version,
-                    helper_x86_64=helper_x86_64,
-                    helper_aarch64=helper_aarch64,
-                    strict_helpers=is_rc,
-                    rc_head=rc_head,
+                    remote_mod.RemoteLinuxOptions(
+                        host=linux_host,
+                        package=args.package,
+                        platform=args.linux_platform,
+                        arch=args.linux_arch,
+                        debug=args.debug,
+                        rc_version=args.rc_version,
+                        remote_repo=linux_repo,
+                    ),
                 )
-                print(f"desktop portable archive: {desktop_zip}")
-                print(f"desktop portable sha256: {sha}")
+            except remote_mod.RemotePackError as exc:
+                raise PackError(str(exc)) from exc
+            for item in linux_artifacts:
+                print(f"linux artifact: {item.path}")
+                print(f"linux artifact sha256: {item.sha256}")
     except PackError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

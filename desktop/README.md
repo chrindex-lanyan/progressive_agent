@@ -103,13 +103,17 @@ Progressive Agent 的桌面壳（支持 **Linux x86_64** 与 **Windows x64**）�
 - Microsoft Edge WebView2 Runtime（Windows 11 默认自带）
 - 可选：`cargo install tauri-cli --version '^2' --locked`（仅在需要 `--desktop-bundle nsis` 生成 NSIS 安装包时需要）
 
-在仓库根目录执行统一打包入口（默认同时构建 WebUI `.zip` 与便携桌面 `.zip` 及 `.sha256`）：
+在仓库根目录执行统一打包入口（默认同时构建 WebUI `.zip` 与便携桌面 `.zip` 及 `.sha256`，并自动交叉编译内嵌 Linux `x86_64` / `aarch64` musl `pa-helper`）：
 
 ```powershell
 .\pack.ps1                              # 同时构建 WebUI .zip 与便携桌面 .zip
 .\pack.ps1 --package desktop            # 仅构建便携桌面 .zip
 .\pack.ps1 --package desktop --desktop-bundle nsis   # 构建 NSIS 安装包（需 cargo-tauri）
+.\pack.ps1 --linux-host <ssh-host>      # 本机构建 Windows + SSH 远端构建 Linux 并回传校验产物
+.\pack.ps1 --linux-host <ssh-host> --linux-only      # 仅触发远端 Linux 构建并回传产物
 ```
+
+也可通过环境变量 `PA_LINUX_BUILD_HOST`（可选 `PA_LINUX_BUILD_REPO`）指定默认 Linux 构建主机；远端构建在隔离临时目录执行并复用已有 Cargo 缓存，不修改远端工作区。
 
 分步构建桌面端或调试运行（因根目录 `.cargo/config.toml` 默认指向 Linux musl，Windows 手工运行 Cargo 需显式传 `--target x86_64-pc-windows-msvc`）：
 

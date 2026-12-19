@@ -655,6 +655,15 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
             self.assertEqual(env["PA_BUILD_VERSION"], "0.2.5")
             self.assertIn("aarch64-unknown-linux-musl", stderr.getvalue())
 
+    def test_linux_only_requires_linux_host(self) -> None:
+        pack_mod = _load_module("pack_windows_linux_only_test", PACK_SCRIPT)
+        stderr = StringIO()
+        with mock.patch.dict(os.environ, {"PA_LINUX_BUILD_HOST": ""}), \
+             redirect_stderr(stderr):
+            code = pack_mod.main(["--linux-only"], root=REPO_ROOT)
+        self.assertEqual(code, 1)
+        self.assertIn("--linux-host", stderr.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -38,7 +38,7 @@ def profile_commands(profile: str, *, rust_ignored_only: bool = False) -> list[t
         ]
     webui = [("webui frontend", _node_tests()),
              ("webui rendering", ["node", str(ROOT / "scripts/test_ui_rendering.js")])]
-    deepseek = ("python deepseek plugin", [*python, str(ROOT / "plugins/python-deepseek/test_plugin.py")])
+    deepseek = ("python deepseek example", [*python, str(ROOT / "examples/plugins/python-deepseek/test_plugin.py")])
     if profile == "portable":
         return [
             ("docs", [*python, str(ROOT / "scripts/check_docs.py")]),

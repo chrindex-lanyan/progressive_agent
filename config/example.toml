@@ -246,7 +246,7 @@ idle_timeout_seconds = 1800
 # [catalog]
 # default = { provider_id = "deepseek", model_id = "flash" }
 # [catalog.providers.deepseek]
-# plugin = "deepseek" # Python 3 预置插件模型传输；省略则使用 Core 传输
+# plugin = "deepseek" # 原生 Rust 预置插件（pa-provider-deepseek）；省略则使用 Core 传输
 # web_search = true # 独立 Search API；同时仅启用一个搜索服务商
 # name = "DeepSeek"
 # enabled = true

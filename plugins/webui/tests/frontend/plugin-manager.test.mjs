@@ -387,10 +387,10 @@ test('concurrent log loading does not deadlock busy operations or drop openDetai
 
 test('standard-protocol provider plugins delegate credentials to Model Providers while custom-protocol provider plugins keep their own schema form', async () => {
   let deepseek = {
-    id: 'python-deepseek', name: 'python-deepseek', title: 'DeepSeek 模型插件（Python）', version: '0.1.0',
-    kind: 'provider', lifecycle: 'oneshot', origin: 'local', installed: true, enabled: true, protected: false,
-    runtime_state: 'ready', restart_required: false, command: 'python3', args: ['run.py'], env_allowlist: ['PATH'],
-    capabilities: ['provider.chat'], has_config_schema: false, config_managed_by: 'provider.settings',
+    id: 'deepseek', name: 'deepseek', title: 'DeepSeek 预置插件', version: '0.2.5',
+    kind: 'provider', lifecycle: 'oneshot', origin: 'preset', installed: true, enabled: true, protected: false,
+    runtime_state: 'ready', restart_required: false, command: 'pa-provider-deepseek', args: [], env_allowlist: [],
+    capabilities: ['provider.chat', 'web.search'], has_config_schema: false, config_managed_by: 'provider.settings',
     provides: {display_aware: false, tools: [], media_types: [], providers: [{id: 'deepseek', protocol: 'deep_seek'}]},
   };
   const customProto = {
@@ -411,7 +411,7 @@ test('standard-protocol provider plugins delegate credentials to Model Providers
   const rpc = {
     async call(method, params) {
       if (method === 'plugin.list') return {revision: 1, plugins: [WEBUI, deepseek, customProto], bundled: [], warnings: [], restart_required: false};
-      if (method === 'plugin.disable' && params.id === 'python-deepseek') {
+      if (method === 'plugin.disable' && params.id === 'deepseek') {
         deepseek = {...deepseek, enabled: false, runtime_state: 'stopped'};
         return {revision: 2, plugin: deepseek, restart_required: true};
       }
@@ -434,7 +434,7 @@ test('standard-protocol provider plugins delegate credentials to Model Providers
   assert.deepEqual(changedEvents.at(-1), ['deepseek', 'custom-gw']);
 
   // Standard-protocol provider plugin delegates endpoint & credentials to Provider Settings.
-  await view.openDetail('python-deepseek');
+  await view.openDetail('deepseek');
   const dsForm = doc.getElementById('pm-config-form');
   assert.match(descendants(dsForm).map(n => n.textContent).join(' '), /模型服务商/);
   assert.equal(descendants(dsForm).find(n => n.id === 'pm-cfg-raw'), undefined);
@@ -447,7 +447,7 @@ test('standard-protocol provider plugins delegate credentials to Model Providers
   await view.openDetail('custom-proto');
   assert.ok(descendants(doc.getElementById('pm-config-form')).find(n => n.id === 'pm-cfg-custom_token'));
 
-  // Disabling python-deepseek notifies Settings immediately with updated enabled provider IDs.
+  // Disabling deepseek notifies Settings immediately with updated enabled provider IDs.
   const toggle = descendants(doc.getElementById('pm-list')).find(n => n.tagName === 'INPUT' && n.type === 'checkbox' && !n.disabled);
   toggle.checked = false;
   await toggle.onchange();

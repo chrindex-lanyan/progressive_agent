@@ -6,10 +6,11 @@
 #   desktop/scripts/stage-runtime.sh [CORE] [WEBUI] [VERSION]
 #
 # Optional environment variables:
-#   PA_STAGE_DEST     Override staging destination (default: desktop/runtime)
-#   PA_SSH_PLUGIN     Path to pa-workspace-ssh binary (default: sibling of CORE)
-#   PA_HELPER_X86_64  Path to linux/x86_64 pa-helper binary
-#   PA_HELPER_AARCH64 Path to linux/aarch64 pa-helper binary
+#   PA_STAGE_DEST       Override staging destination (default: desktop/runtime)
+#   PA_SSH_PLUGIN       Path to pa-workspace-ssh binary (default: sibling of CORE)
+#   PA_DEEPSEEK_PLUGIN  Path to pa-provider-deepseek binary (default: sibling of CORE)
+#   PA_HELPER_X86_64    Path to linux/x86_64 pa-helper binary
+#   PA_HELPER_AARCH64   Path to linux/aarch64 pa-helper binary
 #
 # Runtime binaries are never committed.
 set -euo pipefail
@@ -122,6 +123,31 @@ PY
         install -m 0644 "$helper_arm64" "$dest/plugins/ssh/helpers/aarch64/pa-helper"
         staged_paths+=("plugins/ssh/helpers/aarch64/pa-helper")
     fi
+fi
+
+# Preset native Rust DeepSeek provider/search plugin (pa-provider-deepseek).
+if [[ -n "${PA_DEEPSEEK_PLUGIN:-}" && ! -x "$PA_DEEPSEEK_PLUGIN" ]]; then
+    printf 'error: PA_DEEPSEEK_PLUGIN is missing or not executable: %s\n' "$PA_DEEPSEEK_PLUGIN" >&2
+    exit 1
+fi
+deepseek_plugin=${PA_DEEPSEEK_PLUGIN:-"$core_dir/pa-provider-deepseek"}
+if [[ -x "$deepseek_plugin" && -f "$repo_dir/plugins/deepseek/plugin.json" ]]; then
+    install -d -m 0755 "$dest/plugins/deepseek"
+    install -m 0755 "$deepseek_plugin" "$dest/plugins/deepseek/pa-provider-deepseek"
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$repo_dir/plugins/deepseek/plugin.json" "$dest/plugins/deepseek/plugin.json" "$version" <<'PY'
+import json, sys
+from pathlib import Path
+src, dst, ver = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+data = json.loads(src.read_text(encoding="utf-8"))
+data["version"] = ver
+dst.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+PY
+        chmod 0644 "$dest/plugins/deepseek/plugin.json"
+    else
+        install -m 0644 "$repo_dir/plugins/deepseek/plugin.json" "$dest/plugins/deepseek/plugin.json"
+    fi
+    staged_paths+=("plugins/deepseek/pa-provider-deepseek" "plugins/deepseek/plugin.json")
 fi
 
 tmp_manifest=$(mktemp "$dest/.runtime-manifest.json.XXXXXX")

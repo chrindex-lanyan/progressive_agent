@@ -30,7 +30,11 @@ pub const REGISTRY_VERSION: u32 = 1;
 pub const CONFIG_VERSION: u32 = 1;
 pub const BUILTIN_WEBUI_ID: &str = "webui";
 pub const PRESET_SSH_ID: &str = "ssh";
-const PRESET_PLUGIN_DIRS: &[&str] = &[PRESET_SSH_ID];
+pub const PRESET_DEEPSEEK_ID: &str = "deepseek";
+/// Bundled first-party presets `(dir_name, warn_if_missing)`.
+/// `ssh` warns if missing from a release layout; `deepseek` is seeded
+/// automatically whenever bundled alongside Core without warning on minimal fixtures.
+const PRESET_PLUGIN_SPECS: &[(&str, bool)] = &[(PRESET_SSH_ID, true), (PRESET_DEEPSEEK_ID, false)];
 
 pub const MAX_PLUGINS: usize = 64;
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
@@ -732,7 +736,7 @@ impl PluginRegistry {
             }
         };
         let mut changed = false;
-        for preset_dir_name in PRESET_PLUGIN_DIRS {
+        for &(preset_dir_name, warn_if_missing) in PRESET_PLUGIN_SPECS {
             if doc.seeded_presets.iter().any(|id| id == preset_dir_name) {
                 // Respect user uninstall (no record in `doc.plugins`), but if
                 // the preset is still installed and its persisted `source_path`
@@ -810,7 +814,9 @@ impl PluginRegistry {
             }
             let dir = bundled_dir.join(preset_dir_name);
             if !dir.join(MANIFEST_FILE).is_file() {
-                warnings.push(format!("preset_missing:{preset_dir_name}"));
+                if warn_if_missing {
+                    warnings.push(format!("preset_missing:{preset_dir_name}"));
+                }
                 continue;
             }
             let Some(path_str) = dir.to_str() else {
@@ -1551,6 +1557,7 @@ fn is_preset_source_path(source_path: &str, bundled_preset_dir: &Path) -> bool {
     crate::platform::paths_equal(&existing, &target)
         || source_path.contains("/.mount_")
         || source_path.contains("/desktop-runtime/")
+        || source_path.contains("\\desktop-runtime\\")
 }
 
 fn discover_bundled(dir: Option<&Path>, installed: &HashSet<String>) -> Vec<Value> {

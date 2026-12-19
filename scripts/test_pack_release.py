@@ -167,7 +167,23 @@ class PackTests(unittest.TestCase):
             "release-*/\n*.tar.gz\n*.AppImage\n*.AppImage.sha256\n"
             "target*/\nconfig/local.toml\n.progressive-agent/\ntmp/\n.env\n",
         )
-        self.write("plugins/python-deepseek/run.py", "# DeepSeek preset fixture\n")
+        self.write(
+            "plugins/deepseek/Cargo.toml",
+            '[package]\nname="pa-provider-deepseek"\nversion="99.88.77"\n',
+        )
+        self.write(
+            "plugins/deepseek/plugin.json",
+            json.dumps(
+                {
+                    "id": "deepseek",
+                    "name": "deepseek",
+                    "version": "99.88.77",
+                    "kind": "provider",
+                    "command": "pa-provider-deepseek",
+                }
+            )
+            + "\n",
+        )
         self.write(
             "plugins/webui/Cargo.toml",
             '[package]\nname="pa-webui"\nversion="99.88.77"\n',
@@ -259,7 +275,7 @@ if 'metadata' in args:
    }))
    raise SystemExit(0)
  packages=[]
- for name,manifest,binary in [('progressive_agent','Cargo.toml','progressive-agent'),('pa-webui','plugins/webui/Cargo.toml','webui')]:
+ for name,manifest,binary in [('progressive_agent','Cargo.toml','progressive-agent'),('pa-webui','plugins/webui/Cargo.toml','webui'),('pa-provider-deepseek','plugins/deepseek/Cargo.toml','pa-provider-deepseek')]:
   packages.append({'name':name,'version':'99.88.77','id':name,'manifest_path':str(root/manifest),'targets':[{'name':binary,'kind':['bin']}]})
  if os.environ.get('FAKE_CORE_OWNS_PLUGIN'):
   packages[0]['targets'].append(packages[1]['targets'].pop())
@@ -273,7 +289,7 @@ elif 'build' in args:
  triple=args[args.index('--target')+1]
  profile='release' if '--release' in args else 'debug'
  out=target/triple/profile;out.mkdir(parents=True,exist_ok=True)
- names=['progressive-agent'] if os.environ.get('FAKE_MISSING_WEBUI') else ['progressive-agent','webui']
+ names=['progressive-agent'] if os.environ.get('FAKE_MISSING_WEBUI') else ['progressive-agent','webui','pa-provider-deepseek']
  if os.environ.get('FAKE_WITH_SSH_HELPER'):
   names.extend(['pa-workspace-ssh','pa-helper'])
  for name in names:
@@ -515,11 +531,17 @@ raise SystemExit(0)
             runtime_files["plugins/webui/webui"],
             self.sha(release / "plugins/webui/webui"),
         )
+        self.assertEqual(
+            runtime_files["plugins/deepseek/pa-provider-deepseek"],
+            self.sha(release / "plugins/deepseek/pa-provider-deepseek"),
+        )
+        self.assertIn("plugins/deepseek/plugin.json", runtime_files)
 
         for name in [
             "progressive-agent",
             "plugins/webui/webui",
-            "plugins/python-deepseek/run.py",
+            "plugins/deepseek/pa-provider-deepseek",
+            "plugins/deepseek/plugin.json",
             "LICENSE",
             "THIRD_PARTY_NOTICES.md",
             "README.md",
@@ -561,8 +583,16 @@ raise SystemExit(0)
                     self.assertNotIn(b"NEVER_PACKAGE", tar.extractfile(info).read())
         manifest = json.loads((release / "MANIFEST.json").read_text())
         self.assertEqual(
-            manifest["file_sha256"]["plugins/python-deepseek/run.py"],
-            self.sha(self.root / "plugins/python-deepseek/run.py"),
+            manifest["file_sha256"]["plugins/deepseek/pa-provider-deepseek"],
+            self.sha(release / "plugins/deepseek/pa-provider-deepseek"),
+        )
+        staged_ds_manifest = json.loads(
+            (release / "plugins/deepseek/plugin.json").read_text()
+        )
+        self.assertEqual(staged_ds_manifest["version"], "1.2.3")
+        self.assertEqual(
+            manifest["file_sha256"]["plugins/deepseek/plugin.json"],
+            self.sha(release / "plugins/deepseek/plugin.json"),
         )
         self.assertIn("1.2.3", json.dumps(manifest))
         self.assertNotIn("99.88.77", release.name)

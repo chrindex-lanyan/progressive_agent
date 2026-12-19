@@ -36,9 +36,11 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
             core = bins / "progressive-agent.exe"
             webui = bins / "webui.exe"
             ssh = bins / "pa-workspace-ssh.exe"
+            deepseek = bins / "pa-provider-deepseek.exe"
             core.write_bytes(b"fake-core-exe")
             webui.write_bytes(b"fake-webui-exe")
             ssh.write_bytes(b"fake-ssh-exe")
+            deepseek.write_bytes(b"fake-deepseek-exe")
 
             dest = root / "staged-runtime"
             manifest = stage_mod.stage_runtime(
@@ -51,15 +53,27 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
             self.assertIn("plugins/webui/webui.exe", paths)
             self.assertIn("plugins/ssh/pa-workspace-ssh.exe", paths)
             self.assertIn("plugins/ssh/plugin.json", paths)
+            self.assertIn("plugins/deepseek/pa-provider-deepseek.exe", paths)
+            self.assertIn("plugins/deepseek/plugin.json", paths)
             self.assertEqual(
                 paths["progressive-agent.exe"],
                 hashlib.sha256(b"fake-core-exe").hexdigest(),
+            )
+            self.assertEqual(
+                paths["plugins/deepseek/pa-provider-deepseek.exe"],
+                hashlib.sha256(b"fake-deepseek-exe").hexdigest(),
             )
             ssh_manifest = json.loads(
                 (dest / "plugins/ssh/plugin.json").read_text(encoding="utf-8")
             )
             self.assertEqual(ssh_manifest["version"], "0.2.5")
             self.assertIn("windows", ssh_manifest["platform"])
+            ds_manifest = json.loads(
+                (dest / "plugins/deepseek/plugin.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(ds_manifest["id"], "deepseek")
+            self.assertEqual(ds_manifest["version"], "0.2.5")
+            self.assertIn("windows", ds_manifest["platform"])
             self.assertTrue((dest / "runtime-manifest.json").is_file())
             self.assertTrue((dest / "LICENSE").is_file())
 
@@ -71,6 +85,7 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
             bin_dir.mkdir()
             (bin_dir / "progressive-agent.exe").write_bytes(b"core-bin")
             (bin_dir / "webui.exe").write_bytes(b"webui-bin")
+            (bin_dir / "pa-provider-deepseek.exe").write_bytes(b"deepseek-bin")
             (bin_dir / "pa-workspace-ssh.exe").write_bytes(b"ssh-bin")
             desktop_exe = tmp_path / "progressive-agent-desktop.exe"
             desktop_exe.write_bytes(b"desktop-bin")
@@ -100,6 +115,8 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
             self.assertIn("release-v0.2.5-progressive_agent/progressive-agent.exe", names)
             self.assertIn("release-v0.2.5-progressive_agent/plugins/webui/webui.exe", names)
             self.assertIn("release-v0.2.5-progressive_agent/plugins/ssh/pa-workspace-ssh.exe", names)
+            self.assertIn("release-v0.2.5-progressive_agent/plugins/deepseek/pa-provider-deepseek.exe", names)
+            self.assertIn("release-v0.2.5-progressive_agent/plugins/deepseek/plugin.json", names)
             self.assertIn("release-v0.2.5-progressive_agent/MANIFEST.json", names)
             self.assertNotIn('\nprogram = "/bin/sh"', default_toml)
             self.assertNotIn('\nprogram = "/usr/bin/python3"', default_toml)
@@ -122,6 +139,8 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
             self.assertIn(f"{prefix}/progressive-agent-desktop.exe", dnames)
             self.assertIn(f"{prefix}/runtime/progressive-agent.exe", dnames)
             self.assertIn(f"{prefix}/runtime/plugins/webui/webui.exe", dnames)
+            self.assertIn(f"{prefix}/runtime/plugins/deepseek/pa-provider-deepseek.exe", dnames)
+            self.assertIn(f"{prefix}/runtime/plugins/deepseek/plugin.json", dnames)
             self.assertIn(f"{prefix}/runtime/runtime-manifest.json", dnames)
 
     def test_rc_version_rejects_leading_v_and_stable(self) -> None:

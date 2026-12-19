@@ -960,20 +960,20 @@ fn preset_upgrade_relocates_versioned_tarball_without_hijacking_local_plugin() {
 fn enabled_provider_plugin_ids_tracks_install_enable_disable_and_managed_by() {
     let data = tempdir().unwrap();
     let src = tempdir().unwrap();
-    let std_dir = src.path().join("python-deepseek");
+    let std_dir = src.path().join("deepseek");
     write_manifest(
         &std_dir,
         json!({
-            "id": "python-deepseek",
-            "name": "python-deepseek",
-            "title": "DeepSeek 模型插件（Python）",
-            "version": "0.1.0",
+            "id": "deepseek",
+            "name": "deepseek",
+            "title": "DeepSeek 预置插件",
+            "version": "0.2.5",
             "kind": "provider",
             "lifecycle": "oneshot",
-            "command": "python3",
-            "args": ["run.py"],
-            "env_allowlist": ["PATH"],
-            "capabilities": ["provider.chat"],
+            "command": "pa-provider-deepseek",
+            "args": [],
+            "env_allowlist": [],
+            "capabilities": ["provider.chat", "web.search"],
             "provides": {
                 "providers": [{
                     "id": "deepseek",
@@ -1034,16 +1034,13 @@ fn enabled_provider_plugin_ids_tracks_install_enable_disable_and_managed_by() {
 
     let listed = reg.dispatch_rpc("plugin.list", json!({}), &snap).unwrap();
     let plugins = listed["plugins"].as_array().unwrap();
-    let ds = plugins
-        .iter()
-        .find(|p| p["id"] == "python-deepseek")
-        .unwrap();
+    let ds = plugins.iter().find(|p| p["id"] == "deepseek").unwrap();
     assert_eq!(ds["config_managed_by"], "provider.settings");
     let custom = plugins.iter().find(|p| p["id"] == "custom-proto").unwrap();
     assert!(custom.get("config_managed_by").is_none());
 
     let ds_cfg = reg
-        .dispatch_rpc("plugin.config.get", json!({"id": "python-deepseek"}), &snap)
+        .dispatch_rpc("plugin.config.get", json!({"id": "deepseek"}), &snap)
         .unwrap();
     assert_eq!(ds_cfg["managed_by"], "provider.settings");
     let custom_cfg = reg
@@ -1051,13 +1048,13 @@ fn enabled_provider_plugin_ids_tracks_install_enable_disable_and_managed_by() {
         .unwrap();
     assert!(custom_cfg.get("managed_by").is_none());
 
-    reg.dispatch_rpc("plugin.disable", json!({"id": "python-deepseek"}), &snap)
+    reg.dispatch_rpc("plugin.disable", json!({"id": "deepseek"}), &snap)
         .unwrap();
     let after_disable = reg.enabled_provider_plugin_ids();
     assert!(!after_disable.contains(&"deepseek".to_string()));
     assert!(after_disable.contains(&"custom-gw".to_string()));
 
-    reg.dispatch_rpc("plugin.enable", json!({"id": "python-deepseek"}), &snap)
+    reg.dispatch_rpc("plugin.enable", json!({"id": "deepseek"}), &snap)
         .unwrap();
     assert!(
         reg.enabled_provider_plugin_ids()
@@ -1066,10 +1063,78 @@ fn enabled_provider_plugin_ids_tracks_install_enable_disable_and_managed_by() {
 
     reg.dispatch_rpc(
         "plugin.uninstall",
-        json!({"id": "python-deepseek", "confirm": true}),
+        json!({"id": "deepseek", "confirm": true}),
         &snap,
     )
     .unwrap();
+    assert!(
+        !reg.enabled_provider_plugin_ids()
+            .contains(&"deepseek".to_string())
+    );
+}
+
+#[test]
+fn preset_deepseek_auto_seeds_and_relocates_when_bundled() {
+    let data = tempdir().unwrap();
+    let bundled_v1 = tempdir().unwrap();
+    let bundled_v2 = tempdir().unwrap();
+    for (root, version) in [(bundled_v1.path(), "0.2.5"), (bundled_v2.path(), "0.2.6")] {
+        write_manifest(
+            &root.join("deepseek"),
+            json!({
+                "id": "deepseek",
+                "name": "deepseek",
+                "title": "DeepSeek 预置插件",
+                "version": version,
+                "kind": "provider",
+                "lifecycle": "oneshot",
+                "command": "pa-provider-deepseek",
+                "args": [],
+                "env_allowlist": [],
+                "capabilities": ["provider.chat", "web.search"],
+                "provides": {
+                    "providers": [{
+                        "id": "deepseek",
+                        "protocol": "deep_seek",
+                        "default_base_url": "https://api.deepseek.com",
+                        "supports_web_search": true
+                    }]
+                }
+            }),
+        );
+    }
+
+    let reg = PluginRegistry::new(data.path().to_path_buf());
+    let snap = RuntimeSnapshot::default();
+    let warnings = reg.ensure_preset_plugins(Some(bundled_v1.path()));
+    // Only ssh warns when missing; deepseek auto-seeds cleanly.
+    assert_eq!(warnings, vec!["preset_missing:ssh"]);
+    assert!(
+        reg.enabled_provider_plugin_ids()
+            .contains(&"deepseek".to_string())
+    );
+
+    // Upgrade bundled directory -> version and source_path refresh while preserving preset origin.
+    let _ = reg.ensure_preset_plugins(Some(bundled_v2.path()));
+    let listed = reg.dispatch_rpc("plugin.list", json!({}), &snap).unwrap();
+    let row = listed["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "deepseek")
+        .unwrap();
+    assert_eq!(row["origin"], "preset");
+    assert_eq!(row["version"], "0.2.6");
+    assert_eq!(row["enabled"], true);
+
+    // Respect user uninstall across subsequent restarts.
+    reg.dispatch_rpc(
+        "plugin.uninstall",
+        json!({"id": "deepseek", "confirm": true}),
+        &snap,
+    )
+    .unwrap();
+    let _ = reg.ensure_preset_plugins(Some(bundled_v2.path()));
     assert!(
         !reg.enabled_provider_plugin_ids()
             .contains(&"deepseek".to_string())

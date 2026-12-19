@@ -44,7 +44,8 @@ def _base_files() -> dict[str, tuple[bytes, int]]:
         "config/example.toml": (b"[ingress]\nport = 8787\n", 0o644),
         "Cargo.lock": (b"# lock\n", 0o644),
         "plugins/webui/webui": (b"#!/bin/sh\n", 0o755),
-        "plugins/python-deepseek/run.py": (b"# stdlib plugin\n", 0o644),
+        "plugins/deepseek/pa-provider-deepseek": (b"#!/bin/sh\n", 0o755),
+        "plugins/deepseek/plugin.json": (b'{"id":"deepseek","version":"0.2.0-rc.1+daf03f7"}\n', 0o644),
     }
 
 

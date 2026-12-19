@@ -1814,6 +1814,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "pa-provider-deepseek"
+version = "0.2.5"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "futures-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "pa-remote-helper"
 version = "0.2.4"
 dependencies = [

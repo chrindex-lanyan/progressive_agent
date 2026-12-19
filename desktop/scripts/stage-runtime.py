@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Stage Core, WebUI, optional SSH workspace plugin + Linux pa-helper assets,
+"""Stage Core, WebUI, optional preset SSH/DeepSeek plugins + Linux pa-helper assets,
 and a SHA-256 runtime-manifest.json for the Desktop shell (Windows & Linux).
 
 Usage:
   python desktop/scripts/stage-runtime.py [--core PATH] [--webui PATH]
-      [--ssh-plugin PATH] [--helper-x86-64 PATH] [--helper-aarch64 PATH]
+      [--ssh-plugin PATH] [--deepseek-plugin PATH]
+      [--helper-x86-64 PATH] [--helper-aarch64 PATH]
       [--dest DIR] [--version VERSION]
 """
 
@@ -78,6 +79,7 @@ def stage_runtime(
     version: str,
     *,
     ssh_plugin: Path | None = None,
+    deepseek_plugin: Path | None = None,
     helper_x86_64: Path | None = None,
     helper_aarch64: Path | None = None,
 ) -> dict:
@@ -152,6 +154,32 @@ def stage_runtime(
             _copy_file(helper_aarch64, dest / rel, executable=False)
             staged_paths.append(rel)
 
+    if deepseek_plugin is None:
+        candidate = core.parent / f"pa-provider-deepseek{exe_suffix}"
+        if candidate.is_file():
+            deepseek_plugin = candidate
+
+    deepseek_manifest_src = repo_dir / "plugins" / "deepseek" / "plugin.json"
+    if deepseek_plugin is not None:
+        if not deepseek_plugin.is_file():
+            raise FileNotFoundError(f"DeepSeek plugin binary is missing: {deepseek_plugin}")
+        if not deepseek_manifest_src.is_file():
+            raise FileNotFoundError(f"DeepSeek plugin manifest is missing: {deepseek_manifest_src}")
+        deepseek_bin_rel = f"plugins/deepseek/pa-provider-deepseek{exe_suffix}"
+        deepseek_manifest_rel = "plugins/deepseek/plugin.json"
+        _copy_file(deepseek_plugin, dest / deepseek_bin_rel, executable=True)
+        ds_manifest = json.loads(deepseek_manifest_src.read_text(encoding="utf-8"))
+        ds_manifest["version"] = version
+        ds_manifest_dst = dest / deepseek_manifest_rel
+        ds_manifest_dst.parent.mkdir(parents=True, exist_ok=True)
+        ds_manifest_dst.write_text(
+            json.dumps(ds_manifest, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        if os.name != "nt":
+            os.chmod(ds_manifest_dst, 0o644)
+        staged_paths.extend([deepseek_bin_rel, deepseek_manifest_rel])
+
     manifest = {
         "schema": 1,
         "version": version,
@@ -193,6 +221,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--core", type=Path, default=default_bin_dir / f"progressive-agent{exe_suffix}")
     parser.add_argument("--webui", type=Path, default=default_bin_dir / f"webui{exe_suffix}")
     parser.add_argument("--ssh-plugin", type=Path, default=None)
+    parser.add_argument("--deepseek-plugin", type=Path, default=None)
     parser.add_argument("--helper-x86-64", type=Path, default=None)
     parser.add_argument("--helper-aarch64", type=Path, default=None)
     parser.add_argument(
@@ -204,6 +233,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     ssh_plugin = args.ssh_plugin or (Path(os.environ["PA_SSH_PLUGIN"]) if os.environ.get("PA_SSH_PLUGIN") else None)
+    deepseek_plugin = args.deepseek_plugin or (
+        Path(os.environ["PA_DEEPSEEK_PLUGIN"]) if os.environ.get("PA_DEEPSEEK_PLUGIN") else None
+    )
     helper_x64 = args.helper_x86_64 or (Path(os.environ["PA_HELPER_X86_64"]) if os.environ.get("PA_HELPER_X86_64") else None)
     helper_arm64 = args.helper_aarch64 or (Path(os.environ["PA_HELPER_AARCH64"]) if os.environ.get("PA_HELPER_AARCH64") else None)
 
@@ -216,6 +248,7 @@ def main(argv: list[str] | None = None) -> int:
             args.dest,
             version,
             ssh_plugin=ssh_plugin,
+            deepseek_plugin=deepseek_plugin,
             helper_x86_64=helper_x64,
             helper_aarch64=helper_arm64,
         )

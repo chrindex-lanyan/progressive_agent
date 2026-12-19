@@ -1,4 +1,4 @@
-//! Managed stdio transport for the preset Python DeepSeek plugin.
+//! Managed stdio transport for the preset Rust DeepSeek plugin (`pa-provider-deepseek`).
 //! Core retains protocol validation, credentials, deadlines and all tool policy.
 
 use std::path::{Path, PathBuf};
@@ -18,15 +18,25 @@ use super::chat::{ProviderError, fail, http_error};
 
 const MAX_FRAME: usize = 24 * 1024 * 1024;
 const MAX_OUTPUT: usize = 32 * 1024 * 1024;
+#[cfg(windows)]
+const DEEPSEEK_BIN: &str = "pa-provider-deepseek.exe";
+#[cfg(not(windows))]
+const DEEPSEEK_BIN: &str = "pa-provider-deepseek";
 
 fn locate(directory: &Path) -> Option<PathBuf> {
-    let packaged = directory.join("plugins/python-deepseek/run.py");
+    let packaged = directory.join("plugins/deepseek").join(DEEPSEEK_BIN);
     if packaged.is_file() {
         return Some(packaged);
     }
-    directory.ancestors().take(8).find_map(|root| {
-        let script = root.join("plugins/python-deepseek/run.py");
-        (root.join("Cargo.toml").is_file() && script.is_file()).then_some(script)
+    let sibling = directory.join(DEEPSEEK_BIN);
+    if sibling.is_file() {
+        return Some(sibling);
+    }
+    // Unit/integration test binaries under target/<target>/<profile>/deps sit
+    // beneath the Cargo binary output directory containing workspace binaries.
+    directory.ancestors().skip(1).take(4).find_map(|ancestor| {
+        let candidate = ancestor.join(DEEPSEEK_BIN);
+        candidate.is_file().then_some(candidate)
     })
 }
 
@@ -47,7 +57,7 @@ where
     }
     let executable =
         std::env::current_exe().map_err(|_| fail("configuration", "plugin_location"))?;
-    let script = executable
+    let program = executable
         .parent()
         .and_then(locate)
         .ok_or_else(|| fail("configuration", "preset_plugin_missing"))?;
@@ -57,25 +67,26 @@ where
     if request.len() >= MAX_FRAME {
         return Err(fail("configuration", "plugin_request_too_large"));
     }
-    let mut command = Command::new(if cfg!(windows) { "python" } else { "python3" });
+    let mut command = Command::new(&program);
+    // Clean environment: only minimal Windows runtime vars (SystemRoot/WINDIR/TEMP/TMP)
+    // reach the plugin. No API keys, proxy variables, or workspace environment leak in.
     command
-        .args(["-I", "-u"])
-        .arg(&script)
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    // Keep executable lookup and Windows runtime initialization only. No keys,
-    // proxy variables, Python hooks or workspace environment reach the plugin.
-    for name in ["PATH", "SystemRoot"] {
-        if let Some(value) = std::env::var_os(name) {
-            command.env(name, value);
-        }
-    }
+    crate::platform::configure_no_window_tokio(&mut command);
+    crate::platform::inherit_windows_baseline_env_tokio(&mut command);
     let mut child = command
         .spawn()
         .map_err(|_| fail("configuration", "preset_plugin_unavailable"))?;
+    #[cfg(windows)]
+    let _job = child.id().and_then(|pid| {
+        let job = crate::platform::WindowsJob::new().ok()?;
+        job.assign_pid(pid).ok()?;
+        Some(job)
+    });
     let operation = async {
         let mut stdin = child
             .stdin

@@ -43,6 +43,10 @@ PRODUCT = "progressive_agent"
 BIN_PACKAGES = {
     "progressive-agent": ("Cargo.toml", "progressive-agent"),
     "webui": ("plugins/webui/Cargo.toml", "plugins/webui/webui"),
+    "pa-provider-deepseek": (
+        "plugins/deepseek/Cargo.toml",
+        "plugins/deepseek/pa-provider-deepseek",
+    ),
 }
 EXPECTED_BINS = tuple(BIN_PACKAGES)
 REQUIRED_PACKAGE_FILES = (
@@ -1005,8 +1009,18 @@ def _collect_package_sources(
     cargo_lock_sha256 = files["Cargo.lock"].expected_sha256
     if cargo_lock_sha256 is None:
         raise PackError("internal error: Cargo.lock digest was not recorded")
-    deepseek = _regular_source(root, "plugins/python-deepseek/run.py", root, "DeepSeek preset plugin")
-    _record_source(files, "plugins/python-deepseek/run.py", deepseek, _sha256_file(deepseek))
+    deepseek_manifest = _regular_source(
+        root,
+        "plugins/deepseek/plugin.json",
+        root,
+        "DeepSeek preset plugin manifest",
+    )
+    _record_source(
+        files,
+        "plugins/deepseek/plugin.json",
+        deepseek_manifest,
+        _sha256_file(deepseek_manifest),
+    )
     return PackageSources(files=files, cargo_lock_sha256=cargo_lock_sha256)
 
 def _record_source(
@@ -1339,9 +1353,15 @@ def _stage_desktop_runtime(
     env["PA_STAGE_DEST"] = str(root / DESKTOP_RUNTIME_REL)
     # Never inherit ambient shell overrides or stale cross-arch/release fallback
     # helpers when pack_release stages a clean-HEAD desktop runtime.
-    for key in ("PA_SSH_PLUGIN", "PA_HELPER_X86_64", "PA_HELPER_AARCH64"):
+    for key in (
+        "PA_SSH_PLUGIN",
+        "PA_DEEPSEEK_PLUGIN",
+        "PA_HELPER_X86_64",
+        "PA_HELPER_AARCH64",
+    ):
         env.pop(key, None)
     env["PA_STAGE_NO_FALLBACK_HELPERS"] = "1"
+    env["PA_DEEPSEEK_PLUGIN"] = str(binary_paths["pa-provider-deepseek"])
 
     ssh_candidate = core_bin.parent / "pa-workspace-ssh"
     if os.path.lexists(ssh_candidate):
@@ -1869,6 +1889,35 @@ def _stage_package(ctx: BuildContext) -> dict[str, StagedFile]:
 
     for rel in sorted(ctx.sources.files):
         source = ctx.sources.files[rel]
+        if rel == "plugins/deepseek/plugin.json":
+            try:
+                source_stat = os.lstat(source.source)
+            except OSError as exc:
+                raise PackError(f"cannot read source file {source.source}: {exc}") from exc
+            if stat.S_ISLNK(source_stat.st_mode) or not stat.S_ISREG(source_stat.st_mode):
+                raise PackError(f"source is not an ordinary file: {source.source}")
+            raw = source.source.read_bytes()
+            if (
+                source.expected_sha256 is not None
+                and hashlib.sha256(raw).hexdigest() != source.expected_sha256
+            ):
+                raise PackError(f"source file changed during build: {rel}")
+            try:
+                manifest_data = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise PackError(f"invalid JSON in {rel}: {exc}") from exc
+            if not isinstance(manifest_data, dict):
+                raise PackError(f"{rel} must contain a JSON object")
+            manifest_data["version"] = ctx.normalized_version
+            rendered = (
+                json.dumps(manifest_data, ensure_ascii=False, indent=2) + "\n"
+            ).encode("utf-8")
+            _put_staged(
+                staged,
+                rel,
+                _write_generated(_dest(ctx.release_dir, rel), rendered),
+            )
+            continue
         _put_staged(
             staged,
             rel,
@@ -1937,12 +1986,12 @@ def _readme_text(ctx: BuildContext) -> str:
     )
     return f"""# Progressive Agent {ctx.release_version}
 
-本目录是面向 Linux 的自包含发布包（目标 {ctx.target}）。两个可执行文件已经在包内构建完成，运行时不需要 Cargo 或 Rust 工具链。
+本目录是面向 Linux 的自包含发布包（目标 {ctx.target}）。可执行文件已经在包内构建完成，运行时不需要 Cargo、Rust 工具链或 Python 3。
 
 {debug_note}{rc_note}## 包内文件
 
 - progressive-agent：核心宿主进程。
-- plugins/python-deepseek/：Python 3 DeepSeek 预置插件，标准库实现模型传输与 Search，使用已有官方 API Key。
+- plugins/deepseek/：原生 Rust DeepSeek 预置插件（pa-provider-deepseek），实现模型对话流与网页搜索，使用已有官方 API Key。
 - PDF、DOCX、XLSX、PPTX 可在 WebUI 点“下载到本机打开”，由浏览器下载到当前设备，用本机默认应用打开。
 - 包内不包含文档解析/预览插件或 Python 虚拟环境；需要领域文档处理时，通过清单式外部 tool 插件按需接入。
 - plugins/webui/webui：Rust 正式 WebUI 预置插件，静态资源已嵌入可执行文件；这是唯一的预置 UI。

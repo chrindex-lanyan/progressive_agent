@@ -199,8 +199,13 @@ def _stage_webui_package(
 ) -> tuple[Path, Path, str]:
     core_bin = bin_dir / "progressive-agent.exe"
     webui_bin = bin_dir / "webui.exe"
+    deepseek_bin = bin_dir / "pa-provider-deepseek.exe"
     ssh_bin = bin_dir / "pa-workspace-ssh.exe"
-    for label, path in (("progressive-agent.exe", core_bin), ("webui.exe", webui_bin)):
+    for label, path in (
+        ("progressive-agent.exe", core_bin),
+        ("webui.exe", webui_bin),
+        ("pa-provider-deepseek.exe", deepseek_bin),
+    ):
         if not path.is_file():
             raise PackError(f"missing built binary {label}: {path}")
 
@@ -223,9 +228,22 @@ def _stage_webui_package(
             "THIRD_PARTY_NOTICES.md",
             "config/example.toml",
             "Cargo.lock",
-            "plugins/python-deepseek/run.py",
         ):
             copy_in(root / rel, rel)
+
+        copy_in(deepseek_bin, "plugins/deepseek/pa-provider-deepseek.exe")
+        ds_manifest_src = root / "plugins" / "deepseek" / "plugin.json"
+        if not ds_manifest_src.is_file():
+            raise PackError(f"missing DeepSeek plugin manifest: {ds_manifest_src}")
+        ds_manifest = json.loads(ds_manifest_src.read_text(encoding="utf-8"))
+        ds_manifest["version"] = normalized_version
+        dst_ds_manifest = stage / "plugins" / "deepseek" / "plugin.json"
+        dst_ds_manifest.parent.mkdir(parents=True, exist_ok=True)
+        dst_ds_manifest.write_text(
+            json.dumps(ds_manifest, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        staged_files["plugins/deepseek/plugin.json"] = dst_ds_manifest
 
         win_default_toml = _render_windows_default_toml(
             (root / "config" / "default.toml").read_text(encoding="utf-8")
@@ -328,6 +346,7 @@ def _stage_desktop_portable(
             bin_dir / "webui.exe",
             stage / "runtime",
             normalized_version,
+            deepseek_plugin=bin_dir / "pa-provider-deepseek.exe",
         )
         digest = _zip_directory(stage, bundle_name, zip_path)
         _write_sha256_sidecar(zip_path, digest)
@@ -354,6 +373,8 @@ def _build_desktop_nsis(
         str(bin_dir / "progressive-agent.exe"),
         "--webui",
         str(bin_dir / "webui.exe"),
+        "--deepseek-plugin",
+        str(bin_dir / "pa-provider-deepseek.exe"),
         "--dest",
         str(root / "desktop" / "runtime"),
         "--version",

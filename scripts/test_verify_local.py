@@ -16,12 +16,12 @@ class VerifyLocalPlanTests(unittest.TestCase):
         commands = dict(verify_local.profile_commands("unit"))
         self.assertEqual(
             list(commands),
-            ["rust all-targets", "webui frontend", "webui rendering", "python scripts", "python deepseek plugin"],
+            ["rust all-targets", "webui frontend", "webui rendering", "python scripts", "python deepseek example"],
         )
         self.assertEqual(commands["webui rendering"], ["node", str(verify_local.ROOT / "scripts/test_ui_rendering.js")])
         self.assertEqual(
-            commands["python deepseek plugin"],
-            [sys.executable, "-B", str(verify_local.ROOT / "plugins/python-deepseek/test_plugin.py")],
+            commands["python deepseek example"],
+            [sys.executable, "-B", str(verify_local.ROOT / "examples/plugins/python-deepseek/test_plugin.py")],
         )
 
     def test_optional_keeps_its_rust_steps(self) -> None:

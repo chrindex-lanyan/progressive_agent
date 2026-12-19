@@ -2002,7 +2002,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     const deepseekPluginEnabled = Boolean(providerDefaults?.preset_plugins?.includes('deepseek'));
     if (provider.profile === 'deep_seek' && (deepseekPluginEnabled || provider.plugin === 'deepseek')) {
       selectField(grid, fieldId(provider, 'plugin'), 'DeepSeek 调用方式', provider.plugin || '',
-        [['', '内置 Chat 适配'], ['deepseek', deepseekPluginEnabled ? 'DeepSeek 预置插件（Python 3）' : 'DeepSeek 预置插件（未安装或未启用）']],
+        [['', '内置 Chat 适配'], ['deepseek', deepseekPluginEnabled ? 'DeepSeek 预置插件' : 'DeepSeek 预置插件（未安装或未启用）']],
         value => updateProviderField(provider.key, 'plugin', value));
     }
     if (provider.profile === 'deep_seek' && (deepseekPluginEnabled || provider.web_search)) {

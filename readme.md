@@ -24,8 +24,8 @@ Progressive Agent 是运行在自己电脑上的极简个人 AI 编程工作台�
 ## 快速开始
 
 **环境前提**：
-- **Linux x86_64**：运行沙箱命令需安装 `bubblewrap`；使用内置 DeepSeek 插件另需 Python 3。
-- **Windows x64**：支持原生 MSVC 构建与便携桌面端（依赖系统内置 WebView2 Runtime）；从源码构建需 Rust `1.95.0`、MSVC Build Tools 与 Python 3。
+- **Linux x86_64**：运行沙箱命令需安装 `bubblewrap`；WebUI、SSH 远程工作区与内置 DeepSeek 插件均为原生 Rust 二进制，运行期无需 Python 3。
+- **Windows x64**：支持原生 MSVC 构建与便携桌面端（依赖系统内置 WebView2 Runtime）；从源码构建需 Rust `1.95.0`、MSVC Build Tools 与 Python 3（仅用于打包脚本）。
 
 <a id="install"></a>
 

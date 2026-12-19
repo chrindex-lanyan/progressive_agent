@@ -48,12 +48,12 @@ AMBIENT_STAGE_ENV_VARS = (
     "PA_HELPER_AARCH64",
 )
 SSH_HELPER_HINT = (
-    "Linux musl pa-helper assets are required for RC Windows packages with the SSH "
-    "workspace plugin, but none were provided or auto-built. Install the pure-Rust "
-    "musl stdlib targets (`rustup target add x86_64-unknown-linux-musl "
-    "aarch64-unknown-linux-musl`) so pack.ps1 can cross-compile pa-helper natively "
-    "on Windows with rust-lld, or pass --helper-x86_64 PATH / --helper-aarch64 PATH "
-    "(or set PA_HELPER_X86_64 / PA_HELPER_AARCH64)."
+    "Complete Linux musl pa-helper assets (both x86_64 and aarch64) are required "
+    "for Windows packages with the SSH workspace plugin. Run in the repository root:\n"
+    "  rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl\n"
+    "so pack.ps1 can cross-compile both pa-helper binaries natively on Windows with "
+    "rust-lld, or pass --helper-x86_64 PATH and --helper-aarch64 PATH "
+    "(or set PA_HELPER_X86_64 and PA_HELPER_AARCH64)."
 )
 
 SEMVER_RE = re.compile(
@@ -275,29 +275,35 @@ def _auto_build_linux_helpers(
         return helper_x86_64, helper_aarch64
     rust_lld = _find_rust_lld(root)
     if rust_lld is None:
-        return helper_x86_64, helper_aarch64
+        raise PackError(
+            "rustc bundled `rust-lld` was not found in the active sysroot; "
+            f"cannot cross-compile Linux musl pa-helper assets. {SSH_HELPER_HINT}"
+        )
     installed = _installed_rustup_targets(root)
-    missing_targets: list[str] = []
     built: dict[str, Path | None] = {
         "x86_64": helper_x86_64,
         "aarch64": helper_aarch64,
     }
-    for arch, rust_target in HELPER_LINUX_TARGETS:
-        if built[arch] is not None:
-            continue
-        if rust_target not in installed:
-            missing_targets.append(rust_target)
-            continue
-        built[arch] = _cargo_build_linux_helper(root, rust_target, debug, version, rust_lld)
+    needed = [
+        (arch, rust_target)
+        for arch, rust_target in HELPER_LINUX_TARGETS
+        if built[arch] is None
+    ]
+    missing_targets = [
+        rust_target for _arch, rust_target in needed if rust_target not in installed
+    ]
     if missing_targets:
-        print(
-            "note: skipped auto-building Linux pa-helper for uninstalled rustup target(s): "
-            + ", ".join(missing_targets)
-            + ". Run `rustup target add "
-            + " ".join(missing_targets)
-            + "` to include them automatically.",
-            file=sys.stderr,
+        joined = " ".join(missing_targets)
+        raise PackError(
+            "missing Rust target(s) required to bundle complete Linux musl "
+            f"pa-helper assets (x86_64 + aarch64): {', '.join(missing_targets)}. "
+            "Run in the repository root:\n"
+            f"  rustup target add {joined}\n"
+            "or pass --helper-x86_64 PATH and --helper-aarch64 PATH "
+            "(or set PA_HELPER_X86_64 and PA_HELPER_AARCH64)."
         )
+    for arch, rust_target in needed:
+        built[arch] = _cargo_build_linux_helper(root, rust_target, debug, version, rust_lld)
     return built["x86_64"], built["aarch64"]
 
 
@@ -316,10 +322,10 @@ def _resolve_helper_assets(
         if not raw:
             resolved.append(None)
             continue
-        path = Path(raw)
-        if not path.is_file():
+        path = Path(os.path.abspath(Path(raw).expanduser()))
+        if not path.is_file() or path.stat().st_size <= 0:
             raise PackError(
-                f"{flag} ({env_name}) pa-helper asset is missing: {path}. "
+                f"{flag} ({env_name}) pa-helper asset is missing or empty: {path}. "
                 f"{SSH_HELPER_HINT}"
             )
         resolved.append(path)
@@ -331,20 +337,25 @@ def _require_ssh_helper_assets(
     helper_aarch64: Path | str | None,
     *,
     ssh_included: bool,
-    strict: bool,
+    strict: bool = True,
 ) -> tuple[Path | None, Path | None]:
     helper_x86_64, helper_aarch64 = _resolve_helper_assets(
         helper_x86_64, helper_aarch64
     )
-    if ssh_included and helper_x86_64 is None and helper_aarch64 is None:
-        if strict:
-            raise PackError(SSH_HELPER_HINT)
-        print(
-            "warning: no Linux pa-helper assets provided; SSH remote helper "
-            "installation will require passing --helper-x86_64 / --helper-aarch64 "
-            "for release builds.",
-            file=sys.stderr,
-        )
+    if ssh_included:
+        missing: list[str] = []
+        if helper_x86_64 is None:
+            missing.append("x86_64 (x86_64-unknown-linux-musl)")
+        if helper_aarch64 is None:
+            missing.append("aarch64 (aarch64-unknown-linux-musl)")
+        if missing:
+            detail = (
+                f"missing Linux musl pa-helper asset(s): {', '.join(missing)}. "
+                f"{SSH_HELPER_HINT}"
+            )
+            if strict:
+                raise PackError(detail)
+            print(f"warning: {detail}", file=sys.stderr)
     return helper_x86_64, helper_aarch64
 
 
@@ -523,7 +534,7 @@ def _stage_webui_package(
     helper_x86_64: Path | str | None = None,
     helper_aarch64: Path | str | None = None,
     git_state: GitState | None = None,
-    strict_helpers: bool = False,
+    strict_helpers: bool = True,
 ) -> tuple[Path, Path, str]:
     core_bin = bin_dir / "progressive-agent.exe"
     webui_bin = bin_dir / "webui.exe"
@@ -537,7 +548,9 @@ def _stage_webui_package(
     ):
         if not path.is_file():
             raise PackError(f"missing built binary {label}: {path}")
-    ssh_included = ssh_bin.is_file() and ssh_manifest_src.is_file()
+    ssh_included = ssh_manifest_src.is_file()
+    if ssh_included and not ssh_bin.is_file():
+        raise PackError(f"missing built binary pa-workspace-ssh.exe: {ssh_bin}")
     helper_x86_64, helper_aarch64 = _require_ssh_helper_assets(
         helper_x86_64,
         helper_aarch64,
@@ -610,7 +623,8 @@ def _stage_webui_package(
         readme = (
             f"# Progressive Agent {release_version} (Windows x64)\n\n"
             f"- Target: `{target}`\n"
-            f"- Profile: `{'debug' if debug else 'release'}`\n\n"
+            f"- Profile: `{'debug' if debug else 'release'}`\n"
+            "- Bundled SSH plugin (`plugins/ssh/`): includes Linux `x86_64` and `aarch64` static musl `pa-helper` binaries.\n\n"
             "## Quick Start\n\n"
             "```powershell\n"
             ".\\progressive-agent.exe\n"
@@ -669,11 +683,13 @@ def _stage_desktop_portable(
     *,
     helper_x86_64: Path | str | None = None,
     helper_aarch64: Path | str | None = None,
-    strict_helpers: bool = False,
+    strict_helpers: bool = True,
     rc_head: str | None = None,
 ) -> tuple[Path, str]:
     ssh_bin = bin_dir / "pa-workspace-ssh.exe"
-    ssh_included = ssh_bin.is_file() and (root / "plugins" / "ssh" / "plugin.json").is_file()
+    ssh_included = (root / "plugins" / "ssh" / "plugin.json").is_file()
+    if ssh_included and not ssh_bin.is_file():
+        raise PackError(f"missing built binary pa-workspace-ssh.exe: {ssh_bin}")
     helper_x86_64, helper_aarch64 = _require_ssh_helper_assets(
         helper_x86_64,
         helper_aarch64,
@@ -741,11 +757,13 @@ def _build_desktop_nsis(
     *,
     helper_x86_64: Path | str | None = None,
     helper_aarch64: Path | str | None = None,
-    strict_helpers: bool = False,
+    strict_helpers: bool = True,
     rc_head: str | None = None,
 ) -> tuple[Path, str]:
     ssh_bin = bin_dir / "pa-workspace-ssh.exe"
-    ssh_included = ssh_bin.is_file() and (root / "plugins" / "ssh" / "plugin.json").is_file()
+    ssh_included = (root / "plugins" / "ssh" / "plugin.json").is_file()
+    if ssh_included and not ssh_bin.is_file():
+        raise PackError(f"missing built binary pa-workspace-ssh.exe: {ssh_bin}")
     helper_x86_64, helper_aarch64 = _require_ssh_helper_assets(
         helper_x86_64,
         helper_aarch64,
@@ -781,6 +799,7 @@ def _build_desktop_nsis(
     stage_env = os.environ.copy()
     for key in AMBIENT_STAGE_ENV_VARS:
         stage_env.pop(key, None)
+    stage_env["PA_STAGE_NO_FALLBACK_HELPERS"] = "1"
     proc = subprocess.run(stage_cmd, cwd=str(root), env=stage_env, check=False)
     if proc.returncode != 0:
         raise PackError(f"desktop runtime staging failed (exit {proc.returncode})")
@@ -944,7 +963,7 @@ def main(argv: Sequence[str] | None = None, root: Path | None = None) -> int:
                 helper_x86_64,
                 helper_aarch64,
                 ssh_included=ssh_expected,
-                strict=is_rc,
+                strict=True,
             )
             release_dir_name = f"release-{release_version}-{PRODUCT}" + ("-debug" if args.debug else "")
             if args.package in ("all", "webui"):
@@ -970,7 +989,7 @@ def main(argv: Sequence[str] | None = None, root: Path | None = None) -> int:
                     helper_x86_64=helper_x86_64,
                     helper_aarch64=helper_aarch64,
                     git_state=source.git,
-                    strict_helpers=is_rc,
+                    strict_helpers=True,
                 )
                 print(f"webui release directory: {rel_dir}")
                 print(f"webui archive: {webui_zip}")
@@ -988,7 +1007,7 @@ def main(argv: Sequence[str] | None = None, root: Path | None = None) -> int:
                         args.debug,
                         helper_x86_64=helper_x86_64,
                         helper_aarch64=helper_aarch64,
-                        strict_helpers=is_rc,
+                        strict_helpers=True,
                         rc_head=rc_head,
                     )
                     print(f"desktop installer: {installer}")
@@ -1006,7 +1025,7 @@ def main(argv: Sequence[str] | None = None, root: Path | None = None) -> int:
                         normalized_version,
                         helper_x86_64=helper_x86_64,
                         helper_aarch64=helper_aarch64,
-                        strict_helpers=is_rc,
+                        strict_helpers=True,
                         rc_head=rc_head,
                     )
                     print(f"desktop portable archive: {desktop_zip}")

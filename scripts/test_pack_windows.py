@@ -236,7 +236,7 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
             self.assertIn(f"{prefix}/runtime/plugins/ssh/helpers/aarch64/pa-helper", dnames)
             self.assertIn(f"{prefix}/runtime/runtime-manifest.json", dnames)
 
-    def test_ssh_helpers_are_optional_on_local_builds_and_required_on_rc(self) -> None:
+    def test_both_ssh_helpers_are_required_for_all_windows_packages(self) -> None:
         pack_mod = _load_module("pack_windows_no_helper_test", PACK_SCRIPT)
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp).resolve()
@@ -249,54 +249,44 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
                 "pa-workspace-ssh.exe",
             ):
                 (bin_dir / name).write_bytes(b"bin")
+            helper_x86, helper_aarch64 = self._fixture_helpers(tmp_path)
+            desktop_exe = tmp_path / "desktop.exe"
+            desktop_exe.write_bytes(b"desktop")
             out_dir = tmp_path / "out"
             out_dir.mkdir()
             no_helper_env = {"PA_HELPER_X86_64": "", "PA_HELPER_AARCH64": ""}
             with mock.patch.dict(os.environ, no_helper_env):
-                # Local non-RC build warns and succeeds without Linux helpers.
-                stderr = StringIO()
-                with redirect_stderr(stderr):
-                    _rel, webui_zip, _sha = pack_mod._stage_webui_package(
-                        REPO_ROOT,
-                        bin_dir,
-                        out_dir,
-                        "release-v0.2.5-progressive_agent",
-                        "x86_64-pc-windows-msvc",
-                        "0.2.5",
-                        "v0.2.5",
-                        "git_tag",
-                        False,
-                        strict_helpers=False,
-                    )
-                self.assertTrue(webui_zip.is_file())
-                self.assertIn("warning:", stderr.getvalue())
-
-                # RC build strictly requires at least one Linux pa-helper.
-                with self.assertRaisesRegex(pack_mod.PackError, "pa-helper"):
-                    pack_mod._stage_webui_package(
-                        REPO_ROOT,
-                        bin_dir,
-                        out_dir,
-                        "release-v0.2.5-rc.1-progressive_agent",
-                        "x86_64-pc-windows-msvc",
-                        "0.2.5-rc.1",
-                        "v0.2.5-rc.1",
-                        "explicit_rc",
-                        False,
-                        strict_helpers=True,
-                    )
-                desktop_exe = tmp_path / "desktop.exe"
-                desktop_exe.write_bytes(b"desktop")
-                with self.assertRaisesRegex(pack_mod.PackError, "--helper-x86_64"):
-                    pack_mod._stage_desktop_portable(
-                        REPO_ROOT,
-                        bin_dir,
-                        desktop_exe,
-                        out_dir,
-                        "release-v0.2.5-rc.1-progressive_agent",
-                        "0.2.5-rc.1",
-                        strict_helpers=True,
-                    )
+                # Non-RC WebUI build fails when both or either arch helper is missing.
+                for hx, ha, expected in (
+                    (None, None, "x86_64"),
+                    (helper_x86, None, "aarch64"),
+                    (None, helper_aarch64, "x86_64"),
+                ):
+                    with self.assertRaisesRegex(pack_mod.PackError, expected):
+                        pack_mod._stage_webui_package(
+                            REPO_ROOT,
+                            bin_dir,
+                            out_dir,
+                            "release-v0.2.5-progressive_agent",
+                            "x86_64-pc-windows-msvc",
+                            "0.2.5",
+                            "v0.2.5",
+                            "git_tag",
+                            False,
+                            helper_x86_64=hx,
+                            helper_aarch64=ha,
+                        )
+                    with self.assertRaisesRegex(pack_mod.PackError, expected):
+                        pack_mod._stage_desktop_portable(
+                            REPO_ROOT,
+                            bin_dir,
+                            desktop_exe,
+                            out_dir,
+                            "release-v0.2.5-progressive_agent",
+                            "0.2.5",
+                            helper_x86_64=hx,
+                            helper_aarch64=ha,
+                        )
 
             # Explicitly passed nonexistent helper path always fails.
             missing = tmp_path / "missing-helper"
@@ -312,6 +302,7 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
                     "git_tag",
                     False,
                     helper_x86_64=missing,
+                    helper_aarch64=helper_aarch64,
                 )
 
     def test_helper_env_variables_are_accepted(self) -> None:
@@ -357,7 +348,7 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
                 names,
             )
 
-    def test_main_rc_fails_before_build_when_ssh_helpers_are_missing(self) -> None:
+    def test_main_fails_before_build_when_ssh_helpers_are_missing(self) -> None:
         pack_mod = _load_module("pack_windows_main_helper_test", PACK_SCRIPT)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -366,27 +357,29 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
                 '{"id": "ssh"}\n', encoding="utf-8"
             )
             source = pack_mod.BuildSource(
-                "0.2.5-rc.1",
-                "v0.2.5-rc.1",
-                "explicit_rc",
+                "0.2.5",
+                "v0.2.5",
+                "git_tag",
                 pack_mod.GitState("a" * 40, False, 0),
             )
-            stderr = StringIO()
-            with mock.patch.dict(
-                os.environ,
-                {"PA_HELPER_X86_64": "", "PA_HELPER_AARCH64": "", "PACK_OUT_DIR": ""},
-            ), mock.patch.object(
-                pack_mod, "_resolve_build_source", return_value=source
-            ), mock.patch.object(
-                pack_mod, "_cargo_build_workspace"
-            ) as build, redirect_stderr(stderr):
-                code = pack_mod.main(
-                    ["--package", "webui", "--rc-version", "0.2.5-rc.1"], root=root
-                )
-            self.assertEqual(code, 1)
-            build.assert_not_called()
-            self.assertIn("error:", stderr.getvalue())
-            self.assertIn("pa-helper", stderr.getvalue())
+            for argv in (
+                ["--package", "webui"],
+                ["--package", "webui", "--rc-version", "0.2.5-rc.1"],
+            ):
+                stderr = StringIO()
+                with mock.patch.dict(
+                    os.environ,
+                    {"PA_HELPER_X86_64": "", "PA_HELPER_AARCH64": "", "PACK_OUT_DIR": ""},
+                ), mock.patch.object(
+                    pack_mod, "_resolve_build_source", return_value=source
+                ), mock.patch.object(
+                    pack_mod, "_cargo_build_workspace"
+                ) as build, redirect_stderr(stderr):
+                    code = pack_mod.main(argv, root=root)
+                self.assertEqual(code, 1)
+                build.assert_not_called()
+                self.assertIn("error:", stderr.getvalue())
+                self.assertIn("pa-helper", stderr.getvalue())
 
     def test_main_reports_oserror_without_traceback(self) -> None:
         pack_mod = _load_module("pack_windows_main_error_test", PACK_SCRIPT)
@@ -414,7 +407,7 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
                 "pa-workspace-ssh.exe",
             ):
                 (bin_dir / name).write_bytes(b"bin")
-            helper_x86, _ = self._fixture_helpers(tmp_path)
+            helper_x86, helper_aarch64 = self._fixture_helpers(tmp_path)
             out_dir = tmp_path / "out"
             out_dir.mkdir()
             existing = out_dir / "release-v0.2.5-progressive_agent"
@@ -433,6 +426,7 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
                     "git_tag",
                     False,
                     helper_x86_64=helper_x86,
+                    helper_aarch64=helper_aarch64,
                 )
             self.assertEqual(marker.read_text(encoding="utf-8"), "keep")
 
@@ -624,7 +618,7 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
                 out.write_bytes(b"\x7fELF-helper")
                 return subprocess.CompletedProcess(cmd, 0)
 
-            stderr = StringIO()
+            # Missing aarch64 musl target fails before invoking Cargo.
             with mock.patch.object(pack_mod, "_find_rust_lld", return_value=fake_lld), \
                  mock.patch.object(
                      pack_mod,
@@ -632,18 +626,39 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
                      return_value={"x86_64-unknown-linux-musl"},
                  ), \
                  mock.patch.object(pack_mod, "_cargo_target_directory", return_value=target_dir), \
-                 mock.patch.object(pack_mod.subprocess, "run", side_effect=fake_run), \
-                 redirect_stderr(stderr):
+                 mock.patch.object(pack_mod.subprocess, "run", side_effect=fake_run):
+                with self.assertRaisesRegex(pack_mod.PackError, "rustup target add aarch64-unknown-linux-musl"):
+                    pack_mod._auto_build_linux_helpers(
+                        root, None, None, debug=False, version="0.2.5"
+                    )
+            self.assertEqual(calls, [])
+
+            # When both musl targets are installed, both helpers are built with rust-lld.
+            with mock.patch.object(pack_mod, "_find_rust_lld", return_value=fake_lld), \
+                 mock.patch.object(
+                     pack_mod,
+                     "_installed_rustup_targets",
+                     return_value={
+                         "x86_64-unknown-linux-musl",
+                         "aarch64-unknown-linux-musl",
+                     },
+                 ), \
+                 mock.patch.object(pack_mod, "_cargo_target_directory", return_value=target_dir), \
+                 mock.patch.object(pack_mod.subprocess, "run", side_effect=fake_run):
                 h_x86, h_arm = pack_mod._auto_build_linux_helpers(
                     root, None, None, debug=False, version="0.2.5"
                 )
             self.assertIsNotNone(h_x86)
+            self.assertIsNotNone(h_arm)
             self.assertTrue(h_x86.is_file())
-            self.assertIsNone(h_arm)
-            self.assertEqual(len(calls), 1)
+            self.assertTrue(h_arm.is_file())
+            self.assertEqual(len(calls), 2)
+            triples = [cmd[cmd.index("--target") + 1] for cmd, _env in calls]
+            self.assertEqual(
+                triples,
+                ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"],
+            )
             cmd, env = calls[0]
-            self.assertIn("--target", cmd)
-            self.assertIn("x86_64-unknown-linux-musl", cmd)
             self.assertIn("pa-remote-helper", cmd)
             self.assertEqual(
                 env["CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER"], str(fake_lld)
@@ -653,7 +668,10 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
                 env["CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS"],
             )
             self.assertEqual(env["PA_BUILD_VERSION"], "0.2.5")
-            self.assertIn("aarch64-unknown-linux-musl", stderr.getvalue())
+            self.assertEqual(
+                calls[1][1]["CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER"],
+                str(fake_lld),
+            )
 
     def test_linux_only_requires_linux_host(self) -> None:
         pack_mod = _load_module("pack_windows_linux_only_test", PACK_SCRIPT)

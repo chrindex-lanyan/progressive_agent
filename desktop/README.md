@@ -99,6 +99,7 @@ Progressive Agent 的桌面壳（支持 **Linux x86_64** 与 **Windows x64**）�
 前置依赖：
 
 - Rust `1.95.0`（`x86_64-pc-windows-msvc`）与 Visual Studio Build Tools（MSVC C++ 工具链与 Windows SDK）
+- 在仓库根目录安装两套纯 Rust Linux musl 目标（供 `pack.ps1` 用 `rust-lld` 原生交叉编译完整 `x86_64` + `aarch64` SSH `pa-helper`）：`rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl`
 - Python `3.10+`
 - Microsoft Edge WebView2 Runtime（Windows 11 默认自带）
 - 可选：`cargo install tauri-cli --version '^2' --locked`（仅在需要 `--desktop-bundle nsis` 生成 NSIS 安装包时需要）
@@ -136,6 +137,8 @@ sudo apt-get update && sudo apt-get install -y \
   libayatana-appindicator3-dev librsvg2-dev \
   patchelf libfuse2
 cargo install tauri-cli --version '^2' --locked
+# 在仓库根目录安装两套 Linux musl 目标，使 ./pack.sh 的 WebUI 与 AppImage 完整携带 x86_64 + aarch64 SSH pa-helper：
+rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 ```
 
 全部依赖与 `pkg-config` 模块对照（与 `desktop/src-tauri/Cargo.lock` 中所有原生 `*-sys` crate 对应）：

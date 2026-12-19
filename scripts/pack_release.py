@@ -49,6 +49,12 @@ BIN_PACKAGES = {
     ),
 }
 EXPECTED_BINS = tuple(BIN_PACKAGES)
+SSH_PLUGIN_MANIFEST = "plugins/ssh/plugin.json"
+SSH_PLUGIN_REL = "plugins/ssh/pa-workspace-ssh"
+HELPER_LINUX_TARGETS = (
+    ("x86_64", "x86_64-unknown-linux-musl"),
+    ("aarch64", "aarch64-unknown-linux-musl"),
+)
 REQUIRED_PACKAGE_FILES = (
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",
@@ -215,6 +221,8 @@ class BuildContext:
     debug: bool
     sources: PackageSources
     binary_paths: dict[str, Path]
+    ssh_plugin_path: Path | None
+    ssh_helper_paths: dict[str, Path]
     warnings: WarningSink
 
 
@@ -246,6 +254,8 @@ def main(
             args.rc_version,
             args.package,
             warnings,
+            helper_x86_64=args.helper_x86_64,
+            helper_aarch64=args.helper_aarch64,
         )
     except PackError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -332,6 +342,27 @@ def _build_parser() -> argparse.ArgumentParser:
             "Desktop AppImage and its .sha256 file)."
         ),
     )
+    parser.add_argument(
+        "--helper-x86_64",
+        "--helper-x86-64",
+        dest="helper_x86_64",
+        metavar="PATH",
+        default=None,
+        help=(
+            "Optional prebuilt Linux x86_64 static musl pa-helper binary to "
+            "bundle instead of building from source."
+        ),
+    )
+    parser.add_argument(
+        "--helper-aarch64",
+        dest="helper_aarch64",
+        metavar="PATH",
+        default=None,
+        help=(
+            "Optional prebuilt Linux aarch64 static musl pa-helper binary to "
+            "bundle instead of building from source."
+        ),
+    )
     return parser
 
 
@@ -377,6 +408,9 @@ def _run(
     rc_version: str | None,
     package: str,
     warnings: WarningSink,
+    *,
+    helper_x86_64: str | None = None,
+    helper_aarch64: str | None = None,
 ) -> None:
     if package not in PACKAGE_MODES:
         raise PackError(
@@ -426,6 +460,15 @@ def _run(
     sources = _collect_package_sources(root, warnings) if include_webui else None
     rustc_version, host_triple = _rustc_toolchain(root)
     cargo_meta = _cargo_metadata(root)
+    ssh_expected = _ssh_plugin_expected(root)
+    helper_overrides, helper_rust_lld = _preflight_ssh_helpers(
+        root,
+        target=target,
+        flavor=flavor,
+        ssh_expected=ssh_expected,
+        helper_x86_64=helper_x86_64,
+        helper_aarch64=helper_aarch64,
+    )
     desktop_target_dir: Path | None = None
     desktop_target: str | None = None
     if include_desktop:
@@ -461,11 +504,33 @@ def _run(
     _build(root, target, cross_compile, debug, build_version=normalized_version)
     _recheck_explicit_rc_head(root, rc_version, git.head_commit, "during build")
     binary_paths = _locate_binaries(cargo_meta.target_directory, target, debug)
+    ssh_plugin_path, ssh_helper_paths = _resolve_and_build_ssh_assets(
+        root,
+        cargo_meta.target_directory,
+        target=target,
+        flavor=flavor,
+        debug=debug,
+        build_version=normalized_version,
+        ssh_expected=ssh_expected,
+        helper_overrides=helper_overrides,
+        rust_lld=helper_rust_lld,
+    )
+    if ssh_expected:
+        _recheck_explicit_rc_head(
+            root, rc_version, git.head_commit, "during SSH helper build"
+        )
 
     built_appimage: Path | None = None
     if include_desktop:
         assert desktop_target_dir is not None
-        _stage_desktop_runtime(root, binary_paths, arch, normalized_version)
+        _stage_desktop_runtime(
+            root,
+            binary_paths,
+            arch,
+            normalized_version,
+            ssh_plugin_path=ssh_plugin_path,
+            ssh_helper_paths=ssh_helper_paths,
+        )
         _recheck_explicit_rc_head(
             root, rc_version, git.head_commit, "during desktop runtime staging"
         )
@@ -524,6 +589,8 @@ def _run(
                 debug=debug,
                 sources=sources,
                 binary_paths=binary_paths,
+                ssh_plugin_path=ssh_plugin_path,
+                ssh_helper_paths=ssh_helper_paths,
                 warnings=warnings,
             )
 
@@ -1021,6 +1088,19 @@ def _collect_package_sources(
         deepseek_manifest,
         _sha256_file(deepseek_manifest),
     )
+    if _ssh_plugin_expected(root):
+        ssh_manifest = _regular_source(
+            root,
+            SSH_PLUGIN_MANIFEST,
+            root,
+            "SSH preset plugin manifest",
+        )
+        _record_source(
+            files,
+            SSH_PLUGIN_MANIFEST,
+            ssh_manifest,
+            _sha256_file(ssh_manifest),
+        )
     return PackageSources(files=files, cargo_lock_sha256=cargo_lock_sha256)
 
 def _record_source(
@@ -1202,6 +1282,222 @@ def _locate_binaries(
         paths[name] = path
     return paths
 
+
+def _ssh_plugin_expected(root: Path) -> bool:
+    return (root / SSH_PLUGIN_MANIFEST).is_file()
+
+
+def _validate_regular_binary(path: Path, label: str) -> Path:
+    try:
+        path_stat = os.lstat(path)
+    except FileNotFoundError as exc:
+        raise PackError(f"{label} is missing: {path}") from exc
+    except OSError as exc:
+        raise PackError(f"cannot inspect {label} {path}: {exc}") from exc
+    if stat.S_ISLNK(path_stat.st_mode) or not stat.S_ISREG(path_stat.st_mode):
+        raise PackError(f"{label} is not an ordinary file: {path}")
+    if path_stat.st_size <= 0:
+        raise PackError(f"{label} is empty: {path}")
+    return path
+
+
+def _rustc_sysroot(root: Path) -> Path | None:
+    try:
+        output = _run_capture(
+            ["rustc", "--print", "sysroot"], root, "rustc --print sysroot"
+        )
+    except PackError:
+        return None
+    cleaned = output.strip()
+    return Path(cleaned) if cleaned else None
+
+
+def _find_rust_lld(sysroot: Path | None) -> Path | None:
+    if sysroot is None:
+        return None
+    rustlib = sysroot / "lib" / "rustlib"
+    if not rustlib.is_dir():
+        return None
+    for candidate in sorted(rustlib.glob("*/bin/rust-lld")):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _installed_rustup_targets(root: Path) -> set[str] | None:
+    try:
+        output = _run_capture(
+            ["rustup", "target", "list", "--installed"],
+            root,
+            "rustup target list --installed",
+        )
+    except PackError:
+        return None
+    return {line.strip() for line in output.splitlines() if line.strip()}
+
+
+def _target_stdlib_installed(
+    sysroot: Path | None,
+    rustup_targets: set[str] | None,
+    rust_target: str,
+) -> bool:
+    if sysroot is not None:
+        lib_dir = sysroot / "lib" / "rustlib" / rust_target / "lib"
+        if lib_dir.is_dir():
+            try:
+                if any(lib_dir.iterdir()):
+                    return True
+            except OSError:
+                pass
+    if rustup_targets is not None:
+        return rust_target in rustup_targets
+    return False
+
+
+def _preflight_ssh_helpers(
+    root: Path,
+    *,
+    target: str,
+    flavor: str,
+    ssh_expected: bool,
+    helper_x86_64: str | None,
+    helper_aarch64: str | None,
+) -> tuple[dict[str, Path], Path | None]:
+    overrides: dict[str, Path] = {}
+    for helper_arch, flag, raw in (
+        ("x86_64", "--helper-x86_64", helper_x86_64),
+        ("aarch64", "--helper-aarch64", helper_aarch64),
+    ):
+        if raw:
+            overrides[helper_arch] = _validate_regular_binary(
+                Path(os.path.abspath(Path(raw).expanduser())), f"{flag} pa-helper"
+            )
+    if not ssh_expected:
+        return overrides, None
+
+    cross_targets: list[str] = []
+    for helper_arch, helper_target in HELPER_LINUX_TARGETS:
+        if helper_arch in overrides:
+            continue
+        if flavor == "musl" and helper_target == target:
+            continue
+        cross_targets.append(helper_target)
+
+    if not cross_targets:
+        return overrides, None
+
+    sysroot = _rustc_sysroot(root)
+    rustup_targets: set[str] | None = None
+    missing_targets: list[str] = []
+    for helper_target in cross_targets:
+        if _target_stdlib_installed(sysroot, None, helper_target):
+            continue
+        if rustup_targets is None:
+            rustup_targets = _installed_rustup_targets(root)
+        if not _target_stdlib_installed(None, rustup_targets, helper_target):
+            missing_targets.append(helper_target)
+    if missing_targets:
+        joined = " ".join(missing_targets)
+        raise PackError(
+            "missing Rust target(s) required to bundle complete Linux musl "
+            f"pa-helper assets (x86_64 + aarch64): {', '.join(missing_targets)}. "
+            "Run in the repository root:\n"
+            f"  rustup target add {joined}\n"
+            "or pass --helper-x86_64 PATH / --helper-aarch64 PATH."
+        )
+
+    rust_lld = _find_rust_lld(sysroot)
+    if rust_lld is None:
+        raise PackError(
+            "rustc bundled `rust-lld` was not found in the active sysroot; "
+            "cannot cross-compile Linux musl pa-helper assets. "
+            "Install a standard Rust toolchain or pass --helper-x86_64 PATH / --helper-aarch64 PATH."
+        )
+    return overrides, rust_lld
+
+
+def _build_linux_helper(
+    root: Path,
+    rust_target: str,
+    debug: bool,
+    build_version: str | None,
+    rust_lld: Path,
+) -> None:
+    command = [
+        "cargo",
+        "build",
+        "--locked",
+        "--target",
+        rust_target,
+        "-p",
+        "pa-remote-helper",
+        "--bin",
+        "pa-helper",
+    ]
+    if not debug:
+        command.append("--release")
+    env_triple = rust_target.upper().replace("-", "_")
+    env = os.environ.copy()
+    env.pop("CARGO_BUILD_TARGET", None)
+    if build_version:
+        env["PA_BUILD_VERSION"] = build_version
+    env[f"CARGO_TARGET_{env_triple}_LINKER"] = str(rust_lld)
+    env[f"CARGO_TARGET_{env_triple}_RUSTFLAGS"] = (
+        "-C linker-flavor=ld.lld -C target-feature=+crt-static"
+    )
+    print(f"building Linux pa-helper ({rust_target}):", " ".join(command), file=sys.stderr)
+    try:
+        completed = subprocess.run(command, cwd=str(root), env=env, check=False)
+    except FileNotFoundError as exc:
+        raise PackError(
+            "cargo was not found on PATH; cannot build Linux pa-helper"
+        ) from exc
+    except OSError as exc:
+        raise PackError(f"cannot start cargo build for pa-helper: {exc}") from exc
+    if completed.returncode != 0:
+        raise PackError(
+            f"cargo build Linux pa-helper ({rust_target}) failed with exit code "
+            f"{completed.returncode}; no release output was published."
+        )
+
+
+def _resolve_and_build_ssh_assets(
+    root: Path,
+    target_directory: Path,
+    *,
+    target: str,
+    flavor: str,
+    debug: bool,
+    build_version: str | None,
+    ssh_expected: bool,
+    helper_overrides: dict[str, Path],
+    rust_lld: Path | None,
+) -> tuple[Path | None, dict[str, Path]]:
+    if not ssh_expected:
+        return None, {}
+
+    profile = "debug" if debug else "release"
+    ssh_plugin_path = _validate_regular_binary(
+        target_directory / target / profile / "pa-workspace-ssh",
+        "built SSH plugin binary",
+    )
+    helper_paths: dict[str, Path] = {}
+    for helper_arch, helper_target in HELPER_LINUX_TARGETS:
+        override = helper_overrides.get(helper_arch)
+        if override is not None:
+            helper_paths[helper_arch] = _validate_regular_binary(
+                override, f"Linux {helper_arch} pa-helper override"
+            )
+            continue
+        if not (flavor == "musl" and helper_target == target):
+            assert rust_lld is not None
+            _build_linux_helper(root, helper_target, debug, build_version, rust_lld)
+        helper_paths[helper_arch] = _validate_regular_binary(
+            target_directory / helper_target / profile / "pa-helper",
+            f"built Linux {helper_arch} static musl pa-helper binary",
+        )
+    return ssh_plugin_path, helper_paths
+
 def _resolve_desktop_target(arch: str) -> str:
     return f"{arch}-unknown-linux-gnu"
 
@@ -1345,6 +1641,9 @@ def _stage_desktop_runtime(
     binary_paths: dict[str, Path],
     arch: str,
     normalized_version: str,
+    *,
+    ssh_plugin_path: Path | None = None,
+    ssh_helper_paths: dict[str, Path] | None = None,
 ) -> None:
     stage_script = root / DESKTOP_STAGE_SCRIPT
     core_bin = binary_paths["progressive-agent"]
@@ -1363,38 +1662,13 @@ def _stage_desktop_runtime(
     env["PA_STAGE_NO_FALLBACK_HELPERS"] = "1"
     env["PA_DEEPSEEK_PLUGIN"] = str(binary_paths["pa-provider-deepseek"])
 
-    ssh_candidate = core_bin.parent / "pa-workspace-ssh"
-    if os.path.lexists(ssh_candidate):
-        try:
-            ssh_stat = os.lstat(ssh_candidate)
-        except OSError as exc:
-            raise PackError(
-                f"cannot inspect built ssh plugin binary {ssh_candidate}: {exc}"
-            ) from exc
-        if (
-            not stat.S_ISLNK(ssh_stat.st_mode)
-            and stat.S_ISREG(ssh_stat.st_mode)
-            and ssh_stat.st_size > 0
-        ):
-            env["PA_SSH_PLUGIN"] = str(ssh_candidate)
-
-    helper_candidate = core_bin.parent / "pa-helper"
-    if os.path.lexists(helper_candidate):
-        try:
-            helper_stat = os.lstat(helper_candidate)
-        except OSError as exc:
-            raise PackError(
-                f"cannot inspect built helper binary {helper_candidate}: {exc}"
-            ) from exc
-        if (
-            not stat.S_ISLNK(helper_stat.st_mode)
-            and stat.S_ISREG(helper_stat.st_mode)
-            and helper_stat.st_size > 0
-        ):
-            helper_env = (
-                "PA_HELPER_X86_64" if arch == "x86_64" else "PA_HELPER_AARCH64"
-            )
-            env[helper_env] = str(helper_candidate)
+    if ssh_plugin_path is not None:
+        env["PA_SSH_PLUGIN"] = str(ssh_plugin_path)
+    helpers = ssh_helper_paths or {}
+    if "x86_64" in helpers:
+        env["PA_HELPER_X86_64"] = str(helpers["x86_64"])
+    if "aarch64" in helpers:
+        env["PA_HELPER_AARCH64"] = str(helpers["aarch64"])
 
     command = [
         "bash",
@@ -1889,7 +2163,7 @@ def _stage_package(ctx: BuildContext) -> dict[str, StagedFile]:
 
     for rel in sorted(ctx.sources.files):
         source = ctx.sources.files[rel]
-        if rel == "plugins/deepseek/plugin.json":
+        if rel in ("plugins/deepseek/plugin.json", SSH_PLUGIN_MANIFEST):
             try:
                 source_stat = os.lstat(source.source)
             except OSError as exc:
@@ -1933,6 +2207,31 @@ def _stage_package(ctx: BuildContext) -> dict[str, StagedFile]:
             BIN_PACKAGES[name][1],
             _copy_source(source, _dest(ctx.release_dir, BIN_PACKAGES[name][1])),
         )
+
+    if ctx.ssh_plugin_path is not None:
+        _put_staged(
+            staged,
+            SSH_PLUGIN_REL,
+            _copy_source(
+                SourceFile(source=ctx.ssh_plugin_path, mode=0o755, expected_sha256=None),
+                _dest(ctx.release_dir, SSH_PLUGIN_REL),
+            ),
+        )
+        for helper_arch, _helper_target in HELPER_LINUX_TARGETS:
+            helper_path = ctx.ssh_helper_paths.get(helper_arch)
+            if helper_path is None:
+                raise PackError(
+                    f"missing Linux {helper_arch} pa-helper binary while staging SSH plugin"
+                )
+            helper_rel = f"plugins/ssh/helpers/{helper_arch}/pa-helper"
+            _put_staged(
+                staged,
+                helper_rel,
+                _copy_source(
+                    SourceFile(source=helper_path, mode=0o644, expected_sha256=None),
+                    _dest(ctx.release_dir, helper_rel),
+                ),
+            )
 
     readme = _readme_text(ctx)
     _put_staged(
@@ -1992,6 +2291,7 @@ def _readme_text(ctx: BuildContext) -> str:
 
 - progressive-agent：核心宿主进程。
 - plugins/deepseek/：原生 Rust DeepSeek 预置插件（pa-provider-deepseek），实现模型对话流与网页搜索，使用已有官方 API Key。
+- plugins/ssh/：原生 Rust SSH 远程工作区预置插件（pa-workspace-ssh），完整携带 Linux `x86_64` 与 `aarch64` 静态 musl `pa-helper`（位于 `plugins/ssh/helpers/{{x86_64,aarch64}}/pa-helper`）。
 - PDF、DOCX、XLSX、PPTX 可在 WebUI 点“下载到本机打开”，由浏览器下载到当前设备，用本机默认应用打开。
 - 包内不包含文档解析/预览插件或 Python 虚拟环境；需要领域文档处理时，通过清单式外部 tool 插件按需接入。
 - plugins/webui/webui：Rust 正式 WebUI 预置插件，静态资源已嵌入可执行文件；这是唯一的预置 UI。

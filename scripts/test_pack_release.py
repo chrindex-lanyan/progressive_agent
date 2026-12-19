@@ -205,6 +205,17 @@ class PackTests(unittest.TestCase):
         )
         self.target = self.base / "custom cargo output"
         self.desktop_target = self.base / "custom desktop cargo output"
+        self.sysroot = self.base / "fake-sysroot"
+        lld_path = (
+            self.sysroot / "lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
+        )
+        lld_path.parent.mkdir(parents=True, exist_ok=True)
+        lld_path.write_bytes(b"fake-rust-lld")
+        lld_path.chmod(0o755)
+        for triple in ("x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"):
+            lib_dir = self.sysroot / "lib/rustlib" / triple / "lib"
+            lib_dir.mkdir(parents=True, exist_ok=True)
+            (lib_dir / "libstd.rlib").write_bytes(b"fake-std")
         self.fake = self.base / "fake-bin"
         self.fake.mkdir()
         self.write_fake(
@@ -289,17 +300,45 @@ elif 'build' in args:
  triple=args[args.index('--target')+1]
  profile='release' if '--release' in args else 'debug'
  out=target/triple/profile;out.mkdir(parents=True,exist_ok=True)
+ if '-p' in args and 'pa-remote-helper' in args:
+  p=out/'pa-helper';p.write_bytes(('fixture binary '+profile+' pa-helper '+triple).encode());p.chmod(0o755)
+  raise SystemExit(0)
  names=['progressive-agent'] if os.environ.get('FAKE_MISSING_WEBUI') else ['progressive-agent','webui','pa-provider-deepseek']
  if os.environ.get('FAKE_WITH_SSH_HELPER'):
   names.extend(['pa-workspace-ssh','pa-helper'])
  for name in names:
-  p=out/name;p.write_bytes(('fixture binary '+profile+' '+name).encode());p.chmod(0o755)
+  payload=('fixture binary '+profile+' '+name+' '+triple) if name=='pa-helper' else ('fixture binary '+profile+' '+name)
+  p=out/name;p.write_bytes(payload.encode());p.chmod(0o755)
 else:raise SystemExit(3)
 ''',
         )
         self.write_fake(
             "rustc",
-            "import sys\nprint('rustc 1.95.0 (fixture)\\nhost: x86_64-unknown-linux-gnu\\nrelease: 1.95.0')\n",
+            r'''import os,pathlib,sys
+args=sys.argv[1:]
+if args==['--print','sysroot']:
+ sr=pathlib.Path(os.environ['FIXTURE_SYSROOT'])
+ if os.environ.get('FAKE_NO_RUST_LLD'):
+  lld=sr/'lib'/'rustlib'/'x86_64-unknown-linux-gnu'/'bin'/'rust-lld'
+  if lld.exists(): lld.unlink()
+ missing=set(x for x in os.environ.get('FAKE_MISSING_HELPER_TARGETS','').split(',') if x)
+ for t in missing:
+  d=sr/'lib'/'rustlib'/t/'lib'
+  if d.exists():
+   for f in d.iterdir(): f.unlink()
+ print(str(sr))
+ raise SystemExit(0)
+print('rustc 1.95.0 (fixture)\nhost: x86_64-unknown-linux-gnu\nrelease: 1.95.0')
+''',
+        )
+        self.write_fake(
+            "rustup",
+            r'''import os,sys
+missing=set(x for x in os.environ.get('FAKE_MISSING_HELPER_TARGETS','').split(',') if x)
+for t in ('x86_64-unknown-linux-gnu','x86_64-unknown-linux-musl','aarch64-unknown-linux-musl'):
+ if t not in missing:
+  print(t)
+''',
         )
         self.write_fake(
             "pkg-config",
@@ -326,6 +365,7 @@ raise SystemExit(0)
             "FIXTURE_ROOT": str(self.root),
             "FIXTURE_TARGET": str(self.target),
             "FIXTURE_DESKTOP_TARGET": str(self.desktop_target),
+            "FIXTURE_SYSROOT": str(self.sysroot),
             "FIXTURE_CALLS": str(self.base / "cargo-calls.jsonl"),
             "FIXTURE_TAURI_CALLS": str(self.base / "tauri-calls.jsonl"),
         }
@@ -1208,7 +1248,7 @@ os.execv({real_git!r},['git',*sys.argv[1:]])
                 self.assertEqual(self.archives(), [])
                 self.assertEqual(self.appimages(), [])
 
-    def test_debug_build_stages_debug_pa_helper_instead_of_stale_release_helper(self):
+    def test_debug_build_stages_both_debug_pa_helpers_instead_of_stale_release_helper(self):
         self.git("tag", "v1.2.3")
         self.write("plugins/ssh/plugin.json", '{"id":"ssh"}\n')
         stale_release_helper = (
@@ -1224,17 +1264,28 @@ os.execv({real_git!r},['git',*sys.argv[1:]])
             "desktop",
             FAKE_WITH_SSH_HELPER="1",
         )
-        staged_helper = (
+        staged_x64 = (
             self.root / "desktop/runtime/plugins/ssh/helpers/x86_64/pa-helper"
         )
-        self.assertTrue(staged_helper.is_file())
-        self.assertEqual(staged_helper.read_bytes(), b"fixture binary debug pa-helper")
+        staged_arm64 = (
+            self.root / "desktop/runtime/plugins/ssh/helpers/aarch64/pa-helper"
+        )
+        self.assertTrue(staged_x64.is_file())
+        self.assertTrue(staged_arm64.is_file())
+        self.assertEqual(
+            staged_x64.read_bytes(),
+            b"fixture binary debug pa-helper x86_64-unknown-linux-musl",
+        )
+        self.assertEqual(
+            staged_arm64.read_bytes(),
+            b"fixture binary debug pa-helper aarch64-unknown-linux-musl",
+        )
         staged_ssh_manifest = json.loads(
             (self.root / "desktop/runtime/plugins/ssh/plugin.json").read_text(encoding="utf-8")
         )
         self.assertEqual(staged_ssh_manifest["version"], "1.2.3")
 
-    def test_cross_arm64_stages_aarch64_pa_helper(self):
+    def test_cross_arm64_stages_both_aarch64_and_x86_64_pa_helpers(self):
         self.git("tag", "v1.2.3")
         self.write("plugins/ssh/plugin.json", '{"id":"ssh"}\n')
         self.successful(
@@ -1244,11 +1295,22 @@ os.execv({real_git!r},['git',*sys.argv[1:]])
             "desktop",
             FAKE_WITH_SSH_HELPER="1",
         )
-        staged_helper = (
+        staged_x64 = (
+            self.root / "desktop/runtime/plugins/ssh/helpers/x86_64/pa-helper"
+        )
+        staged_arm64 = (
             self.root / "desktop/runtime/plugins/ssh/helpers/aarch64/pa-helper"
         )
-        self.assertTrue(staged_helper.is_file())
-        self.assertEqual(staged_helper.read_bytes(), b"fixture binary release pa-helper")
+        self.assertTrue(staged_x64.is_file())
+        self.assertTrue(staged_arm64.is_file())
+        self.assertEqual(
+            staged_x64.read_bytes(),
+            b"fixture binary release pa-helper x86_64-unknown-linux-musl",
+        )
+        self.assertEqual(
+            staged_arm64.read_bytes(),
+            b"fixture binary release pa-helper aarch64-unknown-linux-musl",
+        )
 
     def test_desktop_staging_ignores_ambient_overrides_stale_cross_arch_helper_and_leftover_plugins(
         self,
@@ -1275,17 +1337,91 @@ os.execv({real_git!r},['git',*sys.argv[1:]])
             "desktop",
             FAKE_WITH_SSH_HELPER="1",
             PA_HELPER_X86_64=str(bogus_helper),
+            PA_HELPER_AARCH64=str(bogus_helper),
             PA_SSH_PLUGIN="/nonexistent/ambient-ssh",
             CARGO_BUILD_TARGET="x86_64-unknown-linux-musl",
         )
         self.assertFalse(leftover.exists())
-        self.assertFalse(
-            (self.root / "desktop/runtime/plugins/ssh/helpers/aarch64/pa-helper").exists()
-        )
         staged_x64 = (
             self.root / "desktop/runtime/plugins/ssh/helpers/x86_64/pa-helper"
         )
-        self.assertEqual(staged_x64.read_bytes(), b"fixture binary debug pa-helper")
+        staged_arm = (
+            self.root / "desktop/runtime/plugins/ssh/helpers/aarch64/pa-helper"
+        )
+        self.assertEqual(
+            staged_x64.read_bytes(),
+            b"fixture binary debug pa-helper x86_64-unknown-linux-musl",
+        )
+        self.assertEqual(
+            staged_arm.read_bytes(),
+            b"fixture binary debug pa-helper aarch64-unknown-linux-musl",
+        )
+
+    def test_webui_tarball_bundles_ssh_plugin_and_both_musl_pa_helpers(self):
+        self.git("tag", "v1.2.3")
+        self.write("plugins/ssh/plugin.json", '{"id":"ssh","version":"0.0.1"}\n')
+        self.successful(
+            "linux-gnu",
+            "x86_64",
+            "--package",
+            "webui",
+            FAKE_WITH_SSH_HELPER="1",
+        )
+        archives = self.archives()
+        self.assertEqual(len(archives), 1)
+        prefix = "release-v1.2.3-progressive_agent"
+        with tarfile.open(archives[0], "r:gz") as tf:
+            names = set(tf.getnames())
+            self.assertIn(f"{prefix}/plugins/ssh/pa-workspace-ssh", names)
+            self.assertIn(f"{prefix}/plugins/ssh/plugin.json", names)
+            self.assertIn(f"{prefix}/plugins/ssh/helpers/x86_64/pa-helper", names)
+            self.assertIn(f"{prefix}/plugins/ssh/helpers/aarch64/pa-helper", names)
+            manifest = json.loads(
+                tf.extractfile(f"{prefix}/plugins/ssh/plugin.json").read().decode("utf-8")
+            )
+            self.assertEqual(manifest["version"], "1.2.3")
+            # Even on linux-gnu, both bundled helpers are built from static musl targets.
+            self.assertEqual(
+                tf.extractfile(f"{prefix}/plugins/ssh/helpers/x86_64/pa-helper").read(),
+                b"fixture binary release pa-helper x86_64-unknown-linux-musl",
+            )
+            self.assertEqual(
+                tf.extractfile(f"{prefix}/plugins/ssh/helpers/aarch64/pa-helper").read(),
+                b"fixture binary release pa-helper aarch64-unknown-linux-musl",
+            )
+
+    def test_missing_helper_musl_target_fails_preflight_and_explicit_override_succeeds(self):
+        self.git("tag", "v1.2.3")
+        self.write("plugins/ssh/plugin.json", '{"id":"ssh"}\n')
+        result = self.run_pack(
+            "linux",
+            "x86_64",
+            "--package",
+            "webui",
+            FAKE_WITH_SSH_HELPER="1",
+            FAKE_MISSING_HELPER_TARGETS="aarch64-unknown-linux-musl",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("rustup target add aarch64-unknown-linux-musl", result.stderr)
+        self.assertFalse(any(call[0] == "build" for call in self.calls()))
+
+        # Explicit --helper-aarch64 override satisfies the missing cross target.
+        prebuilt_arm = self.base / "prebuilt-arm-helper"
+        prebuilt_arm.write_bytes(b"prebuilt-arm64-musl-helper")
+        self.successful(
+            "linux",
+            "x86_64",
+            "--package",
+            "webui",
+            "--helper-aarch64",
+            str(prebuilt_arm),
+            FAKE_WITH_SSH_HELPER="1",
+            FAKE_MISSING_HELPER_TARGETS="aarch64-unknown-linux-musl",
+        )
+        staged_arm = (
+            self.root / "release-v1.2.3-progressive_agent/plugins/ssh/helpers/aarch64/pa-helper"
+        )
+        self.assertEqual(staged_arm.read_bytes(), b"prebuilt-arm64-musl-helper")
 
     def test_missing_linux_gtk_pkg_config_fails_preflight_before_cargo_build(self):
         self.git("tag", "v1.2.3")

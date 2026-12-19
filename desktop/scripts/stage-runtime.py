@@ -272,8 +272,18 @@ def main(argv: list[str] | None = None) -> int:
     deepseek_plugin = args.deepseek_plugin or (
         Path(os.environ["PA_DEEPSEEK_PLUGIN"]) if os.environ.get("PA_DEEPSEEK_PLUGIN") else None
     )
+    no_fallback_helpers = os.environ.get("PA_STAGE_NO_FALLBACK_HELPERS") == "1"
     helper_x64 = args.helper_x86_64 or (Path(os.environ["PA_HELPER_X86_64"]) if os.environ.get("PA_HELPER_X86_64") else None)
     helper_arm64 = args.helper_aarch64 or (Path(os.environ["PA_HELPER_AARCH64"]) if os.environ.get("PA_HELPER_AARCH64") else None)
+    if not no_fallback_helpers:
+        if helper_x64 is None:
+            candidate = repo_dir / "target" / "x86_64-unknown-linux-musl" / "release" / "pa-helper"
+            if candidate.is_file():
+                helper_x64 = candidate
+        if helper_arm64 is None:
+            candidate = repo_dir / "target" / "aarch64-unknown-linux-musl" / "release" / "pa-helper"
+            if candidate.is_file():
+                helper_arm64 = candidate
 
     try:
         version = _resolve_version(repo_dir, args.version)

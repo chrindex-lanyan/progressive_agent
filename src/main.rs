@@ -1281,8 +1281,12 @@ async fn wait_for_signal(watch_stdin_eof: bool) -> Result<()> {
     }
     #[cfg(windows)]
     {
-        use std::io::Read as _;
         use tokio::signal::windows::{ctrl_break, ctrl_close, ctrl_logoff, ctrl_shutdown};
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType, ReadFile};
+        use windows_sys::Win32::System::Console::{GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE};
+        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
         let mut ctrl_break = ctrl_break()?;
         let mut ctrl_close = ctrl_close()?;
         let mut ctrl_logoff = ctrl_logoff()?;
@@ -1291,17 +1295,68 @@ async fn wait_for_signal(watch_stdin_eof: bool) -> Result<()> {
             && std::env::var_os("PA_SHUTDOWN_ON_STDIN_EOF").is_some_and(|v| v == "1")
         {
             let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-            // Detached OS thread so a Ctrl+C exit never waits on Tokio's
-            // blocking pool if stdin is still open.
+            // Use non-blocking `PeekNamedPipe` on pipe stdin instead of a blocking
+            // synchronous `ReadFile` / `std::io::stdin().lock()`: in Windows `npfs.sys`,
+            // a pending synchronous `ReadFile` on an anonymous pipe handle blocks
+            // `GetFileInformationByHandleEx(FileNameInfo)` (used by Rust's `IsTerminal`)
+            // on the same handle until the read completes, which deadlocks WebUI
+            // ingress startup while Desktop holds the shutdown pipe open.
             let _ = std::thread::Builder::new()
                 .name("pa-stdin-eof".into())
                 .spawn(move || {
-                    let mut stdin = std::io::stdin().lock();
-                    let mut buf = [0u8; 64];
-                    loop {
-                        match stdin.read(&mut buf) {
-                            Ok(0) | Err(_) => break,
-                            Ok(_) => {}
+                    // SAFETY: `GetStdHandle` takes a constant standard handle selector.
+                    let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+                    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                        let _ = tx.send(());
+                        return;
+                    }
+                    // SAFETY: `handle` is a valid non-null standard input handle.
+                    let file_type = unsafe { GetFileType(handle) };
+                    if file_type == FILE_TYPE_PIPE {
+                        let mut buf = [0u8; 64];
+                        while !tx.is_closed() {
+                            let mut avail: u32 = 0;
+                            // SAFETY: `handle` is a pipe handle and `avail` is a valid out pointer.
+                            let ok = unsafe {
+                                PeekNamedPipe(
+                                    handle,
+                                    std::ptr::null_mut(),
+                                    0,
+                                    std::ptr::null_mut(),
+                                    &mut avail,
+                                    std::ptr::null_mut(),
+                                )
+                            };
+                            if ok == 0 {
+                                break;
+                            }
+                            if avail > 0 {
+                                let to_read = avail.min(buf.len() as u32);
+                                let mut read: u32 = 0;
+                                // SAFETY: `buf` has capacity `to_read` bytes and `avail > 0`
+                                // ensures bytes are already buffered in the pipe.
+                                let read_ok = unsafe {
+                                    ReadFile(
+                                        handle,
+                                        buf.as_mut_ptr(),
+                                        to_read,
+                                        &mut read,
+                                        std::ptr::null_mut(),
+                                    )
+                                };
+                                if read_ok == 0 || read == 0 {
+                                    break;
+                                }
+                                continue;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                    } else {
+                        let mut mode: u32 = 0;
+                        // SAFETY: `GetConsoleMode` queries whether `handle` is a console.
+                        if unsafe { GetConsoleMode(handle, &mut mode) } != 0 {
+                            // Never treat an interactive console as EOF.
+                            return;
                         }
                     }
                     let _ = tx.send(());
@@ -1312,7 +1367,9 @@ async fn wait_for_signal(watch_stdin_eof: bool) -> Result<()> {
         };
         let wait_stdin_eof = async {
             if let Some(rx) = stdin_eof {
-                let _ = rx.await;
+                if rx.await.is_err() {
+                    std::future::pending::<()>().await;
+                }
             } else {
                 std::future::pending::<()>().await;
             }

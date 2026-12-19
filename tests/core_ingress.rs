@@ -2293,3 +2293,112 @@ async fn startup_on_cold_copy_wakes_only_reply_for_current_stop() {
     expected["completed_one_request"] = json!(1);
     assert_eq!(rows(&restored, current), expected);
 }
+
+/// Regression test for the Windows Desktop startup deadlock: when Desktop pipes
+/// Core's stdin with `PA_SHUTDOWN_ON_STDIN_EOF=1`, Core must still start WebUI
+/// without blocking on `stdin().is_terminal()` and must exit cleanly on EOF.
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_desktop_stdin_eof_starts_webui_and_exits_gracefully() {
+    struct KillOnDrop(Option<Child>);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    // Ensure the sibling webui binary is built next to progressive-agent.exe.
+    let _webui = support::ingress::executable();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().join("data");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve loopback port");
+    let port = listener.local_addr().expect("local_addr").port();
+    drop(listener);
+
+    let token = new_token();
+    let ingress_json = json!({
+        "bind": "127.0.0.1",
+        "port": port,
+        "token_env": TOKEN_ENV,
+        "idle_timeout_seconds": 300,
+        "type": "access",
+    })
+    .to_string();
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_progressive-agent"));
+    command
+        .current_dir(dir.path())
+        .env("PA_DATA_DIR", &data_dir)
+        .env(TOKEN_ENV, &token)
+        .env("PA_INGRESS_CONFIG_JSON", &ingress_json)
+        .env("PA_SHUTDOWN_ON_STDIN_EOF", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut guard = KillOnDrop(Some(command.spawn().expect("progressive-agent must spawn")));
+    let stdin = guard
+        .0
+        .as_mut()
+        .and_then(|child| child.stdin.take())
+        .expect("stdin must be piped");
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .expect("http client");
+    let health_url = format!("http://127.0.0.1:{port}/healthz");
+    let deadline = Instant::now() + READY_TIMEOUT;
+    let mut ready = false;
+    while Instant::now() < deadline {
+        if let Some(status) = guard
+            .0
+            .as_mut()
+            .and_then(|child| child.try_wait().ok().flatten())
+        {
+            panic!("Core exited prematurely before WebUI became ready: {status}");
+        }
+        if let Ok(resp) = client.get(&health_url).send().await
+            && resp.status() == StatusCode::OK
+            && resp
+                .json::<Value>()
+                .await
+                .is_ok_and(|body| body["ready"] == true)
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert!(
+        ready,
+        "WebUI /healthz did not become ready within {READY_TIMEOUT:?} under PA_SHUTDOWN_ON_STDIN_EOF=1"
+    );
+
+    // Closing the write end of stdin must trigger graceful Core shutdown.
+    drop(stdin);
+    let mut child = guard.0.take().expect("child present");
+    let status = tokio::task::spawn_blocking(move || {
+        let stop_deadline = Instant::now() + EXIT_TIMEOUT;
+        loop {
+            if let Some(status) = child.try_wait().expect("try_wait") {
+                return Some(status);
+            }
+            if Instant::now() >= stop_deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    })
+    .await
+    .expect("wait task");
+    let status = status.expect("Core did not exit gracefully after stdin EOF");
+    assert!(
+        status.success(),
+        "Core exited with non-zero status after stdin EOF: {status}"
+    );
+}

@@ -496,7 +496,12 @@ fn foreground_terminal() -> bool {
 fn foreground_terminal() -> bool {
     use std::io::IsTerminal;
 
-    io::stdin().is_terminal() && io::stdout().is_terminal() && io::stderr().is_terminal()
+    // When Desktop supervises Core's stdin as a shutdown pipe, Core is never
+    // running interactively in a foreground console.
+    if std::env::var_os("PA_SHUTDOWN_ON_STDIN_EOF").is_some_and(|v| v == "1") {
+        return false;
+    }
+    io::stdout().is_terminal() && io::stderr().is_terminal() && io::stdin().is_terminal()
 }
 
 #[cfg(not(any(unix, windows)))]

@@ -156,21 +156,44 @@
         var lastMessage = "";
         var copyBtn = document.getElementById("copy-btn");
         var copyStatus = document.getElementById("copy-status");
-        var winBridge = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.paDesktopWindow;
-        var titlebar = document.getElementById("shell-titlebar");
-        if (winBridge && typeof winBridge.postMessage === "function" && titlebar) {
-          titlebar.hidden = false;
-          var drag = document.getElementById("shell-drag");
-          var minBtn = document.getElementById("shell-min");
-          var closeBtn = document.getElementById("shell-close");
-          if (drag) {
-            drag.addEventListener("mousedown", function (ev) {
-              if (ev.button === 0) winBridge.postMessage("drag");
-            });
+        var titlebarActivated = false;
+        window.__paActivateDesktopTitlebar = function () {
+          if (titlebarActivated) return;
+          var winBridge = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.paDesktopWindow;
+          var webview2Bridge =
+            window.__PA_DESKTOP_WINDOW__ === true &&
+            window.chrome &&
+            window.chrome.webview &&
+            typeof window.chrome.webview.postMessage === "function"
+              ? window.chrome.webview
+              : null;
+          var titlebar = document.getElementById("shell-titlebar");
+          var sendWindowAction = null;
+          if (winBridge && typeof winBridge.postMessage === "function") {
+            sendWindowAction = function (action) {
+              winBridge.postMessage(action);
+            };
+          } else if (webview2Bridge) {
+            sendWindowAction = function (action) {
+              webview2Bridge.postMessage("paDesktopWindow:" + action);
+            };
           }
-          if (minBtn) minBtn.addEventListener("click", function () { winBridge.postMessage("minimize"); });
-          if (closeBtn) closeBtn.addEventListener("click", function () { winBridge.postMessage("close"); });
-        }
+          if (sendWindowAction && titlebar) {
+            titlebarActivated = true;
+            titlebar.hidden = false;
+            var drag = document.getElementById("shell-drag");
+            var minBtn = document.getElementById("shell-min");
+            var closeBtn = document.getElementById("shell-close");
+            if (drag) {
+              drag.addEventListener("mousedown", function (ev) {
+                if (ev.button === 0) sendWindowAction("drag");
+              });
+            }
+            if (minBtn) minBtn.addEventListener("click", function () { sendWindowAction("minimize"); });
+            if (closeBtn) closeBtn.addEventListener("click", function () { sendWindowAction("close"); });
+          }
+        };
+        window.__paActivateDesktopTitlebar();
 
         function fallbackCopy(text) {
           var area = document.createElement("textarea");

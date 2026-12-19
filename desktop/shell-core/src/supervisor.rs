@@ -12,10 +12,10 @@ use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
-#[cfg(not(unix))]
-use std::time::Duration;
-#[cfg(unix)]
 use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+const DROP_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[cfg(unix)]
 use nix::errno::Errno;
@@ -121,10 +121,17 @@ impl WindowsJob {
         Ok(Self { handle })
     }
 
-    fn assign_raw_handle(&self, process_handle: windows_sys::Win32::Foundation::HANDLE) {
+    fn assign_raw_handle(
+        &self,
+        process_handle: windows_sys::Win32::Foundation::HANDLE,
+    ) -> std::io::Result<()> {
         use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
         // SAFETY: Both handles are valid kernel handles owned by this process.
-        let _ = unsafe { AssignProcessToJobObject(self.handle, process_handle) };
+        let ok = unsafe { AssignProcessToJobObject(self.handle, process_handle) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     fn terminate(&self, exit_code: u32) {
@@ -145,6 +152,33 @@ impl Drop for WindowsJob {
             CloseHandle(self.handle);
         }
     }
+}
+
+#[cfg(windows)]
+fn bind_windows_job(
+    mut child: Child,
+    executable: &std::path::Path,
+) -> Result<(Child, Option<WindowsJob>)> {
+    let job = match WindowsJob::new() {
+        Ok(job) => job,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::Process(format!(
+                "cannot create Windows Job Object for {}: {error}",
+                executable.display()
+            )));
+        }
+    };
+    if let Err(error) = job.assign_raw_handle(child.as_raw_handle() as _) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(Error::Process(format!(
+            "cannot assign {} to Windows Job Object (AssignProcessToJobObject): {error}",
+            executable.display()
+        )));
+    }
+    Ok((child, Some(job)))
 }
 
 pub struct CoreProcess {
@@ -218,13 +252,7 @@ impl CoreProcess {
         #[cfg(unix)]
         let process_group = child.id() as i32;
         #[cfg(windows)]
-        let job = {
-            let job = WindowsJob::new().ok();
-            if let Some(job) = &job {
-                job.assign_raw_handle(child.as_raw_handle() as _);
-            }
-            job
-        };
+        let (child, job) = bind_windows_job(child, &spec.executable)?;
         Ok(Self {
             child,
             #[cfg(unix)]
@@ -290,6 +318,21 @@ impl CoreProcess {
         Ok(())
     }
 
+    #[cfg(windows)]
+    fn wait_bounded(&mut self, timeout: Duration) -> Result<Option<ExitStatus>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = self.try_wait()? {
+                return Ok(Some(status));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(20).min(deadline - now));
+        }
+    }
+
     /// Terminate Core and its entire process tree, returning the final exit
     /// status. On Linux Core receives SIGTERM first and gets `grace` before
     /// SIGKILL; on Windows the assigned Job Object terminates the full tree.
@@ -325,7 +368,6 @@ impl CoreProcess {
         }
         #[cfg(windows)]
         {
-            let _ = grace;
             if let Some(status) = self.try_wait()? {
                 if !self.group_terminated {
                     if let Some(job) = &self.job {
@@ -340,31 +382,47 @@ impl CoreProcess {
             } else {
                 let _ = self.child.kill();
             }
-            let status = self.child.wait().map_err(|error| {
-                Error::Process(format!(
-                    "cannot reap {}: {error}",
-                    self.executable.display()
-                ))
-            })?;
-            self.group_terminated = true;
-            Ok(status)
+            match self.wait_bounded(grace)? {
+                Some(status) => {
+                    self.group_terminated = true;
+                    Ok(status)
+                }
+                None => {
+                    let _ = self.child.kill();
+                    let _ = self.wait_bounded(DROP_WAIT_TIMEOUT);
+                    self.group_terminated = true;
+                    Err(Error::Process(format!(
+                        "timed out waiting for {} to exit after Job Object termination; process was force-killed",
+                        self.executable.display()
+                    )))
+                }
+            }
         }
     }
 }
 
 impl Drop for CoreProcess {
     fn drop(&mut self) {
-        if !self.group_terminated {
-            #[cfg(unix)]
+        if self.group_terminated {
+            return;
+        }
+        #[cfg(unix)]
+        {
             let _ = self.signal_group(Signal::SIGKILL);
-            #[cfg(windows)]
+            if matches!(self.child.try_wait(), Ok(None)) {
+                let _ = self.child.wait();
+            }
+            self.group_terminated = true;
+        }
+        #[cfg(windows)]
+        {
             if let Some(job) = &self.job {
                 job.terminate(1);
             } else {
                 let _ = self.child.kill();
             }
-            if matches!(self.child.try_wait(), Ok(None)) {
-                let _ = self.child.wait();
+            if !matches!(self.wait_bounded(DROP_WAIT_TIMEOUT), Ok(Some(_))) {
+                let _ = self.child.kill();
             }
             self.group_terminated = true;
         }
@@ -635,6 +693,70 @@ mod tests {
         assert!(running.try_wait().unwrap().is_none());
         let term_status = running.shutdown(Duration::from_secs(2)).unwrap();
         assert!(!term_status.success());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn assign_raw_handle_surfaces_win32_errors() {
+        use std::os::windows::io::AsRawHandle;
+        let job = WindowsJob::new().unwrap();
+        // A file handle is a real kernel handle but not a process, so binding
+        // must fail. `INVALID_HANDLE_VALUE` must not be used here: it is the
+        // current-process pseudo-handle, and binding it would put this test
+        // process into the Job Object that terminates its members on Drop.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("not-a-process.txt");
+        std::fs::write(&path, b"x").unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let error = job
+            .assign_raw_handle(file.as_raw_handle() as _)
+            .expect_err("non-process handle must fail to bind");
+        assert!(error.raw_os_error().is_some(), "{error}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shutdown_times_out_when_job_assignment_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ping = std::env::var_os("SystemRoot")
+            .map(|root| PathBuf::from(root).join("System32").join("ping.exe"))
+            .filter(|path| path.is_file())
+            .unwrap_or_else(|| PathBuf::from("ping.exe"));
+        let child = Command::new(&ping)
+            .args(["-n", "60", "127.0.0.1"])
+            .current_dir(dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        // Simulate a failed `AssignProcessToJobObject`: the Job Object exists
+        // but does not contain the child, so `TerminateJobObject` cannot stop
+        // it. Shutdown must time out, force-kill the child, and return an
+        // explicit error instead of blocking forever in `wait`.
+        let job = WindowsJob::new().unwrap();
+        let mut process = CoreProcess {
+            child,
+            job: Some(job),
+            executable: ping,
+            group_terminated: false,
+        };
+        let started = std::time::Instant::now();
+        let error = process.shutdown(Duration::from_millis(150)).unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "shutdown blocked on an unbound Job Object"
+        );
+        assert!(error.to_string().contains("timed out"), "{error}");
+        let mut reaped = false;
+        for _ in 0..100 {
+            if process.try_wait().unwrap().is_some() {
+                reaped = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(reaped, "timed-out child was not force-killed");
     }
 
     #[test]

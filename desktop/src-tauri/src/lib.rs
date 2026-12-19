@@ -11,7 +11,9 @@ use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+#[cfg(target_os = "linux")]
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use progressive_agent_desktop_core as shell;
@@ -51,6 +53,8 @@ struct ShellState {
     fallback_login: Mutex<Option<(String, SecretToken)>>,
     cancelled_downloads: Mutex<Vec<String>>,
     splash_ready: AtomicBool,
+    #[cfg(windows)]
+    windows_controls_ready: AtomicBool,
     webui_loaded: AtomicBool,
     fatal_error: AtomicBool,
     confirming_close: AtomicBool,
@@ -69,12 +73,24 @@ impl ShellState {
             fallback_login: Mutex::new(None),
             cancelled_downloads: Mutex::new(Vec::new()),
             splash_ready: AtomicBool::new(false),
+            #[cfg(windows)]
+            windows_controls_ready: AtomicBool::new(false),
             webui_loaded: AtomicBool::new(false),
             fatal_error: AtomicBool::new(false),
             confirming_close: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
         }
     }
+    #[cfg(windows)]
+    fn mark_windows_controls_ready(&self) {
+        self.windows_controls_ready.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(windows)]
+    fn windows_controls_ready(&self) -> bool {
+        self.windows_controls_ready.load(Ordering::SeqCst)
+    }
+
     fn set_logger(&self, logger: Arc<DesktopLogger>) {
         if let Ok(mut slot) = self.logger.lock() {
             *slot = Some(logger);
@@ -364,6 +380,10 @@ pub fn run(launch: LaunchOptions) {
                         let url = payload.url();
                         if shell::is_app_asset_url(url) {
                             load_state.mark_splash_ready();
+                            #[cfg(windows)]
+                            if load_state.windows_controls_ready() {
+                                let _ = window.eval(WINDOWS_ACTIVATE_TITLEBAR_SCRIPT);
+                            }
                             if let Some(message) = load_state.take_pending_startup_error() {
                                 let _ = eval_splash_error(&window, &message);
                             }
@@ -504,7 +524,7 @@ pub fn run(launch: LaunchOptions) {
             #[cfg(target_os = "linux")]
             attach_linux_window_controls(&main_window);
             #[cfg(windows)]
-            attach_windows_window_controls(&main_window);
+            attach_windows_window_controls(&main_window, setup_state.clone());
             let setup_tray_state = tray_available.clone();
             if let Err(error) = setup_tray(app, &setup_tray_state, &setup_state) {
                 eprintln!("desktop: cannot create tray icon: {error}");
@@ -596,13 +616,17 @@ fn attach_linux_window_controls(window: &tauri::WebviewWindow) {
     }
 }
 
+#[cfg(windows)]
+const WINDOWS_ACTIVATE_TITLEBAR_SCRIPT: &str = "window.__PA_DESKTOP_WINDOW__ = true; window.__paActivateDesktopTitlebar && window.__paActivateDesktopTitlebar();";
+
 /// Minimal fixed-action window controls bridge for the frameless Windows WebView2 shell.
 ///
 /// Registers a multicast WebView2 `WebMessageReceived` handler that only recognizes
 /// four exact `paDesktopWindow:*` commands and injects `window.__PA_DESKTOP_WINDOW__ = true`
-/// at document creation once registered. No Tauri IPC is exposed to the page.
+/// at document creation once registered (plus activates any already-loaded splash document).
+/// No Tauri IPC is exposed to the page.
 #[cfg(windows)]
-fn attach_windows_window_controls(window: &tauri::WebviewWindow) {
+fn attach_windows_window_controls(window: &tauri::WebviewWindow, state: Arc<ShellState>) {
     use webview2_com::{
         AddScriptToExecuteOnDocumentCreatedCompletedHandler, WebMessageReceivedEventHandler,
     };
@@ -664,8 +688,25 @@ fn attach_windows_window_controls(window: &tauri::WebviewWindow) {
             return;
         }
         let script = HSTRING::from(SCRIPT);
-        let completed =
-            AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
+        let script_window = control_window.clone();
+        let script_state = state.clone();
+        let completed = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
+            move |result, _| {
+                if let Err(error) = result {
+                    eprintln!(
+                        "progressive-agent-desktop: failed to inject WebView2 chrome flag asynchronously ({error}); restoring native decorations"
+                    );
+                    let _ = script_window.set_decorations(true);
+                } else {
+                    script_state.mark_windows_controls_ready();
+                    // `builder.build()` already started navigating to `index.html`
+                    // before `AddScriptToExecuteOnDocumentCreated` finished; activate
+                    // the splash titlebar retroactively if the page is already loaded.
+                    let _ = script_window.eval(WINDOWS_ACTIVATE_TITLEBAR_SCRIPT);
+                }
+                Ok(())
+            },
+        ));
         // SAFETY: `script` and `completed` remain valid across the COM call.
         if let Err(err) = unsafe { core.AddScriptToExecuteOnDocumentCreated(&script, &completed) } {
             eprintln!(
@@ -1281,29 +1322,28 @@ fn start_once(
     };
     let origin = origin_for(port);
     state.set_origin(origin.clone());
-    let window_handle = handle.clone();
-    let nav_state = state.clone();
-    let navigation_origin = origin.clone();
-    let (tx, rx) = mpsc::sync_channel::<std::result::Result<(), StartupError>>(1);
-    if let Err(error) = handle.run_on_main_thread(move || {
-        let outcome = (|| -> std::result::Result<(), StartupError> {
-            let Some(window) = window_handle.get_webview_window("main") else {
-                return Err(StartupError::Fatal(
-                    "主窗口不存在，无法完成自动登录".into(),
-                ));
-            };
-            let url = match Url::parse(&navigation_origin) {
-                Ok(url) => url,
-                Err(error) => {
-                    nav_state.clear_fallback_login();
-                    return Err(StartupError::Fatal(format!(
-                        "内部错误：无法解析 WebUI 地址：{error}"
-                    )));
-                }
-            };
-            nav_state.reset_splash_ready();
-            #[cfg(target_os = "linux")]
-            {
+    #[cfg(target_os = "linux")]
+    let outcome = {
+        let window_handle = handle.clone();
+        let nav_state = state.clone();
+        let navigation_origin = origin.clone();
+        let (tx, rx) = mpsc::sync_channel::<std::result::Result<(), StartupError>>(1);
+        if let Err(error) = handle.run_on_main_thread(move || {
+            let outcome = (|| -> std::result::Result<(), StartupError> {
+                let Some(window) = window_handle.get_webview_window("main") else {
+                    return Err(StartupError::Fatal(
+                        "主窗口不存在，无法完成自动登录".into(),
+                    ));
+                };
+                let url = match Url::parse(&navigation_origin) {
+                    Ok(url) => url,
+                    Err(error) => {
+                        nav_state.clear_fallback_login();
+                        return Err(StartupError::Fatal(format!(
+                            "内部错误：无法解析 WebUI 地址：{error}"
+                        )));
+                    }
+                };
                 use webkit2gtk::{CookieManagerExt, WebViewExt, WebsiteDataManagerExt};
 
                 let cookie_name = session.name;
@@ -1321,6 +1361,7 @@ fn start_once(
                             "WebKitGTK cookie manager unavailable; using one-shot same-origin login fallback",
                         );
                         cb_state.set_fallback_login(navigation_origin, token);
+                        cb_state.reset_splash_ready();
                         wv.load_uri(&uri);
                         return;
                     };
@@ -1346,6 +1387,7 @@ fn start_once(
                                 cb_state.clear_fallback_login();
                                 drop(token);
                             }
+                            cb_state.reset_splash_ready();
                             wv_done.load_uri(&uri);
                         },
                     );
@@ -1354,52 +1396,91 @@ fn start_once(
                     return Err(StartupError::Fatal(format!("无法访问 WebView：{error}")));
                 }
                 Ok(())
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let cookie = Cookie::build((session.name, session.value))
-                    .domain("127.0.0.1")
-                    .path("/")
-                    .http_only(true)
-                    .same_site(SameSite::Strict)
-                    .secure(false)
-                    .build();
-                if let Err(error) = window.set_cookie(cookie) {
-                    nav_state.log(
-                        "warn",
-                        &format!(
-                            "WebView set_cookie failed ({error}); using one-shot same-origin login fallback"
-                        ),
-                    );
-                    nav_state.set_fallback_login(navigation_origin, token);
-                } else {
-                    nav_state.clear_fallback_login();
-                    drop(token);
-                }
-                if let Err(error) = window.navigate(url) {
-                    nav_state.clear_fallback_login();
-                    return Err(StartupError::Fatal(format!("无法打开 WebUI：{error}")));
-                }
-                Ok(())
-            }
-        })();
-        let _ = tx.send(outcome);
-    }) {
-        return Err(StartupError::Fatal(format!(
-            "cannot schedule the WebView login: {error}"
-        )));
-    }
-    match rx.recv() {
-        Ok(Ok(())) => {
-            state.clear_fatal_error();
-            state.log("info", "session established; WebUI navigation started");
-            Ok(())
+            })();
+            let _ = tx.send(outcome);
+        }) {
+            return Err(StartupError::Fatal(format!(
+                "cannot schedule the WebView login: {error}"
+            )));
         }
-        Ok(Err(error)) => Err(error),
-        Err(_) => Err(StartupError::Fatal(
-            "主线程未能完成 WebView 登录调度".into(),
-        )),
-    }
+        match rx.recv() {
+            Ok(result) => result,
+            Err(_) => Err(StartupError::Fatal(
+                "主线程未能完成 WebView 登录调度".into(),
+            )),
+        }
+    };
+
+    #[cfg(not(target_os = "linux"))]
+    let outcome = (|| -> std::result::Result<(), StartupError> {
+        // `WebviewWindow::cookies()` blocks while pumping WebView2 messages and
+        // can deadlock on the UI thread, so drive the WebView2 login flow from
+        // this supervisor thread; `WebviewWindow` dispatches internally.
+        let Some(window) = handle.get_webview_window("main") else {
+            return Err(StartupError::Fatal("主窗口不存在，无法完成自动登录".into()));
+        };
+        let url = match Url::parse(&origin) {
+            Ok(url) => url,
+            Err(error) => {
+                state.clear_fallback_login();
+                return Err(StartupError::Fatal(format!(
+                    "内部错误：无法解析 WebUI 地址：{error}"
+                )));
+            }
+        };
+        let cookie = Cookie::build((session.name.clone(), session.value.clone()))
+            .domain("127.0.0.1")
+            .path("/")
+            .http_only(true)
+            .same_site(SameSite::Strict)
+            .secure(false)
+            .build();
+        // `set_cookie` reports success even when WebView2 rejects the cookie
+        // (the runtime only logs it), so read the store back when dispatch succeeds.
+        let verified = match window.set_cookie(cookie) {
+            Err(error) => {
+                state.log(
+                    "warn",
+                    &format!("WebView set_cookie dispatch failed ({error})"),
+                );
+                false
+            }
+            Ok(()) => match window.cookies() {
+                Ok(cookies) => cookies.iter().any(|cookie| {
+                    cookie.name() == session.name.as_str()
+                        && cookie.value() == session.value.as_str()
+                }),
+                Err(error) => {
+                    state.log("warn", &format!("WebView cookie readback failed ({error})"));
+                    false
+                }
+            },
+        };
+        if verified {
+            state.clear_fallback_login();
+            drop(token);
+        } else {
+            state.log(
+                "warn",
+                &format!(
+                    "WebView session cookie {} was not confirmed after set_cookie; using one-shot same-origin login fallback",
+                    session.name
+                ),
+            );
+            state.set_fallback_login(origin, token);
+        }
+        if let Err(error) = window.navigate(url) {
+            state.clear_fallback_login();
+            return Err(StartupError::Fatal(format!("无法打开 WebUI：{error}")));
+        }
+        state.reset_splash_ready();
+        Ok(())
+    })();
+
+    outcome?;
+    state.clear_fatal_error();
+    state.log("info", "session established; WebUI navigation started");
+    Ok(())
 }
 
 enum ReadyError {

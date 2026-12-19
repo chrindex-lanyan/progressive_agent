@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Stage Core, WebUI, optional preset SSH workspace plugin + Linux pa-helper assets,
+# Stage Core, WebUI, optional preset SSH/DeepSeek plugins + Linux pa-helper assets,
 # and a SHA-256 digest manifest for the Tauri bundle.
 #
 # Usage:
@@ -47,26 +47,37 @@ fi
 
 core_dir=$(CDPATH= cd -P -- "$(dirname -- "$core")" >/dev/null 2>&1 && pwd)
 dest=${PA_STAGE_DEST:-"$desktop_dir/runtime"}
+while [[ "$dest" == */ && "$dest" != "/" ]]; do
+    dest=${dest%/}
+done
 if [[ -z "$dest" || "$dest" == "/" ]]; then
     printf 'error: unsafe staging destination: %s\n' "$dest" >&2
     exit 1
 fi
+dest_name=$(basename -- "$dest")
+if [[ -z "$dest_name" || "$dest_name" == "/" || "$dest_name" == "." || "$dest_name" == ".." ]]; then
+    printf 'error: unsafe staging destination: %s\n' "$dest" >&2
+    exit 1
+fi
+if [[ -L "$dest" || ( -e "$dest" && ! -d "$dest" ) ]]; then
+    printf 'error: staging destination is not a directory: %s\n' "$dest" >&2
+    exit 1
+fi
 
-# Clear all stale staged plugins before re-staging so leftover files under
-# `$dest/plugins/` never leak into the Tauri AppImage bundle.
-rm -rf -- "$dest/plugins"
+for required in "$repo_dir/LICENSE" "$repo_dir/THIRD_PARTY_NOTICES.md"; do
+    if [[ ! -f "$required" ]]; then
+        printf 'error: required runtime file is missing: %s\n' "$required" >&2
+        exit 1
+    fi
+done
 
-install -d -m 0755 "$dest/plugins/webui"
-install -m 0755 "$core" "$dest/progressive-agent"
-install -m 0755 "$webui" "$dest/plugins/webui/webui"
-install -m 0644 "$repo_dir/LICENSE" "$dest/LICENSE"
-install -m 0644 "$repo_dir/THIRD_PARTY_NOTICES.md" "$dest/THIRD_PARTY_NOTICES.md"
-
-staged_paths=("progressive-agent" "plugins/webui/webui")
-
-# Optional preset SSH workspace plugin + multi-arch pa-helper assets (ADR-094).
-if [[ -n "${PA_SSH_PLUGIN:-}" && ! -x "$PA_SSH_PLUGIN" ]]; then
+# Validate and resolve all optional inputs before touching the destination.
+if [[ -n "${PA_SSH_PLUGIN:-}" && ( ! -f "$PA_SSH_PLUGIN" || ! -x "$PA_SSH_PLUGIN" ) ]]; then
     printf 'error: PA_SSH_PLUGIN is missing or not executable: %s\n' "$PA_SSH_PLUGIN" >&2
+    exit 1
+fi
+if [[ -n "${PA_DEEPSEEK_PLUGIN:-}" && ( ! -f "$PA_DEEPSEEK_PLUGIN" || ! -x "$PA_DEEPSEEK_PLUGIN" ) ]]; then
+    printf 'error: PA_DEEPSEEK_PLUGIN is missing or not executable: %s\n' "$PA_DEEPSEEK_PLUGIN" >&2
     exit 1
 fi
 if [[ -n "${PA_HELPER_X86_64:-}" && ! -f "$PA_HELPER_X86_64" ]]; then
@@ -80,7 +91,59 @@ fi
 
 no_fallback_helpers=${PA_STAGE_NO_FALLBACK_HELPERS:-0}
 ssh_plugin=${PA_SSH_PLUGIN:-"$core_dir/pa-workspace-ssh"}
-if [[ -x "$ssh_plugin" && -f "$repo_dir/plugins/ssh/plugin.json" ]]; then
+stage_ssh=0
+if [[ -f "$ssh_plugin" && -x "$ssh_plugin" ]]; then
+    if [[ ! -f "$repo_dir/plugins/ssh/plugin.json" ]]; then
+        printf 'error: SSH plugin manifest is missing: %s\n' "$repo_dir/plugins/ssh/plugin.json" >&2
+        exit 1
+    fi
+    stage_ssh=1
+fi
+deepseek_plugin=${PA_DEEPSEEK_PLUGIN:-"$core_dir/pa-provider-deepseek"}
+stage_deepseek=0
+if [[ -f "$deepseek_plugin" && -x "$deepseek_plugin" ]]; then
+    if [[ ! -f "$repo_dir/plugins/deepseek/plugin.json" ]]; then
+        printf 'error: DeepSeek plugin manifest is missing: %s\n' "$repo_dir/plugins/deepseek/plugin.json" >&2
+        exit 1
+    fi
+    stage_deepseek=1
+fi
+
+helper_x64=""
+helper_arm64=""
+if [[ "$stage_ssh" == "1" ]]; then
+    if [[ "$no_fallback_helpers" == "1" ]]; then
+        helper_x64=${PA_HELPER_X86_64:-}
+        helper_arm64=${PA_HELPER_AARCH64:-}
+    else
+        helper_x64=${PA_HELPER_X86_64:-"$repo_dir/target/x86_64-unknown-linux-musl/release/pa-helper"}
+        if [[ ! -f "$helper_x64" && -f "$core_dir/pa-helper" && "$(uname -m)" == "x86_64" ]]; then
+            helper_x64="$core_dir/pa-helper"
+        fi
+        helper_arm64=${PA_HELPER_AARCH64:-"$repo_dir/target/aarch64-unknown-linux-musl/release/pa-helper"}
+        if [[ ! -f "$helper_arm64" && -f "$core_dir/pa-helper" && "$(uname -m)" == "aarch64" ]]; then
+            helper_arm64="$core_dir/pa-helper"
+        fi
+    fi
+fi
+
+# Clear stale staged plugins while keeping non-runtime files (e.g. README.md) intact.
+if [[ -L "$dest/plugins" ]]; then
+    printf 'error: staging plugins path is a symlink: %s\n' "$dest/plugins" >&2
+    exit 1
+fi
+rm -rf -- "$dest/plugins"
+
+install -d -m 0755 "$dest/plugins/webui"
+install -m 0755 "$core" "$dest/progressive-agent"
+install -m 0755 "$webui" "$dest/plugins/webui/webui"
+install -m 0644 "$repo_dir/LICENSE" "$dest/LICENSE"
+install -m 0644 "$repo_dir/THIRD_PARTY_NOTICES.md" "$dest/THIRD_PARTY_NOTICES.md"
+
+staged_paths=("progressive-agent" "plugins/webui/webui")
+
+# Optional preset SSH workspace plugin + multi-arch pa-helper assets (ADR-094).
+if [[ "$stage_ssh" == "1" ]]; then
     install -d -m 0755 "$dest/plugins/ssh"
     install -m 0755 "$ssh_plugin" "$dest/plugins/ssh/pa-workspace-ssh"
     if command -v python3 >/dev/null 2>&1; then
@@ -98,20 +161,6 @@ PY
     fi
     staged_paths+=("plugins/ssh/pa-workspace-ssh" "plugins/ssh/plugin.json")
 
-    if [[ "$no_fallback_helpers" == "1" ]]; then
-        helper_x64=${PA_HELPER_X86_64:-}
-        helper_arm64=${PA_HELPER_AARCH64:-}
-    else
-        helper_x64=${PA_HELPER_X86_64:-"$repo_dir/target/x86_64-unknown-linux-musl/release/pa-helper"}
-        if [[ ! -f "$helper_x64" && -f "$core_dir/pa-helper" && "$(uname -m)" == "x86_64" ]]; then
-            helper_x64="$core_dir/pa-helper"
-        fi
-        helper_arm64=${PA_HELPER_AARCH64:-"$repo_dir/target/aarch64-unknown-linux-musl/release/pa-helper"}
-        if [[ ! -f "$helper_arm64" && -f "$core_dir/pa-helper" && "$(uname -m)" == "aarch64" ]]; then
-            helper_arm64="$core_dir/pa-helper"
-        fi
-    fi
-
     if [[ -n "$helper_x64" && -f "$helper_x64" ]]; then
         install -d -m 0755 "$dest/plugins/ssh/helpers/x86_64"
         install -m 0644 "$helper_x64" "$dest/plugins/ssh/helpers/x86_64/pa-helper"
@@ -126,12 +175,7 @@ PY
 fi
 
 # Preset native Rust DeepSeek provider/search plugin (pa-provider-deepseek).
-if [[ -n "${PA_DEEPSEEK_PLUGIN:-}" && ! -x "$PA_DEEPSEEK_PLUGIN" ]]; then
-    printf 'error: PA_DEEPSEEK_PLUGIN is missing or not executable: %s\n' "$PA_DEEPSEEK_PLUGIN" >&2
-    exit 1
-fi
-deepseek_plugin=${PA_DEEPSEEK_PLUGIN:-"$core_dir/pa-provider-deepseek"}
-if [[ -x "$deepseek_plugin" && -f "$repo_dir/plugins/deepseek/plugin.json" ]]; then
+if [[ "$stage_deepseek" == "1" ]]; then
     install -d -m 0755 "$dest/plugins/deepseek"
     install -m 0755 "$deepseek_plugin" "$dest/plugins/deepseek/pa-provider-deepseek"
     if command -v python3 >/dev/null 2>&1; then
@@ -152,10 +196,11 @@ fi
 
 tmp_manifest=$(mktemp "$dest/.runtime-manifest.json.XXXXXX")
 cleanup() {
-    rm -f "$tmp_manifest"
+    rm -f -- "$tmp_manifest"
 }
 trap cleanup EXIT
 
+staged_digests=()
 {
     printf '{\n'
     printf '  "schema": 1,\n'
@@ -165,8 +210,9 @@ trap cleanup EXIT
     for i in "${!staged_paths[@]}"; do
         rel=${staged_paths[$i]}
         digest=$(sha256sum "$dest/$rel" | awk '{ print $1 }')
+        staged_digests[$i]=$digest
         comma=","
-        if [[ $((i + 1)) -eq "$total" ]]; then
+        if [[ $((i + 1)) -eq $total ]]; then
             comma=""
         fi
         printf '    {\n'
@@ -179,11 +225,10 @@ trap cleanup EXIT
 } >"$tmp_manifest"
 
 chmod 0644 "$tmp_manifest"
-mv -f "$tmp_manifest" "$dest/runtime-manifest.json"
+mv -f -- "$tmp_manifest" "$dest/runtime-manifest.json"
 trap - EXIT
 
 printf 'staged runtime %s at %s (%d files)\n' "$version" "$dest" "${#staged_paths[@]}"
-for rel in "${staged_paths[@]}"; do
-    digest=$(sha256sum "$dest/$rel" | awk '{ print $1 }')
-    printf '  %-42s %s\n' "$rel" "$digest"
+for i in "${!staged_paths[@]}"; do
+    printf '  %-42s %s\n' "${staged_paths[$i]}" "${staged_digests[$i]}"
 done

@@ -43,6 +43,7 @@ mod win32 {
     use std::ffi::OsString;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
 
     use windows_sys::Win32::Foundation::{GlobalFree, HWND};
     use windows_sys::Win32::System::DataExchange::{
@@ -75,30 +76,49 @@ mod win32 {
             .unwrap_or(std::ptr::null_mut())
     }
 
-    fn copy_text_to_clipboard(text: &str) {
+    fn copy_text_to_clipboard(hwnd: HWND, text: &str) -> bool {
         let wide = to_wide_null(text);
         let bytes = wide.len().saturating_mul(std::mem::size_of::<u16>());
         // SAFETY: Standard Win32 clipboard ownership sequence. Global memory is
         // freed on error or owned by the system once `SetClipboardData` succeeds.
         unsafe {
-            if OpenClipboard(std::ptr::null_mut()) == 0 {
-                return;
-            }
-            let _ = EmptyClipboard();
+            // Prepare the payload before touching the clipboard so allocation or
+            // lock failures leave the user's existing clipboard contents intact.
             let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-            if !hmem.is_null() {
-                let ptr = GlobalLock(hmem).cast::<u16>();
-                if !ptr.is_null() {
-                    std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
-                    GlobalUnlock(hmem);
-                    if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
-                        GlobalFree(hmem);
-                    }
-                } else {
-                    GlobalFree(hmem);
-                }
+            if hmem.is_null() {
+                return false;
             }
-            let _ = CloseClipboard();
+            let ptr = GlobalLock(hmem).cast::<u16>();
+            if ptr.is_null() {
+                GlobalFree(hmem);
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+            GlobalUnlock(hmem);
+            let mut opened = false;
+            for _ in 0..10 {
+                if OpenClipboard(hwnd) != 0 {
+                    opened = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if !opened {
+                GlobalFree(hmem);
+                return false;
+            }
+            if EmptyClipboard() == 0 {
+                let _ = CloseClipboard();
+                GlobalFree(hmem);
+                return false;
+            }
+            if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+                let _ = CloseClipboard();
+                GlobalFree(hmem);
+                return false;
+            }
+            // `SetClipboardData` transferred ownership of `hmem` to the system.
+            CloseClipboard() != 0
         }
     }
 
@@ -175,8 +195,19 @@ mod win32 {
                     MB_ICONERROR | MB_YESNO | MB_SETFOREGROUND,
                 )
             };
-            if choice == IDYES {
-                copy_text_to_clipboard(value);
+            if choice == IDYES && !copy_text_to_clipboard(hwnd, value) {
+                let fail_title = to_wide_null("复制失败");
+                let fail_body =
+                    to_wide_null(&format!("无法将（{label}）写入系统剪贴板，请稍后重试。"));
+                // SAFETY: NUL-terminated UTF-16 buffers live across synchronous `MessageBoxW`.
+                unsafe {
+                    MessageBoxW(
+                        hwnd,
+                        fail_body.as_ptr(),
+                        fail_title.as_ptr(),
+                        MB_ICONERROR | MB_OK | MB_SETFOREGROUND,
+                    );
+                }
             }
         } else {
             let body_w = to_wide_null(message);

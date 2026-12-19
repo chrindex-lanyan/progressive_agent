@@ -75,6 +75,22 @@ test('desktop bridge exposes only fixed window actions and delegated drag region
   doc.dispatch('mousedown',{button:2,detail:1,target:dragTarget({inRegion:true}),preventDefault(){prevented=true;}});
   assert.equal(prevented,false);
   assert.deepEqual(sent,[]);
+
+  // Specific interactive selectors inside a drag region stay interactive:
+  // login card text remains selectable and window controls never start a drag.
+  for(const interactiveSelector of ['.login-card','.window-controls']){
+    sent.length=0;
+    let selectorPrevented=false;
+    const target={
+      closest(selector){
+        if(selector.includes('data-desktop-drag-region')) return {};
+        return selector.includes(interactiveSelector)?{}:null;
+      },
+    };
+    doc.dispatch('mousedown',{button:0,detail:1,target,preventDefault(){selectorPrevented=true;}});
+    assert.equal(selectorPrevented,false,`${interactiveSelector} must not start a window drag`);
+    assert.deepEqual(sent,[],`${interactiveSelector} must not send a drag action`);
+  }
 });
 
 test('index.html marks all unified top headers (including main chat header) as drag regions',()=>{

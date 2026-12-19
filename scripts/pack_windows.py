@@ -13,24 +13,43 @@ Use `--package webui` or `--package desktop` to build only one artifact.
 from __future__ import annotations
 
 import argparse
+from collections import namedtuple
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
-import zipfile
-from datetime import datetime, timezone
-from pathlib import Path
 from typing import Sequence
+import zipfile
 
 PRODUCT = "progressive_agent"
 DEFAULT_TARGET = "x86_64-pc-windows-msvc"
 PACKAGE_MODES = ("all", "webui", "desktop")
 DESKTOP_BUNDLES = ("portable", "nsis")
 CHUNK_SIZE = 1024 * 1024
+HELPER_ENV_VARS = {
+    "x86_64": "PA_HELPER_X86_64",
+    "aarch64": "PA_HELPER_AARCH64",
+}
+AMBIENT_STAGE_ENV_VARS = (
+    "PA_SSH_PLUGIN",
+    "PA_DEEPSEEK_PLUGIN",
+    "PA_HELPER_X86_64",
+    "PA_HELPER_AARCH64",
+)
+SSH_HELPER_HINT = (
+    "Linux musl pa-helper assets are required for RC Windows packages with the SSH "
+    "workspace plugin, but none were provided. Pass --helper-x86_64 PATH and/or "
+    "--helper-aarch64 PATH (or set PA_HELPER_X86_64 / PA_HELPER_AARCH64). Build "
+    "pa-helper on Linux via `cargo build --release --locked --target "
+    "x86_64-unknown-linux-musl -p pa-remote-helper`."
+)
 
 SEMVER_RE = re.compile(
     r"^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
@@ -74,7 +93,46 @@ def _run_capture(cmd: Sequence[str], cwd: Path, desc: str) -> str:
     return proc.stdout
 
 
-def _resolve_version(root: Path, rc_version: str | None) -> tuple[str, str, str]:
+GitState = namedtuple("GitState", ("head_commit", "dirty", "dirty_entry_count"))
+BuildSource = namedtuple(
+    "BuildSource",
+    ("normalized_version", "release_version", "version_source", "git"),
+)
+
+
+def _collect_git_state(
+    root: Path, *, require_clean: bool = False, warn_dirty: bool = False
+) -> GitState:
+    head = _run_capture(
+        ["git", "-C", str(root), "rev-parse", "HEAD"],
+        root,
+        "git rev-parse HEAD",
+    ).strip()
+    if not head:
+        raise PackError("git rev-parse HEAD returned an empty commit")
+    status = _run_capture(
+        ["git", "-C", str(root), "status", "--porcelain=v1"],
+        root,
+        "git status",
+    )
+    dirty_entries = [line for line in status.splitlines() if line.strip()]
+    if dirty_entries and require_clean:
+        raise PackError("--rc-version requires a clean Git worktree")
+    if dirty_entries and warn_dirty:
+        print(
+            f"warning: Git working tree is dirty ({len(dirty_entries)} status "
+            "entries); the package is built from the current working tree, not "
+            "from an exact tagged snapshot.",
+            file=sys.stderr,
+        )
+    return GitState(
+        head_commit=head,
+        dirty=bool(dirty_entries),
+        dirty_entry_count=len(dirty_entries),
+    )
+
+
+def _resolve_build_source(root: Path, rc_version: str | None) -> BuildSource:
     if rc_version is not None:
         if rc_version.startswith(("v", "V")):
             raise PackError(f"--rc-version must not start with 'v': {rc_version!r}")
@@ -83,14 +141,8 @@ def _resolve_version(root: Path, rc_version: str | None) -> tuple[str, str, str]
             raise PackError(
                 f"--rc-version must be a semver prerelease (e.g. 0.3.0-rc.1): {rc_version!r}"
             )
-        status = _run_capture(
-            ["git", "-C", str(root), "status", "--porcelain=v1"],
-            root,
-            "git status",
-        ).strip()
-        if status:
-            raise PackError("--rc-version requires a clean Git worktree")
-        return rc_version, f"v{rc_version}", "explicit_rc"
+        git = _collect_git_state(root, require_clean=True)
+        return BuildSource(rc_version, f"v{rc_version}", "explicit_rc", git)
 
     tag = _run_capture(
         ["git", "-C", str(root), "describe", "--tags", "--abbrev=0"],
@@ -101,12 +153,157 @@ def _resolve_version(root: Path, rc_version: str | None) -> tuple[str, str, str]
     if m is None:
         raise PackError(f"reachable Git tag {tag!r} is not valid semver")
     normalized = tag.lstrip("v")
-    return normalized, f"v{normalized}", "git_tag"
+    git = _collect_git_state(root, warn_dirty=True)
+    return BuildSource(normalized, f"v{normalized}", "git_tag", git)
+
+
+def _resolve_version(root: Path, rc_version: str | None) -> tuple[str, str, str]:
+    source = _resolve_build_source(root, rc_version)
+    return source.normalized_version, source.release_version, source.version_source
+
+
+def _recheck_head(
+    root: Path, expected_head: str, stage: str, *, require_clean: bool = False
+) -> None:
+    current = _run_capture(
+        ["git", "-C", str(root), "rev-parse", "HEAD"],
+        root,
+        "git rev-parse HEAD",
+    ).strip()
+    if current != expected_head:
+        raise PackError(
+            f"Git HEAD changed {stage} from {expected_head} to {current or '<empty>'}; "
+            "the release package was not published"
+        )
+    if require_clean:
+        status = _run_capture(
+            ["git", "-C", str(root), "status", "--porcelain=v1"],
+            root,
+            "git status",
+        )
+        if any(line.strip() for line in status.splitlines()):
+            raise PackError(
+                f"Git working tree became dirty {stage}; the RC release package was not published"
+            )
+
+
+def _resolve_helper_assets(
+    helper_x86_64: Path | str | None,
+    helper_aarch64: Path | str | None,
+) -> tuple[Path | None, Path | None]:
+    resolved: list[Path | None] = []
+    labels = (
+        ("--helper-x86_64", HELPER_ENV_VARS["x86_64"], helper_x86_64),
+        ("--helper-aarch64", HELPER_ENV_VARS["aarch64"], helper_aarch64),
+    )
+    for flag, env_name, raw in labels:
+        if not raw:
+            raw = os.environ.get(env_name)
+        if not raw:
+            resolved.append(None)
+            continue
+        path = Path(raw)
+        if not path.is_file():
+            raise PackError(
+                f"{flag} ({env_name}) pa-helper asset is missing: {path}. "
+                f"{SSH_HELPER_HINT}"
+            )
+        resolved.append(path)
+    return resolved[0], resolved[1]
+
+
+def _require_ssh_helper_assets(
+    helper_x86_64: Path | str | None,
+    helper_aarch64: Path | str | None,
+    *,
+    ssh_included: bool,
+    strict: bool,
+) -> tuple[Path | None, Path | None]:
+    helper_x86_64, helper_aarch64 = _resolve_helper_assets(
+        helper_x86_64, helper_aarch64
+    )
+    if ssh_included and helper_x86_64 is None and helper_aarch64 is None:
+        if strict:
+            raise PackError(SSH_HELPER_HINT)
+        print(
+            "warning: no Linux pa-helper assets provided; SSH remote helper "
+            "installation will require passing --helper-x86_64 / --helper-aarch64 "
+            "for release builds.",
+            file=sys.stderr,
+        )
+    return helper_x86_64, helper_aarch64
+
+
+def _ssh_plugin_expected(root: Path) -> bool:
+    return (root / "plugins" / "ssh" / "plugin.json").is_file()
+
+
+def _cargo_target_directory(root: Path, manifest_path: Path | None = None) -> Path:
+    cmd = ["cargo", "metadata", "--no-deps", "--format-version", "1"]
+    cwd = root
+    if manifest_path is not None:
+        cmd.extend(["--manifest-path", str(manifest_path)])
+        cwd = manifest_path.parent
+    output = _run_capture(cmd, cwd, "cargo metadata")
+    try:
+        metadata = json.loads(output)
+    except json.JSONDecodeError as exc:
+        raise PackError(f"cargo metadata returned invalid JSON: {exc}") from exc
+    if not isinstance(metadata, dict):
+        raise PackError("cargo metadata did not return a JSON object")
+    target_raw = metadata.get("target_directory")
+    if not isinstance(target_raw, str) or not target_raw:
+        raise PackError("cargo metadata did not report target_directory")
+    target_directory = Path(target_raw)
+    if not target_directory.is_absolute():
+        target_directory = cwd / target_directory
+    return target_directory.resolve()
+
+
+def _is_link_or_junction(st: os.stat_result) -> bool:
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    return bool(getattr(st, "st_file_attributes", 0) & reparse)
+
+
+def _validate_existing_output(path: Path, is_dir: bool) -> None:
+    if not os.path.lexists(path):
+        return
+    try:
+        existing = os.lstat(path)
+    except OSError as exc:
+        raise PackError(f"cannot inspect existing release output {path}: {exc}") from exc
+    if _is_link_or_junction(existing):
+        raise PackError(
+            f"refusing to replace a symlink or junction at release output path: {path}"
+        )
+    if is_dir:
+        if not stat.S_ISDIR(existing.st_mode):
+            raise PackError(
+                f"refusing to replace release directory path that is not a directory: {path}"
+            )
+        manifest = path / "MANIFEST.json"
+        if not manifest.is_file() or _is_link_or_junction(os.lstat(manifest)):
+            raise PackError(
+                f"refusing to replace non-package directory {path}: MANIFEST.json "
+                "is missing. Move or remove that directory yourself."
+            )
+    elif not stat.S_ISREG(existing.st_mode):
+        raise PackError(
+            f"refusing to replace release output path that is not a regular file: {path}"
+        )
 
 
 def _write_sha256_sidecar(target: Path, digest: str) -> Path:
     sidecar = Path(f"{target}.sha256")
-    sidecar.write_text(f"{digest}  {target.name}\n", encoding="utf-8")
+    tmp_sidecar = Path(f"{target}.sha256.tmp")
+    try:
+        tmp_sidecar.write_text(f"{digest}  {target.name}\n", encoding="utf-8")
+        os.replace(tmp_sidecar, sidecar)
+    except BaseException:
+        tmp_sidecar.unlink(missing_ok=True)
+        raise
     return sidecar
 
 
@@ -126,6 +323,7 @@ def _zip_directory(source_dir: Path, archive_root_name: str, dest_zip: Path) -> 
 
 
 def _cargo_build_workspace(root: Path, target: str, debug: bool, version: str) -> Path:
+    target_directory = _cargo_target_directory(root)
     cmd = ["cargo", "build", "--locked", "--target", target, "--workspace", "--bins"]
     if not debug:
         cmd.append("--release")
@@ -137,11 +335,12 @@ def _cargo_build_workspace(root: Path, target: str, debug: bool, version: str) -
     if proc.returncode != 0:
         raise PackError(f"cargo build workspace failed with exit code {proc.returncode}")
     profile = "debug" if debug else "release"
-    return root / "target" / target / profile
+    return target_directory / target / profile
 
 
 def _cargo_build_desktop_binary(root: Path, target: str, debug: bool, version: str) -> Path:
     manifest = root / "desktop" / "src-tauri" / "Cargo.toml"
+    target_directory = _cargo_target_directory(root, manifest)
     cmd = [
         "cargo",
         "build",
@@ -155,29 +354,39 @@ def _cargo_build_desktop_binary(root: Path, target: str, debug: bool, version: s
         cmd.append("--release")
     env = os.environ.copy()
     env["PA_BUILD_VERSION"] = version
+    env["TAURI_CONFIG"] = json.dumps({"version": version})
+    env["TAURI_ENV_TARGET_TRIPLE"] = target
     env.pop("CARGO_BUILD_TARGET", None)
     print("building desktop binary:", " ".join(cmd), file=sys.stderr)
-    proc = subprocess.run(cmd, cwd=str(root), env=env, check=False)
+    proc = subprocess.run(cmd, cwd=str(manifest.parent), env=env, check=False)
     if proc.returncode != 0:
         raise PackError(f"cargo build desktop failed with exit code {proc.returncode}")
     profile = "debug" if debug else "release"
-    exe = root / "desktop" / "src-tauri" / "target" / target / profile / "progressive-agent-desktop.exe"
+    exe = target_directory / target / profile / "progressive-agent-desktop.exe"
     if not exe.is_file():
         raise PackError(f"built desktop executable missing: {exe}")
     return exe
 
 
-def _render_windows_default_toml(source_text: str) -> str:
-    """Adapt config/default.toml for Windows releases.
+def _render_windows_toml(source_text: str) -> str:
+    """Adapt a packaged TOML config for Windows releases.
 
     - Comment out Linux `/usr/bin/python3` and `/bin/sh` executor blocks so Windows
       core auto-discovers `python3`/`cmd`/`powershell` via `discover_env()`.
+    - Comment out `data_dir = "../.progressive-agent"` so Windows WebUI packages
+      default to the per-user `%LOCALAPPDATA%\\progressive-agent` directory
+      instead of storing tokens/keys next to an extracted shared folder.
     - Add `USERPROFILE` to `[ingress].env_allowlist`.
     """
     text = re.sub(
         r'(?m)^(\[tools\.executors\.(?:python3|sh)\]\r?\nprogram = "/[^"]+"\r?\nenv_allowlist = \[[^\]]+\])',
         lambda m: "\n".join(f"# {line}" for line in m.group(1).splitlines()),
         source_text,
+    )
+    text = re.sub(
+        r'(?m)^(data_dir = "\.\./\.progressive-agent")',
+        r"# \1",
+        text,
     )
     text = text.replace(
         'env_allowlist = ["PATH", "HOME", "PA_DEBUG_UI_TOKEN"]',
@@ -196,11 +405,17 @@ def _stage_webui_package(
     release_version: str,
     version_source: str,
     debug: bool,
+    *,
+    helper_x86_64: Path | str | None = None,
+    helper_aarch64: Path | str | None = None,
+    git_state: GitState | None = None,
+    strict_helpers: bool = False,
 ) -> tuple[Path, Path, str]:
     core_bin = bin_dir / "progressive-agent.exe"
     webui_bin = bin_dir / "webui.exe"
     deepseek_bin = bin_dir / "pa-provider-deepseek.exe"
     ssh_bin = bin_dir / "pa-workspace-ssh.exe"
+    ssh_manifest_src = root / "plugins" / "ssh" / "plugin.json"
     for label, path in (
         ("progressive-agent.exe", core_bin),
         ("webui.exe", webui_bin),
@@ -208,9 +423,22 @@ def _stage_webui_package(
     ):
         if not path.is_file():
             raise PackError(f"missing built binary {label}: {path}")
+    ssh_included = ssh_bin.is_file() and ssh_manifest_src.is_file()
+    helper_x86_64, helper_aarch64 = _require_ssh_helper_assets(
+        helper_x86_64,
+        helper_aarch64,
+        ssh_included=ssh_included,
+        strict=strict_helpers,
+    )
+    if git_state is None:
+        git_state = _collect_git_state(root)
 
     release_dir = out_dir / release_dir_name
     zip_path = out_dir / f"{release_dir_name}-{target}.zip"
+    sidecar_path = Path(f"{zip_path}.sha256")
+    _validate_existing_output(release_dir, is_dir=True)
+    _validate_existing_output(zip_path, is_dir=False)
+    _validate_existing_output(sidecar_path, is_dir=False)
 
     with tempfile.TemporaryDirectory(prefix=".pack-win-webui-", dir=str(out_dir)) as tmp:
         stage = Path(tmp) / release_dir_name
@@ -223,13 +451,15 @@ def _stage_webui_package(
             shutil.copy2(src, dst)
             staged_files[rel] = dst
 
-        for rel in (
-            "LICENSE",
-            "THIRD_PARTY_NOTICES.md",
-            "config/example.toml",
-            "Cargo.lock",
-        ):
+        for rel in ("LICENSE", "THIRD_PARTY_NOTICES.md", "Cargo.lock"):
             copy_in(root / rel, rel)
+
+        for rel in ("config/default.toml", "config/example.toml"):
+            rendered = _render_windows_toml((root / rel).read_text(encoding="utf-8"))
+            dst = stage / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_text(rendered, encoding="utf-8")
+            staged_files[rel] = dst
 
         copy_in(deepseek_bin, "plugins/deepseek/pa-provider-deepseek.exe")
         ds_manifest_src = root / "plugins" / "deepseek" / "plugin.json"
@@ -245,21 +475,11 @@ def _stage_webui_package(
         )
         staged_files["plugins/deepseek/plugin.json"] = dst_ds_manifest
 
-        win_default_toml = _render_windows_default_toml(
-            (root / "config" / "default.toml").read_text(encoding="utf-8")
-        )
-        dst_default = stage / "config" / "default.toml"
-        dst_default.parent.mkdir(parents=True, exist_ok=True)
-        dst_default.write_text(win_default_toml, encoding="utf-8")
-        staged_files["config/default.toml"] = dst_default
-
         copy_in(core_bin, "progressive-agent.exe")
         copy_in(webui_bin, "plugins/webui/webui.exe")
-        if ssh_bin.is_file() and (root / "plugins" / "ssh" / "plugin.json").is_file():
+        if ssh_included:
             copy_in(ssh_bin, "plugins/ssh/pa-workspace-ssh.exe")
-            ssh_manifest = json.loads(
-                (root / "plugins" / "ssh" / "plugin.json").read_text(encoding="utf-8")
-            )
+            ssh_manifest = json.loads(ssh_manifest_src.read_text(encoding="utf-8"))
             ssh_manifest["version"] = normalized_version
             dst_manifest = stage / "plugins/ssh/plugin.json"
             dst_manifest.parent.mkdir(parents=True, exist_ok=True)
@@ -268,6 +488,10 @@ def _stage_webui_package(
                 encoding="utf-8",
             )
             staged_files["plugins/ssh/plugin.json"] = dst_manifest
+            if helper_x86_64 is not None:
+                copy_in(helper_x86_64, "plugins/ssh/helpers/x86_64/pa-helper")
+            if helper_aarch64 is not None:
+                copy_in(helper_aarch64, "plugins/ssh/helpers/aarch64/pa-helper")
 
         readme = (
             f"# Progressive Agent {release_version} (Windows x64)\n\n"
@@ -283,7 +507,6 @@ def _stage_webui_package(
         readme_path.write_text(readme, encoding="utf-8")
         staged_files["README.md"] = readme_path
 
-        head = _run_capture(["git", "-C", str(root), "rev-parse", "HEAD"], root, "git rev-parse HEAD").strip()
         manifest = {
             "product": PRODUCT,
             "version": release_version,
@@ -291,7 +514,9 @@ def _stage_webui_package(
             "version_source": version_source,
             "target": target,
             "profile": "debug" if debug else "release",
-            "git_commit": head,
+            "git_commit": git_state.head_commit,
+            "dirty": git_state.dirty,
+            "dirty_entry_count": git_state.dirty_entry_count,
             "built_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "files": {
                 rel: {"sha256": _sha256_file(path), "size": path.stat().st_size}
@@ -302,6 +527,14 @@ def _stage_webui_package(
             json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
         )
+
+        if version_source == "explicit_rc":
+            _recheck_head(
+                root,
+                git_state.head_commit,
+                "before publishing WebUI package",
+                require_clean=True,
+            )
 
         digest = _zip_directory(stage, release_dir_name, zip_path)
         _write_sha256_sidecar(zip_path, digest)
@@ -319,7 +552,20 @@ def _stage_desktop_portable(
     out_dir: Path,
     release_dir_name: str,
     normalized_version: str,
+    *,
+    helper_x86_64: Path | str | None = None,
+    helper_aarch64: Path | str | None = None,
+    strict_helpers: bool = False,
+    rc_head: str | None = None,
 ) -> tuple[Path, str]:
+    ssh_bin = bin_dir / "pa-workspace-ssh.exe"
+    ssh_included = ssh_bin.is_file() and (root / "plugins" / "ssh" / "plugin.json").is_file()
+    helper_x86_64, helper_aarch64 = _require_ssh_helper_assets(
+        helper_x86_64,
+        helper_aarch64,
+        ssh_included=ssh_included,
+        strict=strict_helpers,
+    )
     sys.path.insert(0, str(root / "desktop" / "scripts"))
     import importlib.util
 
@@ -332,6 +578,8 @@ def _stage_desktop_portable(
 
     bundle_name = f"{release_dir_name}-desktop-windows-x86_64"
     zip_path = out_dir / f"{bundle_name}.zip"
+    _validate_existing_output(zip_path, is_dir=False)
+    _validate_existing_output(Path(f"{zip_path}.sha256"), is_dir=False)
 
     with tempfile.TemporaryDirectory(prefix=".pack-win-desktop-", dir=str(out_dir)) as tmp:
         stage = Path(tmp) / bundle_name
@@ -340,14 +588,28 @@ def _stage_desktop_portable(
         shutil.copy2(root / "LICENSE", stage / "LICENSE")
         shutil.copy2(root / "THIRD_PARTY_NOTICES.md", stage / "THIRD_PARTY_NOTICES.md")
 
+        stage_kwargs: dict[str, Path | None] = {
+            "deepseek_plugin": bin_dir / "pa-provider-deepseek.exe",
+            "helper_x86_64": helper_x86_64,
+            "helper_aarch64": helper_aarch64,
+        }
+        if ssh_bin.is_file():
+            stage_kwargs["ssh_plugin"] = ssh_bin
         stage_mod.stage_runtime(
             root,
             bin_dir / "progressive-agent.exe",
             bin_dir / "webui.exe",
             stage / "runtime",
             normalized_version,
-            deepseek_plugin=bin_dir / "pa-provider-deepseek.exe",
+            **stage_kwargs,
         )
+        if rc_head is not None:
+            _recheck_head(
+                root,
+                rc_head,
+                "before publishing Desktop portable archive",
+                require_clean=True,
+            )
         digest = _zip_directory(stage, bundle_name, zip_path)
         _write_sha256_sidecar(zip_path, digest)
 
@@ -362,7 +624,23 @@ def _build_desktop_nsis(
     target: str,
     normalized_version: str,
     debug: bool,
+    *,
+    helper_x86_64: Path | str | None = None,
+    helper_aarch64: Path | str | None = None,
+    strict_helpers: bool = False,
+    rc_head: str | None = None,
 ) -> tuple[Path, str]:
+    ssh_bin = bin_dir / "pa-workspace-ssh.exe"
+    ssh_included = ssh_bin.is_file() and (root / "plugins" / "ssh" / "plugin.json").is_file()
+    helper_x86_64, helper_aarch64 = _require_ssh_helper_assets(
+        helper_x86_64,
+        helper_aarch64,
+        ssh_included=ssh_included,
+        strict=strict_helpers,
+    )
+    dest_exe = out_dir / f"{release_dir_name}-desktop-windows-x86_64-setup.exe"
+    _validate_existing_output(dest_exe, is_dir=False)
+    _validate_existing_output(Path(f"{dest_exe}.sha256"), is_dir=False)
     _run_capture(["cargo", "tauri", "--version"], root, "cargo tauri --version")
 
     stage_py = root / "desktop" / "scripts" / "stage-runtime.py"
@@ -380,13 +658,23 @@ def _build_desktop_nsis(
         "--version",
         normalized_version,
     ]
-    proc = subprocess.run(stage_cmd, cwd=str(root), check=False)
+    if ssh_bin.is_file():
+        stage_cmd.extend(["--ssh-plugin", str(ssh_bin)])
+    if helper_x86_64 is not None:
+        stage_cmd.extend(["--helper-x86-64", str(helper_x86_64)])
+    if helper_aarch64 is not None:
+        stage_cmd.extend(["--helper-aarch64", str(helper_aarch64)])
+    stage_env = os.environ.copy()
+    for key in AMBIENT_STAGE_ENV_VARS:
+        stage_env.pop(key, None)
+    proc = subprocess.run(stage_cmd, cwd=str(root), env=stage_env, check=False)
     if proc.returncode != 0:
         raise PackError(f"desktop runtime staging failed (exit {proc.returncode})")
 
     tauri_dir = root / "desktop" / "src-tauri"
+    target_directory = _cargo_target_directory(root, tauri_dir / "Cargo.toml")
     profile = "debug" if debug else "release"
-    bundle_dir = tauri_dir / "target" / target / profile / "bundle" / "nsis"
+    bundle_dir = target_directory / target / profile / "bundle" / "nsis"
     if bundle_dir.is_dir():
         for stale in bundle_dir.glob("*.exe"):
             stale.unlink(missing_ok=True)
@@ -419,8 +707,20 @@ def _build_desktop_nsis(
     installers = sorted(bundle_dir.glob("*.exe")) if bundle_dir.is_dir() else []
     if len(installers) != 1:
         raise PackError(f"expected exactly 1 NSIS installer in {bundle_dir}, found {len(installers)}")
-    dest_exe = out_dir / f"{release_dir_name}-desktop-windows-x86_64-setup.exe"
-    shutil.copy2(installers[0], dest_exe)
+    if rc_head is not None:
+        _recheck_head(
+            root,
+            rc_head,
+            "before publishing NSIS installer",
+            require_clean=True,
+        )
+    tmp_exe = dest_exe.with_suffix(".exe.tmp")
+    try:
+        shutil.copy2(installers[0], tmp_exe)
+        os.replace(tmp_exe, dest_exe)
+    except BaseException:
+        tmp_exe.unlink(missing_ok=True)
+        raise
     digest = _sha256_file(dest_exe)
     _write_sha256_sidecar(dest_exe, digest)
     return dest_exe, digest
@@ -441,16 +741,49 @@ def main(argv: Sequence[str] | None = None, root: Path | None = None) -> int:
     parser.add_argument("--target", default=DEFAULT_TARGET)
     parser.add_argument("--debug", action="store_true")
     parser.add_argument("--rc-version", default=None)
+    parser.add_argument(
+        "--helper-x86_64",
+        default=None,
+        help=(
+            "Path to a Linux x86_64 musl pa-helper binary for the SSH plugin "
+            "(falls back to PA_HELPER_X86_64)."
+        ),
+    )
+    parser.add_argument(
+        "--helper-aarch64",
+        default=None,
+        help=(
+            "Path to a Linux aarch64 musl pa-helper binary for the SSH plugin "
+            "(falls back to PA_HELPER_AARCH64)."
+        ),
+    )
     args = parser.parse_args(argv)
 
     repo_root = (root or Path(__file__).resolve().parent.parent).resolve()
-    out_dir = Path(os.environ["PACK_OUT_DIR"]).resolve() if os.environ.get("PACK_OUT_DIR") else repo_root
-    out_dir.mkdir(parents=True, exist_ok=True)
-
     try:
-        normalized_version, release_version, version_source = _resolve_version(repo_root, args.rc_version)
+        out_dir = Path(os.environ["PACK_OUT_DIR"]).resolve() if os.environ.get("PACK_OUT_DIR") else repo_root
+        out_dir.mkdir(parents=True, exist_ok=True)
+        source = _resolve_build_source(repo_root, args.rc_version)
+        normalized_version = source.normalized_version
+        release_version = source.release_version
+        version_source = source.version_source
+        is_rc = args.rc_version is not None
+        rc_head = source.git.head_commit if is_rc else None
+        helper_x86_64, helper_aarch64 = _require_ssh_helper_assets(
+            args.helper_x86_64 or os.environ.get("PA_HELPER_X86_64"),
+            args.helper_aarch64 or os.environ.get("PA_HELPER_AARCH64"),
+            ssh_included=_ssh_plugin_expected(repo_root),
+            strict=is_rc,
+        )
         release_dir_name = f"release-{release_version}-{PRODUCT}" + ("-debug" if args.debug else "")
+        if args.package in ("all", "webui"):
+            _validate_existing_output(out_dir / release_dir_name, is_dir=True)
+            webui_zip = out_dir / f"{release_dir_name}-{args.target}.zip"
+            _validate_existing_output(webui_zip, is_dir=False)
+            _validate_existing_output(Path(f"{webui_zip}.sha256"), is_dir=False)
         bin_dir = _cargo_build_workspace(repo_root, args.target, args.debug, normalized_version)
+        if rc_head is not None:
+            _recheck_head(repo_root, rc_head, "during workspace build", require_clean=True)
 
         if args.package in ("all", "webui"):
             rel_dir, webui_zip, webui_sha = _stage_webui_package(
@@ -463,6 +796,10 @@ def main(argv: Sequence[str] | None = None, root: Path | None = None) -> int:
                 release_version,
                 version_source,
                 args.debug,
+                helper_x86_64=helper_x86_64,
+                helper_aarch64=helper_aarch64,
+                git_state=source.git,
+                strict_helpers=is_rc,
             )
             print(f"webui release directory: {rel_dir}")
             print(f"webui archive: {webui_zip}")
@@ -471,18 +808,42 @@ def main(argv: Sequence[str] | None = None, root: Path | None = None) -> int:
         if args.package in ("all", "desktop"):
             if args.desktop_bundle == "nsis":
                 installer, sha = _build_desktop_nsis(
-                    repo_root, bin_dir, out_dir, release_dir_name, args.target, normalized_version, args.debug
+                    repo_root,
+                    bin_dir,
+                    out_dir,
+                    release_dir_name,
+                    args.target,
+                    normalized_version,
+                    args.debug,
+                    helper_x86_64=helper_x86_64,
+                    helper_aarch64=helper_aarch64,
+                    strict_helpers=is_rc,
+                    rc_head=rc_head,
                 )
                 print(f"desktop installer: {installer}")
                 print(f"desktop installer sha256: {sha}")
             else:
                 desktop_exe = _cargo_build_desktop_binary(repo_root, args.target, args.debug, normalized_version)
+                if rc_head is not None:
+                    _recheck_head(repo_root, rc_head, "during desktop build", require_clean=True)
                 desktop_zip, sha = _stage_desktop_portable(
-                    repo_root, bin_dir, desktop_exe, out_dir, release_dir_name, normalized_version
+                    repo_root,
+                    bin_dir,
+                    desktop_exe,
+                    out_dir,
+                    release_dir_name,
+                    normalized_version,
+                    helper_x86_64=helper_x86_64,
+                    helper_aarch64=helper_aarch64,
+                    strict_helpers=is_rc,
+                    rc_head=rc_head,
                 )
                 print(f"desktop portable archive: {desktop_zip}")
                 print(f"desktop portable sha256: {sha}")
     except PackError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     return 0

@@ -7628,8 +7628,7 @@ button.list-fold-toggle.list-fold-toggle-inline{
 html[data-desktop-shell="true"] #session-sidebar > .topbar#app-topbar{
   padding-right:clamp(10px,1.1vw,14px);
 }
-html[data-desktop-shell="true"] .chat-header,
-html[data-desktop-shell="true"] #inspector > .section-heading{
+html[data-desktop-shell="true"] header[data-desktop-drag-region]{
   -webkit-user-select:none;
   user-select:none;
 }

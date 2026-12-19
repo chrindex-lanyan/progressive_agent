@@ -1,30 +1,52 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import {fileURLToPath} from 'node:url';
+import path from 'node:path';
 import {desktopWindowHandler,installDesktopWindowChrome} from '../../static/desktop-window.mjs';
+
+const STATIC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../static');
 
 function fakeNode(id){
   const listeners=new Map();
   return {id,hidden:true,attrs:{},dataset:{},
     addEventListener(type,fn){listeners.set(type,fn);},
+    dispatch(type,event={}){listeners.get(type)?.(event);}};
+}
+
+function fakeDoc(byId={}){
+  const listeners=new Map();
+  return {
+    documentElement:{dataset:{}},
+    getElementById:id=>byId[id]??null,
+    addEventListener(type,fn){listeners.set(type,fn);},
     dispatch(type,event={}){listeners.get(type)?.(event);},
-    closest(selector){return this.interactive&&selector.includes('button')?this:null;}};
+  };
+}
+
+function dragTarget({inRegion=true,interactive=false}={}){
+  return {
+    closest(selector){
+      if(selector.includes('data-desktop-drag-region')) return inRegion?{}:null;
+      if(interactive) return {};
+      return null;
+    },
+  };
 }
 
 test('plain browsers keep the native titlebar and no window controls',()=>{
-  const doc={documentElement:{dataset:{}},getElementById:()=>null};
+  const doc=fakeDoc();
   assert.equal(desktopWindowHandler({webkit:{}}),null);
   assert.equal(installDesktopWindowChrome(doc,{webkit:{}}),null);
   assert.equal(doc.documentElement.dataset.desktopShell,undefined);
 });
 
-test('desktop bridge exposes only fixed window actions and draggable titlebar',()=>{
+test('desktop bridge exposes only fixed window actions and delegated drag regions',()=>{
   const sent=[];
   const handler={postMessage:action=>sent.push(action)};
   const controls=fakeNode('window-controls');
   const minimize=fakeNode('window-minimize-btn'),maximize=fakeNode('window-maximize-btn'),close=fakeNode('window-close-btn');
-  const topbar=fakeNode('app-topbar'),login=fakeNode('login-view');
-  const byId={ 'window-controls':controls,'window-minimize-btn':minimize,'window-maximize-btn':maximize,'window-close-btn':close,'app-topbar':topbar,'login-view':login };
-  const doc={documentElement:{dataset:{}},getElementById:id=>byId[id]??null};
+  const doc=fakeDoc({'window-controls':controls,'window-minimize-btn':minimize,'window-maximize-btn':maximize,'window-close-btn':close});
   const win={webkit:{messageHandlers:{paDesktopWindow:handler}}};
   installDesktopWindowChrome(doc,win);
   assert.equal(doc.documentElement.dataset.desktopShell,'true');
@@ -35,40 +57,33 @@ test('desktop bridge exposes only fixed window actions and draggable titlebar',(
     assert.equal(sent.at(-1),action);
     assert.equal(prevented,true);assert.equal(stopped,true);
   }
-  topbar.dispatch('mousedown',{button:0,detail:1,target:{closest:()=>null},preventDefault(){}});
+  doc.dispatch('mousedown',{button:0,detail:1,target:dragTarget({inRegion:true}),preventDefault(){}});
   assert.equal(sent.at(-1),'drag');
-  topbar.dispatch('mousedown',{button:0,detail:2,target:{closest:()=>null},preventDefault(){}});
+  doc.dispatch('mousedown',{button:0,detail:2,target:dragTarget({inRegion:true}),preventDefault(){}});
   assert.equal(sent.at(-1),'toggle-maximize');
+
+  // Text node targets inside a drag region fall back to parentElement.
+  sent.length=0;
+  doc.dispatch('mousedown',{button:0,detail:1,target:{parentElement:dragTarget({inRegion:true})},preventDefault(){}});
+  assert.deepEqual(sent,['drag']);
+
+  // Non-region or interactive targets never start a drag.
+  sent.length=0;
   let prevented=false;
-  topbar.dispatch('mousedown',{button:0,detail:1,target:{closest:()=>({})},preventDefault(){prevented=true;}});
-  assert.equal(prevented,false,'interactive children never start a window drag');
-  login.dispatch('mousedown',{button:0,detail:1,target:{closest:()=>null},preventDefault(){}});
-  assert.equal(sent.at(-1),'drag');
-  let cardPrevented=false;
-  login.dispatch('mousedown',{button:0,detail:1,
-    target:{closest:selector=>selector.includes('.login-card')?{}:null},
-    preventDefault(){cardPrevented=true;}});
-  assert.equal(cardPrevented,false,'login card text remains selectable instead of dragging the window');
+  doc.dispatch('mousedown',{button:0,detail:1,target:dragTarget({inRegion:false}),preventDefault(){prevented=true;}});
+  doc.dispatch('mousedown',{button:0,detail:1,target:dragTarget({inRegion:true,interactive:true}),preventDefault(){prevented=true;}});
+  doc.dispatch('mousedown',{button:2,detail:1,target:dragTarget({inRegion:true}),preventDefault(){prevented=true;}});
+  assert.equal(prevented,false);
+  assert.deepEqual(sent,[]);
 });
 
-test('desktop bridge treats unified chat-header and inspector header as drag regions',()=>{
-  const sent=[];
-  const handler={postMessage:action=>sent.push(action)};
-  const chatHead=fakeNode('chat-header'),inspHead=fakeNode('inspector-header');
-  const doc={
-    documentElement:{dataset:{}},
-    getElementById:()=>null,
-    querySelector:sel=>sel==='.chat-header'?chatHead:sel==='#inspector > header.section-heading'?inspHead:null,
-  };
-  const win={webkit:{messageHandlers:{paDesktopWindow:handler}}};
-  installDesktopWindowChrome(doc,win);
-  chatHead.dispatch('mousedown',{button:0,detail:1,target:{closest:()=>null},preventDefault(){}});
-  assert.equal(sent.at(-1),'drag');
-  inspHead.dispatch('mousedown',{button:0,detail:2,target:{closest:()=>null},preventDefault(){}});
-  assert.equal(sent.at(-1),'toggle-maximize');
-  let prevented=false;
-  chatHead.dispatch('mousedown',{button:0,detail:1,target:{closest:()=>({})},preventDefault(){prevented=true;}});
-  assert.equal(prevented,false);
+test('index.html marks all unified top headers (including main chat header) as drag regions',()=>{
+  const html=fs.readFileSync(path.join(STATIC_DIR,'index.html'),'utf8');
+  assert.match(html,/<section id="login-view"[^>]*data-desktop-drag-region/);
+  assert.match(html,/<header[^>]*id="app-topbar"[^>]*data-desktop-drag-region/);
+  assert.match(html,/<header class="chat-header team-observer-head"[^>]*data-desktop-drag-region/);
+  assert.match(html,/<\/dialog><header class="chat-header"[^>]*data-desktop-drag-region/);
+  assert.match(html,/<aside id="inspector"[^>]*><header class="section-heading"[^>]*data-desktop-drag-region/);
 });
 
 test('Windows WebView2 bridge activates only when __PA_DESKTOP_WINDOW__ is true',()=>{
@@ -77,14 +92,12 @@ test('Windows WebView2 bridge activates only when __PA_DESKTOP_WINDOW__ is true'
   assert.equal(desktopWindowHandler({chrome:{webview}}),null);
   const controls=fakeNode('window-controls');
   const close=fakeNode('window-close-btn');
-  const topbar=fakeNode('app-topbar');
-  const byId={'window-controls':controls,'window-close-btn':close,'app-topbar':topbar};
-  const doc={documentElement:{dataset:{}},getElementById:id=>byId[id]??null};
+  const doc=fakeDoc({'window-controls':controls,'window-close-btn':close});
   installDesktopWindowChrome(doc,{chrome:{webview},__PA_DESKTOP_WINDOW__:true});
   assert.equal(doc.documentElement.dataset.desktopShell,'true');
   assert.equal(controls.hidden,false);
   close.dispatch('click',{preventDefault(){},stopPropagation(){}});
   assert.equal(sent.at(-1),'paDesktopWindow:close');
-  topbar.dispatch('mousedown',{button:0,detail:1,target:{closest:()=>null},preventDefault(){}});
+  doc.dispatch('mousedown',{button:0,detail:1,target:dragTarget({inRegion:true}),preventDefault(){}});
   assert.equal(sent.at(-1),'paDesktopWindow:drag');
 });

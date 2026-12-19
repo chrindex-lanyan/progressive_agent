@@ -211,7 +211,7 @@ test('both sidebars expose keyboard-operable width separators', () => {
 });
 
 test('sidebar and inspector toggles share the chat header and ghost style', () => {
-  const header = html.match(/<header class="chat-header">[\s\S]*?<\/header>/)?.[0] ?? '';
+  const header = html.match(/<header class="chat-header"[^>]*>[\s\S]*?<\/header>/)?.[0] ?? '';
   assert.match(header, /<button id="sidebar-toggle"[^>]*title="收起工作区导航"[^>]*><svg class="sidebar-toggle-icon"/);
   assert.ok(header.indexOf('id="sidebar-toggle"') < header.indexOf('id="chat-title"'));
   assert.ok(header.indexOf('id="inspector-toggle"') > header.indexOf('id="chat-title"'));

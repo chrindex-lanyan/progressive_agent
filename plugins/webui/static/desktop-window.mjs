@@ -3,7 +3,8 @@
 // tiny fixed-action message handler for frameless window controls. Plain
 // browsers never see the bridge and keep the platform titlebar.
 const HANDLER_NAME = 'paDesktopWindow';
-const INTERACTIVE = 'button,a,input,select,textarea,label,summary,.login-card,[contenteditable],[role="button"],[role="menu"],[tabindex]';
+const DRAG_REGION = '[data-desktop-drag-region]';
+const INTERACTIVE = 'button,a,input,select,textarea,label,summary,.login-card,.window-controls,[contenteditable],[role="button"],[role="menu"],[tabindex]';
 
 export function desktopWindowHandler(win = globalThis.window) {
   const webkitHandler = win?.webkit?.messageHandlers?.[HANDLER_NAME];
@@ -51,22 +52,19 @@ export function installDesktopWindowChrome(doc = document, win = globalThis.wind
   bindButton('window-maximize-btn', 'toggle-maximize');
   bindButton('window-close-btn', 'close');
 
-  // All three flush-to-top column headers act as the unified custom titlebar.
-  // Login view background is also drag-safe before the workspace is shown.
-  const dragRegions = Array.from(new Set([
-    doc.getElementById('app-topbar'),
-    doc.querySelector?.('.chat-header'),
-    doc.querySelector?.('#inspector > header.section-heading'),
-    doc.getElementById('login-view'),
-  ].filter(Boolean)));
-  for (const region of dragRegions) {
-    region.addEventListener('mousedown', event => {
-      if (event?.button !== 0) return;
-      if (event?.target?.closest?.(INTERACTIVE)) return;
-      event.preventDefault?.();
-      if (event.detail === 2) send('toggle-maximize');
-      else if (event.detail === 1 || event.detail === undefined) send('drag');
-    });
-  }
+  // Delegate window drag from any declarative [data-desktop-drag-region]
+  // surface so every top header (sidebar, main chat, subagent observer,
+  // inspector, and login backdrop) stays draggable regardless of DOM order.
+  doc.addEventListener?.('mousedown', event => {
+    if (event?.button !== 0) return;
+    const rawTarget = event?.target;
+    const element = typeof rawTarget?.closest === 'function' ? rawTarget : rawTarget?.parentElement;
+    if (!element || typeof element.closest !== 'function') return;
+    if (!element.closest(DRAG_REGION)) return;
+    if (element.closest(INTERACTIVE)) return;
+    event.preventDefault?.();
+    if (event.detail === 2) send('toggle-maximize');
+    else if (event.detail === 1 || event.detail === undefined) send('drag');
+  });
   return {send};
 }

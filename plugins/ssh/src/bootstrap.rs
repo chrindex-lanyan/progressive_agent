@@ -14,9 +14,9 @@ use pa_plugin_protocol::{
     CONFLICT, NOT_READY, RpcError,
     workspace::{
         HELPER_METHOD_HANDSHAKE, HelperHandshakeParams, HelperHandshakeResult,
-        RemoteWorkspaceState, SshInstallHelperParams, SshInstallHelperResult, SshOpenParams,
-        SshOpenResult, SshProbeParams, SshProbeResult, helper_protocol_version,
-        normalize_linux_arch,
+        RemoteWorkspaceState, SshBrowseEntry, SshBrowseParams, SshBrowseResult,
+        SshInstallHelperParams, SshInstallHelperResult, SshOpenParams, SshOpenResult,
+        SshProbeParams, SshProbeResult, helper_protocol_version, normalize_linux_arch,
     },
 };
 use serde_json::json;
@@ -30,6 +30,8 @@ use crate::{
 
 pub const EXPECTED_HELPER_VERSION: &str = pa_plugin_protocol::APP_VERSION;
 const MAX_PROBE_OUTPUT: usize = 64 * 1024;
+const MAX_BROWSE_OUTPUT: usize = 256 * 1024;
+const MAX_BROWSE_ENTRIES: usize = 500;
 const MAX_HELPER_BINARY_BYTES: u64 = 64 * 1024 * 1024;
 const HELPER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -218,6 +220,7 @@ fn map_connect_error_probe(err: SshError) -> SshProbeResult {
             os: None,
             arch: None,
             canonical_root: None,
+            remote_home: None,
             expected_helper_version: Some(EXPECTED_HELPER_VERSION.to_string()),
             installed_helper_versions: Vec::new(),
             install_confirmation_required: false,
@@ -229,6 +232,7 @@ fn map_connect_error_probe(err: SshError) -> SshProbeResult {
             os: None,
             arch: None,
             canonical_root: None,
+            remote_home: None,
             expected_helper_version: Some(EXPECTED_HELPER_VERSION.to_string()),
             installed_helper_versions: Vec::new(),
             install_confirmation_required: false,
@@ -240,6 +244,7 @@ fn map_connect_error_probe(err: SshError) -> SshProbeResult {
             os: None,
             arch: None,
             canonical_root: None,
+            remote_home: None,
             expected_helper_version: Some(EXPECTED_HELPER_VERSION.to_string()),
             installed_helper_versions: Vec::new(),
             install_confirmation_required: false,
@@ -251,6 +256,7 @@ fn map_connect_error_probe(err: SshError) -> SshProbeResult {
             os: None,
             arch: None,
             canonical_root: None,
+            remote_home: None,
             expected_helper_version: Some(EXPECTED_HELPER_VERSION.to_string()),
             installed_helper_versions: Vec::new(),
             install_confirmation_required: false,
@@ -287,6 +293,9 @@ pub async fn probe(
     };
     conn.disconnect().await;
 
+    let remote_home = (!env_probe.home.is_empty() && env_probe.home.starts_with('/'))
+        .then(|| env_probe.home.clone());
+
     let arch = match check_linux_arch(&env_probe) {
         Ok(arch) => arch,
         Err(detail) => {
@@ -295,6 +304,7 @@ pub async fn probe(
                 os: Some(env_probe.os),
                 arch: Some(env_probe.arch_raw),
                 canonical_root: env_probe.canonical_root,
+                remote_home,
                 expected_helper_version: Some(EXPECTED_HELPER_VERSION.to_string()),
                 installed_helper_versions: env_probe.installed_versions,
                 install_confirmation_required: false,
@@ -314,6 +324,7 @@ pub async fn probe(
                 os: Some("linux".to_string()),
                 arch: Some(arch.to_string()),
                 canonical_root: env_probe.canonical_root,
+                remote_home,
                 expected_helper_version: Some(EXPECTED_HELPER_VERSION.to_string()),
                 installed_helper_versions: env_probe.installed_versions,
                 install_confirmation_required: false,
@@ -331,6 +342,7 @@ pub async fn probe(
         os: Some("linux".to_string()),
         arch: Some(arch.to_string()),
         canonical_root: env_probe.canonical_root,
+        remote_home,
         expected_helper_version: Some(EXPECTED_HELPER_VERSION.to_string()),
         installed_helper_versions: env_probe.installed_versions,
         install_confirmation_required: needs_confirm,
@@ -382,7 +394,7 @@ fn classify_helper_state(
 
 /// User-confirmed atomic upload, SHA-256 verification, and versioned install of `pa-helper`.
 /// Never removes or overwrites existing version directories (preserving rollback).
-fn map_ssh_error_rpc(err: SshError) -> RpcError {
+pub(crate) fn map_ssh_error_rpc(err: SshError) -> RpcError {
     match err {
         SshError::HostKeyUntrusted(info) => RpcError::new(
             NOT_READY,
@@ -793,9 +805,182 @@ fn map_connect_error_open(connection_id: String, err: SshError) -> SshOpenResult
     }
 }
 
+pub(crate) enum BrowseExecError {
+    Transport(SshError),
+    Rpc(RpcError),
+}
+
+pub(crate) fn validate_browse_params(params: &SshBrowseParams) -> Result<Option<&str>, RpcError> {
+    params.target.validate().map_err(RpcError::invalid_params)?;
+    match params.directory.as_deref().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(dir) => {
+            if !dir.starts_with('/')
+                || dir.len() > 4096
+                || dir.chars().any(char::is_control)
+                || dir.split('/').any(|seg| seg == "..")
+            {
+                return Err(RpcError::invalid_params("invalid remote directory path"));
+            }
+            Ok(Some(dir))
+        }
+    }
+}
+
+/// Strictly read-only remote subdirectory enumeration used by the workspace
+/// picker after SSH authentication succeeds. Never mutates remote state.
+pub(crate) async fn browse_on_connection(
+    conn: &SshConnection,
+    directory: Option<&str>,
+) -> Result<SshBrowseResult, BrowseExecError> {
+    let target_expr = match directory {
+        Some(dir) => shell_quote(dir),
+        None => "\"$HOME_DIR\"".to_string(),
+    };
+    let script = format!(
+        concat!(
+            "HOME_DIR=$(cd \"$HOME\" 2>/dev/null && pwd -P || printf '/'); ",
+            "TARGET={target}; ",
+            "if [ ! -d \"$TARGET\" ]; then printf 'ERR=not_a_directory\\0'; exit 1; fi; ",
+            "CUR=$(cd \"$TARGET\" 2>/dev/null && pwd -P) || {{ printf 'ERR=permission_denied\\0'; exit 1; }}; ",
+            "printf 'HOME=%s\\0CUR=%s\\0' \"$HOME_DIR\" \"$CUR\"; ",
+            "cd \"$CUR\" 2>/dev/null || {{ printf 'ERR=permission_denied\\0'; exit 1; }}; ",
+            "COUNT=0; ",
+            "for entry in * .[!.]* ..?*; do ",
+            "  [ -d \"$entry\" ] || continue; ",
+            "  COUNT=$((COUNT + 1)); ",
+            "  if [ \"$COUNT\" -gt {limit} ]; then printf 'TRUNC=1\\0'; break; fi; ",
+            "  printf 'DIR=%s\\0' \"$entry\"; ",
+            "done"
+        ),
+        target = target_expr,
+        limit = MAX_BROWSE_ENTRIES,
+    );
+    let out = conn
+        .exec_capture(&script, None, MAX_BROWSE_OUTPUT, conn.default_timeout())
+        .await
+        .map_err(BrowseExecError::Transport)?;
+    parse_remote_browse_output(&out.stdout).map_err(BrowseExecError::Rpc)
+}
+
+fn posix_parent(path: &str) -> Option<String> {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.rfind('/') {
+        Some(0) => Some("/".to_string()),
+        Some(idx) => Some(trimmed[..idx].to_string()),
+        None => None,
+    }
+}
+
+fn parse_remote_browse_output(stdout: &[u8]) -> Result<SshBrowseResult, RpcError> {
+    let mut home: Option<String> = None;
+    let mut current: Option<String> = None;
+    let mut error_code: Option<String> = None;
+    let mut truncated = false;
+    let mut names: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    for record in stdout.split(|&b| b == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(record);
+        if let Some(val) = text.strip_prefix("ERR=") {
+            error_code = Some(val.trim().to_string());
+        } else if let Some(val) = text.strip_prefix("HOME=") {
+            let trimmed = val.trim();
+            if trimmed.starts_with('/') {
+                home = Some(trimmed.to_string());
+            }
+        } else if let Some(val) = text.strip_prefix("CUR=") {
+            let trimmed = val.trim();
+            if trimmed.starts_with('/') {
+                current = Some(trimmed.to_string());
+            }
+        } else if text == "TRUNC=1" {
+            truncated = true;
+        } else if let Some(name) = text.strip_prefix("DIR=")
+            && !name.is_empty()
+            && name != "."
+            && name != ".."
+            && !name.contains('/')
+            && !name.chars().any(char::is_control)
+            && seen.insert(name.to_string())
+        {
+            names.push(name.to_string());
+        }
+    }
+
+    if let Some(code) = error_code {
+        let message = match code.as_str() {
+            "not_a_directory" => "remote path does not exist or is not a directory",
+            "permission_denied" => "cannot access remote directory (permission denied)",
+            _ => "remote directory listing failed",
+        };
+        return Err(RpcError::invalid_params(message).with_data(json!({ "code": code })));
+    }
+
+    let current = current.ok_or_else(|| {
+        RpcError::new(NOT_READY, "remote directory probe returned no current path")
+    })?;
+    // Show visible folders first (case-insensitive), then dotfiles.
+    names.sort_by(|a, b| {
+        a.starts_with('.')
+            .cmp(&b.starts_with('.'))
+            .then_with(|| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()))
+            .then_with(|| a.cmp(b))
+    });
+    let prefix = current.trim_end_matches('/');
+    let directories = names
+        .into_iter()
+        .map(|name| {
+            let path = if prefix.is_empty() {
+                format!("/{name}")
+            } else {
+                format!("{prefix}/{name}")
+            };
+            SshBrowseEntry { name, path }
+        })
+        .collect();
+    let parent = posix_parent(&current);
+
+    Ok(SshBrowseResult {
+        current,
+        parent,
+        home,
+        directories,
+        truncated,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_remote_browse_output_sorts_visible_before_hidden_and_computes_parent() {
+        let raw = b"HOME=/home/dev\0CUR=/home/dev\0DIR=.config\0DIR=Projects\0DIR=alpha\0DIR=.ssh\0DIR=..\0DIR=.\0";
+        let res = parse_remote_browse_output(raw).unwrap();
+        assert_eq!(res.current, "/home/dev");
+        assert_eq!(res.parent.as_deref(), Some("/home"));
+        assert_eq!(res.home.as_deref(), Some("/home/dev"));
+        assert!(!res.truncated);
+        let names: Vec<&str> = res.directories.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["alpha", "Projects", ".config", ".ssh"]);
+        assert_eq!(res.directories[0].path, "/home/dev/alpha");
+
+        let root_res =
+            parse_remote_browse_output(b"HOME=/root\0CUR=/\0DIR=home\0TRUNC=1\0").unwrap();
+        assert_eq!(root_res.parent, None);
+        assert_eq!(root_res.directories[0].path, "/home");
+        assert!(root_res.truncated);
+
+        let err = parse_remote_browse_output(b"ERR=not_a_directory\0").unwrap_err();
+        assert!(err.message.contains("not a directory"));
+    }
 
     #[test]
     fn classify_helper_state_fails_closed_when_remote_sha_missing() {

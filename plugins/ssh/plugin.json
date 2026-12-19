@@ -23,6 +23,7 @@
     "workspace.handshake",
     "workspace.capabilities",
     "ssh.probe",
+    "ssh.browse",
     "ssh.install_helper",
     "ssh.open",
     "ssh.close",

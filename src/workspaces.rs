@@ -3,6 +3,7 @@ mod bridge;
 mod registry;
 mod settings;
 mod socket;
+mod ssh_config;
 mod strict_json;
 mod worker;
 
@@ -1146,6 +1147,12 @@ impl Host {
                 let row = self.open(uuid(&args.workspace_id)?, client).await?;
                 Ok(json!({"workspace":row.row("ready")}))
             }
+            "workbench.ssh.config" => {
+                parse::<Empty>(params)?;
+                tokio::task::spawn_blocking(ssh_config::discover)
+                    .await
+                    .map_err(|_| storage_unavailable())
+            }
             "workbench.ssh.probe" => {
                 let mut args: pa_plugin_protocol::workspace::SshProbeParams = parse(params)?;
                 if args.auth_secret.is_none() {
@@ -1156,6 +1163,19 @@ impl Host {
                     pa_plugin_protocol::workspace::METHOD_SSH_PROBE,
                     json!(args),
                     Duration::from_secs(35),
+                )
+                .await
+            }
+            "workbench.ssh.browse" => {
+                let mut args: pa_plugin_protocol::workspace::SshBrowseParams = parse(params)?;
+                if args.auth_secret.is_none() {
+                    args.auth_secret =
+                        crate::workspace_backend::resolve_ssh_auth_secret(&args.target);
+                }
+                self.ssh_plugin_rpc(
+                    pa_plugin_protocol::workspace::METHOD_SSH_BROWSE,
+                    json!(args),
+                    Duration::from_secs(30),
                 )
                 .await
             }

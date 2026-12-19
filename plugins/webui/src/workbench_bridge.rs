@@ -282,7 +282,9 @@ impl Connection {
                     "workbench.open" | "workbench.add" | "workbench.add_ssh" => {
                         Duration::from_secs(60)
                     }
+                    "workbench.ssh.config" => Duration::from_secs(10),
                     "workbench.ssh.probe" => Duration::from_secs(40),
+                    "workbench.ssh.browse" => Duration::from_secs(35),
                     "workbench.ssh.install_helper" => Duration::from_secs(95),
                     "workbench.provider.models.discover" => DISCOVERY_REQUEST_TIMEOUT,
                     "workbench.mcp.server.refresh" => MCP_REFRESH_REQUEST_TIMEOUT,

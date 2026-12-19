@@ -1,22 +1,21 @@
 # Progressive Agent Desktop (Tauri 2)
 
-Progressive Agent 的 Linux 桌面壳。壳层不重写 WebUI，只负责管理本地 Core/WebUI
-进程、一次性 token 自动登录、单实例、托盘、崩溃重启、原生保存/错误对话框和
-AppImage 打包。完整方案见
+Progressive Agent 的桌面壳（支持 **Linux x86_64** 与 **Windows x64**）。壳层不重写 WebUI，只负责管理本地 Core/WebUI
+进程、一次性 token 自动登录、单实例、托盘、崩溃重启、原生保存/错误对话框和发布打包
+（Linux 为 AppImage，Windows 为便携 `.zip` 与可选 NSIS 安装包）。完整方案见
 [桌面端实施方案](../docs/功能迭代待办/桌面端实施方案-2026-12-13.md) 与
 [ADR-093](../docs/03-详细设计/架构决策记录.md#adr-093)。
 
 ## 目录结构
 
-- `shell-core/`：纯 Rust 进程监督、runtime manifest 校验、数据目录解析、实例锁探测、
+- `shell-core/`：纯 Rust 进程监督（Linux 进程组 + `PR_SET_PDEATHSIG`；Windows Win32 Job Object）、runtime manifest 校验、数据目录解析、实例锁探测、
   端口选择、token、登录解析、回退登录脚本、外链打开错误分类、导航/下载/标题策略与
   日志轮转。无图形库依赖，可直接 `cargo test`。
-- `src-tauri/`：薄 Tauri 2 壳，独立 `Cargo.lock`，调用 `shell-core` 与 Linux GTK3
-  原生对话框（复用 Tauri 已链接的 `gtk`/`gdk` crate，不注册任何 Tauri IPC 命令）。
-- `runtime/`：打包前暂存 musl Core、WebUI 和 `runtime-manifest.json` 的目录
+- `src-tauri/`：薄 Tauri 2 壳，独立 `Cargo.lock`，调用 `shell-core` 与平台原生对话框
+  （Linux 复用 GTK3/WebKitGTK，Windows 使用 Win32 API 与 WebView2，均不注册任何 Tauri IPC 命令）。
+- `runtime/`：打包前暂存 Core、WebUI、可选 SSH 插件和 `runtime-manifest.json` 的目录
   （产物被 `.gitignore` 忽略，不提交到仓库）。
-- `scripts/stage-runtime.sh`：把 musl 构建产物复制到 `runtime/` 并原子生成
-  `runtime-manifest.json`。
+- `scripts/stage-runtime.sh`（Linux）与 `scripts/stage-runtime.py` / `scripts/stage-runtime.ps1`（Windows）：把构建产物复制到 `runtime/` 并原子生成 `runtime-manifest.json`。
 
 ## 已实现（Phase 1 + Phase 2 代码 + Phase 3 配置准备）
 
@@ -24,8 +23,9 @@ AppImage 打包。完整方案见
   （相对路径按调用方当前工作目录解析）、`-h, --help` 与 `-V, --version`。
 - 数据目录解析：`--data-dir` → 显式 `PA_DATA_DIR` → `--config` 中的
   `[workspaces].data_dir`（须为绝对路径）/ 顶层 `data_dir`（相对路径按配置文件所在目录锚定）→
-  已有 `~/.progressive-agent` → `XDG_STATE_HOME/progressive-agent` →
-  `~/.local/state/progressive-agent`。
+  Linux：已有 `~/.progressive-agent` → `XDG_STATE_HOME/progressive-agent` →
+  `~/.local/state/progressive-agent`；Windows：已有 `%USERPROFILE%\.progressive-agent` →
+  `%LOCALAPPDATA%\progressive-agent`。
 - 启动前探测 `workspaces/registry.lock`（Linux 默认多工作区模式）、`registry.lock`
   （显式 `[workspaces]` 模式）和 `instance.lock`（单工作区模式），不创建锁文件；
   启动失败时按本次启动的 `core.stderr.log` 偏移识别锁冲突并直接提示退出，不进入崩溃重启。
@@ -63,9 +63,8 @@ AppImage 打包。完整方案见
     取消即中止下载，下载失败弹原生错误提示）。
   - 禁用 Tauri 拖拽拦截（让 HTML5 拖拽直达 WebUI）、启用剪贴板访问、同步 `document.title`
     到原生窗口标题。
-  - Linux 无边框窗口（`decorations(false)`）：WebUI 顶栏充当自定义标题栏，右侧提供
-    最小化/最大化/关闭按钮；壳层通过 WebKit 脚本消息处理器仅接受 `minimize`、
-    `toggle-maximize`、`close`、`drag` 四个固定动作，不向页面开放 Tauri IPC。
+  - 无边框窗口（`decorations(false)`，Linux 与 Windows 均启用）：WebUI 顶栏充当自定义标题栏，右侧提供
+    最小化/最大化/关闭按钮；壳层在 Linux 通过 WebKit 脚本消息处理器、在 Windows 通过 WebView2 `WebMessageReceived` 仅接受 `minimize`、`toggle-maximize`、`close`、`drag` 四个固定动作，不向页面开放 Tauri IPC。
 - Linux 图形兼容：进程入口在检测到 Wayland 会话或 NVIDIA DRM 节点（无可用 DRM 节点时
   才回退检查 `nvidia-drm`/`nvidia` 内核模块）且用户未显式设置
   `WEBKIT_DISABLE_DMABUF_RENDERER` 时，自动设置 `WEBKIT_DISABLE_DMABUF_RENDERER=1`，
@@ -94,6 +93,31 @@ AppImage 打包。完整方案见
 ## 构建
 
 构建 AppImage 推荐 Ubuntu 22.04 或 Debian 12（WebKitGTK 4.1 + 较低 glibc 基线）。
+
+### Windows x64 构建与打包（MSVC + WebView2）
+
+前置依赖：
+
+- Rust `1.95.0`（`x86_64-pc-windows-msvc`）与 Visual Studio Build Tools（MSVC C++ 工具链与 Windows SDK）
+- Python `3.10+`
+- Microsoft Edge WebView2 Runtime（Windows 11 默认自带）
+- 可选：`cargo install tauri-cli --version '^2' --locked`（仅在需要 `--desktop-bundle nsis` 生成 NSIS 安装包时需要）
+
+在仓库根目录执行统一打包入口（默认同时构建 WebUI `.zip` 与便携桌面 `.zip` 及 `.sha256`）：
+
+```powershell
+.\pack.ps1                              # 同时构建 WebUI .zip 与便携桌面 .zip
+.\pack.ps1 --package desktop            # 仅构建便携桌面 .zip
+.\pack.ps1 --package desktop --desktop-bundle nsis   # 构建 NSIS 安装包（需 cargo-tauri）
+```
+
+分步构建桌面端或调试运行（因根目录 `.cargo/config.toml` 默认指向 Linux musl，Windows 手工运行 Cargo 需显式传 `--target x86_64-pc-windows-msvc`）：
+
+```powershell
+cargo build --release --target x86_64-pc-windows-msvc --workspace --bins
+desktop\scripts\stage-runtime.ps1
+cargo build --release --manifest-path desktop\src-tauri\Cargo.toml --target x86_64-pc-windows-msvc
+```
 
 ### Linux 完整系统依赖（一次性安装）
 

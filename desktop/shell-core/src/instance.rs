@@ -7,10 +7,8 @@
 //! crash/restart loop. The probe never creates any lock file: absent files
 //! mean no Core has locked them.
 
-use std::fs::OpenOptions;
+use std::fs::{OpenOptions, TryLockError};
 use std::path::Path;
-
-use fs2::FileExt;
 
 use crate::{Error, Result};
 
@@ -41,13 +39,13 @@ fn probe_single_lock(path: &Path) -> Result<InstanceState> {
         }
         Err(error) => return Err(Error::Io(error)),
     };
-    match FileExt::try_lock_exclusive(&file) {
+    match file.try_lock() {
         Ok(()) => {
-            let _ = FileExt::unlock(&file);
+            let _ = file.unlock();
             Ok(InstanceState::Available)
         }
-        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(InstanceState::InUse),
-        Err(_) => Ok(InstanceState::Unknown),
+        Err(TryLockError::WouldBlock) => Ok(InstanceState::InUse),
+        Err(TryLockError::Error(_)) => Ok(InstanceState::Unknown),
     }
 }
 

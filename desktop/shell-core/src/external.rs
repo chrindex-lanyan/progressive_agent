@@ -43,13 +43,64 @@ pub fn open_with_xdg_open(target: &OsStr) -> std::result::Result<(), OpenFailure
     run_open_command(OsStr::new("xdg-open"), target)
 }
 
+/// Open an external HTTP(S) URL or local directory with the OS default handler.
+pub fn open_external_target(target: &OsStr) -> std::result::Result<(), OpenFailure> {
+    #[cfg(windows)]
+    {
+        open_with_shell_execute(target)
+    }
+    #[cfg(not(windows))]
+    {
+        open_with_xdg_open(target)
+    }
+}
+
+#[cfg(windows)]
+fn open_with_shell_execute(target: &OsStr) -> std::result::Result<(), OpenFailure> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let verb: Vec<u16> = "open\0".encode_utf16().collect();
+    let mut wide_target: Vec<u16> = target.encode_wide().collect();
+    if wide_target.contains(&0) {
+        return Err(OpenFailure::SpawnFailed(
+            "target path contains an interior NUL".to_owned(),
+        ));
+    }
+    wide_target.push(0);
+    // SAFETY: `verb` and `wide_target` are NUL-terminated UTF-16 strings that stay
+    // alive for the synchronous `ShellExecuteW` call; null HWND/params/dir are valid.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            wide_target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // Win32 ShellExecuteW returns an HINSTANCE > 32 on success.
+    let code = result as isize;
+    if code > 32 {
+        Ok(())
+    } else {
+        Err(OpenFailure::NonZeroExit(Some(code as i32)))
+    }
+}
+
 pub fn format_open_failure(kind: OpenTargetKind, target: &str, failure: &OpenFailure) -> String {
+    #[cfg(windows)]
+    let opener = "ShellExecute";
+    #[cfg(not(windows))]
+    let opener = "xdg-open";
     let reason = match failure {
-        OpenFailure::SpawnFailed(detail) => format!("无法启动系统打开命令（xdg-open）：{detail}"),
+        OpenFailure::SpawnFailed(detail) => format!("无法启动系统打开命令（{opener}）：{detail}"),
         OpenFailure::NonZeroExit(Some(code)) => {
-            format!("系统打开命令（xdg-open）返回退出码 {code}")
+            format!("系统打开命令（{opener}）返回退出码 {code}")
         }
-        OpenFailure::NonZeroExit(None) => "系统打开命令（xdg-open）异常终止".to_owned(),
+        OpenFailure::NonZeroExit(None) => format!("系统打开命令（{opener}）异常终止"),
     };
     match kind {
         OpenTargetKind::ExternalUrl => {
@@ -69,14 +120,17 @@ mod tests {
 
     #[test]
     fn run_open_command_reports_success_and_failures() {
-        assert_eq!(
-            run_open_command(OsStr::new("/bin/true"), OsStr::new("https://example.com")),
-            Ok(())
-        );
-        assert_eq!(
-            run_open_command(OsStr::new("/bin/false"), OsStr::new("https://example.com")),
-            Err(OpenFailure::NonZeroExit(Some(1)))
-        );
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                run_open_command(OsStr::new("/bin/true"), OsStr::new("https://example.com")),
+                Ok(())
+            );
+            assert_eq!(
+                run_open_command(OsStr::new("/bin/false"), OsStr::new("https://example.com")),
+                Err(OpenFailure::NonZeroExit(Some(1)))
+            );
+        }
         assert!(matches!(
             run_open_command(
                 OsStr::new("/nonexistent/pa-missing-opener"),

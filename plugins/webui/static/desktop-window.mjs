@@ -1,13 +1,28 @@
-// Desktop shell window chrome bridge. The Tauri/AppImage shell disables native
-// decorations on Linux and exposes only a tiny WebKit message handler for the
-// frameless window actions. Plain browsers never see the bridge and keep the
-// platform titlebar.
+// Desktop shell window chrome bridge. The Tauri desktop shell disables native
+// decorations on Linux (WebKitGTK) and Windows (WebView2) and exposes only a
+// tiny fixed-action message handler for frameless window controls. Plain
+// browsers never see the bridge and keep the platform titlebar.
 const HANDLER_NAME = 'paDesktopWindow';
 const INTERACTIVE = 'button,a,input,select,textarea,label,summary,.login-card,[contenteditable],[role="button"],[role="menu"],[tabindex]';
 
 export function desktopWindowHandler(win = globalThis.window) {
-  const handler = win?.webkit?.messageHandlers?.[HANDLER_NAME];
-  return handler && typeof handler.postMessage === 'function' ? handler : null;
+  const webkitHandler = win?.webkit?.messageHandlers?.[HANDLER_NAME];
+  if (webkitHandler && typeof webkitHandler.postMessage === 'function') {
+    return webkitHandler;
+  }
+  const webview2 = win?.chrome?.webview;
+  if (
+    webview2 &&
+    typeof webview2.postMessage === 'function' &&
+    win?.__PA_DESKTOP_WINDOW__ === true
+  ) {
+    return {
+      postMessage(action) {
+        webview2.postMessage(`${HANDLER_NAME}:${action}`);
+      },
+    };
+  }
+  return null;
 }
 
 export function installDesktopWindowChrome(doc = document, win = globalThis.window) {

@@ -70,3 +70,21 @@ test('desktop bridge treats unified chat-header and inspector header as drag reg
   chatHead.dispatch('mousedown',{button:0,detail:1,target:{closest:()=>({})},preventDefault(){prevented=true;}});
   assert.equal(prevented,false);
 });
+
+test('Windows WebView2 bridge activates only when __PA_DESKTOP_WINDOW__ is true',()=>{
+  const sent=[];
+  const webview={postMessage:msg=>sent.push(msg)};
+  assert.equal(desktopWindowHandler({chrome:{webview}}),null);
+  const controls=fakeNode('window-controls');
+  const close=fakeNode('window-close-btn');
+  const topbar=fakeNode('app-topbar');
+  const byId={'window-controls':controls,'window-close-btn':close,'app-topbar':topbar};
+  const doc={documentElement:{dataset:{}},getElementById:id=>byId[id]??null};
+  installDesktopWindowChrome(doc,{chrome:{webview},__PA_DESKTOP_WINDOW__:true});
+  assert.equal(doc.documentElement.dataset.desktopShell,'true');
+  assert.equal(controls.hidden,false);
+  close.dispatch('click',{preventDefault(){},stopPropagation(){}});
+  assert.equal(sent.at(-1),'paDesktopWindow:close');
+  topbar.dispatch('mousedown',{button:0,detail:1,target:{closest:()=>null},preventDefault(){}});
+  assert.equal(sent.at(-1),'paDesktopWindow:drag');
+});

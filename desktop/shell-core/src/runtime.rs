@@ -15,9 +15,18 @@ use sha2::{Digest, Sha256};
 use crate::{Error, Result};
 
 pub const MANIFEST_FILE: &str = "runtime-manifest.json";
+#[cfg(not(windows))]
 pub const CORE_REL: &str = "progressive-agent";
+#[cfg(windows)]
+pub const CORE_REL: &str = "progressive-agent.exe";
+#[cfg(not(windows))]
 pub const WEBUI_REL: &str = "plugins/webui/webui";
+#[cfg(windows)]
+pub const WEBUI_REL: &str = "plugins/webui/webui.exe";
+#[cfg(not(windows))]
 pub const SSH_PLUGIN_REL: &str = "plugins/ssh/pa-workspace-ssh";
+#[cfg(windows)]
+pub const SSH_PLUGIN_REL: &str = "plugins/ssh/pa-workspace-ssh.exe";
 const MANIFEST_SCHEMA: u32 = 1;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 
@@ -238,9 +247,25 @@ fn required_binaries_executable(root: &Path, manifest: &RuntimeManifest) -> bool
 /// an executable bit, the whole manifest-listed set is copied into
 /// `$XDG_DATA_HOME/progressive-agent/desktop-runtime/<version>` with private
 /// directory permissions and 0755 files.
+fn canonicalize_normalized(path: &Path) -> std::io::Result<PathBuf> {
+    let real = fs::canonicalize(path)?;
+    #[cfg(windows)]
+    {
+        if let Some(raw) = real.to_str() {
+            if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+                return Ok(PathBuf::from(format!(r"\\{unc}")));
+            }
+            if let Some(local) = raw.strip_prefix(r"\\?\") {
+                return Ok(PathBuf::from(local));
+            }
+        }
+    }
+    Ok(real)
+}
+
 pub fn prepare_runtime(source: &Path, data_home: &Path) -> Result<PreparedRuntime> {
     let manifest = verify_runtime(source)?;
-    let source = fs::canonicalize(source)?;
+    let source = canonicalize_normalized(source)?;
     let prepared = |root: PathBuf, copied| PreparedRuntime {
         core: root.join(CORE_REL),
         webui: root.join(WEBUI_REL),
@@ -340,6 +365,7 @@ pub fn prepare_runtime(source: &Path, data_home: &Path) -> Result<PreparedRuntim
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
@@ -372,6 +398,7 @@ mod tests {
         manifest
     }
 
+    #[cfg(unix)]
     fn chmod(path: &Path, mode: u32) {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     }
@@ -418,17 +445,21 @@ mod tests {
     fn executable_resources_are_used_in_place() {
         let dir = tempfile::tempdir().unwrap();
         write_runtime(dir.path());
-        chmod(&dir.path().join(CORE_REL), 0o755);
-        chmod(&dir.path().join(WEBUI_REL), 0o755);
+        #[cfg(unix)]
+        {
+            chmod(&dir.path().join(CORE_REL), 0o755);
+            chmod(&dir.path().join(WEBUI_REL), 0o755);
+        }
         let data_home = tempfile::tempdir().unwrap();
         let prepared = prepare_runtime(dir.path(), data_home.path()).unwrap();
         assert!(!prepared.copied);
         assert_eq!(
             prepared.core,
-            fs::canonicalize(dir.path()).unwrap().join(CORE_REL)
+            canonicalize_normalized(dir.path()).unwrap().join(CORE_REL)
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn non_executable_resources_are_copied_with_modes() {
         let dir = tempfile::tempdir().unwrap();
@@ -471,6 +502,7 @@ mod tests {
         assert!(verify_runtime(dir.path()).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn same_version_rebuild_replaces_stale_cached_runtime() {
         let dir = tempfile::tempdir().unwrap();
@@ -510,6 +542,7 @@ mod tests {
         assert_eq!(fs::read(&second.core).unwrap(), b"core-hotfix");
     }
 
+    #[cfg(unix)]
     #[test]
     fn tampered_cached_manifest_and_binary_are_replaced_from_source() {
         let dir = tempfile::tempdir().unwrap();
@@ -546,6 +579,7 @@ mod tests {
         assert_eq!(fs::read(&refreshed.core).unwrap(), b"core");
     }
 
+    #[cfg(unix)]
     #[test]
     fn non_binary_manifest_files_get_non_executable_mode() {
         let dir = tempfile::tempdir().unwrap();
@@ -576,6 +610,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn optional_ssh_plugin_binary_is_executable_and_helper_assets_are_non_executable() {
         let source = tempfile::tempdir().unwrap();
@@ -637,6 +672,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn prepare_runtime_rejects_dot_versions_and_dangling_target_symlink() {
         for bad in [".", "..", ".hidden"] {

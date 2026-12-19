@@ -21,7 +21,7 @@ use shell::{
     DesktopLogger, DesktopPaths, InstanceState, LaunchOptions, LoginStatus, OpenTargetKind,
     PreparedRuntime, RestartBudget, SecretToken, SessionCookie, build_core_args,
     build_fallback_login_script, classify_login_status, file_len_or_zero, format_open_failure,
-    login_body, login_origin, open_with_xdg_open, origin_for, parse_args, parse_health,
+    login_body, login_origin, open_external_target, origin_for, parse_args, parse_health,
     probe_instance_lock, read_tail_since, reserve_loopback_port, sanitize_window_title,
     session_cookie_from_headers, single_instance_conflict_notice, stderr_indicates_instance_in_use,
     suggested_download_filename,
@@ -432,9 +432,9 @@ pub fn run(launch: LaunchOptions) {
                         }
                         NewWindowResponse::Deny
                     });
-            // Linux AppImage draws its own titlebar (topbar + window controls in
-            // the WebUI) so the desktop has a single native-looking surface.
-            #[cfg(target_os = "linux")]
+            // Desktop draws its own unified 3-column titlebar (topbar + window controls
+            // in the WebUI) on Linux and Windows so the shell has a single native surface.
+            #[cfg(any(target_os = "linux", windows))]
             let builder = builder.decorations(false);
             #[cfg(not(target_os = "linux"))]
             let builder = builder.on_download(move |_webview, event| match event {
@@ -457,10 +457,11 @@ pub fn run(launch: LaunchOptions) {
                         .filter(|dir| dir.is_dir())
                         .map(Path::to_path_buf)
                         .or_else(|| {
-                            std::env::var_os("HOME")
-                                .map(PathBuf::from)
+                            user_home_dir()
+                                .map(|home| home.join("Downloads"))
                                 .filter(|path| path.is_dir())
-                        });
+                        })
+                        .or_else(|| user_home_dir().filter(|path| path.is_dir()));
                     let main_window = dl_handle.get_webview_window("main");
                     let Some(chosen) = dialog::choose_save_path(
                         main_window.as_ref(),
@@ -502,6 +503,8 @@ pub fn run(launch: LaunchOptions) {
             attach_linux_download_handler(&main_window, dl_state, dl_handle);
             #[cfg(target_os = "linux")]
             attach_linux_window_controls(&main_window);
+            #[cfg(windows)]
+            attach_windows_window_controls(&main_window);
             let setup_tray_state = tray_available.clone();
             if let Err(error) = setup_tray(app, &setup_tray_state, &setup_state) {
                 eprintln!("desktop: cannot create tray icon: {error}");
@@ -586,8 +589,111 @@ fn attach_linux_window_controls(window: &tauri::WebviewWindow) {
             }
         });
     }) {
-        eprintln!("progressive-agent-desktop: failed to attach frameless window controls ({error}); restoring native decorations");
+        eprintln!(
+            "progressive-agent-desktop: failed to attach frameless window controls ({error}); restoring native decorations"
+        );
         let _ = fallback_window.set_decorations(true);
+    }
+}
+
+/// Minimal fixed-action window controls bridge for the frameless Windows WebView2 shell.
+///
+/// Registers a multicast WebView2 `WebMessageReceived` handler that only recognizes
+/// four exact `paDesktopWindow:*` commands and injects `window.__PA_DESKTOP_WINDOW__ = true`
+/// at document creation once registered. No Tauri IPC is exposed to the page.
+#[cfg(windows)]
+fn attach_windows_window_controls(window: &tauri::WebviewWindow) {
+    use webview2_com::{
+        AddScriptToExecuteOnDocumentCreatedCompletedHandler, WebMessageReceivedEventHandler,
+    };
+    use windows_core::{HSTRING, PWSTR};
+
+    const SCRIPT: &str = "window.__PA_DESKTOP_WINDOW__ = true;";
+    let control_window = window.clone();
+    let fallback_window = window.clone();
+    if let Err(error) = window.with_webview(move |platform| {
+        // SAFETY: `platform.controller()` returns the live WebView2 controller on the UI thread.
+        let core = match unsafe { platform.controller().CoreWebView2() } {
+            Ok(core) => core,
+            Err(err) => {
+                eprintln!(
+                    "progressive-agent-desktop: failed to access CoreWebView2 ({err}); restoring native decorations"
+                );
+                let _ = control_window.set_decorations(true);
+                return;
+            }
+        };
+        let action_window = control_window.clone();
+        let handler = WebMessageReceivedEventHandler::create(Box::new(move |_webview, args| {
+            if let Some(args) = args {
+                let mut raw = PWSTR::null();
+                // SAFETY: `TryGetWebMessageAsString` writes a CoTaskMem-allocated UTF-16
+                // pointer when the web message is a string; `take_pwstr` converts and frees it.
+                if unsafe { args.TryGetWebMessageAsString(&mut raw) }.is_ok() && !raw.is_null() {
+                    let text = webview2_com::take_pwstr(raw);
+                    match text.as_str() {
+                        "paDesktopWindow:minimize" => {
+                            let _ = action_window.minimize();
+                        }
+                        "paDesktopWindow:toggle-maximize" => {
+                            if action_window.is_maximized().unwrap_or(false) {
+                                let _ = action_window.unmaximize();
+                            } else {
+                                let _ = action_window.maximize();
+                            }
+                        }
+                        "paDesktopWindow:close" => {
+                            let _ = action_window.close();
+                        }
+                        "paDesktopWindow:drag" => {
+                            let _ = action_window.start_dragging();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(())
+        }));
+        let mut token = 0i64;
+        // SAFETY: `core` is a live `ICoreWebView2` COM interface on the UI thread.
+        if let Err(err) = unsafe { core.add_WebMessageReceived(&handler, &mut token) } {
+            eprintln!(
+                "progressive-agent-desktop: failed to register WebView2 window handler ({err}); restoring native decorations"
+            );
+            let _ = control_window.set_decorations(true);
+            return;
+        }
+        let script = HSTRING::from(SCRIPT);
+        let completed =
+            AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
+        // SAFETY: `script` and `completed` remain valid across the COM call.
+        if let Err(err) = unsafe { core.AddScriptToExecuteOnDocumentCreated(&script, &completed) } {
+            eprintln!(
+                "progressive-agent-desktop: failed to inject WebView2 chrome flag ({err}); restoring native decorations"
+            );
+            let _ = control_window.set_decorations(true);
+        }
+    }) {
+        eprintln!(
+            "progressive-agent-desktop: failed to attach frameless window controls ({error}); restoring native decorations"
+        );
+        let _ = fallback_window.set_decorations(true);
+    }
+}
+
+fn user_home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
     }
 }
 
@@ -648,7 +754,7 @@ fn setup_tray(
                         app,
                         &menu_state,
                         "无法打开日志目录",
-                        "无法解析 Core 数据目录，请检查 PA_DATA_DIR 或 HOME 环境变量。",
+                        "无法解析 Core 数据目录，请检查 PA_DATA_DIR、HOME 或 USERPROFILE 环境变量。",
                         None,
                         None,
                     );
@@ -950,7 +1056,7 @@ fn start_backend(handle: AppHandle, state: Arc<ShellState>) {
                 &handle,
                 &state,
                 &format!(
-                    "桌面运行时资源不可用：{error}。请确认已执行 desktop/scripts/stage-runtime.sh，或重新安装应用。"
+                    "桌面运行时资源不可用：{error}。请确认已执行运行时暂存脚本，或重新安装应用。"
                 ),
             );
             return;
@@ -1105,10 +1211,7 @@ fn start_once(
         .map_err(|error| StartupError::Retry(format!("cannot reserve a loopback port: {error}")))?;
     let token = SecretToken::generate()
         .map_err(|error| StartupError::Retry(format!("cannot generate ingress token: {error}")))?;
-    let current_dir = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| paths.data_dir.clone());
+    let current_dir = user_home_dir().unwrap_or_else(|| paths.data_dir.clone());
     let stderr_log = paths.data_dir.join("core.stderr.log");
     let stderr_offset = file_len_or_zero(&stderr_log);
     let spec = CoreSpec {
@@ -1482,7 +1585,7 @@ fn spawn_system_open(
     let _ = std::thread::Builder::new()
         .name("open-external".into())
         .spawn(move || {
-            if let Err(failure) = open_with_xdg_open(&target) {
+            if let Err(failure) = open_external_target(&target) {
                 let message = format_open_failure(kind, &display, &failure);
                 let (title, copy_label) = match kind {
                     OpenTargetKind::ExternalUrl => ("无法打开外部链接", "复制链接"),

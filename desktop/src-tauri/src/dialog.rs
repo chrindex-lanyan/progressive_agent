@@ -5,6 +5,7 @@
 //! `g_idle_add` main-thread deadlock of wrapper crates inside synchronous
 //! WebKitGTK callbacks such as `on_download`.
 
+#[cfg(not(windows))]
 use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "linux")]
@@ -37,7 +38,182 @@ pub fn choose_save_path(
     chosen
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+mod win32 {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Path, PathBuf};
+
+    use windows_sys::Win32::Foundation::{GlobalFree, HWND};
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{
+        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+    };
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetSaveFileNameW, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
+        OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_YESNO,
+        MessageBoxW,
+    };
+
+    const CF_UNICODETEXT: u32 = 13;
+
+    fn to_wide_null(text: &str) -> Vec<u16> {
+        let mut out: Vec<u16> = text.encode_utf16().filter(|&ch| ch != 0).collect();
+        out.push(0);
+        out
+    }
+
+    fn owner_hwnd(window: Option<&tauri::WebviewWindow>) -> HWND {
+        window
+            .and_then(|win| win.hwnd().ok())
+            .map(|hwnd| hwnd.0)
+            .unwrap_or(std::ptr::null_mut())
+    }
+
+    fn copy_text_to_clipboard(text: &str) {
+        let wide = to_wide_null(text);
+        let bytes = wide.len().saturating_mul(std::mem::size_of::<u16>());
+        // SAFETY: Standard Win32 clipboard ownership sequence. Global memory is
+        // freed on error or owned by the system once `SetClipboardData` succeeds.
+        unsafe {
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                return;
+            }
+            let _ = EmptyClipboard();
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if !hmem.is_null() {
+                let ptr = GlobalLock(hmem).cast::<u16>();
+                if !ptr.is_null() {
+                    std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+                    GlobalUnlock(hmem);
+                    if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+                        GlobalFree(hmem);
+                    }
+                } else {
+                    GlobalFree(hmem);
+                }
+            }
+            let _ = CloseClipboard();
+        }
+    }
+
+    pub fn choose_save_path(
+        window: Option<&tauri::WebviewWindow>,
+        suggested_name: &str,
+        default_dir: Option<&Path>,
+    ) -> Option<PathBuf> {
+        const MAX_CHARS: usize = 4096;
+        let mut buffer = vec![0u16; MAX_CHARS];
+        let initial_name: Vec<u16> = suggested_name
+            .encode_utf16()
+            .filter(|&ch| ch != 0)
+            .take(MAX_CHARS - 1)
+            .collect();
+        buffer[..initial_name.len()].copy_from_slice(&initial_name);
+
+        let initial_dir: Option<Vec<u16>> = default_dir.filter(|path| path.is_dir()).map(|dir| {
+            let mut wide: Vec<u16> = dir
+                .as_os_str()
+                .encode_wide()
+                .filter(|&ch| ch != 0)
+                .collect();
+            wide.push(0);
+            wide
+        });
+        let title = to_wide_null("保存文件");
+        // SAFETY: Zero-initialized OPENFILENAMEW populated with valid UTF-16 pointers
+        // whose backing allocations remain alive across the synchronous dialog call.
+        let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        ofn.hwndOwner = owner_hwnd(window);
+        ofn.lpstrFile = buffer.as_mut_ptr();
+        ofn.nMaxFile = buffer.len() as u32;
+        ofn.lpstrInitialDir = initial_dir
+            .as_ref()
+            .map_or(std::ptr::null(), |wide| wide.as_ptr());
+        ofn.lpstrTitle = title.as_ptr();
+        ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
+
+        // SAFETY: `ofn` points to valid mutable/immutable buffers for the call duration.
+        if unsafe { GetSaveFileNameW(&mut ofn) } == 0 {
+            return None;
+        }
+        let len = buffer
+            .iter()
+            .position(|&ch| ch == 0)
+            .unwrap_or(buffer.len());
+        if len == 0 {
+            return None;
+        }
+        Some(PathBuf::from(OsString::from_wide(&buffer[..len])))
+    }
+
+    pub fn show_error(
+        window: Option<&tauri::WebviewWindow>,
+        title: &str,
+        message: &str,
+        copy_label: Option<&str>,
+        copy_value: Option<&str>,
+    ) {
+        let hwnd = owner_hwnd(window);
+        let title_w = to_wide_null(title);
+        if let Some(value) = copy_value.filter(|v| !v.is_empty()) {
+            let label = copy_label.unwrap_or("信息");
+            let body = format!("{message}\n\n点击“是”可将（{label}）复制到剪贴板。");
+            let body_w = to_wide_null(&body);
+            // SAFETY: NUL-terminated UTF-16 buffers live across synchronous `MessageBoxW`.
+            let choice = unsafe {
+                MessageBoxW(
+                    hwnd,
+                    body_w.as_ptr(),
+                    title_w.as_ptr(),
+                    MB_ICONERROR | MB_YESNO | MB_SETFOREGROUND,
+                )
+            };
+            if choice == IDYES {
+                copy_text_to_clipboard(value);
+            }
+        } else {
+            let body_w = to_wide_null(message);
+            // SAFETY: NUL-terminated UTF-16 buffers live across synchronous `MessageBoxW`.
+            unsafe {
+                MessageBoxW(
+                    hwnd,
+                    body_w.as_ptr(),
+                    title_w.as_ptr(),
+                    MB_ICONERROR | MB_OK | MB_SETFOREGROUND,
+                );
+            }
+        }
+    }
+
+    pub fn confirm_quit_without_tray(window: Option<&tauri::WebviewWindow>) -> bool {
+        let hwnd = owner_hwnd(window);
+        let title_w = to_wide_null("确认退出 Progressive Agent");
+        let body_w = to_wide_null(
+            "当前未检测到可用系统托盘。关闭窗口将停止本地 Core 及正在运行的任务。\n\n确认退出吗？",
+        );
+        // SAFETY: NUL-terminated UTF-16 buffers live across synchronous `MessageBoxW`.
+        unsafe {
+            MessageBoxW(
+                hwnd,
+                body_w.as_ptr(),
+                title_w.as_ptr(),
+                MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2 | MB_SETFOREGROUND,
+            ) == IDYES
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use win32::{choose_save_path, confirm_quit_without_tray, show_error};
+
+#[cfg(not(any(target_os = "linux", windows)))]
 pub fn choose_save_path(
     _window: Option<&tauri::WebviewWindow>,
     suggested_name: &str,
@@ -110,7 +286,7 @@ pub fn show_error(
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 pub fn show_error(
     _window: Option<&tauri::WebviewWindow>,
     title: &str,
@@ -152,7 +328,7 @@ pub fn confirm_quit_without_tray(window: Option<&tauri::WebviewWindow>) -> bool 
     confirmed
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 pub fn confirm_quit_without_tray(_window: Option<&tauri::WebviewWindow>) -> bool {
     true
 }

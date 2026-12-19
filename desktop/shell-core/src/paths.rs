@@ -40,12 +40,32 @@ impl DesktopPaths {
         options: &LaunchOptions,
         env: impl Fn(&str) -> Option<OsString>,
     ) -> Result<Self> {
+        #[cfg(windows)]
+        let home = env("USERPROFILE")
+            .or_else(|| env("HOME"))
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute());
+        #[cfg(not(windows))]
         let home = env("HOME")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute());
+
+        #[cfg(windows)]
+        let xdg_state = env("LOCALAPPDATA")
+            .or_else(|| env("XDG_STATE_HOME"))
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute());
+        #[cfg(not(windows))]
         let xdg_state = env("XDG_STATE_HOME")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute());
+
+        #[cfg(windows)]
+        let xdg_data = env("LOCALAPPDATA")
+            .or_else(|| env("XDG_DATA_HOME"))
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute());
+        #[cfg(not(windows))]
         let xdg_data = env("XDG_DATA_HOME")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute());
@@ -193,10 +213,13 @@ pub fn resolve_data_dir(
         return Ok(state.join("progressive-agent"));
     }
     if let Some(home) = home.filter(|path| path.is_absolute()) {
+        #[cfg(windows)]
+        return Ok(home.join("AppData").join("Local").join("progressive-agent"));
+        #[cfg(not(windows))]
         return Ok(home.join(".local/state/progressive-agent"));
     }
     Err(Error::message(
-        "cannot resolve the Core data directory: set --data-dir, PA_DATA_DIR, XDG_STATE_HOME or HOME",
+        "cannot resolve the Core data directory: set --data-dir, PA_DATA_DIR, XDG_STATE_HOME, LOCALAPPDATA or HOME/USERPROFILE",
     ))
 }
 
@@ -205,10 +228,13 @@ pub fn resolve_data_home(home: Option<&Path>, xdg_data: Option<&Path>) -> Result
         return Ok(data.to_path_buf());
     }
     if let Some(home) = home.filter(|path| path.is_absolute()) {
+        #[cfg(windows)]
+        return Ok(home.join("AppData").join("Local"));
+        #[cfg(not(windows))]
         return Ok(home.join(".local/share"));
     }
     Err(Error::message(
-        "cannot resolve a data home: set XDG_DATA_HOME or HOME",
+        "cannot resolve a data home: set XDG_DATA_HOME, LOCALAPPDATA or HOME/USERPROFILE",
     ))
 }
 
@@ -295,6 +321,15 @@ mod tests {
             Some(&home.path().join("legacy")),
         )
         .unwrap();
+        #[cfg(windows)]
+        assert_eq!(
+            resolved,
+            home.path()
+                .join("AppData")
+                .join("Local")
+                .join("progressive-agent")
+        );
+        #[cfg(not(windows))]
         assert_eq!(resolved, home.path().join(".local/state/progressive-agent"));
     }
 
@@ -377,7 +412,7 @@ mod tests {
         fs::write(
             &cfg,
             format!(
-                "data_dir = \"../.progressive-agent\"\n[workspaces]\ndata_dir = \"{}\"\nallowed_roots = [\"{}\"]\n",
+                "data_dir = \"../.progressive-agent\"\n[workspaces]\ndata_dir = '{}'\nallowed_roots = ['{}']\n",
                 ws_dir.display(),
                 dir.path().display()
             ),
@@ -399,7 +434,7 @@ mod tests {
         fs::write(
             &rel_cfg,
             format!(
-                "[workspaces]\ndata_dir = \"./ws-state\"\nallowed_roots = [\"{}\"]\n",
+                "[workspaces]\ndata_dir = \"./ws-state\"\nallowed_roots = ['{}']\n",
                 dir.path().display()
             ),
         )
@@ -429,6 +464,15 @@ mod tests {
             _ => None,
         })
         .unwrap();
+        #[cfg(windows)]
+        assert_eq!(
+            paths.data_dir,
+            dir.path()
+                .join("AppData")
+                .join("Local")
+                .join("progressive-agent")
+        );
+        #[cfg(not(windows))]
         assert_eq!(
             paths.data_dir,
             dir.path().join(".local/state/progressive-agent")

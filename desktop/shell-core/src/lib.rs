@@ -29,7 +29,8 @@ pub use cli::{
     validate_launch_options,
 };
 pub use external::{
-    OpenFailure, OpenTargetKind, format_open_failure, open_with_xdg_open, run_open_command,
+    OpenFailure, OpenTargetKind, format_open_failure, open_external_target, open_with_xdg_open,
+    run_open_command,
 };
 pub use graphics::{
     WEBKIT_DISABLE_DMABUF_RENDERER, nvidia_drm_active, should_disable_dmabuf_renderer,

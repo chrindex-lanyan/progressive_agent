@@ -52,11 +52,16 @@ function makeFakeDoc() {
     'workbench-list', 'workbench-empty', 'workbench-search', 'workbench-managed',
     'workbench-legacy-note', 'workbench-sessions',
     'workbench-mode-local', 'workbench-mode-ssh', 'workbench-local-pane', 'workbench-ssh-pane',
+    'workbench-ssh-presets', 'workbench-ssh-presets-empty', 'workbench-ssh-config-refresh',
     'workbench-ssh-host', 'workbench-ssh-port', 'workbench-ssh-user', 'workbench-ssh-id',
-    'workbench-ssh-root', 'workbench-ssh-auth-kind', 'workbench-ssh-key-wrap', 'workbench-ssh-key-path',
+    'workbench-ssh-root', 'workbench-ssh-root-hint', 'workbench-ssh-browse-go',
+    'workbench-ssh-auth-kind', 'workbench-ssh-key-wrap', 'workbench-ssh-key-path', 'workbench-ssh-key-select',
     'workbench-ssh-pass-env-wrap', 'workbench-ssh-pass-env', 'workbench-ssh-password-env-wrap',
-    'workbench-ssh-password-env', 'workbench-ssh-probe-card', 'workbench-ssh-probe-summary',
+    'workbench-ssh-password-env', 'workbench-ssh-password-hint',
+    'workbench-ssh-probe-card', 'workbench-ssh-probe-summary',
     'workbench-ssh-probe-fp', 'workbench-ssh-trust', 'workbench-ssh-install',
+    'workbench-ssh-browser', 'workbench-ssh-dir-up', 'workbench-ssh-dir-home',
+    'workbench-ssh-dir-current', 'workbench-ssh-dir-list',
     'workbench-ssh-probe', 'workbench-ssh-confirm',
   ];
   for (const id of ids) byId.set(id, makeFakeElement('div', id));
@@ -66,6 +71,11 @@ function makeFakeDoc() {
   byId.get('workbench-ssh-trust').hidden = true;
   byId.get('workbench-ssh-install').hidden = true;
   byId.get('workbench-ssh-pane').hidden = true;
+  byId.get('workbench-ssh-browser').hidden = true;
+  byId.get('workbench-ssh-browse-go').hidden = true;
+  byId.get('workbench-ssh-key-select').hidden = true;
+  byId.get('workbench-ssh-password-hint').hidden = true;
+  byId.get('workbench-ssh-presets-empty').hidden = true;
 
   const doc = {
     body: makeFakeElement('body'),
@@ -255,4 +265,192 @@ test('SSH modal handles TOFU trust, confirmed pa-helper install, host-change inv
   assert.equal($('workbench-directory-dialog').open, false);
   assert.equal(ctrl.chrome().total, 1);
   assert.equal(ctrl.chrome().names[0], 'repo (dev@box.local)');
+});
+
+test('createWorkbenchClient sends sshConfig and sshBrowse with validated response', async () => {
+  const calls = [];
+  const rpc = {
+    async host(method, params, timeout) {
+      calls.push({method, params, timeout});
+      if (method === 'workbench.ssh.config') {
+        return {
+          config_path: '/home/u/.ssh/config',
+          hosts: [{alias: 'vm1', host: '192.168.3.32', port: 22, username: 'lanyan', identity_file: '/home/u/.ssh/vm1'}],
+          key_files: ['/home/u/.ssh/vm1'],
+        };
+      }
+      if (method === 'workbench.ssh.browse') {
+        return {
+          current: '/home/lanyan/gitcode',
+          parent: '/home/lanyan',
+          home: '/home/lanyan',
+          directories: [{name: 'andren', path: '/home/lanyan/gitcode/andren'}],
+          truncated: false,
+        };
+      }
+      throw new Error('unexpected ' + method);
+    },
+  };
+  const client = createWorkbenchClient(rpc);
+  const cfg = await client.sshConfig();
+  assert.equal(cfg.hosts.length, 1);
+  assert.equal(calls[0].method, 'workbench.ssh.config');
+
+  const target = {
+    connection_id: 'vm1',
+    host: '192.168.3.32',
+    port: 22,
+    username: 'lanyan',
+    remote_root: '/',
+    auth: {kind: 'key_file', path: '/home/u/.ssh/vm1'},
+  };
+  const dir = await client.sshBrowse(target, '/home/lanyan/gitcode', 'SHA256:abc');
+  assert.equal(calls[1].method, 'workbench.ssh.browse');
+  assert.equal(calls[1].params.directory, '/home/lanyan/gitcode');
+  assert.equal(calls[1].params.trust_host_key_sha256, 'SHA256:abc');
+  assert.equal(dir.directories[0].path, '/home/lanyan/gitcode/andren');
+});
+
+test('SSH modal loads ~/.ssh/config presets, supports key picker & password_env, probes without prefilled root, and browses remote directories', async () => {
+  const {doc, $} = makeFakeDoc();
+  const wsId = '33333333-3333-4333-8333-333333333333';
+  const calls = [];
+  const remoteTree = {
+    '/home/lanyan': {
+      current: '/home/lanyan',
+      parent: '/home',
+      home: '/home/lanyan',
+      directories: [{name: 'gitcode', path: '/home/lanyan/gitcode'}],
+      truncated: false,
+    },
+    '/home/lanyan/gitcode': {
+      current: '/home/lanyan/gitcode',
+      parent: '/home/lanyan',
+      home: '/home/lanyan',
+      directories: [{name: 'andren', path: '/home/lanyan/gitcode/andren'}],
+      truncated: false,
+    },
+    '/home/lanyan/gitcode/andren': {
+      current: '/home/lanyan/gitcode/andren',
+      parent: '/home/lanyan/gitcode',
+      home: '/home/lanyan',
+      directories: [],
+      truncated: false,
+    },
+  };
+
+  const client = {
+    async browse() { return {current: '/local', parent: '/', directories: [], selectable: true}; },
+    async add() { throw new Error('local add not expected'); },
+    async sshConfig() {
+      calls.push({op: 'config'});
+      return {
+        config_path: 'C:\\Users\\chrin\\.ssh\\config',
+        hosts: [
+          {
+            alias: 'debian_um790p_vm',
+            host: '192.168.3.32',
+            port: 22,
+            username: 'lanyan',
+            identity_file: 'C:\\Users\\chrin\\.ssh\\debian_um790p_vm',
+          },
+        ],
+        key_files: [
+          'C:\\Users\\chrin\\.ssh\\debian_um790p_vm',
+          'C:\\Users\\chrin\\.ssh\\id_ed25519',
+        ],
+      };
+    },
+    async sshProbe(target, trust) {
+      calls.push({op: 'probe', target, trust});
+      return {
+        state: 'ready',
+        os: 'linux',
+        arch: 'x86_64',
+        remote_home: '/home/lanyan',
+        expected_helper_version: '0.2.5',
+      };
+    },
+    async sshBrowse(target, directory, trust) {
+      calls.push({op: 'browse', target, directory, trust});
+      return remoteTree[directory ?? '/home/lanyan'];
+    },
+    async sshInstallHelper() { throw new Error('install not expected'); },
+    async addSsh(target) {
+      calls.push({op: 'addSsh', target});
+      return {
+        id: wsId,
+        name: 'andren (lanyan@192.168.3.32)',
+        path: `ssh://${target.username}@${target.host}:${target.port}${target.remote_root}`,
+        status: 'ready',
+        location: 'remote',
+      };
+    },
+    async directorySessions() { return {sessions: [], has_more: false, next_cursor: null, workspace: {id: wsId, name: 'andren (lanyan@192.168.3.32)', path: 'ssh://lanyan@192.168.3.32:22/home/lanyan/gitcode/andren', status: 'ready', location: 'remote'}}; },
+    async sessions() { return {sessions: [], has_more: false, next_cursor: null}; },
+  };
+
+  const ctrl = createWorkbenchView({
+    document: doc,
+    client,
+    live: () => true,
+    onSelect: async () => {},
+    onError: () => {},
+    clock: {setInterval: () => 1, clearInterval: () => {}},
+  });
+  ctrl.bind();
+  ctrl.initialize([], null);
+
+  // Open add dialog and switch to SSH mode -> auto-loads ~/.ssh/config
+  $('workbench-add').onclick();
+  $('workbench-mode-ssh').onclick();
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(calls.some(c => c.op === 'config'), true);
+  assert.equal($('workbench-ssh-presets').children.length, 1);
+  assert.equal($('workbench-ssh-key-select').hidden, false);
+
+  // Click preset -> populates host, port, user, id, key_path
+  $('workbench-ssh-presets').children[0].onclick();
+  assert.equal($('workbench-ssh-host').value, '192.168.3.32');
+  assert.equal($('workbench-ssh-user').value, 'lanyan');
+  assert.equal($('workbench-ssh-id').value, 'debian_um790p_vm');
+  assert.equal($('workbench-ssh-key-path').value, 'C:\\Users\\chrin\\.ssh\\debian_um790p_vm');
+  assert.equal($('workbench-ssh-key-select').value, 'C:\\Users\\chrin\\.ssh\\debian_um790p_vm');
+
+  // Switch auth to password_env -> hides key fields, enforces env var name
+  $('workbench-ssh-auth-kind').value = 'password_env';
+  $('workbench-ssh-auth-kind').onchange();
+  assert.equal($('workbench-ssh-key-wrap').hidden, true);
+  assert.equal($('workbench-ssh-password-env-wrap').hidden, false);
+  assert.equal($('workbench-ssh-password-hint').hidden, false);
+  $('workbench-ssh-password-env').value = 'not valid env';
+  $('workbench-ssh-probe').onclick();
+  assert.match($('workbench-directory-status').textContent, /环境变量/);
+
+  // Re-click preset (switches back to key_file) and probe with EMPTY remote_root
+  $('workbench-ssh-presets').children[0].onclick();
+  $('workbench-ssh-root').value = '';
+  $('workbench-ssh-probe').onclick();
+  await new Promise(r => setTimeout(r, 25));
+
+  // Probe sent '/' as placeholder root and auto-opened remote browser at /home/lanyan
+  const probeCall = calls.find(c => c.op === 'probe');
+  assert.equal(probeCall.target.remote_root, '/');
+  assert.equal($('workbench-ssh-browser').hidden, false);
+  assert.equal($('workbench-ssh-root').value, '/home/lanyan');
+  assert.equal($('workbench-ssh-dir-current').textContent, '/home/lanyan');
+
+  // Drill into gitcode -> andren
+  $('workbench-ssh-dir-list').children[0].children[0].onclick();
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal($('workbench-ssh-root').value, '/home/lanyan/gitcode');
+  $('workbench-ssh-dir-list').children[0].children[0].onclick();
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal($('workbench-ssh-root').value, '/home/lanyan/gitcode/andren');
+
+  // Confirm adds the browsed remote directory
+  $('workbench-ssh-confirm').onclick();
+  await new Promise(r => setTimeout(r, 25));
+  assert.equal(calls.some(c => c.op === 'addSsh' && c.target.remote_root === '/home/lanyan/gitcode/andren'), true);
+  assert.equal($('workbench-directory-dialog').open, false);
 });

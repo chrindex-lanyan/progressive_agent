@@ -275,19 +275,35 @@
     <ul id="workbench-directory-list" class="workbench-directory-list" aria-label="宿主目录"></ul>
   </div>
   <div id="workbench-ssh-pane" class="workbench-ssh-pane" hidden>
-    <div class="workbench-ssh-grid">
+    <section class="workbench-ssh-section" aria-label="SSH 主机配置">
+      <div class="workbench-ssh-section-head">
+        <span class="workbench-ssh-section-title">SSH 配置（~/.ssh/config）</span>
+        <button id="workbench-ssh-config-refresh" type="button" class="workbench-ssh-mini-btn">刷新</button>
+      </div>
+      <div id="workbench-ssh-presets" class="workbench-ssh-presets" role="listbox" aria-label="SSH 主机配置列表"></div>
+      <p id="workbench-ssh-presets-empty" class="hint workbench-ssh-hint" hidden>未在 ~/.ssh/config 中发现主机配置，可直接手动填写。</p>
+    </section>
+    <div class="workbench-ssh-grid workbench-ssh-grid-host">
       <label>主机<input id="workbench-ssh-host" type="text" placeholder="192.168.1.10" autocomplete="off" spellcheck="false"></label>
       <label>端口<input id="workbench-ssh-port" type="number" min="1" max="65535" value="22"></label>
+    </div>
+    <div class="workbench-ssh-grid">
       <label>用户<input id="workbench-ssh-user" type="text" placeholder="ubuntu" autocomplete="off" spellcheck="false"></label>
       <label>连接 ID<input id="workbench-ssh-id" type="text" placeholder="留空自动生成" autocomplete="off" spellcheck="false"></label>
     </div>
-    <label class="workbench-ssh-field">远端目录<input id="workbench-ssh-root" type="text" placeholder="/home/ubuntu/project" autocomplete="off" spellcheck="false"></label>
     <div class="workbench-ssh-grid">
       <label>认证方式<select id="workbench-ssh-auth-kind"><option value="key_file">私钥文件</option><option value="password_env">密码环境变量</option></select></label>
-      <label id="workbench-ssh-key-wrap">私钥路径<input id="workbench-ssh-key-path" type="text" placeholder="/home/user/.ssh/id_ed25519" autocomplete="off" spellcheck="false"></label>
-      <label id="workbench-ssh-pass-env-wrap">口令环境变量<input id="workbench-ssh-pass-env" type="text" placeholder="可选" autocomplete="off" spellcheck="false"></label>
-      <label id="workbench-ssh-password-env-wrap" hidden>密码环境变量<input id="workbench-ssh-password-env" type="text" placeholder="PA_SSH_PASS" autocomplete="off" spellcheck="false"></label>
+      <label id="workbench-ssh-pass-env-wrap">口令环境变量<input id="workbench-ssh-pass-env" type="text" placeholder="可选，如 PA_SSH_KEY_PASS" autocomplete="off" spellcheck="false"></label>
+      <label id="workbench-ssh-password-env-wrap" hidden>密码环境变量<input id="workbench-ssh-password-env" type="text" placeholder="例如 PA_SSH_PASS" autocomplete="off" spellcheck="false"></label>
     </div>
+    <div id="workbench-ssh-key-wrap" class="workbench-ssh-field">
+      <div class="workbench-ssh-field-head">
+        <label for="workbench-ssh-key-path">私钥文件</label>
+        <select id="workbench-ssh-key-select" class="workbench-ssh-key-select" aria-label="从 ~/.ssh 选择私钥" hidden></select>
+      </div>
+      <input id="workbench-ssh-key-path" type="text" placeholder="~/.ssh/id_ed25519 或选择上方私钥" autocomplete="off" spellcheck="false">
+    </div>
+    <p id="workbench-ssh-password-hint" class="hint workbench-ssh-hint" hidden>密码模式必须通过宿主机环境变量提供，不直接输入或保存明文密码。</p>
     <div id="workbench-ssh-probe-card" class="workbench-ssh-probe-card" hidden>
       <p id="workbench-ssh-probe-summary" class="workbench-ssh-probe-summary"></p>
       <p id="workbench-ssh-probe-fp" class="workbench-ssh-fp" hidden></p>
@@ -295,6 +311,24 @@
         <button id="workbench-ssh-trust" type="button" hidden>信任主机密钥并重试</button>
         <button id="workbench-ssh-install" type="button" hidden>确认安装 pa-helper</button>
       </div>
+    </div>
+    <div class="workbench-ssh-field">
+      <div class="workbench-ssh-field-head">
+        <label for="workbench-ssh-root">远端目录</label>
+        <span id="workbench-ssh-root-hint" class="hint workbench-ssh-inline-hint">测通后可浏览选择，也可手动填写</span>
+      </div>
+      <div class="workbench-ssh-root-row">
+        <input id="workbench-ssh-root" type="text" placeholder="留空测通后浏览，或手填 /home/user/project" autocomplete="off" spellcheck="false">
+        <button id="workbench-ssh-browse-go" type="button" hidden>前往</button>
+      </div>
+    </div>
+    <div id="workbench-ssh-browser" class="workbench-ssh-browser" hidden>
+      <div class="workbench-location workbench-ssh-browser-bar">
+        <button id="workbench-ssh-dir-up" type="button" disabled>返回上层</button>
+        <button id="workbench-ssh-dir-home" type="button" hidden>家目录</button>
+        <p id="workbench-ssh-dir-current" class="workbench-current">/</p>
+      </div>
+      <ul id="workbench-ssh-dir-list" class="workbench-directory-list workbench-ssh-dir-list" aria-label="远端目录"></ul>
     </div>
   </div>
   <p id="workbench-directory-status" class="status" role="status"></p>

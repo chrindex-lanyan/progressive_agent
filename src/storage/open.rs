@@ -1197,6 +1197,19 @@ impl Storage {
             if let Some(id) = id {
                 return Ok((root, id));
             }
+            #[cfg(windows)]
+            {
+                let mut stmt = db.prepare(bindings)?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let stored_bytes: Vec<u8> = row.get(0)?;
+                    if let Ok(stored) = std::str::from_utf8(&stored_bytes)
+                        && crate::platform::paths_equal(Path::new(stored), &root)
+                    {
+                        return Ok((root, uuid_column(row, 1)?));
+                    }
+                }
+            }
         }
         ensure!(
             allow_unique_saved_root,

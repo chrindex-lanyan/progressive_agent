@@ -550,7 +550,9 @@ impl Binding {
         let stored = storage.workspace_info()?;
         ensure!(
             stored["path_utf8"] == true
-                && stored["workspace_dir"].as_str() == self.workspace.path.to_str(),
+                && stored["workspace_dir"].as_str().is_some_and(
+                    |dir| crate::platform::paths_equal(Path::new(dir), &self.workspace.path)
+                ),
             "stored worker workspace does not match its configured root"
         );
         let id: Uuid = serde_json::from_value(stored["workspace_id"].clone())

@@ -220,6 +220,37 @@ impl Storage {
                 "SELECT id FROM workspaces WHERE canonical_path=?1 AND id!=?2 AND lifecycle='active' LIMIT 1",
                 params![&path,self.workspace_id.to_string()], |r| uuid_column(r,0),
             ).optional().map_err(storage_error)?;
+            #[cfg(windows)]
+            let occupied = match occupied {
+                Some(id) => Some(id),
+                None => {
+                    let mut found = None;
+                    if let Ok(wanted) = std::str::from_utf8(&path) {
+                        let mut stmt = self
+                            .db
+                            .prepare(
+                                "SELECT id, canonical_path FROM workspaces WHERE id!=?1 AND lifecycle='active'",
+                            )
+                            .map_err(storage_error)?;
+                        let mut rows = stmt
+                            .query([self.workspace_id.to_string()])
+                            .map_err(storage_error)?;
+                        while let Some(row) = rows.next().map_err(storage_error)? {
+                            let stored_bytes: Vec<u8> = row.get(1).map_err(storage_error)?;
+                            if let Ok(stored) = std::str::from_utf8(&stored_bytes)
+                                && crate::platform::paths_equal(
+                                    Path::new(stored),
+                                    Path::new(wanted),
+                                )
+                            {
+                                found = Some(uuid_column(row, 0).map_err(storage_error)?);
+                                break;
+                            }
+                        }
+                    }
+                    found
+                }
+            };
             if let Some(id) = occupied {
                 return Err(RpcError::new(CONFLICT,"workspace path already has another active identity")
                     .with_data(json!({"section":"workspace","code":"workspace_path_occupied","workspace_id":id})));

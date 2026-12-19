@@ -241,7 +241,7 @@ pub(crate) fn read_workbench_session_page(
         // Pre-binding stores need the existing worker migration path.
         return Ok(None);
     }
-    let lifecycle: String = tx
+    let lifecycle: Option<String> = tx
         .query_row(
             "SELECT w.lifecycle FROM workspace_bindings b
              JOIN workspaces w ON w.id=b.workspace_id AND w.canonical_path=b.canonical_path
@@ -252,7 +252,40 @@ pub(crate) fn read_workbench_session_page(
             ],
             |row| row.get(0),
         )
+        .optional()
         .map_err(storage_error)?;
+    let lifecycle = match lifecycle {
+        Some(value) => value,
+        None => {
+            #[cfg(windows)]
+            {
+                let found: Option<(Vec<u8>, String)> = tx
+                    .query_row(
+                        "SELECT b.canonical_path, w.lifecycle FROM workspace_bindings b
+                         JOIN workspaces w ON w.id=b.workspace_id AND w.canonical_path=b.canonical_path
+                         WHERE b.workspace_id=?1",
+                        [workspace_id.to_string()],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(storage_error)?;
+                match found {
+                    Some((stored_bytes, value))
+                        if std::str::from_utf8(&stored_bytes).is_ok_and(|stored| {
+                            crate::platform::paths_equal(Path::new(stored), workspace)
+                        }) =>
+                    {
+                        value
+                    }
+                    _ => return Err(storage_error("workspace binding not found")),
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                return Err(storage_error("workspace binding not found"));
+            }
+        }
+    };
     let archived = match lifecycle.as_str() {
         "active" => false,
         "archived" => true,

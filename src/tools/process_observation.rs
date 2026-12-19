@@ -5,10 +5,12 @@ use serde_json::{Value, json};
 
 #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
 pub(super) use linux::{ObservationLease, ScriptObservation};
+#[cfg(windows)]
+pub(super) use windows_obs::{ObservationLease, ScriptObservation};
 
 #[derive(Default)]
 pub(crate) struct ProcessTracker {
-    #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+    #[cfg(any(all(target_os = "linux", not(target_env = "uclibc")), windows))]
     scripts: std::sync::OnceLock<Vec<std::sync::Arc<ScriptObservation>>>,
 }
 
@@ -19,7 +21,7 @@ impl ProcessTracker {
 
     pub(crate) fn inspect(&self) -> Value {
         let observed_at = Utc::now();
-        #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+        #[cfg(any(all(target_os = "linux", not(target_env = "uclibc")), windows))]
         let (processes, empty_reason): (Vec<Value>, _) = (
             self.scripts
                 .get()
@@ -34,7 +36,7 @@ impl ProcessTracker {
                 .collect(),
             "no_registered_scripts",
         );
-        #[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
+        #[cfg(not(any(all(target_os = "linux", not(target_env = "uclibc")), windows)))]
         let (processes, empty_reason): (Vec<Value>, _) = (Vec::new(), "unsupported_platform");
         // This aggregate is about script leaders ONLY, not descendants or groups.
         let (state, reason) = if processes.is_empty() {
@@ -445,7 +447,71 @@ mod tests {
     }
 }
 
-#[cfg(all(test, not(all(target_os = "linux", not(target_env = "uclibc")))))]
+#[cfg(windows)]
+mod windows_obs {
+    use super::ProcessTracker;
+    use crate::tools::MAX_SCRIPTS;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use tokio::process::Child;
+
+    const ALIVE: u8 = 1;
+    const EXITED: u8 = 2;
+    const RELEASED: u8 = 3;
+
+    impl ProcessTracker {
+        pub(in crate::tools) fn prepare_scripts(&self, count: usize) {
+            self.scripts.get_or_init(|| {
+                (0..count.min(MAX_SCRIPTS))
+                    .map(|_| Arc::default())
+                    .collect()
+            });
+        }
+        pub(in crate::tools) fn script(&self, index: usize) -> Option<Arc<ScriptObservation>> {
+            self.scripts.get()?.get(index).cloned()
+        }
+    }
+
+    pub(in crate::tools) struct ObservationLease {
+        slot: Arc<ScriptObservation>,
+    }
+
+    impl ObservationLease {
+        pub(in crate::tools) fn reaped(self) {
+            self.slot.state.store(EXITED, Ordering::Release);
+        }
+
+        pub(in crate::tools) fn released(self) {
+            self.slot.state.store(RELEASED, Ordering::Release);
+        }
+    }
+
+    #[derive(Default)]
+    pub(in crate::tools) struct ScriptObservation {
+        state: AtomicU8,
+    }
+
+    impl ScriptObservation {
+        pub(in crate::tools) fn bind(self: Arc<Self>, _child: &Child) -> ObservationLease {
+            self.state.store(ALIVE, Ordering::Release);
+            ObservationLease { slot: self }
+        }
+
+        pub(super) fn inspect(&self) -> (&'static str, &'static str) {
+            match self.state.load(Ordering::Acquire) {
+                ALIVE => ("alive", "owned_leader_running"),
+                EXITED => ("exited", "bound_leader_absent_after_owned_reap"),
+                RELEASED => ("unverifiable", "supervisor_released"),
+                _ => ("unverifiable", "no_spawn_observed"),
+            }
+        }
+    }
+}
+
+#[cfg(all(
+    test,
+    not(any(all(target_os = "linux", not(target_env = "uclibc")), windows))
+))]
 #[test]
 fn unsupported_platform_never_claims_a_process_or_group_state() {
     let v = ProcessTracker::new().inspect();

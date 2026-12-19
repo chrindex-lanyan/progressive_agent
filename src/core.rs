@@ -349,7 +349,7 @@ pub(crate) fn render_harness_view(
     value
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) fn parse_harness_save_args(
     params: Value,
 ) -> Result<(EditableSettings, Option<u64>), RpcError> {
@@ -2152,7 +2152,7 @@ impl Core {
     }
 
     fn image_upload_owner(&self, subject: &str) -> Result<image_uploads::Owner, RpcError> {
-        if !cfg!(target_os = "linux") || self.runtime.get().is_none() {
+        if !cfg!(any(target_os = "linux", windows)) || self.runtime.get().is_none() {
             return Err(RpcError::new(
                 wire::NOT_READY,
                 "image uploads are unavailable",
@@ -2370,7 +2370,7 @@ impl Core {
                             "session.permission.set",
                             "session.auto_continue.set",
                         ]);
-                        #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+                        #[cfg(any(all(target_os = "linux", not(target_env = "uclibc")), windows))]
                         {
                             let is_local = self
                                 .runtime
@@ -2407,7 +2407,7 @@ impl Core {
                 if self.runtime.get().is_some() {
                     capabilities.push("session.transcript.artifacts");
                 }
-                if cfg!(target_os = "linux") && self.runtime.get().is_some() {
+                if cfg!(any(target_os = "linux", windows)) && self.runtime.get().is_some() {
                     capabilities.push("session.input.images");
                     result["image_input_limits"] = json!({"version":1,"source":"workspace_path",
                         "formats":["image/png","image/jpeg"],"max_images":crate::images::MAX_IMAGES,
@@ -2445,7 +2445,7 @@ impl Core {
                         "workspace.settings.reset",
                     ]);
                 }
-                if cfg!(target_os = "linux")
+                if cfg!(any(target_os = "linux", windows))
                     && result["schema_version"].as_u64().is_some_and(|v| v >= 21)
                 {
                     capabilities.extend([
@@ -2658,7 +2658,7 @@ impl Core {
                 self.workspace_settings_get()
             }
             "workspace.get" | "workspace.list" => {
-                if !cfg!(target_os = "linux") {
+                if !cfg!(any(target_os = "linux", windows)) {
                     return Err(RpcError::new(
                         wire::NOT_READY,
                         "workspace lifecycle is unsupported on this platform",
@@ -2703,7 +2703,7 @@ impl Core {
                 }
             }
             "workspace.archive" | "workspace.restore" => {
-                if !cfg!(target_os = "linux")
+                if !cfg!(any(target_os = "linux", windows))
                     || !self.initialized.load(Ordering::SeqCst)
                     || self.stopping.load(Ordering::Acquire)
                     || self
@@ -2765,15 +2765,15 @@ impl Core {
                         "workspace files require an operator ingress",
                     ));
                 }
-                #[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
+                #[cfg(not(any(all(target_os = "linux", not(target_env = "uclibc")), windows)))]
                 {
                     let _ = params;
-                    return Err(RpcError::new(
+                    Err(RpcError::new(
                         wire::NOT_READY,
                         "workspace files are unavailable on this platform",
-                    ));
+                    ))
                 }
-                #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+                #[cfg(any(all(target_os = "linux", not(target_env = "uclibc")), windows))]
                 {
                     let op = crate::workspace_backend::WorkspaceFileOp::from_rpc_method(method)
                         .ok_or_else(internal)?;

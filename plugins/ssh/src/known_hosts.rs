@@ -155,7 +155,7 @@ impl KnownHostsStore {
                 )));
             }
         };
-        if meta.file_type().is_symlink() || !meta.is_file() {
+        if meta.file_type().is_symlink() || is_reparse_point(&meta) || !meta.is_file() {
             return Err(HostKeyFailure::Storage(
                 "known_hosts path must be a regular file".into(),
             ));
@@ -198,7 +198,9 @@ impl KnownHostsStore {
             let mut file = opts.open(&tmp)?;
             file.write_all(&bytes)?;
             file.sync_all()?;
-            fs::rename(&tmp, &self.path)?;
+            drop(file);
+            replace_file(&tmp, &self.path)?;
+            #[cfg(unix)]
             if let Ok(dir) = fs::File::open(parent) {
                 let _ = dir.sync_all();
             }
@@ -227,6 +229,47 @@ fn ensure_private_dir(dir: &Path) -> Result<(), HostKeyFailure> {
         let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
     }
     Ok(())
+}
+
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+fn replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+        let bak = parent.join(format!(".known_hosts.{}.bak", Uuid::new_v4()));
+        let had_existing = match fs::rename(dst, &bak) {
+            Ok(()) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(err),
+        };
+        if let Err(err) = fs::rename(src, dst) {
+            if had_existing {
+                let _ = fs::rename(&bak, dst);
+            }
+            return Err(err);
+        }
+        if had_existing {
+            let _ = fs::remove_file(&bak);
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(src, dst)
+    }
 }
 
 #[cfg(test)]

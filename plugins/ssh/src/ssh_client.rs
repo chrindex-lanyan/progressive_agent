@@ -600,6 +600,19 @@ async fn run_helper_reader(
     fail_all_pending(&pending, &failure_reason);
 }
 
+fn expand_key_path(raw: &str) -> std::path::PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        #[cfg(windows)]
+        let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+        #[cfg(not(windows))]
+        let home = std::env::var_os("HOME");
+        if let Some(home) = home.filter(|h| !h.is_empty()) {
+            return std::path::PathBuf::from(home).join(rest);
+        }
+    }
+    std::path::PathBuf::from(raw)
+}
+
 async fn authenticate(
     handle: &mut Handle<StrictClientHandler>,
     target: &SshTarget,
@@ -625,10 +638,14 @@ async fn authenticate(
                 }
                 None => None,
             };
-            let key_pair = load_secret_key(path, passphrase.as_deref().map(String::as_str))
-                .map_err(|_| {
-                    SshError::AuthFailed("failed to load or decrypt SSH private key file".into())
-                })?;
+            let resolved_key_path = expand_key_path(path);
+            let key_pair = load_secret_key(
+                &resolved_key_path,
+                passphrase.as_deref().map(String::as_str),
+            )
+            .map_err(|_| {
+                SshError::AuthFailed("failed to load or decrypt SSH private key file".into())
+            })?;
             let hash_alg = timeout(op_timeout, handle.best_supported_rsa_hash())
                 .await
                 .map_err(|_| SshError::Timeout("SSH auth negotiation timed out".into()))?

@@ -245,6 +245,7 @@ impl RuntimeService {
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) async fn main_prefix(
         &self,
         session: Uuid,
@@ -2954,6 +2955,7 @@ impl RuntimeService {
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) async fn prepare_main_request(
         &self,
         session: Uuid,
@@ -2967,6 +2969,7 @@ impl RuntimeService {
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) async fn snapshot(
         &self,
         session: Uuid,
@@ -3512,6 +3515,7 @@ pub(super) mod legacy_prefix_fixture {
     };
     use uuid::Uuid;
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     #[derive(Clone, Copy)]
     enum Version {
         LegacyTools,
@@ -3523,8 +3527,10 @@ pub(super) mod legacy_prefix_fixture {
 
     static SESSIONS: LazyLock<Mutex<HashMap<Uuid, Version>>> = LazyLock::new(Default::default);
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(in crate::runtime) struct Guard(Uuid);
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     impl Guard {
         pub(in crate::runtime) fn enter(session: Uuid) -> Self {
             Self::with_version(session, Version::LegacyTools)

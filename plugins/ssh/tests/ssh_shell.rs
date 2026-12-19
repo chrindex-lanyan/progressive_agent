@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg(target_os = "linux")]
 //! Real end-to-end SSHv2 tests for Phase 6 lightweight emergency PTY shell.
 //!
 //! Exercises:

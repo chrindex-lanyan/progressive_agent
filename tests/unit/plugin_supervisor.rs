@@ -6,6 +6,7 @@ fn write_json(path: &std::path::Path, value: Value) {
     fs::write(path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
 }
 
+#[cfg(unix)]
 async fn wait_for_state(sup: &Arc<PluginSupervisor>, id: &str, wanted: &str) -> ManagedStatus {
     for _ in 0..80 {
         let mut snap = RuntimeSnapshot::default();

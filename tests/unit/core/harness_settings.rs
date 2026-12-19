@@ -2,6 +2,7 @@ use super::*;
 use crate::harness_settings::HarnessSettings;
 use crate::prompts::PromptSettings;
 use crate::tools::ToolSettings;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 fn base_editable() -> EditableSettings {
@@ -134,6 +135,7 @@ async fn legacy_harness_team_default_is_accepted_but_not_published_or_applied() 
     file["version"] = json!(SETTINGS_VERSION);
     file["revision"] = json!(1);
     std::fs::write(owner.path(), serde_json::to_vec(&file).unwrap()).unwrap();
+    #[cfg(unix)]
     std::fs::set_permissions(owner.path(), std::fs::Permissions::from_mode(0o600)).unwrap();
     let stored = owner.load().unwrap().unwrap().editable();
     assert!(!stored.runtime.team_enabled_by_default);
@@ -261,6 +263,7 @@ async fn invalid_save_and_revision_conflict_never_touch_file_or_live_settings() 
     assert_eq!(saved["revision"], 1);
     assert_eq!(saved["source"], "settings");
     assert!(owner.path().exists());
+    #[cfg(unix)]
     assert_eq!(
         std::fs::metadata(owner.path())
             .unwrap()
@@ -825,10 +828,14 @@ async fn harness_save_errors_are_field_level_and_never_persist() {
     );
 
     let mut invalid = base.clone();
+    #[cfg(unix)]
+    let shell_program = "/bin/sh";
+    #[cfg(windows)]
+    let shell_program = r"C:\Windows\System32\cmd.exe";
     invalid.tools.executors.insert(
         "sh".into(),
         crate::tools::ExecutorSpec {
-            program: "/bin/sh".into(),
+            program: shell_program.into(),
             env_allowlist: vec!["PYTHONPATH".into()],
         },
     );
@@ -869,10 +876,14 @@ async fn harness_save_errors_are_field_level_and_never_persist() {
 async fn oversized_harness_document_is_invalid_params_not_storage_error() {
     let (_dir, core, base, owner) = setup().await;
     let mut huge = base.clone();
+    #[cfg(unix)]
+    let huge_program = format!("/{}", "a".repeat(1_100_000));
+    #[cfg(windows)]
+    let huge_program = format!(r"C:\{}", "a".repeat(1_100_000));
     huge.tools.executors.insert(
         "sh".into(),
         crate::tools::ExecutorSpec {
-            program: format!("/{}", "a".repeat(1_100_000)).into(),
+            program: huge_program.into(),
             env_allowlist: vec![],
         },
     );

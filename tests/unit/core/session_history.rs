@@ -979,13 +979,21 @@ async fn approval_inspection_projects_bound_targets_only_for_operators() {
         "ssh":{"host":"example.invalid","port":2222,"user":"fixture-user","connection_id":"warehouse",
             "configuration_sha256":"not-in-view","password":"not-in-view"}});
     let root_id = Uuid::new_v4();
+    #[cfg(unix)]
+    let attached_path = "/assembly-fixture/attached";
+    #[cfg(windows)]
+    let attached_path = r"C:\assembly-fixture\attached";
+    #[cfg(unix)]
+    let fixture_cwd = "/assembly-fixture";
+    #[cfg(windows)]
+    let fixture_cwd = r"C:\assembly-fixture";
     let root_plan = json!({"name":"root.file.write","risk":"manual",
         "arguments":{"path":"destination.txt","root_id":root_id,"content":"not-in-view"},
-        "root":{"root_id":root_id,"root_path":"/assembly-fixture/attached","grant":"not-in-view"}});
+        "root":{"root_id":root_id,"root_path":attached_path,"grant":"not-in-view"}});
     let missing = json!({"name":"ssh.exec","risk":"manual",
         "arguments":{"connection_id":"warehouse","command":"printf 'do not execute'"}});
     // Each argument fits, but JSON escaping brings the aggregate over the cap.
-    let oversized = json!({"name":"command.execute","risk":"manual","command_cwds":["/assembly-fixture"],
+    let oversized = json!({"name":"command.execute","risk":"manual","command_cwds":[fixture_cwd],
         "arguments":{"scripts":[{"executor":"sh","args":["\\".repeat(13_000),"\"".repeat(13_000)]}]}});
     let put = |plan: Value| {
         let id = Uuid::new_v4();
@@ -1019,7 +1027,7 @@ async fn approval_inspection_projects_bound_targets_only_for_operators() {
     let view = inspect(root).await.unwrap();
     assert_eq!(
         view["display"],
-        json!({"root":{"id":root_id,"path":"/assembly-fixture/attached"},"arguments":{"path":"destination.txt"}})
+        json!({"root":{"id":root_id,"path":attached_path},"arguments":{"path":"destination.txt"}})
     );
     for id in [bad, huge] {
         let view = inspect(id).await.unwrap();
@@ -1041,7 +1049,11 @@ async fn approval_evaluation_inspection_requires_unique_prior_intent() {
     .unwrap();
     core.initialized();
     let (run, step, call) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-    let plan = json!({"name":"command.execute","call_id":call,"risk":"ask","command_cwds":["/bound/workdir"],
+    #[cfg(unix)]
+    let bound_workdir = "/bound/workdir";
+    #[cfg(windows)]
+    let bound_workdir = r"C:\bound\workdir";
+    let plan = json!({"name":"command.execute","call_id":call,"risk":"ask","command_cwds":[bound_workdir],
         "command_execution_boundaries":["host_no_os_sandbox"],
         "arguments":{"scripts":[{"executor":"sh","args":["-c","printf 'exact  command'"]}]}});
     let raw_arguments =
@@ -1079,7 +1091,7 @@ async fn approval_evaluation_inspection_requires_unique_prior_intent() {
         detail["display"]["commands"][0]["argv"],
         json!(["-c", "printf 'exact  command'"])
     );
-    assert_eq!(detail["display"]["commands"][0]["cwd"], "/bound/workdir");
+    assert_eq!(detail["display"]["commands"][0]["cwd"], bound_workdir);
     assert_eq!(
         detail["display"]["commands"][0]["execution_boundary"],
         "host_no_os_sandbox"

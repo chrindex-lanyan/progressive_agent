@@ -8,7 +8,7 @@ mod worker;
 
 use std::{
     collections::{BTreeSet, HashMap},
-    fs, io,
+    io,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -28,10 +28,8 @@ use registry::{Lifecycle, Record, Registry};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use settings::Settings;
-#[cfg(target_os = "linux")]
 use tokio::{
     io::{AsyncWriteExt, BufReader},
-    net::UnixStream,
     sync::{Semaphore, broadcast, mpsc, oneshot},
     task::JoinSet,
 };
@@ -55,7 +53,7 @@ const BRIDGE_OFFLINE: i64 = -32099;
 const BRIDGE_TIMEOUT: i64 = -32098;
 type PendingReply = oneshot::Sender<Result<Value, RpcError>>;
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 enum FrameError {
     Io,
     TooLarge,
@@ -66,8 +64,8 @@ enum FrameError {
 #[doc(hidden)]
 pub fn prepare_state_parent(path: &Path) -> anyhow::Result<PathBuf> {
     crate::storage::private_dir(path)?;
-    registry::check_private(path, nix::unistd::geteuid().as_raw())?;
-    Ok(path.canonicalize()?)
+    registry::check_private(path, registry::current_uid())?;
+    Ok(crate::platform::canonicalize_normalized(path)?)
 }
 
 /// The standalone store selected by explicit configuration or retained legacy state.
@@ -269,14 +267,14 @@ struct HostIngressState {
 }
 
 fn discover_host_executors(live_tools: &crate::tools::ToolSettings) -> Value {
-    #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+    #[cfg(any(all(target_os = "linux", not(target_env = "uclibc")), windows))]
     {
         let mut merged = live_tools.clone();
         let detected = crate::tools::discovery::discover_env();
         let sources = crate::tools::discovery::merge_discovered(&mut merged, detected);
         json!({"executors": crate::tools::discovery::executor_view(&merged, &sources)})
     }
-    #[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
+    #[cfg(not(any(all(target_os = "linux", not(target_env = "uclibc")), windows)))]
     {
         let _ = live_tools;
         json!({"executors": []})
@@ -1562,7 +1560,7 @@ fn normalize_protected(path: &Path) -> io::Result<(PathBuf, PathBuf)> {
     Ok((path, target))
 }
 fn canonical_file(path: &Path) -> anyhow::Result<PathBuf> {
-    let path = fs::canonicalize(path)?;
+    let path = crate::platform::canonicalize_normalized(path)?;
     anyhow::ensure!(path.is_file(), "workbench protected path is not a file");
     Ok(path)
 }
@@ -1606,7 +1604,7 @@ pub async fn run(
             .file_name()
             .ok_or_else(|| anyhow::anyhow!("private workbench state required"))?;
         Some(
-            fs::canonicalize(data_parent)?
+            crate::platform::canonicalize_normalized(data_parent)?
                 .join(data_leaf)
                 .join(crate::provider_settings::MANAGED_KEY_DIR),
         )
@@ -1638,10 +1636,10 @@ pub async fn run(
         // rejecting `<data>` as overlapping its own managed keys on restart.
         let managed_inside_registry = provider_credential
             && managed_keys_in_registry.as_ref().is_some_and(|dir| {
-                original != *dir
-                    && target != *dir
-                    && original.starts_with(dir)
-                    && target.starts_with(dir)
+                !crate::platform::paths_equal(&original, dir)
+                    && !crate::platform::paths_equal(&target, dir)
+                    && crate::platform::path_within_root(&original, dir)
+                    && crate::platform::path_within_root(&target, dir)
             });
         if !managed_inside_registry {
             if original != target {
@@ -1657,7 +1655,7 @@ pub async fn run(
         options.default_workspace,
     )?);
     let host_settings_dir = match options.provider_data.as_deref() {
-        Some(path) => fs::canonicalize(path)?,
+        Some(path) => crate::platform::canonicalize_normalized(path)?,
         None => registry.data.clone(),
     };
     let base_config = match options.base_config {
@@ -1794,6 +1792,7 @@ pub async fn run(
         stop: stop.child_token(),
     });
     // Drop the path first on shutdown, before the registry lock is released.
+    let auth_token = socket.auth_token();
     let _socket = socket;
     if ready.send(_socket.path.clone()).is_err() {
         return Ok(());
@@ -1811,7 +1810,8 @@ pub async fn run(
                     if !socket::is_same_uid(&stream) { continue; }
                     if let Ok(permit) = limit.clone().try_acquire_owned() {
                         let host = host.clone();
-                        clients.spawn(async move { let _permit = permit; serve(stream, host).await; });
+                        let auth_token = auth_token.clone();
+                        clients.spawn(async move { let _permit = permit; serve(stream, host, auth_token).await; });
                     }
                 },
                 Err(e) if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted) => {},
@@ -1867,13 +1867,18 @@ fn encode(frame: Value) -> Option<Vec<u8>> {
     Some(data)
 }
 
-async fn serve(stream: UnixStream, host: Arc<Host>) {
-    let peer_pid = stream
-        .peer_cred()
-        .ok()
-        .and_then(|p| p.pid())
-        .and_then(|p| u32::try_from(p).ok());
+async fn serve(stream: socket::Stream, host: Arc<Host>, auth_token: Option<String>) {
+    let peer_pid = socket::peer_pid(&stream);
     let (input, mut writer) = stream.into_split();
+    let mut reader = BufReader::new(input);
+    let authenticated = tokio::select! {
+        biased;
+        _ = host.stop.cancelled() => false,
+        ok = socket::authenticate_reader(&mut reader, auth_token.as_deref()) => ok,
+    };
+    if !authenticated {
+        return;
+    }
     let closed = host.stop.child_token();
     let client = Arc::new(Client::new(closed.clone()));
     host.clients
@@ -1902,7 +1907,6 @@ async fn serve(stream: UnixStream, host: Arc<Host>) {
         writer_closed.cancel();
     });
     let limit = Arc::new(Semaphore::new(PER_CONNECTION_LIMIT));
-    let mut reader = BufReader::new(input);
     let mut requests = JoinSet::new();
     // One reader owns an entire frame; a partial line cannot be cancelled by a
     // completed request. Reap completed tasks between frames instead.

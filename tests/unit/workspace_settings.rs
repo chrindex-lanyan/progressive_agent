@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 fn fixture() -> (tempfile::TempDir, WorkspaceSettings, PathBuf, PathBuf) {
@@ -8,6 +9,7 @@ fn fixture() -> (tempfile::TempDir, WorkspaceSettings, PathBuf, PathBuf) {
     let second = root.path().join("second");
     for path in [&data, &first, &second] {
         std::fs::create_dir(path).unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     let owner = WorkspaceSettings::new(&data, &first);
@@ -25,9 +27,12 @@ fn overlay_is_private_atomic_cas_guarded_and_resettable() {
     assert_eq!(saved.version, SETTINGS_VERSION);
     assert_eq!(saved.revision, 1);
     assert_eq!(saved.workspace_dir, second.to_str().unwrap());
-    let metadata = std::fs::metadata(owner.path()).unwrap();
-    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
-    assert_eq!(metadata.nlink(), 1);
+    #[cfg(unix)]
+    {
+        let metadata = std::fs::metadata(owner.path()).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        assert_eq!(metadata.nlink(), 1);
+    }
     let loaded = owner.load().unwrap().unwrap();
     assert_eq!(loaded.workspace_dir, second.to_str().unwrap());
     assert_eq!(owner.startup().0, second);
@@ -56,6 +61,7 @@ fn overlay_is_private_atomic_cas_guarded_and_resettable() {
 fn invalid_overlay_falls_back_with_static_warnings_and_can_be_repaired() {
     let (_root, owner, first, second) = fixture();
     std::fs::write(owner.path(), b"not json").unwrap();
+    #[cfg(unix)]
     std::fs::set_permissions(owner.path(), std::fs::Permissions::from_mode(0o600)).unwrap();
     let (effective, source, warning) = owner.startup();
     assert_eq!(effective, first);
@@ -68,6 +74,7 @@ fn invalid_overlay_falls_back_with_static_warnings_and_can_be_repaired() {
     owner.save(second.to_str().unwrap(), Some(0)).unwrap();
     assert_eq!(owner.startup().0, second);
     std::fs::write(owner.path(), b"corrupt-again").unwrap();
+    #[cfg(unix)]
     std::fs::set_permissions(owner.path(), std::fs::Permissions::from_mode(0o600)).unwrap();
     owner.reset(Some(0)).unwrap();
     assert!(!owner.path().exists());
@@ -98,8 +105,12 @@ fn path_validation_rejects_unsafe_or_non_directory_values() {
     std::fs::write(&file, b"x").unwrap();
     let data_child = owner.path().parent().unwrap().join("child");
     std::fs::create_dir(&data_child).unwrap();
+    #[cfg(unix)]
     std::fs::set_permissions(&data_child, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let long = format!("/{}", "x".repeat(MAX_PATH_BYTES));
+    #[cfg(windows)]
+    let (fs_root, long) = (r"C:\", format!(r"C:\{}", "x".repeat(MAX_PATH_BYTES)));
+    #[cfg(not(windows))]
+    let (fs_root, long) = ("/", format!("/{}", "x".repeat(MAX_PATH_BYTES)));
     for (value, expected) in [
         ("", PathError::Empty),
         ("relative/path", PathError::NotAbsolute),
@@ -107,7 +118,7 @@ fn path_validation_rejects_unsafe_or_non_directory_values() {
         (long.as_str(), PathError::TooLong),
         (file.to_str().unwrap(), PathError::NotDirectory),
         (root.join("missing").to_str().unwrap(), PathError::NotFound),
-        ("/", PathError::Root),
+        (fs_root, PathError::Root),
         (data_child.to_str().unwrap(), PathError::DataDirOverlap),
         (
             owner.path().parent().unwrap().to_str().unwrap(),
@@ -123,6 +134,7 @@ fn path_validation_rejects_unsafe_or_non_directory_values() {
     owner.save(second.to_str().unwrap(), None).unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn symlink_selection_stores_canonical_target_and_changed_identity_falls_back() {
     let (_root, owner, first, second) = fixture();
@@ -142,6 +154,7 @@ fn symlink_selection_stores_canonical_target_and_changed_identity_falls_back() {
     assert_eq!(warning.as_deref(), Some("workspace_settings_path_invalid"));
 }
 
+#[cfg(unix)]
 #[test]
 fn insecure_or_corrupt_files_are_left_for_reset() {
     let (_root, owner, first, second) = fixture();

@@ -1204,7 +1204,7 @@ impl RuntimeService {
             if Instant::now() >= deadline || cancel.is_cancelled() {
                 break false;
             }
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "linux"))]
             super::tests::pause_notify_race(self, super::tests::NotifyRaceSite::ApprovalWait).await;
             tokio::select! {biased; _=cancel.cancelled()=>break false,
             _=tokio::time::sleep_until(tokio::time::Instant::from_std(deadline))=>break false,

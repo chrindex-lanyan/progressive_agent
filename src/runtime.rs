@@ -1,15 +1,15 @@
 //! Durable single-agent runtime. Journal facts are not executable permissions.
 //! Runtime database calls share one blocking worker. The coordinator holds only
 //! process-local admission state and releases it before disk or network I/O.
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 use crate::journal::SessionControls;
 use crate::journal::{ModelSelection, SessionLifecycle, SessionMetadata};
 use crate::projection::{is_effective_history, is_history, message_from_reader, verified_asset};
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 use crate::projection::{project_snapshot, replay_events, system_message};
 use crate::prompts::{self, PromptSettings, ResolvedPrompt};
 use crate::provider_settings::{CatalogSource, ProviderSettings};
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 use crate::providers::catalog::ModelDefinition;
 use crate::providers::chat::{self, ChatClient, Completion, ProviderConfig};
 use crate::providers::registry::{ActiveModel, ProviderRegistry};
@@ -22,7 +22,7 @@ mod test_support;
 use test_support::{
     AppendRejectionGate, ControlCommitGate, InputBatchGate, ModelAdmissionGate, SnapshotGate,
 };
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "../tests/unit/runtime/anthropic_vertical.rs"]
 mod anthropic_vertical_tests;
 mod approval;
@@ -45,7 +45,7 @@ mod plugin_tools;
 mod questions;
 mod recall_tools;
 mod recovery;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "../tests/unit/runtime/responses_vertical.rs"]
 mod responses_vertical_tests;
 mod retry;
@@ -249,8 +249,10 @@ pub struct RuntimeService {
     plugin_supervisor: OnceLock<Arc<crate::plugin_supervisor::PluginSupervisor>>,
     mcp_manager: OnceLock<Arc<crate::mcp::McpManager>>,
     #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     provider: Option<Arc<ChatClient>>,
     #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     provider_config: Option<ProviderConfig>,
     /// Hot-swappable snapshot. A turn step keeps its own resolved
     /// `ActiveModel`, so replacing this never rewrites an executing turn.
@@ -303,7 +305,7 @@ fn default_instruction_user_file() -> Option<PathBuf> {
     }
     #[cfg(not(test))]
     {
-        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".agents/AGENTS.md"))
+        crate::platform::user_home_dir().map(|home| home.join(".agents").join("AGENTS.md"))
     }
 }
 
@@ -944,6 +946,7 @@ impl RuntimeService {
     /// Test-only scope installs. Production save/reset always uses
     /// install_configuration so both scopes advance in one generation.
     #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn install_runtime_settings(&self, settings: RuntimeSettings) {
         let mut live = self
             .configuration
@@ -957,6 +960,7 @@ impl RuntimeService {
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn install_prompt_settings(&self, prompts: PromptSettings) {
         let mut live = self
             .configuration
@@ -987,6 +991,7 @@ impl RuntimeService {
     /// Test-only user-root override. The test build defaults the user root to
     /// None so the developer's HOME never leaks into fixtures.
     #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn set_skill_user_dir_for_test(&self, path: Option<PathBuf>) {
         *self
             .skill_user_dir
@@ -995,6 +1000,7 @@ impl RuntimeService {
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn set_instruction_user_file_for_test(&self, path: Option<PathBuf>) {
         *self
             .instruction_user_file
@@ -1953,7 +1959,7 @@ impl RuntimeService {
                 {
                     break;
                 }
-                #[cfg(test)]
+                #[cfg(all(test, target_os = "linux"))]
                 tests::pause_notify_race(self, tests::NotifyRaceSite::Drain).await;
                 notified.await;
             }
@@ -2666,7 +2672,7 @@ fn call_slots(message: &Value) -> Result<Vec<CallSlot>, RpcError> {
     Ok(slots)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 const SYSTEM: &str = prompts::DEFAULT_SYSTEM_PROMPT;
 #[derive(Default)]
 struct ApprovalStreak {
@@ -2799,6 +2805,7 @@ fn durable_slots(store: &Storage, response: &JournalEvent) -> Result<Vec<CallSlo
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod batch_limit_tests {
     use super::*;
 

@@ -302,6 +302,7 @@ pub(crate) struct Registry {
 
 impl Registry {
     #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn entry_count(&self) -> usize {
         self.entries.len()
     }

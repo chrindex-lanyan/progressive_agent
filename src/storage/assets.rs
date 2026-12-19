@@ -82,6 +82,44 @@ impl Storage {
                 sync_dir(&directory)?;
             }
         }
+        #[cfg(windows)]
+        {
+            let directory = self.asset_directory();
+            for path in [self.data_dir.join("assets"), directory.clone()] {
+                let metadata = match fs::symlink_metadata(&path) {
+                    Ok(metadata) => metadata,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                    Err(error) => return Err(error.into()),
+                };
+                ensure!(
+                    metadata.is_dir() && !crate::platform::is_reparse_point(&metadata),
+                    "invalid asset directory"
+                );
+            }
+            for entry in fs::read_dir(&directory)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let Some(suffix) = name
+                    .to_str()
+                    .and_then(|name| name.strip_prefix(".pending-"))
+                else {
+                    continue;
+                };
+                let Ok(id) = Uuid::parse_str(suffix) else {
+                    continue;
+                };
+                if id.to_string() != suffix || id.get_version_num() != 4 {
+                    continue;
+                }
+                let path = entry.path();
+                let metadata = fs::symlink_metadata(&path)?;
+                ensure!(
+                    metadata.is_file() && !crate::platform::is_reparse_point(&metadata),
+                    "invalid pending asset"
+                );
+                fs::remove_file(&path)?;
+            }
+        }
         Ok(())
     }
 
@@ -108,6 +146,7 @@ impl Storage {
             let target = directory.join(&reference.sha256);
             if fs::symlink_metadata(&target).is_ok() {
                 self.read_asset_inner(&reference)?;
+                #[cfg(unix)]
                 File::open(&target)?.sync_all()?;
                 sync_dir(&directory)?;
                 return Ok(None);
@@ -124,6 +163,7 @@ impl Storage {
             file.write_all(bytes)?;
             file.sync_all()?;
             let owned = file.metadata()?;
+            drop(file);
             // Atomic no-clobber publication; unlike rename this cannot replace an existing asset.
             fs::hard_link(&temporary, &target)?;
             fs::remove_file(&temporary)?;
@@ -519,6 +559,7 @@ impl WorkspaceAssets {
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn page_full_reads(&self) -> usize {
         self.pages.full_reads.load(Ordering::Relaxed)
     }

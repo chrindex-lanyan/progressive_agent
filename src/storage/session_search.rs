@@ -212,7 +212,7 @@ impl Storage {
 
 /// A catalog page is a navigation hint, not proof that a worker or a
 /// session's journal can be opened. It never migrates or reconciles the store.
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) fn read_workbench_session_page(
     data_dir: &Path,
     workspace: &Path,

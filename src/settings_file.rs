@@ -42,7 +42,7 @@ pub(crate) fn read(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>, Err
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(Error::Unreadable),
     };
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
+    if !metadata.is_file() || crate::platform::is_reparse_point(&metadata) {
         return Err(Error::Insecure);
     }
     #[cfg(unix)]
@@ -74,8 +74,10 @@ pub(crate) fn publish(
     }
     ensure_private_dir(data_dir)?;
     let temporary = data_dir.join(format!("{temporary_prefix}{}", Uuid::new_v4()));
-    let result = write_private(&temporary, bytes)
-        .and_then(|()| fs::rename(&temporary, data_dir.join(name)).map_err(|_| Error::WriteFailed));
+    let result = write_private(&temporary, bytes).and_then(|()| {
+        crate::platform::replace_file(&temporary, &data_dir.join(name))
+            .map_err(|_| Error::WriteFailed)
+    });
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
     }
@@ -113,7 +115,7 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<(), Error> {
 pub(crate) fn ensure_private_dir(path: &Path) -> Result<(), Error> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
-            if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            if !metadata.is_dir() || crate::platform::is_reparse_point(&metadata) {
                 return Err(Error::Insecure);
             }
             #[cfg(unix)]

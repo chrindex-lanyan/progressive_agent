@@ -133,6 +133,8 @@ struct StdioTransport {
     closed: Arc<AtomicBool>,
     stderr_tail: Arc<Mutex<String>>,
     child: tokio::sync::Mutex<Option<Child>>,
+    #[cfg(windows)]
+    _job: Option<crate::platform::WindowsJob>,
     stdout_task: JoinHandle<()>,
     stderr_task: JoinHandle<()>,
 }
@@ -411,6 +413,7 @@ impl StdioTransport {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        crate::platform::configure_no_window_tokio(&mut cmd);
         if let Some(cwd) = config.cwd.as_deref().filter(|s| !s.trim().is_empty()) {
             cmd.current_dir(cwd.trim());
         }
@@ -420,6 +423,12 @@ impl StdioTransport {
         let mut child = cmd
             .spawn()
             .map_err(|err| McpTransportError::SpawnFailed(format!("{cmd_str}: {err}")))?;
+        #[cfg(windows)]
+        let _job = child.id().and_then(|pid| {
+            let job = crate::platform::WindowsJob::new().ok()?;
+            job.assign_pid(pid).ok()?;
+            Some(job)
+        });
         let stdin = child.stdin.take().ok_or_else(|| {
             McpTransportError::SpawnFailed("failed to capture child stdin".into())
         })?;
@@ -520,6 +529,8 @@ impl StdioTransport {
             closed,
             stderr_tail,
             child: tokio::sync::Mutex::new(Some(child)),
+            #[cfg(windows)]
+            _job,
             stdout_task,
             stderr_task,
         })

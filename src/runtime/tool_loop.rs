@@ -131,17 +131,20 @@ pub(super) fn prepared_approval_route(
 /// in either direction, so a symlink cannot bridge the boundary. Blocking
 /// canonicalization stays on the caller's blocking worker.
 fn extra_skill_root_contains(path: &std::path::Path, roots: &[std::path::PathBuf]) -> bool {
-    if roots.iter().any(|root| path.starts_with(root)) {
+    if roots
+        .iter()
+        .any(|root| crate::platform::path_within_root(path, root))
+    {
         return true;
     }
-    let Ok(canonical) = path.canonicalize() else {
+    let Ok(canonical) = crate::platform::canonicalize_normalized(path) else {
         return false;
     };
     roots.iter().any(|root| {
-        canonical.starts_with(root)
-            || root
-                .canonicalize()
-                .is_ok_and(|canonical_root| canonical.starts_with(canonical_root))
+        crate::platform::path_within_root(&canonical, root)
+            || crate::platform::canonicalize_normalized(root).is_ok_and(|canonical_root| {
+                crate::platform::path_within_root(&canonical, &canonical_root)
+            })
     })
 }
 
@@ -168,6 +171,7 @@ pub(super) async fn prepare_command_on_worker(
 
 impl RuntimeService {
     #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) async fn call(
         self: &Arc<Self>,
         session: Uuid,

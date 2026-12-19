@@ -41,7 +41,7 @@ use uuid::Uuid;
 #[path = "loopback.rs"]
 mod loopback;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[path = "workbench.rs"]
 mod workbench;
 
@@ -1617,7 +1617,7 @@ pub async fn run_cli(assets: &'static [StaticAsset]) -> anyhow::Result<()> {
     let mut args = std::env::args_os().skip(1);
     match args.next().as_deref() {
         None => run(assets).await,
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         Some(flag) if flag == "--workbench-connect" => workbench::run(assets, args).await,
         _ => anyhow::bail!("invalid startup mode"),
     }
@@ -1626,7 +1626,7 @@ pub async fn run_cli(assets: &'static [StaticAsset]) -> anyhow::Result<()> {
 /// Run only as a child of the core plugin host, using its selected control transport.
 pub async fn run(assets: &'static [StaticAsset]) -> anyhow::Result<()> {
     let use_loopback = loopback::selected(std::env::var_os(wire::loopback::ENV).as_deref())?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let workspace_endpoint = std::env::var_os("PA_CORE_WORKSPACE_SOCKET")
         .map(|path| workbench::checked_endpoint(path.into()))
         .transpose()?;
@@ -1647,7 +1647,7 @@ pub async fn run(assets: &'static [StaticAsset]) -> anyhow::Result<()> {
                 initialized,
                 bridge.clone(),
                 input,
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows))]
                 workspace_endpoint,
             )
             .await
@@ -1666,10 +1666,10 @@ async fn serve_managed(
     (init, config, token_hash, listener): (Initialize, IngressConfig, [u8; 32], TcpListener),
     bridge: Arc<Bridge>,
     input: mpsc::Receiver<Result<Vec<u8>, FrameError>>,
-    #[cfg(target_os = "linux")] workspace_endpoint: Option<workbench::Endpoint>,
+    #[cfg(any(target_os = "linux", windows))] workspace_endpoint: Option<workbench::Endpoint>,
 ) -> anyhow::Result<()> {
     let stop = bridge.stop.clone();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     if let Some(endpoint) = workspace_endpoint {
         let pipe_bridge = bridge.clone();
         let lifetime = tokio::spawn(async move {

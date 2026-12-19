@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg(target_os = "linux")]
 //! Real end-to-end SSHv2 tests for Phase 5 remote `bwrap` commands and jobs.
 //!
 //! Exercises:

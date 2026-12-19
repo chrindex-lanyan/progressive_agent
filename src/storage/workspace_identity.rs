@@ -70,6 +70,7 @@ pub(super) fn migrate(db: &mut Connection) -> Result<()> {
 }
 
 #[cfg(test)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) fn resolve(db: &mut Connection, path: &[u8], expected: Option<Uuid>) -> Result<Uuid> {
     resolve_binding(db, path, expected, expected.is_some())
 }

@@ -225,7 +225,7 @@ async fn run(arguments: Arguments) -> Result<()> {
         .or(default_config_path.as_deref());
     let worker_config_path = if arguments.workbench_worker.is_some() {
         selected_config_path
-            .map(std::fs::canonicalize)
+            .map(progressive_agent::platform::canonicalize_normalized)
             .transpose()
             .context("cannot resolve worker base configuration")?
     } else {
@@ -294,9 +294,9 @@ async fn run(arguments: Arguments) -> Result<()> {
         arguments.legacy_single_workspace,
         arguments.headless,
         config.workspaces.is_some(),
-        cfg!(target_os = "linux"),
+        cfg!(any(target_os = "linux", windows)),
     );
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     if socket_layout == WorkspaceSocketPath::Implicit
         && config_path.is_none()
         && !explicit_workspace
@@ -306,14 +306,7 @@ async fn run(arguments: Arguments) -> Result<()> {
     {
         // Keep established local workbenches in place. A fresh login's state
         // belongs to the account across release and project directories.
-        let absolute_env = |name| {
-            std::env::var_os(name)
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-        };
-        let state = absolute_env("XDG_STATE_HOME")
-            .or_else(|| absolute_env("HOME").map(|home| home.join(".local/state")));
-        if let Some(state) = state {
+        if let Some(state) = progressive_agent::platform::default_state_root() {
             config.data_dir = state.join("progressive-agent");
         }
     }
@@ -338,7 +331,10 @@ async fn run(arguments: Arguments) -> Result<()> {
                 config.workspaces.is_none(),
                 "legacy startup cannot use [workspaces]"
             );
-        } else if cfg!(target_os = "linux") || config.workspaces.is_some() || arguments.headless {
+        } else if cfg!(any(target_os = "linux", windows))
+            || config.workspaces.is_some()
+            || arguments.headless
+        {
             return run_workspaces(
                 &config,
                 config_path,
@@ -355,7 +351,7 @@ async fn run(arguments: Arguments) -> Result<()> {
                         .startup()
                         .1
                         == progressive_agent::workspace_settings::WorkspaceSource::Settings,
-                "the multi-workspace service is available on Linux only; use --legacy-single-workspace for a standalone Core"
+                "the multi-workspace service is available on Linux and Windows only; use --legacy-single-workspace for a standalone Core"
             );
         }
     }
@@ -728,7 +724,7 @@ fn workspace_state_exists(path: &std::path::Path) -> Result<bool> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn standalone_workspace_binding(
     data: PathBuf,
     root: PathBuf,
@@ -741,8 +737,7 @@ fn standalone_workspace_binding(
             .context("cannot read the existing standalone workspace binding; keep its root or choose separate Core data")?;
         (root, Some(id))
     } else {
-        let root = root
-            .canonicalize()
+        let root = progressive_agent::platform::canonicalize_normalized(&root)
             .context("cannot resolve default workspace")?;
         (root, None)
     };
@@ -757,7 +752,7 @@ fn standalone_workspace_binding(
     };
     Ok(progressive_agent::workspaces::DefaultWorkspace {
         root,
-        data: data.canonicalize()?,
+        data: progressive_agent::platform::canonicalize_normalized(&data)?,
         id,
     })
 }
@@ -786,11 +781,11 @@ fn resolve_cli_data_dir(path: &std::path::Path) -> Result<PathBuf> {
     Ok(normalized)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn normalize_dir_path(path: &std::path::Path) -> PathBuf {
     use std::path::Component;
 
-    if let Ok(resolved) = path.canonicalize() {
+    if let Ok(resolved) = progressive_agent::platform::canonicalize_normalized(path) {
         return resolved;
     }
     if let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) {
@@ -799,7 +794,7 @@ fn normalize_dir_path(path: &std::path::Path) -> PathBuf {
         } else {
             parent
         };
-        if let Ok(resolved_parent) = parent.canonicalize() {
+        if let Ok(resolved_parent) = progressive_agent::platform::canonicalize_normalized(parent) {
             return resolved_parent.join(leaf);
         }
     }
@@ -815,7 +810,7 @@ fn normalize_dir_path(path: &std::path::Path) -> PathBuf {
         }
     }
     for ancestor in normalized.ancestors() {
-        if let Ok(resolved) = ancestor.canonicalize() {
+        if let Ok(resolved) = progressive_agent::platform::canonicalize_normalized(ancestor) {
             return match normalized.strip_prefix(ancestor) {
                 Ok(suffix) if !suffix.as_os_str().is_empty() => resolved.join(suffix),
                 _ => resolved,
@@ -825,7 +820,39 @@ fn normalize_dir_path(path: &std::path::Path) -> PathBuf {
     normalized
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(windows)]
+fn windows_default_picker_roots(home: Option<PathBuf>, extra: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(h) = home {
+        roots.push(h);
+    }
+    if let Some(e) = extra
+        && roots.iter().all(|existing| {
+            !progressive_agent::platform::path_within_root(&e, existing)
+                && !progressive_agent::platform::path_within_root(existing, &e)
+        })
+    {
+        roots.push(e);
+    }
+    for letter in b'C'..=b'Z' {
+        let candidate = PathBuf::from(format!("{}:\\", letter as char));
+        if roots.iter().any(|existing| {
+            progressive_agent::platform::path_within_root(&candidate, existing)
+                || progressive_agent::platform::path_within_root(existing, &candidate)
+        }) {
+            continue;
+        }
+        if std::fs::read_dir(&candidate).is_ok()
+            && let Ok(real) = progressive_agent::platform::canonicalize_normalized(&candidate)
+            && real.is_dir()
+        {
+            roots.push(real);
+        }
+    }
+    roots
+}
+
+#[cfg(any(target_os = "linux", windows))]
 async fn run_workspaces(
     config: &Config,
     config_path: Option<&std::path::Path>,
@@ -857,13 +884,21 @@ async fn run_workspaces(
     } else {
         // Use the account of the Core service, not the launch directory or a
         // browser-supplied path. Resolving a picker root does not register it.
-        use nix::unistd::{User, geteuid};
-        let home = User::from_uid(geteuid())
-            .ok()
-            .flatten()
-            .map(|user| user.dir)
+        #[cfg(target_os = "linux")]
+        let home = {
+            use nix::unistd::{User, geteuid};
+            User::from_uid(geteuid())
+                .ok()
+                .flatten()
+                .map(|user| user.dir)
+                .filter(|dir| dir.is_absolute())
+                .and_then(|dir| dir.canonicalize().ok())
+                .filter(|dir| dir.is_dir() && dir.parent().is_some())
+        };
+        #[cfg(windows)]
+        let home = progressive_agent::platform::user_home_dir()
             .filter(|dir| dir.is_absolute())
-            .and_then(|dir| dir.canonicalize().ok())
+            .and_then(|dir| progressive_agent::platform::canonicalize_normalized(&dir).ok())
             .filter(|dir| dir.is_dir() && dir.parent().is_some());
 
         let owner = WorkspaceSettings::new(&config.data_dir, &config.workspace_dir);
@@ -882,9 +917,13 @@ async fn run_workspaces(
             // Keep the registry and shared host settings in their original
             // locations, without creating a standalone database or identity.
             let parent = progressive_agent::workspaces::prepare_state_parent(&config.data_dir)?;
+            #[cfg(target_os = "linux")]
+            let roots = home.into_iter().collect();
+            #[cfg(windows)]
+            let roots = windows_default_picker_roots(home, None);
             (
                 parent.join("workspaces"),
-                home.into_iter().collect(),
+                roots,
                 None,
                 parent.clone(),
                 Some(parent),
@@ -908,6 +947,7 @@ async fn run_workspaces(
                 .parent()
                 .filter(|p| p.parent().is_some())
                 .unwrap_or(&workspace.root);
+            #[cfg(target_os = "linux")]
             let roots = match home {
                 Some(home) if !prior_root.starts_with(&home) && !home.starts_with(prior_root) => {
                     // Preserve access to already registered siblings of external projects.
@@ -916,6 +956,8 @@ async fn run_workspaces(
                 Some(home) => vec![home],
                 None => vec![prior_root.to_owned()],
             };
+            #[cfg(windows)]
+            let roots = windows_default_picker_roots(home, Some(prior_root.to_owned()));
             let host_settings_dir = workspace.data.clone();
             (
                 workspace.data.join("workspaces"),
@@ -1057,16 +1099,11 @@ async fn run_workspaces(
     result
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 async fn workspace_rpc(path: &std::path::Path) -> Result<()> {
     use futures_util::{SinkExt, StreamExt};
     use pa_plugin_protocol as wire;
-    use std::{
-        io::Read as _,
-        os::unix::fs::{FileTypeExt, MetadataExt},
-        path::Path,
-    };
-    use tokio::net::UnixStream;
+    use std::io::Read as _;
     use tokio_util::codec::{Framed, LinesCodec};
 
     let input = tokio::task::spawn_blocking(|| -> Result<String> {
@@ -1082,52 +1119,118 @@ async fn workspace_rpc(path: &std::path::Path) -> Result<()> {
         Ok(line.to_owned())
     })
     .await??;
-    fn endpoint_id(path: &Path, uid: u32) -> Result<[(u64, u64); 2]> {
-        let dir = std::fs::symlink_metadata(path.parent().context("Core socket has no parent")?)?;
-        let socket = std::fs::symlink_metadata(path)?;
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::{
+            os::unix::fs::{FileTypeExt, MetadataExt},
+            path::Path,
+        };
+        use tokio::net::UnixStream;
+
+        fn endpoint_id(path: &Path, uid: u32) -> Result<[(u64, u64); 2]> {
+            let dir =
+                std::fs::symlink_metadata(path.parent().context("Core socket has no parent")?)?;
+            let socket = std::fs::symlink_metadata(path)?;
+            anyhow::ensure!(
+                dir.is_dir()
+                    && dir.uid() == uid
+                    && dir.mode() & 0o777 == 0o700
+                    && socket.file_type().is_socket()
+                    && socket.uid() == uid
+                    && socket.mode() & 0o777 == 0o600,
+                "Core workspace socket must be owned by the local user in a private directory"
+            );
+            Ok([(dir.dev(), dir.ino()), (socket.dev(), socket.ino())])
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(180), async {
+            let uid = nix::unistd::geteuid().as_raw();
+            let identity = endpoint_id(path, uid)?;
+            let stream = UnixStream::connect(path)
+                .await
+                .context("cannot connect to local Core workspaces")?;
+            anyhow::ensure!(
+                stream.peer_cred()?.uid() == uid && endpoint_id(path, uid)? == identity,
+                "Core workspace socket identity changed while connecting"
+            );
+            let mut transport = Framed::new(
+                stream,
+                LinesCodec::new_with_max_length(wire::MAX_FRAME_BYTES),
+            );
+            transport.send(input).await?;
+            let reply = transport
+                .next()
+                .await
+                .context("Core disconnected before replying")??;
+            println!("{reply}");
+            Ok(())
+        })
+        .await
+        .context("Core workspace RPC timed out")?
+    }
+
+    #[cfg(windows)]
+    {
+        use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+        use tokio::net::TcpStream;
+
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Descriptor {
+            version: u32,
+            port: u16,
+            token: String,
+        }
+
+        let parent = path.parent().context("Core socket has no parent")?;
+        let dir = std::fs::symlink_metadata(parent)?;
+        let file = std::fs::symlink_metadata(path)?;
         anyhow::ensure!(
             dir.is_dir()
-                && dir.uid() == uid
-                && dir.mode() & 0o777 == 0o700
-                && socket.file_type().is_socket()
-                && socket.uid() == uid
-                && socket.mode() & 0o777 == 0o600,
-            "Core workspace socket must be owned by the local user in a private directory"
+                && !progressive_agent::platform::is_reparse_point(&dir)
+                && file.is_file()
+                && !progressive_agent::platform::is_reparse_point(&file)
+                && file.len() <= 2048,
+            "Core workspace endpoint descriptor is invalid"
         );
-        Ok([(dir.dev(), dir.ino()), (socket.dev(), socket.ino())])
-    }
-    tokio::time::timeout(std::time::Duration::from_secs(180), async {
-        let uid = nix::unistd::geteuid().as_raw();
-        let identity = endpoint_id(path, uid)?;
-        let stream = UnixStream::connect(path)
-            .await
-            .context("cannot connect to local Core workspaces")?;
+        let bytes = std::fs::read(path)?;
+        let desc: Descriptor = serde_json::from_slice(&bytes)
+            .context("malformed Core workspace endpoint descriptor")?;
         anyhow::ensure!(
-            stream.peer_cred()?.uid() == uid && endpoint_id(path, uid)? == identity,
-            "Core workspace socket identity changed while connecting"
+            desc.version == 1 && desc.port != 0 && desc.token.len() >= 32,
+            "invalid Core workspace endpoint descriptor"
         );
-        let mut transport = Framed::new(
-            stream,
-            LinesCodec::new_with_max_length(wire::MAX_FRAME_BYTES),
-        );
-        transport.send(input).await?;
-        let reply = transport
-            .next()
-            .await
-            .context("Core disconnected before replying")??;
-        println!("{reply}");
-        Ok(())
-    })
-    .await
-    .context("Core workspace RPC timed out")?
+
+        tokio::time::timeout(std::time::Duration::from_secs(180), async {
+            let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, desc.port));
+            let stream = TcpStream::connect(addr)
+                .await
+                .context("cannot connect to local Core workspaces")?;
+            let mut transport = Framed::new(
+                stream,
+                LinesCodec::new_with_max_length(wire::MAX_FRAME_BYTES),
+            );
+            let auth = serde_json::json!({"pa_workspace_auth": desc.token}).to_string();
+            transport.send(auth).await?;
+            transport.send(input).await?;
+            let reply = transport
+                .next()
+                .await
+                .context("Core disconnected before replying")??;
+            println!("{reply}");
+            Ok(())
+        })
+        .await
+        .context("Core workspace RPC timed out")?
+    }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 async fn workspace_rpc(_path: &std::path::Path) -> Result<()> {
-    anyhow::bail!("Core multi-workspace service is available on Linux only")
+    anyhow::bail!("Core multi-workspace service is available on Linux and Windows only")
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 async fn run_workspaces(
     _config: &Config,
     _config_path: Option<&std::path::Path>,
@@ -1135,7 +1238,7 @@ async fn run_workspaces(
     _explicit_workspace: bool,
     _ignore_ingress_overlay: bool,
 ) -> Result<()> {
-    anyhow::bail!("Core multi-workspace service is available on Linux only")
+    anyhow::bail!("Core multi-workspace service is available on Linux and Windows only")
 }
 
 fn create_log_directory(path: &std::path::Path) -> Result<()> {
@@ -1224,9 +1327,15 @@ mod cli_tests {
             resolve_cli_data_dir(Path::new("./.progressive-agent")).unwrap(),
             cwd.join(".progressive-agent")
         );
+        #[cfg(unix)]
         assert_eq!(
             resolve_cli_data_dir(Path::new("/tmp/a/../b/.progressive-agent")).unwrap(),
             PathBuf::from("/tmp/b/.progressive-agent")
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            resolve_cli_data_dir(Path::new(r"C:\tmp\a\..\b\.progressive-agent")).unwrap(),
+            PathBuf::from(r"C:\tmp\b\.progressive-agent")
         );
         assert!(resolve_cli_data_dir(Path::new("")).is_err());
     }

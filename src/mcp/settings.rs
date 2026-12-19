@@ -750,7 +750,7 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), RpcError> {
             format!("write mcp file failed: {err}"),
         ));
     }
-    if let Err(err) = fs::rename(&tmp_path, path) {
+    if let Err(err) = crate::platform::replace_file(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(RpcError::new(
             STORAGE_ERROR,
@@ -762,6 +762,11 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), RpcError> {
 
 fn read_private_token_file(path: &Path) -> Result<String, String> {
     use std::io::Read;
+    if let Ok(sym_meta) = fs::symlink_metadata(path)
+        && crate::platform::is_reparse_point(&sym_meta)
+    {
+        return Err("configured bearer token file must not be a symlink".to_owned());
+    }
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]

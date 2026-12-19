@@ -22,40 +22,68 @@ pub(crate) struct WorkspaceTransition {
     pub guard: Option<WorkspaceChange>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub(super) struct RootBinding {
     path: PathBuf,
+    #[cfg(target_os = "linux")]
     file: File,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 impl RootBinding {
     pub(super) fn capture(path: &Path) -> Result<Self> {
-        use std::os::unix::fs::OpenOptionsExt;
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
-            .open(path)?;
-        let binding = Self {
-            path: path.to_path_buf(),
-            file,
-        };
-        binding.check(path)?;
-        Ok(binding)
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(nix::libc::O_DIRECTORY | nix::libc::O_NOFOLLOW)
+                .open(path)?;
+            let binding = Self {
+                path: path.to_path_buf(),
+                file,
+            };
+            binding.check(path)?;
+            Ok(binding)
+        }
+        #[cfg(windows)]
+        {
+            let binding = Self {
+                path: crate::platform::canonicalize_normalized(path)?,
+            };
+            binding.check(path)?;
+            Ok(binding)
+        }
     }
     fn check(&self, path: &Path) -> Result<()> {
-        use std::os::unix::fs::MetadataExt;
-        let current = fs::symlink_metadata(path)?;
-        let held = self.file.metadata()?;
-        ensure!(
-            path == self.path
-                && current.is_dir()
-                && !current.file_type().is_symlink()
-                && (current.dev(), current.ino()) == (held.dev(), held.ino())
-                && fs::canonicalize(path)? == path,
-            "workspace root changed; restart Core before restoring"
-        );
-        Ok(())
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let current = fs::symlink_metadata(path)?;
+            let held = self.file.metadata()?;
+            ensure!(
+                path == self.path
+                    && current.is_dir()
+                    && !current.file_type().is_symlink()
+                    && (current.dev(), current.ino()) == (held.dev(), held.ino())
+                    && fs::canonicalize(path)? == path,
+                "workspace root changed; restart Core before restoring"
+            );
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            let current = fs::symlink_metadata(path)?;
+            let canonical = crate::platform::canonicalize_normalized(path)?;
+            ensure!(
+                crate::platform::paths_equal(path, &self.path)
+                    && current.is_dir()
+                    && !crate::platform::is_reparse_point(&current)
+                    && crate::platform::paths_equal(&canonical, &self.path),
+                "workspace root changed; restart Core before restoring"
+            );
+            Ok(())
+        }
     }
 }
 
@@ -178,7 +206,7 @@ impl Storage {
     }
 
     fn validate_workspace_restore(&self) -> std::result::Result<(), RpcError> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             let path: Vec<u8> = self
                 .db
@@ -203,7 +231,7 @@ impl Storage {
             let validated = owner.validate_user_path(text).map_err(|e| {
                 RpcError::new(CONFLICT, format!("workspace root is invalid: {}", e.code()))
             })?;
-            if validated != text {
+            if !crate::platform::paths_equal(Path::new(&validated), Path::new(text)) {
                 return Err(RpcError::new(
                     CONFLICT,
                     "workspace canonical path changed; use offline relocation",
@@ -221,10 +249,10 @@ impl Storage {
             })?;
             Ok(())
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         Err(RpcError::new(
             CONFLICT,
-            "workspace lifecycle is currently supported on Linux only",
+            "workspace lifecycle is currently supported on Linux and Windows only",
         ))
     }
 

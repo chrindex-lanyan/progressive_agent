@@ -19,7 +19,9 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
+#[cfg(not(windows))]
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -601,7 +603,7 @@ where
         ensure_not_protected(&cur, is_protected)?;
         match fs::symlink_metadata(&cur) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() {
+                if crate::platform::is_reparse_point(&meta) {
                     return Err(coded_error(
                         wire::CONFLICT,
                         "workspace_file_symlink_rejected",
@@ -661,6 +663,7 @@ fn desktop_session_available_in(
         .any(|key| lookup(key).is_some_and(|value| !value.is_empty()))
 }
 
+#[cfg(not(windows))]
 fn system_open_command(path: &Path) -> Result<Command, RpcError> {
     #[cfg(target_os = "linux")]
     {
@@ -704,61 +707,75 @@ where
             "target path is not a regular file",
         ));
     }
-    let mut command = system_open_command(&file_canon)?;
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let mut child = command.spawn().map_err(|_| {
-        coded_error(
-            wire::NOT_READY,
-            "system_open_unavailable",
-            "unable to launch the system default application",
-        )
-    })?;
-    // `xdg-open` exits once the desktop handler receives the file, and exits
-    // non-zero when no handler can be used. Wait briefly so the RPC reports the
-    // real outcome; if a launcher outlives the grace window (for example, it
-    // hands off to a registered application that stays in the foreground),
-    // detach a reaper so the worker does not accumulate zombie children.
-    let deadline = Instant::now() + Duration::from_millis(1000);
-    let mut reaped = false;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return Err(coded_error(
+    #[cfg(windows)]
+    {
+        crate::platform::open_external_path(&file_canon).map_err(|_| {
+            coded_error(
+                wire::NOT_READY,
+                "system_open_failed",
+                "the system default application could not open the file",
+            )
+        })?;
+        Ok(json!({"opened": true, "path": norm}))
+    }
+    #[cfg(not(windows))]
+    {
+        let mut command = system_open_command(&file_canon)?;
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = command.spawn().map_err(|_| {
+            coded_error(
+                wire::NOT_READY,
+                "system_open_unavailable",
+                "unable to launch the system default application",
+            )
+        })?;
+        // `xdg-open` exits once the desktop handler receives the file, and exits
+        // non-zero when no handler can be used. Wait briefly so the RPC reports the
+        // real outcome; if a launcher outlives the grace window (for example, it
+        // hands off to a registered application that stays in the foreground),
+        // detach a reaper so the worker does not accumulate zombie children.
+        let deadline = Instant::now() + Duration::from_millis(1000);
+        let mut reaped = false;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        return Err(coded_error(
+                            wire::NOT_READY,
+                            "system_open_failed",
+                            "the system default application could not open the file",
+                        ));
+                    }
+                    reaped = true;
+                    break;
+                }
+                Ok(None) if Instant::now() >= deadline => break,
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                Err(_) => {
+                    let _ = std::thread::Builder::new()
+                        .name("open-external-reaper".into())
+                        .spawn(move || {
+                            let _ = child.wait();
+                        });
+                    return Err(RpcError::new(
                         wire::NOT_READY,
-                        "system_open_failed",
-                        "the system default application could not open the file",
+                        "unable to confirm the system default application launch",
                     ));
                 }
-                reaped = true;
-                break;
-            }
-            Ok(None) if Instant::now() >= deadline => break,
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(_) => {
-                let _ = std::thread::Builder::new()
-                    .name("open-external-reaper".into())
-                    .spawn(move || {
-                        let _ = child.wait();
-                    });
-                return Err(RpcError::new(
-                    wire::NOT_READY,
-                    "unable to confirm the system default application launch",
-                ));
             }
         }
+        if !reaped {
+            let _ = std::thread::Builder::new()
+                .name("open-external-reaper".into())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+        }
+        Ok(json!({"opened": true, "path": norm}))
     }
-    if !reaped {
-        let _ = std::thread::Builder::new()
-            .name("open-external-reaper".into())
-            .spawn(move || {
-                let _ = child.wait();
-            });
-    }
-    Ok(json!({"opened": true, "path": norm}))
 }
 
 pub(crate) fn write<F>(
@@ -829,7 +846,7 @@ where
                     "file already exists",
                 ));
             }
-            if meta.file_type().is_symlink() {
+            if crate::platform::is_reparse_point(&meta) {
                 return Err(coded_error(
                     wire::CONFLICT,
                     "workspace_file_symlink_rejected",
@@ -908,9 +925,9 @@ where
             }
         }
     } else {
-        // Re-check target is not a symlink right before atomic rename.
+        // Re-check target is not a symlink or reparse point right before atomic replace.
         if let Ok(meta) = fs::symlink_metadata(&target)
-            && meta.file_type().is_symlink()
+            && crate::platform::is_reparse_point(&meta)
         {
             return Err(coded_error(
                 wire::CONFLICT,
@@ -918,7 +935,7 @@ where
                 "overwriting symlinks is not allowed",
             ));
         }
-        fs::rename(&tmp_path, &target)
+        crate::platform::replace_file(&tmp_path, &target)
             .map_err(|_| RpcError::new(wire::NOT_READY, "failed to replace workspace file"))?;
         guard.disarm();
     }
@@ -1128,6 +1145,7 @@ mod tests {
     #[test]
     fn write_enforces_cas_create_git_protection_traversal_and_symlinks() {
         let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
         let outside = tempfile::tempdir().unwrap();
 
         // Create nested file

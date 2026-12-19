@@ -160,6 +160,12 @@ impl CoreProcess {
         if let Some(path) = std::env::var_os("PATH") {
             command.env("PATH", path);
         }
+        #[cfg(windows)]
+        for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
         if let Some(token) = token {
             command.env(TOKEN_ENV, token);
         }
@@ -1560,7 +1566,9 @@ async fn restart_after_owned_plugin_crash_reclaims_capacity() {
 #[test]
 fn missing_default_webui_fails_process_startup_without_silent_fallback() {
     let temp = tempfile::tempdir().unwrap();
-    let binary = temp.path().join("progressive-agent");
+    let binary = temp
+        .path()
+        .join(format!("progressive-agent{}", std::env::consts::EXE_SUFFIX));
     fs::copy(env!("CARGO_BIN_EXE_progressive-agent"), &binary).unwrap();
     fs::create_dir(temp.path().join("workspace")).unwrap();
     let config = temp.path().join("core.toml");
@@ -1581,6 +1589,7 @@ token_env = "PA_DEBUG_UI_TOKEN"
 "#,
     )
     .unwrap();
+    #[cfg(unix)]
     let output = Command::new("timeout")
         .args([
             "10",
@@ -1595,6 +1604,40 @@ token_env = "PA_DEBUG_UI_TOKEN"
         .env(TOKEN_ENV, new_token())
         .output()
         .unwrap();
+    #[cfg(windows)]
+    let output = {
+        let mut command = Command::new(&binary);
+        command
+            .args([
+                "--legacy-single-workspace",
+                "--config",
+                config.to_str().unwrap(),
+            ])
+            .current_dir(temp.path())
+            .env_clear()
+            .env(TOKEN_ENV, new_token())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        let mut child = command.spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        child.wait_with_output().unwrap()
+    };
     assert!(
         output
             .status

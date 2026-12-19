@@ -242,6 +242,7 @@ struct RecentEvent {
     event: JournalEvent,
     bytes: usize,
     #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     checked: Option<Box<(JournalPointVersion, u64)>>,
 }
 
@@ -258,6 +259,7 @@ impl RecentEvents {
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn checked(
         &self,
         event_id: Uuid,
@@ -269,6 +271,7 @@ impl RecentEvents {
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn mark_checked(&mut self, event_id: Uuid, version: JournalPointVersion, offset: u64) {
         if let Some(entry) = self
             .entries
@@ -408,6 +411,7 @@ fn open_journal_for_read(path: &Path) -> Result<File> {
 }
 
 #[cfg(test)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn verify_receipt_at(path: &Path, offset: u64, expected: &JournalEvent) -> Result<()> {
     let mut file = open_journal_for_read(path)?;
     check_private_file_metadata(path, &file.metadata()?)?;
@@ -1347,11 +1351,13 @@ impl Storage {
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn journal_full_scan_count(&self) -> u64 {
         self.journal_full_scans
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn event_count_query_plan(
         &self,
         session: Uuid,
@@ -1432,6 +1438,7 @@ impl Storage {
     /// only if it was physically verified at this journal version, durable head
     /// and creation anchor. An eviction or generation change rechecks the log.
     #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn checked_committed_event_in(
         &self,
         session: Uuid,

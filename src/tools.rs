@@ -324,6 +324,7 @@ impl ToolError {
         }
     }
 
+    #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     fn with_command_preflight(mut self, ordinal: usize, hint: &'static str) -> Self {
         self.command_preflight = Some((ordinal, hint));
         self
@@ -763,12 +764,14 @@ pub(crate) fn help_index(definitions: &[Value]) -> Value {
 #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
 mod backend;
 mod process_observation;
+#[cfg(windows)]
+mod windows_backend;
 pub(crate) use process_observation::ProcessTracker;
-#[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+#[cfg(any(all(target_os = "linux", not(target_env = "uclibc")), windows))]
 pub(crate) mod discovery;
-#[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+#[cfg(any(all(target_os = "linux", not(target_env = "uclibc")), windows))]
 pub(crate) const EXECUTOR_DISCOVERY_SUPPORTED: bool = true;
-#[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
+#[cfg(not(any(all(target_os = "linux", not(target_env = "uclibc")), windows)))]
 pub(crate) const EXECUTOR_DISCOVERY_SUPPORTED: bool = false;
 
 #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
@@ -777,7 +780,45 @@ pub(crate) use backend::CredentialProtection;
 pub(crate) use backend::secret_component;
 #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
 pub use backend::{PreparedTool, ToolHost};
+
+#[cfg(windows)]
+pub(crate) use windows_backend::CredentialProtection;
+#[cfg(windows)]
+pub use windows_backend::{PreparedTool, ToolHost};
+
 #[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
+pub(crate) fn secret_component(value: &str) -> bool {
+    let s = value.to_ascii_lowercase();
+    s == ".env"
+        || s.starts_with(".env.")
+        || s == ".ssh"
+        || s == ".gnupg"
+        || s == ".aws"
+        || s == ".azure"
+        || s == ".kube"
+        || s == ".netrc"
+        || s == ".npmrc"
+        || s == ".pypirc"
+        || s == ".git-credentials"
+        || s == "credentials"
+        || s.starts_with("credentials.")
+        || s == "secrets"
+        || s.starts_with("secrets.")
+        || s == "id_rsa"
+        || s.starts_with("id_rsa.")
+        || s.starts_with("id_ed25519")
+        || s.starts_with("id_ecdsa")
+        || s.starts_with("id_dsa")
+        || s.ends_with(".pem")
+        || s.ends_with(".key")
+        || s.ends_with(".p12")
+        || s.ends_with(".pfx")
+        || s.ends_with(".keystore")
+        || s == ".git"
+        || s.starts_with(".progressive-agent-tmp-")
+}
+
+#[cfg(not(any(all(target_os = "linux", not(target_env = "uclibc")), windows)))]
 #[derive(Clone, Default)]
 pub(crate) struct CredentialProtection;
 
@@ -796,7 +837,7 @@ impl ToolHost {
     }
 }
 
-#[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
+#[cfg(not(any(all(target_os = "linux", not(target_env = "uclibc")), windows)))]
 mod unsupported {
     use super::*;
     pub struct ToolHost;
@@ -804,6 +845,7 @@ mod unsupported {
         pub call_id: Uuid,
         pub name: String,
         pub arguments: Value,
+        pub instruction_scopes: Vec<InstructionScope>,
         pub risk: Risk,
         pub risk_reasons: Vec<String>,
         pub summary: String,
@@ -823,12 +865,22 @@ mod unsupported {
         pub(crate) fn workspace_command_rule_reason(&self) -> Option<&'static str> {
             None
         }
+
+        pub(crate) fn confined_builtin_mutation_reason(&self) -> Option<&'static str> {
+            None
+        }
     }
     impl ToolHost {
+        pub fn new(_: &Path, _: ToolSettings) -> Result<Self, ToolError> {
+            Err(err("unsupported_platform"))
+        }
         pub(crate) fn approval_command_execution_boundaries(
             &self,
             _: &PreparedTool,
         ) -> Option<Vec<&'static str>> {
+            None
+        }
+        pub(crate) fn approval_command_cwds(&self, _: &PreparedTool) -> Option<Vec<PathBuf>> {
             None
         }
         pub fn protect(&mut self, _: &Path) -> Result<(), ToolError> {
@@ -986,7 +1038,7 @@ mod unsupported {
         }
     }
 }
-#[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
+#[cfg(not(any(all(target_os = "linux", not(target_env = "uclibc")), windows)))]
 pub use unsupported::{PreparedTool, ToolHost};
 
 #[cfg(all(test, target_os = "linux", not(target_env = "uclibc")))]

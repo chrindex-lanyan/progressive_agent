@@ -173,7 +173,16 @@ async fn preset_search_cancel_closes_inflight_socket() {
         assert_eq!(request_line, "POST /v1/tools/search HTTP/1.1\r\n");
         entered.send(()).unwrap();
         // Keep the upstream response open until the actual worker closes it.
-        socket.read_to_end(&mut Vec::new()).await.unwrap();
+        // Windows reports ConnectionReset when a peer drops a socket mid-request.
+        match socket.read_to_end(&mut Vec::new()).await {
+            Ok(_) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ) => {}
+            Err(err) => panic!("unexpected peer read error: {err}"),
+        }
     });
 
     let cancel = CancellationToken::new();

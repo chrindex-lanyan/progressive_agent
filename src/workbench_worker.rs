@@ -1,6 +1,6 @@
 //! Core side of the private workbench stdio transport. It is not an ingress:
 //! the supervisor owns these pipes and separately authenticates operators.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) mod credential_frame;
 
 use crate::{
@@ -33,9 +33,9 @@ use uuid::Uuid;
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const WORK_LIMIT: usize = 32;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const BINDING_FILE: &str = "workbench-binding.json";
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 const TEMP_BINDING_PREFIX: &str = ".workbench-binding-";
 
 #[derive(PartialEq, Eq, serde::Serialize, Deserialize)]
@@ -78,10 +78,36 @@ impl Directory {
                 inode: metadata.ino(),
             })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            ensure!(
+                path.is_absolute() && path.parent().is_some() && path.to_str().is_some(),
+                "worker directory must be an absolute non-root UTF-8 path"
+            );
+            let canonical = crate::platform::canonicalize_normalized(path)
+                .context("cannot resolve worker directory")?;
+            ensure!(
+                crate::platform::paths_equal(&canonical, path),
+                "worker directory must be canonical"
+            );
+            let metadata =
+                std::fs::symlink_metadata(&canonical).context("cannot inspect worker directory")?;
+            ensure!(
+                metadata.is_dir() && !crate::platform::is_reparse_point(&metadata),
+                "worker path must name a real directory"
+            );
+            let _ = private;
+            let (device, inode) = crate::platform::path_identity_hash(&canonical);
+            Ok(Self {
+                path: canonical,
+                device,
+                inode,
+            })
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = (path, private);
-            anyhow::bail!("workbench worker is supported on Linux only");
+            anyhow::bail!("workbench worker is supported on Linux and Windows only");
         }
     }
 
@@ -98,7 +124,7 @@ impl Directory {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[derive(serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SavedBinding {
@@ -425,9 +451,98 @@ impl Binding {
         self.recheck()
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    fn check_or_pin_data_directory(&self, publish_default: bool) -> Result<()> {
+        use std::io::{ErrorKind, Read, Write};
+        use std::{fs, io};
+        fn read(path: &Path) -> Result<Option<SavedBinding>> {
+            let meta = match fs::symlink_metadata(path) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error).context("cannot inspect worker binding"),
+            };
+            ensure!(
+                meta.is_file() && !crate::platform::is_reparse_point(&meta),
+                "worker binding is not a regular file"
+            );
+            const MAX_BYTES: u64 = 16_384;
+            let file = fs::File::open(path).context("cannot open worker binding")?;
+            let mut bytes = Vec::new();
+            file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+            ensure!(
+                bytes.len() as u64 <= MAX_BYTES,
+                "worker binding exceeds size limit"
+            );
+            serde_json::from_slice(&bytes)
+                .context("worker binding is invalid")
+                .map(Some)
+        }
+        self.recheck()?;
+        let target = self.data.path.join(BINDING_FILE);
+        if let Some(old) = read(&target)? {
+            ensure!(
+                old.version == 1
+                    && crate::platform::paths_equal(&old.workspace.path, &self.workspace.path)
+                    && old.workspace.inode == self.workspace.inode,
+                "worker data directory is bound to another workspace identity"
+            );
+            return self.recheck();
+        }
+        if self.default_store && !publish_default {
+            return Ok(());
+        }
+        if !self.default_store {
+            for entry in fs::read_dir(&self.data.path)? {
+                let name = entry?.file_name();
+                ensure!(
+                    name == BINDING_FILE
+                        || name == crate::workspace_settings::SETTINGS_FILE
+                        || name == crate::ingress_settings::SETTINGS_FILE
+                        || name.to_str().is_some_and(|n| n
+                            .strip_prefix(TEMP_BINDING_PREFIX)
+                            .is_some_and(|tail| Uuid::parse_str(tail).is_ok())),
+                    "worker data directory contains data without a workbench binding"
+                );
+            }
+        }
+        let temporary = self
+            .data
+            .path
+            .join(format!("{TEMP_BINDING_PREFIX}{}", Uuid::new_v4()));
+        let publish = (|| -> Result<()> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)?;
+            file.write_all(&serde_json::to_vec(&SavedBinding {
+                version: 1,
+                workspace: Directory {
+                    path: self.workspace.path.clone(),
+                    device: self.workspace.device,
+                    inode: self.workspace.inode,
+                },
+            })?)?;
+            file.sync_all()?;
+            drop(file);
+            match fs::hard_link(&temporary, &target) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+                Err(error) => Err(error.into()),
+            }
+        })();
+        let _ = fs::remove_file(&temporary);
+        publish?;
+        let saved = read(&target)?.context("worker binding disappeared")?;
+        ensure!(
+            saved.version == 1 && saved.workspace == self.workspace,
+            "worker data directory is bound to another workspace identity"
+        );
+        self.recheck()
+    }
+
+    #[cfg(not(any(target_os = "linux", windows)))]
     fn check_or_pin_data_directory(&self, _publish_default: bool) -> Result<()> {
-        anyhow::bail!("workbench worker is supported on Linux only");
+        anyhow::bail!("workbench worker is supported on Linux and Windows only");
     }
 
     pub fn persistent_workspace_id(&self, storage: &Storage) -> Result<Uuid> {
@@ -455,7 +570,7 @@ impl Binding {
     ) -> Result<()> {
         // Unlike tokio::io::stdin, real asynchronous pipe endpoints do not
         // leave a blocking read keeping the runtime alive after SIGTERM.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             let (input, output) = (pipes.input, pipes.output);
             core.recover_team_dispatches().await?;
@@ -467,10 +582,10 @@ impl Binding {
                 "device":self.workspace.device, "inode":self.workspace.inode, "max_clients":config.max_clients});
             serve(&core, self, input, output, ready, shutdown).await
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = (core, workspace_id, config, pipes, shutdown);
-            anyhow::bail!("workbench worker is supported on Linux only");
+            anyhow::bail!("workbench worker is supported on Linux and Windows only");
         }
     }
 }
@@ -482,27 +597,31 @@ pub struct Pipes {
     input: tokio::net::unix::pipe::Receiver,
     #[cfg(target_os = "linux")]
     output: tokio::net::unix::pipe::Sender,
+    #[cfg(windows)]
+    input: tokio::io::Stdin,
+    #[cfg(windows)]
+    output: tokio::io::Stdout,
 }
 
 impl Pipes {
     #[doc(hidden)]
     pub async fn read_credential_reservations(&mut self) -> Result<Vec<(PathBuf, PathBuf)>> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             Ok(credential_frame::read(&mut self.input).await?)
         }
-        #[cfg(not(target_os = "linux"))]
-        anyhow::bail!("workbench worker is supported on Linux only");
+        #[cfg(not(any(target_os = "linux", windows)))]
+        anyhow::bail!("workbench worker is supported on Linux and Windows only");
     }
 
     #[doc(hidden)]
     pub async fn read_ssh_target(&mut self) -> Result<pa_plugin_protocol::workspace::SshTarget> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             Ok(credential_frame::read_ssh_target(&mut self.input).await?)
         }
-        #[cfg(not(target_os = "linux"))]
-        anyhow::bail!("workbench worker is supported on Linux only");
+        #[cfg(not(any(target_os = "linux", windows)))]
+        anyhow::bail!("workbench worker is supported on Linux and Windows only");
     }
 
     pub fn from_stdio() -> Result<Self> {
@@ -523,8 +642,15 @@ impl Pipes {
                 .context("worker stdout must be a pipe")?;
             Ok(Self { input, output })
         }
-        #[cfg(not(target_os = "linux"))]
-        anyhow::bail!("workbench worker is supported on Linux only");
+        #[cfg(windows)]
+        {
+            Ok(Self {
+                input: tokio::io::stdin(),
+                output: tokio::io::stdout(),
+            })
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        anyhow::bail!("workbench worker is supported on Linux and Windows only");
     }
 }
 

@@ -3,12 +3,14 @@ use super::*;
 use crate::config::IngressConfig;
 use serde_json::{Value, json};
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
 fn private_root() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(root.path().join("data")).unwrap();
+    #[cfg(unix)]
     std::fs::set_permissions(
         root.path().join("data"),
         std::fs::Permissions::from_mode(0o700),
@@ -19,6 +21,7 @@ fn private_root() -> tempfile::TempDir {
 
 fn write_overlay_fixture(path: &Path, bytes: &[u8]) {
     fs::write(path, bytes).unwrap();
+    #[cfg(unix)]
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
 }
 
@@ -86,8 +89,16 @@ fn overlay_is_private_bounded_and_cas_guarded() {
 
     let mut next = base();
     next.name = "custom-plugin".into();
-    next.command = Some("/opt/plugin/run".into());
-    next.cwd = Some("/tmp/plugin-work".into());
+    #[cfg(unix)]
+    {
+        next.command = Some("/opt/plugin/run".into());
+        next.cwd = Some("/tmp/plugin-work".into());
+    }
+    #[cfg(windows)]
+    {
+        next.command = Some(r"C:\opt\plugin\run.exe".into());
+        next.cwd = Some(r"C:\tmp\plugin-work".into());
+    }
     next.args = vec!["--mode".into(), "safe".into()];
     next.env_allowlist = vec!["PATH".into(), "PA_DEBUG_UI_TOKEN".into()];
     next.config = json!({"bind":"127.0.0.1","port":9999});
@@ -95,9 +106,12 @@ fn overlay_is_private_bounded_and_cas_guarded() {
     assert_eq!(saved.version, SETTINGS_VERSION);
     assert_eq!(saved.revision, 1);
     let path = owner.path();
-    let metadata = std::fs::metadata(&path).unwrap();
-    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
-    assert_eq!(metadata.nlink(), 1);
+    #[cfg(unix)]
+    {
+        let metadata = std::fs::metadata(&path).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        assert_eq!(metadata.nlink(), 1);
+    }
     let loaded = owner.load().unwrap().unwrap();
     assert_eq!(json_of(&loaded.ingress), json_of(&next));
     assert_eq!(owner.revision().unwrap(), 1);
@@ -198,6 +212,7 @@ fn startup_uses_valid_overlay_and_falls_back_static_on_corruption() {
     assert_eq!(owner.load().unwrap().unwrap().revision, 1);
 
     std::fs::write(owner.path(), b"not json").unwrap();
+    #[cfg(unix)]
     std::fs::set_permissions(owner.path(), std::fs::Permissions::from_mode(0o600)).unwrap();
     let (effective, source, warning) = owner.startup();
     assert_eq!(json_of(&effective), json_of(&base()));
@@ -205,10 +220,13 @@ fn startup_uses_valid_overlay_and_falls_back_static_on_corruption() {
     assert_eq!(warning.as_deref(), Some("ingress_settings_file_invalid"));
     assert_eq!(owner.load().err().unwrap().kind(), "invalid");
 
-    owner.reset(None).unwrap();
-    std::fs::write(owner.path(), b"{}").unwrap();
-    std::fs::set_permissions(owner.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
-    assert_eq!(owner.load().err().unwrap().kind(), "insecure");
+    #[cfg(unix)]
+    {
+        owner.reset(None).unwrap();
+        std::fs::write(owner.path(), b"{}").unwrap();
+        std::fs::set_permissions(owner.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(owner.load().err().unwrap().kind(), "insecure");
+    }
 }
 
 #[test]
@@ -442,6 +460,7 @@ fn invalid_or_insecure_files_have_no_recovery_revision() {
         (2, 9, &valid_legacy, 0o600, "invalid"),
         (1, 0, &valid_legacy, 0o600, "invalid"),
         (1, 9, &invalid_legacy, 0o600, "invalid"),
+        #[cfg(unix)]
         (1, 9, &valid_legacy, 0o644, "insecure"),
     ] {
         let bytes = serde_json::to_vec(
@@ -449,7 +468,10 @@ fn invalid_or_insecure_files_have_no_recovery_revision() {
         )
         .unwrap();
         write_overlay_fixture(&owner.path(), &bytes);
+        #[cfg(unix)]
         fs::set_permissions(owner.path(), fs::Permissions::from_mode(mode)).unwrap();
+        #[cfg(not(unix))]
+        let _ = mode;
         let error = owner.load().err().unwrap();
         assert_eq!(error.kind(), kind);
         assert_eq!(error.rejected_revision(), None);

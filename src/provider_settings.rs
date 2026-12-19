@@ -95,7 +95,7 @@ pub(crate) fn resolve_credential_reference(path: &Path) -> std::io::Result<PathB
         return Err(unavailable());
     }
     for ancestor in path.ancestors() {
-        match ancestor.canonicalize() {
+        match crate::platform::canonicalize_normalized(ancestor) {
             Ok(resolved) => {
                 let suffix = path.strip_prefix(ancestor).map_err(|_| unavailable())?;
                 if !suffix

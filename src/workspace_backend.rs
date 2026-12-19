@@ -187,7 +187,11 @@ impl WorkspaceLocation {
 
     pub fn display_name(&self) -> &str {
         match self {
-            Self::Local { root } => root.file_name().and_then(|s| s.to_str()).unwrap_or("/"),
+            Self::Local { root } => root
+                .file_name()
+                .and_then(|s| s.to_str())
+                .or_else(|| root.to_str().filter(|s| !s.is_empty()))
+                .unwrap_or("/"),
             Self::Ssh { remote_root, .. } => remote_root
                 .trim_end_matches('/')
                 .rsplit('/')
@@ -499,7 +503,7 @@ impl WorkspaceBackend for LocalBackend {
         writable: bool,
         params: Value,
     ) -> Result<Value, RpcError> {
-        #[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
+        #[cfg(not(any(all(target_os = "linux", not(target_env = "uclibc")), windows)))]
         {
             let _ = (op, writable, params);
             return Err(RpcError::new(
@@ -507,7 +511,7 @@ impl WorkspaceBackend for LocalBackend {
                 "workspace files are unavailable on this platform",
             ));
         }
-        #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+        #[cfg(any(all(target_os = "linux", not(target_env = "uclibc")), windows))]
         {
             let root = self.tools.workspace_root();
             let checker = self.tools.snapshot_protected_paths();
@@ -1174,15 +1178,28 @@ mod tests {
 
     #[test]
     fn workspace_location_validates_local_and_ssh_variants() {
-        let local = WorkspaceLocation::local("/home/user/project");
+        #[cfg(windows)]
+        let (local_path, root_path, traversal_path, bad_ctrl_path) = (
+            r"C:\home\user\project",
+            r"C:\",
+            r"C:\tmp\..\etc",
+            "C:\\tmp\\bad\nname",
+        );
+        #[cfg(not(windows))]
+        let (local_path, root_path, traversal_path, bad_ctrl_path) =
+            ("/home/user/project", "/", "/tmp/../etc", "/tmp/bad\nname");
+        let local = WorkspaceLocation::local(local_path);
         assert!(local.validate().is_ok());
         assert_eq!(local.wire_location(), "local");
         assert_eq!(local.backend_kind(), "local");
         assert!(local.is_local());
         assert!(!local.is_remote());
-        assert_eq!(local.local_root(), Some(Path::new("/home/user/project")));
+        assert_eq!(local.local_root(), Some(Path::new(local_path)));
         assert_eq!(local.display_name(), "project");
-        assert_eq!(WorkspaceLocation::local("/").display_name(), "/");
+        assert_eq!(
+            WorkspaceLocation::local(root_path).display_name(),
+            root_path
+        );
 
         assert_eq!(
             WorkspaceLocation::local("").validate(),
@@ -1193,11 +1210,11 @@ mod tests {
             Err(WorkspaceLocationError::RelativeLocalRoot)
         );
         assert_eq!(
-            WorkspaceLocation::local("/tmp/../etc").validate(),
+            WorkspaceLocation::local(traversal_path).validate(),
             Err(WorkspaceLocationError::ParentTraversal)
         );
         assert_eq!(
-            WorkspaceLocation::local("/tmp/bad\nname").validate(),
+            WorkspaceLocation::local(bad_ctrl_path).validate(),
             Err(WorkspaceLocationError::InvalidControlCharacter)
         );
 
@@ -1289,7 +1306,7 @@ mod tests {
         ));
     }
 
-    #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+    #[cfg(any(all(target_os = "linux", not(target_env = "uclibc")), windows))]
     #[test]
     fn local_backend_resolves_and_enforces_workspace_file_ops_and_protection() {
         let temp = tempfile::tempdir().unwrap();
@@ -1361,6 +1378,7 @@ mod tests {
         assert_eq!(term_err.data.unwrap()["code"], "terminal_unavailable");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn plugin_workspace_backend_routes_file_ops_and_rejects_open_external() {
         use std::os::unix::fs::PermissionsExt;

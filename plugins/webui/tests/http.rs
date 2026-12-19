@@ -191,16 +191,22 @@ async fn embedded_assets_headers_and_auth_recovery_work_in_a_foreign_directory()
     let root = tempfile::tempdir().unwrap();
     let sentinel = "private-state-sentinel-do-not-serve";
     std::fs::write(root.path().join("state.sqlite"), sentinel).unwrap();
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_webui"))
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_webui"));
+    command
         .current_dir(root.path())
         .env_clear()
         .env("PA_DEBUG_UI_TOKEN", TOKEN)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+        if let Some(val) = std::env::var_os(key) {
+            command.env(key, val);
+        }
+    }
+    let mut child = command.spawn().unwrap();
     let mut input = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
     let init = json!({"jsonrpc":"2.0", "id":1, "method":"plugin.initialize", "params":{

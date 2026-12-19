@@ -987,6 +987,7 @@ pub(super) mod image_submit_worker_pause {
 
     static GATES: Mutex<BTreeMap<(Uuid, Stage), Gate>> = Mutex::new(BTreeMap::new());
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn install(
         session: Uuid,
         stage: Stage,

@@ -100,6 +100,10 @@ fn workbench_pin_allows_private_and_reserved_paths_but_not_a_retarget() {
 }
 
 fn catalog() -> ProviderCatalog {
+    #[cfg(unix)]
+    let key_file = "/tmp/pa-test-settings-provider.key";
+    #[cfg(windows)]
+    let key_file = r"C:\tmp\pa-test-settings-provider.key";
     serde_json::from_value(serde_json::json!({
         "default": {"provider_id": "alpha", "model_id": "m1"},
         "providers": {
@@ -109,7 +113,7 @@ fn catalog() -> ProviderCatalog {
                 "profile": "open_ai",
                 "base_url": "http://127.0.0.1:9/v1",
                 "api_key_env": "PA_TEST_SETTINGS_KEY_MUST_NOT_BE_READ",
-                "api_key_file": "/tmp/pa-test-settings-provider.key",
+                "api_key_file": key_file,
                 "connect_timeout_ms": 1000,
                 "idle_timeout_ms": 2000,
                 "total_timeout_ms": 3000,
@@ -290,11 +294,9 @@ fn save_is_private_atomic_and_round_trips_exactly() {
     assert!(raw.contains("PA_TEST_HEADER_MUST_NOT_BE_READ"));
     assert!(raw.contains("PA_TEST_SETTINGS_KEY_MUST_NOT_BE_READ"));
     // A credential file reference is catalog configuration, not a secret.
-    assert_eq!(
-        loaded.providers["alpha"].api_key_file,
-        "/tmp/pa-test-settings-provider.key"
-    );
-    assert!(raw.contains("/tmp/pa-test-settings-provider.key"));
+    let expected_key_file = &catalog().providers["alpha"].api_key_file;
+    assert_eq!(loaded.providers["alpha"].api_key_file, *expected_key_file);
+    assert!(raw.contains(&serde_json::to_string(expected_key_file).unwrap()));
 
     let mut replacement = catalog();
     replacement
@@ -405,6 +407,9 @@ fn unusable_files_are_rejected_with_static_errors() {
         std::fs::remove_file(&path).unwrap();
     }
 
+    #[cfg(not(unix))]
+    let _ = std::fs::remove_file(&path);
+
     std::fs::create_dir(&path).unwrap();
     assert_eq!(settings.load().unwrap_err().kind(), "insecure");
     std::fs::remove_dir(&path).unwrap();
@@ -480,7 +485,6 @@ fn revision_is_content_addressed_stable_and_restart_safe() {
 
 #[test]
 fn revision_uses_the_config_baseline_when_the_file_is_not_effective() {
-    use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("data");
     private_dir(&data);
@@ -488,14 +492,18 @@ fn revision_uses_the_config_baseline_when_the_file_is_not_effective() {
     let baseline = settings.config_revision().unwrap();
     assert_eq!(settings.revision().unwrap(), baseline);
 
-    // Insecure mode is rejected by startup, so the configured baseline stays
-    // the effective revision.
-    std::fs::write(settings.path(), serde_json::to_vec(&catalog()).unwrap()).unwrap();
-    std::fs::set_permissions(settings.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
-    assert_eq!(settings.revision().unwrap(), baseline);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Insecure mode is rejected by startup, so the configured baseline stays
+        // the effective revision.
+        std::fs::write(settings.path(), serde_json::to_vec(&catalog()).unwrap()).unwrap();
+        std::fs::set_permissions(settings.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(settings.revision().unwrap(), baseline);
+        std::fs::set_permissions(settings.path(), std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
 
     // Malformed and unknown-field files are also ineffective.
-    std::fs::set_permissions(settings.path(), std::fs::Permissions::from_mode(0o600)).unwrap();
     std::fs::write(settings.path(), b"{ not json").unwrap();
     assert_eq!(settings.revision().unwrap(), baseline);
     std::fs::write(settings.path(), br#"{"unknown":true}"#).unwrap();

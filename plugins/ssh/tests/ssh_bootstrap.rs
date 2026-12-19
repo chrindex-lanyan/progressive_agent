@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg(target_os = "linux")]
 //! Real end-to-end SSHv2 tests against an embedded `russh::server`.
 //!
 //! Exercises TOFU host-key confirmation, host-key mismatch fail-closed,

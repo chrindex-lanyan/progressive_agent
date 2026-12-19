@@ -861,7 +861,7 @@ fn preset_ssh_seeding_is_non_fatal_idempotent_and_respects_uninstall() {
     );
     assert_eq!(ssh_row["version"], "0.1.1");
     assert!(
-        ssh_row["source_path"].as_str().unwrap().ends_with("/ssh"),
+        Path::new(ssh_row["source_path"].as_str().unwrap()).ends_with("ssh"),
         "source_path should point to new bundled dir: {ssh_row}"
     );
 

@@ -1544,10 +1544,11 @@ pub fn default_bundled_plugins_dir() -> Option<PathBuf> {
 
 fn is_preset_source_path(source_path: &str, bundled_preset_dir: &Path) -> bool {
     let source = Path::new(source_path);
-    let target =
-        fs::canonicalize(bundled_preset_dir).unwrap_or_else(|_| bundled_preset_dir.to_path_buf());
-    let existing = fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
-    existing == target
+    let target = crate::platform::canonicalize_normalized(bundled_preset_dir)
+        .unwrap_or_else(|_| bundled_preset_dir.to_path_buf());
+    let existing =
+        crate::platform::canonicalize_normalized(source).unwrap_or_else(|_| source.to_path_buf());
+    crate::platform::paths_equal(&existing, &target)
         || source_path.contains("/.mount_")
         || source_path.contains("/desktop-runtime/")
 }
@@ -1768,7 +1769,7 @@ fn load_manifest_from_path(raw_path: &str) -> Result<LoadedManifest, RpcError> {
             "plugin path must be an absolute path",
         ));
     }
-    let canonical = fs::canonicalize(input).map_err(|_| {
+    let canonical = crate::platform::canonicalize_normalized(input).map_err(|_| {
         RpcError::invalid_params("plugin path does not exist or is unreadable")
             .with_data(json!({"field": "path", "code": "manifest_not_found"}))
     })?;

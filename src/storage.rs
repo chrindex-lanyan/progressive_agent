@@ -147,7 +147,7 @@ mod questions;
 mod recall;
 mod session_search;
 pub(crate) use session_search::ListSessionPage;
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) use session_search::read_workbench_session_page;
 mod session_artifacts;
 pub(crate) use session_artifacts::{transcript_artifact_origins, transcript_artifacts};
@@ -215,7 +215,7 @@ pub struct Storage {
     data_dir: PathBuf,
     workspace_id: Uuid,
     workspace_gate: Arc<crate::workspace_gate::WorkspaceGate>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     workspace_root: Option<workspaces::RootBinding>,
     poisoned: Arc<AtomicBool>,
     asset_pages: Arc<assets::AssetPages>,
@@ -1606,7 +1606,7 @@ pub(crate) fn private_dir(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
             ensure!(
-                metadata.is_dir() && !metadata.file_type().is_symlink(),
+                metadata.is_dir() && !crate::platform::is_reparse_point(&metadata),
                 "expected a real directory: {}",
                 path.display()
             );
@@ -1623,6 +1623,7 @@ pub(crate) fn private_dir(path: &Path) -> Result<()> {
     if !parent.exists() {
         private_dir(parent)?;
     }
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -1665,7 +1666,7 @@ fn check_private_file(path: &Path) -> Result<()> {
 
 fn check_private_file_metadata(path: &Path, metadata: &fs::Metadata) -> Result<()> {
     ensure!(
-        metadata.is_file() && !metadata.file_type().is_symlink(),
+        metadata.is_file() && !crate::platform::is_reparse_point(metadata),
         "expected a real file: {}",
         path.display()
     );
@@ -1707,10 +1708,21 @@ fn sync_dir(path: &Path) -> Result<()> {
             .with_context(|| format!("sync directory {}", path.display()))?;
         Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        ensure!(
+            fs::metadata(path)
+                .with_context(|| format!("inspect directory {}", path.display()))?
+                .is_dir(),
+            "path {} is not a directory",
+            path.display()
+        );
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = path;
-        anyhow::bail!("directory durability is only supported on Unix");
+        anyhow::bail!("directory durability is only supported on Unix or Windows");
     }
 }
 

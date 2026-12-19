@@ -66,7 +66,7 @@ pub(super) fn default_user_dir() -> Option<PathBuf> {
     }
     #[cfg(not(test))]
     {
-        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".agents/skills"))
+        crate::platform::user_home_dir().map(|home| home.join(".agents").join("skills"))
     }
 }
 

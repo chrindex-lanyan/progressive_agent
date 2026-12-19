@@ -804,6 +804,29 @@ fn sanitized_catalog_and_all_debug_surfaces_hide_transport_secrets() {
 // sanitized projection only reports whether one is configured.
 // ---------------------------------------------------------------------------
 
+#[cfg(windows)]
+const KEY_FILE_PATH: &str = r"C:\run\pa-test\provider.key";
+#[cfg(not(windows))]
+const KEY_FILE_PATH: &str = "/run/pa-test/provider.key";
+
+#[cfg(windows)]
+const KEY_FILE_CATALOG: &str = r#"
+[default]
+provider_id = "file"
+model_id = "m"
+[providers.file]
+name = "File provider"
+profile = "open_ai"
+base_url = "http://127.0.0.1:9/v1"
+api_key_env = ""
+api_key_file = 'C:\run\pa-test\provider.key'
+[providers.file.models.m]
+wire_model = "wire-file"
+context_window = 32768
+max_output_tokens = 1024
+"#;
+
+#[cfg(not(windows))]
 const KEY_FILE_CATALOG: &str = r#"
 [default]
 provider_id = "file"
@@ -827,23 +850,17 @@ fn credential_file_reference_round_trips_and_validation_never_reads_it() {
     catalog.validate().unwrap();
     let selection = catalog.default.clone().unwrap();
     let resolved = catalog.resolve(&selection).unwrap();
-    assert_eq!(resolved.api_key_file, "/run/pa-test/provider.key");
+    assert_eq!(resolved.api_key_file, KEY_FILE_PATH);
     assert_eq!(resolved.config.api_key_env, "");
 
     // Editable JSON keeps the path so settings can round trip it.
     let json = serde_json::to_value(&catalog).unwrap();
-    assert_eq!(
-        json["providers"]["file"]["api_key_file"],
-        "/run/pa-test/provider.key"
-    );
+    assert_eq!(json["providers"]["file"]["api_key_file"], KEY_FILE_PATH);
     let roundtrip: ProviderCatalog = serde_json::from_value(json).unwrap();
-    assert_eq!(
-        roundtrip.providers["file"].api_key_file,
-        "/run/pa-test/provider.key"
-    );
+    assert_eq!(roundtrip.providers["file"].api_key_file, KEY_FILE_PATH);
     let sanitized = catalog.sanitized().to_string();
     assert!(sanitized.contains("\"api_key_file_configured\":true"));
-    assert!(!sanitized.contains("/run/pa-test/provider.key"));
+    assert!(!sanitized.contains(KEY_FILE_PATH));
 
     // Empty path means not configured, for both serialize directions.
     catalog.providers.get_mut("file").unwrap().api_key_file = String::new();
@@ -858,11 +875,15 @@ fn credential_file_reference_round_trips_and_validation_never_reads_it() {
 #[test]
 fn credential_file_reference_requires_an_absolute_bounded_path() {
     let mut catalog: ProviderCatalog = toml::from_str(KEY_FILE_CATALOG).unwrap();
+    #[cfg(windows)]
+    let (prefix, over_len, max_len) = (r"C:\", 4094, 4093);
+    #[cfg(not(windows))]
+    let (prefix, over_len, max_len) = ("/", 4096, 4095);
     for invalid in [
         "relative/provider.key".to_string(),
         "provider.key".to_string(),
-        "/tmp/pa\0key".to_string(),
-        format!("/{}", "a".repeat(4096)),
+        format!("{prefix}tmp/pa\0key"),
+        format!("{prefix}{}", "a".repeat(over_len)),
     ] {
         catalog.providers.get_mut("file").unwrap().api_key_file = invalid;
         let error = catalog.validate().unwrap_err();
@@ -877,7 +898,7 @@ fn credential_file_reference_requires_an_absolute_bounded_path() {
     assert!(catalog.validate().is_err());
 
     let provider = catalog.providers.get_mut("file").unwrap();
-    provider.api_key_file = format!("/{}", "b".repeat(4095));
+    provider.api_key_file = format!("{prefix}{}", "b".repeat(max_len));
     provider.api_key_env = String::new();
     catalog.validate().unwrap();
 }

@@ -333,7 +333,7 @@ struct FileStamp {
     changed: (i64, i64),
 }
 
-#[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+#[cfg(any(all(target_os = "linux", not(target_env = "uclibc")), windows))]
 fn diagnostic(code: &'static str, source: Option<String>) -> InstructionDiagnostic {
     InstructionDiagnostic { code, source }
 }
@@ -994,7 +994,381 @@ mod linux_impl {
     }
 }
 
-#[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
+#[cfg(windows)]
+mod windows_impl {
+    use super::*;
+    use crate::platform::{canonicalize_normalized, is_reparse_point, paths_equal};
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    struct Workspace {
+        root_path: PathBuf,
+    }
+
+    fn sha256(bytes: &[u8]) -> String {
+        let digest = Sha256::digest(bytes);
+        let mut text = String::with_capacity(64);
+        for byte in digest {
+            use std::fmt::Write as _;
+            write!(&mut text, "{byte:02x}").expect("writing to String cannot fail");
+        }
+        text
+    }
+
+    fn read_bounded<R: Read>(reader: &mut R, max: usize) -> Result<Vec<u8>, &'static str> {
+        let mut bytes = Vec::new();
+        let mut buffer = [0u8; 8192];
+        loop {
+            let count = reader.read(&mut buffer).map_err(|_| "unreadable")?;
+            if count == 0 {
+                break;
+            }
+            if bytes.len().saturating_add(count) > max {
+                return Err("file_too_large");
+            }
+            bytes.extend_from_slice(&buffer[..count]);
+        }
+        Ok(bytes)
+    }
+
+    fn file_content(bytes: Vec<u8>) -> Result<FileContent, &'static str> {
+        let text = std::str::from_utf8(&bytes).map_err(|_| "not_utf8")?;
+        if text.contains('\0') {
+            return Err("nul_byte");
+        }
+        Ok(FileContent {
+            content: text.to_owned(),
+        })
+    }
+
+    fn read_regular_file(
+        path: &Path,
+        expected: &Path,
+        source: &str,
+    ) -> Result<Option<FileContent>, InstructionDiagnostic> {
+        let metadata = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(diagnostic("unreadable", Some(source.to_owned()))),
+        };
+        if is_reparse_point(&metadata) || !metadata.is_file() {
+            return Err(diagnostic("not_regular_file", Some(source.to_owned())));
+        }
+        if metadata.len() > MAX_INSTRUCTION_FILE_BYTES as u64 {
+            return Err(diagnostic("file_too_large", Some(source.to_owned())));
+        }
+        let canonical = match canonicalize_normalized(path) {
+            Ok(canonical) => canonical,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(diagnostic("unreadable", Some(source.to_owned()))),
+        };
+        if !paths_equal(&canonical, expected) {
+            return Err(diagnostic("path_escape", Some(source.to_owned())));
+        }
+        let mut file = match std::fs::File::open(&canonical) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(diagnostic("unreadable", Some(source.to_owned()))),
+        };
+        let bytes = read_bounded(&mut file, MAX_INSTRUCTION_FILE_BYTES)
+            .map_err(|code| diagnostic(code, Some(source.to_owned())))?;
+        let after = file
+            .metadata()
+            .map_err(|_| diagnostic("unreadable", Some(source.to_owned())))?;
+        if bytes.len() as u64 != after.len() || after.len() != metadata.len() {
+            return Err(diagnostic("conflict", Some(source.to_owned())));
+        }
+        match file_content(bytes) {
+            Ok(content) => Ok(Some(content)),
+            Err(code) => Err(diagnostic(code, Some(source.to_owned()))),
+        }
+    }
+
+    impl Workspace {
+        fn open(root: &Path) -> Result<Self, InstructionDiagnostic> {
+            let root_path =
+                canonicalize_normalized(root).map_err(|_| diagnostic("invalid_workspace", None))?;
+            let metadata =
+                std::fs::metadata(&root_path).map_err(|_| diagnostic("invalid_workspace", None))?;
+            if !metadata.is_dir() {
+                return Err(diagnostic("invalid_workspace", None));
+            }
+            Ok(Self { root_path })
+        }
+
+        fn open_dir(&self, relative: &Path) -> Result<Option<PathBuf>, InstructionDiagnostic> {
+            let mut current = self.root_path.clone();
+            for component in relative.components() {
+                let Component::Normal(part) = component else {
+                    return Err(diagnostic("invalid_scope_path", None));
+                };
+                current.push(part);
+                match std::fs::symlink_metadata(&current) {
+                    Ok(metadata) if is_reparse_point(&metadata) => {
+                        return Err(diagnostic("path_escape", Some(display_relative(relative))));
+                    }
+                    Ok(metadata) if !metadata.is_dir() => {
+                        return Err(diagnostic("unreadable", Some(display_relative(relative))));
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(_) => {
+                        return Err(diagnostic("unreadable", Some(display_relative(relative))));
+                    }
+                }
+            }
+            let canonical = match canonicalize_normalized(&current) {
+                Ok(canonical) => canonical,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(_) => return Err(diagnostic("unreadable", Some(display_relative(relative)))),
+            };
+            if !paths_equal(&canonical, &current) {
+                return Err(diagnostic("path_escape", Some(display_relative(relative))));
+            }
+            Ok(Some(canonical))
+        }
+
+        fn read_in_dir(
+            &self,
+            directory: &Path,
+            source: &str,
+        ) -> Result<Option<FileContent>, InstructionDiagnostic> {
+            let file_path = directory.join(PROJECT_INSTRUCTION_PATH);
+            read_regular_file(&file_path, &file_path, source)
+        }
+
+        fn read_workspace_file(
+            &self,
+            relative: &Path,
+            source: &str,
+        ) -> Result<Option<FileContent>, InstructionDiagnostic> {
+            let parent = relative
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let dir_path = if parent == Path::new(".") {
+                self.root_path.clone()
+            } else {
+                match self.open_dir(parent)? {
+                    Some(directory) => directory,
+                    None => return Ok(None),
+                }
+            };
+            let Some(name) = relative.file_name() else {
+                return Err(diagnostic("unreadable", Some(source.to_owned())));
+            };
+            let file_path = dir_path.join(name);
+            read_regular_file(&file_path, &file_path, source)
+        }
+    }
+
+    fn validate_user_path(path: &Path) -> Result<(), InstructionDiagnostic> {
+        if path.as_os_str().is_empty()
+            || !path.is_absolute()
+            || path.to_string_lossy().contains('\0')
+        {
+            return Err(diagnostic("invalid_user_path", None));
+        }
+        let mut components = path.components();
+        if !matches!(components.next(), Some(Component::Prefix(_)))
+            || !matches!(components.next(), Some(Component::RootDir))
+            || !components.all(|component| matches!(component, Component::Normal(_)))
+            || path.file_name().is_none()
+        {
+            return Err(diagnostic("invalid_user_path", None));
+        }
+        Ok(())
+    }
+
+    fn read_user_file(
+        path: &Path,
+        label: &str,
+    ) -> Result<Option<FileContent>, InstructionDiagnostic> {
+        validate_user_path(path)?;
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .ok_or_else(|| diagnostic("invalid_user_path", None))?;
+        let parent_meta = match std::fs::symlink_metadata(parent) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(diagnostic("unreadable", Some(label.to_owned()))),
+        };
+        if is_reparse_point(&parent_meta) {
+            return Err(diagnostic("path_escape", Some(label.to_owned())));
+        }
+        if !parent_meta.is_dir() {
+            return Err(diagnostic("not_regular_file", Some(label.to_owned())));
+        }
+        let canonical_parent = canonicalize_normalized(parent)
+            .map_err(|_| diagnostic("unreadable", Some(label.to_owned())))?;
+        if !paths_equal(&canonical_parent, parent) {
+            return Err(diagnostic("path_escape", Some(label.to_owned())));
+        }
+        let Some(name) = path.file_name() else {
+            return Err(diagnostic("invalid_user_path", None));
+        };
+        let expected = canonical_parent.join(name);
+        read_regular_file(path, &expected, label)
+    }
+
+    fn source(scope: InstructionScope, path: String, bytes: usize, content: &str) -> LoadedSource {
+        LoadedSource {
+            source: InstructionSource {
+                scope,
+                path,
+                sha256: sha256(content.as_bytes()),
+                bytes,
+            },
+            content: content.to_owned(),
+        }
+    }
+
+    fn load_scopes(
+        workspace: &Workspace,
+        scopes: &[PathBuf],
+    ) -> Result<Vec<LoadedSource>, InstructionDiagnostic> {
+        let mut candidates = BTreeSet::new();
+        let mut opened_scopes = BTreeMap::new();
+        for scope in scopes {
+            let Some(directory) = workspace.open_dir(scope)? else {
+                continue;
+            };
+            opened_scopes.insert(scope.clone(), directory);
+            let mut prefix = PathBuf::new();
+            for component in scope.components() {
+                let Component::Normal(part) = component else {
+                    return Err(diagnostic("invalid_scope_path", None));
+                };
+                prefix.push(part);
+                candidates.insert(prefix.clone());
+            }
+        }
+        let mut ordered: Vec<PathBuf> = candidates.into_iter().collect();
+        ordered.sort_by(|left, right| {
+            let left_depth = left.components().count();
+            let right_depth = right.components().count();
+            left_depth
+                .cmp(&right_depth)
+                .then_with(|| display_relative(left).cmp(&display_relative(right)))
+        });
+        let mut loaded = Vec::new();
+        for directory in ordered {
+            let opened = match opened_scopes.remove(&directory) {
+                Some(directory) => Some(directory),
+                None => workspace.open_dir(&directory)?,
+            };
+            let Some(dir_path) = opened else {
+                continue;
+            };
+            let path = source_path_for_dir(&directory);
+            let display = display_relative(&path);
+            if let Some(content) = workspace.read_in_dir(&dir_path, &display)? {
+                loaded.push(source(
+                    InstructionScope::Directory,
+                    display,
+                    content.content.len(),
+                    &content.content,
+                ));
+            }
+        }
+        Ok(loaded)
+    }
+
+    pub(super) fn load(
+        workspace_root: &Path,
+        scope_dirs: &BTreeSet<PathBuf>,
+        user: Option<UserInstructionSource>,
+    ) -> InstructionLoad {
+        let normalized = match normalize_scopes(scope_dirs) {
+            Ok(scopes) => scopes,
+            Err(error) => {
+                return InstructionLoad::invalid(vec![error], scope_dirs.len());
+            }
+        };
+        let scope_count = normalized.len();
+        let workspace = match Workspace::open(workspace_root) {
+            Ok(workspace) => workspace,
+            Err(error) => return InstructionLoad::invalid(vec![error], scope_count),
+        };
+        let mut loaded = Vec::new();
+        if let Some(user) = user {
+            if !valid_user_label(&user.label) {
+                return InstructionLoad::invalid(
+                    vec![InstructionDiagnostic {
+                        code: "invalid_user_label",
+                        source: None,
+                    }],
+                    scope_count,
+                );
+            }
+            match read_user_file(&user.path, &user.label) {
+                Ok(Some(content)) => loaded.push(source(
+                    InstructionScope::User,
+                    user.label.clone(),
+                    content.content.len(),
+                    &content.content,
+                )),
+                Ok(None) => {}
+                Err(error) => return InstructionLoad::invalid(vec![error], scope_count),
+            }
+        }
+
+        match workspace.read_workspace_file(
+            Path::new(PROJECT_INSTRUCTION_PATH),
+            PROJECT_INSTRUCTION_PATH,
+        ) {
+            Ok(Some(content)) => loaded.push(source(
+                InstructionScope::Project,
+                PROJECT_INSTRUCTION_PATH.to_owned(),
+                content.content.len(),
+                &content.content,
+            )),
+            Ok(None) => {}
+            Err(error) => return InstructionLoad::invalid(vec![error], scope_count),
+        }
+
+        let directory_sources = match load_scopes(&workspace, &normalized) {
+            Ok(sources) => sources,
+            Err(error) => return InstructionLoad::invalid(vec![error], scope_count),
+        };
+        let mut seen_paths: BTreeMap<String, ()> = BTreeMap::new();
+        for source in loaded.iter().chain(directory_sources.iter()) {
+            if seen_paths.insert(source.source.path.clone(), ()).is_some() {
+                return InstructionLoad::invalid(
+                    vec![InstructionDiagnostic {
+                        code: "duplicate_source_path",
+                        source: Some(source.source.path.clone()),
+                    }],
+                    scope_count,
+                );
+            }
+        }
+        loaded.extend(directory_sources);
+        if loaded.len() > MAX_INSTRUCTION_SOURCES {
+            return InstructionLoad::invalid(
+                vec![InstructionDiagnostic {
+                    code: "too_many_sources",
+                    source: None,
+                }],
+                scope_count,
+            );
+        }
+        let total_bytes: usize = loaded.iter().map(|source| source.source.bytes).sum();
+        if total_bytes > MAX_INSTRUCTION_TOTAL_BYTES {
+            return InstructionLoad::invalid(
+                vec![InstructionDiagnostic {
+                    code: "aggregate_budget_exceeded",
+                    source: None,
+                }],
+                scope_count,
+            );
+        }
+        loaded_snapshot(loaded, scope_count)
+    }
+}
+
+#[cfg(not(any(all(target_os = "linux", not(target_env = "uclibc")), windows)))]
 fn unsupported_load(
     scope_dirs: &BTreeSet<PathBuf>,
     _user: Option<UserInstructionSource>,
@@ -1017,7 +1391,16 @@ pub fn load(
     linux_impl::load(workspace_root, scope_dirs, user)
 }
 
-#[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
+#[cfg(windows)]
+pub fn load(
+    workspace_root: &Path,
+    scope_dirs: &BTreeSet<PathBuf>,
+    user: Option<UserInstructionSource>,
+) -> InstructionLoad {
+    windows_impl::load(workspace_root, scope_dirs, user)
+}
+
+#[cfg(not(any(all(target_os = "linux", not(target_env = "uclibc")), windows)))]
 pub fn load(
     workspace_root: &Path,
     scope_dirs: &BTreeSet<PathBuf>,

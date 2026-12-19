@@ -48,30 +48,40 @@ pub(crate) fn discover_candidates(
         if name.is_empty() || !seen.insert((*name).to_owned()) {
             continue;
         }
-        let file_name = if windows {
-            format!("{name}.exe")
+        let file_names: Vec<String> = if windows {
+            if *name == "python3" {
+                vec!["python3.exe".to_owned(), "python.exe".to_owned()]
+            } else {
+                vec![format!("{name}.exe")]
+            }
         } else {
-            (*name).to_owned()
+            vec![(*name).to_owned()]
         };
-        for directory in &directories {
-            let candidate = directory.join(&file_name);
-            let Ok(resolved) = std::fs::canonicalize(&candidate) else {
-                continue;
-            };
-            if !resolved.is_absolute() {
-                continue;
+        'dirs: for directory in &directories {
+            for file_name in &file_names {
+                let candidate = directory.join(file_name);
+                let Ok(resolved) = crate::platform::canonicalize_normalized(&candidate) else {
+                    continue;
+                };
+                if !resolved.is_absolute() {
+                    continue;
+                }
+                let Ok(metadata) = std::fs::metadata(&resolved) else {
+                    continue;
+                };
+                if !metadata.is_file() || !is_executable(&metadata, windows) {
+                    continue;
+                }
+                if windows && metadata.len() == 0 {
+                    // Skip 0-byte WindowsApps Store execution alias stubs.
+                    continue;
+                }
+                found.push(DiscoveredExecutor {
+                    name: (*name).to_owned(),
+                    program: resolved,
+                });
+                break 'dirs;
             }
-            let Ok(metadata) = std::fs::metadata(&resolved) else {
-                continue;
-            };
-            if !metadata.is_file() || !is_executable(&metadata, windows) {
-                continue;
-            }
-            found.push(DiscoveredExecutor {
-                name: (*name).to_owned(),
-                program: resolved,
-            });
-            break;
         }
     }
     found

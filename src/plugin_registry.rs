@@ -2033,8 +2033,9 @@ fn validate_and_normalize_manifest(
     {
         warnings.push(format!("missing_entry_script: {first_arg}"));
     }
-    if (manifest.command.starts_with("./") || manifest.command.starts_with("../"))
-        && !source_dir.join(&manifest.command).exists()
+    if crate::plugin_supervisor::plugin_command_is_relative_path(&manifest.command)
+        && !crate::plugin_supervisor::resolve_plugin_program(source_dir, &manifest.command)
+            .is_file()
     {
         warnings.push(format!("missing_command: {}", manifest.command));
     }
@@ -2918,3 +2919,62 @@ struct ConfigSetParams {
 #[cfg(test)]
 #[path = "../tests/unit/plugin_registry.rs"]
 mod tests;
+
+#[cfg(test)]
+mod command_warning_tests {
+    use super::*;
+    use serde_json::json;
+    use std::fs;
+    use std::path::Path;
+
+    fn warnings_for(source_dir: &Path, command: &str) -> Vec<String> {
+        let value = json!({
+            "id": "relative-command",
+            "name": "Relative Command",
+            "version": "0.1.0",
+            "kind": "tool",
+            "command": command,
+        });
+        let mut manifest: PluginManifest = serde_json::from_value(value).unwrap();
+        validate_and_normalize_manifest(&mut manifest, source_dir).unwrap()
+    }
+
+    #[test]
+    fn missing_command_checks_relative_paths_against_source_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let source_dir = root.path().join("plugin");
+        fs::create_dir_all(&source_dir).unwrap();
+        for command in ["./x", "../x", ".\\x", "..\\x", "bin\\x", "bin/x"] {
+            let target = source_dir.join(command);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&target, b"fixture").unwrap();
+            let warnings = warnings_for(&source_dir, command);
+            assert!(
+                !warnings
+                    .iter()
+                    .any(|warning| warning.starts_with("missing_command:")),
+                "command {command:?} should resolve in source_dir, got {warnings:?}"
+            );
+        }
+        let warnings = warnings_for(&source_dir, "bin/missing");
+        assert_eq!(warnings, vec!["missing_command: bin/missing"]);
+        assert!(warnings_for(&source_dir, "missing-tool").is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_missing_command_accepts_exe_extension_fallback() {
+        let root = tempfile::tempdir().unwrap();
+        let source_dir = root.path().join("plugin");
+        fs::create_dir_all(source_dir.join("bin")).unwrap();
+        fs::write(source_dir.join("bin").join("tool.exe"), b"fixture").unwrap();
+        assert!(warnings_for(&source_dir, "bin\\tool").is_empty());
+        assert!(warnings_for(&source_dir, "bin/tool").is_empty());
+        assert_eq!(
+            warnings_for(&source_dir, "bin\\absent"),
+            vec!["missing_command: bin\\absent"]
+        );
+    }
+}

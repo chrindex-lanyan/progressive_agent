@@ -432,10 +432,11 @@ async fn run(arguments: Arguments) -> Result<()> {
     if let Some(warning) = &workspace_warning {
         log::warn!("{warning}; using configured workspace");
     }
-    let workspace_display = std::fs::canonicalize(&config.workspace_dir)
-        .context("canonicalize effective workspace directory")?
-        .to_string_lossy()
-        .into_owned();
+    let workspace_display =
+        progressive_agent::platform::canonicalize_normalized(&config.workspace_dir)
+            .context("canonicalize effective workspace directory")?
+            .to_string_lossy()
+            .into_owned();
     // Ingress overlay is a startup input. A valid file overrides the TOML/ENV
     // ingress before host::run; save/reset never hot-apply to this process.
     let ingress_startup = if worker.is_none() {
@@ -1275,7 +1276,22 @@ async fn wait_for_signal() -> Result<()> {
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         tokio::select! { result=tokio::signal::ctrl_c()=>result?, _=terminate.recv()=>{} }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows::{ctrl_break, ctrl_close, ctrl_logoff, ctrl_shutdown};
+        let mut ctrl_break = ctrl_break()?;
+        let mut ctrl_close = ctrl_close()?;
+        let mut ctrl_logoff = ctrl_logoff()?;
+        let mut ctrl_shutdown = ctrl_shutdown()?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result?,
+            _ = ctrl_break.recv() => {}
+            _ = ctrl_close.recv() => {}
+            _ = ctrl_logoff.recv() => {}
+            _ = ctrl_shutdown.recv() => {}
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         tokio::signal::ctrl_c().await?;
     }

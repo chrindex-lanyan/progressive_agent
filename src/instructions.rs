@@ -1001,6 +1001,10 @@ mod windows_impl {
     use sha2::{Digest, Sha256};
     use std::io::Read;
 
+    fn file_link_count(file: &std::fs::File) -> Option<u32> {
+        crate::platform::file_hard_link_count(file).ok()
+    }
+
     struct Workspace {
         root_path: PathBuf,
     }
@@ -1070,6 +1074,9 @@ mod windows_impl {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(diagnostic("unreadable", Some(source.to_owned()))),
         };
+        if file_link_count(&file) != Some(1) {
+            return Err(diagnostic("not_regular_file", Some(source.to_owned())));
+        }
         let bytes = read_bounded(&mut file, MAX_INSTRUCTION_FILE_BYTES)
             .map_err(|code| diagnostic(code, Some(source.to_owned())))?;
         let after = file
@@ -1413,3 +1420,55 @@ pub fn load(
 #[cfg(all(test, target_os = "linux", not(target_env = "uclibc")))]
 #[path = "../tests/unit/instructions.rs"]
 mod tests;
+
+#[cfg(all(test, windows))]
+mod windows_hardlink_tests {
+    use super::*;
+    use std::fs;
+
+    fn hardlink_diagnostics(load: &InstructionLoad) -> Vec<&'static str> {
+        load.snapshot()
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.code)
+            .collect()
+    }
+
+    #[test]
+    fn windows_load_rejects_hardlinked_project_instruction_file() {
+        let workspace = tempfile::tempdir().unwrap();
+        let path = workspace.path().join(PROJECT_INSTRUCTION_PATH);
+        fs::write(&path, b"hardlink-target").unwrap();
+        fs::hard_link(&path, workspace.path().join("other.md")).unwrap();
+
+        let result = load(workspace.path(), &BTreeSet::new(), None);
+        assert!(!result.snapshot().valid);
+        assert!(
+            hardlink_diagnostics(&result).contains(&"not_regular_file"),
+            "expected not_regular_file diagnostic, got {:?}",
+            result.snapshot().diagnostics
+        );
+    }
+
+    #[test]
+    fn windows_load_rejects_hardlinked_user_instruction_file() {
+        let workspace = tempfile::tempdir().unwrap();
+        let user_dir = tempfile::tempdir().unwrap();
+        let user_root = crate::platform::canonicalize_normalized(user_dir.path()).unwrap();
+        let path = user_root.join("AGENTS.md");
+        fs::write(&path, b"hardlink-target").unwrap();
+        fs::hard_link(&path, user_root.join("other.md")).unwrap();
+
+        let result = load(
+            workspace.path(),
+            &BTreeSet::new(),
+            Some(UserInstructionSource::new(&path, "user-rules")),
+        );
+        assert!(!result.snapshot().valid);
+        assert!(
+            hardlink_diagnostics(&result).contains(&"not_regular_file"),
+            "expected not_regular_file diagnostic, got {:?}",
+            result.snapshot().diagnostics
+        );
+    }
+}

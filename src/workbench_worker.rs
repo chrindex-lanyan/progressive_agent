@@ -532,6 +532,7 @@ impl Binding {
         })();
         let _ = fs::remove_file(&temporary);
         publish?;
+        crate::platform::sync_dir_windows(&self.data.path)?;
         let saved = read(&target)?.context("worker binding disappeared")?;
         ensure!(
             saved.version == 1 && saved.workspace == self.workspace,
@@ -644,6 +645,27 @@ impl Pipes {
         }
         #[cfg(windows)]
         {
+            use windows_sys::Win32::Foundation::{
+                HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+            };
+            use windows_sys::Win32::System::Console::{
+                GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+            };
+            for std_handle in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                // SAFETY: GetStdHandle only reads the process standard-handle
+                // table and does not transfer ownership of the handle.
+                let handle = unsafe { GetStdHandle(std_handle) };
+                if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                    anyhow::bail!("private worker stdio handle is unavailable");
+                }
+                // SAFETY: the handle is a live process standard handle; the
+                // call only clears its inheritance flag and leaves it open.
+                let ok = unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+                if ok == 0 {
+                    return Err(std::io::Error::last_os_error())
+                        .context("failed to clear inheritance on private worker stdio handle");
+                }
+            }
             Ok(Self {
                 input: tokio::io::stdin(),
                 output: tokio::io::stdout(),

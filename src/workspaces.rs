@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 use settings::Settings;
 use tokio::{
     io::{AsyncWriteExt, BufReader},
-    sync::{Semaphore, broadcast, mpsc, oneshot},
+    sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot},
     task::JoinSet,
 };
 use tokio_util::sync::CancellationToken;
@@ -1811,7 +1811,9 @@ pub async fn run(
                     if let Ok(permit) = limit.clone().try_acquire_owned() {
                         let host = host.clone();
                         let auth_token = auth_token.clone();
-                        clients.spawn(async move { let _permit = permit; serve(stream, host, auth_token).await; });
+                        clients.spawn(async move {
+                            serve(stream, host, auth_token, permit).await;
+                        });
                     }
                 },
                 Err(e) if matches!(e.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted) => {},
@@ -1867,7 +1869,12 @@ fn encode(frame: Value) -> Option<Vec<u8>> {
     Some(data)
 }
 
-async fn serve(stream: socket::Stream, host: Arc<Host>, auth_token: Option<String>) {
+async fn serve(
+    stream: socket::Stream,
+    host: Arc<Host>,
+    auth_token: Option<String>,
+    _permit: OwnedSemaphorePermit,
+) {
     let peer_pid = socket::peer_pid(&stream);
     let (input, mut writer) = stream.into_split();
     let mut reader = BufReader::new(input);

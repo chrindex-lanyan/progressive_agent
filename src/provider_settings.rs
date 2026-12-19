@@ -218,17 +218,24 @@ impl ProviderSettings {
                 "invalid workbench credential reservations",
             ));
         }
-        let data = self.data_dir.canonicalize()?;
-        let registry = match registry.map(Path::canonicalize).transpose()? {
-            Some(registry) if registry == data => RegistryBoundary::SharedRoot {
-                // Explicit `[workspaces]` mode shares `<data>` between the registry
-                // and host-global settings (`provider-catalog.json`, `provider-keys/`).
-                // Only strict children of `<data>/provider-keys/` are eligible private
-                // credentials; everything else under `<data>` (such as `ingress-token`,
-                // `ingress-settings.json`, `custom.key`, or `workers/`) overlaps host state.
-                managed_dir: data.join(MANAGED_KEY_DIR),
-            },
-            Some(registry) if registry.starts_with(&data) => RegistryBoundary::Nested(registry),
+        let data = crate::platform::canonicalize_normalized(&self.data_dir)?;
+        let registry = match registry
+            .map(crate::platform::canonicalize_normalized)
+            .transpose()?
+        {
+            Some(registry) if crate::platform::paths_equal(&registry, &data) => {
+                RegistryBoundary::SharedRoot {
+                    // Explicit `[workspaces]` mode shares `<data>` between the registry
+                    // and host-global settings (`provider-catalog.json`, `provider-keys/`).
+                    // Only strict children of `<data>/provider-keys/` are eligible private
+                    // credentials; everything else under `<data>` (such as `ingress-token`,
+                    // `ingress-settings.json`, `custom.key`, or `workers/`) overlaps host state.
+                    managed_dir: data.join(MANAGED_KEY_DIR),
+                }
+            }
+            Some(registry) if crate::platform::path_within_root(&registry, &data) => {
+                RegistryBoundary::Nested(registry)
+            }
             _ => RegistryBoundary::Separate,
         };
         self.workbench_credentials = Some(std::sync::Arc::new(WorkbenchCredentials {
@@ -268,13 +275,13 @@ impl ProviderSettings {
                     "provider credential reference cannot be resolved",
                 )
             })?;
-            let private_child = |candidate: &Path| match &boundary.registry {
-                RegistryBoundary::SharedRoot { managed_dir } => {
-                    candidate != managed_dir && candidate.starts_with(managed_dir)
-                }
-                RegistryBoundary::Separate | RegistryBoundary::Nested(_) => {
-                    candidate != boundary.data && candidate.starts_with(&boundary.data)
-                }
+            let private_child = |candidate: &Path| {
+                let root = match &boundary.registry {
+                    RegistryBoundary::SharedRoot { managed_dir } => managed_dir,
+                    RegistryBoundary::Separate | RegistryBoundary::Nested(_) => &boundary.data,
+                };
+                !crate::platform::paths_equal(candidate, root)
+                    && crate::platform::path_within_root(candidate, root)
             };
             // A shared owner can contain the registry, but the parent rejects
             // credential exclusions inside its registry. Apply the same rule
@@ -283,11 +290,14 @@ impl ProviderSettings {
             let overlaps_registry = match &boundary.registry {
                 RegistryBoundary::Separate => false,
                 RegistryBoundary::Nested(registry) => {
-                    path.starts_with(registry) || current.starts_with(registry)
+                    crate::platform::path_within_root(path, registry)
+                        || crate::platform::path_within_root(&current, registry)
                 }
                 RegistryBoundary::SharedRoot { .. } => {
-                    (path.starts_with(&boundary.data) && !private_child(path))
-                        || (current.starts_with(&boundary.data) && !private_child(&current))
+                    (crate::platform::path_within_root(path, &boundary.data)
+                        && !private_child(path))
+                        || (crate::platform::path_within_root(&current, &boundary.data)
+                            && !private_child(&current))
                 }
             };
             if overlaps_registry {
@@ -587,3 +597,59 @@ fn is_managed_key_name(name: &str) -> bool {
 #[cfg(test)]
 #[path = "../tests/unit/providers/settings.rs"]
 mod tests;
+
+#[cfg(test)]
+mod workbench_credential_path_tests {
+    use super::*;
+    use crate::providers::catalog::ProviderDefinition;
+
+    #[test]
+    fn workbench_private_key_matches_across_different_path_normalizations() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("private");
+        fs::create_dir_all(data.join(MANAGED_KEY_DIR)).unwrap();
+        // On Windows `fs::canonicalize` returns the verbatim `\\?\C:\...` form
+        // while the pinned boundary is stored in the normalized form; on Unix
+        // canonicalizing avoids symlinked `$TMPDIR` mismatches (e.g. macOS `/var`).
+        let configured_root = fs::canonicalize(&data).unwrap();
+        let key_path = configured_root.join(MANAGED_KEY_DIR).join("managed.key");
+        fs::write(&key_path, b"fixture-key").unwrap();
+        let mut catalog = ProviderCatalog::default();
+        catalog.providers.insert(
+            "alpha".to_owned(),
+            ProviderDefinition {
+                api_key_file: key_path.to_string_lossy().into_owned(),
+                ..ProviderDefinition::default()
+            },
+        );
+        let mut settings = ProviderSettings::new(&data, catalog.clone());
+        settings.pin_workbench_credentials(&[], None).unwrap();
+        assert!(settings.check_workbench_credentials(&catalog).is_ok());
+
+        // Unix keeps the stricter anti-aliasing rule: a symlink that points into
+        // the private directory is not itself a private child, so a credential
+        // configured through the alias is rejected until the boundary is re-pinned.
+        #[cfg(unix)]
+        {
+            let alias = temp.path().join("private-alias");
+            std::os::unix::fs::symlink(&data, &alias).unwrap();
+            let mut alias_catalog = ProviderCatalog::default();
+            alias_catalog.providers.insert(
+                "alpha".to_owned(),
+                ProviderDefinition {
+                    api_key_file: alias
+                        .join(MANAGED_KEY_DIR)
+                        .join("managed.key")
+                        .to_string_lossy()
+                        .into_owned(),
+                    ..ProviderDefinition::default()
+                },
+            );
+            assert!(
+                settings
+                    .check_workbench_credentials(&alias_catalog)
+                    .is_err()
+            );
+        }
+    }
+}

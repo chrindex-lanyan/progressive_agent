@@ -600,17 +600,26 @@ async fn run_helper_reader(
     fail_all_pending(&pending, &failure_reason);
 }
 
-fn expand_key_path(raw: &str) -> std::path::PathBuf {
+fn expand_key_path_with(
+    raw: &str,
+    mut env_var: impl FnMut(&str) -> Option<std::ffi::OsString>,
+) -> std::path::PathBuf {
     if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
         #[cfg(windows)]
-        let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+        let home = env_var("USERPROFILE")
+            .filter(|h| !h.is_empty())
+            .or_else(|| env_var("HOME").filter(|h| !h.is_empty()));
         #[cfg(not(windows))]
-        let home = std::env::var_os("HOME");
-        if let Some(home) = home.filter(|h| !h.is_empty()) {
+        let home = env_var("HOME").filter(|h| !h.is_empty());
+        if let Some(home) = home {
             return std::path::PathBuf::from(home).join(rest);
         }
     }
     std::path::PathBuf::from(raw)
+}
+
+fn expand_key_path(raw: &str) -> std::path::PathBuf {
+    expand_key_path_with(raw, |key| std::env::var_os(key))
 }
 
 async fn authenticate(
@@ -721,6 +730,65 @@ mod tests {
             shell_quote("/tmp/a'b$(rm -rf /)"),
             "'/tmp/a'\"'\"'b$(rm -rf /)'"
         );
+    }
+
+    #[test]
+    fn expand_key_path_expands_tilde_from_platform_home() {
+        let env_from = |pairs: &[(&str, &str)]| {
+            let map: HashMap<String, std::ffi::OsString> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), std::ffi::OsString::from(v)))
+                .collect();
+            move |key: &str| map.get(key).cloned()
+        };
+
+        assert_eq!(
+            expand_key_path_with("/abs/id_ed25519", env_from(&[])),
+            std::path::PathBuf::from("/abs/id_ed25519")
+        );
+        assert_eq!(
+            expand_key_path_with("relative/id_ed25519", env_from(&[])),
+            std::path::PathBuf::from("relative/id_ed25519")
+        );
+        assert_eq!(
+            expand_key_path_with("~/id_ed25519", env_from(&[])),
+            std::path::PathBuf::from("~/id_ed25519")
+        );
+        assert_eq!(
+            expand_key_path_with("~\\id_ed25519", env_from(&[])),
+            std::path::PathBuf::from("~\\id_ed25519")
+        );
+
+        #[cfg(windows)]
+        {
+            let expected = std::path::PathBuf::from(r"C:\Users\tester").join("id_ed25519");
+            assert_eq!(
+                expand_key_path_with(
+                    "~/id_ed25519",
+                    env_from(&[("USERPROFILE", r"C:\Users\tester"), ("HOME", "/home/other")])
+                ),
+                expected
+            );
+            assert_eq!(
+                expand_key_path_with(
+                    "~\\id_ed25519",
+                    env_from(&[("USERPROFILE", ""), ("HOME", r"C:\home\tester")])
+                ),
+                std::path::PathBuf::from(r"C:\home\tester").join("id_ed25519")
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            let expected = std::path::PathBuf::from("/home/tester").join("id_ed25519");
+            assert_eq!(
+                expand_key_path_with("~/id_ed25519", env_from(&[("HOME", "/home/tester")])),
+                expected
+            );
+            assert_eq!(
+                expand_key_path_with("~\\id_ed25519", env_from(&[("HOME", "/home/tester")])),
+                expected
+            );
+        }
     }
 
     #[test]

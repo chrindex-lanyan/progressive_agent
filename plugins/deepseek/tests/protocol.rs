@@ -11,7 +11,7 @@ use axum::response::Response;
 use axum::routing::post;
 use base64::Engine;
 use serde_json::{Value, json};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::process::Command;
 
@@ -98,11 +98,19 @@ where
 }
 
 async fn run_stdio(frames: &[Value]) -> (i32, Vec<Value>, String, String) {
-    let mut input = String::new();
+    let mut input = Vec::new();
     for frame in frames {
-        input.push_str(&serde_json::to_string(frame).expect("serialize frame"));
-        input.push('\n');
+        input.extend_from_slice(
+            serde_json::to_string(frame)
+                .expect("serialize frame")
+                .as_bytes(),
+        );
+        input.push(b'\n');
     }
+    run_stdio_bytes(input).await
+}
+
+async fn run_stdio_bytes(input: Vec<u8>) -> (i32, Vec<Value>, String, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_pa-provider-deepseek"))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -110,10 +118,9 @@ async fn run_stdio(frames: &[Value]) -> (i32, Vec<Value>, String, String) {
         .spawn()
         .expect("spawn pa-provider-deepseek");
     let mut stdin = child.stdin.take().expect("child stdin");
-    stdin
-        .write_all(input.as_bytes())
-        .await
-        .expect("write stdin");
+    // The plugin may reject an oversized frame and exit before consuming all
+    // stdin, so a broken-pipe write error is expected and reported via output.
+    let _ = stdin.write_all(&input).await;
     drop(stdin);
     let output = child.wait_with_output().await.expect("wait child");
     let code = output.status.code().unwrap_or(-1);
@@ -440,6 +447,129 @@ async fn invalid_queries_and_credential_fail_before_network() {
         let (code, frames, _, _) = stdio_call("web.search", params).await;
         assert_eq!(code, 1);
         assert!(frames.last().expect("error frame").get("error").is_some());
+    }
+    assert!(server.requests.lock().expect("lock").is_empty());
+}
+
+#[tokio::test]
+async fn stalled_server_response_fails_with_timeout_code() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stalled server");
+    let addr = listener.local_addr().expect("stalled server addr");
+    let stalled = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept stalled client");
+        // Consume the request before answering: a server that responds before
+        // reading the request makes hyper fail with a transport error instead
+        // of idling until the plugin's idle timeout.
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if socket.read(&mut byte).await.expect("read stalled request") == 0 {
+                return;
+            }
+            head.push(byte[0]);
+        }
+        let content_length = std::str::from_utf8(&head)
+            .ok()
+            .and_then(|text| {
+                text.lines().find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+            })
+            .unwrap_or(0);
+        if content_length > 0 {
+            let mut body = vec![0u8; content_length];
+            socket
+                .read_exact(&mut body)
+                .await
+                .expect("read stalled request body");
+        }
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1024\r\n\r\n",
+            )
+            .await
+            .expect("write stalled headers");
+        socket.flush().await.expect("flush stalled headers");
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    });
+
+    let (code, frames, stdout, stderr) = stdio_call(
+        "web.search",
+        json!({
+            "endpoint": format!("http://{addr}/search"),
+            "api_key": SECRET,
+            "queries": ["stall"],
+            "idle_timeout_ms": 250,
+            "connect_timeout_ms": 500,
+        }),
+    )
+    .await;
+    stalled.abort();
+    assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
+    assert_eq!(
+        frames.last().expect("error frame")["error"]["data"]["code"],
+        "timeout"
+    );
+    assert!(!stdout.contains(SECRET));
+    assert!(!stderr.contains(SECRET));
+}
+
+#[tokio::test]
+async fn frame_exceeding_max_frame_is_rejected_without_crashing() {
+    const MAX_FRAME: usize = 24 * 1024 * 1024;
+    let mut input = vec![b'a'; MAX_FRAME + 1];
+    input.push(b'\n');
+    let (code, frames, stdout, stderr) = run_stdio_bytes(input).await;
+    assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
+    assert_eq!(
+        frames.last().expect("error frame")["error"]["data"]["code"],
+        "invalid_frame"
+    );
+    assert!(!stdout.contains(SECRET));
+    assert!(!stderr.contains(SECRET));
+}
+
+#[tokio::test]
+async fn invalid_or_forbidden_headers_are_rejected_before_network() {
+    let server =
+        start_mock_server(|_| (StatusCode::OK, vec![], br#"{"results":[]}"#.to_vec())).await;
+    let mut too_many = serde_json::Map::new();
+    for idx in 0..33 {
+        too_many.insert(format!("x-header-{idx}"), json!("value"));
+    }
+    let cases = [
+        json!({"authorization": "Bearer other"}),
+        json!({"proxy-authorization": "Basic x"}),
+        json!({"host": "evil.example"}),
+        json!({"content-length": "1"}),
+        json!({"x-test": "bad\r\nInjected: 1"}),
+        json!({"bad name": "value"}),
+        Value::Object(too_many),
+    ];
+    for headers in cases {
+        let (code, frames, stdout, stderr) = stdio_call(
+            "web.search",
+            json!({
+                "endpoint": server.url,
+                "api_key": SECRET,
+                "queries": ["query"],
+                "headers": headers,
+            }),
+        )
+        .await;
+        assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
+        assert_eq!(
+            frames.last().expect("error frame")["error"]["data"]["code"],
+            "invalid_transport"
+        );
+        assert!(!stdout.contains(SECRET));
+        assert!(!stderr.contains(SECRET));
     }
     assert!(server.requests.lock().expect("lock").is_empty());
 }

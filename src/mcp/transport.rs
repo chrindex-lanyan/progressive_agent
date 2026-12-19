@@ -424,11 +424,10 @@ impl StdioTransport {
             .spawn()
             .map_err(|err| McpTransportError::SpawnFailed(format!("{cmd_str}: {err}")))?;
         #[cfg(windows)]
-        let _job = child.id().and_then(|pid| {
-            let job = crate::platform::WindowsJob::new().ok()?;
-            job.assign_pid(pid).ok()?;
-            Some(job)
-        });
+        let _job = crate::platform::WindowsJob::attach_tokio_child(
+            &child,
+            &format!("mcp server '{cmd_str}'"),
+        );
         let stdin = child.stdin.take().ok_or_else(|| {
             McpTransportError::SpawnFailed("failed to capture child stdin".into())
         })?;

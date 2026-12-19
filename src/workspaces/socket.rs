@@ -273,15 +273,12 @@ mod imp {
     ) -> anyhow::Result<(Listener, Socket)> {
         let dir = registry.verified_data_dir()?;
         let path = dir.join(NAME);
-        if let Ok(existing) = read_descriptor(&path) {
-            let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, existing.port));
-            if matches!(
-                tokio::time::timeout(Duration::from_millis(500), TcpStream::connect(addr)).await,
-                Ok(Ok(_))
-            ) {
-                anyhow::bail!("workspaces socket is in use");
-            }
-        }
+        // `bind` is only called while the caller holds the registry's exclusive
+        // `registry.lock` (`Registry::open` takes it with `try_lock` and keeps
+        // it until the last Registry reference drops), so a leftover descriptor
+        // cannot belong to another live Core. Treat it as stale and overwrite it
+        // below; probing its port could mistake an unrelated local listener on a
+        // reused port for a live Core and permanently block startup.
         let listener =
             TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))).await?;
         let port = listener.local_addr()?.port();
@@ -375,5 +372,33 @@ mod windows_tests {
         let sock_path = socket.path.clone();
         drop(socket);
         assert!(!sock_path.exists());
+    }
+
+    #[tokio::test]
+    async fn stale_descriptor_with_reused_port_is_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("state");
+        let registry = Registry::open(&data, Vec::new(), Vec::new(), None).unwrap();
+
+        // Simulate a crash-left descriptor whose recorded port is now held by
+        // an unrelated local listener before the next Core starts.
+        let decoy = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let decoy_port = decoy.local_addr().unwrap().port();
+        let path = registry.data.join("workspaces.sock");
+        let stale = serde_json::json!({
+            "version": 1,
+            "port": decoy_port,
+            "token": "a".repeat(64),
+        });
+        fs::write(&path, serde_json::to_vec(&stale).unwrap()).unwrap();
+
+        let (_listener, socket) = bind(&registry).await.unwrap();
+        assert_eq!(socket.path, path);
+        let current: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let new_port = current["port"].as_u64().unwrap();
+        assert_ne!(new_port, u64::from(decoy_port));
+        assert_eq!(current["token"], socket.auth_token().unwrap());
     }
 }

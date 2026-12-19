@@ -163,13 +163,8 @@ impl Worker {
         }
         let mut child = command.spawn().map_err(|_| invalid_ready())?;
         #[cfg(windows)]
-        let worker_job = {
-            let job = crate::platform::WindowsJob::new().ok();
-            if let (Some(job), Some(handle)) = (&job, child.raw_handle()) {
-                let _ = job.assign_raw_handle(handle as _);
-            }
-            job
-        };
+        let worker_job =
+            crate::platform::WindowsJob::attach_tokio_child(&child, "workspace worker");
         let mut writer = child.stdin.take().ok_or_else(invalid_ready)?;
         let _pid = child.id().ok_or_else(invalid_ready)?;
         let mut reader = BufReader::new(child.stdout.take().ok_or_else(invalid_ready)?);

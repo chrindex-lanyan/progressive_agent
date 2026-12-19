@@ -680,13 +680,7 @@ async fn start(
         .spawn()
         .context("failed to start configured ingress executable")?;
     #[cfg(windows)]
-    let job = {
-        let job = crate::platform::WindowsJob::new().ok();
-        if let (Some(job), Some(handle)) = (&job, child.raw_handle()) {
-            let _ = job.assign_raw_handle(handle as _);
-        }
-        job
-    };
+    let job = crate::platform::WindowsJob::attach_tokio_child(&child, "ingress plugin");
     let mut drains = LogDrains::default();
     drains.add(
         "stderr",

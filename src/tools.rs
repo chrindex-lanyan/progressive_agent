@@ -608,6 +608,16 @@ fn decode<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T, ToolError> {
     serde_json::from_value(v.clone()).map_err(|_| format_err("invalid_arguments"))
 }
 fn definitions_for(s: &ToolSettings) -> Vec<Value> {
+    let command_description = if cfg!(windows) {
+        "Run registered executors sequentially on the Windows host. Commands execute directly under the Windows user account with no OS sandbox; the spawned process tree is supervised by a Windows Job Object. Mode and frozen isolation determine approval. Set cwd to a workspace-relative directory and use paths relative to that cwd; native file tools take workspace-relative paths. Prefer file.read/list/glob/search for inspection. If a main-workspace command is still running after the 10-second foreground wait and job capacity permits, it returns job_accepted with a stable job ID: use job.read, do not rerun. Handoff is not success and does not extend the deadline. On quota rejection it stays in the foreground. A timeout after start does not rule out side effects. Stops on first failure."
+    } else {
+        "Run registered executors sequentially. Mode and frozen isolation determine approval. For registered system Bash with exactly -c SCRIPT or -lc SCRIPT in the main local Linux workspace, read-only uses a filtered project view. Workspace-write provides a writable project mount for ordinary work such as generation, builds and cleanup; if the root fails isolation checks, a clean explicit child cwd may be mounted alone. Keep service data and credentials outside the project; if no writable scope can be verified this Bash fails without host fallback. The selected root or cwd is mounted at /workspace, with private /tmp and no network. Set cwd to a workspace-relative directory and use paths relative to that cwd; do not cd to a host absolute path. Native file tools take workspace-relative paths, not /workspace paths. Unknown shell shapes are not auto-approved by workspace rules. Prefer file.read/list/glob/search for inspection. If a main-workspace command is still running after the 10-second foreground wait and job capacity permits, it returns job_accepted with a stable job ID: use job.read, do not rerun. Handoff is not success and does not extend the deadline. On quota rejection it stays in the foreground. A timeout after start does not rule out side effects. Stops on first failure."
+    };
+    let job_description = if cfg!(windows) {
+        "Start a background job using command.execute policy on the Windows host (timeout_ms up to 30m). Commands execute on the host with no OS sandbox; the process tree is supervised by a Windows Job Object, and cwd and paths are workspace-relative. Returns a job ID for job.read; acceptance is not command completion. On completion or failure Core persists a notification and requests a wake at a safe boundary; a terminal result already read is deduplicated. Track that ID instead of starting the same work again. No PTY or stdin."
+    } else {
+        "Start a background job using command.execute policy and Bash /workspace cwd rules (timeout_ms up to 30m). Returns a job ID for job.read; acceptance is not command completion. On completion or failure Core persists a notification and requests a wake at a safe boundary; a terminal result already read is deduplicated. Track that ID instead of starting the same work again. No PTY or stdin."
+    };
     let path = json!({"type":"string","minLength":1,"maxLength":MAX_PATH});
     let mut directory_path = path.clone();
     directory_path["default"] = json!(".");
@@ -672,7 +682,7 @@ fn definitions_for(s: &ToolSettings) -> Vec<Value> {
                     "old":{"type":"string","minLength":1,"maxLength":s.max_file_bytes},
                     "new":{"type":"string","maxLength":s.max_file_bytes}}},"description":"Combined old/new bytes and each result obey max_file_bytes."}}}}}),
         json!({"type":"function","function":{"name":"command.execute",
-            "description":"Run registered executors sequentially. Mode and frozen isolation determine approval. For registered system Bash with exactly -c SCRIPT or -lc SCRIPT in the main local Linux workspace, read-only uses a filtered project view. Workspace-write provides a writable project mount for ordinary work such as generation, builds and cleanup; if the root fails isolation checks, a clean explicit child cwd may be mounted alone. Keep service data and credentials outside the project; if no writable scope can be verified this Bash fails without host fallback. The selected root or cwd is mounted at /workspace, with private /tmp and no network. Set cwd to a workspace-relative directory and use paths relative to that cwd; do not cd to a host absolute path. Native file tools take workspace-relative paths, not /workspace paths. Unknown shell shapes are not auto-approved by workspace rules. Prefer file.read/list/glob/search for inspection. If a main-workspace command is still running after the 10-second foreground wait and job capacity permits, it returns job_accepted with a stable job ID: use job.read, do not rerun. Handoff is not success and does not extend the deadline. On quota rejection it stays in the foreground. A timeout after start does not rule out side effects. Stops on first failure.",
+            "description":command_description,
             "parameters":{"type":"object","additionalProperties":false,"required":["description","scripts"],"properties":{
                 "description":{"type":"string","minLength":1,"maxLength":80,"description":"Short user-facing title describing the purpose in the user's language, e.g. Find AAAA in source files. Do not copy the command or include secrets."},
                 "scripts":{"type":"array","minItems":1,"maxItems":MAX_SCRIPTS,"items":{"type":"object","additionalProperties":false,"required":["executor","args"],"properties":{
@@ -694,9 +704,7 @@ fn definitions_for(s: &ToolSettings) -> Vec<Value> {
         .expect("command definition");
     let job_max_timeout = s.timeout_ms.max(MAX_JOB_TIMEOUT_MS);
     background["function"]["name"] = json!("job.start");
-    background["function"]["description"] = json!(
-        "Start a background job using command.execute policy and Bash /workspace cwd rules (timeout_ms up to 30m). Returns a job ID for job.read; acceptance is not command completion. On completion or failure Core persists a notification and requests a wake at a safe boundary; a terminal result already read is deduplicated. Track that ID instead of starting the same work again. No PTY or stdin."
-    );
+    background["function"]["description"] = json!(job_description);
     background["function"]["parameters"]["properties"]["timeout_ms"] = json!({
         "type": "integer",
         "minimum": 1,

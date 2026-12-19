@@ -1710,14 +1710,8 @@ fn sync_dir(path: &Path) -> Result<()> {
     }
     #[cfg(windows)]
     {
-        ensure!(
-            fs::metadata(path)
-                .with_context(|| format!("inspect directory {}", path.display()))?
-                .is_dir(),
-            "path {} is not a directory",
-            path.display()
-        );
-        Ok(())
+        crate::platform::sync_dir_windows(path)
+            .with_context(|| format!("sync directory {}", path.display()))
     }
     #[cfg(not(any(unix, windows)))]
     {

@@ -1590,22 +1590,25 @@ token_env = "PA_DEBUG_UI_TOKEN"
     )
     .unwrap();
     #[cfg(unix)]
-    let output = Command::new("timeout")
-        .args([
-            "10",
-            binary.to_str().unwrap(),
-            "--legacy-single-workspace",
-            "--config",
-            config.to_str().unwrap(),
-        ])
-        .current_dir(temp.path())
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env(TOKEN_ENV, new_token())
-        .output()
-        .unwrap();
+    let (output, timed_out) = (
+        Command::new("timeout")
+            .args([
+                "10",
+                binary.to_str().unwrap(),
+                "--legacy-single-workspace",
+                "--config",
+                config.to_str().unwrap(),
+            ])
+            .current_dir(temp.path())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env(TOKEN_ENV, new_token())
+            .output()
+            .unwrap(),
+        false,
+    );
     #[cfg(windows)]
-    let output = {
+    let (output, timed_out) = {
         let mut command = Command::new(&binary);
         command
             .args([
@@ -1626,18 +1629,24 @@ token_env = "PA_DEBUG_UI_TOKEN"
         }
         let mut child = command.spawn().unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
+        let mut timed_out = false;
         loop {
             if child.try_wait().unwrap().is_some() {
                 break;
             }
             if Instant::now() >= deadline {
+                timed_out = true;
                 let _ = child.kill();
                 break;
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        child.wait_with_output().unwrap()
+        (child.wait_with_output().unwrap(), timed_out)
     };
+    assert!(
+        !timed_out,
+        "Core must exit on its own rather than hang without WebUI: {output:?}"
+    );
     assert!(
         output
             .status

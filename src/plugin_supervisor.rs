@@ -565,11 +565,10 @@ impl PluginSupervisor {
         })?;
         let child_pid = child.id();
         #[cfg(windows)]
-        let _child_job = child_pid.and_then(|pid| {
-            let job = crate::platform::WindowsJob::new().ok()?;
-            job.assign_pid(pid).ok()?;
-            Some(job)
-        });
+        let _child_job = crate::platform::WindowsJob::attach_tokio_child(
+            &child,
+            &format!("plugin tool '{}'", spec.id),
+        );
         let req_payload = json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -1307,11 +1306,10 @@ impl PluginSupervisor {
 
             let pid = child.id();
             #[cfg(windows)]
-            let child_job = pid.and_then(|raw_pid| {
-                let job = crate::platform::WindowsJob::new().ok()?;
-                job.assign_pid(raw_pid).ok()?;
-                Some(job)
-            });
+            let child_job = crate::platform::WindowsJob::attach_tokio_child(
+                &child,
+                &format!("plugin '{}'", spec.id),
+            );
             let mut stdin = child.stdin.take();
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
@@ -1897,6 +1895,27 @@ impl PluginSupervisor {
     }
 }
 
+/// True when `command` is an absolute, rooted, or drive-prefixed path that must
+/// be passed to the OS unchanged rather than resolved against a directory.
+fn plugin_command_is_explicit_path(command: &str) -> bool {
+    let path = Path::new(command);
+    path.is_absolute()
+        || path.has_root()
+        || matches!(
+            path.components().next(),
+            Some(std::path::Component::Prefix(_))
+        )
+}
+
+/// True when `command` contains a path separator but is not absolute, rooted,
+/// or drive-prefixed. On Windows `CreateProcessW` resolves relative executable
+/// paths against the caller's current directory rather than the plugin
+/// `source_dir`, so these commands must be anchored to the plugin directory
+/// before spawning.
+pub(crate) fn plugin_command_is_relative_path(command: &str) -> bool {
+    (command.contains('/') || command.contains('\\')) && !plugin_command_is_explicit_path(command)
+}
+
 pub(crate) fn resolve_plugin_program(source_dir: &Path, command: &str) -> std::path::PathBuf {
     #[cfg(windows)]
     let with_exe = |base: &Path, name: &str| -> Option<std::path::PathBuf> {
@@ -1918,13 +1937,16 @@ pub(crate) fn resolve_plugin_program(source_dir: &Path, command: &str) -> std::p
         exact.is_file().then_some(exact)
     };
 
-    if command.starts_with("./") || command.starts_with("../") {
+    if plugin_command_is_relative_path(command) {
         if let Some(found) = with_exe(source_dir, command) {
             return found;
         }
         return source_dir.join(command);
     }
-    if !command.contains('/') && !command.contains('\\') {
+    if !plugin_command_is_explicit_path(command)
+        && !command.contains('/')
+        && !command.contains('\\')
+    {
         if let Some(local_candidate) = with_exe(source_dir, command) {
             return local_candidate;
         }
@@ -2116,3 +2138,81 @@ async fn kill_tool_child(child: &mut tokio::process::Child, pid: Option<u32>) {
 #[cfg(test)]
 #[path = "../tests/unit/plugin_supervisor.rs"]
 mod tests;
+
+#[cfg(test)]
+mod resolve_plugin_program_tests {
+    use super::{plugin_command_is_relative_path, resolve_plugin_program};
+    use std::fs;
+    use std::path::Path;
+
+    #[test]
+    fn relative_commands_with_separators_anchor_to_plugin_source_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let source_dir = root.path().join("plugin");
+        fs::create_dir_all(&source_dir).unwrap();
+        for command in ["./x", "../x", ".\\x", "..\\x", "bin\\x", "bin/x"] {
+            let target = source_dir.join(command);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&target, b"fixture").unwrap();
+            assert!(
+                plugin_command_is_relative_path(command),
+                "expected relative path classification for {command:?}"
+            );
+            let resolved = resolve_plugin_program(&source_dir, command);
+            assert_eq!(
+                resolved,
+                source_dir.join(command),
+                "command {command:?} must resolve beneath the plugin source directory"
+            );
+            assert!(resolved.is_file(), "fixture for {command:?} must exist");
+        }
+        let missing = resolve_plugin_program(&source_dir, "bin/missing");
+        assert_eq!(missing, source_dir.join("bin/missing"));
+        assert!(!missing.is_file());
+    }
+
+    #[test]
+    fn absolute_and_rooted_commands_are_preserved() {
+        assert!(!plugin_command_is_relative_path("/usr/bin/tool"));
+        assert_eq!(
+            resolve_plugin_program(Path::new("unused-source"), "/usr/bin/tool"),
+            Path::new("/usr/bin/tool")
+        );
+        #[cfg(windows)]
+        {
+            for command in [
+                "C:\\tools\\tool.exe",
+                "C:/tools/tool.exe",
+                "C:tool.exe",
+                "\\rooted\\tool.exe",
+                "\\\\server\\share\\tool.exe",
+            ] {
+                assert!(
+                    !plugin_command_is_relative_path(command),
+                    "expected non-relative classification for {command:?}"
+                );
+                assert_eq!(
+                    resolve_plugin_program(Path::new("unused-source"), command),
+                    Path::new(command)
+                );
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_relative_command_adds_exe_extension_in_source_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let source_dir = root.path().join("plugin");
+        fs::create_dir_all(source_dir.join("bin")).unwrap();
+        fs::write(source_dir.join("bin").join("tool.exe"), b"fixture").unwrap();
+        for command in ["bin\\tool", "bin/tool", ".\\bin\\tool"] {
+            assert_eq!(
+                resolve_plugin_program(&source_dir, command),
+                source_dir.join(format!("{command}.exe"))
+            );
+        }
+    }
+}

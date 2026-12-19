@@ -15,7 +15,7 @@
 use super::*;
 use crate::permission::PermissionMode;
 use crate::platform::{
-    WindowsJob, canonicalize_normalized, configure_no_window_tokio,
+    WINDOWS_BASELINE_ENV_KEYS, WindowsJob, canonicalize_normalized, configure_no_window_tokio,
     inherit_windows_baseline_env_tokio, is_reparse_point, normalize_canonical_path,
     path_within_root, paths_equal, replace_file,
 };
@@ -25,6 +25,8 @@ use regex::{Regex, RegexBuilder};
 use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::MetadataExt;
 use std::path::Component;
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,6 +40,8 @@ use tokio::time::Instant;
 const MAX_PROTECTED_PATHS: usize = 8192;
 const SEARCH_REGEX_SIZE_LIMIT: usize = 4 * 1024 * 1024;
 const SEARCH_REGEX_DFA_SIZE_LIMIT: usize = 2 * 1024 * 1024;
+const MAX_WINDOWS_COMMAND_LINE_UTF16: usize = 32_767;
+const MAX_WINDOWS_ENVIRONMENT_UTF16: usize = 32_767;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FileStamp {
@@ -291,12 +295,62 @@ async fn wait_deadline(not_after: Option<std::time::Instant>) {
     }
 }
 
+fn reserved_device_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+            | "CONIN$"
+            | "CONOUT$"
+    )
+}
+
+fn validate_windows_component(text: &str) -> Result<(), ToolError> {
+    if text.is_empty()
+        || text.ends_with('.')
+        || text.ends_with(' ')
+        || text.contains(':')
+        || text.chars().any(char::is_control)
+        || reserved_device_name(text)
+    {
+        return Err(format_err("invalid_path_component"));
+    }
+    Ok(())
+}
+
 fn check_sensitive(path: &Path) -> Result<(), ToolError> {
     for component in path.components() {
         if let Component::Normal(value) = component {
             let text = value
                 .to_str()
                 .ok_or_else(|| err("unsupported_path_encoding"))?;
+            validate_windows_component(text)?;
             if secret_component(text) {
                 return Err(err("sensitive_path_denied"));
             }
@@ -356,9 +410,17 @@ fn check_external_file_path(path: &Path) -> Result<(), ToolError> {
     Ok(())
 }
 
-fn check_regular(meta: &Metadata, max: usize) -> Result<(), ToolError> {
+fn hard_link_count(path: &Path) -> Result<u32, ToolError> {
+    crate::platform::hard_link_count(path).map_err(io_error)
+}
+
+fn check_regular(meta: &Metadata, path: &Path, max: usize) -> Result<(), ToolError> {
     if is_reparse_point(meta) || !meta.is_file() {
         return Err(err("not_regular_file"));
+    }
+    // Hard-link aliases can hide sensitive names and defeat per-entry CAS.
+    if hard_link_count(path)? != 1 {
+        return Err(err("hard_link_unsupported"));
     }
     if meta.len() > max as u64 {
         return Err(err("file_too_large"));
@@ -779,7 +841,27 @@ fn combined_path(base: &Path, relative: &Path) -> PathBuf {
 }
 
 fn skip_walk_name(name: &str) -> bool {
-    name.starts_with('.') || name.len() > 255 || secret_component(name)
+    name.starts_with('.') || name.encode_utf16().count() > 255 || secret_component(name)
+}
+
+fn skip_walk_metadata(meta: &Metadata) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM};
+    (meta.file_attributes() & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0
+}
+
+fn read_dir_optional(path: &Path) -> Result<Option<fs::ReadDir>, ToolError> {
+    match fs::read_dir(path) {
+        Ok(read) => Ok(Some(read)),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(io_error(error)),
+    }
 }
 
 #[derive(Clone)]
@@ -1054,6 +1136,77 @@ fn seal(prepared: &PreparedTool) -> String {
     )
 }
 
+fn windows_quoted_arg_utf16_len(units: &[u16], force_quote: bool) -> usize {
+    let quote = force_quote
+        || units.is_empty()
+        || units.iter().any(|&u| u == b' ' as u16 || u == b'\t' as u16);
+    let mut len: usize = if quote { 2 } else { 0 };
+    let mut backslashes = 0usize;
+    for &unit in units {
+        if unit == b'\\' as u16 {
+            backslashes = backslashes.saturating_add(1);
+            len = len.saturating_add(1);
+        } else if unit == b'"' as u16 {
+            // Each preceding backslash is doubled, plus 1 backslash before `"`.
+            len = len.saturating_add(backslashes).saturating_add(2);
+            backslashes = 0;
+        } else {
+            backslashes = 0;
+            len = len.saturating_add(1);
+        }
+    }
+    if quote {
+        len = len.saturating_add(backslashes);
+    }
+    len
+}
+
+fn windows_command_line_utf16_len(program: &Path, args: &[String]) -> usize {
+    let program_units: Vec<u16> = program.as_os_str().encode_wide().collect();
+    let mut total = windows_quoted_arg_utf16_len(&program_units, true);
+    for arg in args {
+        let units: Vec<u16> = arg.encode_utf16().collect();
+        total = total
+            .saturating_add(1)
+            .saturating_add(windows_quoted_arg_utf16_len(&units, false));
+    }
+    total.saturating_add(1)
+}
+
+fn windows_environment_entry_utf16(name: &str, value_units: usize) -> usize {
+    name.encode_utf16()
+        .count()
+        .saturating_add(1)
+        .saturating_add(value_units)
+        .saturating_add(1)
+}
+
+fn windows_environment_block_utf16_len(
+    frozen: &BTreeMap<String, String>,
+    lookup: &impl Fn(&str) -> Result<Option<String>, ToolError>,
+) -> Result<usize, ToolError> {
+    let explicit = frozen
+        .iter()
+        .map(|(name, value)| windows_environment_entry_utf16(name, value.encode_utf16().count()))
+        .fold(0usize, usize::saturating_add);
+    let mut baseline = 0usize;
+    for key in WINDOWS_BASELINE_ENV_KEYS {
+        if frozen
+            .keys()
+            .any(|existing| existing.eq_ignore_ascii_case(key))
+        {
+            continue;
+        }
+        if let Some(value) = lookup(key)? {
+            baseline = baseline.saturating_add(windows_environment_entry_utf16(
+                key,
+                value.encode_utf16().count(),
+            ));
+        }
+    }
+    Ok(explicit.saturating_add(baseline).saturating_add(1))
+}
+
 fn freeze_environment(
     spec: &ExecutorSpec,
     explicit: BTreeMap<String, String>,
@@ -1082,6 +1235,7 @@ fn freeze_environment(
     }
     if frozen.len() > MAX_ENV
         || frozen.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>() > MAX_ENV_BYTES
+        || windows_environment_block_utf16_len(&frozen, &lookup)? > MAX_WINDOWS_ENVIRONMENT_UTF16
     {
         return Err(format_err("environment_too_large"));
     }
@@ -1299,7 +1453,13 @@ impl Inner {
         let mut normalized = PathBuf::new();
         for component in rel_owned.components() {
             match component {
-                Component::Normal(part) => normalized.push(part),
+                Component::Normal(part) => {
+                    let text = part
+                        .to_str()
+                        .ok_or_else(|| err("unsupported_path_encoding"))?;
+                    validate_windows_component(text)?;
+                    normalized.push(part);
+                }
                 Component::CurDir => {}
                 Component::ParentDir => {
                     if !normalized.pop() {
@@ -1389,7 +1549,7 @@ impl Inner {
             (absolute, parent_abs, name, None)
         } else {
             let meta = fs::symlink_metadata(&leaf_candidate).map_err(io_error)?;
-            check_regular(&meta, self.settings.max_file_bytes)?;
+            check_regular(&meta, &leaf_candidate, self.settings.max_file_bytes)?;
             let absolute = canonicalize_normalized(&leaf_candidate).map_err(io_error)?;
             if !paths_equal(&absolute, &leaf_candidate) {
                 return Err(err("outside_workspace"));
@@ -1470,7 +1630,12 @@ impl Inner {
         'walk: while let Some((directory_relative, directory_abs, depth)) = stack.pop() {
             check_start(cancel, not_after)?;
             let mut names = Vec::new();
-            for entry in fs::read_dir(&directory_abs).map_err(io_error)? {
+            let dir_entries = if depth == 0 {
+                Some(fs::read_dir(&directory_abs).map_err(io_error)?)
+            } else {
+                read_dir_optional(&directory_abs)?
+            };
+            for entry in dir_entries.into_iter().flatten() {
                 check_start(cancel, not_after)?;
                 if scanned >= MAX_SEARCH_ENTRIES {
                     truncated = true;
@@ -1512,7 +1677,7 @@ impl Inner {
                     }
                     Err(error) => return Err(io_error(error)),
                 };
-                if is_reparse_point(&metadata) {
+                if is_reparse_point(&metadata) || skip_walk_metadata(&metadata) {
                     continue;
                 }
                 if metadata.is_dir() {
@@ -1536,6 +1701,9 @@ impl Inner {
                     });
                     stack.push((relative, absolute, depth + 1));
                 } else if metadata.is_file() {
+                    if hard_link_count(&absolute).ok() != Some(1) {
+                        continue;
+                    }
                     entries.push(WalkedEntry {
                         relative,
                         display,
@@ -1597,12 +1765,15 @@ impl Inner {
                     }
                     Err(error) => return Err(io_error(error)),
                 };
-                if is_reparse_point(&metadata) {
+                if is_reparse_point(&metadata) || skip_walk_metadata(&metadata) {
                     continue;
                 }
                 let kind = if metadata.is_dir() {
                     "directory"
                 } else if metadata.is_file() {
+                    if hard_link_count(&absolute).ok() != Some(1) {
+                        continue;
+                    }
                     "file"
                 } else {
                     continue;
@@ -1751,7 +1922,7 @@ impl Inner {
         if file_stamp(&metadata) != entry.stamp {
             return Err(err("conflict"));
         }
-        check_regular(&metadata, self.settings.max_file_bytes)?;
+        check_regular(&metadata, &entry.absolute, self.settings.max_file_bytes)?;
         let mut file = File::open(&entry.absolute).map_err(|_| err("conflict"))?;
         let bytes = read_bounded_file(&mut file, self.settings.max_file_bytes, cancel, not_after)?;
         let text = match std::str::from_utf8(&bytes) {
@@ -2387,19 +2558,7 @@ struct OwnedWindowsProcess {
 
 impl OwnedWindowsProcess {
     fn new(child: Child, observation: Option<Arc<ScriptObservation>>) -> Self {
-        let job = WindowsJob::new().ok().and_then(|job| {
-            if let Some(raw) = child.raw_handle()
-                && job.assign_raw_handle(raw).is_ok()
-            {
-                return Some(job);
-            }
-            if let Some(pid) = child.id()
-                && job.assign_pid(pid).is_ok()
-            {
-                return Some(job);
-            }
-            None
-        });
+        let job = WindowsJob::attach_tokio_child(&child, "command");
         let observation = observation.map(|slot| slot.bind(&child));
         Self {
             child,
@@ -2413,7 +2572,12 @@ impl OwnedWindowsProcess {
         match self.child.try_wait() {
             Ok(Some(_)) => Ok(true),
             Ok(None) => Ok(false),
-            Err(_) => Err(err("process_ownership_lost")),
+            Err(_) => {
+                if let Some(slot) = self.observation.take() {
+                    slot.ownership_lost();
+                }
+                Err(err("process_ownership_lost"))
+            }
         }
     }
 
@@ -2427,7 +2591,12 @@ impl OwnedWindowsProcess {
         }
         let status = match tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await {
             Ok(Ok(status)) => status,
-            Ok(Err(_)) => return Err(err("process_reap_failed")),
+            Ok(Err(_)) => {
+                if let Some(slot) = self.observation.take() {
+                    slot.ownership_lost();
+                }
+                return Err(err("process_reap_failed"));
+            }
             Err(_) => {
                 if let Some(job) = &self.job {
                     job.terminate(1);
@@ -2436,7 +2605,12 @@ impl OwnedWindowsProcess {
                 }
                 match tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await {
                     Ok(Ok(status)) => status,
-                    Ok(Err(_)) => return Err(err("process_reap_failed")),
+                    Ok(Err(_)) => {
+                        if let Some(slot) = self.observation.take() {
+                            slot.ownership_lost();
+                        }
+                        return Err(err("process_reap_failed"));
+                    }
                     Err(_) => return Err(err("process_reap_timeout")),
                 }
             }
@@ -2548,13 +2722,10 @@ async fn run_windows_process(
     let mut tick = tokio::time::interval(Duration::from_millis(10));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut code = None;
+    let mut leader_exit_cleaned = false;
     loop {
         if cancel.is_cancelled() {
             code = Some("cancelled");
-            break;
-        }
-        if Instant::now() >= deadline {
-            code = Some("timeout");
             break;
         }
         let exited = match owned.exited() {
@@ -2564,12 +2735,25 @@ async fn run_windows_process(
                 break;
             }
         };
+        if exited && !leader_exit_cleaned {
+            // The leader exited; terminate lingering descendants in the Job
+            // immediately so inherited stdout/stderr pipes close instead of
+            // turning a completed command into a timeout.
+            if let Some(job) = &owned.job {
+                job.terminate(0);
+            }
+            leader_exit_cleaned = true;
+        }
         if exited && out_done && err_done {
+            break;
+        }
+        if Instant::now() >= deadline {
+            code = Some("timeout");
             break;
         }
         let read = tokio::select! {
             _ = cancel.cancelled() => { code = Some("cancelled"); break; },
-            _ = tokio::time::sleep_until(deadline) => { code = Some("timeout"); break; },
+            _ = tokio::time::sleep_until(deadline) => continue,
             n = stdout.read(&mut out_buf), if !out_done => Some((true, n)),
             n = stderr.read(&mut err_buf), if !err_done => Some((false, n)),
             _ = tick.tick() => None,
@@ -3308,6 +3492,11 @@ impl ToolHost {
                     if !meta.is_file() {
                         return Err(err("executor_unavailable"));
                     }
+                    if windows_command_line_utf16_len(&program_path, &script.args)
+                        > MAX_WINDOWS_COMMAND_LINE_UTF16
+                    {
+                        return Err(format_err("argv_too_large"));
+                    }
                     let mut risk_reasons =
                         command_risks(&program_path, &script.args, &env, &self.inner.root_path);
                     if mode == Some(PermissionMode::DangerFullAccess) {
@@ -3930,5 +4119,212 @@ mod tests {
             .resource("builtin:office", "scripts/inspect_office.py")
             .expect("builtin office resource");
         assert!(office.bytes > 0);
+    }
+
+    #[tokio::test]
+    async fn windows_hard_links_are_rejected_and_omitted_from_listings() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host = ToolHost::new(dir.path(), ToolSettings::default()).expect("ToolHost::new");
+        fs::write(dir.path().join("linked.txt"), "linked").expect("write linked");
+        fs::hard_link(dir.path().join("linked.txt"), dir.path().join("alias.txt"))
+            .expect("hard link");
+        fs::write(dir.path().join("plain.txt"), "plain").expect("write plain");
+
+        for path in ["alias.txt", "linked.txt"] {
+            let error = host
+                .prepare(Uuid::new_v4(), "file.read", json!({"path": path}))
+                .unwrap_err();
+            assert_eq!(error.code, "hard_link_unsupported", "path {path}");
+        }
+
+        let list = host
+            .prepare(Uuid::new_v4(), "file.list", json!({}))
+            .expect("prepare list");
+        let list_out = host
+            .execute(list, CancellationToken::new(), allow_start())
+            .await;
+        assert_eq!(list_out.status, "completed");
+        let names: Vec<&str> = list_out.result["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .filter_map(|entry| entry["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["plain.txt"]);
+
+        let glob = host
+            .prepare(Uuid::new_v4(), "file.glob", json!({"pattern": "*"}))
+            .expect("prepare glob");
+        let glob_out = host
+            .execute(glob, CancellationToken::new(), allow_start())
+            .await;
+        assert_eq!(glob_out.status, "completed");
+        let paths: Vec<&str> = glob_out.result["entries"]
+            .as_array()
+            .expect("glob entries")
+            .iter()
+            .filter_map(|entry| entry["path"].as_str())
+            .collect();
+        assert_eq!(paths, vec!["plain.txt"]);
+    }
+
+    #[tokio::test]
+    async fn windows_path_normalization_bypass_and_reserved_names_are_rejected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host = ToolHost::new(dir.path(), ToolSettings::default()).expect("ToolHost::new");
+        fs::write(dir.path().join("normal.txt"), "normal").expect("write normal");
+        for path in [
+            ".env ",
+            "foo.key.",
+            ".env::$DATA",
+            "NUL.txt",
+            "nul",
+            "COM1.log",
+            "aux",
+            "dir./file.txt",
+            "bad\u{1}name.txt",
+        ] {
+            let error = host
+                .prepare(Uuid::new_v4(), "file.read", json!({"path": path}))
+                .unwrap_err();
+            assert_eq!(error.code, "invalid_path_component", "path {path:?}");
+        }
+        let error = host
+            .prepare(
+                Uuid::new_v4(),
+                "file.write",
+                json!({"path": ".env ", "content": "fake", "create_new": true}),
+            )
+            .unwrap_err();
+        assert_eq!(error.code, "invalid_path_component");
+        assert!(!dir.path().join(".env").exists());
+        assert_eq!(
+            host.prepare(Uuid::new_v4(), "file.read", json!({"path": ".env"}))
+                .unwrap_err()
+                .code,
+            "sensitive_path_denied"
+        );
+        let plan = host
+            .prepare(Uuid::new_v4(), "file.read", json!({"path": "normal.txt"}))
+            .expect("normal path");
+        let outcome = host
+            .execute(plan, CancellationToken::new(), allow_start())
+            .await;
+        assert_eq!(outcome.status, "completed");
+        assert_eq!(outcome.result["preview"], "normal");
+    }
+
+    #[test]
+    fn windows_rejects_utf16_command_line_and_environment_overflow() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let comspec = std::env::var_os("COMSPEC")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+        let mut settings = ToolSettings::default();
+        settings.executors.insert(
+            "cmd".to_owned(),
+            ExecutorSpec {
+                program: comspec,
+                env_allowlist: vec!["TEST_VALUE".to_owned(), "TEST_VALUE2".to_owned()],
+            },
+        );
+        let host = ToolHost::new(dir.path(), settings).expect("ToolHost::new");
+
+        // A single plain MAX_ARG (16,384) argument fits well within Win32's
+        // 32,767 UTF-16 command-line limit and must be accepted.
+        host.prepare(
+            Uuid::new_v4(),
+            "command.execute",
+            json!({"scripts": [{
+                "executor": "cmd",
+                "args": ["a".repeat(MAX_ARG)]
+            }]}),
+        )
+        .expect("single plain MAX_ARG arg must fit within 32,767 UTF-16 units");
+
+        // Two MAX_ARG arguments exceed Win32's 32,767 UTF-16 command-line limit.
+        let argv_error = host
+            .prepare(
+                Uuid::new_v4(),
+                "command.execute",
+                json!({"scripts": [{
+                    "executor": "cmd",
+                    "args": ["a".repeat(MAX_ARG), "b".repeat(MAX_ARG)]
+                }]}),
+            )
+            .unwrap_err();
+        assert_eq!(argv_error.code, "argv_too_large");
+
+        let env_error = host
+            .prepare(
+                Uuid::new_v4(),
+                "command.execute",
+                json!({"scripts": [{
+                    "executor": "cmd",
+                    "args": ["/C", "exit", "0"],
+                    "env": {
+                        "TEST_VALUE": "b".repeat(16_374),
+                        "TEST_VALUE2": "c".repeat(16_373)
+                    }
+                }]}),
+            )
+            .unwrap_err();
+        assert_eq!(env_error.code, "environment_too_large");
+    }
+
+    #[test]
+    fn windows_definitions_describe_host_job_object_semantics() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host = ToolHost::new(dir.path(), ToolSettings::default()).expect("ToolHost::new");
+        let definitions = host.definitions();
+        let function = |name: &str| {
+            definitions
+                .iter()
+                .find(|definition| definition["function"]["name"] == name)
+                .expect("definition")["function"]
+                .clone()
+        };
+        for name in ["command.execute", "job.start"] {
+            let description = function(name)["description"]
+                .as_str()
+                .expect("description")
+                .to_owned();
+            for required in [
+                "Windows host",
+                "no OS sandbox",
+                "Job Object",
+                "workspace-relative",
+            ] {
+                assert!(description.contains(required), "{name} missing {required}");
+            }
+            assert!(!description.contains("/workspace"), "{name}: {description}");
+            let lower = description.to_ascii_lowercase();
+            assert!(!lower.contains("bwrap"), "{name}: {description}");
+            assert!(!lower.contains("bubblewrap"), "{name}: {description}");
+            assert!(!lower.contains("read-only view"), "{name}: {description}");
+            assert!(!lower.contains("mount"), "{name}: {description}");
+        }
+    }
+
+    #[test]
+    fn walk_name_limits_count_utf16_code_units() {
+        let multibyte = "中".repeat(200);
+        assert_eq!(multibyte.len(), 600);
+        assert!(!skip_walk_name(&multibyte));
+        assert!(skip_walk_name(&"a".repeat(256)));
+        assert!(skip_walk_name(".hidden"));
+        assert!(skip_walk_name(".env"));
+        assert!(!skip_walk_name("normal.txt"));
+    }
+
+    #[test]
+    fn read_dir_optional_skips_missing_directories() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(
+            read_dir_optional(&dir.path().join("missing"))
+                .expect("missing")
+                .is_none()
+        );
+        assert!(read_dir_optional(dir.path()).expect("present").is_some());
     }
 }

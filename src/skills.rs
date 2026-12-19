@@ -697,6 +697,53 @@ fn render_body(entry: &SkillEntry) -> String {
 #[path = "../tests/unit/skills.rs"]
 mod tests;
 
+#[cfg(all(test, windows))]
+mod windows_hardlink_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn windows_load_rejects_hardlinked_skill_manifest_and_resource() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().join(".agents").join("skills");
+        let alpha = root.join("alpha");
+        fs::create_dir_all(&alpha).unwrap();
+        fs::write(
+            alpha.join(MANIFEST_PATH),
+            "---\nname: alpha\ndescription: alpha\n---\nALPHA BODY\n",
+        )
+        .unwrap();
+        let docs = alpha.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(docs.join("real.txt"), "real\n").unwrap();
+        fs::hard_link(docs.join("real.txt"), docs.join("link.txt")).unwrap();
+
+        let hard = root.join("manifest-hard");
+        fs::create_dir_all(&hard).unwrap();
+        fs::write(
+            hard.join(MANIFEST_PATH),
+            "---\nname: manifest-hard\ndescription: hard\n---\nHARD\n",
+        )
+        .unwrap();
+        fs::hard_link(hard.join(MANIFEST_PATH), hard.join("SKILL.copy")).unwrap();
+
+        let catalog = load(workspace.path(), None, &SkillSettings::default());
+        let error = catalog
+            .resource("project:alpha", "docs/link.txt")
+            .unwrap_err();
+        assert_eq!(error.code, "not_regular_file");
+        assert!(catalog.resolve("manifest-hard").is_err());
+        let (metadata, _) = catalog.frozen(None);
+        let diagnostics: Vec<&str> = metadata["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|diagnostic| diagnostic["code"].as_str().unwrap())
+            .collect();
+        assert!(diagnostics.contains(&"not_regular_file"));
+    }
+}
+
 #[derive(Clone, Debug)]
 struct FrozenEntry {
     id: String,
@@ -2107,6 +2154,10 @@ mod windows_impl {
     };
     use std::ffi::OsString;
 
+    fn file_link_count(file: &std::fs::File) -> Option<u32> {
+        crate::platform::file_hard_link_count(file).ok()
+    }
+
     fn normalize_absolute(path: &Path) -> Option<PathBuf> {
         let path = normalize_canonical_path(path.to_path_buf());
         if path.as_os_str().is_empty()
@@ -2205,6 +2256,9 @@ mod windows_impl {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(diagnostic("unreadable")),
         };
+        if file_link_count(&file) != Some(1) {
+            return Err(diagnostic("not_regular_file"));
+        }
         let bytes = read_bounded(&mut file, max).map_err(|code| {
             if code == "file_too_large" {
                 diagnostic(too_large)

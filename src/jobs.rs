@@ -811,7 +811,8 @@ impl JobService {
                     self.storage_failed();
                     RpcError::new(STORAGE_ERROR, "background output base64 is invalid")
                 })?;
-            chunk["text"] = json!(String::from_utf8_lossy(&bytes));
+            let (decoded, _) = crate::platform::decode_command_output(&bytes);
+            chunk["text"] = json!(decoded);
         }
         let mut result = json!({"job":waited["job"],"timed_out":waited["timed_out"],"output":page});
         if inspect_process {

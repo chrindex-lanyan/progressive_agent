@@ -1295,34 +1295,301 @@ fn command_context_risks(
     reasons
 }
 
+fn normalize_windows_cmd_name(token: &str) -> String {
+    let base = token
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(token)
+        .to_ascii_lowercase();
+    for suffix in [".exe", ".cmd", ".bat", ".com", ".ps1"] {
+        if let Some(stem) = base.strip_suffix(suffix) {
+            return stem.to_owned();
+        }
+    }
+    base
+}
+
+fn is_powershell_encoded_flag(word: &str) -> bool {
+    let Some(flag) = word.strip_prefix('-').or_else(|| word.strip_prefix('/')) else {
+        return false;
+    };
+    flag == "ec" || (flag.len() >= 2 && "encodedcommand".starts_with(flag))
+}
+
+// Heuristic only: never execute/read scripts or rewrite argv to classify them.
+// Mirrors Linux `command_risks` so `danger-full-access` waives only ordinary
+// local host commands and keeps human approval for destructive, credential,
+// protected, cross-workspace, privilege, network, or obfuscated commands.
 fn command_risks(
     program: &Path,
     args: &[String],
     env: &BTreeMap<String, String>,
+    cwd: &DirectoryTarget,
     root: &Path,
+    protection: &Protection,
 ) -> Vec<String> {
     let mut reasons = command_context_risks(program, env, root);
-    let base = program
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let mut add = |reason: &str| reasons.push(reason.to_owned());
+    let base_raw = program.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let base = normalize_windows_cmd_name(base_raw);
+    let raw = args.join(" ");
+    let raw_words: Vec<&str> = raw
+        .split(|c: char| c.is_whitespace() || "\"'();|&=,<>[]{}".contains(c))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let path_words: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .chain(raw_words.iter().copied())
+        .collect();
+    let text = raw.to_ascii_lowercase();
+    let words: Vec<&str> = text
+        .split(|c: char| c.is_whitespace() || "\"'();|&=,<>[]{}".contains(c))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let named = |names: &[&str]| {
+        names.contains(&base.as_str())
+            || words
+                .iter()
+                .any(|w| names.contains(&normalize_windows_cmd_name(w).as_str()))
+    };
+
     if matches!(
         base.as_str(),
-        "cmd.exe"
-            | "powershell.exe"
-            | "pwsh.exe"
-            | "bash.exe"
-            | "sh.exe"
-            | "python.exe"
-            | "python3.exe"
+        "cmd"
+            | "powershell"
+            | "pwsh"
+            | "bash"
+            | "sh"
+            | "python"
+            | "python3"
+            | "node"
+            | "nodejs"
+            | "ruby"
+            | "perl"
+            | "lua"
+            | "php"
     ) {
-        reasons.push("command_opaque_interpreter".into());
+        add("command_opaque_interpreter");
     }
-    let raw = args.join(" ").to_ascii_lowercase();
-    if raw.contains("http://") || raw.contains("https://") || raw.contains("ftp://") {
-        reasons.push("command_network_risk".into());
+
+    if named(&[
+        "del",
+        "erase",
+        "rd",
+        "rmdir",
+        "rm",
+        "unlink",
+        "shred",
+        "remove-item",
+        "ri",
+        "clear-content",
+        "clc",
+        "format",
+        "diskpart",
+        "cipher",
+    ]) || [
+        ".unlink",
+        ".rmtree",
+        ".remove(",
+        ".rmdir",
+        ".rm(",
+        ".rmsync",
+        "remove_dir",
+        "--delete",
+        "git clean",
+        "git reset",
+        "git restore",
+        "git checkout --",
+        "git prune",
+    ]
+    .iter()
+    .any(|v| text.contains(v))
+    {
+        add("command_deletion");
     }
+
+    if base == "git" {
+        if words
+            .iter()
+            .any(|w| ["push", "pull", "fetch", "clone", "ls-remote", "submodule"].contains(w))
+        {
+            add("command_network_or_url");
+        }
+        if words
+            .iter()
+            .any(|w| ["clean", "reset", "checkout", "restore", "gc", "prune", "-d"].contains(w))
+        {
+            add("command_deletion");
+        }
+        if words
+            .iter()
+            .any(|w| ["-c", "--config-env", "credential", "config"].contains(w))
+        {
+            add("command_indirect_execution");
+        }
+    }
+
+    if named(&[
+        "icacls",
+        "cacls",
+        "takeown",
+        "reg",
+        "regedit",
+        "runas",
+        "net",
+        "net1",
+        "sc",
+        "schtasks",
+        "bcdedit",
+        "netsh",
+        "set-executionpolicy",
+        "set-acl",
+        "sudo",
+        "chmod",
+        "chown",
+    ]) || text.contains(".chmod")
+        || text.contains(".chown")
+    {
+        add("command_privilege_or_permissions");
+    }
+
+    if named(&[
+        "curl",
+        "wget",
+        "ssh",
+        "scp",
+        "sftp",
+        "rsync",
+        "nc",
+        "ncat",
+        "netcat",
+        "telnet",
+        "ftp",
+        "ping",
+        "invoke-webrequest",
+        "iwr",
+        "invoke-restmethod",
+        "irm",
+        "start-bitstransfer",
+        "bitsadmin",
+        "certutil",
+    ]) || text.contains("://")
+        || text.contains("www.")
+        || ["http:", "https:", "ftp:", "file:", "data:", "mailto:"]
+            .iter()
+            .any(|v| text.contains(v))
+        || [
+            "git push",
+            "git pull",
+            "git fetch",
+            "git clone",
+            "npm publish",
+            "cargo publish",
+            "downloadstring",
+            "downloadfile",
+            "net.webclient",
+            "requests.",
+            "urllib",
+            "fetch(",
+        ]
+        .iter()
+        .any(|v| text.contains(v))
+        || path_words
+            .iter()
+            .any(|w| (w.starts_with(r"\\") && !w.starts_with(r"\\?\")) || w.starts_with("//"))
+    {
+        add("command_network_or_url");
+    }
+
+    if path_words.iter().any(|w| {
+        Path::new(w)
+            .components()
+            .any(|c| matches!(c, Component::Normal(v) if v.to_str().is_some_and(secret_component)))
+    }) || [
+        "password",
+        "credential",
+        "api_key",
+        "private_key",
+        "access_token",
+        "secret",
+        "keychain",
+        "cmdkey",
+        "vaultcmd",
+        "convertfrom-securestring",
+    ]
+    .iter()
+    .any(|v| text.contains(v))
+    {
+        add("command_credentials");
+    }
+
+    if path_words.iter().any(|word| {
+        let p = Path::new(word);
+        let candidate = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            root.join(&cwd.resolved).join(p)
+        };
+        protection.contains(&candidate)
+            || p.components().any(|c| {
+                matches!(
+                    c,
+                    Component::Normal(v)
+                        if v.to_str().is_some_and(|name| {
+                            name.eq_ignore_ascii_case(".progressive-agent")
+                                || name.eq_ignore_ascii_case("provider-keys")
+                        })
+                )
+            })
+    }) {
+        add("command_protected_target");
+    }
+
+    if path_words.iter().any(|w| {
+        let p = Path::new(w);
+        (p.is_absolute() && !path_within_root(p, root))
+            || p.components().any(|c| matches!(c, Component::ParentDir))
+    }) {
+        add("command_cross_workspace");
+    }
+
+    let invokes_powershell = matches!(base.as_str(), "powershell" | "pwsh")
+        || words.iter().any(|w| {
+            matches!(
+                normalize_windows_cmd_name(w).as_str(),
+                "powershell" | "pwsh"
+            )
+        });
+    if named(&[
+        "iex",
+        "invoke-expression",
+        "start-process",
+        "saps",
+        "mshta",
+        "rundll32",
+        "regsvr32",
+        "wscript",
+        "cscript",
+        "eval",
+        "exec",
+        "xargs",
+    ]) || (invokes_powershell && words.iter().any(|w| is_powershell_encoded_flag(w)))
+        || [
+            "frombase64string",
+            "base64",
+            "eval(",
+            "exec(",
+            "os.system",
+            "subprocess",
+            "child_process",
+        ]
+        .iter()
+        .any(|v| text.contains(v))
+    {
+        add("command_indirect_execution");
+    }
+
     reasons.sort();
     reasons.dedup();
     reasons
@@ -2827,8 +3094,8 @@ fn stream_result(
 ) -> Value {
     let digest = hash(&bytes);
     let len = bytes.len();
-    let valid = std::str::from_utf8(&bytes).is_ok();
-    let text = String::from_utf8_lossy(&bytes);
+    let (text, encoding) = crate::platform::decode_command_output(&bytes);
+    let utf8_exact = encoding == "utf-8";
     let preview = preview_text(&text, preview_limit);
     let mut value = json!({
         "preview": preview,
@@ -2836,12 +3103,12 @@ fn stream_result(
         "sha256": digest,
         "complete": complete,
         "preview_truncated": preview.len() != text.len(),
-        "encoding": if valid { "utf-8" } else { "lossy-utf-8" },
+        "encoding": encoding,
     });
-    if len > preview_limit || !valid || preview.len() != text.len() {
+    if len > preview_limit || !utf8_exact || preview.len() != text.len() {
         let asset = artifact(
             bytes,
-            if valid {
+            if utf8_exact {
                 "text/plain; charset=utf-8"
             } else {
                 "application/octet-stream"
@@ -3497,8 +3764,17 @@ impl ToolHost {
                     {
                         return Err(format_err("argv_too_large"));
                     }
-                    let mut risk_reasons =
-                        command_risks(&program_path, &script.args, &env, &self.inner.root_path);
+                    let mut risk_reasons = {
+                        let protection = self.inner.protection()?;
+                        command_risks(
+                            &program_path,
+                            &script.args,
+                            &env,
+                            &cwd,
+                            &self.inner.root_path,
+                            &protection,
+                        )
+                    };
                     if mode == Some(PermissionMode::DangerFullAccess) {
                         risk_reasons.push("danger_full_access_host_execution".into());
                     }
@@ -4326,5 +4602,146 @@ mod tests {
                 .is_none()
         );
         assert!(read_dir_optional(dir.path()).expect("present").is_some());
+    }
+
+    #[test]
+    fn windows_full_access_waives_ordinary_commands_but_gates_high_risk_commands() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let protected = tempfile::tempdir().expect("protected");
+        let comspec = std::env::var_os("COMSPEC")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+        let mut settings = ToolSettings::default();
+        settings.executors.insert(
+            "cmd".to_owned(),
+            ExecutorSpec {
+                program: comspec.clone(),
+                env_allowlist: Vec::new(),
+            },
+        );
+        let ps = PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+        let ps_program = if ps.is_file() { ps } else { comspec.clone() };
+        settings.executors.insert(
+            "powershell".to_owned(),
+            ExecutorSpec {
+                program: ps_program,
+                env_allowlist: Vec::new(),
+            },
+        );
+        let mut host = ToolHost::new(dir.path(), settings).expect("ToolHost::new");
+        host.protect(protected.path()).expect("protect");
+
+        let prepare_full = |executor: &str, args: &[&str]| {
+            host.prepare_with_mode(
+                Uuid::new_v4(),
+                "command.execute",
+                json!({"scripts": [{"executor": executor, "args": args}]}),
+                PermissionMode::DangerFullAccess,
+                &CancellationToken::new(),
+                std::time::Instant::now() + std::time::Duration::from_secs(10),
+            )
+            .expect("prepare_with_mode")
+        };
+
+        // Ordinary local dev commands are waived under danger-full-access.
+        for (exec, args) in [
+            ("cmd", vec!["/C", "echo ok"]),
+            ("cmd", vec!["/C", "dir"]),
+            ("powershell", vec!["-NoProfile", "-Command", "cargo test"]),
+        ] {
+            let prepared = prepare_full(exec, &args);
+            assert!(
+                prepared.allows_full_access_host_command(),
+                "ordinary command should waive approval under danger-full-access: {args:?}, reasons={:?}",
+                prepared.risk_reasons
+            );
+        }
+
+        // High-risk commands must still require manual approval under danger-full-access.
+        let protected_target = protected.path().join("key.txt").display().to_string();
+        let gated_cases: Vec<(&str, Vec<String>, &str)> = vec![
+            (
+                "cmd",
+                vec!["/C".into(), "rmdir /s /q build".into()],
+                "command_deletion",
+            ),
+            (
+                "cmd",
+                vec!["/C".into(), "del /f /s /q temp.txt".into()],
+                "command_deletion",
+            ),
+            (
+                "powershell",
+                vec!["-Command".into(), "Remove-Item -Recurse -Force dist".into()],
+                "command_deletion",
+            ),
+            (
+                "cmd",
+                vec!["/C".into(), "git reset --hard HEAD~1".into()],
+                "command_deletion",
+            ),
+            (
+                "cmd",
+                vec!["/C".into(), "reg delete HKCU\\Software\\Test /f".into()],
+                "command_privilege_or_permissions",
+            ),
+            (
+                "cmd",
+                vec!["/C".into(), "icacls . /grant Everyone:F".into()],
+                "command_privilege_or_permissions",
+            ),
+            (
+                "powershell",
+                vec!["-Command".into(), "iwr https://example.com".into()],
+                "command_network_or_url",
+            ),
+            (
+                "cmd",
+                vec!["/C".into(), "git push origin main".into()],
+                "command_network_or_url",
+            ),
+            (
+                "powershell",
+                vec![
+                    "-Command".into(),
+                    r"Get-Content C:\Users\me\.ssh\id_rsa".into(),
+                ],
+                "command_credentials",
+            ),
+            (
+                "cmd",
+                vec!["/C".into(), format!("type {protected_target}")],
+                "command_protected_target",
+            ),
+            (
+                "cmd",
+                vec!["/C".into(), r"type ..\outside.txt".into()],
+                "command_cross_workspace",
+            ),
+            (
+                "powershell",
+                vec!["-EncodedCommand".into(), "SQBFAFgA".into()],
+                "command_indirect_execution",
+            ),
+            (
+                "powershell",
+                vec!["-Command".into(), "iex $payload".into()],
+                "command_indirect_execution",
+            ),
+        ];
+        for (exec, args, expected_reason) in gated_cases {
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let prepared = prepare_full(exec, &arg_refs);
+            assert!(
+                !prepared.allows_full_access_host_command(),
+                "high-risk command MUST NOT auto-approve under danger-full-access: {args:?}, reasons={:?}",
+                prepared.risk_reasons
+            );
+            assert!(
+                prepared.risk_reasons.iter().any(|r| r == expected_reason),
+                "expected reason '{expected_reason}' for {args:?}, got {:?}",
+                prepared.risk_reasons
+            );
+        }
     }
 }

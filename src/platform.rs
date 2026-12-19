@@ -4,6 +4,7 @@
 //! `CREATE_NO_WINDOW`, and verbatim-prefix stripping) in one small, auditable
 //! module instead of scattering `#[cfg(windows)]` FFI blocks.
 
+use std::borrow::Cow;
 use std::fs::{self, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -502,6 +503,96 @@ impl ProcessReference {
     }
 }
 
+/// Decode raw command/job stdout or stderr bytes into readable UTF-8 text and
+/// an encoding label without altering the underlying byte stream or its digest.
+///
+/// Order: strict UTF-8 -> UTF-16LE/BE with BOM -> Windows OEM/ANSI code page
+/// (when no NUL bytes are present, e.g. CP936/GBK on Chinese Windows) ->
+/// lossy UTF-8 fallback.
+pub(crate) fn decode_command_output(bytes: &[u8]) -> (Cow<'_, str>, &'static str) {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return (Cow::Borrowed(text), "utf-8");
+    }
+    if bytes.len() >= 2 && bytes.len().is_multiple_of(2) {
+        if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+            let units: Vec<u16> = rest
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect();
+            if let Ok(text) = String::from_utf16(&units) {
+                return (Cow::Owned(text), "utf-16le");
+            }
+        } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+            let units: Vec<u16> = rest
+                .chunks_exact(2)
+                .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+                .collect();
+            if let Ok(text) = String::from_utf16(&units) {
+                return (Cow::Owned(text), "utf-16be");
+            }
+        }
+    }
+    #[cfg(windows)]
+    if !bytes.contains(&0) {
+        use windows_sys::Win32::Globalization::{GetACP, GetOEMCP};
+        // SAFETY: `GetOEMCP` and `GetACP` are thread-safe Win32 queries with no pointers.
+        let oem_cp = unsafe { GetOEMCP() };
+        if let Some(text) = decode_windows_codepage(bytes, oem_cp) {
+            return (Cow::Owned(text), "windows-oem");
+        }
+        // SAFETY: `GetACP` is a thread-safe Win32 query with no pointers.
+        let acp = unsafe { GetACP() };
+        if acp != oem_cp
+            && let Some(text) = decode_windows_codepage(bytes, acp)
+        {
+            return (Cow::Owned(text), "windows-acp");
+        }
+    }
+    (String::from_utf8_lossy(bytes), "lossy-utf-8")
+}
+
+#[cfg(windows)]
+fn decode_windows_codepage(bytes: &[u8], codepage: u32) -> Option<String> {
+    use windows_sys::Win32::Globalization::{CP_UTF8, MB_ERR_INVALID_CHARS, MultiByteToWideChar};
+
+    if bytes.is_empty() || codepage == 0 || codepage == CP_UTF8 {
+        return None;
+    }
+    let len = i32::try_from(bytes.len()).ok()?;
+    // SAFETY: `bytes` is valid for `len` bytes and passing a null output pointer
+    // with `cchWideChar = 0` queries the required UTF-16 buffer length.
+    let needed = unsafe {
+        MultiByteToWideChar(
+            codepage,
+            MB_ERR_INVALID_CHARS,
+            bytes.as_ptr(),
+            len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if needed <= 0 {
+        return None;
+    }
+    let mut wide = vec![0u16; needed as usize];
+    // SAFETY: `wide` has capacity `needed` UTF-16 units and `bytes` is valid for `len` bytes.
+    let written = unsafe {
+        MultiByteToWideChar(
+            codepage,
+            MB_ERR_INVALID_CHARS,
+            bytes.as_ptr(),
+            len,
+            wide.as_mut_ptr(),
+            needed,
+        )
+    };
+    if written <= 0 {
+        return None;
+    }
+    wide.truncate(written as usize);
+    String::from_utf16(&wide).ok()
+}
+
 #[cfg(windows)]
 pub(crate) fn open_external_path(path: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
@@ -637,6 +728,46 @@ mod tests {
         assert!(path_within_root(verbatim, Path::new(r"C:\work\data")));
         assert!(path_within_root(normalized, Path::new(r"\\?\C:\work\data")));
         assert!(!paths_equal(verbatim, Path::new(r"\\?\C:\work\data")));
+    }
+
+    #[test]
+    fn decode_command_output_handles_utf8_utf16_and_binary() {
+        let (text, enc) = decode_command_output("hello 中文".as_bytes());
+        assert_eq!(text, "hello 中文");
+        assert_eq!(enc, "utf-8");
+
+        let mut utf16le = vec![0xFF, 0xFE];
+        for unit in "中文OK".encode_utf16() {
+            utf16le.extend_from_slice(&unit.to_le_bytes());
+        }
+        let (text, enc) = decode_command_output(&utf16le);
+        assert_eq!(text, "中文OK");
+        assert_eq!(enc, "utf-16le");
+
+        let mut utf16be = vec![0xFE, 0xFF];
+        for unit in "中文OK".encode_utf16() {
+            utf16be.extend_from_slice(&unit.to_be_bytes());
+        }
+        let (text, enc) = decode_command_output(&utf16be);
+        assert_eq!(text, "中文OK");
+        assert_eq!(enc, "utf-16be");
+
+        // Binary streams with NUL bytes never get misclassified as OEM text.
+        let (_text, enc) = decode_command_output(&[0x00, 0xD6, 0xD0, 0xFF]);
+        assert_eq!(enc, "lossy-utf-8");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn decode_windows_codepage_decodes_cp936_gbk_text() {
+        // "中文测试" in GBK/CP936: D6 D0 CE C4 B2 E2 CA D4
+        let gbk = [0xD6, 0xD0, 0xCE, 0xC4, 0xB2, 0xE2, 0xCA, 0xD4];
+        assert_eq!(
+            decode_windows_codepage(&gbk, 936).as_deref(),
+            Some("中文测试")
+        );
+        // Invalid trailing lead byte fails strictly under MB_ERR_INVALID_CHARS.
+        assert_eq!(decode_windows_codepage(&[0xD6], 936), None);
     }
 
     #[cfg(windows)]

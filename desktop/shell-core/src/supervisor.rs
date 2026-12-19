@@ -187,6 +187,8 @@ pub struct CoreProcess {
     process_group: i32,
     #[cfg(windows)]
     job: Option<WindowsJob>,
+    #[cfg(windows)]
+    shutdown_pipe: Option<std::process::ChildStdin>,
     executable: PathBuf,
     group_terminated: bool,
 }
@@ -214,11 +216,11 @@ impl CoreProcess {
             .env("PA_DATA_DIR", &spec.data_dir)
             .env("PA_DEBUG_UI_TOKEN", spec.token.expose())
             .env("PA_INGRESS_CONFIG_JSON", ingress)
-            .stdin(Stdio::null())
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(stderr));
         #[cfg(unix)]
         {
+            command.stdin(Stdio::null());
             // A dedicated process group lets shutdown cover workspace workers
             // and plugin children, not just the Core process itself.
             command.process_group(0);
@@ -241,9 +243,21 @@ impl CoreProcess {
         #[cfg(windows)]
         {
             use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-            command.creation_flags(CREATE_NO_WINDOW);
+            // Pipe stdin as a lightweight graceful-shutdown & parent-death
+            // channel: closing the write end (either on Desktop quit or Desktop
+            // crash) wakes Core's signal handler so it can drain cleanly before
+            // the Job Object fallback terminates the process tree.
+            command
+                .stdin(Stdio::piped())
+                .env("PA_SHUTDOWN_ON_STDIN_EOF", "1")
+                .creation_flags(CREATE_NO_WINDOW);
         }
-        let child = command.spawn().map_err(|error| {
+        #[cfg(not(any(unix, windows)))]
+        {
+            command.stdin(Stdio::null());
+        }
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut child = command.spawn().map_err(|error| {
             Error::Process(format!(
                 "cannot start {}: {error}",
                 spec.executable.display()
@@ -252,6 +266,8 @@ impl CoreProcess {
         #[cfg(unix)]
         let process_group = child.id() as i32;
         #[cfg(windows)]
+        let shutdown_pipe = child.stdin.take();
+        #[cfg(windows)]
         let (child, job) = bind_windows_job(child, &spec.executable)?;
         Ok(Self {
             child,
@@ -259,6 +275,8 @@ impl CoreProcess {
             process_group,
             #[cfg(windows)]
             job,
+            #[cfg(windows)]
+            shutdown_pipe,
             executable: spec.executable,
             group_terminated: false,
         })
@@ -369,6 +387,7 @@ impl CoreProcess {
         #[cfg(windows)]
         {
             if let Some(status) = self.try_wait()? {
+                drop(self.shutdown_pipe.take());
                 if !self.group_terminated {
                     if let Some(job) = &self.job {
                         job.terminate(1);
@@ -377,12 +396,24 @@ impl CoreProcess {
                 }
                 return Ok(status);
             }
+            // Give Core a graceful shutdown window by closing the stdin pipe first.
+            if let Some(pipe) = self.shutdown_pipe.take() {
+                drop(pipe);
+                if let Some(status) = self.wait_bounded(grace)? {
+                    if let Some(job) = &self.job {
+                        job.terminate(1);
+                    }
+                    self.group_terminated = true;
+                    return Ok(status);
+                }
+            }
             if let Some(job) = &self.job {
                 job.terminate(1);
             } else {
                 let _ = self.child.kill();
             }
-            match self.wait_bounded(grace)? {
+            let force_wait = grace.min(DROP_WAIT_TIMEOUT);
+            match self.wait_bounded(force_wait)? {
                 Some(status) => {
                     self.group_terminated = true;
                     Ok(status)
@@ -738,6 +769,7 @@ mod tests {
         let mut process = CoreProcess {
             child,
             job: Some(job),
+            shutdown_pipe: None,
             executable: ping,
             group_terminated: false,
         };
@@ -757,6 +789,25 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(reaped, "timed-out child was not force-killed");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_shutdown_uses_graceful_stdin_eof_before_job_termination() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = SecretToken::from_value("b".repeat(64)).unwrap();
+        let mut spec = test_spec(&token, dir.path());
+        // `set /p` blocks while stdin stays open and exits 0 as soon as Desktop
+        // drops its stdin pipe write end, proving graceful exit happens before
+        // `TerminateJobObject` (which would exit non-zero).
+        spec.args = vec!["/C".into(), "set /p _= & exit /b 0".into()];
+        let mut process = CoreProcess::spawn(spec).unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(process.try_wait().unwrap().is_none());
+        let started = std::time::Instant::now();
+        let status = process.shutdown(Duration::from_secs(5)).unwrap();
+        assert!(status.success(), "expected clean exit 0, got {status:?}");
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     #[test]

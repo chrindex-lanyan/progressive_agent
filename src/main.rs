@@ -687,8 +687,9 @@ async fn run(arguments: Arguments) -> Result<()> {
         .await?;
     let cancellation = CancellationToken::new();
     let signal = cancellation.clone();
+    let watch_stdin_eof = worker.is_none();
     let signal_task = tokio::spawn(async move {
-        let _ = wait_for_signal().await;
+        let _ = wait_for_signal(watch_stdin_eof).await;
         signal.cancel();
     });
     let result = if let Some(worker) = worker {
@@ -867,7 +868,7 @@ async fn run_workspaces(
     let stop = CancellationToken::new();
     let signal_stop = stop.clone();
     let signal = tokio::spawn(async move {
-        let _ = wait_for_signal().await;
+        let _ = wait_for_signal(true).await;
         signal_stop.cancel();
     });
     let cwd = std::env::current_dir()?;
@@ -1269,7 +1270,9 @@ fn create_log_directory(path: &std::path::Path) -> Result<()> {
     builder.create(path)?;
     Ok(())
 }
-async fn wait_for_signal() -> Result<()> {
+async fn wait_for_signal(watch_stdin_eof: bool) -> Result<()> {
+    #[cfg(not(windows))]
+    let _ = watch_stdin_eof;
     #[cfg(unix)]
     {
         let mut terminate =
@@ -1278,17 +1281,49 @@ async fn wait_for_signal() -> Result<()> {
     }
     #[cfg(windows)]
     {
+        use std::io::Read as _;
         use tokio::signal::windows::{ctrl_break, ctrl_close, ctrl_logoff, ctrl_shutdown};
         let mut ctrl_break = ctrl_break()?;
         let mut ctrl_close = ctrl_close()?;
         let mut ctrl_logoff = ctrl_logoff()?;
         let mut ctrl_shutdown = ctrl_shutdown()?;
+        let stdin_eof = if watch_stdin_eof
+            && std::env::var_os("PA_SHUTDOWN_ON_STDIN_EOF").is_some_and(|v| v == "1")
+        {
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            // Detached OS thread so a Ctrl+C exit never waits on Tokio's
+            // blocking pool if stdin is still open.
+            let _ = std::thread::Builder::new()
+                .name("pa-stdin-eof".into())
+                .spawn(move || {
+                    let mut stdin = std::io::stdin().lock();
+                    let mut buf = [0u8; 64];
+                    loop {
+                        match stdin.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                    }
+                    let _ = tx.send(());
+                });
+            Some(rx)
+        } else {
+            None
+        };
+        let wait_stdin_eof = async {
+            if let Some(rx) = stdin_eof {
+                let _ = rx.await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
         tokio::select! {
             result = tokio::signal::ctrl_c() => result?,
             _ = ctrl_break.recv() => {}
             _ = ctrl_close.recv() => {}
             _ = ctrl_logoff.recv() => {}
             _ = ctrl_shutdown.recv() => {}
+            _ = wait_stdin_eof => {}
         }
     }
     #[cfg(not(any(unix, windows)))]

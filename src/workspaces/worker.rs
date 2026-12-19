@@ -158,6 +158,9 @@ impl Worker {
         if let Some(id) = record.core_id {
             command.arg("--worker-workspace-id").arg(id.to_string());
         }
+        // Desktop uses PA_SHUTDOWN_ON_STDIN_EOF for the top-level Core host
+        // process; workspace workers own stdin for framed JSON-RPC control.
+        command.env_remove("PA_SHUTDOWN_ON_STDIN_EOF");
         for name in &host.remove_env {
             command.env_remove(name);
         }

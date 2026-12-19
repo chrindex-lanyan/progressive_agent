@@ -603,6 +603,58 @@ class WindowsStagingAndPackagingTests(unittest.TestCase):
         with mock.patch.object(pack_mod, "_run_capture", return_value="a" * 40 + "\n"):
             pack_mod._recheck_head(REPO_ROOT, "a" * 40, "during test")
 
+    def test_auto_build_linux_helpers_uses_rust_lld_for_installed_musl_targets(self) -> None:
+        pack_mod = _load_module("pack_windows_auto_helper_test", PACK_SCRIPT)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "crates" / "pa-remote-helper").mkdir(parents=True)
+            (root / "crates" / "pa-remote-helper" / "Cargo.toml").write_text(
+                '[package]\nname = "pa-remote-helper"\n', encoding="utf-8"
+            )
+            fake_lld = root / "rust-lld.exe"
+            fake_lld.write_bytes(b"lld")
+            target_dir = root / "target"
+            calls: list[tuple[list[str], dict[str, str]]] = []
+
+            def fake_run(cmd, cwd=None, env=None, check=False):
+                calls.append((list(cmd), dict(env or {})))
+                triple = cmd[cmd.index("--target") + 1]
+                out = target_dir / triple / "release" / "pa-helper"
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(b"\x7fELF-helper")
+                return subprocess.CompletedProcess(cmd, 0)
+
+            stderr = StringIO()
+            with mock.patch.object(pack_mod, "_find_rust_lld", return_value=fake_lld), \
+                 mock.patch.object(
+                     pack_mod,
+                     "_installed_rustup_targets",
+                     return_value={"x86_64-unknown-linux-musl"},
+                 ), \
+                 mock.patch.object(pack_mod, "_cargo_target_directory", return_value=target_dir), \
+                 mock.patch.object(pack_mod.subprocess, "run", side_effect=fake_run), \
+                 redirect_stderr(stderr):
+                h_x86, h_arm = pack_mod._auto_build_linux_helpers(
+                    root, None, None, debug=False, version="0.2.5"
+                )
+            self.assertIsNotNone(h_x86)
+            self.assertTrue(h_x86.is_file())
+            self.assertIsNone(h_arm)
+            self.assertEqual(len(calls), 1)
+            cmd, env = calls[0]
+            self.assertIn("--target", cmd)
+            self.assertIn("x86_64-unknown-linux-musl", cmd)
+            self.assertIn("pa-remote-helper", cmd)
+            self.assertEqual(
+                env["CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER"], str(fake_lld)
+            )
+            self.assertIn(
+                "linker-flavor=ld.lld",
+                env["CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS"],
+            )
+            self.assertEqual(env["PA_BUILD_VERSION"], "0.2.5")
+            self.assertIn("aarch64-unknown-linux-musl", stderr.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -37,6 +37,10 @@ HELPER_ENV_VARS = {
     "x86_64": "PA_HELPER_X86_64",
     "aarch64": "PA_HELPER_AARCH64",
 }
+HELPER_LINUX_TARGETS = (
+    ("x86_64", "x86_64-unknown-linux-musl"),
+    ("aarch64", "aarch64-unknown-linux-musl"),
+)
 AMBIENT_STAGE_ENV_VARS = (
     "PA_SSH_PLUGIN",
     "PA_DEEPSEEK_PLUGIN",
@@ -45,10 +49,11 @@ AMBIENT_STAGE_ENV_VARS = (
 )
 SSH_HELPER_HINT = (
     "Linux musl pa-helper assets are required for RC Windows packages with the SSH "
-    "workspace plugin, but none were provided. Pass --helper-x86_64 PATH and/or "
-    "--helper-aarch64 PATH (or set PA_HELPER_X86_64 / PA_HELPER_AARCH64). Build "
-    "pa-helper on Linux via `cargo build --release --locked --target "
-    "x86_64-unknown-linux-musl -p pa-remote-helper`."
+    "workspace plugin, but none were provided or auto-built. Install the pure-Rust "
+    "musl stdlib targets (`rustup target add x86_64-unknown-linux-musl "
+    "aarch64-unknown-linux-musl`) so pack.ps1 can cross-compile pa-helper natively "
+    "on Windows with rust-lld, or pass --helper-x86_64 PATH / --helper-aarch64 PATH "
+    "(or set PA_HELPER_X86_64 / PA_HELPER_AARCH64)."
 )
 
 SEMVER_RE = re.compile(
@@ -185,6 +190,115 @@ def _recheck_head(
             raise PackError(
                 f"Git working tree became dirty {stage}; the RC release package was not published"
             )
+
+
+def _find_rust_lld(root: Path) -> Path | None:
+    try:
+        sysroot = _run_capture(["rustc", "--print", "sysroot"], root, "rustc --print sysroot").strip()
+    except PackError:
+        return None
+    if not sysroot:
+        return None
+    rustlib = Path(sysroot) / "lib" / "rustlib"
+    exe_name = "rust-lld.exe" if os.name == "nt" else "rust-lld"
+    for candidate in rustlib.glob(f"*/bin/{exe_name}"):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _installed_rustup_targets(root: Path) -> set[str]:
+    try:
+        output = _run_capture(
+            ["rustup", "target", "list", "--installed"],
+            root,
+            "rustup target list --installed",
+        )
+    except PackError:
+        return set()
+    return {line.strip() for line in output.splitlines() if line.strip()}
+
+
+def _cargo_build_linux_helper(
+    root: Path,
+    rust_target: str,
+    debug: bool,
+    version: str,
+    rust_lld: Path,
+) -> Path:
+    target_directory = _cargo_target_directory(root)
+    cmd = [
+        "cargo",
+        "build",
+        "--locked",
+        "--target",
+        rust_target,
+        "-p",
+        "pa-remote-helper",
+        "--bin",
+        "pa-helper",
+    ]
+    if not debug:
+        cmd.append("--release")
+    env_triple = rust_target.upper().replace("-", "_")
+    env = os.environ.copy()
+    env["PA_BUILD_VERSION"] = version
+    env.pop("CARGO_BUILD_TARGET", None)
+    env[f"CARGO_TARGET_{env_triple}_LINKER"] = str(rust_lld)
+    env[f"CARGO_TARGET_{env_triple}_RUSTFLAGS"] = (
+        "-C linker-flavor=ld.lld -C target-feature=+crt-static"
+    )
+    print(f"cross-building Linux pa-helper ({rust_target}):", " ".join(cmd), file=sys.stderr)
+    proc = subprocess.run(cmd, cwd=str(root), env=env, check=False)
+    if proc.returncode != 0:
+        raise PackError(
+            f"cargo build Linux pa-helper ({rust_target}) failed with exit code {proc.returncode}"
+        )
+    profile = "debug" if debug else "release"
+    helper = target_directory / rust_target / profile / "pa-helper"
+    if not helper.is_file():
+        raise PackError(f"built Linux pa-helper binary missing: {helper}")
+    return helper
+
+
+def _auto_build_linux_helpers(
+    root: Path,
+    helper_x86_64: Path | None,
+    helper_aarch64: Path | None,
+    *,
+    debug: bool,
+    version: str,
+) -> tuple[Path | None, Path | None]:
+    if helper_x86_64 is not None and helper_aarch64 is not None:
+        return helper_x86_64, helper_aarch64
+    if not (root / "crates" / "pa-remote-helper" / "Cargo.toml").is_file():
+        return helper_x86_64, helper_aarch64
+    rust_lld = _find_rust_lld(root)
+    if rust_lld is None:
+        return helper_x86_64, helper_aarch64
+    installed = _installed_rustup_targets(root)
+    missing_targets: list[str] = []
+    built: dict[str, Path | None] = {
+        "x86_64": helper_x86_64,
+        "aarch64": helper_aarch64,
+    }
+    for arch, rust_target in HELPER_LINUX_TARGETS:
+        if built[arch] is not None:
+            continue
+        if rust_target not in installed:
+            missing_targets.append(rust_target)
+            continue
+        built[arch] = _cargo_build_linux_helper(root, rust_target, debug, version, rust_lld)
+    if missing_targets:
+        print(
+            "note: skipped auto-building Linux pa-helper for uninstalled rustup target(s): "
+            + ", ".join(missing_targets)
+            + ". Run `rustup target add "
+            + " ".join(missing_targets)
+            + "` to include them automatically.",
+            file=sys.stderr,
+        )
+    return built["x86_64"], built["aarch64"]
 
 
 def _resolve_helper_assets(
@@ -757,6 +871,11 @@ def main(argv: Sequence[str] | None = None, root: Path | None = None) -> int:
             "(falls back to PA_HELPER_AARCH64)."
         ),
     )
+    parser.add_argument(
+        "--no-build-helpers",
+        action="store_true",
+        help="Do not auto-cross-compile Linux musl pa-helper binaries with rust-lld.",
+    )
     args = parser.parse_args(argv)
 
     repo_root = (root or Path(__file__).resolve().parent.parent).resolve()
@@ -769,10 +888,23 @@ def main(argv: Sequence[str] | None = None, root: Path | None = None) -> int:
         version_source = source.version_source
         is_rc = args.rc_version is not None
         rc_head = source.git.head_commit if is_rc else None
-        helper_x86_64, helper_aarch64 = _require_ssh_helper_assets(
+        ssh_expected = _ssh_plugin_expected(repo_root)
+        helper_x86_64, helper_aarch64 = _resolve_helper_assets(
             args.helper_x86_64 or os.environ.get("PA_HELPER_X86_64"),
             args.helper_aarch64 or os.environ.get("PA_HELPER_AARCH64"),
-            ssh_included=_ssh_plugin_expected(repo_root),
+        )
+        if ssh_expected and not args.no_build_helpers:
+            helper_x86_64, helper_aarch64 = _auto_build_linux_helpers(
+                repo_root,
+                helper_x86_64,
+                helper_aarch64,
+                debug=args.debug,
+                version=normalized_version,
+            )
+        helper_x86_64, helper_aarch64 = _require_ssh_helper_assets(
+            helper_x86_64,
+            helper_aarch64,
+            ssh_included=ssh_expected,
             strict=is_rc,
         )
         release_dir_name = f"release-{release_version}-{PRODUCT}" + ("-debug" if args.debug else "")

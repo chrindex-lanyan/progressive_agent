@@ -62,6 +62,7 @@ class PortablePackTests(unittest.TestCase):
                         os.environ,
                         {
                             "HOME": work,
+                            "USERPROFILE": work,
                             "XDG_CACHE_HOME": "",
                             "APPIMAGETOOL_RUNTIME_FILE": "",
                         },

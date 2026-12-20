@@ -1439,6 +1439,8 @@ def _build_linux_helper(
     env_triple = rust_target.upper().replace("-", "_")
     env = os.environ.copy()
     env.pop("CARGO_BUILD_TARGET", None)
+    env.pop("RUSTFLAGS", None)
+    env.pop("CARGO_ENCODED_RUSTFLAGS", None)
     if build_version:
         env["PA_BUILD_VERSION"] = build_version
     env[f"CARGO_TARGET_{env_triple}_LINKER"] = str(rust_lld)

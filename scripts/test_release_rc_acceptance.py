@@ -46,6 +46,10 @@ def _base_files() -> dict[str, tuple[bytes, int]]:
         "plugins/webui/webui": (b"#!/bin/sh\n", 0o755),
         "plugins/deepseek/pa-provider-deepseek": (b"#!/bin/sh\n", 0o755),
         "plugins/deepseek/plugin.json": (b'{"id":"deepseek","version":"0.2.0-rc.1+daf03f7"}\n', 0o644),
+        "plugins/ssh/pa-workspace-ssh": (b"#!/bin/sh\n", 0o755),
+        "plugins/ssh/plugin.json": (b'{"id":"ssh","version":"0.2.0-rc.1+daf03f7"}\n', 0o644),
+        "plugins/ssh/helpers/x86_64/pa-helper": (b"\x7fELF-x86_64-helper", 0o644),
+        "plugins/ssh/helpers/aarch64/pa-helper": (b"\x7fELF-aarch64-helper", 0o644),
     }
 
 
@@ -297,6 +301,10 @@ class ArchiveAcceptanceTests(unittest.TestCase):
             "config/default.toml",
             "plugins/deepseek/pa-provider-deepseek",
             "plugins/deepseek/plugin.json",
+            "plugins/ssh/pa-workspace-ssh",
+            "plugins/ssh/plugin.json",
+            "plugins/ssh/helpers/x86_64/pa-helper",
+            "plugins/ssh/helpers/aarch64/pa-helper",
         ):
             with self.subTest(rel=rel):
                 archive = make_archive(self.root / ("missing-" + rel.replace("/", "-") + ".tar.gz"),
@@ -329,6 +337,7 @@ class ArchiveAcceptanceTests(unittest.TestCase):
             "progressive-agent",
             "plugins/webui/webui",
             "plugins/deepseek/pa-provider-deepseek",
+            "plugins/ssh/pa-workspace-ssh",
         ):
             with self.subTest(rel=rel):
                 tag = rel.replace("/", "-")

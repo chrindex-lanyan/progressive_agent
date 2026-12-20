@@ -150,6 +150,7 @@ def _probe_remote_repo(host: str, configured_repo: str | None) -> tuple[str | No
         probe_script = (
             f"REPO={shlex.quote(configured_repo)}; "
             'if [ -d "$REPO/.git" ] || [ -f "$REPO/.git" ]; then '
+            'REPO=$(cd -- "$REPO" && pwd -P); '
             'printf "REPO=%s\\n" "$REPO"; '
             'git -C "$REPO" rev-parse --verify HEAD 2>/dev/null | sed "s/^/OID=/"; '
             'git -C "$REPO" rev-parse --verify main 2>/dev/null | sed "s/^/OID=/"; '
@@ -159,6 +160,7 @@ def _probe_remote_repo(host: str, configured_repo: str | None) -> tuple[str | No
         probe_script = (
             'for cand in "$HOME/gitcode/progressive_agent" "$HOME/progressive_agent"; do '
             'if [ -d "$cand/.git" ] || [ -f "$cand/.git" ]; then '
+            'cand=$(cd -- "$cand" && pwd -P); '
             'printf "REPO=%s\\n" "$cand"; '
             'git -C "$cand" rev-parse --verify HEAD 2>/dev/null | sed "s/^/OID=/"; '
             'git -C "$cand" rev-parse --verify main 2>/dev/null | sed "s/^/OID=/"; '
@@ -336,6 +338,14 @@ def _verify_and_publish_downloads(
 
     if not verified_digests:
         raise RemotePackError("remote Linux pack produced no .sha256 verified artifacts")
+    unverified = [
+        p.name for p in files if not p.name.endswith(".sha256") and p.name not in verified_digests
+    ]
+    if unverified:
+        raise RemotePackError(
+            "remote Linux pack produced artifact(s) without a verified .sha256 sidecar: "
+            + ", ".join(unverified)
+        )
 
     out_dir.mkdir(parents=True, exist_ok=True)
     published: list[DownloadedArtifact] = []
@@ -387,6 +397,29 @@ def build_remote_linux(
     if dirty_lines and options.rc_version is not None:
         raise RemotePackError("--rc-version requires a clean Git worktree")
 
+    # For tag-based (non-RC) builds, capture the exact reachable release tag so
+    # newly created or moved local tags are faithfully reflected in the disposable
+    # remote `$WORK` clone even when `$REMOTE_REPO` already contains `HEAD`.
+    local_tag: tuple[str, str] | None = None
+    if options.rc_version is None:
+        tag_proc = subprocess.run(
+            ["git", "describe", "--tags", "--abbrev=0"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+        if tag_proc.returncode == 0 and tag_proc.stdout.strip():
+            tag_name = tag_proc.stdout.strip()
+            tag_commit = _git_capture(
+                root,
+                ["rev-parse", "--verify", f"refs/tags/{tag_name}^{{commit}}"],
+                f"resolve local tag {tag_name}",
+            ).strip()
+            if tag_commit:
+                local_tag = (tag_name, tag_commit)
+
     print(f"remote linux ({host}): probing repository and build cache...", file=sys.stderr)
     remote_repo, remote_oids = _probe_remote_repo(host, options.remote_repo)
 
@@ -437,6 +470,11 @@ def build_remote_linux(
         remote_repo_q = shlex.quote(remote_repo) if remote_repo else '""'
         head_q = shlex.quote(head_oid)
         tmp_q = shlex.quote(remote_tmp)
+        tag_sync_cmd = (
+            f'git -C "$WORK" tag -f -- {shlex.quote(local_tag[0])} {shlex.quote(local_tag[1])}'
+            if local_tag is not None
+            else ""
+        )
 
         build_script = f"""set -euo pipefail
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -449,7 +487,7 @@ if [ -n "$REMOTE_REPO" ]; then
   git clone --quiet --shared --no-checkout "$REMOTE_REPO" "$WORK"
   if [ -f "$TMP_ROOT/snapshot.bundle" ]; then
     git -C "$WORK" fetch --quiet "$TMP_ROOT/snapshot.bundle" "HEAD:refs/remotes/local/head"
-    git -C "$WORK" fetch --quiet "$TMP_ROOT/snapshot.bundle" "refs/tags/*:refs/tags/*" || true
+    git -C "$WORK" fetch --quiet "$TMP_ROOT/snapshot.bundle" "+refs/tags/*:refs/tags/*" || true
   fi
   git -C "$WORK" checkout --quiet --detach {head_q}
   CACHE_ROOT="$REMOTE_REPO"
@@ -459,6 +497,7 @@ else
   CACHE_ROOT="$HOME/.cache/progressive-agent-pack"
   mkdir -p "$CACHE_ROOT/target" "$CACHE_ROOT/desktop/src-tauri/target"
 fi
+{tag_sync_cmd}
 cd "$WORK"
 {del_cmds}
 if [ -f "$TMP_ROOT/overlay.tar.gz" ]; then

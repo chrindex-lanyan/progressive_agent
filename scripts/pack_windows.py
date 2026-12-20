@@ -168,7 +168,12 @@ def _resolve_version(root: Path, rc_version: str | None) -> tuple[str, str, str]
 
 
 def _recheck_head(
-    root: Path, expected_head: str, stage: str, *, require_clean: bool = False
+    root: Path,
+    expected_head: str,
+    stage: str,
+    *,
+    require_clean: bool = False,
+    ignore_paths: Sequence[Path] = (),
 ) -> None:
     current = _run_capture(
         ["git", "-C", str(root), "rev-parse", "HEAD"],
@@ -181,12 +186,33 @@ def _recheck_head(
             "the release package was not published"
         )
     if require_clean:
+        ignored_prefixes: list[str] = []
+        root_resolved = root.resolve()
+        for path in ignore_paths:
+            try:
+                rel = path.resolve().relative_to(root_resolved).as_posix().rstrip("/")
+            except ValueError:
+                continue
+            if rel and rel != ".":
+                ignored_prefixes.append(rel)
         status = _run_capture(
-            ["git", "-C", str(root), "status", "--porcelain=v1"],
+            ["git", "-C", str(root), "-c", "core.quotepath=false", "status", "--porcelain=v1"],
             root,
             "git status",
         )
-        if any(line.strip() for line in status.splitlines()):
+        dirty: list[str] = []
+        for line in status.splitlines():
+            if not line.strip():
+                continue
+            if line.startswith("?? "):
+                entry = line[3:].strip().strip('"').replace("\\", "/").rstrip("/")
+                if any(
+                    entry == pref or entry.startswith(pref + "/")
+                    for pref in ignored_prefixes
+                ):
+                    continue
+            dirty.append(line)
+        if dirty:
             raise PackError(
                 f"Git working tree became dirty {stage}; the RC release package was not published"
             )
@@ -244,6 +270,8 @@ def _cargo_build_linux_helper(
     env = os.environ.copy()
     env["PA_BUILD_VERSION"] = version
     env.pop("CARGO_BUILD_TARGET", None)
+    env.pop("RUSTFLAGS", None)
+    env.pop("CARGO_ENCODED_RUSTFLAGS", None)
     env[f"CARGO_TARGET_{env_triple}_LINKER"] = str(rust_lld)
     env[f"CARGO_TARGET_{env_triple}_RUSTFLAGS"] = (
         "-C linker-flavor=ld.lld -C target-feature=+crt-static"
@@ -662,6 +690,7 @@ def _stage_webui_package(
                 git_state.head_commit,
                 "before publishing WebUI package",
                 require_clean=True,
+                ignore_paths=(Path(tmp),),
             )
 
         digest = _zip_directory(stage, release_dir_name, zip_path)
@@ -739,6 +768,7 @@ def _stage_desktop_portable(
                 rc_head,
                 "before publishing Desktop portable archive",
                 require_clean=True,
+                ignore_paths=(Path(tmp),),
             )
         digest = _zip_directory(stage, bundle_name, zip_path)
         _write_sha256_sidecar(zip_path, digest)
@@ -946,6 +976,22 @@ def main(argv: Sequence[str] | None = None, root: Path | None = None) -> int:
         rc_head = source.git.head_commit if is_rc else None
 
         if not args.linux_only:
+            release_dir_name = f"release-{release_version}-{PRODUCT}" + ("-debug" if args.debug else "")
+            if args.package in ("all", "webui"):
+                _validate_existing_output(out_dir / release_dir_name, is_dir=True)
+                webui_zip = out_dir / f"{release_dir_name}-{args.target}.zip"
+                _validate_existing_output(webui_zip, is_dir=False)
+                _validate_existing_output(Path(f"{webui_zip}.sha256"), is_dir=False)
+            if args.package in ("all", "desktop"):
+                if args.desktop_bundle == "nsis":
+                    dest_exe = out_dir / f"{release_dir_name}-desktop-windows-x86_64-setup.exe"
+                    _validate_existing_output(dest_exe, is_dir=False)
+                    _validate_existing_output(Path(f"{dest_exe}.sha256"), is_dir=False)
+                    _run_capture(["cargo", "tauri", "--version"], repo_root, "cargo tauri --version")
+                else:
+                    desktop_zip = out_dir / f"{release_dir_name}-desktop-windows-x86_64.zip"
+                    _validate_existing_output(desktop_zip, is_dir=False)
+                    _validate_existing_output(Path(f"{desktop_zip}.sha256"), is_dir=False)
             ssh_expected = _ssh_plugin_expected(repo_root)
             helper_x86_64, helper_aarch64 = _resolve_helper_assets(
                 args.helper_x86_64 or os.environ.get("PA_HELPER_X86_64"),
@@ -965,12 +1011,6 @@ def main(argv: Sequence[str] | None = None, root: Path | None = None) -> int:
                 ssh_included=ssh_expected,
                 strict=True,
             )
-            release_dir_name = f"release-{release_version}-{PRODUCT}" + ("-debug" if args.debug else "")
-            if args.package in ("all", "webui"):
-                _validate_existing_output(out_dir / release_dir_name, is_dir=True)
-                webui_zip = out_dir / f"{release_dir_name}-{args.target}.zip"
-                _validate_existing_output(webui_zip, is_dir=False)
-                _validate_existing_output(Path(f"{webui_zip}.sha256"), is_dir=False)
             bin_dir = _cargo_build_workspace(repo_root, args.target, args.debug, normalized_version)
             if rc_head is not None:
                 _recheck_head(repo_root, rc_head, "during workspace build", require_clean=True)

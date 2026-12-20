@@ -63,7 +63,11 @@ fn strip_windows_verbatim_prefix(target: &OsStr) -> std::ffi::OsString {
         }
         if let Some(local) = raw.strip_prefix(r"\\?\") {
             let bytes = local.as_bytes();
-            if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+            if bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && bytes[2] == b'\\'
+            {
                 return std::ffi::OsString::from(local);
             }
         }

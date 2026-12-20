@@ -2382,6 +2382,19 @@ impl Core {
                                 ),
                             );
                         }
+                        if self
+                            .runtime
+                            .get()
+                            .is_some_and(|rt| rt.workspace_backend().capabilities().shell)
+                        {
+                            capabilities.extend([
+                                "workspace.terminal.open",
+                                "workspace.terminal.input",
+                                "workspace.terminal.output",
+                                "workspace.terminal.resize",
+                                "workspace.terminal.close",
+                            ]);
+                        }
                     }
                     capabilities.push("session.thinking.set");
                     capabilities.push("session.settings.live");
@@ -2802,7 +2815,7 @@ impl Core {
                 if !operator {
                     return Err(RpcError::new(
                         wire::NOT_FOUND,
-                        "emergency terminal requires an operator ingress",
+                        "workspace terminal requires an operator ingress",
                     ));
                 }
                 let op = crate::workspace_backend::WorkspaceTerminalOp::from_rpc_method(method)
@@ -2817,7 +2830,7 @@ impl Core {
                 let backend = Arc::clone(runtime.workspace_backend());
                 if op == crate::workspace_backend::WorkspaceTerminalOp::Open {
                     log::info!(
-                        "operator requested remote emergency account-shell open on {} (account permission boundary, not workspace sandbox)",
+                        "operator opened workspace terminal on {}",
                         backend.location().display_path()
                     );
                 }

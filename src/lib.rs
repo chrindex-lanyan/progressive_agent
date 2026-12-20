@@ -19,6 +19,7 @@ pub mod ingress_settings;
 pub mod instructions;
 pub mod jobs;
 pub mod journal;
+pub(crate) mod local_terminal;
 pub mod mcp;
 pub mod permission;
 pub mod plan;

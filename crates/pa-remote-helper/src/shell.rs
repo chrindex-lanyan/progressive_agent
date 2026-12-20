@@ -303,6 +303,7 @@ impl ShellManager {
         let mut cmd = Command::new(&shell_prog);
         cmd.current_dir(&start_dir)
             .env("TERM", "xterm-256color")
+            .env("COLORTERM", "truecolor")
             .stdin(Stdio::from(slave_fd))
             .stdout(Stdio::from(slave_stdout))
             .stderr(Stdio::from(slave_stderr));

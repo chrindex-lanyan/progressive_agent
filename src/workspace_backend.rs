@@ -275,7 +275,7 @@ impl WorkspaceCapabilities {
             exec: true,
             job: true,
             sandbox: os_sandbox_available,
-            shell: false,
+            shell: cfg!(any(unix, windows)),
         }
     }
 
@@ -383,7 +383,7 @@ pub trait WorkspaceBackend: Send + Sync {
     ) -> Result<Value, RpcError> {
         Err(RpcError::new(
             crate::wire::NOT_READY,
-            "emergency terminal is only available for remote workspaces with shell capability",
+            "workspace terminal is unavailable on this backend",
         )
         .with_data(json!({ "code": "terminal_unavailable" })))
     }
@@ -454,12 +454,17 @@ pub trait WorkspaceBackend: Send + Sync {
 pub struct LocalBackend {
     location: WorkspaceLocation,
     tools: Arc<ToolHost>,
+    terminal: crate::local_terminal::LocalTerminalManager,
 }
 
 impl LocalBackend {
     pub fn new(tools: Arc<ToolHost>) -> Self {
         let location = tools.location();
-        Self { location, tools }
+        Self {
+            location,
+            tools,
+            terminal: crate::local_terminal::LocalTerminalManager::default(),
+        }
     }
 
     pub fn open(workspace: &Path, settings: ToolSettings) -> Result<Self, ToolError> {
@@ -531,6 +536,15 @@ impl WorkspaceBackend for LocalBackend {
                 WorkspaceFileOp::Write => crate::workspace_files::write(root, params, check),
             }
         }
+    }
+
+    fn workspace_terminal_op(
+        &self,
+        op: WorkspaceTerminalOp,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        self.terminal
+            .dispatch(self.tools.workspace_root(), op, params)
     }
 
     fn local_tool_host(&self) -> Option<&Arc<ToolHost>> {
@@ -1322,7 +1336,7 @@ mod tests {
         assert_eq!(resolved.context_info()["location"], "local");
         assert!(resolved.capabilities().fs);
         assert!(resolved.capabilities().exec);
-        assert!(!resolved.capabilities().shell);
+        assert!(resolved.capabilities().shell);
         assert!(!resolved.definitions().is_empty());
         assert!(resolved.local_tool_host().is_some());
 
@@ -1368,14 +1382,22 @@ mod tests {
                 .workspace_file_op(WorkspaceFileOp::Read, true, json!({"path": "secret.txt"}))
                 .is_err()
         );
-        // Emergency terminal fails closed on local workspaces.
-        let term_err = backend
+        // Local workspaces expose an interactive PTY terminal (open/resize/close).
+        let opened = backend
+            .workspace_terminal_op(WorkspaceTerminalOp::Open, json!({"cols": 80, "rows": 24}))
+            .unwrap();
+        let shell_id = opened["shell_id"].as_str().unwrap().to_owned();
+        let resized = backend
             .workspace_terminal_op(
-                WorkspaceTerminalOp::Open,
-                json!({"confirm_account_shell": true}),
+                WorkspaceTerminalOp::Resize,
+                json!({"shell_id": shell_id, "cols": 96, "rows": 30}),
             )
-            .unwrap_err();
-        assert_eq!(term_err.data.unwrap()["code"], "terminal_unavailable");
+            .unwrap();
+        assert_eq!(resized["cols"], 96);
+        let closed = backend
+            .workspace_terminal_op(WorkspaceTerminalOp::Close, json!({"shell_id": shell_id}))
+            .unwrap();
+        assert_eq!(closed["closed"], true);
     }
 
     #[cfg(unix)]

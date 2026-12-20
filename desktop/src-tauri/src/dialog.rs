@@ -122,14 +122,33 @@ mod win32 {
         }
     }
 
+    fn sanitize_windows_filename(name: &str) -> String {
+        let mut cleaned = String::with_capacity(name.len());
+        for ch in name.chars() {
+            if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            {
+                cleaned.push('_');
+            } else {
+                cleaned.push(ch);
+            }
+        }
+        let trimmed = cleaned.trim_end_matches([' ', '.']);
+        if trimmed.is_empty() {
+            "download".to_owned()
+        } else {
+            trimmed.to_owned()
+        }
+    }
+
     pub fn choose_save_path(
         window: Option<&tauri::WebviewWindow>,
         suggested_name: &str,
         default_dir: Option<&Path>,
     ) -> Option<PathBuf> {
         const MAX_CHARS: usize = 4096;
+        let safe_name = sanitize_windows_filename(suggested_name);
         let mut buffer = vec![0u16; MAX_CHARS];
-        let initial_name: Vec<u16> = suggested_name
+        let initial_name: Vec<u16> = safe_name
             .encode_utf16()
             .filter(|&ch| ch != 0)
             .take(MAX_CHARS - 1)

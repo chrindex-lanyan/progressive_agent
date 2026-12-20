@@ -2,8 +2,9 @@
 /src-tauri/target
 /src-tauri/gen
 
-# Staged by scripts/stage-runtime.sh; never commit release binaries here.
+# Staged by scripts/stage-runtime.sh or stage-runtime.py; never commit release binaries here.
 /runtime/progressive-agent
+/runtime/progressive-agent.exe
 /runtime/plugins/
 /runtime/runtime-manifest.json
 /runtime/LICENSE

@@ -28,7 +28,7 @@ use shell::{
     session_cookie_from_headers, single_instance_conflict_notice, stderr_indicates_instance_in_use,
     suggested_download_filename,
 };
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 use tauri::webview::DownloadEvent;
 #[cfg(not(target_os = "linux"))]
 use tauri::webview::cookie::{Cookie, SameSite};
@@ -186,6 +186,7 @@ impl ShellState {
         self.webui_loaded.load(Ordering::SeqCst)
     }
 
+    #[cfg_attr(windows, allow(dead_code))]
     fn mark_download_cancelled(&self, url: &Url) {
         if let Ok(mut list) = self.cancelled_downloads.lock() {
             if list.len() >= 16 {
@@ -195,6 +196,7 @@ impl ShellState {
         }
     }
 
+    #[cfg_attr(windows, allow(dead_code))]
     fn take_download_cancelled(&self, url: &Url) -> bool {
         if let Ok(mut list) = self.cancelled_downloads.lock()
             && let Some(pos) = list.iter().position(|item| item == url.as_str())
@@ -297,7 +299,7 @@ pub fn run(launch: LaunchOptions) {
                     &second,
                 )
             {
-                show_native_error(
+                show_native_error_deferred(
                     app,
                     &single_instance_state,
                     "桌面端已在运行",
@@ -456,7 +458,7 @@ pub fn run(launch: LaunchOptions) {
             // in the WebUI) on Linux and Windows so the shell has a single native surface.
             #[cfg(any(target_os = "linux", windows))]
             let builder = builder.decorations(false);
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", windows)))]
             let builder = builder.on_download(move |_webview, event| match event {
                 DownloadEvent::Requested { url, destination } => {
                     let Some(origin) = dl_state.origin() else {
@@ -521,6 +523,8 @@ pub fn run(launch: LaunchOptions) {
             let main_window = builder.build()?;
             #[cfg(target_os = "linux")]
             attach_linux_download_handler(&main_window, dl_state, dl_handle);
+            #[cfg(windows)]
+            attach_windows_download_handler(&main_window, dl_state, dl_handle);
             #[cfg(target_os = "linux")]
             attach_linux_window_controls(&main_window);
             #[cfg(windows)]
@@ -648,8 +652,22 @@ fn attach_windows_window_controls(window: &tauri::WebviewWindow, state: Arc<Shel
             }
         };
         let action_window = control_window.clone();
+        let origin_state = state.clone();
         let handler = WebMessageReceivedEventHandler::create(Box::new(move |_webview, args| {
             if let Some(args) = args {
+                let mut src_raw = PWSTR::null();
+                // SAFETY: `Source` writes a CoTaskMem-allocated UTF-16 URL; `take_pwstr` frees it.
+                let allowed_source = unsafe { args.Source(&mut src_raw) }.is_ok()
+                    && !src_raw.is_null()
+                    && Url::parse(&webview2_com::take_pwstr(src_raw)).is_ok_and(|src| {
+                        shell::is_app_asset_url(&src)
+                            || origin_state
+                                .origin()
+                                .is_some_and(|origin| src.origin().ascii_serialization() == origin)
+                    });
+                if !allowed_source {
+                    return Ok(());
+                }
                 let mut raw = PWSTR::null();
                 // SAFETY: `TryGetWebMessageAsString` writes a CoTaskMem-allocated UTF-16
                 // pointer when the web message is a string; `take_pwstr` converts and frees it.
@@ -722,19 +740,251 @@ fn attach_windows_window_controls(window: &tauri::WebviewWindow, state: Arc<Shel
     }
 }
 
+/// Deferred WebView2 download handler on Windows.
+///
+/// Uses `ICoreWebView2_4::add_DownloadStarting` with `args.GetDeferral()` so
+/// modal `GetSaveFileNameW` / `MessageBoxW` calls NEVER run synchronously inside
+/// a WebView2 COM event callback (preventing WebView2 re-entrancy freezes or
+/// crashes), while keeping all `!Send` STA COM objects strictly on the UI thread.
+#[cfg(windows)]
+fn attach_windows_download_handler(
+    window: &tauri::WebviewWindow,
+    state: Arc<ShellState>,
+    handle: AppHandle,
+) {
+    use std::cell::RefCell;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED,
+        COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
+        ICoreWebView2_4, ICoreWebView2Deferral, ICoreWebView2DownloadStartingEventArgs,
+    };
+    use webview2_com::{DownloadStartingEventHandler, StateChangedEventHandler};
+    use windows_core::{HSTRING, Interface, PWSTR};
+
+    struct PendingWindowsDownload {
+        args: ICoreWebView2DownloadStartingEventArgs,
+        deferral: ICoreWebView2Deferral,
+        url: Url,
+        suggested: String,
+        default_dir: Option<PathBuf>,
+    }
+
+    thread_local! {
+        static PENDING_DOWNLOAD: RefCell<Option<PendingWindowsDownload>> = const { RefCell::new(None) };
+    }
+
+    let dialog_active = Arc::new(AtomicBool::new(false));
+    let log_state = state.clone();
+    if let Err(error) = window.with_webview(move |platform| {
+        // SAFETY: `platform.controller()` returns the live WebView2 controller on the UI thread.
+        let core = match unsafe { platform.controller().CoreWebView2() } {
+            Ok(core) => core,
+            Err(err) => {
+                state.log("error", &format!("cannot access CoreWebView2 for downloads: {err}"));
+                return;
+            }
+        };
+        let Ok(core4) = core.cast::<ICoreWebView2_4>() else {
+            state.log("warn", "WebView2 runtime does not expose ICoreWebView2_4; downloads stay default");
+            return;
+        };
+
+        let register_state = state.clone();
+        let handler = DownloadStartingEventHandler::create(Box::new(move |_webview, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            // SAFETY: `DownloadOperation` returns the download COM object for this event.
+            let Ok(operation) = (unsafe { args.DownloadOperation() }) else {
+                let _ = unsafe { args.SetCancel(true) };
+                return Ok(());
+            };
+            let mut uri_raw = PWSTR::null();
+            // SAFETY: `Uri` writes a CoTaskMem-allocated UTF-16 string; `take_pwstr` frees it.
+            let uri_str = if unsafe { operation.Uri(&mut uri_raw) }.is_ok() && !uri_raw.is_null() {
+                webview2_com::take_pwstr(uri_raw)
+            } else {
+                let _ = unsafe { args.SetCancel(true) };
+                return Ok(());
+            };
+            let Ok(url) = Url::parse(&uri_str) else {
+                let _ = unsafe { args.SetCancel(true) };
+                return Ok(());
+            };
+            let Some(origin) = state.origin() else {
+                let _ = unsafe { args.SetCancel(true) };
+                return Ok(());
+            };
+            if !shell::download_allowed(&url, &origin) {
+                state.log("warn", &format!("blocked download from disallowed origin {url}"));
+                let _ = unsafe { args.SetCancel(true) };
+                return Ok(());
+            }
+            if dialog_active.swap(true, Ordering::AcqRel) {
+                state.log("warn", &format!("ignored concurrent download while save dialog is open: {url}"));
+                let _ = unsafe { args.SetCancel(true) };
+                return Ok(());
+            }
+
+            let mut result_raw = PWSTR::null();
+            // SAFETY: `ResultFilePath` returns WebView2's default target path.
+            let default_path = if unsafe { args.ResultFilePath(&mut result_raw) }.is_ok()
+                && !result_raw.is_null()
+            {
+                PathBuf::from(webview2_com::take_pwstr(result_raw))
+            } else {
+                PathBuf::new()
+            };
+            let suggested = suggested_download_filename(&url, &default_path);
+            let default_dir = default_path
+                .parent()
+                .filter(|dir| dir.is_dir())
+                .map(Path::to_path_buf)
+                .or_else(|| {
+                    user_home_dir()
+                        .map(|home| home.join("Downloads"))
+                        .filter(|path| path.is_dir())
+                })
+                .or_else(|| user_home_dir().filter(|path| path.is_dir()));
+
+            // Defer completion so `DownloadStarting` returns immediately before any modal UI.
+            let deferral = match unsafe { args.GetDeferral() } {
+                Ok(d) => d,
+                Err(_) => {
+                    dialog_active.store(false, Ordering::Release);
+                    let _ = unsafe { args.SetCancel(true) };
+                    return Ok(());
+                }
+            };
+            PENDING_DOWNLOAD.with(|slot| {
+                *slot.borrow_mut() = Some(PendingWindowsDownload {
+                    args,
+                    deferral,
+                    url,
+                    suggested,
+                    default_dir,
+                });
+            });
+
+            let run_handle = handle.clone();
+            let run_state = state.clone();
+            let run_active = dialog_active.clone();
+            // Bounce via a worker thread so `run_on_main_thread` queues onto the Win32
+            // event loop instead of executing inline on the COM callback stack.
+            let _ = std::thread::Builder::new()
+                .name("win-download-defer".into())
+                .spawn(move || {
+                    let ui_handle = run_handle.clone();
+                    let _ = run_handle.run_on_main_thread(move || {
+                        let pending = PENDING_DOWNLOAD.with(|slot| slot.borrow_mut().take());
+                        let Some(pending) = pending else {
+                            run_active.store(false, Ordering::Release);
+                            return;
+                        };
+                        let main_window = ui_handle.get_webview_window("main");
+                        let chosen = dialog::choose_save_path(
+                            main_window.as_ref(),
+                            &pending.suggested,
+                            pending.default_dir.as_deref(),
+                        );
+                        match chosen {
+                            Some(chosen_path) => {
+                                let chosen_h = HSTRING::from(chosen_path.as_os_str());
+                                // SAFETY: `pending.args` is a live STA COM object on the UI thread.
+                                let _ = unsafe { pending.args.SetResultFilePath(&chosen_h) };
+                                let _ = unsafe { pending.args.SetHandled(true) };
+                                if let Ok(op) = unsafe { pending.args.DownloadOperation() } {
+                                    let done_state = run_state.clone();
+                                    let done_handle = ui_handle.clone();
+                                    let target_display = chosen_path.display().to_string();
+                                    let url_display = pending.url.to_string();
+                                    let mut state_token = 0i64;
+                                    let state_handler =
+                                        StateChangedEventHandler::create(Box::new(
+                                            move |sender, _| {
+                                                let Some(op) = sender else {
+                                                    return Ok(());
+                                                };
+                                                let mut dl_state =
+                                                    COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED;
+                                                // SAFETY: `State` queries the current download state.
+                                                if unsafe { op.State(&mut dl_state) }.is_err() {
+                                                    return Ok(());
+                                                }
+                                                if dl_state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED
+                                                {
+                                                    let mut reason =
+                                                        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED;
+                                                    let is_user_cancel = unsafe {
+                                                        op.InterruptReason(&mut reason)
+                                                    }
+                                                    .is_ok()
+                                                        && reason
+                                                            == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED;
+                                                    if !is_user_cancel {
+                                                        let target = if target_display.is_empty() {
+                                                            url_display.clone()
+                                                        } else {
+                                                            target_display.clone()
+                                                        };
+                                                        let message =
+                                                            format!("文件下载未完成：{target}");
+                                                        show_native_error_deferred(
+                                                            &done_handle,
+                                                            &done_state,
+                                                            "下载失败",
+                                                            &message,
+                                                            Some("复制路径"),
+                                                            Some(&target),
+                                                        );
+                                                    }
+                                                }
+                                                Ok(())
+                                            },
+                                        ));
+                                    // SAFETY: `op` is a live download operation on the UI thread.
+                                    let _ = unsafe {
+                                        op.add_StateChanged(&state_handler, &mut state_token)
+                                    };
+                                }
+                            }
+                            None => {
+                                // SAFETY: Cancel the deferred download when the user dismisses the dialog.
+                                let _ = unsafe { pending.args.SetCancel(true) };
+                            }
+                        }
+                        run_active.store(false, Ordering::Release);
+                        // SAFETY: Complete the deferral on the UI thread.
+                        let _ = unsafe { pending.deferral.Complete() };
+                    });
+                });
+            Ok(())
+        }));
+
+        let mut token = 0i64;
+        // SAFETY: `core4` is a live `ICoreWebView2_4` COM interface on the UI thread.
+        if let Err(err) = unsafe { core4.add_DownloadStarting(&handler, &mut token) } {
+            register_state.log("error", &format!("failed to register WebView2 download handler: {err}"));
+        }
+    }) {
+        log_state.log("error", &format!("failed to attach Windows download handler: {error}"));
+    }
+}
+
 fn user_home_dir() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        std::env::var_os("USERPROFILE")
-            .or_else(|| std::env::var_os("HOME"))
+    let abs_env = |name: &str| {
+        std::env::var_os(name)
+            .filter(|value| !value.is_empty())
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
+    };
+    #[cfg(windows)]
+    {
+        abs_env("USERPROFILE").or_else(|| abs_env("HOME"))
     }
     #[cfg(not(windows))]
     {
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
+        abs_env("HOME")
     }
 }
 
@@ -1647,6 +1897,19 @@ fn open_external(handle: &AppHandle, state: &Arc<ShellState>, url: &str) {
 }
 
 fn open_path(handle: &AppHandle, state: &Arc<ShellState>, path: &Path) {
+    if !path.is_dir() {
+        let display = path.display().to_string();
+        let message = format!("日志目录尚不存在或无法访问：\n{display}");
+        show_native_error_deferred(
+            handle,
+            state,
+            "无法打开日志目录",
+            &message,
+            Some("复制路径"),
+            Some(&display),
+        );
+        return;
+    }
     spawn_system_open(
         handle.clone(),
         state.clone(),
@@ -1744,6 +2007,36 @@ fn show_native_error(
             copy_value.as_deref(),
         );
     });
+}
+
+/// Queue a native error dialog onto the next UI event-loop turn instead of
+/// running synchronously inline inside `WM_COPYDATA` or WebView2 COM callbacks.
+fn show_native_error_deferred(
+    handle: &AppHandle,
+    state: &Arc<ShellState>,
+    title: &str,
+    message: &str,
+    copy_label: Option<&str>,
+    copy_value: Option<&str>,
+) {
+    let handle = handle.clone();
+    let state = state.clone();
+    let title = title.to_owned();
+    let message = message.to_owned();
+    let copy_label = copy_label.map(str::to_owned);
+    let copy_value = copy_value.map(str::to_owned);
+    let _ = std::thread::Builder::new()
+        .name("desktop-error-defer".into())
+        .spawn(move || {
+            show_native_error(
+                &handle,
+                &state,
+                &title,
+                &message,
+                copy_label.as_deref(),
+                copy_value.as_deref(),
+            );
+        });
 }
 
 fn eval_splash_error(window: &tauri::WebviewWindow, message: &str) -> tauri::Result<()> {

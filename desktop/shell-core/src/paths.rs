@@ -40,35 +40,26 @@ impl DesktopPaths {
         options: &LaunchOptions,
         env: impl Fn(&str) -> Option<OsString>,
     ) -> Result<Self> {
+        let abs_env = |name: &str| {
+            env(name)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+        };
         #[cfg(windows)]
-        let home = env("USERPROFILE")
-            .or_else(|| env("HOME"))
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute());
+        let home = abs_env("USERPROFILE").or_else(|| abs_env("HOME"));
         #[cfg(not(windows))]
-        let home = env("HOME")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute());
+        let home = abs_env("HOME");
 
         #[cfg(windows)]
-        let xdg_state = env("LOCALAPPDATA")
-            .or_else(|| env("XDG_STATE_HOME"))
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute());
+        let xdg_state = abs_env("LOCALAPPDATA").or_else(|| abs_env("XDG_STATE_HOME"));
         #[cfg(not(windows))]
-        let xdg_state = env("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute());
+        let xdg_state = abs_env("XDG_STATE_HOME");
 
         #[cfg(windows)]
-        let xdg_data = env("LOCALAPPDATA")
-            .or_else(|| env("XDG_DATA_HOME"))
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute());
+        let xdg_data = abs_env("LOCALAPPDATA").or_else(|| abs_env("XDG_DATA_HOME"));
         #[cfg(not(windows))]
-        let xdg_data = env("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute());
+        let xdg_data = abs_env("XDG_DATA_HOME");
 
         let env_data_dir = env("PA_DATA_DIR").map(PathBuf::from);
         if options.data_dir.is_none()
@@ -256,7 +247,31 @@ pub fn ensure_private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn ensure_private_dir(path: &Path) -> Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    if let Ok(existing) = fs::symlink_metadata(path)
+        && ((existing.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || !existing.is_dir())
+    {
+        return Err(Error::message(format!(
+            "{} exists but is not a real directory",
+            path.display()
+        )));
+    }
+    fs::create_dir_all(path)?;
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() || (metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(Error::message(format!(
+            "{} exists but is not a real directory",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn ensure_private_dir(path: &Path) -> Result<()> {
     fs::create_dir_all(path)?;
     Ok(())

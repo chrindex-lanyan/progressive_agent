@@ -157,20 +157,18 @@ impl Drop for WindowsJob {
 #[cfg(windows)]
 fn bind_windows_job(
     mut child: Child,
+    job: WindowsJob,
     executable: &std::path::Path,
 ) -> Result<(Child, Option<WindowsJob>)> {
-    let job = match WindowsJob::new() {
-        Ok(job) => job,
-        Err(error) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(Error::Process(format!(
-                "cannot create Windows Job Object for {}: {error}",
-                executable.display()
-            )));
-        }
-    };
     if let Err(error) = job.assign_raw_handle(child.as_raw_handle() as _) {
+        // If Core exited immediately (e.g. invalid config or lock conflict) before
+        // `AssignProcessToJobObject` ran, Windows returns `ERROR_ACCESS_DENIED`
+        // (`STATUS_PROCESS_IS_TERMINATING`). Return the child so `wait_ready`
+        // observes its exit status and inspects `core.stderr.log` instead of
+        // masking the root cause with a misleading Job Object error.
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return Ok((child, None));
+        }
         let _ = child.kill();
         let _ = child.wait();
         return Err(Error::Process(format!(
@@ -256,6 +254,13 @@ impl CoreProcess {
         {
             command.stdin(Stdio::null());
         }
+        #[cfg(windows)]
+        let windows_job = WindowsJob::new().map_err(|error| {
+            Error::Process(format!(
+                "cannot create Windows Job Object for {}: {error}",
+                spec.executable.display()
+            ))
+        })?;
         #[cfg_attr(not(windows), allow(unused_mut))]
         let mut child = command.spawn().map_err(|error| {
             Error::Process(format!(
@@ -268,7 +273,7 @@ impl CoreProcess {
         #[cfg(windows)]
         let shutdown_pipe = child.stdin.take();
         #[cfg(windows)]
-        let (child, job) = bind_windows_job(child, &spec.executable)?;
+        let (child, job) = bind_windows_job(child, windows_job, &spec.executable)?;
         Ok(Self {
             child,
             #[cfg(unix)]

@@ -266,7 +266,14 @@ fn canonicalize_normalized(path: &Path) -> std::io::Result<PathBuf> {
                 return Ok(PathBuf::from(format!(r"\\{unc}")));
             }
             if let Some(local) = raw.strip_prefix(r"\\?\") {
-                return Ok(PathBuf::from(local));
+                let bytes = local.as_bytes();
+                if bytes.len() >= 3
+                    && bytes[0].is_ascii_alphabetic()
+                    && bytes[1] == b':'
+                    && bytes[2] == b'\\'
+                {
+                    return Ok(PathBuf::from(local));
+                }
             }
         }
     }

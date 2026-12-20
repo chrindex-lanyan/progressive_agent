@@ -203,6 +203,9 @@ pub(crate) fn validate_frozen_asset(metadata: &Value, rendered: &str) -> Result<
     let mut scopes = BTreeSet::new();
     for value in scope_values {
         let text = value.as_str().ok_or(INVALID)?;
+        if text.contains('\\') {
+            return Err(INVALID);
+        }
         let path = PathBuf::from(text);
         if normalize_relative_dir(&path).as_ref() != Some(&path) || !scopes.insert(path) {
             return Err(INVALID);
@@ -384,11 +387,21 @@ fn is_root_scope(path: &Path) -> bool {
 
 fn normalize_relative_dir(path: &Path) -> Option<PathBuf> {
     let display = path.to_string_lossy();
+    let has_forbidden_backslash = {
+        #[cfg(windows)]
+        {
+            false
+        }
+        #[cfg(not(windows))]
+        {
+            display.contains('\\')
+        }
+    };
     if path.as_os_str().is_empty()
         || path.as_os_str().len() > MAX_INSTRUCTION_SCOPE_PATH_BYTES
         || path.is_absolute()
         || display.chars().any(char::is_control)
-        || display.contains('\\')
+        || has_forbidden_backslash
     {
         return None;
     }
@@ -1069,11 +1082,17 @@ mod windows_impl {
         if !paths_equal(&canonical, expected) {
             return Err(diagnostic("path_escape", Some(source.to_owned())));
         }
-        let mut file = match std::fs::File::open(&canonical) {
+        let mut file = match crate::platform::open_no_follow_read(&canonical) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(diagnostic("unreadable", Some(source.to_owned()))),
         };
+        let open_meta = file
+            .metadata()
+            .map_err(|_| diagnostic("unreadable", Some(source.to_owned())))?;
+        if is_reparse_point(&open_meta) || !open_meta.is_file() {
+            return Err(diagnostic("not_regular_file", Some(source.to_owned())));
+        }
         if file_link_count(&file) != Some(1) {
             return Err(diagnostic("not_regular_file", Some(source.to_owned())));
         }
@@ -1470,5 +1489,23 @@ mod windows_hardlink_tests {
             "expected not_regular_file diagnostic, got {:?}",
             result.snapshot().diagnostics
         );
+    }
+
+    #[test]
+    fn windows_load_accepts_nested_depth_ge_2_instruction_scopes() {
+        let workspace = tempfile::tempdir().unwrap();
+        let nested = workspace.path().join("src").join("tools");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("AGENTS.md"), b"nested rules").unwrap();
+
+        let mut scopes = BTreeSet::new();
+        scopes.insert(PathBuf::from("src").join("tools"));
+        let result = load(workspace.path(), &scopes, None);
+        assert!(
+            result.snapshot().valid,
+            "nested Windows scope should load cleanly: {:?}",
+            result.snapshot().diagnostics
+        );
+        assert!(result.prompt_suffix().contains("nested rules"));
     }
 }

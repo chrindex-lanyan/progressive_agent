@@ -1284,15 +1284,28 @@ fn command_context_risks(
         value.contains("://")
             || value.contains("$(")
             || value.contains('`')
-            || (!name.eq_ignore_ascii_case("PATH")
-                && ((Path::new(value).is_absolute() && !path_within_root(Path::new(value), root))
-                    || Path::new(value)
-                        .components()
-                        .any(|component| matches!(component, Component::ParentDir))))
+            || (!name.eq_ignore_ascii_case("PATH") && is_cross_workspace_windows_token(value, root))
     }) {
         reasons.push("command_environment_risk".into());
     }
     reasons
+}
+
+fn is_cross_workspace_windows_token(raw: &str, root: &Path) -> bool {
+    let p = Path::new(raw);
+    if p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return true;
+    }
+    if raw.starts_with('\\') {
+        return !path_within_root(p, root);
+    }
+    if p.is_absolute()
+        || p.components()
+            .any(|c| matches!(c, Component::Prefix(_)))
+    {
+        return !path_within_root(p, root);
+    }
+    false
 }
 
 fn normalize_windows_cmd_name(token: &str) -> String {
@@ -1313,7 +1326,120 @@ fn is_powershell_encoded_flag(word: &str) -> bool {
     let Some(flag) = word.strip_prefix('-').or_else(|| word.strip_prefix('/')) else {
         return false;
     };
-    flag == "ec" || (flag.len() >= 2 && "encodedcommand".starts_with(flag))
+    flag == "e" || flag == "ec" || (flag.len() >= 2 && "encodedcommand".starts_with(flag))
+}
+
+fn is_powershell_body_switch(word: &str) -> bool {
+    let Some(flag) = word.strip_prefix('-').or_else(|| word.strip_prefix('/')) else {
+        return false;
+    };
+    flag == "c"
+        || flag == "f"
+        || (flag.len() >= 2 && ("command".starts_with(flag) || "file".starts_with(flag)))
+}
+
+fn is_powershell_value_option(word: &str) -> bool {
+    let Some(flag) = word.strip_prefix('-').or_else(|| word.strip_prefix('/')) else {
+        return false;
+    };
+    matches!(
+        flag,
+        "ep" | "w" | "if" | "of" | "wd" | "v" | "psconsolefile" | "settingsfile"
+    ) || (flag.len() >= 2
+        && [
+            "executionpolicy",
+            "windowstyle",
+            "inputformat",
+            "outputformat",
+            "workingdirectory",
+            "configurationname",
+            "version",
+        ]
+        .iter()
+        .any(|opt| opt.starts_with(flag)))
+}
+
+fn has_powershell_encoded_command(base: &str, args: &[String], words: &[&str]) -> bool {
+    if matches!(base, "powershell" | "pwsh") {
+        let mut skip_value = false;
+        for arg in args {
+            if skip_value {
+                skip_value = false;
+                continue;
+            }
+            let lower = arg.to_ascii_lowercase();
+            if is_powershell_encoded_flag(&lower) {
+                return true;
+            }
+            if is_powershell_body_switch(&lower) {
+                break;
+            }
+            if is_powershell_value_option(&lower) {
+                skip_value = true;
+                continue;
+            }
+            if !lower.starts_with('-') && !lower.starts_with('/') {
+                break;
+            }
+        }
+        return false;
+    }
+    let mut idx = 0;
+    while idx < words.len() {
+        if matches!(
+            normalize_windows_cmd_name(words[idx]).as_str(),
+            "powershell" | "pwsh"
+        ) {
+            let mut j = idx + 1;
+            let mut skip_value = false;
+            while j < words.len() {
+                let w = words[j];
+                if skip_value {
+                    skip_value = false;
+                    j += 1;
+                    continue;
+                }
+                if is_powershell_encoded_flag(w) {
+                    return true;
+                }
+                if is_powershell_body_switch(w) {
+                    break;
+                }
+                if is_powershell_value_option(w) {
+                    skip_value = true;
+                    j += 1;
+                    continue;
+                }
+                if !w.starts_with('-') && !w.starts_with('/') {
+                    break;
+                }
+                j += 1;
+            }
+        }
+        idx += 1;
+    }
+    false
+}
+
+fn is_windows_format_disk_command(base: &str, words: &[&str]) -> bool {
+    if base == "format" {
+        return true;
+    }
+    for (i, w) in words.iter().enumerate() {
+        let leaf = w.rsplit(['\\', '/']).next().unwrap_or(w);
+        if leaf == "format.com" {
+            return true;
+        }
+        if leaf == "format"
+            && words.get(i + 1).is_some_and(|next| {
+                let b = next.as_bytes();
+                b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+            })
+        {
+            return true;
+        }
+    }
+    false
 }
 
 // Heuristic only: never execute/read scripts or rewrite argv to classify them.
@@ -1385,10 +1511,9 @@ fn command_risks(
         "ri",
         "clear-content",
         "clc",
-        "format",
         "diskpart",
         "cipher",
-    ]) || [
+    ]) || is_windows_format_disk_command(&base, &words) || [
         ".unlink",
         ".rmtree",
         ".remove(",
@@ -1495,9 +1620,12 @@ fn command_risks(
         ]
         .iter()
         .any(|v| text.contains(v))
-        || path_words
-            .iter()
-            .any(|w| (w.starts_with(r"\\") && !w.starts_with(r"\\?\")) || w.starts_with("//"))
+        || path_words.iter().any(|w| {
+            (w.starts_with(r"\\") && !w.starts_with(r"\\?\"))
+                || w.strip_prefix("//").is_some_and(|rest| {
+                    !rest.is_empty() && !rest.starts_with('/') && rest.contains('/')
+                })
+        })
     {
         add("command_network_or_url");
     }
@@ -1546,21 +1674,13 @@ fn command_risks(
         add("command_protected_target");
     }
 
-    if path_words.iter().any(|w| {
-        let p = Path::new(w);
-        (p.is_absolute() && !path_within_root(p, root))
-            || p.components().any(|c| matches!(c, Component::ParentDir))
-    }) {
+    if path_words
+        .iter()
+        .any(|w| is_cross_workspace_windows_token(w, root))
+    {
         add("command_cross_workspace");
     }
 
-    let invokes_powershell = matches!(base.as_str(), "powershell" | "pwsh")
-        || words.iter().any(|w| {
-            matches!(
-                normalize_windows_cmd_name(w).as_str(),
-                "powershell" | "pwsh"
-            )
-        });
     if named(&[
         "iex",
         "invoke-expression",
@@ -1574,7 +1694,7 @@ fn command_risks(
         "eval",
         "exec",
         "xargs",
-    ]) || (invokes_powershell && words.iter().any(|w| is_powershell_encoded_flag(w)))
+    ]) || has_powershell_encoded_command(&base, args, &words)
         || [
             "frombase64string",
             "base64",
@@ -1627,8 +1747,11 @@ fn strip_workspace_prefix(path: &Path, root: &Path) -> Option<PathBuf> {
     let r_len = r_norm.components().count();
     let mut rel = PathBuf::new();
     for component in p_norm.components().skip(r_len) {
-        if let Component::Normal(part) = component {
-            rel.push(part);
+        match component {
+            Component::Normal(part) => rel.push(part),
+            Component::ParentDir => rel.push(".."),
+            Component::CurDir => {}
+            Component::RootDir | Component::Prefix(_) => return None,
         }
     }
     Some(rel)
@@ -1674,6 +1797,12 @@ impl Inner {
         }
         let relative = strip_workspace_prefix(absolute, &self.root_path)
             .ok_or_else(|| err("outside_workspace"))?;
+        if relative
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+        {
+            return Err(err("outside_workspace"));
+        }
         check_sensitive(&relative)?;
         Ok(relative)
     }
@@ -2190,7 +2319,15 @@ impl Inner {
             return Err(err("conflict"));
         }
         check_regular(&metadata, &entry.absolute, self.settings.max_file_bytes)?;
-        let mut file = File::open(&entry.absolute).map_err(|_| err("conflict"))?;
+        let mut file =
+            crate::platform::open_no_follow_read(&entry.absolute).map_err(|_| err("conflict"))?;
+        let open_meta = file.metadata().map_err(|_| err("conflict"))?;
+        if is_reparse_point(&open_meta)
+            || !open_meta.is_file()
+            || crate::platform::file_hard_link_count(&file).ok() != Some(1)
+        {
+            return Err(err("conflict"));
+        }
         let bytes = read_bounded_file(&mut file, self.settings.max_file_bytes, cancel, not_after)?;
         let text = match std::str::from_utf8(&bytes) {
             Ok(text) => text,
@@ -2429,7 +2566,17 @@ impl Inner {
             check_start(cancel, not_after)?;
             start()?;
             self.verify(&target, false)?;
-            let mut file = File::open(&target.absolute).map_err(io_error)?;
+            let mut file = crate::platform::open_no_follow_read(&target.absolute).map_err(io_error)?;
+            let open_meta = file.metadata().map_err(io_error)?;
+            if is_reparse_point(&open_meta) {
+                return Err(err("symlink_unsupported"));
+            }
+            if !open_meta.is_file() {
+                return Err(err("not_regular_file"));
+            }
+            if crate::platform::file_hard_link_count(&file).map_err(io_error)? != 1 {
+                return Err(err("hard_link_unsupported"));
+            }
             let bytes =
                 read_bounded_file(&mut file, self.settings.max_file_bytes, cancel, not_after)?;
             self.verify(&target, false)?;
@@ -2534,7 +2681,18 @@ impl Inner {
             start()?;
             self.verify(&target, args.create_new)?;
             if !args.create_new {
-                let mut existing = File::open(&target.absolute).map_err(io_error)?;
+                let mut existing =
+                    crate::platform::open_no_follow_read(&target.absolute).map_err(io_error)?;
+                let open_meta = existing.metadata().map_err(io_error)?;
+                if is_reparse_point(&open_meta) {
+                    return Err(err("symlink_unsupported"));
+                }
+                if !open_meta.is_file() {
+                    return Err(err("not_regular_file"));
+                }
+                if crate::platform::file_hard_link_count(&existing).map_err(io_error)? != 1 {
+                    return Err(err("hard_link_unsupported"));
+                }
                 let old = read_bounded_file(
                     &mut existing,
                     self.settings.max_file_bytes,
@@ -2620,9 +2778,34 @@ impl Inner {
                         publication_may_have_effect = false;
                         return Err(err("conflict"));
                     }
-                    return Err(io_error(error));
+                    // On non-NTFS volumes (FAT32/exFAT/network shares) that lack hard links,
+                    // fall back to atomic O_EXCL creation directly on the target path.
+                    const ERROR_INVALID_FUNCTION: i32 = 1;
+                    if error.kind() == io::ErrorKind::Unsupported
+                        || error.raw_os_error() == Some(ERROR_INVALID_FUNCTION)
+                    {
+                        let mut direct = match OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&target.absolute)
+                        {
+                            Ok(file) => file,
+                            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                                publication_may_have_effect = false;
+                                return Err(err("conflict"));
+                            }
+                            Err(e) => return Err(io_error(e)),
+                        };
+                        direct.write_all(bytes).map_err(io_error)?;
+                        direct.sync_all().map_err(io_error)?;
+                    } else {
+                        return Err(io_error(error));
+                    }
+                } else {
+                    // Propagate cleanup failure so a lingering nNumberOfLinks == 2 file
+                    // does not silently succeed and poison later reads/edits.
+                    fs::remove_file(&tmp_path).map_err(io_error)?;
                 }
-                let _ = fs::remove_file(&tmp_path);
             } else if let Err(error) = replace_file(&tmp_path, &target.absolute) {
                 let _ = fs::remove_file(&tmp_path);
                 return Err(io_error(error));
@@ -2954,7 +3137,7 @@ async fn run_windows_process(
         .verify_script(script)
         .map_err(ProcessFailure::BeforeSpawn)?;
 
-    let mut command = Command::new(&script.program_path);
+    let mut command = Command::new(&script.spec.program);
     command
         .args(&script.args)
         .current_dir(&script.cwd.absolute)
@@ -3388,7 +3571,18 @@ impl ToolHost {
             .inner
             .resolve(self.inner.relative(&source.path)?, false)?;
         self.inner.verify(&target, false)?;
-        let mut file = File::open(&target.absolute).map_err(io_error)?;
+        let mut file =
+            crate::platform::open_no_follow_read(&target.absolute).map_err(io_error)?;
+        let open_meta = file.metadata().map_err(io_error)?;
+        if is_reparse_point(&open_meta) {
+            return Err(err("symlink_unsupported"));
+        }
+        if !open_meta.is_file() {
+            return Err(err("not_regular_file"));
+        }
+        if crate::platform::file_hard_link_count(&file).map_err(io_error)? != 1 {
+            return Err(err("hard_link_unsupported"));
+        }
         let bytes = read_bounded_file(&mut file, bound, &CancellationToken::new(), None)?;
         self.inner.verify(&target, false)?;
         Ok(bytes)
@@ -3759,7 +3953,7 @@ impl ToolHost {
                     if !meta.is_file() {
                         return Err(err("executor_unavailable"));
                     }
-                    if windows_command_line_utf16_len(&program_path, &script.args)
+                    if windows_command_line_utf16_len(&spec.program, &script.args)
                         > MAX_WINDOWS_COMMAND_LINE_UTF16
                     {
                         return Err(format_err("argv_too_large"));
@@ -4725,6 +4919,34 @@ mod tests {
             ),
             (
                 "powershell",
+                vec!["-NoProfile".into(), "-e".into(), "SQBFAFgA".into()],
+                "command_indirect_execution",
+            ),
+            (
+                "cmd",
+                vec![
+                    "/C".into(),
+                    "powershell -ExecutionPolicy Bypass -e SQBFAFgA".into(),
+                ],
+                "command_indirect_execution",
+            ),
+            (
+                "cmd",
+                vec!["/C".into(), r"type \Windows\win.ini".into()],
+                "command_cross_workspace",
+            ),
+            (
+                "cmd",
+                vec!["/C".into(), "type D:secret.txt".into()],
+                "command_cross_workspace",
+            ),
+            (
+                "cmd",
+                vec!["/C".into(), "format D: /q".into()],
+                "command_deletion",
+            ),
+            (
+                "powershell",
                 vec!["-Command".into(), "iex $payload".into()],
                 "command_indirect_execution",
             ),
@@ -4743,5 +4965,49 @@ mod tests {
                 prepared.risk_reasons
             );
         }
+
+        // Benign commands must not false-positive on `format`, `//`, or `-en` inside scripts.
+        for (exec, args) in [
+            ("cmd", vec!["/C", "ruff format ."]),
+            ("cmd", vec!["/C", r#"rg "// TODO" src"#]),
+            ("powershell", vec!["-NoProfile", "-Command", "Get-Content foo.txt -en utf8"]),
+        ] {
+            let prepared = prepare_full(exec, &args);
+            assert!(
+                prepared.allows_full_access_host_command(),
+                "benign command should auto-approve under danger-full-access: {args:?}, reasons={:?}",
+                prepared.risk_reasons
+            );
+        }
+    }
+
+    #[test]
+    fn absolute_parent_traversal_is_rejected_and_in_workspace_dotdot_resolves_correctly() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonicalize_normalized(dir.path()).unwrap();
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("README.md"), b"root-readme").unwrap();
+        fs::write(root.join("sub").join("README.md"), b"sub-readme").unwrap();
+
+        let host = ToolHost::new(&root, ToolSettings::default()).unwrap();
+        let escape = format!(r"{}\..\outside.txt", root.display());
+        let err = host
+            .prepare(Uuid::new_v4(), "file.read", json!({"path": escape}))
+            .unwrap_err();
+        assert_eq!(err.code, "outside_workspace");
+
+        let in_ws = format!(r"{}\sub\..\README.md", root.display());
+        let prepared = host
+            .prepare(Uuid::new_v4(), "file.read", json!({"path": in_ws}))
+            .unwrap();
+        let outcome = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(host.execute(
+                prepared,
+                CancellationToken::new(),
+                Box::new(|| Ok(())),
+            ));
+        assert_eq!(outcome.status, "completed");
+        assert_eq!(outcome.result["preview"], "root-readme");
     }
 }

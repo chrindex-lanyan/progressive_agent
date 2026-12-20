@@ -1189,6 +1189,10 @@ fn validate_resource_path(
         if part.is_empty() || part == "." || part == ".." {
             return Err("invalid_resource");
         }
+        #[cfg(windows)]
+        if part.contains(':') || part.ends_with('.') || part.ends_with(' ') {
+            return Err("invalid_resource");
+        }
         if sensitive_component(part) {
             return Err("sensitive_resource");
         }
@@ -2082,13 +2086,13 @@ mod linux_impl {
         }
         let mut current = skill_dir;
         let mut expected = root.path.join(&entry.dir);
-        let components: Vec<&std::ffi::OsStr> = relative
-            .components()
-            .filter_map(|component| match component {
-                Component::Normal(part) => Some(part),
-                _ => None,
-            })
-            .collect();
+        let mut components = Vec::new();
+        for component in relative.components() {
+            match component {
+                Component::Normal(part) => components.push(part),
+                _ => return Err(SkillError::new("invalid_resource", Vec::new())),
+            }
+        }
         let Some((last, parents)) = components.split_last() else {
             return Err(SkillError::new("invalid_resource", Vec::new()));
         };
@@ -2251,11 +2255,15 @@ mod windows_impl {
         if !paths_equal(&canonical, expected) {
             return Err(diagnostic("path_escape"));
         }
-        let mut file = match std::fs::File::open(&canonical) {
+        let mut file = match crate::platform::open_no_follow_read(&canonical) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(diagnostic("unreadable")),
         };
+        let open_meta = file.metadata().map_err(|_| diagnostic("unreadable"))?;
+        if is_reparse_point(&open_meta) || !open_meta.is_file() {
+            return Err(diagnostic("not_regular_file"));
+        }
         if file_link_count(&file) != Some(1) {
             return Err(diagnostic("not_regular_file"));
         }
@@ -2610,13 +2618,13 @@ mod windows_impl {
         if manifest.len() != entry.bytes || sha256(&manifest) != entry.sha256 {
             return Err(SkillError::new("skill_changed", Vec::new()));
         }
-        let components: Vec<&std::ffi::OsStr> = relative
-            .components()
-            .filter_map(|component| match component {
-                Component::Normal(part) => Some(part),
-                _ => None,
-            })
-            .collect();
+        let mut components = Vec::new();
+        for component in relative.components() {
+            match component {
+                Component::Normal(part) => components.push(part),
+                _ => return Err(SkillError::new("invalid_resource", Vec::new())),
+            }
+        }
         let Some((last, parents)) = components.split_last() else {
             return Err(SkillError::new("invalid_resource", Vec::new()));
         };

@@ -3234,7 +3234,15 @@ impl RuntimeService {
             metadata["scope_dirs"] = json!(
                 step.instruction_scope_dirs
                     .iter()
-                    .map(|path| path.to_string_lossy().into_owned())
+                    .map(|path| {
+                        path.components()
+                            .filter_map(|c| match c {
+                                std::path::Component::Normal(part) => Some(part.to_string_lossy()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join("/")
+                    })
                     .collect::<Vec<_>>()
             );
             payload["project_instructions"] = metadata;

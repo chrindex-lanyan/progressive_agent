@@ -804,6 +804,8 @@ impl JobService {
             self.storage_failed();
             RpcError::new(STORAGE_ERROR, "background output encoding failed")
         })?;
+        let mut stream_utf16: std::collections::HashMap<String, bool> =
+            std::collections::HashMap::new();
         for chunk in page["chunks"].as_array_mut().into_iter().flatten() {
             let encoded = chunk["data_base64"].as_str().unwrap_or_default();
             let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded)
@@ -811,7 +813,23 @@ impl JobService {
                     self.storage_failed();
                     RpcError::new(STORAGE_ERROR, "background output base64 is invalid")
                 })?;
-            let (decoded, _) = crate::platform::decode_command_output(&bytes);
+            let stream_name = chunk["stream"].as_str().unwrap_or_default().to_owned();
+            let decoded = if bytes.starts_with(&[0xFF, 0xFE]) {
+                stream_utf16.insert(stream_name, true);
+                crate::platform::decode_command_output(&bytes).0.into_owned()
+            } else if bytes.starts_with(&[0xFE, 0xFF]) {
+                stream_utf16.insert(stream_name, false);
+                crate::platform::decode_command_output(&bytes).0.into_owned()
+            } else if let Some(&is_le) = stream_utf16.get(&stream_name) {
+                let mut prefixed = Vec::with_capacity(bytes.len() + 2);
+                prefixed.extend_from_slice(if is_le { &[0xFF, 0xFE] } else { &[0xFE, 0xFF] });
+                prefixed.extend_from_slice(&bytes);
+                crate::platform::decode_command_output(&prefixed)
+                    .0
+                    .into_owned()
+            } else {
+                crate::platform::decode_command_output(&bytes).0.into_owned()
+            };
             chunk["text"] = json!(decoded);
         }
         let mut result = json!({"job":waited["job"],"timed_out":waited["timed_out"],"output":page});

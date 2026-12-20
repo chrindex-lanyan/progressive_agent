@@ -23,17 +23,16 @@ Progressive Agent 的桌面壳（支持 **Linux x86_64** 与 **Windows x64**）�
   （相对路径按调用方当前工作目录解析）、`-h, --help` 与 `-V, --version`。
 - 数据目录解析：`--data-dir` → 显式 `PA_DATA_DIR` → `--config` 中的
   `[workspaces].data_dir`（须为绝对路径）/ 顶层 `data_dir`（相对路径按配置文件所在目录锚定）→
-  Linux：已有 `~/.progressive-agent` → `XDG_STATE_HOME/progressive-agent` →
-  `~/.local/state/progressive-agent`；Windows：已有 `%USERPROFILE%\.progressive-agent` →
-  `%LOCALAPPDATA%\progressive-agent`。
+  Linux `~/.progressive-agent`（无 `HOME` 时回退 `XDG_STATE_HOME/progressive-agent`）；
+  Windows `%USERPROFILE%\.progressive-agent`（无 `USERPROFILE`/`HOME` 时回退 `%LOCALAPPDATA%\progressive-agent`）。
 - 启动前探测 `workspaces/registry.lock`（Linux 默认多工作区模式）、`registry.lock`
   （显式 `[workspaces]` 模式）和 `instance.lock`（单工作区模式），不创建锁文件；
   启动失败时按本次启动的 `core.stderr.log` 偏移识别锁冲突并直接提示退出，不进入崩溃重启。
 - 启动 Core 时传入 `--no-ingress-overlay`（以及可选 `--config <ABS_PATH>`），防止已有浏览器模式保存的
   `ingress-settings.json` 覆盖桌面端分配的 loopback 端口与一次性 token。
 - runtime manifest 校验、SHA-256 校验，以及资源无执行位时复制到
-  `$XDG_DATA_HOME/progressive-agent/desktop-runtime/<version>/`（0700 目录；
-  仅 Core/WebUI 设为 0755，其余文件 0644）；复用缓存前逐项核对与源 manifest 的
+  `<data_dir>/desktop-runtime/<version>/`（默认 `~/.progressive-agent/desktop-runtime/<version>/`，0700 目录；
+  仅 Core/WebUI/预置插件可执行文件设为 0755，其余文件 0644）；复用缓存前逐项核对与源 manifest 的
   SHA-256 一致，防止同版本重打包或缓存篡改沿用旧文件。
 - 选择空闲 loopback 端口；每次启动生成 32 字节随机 token，经
   `PA_DEBUG_UI_TOKEN` 注入，日志和 Debug 输出均不包含 token。

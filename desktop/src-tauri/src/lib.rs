@@ -1340,7 +1340,7 @@ fn start_backend(handle: AppHandle, state: Arc<ShellState>) {
         }
     };
     let runtime_source = resolve_runtime_source(&resource_dir);
-    let runtime = match shell::prepare_runtime(&runtime_source, &paths.data_home) {
+    let runtime = match shell::prepare_runtime(&runtime_source, &paths.data_dir) {
         Ok(runtime) => runtime,
         Err(error) => {
             show_error(

@@ -42,7 +42,7 @@ pub fn usage_text(program: &str) -> String {
             "  -V, --version            Print version information and exit\n",
             "\n",
             "Data directory precedence:\n",
-            "  --data-dir > PA_DATA_DIR > data_dir in --config > ~/.progressive-agent > XDG state dir",
+            "  --data-dir > PA_DATA_DIR > data_dir in --config > ~/.progressive-agent",
         ),
         program = program,
     )

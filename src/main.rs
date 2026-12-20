@@ -256,24 +256,26 @@ async fn run(arguments: Arguments) -> Result<()> {
     } else {
         None
     };
-    let (mut config, explicit_workspace) = if let Some(worker) = &worker {
+    let (mut config, explicit_workspace, explicit_data_dir) = if let Some(worker) = &worker {
         let mut config = Config::load_with_env(config_path, |name| match name {
             "PA_DATA_DIR" | "PA_WORKSPACE_DIR" | "PA_INGRESS_CONFIG_JSON" => None,
             _ => std::env::var_os(name),
         })?;
         worker.apply(&mut config);
-        (config, true)
+        (config, true, true)
     } else {
-        let (mut config, explicit_workspace) =
-            Config::load_tracking_workspace(config_path, |name| std::env::var_os(name))?;
+        let (mut config, origin) =
+            Config::load_tracking_startup(config_path, |name| std::env::var_os(name))?;
+        let mut explicit_data_dir = origin.explicit_data_dir;
         if let Some(data_dir) = &arguments.data_dir {
             let resolved = resolve_cli_data_dir(data_dir)?;
             config.data_dir = resolved.clone();
             if let Some(workspaces) = &mut config.workspaces {
                 workspaces.data_dir = resolved;
             }
+            explicit_data_dir = true;
         }
-        (config, explicit_workspace)
+        (config, origin.explicit_workspace, explicit_data_dir)
     };
     if let Some(data) = &arguments.workspace_state {
         anyhow::ensure!(
@@ -298,16 +300,17 @@ async fn run(arguments: Arguments) -> Result<()> {
     );
     #[cfg(any(target_os = "linux", windows))]
     if socket_layout == WorkspaceSocketPath::Implicit
-        && config_path.is_none()
         && !explicit_workspace
-        && arguments.data_dir.is_none()
-        && std::env::var_os("PA_DATA_DIR").is_none()
-        && !workspace_state_exists(&config.data_dir)?
+        && !explicit_data_dir
+        && (config_path.is_some() || !workspace_state_exists(&config.data_dir)?)
     {
-        // Keep established local workbenches in place. A fresh login's state
-        // belongs to the account across release and project directories.
-        if let Some(state) = progressive_agent::platform::default_state_root() {
-            config.data_dir = state.join("progressive-agent");
+        // Keep established legacy local workbenches in CWD when launched with
+        // no config file. Otherwise, store account-scoped local state under
+        // `~/.progressive-agent` (Windows: `%USERPROFILE%\.progressive-agent`)
+        // so unpacked releases and config files without an explicit `data_dir`
+        // never scatter `.progressive-agent` directories across working paths.
+        if let Some(user_data) = progressive_agent::platform::default_user_data_dir() {
+            config.data_dir = user_data;
         }
     }
     config.validate()?;

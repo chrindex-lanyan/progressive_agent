@@ -2314,7 +2314,7 @@ WebUI 无需 Python、venv 或额外依赖。在解压目录执行：
 
 打开终端中 `WebUI ready at` 后的地址。前台终端使用回环地址时，复制 `WebUI login token:` 后的值登录。后台启动或重定向输出时，在可信终端读取 `token file:` 指向的 0600 文件 `ingress-token`。也可用至少 32 个可打印 ASCII 字符的 `PA_DEBUG_UI_TOKEN` 指定凭据。
 
-在包根目录无参数执行 `./progressive-agent` 时会自动加载 `config/default.toml`；其中 `data_dir = "../.progressive-agent"` 相对配置文件目录解析为包根目录下的 `.progressive-agent`。没有 `config/default.toml` 时，首次无配置启动使用 `$XDG_STATE_HOME/progressive-agent`，未设置时使用 `$HOME/.local/state/progressive-agent`；当前启动目录已经有 `.progressive-agent` 时继续使用该目录。升级到新版本目录时，请先停止旧进程；要沿用原有数据目录，可修改 `config/default.toml` 的 `data_dir` 为绝对路径，或将原来的 `--config /绝对路径/原配置.toml`、`--data-dir` 或 `PA_DATA_DIR` 传给新版程序。
+在包根目录无参数执行 `./progressive-agent` 时会自动加载 `config/default.toml`；默认未显式设置 `data_dir`，运行数据统一保存在用户目录 `~/.progressive-agent`（仅在未设置 `HOME` 时回退 `$XDG_STATE_HOME/progressive-agent`），与桌面端共享同一份账号级状态，升级解压到新目录后无需迁移数据即可继续使用（升级前请先停止旧进程）。若没有 `config/default.toml` 且当前启动目录已有历史 `.progressive-agent` 时会继续沿用该目录。如需独立目录，可在 `config/default.toml` 中取消注释并设置 `data_dir`，或传入 `--data-dir` / `PA_DATA_DIR` / `--config /绝对路径/配置.toml`。远端 SSH 工作区的 `pa-helper` 安装在远端 `~/.progressive-agent-server/helper/<version>/pa-helper`，与远端本机 `~/.progressive-agent` 分离。
 
 1. 第一次登录看到空工作台。点左栏「＋」选中并添加项目目录，在项目行内点「＋」创建会话。
 2. 到右上角「设置 → 服务商与模型」添加服务商、Base URL 和模型，指定凭据并保存默认模型。凭据可引用环境变量或权限为 0600 的文件，也可在页面输入并保存在 Core 的 0600 权限的明文托管文件中（未加密）。显式“发现模型”读取可选模型，加入草稿并保存后才会使用。模型配置前可以浏览工作台。

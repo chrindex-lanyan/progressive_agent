@@ -526,9 +526,9 @@ def _render_windows_toml(source_text: str) -> str:
 
     - Comment out Linux `/usr/bin/python3` and `/bin/sh` executor blocks so Windows
       core auto-discovers `python3`/`cmd`/`powershell` via `discover_env()`.
-    - Comment out `data_dir = "../.progressive-agent"` so Windows WebUI packages
-      default to the per-user `%LOCALAPPDATA%\\progressive-agent` directory
-      instead of storing tokens/keys next to an extracted shared folder.
+    - Ensure `data_dir = "../.progressive-agent"` stays commented out so Windows
+      WebUI packages default to the per-user `%USERPROFILE%\\.progressive-agent`
+      directory instead of storing tokens/keys next to an extracted folder.
     - Add `USERPROFILE` to `[ingress].env_allowlist`.
     """
     text = re.sub(
@@ -657,7 +657,10 @@ def _stage_webui_package(
             "```powershell\n"
             ".\\progressive-agent.exe\n"
             "```\n\n"
-            "Open the printed local WebUI URL in your browser and sign in with the printed token.\n"
+            "Open the printed local WebUI URL in your browser and sign in with the printed token.\n\n"
+            "Local state is stored under `%USERPROFILE%\\.progressive-agent` by default "
+            "(override with `--data-dir`, `PA_DATA_DIR`, or `data_dir` in `config/default.toml`). "
+            "Remote SSH helpers are installed under `~/.progressive-agent-server/helper/<version>/pa-helper` on the remote Linux host.\n"
         )
         readme_path = stage / "README.md"
         readme_path.write_text(readme, encoding="utf-8")

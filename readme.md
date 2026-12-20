@@ -159,7 +159,8 @@ export PA_PROVIDER_API_KEY
 
 ### 数据目录与升级
 
-- 无参数启动时，若当前目录存在 `config/default.toml` 会优先加载它（仓库源码与 Linux 发布包默认将 `data_dir` 解析为当前目录下的 `.progressive-agent`；Windows 发布包默认注释掉 `data_dir`，写入 `%LOCALAPPDATA%\progressive-agent`）。没有该文件时，当前目录已有 `.progressive-agent` 则沿用，否则 Linux 写入 `$XDG_STATE_HOME/progressive-agent`（回退 `$HOME/.local/state/progressive-agent`），Windows 写入 `%LOCALAPPDATA%\progressive-agent`。实际路径可在 **⚙ → 系统** 查看。
+- 本地安装与运行数据统一存放在用户家目录下的 `~/.progressive-agent`（Windows 为 `%USERPROFILE%\.progressive-agent`，桌面端提取的运行时缓存也收纳在其下的 `desktop-runtime/<version>/`）；未设置 `HOME`/`USERPROFILE` 时才回退到 `$XDG_STATE_HOME/progressive-agent` 或 `%LOCALAPPDATA%\progressive-agent`。无参数启动时，若当前目录存在 `config/default.toml` 会自动加载它（默认不写死 `data_dir`，直接使用 `~/.progressive-agent`）；没有配置文件且当前目录已有历史 `.progressive-agent` 时会继续沿用。如需隔离实例，可通过 `--data-dir`、`PA_DATA_DIR` 或 TOML 中的 `data_dir` 显式指定。实际路径可在 **⚙ → 系统** 查看。
+- 远程 SSH 工作区的 `pa-helper` 安装在远端用户家目录下的 `~/.progressive-agent-server/helper/<version>/pa-helper`，与远端本机可能存在的 `~/.progressive-agent` 明确分离。
 - Linux 上因 Unix Socket 路径格式限制，`data_dir` 不得超过 **80 字节**，且目录权限须为 `0700`；Windows 多工作区通信使用 `127.0.0.1` 随机环回端口 + 256-bit 随机令牌握手，不受 Unix Socket 路径长度限制。
 - 升级前先 `Ctrl+C` 停止旧进程并备份数据目录，再解压新版到独立目录启动；详见[停机备份与维护](docs/03-详细设计/开发运维与发布指南.md#offline-backup)。
 

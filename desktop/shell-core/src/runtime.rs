@@ -3,7 +3,9 @@
 //! AppImage/deb resources do not reliably preserve executable bits. The shell
 //! always verifies the staged runtime manifest, uses the bundled layout when
 //! both binaries are executable, and otherwise copies the manifest-listed
-//! files into a private per-version directory under `$XDG_DATA_HOME`.
+//! files into a private per-version directory under
+//! `<data_dir>/desktop-runtime/<version>` (by default
+//! `~/.progressive-agent/desktop-runtime/<version>`).
 
 use std::fs::{self, File};
 use std::io::Read;
@@ -255,8 +257,9 @@ fn required_binaries_executable(root: &Path, manifest: &RuntimeManifest) -> bool
 ///
 /// Both binaries are always digest-checked from the manifest. If either lacks
 /// an executable bit, the whole manifest-listed set is copied into
-/// `$XDG_DATA_HOME/progressive-agent/desktop-runtime/<version>` with private
-/// directory permissions and 0755 files.
+/// `<data_dir>/desktop-runtime/<version>` (by default
+/// `~/.progressive-agent/desktop-runtime/<version>`) with private directory
+/// permissions and 0755 files.
 fn canonicalize_normalized(path: &Path) -> std::io::Result<PathBuf> {
     let real = fs::canonicalize(path)?;
     #[cfg(windows)]
@@ -280,7 +283,7 @@ fn canonicalize_normalized(path: &Path) -> std::io::Result<PathBuf> {
     Ok(real)
 }
 
-pub fn prepare_runtime(source: &Path, data_home: &Path) -> Result<PreparedRuntime> {
+pub fn prepare_runtime(source: &Path, data_dir: &Path) -> Result<PreparedRuntime> {
     let manifest = verify_runtime(source)?;
     let source = canonicalize_normalized(source)?;
     let prepared = |root: PathBuf, copied| PreparedRuntime {
@@ -294,7 +297,7 @@ pub fn prepare_runtime(source: &Path, data_home: &Path) -> Result<PreparedRuntim
         return Ok(prepared(source, false));
     }
 
-    let target_root = data_home.join("progressive-agent").join("desktop-runtime");
+    let target_root = data_dir.join("desktop-runtime");
     crate::ensure_private_dir(&target_root)?;
     struct TempDirGuard(Option<PathBuf>);
     impl Drop for TempDirGuard {
@@ -486,15 +489,10 @@ mod tests {
         write_runtime(dir.path());
         chmod(&dir.path().join(CORE_REL), 0o644);
         chmod(&dir.path().join(WEBUI_REL), 0o644);
-        let data_home = tempfile::tempdir().unwrap();
-        let prepared = prepare_runtime(dir.path(), data_home.path()).unwrap();
+        let data_dir = tempfile::tempdir().unwrap();
+        let prepared = prepare_runtime(dir.path(), data_dir.path()).unwrap();
         assert!(prepared.copied);
-        assert_eq!(
-            prepared.root,
-            data_home
-                .path()
-                .join("progressive-agent/desktop-runtime/0.1.0")
-        );
+        assert_eq!(prepared.root, data_dir.path().join("desktop-runtime/0.1.0"));
         assert_eq!(
             fs::metadata(&prepared.core).unwrap().permissions().mode() & 0o777,
             0o755
@@ -504,7 +502,7 @@ mod tests {
             0o755
         );
         // A second preparation reuses the verified copy.
-        let again = prepare_runtime(dir.path(), data_home.path()).unwrap();
+        let again = prepare_runtime(dir.path(), data_dir.path()).unwrap();
         assert!(again.copied);
         assert_eq!(again.root, prepared.root);
     }
@@ -743,9 +741,9 @@ mod tests {
         let source = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let manifest = write_runtime(source.path());
-        // Strip exec bit so prepare_runtime must copy into data_home.
+        // Strip exec bit so prepare_runtime must copy into data_dir/desktop-runtime.
         set_mode(&source.path().join(CORE_REL), 0o644).unwrap();
-        let target_root = data.path().join("progressive-agent/desktop-runtime");
+        let target_root = data.path().join("desktop-runtime");
         fs::create_dir_all(&target_root).unwrap();
         std::os::unix::fs::symlink(
             data.path().join("nonexistent-target"),

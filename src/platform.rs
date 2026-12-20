@@ -158,18 +158,23 @@ pub fn user_home_dir() -> Option<PathBuf> {
     }
 }
 
-/// Resolve the per-user state root for default multi-workspace data storage.
+/// Resolve the per-user state root fallback when `HOME`/`USERPROFILE` is absent.
 pub fn default_state_root() -> Option<PathBuf> {
+    default_state_root_with(|name| std::env::var_os(name))
+}
+
+fn default_state_root_with(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
     let absolute_env = |name: &str| {
-        std::env::var_os(name)
+        env(name)
+            .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
     };
     #[cfg(windows)]
     {
         absolute_env("LOCALAPPDATA").or_else(|| {
-            user_home_dir()
-                .filter(|p| p.is_absolute())
+            absolute_env("USERPROFILE")
+                .or_else(|| absolute_env("HOME"))
                 .map(|home| home.join("AppData").join("Local"))
         })
     }
@@ -178,6 +183,36 @@ pub fn default_state_root() -> Option<PathBuf> {
         absolute_env("XDG_STATE_HOME")
             .or_else(|| absolute_env("HOME").map(|home| home.join(".local/state")))
     }
+}
+
+/// Resolve the default account-scoped local Progressive Agent directory
+/// (`~/.progressive-agent` on Unix, `%USERPROFILE%\.progressive-agent` on Windows).
+///
+/// Falls back to `XDG_STATE_HOME/progressive-agent` (Unix) or
+/// `%LOCALAPPDATA%\progressive-agent` (Windows) only when `HOME`/`USERPROFILE`
+/// is absent or not an absolute path.
+pub fn default_user_data_dir() -> Option<PathBuf> {
+    resolve_default_user_data_dir(|name| std::env::var_os(name))
+}
+
+fn resolve_default_user_data_dir(
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let absolute_env = |name: &str| {
+        env(name)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    #[cfg(windows)]
+    let home = absolute_env("USERPROFILE").or_else(|| absolute_env("HOME"));
+    #[cfg(not(windows))]
+    let home = absolute_env("HOME");
+
+    if let Some(home) = home {
+        return Some(home.join(".progressive-agent"));
+    }
+    default_state_root_with(env).map(|state| state.join("progressive-agent"))
 }
 
 /// Hide console windows when spawning background tools/plugins/helpers on Windows.
@@ -1378,5 +1413,39 @@ mod tests {
         let status = child.wait().unwrap();
         assert!(!status.success());
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn default_user_data_dir_prefers_home_dot_dir_and_falls_back_when_home_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("user");
+        let state = dir.path().join("state");
+
+        #[cfg(windows)]
+        let resolved = resolve_default_user_data_dir(|name| match name {
+            "USERPROFILE" => Some(home.as_os_str().to_owned()),
+            "LOCALAPPDATA" => Some(state.as_os_str().to_owned()),
+            _ => None,
+        });
+        #[cfg(not(windows))]
+        let resolved = resolve_default_user_data_dir(|name| match name {
+            "HOME" => Some(home.as_os_str().to_owned()),
+            "XDG_STATE_HOME" => Some(state.as_os_str().to_owned()),
+            _ => None,
+        });
+        assert_eq!(resolved, Some(home.join(".progressive-agent")));
+
+        #[cfg(windows)]
+        let fallback = resolve_default_user_data_dir(|name| match name {
+            "LOCALAPPDATA" => Some(state.as_os_str().to_owned()),
+            _ => None,
+        });
+        #[cfg(not(windows))]
+        let fallback = resolve_default_user_data_dir(|name| match name {
+            "XDG_STATE_HOME" => Some(state.as_os_str().to_owned()),
+            _ => None,
+        });
+        assert_eq!(fallback, Some(state.join("progressive-agent")));
+        assert_eq!(resolve_default_user_data_dir(|_| None), None);
     }
 }

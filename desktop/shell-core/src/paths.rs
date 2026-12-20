@@ -31,7 +31,7 @@ struct ConfigWorkspacesDir {
 #[derive(Clone, Debug)]
 pub struct DesktopPaths {
     pub data_dir: PathBuf,
-    pub data_home: PathBuf,
+    pub runtime_dir: PathBuf,
     pub log_file: PathBuf,
 }
 
@@ -52,14 +52,9 @@ impl DesktopPaths {
         let home = abs_env("HOME");
 
         #[cfg(windows)]
-        let xdg_state = abs_env("LOCALAPPDATA").or_else(|| abs_env("XDG_STATE_HOME"));
+        let fallback_state = abs_env("LOCALAPPDATA").or_else(|| abs_env("XDG_STATE_HOME"));
         #[cfg(not(windows))]
-        let xdg_state = abs_env("XDG_STATE_HOME");
-
-        #[cfg(windows)]
-        let xdg_data = abs_env("LOCALAPPDATA").or_else(|| abs_env("XDG_DATA_HOME"));
-        #[cfg(not(windows))]
-        let xdg_data = abs_env("XDG_DATA_HOME");
+        let fallback_state = abs_env("XDG_STATE_HOME");
 
         let env_data_dir = env("PA_DATA_DIR").map(PathBuf::from);
         if options.data_dir.is_none()
@@ -84,18 +79,11 @@ impl DesktopPaths {
             .as_deref()
             .or(env_data_dir.as_deref())
             .or(config_data_dir.as_deref());
-        let legacy = home.as_ref().map(|home| home.join(".progressive-agent"));
-        let data_dir = resolve_data_dir(
-            explicit,
-            home.as_deref(),
-            xdg_state.as_deref(),
-            legacy.as_deref(),
-        )?;
-        let data_home = resolve_data_home(home.as_deref(), xdg_data.as_deref())?;
+        let data_dir = resolve_data_dir(explicit, home.as_deref(), fallback_state.as_deref())?;
         Ok(Self {
+            runtime_dir: data_dir.join("desktop-runtime"),
             log_file: data_dir.join("desktop.log"),
             data_dir,
-            data_home,
         })
     }
 
@@ -113,10 +101,6 @@ impl DesktopPaths {
 
     pub fn ensure(&self) -> Result<()> {
         ensure_private_dir(&self.data_dir)?;
-        // XDG_DATA_HOME is shared with other applications; create it if needed
-        // but never chmod the shared root. prepare_runtime creates its own
-        // private `progressive-agent/desktop-runtime` subtree.
-        fs::create_dir_all(&self.data_home)?;
         Ok(())
     }
 }
@@ -178,16 +162,17 @@ pub fn read_config_data_dir(config_path: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(resolved))
 }
 
-/// Resolve the state directory without creating it.
+/// Resolve the local Progressive Agent user directory without creating it.
 ///
-/// Precedence mirrors Core: an explicit absolute override (`--data-dir`,
-/// `PA_DATA_DIR`, or `data_dir` in `--config`), then an existing legacy
-/// `.progressive-agent`, then the account's XDG state home.
+/// Precedence mirrors Core:
+/// 1. Explicit absolute override (`--data-dir`, `PA_DATA_DIR`, or `data_dir` in `--config`)
+/// 2. Account home directory (`~/.progressive-agent` on Unix, `%USERPROFILE%\.progressive-agent` on Windows)
+/// 3. Fallback state home (`$XDG_STATE_HOME/progressive-agent` or `%LOCALAPPDATA%\progressive-agent`)
+///    when `HOME`/`USERPROFILE` is absent.
 pub fn resolve_data_dir(
     explicit: Option<&Path>,
     home: Option<&Path>,
-    xdg_state: Option<&Path>,
-    legacy: Option<&Path>,
+    fallback_state: Option<&Path>,
 ) -> Result<PathBuf> {
     if let Some(explicit) = explicit {
         if !explicit.is_absolute() {
@@ -195,37 +180,14 @@ pub fn resolve_data_dir(
         }
         return Ok(explicit.to_path_buf());
     }
-    if let Some(legacy) = legacy
-        && fs::symlink_metadata(legacy).is_ok()
-    {
-        return Ok(legacy.to_path_buf());
+    if let Some(home) = home.filter(|path| path.is_absolute()) {
+        return Ok(home.join(".progressive-agent"));
     }
-    if let Some(state) = xdg_state.filter(|path| path.is_absolute()) {
+    if let Some(state) = fallback_state.filter(|path| path.is_absolute()) {
         return Ok(state.join("progressive-agent"));
     }
-    if let Some(home) = home.filter(|path| path.is_absolute()) {
-        #[cfg(windows)]
-        return Ok(home.join("AppData").join("Local").join("progressive-agent"));
-        #[cfg(not(windows))]
-        return Ok(home.join(".local/state/progressive-agent"));
-    }
     Err(Error::message(
-        "cannot resolve the Core data directory: set --data-dir, PA_DATA_DIR, XDG_STATE_HOME, LOCALAPPDATA or HOME/USERPROFILE",
-    ))
-}
-
-pub fn resolve_data_home(home: Option<&Path>, xdg_data: Option<&Path>) -> Result<PathBuf> {
-    if let Some(data) = xdg_data.filter(|path| path.is_absolute()) {
-        return Ok(data.to_path_buf());
-    }
-    if let Some(home) = home.filter(|path| path.is_absolute()) {
-        #[cfg(windows)]
-        return Ok(home.join("AppData").join("Local"));
-        #[cfg(not(windows))]
-        return Ok(home.join(".local/share"));
-    }
-    Err(Error::message(
-        "cannot resolve a data home: set XDG_DATA_HOME, LOCALAPPDATA or HOME/USERPROFILE",
+        "cannot resolve the Core data directory: set --data-dir, PA_DATA_DIR, HOME/USERPROFILE, XDG_STATE_HOME or LOCALAPPDATA",
     ))
 }
 
@@ -290,7 +252,6 @@ mod tests {
             Some(&dir.path().join("state")),
             Some(Path::new("/home/user")),
             Some(Path::new("/home/user/.local/state")),
-            None,
         )
         .unwrap();
         assert_eq!(resolved, dir.path().join("state"));
@@ -298,58 +259,27 @@ mod tests {
 
     #[test]
     fn relative_explicit_data_dir_is_rejected() {
-        assert!(resolve_data_dir(Some(Path::new("relative")), None, None, None).is_err());
+        assert!(resolve_data_dir(Some(Path::new("relative")), None, None).is_err());
     }
 
     #[test]
-    fn existing_legacy_directory_wins_over_xdg_state() {
+    fn home_dot_directory_is_preferred_over_state_fallback() {
         let home = tempfile::tempdir().unwrap();
-        let legacy = home.path().join(".progressive-agent");
-        fs::create_dir(&legacy).unwrap();
-        let resolved = resolve_data_dir(
-            None,
-            Some(home.path()),
-            Some(&home.path().join("state")),
-            Some(&legacy),
-        )
-        .unwrap();
-        assert_eq!(resolved, legacy);
-    }
-
-    #[test]
-    fn xdg_state_is_used_when_no_legacy_state_exists() {
-        let home = tempfile::tempdir().unwrap();
-        let legacy = home.path().join(".progressive-agent");
         let state = home.path().join("state");
-        let resolved =
-            resolve_data_dir(None, Some(home.path()), Some(&state), Some(&legacy)).unwrap();
+        let resolved = resolve_data_dir(None, Some(home.path()), Some(&state)).unwrap();
+        assert_eq!(resolved, home.path().join(".progressive-agent"));
+    }
+
+    #[test]
+    fn state_fallback_is_used_when_home_is_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let resolved = resolve_data_dir(None, None, Some(&state)).unwrap();
         assert_eq!(resolved, state.join("progressive-agent"));
     }
 
     #[test]
-    fn home_fallback_is_used_without_xdg_state() {
-        let home = tempfile::tempdir().unwrap();
-        let resolved = resolve_data_dir(
-            None,
-            Some(home.path()),
-            None,
-            Some(&home.path().join("legacy")),
-        )
-        .unwrap();
-        #[cfg(windows)]
-        assert_eq!(
-            resolved,
-            home.path()
-                .join("AppData")
-                .join("Local")
-                .join("progressive-agent")
-        );
-        #[cfg(not(windows))]
-        assert_eq!(resolved, home.path().join(".local/state/progressive-agent"));
-    }
-
-    #[test]
-    fn environment_resolution_sets_log_file_next_to_core_state() {
+    fn environment_resolution_keeps_log_and_runtime_inside_user_directory() {
         let home = tempfile::tempdir().unwrap();
         let home_value = home.path().as_os_str().to_owned();
         let paths = DesktopPaths::from_environment(|name| match name {
@@ -359,8 +289,8 @@ mod tests {
             _ => None,
         })
         .unwrap();
-        assert_eq!(paths.data_dir, home.path().join("state/progressive-agent"));
-        assert_eq!(paths.data_home, home.path().join("data"));
+        assert_eq!(paths.data_dir, home.path().join(".progressive-agent"));
+        assert_eq!(paths.runtime_dir, paths.data_dir.join("desktop-runtime"));
         assert_eq!(paths.log_file, paths.data_dir.join("desktop.log"));
         paths.ensure().unwrap();
         assert!(paths.data_dir.is_dir());
@@ -479,18 +409,6 @@ mod tests {
             _ => None,
         })
         .unwrap();
-        #[cfg(windows)]
-        assert_eq!(
-            paths.data_dir,
-            dir.path()
-                .join("AppData")
-                .join("Local")
-                .join("progressive-agent")
-        );
-        #[cfg(not(windows))]
-        assert_eq!(
-            paths.data_dir,
-            dir.path().join(".local/state/progressive-agent")
-        );
+        assert_eq!(paths.data_dir, dir.path().join(".progressive-agent"));
     }
 }

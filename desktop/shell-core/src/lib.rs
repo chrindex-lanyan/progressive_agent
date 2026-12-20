@@ -43,9 +43,7 @@ pub use navigation::{
     is_app_asset_url, navigation_decision, origin_for, sanitize_window_title,
     suggested_download_filename,
 };
-pub use paths::{
-    DesktopPaths, ensure_private_dir, read_config_data_dir, resolve_data_dir, resolve_data_home,
-};
+pub use paths::{DesktopPaths, ensure_private_dir, read_config_data_dir, resolve_data_dir};
 pub use port::reserve_loopback_port;
 pub use restart::RestartBudget;
 pub use runtime::{CORE_REL, MANIFEST_FILE, PreparedRuntime, WEBUI_REL, prepare_runtime};

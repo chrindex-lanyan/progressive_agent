@@ -33,10 +33,11 @@
 # Only reference names (for example PA_PROVIDER_API_KEY_ENV) enter the config.
 
 # Core-owned persistent state.
-# This example keeps its data beside the package. To use the same workbench
-# as a fresh config-free launch, set this to its absolute data directory
-# ($XDG_STATE_HOME/progressive-agent, or $HOME/.local/state/progressive-agent).
-data_dir = "../.progressive-agent"
+# When omitted, Progressive Agent stores account-scoped local state under
+# ~/.progressive-agent (Windows: %USERPROFILE%\.progressive-agent).
+# Set an explicit path here (or pass --data-dir / PA_DATA_DIR) to isolate
+# an instance from the default user directory.
+# data_dir = "../.progressive-agent"
 
 # Optional explicit legacy workspace root. Omit on Linux to start with an
 # empty Workbench when no existing workspace is bound to data_dir.

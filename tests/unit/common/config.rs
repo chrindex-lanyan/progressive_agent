@@ -862,13 +862,54 @@ fn shipped_default_configuration_remains_valid_without_a_provider() {
         config.provider.is_none(),
         "the shipped default must stay in M0 mode"
     );
-    // Relative paths in config/default.toml stay anchored to config/.
     config.anchor(Path::new("/srv/progressive-agent/config"));
     assert!(config.validate().is_ok());
-    assert_eq!(
-        config.data_dir,
-        PathBuf::from("/srv/progressive-agent/.progressive-agent")
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("default.toml");
+    std::fs::write(&cfg_path, text).unwrap();
+    let (_, origin) = Config::load_tracking_startup(Some(&cfg_path), |_| None).unwrap();
+    assert!(
+        !origin.explicit_data_dir,
+        "shipped config/default.toml should leave data_dir unset so startup uses ~/.progressive-agent"
     );
+    assert!(!origin.explicit_workspace);
+}
+
+#[test]
+fn load_tracking_startup_distinguishes_explicit_data_dir_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("plain.toml");
+    std::fs::write(&plain, "max_clients = 4\n").unwrap();
+    let (_, origin) = Config::load_tracking_startup(Some(&plain), |_| None).unwrap();
+    assert!(!origin.explicit_data_dir);
+    assert!(!origin.explicit_workspace);
+
+    let (_, env_origin) = Config::load_tracking_startup(Some(&plain), |name| {
+        (name == "PA_DATA_DIR").then(|| dir.path().join("override").into_os_string())
+    })
+    .unwrap();
+    assert!(env_origin.explicit_data_dir);
+
+    let explicit = dir.path().join("explicit.toml");
+    std::fs::write(&explicit, "data_dir = \"../custom\"\n").unwrap();
+    let (_, explicit_origin) = Config::load_tracking_startup(Some(&explicit), |_| None).unwrap();
+    assert!(explicit_origin.explicit_data_dir);
+
+    let ws = dir.path().join("ws.toml");
+    let ws_dir = dir.path().join("ws-state");
+    let allowed = dir.path().join("allowed");
+    std::fs::write(
+        &ws,
+        format!(
+            "[workspaces]\ndata_dir = '{}'\nallowed_roots = ['{}']\n",
+            ws_dir.display(),
+            allowed.display()
+        ),
+    )
+    .unwrap();
+    let (_, ws_origin) = Config::load_tracking_startup(Some(&ws), |_| None).unwrap();
+    assert!(ws_origin.explicit_data_dir);
 }
 
 #[test]

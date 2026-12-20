@@ -159,7 +159,7 @@ export PA_PROVIDER_API_KEY
 
 ### 数据目录与升级
 
-- 无参数启动时，若当前目录存在 `config/default.toml` 会优先加载它（仓库与发布包内默认 `data_dir` 解析为当前目录下的 `.progressive-agent`）；没有该文件时，当前目录已有 `.progressive-agent` 则沿用，否则 Linux 写入 `$XDG_STATE_HOME/progressive-agent`（回退 `$HOME/.local/state/progressive-agent`），Windows 写入 `%LOCALAPPDATA%\progressive-agent`。实际路径可在 **⚙ → 系统** 查看。
+- 无参数启动时，若当前目录存在 `config/default.toml` 会优先加载它（仓库源码与 Linux 发布包默认将 `data_dir` 解析为当前目录下的 `.progressive-agent`；Windows 发布包默认注释掉 `data_dir`，写入 `%LOCALAPPDATA%\progressive-agent`）。没有该文件时，当前目录已有 `.progressive-agent` 则沿用，否则 Linux 写入 `$XDG_STATE_HOME/progressive-agent`（回退 `$HOME/.local/state/progressive-agent`），Windows 写入 `%LOCALAPPDATA%\progressive-agent`。实际路径可在 **⚙ → 系统** 查看。
 - Linux 上因 Unix Socket 路径格式限制，`data_dir` 不得超过 **80 字节**，且目录权限须为 `0700`；Windows 多工作区通信使用 `127.0.0.1` 随机环回端口 + 256-bit 随机令牌握手，不受 Unix Socket 路径长度限制。
 - 升级前先 `Ctrl+C` 停止旧进程并备份数据目录，再解压新版到独立目录启动；详见[停机备份与维护](docs/03-详细设计/开发运维与发布指南.md#offline-backup)。
 

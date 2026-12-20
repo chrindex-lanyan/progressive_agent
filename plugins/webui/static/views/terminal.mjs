@@ -19,7 +19,7 @@ const MAX_BURST_READS = 8;
 const MAX_INPUT_CHUNK_CHARS = 16 * 1024;
 const DEFAULT_COLS = 96;
 const DEFAULT_ROWS = 28;
-const TERMINAL_FONT_FAMILY = "ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Monaco, Consolas, 'Cascadia Mono', 'JetBrains Mono', monospace";
+const TERMINAL_FONT_FAMILY = "ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Monaco, Consolas, 'Cascadia Mono', 'JetBrains Mono', 'Noto Sans Mono CJK SC', monospace";
 
 const LIGHT_FALLBACK_THEME = {
   background: '#faf9f7',
@@ -96,6 +96,7 @@ const THEME_TOKEN_MAP = [
 export function isTerminalAvailable(state) {
   if (!state?.authenticated) return false;
   if (state.workbench && !state.workspaceId) return false;
+  if (state?.workspaceLifecycle?.capabilities?.shell === false) return false;
   if (state.capabilities?.has?.('workspace.terminal.open') === true) return true;
   if (state?.workspaceLifecycle?.location === 'remote') {
     return state?.workspaceLifecycle?.capabilities?.shell !== false;
@@ -172,6 +173,7 @@ export function createTerminalView(state, {
   let dataDisposable = null;
   let resizeObserver = null;
   let themeObserver = null;
+  let stageClickHandler = null;
   let mounted = false;
 
   function resolveTerminalCtor() {
@@ -255,22 +257,41 @@ export function createTerminalView(state, {
         // Copy when selection exists on Ctrl+C / Cmd+C, or always on Ctrl+Shift+C.
         if (primaryMod && !event.altKey && key === 'c' && (event.shiftKey || term.hasSelection?.())) {
           const selected = term.getSelection?.() ?? '';
-          if (selected && win?.navigator?.clipboard?.writeText) {
-            void win.navigator.clipboard.writeText(selected).catch(() => {});
+          if (win?.navigator?.clipboard?.writeText) {
+            if (selected) {
+              void win.navigator.clipboard.writeText(selected).catch(() => {});
+            }
+            if (!event.shiftKey) term.clearSelection?.();
+            event.preventDefault?.();
+            return false;
           }
-          if (!event.shiftKey) term.clearSelection?.();
+          // Non-secure contexts (e.g. LAN HTTP) lack navigator.clipboard:
+          // let the browser's native copy event fire into xterm's copy handler.
+          if (!event.shiftKey) return false;
           event.preventDefault?.();
           return false;
         }
 
-        // Ctrl+Shift+V explicit paste; plain Ctrl+V / Cmd+V uses native paste event.
+        // Plain Ctrl+V on Windows/Linux: return false without preventDefault so
+        // the browser fires its native paste event into xterm's paste handler.
+        if (!mac && primaryMod && !event.shiftKey && !event.altKey && key === 'v') {
+          return false;
+        }
+
+        // Ctrl+Shift+V / Cmd+Shift+V explicit paste through term.paste() so
+        // newline normalization (\r?\n -> \r) and bracketed paste stay intact.
         if (primaryMod && event.shiftKey && !event.altKey && key === 'v') {
           if (win?.navigator?.clipboard?.readText) {
             void win.navigator.clipboard.readText().then(text => {
-              if (text) void enqueueInput(text);
+              if (!text) return;
+              if (typeof term?.paste === 'function') {
+                term.paste(text);
+              } else {
+                void enqueueInput(text);
+              }
             }).catch(() => {});
+            event.preventDefault?.();
           }
-          event.preventDefault?.();
           return false;
         }
         return true;
@@ -343,9 +364,11 @@ export function createTerminalView(state, {
     } catch {
       // Ignore transient resize errors; output polling surfaces session closure.
     } finally {
-      resizeInFlight = false;
-      if (pendingResize && myGen === generation && shellId === currentId && !ended) {
-        void flushResize();
+      if (myGen === generation && shellId === currentId) {
+        resizeInFlight = false;
+        if (pendingResize && !ended) {
+          void flushResize();
+        }
       }
     }
   }
@@ -454,8 +477,10 @@ export function createTerminalView(state, {
         if (typeof res?.next_offset === 'number') {
           offset = res.next_offset;
         }
-        if (res?.closed) {
+        if (res?.closed && !res?.has_more) {
           ended = true;
+          shellId = null;
+          polling = false;
           clearPollTimer();
           const codePart = typeof res.exit_code === 'number' ? ` (${res.exit_code})` : '';
           endedReason = `进程已退出${codePart}`;
@@ -492,11 +517,19 @@ export function createTerminalView(state, {
     const myGen = generation;
     try {
       while (pendingInput.length > 0) {
-        if (myGen !== generation || shellId !== currentId || ended) {
+        if (myGen !== generation || shellId !== currentId) return;
+        if (ended) {
           pendingInput = '';
           return;
         }
-        const chunk = pendingInput.slice(0, MAX_INPUT_CHUNK_CHARS);
+        let end = Math.min(pendingInput.length, MAX_INPUT_CHUNK_CHARS);
+        if (end < pendingInput.length && end > 1) {
+          const lastUnit = pendingInput.charCodeAt(end - 1);
+          if (lastUnit >= 0xd800 && lastUnit <= 0xdbff) {
+            end -= 1;
+          }
+        }
+        const chunk = pendingInput.slice(0, end);
         pendingInput = pendingInput.slice(chunk.length);
         await rpc.call('workspace.terminal.input', {
           shell_id: currentId,
@@ -522,9 +555,11 @@ export function createTerminalView(state, {
       if (err?.status === 401) onUnauthorized(err);
       render();
     } finally {
-      flushingInput = false;
-      if (pendingInput.length > 0 && myGen === generation && shellId === currentId && !ended) {
-        void flushInput();
+      if (myGen === generation && shellId === currentId) {
+        flushingInput = false;
+        if (pendingInput.length > 0 && !ended) {
+          void flushInput();
+        }
       }
     }
   }
@@ -549,7 +584,15 @@ export function createTerminalView(state, {
     render();
 
     const t = ensureTerminal();
-    t?.reset?.();
+    if (!t) {
+      busy = false;
+      ended = true;
+      endedReason = '终端组件加载失败，请刷新页面后重试';
+      setStatus(endedReason, 'error');
+      render();
+      return false;
+    }
+    t.reset?.();
     const initialDims = proposeInitialSize();
 
     try {
@@ -595,7 +638,7 @@ export function createTerminalView(state, {
     }
   }
 
-  async function close({markUserClosed = true} = {}) {
+  async function close({markUserClosed = true, keepalive = false} = {}) {
     generation += 1;
     const myGen = generation;
     const id = shellId;
@@ -620,7 +663,11 @@ export function createTerminalView(state, {
     setStatus('正在关闭…', 'idle');
     render();
     try {
-      await rpc.call('workspace.terminal.close', {shell_id: id});
+      if (keepalive) {
+        await rpc.call('workspace.terminal.close', {shell_id: id}, undefined, undefined, {keepalive: true});
+      } else {
+        await rpc.call('workspace.terminal.close', {shell_id: id});
+      }
       if (myGen !== generation) return;
       setStatus('已关闭', 'closed');
     } catch (err) {
@@ -637,7 +684,9 @@ export function createTerminalView(state, {
 
   async function restart() {
     if (busy) return false;
+    const expectedGen = generation + 1;
     await close({markUserClosed: false});
+    if (generation !== expectedGen) return false;
     return open();
   }
 
@@ -659,15 +708,15 @@ export function createTerminalView(state, {
       void open();
       return;
     }
-    if (shellId !== null) {
+    if (term && !userClosed) {
       const raf = typeof win?.requestAnimationFrame === 'function'
         ? win.requestAnimationFrame.bind(win)
         : fn => fn();
       raf(() => {
         fitAndResize();
-        term?.focus?.();
+        if (shellId !== null && !ended) term?.focus?.();
       });
-      if (!ended && !polling) {
+      if (shellId !== null && !ended && !polling) {
         schedulePoll(FAST_POLL_MS);
       }
     }
@@ -714,12 +763,21 @@ export function createTerminalView(state, {
     setStatus('未启动', 'idle');
     render();
     if (oldId) {
-      void rpc.call('workspace.terminal.close', {shell_id: oldId}).catch(() => {});
+      void rpc.call('workspace.terminal.close', {shell_id: oldId}, undefined, undefined, {keepalive: true}).catch(() => {});
     }
   }
 
   function dispose() {
     reset();
+    for (const id of ['term-clear-btn', 'term-restart-btn', 'term-close-btn', 'term-open-btn']) {
+      const btn = byId(id);
+      if (btn) btn.onclick = null;
+    }
+    const stage = byId('term-stage');
+    if (stage && stageClickHandler) {
+      stage.removeEventListener?.('click', stageClickHandler);
+      stageClickHandler = null;
+    }
     dataDisposable?.dispose?.();
     dataDisposable = null;
     resizeObserver?.disconnect?.();
@@ -743,11 +801,15 @@ export function createTerminalView(state, {
     if (openBtn) openBtn.onclick = () => { userClosed = false; void open(); };
     const stage = byId('term-stage');
     if (stage) {
-      stage.addEventListener?.('click', () => {
+      if (stageClickHandler) {
+        stage.removeEventListener?.('click', stageClickHandler);
+      }
+      stageClickHandler = () => {
         if (!term?.hasSelection?.()) {
           term?.focus?.();
         }
-      });
+      };
+      stage.addEventListener?.('click', stageClickHandler);
     }
     render();
   }

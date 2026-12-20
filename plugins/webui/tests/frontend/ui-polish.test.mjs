@@ -595,6 +595,10 @@ test('WebUI audit fixes eliminate undefined CSS tokens, pseudo-element collision
   assert.match(styles, /\.term-viewport\{[^}]*font-family:var\(--font-mono\)/);
   assert.match(html, /id="inspector-space-terminal"[^>]*>终端<\/button>/);
   assert.doesNotMatch(html, /应急终端|账号权限边界|不是工作区沙箱/);
+  const rpcSource = readFileSync(new URL('../../static/rpc.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(rpcSource, /应急终端|账号权限边界|不是工作区沙箱/);
+  assert.match(styles, /#inspector:has\([^{]*#inspector-terminal-space:not\(\[hidden\]\)/);
+  assert.doesNotMatch(styles, /\.term-viewport \.xterm-screen\{width:100%!important\}/);
   assert.match(styles, /\.blackboard-editor\{[^}]*font-family:var\(--font-mono\)/);
   assert.match(html, /<details id="live-reasoning" class="message-reasoning" hidden><summary><span class="live-reasoning-dot" aria-hidden="true"><\/span>思考中<\/summary>/);
   assert.doesNotMatch(styles, /#live-reasoning:not\(\[hidden\]\)\s*>\s*summary::before/);

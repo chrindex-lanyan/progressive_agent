@@ -242,7 +242,7 @@ function showWorkspaceManagement(trigger=null){
   dialog.showModal();
   void settings.workspaceLifecycle.refresh();
 }
-function switchWorkspace(row,session,{manage=false,record=null,trigger=null}={}){
+async function switchWorkspace(row,session,{manage=false,record=null,trigger=null}={}){
   checkWorkspaceSwitch();
   if(row.id===state.workspaceId){
     if(manage){
@@ -264,6 +264,12 @@ function switchWorkspace(row,session,{manage=false,record=null,trigger=null}={})
   const hash=memberPageFromHash(location.hash)?.parent===parent?location.hash:parent;
   if(location.hash!==hash)history.pushState(manage?{manageWorkspace:row.id}:null,'',location.pathname+location.search+hash);
   else if(manage)history.replaceState({manageWorkspace:row.id},'');
+  if(terminalView.isOpen()){
+    await Promise.race([
+      terminalView.close({markUserClosed:false,keepalive:true}).catch(()=>{}),
+      new Promise(resolve=>setTimeout(resolve,250)),
+    ]);
+  }
   terminalView.reset();
   location.reload();
 }
@@ -640,8 +646,9 @@ $('workbench-management').ontoggle=event=>{if(!state.workbench&&event.currentTar
 $('workbench-management-close').onclick=()=>$('workbench-management-dialog').close();
 $('settings-collapse-all').onclick=()=>settings.collapseAll();
 document.addEventListener('keydown',event=>{
-  if(event.defaultPrevented||event.key!=='Escape'||composerSlash.isOpen()||appMenu.isOpen()||settings.isOpen()||workbench.isOpen()||$('workbench-management-dialog').open||$('team-member-observer').open)return;
+  if(event.defaultPrevented||event.isComposing||event.keyCode===229||event.key!=='Escape'||composerSlash.isOpen()||appMenu.isOpen()||settings.isOpen()||workbench.isOpen()||$('workbench-management-dialog').open||$('team-member-observer').open)return;
   const focused=document.activeElement;
+  if(focused?.closest?.('.xterm'))return;
   if(!$('inspector').hidden&&$('inspector').contains(focused)){event.preventDefault();closeInspector();return;}
   if((sidebar.isOpen()&&$('session-sidebar').contains(focused)&&navigation.escape())||sidebar.escape()){event.preventDefault();return;}
   if(!$('inspector').hidden){event.preventDefault();closeInspector();}

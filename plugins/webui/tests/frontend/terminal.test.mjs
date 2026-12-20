@@ -367,3 +367,144 @@ test('readTerminalTheme adapts between light and dark themes', () => {
   assert.notEqual(lightTheme.foreground, darkTheme.foreground);
   assert.ok(lightTheme.green && darkTheme.green);
 });
+
+test('terminal drains has_more chunks on exit, guards stale input flushes, and routes Ctrl+V/Ctrl+Shift+V cleanly', async () => {
+  const doc = makeDoc('dark');
+  const state = {
+    authenticated: true,
+    workbench: true,
+    workspaceId: 'ws-drain',
+    capabilities: new Set(['workspace.terminal.open']),
+    workspaceLifecycle: {location: 'remote', capabilities: {shell: false}},
+  };
+  // Live capability downgrade disables terminal even when initial capabilities included open.
+  assert.equal(isTerminalAvailable(state), false);
+  state.workspaceLifecycle.capabilities.shell = true;
+  assert.equal(isTerminalAvailable(state), true);
+
+  const {FakeTerminal, FakeFitAddon, instances} = makeFakeXtermEnv();
+  const pasted = [];
+  class PasteFakeTerminal extends FakeTerminal {
+    paste(text) {
+      pasted.push(text);
+      this.emitData(text);
+    }
+  }
+
+  let outputStep = 0;
+  let openCount = 0;
+  let resolveFirstInput;
+  const sentInputs = [];
+  const rpc = {
+    async call(method, params) {
+      if (method === 'workspace.terminal.open') {
+        openCount += 1;
+        return {shell_id: `sh-${openCount}`, cols: params.cols, rows: params.rows};
+      }
+      if (method === 'workspace.terminal.output') {
+        outputStep += 1;
+        if (outputStep === 1) {
+          return {
+            shell_id: params.shell_id,
+            offset: 0,
+            next_offset: 6,
+            lossy: false,
+            output: 'CHUNK1',
+            has_more: true,
+            closed: true,
+            exit_code: 0,
+          };
+        }
+        return {
+          shell_id: params.shell_id,
+          offset: 6,
+          next_offset: 12,
+          lossy: false,
+          output: 'CHUNK2',
+          has_more: false,
+          closed: true,
+          exit_code: 0,
+        };
+      }
+      if (method === 'workspace.terminal.input') {
+        sentInputs.push(params);
+        if (params.shell_id === 'sh-1') {
+          await new Promise(resolve => { resolveFirstInput = resolve; });
+        }
+        return {shell_id: params.shell_id, bytes_written: params.data.length};
+      }
+      if (method === 'workspace.terminal.close') {
+        return {shell_id: params.shell_id, closed: true};
+      }
+      return {};
+    },
+  };
+
+  let prevented = false;
+  const view = createTerminalView(state, {
+    rpc,
+    document: doc,
+    window: {
+      requestAnimationFrame: fn => fn(),
+      navigator: {
+        platform: 'Win32',
+        clipboard: {readText: async () => 'line1\nline2'},
+      },
+    },
+    TerminalCtor: PasteFakeTerminal,
+    FitAddonCtor: FakeFitAddon,
+    setTimeoutFn: () => 1,
+    clearTimeoutFn: () => {},
+  });
+  view.bind();
+  assert.equal(await view.open(), true);
+  await new Promise(r => setTimeout(r, 15));
+
+  // Both CHUNK1 and CHUNK2 must be written before the exit banner even though chunk 1 had closed=true.
+  const joined = instances[0].written.join('');
+  assert.ok(joined.includes('CHUNK1CHUNK2'), `expected drained output, got ${joined}`);
+  assert.ok(joined.includes('[进程已退出 (0)]'));
+  assert.equal(doc.getElementById('term-close-btn').disabled, true);
+
+  // Restart opens sh-2; test Ctrl+V returns false without preventDefault and Ctrl+Shift+V uses term.paste().
+  outputStep = 99;
+  const openRpc = rpc.call;
+  rpc.call = async (method, params) => {
+    if (method === 'workspace.terminal.output') {
+      return {shell_id: params.shell_id, offset: params.offset, next_offset: params.offset, lossy: false, output: '', has_more: false, closed: false};
+    }
+    return openRpc(method, params);
+  };
+  assert.equal(await view.restart(), true);
+  const keyHandler = instances[0].keyHandler;
+  assert.equal(
+    keyHandler({
+      type: 'keydown',
+      ctrlKey: true,
+      metaKey: false,
+      shiftKey: false,
+      altKey: false,
+      key: 'v',
+      preventDefault() { prevented = true; },
+    }),
+    false,
+  );
+  assert.equal(prevented, false, 'plain Ctrl+V must not call preventDefault');
+
+  keyHandler({
+    type: 'keydown',
+    ctrlKey: true,
+    metaKey: false,
+    shiftKey: true,
+    altKey: false,
+    key: 'V',
+    preventDefault() { prevented = true; },
+  });
+  await new Promise(r => setTimeout(r, 15));
+  assert.deepEqual(pasted, ['line1\nline2']);
+  assert.ok(sentInputs.some(x => x.shell_id === 'sh-2' && x.data === 'line1\nline2'));
+
+  // Resolve any leftover promise if created.
+  if (resolveFirstInput) resolveFirstInput();
+  view.dispose();
+});

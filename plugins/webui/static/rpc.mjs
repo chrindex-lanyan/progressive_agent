@@ -89,10 +89,11 @@ const CODE_MESSAGES=new Map([
   ['remote_open_external_unsupported','远端工作区不支持使用本地默认程序直接打开文件。'],
   ['remote_exec_unavailable','当前远端工作区未开放命令执行能力（可能缺少 Bubblewrap）。'],
   ['bwrap_required','远端主机缺少可用的 Bubblewrap (bwrap)，命令执行已按安全策略拒绝。'],
-  ['terminal_unavailable','当前工作区不支持应急终端，或远端未开放 shell 能力。'],
-  ['shell_closed','应急终端会话已关闭，不会自动重连。'],
-  ['shell_limit_reached','应急终端并发会话数已达上限，请先关闭已有会话。'],
-  ['shell_confirmation_required','打开远端应急终端前必须先勾选确认账号权限边界。'],
+  ['terminal_unavailable','当前工作区暂不支持终端，或远端未开放终端能力。'],
+  ['shell_closed','终端会话已关闭，请点击“重启”开启新会话。'],
+  ['shell_limit_reached','终端并发会话数已达上限，请先关闭已有会话。'],
+  ['shell_confirmation_required','无法启动远端终端会话，请刷新后重试。'],
+  ['shell_write_failed','终端写入失败，会话可能已断开。'],
   ['remote_effect_unknown','远端操作期间连接中断，无法确认副作用是否已生效，请手动核实。'],
 ]);
 const MESSAGE_PATTERNS=[
@@ -194,7 +195,7 @@ async function responseBody(response){
 }
 export function createRpc(fetcher=globalThis.fetch,{workspace=()=>undefined}={}) {
   let id=0;
-  async function request(url,body,timeout=35000,allowEmpty=false,scope,retryUnavailable=false,cancellation) {
+  async function request(url,body,timeout=35000,allowEmpty=false,scope,retryUnavailable=false,cancellation,requestOpts) {
     const controller=new AbortController();
     const signal=cancellation?AbortSignal.any([controller.signal,cancellation]):controller.signal;
     const timer=setTimeout(()=>controller.abort(),timeout);
@@ -202,6 +203,7 @@ export function createRpc(fetcher=globalThis.fetch,{workspace=()=>undefined}={})
       const options={method:'POST',credentials:'same-origin',
         headers:{'Content-Type':'application/json','Accept':'application/json',...(scope?{'X-PA-Workspace':scope}:{})},
         body:JSON.stringify(body),signal};
+      if(requestOpts?.keepalive)options.keepalive=true;
       let response=await fetcher(url,options);
       if(response.status===503&&retryUnavailable) {
         await new Promise(resolve=>setTimeout(resolve,250));
@@ -233,14 +235,14 @@ export function createRpc(fetcher=globalThis.fetch,{workspace=()=>undefined}={})
       throw error;
     } finally {clearTimeout(timer);}
   }
-  async function call(scope,method,params={},timeout,signal){
+  async function call(scope,method,params={},timeout,signal,requestOpts){
       // Capture the route per call, before a fetch starts. Managed requests
       // cannot fall back to an unscoped default worker.
       if(scope===null)throw new RpcError('请先打开工作区');
       const requestId=++id;
       // Longer than the bridge's 40s allowance for Core's 30s job wait/reap.
       if(timeout===undefined&&['job.wait','job.cancel','session.stop'].includes(method))timeout=45000;
-      const result=await request('/rpc',{jsonrpc:'2.0',id:requestId,method,params},timeout,false,scope,retryableReads.has(method),signal);
+      const result=await request('/rpc',{jsonrpc:'2.0',id:requestId,method,params},timeout,false,scope,retryableReads.has(method),signal,requestOpts);
       if(result.id!==requestId || result.jsonrpc!=='2.0') throw new RpcError('RPC 响应标识不匹配');
       if(result.error) throw new RpcError(String(result.error.message ?? 'RPC 错误').slice(0,500),0,
         Number.isSafeInteger(result.error.code) ? result.error.code : null,
@@ -271,7 +273,7 @@ export function createRpc(fetcher=globalThis.fetch,{workspace=()=>undefined}={})
         throw error;
       } finally { clearTimeout(timer); }
     },
-    call:(method,params,timeout,signal)=>call(workspace(),method,params,timeout,signal),
+    call:(method,params,timeout,signal,requestOpts)=>call(workspace(),method,params,timeout,signal,requestOpts),
     callAt:(scope,method,params,timeout)=>call(scope||null,method,params,timeout),
     host:(method,params,timeout)=>{if(!method.startsWith('workbench.'))throw new RpcError('宿主接口方法无效');return call(undefined,method,params,timeout);},
   };

@@ -39,6 +39,8 @@ pub(super) struct SshConfigDiscovery {
 
 #[derive(Debug, Default)]
 struct HostBlock {
+    /// Enclosing `Host` pattern conditions inherited from outer `Include` directives.
+    enclosing: Vec<Vec<String>>,
     /// `None` represents a `Match` block (options are ignored rather than
     /// leaking into the preceding `Host` block).
     patterns: Option<Vec<String>>,
@@ -90,13 +92,16 @@ pub(super) fn discover_in(ssh_dir: &Path, home_dir: &Path) -> SshConfigDiscovery
 
     let mut blocks = Vec::new();
     let mut visited_files = 0usize;
+    let mut active_files = HashSet::new();
     if config_file.is_file() {
         parse_config_file(
             &config_file,
             ssh_dir,
             home_dir,
             0,
+            &[],
             &mut visited_files,
+            &mut active_files,
             &mut blocks,
         );
     }
@@ -112,32 +117,48 @@ pub(super) fn discover_in(ssh_dir: &Path, home_dir: &Path) -> SshConfigDiscovery
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_config_file(
     path: &Path,
     ssh_dir: &Path,
     home_dir: &Path,
     depth: usize,
+    enclosing: &[Vec<String>],
     visited_files: &mut usize,
+    active_files: &mut HashSet<PathBuf>,
     blocks: &mut Vec<HostBlock>,
 ) {
     if depth > MAX_INCLUDE_DEPTH || *visited_files >= MAX_INCLUDE_FILES {
         return;
     }
-    let Ok(meta) = fs::metadata(path) else {
+    let canonical = crate::platform::canonicalize_normalized(path).unwrap_or_else(|_| path.to_path_buf());
+    if !active_files.insert(canonical.clone()) {
+        return;
+    }
+    let Ok(meta) = fs::metadata(&canonical) else {
+        active_files.remove(&canonical);
         return;
     };
     if !meta.is_file() || meta.len() > MAX_CONFIG_FILE_BYTES {
+        active_files.remove(&canonical);
         return;
     }
-    let Ok(raw) = fs::read(path) else {
+    let Ok(raw) = fs::read(&canonical) else {
+        active_files.remove(&canonical);
         return;
     };
     *visited_files += 1;
 
     // Strip UTF-8 BOM if present (common on Windows editors).
     let text = String::from_utf8_lossy(raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw));
-    // Implicit top-level options apply to all hosts per ssh_config(5).
+    // Implicit top-level options apply to all hosts (scoped by any enclosing Host block).
     let mut current: Option<HostBlock> = None;
+
+    let make_default_block = || HostBlock {
+        enclosing: enclosing.to_vec(),
+        patterns: Some(vec!["*".to_string()]),
+        ..HostBlock::default()
+    };
 
     for line in text.lines() {
         let Some((keyword, value)) = parse_directive(line) else {
@@ -152,6 +173,7 @@ fn parse_config_file(
                 let patterns = split_ssh_tokens(&value);
                 if !patterns.is_empty() {
                     current = Some(HostBlock {
+                        enclosing: enclosing.to_vec(),
                         patterns: Some(patterns),
                         ..HostBlock::default()
                     });
@@ -162,13 +184,26 @@ fn parse_config_file(
                     blocks.push(block);
                 }
                 current = Some(HostBlock {
+                    enclosing: enclosing.to_vec(),
                     patterns: None,
                     ..HostBlock::default()
                 });
             }
             "include" => {
+                // Inside an un-evaluated `Match` block, ignore `Include` and keep
+                // subsequent directives scoped to the ignored `Match` block.
+                if current.as_ref().is_some_and(|b| b.patterns.is_none()) {
+                    continue;
+                }
+                let saved_patterns = current.as_ref().and_then(|b| b.patterns.clone());
                 if let Some(block) = current.take() {
                     blocks.push(block);
+                }
+                let mut child_enclosing = enclosing.to_vec();
+                if let Some(ref pats) = saved_patterns
+                    && !(pats.len() == 1 && pats[0] == "*")
+                {
+                    child_enclosing.push(pats.clone());
                 }
                 for token in split_ssh_tokens(&value) {
                     for inc_path in resolve_include_paths(&token, ssh_dir, home_dir) {
@@ -177,17 +212,25 @@ fn parse_config_file(
                             ssh_dir,
                             home_dir,
                             depth + 1,
+                            &child_enclosing,
                             visited_files,
+                            active_files,
                             blocks,
                         );
                     }
                 }
+                // Restore the enclosing `Host` block so trailing directives after
+                // `Include` do not leak into an unconditional `Host *`.
+                if let Some(pats) = saved_patterns {
+                    current = Some(HostBlock {
+                        enclosing: enclosing.to_vec(),
+                        patterns: Some(pats),
+                        ..HostBlock::default()
+                    });
+                }
             }
             "hostname" => {
-                let block = current.get_or_insert_with(|| HostBlock {
-                    patterns: Some(vec!["*".to_string()]),
-                    ..HostBlock::default()
-                });
+                let block = current.get_or_insert_with(make_default_block);
                 if block.host_name.is_none()
                     && let Some(val) = first_ssh_token(&value)
                     && !val.is_empty()
@@ -196,10 +239,7 @@ fn parse_config_file(
                 }
             }
             "port" => {
-                let block = current.get_or_insert_with(|| HostBlock {
-                    patterns: Some(vec!["*".to_string()]),
-                    ..HostBlock::default()
-                });
+                let block = current.get_or_insert_with(make_default_block);
                 if block.port.is_none()
                     && let Some(val) = first_ssh_token(&value)
                     && let Ok(port) = val.parse::<u16>()
@@ -209,10 +249,7 @@ fn parse_config_file(
                 }
             }
             "user" => {
-                let block = current.get_or_insert_with(|| HostBlock {
-                    patterns: Some(vec!["*".to_string()]),
-                    ..HostBlock::default()
-                });
+                let block = current.get_or_insert_with(make_default_block);
                 if block.user.is_none()
                     && let Some(val) = first_ssh_token(&value)
                     && !val.is_empty()
@@ -221,10 +258,7 @@ fn parse_config_file(
                 }
             }
             "identityfile" => {
-                let block = current.get_or_insert_with(|| HostBlock {
-                    patterns: Some(vec!["*".to_string()]),
-                    ..HostBlock::default()
-                });
+                let block = current.get_or_insert_with(make_default_block);
                 if let Some(val) = first_ssh_token(&value)
                     && !val.is_empty()
                 {
@@ -237,6 +271,7 @@ fn parse_config_file(
     if let Some(block) = current.take() {
         blocks.push(block);
     }
+    active_files.remove(&canonical);
 }
 
 /// Parses a single `ssh_config` line into `(keyword, rest)`, ignoring comments
@@ -268,14 +303,13 @@ fn parse_directive(raw_line: &str) -> Option<(&str, String)> {
 }
 
 fn strip_unquoted_comment(input: &str) -> &str {
-    let mut quote: Option<char> = None;
+    // OpenSSH ssh_config(5) only treats `"` (not `'`) as a quote delimiter.
+    let mut in_quotes = false;
     for (idx, ch) in input.char_indices() {
-        match quote {
-            Some(q) if ch == q => quote = None,
-            Some(_) => {}
-            None if ch == '"' || ch == '\'' => quote = Some(ch),
-            None if ch == '#' => return &input[..idx],
-            None => {}
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            '#' if !in_quotes => return &input[..idx],
+            _ => {}
         }
     }
     input
@@ -284,31 +318,27 @@ fn strip_unquoted_comment(input: &str) -> &str {
 fn split_ssh_tokens(input: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
-    let mut quote: Option<char> = None;
+    let mut in_quotes = false;
     let mut in_token = false;
 
     for ch in input.chars() {
-        match quote {
-            Some(q) if ch == q => {
-                quote = None;
-            }
-            Some(_) => {
+        if in_quotes {
+            if ch == '"' {
+                in_quotes = false;
+            } else {
                 cur.push(ch);
             }
-            None if ch == '"' || ch == '\'' => {
-                quote = Some(ch);
-                in_token = true;
+        } else if ch == '"' {
+            in_quotes = true;
+            in_token = true;
+        } else if ch.is_whitespace() {
+            if in_token {
+                tokens.push(std::mem::take(&mut cur));
+                in_token = false;
             }
-            None if ch.is_whitespace() => {
-                if in_token {
-                    tokens.push(std::mem::take(&mut cur));
-                    in_token = false;
-                }
-            }
-            None => {
-                cur.push(ch);
-                in_token = true;
-            }
+        } else {
+            cur.push(ch);
+            in_token = true;
         }
     }
     if in_token {
@@ -433,7 +463,13 @@ fn materialize_hosts(blocks: &[HostBlock], home_dir: &Path) -> Vec<SshHostPreset
             continue;
         };
         for pat in patterns {
-            if is_concrete_alias(pat) && seen.insert(pat.clone()) {
+            if is_concrete_alias(pat)
+                && block
+                    .enclosing
+                    .iter()
+                    .all(|outer| host_patterns_match(outer, pat))
+                && seen.insert(pat.clone())
+            {
                 aliases.push(pat.clone());
                 if aliases.len() >= MAX_HOSTS {
                     break;
@@ -456,7 +492,12 @@ fn materialize_hosts(blocks: &[HostBlock], home_dir: &Path) -> Vec<SshHostPreset
             let Some(patterns) = &block.patterns else {
                 continue;
             };
-            if !host_patterns_match(patterns, &alias) {
+            if !block
+                .enclosing
+                .iter()
+                .all(|outer| host_patterns_match(outer, &alias))
+                || !host_patterns_match(patterns, &alias)
+            {
                 continue;
             }
             if host_name.is_none()
@@ -690,5 +731,60 @@ mod tests {
         assert!(result.config_path.is_none());
         assert!(result.hosts.is_empty());
         assert!(result.key_files.is_empty());
+    }
+
+    #[test]
+    fn include_inside_host_and_match_preserves_scope_and_handles_cycles_and_apostrophes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ssh_dir = tmp.path().join(".ssh");
+        fs::create_dir_all(&ssh_dir).unwrap();
+
+        let obrien_key = ssh_dir.join("o'brien_key");
+        fs::write(&obrien_key, "PRIVATE").unwrap();
+
+        fs::write(
+            ssh_dir.join("prod_extra.conf"),
+            "Port 2222\nInclude config\n",
+        )
+        .unwrap();
+        fs::write(
+            ssh_dir.join("ignored_match.conf"),
+            "User leaked_from_match\n",
+        )
+        .unwrap();
+        fs::write(
+            ssh_dir.join("config"),
+            format!(
+                concat!(
+                    "Host prod\n",
+                    "    HostName 10.0.0.1\n",
+                    "    Include prod_extra.conf\n",
+                    "    User prod_admin\n",
+                    "    IdentityFile {}\n\n",
+                    "Match host dev\n",
+                    "    Include ignored_match.conf\n",
+                    "    User ignored_match_user\n\n",
+                    "Host dev\n",
+                    "    HostName 10.0.0.2\n",
+                    "    User dev_user\n",
+                ),
+                obrien_key.display()
+            ),
+        )
+        .unwrap();
+
+        let result = discover_in(&ssh_dir, tmp.path());
+        assert_eq!(result.hosts.len(), 2);
+        assert_eq!(result.hosts[0].alias, "prod");
+        assert_eq!(result.hosts[0].port, 2222);
+        assert_eq!(result.hosts[0].username.as_deref(), Some("prod_admin"));
+        assert_eq!(
+            result.hosts[0].identity_file.as_deref(),
+            Some(obrien_key.to_string_lossy().as_ref())
+        );
+
+        assert_eq!(result.hosts[1].alias, "dev");
+        assert_eq!(result.hosts[1].port, 22);
+        assert_eq!(result.hosts[1].username.as_deref(), Some("dev_user"));
     }
 }

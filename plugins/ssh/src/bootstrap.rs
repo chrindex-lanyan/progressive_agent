@@ -79,8 +79,8 @@ pub fn resolve_local_helper_binary(
         if packaged.is_file() {
             return Ok(packaged);
         }
-        // Dev/test layout for matching host architecture: target/<profile>/pa-helper
-        if normalize_linux_arch(std::env::consts::ARCH) == Some(arch) {
+        // Dev/test layout for matching Linux host architecture: target/<profile>/pa-helper
+        if cfg!(target_os = "linux") && normalize_linux_arch(std::env::consts::ARCH) == Some(arch) {
             let sibling = parent.join("pa-helper");
             if sibling.is_file() {
                 return Ok(sibling);
@@ -117,28 +117,31 @@ async fn probe_remote_env(
 ) -> Result<RemoteEnvProbe, SshError> {
     let q_ver = shell_quote(EXPECTED_HELPER_VERSION);
     let q_root = shell_quote(remote_root);
-    // Pure read-only POSIX shell probe: OS, arch, HOME, installed helper versions,
-    // expected version SHA-256, and canonical workspace root.
+    // Pure read-only POSIX `sh -c` probe (immune to zsh NOMATCH, bash failglob,
+    // fish, and csh): OS, arch, HOME, installed helper versions, expected
+    // version SHA-256, and canonical workspace root.
     let script = format!(
         concat!(
-            "printf 'OS=%s\\n' \"$(uname -s 2>/dev/null || echo unknown)\"; ",
-            "printf 'ARCH=%s\\n' \"$(uname -m 2>/dev/null || echo unknown)\"; ",
-            "printf 'HOME=%s\\n' \"$HOME\"; ",
+            "sh -c '",
+            "printf \"OS=%s\\n\" \"$(uname -s 2>/dev/null || echo unknown)\"; ",
+            "printf \"ARCH=%s\\n\" \"$(uname -m 2>/dev/null || echo unknown)\"; ",
+            "printf \"HOME=%s\\n\" \"$HOME\"; ",
             "BASE=\"$HOME/.local/lib/pa/helper\"; ",
             "if [ -d \"$BASE\" ]; then ",
             "  for d in \"$BASE\"/*; do ",
-            "    [ -x \"$d/pa-helper\" ] && printf 'VER=%s\\n' \"$(basename \"$d\")\"; ",
+            "    [ -x \"$d/pa-helper\" ] && printf \"VER=%s\\n\" \"$(basename \"$d\")\"; ",
             "  done; ",
             "fi; ",
-            "BIN=\"$BASE/\"{ver}\"/pa-helper\"; ",
+            "BIN=\"$BASE/$1/pa-helper\"; ",
             "if [ -x \"$BIN\" ]; then ",
-            "  SHA=$( (sha256sum \"$BIN\" 2>/dev/null || shasum -a 256 \"$BIN\" 2>/dev/null) | awk '{{print $1}}'); ",
-            "  printf 'SHA=%s\\n' \"$SHA\"; ",
+            "  SHA=$( (sha256sum \"$BIN\" 2>/dev/null || shasum -a 256 \"$BIN\" 2>/dev/null) | awk \"{{print \\$1}}\"); ",
+            "  printf \"SHA=%s\\n\" \"$SHA\"; ",
             "fi; ",
-            "if [ -d {root} ]; then ",
-            "  REAL=$(cd {root} 2>/dev/null && pwd -P); ",
-            "  printf 'ROOT=%s\\n' \"$REAL\"; ",
-            "fi"
+            "if [ -n \"$2\" ] && [ -d \"$2\" ]; then ",
+            "  REAL=$(cd -- \"$2\" 2>/dev/null && pwd -P); ",
+            "  printf \"ROOT=%s\\n\" \"$REAL\"; ",
+            "fi",
+            "' _ {ver} {root}"
         ),
         ver = q_ver,
         root = q_root,
@@ -832,35 +835,63 @@ pub(crate) fn validate_browse_params(params: &SshBrowseParams) -> Result<Option<
 pub(crate) async fn browse_on_connection(
     conn: &SshConnection,
     directory: Option<&str>,
+    timeout: Duration,
 ) -> Result<SshBrowseResult, BrowseExecError> {
-    let target_expr = match directory {
+    let target_arg = match directory {
         Some(dir) => shell_quote(dir),
-        None => "\"$HOME_DIR\"".to_string(),
+        None => "''".to_string(),
     };
+    // Invoke POSIX `sh -c` explicitly so remote accounts running zsh (NOMATCH),
+    // bash (failglob), fish, or csh never abort on unmatched globs or syntax.
     let script = format!(
         concat!(
-            "HOME_DIR=$(cd \"$HOME\" 2>/dev/null && pwd -P || printf '/'); ",
-            "TARGET={target}; ",
-            "if [ ! -d \"$TARGET\" ]; then printf 'ERR=not_a_directory\\0'; exit 1; fi; ",
-            "CUR=$(cd \"$TARGET\" 2>/dev/null && pwd -P) || {{ printf 'ERR=permission_denied\\0'; exit 1; }}; ",
-            "printf 'HOME=%s\\0CUR=%s\\0' \"$HOME_DIR\" \"$CUR\"; ",
-            "cd \"$CUR\" 2>/dev/null || {{ printf 'ERR=permission_denied\\0'; exit 1; }}; ",
+            "sh -c '",
+            "HOME_DIR=$(cd -- \"$HOME\" 2>/dev/null && pwd -P || printf \"/\"); ",
+            "TARGET=${{1:-$HOME_DIR}}; ",
+            "if [ ! -d \"$TARGET\" ]; then printf \"ERR=not_a_directory\\0\"; exit 1; fi; ",
+            "CUR=$(cd -- \"$TARGET\" 2>/dev/null && pwd -P) || {{ printf \"ERR=permission_denied\\0\"; exit 1; }}; ",
+            "printf \"HOME=%s\\0CUR=%s\\0\" \"$HOME_DIR\" \"$CUR\"; ",
+            "cd -- \"$CUR\" 2>/dev/null || {{ printf \"ERR=permission_denied\\0\"; exit 1; }}; ",
             "COUNT=0; ",
             "for entry in * .[!.]* ..?*; do ",
             "  [ -d \"$entry\" ] || continue; ",
             "  COUNT=$((COUNT + 1)); ",
-            "  if [ \"$COUNT\" -gt {limit} ]; then printf 'TRUNC=1\\0'; break; fi; ",
-            "  printf 'DIR=%s\\0' \"$entry\"; ",
-            "done"
+            "  if [ \"$COUNT\" -gt {limit} ]; then printf \"TRUNC=1\\0\"; break; fi; ",
+            "  printf \"DIR=%s\\0\" \"$entry\"; ",
+            "done; exit 0",
+            "' _ {target}"
         ),
-        target = target_expr,
+        target = target_arg,
         limit = MAX_BROWSE_ENTRIES,
     );
     let out = conn
-        .exec_capture(&script, None, MAX_BROWSE_OUTPUT, conn.default_timeout())
+        .exec_capture(&script, None, MAX_BROWSE_OUTPUT, timeout)
         .await
         .map_err(BrowseExecError::Transport)?;
-    parse_remote_browse_output(&out.stdout).map_err(BrowseExecError::Rpc)
+    if out.exit_code.is_none() && out.stdout.is_empty() {
+        return Err(BrowseExecError::Transport(SshError::ChannelFailed(
+            "remote directory browse channel closed without output".into(),
+        )));
+    }
+    let parsed = parse_remote_browse_output(&out.stdout).map_err(|rpc| {
+        if out.exit_code.is_none() && rpc.code == NOT_READY {
+            BrowseExecError::Transport(SshError::ChannelFailed(
+                "remote directory browse channel closed unexpectedly".into(),
+            ))
+        } else {
+            BrowseExecError::Rpc(rpc)
+        }
+    })?;
+    match out.exit_code {
+        Some(0) => Ok(parsed),
+        None => Err(BrowseExecError::Transport(SshError::ChannelFailed(
+            "remote directory browse channel closed before exit status".into(),
+        ))),
+        Some(code) => Err(BrowseExecError::Rpc(RpcError::new(
+            NOT_READY,
+            format!("remote directory browse exited with status {code}"),
+        ))),
+    }
 }
 
 fn posix_parent(path: &str) -> Option<String> {

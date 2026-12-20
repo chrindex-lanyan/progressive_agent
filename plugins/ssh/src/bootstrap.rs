@@ -52,7 +52,10 @@ pub struct OpenedHelperSession {
 }
 
 fn remote_helper_base(home: &str) -> String {
-    format!("{}/.local/lib/pa/helper", home.trim_end_matches('/'))
+    format!(
+        "{}/.progressive-agent-server/helper",
+        home.trim_end_matches('/')
+    )
 }
 
 fn remote_helper_path(home: &str, version: &str) -> String {
@@ -126,7 +129,7 @@ async fn probe_remote_env(
             "printf \"OS=%s\\n\" \"$(uname -s 2>/dev/null || echo unknown)\"; ",
             "printf \"ARCH=%s\\n\" \"$(uname -m 2>/dev/null || echo unknown)\"; ",
             "printf \"HOME=%s\\n\" \"$HOME\"; ",
-            "BASE=\"$HOME/.local/lib/pa/helper\"; ",
+            "BASE=\"$HOME/.progressive-agent-server/helper\"; ",
             "if [ -d \"$BASE\" ]; then ",
             "  for d in \"$BASE\"/*; do ",
             "    [ -x \"$d/pa-helper\" ] && printf \"VER=%s\\n\" \"$(basename \"$d\")\"; ",
@@ -477,7 +480,7 @@ pub async fn install_helper(
         let final_path = remote_helper_path(&env_probe.home, EXPECTED_HELPER_VERSION);
         let tmp_path = format!("{base_dir}/.pa-helper-{}.tmp", Uuid::new_v4());
 
-        // Step 1: stream binary into a private temp file under ~/.local/lib/pa/helper/.
+        // Step 1: stream binary into a private temp file under ~/.progressive-agent-server/helper/.
         let upload_cmd = format!(
             "umask 077 && mkdir -p {base} {ver} && cat > {tmp}",
             base = shell_quote(&base_dir),
@@ -1033,5 +1036,21 @@ mod tests {
         let (state_ok, confirm_ok, _) = classify_helper_state(&matching, Some(want.as_str()));
         assert_eq!(state_ok, RemoteWorkspaceState::Ready);
         assert!(!confirm_ok);
+    }
+
+    #[test]
+    fn remote_helper_installs_under_progressive_agent_server_home_dir() {
+        assert_eq!(
+            remote_helper_base("/home/dev"),
+            "/home/dev/.progressive-agent-server/helper"
+        );
+        assert_eq!(
+            remote_helper_base("/home/dev/"),
+            "/home/dev/.progressive-agent-server/helper"
+        );
+        assert_eq!(
+            remote_helper_path("/home/dev", "0.2.5"),
+            "/home/dev/.progressive-agent-server/helper/0.2.5/pa-helper"
+        );
     }
 }

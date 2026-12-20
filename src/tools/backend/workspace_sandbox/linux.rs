@@ -194,6 +194,7 @@ const SENSITIVE_HOME_DIRS: &[&str] = &[
     ".local/share/app.progressiveagent.desktop",
     ".local/state/progressive-agent",
     ".progressive-agent",
+    ".progressive-agent-server",
     ".progressive_agent",
 ];
 
@@ -1614,6 +1615,14 @@ echo ALL_OK
             "PA-DB",
         )
         .unwrap();
+        std::fs::create_dir_all(real_home.join(".progressive-agent")).unwrap();
+        std::fs::write(real_home.join(".progressive-agent/pa.db"), "LOCAL-PA").unwrap();
+        std::fs::create_dir_all(real_home.join(".progressive-agent-server/helper")).unwrap();
+        std::fs::write(
+            real_home.join(".progressive-agent-server/helper/token"),
+            "REMOTE-PA",
+        )
+        .unwrap();
         let ws = real_home.join("repo");
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::write(ws.join("ws-secret.txt"), "WS-SECRET").unwrap();
@@ -1636,6 +1645,8 @@ set -euo pipefail
 [[ "$(sym-tool)" == "sym-tool-ok" ]]
 [[ -z "$(ls -A "{link}/.docker")" ]]
 [[ -z "$(ls -A "{real}/.local/state/progressive-agent")" ]]
+[[ -z "$(ls -A "{link}/.progressive-agent")" ]]
+[[ -z "$(ls -A "{link}/.progressive-agent-server")" ]]
 [[ -z "$(ls -A "{link}/repo")" ]]
 [[ ! -e "{link}/.cargo/credentials.toml" ]]
 echo SYM_OK

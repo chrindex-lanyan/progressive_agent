@@ -5513,9 +5513,9 @@ div.settings-toggle-row{cursor:default}
 .workbench-ssh-mini-btn,:root[data-style="material-design"] .workbench-ssh-mini-btn{min-height:24px;padding:2px 8px;font-size:11.5px;border-radius:6px}
 .workbench-ssh-presets{display:grid;grid-template-columns:repeat(auto-fill,minmax(168px,1fr));gap:6px;max-height:132px;overflow-y:auto;padding:1px}
 .workbench-ssh-presets[hidden]{display:none}
-.workbench-ssh-preset{display:flex;flex-direction:column;align-items:flex-start;gap:2px;min-height:0;padding:7px 9px;border:1px solid var(--line-soft);border-radius:8px;background:var(--card-bg);text-align:left;cursor:pointer;transition:border-color .12s ease,background .12s ease}
-.workbench-ssh-preset:hover:not(:disabled){border-color:var(--blue);background:var(--tint)}
-.workbench-ssh-preset[aria-selected="true"]{border-color:var(--blue);background:var(--tint);box-shadow:inset 0 0 0 1px var(--blue)}
+.workbench-ssh-preset,:root[data-style="material-design"] button.workbench-ssh-preset{display:flex;flex-direction:column;align-items:flex-start;gap:2px;min-height:0;padding:7px 9px;border:1px solid var(--line-soft);border-radius:8px;background:var(--card-bg);text-align:left;cursor:pointer;box-shadow:none;transition:border-color .12s ease,background .12s ease}
+.workbench-ssh-preset:hover:not(:disabled),:root[data-style="material-design"] button.workbench-ssh-preset:hover:not(:disabled){border-color:var(--blue);background:var(--tint);box-shadow:none}
+.workbench-ssh-preset[aria-selected="true"],:root[data-style="material-design"] button.workbench-ssh-preset[aria-selected="true"]{border-color:var(--blue);background:var(--tint);box-shadow:inset 0 0 0 1px var(--blue)}
 .workbench-ssh-preset-alias{font-size:12.5px;font-weight:600;color:var(--text-strong);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .workbench-ssh-preset-meta{font-size:11px;font-family:var(--font-mono);color:var(--muted);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .workbench-ssh-hint{margin:0;font-size:11.5px}
@@ -5526,7 +5526,7 @@ div.settings-toggle-row{cursor:default}
 .workbench-ssh-field-head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:22px}
 .workbench-ssh-field-head label{margin:0;font-size:var(--text-xs);color:var(--muted)}
 .workbench-ssh-inline-hint{margin:0;font-size:11px}
-.workbench-ssh-key-select{width:auto;max-width:240px;min-height:24px;padding:2px 24px 2px 8px;font-size:11.5px}
+.workbench-ssh-key-select{width:auto;max-width:240px;height:26px;min-height:24px;padding:2px 24px 2px 8px;font-size:11.5px}
 .workbench-ssh-pane input,.workbench-ssh-pane select:not(.workbench-ssh-key-select){width:100%;min-width:0}
 .workbench-ssh-root-row{display:flex;gap:6px;align-items:stretch}
 .workbench-ssh-root-row input{flex:1;min-width:0;font-family:var(--font-mono);font-size:12.5px}

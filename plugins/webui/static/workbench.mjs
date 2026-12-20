@@ -629,11 +629,11 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     if(ui.port)ui.port.value=String(preset.port??22);
     if(ui.user)ui.user.value=preset.username??'';
     if(ui.id)ui.id.value=preset.alias??'';
-    if(preset.identity_file){
-      if(ui.authKind)ui.authKind.value='key_file';
-      if(ui.keyPath)ui.keyPath.value=preset.identity_file;
-      if(ui.passEnv)ui.passEnv.value='';
-    }
+    if(ui.root)ui.root.value='';
+    if(ui.authKind)ui.authKind.value='key_file';
+    if(ui.keyPath)ui.keyPath.value=preset.identity_file??'';
+    if(ui.passEnv)ui.passEnv.value='';
+    if(ui.passwordEnv)ui.passwordEnv.value='';
     renderSshPresets(ui);
     syncSshAuthVisibility(ui);
     syncSshKeySelect(ui);
@@ -654,12 +654,14 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
       sshState.hosts=Array.isArray(result?.hosts)?result.hosts.filter(h=>h&&typeof h.alias==='string'&&typeof h.host==='string'):[];
       sshState.keyFiles=Array.isArray(result?.key_files)?result.key_files.filter(p=>typeof p==='string'&&p.length>0):[];
       sshState.configLoaded=true;
+      sshState.loadingConfig=false;
       renderSshPresets(ui);
       renderSshKeyOptions(ui);
     }catch{
       if(gen!==sshState.configGeneration||!dialog.open||!live())return;
       sshState.hosts=[];
       sshState.keyFiles=[];
+      sshState.loadingConfig=false;
       renderSshPresets(ui);
       renderSshKeyOptions(ui);
     }finally{
@@ -772,6 +774,10 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
   function setPickerMode(mode){
     const ui=sshDom();
     pickerMode=ui&&mode==='ssh'?'ssh':'local';
+    if(pickerMode==='local'){
+      sshState.browseGeneration++;
+      sshState.browsing=false;
+    }
     if(ui){
       const isSsh=pickerMode==='ssh';
       if(ui.modeLocal)ui.modeLocal.setAttribute('aria-pressed',String(!isSsh));
@@ -789,13 +795,13 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
   }
   async function runSshBrowse(directory=null,{fallbackToHome=false}={}){
     const ui=sshDom();
-    if(!ui||typeof client.sshBrowse!=='function'||!sshState.connected||sshState.busy||selecting)return;
+    if(!ui||typeof client.sshBrowse!=='function'||!sshState.connected||sshState.busy||selecting||pickerMode!=='ssh')return false;
     const built=buildSshTarget(ui,{allowEmptyRoot:true});
-    if(built.error){pickerMessage(built.error,true);return;}
+    if(built.error){pickerMessage(built.error,true);return false;}
     const targetDir=typeof directory==='string'&&directory.trim()?directory.trim():null;
     if(targetDir&&(!targetDir.startsWith('/')||targetDir.split('/').includes('..'))){
       pickerMessage('远端目录须为不含 .. 的绝对路径。',true);
-      return;
+      return false;
     }
     const gen=++sshState.browseGeneration;
     sshState.browsing=true;
@@ -804,9 +810,10 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     pickerMessage('正在读取远端目录…');
     busy();
     let retryHome=false;
+    let succeeded=false;
     try{
       const result=await client.sshBrowse(built.target,targetDir,sshState.trustedFingerprint);
-      if(gen!==sshState.browseGeneration||!dialog.open||!live())return;
+      if(gen!==sshState.browseGeneration||pickerMode!=='ssh'||sshState.busy||selecting||!dialog.open||!live())return false;
       sshState.remoteFolder=result;
       if(result.home)sshState.remoteHome=result.home;
       if(ui.root)ui.root.value=result.current;
@@ -833,9 +840,12 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
         }
       }
       pickerMessage(result.truncated?'目录项较多，仅显示前 500 个子目录；也可手动输入完整路径。':'');
+      succeeded=true;
     }catch(error){
-      if(gen!==sshState.browseGeneration||!dialog.open||!live())return;
-      if(fallbackToHome&&targetDir&&targetDir!==sshState.remoteHome){
+      if(gen!==sshState.browseGeneration||pickerMode!=='ssh'||sshState.busy||selecting||!dialog.open||!live())return false;
+      const errCode=error?.data?.code;
+      const isPathError=errCode==='not_a_directory'||errCode==='permission_denied'||(!errCode&&error?.code===-32602);
+      if(fallbackToHome&&targetDir&&targetDir!==sshState.remoteHome&&isPathError){
         retryHome=true;
       }else{
         pickerMessage('无法浏览远端目录：'+note(error),true);
@@ -843,18 +853,22 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     }finally{
       if(gen===sshState.browseGeneration){sshState.browsing=false;busy();}
     }
-    if(retryHome&&gen===sshState.browseGeneration&&dialog.open&&live()){
-      await runSshBrowse(null,{fallbackToHome:false});
-      if(gen===sshState.browseGeneration&&sshState.remoteFolder){
+    if(retryHome&&gen===sshState.browseGeneration&&pickerMode==='ssh'&&dialog.open&&live()){
+      const ok=await runSshBrowse(null,{fallbackToHome:false});
+      if(ok&&sshState.remoteFolder&&pickerMode==='ssh'&&dialog.open&&live()){
         pickerMessage('原填路径在远端不存在，已定位到远端家目录。');
       }
+      return ok;
     }
+    return succeeded;
   }
   async function runSshProbe({trustFingerprint=null}={}){
     const ui=sshDom();if(!ui||sshState.busy||selecting)return;
     const built=buildSshTarget(ui,{allowEmptyRoot:true});
     if(built.error){pickerMessage(built.error,true);return;}
     const gen=++sshState.generation;
+    sshState.browseGeneration++;
+    sshState.browsing=false;
     const fp=trustFingerprint??sshState.trustedFingerprint;
     sshState.busy=true;pickerMessage('正在探测远端 SSH…');busy();
     let shouldBrowse=false;
@@ -901,6 +915,8 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     const built=buildSshTarget(ui,{allowEmptyRoot:true});
     if(built.error){pickerMessage(built.error,true);return;}
     const gen=++sshState.generation;
+    sshState.browseGeneration++;
+    sshState.browsing=false;
     let shouldReprobe=false;
     sshState.busy=true;pickerMessage('正在上传并校验 pa-helper…');busy();
     try{
@@ -949,7 +965,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
       if(ui.probeBtn)ui.probeBtn.disabled=lock;
       if(ui.trustBtn)ui.trustBtn.disabled=lock||!sshState.pendingFingerprint;
       if(ui.installBtn)ui.installBtn.disabled=lock;
-      if(ui.confirmBtn)ui.confirmBtn.disabled=lock||sshState.mismatch;
+      if(ui.confirmBtn)ui.confirmBtn.disabled=sshBrowseLock||sshState.mismatch;
     }
     for(const branch of branches.values())mark(branch);
   }
@@ -1315,7 +1331,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     renderList();
     bindCurrentBranch();
   }
-  function reset(){sshState.busy=false;resetSshProbe(sshDom());
+  function reset(){sshState.busy=false;sshState.loadingConfig=false;sshState.configLoaded=false;sshState.configGeneration++;sshState.hosts=[];sshState.keyFiles=[];sshState.selectedAlias=null;resetSshProbe(sshDom());
     scopeGeneration++;browseGeneration++;selecting=false;browsing=false;selected=null;sessionId=null;rows=[];filterQuery='';
     const search=$('workbench-search');if(search)search.value='';
     clock.clearInterval(activityTimer);activityTimer=null;clock.clearInterval(timeTimer);timeTimer=null;tooltip.close();closeSessionMenu();
@@ -1436,7 +1452,8 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     $('workbench-directory-form').onsubmit=event=>{
       event.preventDefault();if(!dialog.open||selecting||browsing)return;
       const directory=pathInput.value;
-      if(!directory.startsWith('/')){pickerMessage('请输入以 / 开头的宿主机绝对路径。',true);return;}
+      const isAbsoluteHostPath=directory.startsWith('/')||/^[A-Za-z]:[\\/]/.test(directory)||directory.startsWith('\\\\');
+      if(!isAbsoluteHostPath){pickerMessage('请输入宿主机绝对路径（如 /path、C:\\path 或 \\\\server\\share）。',true);return;}
       void browse(directory);
     };
     $('workbench-directory-confirm').onclick=()=>{const directory=folder?.current;if(!directory||folder.selectable===false||directory!==pathInput.value||selecting||browsing)return;void run(()=>client.add(directory),null,{picker:true});};
@@ -1481,14 +1498,14 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
       if(ui.trustBtn)ui.trustBtn.onclick=()=>{if(!sshState.pendingFingerprint)return;void runSshProbe({trustFingerprint:sshState.pendingFingerprint});};
       if(ui.installBtn)ui.installBtn.onclick=()=>void runSshInstall();
       if(ui.confirmBtn)ui.confirmBtn.onclick=()=>{
-        if(sshState.busy||selecting||sshState.mismatch)return;
+        if(sshState.busy||sshState.browsing||selecting||sshState.mismatch)return;
         const built=buildSshTarget(ui,{allowEmptyRoot:false});
         if(built.error){pickerMessage(built.error,true);return;}
         void run(()=>client.addSsh(built.target),null,{picker:true});
       };
     }
     dialog.addEventListener('cancel',event=>{event.preventDefault();close();});
-    dialog.addEventListener('close',()=>{if(dialog.open)return;browseGeneration++;browsing=false;folder=null;sshState.busy=false;sshState.configLoaded=false;sshState.configGeneration++;sshState.selectedAlias=null;resetSshProbe(sshDom());setPickerMode('local');if(live())origin?.focus?.();origin=null;});
+    dialog.addEventListener('close',()=>{if(dialog.open)return;browseGeneration++;browsing=false;folder=null;sshState.busy=false;sshState.loadingConfig=false;sshState.configLoaded=false;sshState.configGeneration++;sshState.selectedAlias=null;resetSshProbe(sshDom());setPickerMode('local');if(live())origin?.focus?.();origin=null;});
     return api;
   }
   function chrome(){

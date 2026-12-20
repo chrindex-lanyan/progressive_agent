@@ -454,3 +454,123 @@ test('SSH modal loads ~/.ssh/config presets, supports key picker & password_env,
   assert.equal(calls.some(c => c.op === 'addSsh' && c.target.remote_root === '/home/lanyan/gitcode/andren'), true);
   assert.equal($('workbench-directory-dialog').open, false);
 });
+
+test('local directory form accepts Windows absolute and UNC paths', async () => {
+  const {doc, $} = makeFakeDoc();
+  const browsed = [];
+  const client = {
+    async list() { return {workspaces: []}; },
+    async browse(dir) {
+      browsed.push(dir);
+      return {current: dir ?? 'C:\\Users\\alice', parent: 'C:\\Users', directories: [], selectable: true};
+    },
+    async sessions() { return {sessions: [], has_more: false, next_cursor: null}; },
+  };
+  const ctrl = createWorkbenchView({
+    document: doc,
+    client,
+    live: () => true,
+    onSelect: async () => {},
+    onError: () => {},
+    clock: {setInterval: () => 1, clearInterval: () => {}},
+  });
+  ctrl.bind();
+  ctrl.initialize([], null);
+  $('workbench-add').onclick();
+  await new Promise(r => setTimeout(r, 10));
+
+  for (const target of ['C:\\Users\\alice\\repo', 'D:/work/app', '\\\\fileserver\\share\\proj']) {
+    $('workbench-directory-path').value = target;
+    $('workbench-directory-form').onsubmit({preventDefault() {}});
+    await new Promise(r => setTimeout(r, 10));
+    assert.equal(browsed.includes(target), true, `expected Windows path to be accepted: ${target}`);
+  }
+});
+
+test('SSH modal handles empty config, close mid-load, preset field reset, and browse fallback notice', async () => {
+  const {doc, $} = makeFakeDoc();
+  let resolveFirstCfg;
+  let cfgCallCount = 0;
+  const client = {
+    async list() { return {workspaces: []}; },
+    async browse() { return {current: '/', parent: null, directories: [], selectable: false}; },
+    async sshConfig() {
+      cfgCallCount++;
+      if (cfgCallCount === 1) {
+        return await new Promise(resolve => { resolveFirstCfg = resolve; });
+      }
+      if (cfgCallCount === 2) {
+        return {config_path: null, ssh_dir: null, hosts: [], key_files: []};
+      }
+      return {
+        config_path: '/home/u/.ssh/config',
+        ssh_dir: '/home/u/.ssh',
+        hosts: [
+          {alias: 'prod', host: '10.0.0.1', port: 22, username: 'ops', identity_file: '/home/u/.ssh/prod_key'},
+          {alias: 'staging', host: '10.0.0.2', port: 2222, username: 'dev', identity_file: null},
+        ],
+        key_files: ['/home/u/.ssh/prod_key'],
+      };
+    },
+    async sshProbe() {
+      return {state: 'ready', remote_os: 'linux', remote_arch: 'x86_64', remote_home: '/home/dev'};
+    },
+    async sshBrowse(_target, directory) {
+      if (directory === '/missing/path') {
+        const err = new Error('not a directory');
+        err.code = -32602;
+        err.data = {code: 'not_a_directory'};
+        throw err;
+      }
+      return {current: '/home/dev', parent: '/home', home: '/home/dev', directories: [], truncated: false};
+    },
+    async sessions() { return {sessions: [], has_more: false, next_cursor: null}; },
+  };
+  const ctrl = createWorkbenchView({
+    document: doc,
+    client,
+    live: () => true,
+    onSelect: async () => {},
+    onError: () => {},
+    clock: {setInterval: () => 1, clearInterval: () => {}},
+  });
+  ctrl.bind();
+  ctrl.initialize([], null);
+
+  // Close modal while first sshConfig is still in flight -> must not deadlock on reopen
+  $('workbench-add').onclick();
+  $('workbench-mode-ssh').onclick();
+  $('workbench-directory-dialog').close();
+  resolveFirstCfg({hosts: [], key_files: []});
+  await new Promise(r => setTimeout(r, 15));
+
+  // Reopen -> empty sshConfig must NOT remain stuck on "正在读取"
+  $('workbench-add').onclick();
+  $('workbench-mode-ssh').onclick();
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal($('workbench-ssh-config-refresh').disabled, false);
+  assert.match($('workbench-ssh-presets-empty').textContent, /未在 ~\/\.ssh\/config 中发现/);
+
+  // Refresh loads 2 presets; switching from prod to staging clears root/key/pass/passwordEnv
+  $('workbench-ssh-config-refresh').onclick();
+  await new Promise(r => setTimeout(r, 15));
+  $('workbench-ssh-presets').children[0].onclick();
+  $('workbench-ssh-root').value = '/srv/prod-app';
+  $('workbench-ssh-pass-env').value = 'PROD_PASS';
+  $('workbench-ssh-auth-kind').value = 'password_env';
+  $('workbench-ssh-password-env').value = 'PROD_PW';
+  $('workbench-ssh-presets').children[1].onclick();
+  assert.equal($('workbench-ssh-root').value, '');
+  assert.equal($('workbench-ssh-auth-kind').value, 'key_file');
+  assert.equal($('workbench-ssh-key-path').value, '');
+  assert.equal($('workbench-ssh-pass-env').value, '');
+  assert.equal($('workbench-ssh-password-env').value, '');
+
+  // Pre-filled nonexistent remote path falls back to remote home with visible notice
+  $('workbench-ssh-key-path').value = '/home/u/.ssh/prod_key';
+  $('workbench-ssh-root').value = '/missing/path';
+  $('workbench-ssh-probe').onclick();
+  await new Promise(r => setTimeout(r, 25));
+  assert.equal($('workbench-ssh-root').value, '/home/dev');
+  assert.match($('workbench-directory-status').textContent, /已定位到远端家目录/);
+});

@@ -72,6 +72,8 @@ const CODE_MESSAGES=new Map([
   ['system_open_failed','系统默认程序未能打开该文件；请检查主机的文件关联设置。'],
   ['invalid_workspace_path','工作区相对路径格式无效。'],
   ['outside_workspace','路径超出当前工作区根目录。'],
+  ['not_a_directory','远端路径不存在或不是目录。'],
+  ['permission_denied','无权限访问该远端目录。'],
   ['harness_path_protected','该路径属于受保护的 Harness 或凭据目录，已拒绝访问。'],
   ['host_key_untrusted','首次连接该远端主机，请先核对并信任其主机密钥指纹。'],
   ['host_key_mismatch','远端主机密钥指纹与已信任记录不匹配，已阻断连接。'],

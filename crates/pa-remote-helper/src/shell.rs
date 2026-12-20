@@ -303,6 +303,7 @@ impl ShellManager {
         let mut cmd = Command::new(&shell_prog);
         cmd.current_dir(&start_dir)
             .env("TERM", "xterm-256color")
+            .env("COLORTERM", "truecolor")
             .stdin(Stdio::from(slave_fd))
             .stdout(Stdio::from(slave_stdout))
             .stderr(Stdio::from(slave_stderr));
@@ -469,7 +470,7 @@ impl ShellManager {
         let max_bytes = params
             .max_bytes
             .unwrap_or(DEFAULT_OUTPUT_MAX_BYTES)
-            .clamp(1, MAX_OUTPUT_READ_BYTES);
+            .clamp(4, MAX_OUTPUT_READ_BYTES);
         let sess = self.get_session(&params.shell_id)?;
         let mut st = sess
             .state

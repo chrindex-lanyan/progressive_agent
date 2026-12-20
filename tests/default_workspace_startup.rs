@@ -106,12 +106,22 @@ fn default_start_browses_without_creating_a_workspace_and_retains_explicit_addit
     std::fs::create_dir(&launch).unwrap();
     std::fs::create_dir(&project).unwrap();
     let next_release = fixture.path().join("next-release");
-    std::fs::create_dir(&next_release).unwrap();
+    std::fs::create_dir_all(next_release.join("config")).unwrap();
+    // Auto-loaded config/default.toml without explicit data_dir must still
+    // resolve to ~/.progressive-agent rather than dropping state in config/.
+    std::fs::write(
+        next_release.join("config/default.toml"),
+        "max_clients = 4\n",
+    )
+    .unwrap();
+    let fake_home = fixture.path().join("home");
+    std::fs::create_dir(&fake_home).unwrap();
     let state_home = fixture.path().join("state");
-    let data = state_home.join("progressive-agent");
+    let data = fake_home.join(".progressive-agent");
     let start_release = |root: &Path| {
         start_with(root, |cmd| {
-            cmd.env("XDG_STATE_HOME", &state_home);
+            cmd.env("HOME", &fake_home)
+                .env("XDG_STATE_HOME", &state_home);
         })
     };
     let workspace = {
@@ -152,12 +162,15 @@ fn default_start_browses_without_creating_a_workspace_and_retains_explicit_addit
         added["workspace"]["id"].clone()
     };
     assert!(!launch.join(".progressive-agent").exists());
+    assert!(!state_home.exists());
     let mut owned = start_release(&next_release);
     let mut conn = connect(&mut owned, &data);
     let listed = request(&mut conn, None, "workbench.list", json!({}));
     assert_eq!(listed["workspaces"].as_array().unwrap().len(), 1);
     assert_eq!(listed["workspaces"][0]["id"], workspace);
     assert!(!data.join("storage.sqlite3").exists());
+    assert!(!next_release.join(".progressive-agent").exists());
+    assert!(!next_release.join("config/.progressive-agent").exists());
 }
 
 #[test]

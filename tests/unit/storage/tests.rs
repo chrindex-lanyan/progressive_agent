@@ -2217,13 +2217,18 @@ fn interrupted_asset_publication_recovers_without_accepting_external_links() {
         storage.read_asset(&reference).unwrap(),
         b"immutable published asset"
     );
-    let outside = data.join("external-link");
-    fs::hard_link(&target, &outside).unwrap();
-    assert!(storage.read_asset(&reference).is_err());
-    drop(storage);
-    let mut storage = Storage::open(&data, &workspace).unwrap();
-    assert!(storage.put_asset(b"immutable published asset").is_err());
-    assert!(outside.exists());
+    #[cfg(any(unix, windows))]
+    {
+        let outside = data.join("external-link");
+        fs::hard_link(&target, &outside).unwrap();
+        assert!(storage.read_asset(&reference).is_err());
+        drop(storage);
+        let mut storage = Storage::open(&data, &workspace).unwrap();
+        assert!(storage.put_asset(b"immutable published asset").is_err());
+        assert!(outside.exists());
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = (&target, storage);
 }
 
 #[cfg(unix)]

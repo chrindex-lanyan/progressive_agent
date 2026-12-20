@@ -43,13 +43,110 @@ pub fn open_with_xdg_open(target: &OsStr) -> std::result::Result<(), OpenFailure
     run_open_command(OsStr::new("xdg-open"), target)
 }
 
-pub fn format_open_failure(kind: OpenTargetKind, target: &str, failure: &OpenFailure) -> String {
-    let reason = match failure {
-        OpenFailure::SpawnFailed(detail) => format!("无法启动系统打开命令（xdg-open）：{detail}"),
-        OpenFailure::NonZeroExit(Some(code)) => {
-            format!("系统打开命令（xdg-open）返回退出码 {code}")
+/// Open an external HTTP(S) URL or local directory with the OS default handler.
+pub fn open_external_target(target: &OsStr) -> std::result::Result<(), OpenFailure> {
+    #[cfg(windows)]
+    {
+        open_with_shell_execute(target)
+    }
+    #[cfg(not(windows))]
+    {
+        open_with_xdg_open(target)
+    }
+}
+
+#[cfg(windows)]
+fn strip_windows_verbatim_prefix(target: &OsStr) -> std::ffi::OsString {
+    if let Some(raw) = target.to_str() {
+        if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            return std::ffi::OsString::from(format!(r"\\{unc}"));
         }
-        OpenFailure::NonZeroExit(None) => "系统打开命令（xdg-open）异常终止".to_owned(),
+        if let Some(local) = raw.strip_prefix(r"\\?\") {
+            let bytes = local.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && bytes[2] == b'\\'
+            {
+                return std::ffi::OsString::from(local);
+            }
+        }
+    }
+    target.to_os_string()
+}
+
+#[cfg(windows)]
+fn open_with_shell_execute(target: &OsStr) -> std::result::Result<(), OpenFailure> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{S_FALSE, S_OK};
+    use windows_sys::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+    };
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                // SAFETY: Paired with a successful `CoInitializeEx` on this thread.
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    let normalized = strip_windows_verbatim_prefix(target);
+    let verb: Vec<u16> = "open\0".encode_utf16().collect();
+    let mut wide_target: Vec<u16> = normalized.encode_wide().collect();
+    if wide_target.contains(&0) {
+        return Err(OpenFailure::SpawnFailed(
+            "target path contains an interior NUL".to_owned(),
+        ));
+    }
+    wide_target.push(0);
+
+    // SAFETY: Initialize STA COM on the caller thread per Microsoft's ShellExecuteW
+    // contract (browser URI handlers and Explorer shell extensions activate via COM).
+    let hr = unsafe {
+        CoInitializeEx(
+            std::ptr::null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        )
+    };
+    let _com_guard = ComGuard(hr == S_OK || hr == S_FALSE);
+
+    // SAFETY: `verb` and `wide_target` are NUL-terminated UTF-16 strings that stay
+    // alive for the synchronous `ShellExecuteW` call; null HWND/params/dir are valid.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            wide_target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // Win32 ShellExecuteW returns an HINSTANCE > 32 on success.
+    let code = result as isize;
+    if code > 32 {
+        Ok(())
+    } else {
+        Err(OpenFailure::NonZeroExit(Some(code as i32)))
+    }
+}
+
+pub fn format_open_failure(kind: OpenTargetKind, target: &str, failure: &OpenFailure) -> String {
+    #[cfg(windows)]
+    let opener = "ShellExecute";
+    #[cfg(not(windows))]
+    let opener = "xdg-open";
+    let reason = match failure {
+        OpenFailure::SpawnFailed(detail) => format!("无法启动系统打开命令（{opener}）：{detail}"),
+        OpenFailure::NonZeroExit(Some(code)) => {
+            format!("系统打开命令（{opener}）返回退出码 {code}")
+        }
+        OpenFailure::NonZeroExit(None) => format!("系统打开命令（{opener}）异常终止"),
     };
     match kind {
         OpenTargetKind::ExternalUrl => {
@@ -69,14 +166,17 @@ mod tests {
 
     #[test]
     fn run_open_command_reports_success_and_failures() {
-        assert_eq!(
-            run_open_command(OsStr::new("/bin/true"), OsStr::new("https://example.com")),
-            Ok(())
-        );
-        assert_eq!(
-            run_open_command(OsStr::new("/bin/false"), OsStr::new("https://example.com")),
-            Err(OpenFailure::NonZeroExit(Some(1)))
-        );
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                run_open_command(OsStr::new("/bin/true"), OsStr::new("https://example.com")),
+                Ok(())
+            );
+            assert_eq!(
+                run_open_command(OsStr::new("/bin/false"), OsStr::new("https://example.com")),
+                Err(OpenFailure::NonZeroExit(Some(1)))
+            );
+        }
         assert!(matches!(
             run_open_command(
                 OsStr::new("/nonexistent/pa-missing-opener"),

@@ -1,8 +1,12 @@
 //! Global settings owned by the workbench, never by its workspace workers.
-use super::registry::{Registry, check_file, check_private_directory, fd_path, no_follow};
+use super::registry::{Registry, check_file, current_uid, no_follow};
+#[cfg(unix)]
+use super::registry::{check_private_directory, fd_path};
 use pa_plugin_protocol::{self as wire, RpcError};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
+#[cfg(windows)]
+use std::path::Path;
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
@@ -55,14 +59,19 @@ enum Publication {
     Ready(Snapshot),
     Unavailable,
     // Keep workers from reading the renamed file until the host exits.
-    DurabilityUnknown { _fence: File },
+    #[cfg(unix)]
+    DurabilityUnknown {
+        _fence: File,
+    },
 }
 
 impl Publication {
     fn snapshot(&self) -> Result<Snapshot, RpcError> {
         match self {
             Self::Ready(snapshot) => Ok(*snapshot),
-            Self::Unavailable | Self::DurabilityUnknown { .. } => Err(unavailable()),
+            Self::Unavailable => Err(unavailable()),
+            #[cfg(unix)]
+            Self::DurabilityUnknown { .. } => Err(unavailable()),
         }
     }
 }
@@ -76,7 +85,13 @@ pub(super) struct Settings {
 
 impl Settings {
     pub fn open(registry: Arc<Registry>, startup_default: bool) -> Self {
-        let snapshot = match registry.socket_directory().and_then(|dir| load(&dir)) {
+        #[cfg(unix)]
+        let loaded = registry.socket_directory().and_then(|dir| load(&dir));
+        #[cfg(windows)]
+        let loaded = registry
+            .verified_data_dir()
+            .and_then(|dir| load_windows(&dir));
+        let snapshot = match loaded {
             Ok(snapshot) => Some(snapshot.unwrap_or(Snapshot {
                 revision: 0,
                 team_enabled_by_default: startup_default,
@@ -111,9 +126,17 @@ impl Settings {
     }
 
     pub fn save(&self, args: Save) -> Result<Snapshot, RpcError> {
-        self.save_with_directory_sync(args, File::sync_all)
+        #[cfg(unix)]
+        {
+            self.save_with_directory_sync(args, File::sync_all)
+        }
+        #[cfg(windows)]
+        {
+            self.save_windows(args)
+        }
     }
 
+    #[cfg(unix)]
     fn save_with_directory_sync(
         &self,
         args: Save,
@@ -172,7 +195,7 @@ impl Settings {
             .write(true)
             .open(&temporary)
             .map_err(|_| unavailable())?;
-        let uid = nix::unistd::geteuid().as_raw();
+        let uid = current_uid();
         let result = check_file(&file, uid)
             .and_then(|_| file.write_all(&bytes))
             .and_then(|_| file.sync_all())
@@ -194,16 +217,96 @@ impl Settings {
             .store(next.team_enabled_by_default, Ordering::Release);
         Ok(next)
     }
+
+    #[cfg(windows)]
+    fn save_windows(&self, args: Save) -> Result<Snapshot, RpcError> {
+        if args.expected_revision > MAX_REVISION {
+            return Err(RpcError::invalid_params(
+                "global settings revision out of range",
+            ));
+        }
+        let Some(team_enabled_by_default) = args.team_enabled_by_default else {
+            return Err(RpcError::invalid_params("global settings patch is empty"));
+        };
+        let mut state = self.state.lock().map_err(|_| unavailable())?;
+        let current = state.snapshot()?;
+        if current.revision != args.expected_revision {
+            return Err(
+                RpcError::new(wire::CONFLICT, "global settings revision mismatch").with_data(
+                    json!({
+                        "code": "settings_revision_mismatch",
+                        "current_revision": current.revision,
+                    }),
+                ),
+            );
+        }
+        let revision = current.revision + 1;
+        if revision > MAX_REVISION {
+            return Err(RpcError::invalid_params(
+                "global settings revision exhausted",
+            ));
+        }
+        let next = Snapshot {
+            revision,
+            team_enabled_by_default,
+        };
+        let dir = self
+            .registry
+            .verified_data_dir()
+            .map_err(|_| unavailable())?;
+        let lock_path = dir.join(".global-settings.lock");
+        if let Ok(meta) = fs::symlink_metadata(&lock_path)
+            && crate::platform::is_reparse_point(&meta)
+        {
+            return Err(unavailable());
+        }
+        let lock_file = match crate::platform::create_private_file(&lock_path, true) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => no_follow()
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .map_err(|_| unavailable())?,
+            Err(_) => return Err(unavailable()),
+        };
+        check_file(&lock_file, current_uid()).map_err(|_| unavailable())?;
+        lock_file.lock().map_err(|_| unavailable())?;
+        if load_windows(&dir).map_err(|_| unavailable())?
+            != (current.revision != 0).then_some(current)
+        {
+            return Err(unavailable());
+        }
+        let temporary = dir.join(format!(".global-settings-{}.tmp", Uuid::new_v4()));
+        let bytes = serde_json::to_vec(&Disk {
+            version: VERSION,
+            revision,
+            team_enabled_by_default: next.team_enabled_by_default,
+            _ai_approval: false,
+            _reminders: None,
+        })
+        .map_err(|_| unavailable())?;
+        let uid = current_uid();
+        let result = (|| -> io::Result<()> {
+            let mut file = crate::platform::create_private_file(&temporary, false)?;
+            check_file(&file, uid)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            crate::platform::replace_file(&temporary, &dir.join(FILE))
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+            return Err(unavailable());
+        }
+        let _ = lock_file.unlock();
+        *state = Publication::Ready(next);
+        self.team_enabled_by_default
+            .store(next.team_enabled_by_default, Ordering::Release);
+        Ok(next)
+    }
 }
 
-fn load(dir: &File) -> io::Result<Option<Snapshot>> {
-    let uid = nix::unistd::geteuid().as_raw();
-    check_private_directory(&dir.metadata()?, uid)?;
-    let file = match no_follow().read(true).open(fd_path(dir).join(FILE)) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
+fn parse_settings_file(file: File, uid: u32) -> io::Result<Snapshot> {
     let invalid = || io::Error::other("invalid global settings file");
     if check_file(&file, uid)?.len() > MAX_BYTES {
         return Err(invalid());
@@ -217,25 +320,63 @@ fn load(dir: &File) -> io::Result<Option<Snapshot>> {
     if disk.version != VERSION || !(1..=MAX_REVISION).contains(&disk.revision) {
         return Err(invalid());
     }
-    Ok(Some(Snapshot {
+    Ok(Snapshot {
         revision: disk.revision,
         team_enabled_by_default: disk.team_enabled_by_default,
-    }))
+    })
+}
+
+#[cfg(unix)]
+fn load(dir: &File) -> io::Result<Option<Snapshot>> {
+    let uid = current_uid();
+    check_private_directory(&dir.metadata()?, uid)?;
+    let file = match no_follow().read(true).open(fd_path(dir).join(FILE)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    parse_settings_file(file, uid).map(Some)
+}
+
+#[cfg(windows)]
+fn load_windows(dir: &Path) -> io::Result<Option<Snapshot>> {
+    let uid = current_uid();
+    let path = dir.join(FILE);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if crate::platform::is_reparse_point(&meta) => {
+            return Err(io::Error::other("invalid global settings file"));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let file = match no_follow().read(true).open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    parse_settings_file(file, uid).map(Some)
 }
 
 fn unavailable() -> RpcError {
     RpcError::new(wire::STORAGE_ERROR, "global settings unavailable")
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", windows)))]
 mod tests {
     use super::*;
-    use std::{os::unix::fs::PermissionsExt, path::Path};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
 
     fn registry(root: &Path) -> Arc<Registry> {
+        #[cfg(unix)]
         fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
         let registry = Arc::new(Registry::open(root, Vec::new(), Vec::new(), None).unwrap());
+        #[cfg(unix)]
         registry.socket_directory().unwrap();
+        #[cfg(windows)]
+        registry.verified_data_dir().unwrap();
         registry
     }
 
@@ -280,6 +421,7 @@ mod tests {
         // Reopen and also verify legacy file with retired ai_approval & reminders fields still loads.
         let legacy = br#"{"version":1,"revision":3,"team_enabled_by_default":true,"ai_approval":true,"reminders":{"clock_notice_enabled":true}}"#;
         fs::write(reg.data.join(FILE), legacy).unwrap();
+        #[cfg(unix)]
         fs::set_permissions(reg.data.join(FILE), fs::Permissions::from_mode(0o600)).unwrap();
         let reopened = open(reg, false);
         assert_eq!(
@@ -303,6 +445,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn directory_sync_failure_fails_closed() {
         let dir = tempfile::tempdir().unwrap();

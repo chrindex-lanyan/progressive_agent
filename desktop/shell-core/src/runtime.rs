@@ -3,7 +3,9 @@
 //! AppImage/deb resources do not reliably preserve executable bits. The shell
 //! always verifies the staged runtime manifest, uses the bundled layout when
 //! both binaries are executable, and otherwise copies the manifest-listed
-//! files into a private per-version directory under `$XDG_DATA_HOME`.
+//! files into a private per-version directory under
+//! `<data_dir>/desktop-runtime/<version>` (by default
+//! `~/.progressive-agent/desktop-runtime/<version>`).
 
 use std::fs::{self, File};
 use std::io::Read;
@@ -15,9 +17,22 @@ use sha2::{Digest, Sha256};
 use crate::{Error, Result};
 
 pub const MANIFEST_FILE: &str = "runtime-manifest.json";
+#[cfg(not(windows))]
 pub const CORE_REL: &str = "progressive-agent";
+#[cfg(windows)]
+pub const CORE_REL: &str = "progressive-agent.exe";
+#[cfg(not(windows))]
 pub const WEBUI_REL: &str = "plugins/webui/webui";
+#[cfg(windows)]
+pub const WEBUI_REL: &str = "plugins/webui/webui.exe";
+#[cfg(not(windows))]
 pub const SSH_PLUGIN_REL: &str = "plugins/ssh/pa-workspace-ssh";
+#[cfg(windows)]
+pub const SSH_PLUGIN_REL: &str = "plugins/ssh/pa-workspace-ssh.exe";
+#[cfg(not(windows))]
+pub const DEEPSEEK_PLUGIN_REL: &str = "plugins/deepseek/pa-provider-deepseek";
+#[cfg(windows)]
+pub const DEEPSEEK_PLUGIN_REL: &str = "plugins/deepseek/pa-provider-deepseek.exe";
 const MANIFEST_SCHEMA: u32 = 1;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 
@@ -225,22 +240,52 @@ fn required_binaries_executable(root: &Path, manifest: &RuntimeManifest) -> bool
         .iter()
         .any(|file| file.path == SSH_PLUGIN_REL)
         || is_executable(&root.join(SSH_PLUGIN_REL));
+    let deepseek_ok = !manifest
+        .files
+        .iter()
+        .any(|file| file.path == DEEPSEEK_PLUGIN_REL)
+        || is_executable(&root.join(DEEPSEEK_PLUGIN_REL));
     manifest.files.iter().any(|file| file.path == CORE_REL)
         && manifest.files.iter().any(|file| file.path == WEBUI_REL)
         && is_executable(&root.join(CORE_REL))
         && is_executable(&root.join(WEBUI_REL))
         && ssh_ok
+        && deepseek_ok
 }
 
 /// Resolve where Core should run from.
 ///
 /// Both binaries are always digest-checked from the manifest. If either lacks
 /// an executable bit, the whole manifest-listed set is copied into
-/// `$XDG_DATA_HOME/progressive-agent/desktop-runtime/<version>` with private
-/// directory permissions and 0755 files.
-pub fn prepare_runtime(source: &Path, data_home: &Path) -> Result<PreparedRuntime> {
+/// `<data_dir>/desktop-runtime/<version>` (by default
+/// `~/.progressive-agent/desktop-runtime/<version>`) with private directory
+/// permissions and 0755 files.
+fn canonicalize_normalized(path: &Path) -> std::io::Result<PathBuf> {
+    let real = fs::canonicalize(path)?;
+    #[cfg(windows)]
+    {
+        if let Some(raw) = real.to_str() {
+            if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+                return Ok(PathBuf::from(format!(r"\\{unc}")));
+            }
+            if let Some(local) = raw.strip_prefix(r"\\?\") {
+                let bytes = local.as_bytes();
+                if bytes.len() >= 3
+                    && bytes[0].is_ascii_alphabetic()
+                    && bytes[1] == b':'
+                    && bytes[2] == b'\\'
+                {
+                    return Ok(PathBuf::from(local));
+                }
+            }
+        }
+    }
+    Ok(real)
+}
+
+pub fn prepare_runtime(source: &Path, data_dir: &Path) -> Result<PreparedRuntime> {
     let manifest = verify_runtime(source)?;
-    let source = fs::canonicalize(source)?;
+    let source = canonicalize_normalized(source)?;
     let prepared = |root: PathBuf, copied| PreparedRuntime {
         core: root.join(CORE_REL),
         webui: root.join(WEBUI_REL),
@@ -252,7 +297,7 @@ pub fn prepare_runtime(source: &Path, data_home: &Path) -> Result<PreparedRuntim
         return Ok(prepared(source, false));
     }
 
-    let target_root = data_home.join("progressive-agent").join("desktop-runtime");
+    let target_root = data_dir.join("desktop-runtime");
     crate::ensure_private_dir(&target_root)?;
     struct TempDirGuard(Option<PathBuf>);
     impl Drop for TempDirGuard {
@@ -304,7 +349,10 @@ pub fn prepare_runtime(source: &Path, data_home: &Path) -> Result<PreparedRuntim
             crate::ensure_private_dir(parent)?;
         }
         fs::copy(source.join(&file.path), &destination)?;
-        let mode = if matches!(file.path.as_str(), CORE_REL | WEBUI_REL | SSH_PLUGIN_REL) {
+        let mode = if matches!(
+            file.path.as_str(),
+            CORE_REL | WEBUI_REL | SSH_PLUGIN_REL | DEEPSEEK_PLUGIN_REL
+        ) {
             0o755
         } else {
             0o644
@@ -340,6 +388,7 @@ pub fn prepare_runtime(source: &Path, data_home: &Path) -> Result<PreparedRuntim
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
@@ -372,6 +421,7 @@ mod tests {
         manifest
     }
 
+    #[cfg(unix)]
     fn chmod(path: &Path, mode: u32) {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     }
@@ -418,32 +468,31 @@ mod tests {
     fn executable_resources_are_used_in_place() {
         let dir = tempfile::tempdir().unwrap();
         write_runtime(dir.path());
-        chmod(&dir.path().join(CORE_REL), 0o755);
-        chmod(&dir.path().join(WEBUI_REL), 0o755);
+        #[cfg(unix)]
+        {
+            chmod(&dir.path().join(CORE_REL), 0o755);
+            chmod(&dir.path().join(WEBUI_REL), 0o755);
+        }
         let data_home = tempfile::tempdir().unwrap();
         let prepared = prepare_runtime(dir.path(), data_home.path()).unwrap();
         assert!(!prepared.copied);
         assert_eq!(
             prepared.core,
-            fs::canonicalize(dir.path()).unwrap().join(CORE_REL)
+            canonicalize_normalized(dir.path()).unwrap().join(CORE_REL)
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn non_executable_resources_are_copied_with_modes() {
         let dir = tempfile::tempdir().unwrap();
         write_runtime(dir.path());
         chmod(&dir.path().join(CORE_REL), 0o644);
         chmod(&dir.path().join(WEBUI_REL), 0o644);
-        let data_home = tempfile::tempdir().unwrap();
-        let prepared = prepare_runtime(dir.path(), data_home.path()).unwrap();
+        let data_dir = tempfile::tempdir().unwrap();
+        let prepared = prepare_runtime(dir.path(), data_dir.path()).unwrap();
         assert!(prepared.copied);
-        assert_eq!(
-            prepared.root,
-            data_home
-                .path()
-                .join("progressive-agent/desktop-runtime/0.1.0")
-        );
+        assert_eq!(prepared.root, data_dir.path().join("desktop-runtime/0.1.0"));
         assert_eq!(
             fs::metadata(&prepared.core).unwrap().permissions().mode() & 0o777,
             0o755
@@ -453,7 +502,7 @@ mod tests {
             0o755
         );
         // A second preparation reuses the verified copy.
-        let again = prepare_runtime(dir.path(), data_home.path()).unwrap();
+        let again = prepare_runtime(dir.path(), data_dir.path()).unwrap();
         assert!(again.copied);
         assert_eq!(again.root, prepared.root);
     }
@@ -471,6 +520,7 @@ mod tests {
         assert!(verify_runtime(dir.path()).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn same_version_rebuild_replaces_stale_cached_runtime() {
         let dir = tempfile::tempdir().unwrap();
@@ -510,6 +560,7 @@ mod tests {
         assert_eq!(fs::read(&second.core).unwrap(), b"core-hotfix");
     }
 
+    #[cfg(unix)]
     #[test]
     fn tampered_cached_manifest_and_binary_are_replaced_from_source() {
         let dir = tempfile::tempdir().unwrap();
@@ -546,6 +597,7 @@ mod tests {
         assert_eq!(fs::read(&refreshed.core).unwrap(), b"core");
     }
 
+    #[cfg(unix)]
     #[test]
     fn non_binary_manifest_files_get_non_executable_mode() {
         let dir = tempfile::tempdir().unwrap();
@@ -576,6 +628,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn optional_ssh_plugin_binary_is_executable_and_helper_assets_are_non_executable() {
         let source = tempfile::tempdir().unwrap();
@@ -585,11 +638,17 @@ mod tests {
         let ssh_bin = source.path().join(SSH_PLUGIN_REL);
         let ssh_manifest = source.path().join("plugins/ssh/plugin.json");
         let helper_x64 = source.path().join("plugins/ssh/helpers/x86_64/pa-helper");
+        let deepseek_bin = source.path().join(DEEPSEEK_PLUGIN_REL);
+        let deepseek_manifest = source.path().join("plugins/deepseek/plugin.json");
         fs::create_dir_all(helper_x64.parent().unwrap()).unwrap();
+        fs::create_dir_all(deepseek_bin.parent().unwrap()).unwrap();
         fs::write(&ssh_bin, b"ssh-plugin-bin").unwrap();
         chmod(&ssh_bin, 0o644);
         fs::write(&ssh_manifest, br#"{"id":"ssh"}"#).unwrap();
         fs::write(&helper_x64, b"helper-elf").unwrap();
+        fs::write(&deepseek_bin, b"deepseek-plugin-bin").unwrap();
+        chmod(&deepseek_bin, 0o644);
+        fs::write(&deepseek_manifest, br#"{"id":"deepseek"}"#).unwrap();
 
         manifest.files.push(RuntimeFile {
             path: SSH_PLUGIN_REL.into(),
@@ -602,6 +661,14 @@ mod tests {
         manifest.files.push(RuntimeFile {
             path: "plugins/ssh/helpers/x86_64/pa-helper".into(),
             sha256: sha256_file(&helper_x64).unwrap(),
+        });
+        manifest.files.push(RuntimeFile {
+            path: DEEPSEEK_PLUGIN_REL.into(),
+            sha256: sha256_file(&deepseek_bin).unwrap(),
+        });
+        manifest.files.push(RuntimeFile {
+            path: "plugins/deepseek/plugin.json".into(),
+            sha256: sha256_file(&deepseek_manifest).unwrap(),
         });
         fs::write(
             source.path().join(MANIFEST_FILE),
@@ -635,8 +702,25 @@ mod tests {
                 & 0o777,
             0o644
         );
+        assert_eq!(
+            fs::metadata(prepared.root.join(DEEPSEEK_PLUGIN_REL))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(prepared.root.join("plugins/deepseek/plugin.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
     }
 
+    #[cfg(unix)]
     #[test]
     fn prepare_runtime_rejects_dot_versions_and_dangling_target_symlink() {
         for bad in [".", "..", ".hidden"] {
@@ -657,9 +741,9 @@ mod tests {
         let source = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
         let manifest = write_runtime(source.path());
-        // Strip exec bit so prepare_runtime must copy into data_home.
+        // Strip exec bit so prepare_runtime must copy into data_dir/desktop-runtime.
         set_mode(&source.path().join(CORE_REL), 0o644).unwrap();
-        let target_root = data.path().join("progressive-agent/desktop-runtime");
+        let target_root = data.path().join("desktop-runtime");
         fs::create_dir_all(&target_root).unwrap();
         std::os::unix::fs::symlink(
             data.path().join("nonexistent-target"),

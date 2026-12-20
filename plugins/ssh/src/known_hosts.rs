@@ -143,10 +143,18 @@ impl KnownHostsStore {
         let meta = match fs::symlink_metadata(&self.path) {
             Ok(meta) => meta,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(KnownHostsDoc {
-                    version: STORE_VERSION,
-                    hosts: BTreeMap::new(),
-                });
+                if !self.restore_legacy_backup_if_present()? {
+                    return Ok(KnownHostsDoc {
+                        version: STORE_VERSION,
+                        hosts: BTreeMap::new(),
+                    });
+                }
+                fs::symlink_metadata(&self.path).map_err(|err| {
+                    HostKeyFailure::Storage(format!(
+                        "failed to stat restored known_hosts: {}",
+                        err.kind()
+                    ))
+                })?
             }
             Err(err) => {
                 return Err(HostKeyFailure::Storage(format!(
@@ -155,7 +163,7 @@ impl KnownHostsStore {
                 )));
             }
         };
-        if meta.file_type().is_symlink() || !meta.is_file() {
+        if meta.file_type().is_symlink() || is_reparse_point(&meta) || !meta.is_file() {
             return Err(HostKeyFailure::Storage(
                 "known_hosts path must be a regular file".into(),
             ));
@@ -178,6 +186,64 @@ impl KnownHostsStore {
         Ok(doc)
     }
 
+    /// Recovers a backup left behind by the old two-step Windows rename
+    /// (`dst -> .bak`, then `src -> dst`) when a crash landed between the two
+    /// renames. Only called while holding the store lock and after the primary
+    /// file was found missing.
+    fn restore_legacy_backup_if_present(&self) -> Result<bool, HostKeyFailure> {
+        let Some(parent) = self.path.parent() else {
+            return Ok(false);
+        };
+        let entries = match fs::read_dir(parent) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => {
+                return Err(HostKeyFailure::Storage(format!(
+                    "failed to scan known_hosts dir: {}",
+                    err.kind()
+                )));
+            }
+        };
+        let mut backups: Vec<(SystemTime, PathBuf)> = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|err| {
+                HostKeyFailure::Storage(format!("failed to scan known_hosts dir: {}", err.kind()))
+            })?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let is_legacy_backup = name
+                .strip_prefix(".known_hosts.")
+                .and_then(|rest| rest.strip_suffix(".bak"))
+                .is_some_and(|id| Uuid::parse_str(id).is_ok());
+            if !is_legacy_backup {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || is_reparse_point(&meta) || !meta.is_file() {
+                continue;
+            }
+            backups.push((meta.modified().unwrap_or(UNIX_EPOCH), path));
+        }
+        if backups.is_empty() {
+            return Ok(false);
+        }
+        // Pick the most recently written backup deterministically.
+        backups.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        let backup = &backups[0].1;
+        fs::rename(backup, &self.path).map_err(|err| {
+            HostKeyFailure::Storage(format!(
+                "failed to restore legacy known_hosts backup: {}",
+                err.kind()
+            ))
+        })?;
+        Ok(true)
+    }
+
     fn save_locked(&self, doc: &KnownHostsDoc) -> Result<(), HostKeyFailure> {
         let parent = self
             .path
@@ -198,7 +264,9 @@ impl KnownHostsStore {
             let mut file = opts.open(&tmp)?;
             file.write_all(&bytes)?;
             file.sync_all()?;
-            fs::rename(&tmp, &self.path)?;
+            drop(file);
+            replace_file(&tmp, &self.path)?;
+            #[cfg(unix)]
             if let Ok(dir) = fs::File::open(parent) {
                 let _ = dir.sync_all();
             }
@@ -227,6 +295,28 @@ fn ensure_private_dir(dir: &Path) -> Result<(), HostKeyFailure> {
         let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
     }
     Ok(())
+}
+
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+fn replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    // `std::fs::rename` maps to `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING`
+    // on Windows, so a single rename atomically replaces an existing `dst`.
+    // A two-step `dst -> .bak` / `src -> dst` dance is both unnecessary and
+    // crash-unsafe because a crash between the renames loses `dst`.
+    fs::rename(src, dst)
 }
 
 #[cfg(test)]
@@ -274,5 +364,118 @@ mod tests {
             }
             other => panic!("expected mismatch, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn replace_file_replaces_existing_destination_without_backup_residue() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("known_hosts.json");
+        let src = dir
+            .path()
+            .join(format!(".known_hosts.{}.tmp", Uuid::new_v4()));
+        fs::write(&dst, b"old-store").unwrap();
+        fs::write(&src, b"new-store").unwrap();
+
+        replace_file(&src, &dst).unwrap();
+
+        assert_eq!(fs::read(&dst).unwrap(), b"new-store");
+        assert!(!src.exists(), "source temp file must be moved away");
+        let leftover_bak = fs::read_dir(dir.path()).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".bak")
+        });
+        assert!(
+            !leftover_bak,
+            "atomic replacement must not leave .bak files behind"
+        );
+    }
+
+    #[test]
+    fn replace_file_failure_leaves_existing_destination_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("known_hosts.json");
+        let missing_src = dir
+            .path()
+            .join(format!(".known_hosts.{}.tmp", Uuid::new_v4()));
+        fs::write(&dst, b"original-store").unwrap();
+
+        let err = replace_file(&missing_src, &dst).unwrap_err();
+
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(fs::read(&dst).unwrap(), b"original-store");
+    }
+
+    #[test]
+    fn recovers_legacy_backup_when_primary_known_hosts_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = KnownHostsStore::new(dir.path());
+        let saved = store
+            .verify_or_trust(
+                "10.0.0.1:22",
+                "ssh-ed25519",
+                "SHA256:aaa",
+                Some("SHA256:aaa"),
+            )
+            .unwrap();
+        assert_eq!(saved, HostKeyOutcome::TrustedAndSaved);
+
+        let main = dir.path().join("known_hosts.json");
+        let bytes = fs::read(&main).unwrap();
+        fs::remove_file(&main).unwrap();
+        let bak = dir
+            .path()
+            .join(format!(".known_hosts.{}.bak", Uuid::new_v4()));
+        fs::write(&bak, &bytes).unwrap();
+
+        let verified = store
+            .verify_or_trust("10.0.0.1:22", "ssh-ed25519", "SHA256:aaa", None)
+            .unwrap();
+        assert_eq!(verified, HostKeyOutcome::Verified);
+        assert!(
+            main.exists(),
+            "legacy backup must be restored to primary path"
+        );
+        assert!(!bak.exists(), "restored backup must be renamed away");
+    }
+
+    #[test]
+    fn rejects_symlink_or_reparse_known_hosts_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.json");
+        fs::write(&real, br#"{"version":1,"hosts":{}}"#).unwrap();
+        let link = dir.path().join("known_hosts.json");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let meta = fs::symlink_metadata(&link).unwrap();
+            assert!(!is_reparse_point(&meta));
+        }
+        #[cfg(windows)]
+        {
+            match std::os::windows::fs::symlink_file(&real, &link) {
+                Ok(()) => {
+                    let meta = fs::symlink_metadata(&link).unwrap();
+                    assert!(is_reparse_point(&meta));
+                }
+                Err(_) => return, // Symlink creation needs Developer Mode/privilege.
+            }
+        }
+
+        let store = KnownHostsStore::new(dir.path());
+        let err = store
+            .verify_or_trust(
+                "10.0.0.1:22",
+                "ssh-ed25519",
+                "SHA256:aaa",
+                Some("SHA256:aaa"),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&err, HostKeyFailure::Storage(msg) if msg.contains("regular file")),
+            "unexpected result: {err:?}"
+        );
     }
 }

@@ -16,12 +16,12 @@ class VerifyLocalPlanTests(unittest.TestCase):
         commands = dict(verify_local.profile_commands("unit"))
         self.assertEqual(
             list(commands),
-            ["rust all-targets", "webui frontend", "webui rendering", "python scripts", "python deepseek plugin"],
+            ["rust all-targets", "webui frontend", "webui rendering", "python scripts", "python deepseek example"],
         )
         self.assertEqual(commands["webui rendering"], ["node", str(verify_local.ROOT / "scripts/test_ui_rendering.js")])
         self.assertEqual(
-            commands["python deepseek plugin"],
-            [sys.executable, "-B", str(verify_local.ROOT / "plugins/python-deepseek/test_plugin.py")],
+            commands["python deepseek example"],
+            [sys.executable, "-B", str(verify_local.ROOT / "examples/plugins/python-deepseek/test_plugin.py")],
         )
 
     def test_optional_keeps_its_rust_steps(self) -> None:
@@ -100,6 +100,41 @@ class VerifyLocalPlanTests(unittest.TestCase):
             verify_local.profile_commands("nope")
         with self.assertRaises(ValueError):
             verify_local.selected_profiles(["nope"])
+
+    def test_default_rust_target_selects_platform_triple_and_respects_override(self):
+        self.assertEqual(
+            verify_local.default_rust_target(system="Linux", machine="x86_64", env={}),
+            "x86_64-unknown-linux-musl",
+        )
+        self.assertEqual(
+            verify_local.default_rust_target(system="Linux", machine="aarch64", env={}),
+            "aarch64-unknown-linux-musl",
+        )
+        self.assertEqual(
+            verify_local.default_rust_target(system="Windows", machine="AMD64", env={}),
+            "x86_64-pc-windows-msvc",
+        )
+        self.assertEqual(
+            verify_local.default_rust_target(
+                system="Linux",
+                machine="x86_64",
+                env={"CARGO_BUILD_TARGET": "x86_64-unknown-linux-gnu"},
+            ),
+            "x86_64-unknown-linux-gnu",
+        )
+        self.assertIsNone(verify_local.default_rust_target(system="Darwin", machine="arm64", env={}))
+
+        fast_win = dict(verify_local.profile_commands("fast", rust_target="x86_64-pc-windows-msvc"))
+        self.assertIn("--target", fast_win["clippy"])
+        self.assertEqual(
+            fast_win["clippy"][fast_win["clippy"].index("--target") + 1],
+            "x86_64-pc-windows-msvc",
+        )
+        unit_linux = dict(verify_local.profile_commands("unit", rust_target="x86_64-unknown-linux-musl"))
+        self.assertEqual(
+            unit_linux["rust all-targets"][unit_linux["rust all-targets"].index("--target") + 1],
+            "x86_64-unknown-linux-musl",
+        )
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg(target_os = "linux")]
 //! Real end-to-end SSHv2 tests for Phase 4 remote `fs.*` and search operations.
 //!
 //! Runs a real embedded `russh::server` executing the compiled `pa-helper`

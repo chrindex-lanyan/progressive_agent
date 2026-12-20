@@ -2,6 +2,7 @@ use super::*;
 use crate::tools::{ExecutorSpec, ToolSettings};
 use std::collections::BTreeMap;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 fn editable() -> EditableSettings {
@@ -30,9 +31,11 @@ fn owner(root: &tempfile::TempDir) -> HarnessSettings {
 fn write_raw(root: &tempfile::TempDir, bytes: &[u8]) {
     let data = root.path().join("data");
     fs::create_dir_all(&data).unwrap();
+    #[cfg(unix)]
     fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
     let path = data.join(SETTINGS_FILE);
     fs::write(&path, bytes).unwrap();
+    #[cfg(unix)]
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
 }
 
@@ -44,18 +47,21 @@ fn roundtrip_revision_and_private_permissions() {
     assert!(!owner.path().exists());
 
     owner.save(&file(7)).unwrap();
-    assert_eq!(
-        fs::metadata(owner.path()).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    assert_eq!(
-        fs::metadata(root.path().join("data"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o700
-    );
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            fs::metadata(owner.path()).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(root.path().join("data"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
     let loaded = owner.load().unwrap().unwrap();
     assert_eq!(loaded.version, SETTINGS_VERSION);
     assert_eq!(loaded.revision, 7);
@@ -132,17 +138,21 @@ fn rejects_oversized_insecure_and_symlinked_files() {
     assert_eq!(owner.load().err().unwrap().kind(), "oversized");
 
     owner.save(&file(1)).unwrap();
-    fs::set_permissions(owner.path(), fs::Permissions::from_mode(0o644)).unwrap();
-    assert_eq!(owner.load().err().unwrap().kind(), "insecure");
+    #[cfg(unix)]
+    {
+        fs::set_permissions(owner.path(), fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(owner.load().err().unwrap().kind(), "insecure");
 
-    let target = owner.path();
-    fs::remove_file(&target).unwrap();
-    let elsewhere = root.path().join("elsewhere.json");
-    fs::write(&elsewhere, serde_json::to_vec(&file(1)).unwrap()).unwrap();
-    std::os::unix::fs::symlink(&elsewhere, &target).unwrap();
-    assert_eq!(owner.load().err().unwrap().kind(), "insecure");
+        let target = owner.path();
+        fs::remove_file(&target).unwrap();
+        let elsewhere = root.path().join("elsewhere.json");
+        fs::write(&elsewhere, serde_json::to_vec(&file(1)).unwrap()).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &target).unwrap();
+        assert_eq!(owner.load().err().unwrap().kind(), "insecure");
+    }
 }
 
+#[cfg(unix)]
 #[test]
 fn save_rejects_insecure_data_directory() {
     let root = tempfile::tempdir().unwrap();
@@ -215,8 +225,12 @@ fn tool_validation_bounds_and_executors() {
     tools.max_file_bytes = 64 * 1024 * 1024 + 1;
     assert!(tools.validate().is_err());
 
+    #[cfg(unix)]
+    let shell_program = "/bin/sh";
+    #[cfg(windows)]
+    let shell_program = r"C:\Windows\System32\cmd.exe";
     let valid = ExecutorSpec {
-        program: std::path::PathBuf::from("/bin/sh"),
+        program: std::path::PathBuf::from(shell_program),
         env_allowlist: vec!["PATH".into(), "LANG".into()],
     };
     let mut executors = BTreeMap::new();
@@ -288,7 +302,7 @@ fn tool_validation_bounds_and_executors() {
     tools.executors.insert(
         "cwd".into(),
         ExecutorSpec {
-            program: std::path::PathBuf::from("/bin/sh"),
+            program: std::path::PathBuf::from(shell_program),
             env_allowlist: vec![],
         },
     );

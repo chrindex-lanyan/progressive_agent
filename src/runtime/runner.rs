@@ -140,7 +140,7 @@ impl RuntimeService {
                 return self.current(session, run, step);
             }
             let cancel = self.token(session, run)?;
-            #[cfg(test)]
+            #[cfg(all(test, target_os = "linux"))]
             super::tests::pause_notify_race(self, super::tests::NotifyRaceSite::WaitControl).await;
             tokio::select! { _=changed=>{}, _=cancel.cancelled()=>return Err(problem("step cancelled")),
             _=tokio::time::sleep(Duration::from_secs(30))=>return Err(problem("control persistence unresolved")) }
@@ -585,6 +585,7 @@ impl RuntimeService {
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) async fn turn(
         self: &Arc<Self>,
         session: Uuid,

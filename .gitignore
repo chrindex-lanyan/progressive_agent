@@ -14,11 +14,8 @@ __pycache__/
 .venv/
 
 # Retained release directories, archives, and desktop packages
-/release-v*-progressive_agent/
-/release-v*-progressive_agent-debug/
-/release-v*-progressive_agent-*.tar.gz
-/release-v*-progressive_agent-*.AppImage
-/release-v*-progressive_agent-*.AppImage.sha256
+/release-v*-progressive_agent
+/release-v*-progressive_agent-*
 
 # Remote editor temporary snapshots
 *.dsh-remote-edit-*.tmp

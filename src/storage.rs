@@ -147,7 +147,7 @@ mod questions;
 mod recall;
 mod session_search;
 pub(crate) use session_search::ListSessionPage;
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) use session_search::read_workbench_session_page;
 mod session_artifacts;
 pub(crate) use session_artifacts::{transcript_artifact_origins, transcript_artifacts};
@@ -215,7 +215,7 @@ pub struct Storage {
     data_dir: PathBuf,
     workspace_id: Uuid,
     workspace_gate: Arc<crate::workspace_gate::WorkspaceGate>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     workspace_root: Option<workspaces::RootBinding>,
     poisoned: Arc<AtomicBool>,
     asset_pages: Arc<assets::AssetPages>,
@@ -1606,7 +1606,7 @@ pub(crate) fn private_dir(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
             ensure!(
-                metadata.is_dir() && !metadata.file_type().is_symlink(),
+                metadata.is_dir() && !crate::platform::is_reparse_point(&metadata),
                 "expected a real directory: {}",
                 path.display()
             );
@@ -1623,6 +1623,7 @@ pub(crate) fn private_dir(path: &Path) -> Result<()> {
     if !parent.exists() {
         private_dir(parent)?;
     }
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -1630,7 +1631,10 @@ pub(crate) fn private_dir(path: &Path) -> Result<()> {
         builder.mode(0o700);
     }
     match builder.create(path) {
-        Ok(()) => {}
+        Ok(()) => {
+            #[cfg(windows)]
+            crate::platform::apply_private_dacl(path, true)?;
+        }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             return private_dir(path);
         }
@@ -1654,7 +1658,19 @@ fn check_mode(metadata: &fs::Metadata, path: &Path, expected: u32) -> Result<()>
             expected
         );
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let _ = expected;
+        crate::platform::verify_private_path_security(path, metadata.is_dir()).with_context(
+            || {
+                format!(
+                    "insecure Windows ACL or owner on {} (not changed automatically)",
+                    path.display()
+                )
+            },
+        )?;
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = (metadata, path, expected);
     Ok(())
 }
@@ -1665,7 +1681,7 @@ fn check_private_file(path: &Path) -> Result<()> {
 
 fn check_private_file_metadata(path: &Path, metadata: &fs::Metadata) -> Result<()> {
     ensure!(
-        metadata.is_file() && !metadata.file_type().is_symlink(),
+        metadata.is_file() && !crate::platform::is_reparse_point(metadata),
         "expected a real file: {}",
         path.display()
     );
@@ -1678,24 +1694,62 @@ fn check_private_file_metadata(path: &Path, metadata: &fs::Metadata) -> Result<(
             path.display()
         );
     }
+    #[cfg(windows)]
+    {
+        ensure!(
+            crate::platform::hard_link_count(path)? == 1,
+            "refusing multiply linked storage file: {}",
+            path.display()
+        );
+    }
     check_mode(metadata, path, 0o600)
 }
 
 fn private_file(path: &Path) -> Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create_new(true);
-    #[cfg(unix)]
+    #[cfg(windows)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    match options.open(path) {
-        Ok(file) => Ok(file),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            check_private_file(path)?;
-            Ok(OpenOptions::new().read(true).write(true).open(path)?)
+        match crate::platform::create_private_file(path, true) {
+            Ok(file) => Ok(file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                check_private_file(path)?;
+                use std::os::windows::fs::OpenOptionsExt;
+                use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+                let file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(path)?;
+                let md = file.metadata()?;
+                ensure!(
+                    md.is_file()
+                        && !crate::platform::is_reparse_point(&md)
+                        && crate::platform::file_hard_link_count(&file)? == 1,
+                    "expected a single-linked regular file: {}",
+                    path.display()
+                );
+                crate::platform::verify_private_handle_security(&file, false)?;
+                Ok(file)
+            }
+            Err(error) => Err(error.into()),
         }
-        Err(error) => Err(error.into()),
+    }
+    #[cfg(not(windows))]
+    {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(path) {
+            Ok(file) => Ok(file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                check_private_file(path)?;
+                Ok(OpenOptions::new().read(true).write(true).open(path)?)
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 }
 
@@ -1707,10 +1761,15 @@ fn sync_dir(path: &Path) -> Result<()> {
             .with_context(|| format!("sync directory {}", path.display()))?;
         Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        crate::platform::sync_dir_windows(path)
+            .with_context(|| format!("sync directory {}", path.display()))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = path;
-        anyhow::bail!("directory durability is only supported on Unix");
+        anyhow::bail!("directory durability is only supported on Unix or Windows");
     }
 }
 

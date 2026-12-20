@@ -27,6 +27,7 @@ pub const METHOD_HANDSHAKE: &str = "workspace.handshake";
 pub const METHOD_CAPABILITIES: &str = "workspace.capabilities";
 
 pub const METHOD_SSH_PROBE: &str = "ssh.probe";
+pub const METHOD_SSH_BROWSE: &str = "ssh.browse";
 pub const METHOD_SSH_INSTALL_HELPER: &str = "ssh.install_helper";
 pub const METHOD_SSH_OPEN: &str = "ssh.open";
 pub const METHOD_SSH_CLOSE: &str = "ssh.close";
@@ -348,6 +349,8 @@ pub struct SshProbeResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canonical_root: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_home: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_helper_version: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub installed_helper_versions: Vec<String>,
@@ -357,6 +360,53 @@ pub struct SshProbeResult {
     pub host_key: Option<HostKeyInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SshBrowseParams {
+    pub target: SshTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_host_key_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_secret: Option<String>,
+}
+
+impl std::fmt::Debug for SshBrowseParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshBrowseParams")
+            .field("target", &self.target)
+            .field("directory", &self.directory)
+            .field("trust_host_key_sha256", &self.trust_host_key_sha256)
+            .field(
+                "auth_secret",
+                &self.auth_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SshBrowseEntry {
+    pub name: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SshBrowseResult {
+    pub current: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<String>,
+    #[serde(default)]
+    pub directories: Vec<SshBrowseEntry>,
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]

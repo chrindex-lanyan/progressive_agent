@@ -481,11 +481,19 @@ pub(super) async fn run(
         "HTTP listener could not bind",
     )?;
     let actual = listener.local_addr()?;
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let stop = CancellationToken::new();
     let stop_signal = stop.clone();
+    #[cfg(unix)]
+    let signal = {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::spawn(async move {
+            tokio::select! { _=term.recv()=>{},_=tokio::signal::ctrl_c()=>{},_=stop_signal.cancelled()=>{} }
+            stop_signal.cancel();
+        })
+    };
+    #[cfg(not(unix))]
     let signal = tokio::spawn(async move {
-        tokio::select! { _=term.recv()=>{},_=tokio::signal::ctrl_c()=>{},_=stop_signal.cancelled()=>{} }
+        tokio::select! { _=tokio::signal::ctrl_c()=>{},_=stop_signal.cancelled()=>{} }
         stop_signal.cancel();
     });
     eprintln!("endpoint=http://{actual}");

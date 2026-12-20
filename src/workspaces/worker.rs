@@ -151,15 +151,23 @@ impl Worker {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .process_group(0);
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        command.process_group(0);
+        crate::platform::configure_no_window_tokio(&mut command);
         if let Some(id) = record.core_id {
             command.arg("--worker-workspace-id").arg(id.to_string());
         }
+        // Desktop uses PA_SHUTDOWN_ON_STDIN_EOF for the top-level Core host
+        // process; workspace workers own stdin for framed JSON-RPC control.
+        command.env_remove("PA_SHUTDOWN_ON_STDIN_EOF");
         for name in &host.remove_env {
             command.env_remove(name);
         }
         let mut child = command.spawn().map_err(|_| invalid_ready())?;
+        #[cfg(windows)]
+        let worker_job =
+            crate::platform::WindowsJob::attach_tokio_child(&child, "workspace worker");
         let mut writer = child.stdin.take().ok_or_else(invalid_ready)?;
         let _pid = child.id().ok_or_else(invalid_ready)?;
         let mut reader = BufReader::new(child.stdout.take().ok_or_else(invalid_ready)?);
@@ -219,12 +227,22 @@ impl Worker {
         let monitor_bridge = bridge.clone();
         let monitor_reaped = reaped.clone();
         tokio::spawn(async move {
+            #[cfg(windows)]
+            let worker_job = worker_job;
             tokio::select! {
                 _=stop.cancelled()=> {
-                    if tokio::time::timeout(STOP_TIMEOUT,child.wait()).await.is_err() { let _=child.kill().await; }
+                    if tokio::time::timeout(STOP_TIMEOUT,child.wait()).await.is_err() {
+                        #[cfg(windows)]
+                        if let Some(job) = &worker_job {
+                            job.terminate(1);
+                        }
+                        let _=child.kill().await;
+                    }
                 }
                 _=child.wait()=>{}
             }
+            #[cfg(windows)]
+            drop(worker_job);
             monitor_bridge.disconnect();
             let _ = writer_task.await;
             monitor_reaped.cancel();
@@ -265,7 +283,7 @@ impl Worker {
             }
             let ready: Ready =
                 serde_json::from_value(frame["params"].clone()).map_err(|_| invalid_ready())?;
-            if ready.workspace_path != record.path
+            if !crate::platform::paths_equal(&ready.workspace_path, &record.path)
                 || ready.device != record.identity.device
                 || ready.inode != record.identity.inode
                 || ready.max_clients == 0
@@ -565,7 +583,9 @@ impl Worker {
         let value: ObservedWorkspace =
             serde_json::from_value(workspace.clone()).map_err(|_| offline())?;
         let row = self.registry.get(self.route_id)?;
-        if value.workspace_id != self.core_id || value.workspace_dir != row.path {
+        if value.workspace_id != self.core_id
+            || !crate::platform::paths_equal(&value.workspace_dir, &row.path)
+        {
             self.bridge.disconnect();
             return Err(offline());
         }

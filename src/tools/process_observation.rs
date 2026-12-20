@@ -5,10 +5,12 @@ use serde_json::{Value, json};
 
 #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
 pub(super) use linux::{ObservationLease, ScriptObservation};
+#[cfg(windows)]
+pub(super) use windows_obs::{ObservationLease, ScriptObservation};
 
 #[derive(Default)]
 pub(crate) struct ProcessTracker {
-    #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+    #[cfg(any(all(target_os = "linux", not(target_env = "uclibc")), windows))]
     scripts: std::sync::OnceLock<Vec<std::sync::Arc<ScriptObservation>>>,
 }
 
@@ -19,7 +21,7 @@ impl ProcessTracker {
 
     pub(crate) fn inspect(&self) -> Value {
         let observed_at = Utc::now();
-        #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+        #[cfg(any(all(target_os = "linux", not(target_env = "uclibc")), windows))]
         let (processes, empty_reason): (Vec<Value>, _) = (
             self.scripts
                 .get()
@@ -34,7 +36,7 @@ impl ProcessTracker {
                 .collect(),
             "no_registered_scripts",
         );
-        #[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
+        #[cfg(not(any(all(target_os = "linux", not(target_env = "uclibc")), windows)))]
         let (processes, empty_reason): (Vec<Value>, _) = (Vec::new(), "unsupported_platform");
         // This aggregate is about script leaders ONLY, not descendants or groups.
         let (state, reason) = if processes.is_empty() {
@@ -445,7 +447,245 @@ mod tests {
     }
 }
 
-#[cfg(all(test, not(all(target_os = "linux", not(target_env = "uclibc")))))]
+#[cfg(windows)]
+mod windows_obs {
+    use super::ProcessTracker;
+    use crate::platform::ProcessReference;
+    use crate::tools::MAX_SCRIPTS;
+    use std::sync::{Arc, Mutex};
+    use tokio::process::Child;
+
+    type ProcessHandle = ProcessReference;
+
+    fn duplicate_process_handle(child: &Child) -> Result<ProcessHandle, &'static str> {
+        if child.raw_handle().is_none() {
+            return Err("spawn_identity_unavailable");
+        }
+        ProcessReference::duplicate_child(child).map_err(|_| "process_reference_unavailable")
+    }
+
+    enum Reference {
+        Unbound,
+        Bound(ProcessHandle),
+        Failed(&'static str),
+    }
+
+    enum Disposition {
+        Active,
+        Reaped { bound: bool },
+        OwnershipLost,
+        Released,
+    }
+
+    struct ObservationState {
+        reference: Reference,
+        disposition: Disposition,
+    }
+
+    impl Default for ObservationState {
+        fn default() -> Self {
+            Self {
+                reference: Reference::Unbound,
+                disposition: Disposition::Active,
+            }
+        }
+    }
+
+    #[derive(Default)]
+    pub(in crate::tools) struct ScriptObservation {
+        state: Mutex<ObservationState>,
+    }
+
+    impl ProcessTracker {
+        pub(in crate::tools) fn prepare_scripts(&self, count: usize) {
+            self.scripts.get_or_init(|| {
+                (0..count.min(MAX_SCRIPTS))
+                    .map(|_| Arc::default())
+                    .collect()
+            });
+        }
+        pub(in crate::tools) fn script(&self, index: usize) -> Option<Arc<ScriptObservation>> {
+            self.scripts.get()?.get(index).cloned()
+        }
+    }
+
+    pub(in crate::tools) struct ObservationLease {
+        slot: Arc<ScriptObservation>,
+        finalized: bool,
+    }
+
+    impl ObservationLease {
+        pub(in crate::tools) fn reaped(mut self) {
+            self.finalized = true;
+            let mut state = self.slot.lock();
+            let bound = match std::mem::replace(&mut state.reference, Reference::Unbound) {
+                Reference::Bound(_handle) => true,
+                other => {
+                    state.reference = other;
+                    false
+                }
+            };
+            state.disposition = Disposition::Reaped { bound };
+        }
+
+        pub(in crate::tools) fn ownership_lost(mut self) {
+            self.finalized = true;
+            let mut state = self.slot.lock();
+            state.reference = Reference::Unbound;
+            state.disposition = Disposition::OwnershipLost;
+        }
+
+        pub(in crate::tools) fn released(mut self) {
+            self.finalized = true;
+            let mut state = self.slot.lock();
+            state.reference = Reference::Unbound;
+            state.disposition = Disposition::Released;
+        }
+    }
+
+    impl Drop for ObservationLease {
+        fn drop(&mut self) {
+            if !self.finalized {
+                let mut state = self.slot.lock();
+                state.reference = Reference::Unbound;
+                state.disposition = Disposition::Released;
+            }
+        }
+    }
+
+    impl ScriptObservation {
+        fn lock(&self) -> std::sync::MutexGuard<'_, ObservationState> {
+            self.state.lock().unwrap_or_else(|error| error.into_inner())
+        }
+
+        pub(in crate::tools) fn bind(self: Arc<Self>, child: &Child) -> ObservationLease {
+            let reference = match duplicate_process_handle(child) {
+                Ok(handle) => Reference::Bound(handle),
+                Err(reason) => Reference::Failed(reason),
+            };
+            {
+                let mut state = self.lock();
+                state.reference = reference;
+                state.disposition = Disposition::Active;
+            }
+            ObservationLease {
+                slot: self,
+                finalized: false,
+            }
+        }
+
+        pub(super) fn inspect(&self) -> (&'static str, &'static str) {
+            let state = self.lock();
+            match &state.disposition {
+                Disposition::OwnershipLost => ("unverifiable", "process_ownership_lost"),
+                Disposition::Released => ("unverifiable", "supervisor_released"),
+                Disposition::Reaped { bound: true } => {
+                    ("exited", "bound_leader_absent_after_owned_reap")
+                }
+                Disposition::Reaped { bound: false } | Disposition::Active => {
+                    match &state.reference {
+                        Reference::Failed(reason) => ("unverifiable", reason),
+                        Reference::Unbound => ("unverifiable", "no_spawn_observed"),
+                        Reference::Bound(handle) => match handle.has_exited() {
+                            Ok(true) => ("exited", "bound_leader_exit_observed"),
+                            Ok(false) => ("alive", "bound_leader_observed_alive"),
+                            Err(_) => ("unverifiable", "process_ownership_lost"),
+                        },
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::process::Stdio;
+        use std::time::Duration;
+        use tokio::process::Command;
+
+        fn comspec() -> std::ffi::OsString {
+            std::env::var_os("COMSPEC")
+                .unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows\System32\cmd.exe"))
+        }
+
+        #[tokio::test]
+        async fn handle_observation_tracks_exited_leader_before_and_after_reap() {
+            let tracker = ProcessTracker::new();
+            tracker.prepare_scripts(1);
+            let slot = tracker.script(0).unwrap();
+            let mut child = Command::new(comspec())
+                .args(["/C", "exit /b 7"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn");
+            let lease = slot.clone().bind(&child);
+            let mut observed = slot.inspect();
+            for _ in 0..500 {
+                if observed.0 == "exited" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                observed = slot.inspect();
+            }
+            assert_eq!(observed, ("exited", "bound_leader_exit_observed"));
+            assert_eq!(tracker.inspect()["state"], "exited");
+            assert_eq!(tracker.inspect()["processes"][0]["state"], "exited");
+            assert_eq!(child.wait().await.expect("wait").code(), Some(7));
+            lease.reaped();
+            assert_eq!(
+                slot.inspect(),
+                ("exited", "bound_leader_absent_after_owned_reap")
+            );
+        }
+
+        #[tokio::test]
+        async fn handle_observation_reports_alive_and_release_states() {
+            let tracker = ProcessTracker::new();
+            tracker.prepare_scripts(1);
+            let slot = tracker.script(0).unwrap();
+            let mut child = Command::new(comspec())
+                .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn");
+            let _job = crate::platform::WindowsJob::attach_tokio_child(&child, "test");
+            let lease = slot.clone().bind(&child);
+            assert_eq!(slot.inspect(), ("alive", "bound_leader_observed_alive"));
+            drop(_job);
+            let _ = child.wait().await;
+            lease.ownership_lost();
+            assert_eq!(slot.inspect(), ("unverifiable", "process_ownership_lost"));
+
+            let released = ProcessTracker::new();
+            released.prepare_scripts(1);
+            let released_slot = released.script(0).unwrap();
+            let mut other = Command::new(comspec())
+                .args(["/C", "exit /b 0"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn");
+            let other_lease = released_slot.clone().bind(&other);
+            other_lease.released();
+            assert_eq!(
+                released_slot.inspect(),
+                ("unverifiable", "supervisor_released")
+            );
+            let _ = other.wait().await;
+        }
+    }
+}
+
+#[cfg(all(
+    test,
+    not(any(all(target_os = "linux", not(target_env = "uclibc")), windows))
+))]
 #[test]
 fn unsupported_platform_never_claims_a_process_or_group_state() {
     let v = ProcessTracker::new().inspect();

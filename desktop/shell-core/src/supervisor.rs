@@ -2,14 +2,26 @@
 
 use std::fmt;
 use std::fs::{File, OpenOptions};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+const DROP_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[cfg(unix)]
 use nix::errno::Errno;
+#[cfg(unix)]
 use nix::sys::signal::{Signal, kill};
+#[cfg(unix)]
 use nix::unistd::Pid;
 
 use crate::ingress::build_ingress_json;
@@ -60,21 +72,132 @@ impl fmt::Debug for CoreSpec<'_> {
     }
 }
 
+#[cfg(windows)]
+struct WindowsJob {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+// SAFETY: A Win32 Job Object handle is process-wide kernel state synchronized by the OS.
+unsafe impl Send for WindowsJob {}
+#[cfg(windows)]
+// SAFETY: A Win32 Job Object handle is process-wide kernel state synchronized by the OS.
+unsafe impl Sync for WindowsJob {}
+
+#[cfg(windows)]
+impl WindowsJob {
+    fn new() -> std::io::Result<Self> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+
+        // SAFETY: Null security attributes and null name create an anonymous Job Object.
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: `handle` is valid and `info` matches `JobObjectExtendedLimitInformation`.
+        let ok = unsafe {
+            SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            // SAFETY: `handle` is valid and not yet wrapped in `Self`.
+            unsafe {
+                CloseHandle(handle);
+            }
+            return Err(err);
+        }
+        Ok(Self { handle })
+    }
+
+    fn assign_raw_handle(
+        &self,
+        process_handle: windows_sys::Win32::Foundation::HANDLE,
+    ) -> std::io::Result<()> {
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+        // SAFETY: Both handles are valid kernel handles owned by this process.
+        let ok = unsafe { AssignProcessToJobObject(self.handle, process_handle) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn terminate(&self, exit_code: u32) {
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        // SAFETY: `self.handle` is a valid Job Object handle until `Drop`.
+        let _ = unsafe { TerminateJobObject(self.handle, exit_code) };
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsJob {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        // SAFETY: Terminate all remaining processes in the tree before closing the Job handle.
+        unsafe {
+            TerminateJobObject(self.handle, 1);
+            CloseHandle(self.handle);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn bind_windows_job(
+    mut child: Child,
+    job: WindowsJob,
+    executable: &std::path::Path,
+) -> Result<(Child, Option<WindowsJob>)> {
+    if let Err(error) = job.assign_raw_handle(child.as_raw_handle() as _) {
+        // If Core exited immediately (e.g. invalid config or lock conflict) before
+        // `AssignProcessToJobObject` ran, Windows returns `ERROR_ACCESS_DENIED`
+        // (`STATUS_PROCESS_IS_TERMINATING`). Return the child so `wait_ready`
+        // observes its exit status and inspects `core.stderr.log` instead of
+        // masking the root cause with a misleading Job Object error.
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return Ok((child, None));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(Error::Process(format!(
+            "cannot assign {} to Windows Job Object (AssignProcessToJobObject): {error}",
+            executable.display()
+        )));
+    }
+    Ok((child, Some(job)))
+}
+
 pub struct CoreProcess {
     child: Child,
+    #[cfg(unix)]
     process_group: i32,
+    #[cfg(windows)]
+    job: Option<WindowsJob>,
+    #[cfg(windows)]
+    shutdown_pipe: Option<std::process::ChildStdin>,
     executable: PathBuf,
     group_terminated: bool,
 }
 
 impl fmt::Debug for CoreProcess {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("CoreProcess")
-            .field("pid", &self.child.id())
-            .field("process_group", &self.process_group)
-            .field("executable", &self.executable)
-            .finish()
+        let mut s = formatter.debug_struct("CoreProcess");
+        s.field("pid", &self.child.id());
+        #[cfg(unix)]
+        s.field("process_group", &self.process_group);
+        s.field("executable", &self.executable).finish()
     }
 }
 
@@ -91,37 +214,74 @@ impl CoreProcess {
             .env("PA_DATA_DIR", &spec.data_dir)
             .env("PA_DEBUG_UI_TOKEN", spec.token.expose())
             .env("PA_INGRESS_CONFIG_JSON", ingress)
-            .stdin(Stdio::null())
             .stdout(Stdio::from(stdout))
-            .stderr(Stdio::from(stderr))
+            .stderr(Stdio::from(stderr));
+        #[cfg(unix)]
+        {
+            command.stdin(Stdio::null());
             // A dedicated process group lets shutdown cover workspace workers
             // and plugin children, not just the Core process itself.
-            .process_group(0);
-        let parent = std::process::id() as libc::pid_t;
-        // SAFETY: the closure only performs async-signal-safe libc calls. If
-        // the parent dies between fork and prctl, getppid() detects the change
-        // and the child exits instead of surviving as an orphan.
-        unsafe {
-            command.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong) == -1 {
-                    return Err(std::io::Error::from_raw_os_error(*libc::__errno_location()));
-                }
-                if libc::getppid() != parent {
-                    libc::_exit(0);
-                }
-                Ok(())
-            });
+            command.process_group(0);
+            let parent = std::process::id() as libc::pid_t;
+            // SAFETY: the closure only performs async-signal-safe libc calls. If
+            // the parent dies between fork and prctl, getppid() detects the change
+            // and the child exits instead of surviving as an orphan.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong) == -1 {
+                        return Err(std::io::Error::from_raw_os_error(*libc::__errno_location()));
+                    }
+                    if libc::getppid() != parent {
+                        libc::_exit(0);
+                    }
+                    Ok(())
+                });
+            }
         }
-        let child = command.spawn().map_err(|error| {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+            // Pipe stdin as a lightweight graceful-shutdown & parent-death
+            // channel: closing the write end (either on Desktop quit or Desktop
+            // crash) wakes Core's signal handler so it can drain cleanly before
+            // the Job Object fallback terminates the process tree.
+            command
+                .stdin(Stdio::piped())
+                .env("PA_SHUTDOWN_ON_STDIN_EOF", "1")
+                .creation_flags(CREATE_NO_WINDOW);
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            command.stdin(Stdio::null());
+        }
+        #[cfg(windows)]
+        let windows_job = WindowsJob::new().map_err(|error| {
+            Error::Process(format!(
+                "cannot create Windows Job Object for {}: {error}",
+                spec.executable.display()
+            ))
+        })?;
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut child = command.spawn().map_err(|error| {
             Error::Process(format!(
                 "cannot start {}: {error}",
                 spec.executable.display()
             ))
         })?;
+        #[cfg(unix)]
         let process_group = child.id() as i32;
+        #[cfg(windows)]
+        let shutdown_pipe = child.stdin.take();
+        #[cfg(windows)]
+        let (child, job) = bind_windows_job(child, windows_job, &spec.executable)?;
         Ok(Self {
             child,
+            #[cfg(unix)]
             process_group,
+            #[cfg(windows)]
+            job,
+            #[cfg(windows)]
+            shutdown_pipe,
             executable: spec.executable,
             group_terminated: false,
         })
@@ -140,6 +300,7 @@ impl CoreProcess {
         })
     }
 
+    #[cfg(unix)]
     fn signal_group(&self, signal: Signal) -> Result<()> {
         match kill(Pid::from_raw(-self.process_group), signal) {
             Ok(()) | Err(Errno::ESRCH) => Ok(()),
@@ -150,6 +311,7 @@ impl CoreProcess {
         }
     }
 
+    #[cfg(unix)]
     fn group_alive(&self) -> bool {
         matches!(
             kill(Pid::from_raw(-self.process_group), None),
@@ -157,6 +319,7 @@ impl CoreProcess {
         )
     }
 
+    #[cfg(unix)]
     fn terminate_remaining_group(&mut self, grace: Duration) -> Result<()> {
         if self.group_terminated {
             return Ok(());
@@ -178,46 +341,124 @@ impl CoreProcess {
         Ok(())
     }
 
-    /// Terminate Core and its entire process group, returning the final exit
-    /// status. Core receives SIGTERM first and gets `grace` to finish its own
-    /// cancellation and worker reaping; survivors get SIGKILL even if the
-    /// leader process already exited.
-    pub fn shutdown(&mut self, grace: Duration) -> Result<ExitStatus> {
-        if let Some(status) = self.try_wait()? {
-            self.terminate_remaining_group(grace)?;
-            return Ok(status);
-        }
-        self.signal_group(Signal::SIGTERM)?;
-        let deadline = Instant::now() + grace;
+    #[cfg(windows)]
+    fn wait_bounded(&mut self, timeout: Duration) -> Result<Option<ExitStatus>> {
+        let deadline = Instant::now() + timeout;
         loop {
             if let Some(status) = self.try_wait()? {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                self.terminate_remaining_group(remaining)?;
+                return Ok(Some(status));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(20).min(deadline - now));
+        }
+    }
+
+    /// Terminate Core and its entire process tree, returning the final exit
+    /// status. On Linux Core receives SIGTERM first and gets `grace` before
+    /// SIGKILL; on Windows the assigned Job Object terminates the full tree.
+    pub fn shutdown(&mut self, grace: Duration) -> Result<ExitStatus> {
+        #[cfg(unix)]
+        {
+            if let Some(status) = self.try_wait()? {
+                self.terminate_remaining_group(grace)?;
                 return Ok(status);
             }
-            if Instant::now() >= deadline {
-                break;
+            self.signal_group(Signal::SIGTERM)?;
+            let deadline = Instant::now() + grace;
+            loop {
+                if let Some(status) = self.try_wait()? {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    self.terminate_remaining_group(remaining)?;
+                    return Ok(status);
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
             }
-            std::thread::sleep(Duration::from_millis(20));
+            self.signal_group(Signal::SIGKILL)?;
+            let status = self.child.wait().map_err(|error| {
+                Error::Process(format!(
+                    "cannot reap {}: {error}",
+                    self.executable.display()
+                ))
+            })?;
+            self.group_terminated = true;
+            Ok(status)
         }
-        self.signal_group(Signal::SIGKILL)?;
-        let status = self.child.wait().map_err(|error| {
-            Error::Process(format!(
-                "cannot reap {}: {error}",
-                self.executable.display()
-            ))
-        })?;
-        self.group_terminated = true;
-        Ok(status)
+        #[cfg(windows)]
+        {
+            if let Some(status) = self.try_wait()? {
+                drop(self.shutdown_pipe.take());
+                if !self.group_terminated {
+                    if let Some(job) = &self.job {
+                        job.terminate(1);
+                    }
+                    self.group_terminated = true;
+                }
+                return Ok(status);
+            }
+            // Give Core a graceful shutdown window by closing the stdin pipe first.
+            if let Some(pipe) = self.shutdown_pipe.take() {
+                drop(pipe);
+                if let Some(status) = self.wait_bounded(grace)? {
+                    if let Some(job) = &self.job {
+                        job.terminate(1);
+                    }
+                    self.group_terminated = true;
+                    return Ok(status);
+                }
+            }
+            if let Some(job) = &self.job {
+                job.terminate(1);
+            } else {
+                let _ = self.child.kill();
+            }
+            let force_wait = grace.min(DROP_WAIT_TIMEOUT);
+            match self.wait_bounded(force_wait)? {
+                Some(status) => {
+                    self.group_terminated = true;
+                    Ok(status)
+                }
+                None => {
+                    let _ = self.child.kill();
+                    let _ = self.wait_bounded(DROP_WAIT_TIMEOUT);
+                    self.group_terminated = true;
+                    Err(Error::Process(format!(
+                        "timed out waiting for {} to exit after Job Object termination; process was force-killed",
+                        self.executable.display()
+                    )))
+                }
+            }
+        }
     }
 }
 
 impl Drop for CoreProcess {
     fn drop(&mut self) {
-        if !self.group_terminated {
+        if self.group_terminated {
+            return;
+        }
+        #[cfg(unix)]
+        {
             let _ = self.signal_group(Signal::SIGKILL);
             if matches!(self.child.try_wait(), Ok(None)) {
                 let _ = self.child.wait();
+            }
+            self.group_terminated = true;
+        }
+        #[cfg(windows)]
+        {
+            if let Some(job) = &self.job {
+                job.terminate(1);
+            } else {
+                let _ = self.child.kill();
+            }
+            if !matches!(self.wait_bounded(DROP_WAIT_TIMEOUT), Ok(Some(_))) {
+                let _ = self.child.kill();
             }
             self.group_terminated = true;
         }
@@ -226,10 +467,11 @@ impl Drop for CoreProcess {
 
 fn core_log(data_dir: &std::path::Path, name: &str) -> Result<File> {
     let path = data_dir.join(name);
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options
         .open(&path)
         .map_err(|error| Error::Process(format!("cannot open {}: {error}", path.display())))
 }
@@ -237,14 +479,21 @@ fn core_log(data_dir: &std::path::Path, name: &str) -> Result<File> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
     use super::*;
 
     fn test_spec<'a>(token: &'a SecretToken, data_dir: &std::path::Path) -> CoreSpec<'a> {
+        #[cfg(unix)]
+        let executable = PathBuf::from("/bin/sh");
+        #[cfg(windows)]
+        let executable = PathBuf::from(
+            std::env::var_os("COMSPEC").unwrap_or_else(|| std::ffi::OsString::from("cmd.exe")),
+        );
         CoreSpec {
-            executable: PathBuf::from("/bin/sh"),
+            executable,
             args: Vec::new(),
             data_dir: data_dir.to_path_buf(),
             current_dir: data_dir.to_path_buf(),
@@ -263,6 +512,7 @@ mod tests {
         assert!(!rendered.contains(&"b".repeat(32)));
     }
 
+    #[cfg(unix)]
     #[test]
     fn shutdown_terminates_a_cooperative_process() {
         let dir = tempfile::tempdir().unwrap();
@@ -291,6 +541,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn forced_shutdown_reaps_an_unkillable_signal_handler() {
         let dir = tempfile::tempdir().unwrap();
@@ -310,6 +561,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 
+    #[cfg(unix)]
     #[test]
     fn shutdown_terminates_the_process_group() {
         let dir = tempfile::tempdir().unwrap();
@@ -344,6 +596,7 @@ mod tests {
         panic!("worker {worker} survived process-group shutdown");
     }
 
+    #[cfg(unix)]
     #[test]
     fn spawn_injects_the_desktop_core_contract() {
         let dir = tempfile::tempdir().unwrap();
@@ -376,6 +629,7 @@ mod tests {
         assert_eq!(lines[2], crate::ingress::build_ingress_json(45678, 60));
     }
 
+    #[cfg(unix)]
     #[test]
     fn process_logs_are_private() {
         let dir = tempfile::tempdir().unwrap();
@@ -394,6 +648,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn shutdown_reaps_orphans_after_leader_exits() {
         let dir = tempfile::tempdir().unwrap();
@@ -439,6 +694,125 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         panic!("orphan {orphan} survived post-exit process-group shutdown");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_spawn_injects_contract_and_job_object_terminates_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = SecretToken::from_value("a".repeat(64)).unwrap();
+        let mut spec = test_spec(&token, dir.path());
+        spec.port = 45678;
+        spec.args = vec![
+            "/C".into(),
+            "echo %PA_DATA_DIR%& echo %PA_DEBUG_UI_TOKEN%& echo %PA_INGRESS_CONFIG_JSON%".into(),
+        ];
+        let mut process = CoreProcess::spawn(spec).unwrap();
+        for _ in 0..100 {
+            if process.try_wait().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let status = process.shutdown(Duration::from_secs(1)).unwrap();
+        assert!(status.success());
+        let stdout = fs::read_to_string(dir.path().join("core.stdout.log")).unwrap();
+        let lines: Vec<&str> = stdout.lines().map(str::trim).collect();
+        assert_eq!(lines[0], dir.path().display().to_string());
+        assert_eq!(lines[1], token.expose());
+        assert_eq!(lines[2], crate::ingress::build_ingress_json(45678, 60));
+
+        // Verify a long-running process is terminated non-zero via Job Object.
+        let mut sleeper = test_spec(&token, dir.path());
+        sleeper.args = vec!["/C".into(), "ping -n 30 127.0.0.1 >nul".into()];
+        let mut running = CoreProcess::spawn(sleeper).unwrap();
+        assert!(running.try_wait().unwrap().is_none());
+        let term_status = running.shutdown(Duration::from_secs(2)).unwrap();
+        assert!(!term_status.success());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn assign_raw_handle_surfaces_win32_errors() {
+        use std::os::windows::io::AsRawHandle;
+        let job = WindowsJob::new().unwrap();
+        // A file handle is a real kernel handle but not a process, so binding
+        // must fail. `INVALID_HANDLE_VALUE` must not be used here: it is the
+        // current-process pseudo-handle, and binding it would put this test
+        // process into the Job Object that terminates its members on Drop.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("not-a-process.txt");
+        std::fs::write(&path, b"x").unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let error = job
+            .assign_raw_handle(file.as_raw_handle() as _)
+            .expect_err("non-process handle must fail to bind");
+        assert!(error.raw_os_error().is_some(), "{error}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shutdown_times_out_when_job_assignment_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ping = std::env::var_os("SystemRoot")
+            .map(|root| PathBuf::from(root).join("System32").join("ping.exe"))
+            .filter(|path| path.is_file())
+            .unwrap_or_else(|| PathBuf::from("ping.exe"));
+        let child = Command::new(&ping)
+            .args(["-n", "60", "127.0.0.1"])
+            .current_dir(dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        // Simulate a failed `AssignProcessToJobObject`: the Job Object exists
+        // but does not contain the child, so `TerminateJobObject` cannot stop
+        // it. Shutdown must time out, force-kill the child, and return an
+        // explicit error instead of blocking forever in `wait`.
+        let job = WindowsJob::new().unwrap();
+        let mut process = CoreProcess {
+            child,
+            job: Some(job),
+            shutdown_pipe: None,
+            executable: ping,
+            group_terminated: false,
+        };
+        let started = std::time::Instant::now();
+        let error = process.shutdown(Duration::from_millis(150)).unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "shutdown blocked on an unbound Job Object"
+        );
+        assert!(error.to_string().contains("timed out"), "{error}");
+        let mut reaped = false;
+        for _ in 0..100 {
+            if process.try_wait().unwrap().is_some() {
+                reaped = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(reaped, "timed-out child was not force-killed");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_shutdown_uses_graceful_stdin_eof_before_job_termination() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = SecretToken::from_value("b".repeat(64)).unwrap();
+        let mut spec = test_spec(&token, dir.path());
+        // `set /p` blocks while stdin stays open and exits 0 as soon as Desktop
+        // drops its stdin pipe write end, proving graceful exit happens before
+        // `TerminateJobObject` (which would exit non-zero).
+        spec.args = vec!["/C".into(), "set /p _= & exit /b 0".into()];
+        let mut process = CoreProcess::spawn(spec).unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(process.try_wait().unwrap().is_none());
+        let started = std::time::Instant::now();
+        let status = process.shutdown(Duration::from_secs(5)).unwrap();
+        assert!(status.success(), "expected clean exit 0, got {status:?}");
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     #[test]

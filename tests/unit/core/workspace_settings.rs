@@ -1,6 +1,7 @@
 use super::*;
 use crate::workspace_settings::WorkspaceSettings;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
@@ -15,6 +16,7 @@ fn setup() -> (
     fs::create_dir(root.path().join("data")).unwrap();
     fs::create_dir(root.path().join("first")).unwrap();
     fs::create_dir(root.path().join("second")).unwrap();
+    #[cfg(unix)]
     for name in ["data", "first", "second"] {
         std::fs::set_permissions(
             root.path().join(name),
@@ -22,8 +24,8 @@ fn setup() -> (
         )
         .unwrap();
     }
-    let first = std::fs::canonicalize(root.path().join("first")).unwrap();
-    let second = std::fs::canonicalize(root.path().join("second")).unwrap();
+    let first = crate::platform::canonicalize_normalized(&root.path().join("first")).unwrap();
+    let second = crate::platform::canonicalize_normalized(&root.path().join("second")).unwrap();
     let store = Storage::open(&root.path().join("data"), &first).unwrap();
     let core = Core::new(store, 1);
     let owner = WorkspaceSettings::new(root.path().join("data"), &first);
@@ -142,9 +144,11 @@ async fn workspace_capability_is_absent_before_wiring() {
     let root = tempfile::tempdir().unwrap();
     let data = root.path().join("data");
     fs::create_dir(&data).unwrap();
+    #[cfg(unix)]
     std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
     let workspace = root.path().join("workspace");
     fs::create_dir(&workspace).unwrap();
+    #[cfg(unix)]
     std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o700)).unwrap();
     let store = Storage::open(&data, &workspace).unwrap();
     let core = Core::new(store, 1);

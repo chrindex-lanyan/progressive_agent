@@ -781,7 +781,7 @@ fn pa_data_dir_overrides_workspaces_data_dir_after_anchoring() {
     std::fs::write(
         &cfg_path,
         format!(
-            "[workspaces]\ndata_dir = \"{}\"\nallowed_roots = [\"{}\"]\n",
+            "[workspaces]\ndata_dir = '{}'\nallowed_roots = ['{}']\n",
             toml_ws.display(),
             root.display()
         ),

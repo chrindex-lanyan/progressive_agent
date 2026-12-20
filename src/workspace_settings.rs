@@ -290,7 +290,8 @@ impl WorkspaceSettings {
     }
 
     fn validate_fs_path(&self, path: &Path, allow_symlink: bool) -> Result<String, PathError> {
-        let canonical = fs::canonicalize(path).map_err(|_| PathError::NotFound)?;
+        let canonical =
+            crate::platform::canonicalize_normalized(path).map_err(|_| PathError::NotFound)?;
         let metadata = fs::metadata(&canonical).map_err(|_| PathError::Unreadable)?;
         if !metadata.is_dir() {
             return Err(PathError::NotDirectory);
@@ -299,20 +300,21 @@ impl WorkspaceSettings {
             return Err(PathError::Root);
         }
         if !allow_symlink
-            && fs::symlink_metadata(path).is_ok_and(|item| item.file_type().is_symlink())
+            && fs::symlink_metadata(path).is_ok_and(|item| crate::platform::is_reparse_point(&item))
         {
             return Err(PathError::IdentityChanged);
         }
-        let canonical = canonical.to_str().ok_or(PathError::NotUtf8)?.to_owned();
-        if !allow_symlink && canonical != path.to_str().unwrap_or("") {
+        if !allow_symlink && !crate::platform::paths_equal(&canonical, path) {
             return Err(PathError::IdentityChanged);
         }
+        let canonical = canonical.to_str().ok_or(PathError::NotUtf8)?.to_owned();
         if fs::read_dir(&canonical).is_err() {
             return Err(PathError::Unreadable);
         }
-        let data_dir = fs::canonicalize(&self.data_dir).unwrap_or_else(|_| self.data_dir.clone());
+        let data_dir = crate::platform::canonicalize_normalized(&self.data_dir)
+            .unwrap_or_else(|_| self.data_dir.clone());
         let canonical_path = Path::new(&canonical);
-        if canonical_path == data_dir || canonical_path.starts_with(&data_dir) {
+        if crate::platform::path_within_root(canonical_path, &data_dir) {
             return Err(PathError::DataDirOverlap);
         }
         Ok(canonical)

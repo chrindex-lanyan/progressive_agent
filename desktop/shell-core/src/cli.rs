@@ -42,7 +42,7 @@ pub fn usage_text(program: &str) -> String {
             "  -V, --version            Print version information and exit\n",
             "\n",
             "Data directory precedence:\n",
-            "  --data-dir > PA_DATA_DIR > data_dir in --config > ~/.progressive-agent > XDG state dir",
+            "  --data-dir > PA_DATA_DIR > data_dir in --config > ~/.progressive-agent",
         ),
         program = program,
     )
@@ -265,6 +265,28 @@ mod tests {
 
     #[test]
     fn parses_config_and_data_dir_in_short_long_and_equals_forms() {
+        #[cfg(unix)]
+        let (cwd, cfg_out, data_out, eq_cfg, eq_data, eq_cwd, proj_cwd, proj_data) = (
+            Path::new("/home/user/repo"),
+            PathBuf::from("/home/user/repo/config/local.toml"),
+            PathBuf::from("/home/user/.progressive-agent"),
+            "--config=/etc/pa/config.toml",
+            "--data-dir=/var/lib/pa",
+            Path::new("/tmp"),
+            Path::new("/home/user/proj"),
+            PathBuf::from("/home/user/proj/.progressive-agent"),
+        );
+        #[cfg(windows)]
+        let (cwd, cfg_out, data_out, eq_cfg, eq_data, eq_cwd, proj_cwd, proj_data) = (
+            Path::new(r"C:\Users\user\repo"),
+            PathBuf::from(r"C:\Users\user\repo\config\local.toml"),
+            PathBuf::from(r"C:\Users\user\.progressive-agent"),
+            r"--config=C:\etc\pa\config.toml",
+            r"--data-dir=C:\var\lib\pa",
+            Path::new(r"C:\tmp"),
+            Path::new(r"C:\Users\user\proj"),
+            PathBuf::from(r"C:\Users\user\proj\.progressive-agent"),
+        );
         let action = parse_args(
             [
                 "pa-desktop",
@@ -273,26 +295,19 @@ mod tests {
                 "--data-dir",
                 "../.progressive-agent",
             ],
-            Path::new("/home/user/repo"),
+            cwd,
         )
         .unwrap();
         assert_eq!(
             action,
             CliAction::Run(LaunchOptions {
-                config_path: Some(PathBuf::from("/home/user/repo/config/local.toml")),
-                data_dir: Some(PathBuf::from("/home/user/.progressive-agent")),
+                config_path: Some(cfg_out),
+                data_dir: Some(data_out),
             })
         );
 
-        let eq = parse_args(
-            [
-                "pa-desktop",
-                "--config=/etc/pa/config.toml",
-                "--data-dir=/var/lib/pa",
-            ],
-            Path::new("/tmp"),
-        )
-        .unwrap();
+        let eq = parse_args(["pa-desktop", eq_cfg, eq_data], eq_cwd).unwrap();
+        #[cfg(unix)]
         assert_eq!(
             eq,
             CliAction::Run(LaunchOptions {
@@ -300,17 +315,21 @@ mod tests {
                 data_dir: Some(PathBuf::from("/var/lib/pa")),
             })
         );
+        #[cfg(windows)]
+        assert_eq!(
+            eq,
+            CliAction::Run(LaunchOptions {
+                config_path: Some(PathBuf::from(r"C:\etc\pa\config.toml")),
+                data_dir: Some(PathBuf::from(r"C:\var\lib\pa")),
+            })
+        );
 
-        let short_d = parse_args(
-            ["pa-desktop", "-d", ".progressive-agent"],
-            Path::new("/home/user/proj"),
-        )
-        .unwrap();
+        let short_d = parse_args(["pa-desktop", "-d", ".progressive-agent"], proj_cwd).unwrap();
         assert_eq!(
             short_d,
             CliAction::Run(LaunchOptions {
                 config_path: None,
-                data_dir: Some(PathBuf::from("/home/user/proj/.progressive-agent")),
+                data_dir: Some(proj_data),
             })
         );
     }
@@ -398,7 +417,7 @@ mod tests {
         fs::write(
             &rel_ws_cfg,
             format!(
-                "[workspaces]\ndata_dir = \"./ws-state\"\nallowed_roots = [\"{}\"]\n",
+                "[workspaces]\ndata_dir = \"./ws-state\"\nallowed_roots = ['{}']\n",
                 dir.path().display()
             ),
         )

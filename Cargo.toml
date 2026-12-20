@@ -7,8 +7,8 @@ license = "MIT"
 default-run = "progressive-agent"
 
 [workspace]
-members = ["crates/plugin-protocol", "crates/pa-remote-helper", "plugins/webui", "plugins/ssh"]
-default-members = [".", "crates/plugin-protocol", "crates/pa-remote-helper", "plugins/webui", "plugins/ssh"]
+members = ["crates/plugin-protocol", "crates/pa-remote-helper", "plugins/webui", "plugins/ssh", "plugins/deepseek"]
+default-members = [".", "crates/plugin-protocol", "crates/pa-remote-helper", "plugins/webui", "plugins/ssh", "plugins/deepseek"]
 resolver = "3"
 
 [[bin]]
@@ -21,7 +21,6 @@ anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 cap-std = "4"
-nix = { version = "0.30", features = ["signal", "process", "fs", "user"] }
 flexi_logger = "0.31"
 fs2 = "0.4"
 futures-util = { version = "0.3", features = ["sink"] }
@@ -46,6 +45,25 @@ zune-core = "0.5"
 zune-jpeg = "0.5"
 
 zeroize = "=1.9.1"
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.30", features = ["signal", "process", "fs", "user", "term"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Globalization",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Console",
+  "Win32_System_IO",
+  "Win32_System_JobObjects",
+  "Win32_System_Pipes",
+  "Win32_System_Threading",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
 
 [dev-dependencies]
 axum = { version = "0.8", features = ["ws"] }

@@ -261,7 +261,7 @@ fn absolute_paths_are_kept_unchanged() {
     fs::write(
             &path,
             format!(
-                "data_dir = \"{}\"\nworkspace_dir = \"{}\"\n\n[ingress]\nname = \"webui\"\ncommand = \"{}\"\n",
+                "data_dir = '{}'\nworkspace_dir = '{}'\n\n[ingress]\nname = \"webui\"\ncommand = '{}'\n",
                 absolute_data.display(),
                 directory.path().display(),
                 absolute_command.display()
@@ -413,7 +413,11 @@ fn provider_runtime_and_tools_defaults_are_unconfigured_and_bounded() {
 
 #[test]
 fn provider_runtime_and_tools_sections_parse() {
-    let config = parse(
+    #[cfg(windows)]
+    let sh_program = r"C:\Windows\System32\cmd.exe";
+    #[cfg(not(windows))]
+    let sh_program = "/bin/sh";
+    let config = parse(&format!(
         r#"
 [provider]
 profile = "deep_seek"
@@ -439,10 +443,10 @@ max_output_bytes = 65536
 max_file_bytes = 1048576
 
 [tools.executors.sh]
-program = "/bin/sh"
+program = '{sh_program}'
 env_allowlist = ["PATH"]
-"#,
-    );
+"#
+    ));
     let provider = config.provider.as_ref().expect("provider should parse");
     assert!(matches!(
         provider.profile,
@@ -467,7 +471,7 @@ env_allowlist = ["PATH"]
     assert_eq!(config.tools.max_output_bytes, 65536);
     assert_eq!(config.tools.max_file_bytes, 1048576);
     let executor = config.tools.executors.get("sh").expect("executor");
-    assert_eq!(executor.program, PathBuf::from("/bin/sh"));
+    assert_eq!(executor.program, PathBuf::from(sh_program));
     assert_eq!(executor.env_allowlist, vec!["PATH"]);
     assert!(config.validate().is_ok());
 
@@ -647,11 +651,16 @@ fn invalid_tool_limits_and_executors_are_rejected() {
     assert!(error.to_string().contains("tools.max_file_bytes"));
     config.tools.max_file_bytes = 8_388_608;
 
+    #[cfg(windows)]
+    let abs_program = r"C:\Windows\System32\cmd.exe";
+    #[cfg(not(windows))]
+    let abs_program = "/bin/sh";
+
     for index in 0..65 {
         config.tools.executors.insert(
             format!("executor{index}"),
             crate::tools::ExecutorSpec {
-                program: PathBuf::from("/bin/sh"),
+                program: PathBuf::from(abs_program),
                 env_allowlist: Vec::new(),
             },
         );
@@ -685,10 +694,10 @@ fn invalid_tool_limits_and_executors_are_rejected() {
         .expect_err("empty executor program must be rejected");
     assert!(error.to_string().contains("empty"));
 
-    config
-        .tools
-        .executors
-        .insert("sh".into(), spec(PathBuf::from("/bin/sh\u{0}"), Vec::new()));
+    config.tools.executors.insert(
+        "sh".into(),
+        spec(PathBuf::from(format!("{abs_program}\u{0}")), Vec::new()),
+    );
     let error = config
         .validate()
         .expect_err("NUL executor program must be rejected");
@@ -696,7 +705,7 @@ fn invalid_tool_limits_and_executors_are_rejected() {
 
     config.tools.executors.insert(
         "sh".into(),
-        spec(PathBuf::from("/bin/sh"), vec![String::from("1PATH")]),
+        spec(PathBuf::from(abs_program), vec![String::from("1PATH")]),
     );
     let error = config
         .validate()
@@ -706,13 +715,13 @@ fn invalid_tool_limits_and_executors_are_rejected() {
 
     config.tools.executors.insert(
         "sh".into(),
-        spec(PathBuf::from("/bin/sh"), vec![String::from("PATH")]),
+        spec(PathBuf::from(abs_program), vec![String::from("PATH")]),
     );
     assert!(config.validate().is_ok());
 
     config.tools.executors.insert(
         "bad/name".into(),
-        spec(PathBuf::from("/bin/sh"), Vec::new()),
+        spec(PathBuf::from(abs_program), Vec::new()),
     );
     let error = config
         .validate()
@@ -789,10 +798,14 @@ fn validation_does_not_read_the_environment_or_the_filesystem() {
 
     // A nonexistent absolute program is also accepted; the ToolHost checks
     // the real filesystem when it starts.
+    #[cfg(windows)]
+    let missing_program = PathBuf::from(r"C:\definitely\not\present\pa-executor.exe");
+    #[cfg(not(windows))]
+    let missing_program = PathBuf::from("/definitely/not/present/pa-executor");
     config.tools.executors.insert(
         "missing".into(),
         crate::tools::ExecutorSpec {
-            program: PathBuf::from("/definitely/not/present/pa-executor"),
+            program: missing_program,
             env_allowlist: Vec::new(),
         },
     );
@@ -812,6 +825,7 @@ fn validation_does_not_read_the_environment_or_the_filesystem() {
     assert!(!message.contains("not-a-url"));
 }
 
+#[cfg(unix)]
 #[test]
 fn shipped_example_configuration_remains_valid_without_a_provider() {
     let text = include_str!("../../../config/example.toml");
@@ -839,6 +853,7 @@ fn shipped_example_configuration_remains_valid_without_a_provider() {
     assert!(crate::tools::ToolSettings::default().executors.is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn shipped_default_configuration_remains_valid_without_a_provider() {
     let text = include_str!("../../../config/default.toml");
@@ -847,13 +862,54 @@ fn shipped_default_configuration_remains_valid_without_a_provider() {
         config.provider.is_none(),
         "the shipped default must stay in M0 mode"
     );
-    // Relative paths in config/default.toml stay anchored to config/.
     config.anchor(Path::new("/srv/progressive-agent/config"));
     assert!(config.validate().is_ok());
-    assert_eq!(
-        config.data_dir,
-        PathBuf::from("/srv/progressive-agent/.progressive-agent")
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("default.toml");
+    std::fs::write(&cfg_path, text).unwrap();
+    let (_, origin) = Config::load_tracking_startup(Some(&cfg_path), |_| None).unwrap();
+    assert!(
+        !origin.explicit_data_dir,
+        "shipped config/default.toml should leave data_dir unset so startup uses ~/.progressive-agent"
     );
+    assert!(!origin.explicit_workspace);
+}
+
+#[test]
+fn load_tracking_startup_distinguishes_explicit_data_dir_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = dir.path().join("plain.toml");
+    std::fs::write(&plain, "max_clients = 4\n").unwrap();
+    let (_, origin) = Config::load_tracking_startup(Some(&plain), |_| None).unwrap();
+    assert!(!origin.explicit_data_dir);
+    assert!(!origin.explicit_workspace);
+
+    let (_, env_origin) = Config::load_tracking_startup(Some(&plain), |name| {
+        (name == "PA_DATA_DIR").then(|| dir.path().join("override").into_os_string())
+    })
+    .unwrap();
+    assert!(env_origin.explicit_data_dir);
+
+    let explicit = dir.path().join("explicit.toml");
+    std::fs::write(&explicit, "data_dir = \"../custom\"\n").unwrap();
+    let (_, explicit_origin) = Config::load_tracking_startup(Some(&explicit), |_| None).unwrap();
+    assert!(explicit_origin.explicit_data_dir);
+
+    let ws = dir.path().join("ws.toml");
+    let ws_dir = dir.path().join("ws-state");
+    let allowed = dir.path().join("allowed");
+    std::fs::write(
+        &ws,
+        format!(
+            "[workspaces]\ndata_dir = '{}'\nallowed_roots = ['{}']\n",
+            ws_dir.display(),
+            allowed.display()
+        ),
+    )
+    .unwrap();
+    let (_, ws_origin) = Config::load_tracking_startup(Some(&ws), |_| None).unwrap();
+    assert!(ws_origin.explicit_data_dir);
 }
 
 #[test]

@@ -2289,9 +2289,13 @@ pub async fn execute_remote_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::plugin_supervisor::PluginSupervisor;
+    #[cfg(unix)]
     use crate::tools::ToolSettings;
+    #[cfg(unix)]
     use crate::workspace_backend::BackendResolver;
+    #[cfg(unix)]
     use std::sync::Arc;
 
     fn handshake(caps: &[&str]) -> HandshakeResult {
@@ -2475,6 +2479,7 @@ mod tests {
         assert_eq!(err.code, "remote_exec_unavailable");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn execute_remote_tools_end_to_end_via_workspace_plugin() {
         let temp = tempfile::tempdir().unwrap();

@@ -44,7 +44,12 @@ def _base_files() -> dict[str, tuple[bytes, int]]:
         "config/example.toml": (b"[ingress]\nport = 8787\n", 0o644),
         "Cargo.lock": (b"# lock\n", 0o644),
         "plugins/webui/webui": (b"#!/bin/sh\n", 0o755),
-        "plugins/python-deepseek/run.py": (b"# stdlib plugin\n", 0o644),
+        "plugins/deepseek/pa-provider-deepseek": (b"#!/bin/sh\n", 0o755),
+        "plugins/deepseek/plugin.json": (b'{"id":"deepseek","version":"0.2.0-rc.1+daf03f7"}\n', 0o644),
+        "plugins/ssh/pa-workspace-ssh": (b"#!/bin/sh\n", 0o755),
+        "plugins/ssh/plugin.json": (b'{"id":"ssh","version":"0.2.0-rc.1+daf03f7"}\n', 0o644),
+        "plugins/ssh/helpers/x86_64/pa-helper": (b"\x7fELF-x86_64-helper", 0o644),
+        "plugins/ssh/helpers/aarch64/pa-helper": (b"\x7fELF-aarch64-helper", 0o644),
     }
 
 
@@ -183,6 +188,10 @@ def refresh_manifest(root: Path) -> None:
     )
 
 
+@unittest.skipUnless(
+    os.name == "posix",
+    "Linux RC acceptance verifier requires POSIX file modes and archive permissions",
+)
 class ArchiveAcceptanceTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory(prefix="rc-verify-test-")
@@ -287,7 +296,16 @@ class ArchiveAcceptanceTests(unittest.TestCase):
         self.assertTrue((details["package_root"] / "plugins/webui/webui").is_file())
 
     def test_missing_required_file_is_rejected(self) -> None:
-        for rel in ("plugins/webui/webui", "config/default.toml"):
+        for rel in (
+            "plugins/webui/webui",
+            "config/default.toml",
+            "plugins/deepseek/pa-provider-deepseek",
+            "plugins/deepseek/plugin.json",
+            "plugins/ssh/pa-workspace-ssh",
+            "plugins/ssh/plugin.json",
+            "plugins/ssh/helpers/x86_64/pa-helper",
+            "plugins/ssh/helpers/aarch64/pa-helper",
+        ):
             with self.subTest(rel=rel):
                 archive = make_archive(self.root / ("missing-" + rel.replace("/", "-") + ".tar.gz"),
                                        omit={rel})
@@ -315,9 +333,22 @@ class ArchiveAcceptanceTests(unittest.TestCase):
             acceptance.validate_package(wrong, HEAD, VERSION)
 
     def test_wrong_executable_mode_is_rejected(self) -> None:
-        archive = make_archive(self.root / "mode.tar.gz", modes={"progressive-agent": 0o644})
-        with self.assertRaisesRegex(acceptance.AcceptanceError, "mode is not 0755"):
-            acceptance.verify_archive(archive, self._output(), HEAD, VERSION)
+        for rel in (
+            "progressive-agent",
+            "plugins/webui/webui",
+            "plugins/deepseek/pa-provider-deepseek",
+            "plugins/ssh/pa-workspace-ssh",
+        ):
+            with self.subTest(rel=rel):
+                tag = rel.replace("/", "-")
+                archive = make_archive(
+                    self.root / f"mode-{tag}.tar.gz",
+                    modes={rel: 0o644},
+                )
+                with self.assertRaisesRegex(acceptance.AcceptanceError, "mode is not 0755"):
+                    acceptance.verify_archive(
+                        archive, self._output(f"mode-{tag}"), HEAD, VERSION
+                    )
 
     def test_manifest_target_must_be_exact_x86_64_musl(self) -> None:
         archive = make_archive(self.root / "aarch64.tar.gz",
@@ -774,6 +805,7 @@ class CleanupFailureTests(unittest.TestCase):
         self.assertTrue(all(item.stop_calls == 1 for item in FakeFixture.instances))
         self.assertEqual(FakeCore.instances[0].stop_calls, 1)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX 0700 output permissions")
     def test_run_acceptance_failure_redacts_fixture_key(self) -> None:
         output = Path(tempfile.mkdtemp(prefix="accept-fail-"))
         self.addCleanup(lambda: shutil.rmtree(output, ignore_errors=True))
@@ -803,6 +835,7 @@ class CleanupFailureTests(unittest.TestCase):
         self.assertNotIn(key, json.dumps(saved))
         self.assertEqual(saved["status"], "failed")
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX 0700 output permissions")
     def test_run_acceptance_rejects_runtime_cleanup_failed_report(self) -> None:
         output = Path(tempfile.mkdtemp(prefix="accept-cleanup-"))
         self.addCleanup(lambda: shutil.rmtree(output, ignore_errors=True))
@@ -849,6 +882,7 @@ class CleanupFailureTests(unittest.TestCase):
         with self.assertRaisesRegex(acceptance.AcceptanceError, "reader"):
             core.stop()
 
+    @unittest.skipUnless(hasattr(signal, "SIGKILL"), "requires POSIX SIGKILL")
     def test_reader_error_still_signals_waits_joins_and_closes(self) -> None:
         core = fake_core(members={4242: "S"}, reader_error=OSError("broken"))
         pipe = FakePipe()
@@ -860,6 +894,7 @@ class CleanupFailureTests(unittest.TestCase):
         self.assertEqual(core.reader.joined, 1)
         self.assertTrue(pipe.closed)
 
+    @unittest.skipUnless(hasattr(signal, "SIGKILL"), "requires POSIX SIGKILL")
     def test_group_precheck_error_still_attempts_both_signals_and_cleanup(self) -> None:
         core = fake_core(group_error=OSError("proc unavailable"))
         pipe = FakePipe()

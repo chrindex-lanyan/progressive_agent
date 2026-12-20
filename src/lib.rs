@@ -19,9 +19,12 @@ pub mod ingress_settings;
 pub mod instructions;
 pub mod jobs;
 pub mod journal;
+pub(crate) mod local_terminal;
 pub mod mcp;
 pub mod permission;
 pub mod plan;
+#[doc(hidden)]
+pub mod platform;
 pub mod plugin_registry;
 pub mod plugin_supervisor;
 mod priority_stream;
@@ -48,6 +51,6 @@ pub mod workspace_backend;
 pub(crate) mod workspace_files;
 mod workspace_gate;
 pub mod workspace_settings;
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", windows))]
 #[doc(hidden)]
 pub mod workspaces;

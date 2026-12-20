@@ -26,6 +26,7 @@ pub(super) static TEST_CREATE_RELEASE: std::sync::LazyLock<tokio::sync::Barrier>
 static TEST_CREATE_SESSION: std::sync::Mutex<Option<Uuid>> = std::sync::Mutex::new(None);
 
 #[cfg(test)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) fn pause_question_create_for_test(session: Option<Uuid>) {
     *TEST_CREATE_SESSION.lock().unwrap() = session;
 }

@@ -1,8 +1,12 @@
 use super::*;
-use std::ffi::{OsStr, OsString};
+#[cfg(unix)]
+use std::ffi::OsStr;
+use std::ffi::OsString;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
+#[cfg(unix)]
 fn executable(path: &Path) {
     std::fs::write(path, b"#!/bin/sh\n").unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -12,6 +16,7 @@ fn path_of(dirs: &[&Path]) -> OsString {
     std::env::join_paths(dirs.iter().map(|dir| dir.to_path_buf())).unwrap()
 }
 
+#[cfg(unix)]
 #[test]
 fn fixed_candidate_order_and_fake_path_are_deterministic() {
     let first = tempfile::tempdir().unwrap();
@@ -35,6 +40,7 @@ fn fixed_candidate_order_and_fake_path_are_deterministic() {
     assert!(!found.iter().any(|item| item.name == "zsh"));
 }
 
+#[cfg(unix)]
 #[test]
 fn missing_non_executable_duplicate_and_relative_entries_are_skipped() {
     let dir = tempfile::tempdir().unwrap();
@@ -80,6 +86,7 @@ fn windows_candidates_use_exe_suffix_without_shell() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn paths_with_spaces_and_symlinks_resolve_to_absolute_programs() {
     let directory = tempfile::tempdir().unwrap();

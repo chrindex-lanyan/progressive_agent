@@ -9,17 +9,21 @@
   "restart_policy": "on_failure",
   "description": "提供 SSH 远程 Linux 工作区后端。",
   "platform": [
-    "linux"
+    "linux",
+    "windows"
   ],
   "command": "pa-workspace-ssh",
   "args": [],
   "env_allowlist": [
-    "PATH"
+    "PATH",
+    "HOME",
+    "USERPROFILE"
   ],
   "capabilities": [
     "workspace.handshake",
     "workspace.capabilities",
     "ssh.probe",
+    "ssh.browse",
     "ssh.install_helper",
     "ssh.open",
     "ssh.close",

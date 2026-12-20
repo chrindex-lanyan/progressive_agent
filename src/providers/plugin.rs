@@ -1,4 +1,4 @@
-//! Managed stdio transport for the preset Python DeepSeek plugin.
+//! Managed stdio transport for the preset Rust DeepSeek plugin (`pa-provider-deepseek`).
 //! Core retains protocol validation, credentials, deadlines and all tool policy.
 
 use std::path::{Path, PathBuf};
@@ -18,16 +18,32 @@ use super::chat::{ProviderError, fail, http_error};
 
 const MAX_FRAME: usize = 24 * 1024 * 1024;
 const MAX_OUTPUT: usize = 32 * 1024 * 1024;
+#[cfg(windows)]
+const DEEPSEEK_BIN: &str = "pa-provider-deepseek.exe";
+#[cfg(not(windows))]
+const DEEPSEEK_BIN: &str = "pa-provider-deepseek";
 
-fn locate(directory: &Path) -> Option<PathBuf> {
-    let packaged = directory.join("plugins/python-deepseek/run.py");
+fn locate(directory: &Path) -> Result<PathBuf, String> {
+    let packaged = directory.join("plugins/deepseek").join(DEEPSEEK_BIN);
     if packaged.is_file() {
-        return Some(packaged);
+        return Ok(packaged);
     }
-    directory.ancestors().take(8).find_map(|root| {
-        let script = root.join("plugins/python-deepseek/run.py");
-        (root.join("Cargo.toml").is_file() && script.is_file()).then_some(script)
-    })
+    let sibling = directory.join(DEEPSEEK_BIN);
+    if sibling.is_file() {
+        return Ok(sibling);
+    }
+    // Unit/integration test binaries under target/<target>/<profile>/deps sit
+    // beneath the Cargo binary output directory containing workspace binaries.
+    if let Some(found) = directory.ancestors().skip(1).take(4).find_map(|ancestor| {
+        let candidate = ancestor.join(DEEPSEEK_BIN);
+        candidate.is_file().then_some(candidate)
+    }) {
+        return Ok(found);
+    }
+    Err(format!(
+        "preset plugin binary '{DEEPSEEK_BIN}' was not found (searched near '{}'); build it first with `cargo build -p pa-provider-deepseek` or run tests with `cargo test --workspace`",
+        directory.display()
+    ))
 }
 
 pub(super) async fn call<F>(
@@ -47,35 +63,35 @@ where
     }
     let executable =
         std::env::current_exe().map_err(|_| fail("configuration", "plugin_location"))?;
-    let script = executable
+    let directory = executable
         .parent()
-        .and_then(locate)
-        .ok_or_else(|| fail("configuration", "preset_plugin_missing"))?;
+        .ok_or_else(|| fail("configuration", "plugin_location"))?;
+    let program = locate(directory).map_err(|detail| {
+        log::warn!("{detail}");
+        fail("configuration", "preset_plugin_missing")
+    })?;
     let request =
         serde_json::to_vec(&json!({"jsonrpc":"2.0","id":2,"method":method,"params":params}))
             .map_err(|_| fail("configuration", "plugin_request_encoding"))?;
     if request.len() >= MAX_FRAME {
         return Err(fail("configuration", "plugin_request_too_large"));
     }
-    let mut command = Command::new(if cfg!(windows) { "python" } else { "python3" });
+    let mut command = Command::new(&program);
+    // Clean environment: only minimal Windows runtime vars (SystemRoot/WINDIR/TEMP/TMP)
+    // reach the plugin. No API keys, proxy variables, or workspace environment leak in.
     command
-        .args(["-I", "-u"])
-        .arg(&script)
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    // Keep executable lookup and Windows runtime initialization only. No keys,
-    // proxy variables, Python hooks or workspace environment reach the plugin.
-    for name in ["PATH", "SystemRoot"] {
-        if let Some(value) = std::env::var_os(name) {
-            command.env(name, value);
-        }
-    }
+    crate::platform::configure_no_window_tokio(&mut command);
+    crate::platform::inherit_windows_baseline_env_tokio(&mut command);
     let mut child = command
         .spawn()
         .map_err(|_| fail("configuration", "preset_plugin_unavailable"))?;
+    #[cfg(windows)]
+    let _job = crate::platform::WindowsJob::attach_tokio_child(&child, "preset plugin");
     let operation = async {
         let mut stdin = child
             .stdin
@@ -186,5 +202,35 @@ fn plugin_error(error: &Value) -> ProviderError {
         Some("response_too_large") => fail("protocol", "response_too_large"),
         Some("invalid_search_response") => fail("protocol", "invalid_search_response"),
         _ => fail("protocol", "preset_plugin_failed"),
+    }
+}
+
+#[cfg(test)]
+mod locate_tests {
+    use super::*;
+
+    #[test]
+    fn locate_finds_packaged_sibling_and_cargo_deps_parent_without_scanning_repo_target() {
+        let root = tempfile::tempdir().unwrap();
+        let packaged_dir = root.path().join("release");
+        let packaged_bin = packaged_dir.join("plugins/deepseek").join(DEEPSEEK_BIN);
+        std::fs::create_dir_all(packaged_bin.parent().unwrap()).unwrap();
+        std::fs::write(&packaged_bin, b"packaged").unwrap();
+        assert_eq!(locate(&packaged_dir).unwrap(), packaged_bin);
+
+        let cargo_debug = root.path().join("target/x86_64-test/debug");
+        let cargo_deps = cargo_debug.join("deps");
+        std::fs::create_dir_all(&cargo_deps).unwrap();
+        let built_bin = cargo_debug.join(DEEPSEEK_BIN);
+        std::fs::write(&built_bin, b"built").unwrap();
+        assert_eq!(locate(&cargo_debug).unwrap(), built_bin);
+        assert_eq!(locate(&cargo_deps).unwrap(), built_bin);
+
+        // A staged directory inside a Cargo repo must fail closed when its own
+        // plugins/deepseek binary is missing rather than falling back to target/.
+        std::fs::write(root.path().join("Cargo.toml"), b"[workspace]\n").unwrap();
+        let broken_stage = root.path().join("dist/stage");
+        std::fs::create_dir_all(&broken_stage).unwrap();
+        assert!(locate(&broken_stage).is_err());
     }
 }

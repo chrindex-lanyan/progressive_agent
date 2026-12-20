@@ -41,7 +41,7 @@ use uuid::Uuid;
 #[path = "loopback.rs"]
 mod loopback;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[path = "workbench.rs"]
 mod workbench;
 
@@ -70,11 +70,13 @@ const WEBSOCKET_HEARTBEAT_MIN: Duration = Duration::from_millis(500);
 const BRIDGE_OFFLINE: i64 = -32099;
 const BRIDGE_TIMEOUT: i64 = -32098;
 const COOKIE_NAME: &str = "pa_session";
-// The page ships no inline scripts, styles or eval, so the strict form works.
+// The page ships no inline scripts or eval, keeping script-src strictly 'self'.
+// style-src allows 'unsafe-inline' only because @xterm/xterm's DOM renderer
+// injects dynamic dimension/theme style sheets and cell style attributes.
 // Blob/data images come from attachment previews; /rpc and /ws are same-origin,
 // and the explicit loopback WebSocket sources keep the default deployment
 // working on user agents that do not treat ws: as part of 'self'.
-const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; font-src 'self'; connect-src 'self' ws://127.0.0.1:* ws://localhost:* ws://[::1]:* wss://127.0.0.1:* wss://localhost:* wss://[::1]:*; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'";
+const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self'; connect-src 'self' ws://127.0.0.1:* ws://localhost:* ws://[::1]:* wss://127.0.0.1:* wss://localhost:* wss://[::1]:*; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'";
 type PendingReply = oneshot::Sender<Result<Value, RpcError>>;
 
 /// Compiled assets supplied by a plugin. Request paths never address local files.
@@ -1617,7 +1619,7 @@ pub async fn run_cli(assets: &'static [StaticAsset]) -> anyhow::Result<()> {
     let mut args = std::env::args_os().skip(1);
     match args.next().as_deref() {
         None => run(assets).await,
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         Some(flag) if flag == "--workbench-connect" => workbench::run(assets, args).await,
         _ => anyhow::bail!("invalid startup mode"),
     }
@@ -1626,7 +1628,7 @@ pub async fn run_cli(assets: &'static [StaticAsset]) -> anyhow::Result<()> {
 /// Run only as a child of the core plugin host, using its selected control transport.
 pub async fn run(assets: &'static [StaticAsset]) -> anyhow::Result<()> {
     let use_loopback = loopback::selected(std::env::var_os(wire::loopback::ENV).as_deref())?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let workspace_endpoint = std::env::var_os("PA_CORE_WORKSPACE_SOCKET")
         .map(|path| workbench::checked_endpoint(path.into()))
         .transpose()?;
@@ -1647,7 +1649,7 @@ pub async fn run(assets: &'static [StaticAsset]) -> anyhow::Result<()> {
                 initialized,
                 bridge.clone(),
                 input,
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows))]
                 workspace_endpoint,
             )
             .await
@@ -1666,10 +1668,10 @@ async fn serve_managed(
     (init, config, token_hash, listener): (Initialize, IngressConfig, [u8; 32], TcpListener),
     bridge: Arc<Bridge>,
     input: mpsc::Receiver<Result<Vec<u8>, FrameError>>,
-    #[cfg(target_os = "linux")] workspace_endpoint: Option<workbench::Endpoint>,
+    #[cfg(any(target_os = "linux", windows))] workspace_endpoint: Option<workbench::Endpoint>,
 ) -> anyhow::Result<()> {
     let stop = bridge.stop.clone();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     if let Some(endpoint) = workspace_endpoint {
         let pipe_bridge = bridge.clone();
         let lifetime = tokio::spawn(async move {

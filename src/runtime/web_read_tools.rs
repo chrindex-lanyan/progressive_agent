@@ -273,6 +273,7 @@ fn failure(code: &str, status: &str) -> ToolOutcome {
 // Model the pre-web.read binary for one test session while exercising the real
 // request assembly, persistence and continuation adapters on both sides.
 #[cfg(test)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) mod legacy_fixture {
     use std::collections::BTreeSet;
     use std::sync::{LazyLock, Mutex};

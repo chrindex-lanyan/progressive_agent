@@ -277,6 +277,7 @@ impl RuntimeService {
     // Test convenience: production projections load one live generation and
     // call configuration_for_metadata_with directly.
     #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) fn configuration_for_metadata(&self, metadata: &SessionMetadata) -> Value {
         let live = self.live_configuration();
         self.configuration_for_metadata_with(metadata, &live)

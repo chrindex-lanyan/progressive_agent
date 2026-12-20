@@ -160,6 +160,12 @@ impl CoreProcess {
         if let Some(path) = std::env::var_os("PATH") {
             command.env("PATH", path);
         }
+        #[cfg(windows)]
+        for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
         if let Some(token) = token {
             command.env(TOKEN_ENV, token);
         }
@@ -1560,7 +1566,9 @@ async fn restart_after_owned_plugin_crash_reclaims_capacity() {
 #[test]
 fn missing_default_webui_fails_process_startup_without_silent_fallback() {
     let temp = tempfile::tempdir().unwrap();
-    let binary = temp.path().join("progressive-agent");
+    let binary = temp
+        .path()
+        .join(format!("progressive-agent{}", std::env::consts::EXE_SUFFIX));
     fs::copy(env!("CARGO_BIN_EXE_progressive-agent"), &binary).unwrap();
     fs::create_dir(temp.path().join("workspace")).unwrap();
     let config = temp.path().join("core.toml");
@@ -1581,20 +1589,64 @@ token_env = "PA_DEBUG_UI_TOKEN"
 "#,
     )
     .unwrap();
-    let output = Command::new("timeout")
-        .args([
-            "10",
-            binary.to_str().unwrap(),
-            "--legacy-single-workspace",
-            "--config",
-            config.to_str().unwrap(),
-        ])
-        .current_dir(temp.path())
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env(TOKEN_ENV, new_token())
-        .output()
-        .unwrap();
+    #[cfg(unix)]
+    let (output, timed_out) = (
+        Command::new("timeout")
+            .args([
+                "10",
+                binary.to_str().unwrap(),
+                "--legacy-single-workspace",
+                "--config",
+                config.to_str().unwrap(),
+            ])
+            .current_dir(temp.path())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env(TOKEN_ENV, new_token())
+            .output()
+            .unwrap(),
+        false,
+    );
+    #[cfg(windows)]
+    let (output, timed_out) = {
+        let mut command = Command::new(&binary);
+        command
+            .args([
+                "--legacy-single-workspace",
+                "--config",
+                config.to_str().unwrap(),
+            ])
+            .current_dir(temp.path())
+            .env_clear()
+            .env(TOKEN_ENV, new_token())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        let mut child = command.spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut timed_out = false;
+        loop {
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                timed_out = true;
+                let _ = child.kill();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        (child.wait_with_output().unwrap(), timed_out)
+    };
+    assert!(
+        !timed_out,
+        "Core must exit on its own rather than hang without WebUI: {output:?}"
+    );
     assert!(
         output
             .status
@@ -2240,4 +2292,113 @@ async fn startup_on_cold_copy_wakes_only_reply_for_current_stop() {
     expected["runs"] = json!(1);
     expected["completed_one_request"] = json!(1);
     assert_eq!(rows(&restored, current), expected);
+}
+
+/// Regression test for the Windows Desktop startup deadlock: when Desktop pipes
+/// Core's stdin with `PA_SHUTDOWN_ON_STDIN_EOF=1`, Core must still start WebUI
+/// without blocking on `stdin().is_terminal()` and must exit cleanly on EOF.
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_desktop_stdin_eof_starts_webui_and_exits_gracefully() {
+    struct KillOnDrop(Option<Child>);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    // Ensure the sibling webui binary is built next to progressive-agent.exe.
+    let _webui = support::ingress::executable();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().join("data");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve loopback port");
+    let port = listener.local_addr().expect("local_addr").port();
+    drop(listener);
+
+    let token = new_token();
+    let ingress_json = json!({
+        "bind": "127.0.0.1",
+        "port": port,
+        "token_env": TOKEN_ENV,
+        "idle_timeout_seconds": 300,
+        "type": "access",
+    })
+    .to_string();
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_progressive-agent"));
+    command
+        .current_dir(dir.path())
+        .env("PA_DATA_DIR", &data_dir)
+        .env(TOKEN_ENV, &token)
+        .env("PA_INGRESS_CONFIG_JSON", &ingress_json)
+        .env("PA_SHUTDOWN_ON_STDIN_EOF", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut guard = KillOnDrop(Some(command.spawn().expect("progressive-agent must spawn")));
+    let stdin = guard
+        .0
+        .as_mut()
+        .and_then(|child| child.stdin.take())
+        .expect("stdin must be piped");
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .expect("http client");
+    let health_url = format!("http://127.0.0.1:{port}/healthz");
+    let deadline = Instant::now() + READY_TIMEOUT;
+    let mut ready = false;
+    while Instant::now() < deadline {
+        if let Some(status) = guard
+            .0
+            .as_mut()
+            .and_then(|child| child.try_wait().ok().flatten())
+        {
+            panic!("Core exited prematurely before WebUI became ready: {status}");
+        }
+        if let Ok(resp) = client.get(&health_url).send().await
+            && resp.status() == StatusCode::OK
+            && resp
+                .json::<Value>()
+                .await
+                .is_ok_and(|body| body["ready"] == true)
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert!(
+        ready,
+        "WebUI /healthz did not become ready within {READY_TIMEOUT:?} under PA_SHUTDOWN_ON_STDIN_EOF=1"
+    );
+
+    // Closing the write end of stdin must trigger graceful Core shutdown.
+    drop(stdin);
+    let mut child = guard.0.take().expect("child present");
+    let status = tokio::task::spawn_blocking(move || {
+        let stop_deadline = Instant::now() + EXIT_TIMEOUT;
+        loop {
+            if let Some(status) = child.try_wait().expect("try_wait") {
+                return Some(status);
+            }
+            if Instant::now() >= stop_deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    })
+    .await
+    .expect("wait task");
+    let status = status.expect("Core did not exit gracefully after stdin EOF");
+    assert!(
+        status.success(),
+        "Core exited with non-zero status after stdin EOF: {status}"
+    );
 }

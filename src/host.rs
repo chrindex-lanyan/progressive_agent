@@ -79,6 +79,8 @@ struct Running {
     input: Input,
     output: Output,
     _drains: LogDrains,
+    #[cfg(windows)]
+    _job: Option<crate::platform::WindowsJob>,
     ready: PluginReady,
 }
 
@@ -235,7 +237,7 @@ pub async fn run(config: &Config, core: Arc<Core>, shutdown: CancellationToken) 
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 async fn workspace_ingress_stopping(
     child: &mut Child,
     input: &mut Input,
@@ -256,7 +258,7 @@ async fn workspace_ingress_stopping(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn valid_managed_control_frame(line: &str) -> bool {
     let Ok(frame) = serde_json::from_str::<Value>(line) else {
         return false;
@@ -287,7 +289,7 @@ fn valid_managed_control_frame(line: &str) -> bool {
 /// Optional UI connection for the Core workspace service. The normal
 /// PluginReady handshake still supervises the child, but business requests
 /// use the private Core endpoint, not this control channel.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub async fn run_workspace_ingress(config: &Config, socket: &Path, stop: CancellationToken) {
     let mut budget = RestartBudget::new(config.ingress.restart_attempts);
     loop {
@@ -376,16 +378,19 @@ fn resolve_ingress_launch(
     name: &str,
     core_directory: Option<&Path>,
 ) -> Result<(PathBuf, bool)> {
-    let path = configured_path
-        .canonicalize()
+    let path = crate::platform::canonicalize_normalized(configured_path)
         .context("failed to start configured ingress executable: cannot resolve executable path")?;
     // Trust the installed locations, not whatever a symlink at one of those
     // locations currently points to. Keep explicit sibling WebUI commands
     // working even when the packaged location is also present.
     let operator = name == "webui"
         && core_directory
-            .and_then(|directory| directory.canonicalize().ok())
-            .is_some_and(|directory| webui_install_paths(&directory).contains(&path));
+            .and_then(|directory| crate::platform::canonicalize_normalized(directory).ok())
+            .is_some_and(|directory| {
+                webui_install_paths(&directory)
+                    .iter()
+                    .any(|candidate| crate::platform::paths_equal(candidate, &path))
+            });
     Ok((path, operator))
 }
 
@@ -434,6 +439,14 @@ fn load_or_create_ingress_token(data_dir: &Path) -> io::Result<(String, PathBuf)
                     log::warn!("cannot tighten ingress token permissions: {error}");
                 }
             }
+            #[cfg(windows)]
+            {
+                if crate::platform::verify_private_path_security(&path, false).is_err()
+                    && let Err(error) = crate::platform::apply_private_dacl(&path, false)
+                {
+                    log::warn!("cannot tighten ingress token ACL: {error}");
+                }
+            }
             return Ok((token.to_owned(), path));
         }
         log::warn!(
@@ -448,24 +461,44 @@ fn load_or_create_ingress_token(data_dir: &Path) -> io::Result<(String, PathBuf)
 fn save_ingress_token(data_dir: &Path, token: &str) -> io::Result<PathBuf> {
     std::fs::create_dir_all(data_dir)?;
     let path = data_dir.join(INGRESS_TOKEN_FILE);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
+    #[cfg(windows)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        let tmp = data_dir.join(format!(".ingress-token-{}.tmp", Uuid::new_v4()));
+        let persist = (|| -> io::Result<()> {
+            let mut file = crate::platform::create_private_file(&tmp, false)?;
+            file.write_all(token.as_bytes())?;
+            file.write_all(b"\n")?;
+            file.sync_all()?;
+            drop(file);
+            crate::platform::replace_file(&tmp, &path)
+        })();
+        if let Err(error) = persist {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error);
+        }
+        Ok(path)
     }
-    let mut file = options.open(&path)?;
-    #[cfg(unix)]
+    #[cfg(not(windows))]
     {
-        use std::os::unix::fs::PermissionsExt;
-        // OpenOptions::mode only applies when the file did not exist.
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // OpenOptions::mode only applies when the file did not exist.
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(token.as_bytes())?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        Ok(path)
     }
-    file.write_all(token.as_bytes())?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
-    Ok(path)
 }
 
 #[cfg(unix)]
@@ -487,7 +520,19 @@ fn foreground_terminal() -> bool {
     foreground == nix::unistd::getpgrp().as_raw()
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn foreground_terminal() -> bool {
+    use std::io::IsTerminal;
+
+    // When Desktop supervises Core's stdin as a shutdown pipe, Core is never
+    // running interactively in a foreground console.
+    if std::env::var_os("PA_SHUTDOWN_ON_STDIN_EOF").is_some_and(|v| v == "1") {
+        return false;
+    }
+    io::stdout().is_terminal() && io::stderr().is_terminal() && io::stdin().is_terminal()
+}
+
+#[cfg(not(any(unix, windows)))]
 fn foreground_terminal() -> bool {
     false
 }
@@ -616,6 +661,8 @@ async fn start(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    crate::platform::inherit_windows_baseline_env_tokio(&mut command);
+    crate::platform::configure_no_window_tokio(&mut command);
     if let Some(cwd) = &config.ingress.cwd {
         command.current_dir(cwd);
     }
@@ -665,6 +712,8 @@ async fn start(
     let mut child = command
         .spawn()
         .context("failed to start configured ingress executable")?;
+    #[cfg(windows)]
+    let job = crate::platform::WindowsJob::attach_tokio_child(&child, "ingress plugin");
     let mut drains = LogDrains::default();
     drains.add(
         "stderr",
@@ -761,6 +810,8 @@ async fn start(
                 input,
                 output,
                 _drains: drains,
+                #[cfg(windows)]
+                _job: job,
                 ready,
             })
         }

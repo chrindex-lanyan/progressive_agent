@@ -1,20 +1,25 @@
 use super::{
     DefaultWorkspace, RpcError, Uuid, Value, invalid_directory, json, storage_unavailable,
 };
+#[cfg(unix)]
 use nix::libc;
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::ffi::CString;
+#[cfg(unix)]
+use std::fs::DirBuilder;
+#[cfg(unix)]
+use std::os::{
+    fd::{AsRawFd, FromRawFd},
+    unix::{
+        ffi::OsStrExt,
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    },
+};
 use std::{
     collections::{BTreeMap, HashSet},
-    ffi::CString,
-    fs::{self, DirBuilder, File, Metadata, OpenOptions},
+    fs::{self, File, Metadata, OpenOptions},
     io::{self, Read, Write},
-    os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::{
-            ffi::OsStrExt,
-            fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-        },
-    },
     path::{Component, Path, PathBuf},
     sync::Mutex,
 };
@@ -33,11 +38,30 @@ pub(super) struct Identity {
     pub inode: u64,
 }
 impl Identity {
+    #[cfg(unix)]
     fn of(md: &Metadata) -> Self {
         Self {
             device: md.dev(),
             inode: md.ino(),
         }
+    }
+
+    #[cfg(windows)]
+    fn of_path(path: &Path) -> Self {
+        let (device, inode) = crate::platform::path_identity_hash(path);
+        Self { device, inode }
+    }
+}
+
+pub(super) fn current_uid() -> u32 {
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid is a side-effect-free libc query and accepts no pointers.
+        unsafe { libc::geteuid() }
+    }
+    #[cfg(windows)]
+    {
+        0
     }
 }
 
@@ -133,6 +157,13 @@ struct Root {
     identity: Identity,
 }
 
+struct LocatedDir {
+    path: PathBuf,
+    identity: Identity,
+    #[cfg(unix)]
+    handle: File,
+}
+
 struct DefaultStore {
     root: PathBuf,
     root_identity: Identity,
@@ -141,12 +172,26 @@ struct DefaultStore {
     id: Uuid,
 }
 
+#[cfg(unix)]
 fn path_identity(path: &Path) -> io::Result<Identity> {
     let handle = directory_handle(path)?;
     if fs::read_link(fd_path(&handle))? != path {
         return Err(mode_error());
     }
     Ok(Identity::of(&handle.metadata()?))
+}
+
+#[cfg(windows)]
+fn path_identity(path: &Path) -> io::Result<Identity> {
+    let md = fs::symlink_metadata(path)?;
+    if !md.is_dir() || crate::platform::is_reparse_point(&md) {
+        return Err(mode_error());
+    }
+    let real = crate::platform::canonicalize_normalized(path)?;
+    if !crate::platform::paths_equal(&real, path) {
+        return Err(mode_error());
+    }
+    Ok(Identity::of_path(&real))
 }
 
 impl DefaultStore {
@@ -159,11 +204,11 @@ impl DefaultStore {
             "invalid default workspace binding"
         );
         anyhow::ensure!(
-            registry == default.data.join("workspaces"),
+            crate::platform::paths_equal(registry, &default.data.join("workspaces")),
             "default workspace registry must be under its original store"
         );
         anyhow::ensure!(
-            !default.root.starts_with(&default.data),
+            !crate::platform::path_within_root(&default.root, &default.data),
             "default workspace must not be contained in its private store"
         );
         check_private(&default.data, uid)?;
@@ -182,7 +227,7 @@ impl DefaultStore {
         record.default
             && record.id == self.id
             && record.core_id == Some(self.id)
-            && record.path == self.root
+            && crate::platform::paths_equal(&record.path, &self.root)
             && record.identity == self.root_identity
     }
 
@@ -221,10 +266,13 @@ impl Drop for Registry {
 }
 
 fn overlap(a: &Path, b: &Path) -> bool {
-    a.starts_with(b) || b.starts_with(a)
+    crate::platform::path_within_root(a, b) || crate::platform::path_within_root(b, a)
 }
 fn name(path: &Path) -> &str {
-    path.file_name().and_then(|s| s.to_str()).unwrap_or("/")
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .or_else(|| path.to_str())
+        .unwrap_or("/")
 }
 fn valid_path(path: &Path) -> bool {
     path.is_absolute()
@@ -237,18 +285,31 @@ fn valid_path(path: &Path) -> bool {
             .all(|c| !matches!(c, Component::ParentDir))
 }
 fn already_canonical(path: &Path) -> bool {
-    fs::canonicalize(path).is_ok_and(|real| real.as_os_str() == path.as_os_str())
+    #[cfg(unix)]
+    {
+        fs::canonicalize(path).is_ok_and(|real| real.as_os_str() == path.as_os_str())
+    }
+    #[cfg(windows)]
+    {
+        fs::symlink_metadata(path).is_ok_and(|md| !crate::platform::is_reparse_point(&md))
+            && crate::platform::canonicalize_normalized(path)
+                .is_ok_and(|real| crate::platform::paths_equal(&real, path))
+    }
 }
+#[cfg(unix)]
 const DIR_FLAGS: i32 = libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+#[cfg(unix)]
 pub(super) fn directory_handle(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
         .custom_flags(DIR_FLAGS)
         .open(path)
 }
+#[cfg(unix)]
 pub(super) fn fd_path(file: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
+#[cfg(unix)]
 fn child_dir(dir: &File, name: &std::ffi::OsStr) -> io::Result<File> {
     let name = CString::new(name.as_bytes()).map_err(|_| mode_error())?;
     // SAFETY: dir stays open; name is a live NUL-terminated single component.
@@ -264,36 +325,88 @@ fn mode_error() -> io::Error {
     io::Error::other("private workbench state required")
 }
 pub(super) fn check_private(path: &Path, uid: u32) -> io::Result<()> {
-    check_private_directory(&fs::symlink_metadata(path)?, uid)
-}
-pub(super) fn check_private_directory(md: &Metadata, uid: u32) -> io::Result<()> {
-    if !md.is_dir() || md.uid() != uid || md.mode() & 0o777 != 0o700 {
-        return Err(mode_error());
-    }
+    check_private_directory(&fs::symlink_metadata(path)?, uid)?;
+    #[cfg(windows)]
+    crate::platform::verify_private_path_security(path, true).map_err(|_| mode_error())?;
     Ok(())
 }
-fn create_private(path: &Path, uid: u32) -> io::Result<()> {
-    match DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => {
-            File::open(path.parent().ok_or_else(mode_error)?)?.sync_all()?;
+pub(super) fn check_private_directory(md: &Metadata, uid: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        if !md.is_dir() || md.uid() != uid || md.mode() & 0o777 != 0o700 {
+            return Err(mode_error());
         }
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error),
+        Ok(())
     }
-    check_private(path, uid)
+    #[cfg(windows)]
+    {
+        let _ = uid;
+        if !md.is_dir() || crate::platform::is_reparse_point(md) {
+            return Err(mode_error());
+        }
+        Ok(())
+    }
+}
+fn create_private(path: &Path, uid: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        match DirBuilder::new().mode(0o700).create(path) {
+            Ok(()) => {
+                File::open(path.parent().ok_or_else(mode_error)?)?.sync_all()?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        check_private(path, uid)
+    }
+    #[cfg(windows)]
+    {
+        match fs::create_dir(path) {
+            Ok(()) => {
+                crate::platform::apply_private_dacl(path, true)?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        check_private(path, uid)
+    }
 }
 pub(super) fn check_file(file: &File, uid: u32) -> io::Result<Metadata> {
     let md = file.metadata()?;
-    if !md.is_file() || md.uid() != uid || md.mode() & 0o777 != 0o600 || md.nlink() != 1 {
-        return Err(mode_error());
+    #[cfg(unix)]
+    {
+        if !md.is_file() || md.uid() != uid || md.mode() & 0o777 != 0o600 || md.nlink() != 1 {
+            return Err(mode_error());
+        }
+        Ok(md)
     }
-    Ok(md)
+    #[cfg(windows)]
+    {
+        let _ = uid;
+        if !md.is_file()
+            || crate::platform::is_reparse_point(&md)
+            || crate::platform::file_hard_link_count(file)? != 1
+        {
+            return Err(mode_error());
+        }
+        crate::platform::verify_private_handle_security(file, false).map_err(|_| mode_error())?;
+        Ok(md)
+    }
 }
 pub(super) fn no_follow() -> OpenOptions {
     let mut options = OpenOptions::new();
-    options
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .mode(0o600);
+    #[cfg(unix)]
+    {
+        options
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     options
 }
 
@@ -304,17 +417,19 @@ impl Registry {
         mut excluded: Vec<PathBuf>,
         default: Option<DefaultWorkspace>,
     ) -> anyhow::Result<Self> {
-        // SAFETY: geteuid is a side-effect-free libc query and accepts no pointers.
-        let uid = unsafe { libc::geteuid() };
+        let uid = current_uid();
         anyhow::ensure!(roots.len() <= MAX_ROOTS, "too many allowed roots");
         let parent = data
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         let leaf = data.file_name().ok_or_else(mode_error)?;
-        let data = fs::canonicalize(parent)?.join(leaf);
+        let data = crate::platform::canonicalize_normalized(parent)?.join(leaf);
         anyhow::ensure!(
-            valid_path(&data) && excluded.iter().all(|path| !path.starts_with(&data)),
+            valid_path(&data)
+                && excluded
+                    .iter()
+                    .all(|path| !crate::platform::path_within_root(path, &data)),
             "workbench state overlaps protected paths"
         );
         // Validate the trusted default binding before creating anything.
@@ -334,13 +449,35 @@ impl Registry {
         create_private(&data, uid)?;
         let workers = data.join("workers");
         create_private(&workers, uid)?;
-        let data_identity = Identity::of(&directory_handle(&data)?.metadata()?);
-        let workers_identity = Identity::of(&directory_handle(&workers)?.metadata()?);
-        let lock = no_follow()
-            .read(true)
-            .write(true)
-            .create(true)
-            .open(data.join("registry.lock"))?;
+        let data_identity = path_identity(&data)?;
+        let workers_identity = path_identity(&workers)?;
+        let lock_path = data.join("registry.lock");
+        #[cfg(windows)]
+        if let Ok(meta) = fs::symlink_metadata(&lock_path)
+            && crate::platform::is_reparse_point(&meta)
+        {
+            return Err(mode_error().into());
+        }
+        let lock = {
+            #[cfg(windows)]
+            {
+                match crate::platform::create_private_file(&lock_path, true) {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        no_follow().read(true).write(true).open(&lock_path)?
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                no_follow()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .open(&lock_path)?
+            }
+        };
         check_file(&lock, uid)?;
         lock.try_lock()
             .map_err(|_| anyhow::anyhow!("workbench state is in use"))?;
@@ -350,7 +487,7 @@ impl Registry {
         excluded.push(data.clone());
         let mut checked_roots: Vec<Root> = Vec::new();
         for path in roots {
-            let path = fs::canonicalize(path)?;
+            let path = crate::platform::canonicalize_normalized(&path)?;
             let md = fs::metadata(&path)?;
             if !md.is_dir() {
                 anyhow::bail!(
@@ -364,15 +501,24 @@ impl Registry {
                     path.display()
                 );
             }
-            if let Some(blocker) = excluded.iter().find(|p| path.starts_with(p)) {
+            if let Some(blocker) = excluded
+                .iter()
+                .find(|p| crate::platform::path_within_root(&path, p))
+            {
                 anyhow::bail!(
                     "invalid workbench root: {} is inside the protected path {}; choose an allowed root outside the state data, configuration or Core installation paths",
                     path.display(),
                     blocker.display()
                 );
             }
+            #[cfg(unix)]
             let identity = Identity::of(&md);
-            if checked_roots.iter().any(|r| r.path == path) {
+            #[cfg(windows)]
+            let identity = Identity::of_path(&path);
+            if checked_roots
+                .iter()
+                .any(|r| crate::platform::paths_equal(&r.path, &path))
+            {
                 continue;
             }
             anyhow::ensure!(
@@ -413,12 +559,13 @@ impl Registry {
             let current = if record.default {
                 self.default
                     .as_ref()
-                    .filter(|default| default.root == record.path)
+                    .filter(|default| crate::platform::paths_equal(&default.root, &record.path))
                     .map(|default| default.root_identity)
             } else {
                 record.path.to_str().and_then(|path| {
-                    let (path, identity, _) = self.locate(path).ok()?;
-                    (path == record.path).then_some(identity)
+                    let located = self.locate(path).ok()?;
+                    crate::platform::paths_equal(&located.path, &record.path)
+                        .then_some(located.identity)
                 })
             };
             if let Some(current) = current
@@ -463,6 +610,7 @@ impl Registry {
         }
     }
 
+    #[cfg(unix)]
     pub(super) fn socket_directory(&self) -> io::Result<File> {
         self.verify_private_dirs()?;
         let handle = directory_handle(&self.data)?;
@@ -474,23 +622,48 @@ impl Registry {
         Ok(handle)
     }
 
+    #[cfg(windows)]
+    pub(super) fn verified_data_dir(&self) -> io::Result<PathBuf> {
+        self.verify_private_dirs()?;
+        Ok(self.data.clone())
+    }
+
     pub(super) fn verify_private_dirs(&self) -> io::Result<()> {
         for (path, identity) in [
             (&self.data, self.data_identity),
             (&self.workers, self.workers_identity),
         ] {
             check_private(path, self.uid)?;
-            let handle = directory_handle(path)?;
-            if Identity::of(&handle.metadata()?) != identity
-                || fs::read_link(fd_path(&handle))? != *path
+            #[cfg(unix)]
             {
-                return Err(mode_error());
+                let handle = directory_handle(path)?;
+                if Identity::of(&handle.metadata()?) != identity
+                    || fs::read_link(fd_path(&handle))? != *path
+                {
+                    return Err(mode_error());
+                }
+            }
+            #[cfg(windows)]
+            {
+                if path_identity(path)? != identity {
+                    return Err(mode_error());
+                }
             }
         }
         Ok(())
     }
     fn load(data: &Path, uid: u32) -> anyhow::Result<BTreeMap<Uuid, Record>> {
-        let file = match no_follow().read(true).open(data.join("registry.json")) {
+        let reg_path = data.join("registry.json");
+        #[cfg(windows)]
+        match fs::symlink_metadata(&reg_path) {
+            Ok(meta) if crate::platform::is_reparse_point(&meta) => {
+                return Err(mode_error().into());
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            Err(error) => return Err(error.into()),
+        }
+        let file = match no_follow().read(true).open(&reg_path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
             Err(error) => return Err(error.into()),
@@ -517,6 +690,7 @@ impl Registry {
             anyhow::ensure!(
                 !record.id.is_nil()
                     && valid_path(&record.path)
+                    && record.path.parent().is_some()
                     && identities.insert(record.identity)
                     && record
                         .core_id
@@ -526,11 +700,13 @@ impl Registry {
                         || (record.core_id == Some(record.id)
                             && !found_default
                             && record.ssh.is_none()))
-                    && record
-                        .ssh
-                        .as_ref()
-                        .is_none_or(|s| s.validate().is_ok()
-                            && record.path.starts_with(data.join("ssh-roots")))
+                    && record.ssh.as_ref().is_none_or(|s| {
+                        s.validate().is_ok()
+                            && crate::platform::path_within_root(
+                                &record.path,
+                                &data.join("ssh-roots"),
+                            )
+                    })
                     && records
                         .values()
                         .all(|other| !overlap(&other.path, &record.path))
@@ -559,13 +735,21 @@ impl Registry {
         let temp = self.data.join(format!(".registry-{}.tmp", Uuid::new_v4()));
         let mut renamed = false;
         let result = (|| -> io::Result<()> {
+            #[cfg(windows)]
+            let mut file = crate::platform::create_private_file(&temp, false)?;
+            #[cfg(not(windows))]
             let mut file = no_follow().create_new(true).write(true).open(&temp)?;
             check_file(&file, self.uid)?;
             file.write_all(&bytes)?;
             file.sync_all()?;
-            fs::rename(&temp, self.data.join("registry.json"))?;
+            drop(file);
+            crate::platform::replace_file(&temp, &self.data.join("registry.json"))?;
             renamed = true;
-            File::open(&self.data)?.sync_all()
+            #[cfg(unix)]
+            {
+                File::open(&self.data)?.sync_all()?;
+            }
+            Ok(())
         })();
         if result.is_err() {
             if renamed {
@@ -579,8 +763,11 @@ impl Registry {
         Ok(())
     }
     fn matching_root(&self, path: &Path) -> Option<&Root> {
-        self.roots.iter().find(|r| path.starts_with(&r.path))
+        self.roots
+            .iter()
+            .find(|r| crate::platform::path_within_root(path, &r.path))
     }
+    #[cfg(unix)]
     fn root_handle(&self, root: &Root) -> io::Result<File> {
         let handle = directory_handle(&root.path)?;
         if Identity::of(&handle.metadata()?) != root.identity
@@ -590,7 +777,8 @@ impl Registry {
         }
         Ok(handle)
     }
-    fn locate(&self, directory: &str) -> Result<(PathBuf, Identity, File), RpcError> {
+    #[cfg(unix)]
+    fn locate(&self, directory: &str) -> Result<LocatedDir, RpcError> {
         let input = Path::new(directory);
         if !valid_path(input) {
             return Err(invalid_directory());
@@ -617,7 +805,47 @@ impl Registry {
             return Err(invalid_directory());
         }
         let identity = Identity::of(&handle.metadata().map_err(|_| invalid_directory())?);
-        Ok((path, identity, handle))
+        Ok(LocatedDir {
+            path,
+            identity,
+            handle,
+        })
+    }
+    #[cfg(windows)]
+    fn locate(&self, directory: &str) -> Result<LocatedDir, RpcError> {
+        let input = Path::new(directory);
+        if !valid_path(input) {
+            return Err(invalid_directory());
+        }
+        let root = self.matching_root(input).ok_or_else(invalid_directory)?;
+        let path =
+            crate::platform::canonicalize_normalized(input).map_err(|_| invalid_directory())?;
+        if !valid_path(&path)
+            || self
+                .excluded
+                .iter()
+                .any(|p| crate::platform::path_within_root(&path, p))
+            || !crate::platform::path_within_root(&path, &root.path)
+        {
+            return Err(invalid_directory());
+        }
+        if path_identity(&root.path).ok() != Some(root.identity) {
+            return Err(invalid_directory());
+        }
+        let root_count = root.path.components().count();
+        let mut cursor = root.path.clone();
+        for component in path.components().skip(root_count) {
+            let Component::Normal(part) = component else {
+                return Err(invalid_directory());
+            };
+            cursor.push(part);
+            let md = fs::symlink_metadata(&cursor).map_err(|_| invalid_directory())?;
+            if !md.is_dir() || crate::platform::is_reparse_point(&md) {
+                return Err(invalid_directory());
+            }
+        }
+        let identity = path_identity(&path).map_err(|_| invalid_directory())?;
+        Ok(LocatedDir { path, identity })
     }
     fn selectable(
         &self,
@@ -626,16 +854,19 @@ impl Registry {
         records: &BTreeMap<Uuid, Record>,
     ) -> bool {
         if let Some(default) = &self.default
-            && path == default.root
+            && crate::platform::paths_equal(path, &default.root)
             && identity == default.root_identity
         {
             return records.get(&default.id).is_some_and(|record| {
                 default.matches(record) && !record.lifecycle.is_some_and(|l| l.archived)
             });
         }
+        if path.parent().is_none() {
+            return false;
+        }
         !self.excluded.iter().any(|p| overlap(p, path))
             && records.values().all(|other| {
-                if other.path == path {
+                if crate::platform::paths_equal(&other.path, path) {
                     other.identity == identity && !other.lifecycle.is_some_and(|l| l.archived)
                 } else {
                     other.identity != identity && !overlap(&other.path, path)
@@ -644,21 +875,33 @@ impl Registry {
     }
     pub fn browse(&self, directory: Option<&str>) -> Result<Value, RpcError> {
         let (current, parent, directories, selectable) = if let Some(path) = directory {
-            let (path, identity, handle) = self.locate(path)?;
+            let located = self.locate(path)?;
+            let path = located.path;
+            let identity = located.identity;
             let root = self.matching_root(&path).ok_or_else(invalid_directory)?;
             let mut children = Vec::new();
-            for (index, item) in fs::read_dir(fd_path(&handle))
-                .map_err(|_| invalid_directory())?
-                .enumerate()
-            {
+            #[cfg(unix)]
+            let entries =
+                fs::read_dir(fd_path(&located.handle)).map_err(|_| invalid_directory())?;
+            #[cfg(windows)]
+            let entries = fs::read_dir(&path).map_err(|_| invalid_directory())?;
+            for (index, item) in entries.enumerate() {
                 if index >= MAX_SCANNED {
                     return Err(too_many_dirs());
                 }
                 let item = item.map_err(|_| invalid_directory())?;
                 let child = path.join(item.file_name());
-                if item.file_type().map_err(|_| invalid_directory())?.is_dir()
+                #[cfg(unix)]
+                let is_plain_dir = item.file_type().map_err(|_| invalid_directory())?.is_dir();
+                #[cfg(windows)]
+                let is_plain_dir = fs::symlink_metadata(&child)
+                    .is_ok_and(|md| md.is_dir() && !crate::platform::is_reparse_point(&md));
+                if is_plain_dir
                     && valid_path(&child)
-                    && !self.excluded.iter().any(|p| child.starts_with(p))
+                    && !self
+                        .excluded
+                        .iter()
+                        .any(|p| crate::platform::path_within_root(&child, p))
                 {
                     if children.len() == MAX_CHILDREN {
                         return Err(too_many_dirs());
@@ -670,7 +913,7 @@ impl Registry {
             self.check_path(&path, identity)?;
             children.sort();
             let selectable = self.selectable(&path, identity, &self.state.lock().unwrap().records);
-            let parent = if path == root.path {
+            let parent = if crate::platform::paths_equal(&path, &root.path) {
                 None
             } else {
                 path.parent().map(Path::to_path_buf)
@@ -682,7 +925,16 @@ impl Registry {
                 None,
                 self.roots
                     .iter()
-                    .filter(|r| self.root_handle(r).is_ok())
+                    .filter(|r| {
+                        #[cfg(unix)]
+                        {
+                            self.root_handle(r).is_ok()
+                        }
+                        #[cfg(windows)]
+                        {
+                            path_identity(&r.path).ok() == Some(r.identity)
+                        }
+                    })
                     .map(|r| r.path.clone())
                     .collect(),
                 false,
@@ -720,7 +972,7 @@ impl Registry {
         // This is not an alternate registration path; the existing pinned
         // row/store must be intact and its lifecycle is still checked.
         if let Some(default) = &self.default
-            && Path::new(directory) == default.root
+            && crate::platform::paths_equal(Path::new(directory), &default.root)
         {
             let row = self.get(default.id)?;
             self.verify(&row)?;
@@ -729,13 +981,18 @@ impl Registry {
             }
             return Ok(row);
         }
-        let (path, identity, _handle) = self.locate(directory)?;
+        let located = self.locate(directory)?;
+        let path = located.path;
+        let identity = located.identity;
         let mut state = self.state.lock().unwrap();
         if state.poisoned {
             return Err(storage_unavailable());
         }
         self.check_path(&path, identity)?;
-        if let Some(existing) = state.records.values().find(|record| record.path == path)
+        if let Some(existing) = state
+            .records
+            .values()
+            .find(|record| crate::platform::paths_equal(&record.path, &path))
             && existing.identity == identity
             && existing.lifecycle.is_some_and(|l| l.archived)
         {
@@ -744,7 +1001,11 @@ impl Registry {
         if !self.selectable(&path, identity, &state.records) {
             return Err(invalid_directory());
         }
-        if let Some(record) = state.records.values().find(|record| record.path == path) {
+        if let Some(record) = state
+            .records
+            .values()
+            .find(|record| crate::platform::paths_equal(&record.path, &path))
+        {
             return Ok(record.clone());
         }
         if state.records.len() == MAX_WORKSPACES {
@@ -766,9 +1027,8 @@ impl Registry {
         Ok(record)
     }
     pub fn check_path(&self, path: &Path, identity: Identity) -> Result<(), RpcError> {
-        let (resolved, actual, _handle) =
-            self.locate(path.to_str().ok_or_else(invalid_directory)?)?;
-        if resolved != path || actual != identity {
+        let located = self.locate(path.to_str().ok_or_else(invalid_directory)?)?;
+        if !crate::platform::paths_equal(&located.path, path) || located.identity != identity {
             return Err(invalid_directory());
         }
         Ok(())
@@ -825,7 +1085,8 @@ impl Registry {
         create_private(&ssh_roots, self.uid).map_err(|_| storage_unavailable())?;
         let stub = ssh_roots.join(id.to_string());
         create_private(&stub, self.uid).map_err(|_| storage_unavailable())?;
-        let path = fs::canonicalize(&stub).map_err(|_| storage_unavailable())?;
+        let path =
+            crate::platform::canonicalize_normalized(&stub).map_err(|_| storage_unavailable())?;
         let identity = path_identity(&path).map_err(|_| storage_unavailable())?;
         let record = Record {
             id,
@@ -847,7 +1108,7 @@ impl Registry {
             .map_err(|_| storage_unavailable())?;
         if record.ssh.is_some() {
             let roots = self.ssh_roots_dir();
-            if !record.path.starts_with(&roots) {
+            if !crate::platform::path_within_root(&record.path, &roots) {
                 return Err(invalid_directory());
             }
             check_private(&record.path, self.uid).map_err(|_| invalid_directory())?;
@@ -882,7 +1143,9 @@ impl Registry {
             .iter()
             .map(PathBuf::as_path)
             .filter(move |path| {
-                *path != root && path.starts_with(root) && !path.starts_with(&self.data)
+                !crate::platform::paths_equal(path, root)
+                    && crate::platform::path_within_root(path, root)
+                    && !crate::platform::path_within_root(path, &self.data)
             })
     }
     fn worker_data_path(&self, id: Uuid) -> PathBuf {
@@ -1076,7 +1339,9 @@ mod ssh_registry_tests {
     }
     impl VerifyHelper for Record {
         fn verify_check_dir(&self, data: &Path) -> bool {
-            self.path.starts_with(data.join("ssh-roots")) && self.path.is_dir()
+            let roots = crate::platform::canonicalize_normalized(&data.join("ssh-roots"))
+                .unwrap_or_else(|_| data.join("ssh-roots"));
+            crate::platform::path_within_root(&self.path, &roots) && self.path.is_dir()
         }
     }
 }

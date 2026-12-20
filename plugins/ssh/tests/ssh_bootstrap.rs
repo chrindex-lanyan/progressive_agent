@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg(target_os = "linux")]
 //! Real end-to-end SSHv2 tests against an embedded `russh::server`.
 //!
 //! Exercises TOFU host-key confirmation, host-key mismatch fail-closed,
@@ -275,7 +276,7 @@ async fn end_to_end_ssh_tofu_install_rollback_handshake_and_key_auth() {
     fs::create_dir_all(&remote_project).unwrap();
 
     // Seed an older helper version dir to verify upgrade preserves rollback directory.
-    let old_ver_dir = remote_home.join(".local/lib/pa/helper/0.0.9");
+    let old_ver_dir = remote_home.join(".progressive-agent-server/helper/0.0.9");
     fs::create_dir_all(&old_ver_dir).unwrap();
     let old_helper = old_ver_dir.join("pa-helper");
     fs::write(&old_helper, b"old-helper-placeholder").unwrap();
@@ -426,6 +427,15 @@ async fn end_to_end_ssh_tofu_install_rollback_handshake_and_key_auth() {
     assert_eq!(
         installed["result"]["preserved_previous_versions"],
         json!(["0.0.9"])
+    );
+    let expected_remote_helper = format!(
+        "{}/.progressive-agent-server/helper/{}/pa-helper",
+        remote_home.to_string_lossy().trim_end_matches('/'),
+        pa_plugin_protocol::APP_VERSION
+    );
+    assert_eq!(
+        installed["result"]["remote_path"],
+        json!(expected_remote_helper)
     );
     assert_eq!(
         fs::read(&old_helper).unwrap(),

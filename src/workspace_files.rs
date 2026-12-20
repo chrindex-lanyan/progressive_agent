@@ -19,7 +19,9 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
+#[cfg(not(windows))]
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -177,9 +179,14 @@ fn normalize_rel_path(raw: &str, allow_empty: bool) -> Result<(PathBuf, String),
     Ok((clean, parts.join("/")))
 }
 
+fn is_git_dir_component(seg: &std::ffi::OsStr) -> bool {
+    seg.to_str()
+        .is_some_and(|name| name.eq_ignore_ascii_case(".git"))
+}
+
 fn touches_git_dir(rel: &Path) -> bool {
     rel.components().any(|c| match c {
-        Component::Normal(seg) => seg == ".git",
+        Component::Normal(seg) => is_git_dir_component(seg),
         _ => false,
     })
 }
@@ -338,7 +345,7 @@ where
         let Ok(sym_meta) = fs::symlink_metadata(&child_raw) else {
             continue;
         };
-        let is_symlink = sym_meta.file_type().is_symlink();
+        let is_symlink = crate::platform::is_reparse_point(&sym_meta);
         let meta = if is_symlink {
             let Ok(target_canon) = child_raw.canonicalize() else {
                 continue;
@@ -430,7 +437,7 @@ where
     let root_canon = canonical_root(workspace_root)?;
     let raw_target = root_canon.join(&rel);
     let is_symlink = fs::symlink_metadata(&raw_target)
-        .map(|m| m.file_type().is_symlink())
+        .map(|m| crate::platform::is_reparse_point(&m))
         .unwrap_or(false);
     let file_canon = resolve_existing_confined(&root_canon, &rel, &is_protected)?;
     let meta = fs::metadata(&file_canon)
@@ -525,9 +532,13 @@ where
         let next_offset = offset.saturating_add(valid_len as u64);
         let has_more = next_offset < file_len;
         let truncated = offset > 0 || has_more;
+        let canonical_touches_git = file_canon
+            .strip_prefix(&root_canon)
+            .is_ok_and(touches_git_dir);
         let writable = workspace_writable
             && !is_symlink
             && !touches_git_dir(&rel)
+            && !canonical_touches_git
             && file_len <= MAX_EDIT_BYTES as u64
             && !truncated;
         return Ok(json!({
@@ -590,7 +601,7 @@ where
                 "invalid parent directory component",
             ));
         };
-        if seg == ".git" {
+        if is_git_dir_component(seg) {
             return Err(coded_error(
                 wire::CONFLICT,
                 "workspace_file_protected",
@@ -601,7 +612,7 @@ where
         ensure_not_protected(&cur, is_protected)?;
         match fs::symlink_metadata(&cur) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() {
+                if crate::platform::is_reparse_point(&meta) {
                     return Err(coded_error(
                         wire::CONFLICT,
                         "workspace_file_symlink_rejected",
@@ -643,6 +654,13 @@ where
             "parent directory escapes workspace root",
         ));
     }
+    if canon.strip_prefix(root_canon).is_ok_and(touches_git_dir) {
+        return Err(coded_error(
+            -32602,
+            "workspace_file_protected",
+            ".git directory cannot be modified",
+        ));
+    }
     ensure_not_protected(&canon, is_protected)?;
     Ok(canon)
 }
@@ -661,6 +679,7 @@ fn desktop_session_available_in(
         .any(|key| lookup(key).is_some_and(|value| !value.is_empty()))
 }
 
+#[cfg(not(windows))]
 fn system_open_command(path: &Path) -> Result<Command, RpcError> {
     #[cfg(target_os = "linux")]
     {
@@ -704,61 +723,75 @@ where
             "target path is not a regular file",
         ));
     }
-    let mut command = system_open_command(&file_canon)?;
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let mut child = command.spawn().map_err(|_| {
-        coded_error(
-            wire::NOT_READY,
-            "system_open_unavailable",
-            "unable to launch the system default application",
-        )
-    })?;
-    // `xdg-open` exits once the desktop handler receives the file, and exits
-    // non-zero when no handler can be used. Wait briefly so the RPC reports the
-    // real outcome; if a launcher outlives the grace window (for example, it
-    // hands off to a registered application that stays in the foreground),
-    // detach a reaper so the worker does not accumulate zombie children.
-    let deadline = Instant::now() + Duration::from_millis(1000);
-    let mut reaped = false;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return Err(coded_error(
+    #[cfg(windows)]
+    {
+        crate::platform::open_external_path(&file_canon).map_err(|_| {
+            coded_error(
+                wire::NOT_READY,
+                "system_open_failed",
+                "the system default application could not open the file",
+            )
+        })?;
+        Ok(json!({"opened": true, "path": norm}))
+    }
+    #[cfg(not(windows))]
+    {
+        let mut command = system_open_command(&file_canon)?;
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = command.spawn().map_err(|_| {
+            coded_error(
+                wire::NOT_READY,
+                "system_open_unavailable",
+                "unable to launch the system default application",
+            )
+        })?;
+        // `xdg-open` exits once the desktop handler receives the file, and exits
+        // non-zero when no handler can be used. Wait briefly so the RPC reports the
+        // real outcome; if a launcher outlives the grace window (for example, it
+        // hands off to a registered application that stays in the foreground),
+        // detach a reaper so the worker does not accumulate zombie children.
+        let deadline = Instant::now() + Duration::from_millis(1000);
+        let mut reaped = false;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        return Err(coded_error(
+                            wire::NOT_READY,
+                            "system_open_failed",
+                            "the system default application could not open the file",
+                        ));
+                    }
+                    reaped = true;
+                    break;
+                }
+                Ok(None) if Instant::now() >= deadline => break,
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                Err(_) => {
+                    let _ = std::thread::Builder::new()
+                        .name("open-external-reaper".into())
+                        .spawn(move || {
+                            let _ = child.wait();
+                        });
+                    return Err(RpcError::new(
                         wire::NOT_READY,
-                        "system_open_failed",
-                        "the system default application could not open the file",
+                        "unable to confirm the system default application launch",
                     ));
                 }
-                reaped = true;
-                break;
-            }
-            Ok(None) if Instant::now() >= deadline => break,
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(_) => {
-                let _ = std::thread::Builder::new()
-                    .name("open-external-reaper".into())
-                    .spawn(move || {
-                        let _ = child.wait();
-                    });
-                return Err(RpcError::new(
-                    wire::NOT_READY,
-                    "unable to confirm the system default application launch",
-                ));
             }
         }
+        if !reaped {
+            let _ = std::thread::Builder::new()
+                .name("open-external-reaper".into())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+        }
+        Ok(json!({"opened": true, "path": norm}))
     }
-    if !reaped {
-        let _ = std::thread::Builder::new()
-            .name("open-external-reaper".into())
-            .spawn(move || {
-                let _ = child.wait();
-            });
-    }
-    Ok(json!({"opened": true, "path": norm}))
 }
 
 pub(crate) fn write<F>(
@@ -829,7 +862,7 @@ where
                     "file already exists",
                 ));
             }
-            if meta.file_type().is_symlink() {
+            if crate::platform::is_reparse_point(&meta) {
                 return Err(coded_error(
                     wire::CONFLICT,
                     "workspace_file_symlink_rejected",
@@ -908,9 +941,9 @@ where
             }
         }
     } else {
-        // Re-check target is not a symlink right before atomic rename.
+        // Re-check target is not a symlink or reparse point right before atomic replace.
         if let Ok(meta) = fs::symlink_metadata(&target)
-            && meta.file_type().is_symlink()
+            && crate::platform::is_reparse_point(&meta)
         {
             return Err(coded_error(
                 wire::CONFLICT,
@@ -918,7 +951,7 @@ where
                 "overwriting symlinks is not allowed",
             ));
         }
-        fs::rename(&tmp_path, &target)
+        crate::platform::replace_file(&tmp_path, &target)
             .map_err(|_| RpcError::new(wire::NOT_READY, "failed to replace workspace file"))?;
         guard.disarm();
     }
@@ -958,7 +991,7 @@ where
     ensure_not_protected(&target, &is_protected)?;
     match fs::symlink_metadata(&target) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
+            if crate::platform::is_reparse_point(&meta) {
                 return Err(coded_error(
                     wire::CONFLICT,
                     "workspace_file_symlink_rejected",
@@ -1128,6 +1161,7 @@ mod tests {
     #[test]
     fn write_enforces_cas_create_git_protection_traversal_and_symlinks() {
         let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
         let outside = tempfile::tempdir().unwrap();
 
         // Create nested file
@@ -1252,5 +1286,59 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(denied.data.unwrap()["code"], "harness_path_protected");
+    }
+
+    #[test]
+    fn git_dir_detection_is_case_insensitive_without_matching_similar_names() {
+        for path in [
+            ".git/config",
+            ".GiT/config",
+            ".Git/hooks/x",
+            "sub/.GIT/index",
+        ] {
+            assert!(touches_git_dir(Path::new(path)), "{path}");
+        }
+        for path in ["gitignore", ".gitkeep", "docs/.gitignore", "git/config"] {
+            assert!(!touches_git_dir(Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn mixed_case_git_paths_are_protected_for_write_mkdir_parents_and_read_writable() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let write_err = write(
+            dir.path(),
+            json!({"path": ".GiT/config", "content": "bad", "create": true}),
+            unprotected,
+        )
+        .unwrap_err();
+        assert_eq!(write_err.data.unwrap()["code"], "workspace_file_protected");
+
+        let mkdir_err =
+            mkdir(dir.path(), json!({"path": ".Git/hooks/x"}), unprotected).unwrap_err();
+        assert_eq!(mkdir_err.data.unwrap()["code"], "workspace_file_protected");
+
+        let root = dir.path().canonicalize().unwrap();
+        let parent_err =
+            ensure_parent_dir_confined(&root, Path::new(".GiT"), false, &unprotected).unwrap_err();
+        assert_eq!(parent_err.data.unwrap()["code"], "workspace_file_protected");
+
+        fs::create_dir_all(dir.path().join(".GiT")).unwrap();
+        fs::write(dir.path().join(".GiT/config"), "value\n").unwrap();
+        let protected = read(
+            dir.path(),
+            true,
+            json!({"path": ".GiT/config"}),
+            unprotected,
+        )
+        .unwrap();
+        assert_eq!(protected["writable"], false);
+
+        for ordinary in ["gitignore", ".gitkeep"] {
+            fs::write(dir.path().join(ordinary), "content\n").unwrap();
+            let result = read(dir.path(), true, json!({"path": ordinary}), unprotected).unwrap();
+            assert_eq!(result["writable"], true, "{ordinary}");
+        }
     }
 }

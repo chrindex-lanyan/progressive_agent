@@ -63,6 +63,7 @@ impl HistoryAccess {
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn image_upload_entry_count(&self) -> usize {
         self.state.lock().unwrap().image_uploads.entry_count()
     }

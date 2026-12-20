@@ -223,6 +223,7 @@ const SENSITIVE_HOME_DIRS: &[&str] = &[
     ".local/share/app.progressiveagent.desktop",
     ".local/state/progressive-agent",
     ".progressive-agent",
+    ".progressive-agent-server",
     ".progressive_agent",
 ];
 
@@ -1349,6 +1350,14 @@ echo remote-tool-ok
         fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
         fs::create_dir_all(home.join(".ssh")).unwrap();
         fs::write(home.join(".ssh/id_ed25519"), "REMOTE-KEY").unwrap();
+        fs::create_dir_all(home.join(".progressive-agent")).unwrap();
+        fs::write(home.join(".progressive-agent/token"), "LOCAL-PA").unwrap();
+        fs::create_dir_all(home.join(".progressive-agent-server/helper")).unwrap();
+        fs::write(
+            home.join(".progressive-agent-server/helper/pa-helper"),
+            "REMOTE-HELPER",
+        )
+        .unwrap();
         fs::create_dir_all(home.join(".cargo")).unwrap();
         fs::write(home.join(".cargo/config.toml"), "REMOTE-CARGO-CFG").unwrap();
         fs::write(home.join(".cargo/credentials.toml"), "REMOTE-CARGO-TOKEN").unwrap();
@@ -1366,6 +1375,8 @@ touch "$HOME/writable"
 [ "$(cat /workspace/hello.txt)" = "hi" ]
 if touch "{home}/ro-test" 2>/dev/null; then exit 11; fi
 [ -z "$(ls -A "{home}/.ssh")" ]
+[ -z "$(ls -A "{home}/.progressive-agent")" ]
+[ -z "$(ls -A "{home}/.progressive-agent-server")" ]
 [ "$CARGO_HOME" = "{home}/.cargo" ]
 [ "$(cat "{home}/.cargo/config.toml")" = "REMOTE-CARGO-CFG" ]
 [ ! -s "{home}/.cargo/credentials.toml" ]

@@ -1,7 +1,9 @@
 //! File operations shared by the four Core settings overlays. Callers own
 //! parsing, revision checks, locks and the decision to activate new settings.
 
-use std::fs::{self, OpenOptions};
+use std::fs;
+#[cfg(not(windows))]
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
 use uuid::Uuid;
@@ -42,7 +44,7 @@ pub(crate) fn read(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>, Err
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(Error::Unreadable),
     };
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
+    if !metadata.is_file() || crate::platform::is_reparse_point(&metadata) {
         return Err(Error::Insecure);
     }
     #[cfg(unix)]
@@ -55,6 +57,28 @@ pub(crate) fn read(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>, Err
     if metadata.len() > max_bytes as u64 {
         return Err(Error::Oversized);
     }
+    #[cfg(windows)]
+    let bytes = {
+        use std::io::Read;
+        let file = crate::platform::open_no_follow_read(path).map_err(|_| Error::Unreadable)?;
+        let open_meta = file.metadata().map_err(|_| Error::Unreadable)?;
+        if !open_meta.is_file()
+            || crate::platform::is_reparse_point(&open_meta)
+            || crate::platform::file_hard_link_count(&file).map_err(|_| Error::Unreadable)? != 1
+            || crate::platform::verify_private_handle_security(&file, false).is_err()
+        {
+            return Err(Error::Insecure);
+        }
+        if open_meta.len() > max_bytes as u64 {
+            return Err(Error::Oversized);
+        }
+        let mut bytes = Vec::new();
+        file.take(max_bytes as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| Error::Unreadable)?;
+        bytes
+    };
+    #[cfg(not(windows))]
     let bytes = fs::read(path).map_err(|_| Error::Unreadable)?;
     if bytes.len() > max_bytes {
         return Err(Error::Oversized);
@@ -74,8 +98,10 @@ pub(crate) fn publish(
     }
     ensure_private_dir(data_dir)?;
     let temporary = data_dir.join(format!("{temporary_prefix}{}", Uuid::new_v4()));
-    let result = write_private(&temporary, bytes)
-        .and_then(|()| fs::rename(&temporary, data_dir.join(name)).map_err(|_| Error::WriteFailed));
+    let result = write_private(&temporary, bytes).and_then(|()| {
+        crate::platform::replace_file(&temporary, &data_dir.join(name))
+            .map_err(|_| Error::WriteFailed)
+    });
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
     }
@@ -92,20 +118,27 @@ pub(crate) fn reset(data_dir: &Path, name: &str) -> Result<(), Error> {
 }
 
 pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<(), Error> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path).map_err(|_| Error::WriteFailed)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|_| Error::WriteFailed)?;
-    }
+    #[cfg(windows)]
+    let mut file =
+        crate::platform::create_private_file(path, false).map_err(|_| Error::WriteFailed)?;
+    #[cfg(not(windows))]
+    let mut file = {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(path).map_err(|_| Error::WriteFailed)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|_| Error::WriteFailed)?;
+        }
+        file
+    };
     file.write_all(bytes).map_err(|_| Error::WriteFailed)?;
     file.sync_all().map_err(|_| Error::WriteFailed)
 }
@@ -113,13 +146,19 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<(), Error> {
 pub(crate) fn ensure_private_dir(path: &Path) -> Result<(), Error> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
-            if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            if !metadata.is_dir() || crate::platform::is_reparse_point(&metadata) {
                 return Err(Error::Insecure);
             }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
                 if metadata.mode() & 0o077 != 0 {
+                    return Err(Error::Insecure);
+                }
+            }
+            #[cfg(windows)]
+            {
+                if crate::platform::verify_private_path_security(path, true).is_err() {
                     return Err(Error::Insecure);
                 }
             }
@@ -133,7 +172,10 @@ pub(crate) fn ensure_private_dir(path: &Path) -> Result<(), Error> {
                 use std::os::unix::fs::DirBuilderExt;
                 builder.mode(0o700);
             }
-            builder.create(path).map_err(|_| Error::WriteFailed)
+            builder.create(path).map_err(|_| Error::WriteFailed)?;
+            #[cfg(windows)]
+            crate::platform::apply_private_dacl(path, true).map_err(|_| Error::WriteFailed)?;
+            Ok(())
         }
         Err(_) => Err(Error::Unreadable),
     }

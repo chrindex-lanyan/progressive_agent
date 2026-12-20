@@ -39,11 +39,13 @@ static PLAN_TEST_GATES: std::sync::Mutex<Vec<std::sync::Arc<PlanTestGate>>> =
     std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) fn install_plan_test_gate(gate: std::sync::Arc<PlanTestGate>) {
     PLAN_TEST_GATES.lock().unwrap().push(gate);
 }
 
 #[cfg(test)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) fn remove_plan_test_gate(gate: &std::sync::Arc<PlanTestGate>) {
     PLAN_TEST_GATES
         .lock()

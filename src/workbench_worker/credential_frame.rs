@@ -1,16 +1,18 @@
 //! One bounded binary preface on the existing private worker stdin pipe.
 use crate::providers::catalog::{MAX_KEY_FILE_BYTES, MAX_PROVIDERS};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 #[cfg(target_os = "linux")]
 use std::{ffi::OsString, os::unix::ffi::OsStringExt};
-use std::{io, os::unix::ffi::OsStrExt, path::PathBuf};
-#[cfg(target_os = "linux")]
+use std::{io, path::PathBuf};
+#[cfg(any(target_os = "linux", windows))]
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 const MAX_PAIRS: usize = MAX_PROVIDERS * 2;
-// A canonical Linux ancestor can be PATH_MAX bytes, and a missing suffix
-// comes from the configured name. Do not reject that combined registration
-// merely because its original (resolvable) name is shorter.
+#[cfg(unix)]
 const MAX_REGISTERED_BYTES: usize = nix::libc::PATH_MAX as usize + MAX_KEY_FILE_BYTES;
+#[cfg(not(unix))]
+const MAX_REGISTERED_BYTES: usize = 4096 + MAX_KEY_FILE_BYTES;
 const MAX_PAYLOAD_BYTES: usize = MAX_PAIRS * (MAX_KEY_FILE_BYTES + MAX_REGISTERED_BYTES);
 
 fn invalid() -> io::Error {
@@ -42,7 +44,10 @@ pub(crate) fn encode(pairs: &[(PathBuf, PathBuf)]) -> io::Result<Vec<u8>> {
             (original, MAX_KEY_FILE_BYTES),
             (registered, MAX_REGISTERED_BYTES),
         ] {
+            #[cfg(unix)]
             let bytes = path.as_os_str().as_bytes();
+            #[cfg(not(unix))]
+            let bytes = path.to_str().ok_or_else(invalid)?.as_bytes();
             charge(&mut total, bytes.len(), limit)?;
             append_length(&mut frame, bytes.len())?;
             frame.extend_from_slice(bytes);
@@ -51,7 +56,7 @@ pub(crate) fn encode(pairs: &[(PathBuf, PathBuf)]) -> io::Result<Vec<u8>> {
     Ok(frame)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub(super) async fn read(
     reader: &mut (impl AsyncRead + Unpin),
 ) -> io::Result<Vec<(PathBuf, PathBuf)>> {
@@ -69,7 +74,7 @@ pub(super) async fn read(
     Ok(pairs)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 async fn read_path(
     reader: &mut (impl AsyncRead + Unpin),
     total: &mut usize,
@@ -84,7 +89,10 @@ async fn read_path(
     if bytes.contains(&0) {
         return Err(invalid());
     }
+    #[cfg(unix)]
     let path = PathBuf::from(OsString::from_vec(bytes));
+    #[cfg(not(unix))]
+    let path = PathBuf::from(String::from_utf8(bytes).map_err(|_| invalid())?);
     if !crate::provider_settings::valid_workbench_reference_name(&path) {
         return Err(invalid());
     }
@@ -172,7 +180,7 @@ pub(crate) fn encode_ssh_target(
     Ok(frame)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub(super) async fn read_ssh_target(
     reader: &mut (impl AsyncRead + Unpin),
 ) -> io::Result<pa_plugin_protocol::workspace::SshTarget> {

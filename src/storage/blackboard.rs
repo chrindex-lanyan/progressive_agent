@@ -104,7 +104,8 @@ impl Storage {
             }
             file.write_all(content.as_bytes())?;
             file.sync_all()?;
-            std::fs::rename(&tmp, &target)?;
+            drop(file);
+            crate::platform::replace_file(&tmp, &target)?;
             Ok(())
         })();
         if let Err(error) = write_result {

@@ -30,10 +30,10 @@ python3 scripts/license_inventory.py --output ./target/licenses-custom --export 
 
 ## 发布包说明
 
-[pack.sh](pack.sh) 构建的发布包附带本项目的 `LICENSE` 与本文件；如需全部依赖的许可原文，在源码仓库中按上述命令生成或导出即可。
+[pack.sh](pack.sh) 与 [pack.ps1](pack.ps1) 构建的发布包均附带本项目的 `LICENSE` 与本文件；如需全部依赖的许可原文，在源码仓库中按上述命令生成或导出即可。
 
 ## 补充说明
 
 - **发布包遗漏许可文件的 crate**：脚本优先提取各 crate 自身携带的许可文件；对少数 crates.io 包内漏打许可文本的依赖，统一在 [third_party/license-overrides/index.json](third_party/license-overrides/index.json) 中通过上游提交链接与 SHA-256 补充原文。
-- **内嵌前端库**：WebUI 静态资源内置单文件库 `KaTeX v0.16.47`（MIT 许可，Copyright (c) 2013-2020 Khan Academy and other contributors，位于 `plugins/webui/static/vendor/katex.min.js`）。
+- **内嵌前端库**：WebUI 静态资源内置以下 MIT 许可单文件库：`KaTeX v0.16.47`（Copyright (c) 2013-2020 Khan Academy and other contributors，位于 `plugins/webui/static/vendor/katex.min.js`）、`@xterm/xterm v5.5.0` 与 `@xterm/addon-fit v0.10.0`（Copyright (c) The xterm.js authors，位于 `plugins/webui/static/vendor/xterm.js`、`plugins/webui/static/vendor/xterm.css`、`plugins/webui/static/vendor/addon-fit.js`）。
 - **其他组件**：生成清单覆盖 `Cargo.lock` 中的全部依赖（含 `ring` 等混合许可组件及其原始 `LICENSE` 文本）。若二次分发涉及 Rust 标准库、musl、SQLite、WebKitGTK/GTK 等系统运行库或工具链组件，请结合实际发行方式一并核对。

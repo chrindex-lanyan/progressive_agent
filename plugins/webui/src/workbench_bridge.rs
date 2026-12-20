@@ -1,14 +1,18 @@
 //! Private same-user Core socket transport. A connection belongs to one browser login.
 use super::*;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::{fs, path::PathBuf};
+#[cfg(windows)]
 use std::{
-    fs,
-    os::unix::fs::{FileTypeExt, MetadataExt},
-    path::PathBuf,
+    net::{Ipv4Addr, SocketAddrV4},
+    os::windows::fs::MetadataExt,
 };
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::UnixStream,
-};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(windows)]
+use tokio::net::TcpStream as BridgeStream;
+#[cfg(target_os = "linux")]
+use tokio::net::UnixStream as BridgeStream;
 
 const SOCKET_NAME: &str = "workspaces.sock";
 const MAX_EVENT_CHANNELS: usize = 128;
@@ -41,8 +45,24 @@ impl Drop for Subscription {
     }
 }
 
+#[cfg(windows)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EndpointDescriptor {
+    version: u32,
+    port: u16,
+    token: String,
+}
+
+#[cfg(windows)]
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
 pub(in crate::transport) struct Endpoint(PathBuf);
 
+#[cfg(target_os = "linux")]
 impl Endpoint {
     pub(super) fn new(path: PathBuf) -> anyhow::Result<Self> {
         let endpoint = Self(path);
@@ -84,7 +104,7 @@ impl Endpoint {
         let stream = tokio::select! {
             biased;
             _ = owner.cancelled() => return Err(offline()),
-            connected = tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(&self.0)) =>
+            connected = tokio::time::timeout(CONNECT_TIMEOUT, BridgeStream::connect(&self.0)) =>
                 connected.map_err(|_| offline())?.map_err(|_| offline())?,
         };
         // SAFETY: geteuid takes no arguments and does not access caller memory.
@@ -98,6 +118,73 @@ impl Endpoint {
     }
 }
 
+#[cfg(windows)]
+impl Endpoint {
+    pub(super) fn new(path: PathBuf) -> anyhow::Result<Self> {
+        let endpoint = Self(path);
+        endpoint.descriptor()?;
+        Ok(endpoint)
+    }
+
+    fn descriptor(&self) -> anyhow::Result<EndpointDescriptor> {
+        anyhow::ensure!(
+            self.0.is_absolute() && self.0.file_name().is_some_and(|name| name == SOCKET_NAME),
+            "invalid workspace socket path"
+        );
+        let parent = self
+            .0
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("socket parent missing"))?;
+        let dir = fs::symlink_metadata(parent)?;
+        let file = fs::symlink_metadata(&self.0)?;
+        anyhow::ensure!(
+            dir.is_dir()
+                && !is_reparse_point(&dir)
+                && file.is_file()
+                && !is_reparse_point(&file)
+                && file.len() <= 2048,
+            "workspace endpoint descriptor is invalid"
+        );
+        let bytes = fs::read(&self.0)?;
+        let desc: EndpointDescriptor = serde_json::from_slice(&bytes)?;
+        anyhow::ensure!(
+            desc.version == 1 && desc.port != 0 && desc.token.len() >= 32,
+            "workspace endpoint descriptor is invalid"
+        );
+        Ok(desc)
+    }
+
+    pub(super) fn available(&self) -> bool {
+        self.descriptor().is_ok()
+    }
+
+    pub(super) async fn connect(&self, owner: &CancellationToken) -> Result<Connection, RpcError> {
+        let desc = self.descriptor().map_err(|_| offline())?;
+        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, desc.port));
+        let mut stream = tokio::select! {
+            biased;
+            _ = owner.cancelled() => return Err(offline()),
+            connected = tokio::time::timeout(CONNECT_TIMEOUT, BridgeStream::connect(addr)) =>
+                connected.map_err(|_| offline())?.map_err(|_| offline())?,
+        };
+        let mut auth =
+            serde_json::to_vec(&json!({"pa_workspace_auth": desc.token})).map_err(|_| offline())?;
+        auth.push(b'\n');
+        let authed = tokio::select! {
+            biased;
+            _ = owner.cancelled() => return Err(offline()),
+            sent = tokio::time::timeout(CONNECT_TIMEOUT, async {
+                stream.write_all(&auth).await?;
+                stream.flush().await
+            }) => sent,
+        };
+        if !matches!(authed, Ok(Ok(()))) {
+            return Err(offline());
+        }
+        Ok(Connection::new(stream, owner.child_token()))
+    }
+}
+
 pub(super) struct Connection {
     bridge: Arc<Bridge>,
     channels: Arc<EventChannels>,
@@ -105,7 +192,7 @@ pub(super) struct Connection {
 }
 
 impl Connection {
-    fn new(stream: UnixStream, stop: CancellationToken) -> Self {
+    fn new(stream: BridgeStream, stop: CancellationToken) -> Self {
         let (output, mut queue) = mpsc::channel::<OutputFrame>(QUEUE_LIMIT);
         let bridge = Arc::new(Bridge {
             output,
@@ -195,7 +282,9 @@ impl Connection {
                     "workbench.open" | "workbench.add" | "workbench.add_ssh" => {
                         Duration::from_secs(60)
                     }
+                    "workbench.ssh.config" => Duration::from_secs(10),
                     "workbench.ssh.probe" => Duration::from_secs(40),
+                    "workbench.ssh.browse" => Duration::from_secs(35),
                     "workbench.ssh.install_helper" => Duration::from_secs(95),
                     "workbench.provider.models.discover" => DISCOVERY_REQUEST_TIMEOUT,
                     "workbench.mcp.server.refresh" => MCP_REFRESH_REQUEST_TIMEOUT,
@@ -311,7 +400,15 @@ mod tests {
 
     #[tokio::test]
     async fn websocket_scope_is_released_when_its_last_subscription_ends() {
-        let (stream, peer) = UnixStream::pair().unwrap();
+        #[cfg(target_os = "linux")]
+        let (stream, peer) = BridgeStream::pair().unwrap();
+        #[cfg(windows)]
+        let (stream, peer) = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (client, server) = tokio::join!(BridgeStream::connect(addr), listener.accept());
+            (client.unwrap(), server.unwrap().0)
+        };
         let connection = Connection::new(stream, CancellationToken::new());
         let mut peer = BufReader::new(peer);
         let [a, b, refused] = std::array::from_fn(|_| Uuid::new_v4());

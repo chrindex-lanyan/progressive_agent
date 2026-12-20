@@ -1168,15 +1168,13 @@ impl Storage {
 
     /// Discover a standalone binding without migrating, reconciling, or creating
     /// business state. The workspace worker performs normal recovery on open.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     #[doc(hidden)]
     pub fn existing_default_workspace(
         data_dir: &Path,
         preferred: &Path,
         allow_unique_saved_root: bool,
     ) -> Result<(PathBuf, Uuid)> {
-        use std::os::unix::ffi::OsStringExt;
-
         let db = open_readonly_database(data_dir)?;
         let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
         ensure!(
@@ -1188,7 +1186,7 @@ impl Storage {
         } else {
             "SELECT canonical_path AS path, id FROM workspaces"
         };
-        if let Ok(root) = preferred.canonicalize() {
+        if let Ok(root) = crate::platform::canonicalize_normalized(preferred) {
             let id = db
                 .query_row(
                     &format!("SELECT id FROM ({bindings}) WHERE path=?1"),
@@ -1198,6 +1196,19 @@ impl Storage {
                 .optional()?;
             if let Some(id) = id {
                 return Ok((root, id));
+            }
+            #[cfg(windows)]
+            {
+                let mut stmt = db.prepare(bindings)?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let stored_bytes: Vec<u8> = row.get(0)?;
+                    if let Ok(stored) = std::str::from_utf8(&stored_bytes)
+                        && crate::platform::paths_equal(Path::new(stored), &root)
+                    {
+                        return Ok((root, uuid_column(row, 1)?));
+                    }
+                }
             }
         }
         ensure!(
@@ -1209,14 +1220,23 @@ impl Storage {
         let row = rows
             .next()?
             .context("standalone store does not contain a workspace binding")?;
-        let root = PathBuf::from(std::ffi::OsString::from_vec(row.get(0)?));
+        let raw_bytes: Vec<u8> = row.get(0)?;
+        #[cfg(unix)]
+        let root = {
+            use std::os::unix::ffi::OsStringExt;
+            PathBuf::from(std::ffi::OsString::from_vec(raw_bytes))
+        };
+        #[cfg(not(unix))]
+        let root = PathBuf::from(
+            String::from_utf8(raw_bytes).context("stored workspace root is not UTF-8")?,
+        );
         let id = uuid_column(row, 1)?;
         ensure!(
             rows.next()?.is_none(),
             "choose one of the existing workspace roots explicitly"
         );
         ensure!(
-            root.canonicalize()? == root,
+            crate::platform::paths_equal(&crate::platform::canonicalize_normalized(&root)?, &root),
             "stored workspace root is no longer canonical"
         );
         Ok((root, id))
@@ -1252,11 +1272,11 @@ impl Storage {
     ) -> Result<Self> {
         // Canonicalization observes the path only; never creates or modifies
         // anything inside the user's workspace.
-        let workspace =
-            fs::canonicalize(workspace_dir).context("canonicalize workspace directory")?;
+        let workspace = crate::platform::canonicalize_normalized(workspace_dir)
+            .context("canonicalize workspace directory")?;
         ensure!(workspace.is_dir(), "workspace path is not a directory");
         private_dir(data_dir)?;
-        let data_dir = fs::canonicalize(data_dir)?;
+        let data_dir = crate::platform::canonicalize_normalized(data_dir)?;
         let lock = private_file(&data_dir.join("instance.lock"))?;
         FileExt::try_lock_exclusive(&lock)
             .context("storage is already locked by another instance")?;
@@ -1309,7 +1329,7 @@ impl Storage {
             [workspace_id.to_string()],
             |row| row.get(0),
         )?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let workspace_root = Some(workspaces::RootBinding::capture(&workspace)?);
         let mut storage = Self::from_open_connection(
             db,
@@ -1317,7 +1337,7 @@ impl Storage {
             data_dir,
             workspace_id,
             archived,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             workspace_root,
             settings,
         );
@@ -1334,7 +1354,7 @@ impl Storage {
         data_dir: PathBuf,
         workspace_id: Uuid,
         archived: bool,
-        #[cfg(target_os = "linux")] workspace_root: Option<workspaces::RootBinding>,
+        #[cfg(any(target_os = "linux", windows))] workspace_root: Option<workspaces::RootBinding>,
         settings: StorageSettings,
     ) -> Self {
         Self {
@@ -1343,7 +1363,7 @@ impl Storage {
             data_dir,
             workspace_id,
             workspace_gate: crate::workspace_gate::WorkspaceGate::new(archived),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             workspace_root,
             poisoned: Arc::new(AtomicBool::new(false)),
             asset_pages: Default::default(),
@@ -1380,9 +1400,12 @@ pub(super) fn open_readonly_database(data_dir: &Path) -> Result<Connection> {
 
 fn checked_db_path(data_dir: &Path) -> Result<PathBuf> {
     let metadata = fs::symlink_metadata(data_dir)?;
-    ensure!(metadata.is_dir(), "expected a real storage directory");
+    ensure!(
+        metadata.is_dir() && !crate::platform::is_reparse_point(&metadata),
+        "expected a real storage directory"
+    );
     check_mode(&metadata, data_dir, 0o700)?;
-    let data_dir = data_dir.canonicalize()?;
+    let data_dir = crate::platform::canonicalize_normalized(data_dir)?;
     let db_path = data_dir.join(DATABASE_NAME);
     check_private_file(&db_path)?;
     for suffix in ["-wal", "-shm", "-journal"] {

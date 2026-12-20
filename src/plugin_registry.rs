@@ -30,7 +30,11 @@ pub const REGISTRY_VERSION: u32 = 1;
 pub const CONFIG_VERSION: u32 = 1;
 pub const BUILTIN_WEBUI_ID: &str = "webui";
 pub const PRESET_SSH_ID: &str = "ssh";
-const PRESET_PLUGIN_DIRS: &[&str] = &[PRESET_SSH_ID];
+pub const PRESET_DEEPSEEK_ID: &str = "deepseek";
+/// Bundled first-party presets `(dir_name, warn_if_missing)`.
+/// `ssh` warns if missing from a release layout; `deepseek` is seeded
+/// automatically whenever bundled alongside Core without warning on minimal fixtures.
+const PRESET_PLUGIN_SPECS: &[(&str, bool)] = &[(PRESET_SSH_ID, true), (PRESET_DEEPSEEK_ID, false)];
 
 pub const MAX_PLUGINS: usize = 64;
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
@@ -732,7 +736,7 @@ impl PluginRegistry {
             }
         };
         let mut changed = false;
-        for preset_dir_name in PRESET_PLUGIN_DIRS {
+        for &(preset_dir_name, warn_if_missing) in PRESET_PLUGIN_SPECS {
             if doc.seeded_presets.iter().any(|id| id == preset_dir_name) {
                 // Respect user uninstall (no record in `doc.plugins`), but if
                 // the preset is still installed and its persisted `source_path`
@@ -810,7 +814,9 @@ impl PluginRegistry {
             }
             let dir = bundled_dir.join(preset_dir_name);
             if !dir.join(MANIFEST_FILE).is_file() {
-                warnings.push(format!("preset_missing:{preset_dir_name}"));
+                if warn_if_missing {
+                    warnings.push(format!("preset_missing:{preset_dir_name}"));
+                }
                 continue;
             }
             let Some(path_str) = dir.to_str() else {
@@ -1544,12 +1550,14 @@ pub fn default_bundled_plugins_dir() -> Option<PathBuf> {
 
 fn is_preset_source_path(source_path: &str, bundled_preset_dir: &Path) -> bool {
     let source = Path::new(source_path);
-    let target =
-        fs::canonicalize(bundled_preset_dir).unwrap_or_else(|_| bundled_preset_dir.to_path_buf());
-    let existing = fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
-    existing == target
+    let target = crate::platform::canonicalize_normalized(bundled_preset_dir)
+        .unwrap_or_else(|_| bundled_preset_dir.to_path_buf());
+    let existing =
+        crate::platform::canonicalize_normalized(source).unwrap_or_else(|_| source.to_path_buf());
+    crate::platform::paths_equal(&existing, &target)
         || source_path.contains("/.mount_")
         || source_path.contains("/desktop-runtime/")
+        || source_path.contains("\\desktop-runtime\\")
 }
 
 fn discover_bundled(dir: Option<&Path>, installed: &HashSet<String>) -> Vec<Value> {
@@ -1768,7 +1776,7 @@ fn load_manifest_from_path(raw_path: &str) -> Result<LoadedManifest, RpcError> {
             "plugin path must be an absolute path",
         ));
     }
-    let canonical = fs::canonicalize(input).map_err(|_| {
+    let canonical = crate::platform::canonicalize_normalized(input).map_err(|_| {
         RpcError::invalid_params("plugin path does not exist or is unreadable")
             .with_data(json!({"field": "path", "code": "manifest_not_found"}))
     })?;
@@ -2025,8 +2033,9 @@ fn validate_and_normalize_manifest(
     {
         warnings.push(format!("missing_entry_script: {first_arg}"));
     }
-    if (manifest.command.starts_with("./") || manifest.command.starts_with("../"))
-        && !source_dir.join(&manifest.command).exists()
+    if crate::plugin_supervisor::plugin_command_is_relative_path(&manifest.command)
+        && !crate::plugin_supervisor::resolve_plugin_program(source_dir, &manifest.command)
+            .is_file()
     {
         warnings.push(format!("missing_command: {}", manifest.command));
     }
@@ -2910,3 +2919,62 @@ struct ConfigSetParams {
 #[cfg(test)]
 #[path = "../tests/unit/plugin_registry.rs"]
 mod tests;
+
+#[cfg(test)]
+mod command_warning_tests {
+    use super::*;
+    use serde_json::json;
+    use std::fs;
+    use std::path::Path;
+
+    fn warnings_for(source_dir: &Path, command: &str) -> Vec<String> {
+        let value = json!({
+            "id": "relative-command",
+            "name": "Relative Command",
+            "version": "0.1.0",
+            "kind": "tool",
+            "command": command,
+        });
+        let mut manifest: PluginManifest = serde_json::from_value(value).unwrap();
+        validate_and_normalize_manifest(&mut manifest, source_dir).unwrap()
+    }
+
+    #[test]
+    fn missing_command_checks_relative_paths_against_source_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let source_dir = root.path().join("plugin");
+        fs::create_dir_all(&source_dir).unwrap();
+        for command in ["./x", "../x", ".\\x", "..\\x", "bin\\x", "bin/x"] {
+            let target = source_dir.join(command);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&target, b"fixture").unwrap();
+            let warnings = warnings_for(&source_dir, command);
+            assert!(
+                !warnings
+                    .iter()
+                    .any(|warning| warning.starts_with("missing_command:")),
+                "command {command:?} should resolve in source_dir, got {warnings:?}"
+            );
+        }
+        let warnings = warnings_for(&source_dir, "bin/missing");
+        assert_eq!(warnings, vec!["missing_command: bin/missing"]);
+        assert!(warnings_for(&source_dir, "missing-tool").is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_missing_command_accepts_exe_extension_fallback() {
+        let root = tempfile::tempdir().unwrap();
+        let source_dir = root.path().join("plugin");
+        fs::create_dir_all(source_dir.join("bin")).unwrap();
+        fs::write(source_dir.join("bin").join("tool.exe"), b"fixture").unwrap();
+        assert!(warnings_for(&source_dir, "bin\\tool").is_empty());
+        assert!(warnings_for(&source_dir, "bin/tool").is_empty());
+        assert_eq!(
+            warnings_for(&source_dir, "bin\\absent"),
+            vec!["missing_command: bin\\absent"]
+        );
+    }
+}

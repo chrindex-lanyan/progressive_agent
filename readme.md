@@ -6,13 +6,13 @@
 
 Progressive Agent 是运行在自己电脑上的极简个人 AI 编程工作台（Harness）。你在浏览器中管理多个本地代码项目，让大模型在受控沙箱里读代码、改文件、跑命令；对话历史、工具回执与审计日志全部留在本地，仅将当前请求选入的上下文发往你配置的模型服务。
 
-> **适用范围**：当前面向 **Linux x86_64** 个人开发（Windows / OpenHarmony 尚未适配）。默认以纯净单模型模式运行，团队协作与大黑板按需开启。完整范围见[功能需求清单](docs/01-功能需求清单/功能需求清单.md)与[目标平台与验证矩阵](docs/02-系统规格需求/目标平台与验证矩阵.md)。
+> **适用范围**：支持 **Linux x86_64** 与 **Windows x64 (MSVC)** 个人开发（OpenHarmony 尚未适配）。默认以纯净单模型模式运行，团队协作与大黑板按需开启。完整范围见[功能需求清单](docs/01-功能需求清单/功能需求清单.md)与[目标平台与验证矩阵](docs/02-系统规格需求/目标平台与验证矩阵.md)。
 
 ---
 
 ## 核心特性
 
-- **精简工具 + 沙箱隔离**：内置 11 个常用文件、搜索与命令工具；Bash 与后台作业默认在 Linux `bubblewrap`（`bwrap`）沙箱中执行，支持只读、工作区可写与完全访问三级权限。
+- **精简工具 + 沙箱隔离**：内置 11 个常用文件、搜索与命令工具；Linux 下命令与后台作业默认在 `bubblewrap`（`bwrap`）沙箱中执行，Windows 下通过规范工作区边界、重解析点拒绝、人工审批与 Win32 Job Object 进程树回收保障可控执行，支持只读、工作区可写与完全访问三级权限。
 - **长会话自动压缩**：结合语种词元估算与模型返回的真实用量，自动触发分层上下文压缩并保留原文召回能力，降低长任务超窗中断风险。
 - **多工作区并行**：默认以多工作区工作台启动，不同项目的进程与数据相互隔离；会话中途可自由切换模型、思考挡位与工作模式。
 - **多协议模型接入**：原生支持 DeepSeek、OpenAI Chat、OpenAI Responses 与 Anthropic Messages 四种协议，内置一键服务商模板、模型发现、连通性测试与图片输入。
@@ -23,13 +23,18 @@ Progressive Agent 是运行在自己电脑上的极简个人 AI 编程工作台�
 
 ## 快速开始
 
-**环境前提**：Linux x86_64；运行沙箱命令需安装 `bubblewrap`；使用内置 DeepSeek 插件另需 Python 3。
+**环境前提**：
+- **Linux x86_64**：运行沙箱命令需安装 `bubblewrap`；WebUI、SSH 远程工作区与内置 DeepSeek 插件均为原生 Rust 二进制，运行期无需 Python 3。
+- **Windows x64**：支持原生 MSVC 构建与便携桌面端（依赖系统内置 WebView2 Runtime）；从源码构建需 Rust `1.95.0`、MSVC Build Tools 与 Python 3（仅用于打包脚本）。
 
 <a id="install"></a>
 
 ### 方式 A：使用发布包
 
-Linux 发布同时提供 **桌面版 AppImage**（`release-vX.Y.Z-progressive_agent-desktop-x86_64.AppImage`，校验 `.sha256` 后直接运行）与 **WebUI 压缩包**（`.tar.gz`）。使用 WebUI 压缩包时，将下面命令中的 `vX.Y.Z` 替换为实际版本号：
+- **Linux**：提供 **桌面版 AppImage**（`release-vX.Y.Z-progressive_agent-desktop-x86_64.AppImage`，校验 `.sha256` 后直接运行）与 **WebUI 压缩包**（`.tar.gz`）。
+- **Windows x64**：提供 **便携桌面版**（`release-vX.Y.Z-progressive_agent-desktop-windows-x86_64.zip`，解压后直接运行 `progressive-agent-desktop.exe`）与 **WebUI 压缩包**（`release-vX.Y.Z-progressive_agent-x86_64-pc-windows-msvc.zip`，解压后运行 `.\progressive-agent.exe`）。
+
+使用 Linux WebUI 压缩包时，将下面命令中的 `vX.Y.Z` 替换为实际版本号：
 
 ~~~bash
 # 1. 解压到独立目录（不要覆盖运行中的旧版本）
@@ -50,8 +55,8 @@ sha256sum -c SHA256SUMS
 需要 Rust `1.95.0`、C 编译器（`build-essential`）与 `bubblewrap`（完整开发、测试与打包说明见[开发运维与发布指南](docs/03-详细设计/开发运维与发布指南.md#source)）：
 
 ~~~bash
-# 1. 编译 Core 与内置 WebUI 二进制
-cargo build --workspace --locked --bins
+# 1. 编译 Core 与内置 WebUI 二进制（Linux musl，与发布包共用缓存）
+cargo build --workspace --locked --target x86_64-unknown-linux-musl --bins
 
 # 2. 复制并校验本地配置
 cp -n config/example.toml config/local.toml
@@ -59,6 +64,15 @@ cp -n config/example.toml config/local.toml
 
 # 3. 启动服务
 ./target/x86_64-unknown-linux-musl/debug/progressive-agent --config config/local.toml
+~~~
+
+Windows x64（PowerShell）源码编译或一键打包（`.\pack.ps1`）：
+
+~~~powershell
+cargo build --workspace --locked --target x86_64-pc-windows-msvc --bins
+.\target\x86_64-pc-windows-msvc\debug\progressive-agent.exe
+# 或直接构建发布包（WebUI .zip + 便携桌面 .zip）：
+.\pack.ps1
 ~~~
 
 <a id="login"></a>
@@ -135,7 +149,8 @@ export PA_PROVIDER_API_KEY
 | **中间对话区** | 流式输出、可折叠思考/工具卡（带耗时与可读命令/Diff 视图，可切原始 JSON）、历史提问收纳、底部一体化输入栏（权限模式、模型与思考挡位、图片上传与用量遥测） |
 | **右侧 · 会话工具** | 用量与运行、任务清单、按需团队（含只读子智能体会话页）、大黑板草稿纸，以及会话导出与历史搜索 |
 | **右侧 · 工作区文件** | 文件树筛选、25+ 语言代码高亮查看与实时编辑、Markdown 渲染与常见图片缩放预览 |
-| **设置中心（⚙）** | 通用设置、服务商与模型、插件管理（安装预检、启停、热重载与运行日志）、运行参数、提示词、工具、已归档工作区与系统状态 |
+| **右侧 · 终端** | 基于 `@xterm/xterm` 的交互式终端，支持本地工作区（Linux PTY / Windows ConPTY）与远端 SSH 工作区 |
+| **设置中心（⚙）** | 通用设置、服务商与模型、插件管理（安装预检、启停、热重载与运行日志）、MCP 服务、运行参数、提示词、工具、已归档工作区、系统状态与关于 |
 
 ---
 
@@ -145,8 +160,9 @@ export PA_PROVIDER_API_KEY
 
 ### 数据目录与升级
 
-- Linux 无参数启动时，若当前目录存在 `config/default.toml` 会优先加载它（仓库与发布包内默认 `data_dir` 解析为当前目录下的 `.progressive-agent`）；没有该文件时，当前目录已有 `.progressive-agent` 则沿用，否则写入 `$XDG_STATE_HOME/progressive-agent`（未设置时回退 `$HOME/.local/state/progressive-agent`）。实际路径可在 **⚙ → 系统** 查看。
-- 因 Linux Unix Socket 路径格式限制，`data_dir` 不得超过 **80 字节**，且目录权限须为 `0700`。
+- 本地安装与运行数据统一存放在用户家目录下的 `~/.progressive-agent`（Windows 为 `%USERPROFILE%\.progressive-agent`，桌面端提取的运行时缓存也收纳在其下的 `desktop-runtime/<version>/`）；未设置 `HOME`/`USERPROFILE` 时才回退到 `$XDG_STATE_HOME/progressive-agent` 或 `%LOCALAPPDATA%\progressive-agent`。无参数启动时，若当前目录存在 `config/default.toml` 会自动加载它（默认不写死 `data_dir`，直接使用 `~/.progressive-agent`）；没有配置文件且当前目录已有历史 `.progressive-agent` 时会继续沿用。如需隔离实例，可通过 `--data-dir`、`PA_DATA_DIR` 或 TOML 中的 `data_dir` 显式指定。实际路径可在 **⚙ → 系统** 查看。
+- 远程 SSH 工作区的 `pa-helper` 安装在远端用户家目录下的 `~/.progressive-agent-server/helper/<version>/pa-helper`，与远端本机可能存在的 `~/.progressive-agent` 明确分离。
+- Linux 上因 Unix Socket 路径格式限制，`data_dir` 不得超过 **80 字节**，且目录权限须为 `0700`；Windows 多工作区通信使用 `127.0.0.1` 随机环回端口 + 256-bit 随机令牌握手，不受 Unix Socket 路径长度限制。
 - 升级前先 `Ctrl+C` 停止旧进程并备份数据目录，再解压新版到独立目录启动；详见[停机备份与维护](docs/03-详细设计/开发运维与发布指南.md#offline-backup)。
 
 <a id="verify-export"></a>

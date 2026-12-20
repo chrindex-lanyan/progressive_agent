@@ -658,7 +658,7 @@ impl RuntimeService {
     }
 
     /// Host-level projection reusing the exact Core provider settings contract.
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn host_provider_settings_get(
         provider_settings: &ProviderSettings,
         registry: &ProviderRegistry,

@@ -22,8 +22,8 @@ use tokio_util::sync::CancellationToken;
 #[derive(Parser)]
 #[command(
     name = "progressive-agent",
-    version,
-    about = "Start the local coding workbench. On Linux, run without arguments for the WebUI."
+    version = pa_plugin_protocol::APP_VERSION,
+    about = "Start the local coding workbench. Run without arguments for the WebUI."
 )]
 struct Arguments {
     /// Load a TOML configuration (uses config/default.toml when present).
@@ -225,7 +225,7 @@ async fn run(arguments: Arguments) -> Result<()> {
         .or(default_config_path.as_deref());
     let worker_config_path = if arguments.workbench_worker.is_some() {
         selected_config_path
-            .map(std::fs::canonicalize)
+            .map(progressive_agent::platform::canonicalize_normalized)
             .transpose()
             .context("cannot resolve worker base configuration")?
     } else {
@@ -256,24 +256,26 @@ async fn run(arguments: Arguments) -> Result<()> {
     } else {
         None
     };
-    let (mut config, explicit_workspace) = if let Some(worker) = &worker {
+    let (mut config, explicit_workspace, explicit_data_dir) = if let Some(worker) = &worker {
         let mut config = Config::load_with_env(config_path, |name| match name {
             "PA_DATA_DIR" | "PA_WORKSPACE_DIR" | "PA_INGRESS_CONFIG_JSON" => None,
             _ => std::env::var_os(name),
         })?;
         worker.apply(&mut config);
-        (config, true)
+        (config, true, true)
     } else {
-        let (mut config, explicit_workspace) =
-            Config::load_tracking_workspace(config_path, |name| std::env::var_os(name))?;
+        let (mut config, origin) =
+            Config::load_tracking_startup(config_path, |name| std::env::var_os(name))?;
+        let mut explicit_data_dir = origin.explicit_data_dir;
         if let Some(data_dir) = &arguments.data_dir {
             let resolved = resolve_cli_data_dir(data_dir)?;
             config.data_dir = resolved.clone();
             if let Some(workspaces) = &mut config.workspaces {
                 workspaces.data_dir = resolved;
             }
+            explicit_data_dir = true;
         }
-        (config, explicit_workspace)
+        (config, origin.explicit_workspace, explicit_data_dir)
     };
     if let Some(data) = &arguments.workspace_state {
         anyhow::ensure!(
@@ -294,27 +296,22 @@ async fn run(arguments: Arguments) -> Result<()> {
         arguments.legacy_single_workspace,
         arguments.headless,
         config.workspaces.is_some(),
-        cfg!(target_os = "linux"),
+        cfg!(any(target_os = "linux", windows)),
     );
-    #[cfg(target_os = "linux")]
-    if socket_layout == WorkspaceSocketPath::Implicit
-        && config_path.is_none()
-        && !explicit_workspace
-        && arguments.data_dir.is_none()
-        && std::env::var_os("PA_DATA_DIR").is_none()
-        && !workspace_state_exists(&config.data_dir)?
+    #[cfg(any(target_os = "linux", windows))]
+    if worker.is_none()
+        && config.workspaces.is_none()
+        && !explicit_data_dir
+        && (config_path.is_some() || !workspace_state_exists(&config.data_dir)?)
     {
-        // Keep established local workbenches in place. A fresh login's state
-        // belongs to the account across release and project directories.
-        let absolute_env = |name| {
-            std::env::var_os(name)
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-        };
-        let state = absolute_env("XDG_STATE_HOME")
-            .or_else(|| absolute_env("HOME").map(|home| home.join(".local/state")));
-        if let Some(state) = state {
-            config.data_dir = state.join("progressive-agent");
+        // Keep established legacy local workbenches in CWD when launched with
+        // no config file. Otherwise, store account-scoped local state under
+        // `~/.progressive-agent` (Windows: `%USERPROFILE%\.progressive-agent`)
+        // so unpacked releases, `--legacy-single-workspace`, and config files
+        // without an explicit `data_dir` never scatter `.progressive-agent`
+        // directories across working or `config/` paths.
+        if let Some(user_data) = progressive_agent::platform::default_user_data_dir() {
+            config.data_dir = user_data;
         }
     }
     config.validate()?;
@@ -338,7 +335,10 @@ async fn run(arguments: Arguments) -> Result<()> {
                 config.workspaces.is_none(),
                 "legacy startup cannot use [workspaces]"
             );
-        } else if cfg!(target_os = "linux") || config.workspaces.is_some() || arguments.headless {
+        } else if cfg!(any(target_os = "linux", windows))
+            || config.workspaces.is_some()
+            || arguments.headless
+        {
             return run_workspaces(
                 &config,
                 config_path,
@@ -355,7 +355,7 @@ async fn run(arguments: Arguments) -> Result<()> {
                         .startup()
                         .1
                         == progressive_agent::workspace_settings::WorkspaceSource::Settings,
-                "the multi-workspace service is available on Linux only; use --legacy-single-workspace for a standalone Core"
+                "the multi-workspace service is available on Linux and Windows only; use --legacy-single-workspace for a standalone Core"
             );
         }
     }
@@ -436,10 +436,11 @@ async fn run(arguments: Arguments) -> Result<()> {
     if let Some(warning) = &workspace_warning {
         log::warn!("{warning}; using configured workspace");
     }
-    let workspace_display = std::fs::canonicalize(&config.workspace_dir)
-        .context("canonicalize effective workspace directory")?
-        .to_string_lossy()
-        .into_owned();
+    let workspace_display =
+        progressive_agent::platform::canonicalize_normalized(&config.workspace_dir)
+            .context("canonicalize effective workspace directory")?
+            .to_string_lossy()
+            .into_owned();
     // Ingress overlay is a startup input. A valid file overrides the TOML/ENV
     // ingress before host::run; save/reset never hot-apply to this process.
     let ingress_startup = if worker.is_none() {
@@ -690,8 +691,9 @@ async fn run(arguments: Arguments) -> Result<()> {
         .await?;
     let cancellation = CancellationToken::new();
     let signal = cancellation.clone();
+    let watch_stdin_eof = worker.is_none();
     let signal_task = tokio::spawn(async move {
-        let _ = wait_for_signal().await;
+        let _ = wait_for_signal(watch_stdin_eof).await;
         signal.cancel();
     });
     let result = if let Some(worker) = worker {
@@ -728,7 +730,7 @@ fn workspace_state_exists(path: &std::path::Path) -> Result<bool> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn standalone_workspace_binding(
     data: PathBuf,
     root: PathBuf,
@@ -741,8 +743,7 @@ fn standalone_workspace_binding(
             .context("cannot read the existing standalone workspace binding; keep its root or choose separate Core data")?;
         (root, Some(id))
     } else {
-        let root = root
-            .canonicalize()
+        let root = progressive_agent::platform::canonicalize_normalized(&root)
             .context("cannot resolve default workspace")?;
         (root, None)
     };
@@ -757,7 +758,7 @@ fn standalone_workspace_binding(
     };
     Ok(progressive_agent::workspaces::DefaultWorkspace {
         root,
-        data: data.canonicalize()?,
+        data: progressive_agent::platform::canonicalize_normalized(&data)?,
         id,
     })
 }
@@ -786,11 +787,11 @@ fn resolve_cli_data_dir(path: &std::path::Path) -> Result<PathBuf> {
     Ok(normalized)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn normalize_dir_path(path: &std::path::Path) -> PathBuf {
     use std::path::Component;
 
-    if let Ok(resolved) = path.canonicalize() {
+    if let Ok(resolved) = progressive_agent::platform::canonicalize_normalized(path) {
         return resolved;
     }
     if let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) {
@@ -799,7 +800,7 @@ fn normalize_dir_path(path: &std::path::Path) -> PathBuf {
         } else {
             parent
         };
-        if let Ok(resolved_parent) = parent.canonicalize() {
+        if let Ok(resolved_parent) = progressive_agent::platform::canonicalize_normalized(parent) {
             return resolved_parent.join(leaf);
         }
     }
@@ -815,7 +816,7 @@ fn normalize_dir_path(path: &std::path::Path) -> PathBuf {
         }
     }
     for ancestor in normalized.ancestors() {
-        if let Ok(resolved) = ancestor.canonicalize() {
+        if let Ok(resolved) = progressive_agent::platform::canonicalize_normalized(ancestor) {
             return match normalized.strip_prefix(ancestor) {
                 Ok(suffix) if !suffix.as_os_str().is_empty() => resolved.join(suffix),
                 _ => resolved,
@@ -825,7 +826,42 @@ fn normalize_dir_path(path: &std::path::Path) -> PathBuf {
     normalized
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(windows)]
+fn windows_default_picker_roots(home: Option<PathBuf>, extra: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(h) = home {
+        roots.push(h);
+    }
+    if let Some(e) = extra
+        && roots.iter().all(|existing| {
+            !progressive_agent::platform::path_within_root(&e, existing)
+                && !progressive_agent::platform::path_within_root(existing, &e)
+        })
+    {
+        roots.push(e);
+    }
+    for letter in b'C'..=b'Z' {
+        if !progressive_agent::platform::is_fixed_local_drive(letter) {
+            continue;
+        }
+        let candidate = PathBuf::from(format!("{}:\\", letter as char));
+        if roots.iter().any(|existing| {
+            progressive_agent::platform::path_within_root(&candidate, existing)
+                || progressive_agent::platform::path_within_root(existing, &candidate)
+        }) {
+            continue;
+        }
+        if std::fs::read_dir(&candidate).is_ok()
+            && let Ok(real) = progressive_agent::platform::canonicalize_normalized(&candidate)
+            && real.is_dir()
+        {
+            roots.push(real);
+        }
+    }
+    roots
+}
+
+#[cfg(any(target_os = "linux", windows))]
 async fn run_workspaces(
     config: &Config,
     config_path: Option<&std::path::Path>,
@@ -839,7 +875,7 @@ async fn run_workspaces(
     let stop = CancellationToken::new();
     let signal_stop = stop.clone();
     let signal = tokio::spawn(async move {
-        let _ = wait_for_signal().await;
+        let _ = wait_for_signal(true).await;
         signal_stop.cancel();
     });
     let cwd = std::env::current_dir()?;
@@ -857,13 +893,21 @@ async fn run_workspaces(
     } else {
         // Use the account of the Core service, not the launch directory or a
         // browser-supplied path. Resolving a picker root does not register it.
-        use nix::unistd::{User, geteuid};
-        let home = User::from_uid(geteuid())
-            .ok()
-            .flatten()
-            .map(|user| user.dir)
+        #[cfg(target_os = "linux")]
+        let home = {
+            use nix::unistd::{User, geteuid};
+            User::from_uid(geteuid())
+                .ok()
+                .flatten()
+                .map(|user| user.dir)
+                .filter(|dir| dir.is_absolute())
+                .and_then(|dir| dir.canonicalize().ok())
+                .filter(|dir| dir.is_dir() && dir.parent().is_some())
+        };
+        #[cfg(windows)]
+        let home = progressive_agent::platform::user_home_dir()
             .filter(|dir| dir.is_absolute())
-            .and_then(|dir| dir.canonicalize().ok())
+            .and_then(|dir| progressive_agent::platform::canonicalize_normalized(&dir).ok())
             .filter(|dir| dir.is_dir() && dir.parent().is_some());
 
         let owner = WorkspaceSettings::new(&config.data_dir, &config.workspace_dir);
@@ -882,9 +926,13 @@ async fn run_workspaces(
             // Keep the registry and shared host settings in their original
             // locations, without creating a standalone database or identity.
             let parent = progressive_agent::workspaces::prepare_state_parent(&config.data_dir)?;
+            #[cfg(target_os = "linux")]
+            let roots = home.into_iter().collect();
+            #[cfg(windows)]
+            let roots = windows_default_picker_roots(home, None);
             (
                 parent.join("workspaces"),
-                home.into_iter().collect(),
+                roots,
                 None,
                 parent.clone(),
                 Some(parent),
@@ -908,6 +956,7 @@ async fn run_workspaces(
                 .parent()
                 .filter(|p| p.parent().is_some())
                 .unwrap_or(&workspace.root);
+            #[cfg(target_os = "linux")]
             let roots = match home {
                 Some(home) if !prior_root.starts_with(&home) && !home.starts_with(prior_root) => {
                     // Preserve access to already registered siblings of external projects.
@@ -916,6 +965,8 @@ async fn run_workspaces(
                 Some(home) => vec![home],
                 None => vec![prior_root.to_owned()],
             };
+            #[cfg(windows)]
+            let roots = windows_default_picker_roots(home, Some(prior_root.to_owned()));
             let host_settings_dir = workspace.data.clone();
             (
                 workspace.data.join("workspaces"),
@@ -1057,16 +1108,11 @@ async fn run_workspaces(
     result
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 async fn workspace_rpc(path: &std::path::Path) -> Result<()> {
     use futures_util::{SinkExt, StreamExt};
     use pa_plugin_protocol as wire;
-    use std::{
-        io::Read as _,
-        os::unix::fs::{FileTypeExt, MetadataExt},
-        path::Path,
-    };
-    use tokio::net::UnixStream;
+    use std::io::Read as _;
     use tokio_util::codec::{Framed, LinesCodec};
 
     let input = tokio::task::spawn_blocking(|| -> Result<String> {
@@ -1082,52 +1128,128 @@ async fn workspace_rpc(path: &std::path::Path) -> Result<()> {
         Ok(line.to_owned())
     })
     .await??;
-    fn endpoint_id(path: &Path, uid: u32) -> Result<[(u64, u64); 2]> {
-        let dir = std::fs::symlink_metadata(path.parent().context("Core socket has no parent")?)?;
-        let socket = std::fs::symlink_metadata(path)?;
-        anyhow::ensure!(
-            dir.is_dir()
-                && dir.uid() == uid
-                && dir.mode() & 0o777 == 0o700
-                && socket.file_type().is_socket()
-                && socket.uid() == uid
-                && socket.mode() & 0o777 == 0o600,
-            "Core workspace socket must be owned by the local user in a private directory"
-        );
-        Ok([(dir.dev(), dir.ino()), (socket.dev(), socket.ino())])
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::{
+            os::unix::fs::{FileTypeExt, MetadataExt},
+            path::Path,
+        };
+        use tokio::net::UnixStream;
+
+        fn endpoint_id(path: &Path, uid: u32) -> Result<[(u64, u64); 2]> {
+            let dir =
+                std::fs::symlink_metadata(path.parent().context("Core socket has no parent")?)?;
+            let socket = std::fs::symlink_metadata(path)?;
+            anyhow::ensure!(
+                dir.is_dir()
+                    && dir.uid() == uid
+                    && dir.mode() & 0o777 == 0o700
+                    && socket.file_type().is_socket()
+                    && socket.uid() == uid
+                    && socket.mode() & 0o777 == 0o600,
+                "Core workspace socket must be owned by the local user in a private directory"
+            );
+            Ok([(dir.dev(), dir.ino()), (socket.dev(), socket.ino())])
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(180), async {
+            let uid = nix::unistd::geteuid().as_raw();
+            let identity = endpoint_id(path, uid)?;
+            let stream = UnixStream::connect(path)
+                .await
+                .context("cannot connect to local Core workspaces")?;
+            anyhow::ensure!(
+                stream.peer_cred()?.uid() == uid && endpoint_id(path, uid)? == identity,
+                "Core workspace socket identity changed while connecting"
+            );
+            let mut transport = Framed::new(
+                stream,
+                LinesCodec::new_with_max_length(wire::MAX_FRAME_BYTES),
+            );
+            transport.send(input).await?;
+            let reply = transport
+                .next()
+                .await
+                .context("Core disconnected before replying")??;
+            println!("{reply}");
+            Ok(())
+        })
+        .await
+        .context("Core workspace RPC timed out")?
     }
-    tokio::time::timeout(std::time::Duration::from_secs(180), async {
-        let uid = nix::unistd::geteuid().as_raw();
-        let identity = endpoint_id(path, uid)?;
-        let stream = UnixStream::connect(path)
-            .await
-            .context("cannot connect to local Core workspaces")?;
+
+    #[cfg(windows)]
+    {
+        use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+        use tokio::net::TcpStream;
+
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Descriptor {
+            version: u32,
+            port: u16,
+            token: String,
+        }
+
+        use std::io::Read;
+
+        let parent = path.parent().context("Core socket has no parent")?;
+        progressive_agent::platform::verify_private_path_security(parent, true)
+            .context("Core workspace directory permissions are not private")?;
+        let file = progressive_agent::platform::open_no_follow_read(path)?;
+        let meta = file.metadata()?;
         anyhow::ensure!(
-            stream.peer_cred()?.uid() == uid && endpoint_id(path, uid)? == identity,
-            "Core workspace socket identity changed while connecting"
+            meta.is_file()
+                && !progressive_agent::platform::is_reparse_point(&meta)
+                && meta.len() <= 2048
+                && progressive_agent::platform::file_hard_link_count(&file)? == 1,
+            "Core workspace endpoint descriptor is invalid"
         );
-        let mut transport = Framed::new(
-            stream,
-            LinesCodec::new_with_max_length(wire::MAX_FRAME_BYTES),
+        progressive_agent::platform::verify_private_handle_security(&file, false)
+            .context("Core workspace endpoint descriptor permissions are not private")?;
+        let mut bytes = Vec::new();
+        file.take(2049).read_to_end(&mut bytes)?;
+        anyhow::ensure!(
+            bytes.len() <= 2048,
+            "Core workspace endpoint descriptor is invalid"
         );
-        transport.send(input).await?;
-        let reply = transport
-            .next()
-            .await
-            .context("Core disconnected before replying")??;
-        println!("{reply}");
-        Ok(())
-    })
-    .await
-    .context("Core workspace RPC timed out")?
+        let desc: Descriptor = serde_json::from_slice(&bytes)
+            .context("malformed Core workspace endpoint descriptor")?;
+        anyhow::ensure!(
+            desc.version == 1 && desc.port != 0 && desc.token.len() >= 32,
+            "invalid Core workspace endpoint descriptor"
+        );
+
+        tokio::time::timeout(std::time::Duration::from_secs(180), async {
+            let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, desc.port));
+            let stream = TcpStream::connect(addr)
+                .await
+                .context("cannot connect to local Core workspaces")?;
+            let mut transport = Framed::new(
+                stream,
+                LinesCodec::new_with_max_length(wire::MAX_FRAME_BYTES),
+            );
+            let auth = serde_json::json!({"pa_workspace_auth": desc.token}).to_string();
+            transport.send(auth).await?;
+            transport.send(input).await?;
+            let reply = transport
+                .next()
+                .await
+                .context("Core disconnected before replying")??;
+            println!("{reply}");
+            Ok(())
+        })
+        .await
+        .context("Core workspace RPC timed out")?
+    }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 async fn workspace_rpc(_path: &std::path::Path) -> Result<()> {
-    anyhow::bail!("Core multi-workspace service is available on Linux only")
+    anyhow::bail!("Core multi-workspace service is available on Linux and Windows only")
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 async fn run_workspaces(
     _config: &Config,
     _config_path: Option<&std::path::Path>,
@@ -1135,7 +1257,7 @@ async fn run_workspaces(
     _explicit_workspace: bool,
     _ignore_ingress_overlay: bool,
 ) -> Result<()> {
-    anyhow::bail!("Core multi-workspace service is available on Linux only")
+    anyhow::bail!("Core multi-workspace service is available on Linux and Windows only")
 }
 
 fn create_log_directory(path: &std::path::Path) -> Result<()> {
@@ -1165,14 +1287,120 @@ fn create_log_directory(path: &std::path::Path) -> Result<()> {
     builder.create(path)?;
     Ok(())
 }
-async fn wait_for_signal() -> Result<()> {
+async fn wait_for_signal(watch_stdin_eof: bool) -> Result<()> {
+    #[cfg(not(windows))]
+    let _ = watch_stdin_eof;
     #[cfg(unix)]
     {
         let mut terminate =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         tokio::select! { result=tokio::signal::ctrl_c()=>result?, _=terminate.recv()=>{} }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows::{ctrl_break, ctrl_close, ctrl_logoff, ctrl_shutdown};
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType, ReadFile};
+        use windows_sys::Win32::System::Console::{GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE};
+        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+        let mut ctrl_break = ctrl_break()?;
+        let mut ctrl_close = ctrl_close()?;
+        let mut ctrl_logoff = ctrl_logoff()?;
+        let mut ctrl_shutdown = ctrl_shutdown()?;
+        let stdin_eof = if watch_stdin_eof
+            && std::env::var_os("PA_SHUTDOWN_ON_STDIN_EOF").is_some_and(|v| v == "1")
+        {
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            // Use non-blocking `PeekNamedPipe` on pipe stdin instead of a blocking
+            // synchronous `ReadFile` / `std::io::stdin().lock()`: in Windows `npfs.sys`,
+            // a pending synchronous `ReadFile` on an anonymous pipe handle blocks
+            // `GetFileInformationByHandleEx(FileNameInfo)` (used by Rust's `IsTerminal`)
+            // on the same handle until the read completes, which deadlocks WebUI
+            // ingress startup while Desktop holds the shutdown pipe open.
+            let _ = std::thread::Builder::new()
+                .name("pa-stdin-eof".into())
+                .spawn(move || {
+                    // SAFETY: `GetStdHandle` takes a constant standard handle selector.
+                    let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+                    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                        let _ = tx.send(());
+                        return;
+                    }
+                    // SAFETY: `handle` is a valid non-null standard input handle.
+                    let file_type = unsafe { GetFileType(handle) };
+                    if file_type == FILE_TYPE_PIPE {
+                        let mut buf = [0u8; 64];
+                        while !tx.is_closed() {
+                            let mut avail: u32 = 0;
+                            // SAFETY: `handle` is a pipe handle and `avail` is a valid out pointer.
+                            let ok = unsafe {
+                                PeekNamedPipe(
+                                    handle,
+                                    std::ptr::null_mut(),
+                                    0,
+                                    std::ptr::null_mut(),
+                                    &mut avail,
+                                    std::ptr::null_mut(),
+                                )
+                            };
+                            if ok == 0 {
+                                break;
+                            }
+                            if avail > 0 {
+                                let to_read = avail.min(buf.len() as u32);
+                                let mut read: u32 = 0;
+                                // SAFETY: `buf` has capacity `to_read` bytes and `avail > 0`
+                                // ensures bytes are already buffered in the pipe.
+                                let read_ok = unsafe {
+                                    ReadFile(
+                                        handle,
+                                        buf.as_mut_ptr(),
+                                        to_read,
+                                        &mut read,
+                                        std::ptr::null_mut(),
+                                    )
+                                };
+                                if read_ok == 0 || read == 0 {
+                                    break;
+                                }
+                                continue;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                    } else {
+                        let mut mode: u32 = 0;
+                        // SAFETY: `GetConsoleMode` queries whether `handle` is a console.
+                        if unsafe { GetConsoleMode(handle, &mut mode) } != 0 {
+                            // Never treat an interactive console as EOF.
+                            return;
+                        }
+                    }
+                    let _ = tx.send(());
+                });
+            Some(rx)
+        } else {
+            None
+        };
+        let wait_stdin_eof = async {
+            if let Some(rx) = stdin_eof {
+                if rx.await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result?,
+            _ = ctrl_break.recv() => {}
+            _ = ctrl_close.recv() => {}
+            _ = ctrl_logoff.recv() => {}
+            _ = ctrl_shutdown.recv() => {}
+            _ = wait_stdin_eof => {}
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         tokio::signal::ctrl_c().await?;
     }
@@ -1224,9 +1452,15 @@ mod cli_tests {
             resolve_cli_data_dir(Path::new("./.progressive-agent")).unwrap(),
             cwd.join(".progressive-agent")
         );
+        #[cfg(unix)]
         assert_eq!(
             resolve_cli_data_dir(Path::new("/tmp/a/../b/.progressive-agent")).unwrap(),
             PathBuf::from("/tmp/b/.progressive-agent")
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            resolve_cli_data_dir(Path::new(r"C:\tmp\a\..\b\.progressive-agent")).unwrap(),
+            PathBuf::from(r"C:\tmp\b\.progressive-agent")
         );
         assert!(resolve_cli_data_dir(Path::new("")).is_err());
     }

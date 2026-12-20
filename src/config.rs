@@ -330,6 +330,14 @@ impl fmt::Debug for IngressConfig {
     }
 }
 
+/// Tracks whether startup configuration explicitly specified key directories
+/// (via TOML or environment variables) instead of relying on built-in defaults.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConfigLoadOrigin {
+    pub explicit_workspace: bool,
+    pub explicit_data_dir: bool,
+}
+
 impl Config {
     /// Loads the configuration.
     ///
@@ -367,14 +375,21 @@ impl Config {
         Self::load_tracking_workspace(path, lookup).map(|(config, _)| config)
     }
 
-    /// Also report whether the operator supplied the legacy workspace root.
-    /// A configured `workspace_dir = "."` is not the same as an omitted key.
-    pub fn load_tracking_workspace<F>(path: Option<&Path>, mut lookup: F) -> Result<(Self, bool)>
+    /// Also report whether the operator explicitly supplied `workspace_dir` or
+    /// `data_dir` (via TOML or environment variables).
+    pub fn load_tracking_startup<F>(
+        path: Option<&Path>,
+        mut lookup: F,
+    ) -> Result<(Self, ConfigLoadOrigin)>
     where
         F: FnMut(&str) -> Option<OsString>,
     {
-        let (mut config, base, mut explicit_workspace) = match path {
-            None => (Self::default(), current_directory()?, false),
+        let (mut config, base, mut origin) = match path {
+            None => (
+                Self::default(),
+                current_directory()?,
+                ConfigLoadOrigin::default(),
+            ),
             Some(path) => {
                 let text = std::fs::read_to_string(path).map_err(|error| {
                     anyhow!(
@@ -384,21 +399,34 @@ impl Config {
                     )
                 })?;
                 let config = from_toml(&text)?;
-                let explicit = text
+                let table = text
                     .parse::<toml::Table>()
-                    .map_err(|_| anyhow!("failed to parse configuration file: invalid TOML"))?
-                    .contains_key("workspace_dir");
-                (config, configuration_base(path)?, explicit)
+                    .map_err(|_| anyhow!("failed to parse configuration file: invalid TOML"))?;
+                let explicit_workspace = table.contains_key("workspace_dir");
+                let explicit_data_dir = table.contains_key("data_dir")
+                    || table
+                        .get("workspaces")
+                        .and_then(|value| value.as_table())
+                        .is_some_and(|workspaces| workspaces.contains_key("data_dir"));
+                (
+                    config,
+                    configuration_base(path)?,
+                    ConfigLoadOrigin {
+                        explicit_workspace,
+                        explicit_data_dir,
+                    },
+                )
             }
         };
         let mut env_data_dir = false;
         config.apply_environment(|name| {
             let value = lookup(name);
             if name == "PA_WORKSPACE_DIR" && value.is_some() {
-                explicit_workspace = true;
+                origin.explicit_workspace = true;
             }
             if name == "PA_DATA_DIR" && value.is_some() {
                 env_data_dir = true;
+                origin.explicit_data_dir = true;
             }
             value
         })?;
@@ -409,7 +437,17 @@ impl Config {
             workspaces.data_dir = config.data_dir.clone();
         }
         config.catalog.downgrade_loaded_legacy_search_allow();
-        Ok((config, explicit_workspace))
+        Ok((config, origin))
+    }
+
+    /// Also report whether the operator supplied the legacy workspace root.
+    /// A configured `workspace_dir = "."` is not the same as an omitted key.
+    pub fn load_tracking_workspace<F>(path: Option<&Path>, lookup: F) -> Result<(Self, bool)>
+    where
+        F: FnMut(&str) -> Option<OsString>,
+    {
+        Self::load_tracking_startup(path, lookup)
+            .map(|(config, origin)| (config, origin.explicit_workspace))
     }
 
     /// Checks the loaded configuration without touching the filesystem and

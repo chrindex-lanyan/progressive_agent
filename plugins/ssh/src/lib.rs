@@ -5,7 +5,15 @@ pub mod bootstrap;
 pub mod known_hosts;
 pub mod ssh_client;
 
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use pa_plugin_protocol::{
     NOT_READY, RpcError, failure, success, validate_request,
@@ -15,20 +23,27 @@ use pa_plugin_protocol::{
         METHOD_FS_REMOVE, METHOD_FS_RENAME, METHOD_FS_SEARCH, METHOD_FS_STAT, METHOD_FS_WRITE,
         METHOD_HANDSHAKE, METHOD_JOB_CANCEL, METHOD_JOB_READ, METHOD_JOB_START, METHOD_PROC_CANCEL,
         METHOD_PROC_EXEC, METHOD_SHELL_CLOSE, METHOD_SHELL_INPUT, METHOD_SHELL_OPEN,
-        METHOD_SHELL_OUTPUT, METHOD_SHELL_RESIZE, METHOD_SSH_CLOSE, METHOD_SSH_INSTALL_HELPER,
-        METHOD_SSH_OPEN, METHOD_SSH_PROBE, METHOD_SSH_STATUS, RemoteEffect, RemoteWorkspaceState,
-        SshCloseParams, SshCloseResult, SshInstallHelperParams, SshOpenParams, SshOpenResult,
-        SshProbeParams, SshStatusParams, SshStatusResult, VALID_WORKSPACE_CAPABILITIES,
+        METHOD_SHELL_OUTPUT, METHOD_SHELL_RESIZE, METHOD_SSH_BROWSE, METHOD_SSH_CLOSE,
+        METHOD_SSH_INSTALL_HELPER, METHOD_SSH_OPEN, METHOD_SSH_PROBE, METHOD_SSH_STATUS,
+        RemoteEffect, RemoteWorkspaceState, SshAuthRef, SshBrowseParams, SshCloseParams,
+        SshCloseResult, SshInstallHelperParams, SshOpenParams, SshOpenResult, SshProbeParams,
+        SshStatusParams, SshStatusResult, SshTarget, VALID_WORKSPACE_CAPABILITIES,
         WORKSPACE_PROTOCOL_MAJOR, WorkspaceCallEnvelope, protocol_version,
     },
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::{bootstrap::OpenedHelperSession, known_hosts::KnownHostsStore};
+use crate::{
+    bootstrap::{BrowseExecError, OpenedHelperSession},
+    known_hosts::KnownHostsStore,
+    ssh_client::SshConnection,
+};
 
 pub const BACKEND_ID: &str = "ssh";
 const HELPER_FS_TIMEOUT: Duration = Duration::from_secs(30);
+const BROWSE_CONN_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct SessionKey {
@@ -45,9 +60,56 @@ fn normalize_root_key(root: &str) -> String {
     }
 }
 
+struct CachedBrowseConn {
+    fingerprint: [u8; 32],
+    last_used: Instant,
+    conn: SshConnection,
+}
+
+fn browse_target_fingerprint(target: &SshTarget, auth_secret: Option<&str>) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(target.host.to_ascii_lowercase().as_bytes());
+    hasher.update([0]);
+    hasher.update(target.port.to_le_bytes());
+    hasher.update(target.username.as_bytes());
+    hasher.update([0]);
+    match &target.auth {
+        SshAuthRef::KeyFile {
+            path,
+            passphrase_env,
+        } => {
+            hasher.update(b"key_file\0");
+            hasher.update(path.as_bytes());
+            hasher.update([0]);
+            match passphrase_env {
+                Some(env_name) => {
+                    hasher.update([1]);
+                    hasher.update(env_name.as_bytes());
+                }
+                None => hasher.update([0]),
+            }
+        }
+        SshAuthRef::PasswordEnv { env } => {
+            hasher.update(b"password_env\0");
+            hasher.update(env.as_bytes());
+        }
+    }
+    hasher.update([0]);
+    match auth_secret {
+        Some(secret) => {
+            hasher.update([1]);
+            hasher.update(secret.as_bytes());
+        }
+        None => hasher.update([0]),
+    }
+    hasher.finalize().into()
+}
+
 pub struct PluginRuntime {
     known_hosts: AsyncMutex<Option<Arc<KnownHostsStore>>>,
     sessions: AsyncMutex<HashMap<SessionKey, Arc<OpenedHelperSession>>>,
+    browse_conn: AsyncMutex<Option<CachedBrowseConn>>,
+    shutting_down: AtomicBool,
 }
 
 impl Default for PluginRuntime {
@@ -62,6 +124,8 @@ impl PluginRuntime {
         Self {
             known_hosts: AsyncMutex::new(store),
             sessions: AsyncMutex::new(HashMap::new()),
+            browse_conn: AsyncMutex::new(None),
+            shutting_down: AtomicBool::new(false),
         }
     }
 
@@ -84,12 +148,128 @@ impl PluginRuntime {
     }
 
     pub async fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        let cached = self.browse_conn.lock().await.take();
+        if let Some(cached) = cached {
+            cached.conn.disconnect().await;
+        }
         let drained: Vec<Arc<OpenedHelperSession>> = {
             let mut guard = self.sessions.lock().await;
             guard.drain().map(|(_, session)| session).collect()
         };
         for session in drained {
             session.channel.close().await;
+        }
+    }
+
+    async fn store_browse_conn(&self, fingerprint: [u8; 32], conn: SshConnection) {
+        if self.shutting_down.load(Ordering::Acquire) {
+            conn.disconnect().await;
+            return;
+        }
+        let displaced = {
+            let mut guard = self.browse_conn.lock().await;
+            if self.shutting_down.load(Ordering::Acquire) {
+                Some(conn)
+            } else {
+                guard
+                    .replace(CachedBrowseConn {
+                        fingerprint,
+                        last_used: Instant::now(),
+                        conn,
+                    })
+                    .map(|old| old.conn)
+            }
+        };
+        if let Some(old) = displaced {
+            old.disconnect().await;
+        }
+    }
+
+    async fn handle_browse(&self, params: SshBrowseParams) -> Result<Value, RpcError> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(RpcError::new(NOT_READY, "SSH plugin is shutting down"));
+        }
+        let directory = bootstrap::validate_browse_params(&params)?.map(str::to_owned);
+        let store = self.store().await?;
+        let fingerprint = browse_target_fingerprint(&params.target, params.auth_secret.as_deref());
+        let timeout = Duration::from_millis(
+            params
+                .target
+                .timeout_ms
+                .unwrap_or(15_000)
+                .clamp(1_000, 120_000),
+        );
+
+        // Lock `browse_conn` only briefly to swap out a cached connection; never
+        // hold the mutex across network connect/disconnect/exec I/O.
+        let (reuse, stale) = {
+            let mut guard = self.browse_conn.lock().await;
+            match guard.take() {
+                Some(entry)
+                    if entry.fingerprint == fingerprint
+                        && entry.last_used.elapsed() < BROWSE_CONN_TTL =>
+                {
+                    (Some(entry.conn), None)
+                }
+                Some(stale) => (None, Some(stale.conn)),
+                None => (None, None),
+            }
+        };
+        if let Some(stale) = stale {
+            stale.disconnect().await;
+        }
+
+        if let Some(conn) = reuse {
+            match bootstrap::browse_on_connection(&conn, directory.as_deref(), timeout).await {
+                Ok(result) => {
+                    self.store_browse_conn(fingerprint, conn).await;
+                    return Ok(json!(result));
+                }
+                Err(BrowseExecError::Rpc(err)) if err.code == -32602 => {
+                    self.store_browse_conn(fingerprint, conn).await;
+                    return Err(err);
+                }
+                Err(BrowseExecError::Rpc(err)) => {
+                    conn.disconnect().await;
+                    return Err(err);
+                }
+                Err(BrowseExecError::Transport(_)) => {
+                    conn.disconnect().await;
+                }
+            }
+        }
+
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(RpcError::new(NOT_READY, "SSH plugin is shutting down"));
+        }
+
+        let conn = SshConnection::connect(
+            &params.target,
+            store,
+            params.trust_host_key_sha256,
+            params.auth_secret.as_deref(),
+        )
+        .await
+        .map_err(bootstrap::map_ssh_error_rpc)?;
+
+        match bootstrap::browse_on_connection(&conn, directory.as_deref(), timeout).await {
+            Ok(result) => {
+                self.store_browse_conn(fingerprint, conn).await;
+                Ok(json!(result))
+            }
+            Err(BrowseExecError::Rpc(err)) if err.code == -32602 => {
+                self.store_browse_conn(fingerprint, conn).await;
+                Err(err)
+            }
+            Err(BrowseExecError::Rpc(err)) => {
+                conn.disconnect().await;
+                Err(err)
+            }
+            Err(BrowseExecError::Transport(err)) => {
+                conn.disconnect().await;
+                Err(bootstrap::map_ssh_error_rpc(err))
+            }
         }
     }
 
@@ -190,6 +370,11 @@ impl PluginRuntime {
                     .await
                     .map_err(RpcError::invalid_params)?;
                 Ok(json!(out))
+            }
+            METHOD_SSH_BROWSE => {
+                let parsed: SshBrowseParams = serde_json::from_value(params)
+                    .map_err(|_| RpcError::invalid_params("invalid ssh.browse params"))?;
+                self.handle_browse(parsed).await
             }
             METHOD_SSH_INSTALL_HELPER => {
                 let parsed: SshInstallHelperParams = serde_json::from_value(params)

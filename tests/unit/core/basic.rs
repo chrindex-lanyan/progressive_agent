@@ -309,11 +309,14 @@ async fn ingress_info_is_startup_only_and_never_returns_argument_or_env_values()
 
 #[tokio::test]
 async fn ingress_settings_save_is_cas_guarded_and_never_hot_applies() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     std::fs::create_dir(&data).unwrap();
-    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let store = Storage::open(&data, dir.path()).unwrap();
     let core = Core::new(store, 1);
     let base = crate::config::IngressConfig::default();
@@ -360,9 +363,17 @@ async fn ingress_settings_save_is_cas_guarded_and_never_hot_applies() {
 
     let mut next = base.clone();
     next.name = "edited-plugin".into();
-    next.command = Some("/opt/plugin with space/run".into());
+    #[cfg(unix)]
+    {
+        next.command = Some("/opt/plugin with space/run".into());
+        next.cwd = Some("/tmp/work dir".into());
+    }
+    #[cfg(windows)]
+    {
+        next.command = Some(r"C:\opt\plugin with space\run.exe".into());
+        next.cwd = Some(r"C:\tmp\work dir".into());
+    }
     next.args = vec!["--safe".into(), "value".into()];
-    next.cwd = Some("/tmp/work dir".into());
     next.env_allowlist = vec!["PATH".into(), "HOME".into()];
     next.config = json!({"bind":"127.0.0.1","port":9999});
     let saved = core
@@ -436,7 +447,6 @@ fn setup_ingress_settings_overlay(
 ) -> (tempfile::TempDir, Arc<Core>) {
     use crate::config::IngressConfig;
     use crate::ingress_settings::IngressSettings;
-    use std::os::unix::fs::PermissionsExt;
 
     let (dir, core) = setup();
     let owner = IngressSettings::new(dir.path().join("data"), IngressConfig::default());
@@ -446,7 +456,11 @@ fn setup_ingress_settings_overlay(
             .unwrap(),
     )
     .unwrap();
-    std::fs::set_permissions(owner.path(), std::fs::Permissions::from_mode(0o600)).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(owner.path(), std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let (boot, source, warning) = owner.startup();
     core.configure_ingress_settings(
         owner,
@@ -1065,6 +1079,7 @@ fn member_prompts_are_shared_and_never_context_only() {
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) async fn dispatch(
     core: &Core,
     instance: Uuid,

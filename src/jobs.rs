@@ -804,6 +804,8 @@ impl JobService {
             self.storage_failed();
             RpcError::new(STORAGE_ERROR, "background output encoding failed")
         })?;
+        let mut stream_utf16: std::collections::HashMap<String, bool> =
+            std::collections::HashMap::new();
         for chunk in page["chunks"].as_array_mut().into_iter().flatten() {
             let encoded = chunk["data_base64"].as_str().unwrap_or_default();
             let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded)
@@ -811,7 +813,30 @@ impl JobService {
                     self.storage_failed();
                     RpcError::new(STORAGE_ERROR, "background output base64 is invalid")
                 })?;
-            chunk["text"] = json!(String::from_utf8_lossy(&bytes));
+            let stream_name = chunk["stream"].as_str().unwrap_or_default().to_owned();
+            let decoded = if bytes.starts_with(&[0xFF, 0xFE]) {
+                stream_utf16.insert(stream_name, true);
+                crate::platform::decode_command_output(&bytes)
+                    .0
+                    .into_owned()
+            } else if bytes.starts_with(&[0xFE, 0xFF]) {
+                stream_utf16.insert(stream_name, false);
+                crate::platform::decode_command_output(&bytes)
+                    .0
+                    .into_owned()
+            } else if let Some(&is_le) = stream_utf16.get(&stream_name) {
+                let mut prefixed = Vec::with_capacity(bytes.len() + 2);
+                prefixed.extend_from_slice(if is_le { &[0xFF, 0xFE] } else { &[0xFE, 0xFF] });
+                prefixed.extend_from_slice(&bytes);
+                crate::platform::decode_command_output(&prefixed)
+                    .0
+                    .into_owned()
+            } else {
+                crate::platform::decode_command_output(&bytes)
+                    .0
+                    .into_owned()
+            };
+            chunk["text"] = json!(decoded);
         }
         let mut result = json!({"job":waited["job"],"timed_out":waited["timed_out"],"output":page});
         if inspect_process {
@@ -1109,7 +1134,7 @@ impl JobService {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::tools::{ExecutorSpec, ToolSettings};
@@ -1928,5 +1953,143 @@ mod tests {
                 .join("workspace/cancelling-record-marker")
                 .exists()
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use crate::tools::{ExecutorSpec, ToolSettings};
+    use std::fs;
+    use tempfile::TempDir;
+
+    struct WinFixture {
+        _root: TempDir,
+        store: Arc<Mutex<Storage>>,
+        tools: Arc<ToolHost>,
+        service: Arc<JobService>,
+        session: Uuid,
+    }
+
+    fn win_fixture() -> WinFixture {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let workspace = root.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let mut storage = Storage::open(&data, &workspace).unwrap();
+        let session = storage
+            .create_session(Uuid::new_v4(), "windows background evidence")
+            .unwrap()
+            .id;
+        let store = Arc::new(Mutex::new(storage));
+        let comspec =
+            std::env::var_os("ComSpec").unwrap_or_else(|| r"C:\Windows\System32\cmd.exe".into());
+        let mut settings = ToolSettings::default();
+        settings.executors.insert(
+            "cmd".into(),
+            ExecutorSpec {
+                program: comspec.into(),
+                env_allowlist: vec!["PATH".into()],
+            },
+        );
+        let tools = Arc::new(ToolHost::new(&workspace, settings).unwrap());
+        let (events, _receiver) = broadcast::channel(16);
+        let service = JobService::new(store.clone(), tools.clone(), events, Arc::new(|| {}));
+        WinFixture {
+            _root: root,
+            store,
+            tools,
+            service,
+            session,
+        }
+    }
+
+    #[tokio::test]
+    async fn windows_foreground_short_command_completes_without_background_job() {
+        let f = win_fixture();
+        let plan = f
+            .tools
+            .prepare(
+                Uuid::new_v4(),
+                "command.execute",
+                json!({
+                    "scripts": [{"executor": "cmd", "args": ["/C", "echo win-short"]}],
+                    "timeout_ms": 5000,
+                }),
+            )
+            .unwrap();
+        let outcome = f
+            .service
+            .foreground(
+                f.session,
+                plan,
+                Box::new(|| Ok(())),
+                CancellationToken::new(),
+                std::time::Instant::now() + Duration::from_secs(5),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, "completed");
+        assert_ne!(outcome.result["code"], "job_accepted");
+        assert!(
+            outcome.result["scripts"][0]["stdout"]["preview"]
+                .as_str()
+                .unwrap_or("")
+                .contains("win-short")
+        );
+        assert!(f.service.drain(Duration::from_secs(2)).await);
+        assert!(
+            f.store
+                .lock()
+                .unwrap()
+                .list_background_jobs(f.session)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn windows_cancelling_record_never_spawns_or_becomes_completed() {
+        let f = win_fixture();
+        let id = Uuid::new_v4();
+        let prepared = f
+            .tools
+            .prepare(
+                id,
+                "job.start",
+                json!({
+                    "scripts": [{"executor": "cmd", "args": ["/C", "echo ran > win-cancel-marker"]}]
+                }),
+            )
+            .unwrap();
+        f.store
+            .lock()
+            .unwrap()
+            .create_background_job(id, f.session, json!({"call_id": id, "name": "job.start"}))
+            .unwrap();
+        f.store
+            .lock()
+            .unwrap()
+            .request_background_cancel(id, "user_cancelled")
+            .unwrap();
+        f.service
+            .execute(
+                id,
+                f.session,
+                prepared,
+                CancellationToken::new(),
+                Arc::new(ProcessTracker::new()),
+            )
+            .await;
+        let job = f
+            .store
+            .lock()
+            .unwrap()
+            .background_job(f.session, id)
+            .unwrap();
+        assert_eq!(job.status, "cancelled");
+        assert_eq!(job.reason.as_deref(), Some("user_cancelled"));
+        assert!(!f._root.path().join("workspace/win-cancel-marker").exists());
     }
 }

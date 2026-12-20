@@ -522,7 +522,8 @@ impl PluginSupervisor {
                 format!("plugin '{}' source directory is missing", tool.plugin_id),
             ));
         }
-        let mut cmd = Command::new(&spec.manifest.command);
+        let program = resolve_plugin_program(&spec.source_dir, &spec.manifest.command);
+        let mut cmd = Command::new(program);
         cmd.args(&spec.manifest.args)
             .current_dir(&spec.source_dir)
             .env_clear()
@@ -530,6 +531,8 @@ impl PluginSupervisor {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        crate::platform::configure_no_window_tokio(&mut cmd);
+        crate::platform::inherit_windows_baseline_env_tokio(&mut cmd);
         for key in &spec.manifest.env_allowlist {
             if let Some(val) = std::env::var_os(key) {
                 cmd.env(key, val);
@@ -561,6 +564,11 @@ impl PluginSupervisor {
             )
         })?;
         let child_pid = child.id();
+        #[cfg(windows)]
+        let _child_job = crate::platform::WindowsJob::attach_tokio_child(
+            &child,
+            &format!("plugin tool '{}'", spec.id),
+        );
         let req_payload = json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -1259,6 +1267,8 @@ impl PluginSupervisor {
                 .stderr(Stdio::piped())
                 .kill_on_drop(true)
                 .env_clear();
+            crate::platform::configure_no_window_tokio(&mut cmd);
+            crate::platform::inherit_windows_baseline_env_tokio(&mut cmd);
             for key in &spec.manifest.env_allowlist {
                 if let Some(value) = std::env::var_os(key) {
                     cmd.env(key, value);
@@ -1295,6 +1305,11 @@ impl PluginSupervisor {
             };
 
             let pid = child.id();
+            #[cfg(windows)]
+            let child_job = crate::platform::WindowsJob::attach_tokio_child(
+                &child,
+                &format!("plugin '{}'", spec.id),
+            );
             let mut stdin = child.stdin.take();
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
@@ -1392,10 +1407,16 @@ impl PluginSupervisor {
                 let status = tokio::select! {
                     res = child.wait() => res,
                     _ = watcher_kill.cancelled() => {
+                        #[cfg(windows)]
+                        if let Some(ref job) = child_job {
+                            job.terminate(1);
+                        }
                         let _ = child.start_kill();
                         child.wait().await
                     }
                 };
+                #[cfg(windows)]
+                drop(child_job);
                 watcher_exited.cancel();
 
                 let (exit_code, exit_desc, clean_exit) = match status {
@@ -1629,6 +1650,7 @@ impl PluginSupervisor {
             )
         };
 
+        #[cfg_attr(not(unix), allow(unused_variables))]
         let (had_activity, pid, shutdown_timeout_ms, kill_token, exited) = info;
 
         #[cfg(unix)]
@@ -1873,30 +1895,86 @@ impl PluginSupervisor {
     }
 }
 
+/// True when `command` is an absolute, rooted, or drive-prefixed path that must
+/// be passed to the OS unchanged rather than resolved against a directory.
+fn plugin_command_is_explicit_path(command: &str) -> bool {
+    let path = Path::new(command);
+    path.is_absolute()
+        || path.has_root()
+        || matches!(
+            path.components().next(),
+            Some(std::path::Component::Prefix(_))
+        )
+}
+
+/// True when `command` contains a path separator but is not absolute, rooted,
+/// or drive-prefixed. On Windows `CreateProcessW` resolves relative executable
+/// paths against the caller's current directory rather than the plugin
+/// `source_dir`, so these commands must be anchored to the plugin directory
+/// before spawning.
+pub(crate) fn plugin_command_is_relative_path(command: &str) -> bool {
+    (command.contains('/') || command.contains('\\')) && !plugin_command_is_explicit_path(command)
+}
+
 pub(crate) fn resolve_plugin_program(source_dir: &Path, command: &str) -> std::path::PathBuf {
-    if command.starts_with("./") || command.starts_with("../") {
+    #[cfg(windows)]
+    let with_exe = |base: &Path, name: &str| -> Option<std::path::PathBuf> {
+        let exact = base.join(name);
+        if exact.is_file() {
+            return Some(exact);
+        }
+        if Path::new(name).extension().is_none() {
+            let exe = base.join(format!("{name}.exe"));
+            if exe.is_file() {
+                return Some(exe);
+            }
+        }
+        None
+    };
+    #[cfg(not(windows))]
+    let with_exe = |base: &Path, name: &str| -> Option<std::path::PathBuf> {
+        let exact = base.join(name);
+        exact.is_file().then_some(exact)
+    };
+
+    if plugin_command_is_relative_path(command) {
+        if let Some(found) = with_exe(source_dir, command) {
+            return found;
+        }
         return source_dir.join(command);
     }
-    if !command.contains('/') && !command.contains('\\') {
-        let local_candidate = source_dir.join(command);
-        if local_candidate.is_file() {
+    if !plugin_command_is_explicit_path(command)
+        && !command.contains('/')
+        && !command.contains('\\')
+    {
+        if let Some(local_candidate) = with_exe(source_dir, command) {
             return local_candidate;
         }
         if let Ok(exe) = std::env::current_exe()
             && let Some(parent) = exe.parent()
         {
-            let sibling = parent.join(command);
-            if sibling.is_file() {
+            if let Some(sibling) = with_exe(parent, command) {
                 return sibling;
             }
             // Integration/unit test binaries under target/<profile>/deps or build/...
             // sit one or more levels beneath the built workspace binary directory.
             for ancestor in parent.ancestors().skip(1).take(4) {
-                let candidate = ancestor.join(command);
-                if candidate.is_file() {
+                if let Some(candidate) = with_exe(ancestor, command) {
                     return candidate;
                 }
             }
+        }
+        #[cfg(windows)]
+        if command == "python3"
+            && let Some(found) = crate::tools::discovery::discover_candidates(
+                std::env::var_os("PATH").as_deref(),
+                &["python3"],
+                true,
+            )
+            .into_iter()
+            .next()
+        {
+            return found.program;
         }
     }
     std::path::PathBuf::from(command)
@@ -2041,6 +2119,7 @@ async fn read_capped<R: AsyncRead + Unpin>(
     Ok((out, truncated))
 }
 
+#[cfg_attr(not(unix), allow(unused_variables))]
 async fn kill_tool_child(child: &mut tokio::process::Child, pid: Option<u32>) {
     #[cfg(unix)]
     if let Some(raw_pid) = pid
@@ -2059,3 +2138,81 @@ async fn kill_tool_child(child: &mut tokio::process::Child, pid: Option<u32>) {
 #[cfg(test)]
 #[path = "../tests/unit/plugin_supervisor.rs"]
 mod tests;
+
+#[cfg(test)]
+mod resolve_plugin_program_tests {
+    use super::{plugin_command_is_relative_path, resolve_plugin_program};
+    use std::fs;
+    use std::path::Path;
+
+    #[test]
+    fn relative_commands_with_separators_anchor_to_plugin_source_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let source_dir = root.path().join("plugin");
+        fs::create_dir_all(&source_dir).unwrap();
+        for command in ["./x", "../x", ".\\x", "..\\x", "bin\\x", "bin/x"] {
+            let target = source_dir.join(command);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&target, b"fixture").unwrap();
+            assert!(
+                plugin_command_is_relative_path(command),
+                "expected relative path classification for {command:?}"
+            );
+            let resolved = resolve_plugin_program(&source_dir, command);
+            assert_eq!(
+                resolved,
+                source_dir.join(command),
+                "command {command:?} must resolve beneath the plugin source directory"
+            );
+            assert!(resolved.is_file(), "fixture for {command:?} must exist");
+        }
+        let missing = resolve_plugin_program(&source_dir, "bin/missing");
+        assert_eq!(missing, source_dir.join("bin/missing"));
+        assert!(!missing.is_file());
+    }
+
+    #[test]
+    fn absolute_and_rooted_commands_are_preserved() {
+        assert!(!plugin_command_is_relative_path("/usr/bin/tool"));
+        assert_eq!(
+            resolve_plugin_program(Path::new("unused-source"), "/usr/bin/tool"),
+            Path::new("/usr/bin/tool")
+        );
+        #[cfg(windows)]
+        {
+            for command in [
+                "C:\\tools\\tool.exe",
+                "C:/tools/tool.exe",
+                "C:tool.exe",
+                "\\rooted\\tool.exe",
+                "\\\\server\\share\\tool.exe",
+            ] {
+                assert!(
+                    !plugin_command_is_relative_path(command),
+                    "expected non-relative classification for {command:?}"
+                );
+                assert_eq!(
+                    resolve_plugin_program(Path::new("unused-source"), command),
+                    Path::new(command)
+                );
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_relative_command_adds_exe_extension_in_source_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let source_dir = root.path().join("plugin");
+        fs::create_dir_all(source_dir.join("bin")).unwrap();
+        fs::write(source_dir.join("bin").join("tool.exe"), b"fixture").unwrap();
+        for command in ["bin\\tool", "bin/tool", ".\\bin\\tool"] {
+            assert_eq!(
+                resolve_plugin_program(&source_dir, command),
+                source_dir.join(format!("{command}.exe"))
+            );
+        }
+    }
+}

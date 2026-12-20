@@ -11,7 +11,9 @@ use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+#[cfg(target_os = "linux")]
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use progressive_agent_desktop_core as shell;
@@ -21,12 +23,12 @@ use shell::{
     DesktopLogger, DesktopPaths, InstanceState, LaunchOptions, LoginStatus, OpenTargetKind,
     PreparedRuntime, RestartBudget, SecretToken, SessionCookie, build_core_args,
     build_fallback_login_script, classify_login_status, file_len_or_zero, format_open_failure,
-    login_body, login_origin, open_with_xdg_open, origin_for, parse_args, parse_health,
+    login_body, login_origin, open_external_target, origin_for, parse_args, parse_health,
     probe_instance_lock, read_tail_since, reserve_loopback_port, sanitize_window_title,
     session_cookie_from_headers, single_instance_conflict_notice, stderr_indicates_instance_in_use,
     suggested_download_filename,
 };
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 use tauri::webview::DownloadEvent;
 #[cfg(not(target_os = "linux"))]
 use tauri::webview::cookie::{Cookie, SameSite};
@@ -51,6 +53,8 @@ struct ShellState {
     fallback_login: Mutex<Option<(String, SecretToken)>>,
     cancelled_downloads: Mutex<Vec<String>>,
     splash_ready: AtomicBool,
+    #[cfg(windows)]
+    windows_controls_ready: AtomicBool,
     webui_loaded: AtomicBool,
     fatal_error: AtomicBool,
     confirming_close: AtomicBool,
@@ -69,12 +73,24 @@ impl ShellState {
             fallback_login: Mutex::new(None),
             cancelled_downloads: Mutex::new(Vec::new()),
             splash_ready: AtomicBool::new(false),
+            #[cfg(windows)]
+            windows_controls_ready: AtomicBool::new(false),
             webui_loaded: AtomicBool::new(false),
             fatal_error: AtomicBool::new(false),
             confirming_close: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
         }
     }
+    #[cfg(windows)]
+    fn mark_windows_controls_ready(&self) {
+        self.windows_controls_ready.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(windows)]
+    fn windows_controls_ready(&self) -> bool {
+        self.windows_controls_ready.load(Ordering::SeqCst)
+    }
+
     fn set_logger(&self, logger: Arc<DesktopLogger>) {
         if let Ok(mut slot) = self.logger.lock() {
             *slot = Some(logger);
@@ -170,6 +186,7 @@ impl ShellState {
         self.webui_loaded.load(Ordering::SeqCst)
     }
 
+    #[cfg_attr(windows, allow(dead_code))]
     fn mark_download_cancelled(&self, url: &Url) {
         if let Ok(mut list) = self.cancelled_downloads.lock() {
             if list.len() >= 16 {
@@ -179,6 +196,7 @@ impl ShellState {
         }
     }
 
+    #[cfg_attr(windows, allow(dead_code))]
     fn take_download_cancelled(&self, url: &Url) -> bool {
         if let Ok(mut list) = self.cancelled_downloads.lock()
             && let Some(pos) = list.iter().position(|item| item == url.as_str())
@@ -281,7 +299,7 @@ pub fn run(launch: LaunchOptions) {
                     &second,
                 )
             {
-                show_native_error(
+                show_native_error_deferred(
                     app,
                     &single_instance_state,
                     "桌面端已在运行",
@@ -364,6 +382,10 @@ pub fn run(launch: LaunchOptions) {
                         let url = payload.url();
                         if shell::is_app_asset_url(url) {
                             load_state.mark_splash_ready();
+                            #[cfg(windows)]
+                            if load_state.windows_controls_ready() {
+                                let _ = window.eval(WINDOWS_ACTIVATE_TITLEBAR_SCRIPT);
+                            }
                             if let Some(message) = load_state.take_pending_startup_error() {
                                 let _ = eval_splash_error(&window, &message);
                             }
@@ -432,11 +454,11 @@ pub fn run(launch: LaunchOptions) {
                         }
                         NewWindowResponse::Deny
                     });
-            // Linux AppImage draws its own titlebar (topbar + window controls in
-            // the WebUI) so the desktop has a single native-looking surface.
-            #[cfg(target_os = "linux")]
+            // Desktop draws its own unified 3-column titlebar (topbar + window controls
+            // in the WebUI) on Linux and Windows so the shell has a single native surface.
+            #[cfg(any(target_os = "linux", windows))]
             let builder = builder.decorations(false);
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", windows)))]
             let builder = builder.on_download(move |_webview, event| match event {
                 DownloadEvent::Requested { url, destination } => {
                     let Some(origin) = dl_state.origin() else {
@@ -457,10 +479,11 @@ pub fn run(launch: LaunchOptions) {
                         .filter(|dir| dir.is_dir())
                         .map(Path::to_path_buf)
                         .or_else(|| {
-                            std::env::var_os("HOME")
-                                .map(PathBuf::from)
+                            user_home_dir()
+                                .map(|home| home.join("Downloads"))
                                 .filter(|path| path.is_dir())
-                        });
+                        })
+                        .or_else(|| user_home_dir().filter(|path| path.is_dir()));
                     let main_window = dl_handle.get_webview_window("main");
                     let Some(chosen) = dialog::choose_save_path(
                         main_window.as_ref(),
@@ -500,8 +523,12 @@ pub fn run(launch: LaunchOptions) {
             let main_window = builder.build()?;
             #[cfg(target_os = "linux")]
             attach_linux_download_handler(&main_window, dl_state, dl_handle);
+            #[cfg(windows)]
+            attach_windows_download_handler(&main_window, dl_state, dl_handle);
             #[cfg(target_os = "linux")]
             attach_linux_window_controls(&main_window);
+            #[cfg(windows)]
+            attach_windows_window_controls(&main_window, setup_state.clone());
             let setup_tray_state = tray_available.clone();
             if let Err(error) = setup_tray(app, &setup_tray_state, &setup_state) {
                 eprintln!("desktop: cannot create tray icon: {error}");
@@ -586,8 +613,378 @@ fn attach_linux_window_controls(window: &tauri::WebviewWindow) {
             }
         });
     }) {
-        eprintln!("progressive-agent-desktop: failed to attach frameless window controls ({error}); restoring native decorations");
+        eprintln!(
+            "progressive-agent-desktop: failed to attach frameless window controls ({error}); restoring native decorations"
+        );
         let _ = fallback_window.set_decorations(true);
+    }
+}
+
+#[cfg(windows)]
+const WINDOWS_ACTIVATE_TITLEBAR_SCRIPT: &str = "window.__PA_DESKTOP_WINDOW__ = true; window.__paActivateDesktopTitlebar && window.__paActivateDesktopTitlebar();";
+
+/// Minimal fixed-action window controls bridge for the frameless Windows WebView2 shell.
+///
+/// Registers a multicast WebView2 `WebMessageReceived` handler that only recognizes
+/// four exact `paDesktopWindow:*` commands and injects `window.__PA_DESKTOP_WINDOW__ = true`
+/// at document creation once registered (plus activates any already-loaded splash document).
+/// No Tauri IPC is exposed to the page.
+#[cfg(windows)]
+fn attach_windows_window_controls(window: &tauri::WebviewWindow, state: Arc<ShellState>) {
+    use webview2_com::{
+        AddScriptToExecuteOnDocumentCreatedCompletedHandler, WebMessageReceivedEventHandler,
+    };
+    use windows_core::{HSTRING, PWSTR};
+
+    const SCRIPT: &str = "window.__PA_DESKTOP_WINDOW__ = true;";
+    let control_window = window.clone();
+    let fallback_window = window.clone();
+    if let Err(error) = window.with_webview(move |platform| {
+        // SAFETY: `platform.controller()` returns the live WebView2 controller on the UI thread.
+        let core = match unsafe { platform.controller().CoreWebView2() } {
+            Ok(core) => core,
+            Err(err) => {
+                eprintln!(
+                    "progressive-agent-desktop: failed to access CoreWebView2 ({err}); restoring native decorations"
+                );
+                let _ = control_window.set_decorations(true);
+                return;
+            }
+        };
+        let action_window = control_window.clone();
+        let origin_state = state.clone();
+        let handler = WebMessageReceivedEventHandler::create(Box::new(move |_webview, args| {
+            if let Some(args) = args {
+                let mut src_raw = PWSTR::null();
+                // SAFETY: `Source` writes a CoTaskMem-allocated UTF-16 URL; `take_pwstr` frees it.
+                let allowed_source = unsafe { args.Source(&mut src_raw) }.is_ok()
+                    && !src_raw.is_null()
+                    && Url::parse(&webview2_com::take_pwstr(src_raw)).is_ok_and(|src| {
+                        shell::is_app_asset_url(&src)
+                            || origin_state
+                                .origin()
+                                .is_some_and(|origin| src.origin().ascii_serialization() == origin)
+                    });
+                if !allowed_source {
+                    return Ok(());
+                }
+                let mut raw = PWSTR::null();
+                // SAFETY: `TryGetWebMessageAsString` writes a CoTaskMem-allocated UTF-16
+                // pointer when the web message is a string; `take_pwstr` converts and frees it.
+                if unsafe { args.TryGetWebMessageAsString(&mut raw) }.is_ok() && !raw.is_null() {
+                    let text = webview2_com::take_pwstr(raw);
+                    match text.as_str() {
+                        "paDesktopWindow:minimize" => {
+                            let _ = action_window.minimize();
+                        }
+                        "paDesktopWindow:toggle-maximize" => {
+                            if action_window.is_maximized().unwrap_or(false) {
+                                let _ = action_window.unmaximize();
+                            } else {
+                                let _ = action_window.maximize();
+                            }
+                        }
+                        "paDesktopWindow:close" => {
+                            let _ = action_window.close();
+                        }
+                        "paDesktopWindow:drag" => {
+                            let _ = action_window.start_dragging();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(())
+        }));
+        let mut token = 0i64;
+        // SAFETY: `core` is a live `ICoreWebView2` COM interface on the UI thread.
+        if let Err(err) = unsafe { core.add_WebMessageReceived(&handler, &mut token) } {
+            eprintln!(
+                "progressive-agent-desktop: failed to register WebView2 window handler ({err}); restoring native decorations"
+            );
+            let _ = control_window.set_decorations(true);
+            return;
+        }
+        let script = HSTRING::from(SCRIPT);
+        let script_window = control_window.clone();
+        let script_state = state.clone();
+        let completed = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
+            move |result, _| {
+                if let Err(error) = result {
+                    eprintln!(
+                        "progressive-agent-desktop: failed to inject WebView2 chrome flag asynchronously ({error}); restoring native decorations"
+                    );
+                    let _ = script_window.set_decorations(true);
+                } else {
+                    script_state.mark_windows_controls_ready();
+                    // `builder.build()` already started navigating to `index.html`
+                    // before `AddScriptToExecuteOnDocumentCreated` finished; activate
+                    // the splash titlebar retroactively if the page is already loaded.
+                    let _ = script_window.eval(WINDOWS_ACTIVATE_TITLEBAR_SCRIPT);
+                }
+                Ok(())
+            },
+        ));
+        // SAFETY: `script` and `completed` remain valid across the COM call.
+        if let Err(err) = unsafe { core.AddScriptToExecuteOnDocumentCreated(&script, &completed) } {
+            eprintln!(
+                "progressive-agent-desktop: failed to inject WebView2 chrome flag ({err}); restoring native decorations"
+            );
+            let _ = control_window.set_decorations(true);
+        }
+    }) {
+        eprintln!(
+            "progressive-agent-desktop: failed to attach frameless window controls ({error}); restoring native decorations"
+        );
+        let _ = fallback_window.set_decorations(true);
+    }
+}
+
+/// Deferred WebView2 download handler on Windows.
+///
+/// Uses `ICoreWebView2_4::add_DownloadStarting` with `args.GetDeferral()` so
+/// modal `GetSaveFileNameW` / `MessageBoxW` calls NEVER run synchronously inside
+/// a WebView2 COM event callback (preventing WebView2 re-entrancy freezes or
+/// crashes), while keeping all `!Send` STA COM objects strictly on the UI thread.
+#[cfg(windows)]
+fn attach_windows_download_handler(
+    window: &tauri::WebviewWindow,
+    state: Arc<ShellState>,
+    handle: AppHandle,
+) {
+    use std::cell::RefCell;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED,
+        COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
+        ICoreWebView2_4, ICoreWebView2Deferral, ICoreWebView2DownloadStartingEventArgs,
+    };
+    use webview2_com::{DownloadStartingEventHandler, StateChangedEventHandler};
+    use windows_core::{HSTRING, Interface, PWSTR};
+
+    struct PendingWindowsDownload {
+        args: ICoreWebView2DownloadStartingEventArgs,
+        deferral: ICoreWebView2Deferral,
+        url: Url,
+        suggested: String,
+        default_dir: Option<PathBuf>,
+    }
+
+    thread_local! {
+        static PENDING_DOWNLOAD: RefCell<Option<PendingWindowsDownload>> = const { RefCell::new(None) };
+    }
+
+    let dialog_active = Arc::new(AtomicBool::new(false));
+    let log_state = state.clone();
+    if let Err(error) = window.with_webview(move |platform| {
+        // SAFETY: `platform.controller()` returns the live WebView2 controller on the UI thread.
+        let core = match unsafe { platform.controller().CoreWebView2() } {
+            Ok(core) => core,
+            Err(err) => {
+                state.log("error", &format!("cannot access CoreWebView2 for downloads: {err}"));
+                return;
+            }
+        };
+        let Ok(core4) = core.cast::<ICoreWebView2_4>() else {
+            state.log("warn", "WebView2 runtime does not expose ICoreWebView2_4; downloads stay default");
+            return;
+        };
+
+        let register_state = state.clone();
+        let handler = DownloadStartingEventHandler::create(Box::new(move |_webview, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            // SAFETY: `DownloadOperation` returns the download COM object for this event.
+            let Ok(operation) = (unsafe { args.DownloadOperation() }) else {
+                let _ = unsafe { args.SetCancel(true) };
+                return Ok(());
+            };
+            let mut uri_raw = PWSTR::null();
+            // SAFETY: `Uri` writes a CoTaskMem-allocated UTF-16 string; `take_pwstr` frees it.
+            let uri_str = if unsafe { operation.Uri(&mut uri_raw) }.is_ok() && !uri_raw.is_null() {
+                webview2_com::take_pwstr(uri_raw)
+            } else {
+                let _ = unsafe { args.SetCancel(true) };
+                return Ok(());
+            };
+            let Ok(url) = Url::parse(&uri_str) else {
+                let _ = unsafe { args.SetCancel(true) };
+                return Ok(());
+            };
+            let Some(origin) = state.origin() else {
+                let _ = unsafe { args.SetCancel(true) };
+                return Ok(());
+            };
+            if !shell::download_allowed(&url, &origin) {
+                state.log("warn", &format!("blocked download from disallowed origin {url}"));
+                let _ = unsafe { args.SetCancel(true) };
+                return Ok(());
+            }
+            if dialog_active.swap(true, Ordering::AcqRel) {
+                state.log("warn", &format!("ignored concurrent download while save dialog is open: {url}"));
+                let _ = unsafe { args.SetCancel(true) };
+                return Ok(());
+            }
+
+            let mut result_raw = PWSTR::null();
+            // SAFETY: `ResultFilePath` returns WebView2's default target path.
+            let default_path = if unsafe { args.ResultFilePath(&mut result_raw) }.is_ok()
+                && !result_raw.is_null()
+            {
+                PathBuf::from(webview2_com::take_pwstr(result_raw))
+            } else {
+                PathBuf::new()
+            };
+            let suggested = suggested_download_filename(&url, &default_path);
+            let default_dir = default_path
+                .parent()
+                .filter(|dir| dir.is_dir())
+                .map(Path::to_path_buf)
+                .or_else(|| {
+                    user_home_dir()
+                        .map(|home| home.join("Downloads"))
+                        .filter(|path| path.is_dir())
+                })
+                .or_else(|| user_home_dir().filter(|path| path.is_dir()));
+
+            // Defer completion so `DownloadStarting` returns immediately before any modal UI.
+            let deferral = match unsafe { args.GetDeferral() } {
+                Ok(d) => d,
+                Err(_) => {
+                    dialog_active.store(false, Ordering::Release);
+                    let _ = unsafe { args.SetCancel(true) };
+                    return Ok(());
+                }
+            };
+            PENDING_DOWNLOAD.with(|slot| {
+                *slot.borrow_mut() = Some(PendingWindowsDownload {
+                    args,
+                    deferral,
+                    url,
+                    suggested,
+                    default_dir,
+                });
+            });
+
+            let run_handle = handle.clone();
+            let run_state = state.clone();
+            let run_active = dialog_active.clone();
+            // Bounce via a worker thread so `run_on_main_thread` queues onto the Win32
+            // event loop instead of executing inline on the COM callback stack.
+            let _ = std::thread::Builder::new()
+                .name("win-download-defer".into())
+                .spawn(move || {
+                    let ui_handle = run_handle.clone();
+                    let _ = run_handle.run_on_main_thread(move || {
+                        let pending = PENDING_DOWNLOAD.with(|slot| slot.borrow_mut().take());
+                        let Some(pending) = pending else {
+                            run_active.store(false, Ordering::Release);
+                            return;
+                        };
+                        let main_window = ui_handle.get_webview_window("main");
+                        let chosen = dialog::choose_save_path(
+                            main_window.as_ref(),
+                            &pending.suggested,
+                            pending.default_dir.as_deref(),
+                        );
+                        match chosen {
+                            Some(chosen_path) => {
+                                let chosen_h = HSTRING::from(chosen_path.as_os_str());
+                                // SAFETY: `pending.args` is a live STA COM object on the UI thread.
+                                let _ = unsafe { pending.args.SetResultFilePath(&chosen_h) };
+                                let _ = unsafe { pending.args.SetHandled(true) };
+                                if let Ok(op) = unsafe { pending.args.DownloadOperation() } {
+                                    let done_state = run_state.clone();
+                                    let done_handle = ui_handle.clone();
+                                    let target_display = chosen_path.display().to_string();
+                                    let url_display = pending.url.to_string();
+                                    let mut state_token = 0i64;
+                                    let state_handler =
+                                        StateChangedEventHandler::create(Box::new(
+                                            move |sender, _| {
+                                                let Some(op) = sender else {
+                                                    return Ok(());
+                                                };
+                                                let mut dl_state =
+                                                    COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED;
+                                                // SAFETY: `State` queries the current download state.
+                                                if unsafe { op.State(&mut dl_state) }.is_err() {
+                                                    return Ok(());
+                                                }
+                                                if dl_state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED
+                                                {
+                                                    let mut reason =
+                                                        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED;
+                                                    let is_user_cancel = unsafe {
+                                                        op.InterruptReason(&mut reason)
+                                                    }
+                                                    .is_ok()
+                                                        && reason
+                                                            == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED;
+                                                    if !is_user_cancel {
+                                                        let target = if target_display.is_empty() {
+                                                            url_display.clone()
+                                                        } else {
+                                                            target_display.clone()
+                                                        };
+                                                        let message =
+                                                            format!("文件下载未完成：{target}");
+                                                        show_native_error_deferred(
+                                                            &done_handle,
+                                                            &done_state,
+                                                            "下载失败",
+                                                            &message,
+                                                            Some("复制路径"),
+                                                            Some(&target),
+                                                        );
+                                                    }
+                                                }
+                                                Ok(())
+                                            },
+                                        ));
+                                    // SAFETY: `op` is a live download operation on the UI thread.
+                                    let _ = unsafe {
+                                        op.add_StateChanged(&state_handler, &mut state_token)
+                                    };
+                                }
+                            }
+                            None => {
+                                // SAFETY: Cancel the deferred download when the user dismisses the dialog.
+                                let _ = unsafe { pending.args.SetCancel(true) };
+                            }
+                        }
+                        run_active.store(false, Ordering::Release);
+                        // SAFETY: Complete the deferral on the UI thread.
+                        let _ = unsafe { pending.deferral.Complete() };
+                    });
+                });
+            Ok(())
+        }));
+
+        let mut token = 0i64;
+        // SAFETY: `core4` is a live `ICoreWebView2_4` COM interface on the UI thread.
+        if let Err(err) = unsafe { core4.add_DownloadStarting(&handler, &mut token) } {
+            register_state.log("error", &format!("failed to register WebView2 download handler: {err}"));
+        }
+    }) {
+        log_state.log("error", &format!("failed to attach Windows download handler: {error}"));
+    }
+}
+
+fn user_home_dir() -> Option<PathBuf> {
+    let abs_env = |name: &str| {
+        std::env::var_os(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    #[cfg(windows)]
+    {
+        abs_env("USERPROFILE").or_else(|| abs_env("HOME"))
+    }
+    #[cfg(not(windows))]
+    {
+        abs_env("HOME")
     }
 }
 
@@ -604,7 +1001,7 @@ fn setup_tray(
     let version = MenuItem::with_id(
         app,
         "tray-version",
-        format!("版本 {}", app.package_info().version),
+        format!("版本 {}", env!("PA_APP_VERSION")),
         false,
         None::<&str>,
     )?;
@@ -648,7 +1045,7 @@ fn setup_tray(
                         app,
                         &menu_state,
                         "无法打开日志目录",
-                        "无法解析 Core 数据目录，请检查 PA_DATA_DIR 或 HOME 环境变量。",
+                        "无法解析 Core 数据目录，请检查 PA_DATA_DIR、HOME 或 USERPROFILE 环境变量。",
                         None,
                         None,
                     );
@@ -905,7 +1302,7 @@ fn start_backend(handle: AppHandle, state: Arc<ShellState>) {
         &format!(
             "desktop shell starting; data_dir={}{config_note} version={}",
             paths.data_dir.display(),
-            handle.package_info().version
+            env!("PA_APP_VERSION")
         ),
     );
     if state.shutting_down() {
@@ -943,14 +1340,14 @@ fn start_backend(handle: AppHandle, state: Arc<ShellState>) {
         }
     };
     let runtime_source = resolve_runtime_source(&resource_dir);
-    let runtime = match shell::prepare_runtime(&runtime_source, &paths.data_home) {
+    let runtime = match shell::prepare_runtime(&runtime_source, &paths.data_dir) {
         Ok(runtime) => runtime,
         Err(error) => {
             show_error(
                 &handle,
                 &state,
                 &format!(
-                    "桌面运行时资源不可用：{error}。请确认已执行 desktop/scripts/stage-runtime.sh，或重新安装应用。"
+                    "桌面运行时资源不可用：{error}。请确认已执行运行时暂存脚本，或重新安装应用。"
                 ),
             );
             return;
@@ -1105,10 +1502,7 @@ fn start_once(
         .map_err(|error| StartupError::Retry(format!("cannot reserve a loopback port: {error}")))?;
     let token = SecretToken::generate()
         .map_err(|error| StartupError::Retry(format!("cannot generate ingress token: {error}")))?;
-    let current_dir = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| paths.data_dir.clone());
+    let current_dir = user_home_dir().unwrap_or_else(|| paths.data_dir.clone());
     let stderr_log = paths.data_dir.join("core.stderr.log");
     let stderr_offset = file_len_or_zero(&stderr_log);
     let spec = CoreSpec {
@@ -1178,29 +1572,28 @@ fn start_once(
     };
     let origin = origin_for(port);
     state.set_origin(origin.clone());
-    let window_handle = handle.clone();
-    let nav_state = state.clone();
-    let navigation_origin = origin.clone();
-    let (tx, rx) = mpsc::sync_channel::<std::result::Result<(), StartupError>>(1);
-    if let Err(error) = handle.run_on_main_thread(move || {
-        let outcome = (|| -> std::result::Result<(), StartupError> {
-            let Some(window) = window_handle.get_webview_window("main") else {
-                return Err(StartupError::Fatal(
-                    "主窗口不存在，无法完成自动登录".into(),
-                ));
-            };
-            let url = match Url::parse(&navigation_origin) {
-                Ok(url) => url,
-                Err(error) => {
-                    nav_state.clear_fallback_login();
-                    return Err(StartupError::Fatal(format!(
-                        "内部错误：无法解析 WebUI 地址：{error}"
-                    )));
-                }
-            };
-            nav_state.reset_splash_ready();
-            #[cfg(target_os = "linux")]
-            {
+    #[cfg(target_os = "linux")]
+    let outcome = {
+        let window_handle = handle.clone();
+        let nav_state = state.clone();
+        let navigation_origin = origin.clone();
+        let (tx, rx) = mpsc::sync_channel::<std::result::Result<(), StartupError>>(1);
+        if let Err(error) = handle.run_on_main_thread(move || {
+            let outcome = (|| -> std::result::Result<(), StartupError> {
+                let Some(window) = window_handle.get_webview_window("main") else {
+                    return Err(StartupError::Fatal(
+                        "主窗口不存在，无法完成自动登录".into(),
+                    ));
+                };
+                let url = match Url::parse(&navigation_origin) {
+                    Ok(url) => url,
+                    Err(error) => {
+                        nav_state.clear_fallback_login();
+                        return Err(StartupError::Fatal(format!(
+                            "内部错误：无法解析 WebUI 地址：{error}"
+                        )));
+                    }
+                };
                 use webkit2gtk::{CookieManagerExt, WebViewExt, WebsiteDataManagerExt};
 
                 let cookie_name = session.name;
@@ -1218,6 +1611,7 @@ fn start_once(
                             "WebKitGTK cookie manager unavailable; using one-shot same-origin login fallback",
                         );
                         cb_state.set_fallback_login(navigation_origin, token);
+                        cb_state.reset_splash_ready();
                         wv.load_uri(&uri);
                         return;
                     };
@@ -1243,6 +1637,7 @@ fn start_once(
                                 cb_state.clear_fallback_login();
                                 drop(token);
                             }
+                            cb_state.reset_splash_ready();
                             wv_done.load_uri(&uri);
                         },
                     );
@@ -1251,52 +1646,91 @@ fn start_once(
                     return Err(StartupError::Fatal(format!("无法访问 WebView：{error}")));
                 }
                 Ok(())
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let cookie = Cookie::build((session.name, session.value))
-                    .domain("127.0.0.1")
-                    .path("/")
-                    .http_only(true)
-                    .same_site(SameSite::Strict)
-                    .secure(false)
-                    .build();
-                if let Err(error) = window.set_cookie(cookie) {
-                    nav_state.log(
-                        "warn",
-                        &format!(
-                            "WebView set_cookie failed ({error}); using one-shot same-origin login fallback"
-                        ),
-                    );
-                    nav_state.set_fallback_login(navigation_origin, token);
-                } else {
-                    nav_state.clear_fallback_login();
-                    drop(token);
-                }
-                if let Err(error) = window.navigate(url) {
-                    nav_state.clear_fallback_login();
-                    return Err(StartupError::Fatal(format!("无法打开 WebUI：{error}")));
-                }
-                Ok(())
-            }
-        })();
-        let _ = tx.send(outcome);
-    }) {
-        return Err(StartupError::Fatal(format!(
-            "cannot schedule the WebView login: {error}"
-        )));
-    }
-    match rx.recv() {
-        Ok(Ok(())) => {
-            state.clear_fatal_error();
-            state.log("info", "session established; WebUI navigation started");
-            Ok(())
+            })();
+            let _ = tx.send(outcome);
+        }) {
+            return Err(StartupError::Fatal(format!(
+                "cannot schedule the WebView login: {error}"
+            )));
         }
-        Ok(Err(error)) => Err(error),
-        Err(_) => Err(StartupError::Fatal(
-            "主线程未能完成 WebView 登录调度".into(),
-        )),
-    }
+        match rx.recv() {
+            Ok(result) => result,
+            Err(_) => Err(StartupError::Fatal(
+                "主线程未能完成 WebView 登录调度".into(),
+            )),
+        }
+    };
+
+    #[cfg(not(target_os = "linux"))]
+    let outcome = (|| -> std::result::Result<(), StartupError> {
+        // `WebviewWindow::cookies()` blocks while pumping WebView2 messages and
+        // can deadlock on the UI thread, so drive the WebView2 login flow from
+        // this supervisor thread; `WebviewWindow` dispatches internally.
+        let Some(window) = handle.get_webview_window("main") else {
+            return Err(StartupError::Fatal("主窗口不存在，无法完成自动登录".into()));
+        };
+        let url = match Url::parse(&origin) {
+            Ok(url) => url,
+            Err(error) => {
+                state.clear_fallback_login();
+                return Err(StartupError::Fatal(format!(
+                    "内部错误：无法解析 WebUI 地址：{error}"
+                )));
+            }
+        };
+        let cookie = Cookie::build((session.name.clone(), session.value.clone()))
+            .domain("127.0.0.1")
+            .path("/")
+            .http_only(true)
+            .same_site(SameSite::Strict)
+            .secure(false)
+            .build();
+        // `set_cookie` reports success even when WebView2 rejects the cookie
+        // (the runtime only logs it), so read the store back when dispatch succeeds.
+        let verified = match window.set_cookie(cookie) {
+            Err(error) => {
+                state.log(
+                    "warn",
+                    &format!("WebView set_cookie dispatch failed ({error})"),
+                );
+                false
+            }
+            Ok(()) => match window.cookies() {
+                Ok(cookies) => cookies.iter().any(|cookie| {
+                    cookie.name() == session.name.as_str()
+                        && cookie.value() == session.value.as_str()
+                }),
+                Err(error) => {
+                    state.log("warn", &format!("WebView cookie readback failed ({error})"));
+                    false
+                }
+            },
+        };
+        if verified {
+            state.clear_fallback_login();
+            drop(token);
+        } else {
+            state.log(
+                "warn",
+                &format!(
+                    "WebView session cookie {} was not confirmed after set_cookie; using one-shot same-origin login fallback",
+                    session.name
+                ),
+            );
+            state.set_fallback_login(origin, token);
+        }
+        if let Err(error) = window.navigate(url) {
+            state.clear_fallback_login();
+            return Err(StartupError::Fatal(format!("无法打开 WebUI：{error}")));
+        }
+        state.reset_splash_ready();
+        Ok(())
+    })();
+
+    outcome?;
+    state.clear_fatal_error();
+    state.log("info", "session established; WebUI navigation started");
+    Ok(())
 }
 
 enum ReadyError {
@@ -1463,6 +1897,19 @@ fn open_external(handle: &AppHandle, state: &Arc<ShellState>, url: &str) {
 }
 
 fn open_path(handle: &AppHandle, state: &Arc<ShellState>, path: &Path) {
+    if !path.is_dir() {
+        let display = path.display().to_string();
+        let message = format!("日志目录尚不存在或无法访问：\n{display}");
+        show_native_error_deferred(
+            handle,
+            state,
+            "无法打开日志目录",
+            &message,
+            Some("复制路径"),
+            Some(&display),
+        );
+        return;
+    }
     spawn_system_open(
         handle.clone(),
         state.clone(),
@@ -1482,7 +1929,7 @@ fn spawn_system_open(
     let _ = std::thread::Builder::new()
         .name("open-external".into())
         .spawn(move || {
-            if let Err(failure) = open_with_xdg_open(&target) {
+            if let Err(failure) = open_external_target(&target) {
                 let message = format_open_failure(kind, &display, &failure);
                 let (title, copy_label) = match kind {
                     OpenTargetKind::ExternalUrl => ("无法打开外部链接", "复制链接"),
@@ -1560,6 +2007,36 @@ fn show_native_error(
             copy_value.as_deref(),
         );
     });
+}
+
+/// Queue a native error dialog onto the next UI event-loop turn instead of
+/// running synchronously inline inside `WM_COPYDATA` or WebView2 COM callbacks.
+fn show_native_error_deferred(
+    handle: &AppHandle,
+    state: &Arc<ShellState>,
+    title: &str,
+    message: &str,
+    copy_label: Option<&str>,
+    copy_value: Option<&str>,
+) {
+    let handle = handle.clone();
+    let state = state.clone();
+    let title = title.to_owned();
+    let message = message.to_owned();
+    let copy_label = copy_label.map(str::to_owned);
+    let copy_value = copy_value.map(str::to_owned);
+    let _ = std::thread::Builder::new()
+        .name("desktop-error-defer".into())
+        .spawn(move || {
+            show_native_error(
+                &handle,
+                &state,
+                &title,
+                &message,
+                copy_label.as_deref(),
+                copy_value.as_deref(),
+            );
+        });
 }
 
 fn eval_splash_error(window: &tauri::WebviewWindow, message: &str) -> tauri::Result<()> {

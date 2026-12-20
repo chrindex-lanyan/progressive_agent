@@ -25,6 +25,7 @@ fn append_audit(store: &mut Storage, session: Uuid, tag: &str) -> JournalEvent {
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn receipt(store: &Storage, session: Uuid) -> Option<(u64, String)> {
     store
         .db
@@ -470,6 +471,7 @@ fn journal_cache_invalidates_on_in_place_journal_change() {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn check_in_place_journal_change(budget: usize) {
     let temp = tempfile::tempdir().unwrap();
     let mut store = open_store(&temp);

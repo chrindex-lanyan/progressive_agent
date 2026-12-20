@@ -68,6 +68,12 @@ impl Plugin {
         if let Some(path) = std::env::var_os("PATH") {
             command.env("PATH", path);
         }
+        #[cfg(windows)]
+        for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
         // Only the test token is injected; real credentials are never inherited.
         if let Some(token) = token {
             command.env(TOKEN_ENV, token);

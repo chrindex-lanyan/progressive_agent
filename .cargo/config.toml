@@ -1,11 +1,38 @@
-# Core, WebUI, SSH plugin and helper do not link against host system libraries:
-# default the root workspace to the same musl target used by release packaging
-# so `cargo build --release` and `./pack.sh` share one Cargo target cache.
-# The desktop crate overrides this in desktop/.cargo/config.toml because GTK3
-# and WebKitGTK are glibc system libraries.
-[build]
-target = "x86_64-unknown-linux-musl"
+# Cross-platform Cargo configuration covering Linux and Windows targets.
+#
+# Cargo does not support host-OS-conditional `[build].target`, so no single
+# default `build.target` is hardcoded here:
+# - Plain `cargo` commands (both in the root workspace and in `desktop/`) use
+#   the host's native toolchain (`x86_64-pc-windows-msvc` on Windows; host GNU
+#   triple on Linux).
+# - Platform build and verification scripts pass `--target <triple>` explicitly
+#   to select the target and toolchain for each environment:
+#     * Linux (`./pack.sh`, `scripts/verify_local.py`):
+#       `x86_64-unknown-linux-musl` (workspace & helper),
+#       `aarch64-unknown-linux-musl` (helper / arm64 release),
+#       `x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu` (desktop Tauri
+#       shell linking GTK3/WebKitGTK/DBus, or optional GNU workspace builds).
+#     * Windows (`.\pack.ps1`, `scripts/verify_local.py`):
+#       `x86_64-pc-windows-msvc` (workspace & Tauri/WebView2 desktop shell),
+#       plus `{x86_64,aarch64}-unknown-linux-musl` (cross-compiled Linux
+#       `pa-helper` via Rust's bundled `rust-lld`).
 
-# Use the Rust target default final linker.
-# musl-gcc remains available to cc-rs for bundled C dependencies.
-# Forcing the distro musl-gcc as final linker failed a minimal Rust thread probe.
+[target.x86_64-unknown-linux-musl]
+# Use the Rust target default final linker (rust-lld); musl-gcc remains
+# available to cc-rs for bundled C dependencies (such as rusqlite).
+# Forcing distro musl-gcc as the final Rust linker failed a minimal thread probe.
+
+[target.aarch64-unknown-linux-musl]
+# Cross-compiled pure-Rust `pa-helper` uses Rust's bundled rust-lld +
+# `-C target-feature=+crt-static` injected by the packaging scripts.
+
+[target.x86_64-unknown-linux-gnu]
+# Native Linux x64 glibc target (desktop shell with GTK3/WebKitGTK/DBus and
+# optional GNU workspace builds).
+
+[target.aarch64-unknown-linux-gnu]
+# Native Linux arm64 glibc target (desktop shell and optional GNU builds).
+
+[target.x86_64-pc-windows-msvc]
+# Native Windows x64 MSVC ABI target (Visual Studio Build Tools / Windows SDK
+# linker) for Core, WebUI, plugins, and the Tauri 2 / WebView2 desktop shell.

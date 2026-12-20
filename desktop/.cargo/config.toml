@@ -1,5 +1,0 @@
-# The desktop shell links GTK3/WebKitGTK/DBus system libraries and therefore
-# needs the glibc GNU target. This overrides the repository-root musl default
-# for Cargo commands run from desktop/ (including desktop/src-tauri/).
-[build]
-target = "x86_64-unknown-linux-gnu"

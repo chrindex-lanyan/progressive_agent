@@ -91,21 +91,33 @@ class PortablePackTests(unittest.TestCase):
             finally:
                 pack_release.APPIMAGE_RUNTIME_DOWNLOAD_URLS = original_urls
 
-    def test_cargo_default_targets_match_musl_and_desktop_gnu(self):
+    def test_cargo_config_declares_linux_and_windows_targets_without_hardcoded_default(self):
         import tomllib
 
         root_config = tomllib.loads(
             (ROOT / ".cargo/config.toml").read_text(encoding="utf-8")
         )
-        desktop_config = tomllib.loads(
-            (ROOT / "desktop/.cargo/config.toml").read_text(encoding="utf-8")
+        self.assertNotIn(
+            "target",
+            root_config.get("build", {}),
+            "root .cargo/config.toml must not hardcode a single-OS build.target",
         )
-        self.assertEqual(
-            root_config["build"]["target"], "x86_64-unknown-linux-musl"
-        )
-        self.assertEqual(
-            desktop_config["build"]["target"], "x86_64-unknown-linux-gnu"
-        )
+        targets = root_config.get("target", {})
+        for expected in (
+            "x86_64-unknown-linux-musl",
+            "aarch64-unknown-linux-musl",
+            "x86_64-unknown-linux-gnu",
+            "x86_64-pc-windows-msvc",
+        ):
+            self.assertIn(expected, targets)
+        desktop_cfg_path = ROOT / "desktop/.cargo/config.toml"
+        if desktop_cfg_path.exists():
+            desktop_config = tomllib.loads(desktop_cfg_path.read_text(encoding="utf-8"))
+            self.assertNotIn(
+                "target",
+                desktop_config.get("build", {}),
+                "desktop/.cargo/config.toml must not hardcode a single-OS build.target",
+            )
         self.assertTrue(
             (ROOT / "desktop/src-tauri/capabilities").is_dir(),
             "Tauri build script must not watch a missing capabilities path",

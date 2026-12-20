@@ -8,9 +8,12 @@ by name so that missing dependencies fail only the profile that needs them.
 from __future__ import annotations
 
 import argparse
+import os
+import platform
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -24,15 +27,76 @@ def _node_tests() -> list[str]:
     return ["node", "--test", "plugins/webui/tests/frontend/*.test.mjs"]
 
 
-def profile_commands(profile: str, *, rust_ignored_only: bool = False) -> list[tuple[str, list[str]]]:
+def _host_os_and_machine() -> tuple[str, str]:
+    if sys.platform == "win32":
+        arch = (
+            os.environ.get("PROCESSOR_ARCHITEW6432")
+            or os.environ.get("PROCESSOR_ARCHITECTURE")
+            or "AMD64"
+        )
+        return "windows", arch
+    if sys.platform.startswith("linux") and hasattr(os, "uname"):
+        return "linux", os.uname().machine
+    return sys.platform, platform.machine()
+
+
+def default_rust_target(
+    *,
+    system: str | None = None,
+    machine: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str | None:
+    """Return the platform-specific Rust target triple for local verification."""
+    env_map = os.environ if env is None else env
+    override = env_map.get("CARGO_BUILD_TARGET", "").strip()
+    if override:
+        return override
+    host_system, host_machine = _host_os_and_machine()
+    sys_name = (host_system if system is None else system).lower()
+    arch = (host_machine if machine is None else machine).lower()
+    if sys_name == "linux":
+        if arch in ("x86_64", "amd64", "x64"):
+            return "x86_64-unknown-linux-musl"
+        if arch in ("aarch64", "arm64"):
+            return "aarch64-unknown-linux-musl"
+    elif sys_name == "windows":
+        if arch in ("x86_64", "amd64", "x64"):
+            return "x86_64-pc-windows-msvc"
+        if arch in ("aarch64", "arm64"):
+            return "aarch64-pc-windows-msvc"
+    return None
+
+
+def _cargo_target_args(target: str | None) -> list[str]:
+    return ["--target", target] if target else []
+
+
+def profile_commands(
+    profile: str,
+    *,
+    rust_ignored_only: bool = False,
+    rust_target: str | None = None,
+) -> list[tuple[str, list[str]]]:
     """Return labelled argv lists for one profile without running anything."""
     python = [sys.executable, "-B"]
+    target_args = _cargo_target_args(default_rust_target() if rust_target is None else rust_target)
     if profile == "fast":
         return [
             ("fmt", ["cargo", "fmt", "--all", "--", "--check"]),
             (
                 "clippy",
-                ["cargo", "clippy", "--offline", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"],
+                [
+                    "cargo",
+                    "clippy",
+                    "--offline",
+                    "--locked",
+                    *target_args,
+                    "--workspace",
+                    "--all-targets",
+                    "--",
+                    "-D",
+                    "warnings",
+                ],
             ),
             ("docs", [*python, str(ROOT / "scripts/check_docs.py")]),
         ]
@@ -54,7 +118,17 @@ def profile_commands(profile: str, *, rust_ignored_only: bool = False) -> list[t
         return [
             (
                 "rust all-targets",
-                ["cargo", "test", "--offline", "--locked", "--workspace", "--all-targets", "--", "--test-threads=2"],
+                [
+                    "cargo",
+                    "test",
+                    "--offline",
+                    "--locked",
+                    *target_args,
+                    "--workspace",
+                    "--all-targets",
+                    "--",
+                    "--test-threads=2",
+                ],
             ),
             *webui,
             ("python scripts", [*python, "-m", "unittest", "discover", "-s", "scripts", "-p", "test_*.py"]),
@@ -73,6 +147,7 @@ def profile_commands(profile: str, *, rust_ignored_only: bool = False) -> list[t
                     "test",
                     "--offline",
                     "--locked",
+                    *target_args,
                     "--workspace",
                     "--all-targets",
                     "--",

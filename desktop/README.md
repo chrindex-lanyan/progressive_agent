@@ -116,12 +116,12 @@ Progressive Agent 的桌面壳（支持 **Linux x86_64** 与 **Windows x64**）�
 
 也可通过环境变量 `PA_LINUX_BUILD_HOST`（可选 `PA_LINUX_BUILD_REPO`）指定默认 Linux 构建主机；远端构建在隔离临时目录执行并复用已有 Cargo 缓存，不修改远端工作区。
 
-分步构建桌面端或调试运行（因根目录 `.cargo/config.toml` 默认指向 Linux musl，Windows 手工运行 Cargo 需显式传 `--target x86_64-pc-windows-msvc`）：
+分步构建桌面端或调试运行（`.cargo/config.toml` 已不再硬编码单平台默认 `build.target`，Windows 可直接运行原生 `cargo` 命令；如需与 `pack.ps1` 共用 `target/x86_64-pc-windows-msvc` 缓存，可显式附加 `--target x86_64-pc-windows-msvc`）：
 
 ```powershell
-cargo build --release --target x86_64-pc-windows-msvc --workspace --bins
+cargo build --release --workspace --bins
 desktop\scripts\stage-runtime.ps1
-cargo build --release --manifest-path desktop\src-tauri\Cargo.toml --target x86_64-pc-windows-msvc
+cargo build --release --manifest-path desktop\src-tauri\Cargo.toml
 ```
 
 ### Linux 完整系统依赖（一次性安装）
@@ -177,19 +177,18 @@ pkg-config --exists \
 ./pack.sh --debug --package desktop
 ```
 
-若需要分步手工构建 musl Core/WebUI 再暂存 runtime（仓库根 `.cargo/config.toml` 已默认指定 musl，与 `./pack.sh` 共用 `target/x86_64-unknown-linux-musl` 缓存）：
+若需要分步手工构建 musl Core/WebUI 再暂存 runtime（传 `--target x86_64-unknown-linux-musl` 与 `./pack.sh` 共用 `target/x86_64-unknown-linux-musl` 缓存）：
 
 ```bash
-cargo build --release
-cargo build --release -p pa-webui --bin webui
+cargo build --release --target x86_64-unknown-linux-musl --workspace --bins
 desktop/scripts/stage-runtime.sh
 ```
 
-构建壳（`desktop/.cargo/config.toml` 已为桌面壳指定 GNU 目标 `x86_64-unknown-linux-gnu`，与 `./pack.sh` 共用 `desktop/src-tauri/target/x86_64-unknown-linux-gnu` 缓存；请在 `desktop/` 或其子目录运行 Cargo，不要在仓库根用 `--manifest-path`，否则会读取根目录的 musl 默认配置）：
+构建壳（Linux 桌面壳使用宿主 GNU 目标；与 `./pack.sh` 共用 `desktop/src-tauri/target/x86_64-unknown-linux-gnu` 缓存时可显式加 `--target x86_64-unknown-linux-gnu`）：
 
 ```bash
 cd desktop/src-tauri
-cargo tauri build --bundles appimage
+cargo tauri build --bundles appimage --target x86_64-unknown-linux-gnu
 ```
 
 > **AppImage 打包偶发失败**：`linuxdeploy` 末尾的 `appimagetool` 在未提供 runtime 文件时每次都会联网下载 `AppImage/type2-runtime`，网络抖动会报 `failed to run linuxdeploy` / `Failed to download runtime`。`./pack.sh` 会优先复用持久缓存 `~/.cache/progressive-agent/appimage-runtime-<arch>`；缓存缺失时先尝试从 Tauri 缓存的 `~/.cache/tauri/linuxdeploy-plugin-appimage-x86_64/linuxdeploy-plugin-appimage.AppImage` 提取匹配架构的 type2 runtime，否则联网下载一次并写入缓存，后续打包离线复用，并通过 `APPIMAGETOOL_RUNTIME_FILE` 传给 `appimagetool`。手工执行上面的 `cargo tauri build` 时也可显式指定本地 runtime：
@@ -243,13 +242,13 @@ PA_DESKTOP_RUNTIME_DIR="$PWD/../runtime" cargo run
 
 ## 许可证清单
 
-由于仓库根与 `desktop/` 下的 `.cargo/config.toml` 配置了默认 `build.target`，需从仓库目录外拉取全目标锁文件缓存（或按对应目录执行），再在仓库根目录运行清单生成：
+拉取锁文件缓存并在仓库根目录运行许可证清单生成：
 
 ```bash
-(cd /tmp && cargo fetch --manifest-path "$OLDPWD/desktop/Cargo.toml" --locked)
+cargo fetch --manifest-path desktop/Cargo.toml --locked
 python3 scripts/license_inventory.py --manifest-dir desktop
 
-(cd /tmp && cargo fetch --manifest-path "$OLDPWD/desktop/src-tauri/Cargo.toml" --locked)
+cargo fetch --manifest-path desktop/src-tauri/Cargo.toml --locked
 python3 scripts/license_inventory.py --manifest-dir desktop/src-tauri
 ```
 

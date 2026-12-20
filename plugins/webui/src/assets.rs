@@ -7,6 +7,21 @@ pub const ASSETS: &[StaticAsset] = &[
         body: include_str!("../static/vendor/katex.min.js"),
     },
     StaticAsset {
+        path: "/static/vendor/xterm.js",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../static/vendor/xterm.js"),
+    },
+    StaticAsset {
+        path: "/static/vendor/addon-fit.js",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../static/vendor/addon-fit.js"),
+    },
+    StaticAsset {
+        path: "/static/vendor/xterm.css",
+        content_type: "text/css; charset=utf-8",
+        body: include_str!("../static/vendor/xterm.css"),
+    },
+    StaticAsset {
         path: "/static/renderers/code-highlight.mjs",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../static/renderers/code-highlight.mjs"),
@@ -22,9 +37,9 @@ pub const ASSETS: &[StaticAsset] = &[
         body: include_str!("../static/views/workspace-files.mjs"),
     },
     StaticAsset {
-        path: "/static/views/emergency-terminal.mjs",
+        path: "/static/views/terminal.mjs",
         content_type: "text/javascript; charset=utf-8",
-        body: include_str!("../static/views/emergency-terminal.mjs"),
+        body: include_str!("../static/views/terminal.mjs"),
     },
     StaticAsset {
         path: "/static/renderers/tool-pretty.mjs",

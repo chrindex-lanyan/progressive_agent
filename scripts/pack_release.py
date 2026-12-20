@@ -2336,7 +2336,7 @@ python3 scripts/license_inventory.py
 python3 scripts/license_inventory.py --export target/third-party-licenses.tar.gz
 ~~~
 
-Core 与 Rust 预置插件（WebUI、DeepSeek、SSH）的依赖统一由 Cargo.lock 锁定；WebUI 内嵌 `KaTeX v0.16.47`（MIT 许可，源文件见 `plugins/webui/static/vendor/katex.min.js`）；DeepSeek 插件是原生 Rust 预置插件（`plugins/deepseek/pa-provider-deepseek`），运行时不依赖 Python 3 或虚拟环境。
+Core 与 Rust 预置插件（WebUI、DeepSeek、SSH）的依赖统一由 Cargo.lock 锁定；WebUI 内嵌 `KaTeX v0.16.47` 与 `@xterm/xterm v5.5.0` / `@xterm/addon-fit v0.10.0`（均为 MIT 许可，源文件见 `plugins/webui/static/vendor/`）；DeepSeek 插件是原生 Rust 预置插件（`plugins/deepseek/pa-provider-deepseek`），运行时不依赖 Python 3 或虚拟环境。
 
 ## 配置检查
 

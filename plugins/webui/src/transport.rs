@@ -70,11 +70,13 @@ const WEBSOCKET_HEARTBEAT_MIN: Duration = Duration::from_millis(500);
 const BRIDGE_OFFLINE: i64 = -32099;
 const BRIDGE_TIMEOUT: i64 = -32098;
 const COOKIE_NAME: &str = "pa_session";
-// The page ships no inline scripts, styles or eval, so the strict form works.
+// The page ships no inline scripts or eval, keeping script-src strictly 'self'.
+// style-src allows 'unsafe-inline' only because @xterm/xterm's DOM renderer
+// injects dynamic dimension/theme style sheets and cell style attributes.
 // Blob/data images come from attachment previews; /rpc and /ws are same-origin,
 // and the explicit loopback WebSocket sources keep the default deployment
 // working on user agents that do not treat ws: as part of 'self'.
-const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; font-src 'self'; connect-src 'self' ws://127.0.0.1:* ws://localhost:* ws://[::1]:* wss://127.0.0.1:* wss://localhost:* wss://[::1]:*; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'";
+const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self'; connect-src 'self' ws://127.0.0.1:* ws://localhost:* ws://[::1]:* wss://127.0.0.1:* wss://localhost:* wss://[::1]:*; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'";
 type PendingReply = oneshot::Sender<Result<Value, RpcError>>;
 
 /// Compiled assets supplied by a plugin. Request paths never address local files.

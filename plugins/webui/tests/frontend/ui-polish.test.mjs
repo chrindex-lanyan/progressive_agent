@@ -80,10 +80,6 @@ test('every boolean switch uses the shared sliding switch, not a native checkbox
   const staticCheckboxes = [...html.matchAll(/<input[^>]*type="checkbox"[^>]*>/g)].map(match => match[0]);
   assert.ok(staticCheckboxes.length >= 8);
   for (const tag of staticCheckboxes) {
-    if (tag.includes('id="et-confirm-check"')) {
-      assert.doesNotMatch(tag, /settings-toggle-input/, 'terminal risk acknowledgement stays a checkbox');
-      continue;
-    }
     assert.match(tag, /class="[^"]*settings-toggle-input[^"]*"/, tag);
     assert.match(tag, /role="switch"/, tag);
   }
@@ -595,8 +591,10 @@ test('light theme uses warm porcelain surfaces/ink, translucent glass tokens, an
 
 test('WebUI audit fixes eliminate undefined CSS tokens, pseudo-element collisions, dark contrast bugs, and CSS glyphs', () => {
   assert.doesNotMatch(styles, /var\(--(?:mono|code-fg|warn-text)\b/);
-  assert.match(styles, /\.et-output\{[^}]*color:var\(--code-text/);
-  assert.match(styles, /\.et-output\{[^}]*font-family:var\(--font-mono\)/);
+  assert.match(styles, /\.term-viewport\{[^}]*color:var\(--terminal-fg\)/);
+  assert.match(styles, /\.term-viewport\{[^}]*font-family:var\(--font-mono\)/);
+  assert.match(html, /id="inspector-space-terminal"[^>]*>终端<\/button>/);
+  assert.doesNotMatch(html, /应急终端|账号权限边界|不是工作区沙箱/);
   assert.match(styles, /\.blackboard-editor\{[^}]*font-family:var\(--font-mono\)/);
   assert.match(html, /<details id="live-reasoning" class="message-reasoning" hidden><summary><span class="live-reasoning-dot" aria-hidden="true"><\/span>思考中<\/summary>/);
   assert.doesNotMatch(styles, /#live-reasoning:not\(\[hidden\]\)\s*>\s*summary::before/);
@@ -671,7 +669,7 @@ test('cross-engine CSS normalizes search inputs, unified scrollbars, and vertica
   assert.match(styles, /\.composer-slash-menu\{[^}]*overflow-x:hidden;\s*overflow-y:auto;/);
   assert.match(styles, /:root\[data-style="material-design"\] \.composer-picker-menu\{[^}]*overflow-x:hidden;\s*overflow-y:auto;/);
   assert.match(styles, /\.pending-approval-dock\{[^}]*overflow-x:hidden;overflow-y:auto;/);
-  for (const sel of ['.wf-tree', '.wf-viewer-body', '.wf-editor-input', '.et-output', '.pending-approval-dock', '.composer-slash-menu', '.composer-picker-menu', '.about-license-text']) {
+  for (const sel of ['.wf-tree', '.wf-viewer-body', '.wf-editor-input', '.xterm-viewport', '.pending-approval-dock', '.composer-slash-menu', '.composer-picker-menu', '.about-license-text']) {
     assert.ok(styles.includes(sel) && styles.split('::-webkit-scrollbar').some(chunk => chunk.includes(sel)),
       `${sel} should share WebKitGTK thin scrollbar styling`);
   }

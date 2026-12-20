@@ -31,7 +31,7 @@ import {installFieldHelp} from './views/field-help.mjs';
 import {installPaneResizers} from './layout.mjs';
 import {createAutoContinueView,createTaskPlanView,createBlackboardView} from './views/task-plan.mjs';
 import {createInspectorSpaceController,createWorkspaceFilesView} from './views/workspace-files.mjs';
-import {createEmergencyTerminalView} from './views/emergency-terminal.mjs';
+import {createTerminalView} from './views/terminal.mjs';
 import {bindDialogFocusTrap} from './dialog-focus.mjs';
 import {MISSING_WORKSPACE_ID,WORKSPACE_OPEN_FAILED} from './workspace-copy.mjs';
 installFieldHelp();
@@ -78,7 +78,7 @@ const workbench=createWorkbenchView({client:workbenchClient,live:()=>state.authe
   isSessionPendingApproval:(wid,sid)=>state.workspaceId===wid&&state.session?.id===sid&&!!pendingApprovalId(state)}).bind();
 let rendering=false,lastWorkbenchRunId,lastWorkbenchPendingApprovalId;
 function renderTimelineAdjuncts({following}){actions.reconcileLocalInput();feedback.render();questions({autoScroll:following});}
-function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});runActionsMenu.sync();syncSessionManagement();auditExport.render();thinking.sync();renderImageUploads();renderUploadSubmission();composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();jobs.render();autoContinue.sync();plan.sync();blackboard.sync();usage.render();syncComposerModelBar();composerPickers.sync();fitComposerTextarea($('composer-input'));settings.sync();syncTeam();syncInspectorHint();workspaceFiles.syncCapabilities({visible:filesPaneVisible()});emergencyTerminal.sync();reviews();navigation.sync();
+function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});runActionsMenu.sync();syncSessionManagement();auditExport.render();thinking.sync();renderImageUploads();renderUploadSubmission();composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();jobs.render();autoContinue.sync();plan.sync();blackboard.sync();usage.render();syncComposerModelBar();composerPickers.sync();fitComposerTextarea($('composer-input'));settings.sync();syncTeam();syncInspectorHint();workspaceFiles.syncCapabilities({visible:filesPaneVisible()});terminalView.sync({visible:terminalPaneVisible()});reviews();navigation.sync();
     const workbenchRunId=state.data?.active_run_id??null;
     const workbenchPendingApprovalId=pendingApprovalId(state)??null;
     if(workbenchRunId!==lastWorkbenchRunId||workbenchPendingApprovalId!==lastWorkbenchPendingApprovalId){
@@ -264,6 +264,7 @@ function switchWorkspace(row,session,{manage=false,record=null,trigger=null}={})
   const hash=memberPageFromHash(location.hash)?.parent===parent?location.hash:parent;
   if(location.hash!==hash)history.pushState(manage?{manageWorkspace:row.id}:null,'',location.pathname+location.search+hash);
   else if(manage)history.replaceState({manageWorkspace:row.id},'');
+  terminalView.reset();
   location.reload();
 }
 function choose(session){
@@ -441,10 +442,10 @@ async function bootstrap(){
 }
 function logoutLocal(){
   hostInfoRequest++;
-  emergencyTerminal.reset();
+  terminalView.reset();
   window.__paAuthBoot?.clear();state.workspaceLifecycleLoading=false;
   $('workbench-management-dialog').close();events.stop();state.authenticated=false;state.approvalChecks=new Map();workbench.reset();tabDrafts.clear();settings.clear();team?.clear();workspace.clearTranscript();imageUploads.clear();imageViews.clear();artifactViews.clear();selectSession(state,null);rememberSession(null);state.capabilities.clear();state.hostCapabilities.clear();state.info=null;state.coreVersion=null;state.protocolVersion=null;state.catalog=null;state.sessions=[];state.workspaceId=null;syncSessionManagement();auditExport.render();state.drafts.clear();state.imageDrafts.clear();state.pendingSubmissions.clear();state.interruptedPreviews=[];$('composer-images').value='';$('composer-image-files').value='';
-  permission.sync();autoContinue.sync();plan.sync();blackboard.sync();sessionHistory.render();syncInspectorHint();workspaceFiles.reset();emergencyTerminal.sync();inspectorSpace.reset();
+  permission.sync();autoContinue.sync();plan.sync();blackboard.sync();sessionHistory.render();syncInspectorHint();workspaceFiles.reset();terminalView.sync({visible:false});inspectorSpace.reset();
   composerSlash.reset();$('app-view').hidden=true;$('login-view').hidden=false;$('token-input').value='';$('composer-input').value='';fitComposerTextarea($('composer-input'),undefined,{force:true});$('prompt-override').value='';
   $('session-search').value='';workspace.search('');navigation.close();sidebar.reset();
   sessionList.clear();
@@ -471,12 +472,12 @@ $('sessions-more').onclick=()=>void sessionList.load(true);
 $('refresh-sessions-btn').onclick=loadSessions;
 let inspectorTrigger=$('inspector-toggle');
 function closeInspector(){
-  toggleInspector(false);syncTeam();
+  toggleInspector(false);terminalView.setVisible(false);syncTeam();
   if(!inspectorTrigger.hidden)inspectorTrigger.focus();
 }
 const workspaceFiles=createWorkspaceFilesView(state,{rpc,onUnauthorized:e=>onError(e,'chat-status')});
-const emergencyTerminal=createEmergencyTerminalView(state,{rpc,onUnauthorized:e=>onError(e,'chat-status')});
-emergencyTerminal.bind();
+const terminalView=createTerminalView(state,{rpc,onUnauthorized:e=>onError(e,'chat-status')});
+terminalView.bind();
 const inspectorSpace=createInspectorSpaceController({
   sessionBtn:$('inspector-space-session'),
   filesBtn:$('inspector-space-files'),
@@ -485,13 +486,14 @@ const inspectorSpace=createInspectorSpaceController({
   filesSpace:$('inspector-files-space'),
   terminalSpace:$('inspector-terminal-space'),
   onChange:space=>{
-    if(space==='files')workspaceFiles.ensureLoaded();
-    else if(space==='terminal')emergencyTerminal.sync();
-    else inspectorTabs.sync();
+    if(space==='files'){workspaceFiles.ensureLoaded();terminalView.setVisible(false);}
+    else if(space==='terminal')terminalView.setVisible(!$('inspector').hidden);
+    else{inspectorTabs.sync();terminalView.setVisible(false);}
     syncTeam();
   },
 });
 function filesPaneVisible(){return !$('inspector').hidden&&inspectorSpace.current()==='files';}
+function terminalPaneVisible(){return !$('inspector').hidden&&inspectorSpace.current()==='terminal';}
 async function openWorkspacePath(path){
   if(!workspaceFiles.syncCapabilities())return false;
   if($('inspector').hidden)toggleInspector(true);
@@ -503,6 +505,7 @@ $('inspector-toggle').onclick=()=>{
   if(!$('inspector').hidden){closeInspector();return;}
   inspectorTrigger=$('inspector-toggle');toggleInspector(true);
   if(inspectorSpace.current()==='files')workspaceFiles.ensureLoaded();
+  else if(inspectorSpace.current()==='terminal')terminalView.setVisible(true);
   else inspectorTabs.sync();
   syncTeam();
 };
@@ -777,7 +780,7 @@ const markPromptDirty=()=>{state.promptDirty=true;$('prompt-dirty').textContent=
 $('prompt-override').oninput=markPromptDirty;$('prompt-mode').onchange=markPromptDirty;
 $('prompt-save-btn').onclick=()=>actions.prompt(false);$('prompt-clear-btn').onclick=()=>actions.prompt(true);
 $('jobs-refresh-btn').onclick=()=>void jobs.refresh();$('export-btn').onclick=exports.start;
-window.addEventListener('pagehide',()=>{try{saveWorkspaceDrafts();}catch{/* shutdown; no safe retry */}try{emergencyTerminal.reset();}catch{/* best-effort close */}events.stop();imageUploads.clear();});
+window.addEventListener('pagehide',()=>{try{saveWorkspaceDrafts();}catch{/* shutdown; no safe retry */}try{terminalView.reset();}catch{/* best-effort close */}events.stop();imageUploads.clear();});
 window.addEventListener('pageshow',event=>{if(event.persisted)location.reload();});
 window.addEventListener('beforeunload',event=>{if(state.promptDirty||settings.hasDirty()||hasUnconfirmedUploadSubmit(state)||imageUploads.hasDraft()){event.preventDefault();event.returnValue='';}});
 // Cookie re-entry checks the workbench list or standalone system.info; it never

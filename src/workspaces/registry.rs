@@ -325,7 +325,10 @@ fn mode_error() -> io::Error {
     io::Error::other("private workbench state required")
 }
 pub(super) fn check_private(path: &Path, uid: u32) -> io::Result<()> {
-    check_private_directory(&fs::symlink_metadata(path)?, uid)
+    check_private_directory(&fs::symlink_metadata(path)?, uid)?;
+    #[cfg(windows)]
+    crate::platform::verify_private_path_security(path, true).map_err(|_| mode_error())?;
+    Ok(())
 }
 pub(super) fn check_private_directory(md: &Metadata, uid: u32) -> io::Result<()> {
     #[cfg(unix)]
@@ -359,7 +362,9 @@ fn create_private(path: &Path, uid: u32) -> io::Result<()> {
     #[cfg(windows)]
     {
         match fs::create_dir(path) {
-            Ok(()) => {}
+            Ok(()) => {
+                crate::platform::apply_private_dacl(path, true)?;
+            }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
         }
@@ -378,20 +383,29 @@ pub(super) fn check_file(file: &File, uid: u32) -> io::Result<Metadata> {
     #[cfg(windows)]
     {
         let _ = uid;
-        if !md.is_file() || crate::platform::is_reparse_point(&md) {
+        if !md.is_file()
+            || crate::platform::is_reparse_point(&md)
+            || crate::platform::file_hard_link_count(file)? != 1
+        {
             return Err(mode_error());
         }
+        crate::platform::verify_private_handle_security(file, false).map_err(|_| mode_error())?;
         Ok(md)
     }
 }
 pub(super) fn no_follow() -> OpenOptions {
-    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut options = OpenOptions::new();
     #[cfg(unix)]
     {
         options
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     options
 }
@@ -444,11 +458,26 @@ impl Registry {
         {
             return Err(mode_error().into());
         }
-        let lock = no_follow()
-            .read(true)
-            .write(true)
-            .create(true)
-            .open(&lock_path)?;
+        let lock = {
+            #[cfg(windows)]
+            {
+                match crate::platform::create_private_file(&lock_path, true) {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        no_follow().read(true).write(true).open(&lock_path)?
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                no_follow()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .open(&lock_path)?
+            }
+        };
         check_file(&lock, uid)?;
         lock.try_lock()
             .map_err(|_| anyhow::anyhow!("workbench state is in use"))?;
@@ -661,6 +690,7 @@ impl Registry {
             anyhow::ensure!(
                 !record.id.is_nil()
                     && valid_path(&record.path)
+                    && record.path.parent().is_some()
                     && identities.insert(record.identity)
                     && record
                         .core_id
@@ -705,6 +735,9 @@ impl Registry {
         let temp = self.data.join(format!(".registry-{}.tmp", Uuid::new_v4()));
         let mut renamed = false;
         let result = (|| -> io::Result<()> {
+            #[cfg(windows)]
+            let mut file = crate::platform::create_private_file(&temp, false)?;
+            #[cfg(not(windows))]
             let mut file = no_follow().create_new(true).write(true).open(&temp)?;
             check_file(&file, self.uid)?;
             file.write_all(&bytes)?;
@@ -827,6 +860,9 @@ impl Registry {
             return records.get(&default.id).is_some_and(|record| {
                 default.matches(record) && !record.lifecycle.is_some_and(|l| l.archived)
             });
+        }
+        if path.parent().is_none() {
+            return false;
         }
         !self.excluded.iter().any(|p| overlap(p, path))
             && records.values().all(|other| {

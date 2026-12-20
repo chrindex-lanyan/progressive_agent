@@ -11,7 +11,9 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::fs::{self, File};
+#[cfg(not(windows))]
+use std::fs::File;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -425,7 +427,8 @@ impl ProviderSettings {
             Ok(metadata) => metadata,
             Err(_) => return false,
         };
-        if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() == 0 {
+        if !metadata.is_file() || crate::platform::is_reparse_point(&metadata) || metadata.len() == 0
+        {
             return false;
         }
         #[cfg(unix)]
@@ -434,8 +437,29 @@ impl ProviderSettings {
             if metadata.nlink() != 1 || metadata.mode() & 0o077 != 0 {
                 return false;
             }
+            File::open(path).is_ok()
         }
-        File::open(path).is_ok()
+        #[cfg(windows)]
+        {
+            let Ok(file) = crate::platform::open_no_follow_read(path) else {
+                return false;
+            };
+            let Ok(open_meta) = file.metadata() else {
+                return false;
+            };
+            if !open_meta.is_file()
+                || crate::platform::is_reparse_point(&open_meta)
+                || open_meta.len() == 0
+                || crate::platform::file_hard_link_count(&file).ok() != Some(1)
+            {
+                return false;
+            }
+            crate::platform::verify_private_handle_security(&file, false).is_ok()
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            File::open(path).is_ok()
+        }
     }
 
     fn unreferenced_managed_keys(

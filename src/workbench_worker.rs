@@ -143,7 +143,7 @@ pub struct Binding {
 }
 
 fn overlaps(a: &Path, b: &Path) -> bool {
-    a.starts_with(b) || b.starts_with(a)
+    crate::platform::path_within_root(a, b) || crate::platform::path_within_root(b, a)
 }
 
 impl Binding {
@@ -181,9 +181,9 @@ impl Binding {
         let data = Directory::capture(data, true)?;
         let permissible = |path: &Path| {
             if default_store {
-                !workspace.path.starts_with(path)
+                !crate::platform::path_within_root(&workspace.path, path)
             } else if remote_ssh {
-                !path.starts_with(&workspace.path)
+                !crate::platform::path_within_root(path, &workspace.path)
             } else {
                 !overlaps(&workspace.path, path)
             }
@@ -197,8 +197,7 @@ impl Binding {
             "worker data directory overlaps the workspace"
         );
         if let Some(config) = config {
-            let resolved = config
-                .canonicalize()
+            let resolved = crate::platform::canonicalize_normalized(config)
                 .context("cannot resolve worker base configuration")?;
             ensure!(
                 resolved.is_file(),
@@ -208,7 +207,8 @@ impl Binding {
                 permissible(config)
                     && permissible(&resolved)
                     && (default_store
-                        || (!config.starts_with(&data.path) && !resolved.starts_with(&data.path))),
+                        || (!crate::platform::path_within_root(config, &data.path)
+                            && !crate::platform::path_within_root(&resolved, &data.path))),
                 "worker paths overlap a workspace or private configuration"
             );
         }
@@ -226,7 +226,10 @@ impl Binding {
             ensure!(
                 protected
                     .iter()
-                    .any(|private| private.path == data.path.join("workspaces")),
+                    .any(|private| crate::platform::paths_equal(
+                        &private.path,
+                        &data.path.join("workspaces")
+                    )),
                 "default worker requires its private workspaces registry directly below the data directory"
             );
         }
@@ -254,7 +257,7 @@ impl Binding {
             if self.default_store {
                 directory == self.data
             } else if self.remote_ssh {
-                !directory.path.starts_with(&self.workspace.path)
+                !crate::platform::path_within_root(&directory.path, &self.workspace.path)
                     && !self.workspace.same_object(&directory)
             } else {
                 !overlaps(&self.workspace.path, &directory.path)
@@ -313,8 +316,9 @@ impl Binding {
             // Only the verified default state directory can contain an
             // in-workspace credential; the directory itself is not one.
             if self.default_store {
-                !self.data.path.starts_with(path)
-                    && (path.starts_with(&self.data.path) || !overlaps(&self.workspace.path, path))
+                !crate::platform::path_within_root(&self.data.path, path)
+                    && (crate::platform::path_within_root(path, &self.data.path)
+                        || !overlaps(&self.workspace.path, path))
             } else {
                 !overlaps(&self.workspace.path, path)
             }
@@ -323,8 +327,8 @@ impl Binding {
             permissible(&original)
                 && permissible(&resolved)
                 && (!self.default_store
-                    || !original.starts_with(&self.data.path)
-                    || resolved.starts_with(&self.data.path)),
+                    || !crate::platform::path_within_root(&original, &self.data.path)
+                    || crate::platform::path_within_root(&resolved, &self.data.path)),
             "workspace overlaps a configured credential"
         );
         Ok(())
@@ -456,17 +460,21 @@ impl Binding {
         use std::io::{ErrorKind, Read, Write};
         use std::{fs, io};
         fn read(path: &Path) -> Result<Option<SavedBinding>> {
-            let meta = match fs::symlink_metadata(path) {
-                Ok(meta) => meta,
-                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-                Err(error) => return Err(error).context("cannot inspect worker binding"),
-            };
-            ensure!(
-                meta.is_file() && !crate::platform::is_reparse_point(&meta),
-                "worker binding is not a regular file"
-            );
             const MAX_BYTES: u64 = 16_384;
-            let file = fs::File::open(path).context("cannot open worker binding")?;
+            let file = match crate::platform::open_no_follow_read(path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error).context("cannot open worker binding"),
+            };
+            let meta = file.metadata().context("cannot inspect worker binding")?;
+            ensure!(
+                meta.is_file()
+                    && !crate::platform::is_reparse_point(&meta)
+                    && crate::platform::file_hard_link_count(&file)? == 1,
+                "worker binding is not a single-linked regular file"
+            );
+            crate::platform::verify_private_handle_security(&file, false)
+                .context("worker binding does not have private Windows ACL permissions")?;
             let mut bytes = Vec::new();
             file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
             ensure!(
@@ -510,10 +518,7 @@ impl Binding {
             .path
             .join(format!("{TEMP_BINDING_PREFIX}{}", Uuid::new_v4()));
         let publish = (|| -> Result<()> {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temporary)?;
+            let mut file = crate::platform::create_private_file(&temporary, false)?;
             file.write_all(&serde_json::to_vec(&SavedBinding {
                 version: 1,
                 workspace: Directory {

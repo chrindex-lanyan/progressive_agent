@@ -139,7 +139,7 @@ mod imp {
     use super::Registry;
     use serde::{Deserialize, Serialize};
     use std::{
-        fs::{self, OpenOptions},
+        fs,
         io::{self, Write},
         net::{Ipv4Addr, SocketAddr, SocketAddrV4},
         path::{Path, PathBuf},
@@ -193,11 +193,24 @@ mod imp {
     }
 
     fn read_descriptor(path: &Path) -> io::Result<Descriptor> {
-        let meta = fs::symlink_metadata(path)?;
-        if !meta.is_file() || crate::platform::is_reparse_point(&meta) || meta.len() > 2048 {
+        use std::io::Read;
+
+        let file = crate::platform::open_no_follow_read(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file()
+            || crate::platform::is_reparse_point(&meta)
+            || meta.len() > 2048
+            || crate::platform::file_hard_link_count(&file)? != 1
+        {
             return Err(io::Error::other("invalid workspaces endpoint descriptor"));
         }
-        let bytes = fs::read(path)?;
+        crate::platform::verify_private_handle_security(&file, false)
+            .map_err(|_| io::Error::other("insecure workspaces endpoint descriptor"))?;
+        let mut bytes = Vec::new();
+        file.take(2049).read_to_end(&mut bytes)?;
+        if bytes.len() > 2048 {
+            return Err(io::Error::other("invalid workspaces endpoint descriptor"));
+        }
         let desc: Descriptor = serde_json::from_slice(&bytes)
             .map_err(|_| io::Error::other("malformed workspaces endpoint descriptor"))?;
         if desc.version != 1 || desc.port == 0 || desc.token.len() < 32 {
@@ -290,7 +303,7 @@ mod imp {
         })?;
         let tmp = dir.join(format!(".workspaces-sock-{}.tmp", Uuid::new_v4()));
         let persist = (|| -> io::Result<()> {
-            let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            let mut file = crate::platform::create_private_file(&tmp, false)?;
             file.write_all(&bytes)?;
             file.sync_all()?;
             drop(file);

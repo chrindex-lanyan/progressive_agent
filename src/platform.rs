@@ -348,7 +348,7 @@ impl Drop for WindowsJob {
 
 /// Number of hard links to an already-opened file (`Win32 nNumberOfLinks`).
 #[cfg(windows)]
-pub(crate) fn file_hard_link_count(file: &fs::File) -> io::Result<u32> {
+pub fn file_hard_link_count(file: &fs::File) -> io::Result<u32> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
@@ -383,6 +383,437 @@ pub(crate) fn hard_link_count(path: &Path) -> io::Result<u32> {
         .open(path)?;
     file_hard_link_count(&file)
 }
+
+/// Open an existing file for reading without following a leaf symlink/reparse point.
+pub fn open_no_follow_read(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    options.open(path)
+}
+
+/// True when `letter` (`b'A'..=b'Z'`) refers to an existing local fixed drive.
+///
+/// Uses `GetLogicalDrives` + `GetDriveTypeW` instead of touching the filesystem,
+/// avoiding multi-second stalls on disconnected mapped network drives or empty
+/// optical drives during startup.
+#[cfg(windows)]
+pub fn is_fixed_local_drive(letter: u8) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    // Win32 `DRIVE_FIXED` constant (not re-exported by windows-sys 0.61).
+    const DRIVE_FIXED: u32 = 3;
+
+    if !letter.is_ascii_uppercase() {
+        return false;
+    }
+    let bit = 1u32 << (letter - b'A');
+    // SAFETY: `GetLogicalDrives` takes no pointers and returns a bitmask.
+    let mask = unsafe { GetLogicalDrives() };
+    if mask & bit == 0 {
+        return false;
+    }
+    let root: [u16; 4] = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
+    // SAFETY: `root` is a NUL-terminated UTF-16 drive root string (`X:\`).
+    unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_FIXED }
+}
+
+/// Windows private NTFS DACL and owner-SID helpers for Core-owned state and
+/// credential files (`workspaces.sock`, `ingress-token`, `provider-keys/*`,
+/// `storage.sqlite3`, settings files).
+#[cfg(windows)]
+mod windows_acl {
+    use std::fs;
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::Path;
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_SUCCESS, HANDLE, HLOCAL, LocalFree,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
+    };
+    use windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, CreateWellKnownSid,
+        DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation,
+        GetSecurityDescriptorDacl, GetSidIdentifierAuthority, GetTokenInformation,
+        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        PSID, SECURITY_MAX_SID_SIZE, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, TokenOwner, TokenUser,
+        WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, READ_CONTROL, SYNCHRONIZE, WRITE_DAC,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+
+    struct OwnedHandle(HANDLE);
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is an owned Win32 token handle.
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+
+    struct LocalMem(HLOCAL);
+    impl Drop for LocalMem {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was allocated by a Win32 security API via LocalAlloc.
+                unsafe { LocalFree(self.0) };
+            }
+        }
+    }
+
+    struct CurrentProcessSids {
+        _user_buf: Vec<u8>,
+        user_sid: PSID,
+        _owner_buf: Vec<u8>,
+        owner_sid: PSID,
+    }
+
+    fn query_token_info(token: HANDLE, class: i32) -> io::Result<Vec<u8>> {
+        let mut needed: u32 = 0;
+        // SAFETY: First call queries required buffer size with null output pointer.
+        unsafe {
+            GetTokenInformation(token, class, ptr::null_mut(), 0, &mut needed);
+        }
+        if needed == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut buf = vec![0u8; needed as usize];
+        // SAFETY: `buf` has length `needed` bytes and receives `TOKEN_*` struct + trailing SID.
+        if unsafe {
+            GetTokenInformation(
+                token,
+                class,
+                buf.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(buf)
+    }
+
+    fn current_process_sids() -> io::Result<CurrentProcessSids> {
+        let mut raw_token: HANDLE = ptr::null_mut();
+        // SAFETY: `GetCurrentProcess()` is a pseudohandle; `raw_token` receives a new handle.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let token = OwnedHandle(raw_token);
+        let user_buf = query_token_info(token.0, TokenUser)?;
+        let owner_buf = query_token_info(token.0, TokenOwner)?;
+        // SAFETY: Buffers were populated by `GetTokenInformation(TokenUser / TokenOwner)` and
+        // live inside `CurrentProcessSids` for as long as the returned SID pointers are used.
+        let user_sid = unsafe { (*(user_buf.as_ptr() as *const TOKEN_USER)).User.Sid };
+        let owner_sid = unsafe { (*(owner_buf.as_ptr() as *const TOKEN_OWNER)).Owner };
+        if user_sid.is_null() || owner_sid.is_null() {
+            return Err(io::Error::other("current process token returned null SID"));
+        }
+        Ok(CurrentProcessSids {
+            _user_buf: user_buf,
+            user_sid,
+            _owner_buf: owner_buf,
+            owner_sid,
+        })
+    }
+
+    fn sid_to_string(sid: PSID) -> io::Result<String> {
+        let mut wide: *mut u16 = ptr::null_mut();
+        // SAFETY: `sid` is valid; `wide` receives a LocalAlloc'd NUL-terminated UTF-16 string.
+        if unsafe { ConvertSidToStringSidW(sid, &mut wide) } == 0 || wide.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let _guard = LocalMem(wide.cast());
+        let mut len = 0usize;
+        // SAFETY: `wide` is NUL-terminated by `ConvertSidToStringSidW`.
+        while unsafe { *wide.add(len) } != 0 {
+            len += 1;
+        }
+        // SAFETY: `wide` has `len` valid UTF-16 code units.
+        let slice = unsafe { std::slice::from_raw_parts(wide, len) };
+        String::from_utf16(slice)
+            .map_err(|_| io::Error::other("invalid UTF-16 in Windows SID string"))
+    }
+
+    fn well_known_sid(kind: i32) -> io::Result<Vec<u8>> {
+        let mut size = SECURITY_MAX_SID_SIZE;
+        let mut buf = vec![0u8; size as usize];
+        // SAFETY: `buf` has capacity `SECURITY_MAX_SID_SIZE`.
+        if unsafe { CreateWellKnownSid(kind, ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size) }
+            == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        buf.truncate(size as usize);
+        Ok(buf)
+    }
+
+    fn is_app_package_sid(sid: PSID) -> bool {
+        // SECURITY_APP_PACKAGE_AUTHORITY = {0, 0, 0, 0, 0, 15} (S-1-15-...).
+        // SAFETY: `sid` is a valid SID from an ACE inside a verified Windows ACL.
+        let auth = unsafe { GetSidIdentifierAuthority(sid) };
+        if auth.is_null() {
+            return false;
+        }
+        // SAFETY: `auth` is non-null and points to `SID_IDENTIFIER_AUTHORITY`.
+        unsafe { (*auth).Value == [0, 0, 0, 0, 0, 15] }
+    }
+
+    /// Apply a protected private NTFS DACL granting full control only to the
+    /// current user, `SYSTEM`, and `BUILTIN\Administrators` (inheritance blocked).
+    pub(crate) fn apply_private_dacl_to_handle(file: &fs::File, is_dir: bool) -> io::Result<()> {
+        let sids = current_process_sids()?;
+        let user_sid_str = sid_to_string(sids.user_sid)?;
+        let flags = if is_dir { "OICI" } else { "" };
+        let sddl = format!(
+            "D:P(A;{flags};FA;;;{user_sid_str})(A;{flags};FA;;;SY)(A;{flags};FA;;;BA)"
+        );
+        let wide_sddl: Vec<u16> = std::ffi::OsStr::new(&sddl)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        // SAFETY: `wide_sddl` is NUL-terminated; `sd` receives a LocalAlloc'd security descriptor.
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide_sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                ptr::null_mut(),
+            )
+        } == 0
+            || sd.is_null()
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let _sd_guard = LocalMem(sd.cast());
+        let mut dacl_present = 0i32;
+        let mut dacl: *mut ACL = ptr::null_mut();
+        let mut dacl_defaulted = 0i32;
+        // SAFETY: `sd` is a valid self-relative security descriptor from SDDL conversion.
+        if unsafe {
+            GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted)
+        } == 0
+            || dacl_present == 0
+            || dacl.is_null()
+        {
+            return Err(io::Error::other("SDDL security descriptor lacked DACL"));
+        }
+        // SAFETY: `file` owns a valid Win32 handle with `WRITE_DAC` (or creator access);
+        // `dacl` points inside `_sd_guard` which outlives the call.
+        let status = unsafe {
+            SetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                dacl,
+                ptr::null_mut(),
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        Ok(())
+    }
+
+    pub fn apply_private_dacl(path: &Path, is_dir: bool) -> io::Result<()> {
+        let mut flags = FILE_FLAG_OPEN_REPARSE_POINT;
+        if is_dir {
+            flags |= FILE_FLAG_BACKUP_SEMANTICS;
+        }
+        let file = fs::OpenOptions::new()
+            .access_mode(WRITE_DAC | READ_CONTROL)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(flags)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if super::is_reparse_point(&meta) || (is_dir && !meta.is_dir()) || (!is_dir && !meta.is_file()) {
+            return Err(io::Error::other("refusing to modify ACL on reparse point or unexpected type"));
+        }
+        apply_private_dacl_to_handle(&file, is_dir)
+    }
+
+    /// Verify that an opened handle is owned by the current user (or current
+    /// token owner) and has a non-NULL DACL that grants access only to the
+    /// owner, `SYSTEM`, and `BUILTIN\Administrators` (plus traverse-only
+    /// Windows AppContainer capability ACEs on directories).
+    pub fn verify_private_handle_security(file: &fs::File, is_dir: bool) -> io::Result<()> {
+        let sids = current_process_sids()?;
+        let system_sid = well_known_sid(WinLocalSystemSid)?;
+        let admins_sid = well_known_sid(WinBuiltinAdministratorsSid)?;
+
+        let mut owner_sid: PSID = ptr::null_mut();
+        let mut dacl: *mut ACL = ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        // SAFETY: `file` owns a live Win32 handle; `sd` receives a LocalAlloc'd descriptor
+        // that owns `owner_sid` and `dacl`.
+        let status = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner_sid,
+                ptr::null_mut(),
+                &mut dacl,
+                ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        let _sd_guard = LocalMem(sd.cast());
+        if owner_sid.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "private Windows object has no owner SID",
+            ));
+        }
+        // SAFETY: All SIDs are valid Win32 SIDs owned by live buffers.
+        let owner_ok = unsafe {
+            EqualSid(owner_sid, sids.user_sid) != 0 || EqualSid(owner_sid, sids.owner_sid) != 0
+        };
+        if !owner_ok {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "private Windows object is not owned by the current user",
+            ));
+        }
+        // A NULL DACL grants Everyone full control.
+        if dacl.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "private Windows object has an unrestricted NULL DACL",
+            ));
+        }
+        let mut acl_info: ACL_SIZE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `dacl` is a valid ACL inside `_sd_guard`.
+        if unsafe {
+            GetAclInformation(
+                dacl,
+                (&mut acl_info as *mut ACL_SIZE_INFORMATION).cast(),
+                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        for idx in 0..acl_info.AceCount {
+            let mut ace_ptr: *mut std::ffi::c_void = ptr::null_mut();
+            // SAFETY: `idx < acl_info.AceCount` for valid `dacl`.
+            if unsafe { GetAce(dacl, idx, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: Every ACE starts with `ACE_HEADER`; `AceType == 0` is `ACCESS_ALLOWED_ACE`.
+            let ace_type = unsafe { *(ace_ptr as *const u8) };
+            if ace_type != ACCESS_ALLOWED_ACE_TYPE {
+                continue;
+            }
+            // SAFETY: `ace_type == ACCESS_ALLOWED_ACE_TYPE`.
+            let ace = unsafe { &*(ace_ptr as *const ACCESS_ALLOWED_ACE) };
+            let ace_sid = ptr::addr_of!(ace.SidStart) as PSID;
+            // SAFETY: `ace_sid` points to a valid SID inside the ACL.
+            let allowed_principal = unsafe {
+                EqualSid(ace_sid, sids.user_sid) != 0
+                    || EqualSid(ace_sid, sids.owner_sid) != 0
+                    || EqualSid(ace_sid, system_sid.as_ptr() as PSID) != 0
+                    || EqualSid(ace_sid, admins_sid.as_ptr() as PSID) != 0
+            };
+            if allowed_principal {
+                continue;
+            }
+            // Windows 11 inherits a traverse-only `(S,X)` capability ACE (`S-1-15-3-...`)
+            // on `%LOCALAPPDATA%` and `%TEMP%` directories; it grants no read/list/write access.
+            if is_dir
+                && is_app_package_sid(ace_sid)
+                && (ace.Mask & !(SYNCHRONIZE | FILE_TRAVERSE)) == 0
+            {
+                continue;
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "private Windows object grants access to non-owner principals",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn verify_private_path_security(path: &Path, is_dir: bool) -> io::Result<()> {
+        let mut flags = FILE_FLAG_OPEN_REPARSE_POINT;
+        if is_dir {
+            flags |= FILE_FLAG_BACKUP_SEMANTICS;
+        }
+        let file = fs::OpenOptions::new()
+            .access_mode(READ_CONTROL)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(flags)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if super::is_reparse_point(&meta) || (is_dir && !meta.is_dir()) || (!is_dir && !meta.is_file()) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "private Windows object is a reparse point or unexpected file type",
+            ));
+        }
+        verify_private_handle_security(&file, is_dir)
+    }
+
+    /// Create a brand-new regular file on Windows and immediately apply a
+    /// protected private NTFS DACL before any bytes are written.
+    pub fn create_private_file(path: &Path, read: bool) -> io::Result<fs::File> {
+        use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_GENERIC_WRITE};
+
+        let mut mode = FILE_GENERIC_WRITE | WRITE_DAC | READ_CONTROL;
+        if read {
+            mode |= FILE_GENERIC_READ;
+        }
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .read(read)
+            .create_new(true)
+            .access_mode(mode)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        if let Err(err) = apply_private_dacl_to_handle(&file, false) {
+            drop(file);
+            let _ = fs::remove_file(path);
+            return Err(err);
+        }
+        Ok(file)
+    }
+}
+
+#[cfg(windows)]
+pub use windows_acl::{
+    apply_private_dacl, create_private_file, verify_private_handle_security,
+    verify_private_path_security,
+};
 
 /// Best-effort directory metadata flush on Windows via `FILE_FLAG_BACKUP_SEMANTICS`.
 ///
@@ -513,21 +944,35 @@ pub(crate) fn decode_command_output(bytes: &[u8]) -> (Cow<'_, str>, &'static str
     if let Ok(text) = std::str::from_utf8(bytes) {
         return (Cow::Borrowed(text), "utf-8");
     }
-    if bytes.len() >= 2 && bytes.len().is_multiple_of(2) {
+    if bytes.len() >= 2 {
         if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-            let units: Vec<u16> = rest
+            let even = rest.len() & !1;
+            let units: Vec<u16> = rest[..even]
                 .chunks_exact(2)
                 .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
                 .collect();
-            if let Ok(text) = String::from_utf16(&units) {
+            if even == rest.len() {
+                if let Ok(text) = String::from_utf16(&units) {
+                    return (Cow::Owned(text), "utf-16le");
+                }
+            } else {
+                let mut text = String::from_utf16_lossy(&units);
+                text.push('\u{FFFD}');
                 return (Cow::Owned(text), "utf-16le");
             }
         } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-            let units: Vec<u16> = rest
+            let even = rest.len() & !1;
+            let units: Vec<u16> = rest[..even]
                 .chunks_exact(2)
                 .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
                 .collect();
-            if let Ok(text) = String::from_utf16(&units) {
+            if even == rest.len() {
+                if let Ok(text) = String::from_utf16(&units) {
+                    return (Cow::Owned(text), "utf-16be");
+                }
+            } else {
+                let mut text = String::from_utf16_lossy(&units);
+                text.push('\u{FFFD}');
                 return (Cow::Owned(text), "utf-16be");
             }
         }
@@ -535,20 +980,102 @@ pub(crate) fn decode_command_output(bytes: &[u8]) -> (Cow<'_, str>, &'static str
     #[cfg(windows)]
     if !bytes.contains(&0) {
         use windows_sys::Win32::Globalization::{GetACP, GetOEMCP};
+        // Avoid misdecoding chunk- or limit-split UTF-8 streams through single-byte
+        // Western OEM codepages (CP437/CP850) where every byte sequence succeeds.
+        if looks_like_boundary_split_utf8(bytes, true) {
+            return (String::from_utf8_lossy(bytes), "lossy-utf-8");
+        }
         // SAFETY: `GetOEMCP` and `GetACP` are thread-safe Win32 queries with no pointers.
         let oem_cp = unsafe { GetOEMCP() };
-        if let Some(text) = decode_windows_codepage(bytes, oem_cp) {
+        let oem_single_byte = codepage_max_char_size(oem_cp) == Some(1);
+        if oem_single_byte && looks_like_boundary_split_utf8(bytes, false) {
+            return (String::from_utf8_lossy(bytes), "lossy-utf-8");
+        }
+        if let Some(text) = decode_windows_codepage_boundary_aware(bytes, oem_cp) {
             return (Cow::Owned(text), "windows-oem");
         }
         // SAFETY: `GetACP` is a thread-safe Win32 query with no pointers.
         let acp = unsafe { GetACP() };
-        if acp != oem_cp
-            && let Some(text) = decode_windows_codepage(bytes, acp)
-        {
-            return (Cow::Owned(text), "windows-acp");
+        if acp != oem_cp {
+            let acp_single_byte = codepage_max_char_size(acp) == Some(1);
+            if acp_single_byte && looks_like_boundary_split_utf8(bytes, false) {
+                return (String::from_utf8_lossy(bytes), "lossy-utf-8");
+            }
+            if let Some(text) = decode_windows_codepage_boundary_aware(bytes, acp) {
+                return (Cow::Owned(text), "windows-acp");
+            }
         }
     }
     (String::from_utf8_lossy(bytes), "lossy-utf-8")
+}
+
+/// True when `bytes` is valid UTF-8 except for at most one split multi-byte
+/// sequence at the start and/or end of the buffer (e.g. an 8 KiB pipe chunk
+/// boundary or `max_output_bytes` truncation).
+#[cfg(any(windows, test))]
+fn looks_like_boundary_split_utf8(bytes: &[u8], require_multibyte_evidence: bool) -> bool {
+    if bytes.is_empty() || bytes.contains(&0) {
+        return false;
+    }
+    let lead = bytes
+        .iter()
+        .take(3)
+        .take_while(|b| (*b & 0xC0) == 0x80)
+        .count();
+    let tail = &bytes[lead..];
+    match std::str::from_utf8(tail) {
+        Ok(valid) => {
+            if lead == 0 {
+                return false;
+            }
+            !require_multibyte_evidence || valid.bytes().any(|b| b >= 0x80)
+        }
+        Err(err) => {
+            // `error_len() == None` means the only error is an incomplete
+            // multi-byte UTF-8 sequence truncated at the very end of `tail`.
+            if err.error_len().is_some() {
+                return false;
+            }
+            let valid_prefix = &tail[..err.valid_up_to()];
+            if require_multibyte_evidence {
+                valid_prefix.iter().any(|&b| b >= 0x80)
+            } else {
+                true
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn codepage_max_char_size(codepage: u32) -> Option<u32> {
+    use windows_sys::Win32::Globalization::{CPINFO, GetCPInfo};
+    // SAFETY: `CPINFO` is a plain Win32 output struct.
+    let mut info: CPINFO = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is a valid mutable `CPINFO` pointer.
+    if unsafe { GetCPInfo(codepage, &mut info) } == 0 {
+        return None;
+    }
+    Some(info.MaxCharSize)
+}
+
+#[cfg(windows)]
+fn decode_windows_codepage_boundary_aware(bytes: &[u8], codepage: u32) -> Option<String> {
+    if let Some(text) = decode_windows_codepage(bytes, codepage) {
+        return Some(text);
+    }
+    // For DBCS OEM/ANSI codepages (e.g. CP936/GBK, CP932/Shift-JIS), a single
+    // truncated lead byte at a chunk or `max_output_bytes` boundary causes
+    // `MB_ERR_INVALID_CHARS` to fail for the whole buffer. Retry without that
+    // single trailing lead byte so the rest of the text stays readable.
+    if bytes.len() >= 2
+        && bytes.last().is_some_and(|b| *b >= 0x80)
+        && codepage_max_char_size(codepage).is_some_and(|n| n > 1)
+        && let Some(mut text) = decode_windows_codepage(&bytes[..bytes.len() - 1], codepage)
+    {
+        text.push('\u{FFFD}');
+        return Some(text);
+    }
+    None
 }
 
 #[cfg(windows)]
@@ -768,6 +1295,69 @@ mod tests {
         );
         // Invalid trailing lead byte fails strictly under MB_ERR_INVALID_CHARS.
         assert_eq!(decode_windows_codepage(&[0xD6], 936), None);
+        // Boundary-aware DBCS decoding preserves valid prefix + replacement char.
+        let mut gbk_truncated = gbk.to_vec();
+        gbk_truncated.push(0xD6);
+        assert_eq!(
+            decode_windows_codepage_boundary_aware(&gbk_truncated, 936).as_deref(),
+            Some("中文测试\u{FFFD}")
+        );
+    }
+
+    #[test]
+    fn decode_command_output_preserves_split_utf8_and_odd_utf16() {
+        // Odd-truncated UTF-16LE with BOM decodes valid prefix instead of NUL garbage.
+        let mut utf16le_odd = vec![0xFF, 0xFE];
+        for unit in "中文OK".encode_utf16() {
+            utf16le_odd.extend_from_slice(&unit.to_le_bytes());
+        }
+        utf16le_odd.push(0x41);
+        let (text, enc) = decode_command_output(&utf16le_odd);
+        assert_eq!(text, "中文OK\u{FFFD}");
+        assert_eq!(enc, "utf-16le");
+
+        // Multi-byte UTF-8 split at end of chunk must not be turned into OEM mojibake.
+        let raw = "hello 中文测试".as_bytes();
+        let split_end = &raw[..raw.len() - 1];
+        assert!(looks_like_boundary_split_utf8(split_end, true));
+        let (text, enc) = decode_command_output(split_end);
+        assert_eq!(enc, "lossy-utf-8");
+        assert!(text.starts_with("hello 中文测"));
+
+        // Orphan leading continuation bytes + valid UTF-8 multi-byte chars.
+        let split_start = &raw["hello ".len() + 1..];
+        assert!(looks_like_boundary_split_utf8(split_start, true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn private_dacl_blocks_broad_principals_and_accepts_private_objects() {
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let subdir = dir.path().join("private-sub");
+        fs::create_dir(&subdir).unwrap();
+        apply_private_dacl(&subdir, true).unwrap();
+        verify_private_path_security(&subdir, true).unwrap();
+
+        let secret = subdir.join("secret.txt");
+        let file = create_private_file(&secret, false).unwrap();
+        verify_private_handle_security(&file, false).unwrap();
+        drop(file);
+        verify_private_path_security(&secret, false).unwrap();
+
+        // Grant BUILTIN\Users Read via icacls and confirm verification rejects it.
+        let status = Command::new("icacls")
+            .arg(&secret)
+            .args(["/grant", "*S-1-5-32-545:R"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(verify_private_path_security(&secret, false).is_err());
+
+        // Re-applying protected private DACL strips the broad grant.
+        apply_private_dacl(&secret, false).unwrap();
+        verify_private_path_security(&secret, false).unwrap();
     }
 
     #[cfg(windows)]

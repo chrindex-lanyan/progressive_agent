@@ -731,16 +731,21 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), RpcError> {
         uuid::Uuid::new_v4()
     );
     let tmp_path = parent.join(tmp_name);
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts
-        .open(&tmp_path)
+    #[cfg(windows)]
+    let mut file = crate::platform::create_private_file(&tmp_path, false)
         .map_err(|err| RpcError::new(STORAGE_ERROR, format!("create temp file failed: {err}")))?;
+    #[cfg(not(windows))]
+    let mut file = {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(&tmp_path)
+            .map_err(|err| RpcError::new(STORAGE_ERROR, format!("create temp file failed: {err}")))?
+    };
     let write_res = file.write_all(bytes).and_then(|_| file.sync_all());
     drop(file);
     if let Err(err) = write_res {
@@ -767,21 +772,15 @@ fn read_private_token_file(path: &Path) -> Result<String, String> {
     {
         return Err("configured bearer token file must not be a symlink".to_owned());
     }
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options
-            .custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits());
-    }
-    let file = options
-        .open(path)
+    let file = crate::platform::open_no_follow_read(path)
         .map_err(|_| "configured bearer token file cannot be read".to_owned())?;
     let meta = file
         .metadata()
         .map_err(|_| "configured bearer token file cannot be read".to_owned())?;
-    if !meta.is_file() || meta.len() > MAX_SECRET_BYTES as u64 {
+    if !meta.is_file()
+        || crate::platform::is_reparse_point(&meta)
+        || meta.len() > MAX_SECRET_BYTES as u64
+    {
         return Err("configured bearer token file is invalid or too large".to_owned());
     }
     #[cfg(unix)]
@@ -790,6 +789,15 @@ fn read_private_token_file(path: &Path) -> Result<String, String> {
         let mode = meta.permissions().mode() & 0o777;
         if mode != 0o600 {
             return Err("configured bearer token file must have 0600 permissions".to_owned());
+        }
+    }
+    #[cfg(windows)]
+    {
+        if crate::platform::file_hard_link_count(&file).ok() != Some(1) {
+            return Err("configured bearer token file must not be multiply linked".to_owned());
+        }
+        if crate::platform::verify_private_handle_security(&file, false).is_err() {
+            return Err("configured bearer token file must have private Windows ACL permissions".to_owned());
         }
     }
     let mut buf = Vec::new();

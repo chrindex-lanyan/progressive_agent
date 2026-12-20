@@ -837,6 +837,9 @@ fn windows_default_picker_roots(home: Option<PathBuf>, extra: Option<PathBuf>) -
         roots.push(e);
     }
     for letter in b'C'..=b'Z' {
+        if !progressive_agent::platform::is_fixed_local_drive(letter) {
+            continue;
+        }
         let candidate = PathBuf::from(format!("{}:\\", letter as char));
         if roots.iter().any(|existing| {
             progressive_agent::platform::path_within_root(&candidate, existing)
@@ -1184,18 +1187,28 @@ async fn workspace_rpc(path: &std::path::Path) -> Result<()> {
             token: String,
         }
 
+        use std::io::Read;
+
         let parent = path.parent().context("Core socket has no parent")?;
-        let dir = std::fs::symlink_metadata(parent)?;
-        let file = std::fs::symlink_metadata(path)?;
+        progressive_agent::platform::verify_private_path_security(parent, true)
+            .context("Core workspace directory permissions are not private")?;
+        let file = progressive_agent::platform::open_no_follow_read(path)?;
+        let meta = file.metadata()?;
         anyhow::ensure!(
-            dir.is_dir()
-                && !progressive_agent::platform::is_reparse_point(&dir)
-                && file.is_file()
-                && !progressive_agent::platform::is_reparse_point(&file)
-                && file.len() <= 2048,
+            meta.is_file()
+                && !progressive_agent::platform::is_reparse_point(&meta)
+                && meta.len() <= 2048
+                && progressive_agent::platform::file_hard_link_count(&file)? == 1,
             "Core workspace endpoint descriptor is invalid"
         );
-        let bytes = std::fs::read(path)?;
+        progressive_agent::platform::verify_private_handle_security(&file, false)
+            .context("Core workspace endpoint descriptor permissions are not private")?;
+        let mut bytes = Vec::new();
+        file.take(2049).read_to_end(&mut bytes)?;
+        anyhow::ensure!(
+            bytes.len() <= 2048,
+            "Core workspace endpoint descriptor is invalid"
+        );
         let desc: Descriptor = serde_json::from_slice(&bytes)
             .context("malformed Core workspace endpoint descriptor")?;
         anyhow::ensure!(

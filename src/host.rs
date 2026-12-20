@@ -439,6 +439,14 @@ fn load_or_create_ingress_token(data_dir: &Path) -> io::Result<(String, PathBuf)
                     log::warn!("cannot tighten ingress token permissions: {error}");
                 }
             }
+            #[cfg(windows)]
+            {
+                if crate::platform::verify_private_path_security(&path, false).is_err()
+                    && let Err(error) = crate::platform::apply_private_dacl(&path, false)
+                {
+                    log::warn!("cannot tighten ingress token ACL: {error}");
+                }
+            }
             return Ok((token.to_owned(), path));
         }
         log::warn!(
@@ -453,24 +461,44 @@ fn load_or_create_ingress_token(data_dir: &Path) -> io::Result<(String, PathBuf)
 fn save_ingress_token(data_dir: &Path, token: &str) -> io::Result<PathBuf> {
     std::fs::create_dir_all(data_dir)?;
     let path = data_dir.join(INGRESS_TOKEN_FILE);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
+    #[cfg(windows)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        let tmp = data_dir.join(format!(".ingress-token-{}.tmp", Uuid::new_v4()));
+        let persist = (|| -> io::Result<()> {
+            let mut file = crate::platform::create_private_file(&tmp, false)?;
+            file.write_all(token.as_bytes())?;
+            file.write_all(b"\n")?;
+            file.sync_all()?;
+            drop(file);
+            crate::platform::replace_file(&tmp, &path)
+        })();
+        if let Err(error) = persist {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error);
+        }
+        Ok(path)
     }
-    let mut file = options.open(&path)?;
-    #[cfg(unix)]
+    #[cfg(not(windows))]
     {
-        use std::os::unix::fs::PermissionsExt;
-        // OpenOptions::mode only applies when the file did not exist.
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // OpenOptions::mode only applies when the file did not exist.
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(token.as_bytes())?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        Ok(path)
     }
-    file.write_all(token.as_bytes())?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
-    Ok(path)
 }
 
 #[cfg(unix)]

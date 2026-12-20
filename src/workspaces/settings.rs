@@ -260,12 +260,16 @@ impl Settings {
         {
             return Err(unavailable());
         }
-        let lock_file = no_follow()
-            .read(true)
-            .write(true)
-            .create(true)
-            .open(&lock_path)
-            .map_err(|_| unavailable())?;
+        let lock_file = match crate::platform::create_private_file(&lock_path, true) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => no_follow()
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .map_err(|_| unavailable())?,
+            Err(_) => return Err(unavailable()),
+        };
+        check_file(&lock_file, current_uid()).map_err(|_| unavailable())?;
         lock_file.lock().map_err(|_| unavailable())?;
         if load_windows(&dir).map_err(|_| unavailable())?
             != (current.revision != 0).then_some(current)
@@ -283,7 +287,7 @@ impl Settings {
         .map_err(|_| unavailable())?;
         let uid = current_uid();
         let result = (|| -> io::Result<()> {
-            let mut file = no_follow().create_new(true).write(true).open(&temporary)?;
+            let mut file = crate::platform::create_private_file(&temporary, false)?;
             check_file(&file, uid)?;
             file.write_all(&bytes)?;
             file.sync_all()?;

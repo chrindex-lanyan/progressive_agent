@@ -22,8 +22,8 @@ use tokio_util::sync::CancellationToken;
 #[derive(Parser)]
 #[command(
     name = "progressive-agent",
-    version,
-    about = "Start the local coding workbench. On Linux, run without arguments for the WebUI."
+    version = pa_plugin_protocol::APP_VERSION,
+    about = "Start the local coding workbench. Run without arguments for the WebUI."
 )]
 struct Arguments {
     /// Load a TOML configuration (uses config/default.toml when present).
@@ -299,16 +299,17 @@ async fn run(arguments: Arguments) -> Result<()> {
         cfg!(any(target_os = "linux", windows)),
     );
     #[cfg(any(target_os = "linux", windows))]
-    if socket_layout == WorkspaceSocketPath::Implicit
-        && !explicit_workspace
+    if worker.is_none()
+        && config.workspaces.is_none()
         && !explicit_data_dir
         && (config_path.is_some() || !workspace_state_exists(&config.data_dir)?)
     {
         // Keep established legacy local workbenches in CWD when launched with
         // no config file. Otherwise, store account-scoped local state under
         // `~/.progressive-agent` (Windows: `%USERPROFILE%\.progressive-agent`)
-        // so unpacked releases and config files without an explicit `data_dir`
-        // never scatter `.progressive-agent` directories across working paths.
+        // so unpacked releases, `--legacy-single-workspace`, and config files
+        // without an explicit `data_dir` never scatter `.progressive-agent`
+        // directories across working or `config/` paths.
         if let Some(user_data) = progressive_agent::platform::default_user_data_dir() {
             config.data_dir = user_data;
         }

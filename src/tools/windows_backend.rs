@@ -398,7 +398,7 @@ fn check_external_file_path(path: &Path) -> Result<(), ToolError> {
                 .and_then(|name| name.to_str())
                 .map(str::to_ascii_lowercase)
                 .as_deref(),
-            Some(".progressive-agent" | "provider-keys")
+            Some(".progressive-agent" | ".progressive-agent-server" | "provider-keys")
         ) || (ancestor.join("instance.lock").is_file()
             && ancestor.join("storage.sqlite3").is_file())
             || (ancestor.join("registry.lock").is_file()
@@ -1664,6 +1664,7 @@ fn command_risks(
                     Component::Normal(v)
                         if v.to_str().is_some_and(|name| {
                             name.eq_ignore_ascii_case(".progressive-agent")
+                                || name.eq_ignore_ascii_case(".progressive-agent-server")
                                 || name.eq_ignore_ascii_case("provider-keys")
                         })
                 )

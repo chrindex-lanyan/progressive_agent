@@ -52,7 +52,7 @@ impl DesktopPaths {
         let home = abs_env("HOME");
 
         #[cfg(windows)]
-        let fallback_state = abs_env("LOCALAPPDATA").or_else(|| abs_env("XDG_STATE_HOME"));
+        let fallback_state = abs_env("LOCALAPPDATA");
         #[cfg(not(windows))]
         let fallback_state = abs_env("XDG_STATE_HOME");
 
@@ -210,18 +210,180 @@ pub fn ensure_private_dir(path: &Path) -> Result<()> {
 }
 
 #[cfg(windows)]
+fn apply_windows_private_dir_dacl(path: &Path) -> std::io::Result<()> {
+    use std::ffi::{OsStr, c_void};
+    use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle};
+    use std::ptr;
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, LocalFree},
+        Security::{
+            ACL,
+            Authorization::{
+                ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+                SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
+            },
+            DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation,
+            PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
+            TokenUser,
+        },
+        Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL, WRITE_DAC,
+        },
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+
+    struct OwnedHandle(HANDLE);
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: Handle came from `OpenProcessToken` and is closed once.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+    struct LocalMem(*mut c_void);
+    impl Drop for LocalMem {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: Pointer came from a Win32 LocalAlloc-backed API.
+                unsafe {
+                    let _ = LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    let mut raw_token: HANDLE = ptr::null_mut();
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle; `raw_token` receives the token.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) } == 0
+        || raw_token.is_null()
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let token = OwnedHandle(raw_token);
+    let mut needed = 0u32;
+    // SAFETY: Probing buffer length for `TokenUser`.
+    let _ = unsafe { GetTokenInformation(token.0, TokenUser, ptr::null_mut(), 0, &mut needed) };
+    if needed == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut buf = vec![0u8; needed as usize];
+    // SAFETY: `buf` has at least `needed` bytes for `TOKEN_USER`.
+    if unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `buf` holds a valid `TOKEN_USER` structure.
+    let user_sid = unsafe { (*(buf.as_ptr() as *const TOKEN_USER)).User.Sid };
+    if user_sid.is_null() {
+        return Err(std::io::Error::other(
+            "current token returned null user SID",
+        ));
+    }
+
+    let mut wide_sid: *mut u16 = ptr::null_mut();
+    // SAFETY: `user_sid` is live inside `buf`; `wide_sid` receives a LocalAlloc'd UTF-16 string.
+    if unsafe { ConvertSidToStringSidW(user_sid, &mut wide_sid) } == 0 || wide_sid.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let _sid_guard = LocalMem(wide_sid.cast());
+    let mut len = 0usize;
+    // SAFETY: `wide_sid` is NUL-terminated by `ConvertSidToStringSidW`.
+    while unsafe { *wide_sid.add(len) } != 0 {
+        len += 1;
+    }
+    // SAFETY: `wide_sid` contains `len` valid UTF-16 code units.
+    let user_sid_str = String::from_utf16(unsafe { std::slice::from_raw_parts(wide_sid, len) })
+        .map_err(|_| std::io::Error::other("invalid UTF-16 SID string"))?;
+
+    let sddl = format!("D:P(A;OICI;FA;;;{user_sid_str})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+    let wide_sddl: Vec<u16> = OsStr::new(&sddl)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    // SAFETY: `wide_sddl` is NUL-terminated; `sd` receives a LocalAlloc'd security descriptor.
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide_sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            ptr::null_mut(),
+        )
+    } == 0
+        || sd.is_null()
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let _sd_guard = LocalMem(sd.cast());
+    let mut dacl_present = 0i32;
+    let mut dacl: *mut ACL = ptr::null_mut();
+    let mut dacl_defaulted = 0i32;
+    // SAFETY: `sd` is a valid security descriptor owned by `_sd_guard`.
+    if unsafe { GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted) }
+        == 0
+        || dacl_present == 0
+        || dacl.is_null()
+    {
+        return Err(std::io::Error::other(
+            "SDDL security descriptor lacked DACL",
+        ));
+    }
+
+    let dir_handle = fs::OpenOptions::new()
+        .access_mode(WRITE_DAC | READ_CONTROL)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    // SAFETY: `dir_handle` is a valid directory handle with `WRITE_DAC`; `dacl` lives in `_sd_guard`.
+    let status = unsafe {
+        SetSecurityInfo(
+            dir_handle.as_raw_handle(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            dacl,
+            ptr::null_mut(),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(std::io::Error::from_raw_os_error(status as i32));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 pub fn ensure_private_dir(path: &Path) -> Result<()> {
     use std::os::windows::fs::MetadataExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
-    if let Ok(existing) = fs::symlink_metadata(path)
-        && ((existing.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || !existing.is_dir())
-    {
-        return Err(Error::message(format!(
-            "{} exists but is not a real directory",
-            path.display()
-        )));
-    }
+    let existed = match fs::symlink_metadata(path) {
+        Ok(existing) => {
+            if (existing.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                || !existing.is_dir()
+            {
+                return Err(Error::message(format!(
+                    "{} exists but is not a real directory",
+                    path.display()
+                )));
+            }
+            true
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err.into()),
+    };
     fs::create_dir_all(path)?;
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_dir() || (metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
@@ -229,6 +391,9 @@ pub fn ensure_private_dir(path: &Path) -> Result<()> {
             "{} exists but is not a real directory",
             path.display()
         )));
+    }
+    if !existed {
+        apply_windows_private_dir_dacl(path)?;
     }
     Ok(())
 }
@@ -410,5 +575,25 @@ mod tests {
         })
         .unwrap();
         assert_eq!(paths.data_dir, dir.path().join(".progressive-agent"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ensure_private_dir_applies_protected_dacl_to_new_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = dir.path().join("custom-data-dir");
+        ensure_private_dir(&fresh).unwrap();
+        assert!(fresh.is_dir());
+        // Verify BUILTIN\Users (S-1-5-32-545) has no ACE in the protected DACL.
+        let out = std::process::Command::new("icacls")
+            .arg(&fresh)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !text.contains("BUILTIN\\Users") && !text.contains("Everyone"),
+            "fresh private dir should block broad principals, got:\n{text}"
+        );
     }
 }

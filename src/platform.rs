@@ -1446,6 +1446,15 @@ mod tests {
             _ => None,
         });
         assert_eq!(fallback, Some(state.join("progressive-agent")));
+        // Empty and relative env vars are ignored instead of producing relative paths.
+        assert_eq!(
+            resolve_default_user_data_dir(|name| match name {
+                "HOME" | "USERPROFILE" => Some(std::ffi::OsString::from("relative/home")),
+                "LOCALAPPDATA" | "XDG_STATE_HOME" => Some(std::ffi::OsString::new()),
+                _ => None,
+            }),
+            None
+        );
         assert_eq!(resolve_default_user_data_dir(|_| None), None);
     }
 }

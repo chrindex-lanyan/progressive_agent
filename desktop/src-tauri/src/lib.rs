@@ -1001,7 +1001,7 @@ fn setup_tray(
     let version = MenuItem::with_id(
         app,
         "tray-version",
-        format!("版本 {}", app.package_info().version),
+        format!("版本 {}", env!("PA_APP_VERSION")),
         false,
         None::<&str>,
     )?;
@@ -1302,7 +1302,7 @@ fn start_backend(handle: AppHandle, state: Arc<ShellState>) {
         &format!(
             "desktop shell starting; data_dir={}{config_note} version={}",
             paths.data_dir.display(),
-            handle.package_info().version
+            env!("PA_APP_VERSION")
         ),
     );
     if state.shutting_down() {

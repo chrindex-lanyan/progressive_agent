@@ -543,7 +543,7 @@ fn check_external_file_path(path: &Path) -> Result<(), ToolError> {
     for ancestor in path.ancestors() {
         if matches!(
             ancestor.file_name().and_then(|name| name.to_str()),
-            Some(".progressive-agent" | "provider-keys")
+            Some(".progressive-agent" | ".progressive-agent-server" | "provider-keys")
         ) || ancestor.join("instance.lock").is_file()
             && ancestor.join("storage.sqlite3").is_file()
             || ancestor.join("registry.lock").is_file() && ancestor.join("registry.json").is_file()

@@ -107,6 +107,7 @@ mod tests {
             probe_instance_lock(dir.path()).unwrap(),
             InstanceState::InUse
         );
+        FileExt::unlock(&holder).unwrap();
         drop(holder);
         assert_eq!(
             probe_instance_lock(dir.path()).unwrap(),
@@ -126,6 +127,7 @@ mod tests {
             probe_instance_lock(dir.path()).unwrap(),
             InstanceState::InUse
         );
+        holder.unlock().unwrap();
         drop(holder);
         assert_eq!(
             probe_instance_lock(dir.path()).unwrap(),

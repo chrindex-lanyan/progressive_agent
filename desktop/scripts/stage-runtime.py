@@ -251,11 +251,16 @@ def main(argv: list[str] | None = None) -> int:
 
     default_target = "x86_64-pc-windows-msvc" if os.name == "nt" else "x86_64-unknown-linux-musl"
     exe_suffix = ".exe" if os.name == "nt" else ""
-    default_bin_dir = repo_dir / "target" / default_target / "release"
-    if not (default_bin_dir / f"progressive-agent{exe_suffix}").is_file():
-        host_bin_dir = repo_dir / "target" / "release"
-        if (host_bin_dir / f"progressive-agent{exe_suffix}").is_file():
-            default_bin_dir = host_bin_dir
+    target_bin_dir = repo_dir / "target" / default_target / "release"
+    host_bin_dir = repo_dir / "target" / "release"
+    target_core = target_bin_dir / f"progressive-agent{exe_suffix}"
+    host_core = host_bin_dir / f"progressive-agent{exe_suffix}"
+    if target_core.is_file() and host_core.is_file():
+        default_bin_dir = host_bin_dir if host_core.stat().st_mtime > target_core.stat().st_mtime else target_bin_dir
+    elif host_core.is_file():
+        default_bin_dir = host_bin_dir
+    else:
+        default_bin_dir = target_bin_dir
 
     parser = argparse.ArgumentParser(description="Stage Desktop runtime binaries and manifest.")
     parser.add_argument("--core", type=Path, default=default_bin_dir / f"progressive-agent{exe_suffix}")

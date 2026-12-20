@@ -475,14 +475,31 @@ pub async fn install_helper(
         let (bytes, expected_sha) =
             sha256_file_hex(&local_bin).map_err(|msg| RpcError::new(NOT_READY, msg))?;
 
+        let server_dir = format!(
+            "{}/.progressive-agent-server",
+            env_probe.home.trim_end_matches('/')
+        );
         let base_dir = remote_helper_base(&env_probe.home);
         let ver_dir = format!("{base_dir}/{EXPECTED_HELPER_VERSION}");
         let final_path = remote_helper_path(&env_probe.home, EXPECTED_HELPER_VERSION);
         let tmp_path = format!("{base_dir}/.pa-helper-{}.tmp", Uuid::new_v4());
 
-        // Step 1: stream binary into a private temp file under ~/.progressive-agent-server/helper/.
+        // Step 1: stream binary into a private temp file under ~/.progressive-agent-server/helper/
+        // using POSIX `sh -c` so non-POSIX remote login shells (fish/csh/tcsh) work cleanly,
+        // rejecting symlinks and tightening permissions to 0700 even on pre-existing dirs.
         let upload_cmd = format!(
-            "umask 077 && mkdir -p {base} {ver} && cat > {tmp}",
+            concat!(
+                "sh -c '",
+                "set -e; umask 077; ",
+                "for d in \"$1\" \"$2\" \"$3\"; do ",
+                "  if [ -L \"$d\" ]; then printf \"SYMLINK=%s\\n\" \"$d\" >&2; exit 43; fi; ",
+                "done; ",
+                "mkdir -p \"$1\" \"$2\" \"$3\"; ",
+                "chmod 0700 \"$1\" \"$2\" \"$3\"; ",
+                "cat > \"$4\"",
+                "' _ {server} {base} {ver} {tmp}"
+            ),
+            server = shell_quote(&server_dir),
             base = shell_quote(&base_dir),
             ver = shell_quote(&ver_dir),
             tmp = shell_quote(&tmp_path),
@@ -516,13 +533,15 @@ pub async fn install_helper(
         // Step 2: verify remote SHA-256 matches local asset, chmod 0700, atomic rename into version dir.
         let verify_cmd = format!(
             concat!(
-                "ACTUAL=$( (sha256sum {tmp} 2>/dev/null || shasum -a 256 {tmp} 2>/dev/null) | awk '{{print $1}}'); ",
-                "if [ \"$ACTUAL\" != {want} ]; then ",
-                "  rm -f {tmp}; ",
-                "  printf 'SHA_MISMATCH=%s\\n' \"$ACTUAL\" >&2; ",
+                "sh -c '",
+                "ACTUAL=$( (sha256sum \"$1\" 2>/dev/null || shasum -a 256 \"$1\" 2>/dev/null) | awk \"{{print \\$1}}\"); ",
+                "if [ \"$ACTUAL\" != \"$2\" ]; then ",
+                "  rm -f \"$1\"; ",
+                "  printf \"SHA_MISMATCH=%s\\n\" \"$ACTUAL\" >&2; ",
                 "  exit 42; ",
                 "fi; ",
-                "chmod 0700 {tmp} && mv -f {tmp} {dst} && printf 'OK=%s\\n' \"$ACTUAL\""
+                "chmod 0700 \"$1\" && mv -f \"$1\" \"$3\" && printf \"OK=%s\\n\" \"$ACTUAL\"",
+                "' _ {tmp} {want} {dst}"
             ),
             tmp = shell_quote(&tmp_path),
             want = shell_quote(&expected_sha),
@@ -682,6 +701,21 @@ pub async fn open_helper_session(
             capabilities: Vec::new(),
             host_key: None,
             detail,
+        }));
+    }
+
+    if !env_probe.home.starts_with('/') {
+        return Ok(Err(SshOpenResult {
+            state: RemoteWorkspaceState::Unavailable,
+            connection_id: conn_id,
+            canonical_root: env_probe.canonical_root,
+            helper_version: None,
+            os: Some("linux".to_string()),
+            arch: Some(arch.to_string()),
+            bwrap_available: false,
+            capabilities: Vec::new(),
+            host_key: None,
+            detail: Some("remote HOME directory is invalid".to_string()),
         }));
     }
 

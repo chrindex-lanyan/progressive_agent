@@ -743,8 +743,9 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), RpcError> {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        opts.open(&tmp_path)
-            .map_err(|err| RpcError::new(STORAGE_ERROR, format!("create temp file failed: {err}")))?
+        opts.open(&tmp_path).map_err(|err| {
+            RpcError::new(STORAGE_ERROR, format!("create temp file failed: {err}"))
+        })?
     };
     let write_res = file.write_all(bytes).and_then(|_| file.sync_all());
     drop(file);
@@ -797,7 +798,9 @@ fn read_private_token_file(path: &Path) -> Result<String, String> {
             return Err("configured bearer token file must not be multiply linked".to_owned());
         }
         if crate::platform::verify_private_handle_security(&file, false).is_err() {
-            return Err("configured bearer token file must have private Windows ACL permissions".to_owned());
+            return Err(
+                "configured bearer token file must have private Windows ACL permissions".to_owned(),
+            );
         }
     }
     let mut buf = Vec::new();

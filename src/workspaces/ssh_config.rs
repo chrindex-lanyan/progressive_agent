@@ -131,7 +131,8 @@ fn parse_config_file(
     if depth > MAX_INCLUDE_DEPTH || *visited_files >= MAX_INCLUDE_FILES {
         return;
     }
-    let canonical = crate::platform::canonicalize_normalized(path).unwrap_or_else(|_| path.to_path_buf());
+    let canonical =
+        crate::platform::canonicalize_normalized(path).unwrap_or_else(|_| path.to_path_buf());
     if !active_files.insert(canonical.clone()) {
         return;
     }

@@ -224,12 +224,10 @@ impl Binding {
         );
         if default_store {
             ensure!(
-                protected
-                    .iter()
-                    .any(|private| crate::platform::paths_equal(
-                        &private.path,
-                        &data.path.join("workspaces")
-                    )),
+                protected.iter().any(|private| crate::platform::paths_equal(
+                    &private.path,
+                    &data.path.join("workspaces")
+                )),
                 "default worker requires its private workspaces registry directly below the data directory"
             );
         }

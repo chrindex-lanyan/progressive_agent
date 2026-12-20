@@ -816,10 +816,14 @@ impl JobService {
             let stream_name = chunk["stream"].as_str().unwrap_or_default().to_owned();
             let decoded = if bytes.starts_with(&[0xFF, 0xFE]) {
                 stream_utf16.insert(stream_name, true);
-                crate::platform::decode_command_output(&bytes).0.into_owned()
+                crate::platform::decode_command_output(&bytes)
+                    .0
+                    .into_owned()
             } else if bytes.starts_with(&[0xFE, 0xFF]) {
                 stream_utf16.insert(stream_name, false);
-                crate::platform::decode_command_output(&bytes).0.into_owned()
+                crate::platform::decode_command_output(&bytes)
+                    .0
+                    .into_owned()
             } else if let Some(&is_le) = stream_utf16.get(&stream_name) {
                 let mut prefixed = Vec::with_capacity(bytes.len() + 2);
                 prefixed.extend_from_slice(if is_le { &[0xFF, 0xFE] } else { &[0xFE, 0xFF] });
@@ -828,7 +832,9 @@ impl JobService {
                     .0
                     .into_owned()
             } else {
-                crate::platform::decode_command_output(&bytes).0.into_owned()
+                crate::platform::decode_command_output(&bytes)
+                    .0
+                    .into_owned()
             };
             chunk["text"] = json!(decoded);
         }

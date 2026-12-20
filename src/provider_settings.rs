@@ -11,9 +11,9 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::fs;
 #[cfg(not(windows))]
 use std::fs::File;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -427,7 +427,9 @@ impl ProviderSettings {
             Ok(metadata) => metadata,
             Err(_) => return false,
         };
-        if !metadata.is_file() || crate::platform::is_reparse_point(&metadata) || metadata.len() == 0
+        if !metadata.is_file()
+            || crate::platform::is_reparse_point(&metadata)
+            || metadata.len() == 0
         {
             return false;
         }

@@ -440,20 +440,18 @@ mod windows_acl {
     use std::path::Path;
     use std::ptr;
 
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_SUCCESS, HANDLE, HLOCAL, LocalFree,
-    };
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, HLOCAL, LocalFree};
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
         GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
     };
     use windows_sys::Win32::Security::{
         ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, CreateWellKnownSid,
-        DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation,
-        GetSecurityDescriptorDacl, GetSidIdentifierAuthority, GetTokenInformation,
-        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-        PSID, SECURITY_MAX_SID_SIZE, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, TokenOwner, TokenUser,
-        WinBuiltinAdministratorsSid, WinLocalSystemSid,
+        DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, GetSecurityDescriptorDacl,
+        GetSidIdentifierAuthority, GetTokenInformation, OWNER_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_MAX_SID_SIZE,
+        TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, TokenOwner, TokenUser, WinBuiltinAdministratorsSid,
+        WinLocalSystemSid,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
@@ -502,13 +500,7 @@ mod windows_acl {
         let mut buf = vec![0u8; needed as usize];
         // SAFETY: `buf` has length `needed` bytes and receives `TOKEN_*` struct + trailing SID.
         if unsafe {
-            GetTokenInformation(
-                token,
-                class,
-                buf.as_mut_ptr().cast(),
-                needed,
-                &mut needed,
-            )
+            GetTokenInformation(token, class, buf.as_mut_ptr().cast(), needed, &mut needed)
         } == 0
         {
             return Err(io::Error::last_os_error());
@@ -588,9 +580,8 @@ mod windows_acl {
         let sids = current_process_sids()?;
         let user_sid_str = sid_to_string(sids.user_sid)?;
         let flags = if is_dir { "OICI" } else { "" };
-        let sddl = format!(
-            "D:P(A;{flags};FA;;;{user_sid_str})(A;{flags};FA;;;SY)(A;{flags};FA;;;BA)"
-        );
+        let sddl =
+            format!("D:P(A;{flags};FA;;;{user_sid_str})(A;{flags};FA;;;SY)(A;{flags};FA;;;BA)");
         let wide_sddl: Vec<u16> = std::ffi::OsStr::new(&sddl)
             .encode_wide()
             .chain(std::iter::once(0))
@@ -652,8 +643,13 @@ mod windows_acl {
             .custom_flags(flags)
             .open(path)?;
         let meta = file.metadata()?;
-        if super::is_reparse_point(&meta) || (is_dir && !meta.is_dir()) || (!is_dir && !meta.is_file()) {
-            return Err(io::Error::other("refusing to modify ACL on reparse point or unexpected type"));
+        if super::is_reparse_point(&meta)
+            || (is_dir && !meta.is_dir())
+            || (!is_dir && !meta.is_file())
+        {
+            return Err(io::Error::other(
+                "refusing to modify ACL on reparse point or unexpected type",
+            ));
         }
         apply_private_dacl_to_handle(&file, is_dir)
     }
@@ -775,7 +771,10 @@ mod windows_acl {
             .custom_flags(flags)
             .open(path)?;
         let meta = file.metadata()?;
-        if super::is_reparse_point(&meta) || (is_dir && !meta.is_dir()) || (!is_dir && !meta.is_file()) {
+        if super::is_reparse_point(&meta)
+            || (is_dir && !meta.is_dir())
+            || (!is_dir && !meta.is_file())
+        {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "private Windows object is a reparse point or unexpected file type",

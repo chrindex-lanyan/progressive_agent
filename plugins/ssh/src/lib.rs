@@ -194,7 +194,11 @@ impl PluginRuntime {
         let store = self.store().await?;
         let fingerprint = browse_target_fingerprint(&params.target, params.auth_secret.as_deref());
         let timeout = Duration::from_millis(
-            params.target.timeout_ms.unwrap_or(15_000).clamp(1_000, 120_000),
+            params
+                .target
+                .timeout_ms
+                .unwrap_or(15_000)
+                .clamp(1_000, 120_000),
         );
 
         // Lock `browse_conn` only briefly to swap out a cached connection; never

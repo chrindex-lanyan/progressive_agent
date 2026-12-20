@@ -1299,10 +1299,7 @@ fn is_cross_workspace_windows_token(raw: &str, root: &Path) -> bool {
     if raw.starts_with('\\') {
         return !path_within_root(p, root);
     }
-    if p.is_absolute()
-        || p.components()
-            .any(|c| matches!(c, Component::Prefix(_)))
-    {
+    if p.is_absolute() || p.components().any(|c| matches!(c, Component::Prefix(_))) {
         return !path_within_root(p, root);
     }
     false
@@ -1513,23 +1510,24 @@ fn command_risks(
         "clc",
         "diskpart",
         "cipher",
-    ]) || is_windows_format_disk_command(&base, &words) || [
-        ".unlink",
-        ".rmtree",
-        ".remove(",
-        ".rmdir",
-        ".rm(",
-        ".rmsync",
-        "remove_dir",
-        "--delete",
-        "git clean",
-        "git reset",
-        "git restore",
-        "git checkout --",
-        "git prune",
-    ]
-    .iter()
-    .any(|v| text.contains(v))
+    ]) || is_windows_format_disk_command(&base, &words)
+        || [
+            ".unlink",
+            ".rmtree",
+            ".remove(",
+            ".rmdir",
+            ".rm(",
+            ".rmsync",
+            "remove_dir",
+            "--delete",
+            "git clean",
+            "git reset",
+            "git restore",
+            "git checkout --",
+            "git prune",
+        ]
+        .iter()
+        .any(|v| text.contains(v))
     {
         add("command_deletion");
     }
@@ -2566,7 +2564,8 @@ impl Inner {
             check_start(cancel, not_after)?;
             start()?;
             self.verify(&target, false)?;
-            let mut file = crate::platform::open_no_follow_read(&target.absolute).map_err(io_error)?;
+            let mut file =
+                crate::platform::open_no_follow_read(&target.absolute).map_err(io_error)?;
             let open_meta = file.metadata().map_err(io_error)?;
             if is_reparse_point(&open_meta) {
                 return Err(err("symlink_unsupported"));
@@ -3571,8 +3570,7 @@ impl ToolHost {
             .inner
             .resolve(self.inner.relative(&source.path)?, false)?;
         self.inner.verify(&target, false)?;
-        let mut file =
-            crate::platform::open_no_follow_read(&target.absolute).map_err(io_error)?;
+        let mut file = crate::platform::open_no_follow_read(&target.absolute).map_err(io_error)?;
         let open_meta = file.metadata().map_err(io_error)?;
         if is_reparse_point(&open_meta) {
             return Err(err("symlink_unsupported"));
@@ -4970,7 +4968,10 @@ mod tests {
         for (exec, args) in [
             ("cmd", vec!["/C", "ruff format ."]),
             ("cmd", vec!["/C", r#"rg "// TODO" src"#]),
-            ("powershell", vec!["-NoProfile", "-Command", "Get-Content foo.txt -en utf8"]),
+            (
+                "powershell",
+                vec!["-NoProfile", "-Command", "Get-Content foo.txt -en utf8"],
+            ),
         ] {
             let prepared = prepare_full(exec, &args);
             assert!(
@@ -5002,11 +5003,7 @@ mod tests {
             .unwrap();
         let outcome = tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(host.execute(
-                prepared,
-                CancellationToken::new(),
-                Box::new(|| Ok(())),
-            ));
+            .block_on(host.execute(prepared, CancellationToken::new(), Box::new(|| Ok(()))));
         assert_eq!(outcome.status, "completed");
         assert_eq!(outcome.result["preview"], "root-readme");
     }

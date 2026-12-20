@@ -1,9 +1,9 @@
 //! File operations shared by the four Core settings overlays. Callers own
 //! parsing, revision checks, locks and the decision to activate new settings.
 
+use std::fs;
 #[cfg(not(windows))]
 use std::fs::OpenOptions;
-use std::fs;
 use std::io::Write;
 use std::path::Path;
 use uuid::Uuid;

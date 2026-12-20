@@ -470,7 +470,7 @@ impl ShellManager {
         let max_bytes = params
             .max_bytes
             .unwrap_or(DEFAULT_OUTPUT_MAX_BYTES)
-            .clamp(1, MAX_OUTPUT_READ_BYTES);
+            .clamp(4, MAX_OUTPUT_READ_BYTES);
         let sess = self.get_session(&params.shell_id)?;
         let mut st = sess
             .state

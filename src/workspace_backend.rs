@@ -344,7 +344,7 @@ impl WorkspaceTerminalOp {
     }
 
     pub fn requires_write_lease(self) -> bool {
-        !matches!(self, Self::Output)
+        matches!(self, Self::Open | Self::Input | Self::Resize)
     }
 
     pub fn plugin_method(self) -> &'static str {
@@ -448,6 +448,9 @@ pub trait WorkspaceBackend: Send + Sync {
     fn local_tool_host(&self) -> Option<&Arc<ToolHost>> {
         None
     }
+
+    /// Best-effort backend teardown on Core shutdown (e.g. closing local PTYs).
+    fn shutdown(&self) {}
 }
 
 /// Local workspace backend backed directly by `ToolHost`.
@@ -549,6 +552,10 @@ impl WorkspaceBackend for LocalBackend {
 
     fn local_tool_host(&self) -> Option<&Arc<ToolHost>> {
         Some(&self.tools)
+    }
+
+    fn shutdown(&self) {
+        self.terminal.shutdown();
     }
 }
 

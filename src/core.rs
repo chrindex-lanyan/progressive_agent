@@ -1561,6 +1561,7 @@ impl Core {
             if let Some(jobs) = runtime.jobs() {
                 jobs.shutdown();
             }
+            runtime.workspace_backend().shutdown();
             runtime.shutdown();
         }
     }
@@ -2828,18 +2829,20 @@ impl Core {
                     gate.observe()?
                 };
                 let backend = Arc::clone(runtime.workspace_backend());
-                if op == crate::workspace_backend::WorkspaceTerminalOp::Open {
-                    log::info!(
-                        "operator opened workspace terminal on {}",
-                        backend.location().display_path()
-                    );
-                }
-                tokio::task::spawn_blocking(move || {
+                let log_display = (op == crate::workspace_backend::WorkspaceTerminalOp::Open)
+                    .then(|| backend.location().display_path());
+                let result = tokio::task::spawn_blocking(move || {
                     let _lease = lease;
                     backend.workspace_terminal_op(op, params)
                 })
                 .await
-                .map_err(|_| internal())?
+                .map_err(|_| internal())?;
+                if result.is_ok()
+                    && let Some(display_path) = log_display
+                {
+                    log::info!("operator opened workspace terminal on {display_path}");
+                }
+                result
             }
             "workspace.settings.save" => {
                 let args: SaveWorkspaceSettings = object(params)?;

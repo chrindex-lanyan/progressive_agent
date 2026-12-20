@@ -143,8 +143,18 @@ struct LocalSession {
     state: Arc<Mutex<ShellState>>,
 }
 
+impl LocalSession {
+    fn request_close(&self) {
+        self.close_flag.store(true, Ordering::Release);
+        if let Ok(mut writer) = self.master_write.lock() {
+            let _ = writer.take();
+        }
+    }
+}
+
 pub struct LocalTerminalManager {
     idle_timeout: Duration,
+    shutting_down: AtomicBool,
     sessions: Mutex<HashMap<String, Arc<LocalSession>>>,
 }
 
@@ -164,25 +174,20 @@ impl LocalTerminalManager {
     pub fn new(idle_timeout: Duration) -> Self {
         Self {
             idle_timeout,
+            shutting_down: AtomicBool::new(false),
             sessions: Mutex::new(HashMap::new()),
         }
     }
 
     pub fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
         let drained: Vec<Arc<LocalSession>> = if let Ok(mut guard) = self.sessions.lock() {
             guard.drain().map(|(_, sess)| sess).collect()
         } else {
             Vec::new()
         };
         for sess in &drained {
-            sess.close_flag.store(true, Ordering::Release);
-            if let Ok(mut writer) = sess.master_write.lock() {
-                let _ = writer.take();
-            }
-            #[cfg(windows)]
-            if let Ok(mut pty) = sess.conpty.lock() {
-                let _ = pty.take();
-            }
+            sess.request_close();
         }
         let deadline = Instant::now() + Duration::from_millis(300);
         while Instant::now() < deadline {
@@ -241,6 +246,13 @@ impl LocalTerminalManager {
         workspace_root: &Path,
         params: ShellOpenParams,
     ) -> Result<ShellOpenResult, RpcError> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(coded_error(
+                NOT_READY,
+                "terminal_unavailable",
+                "terminal manager is shutting down",
+            ));
+        }
         let start_dir = resolve_start_dir(workspace_root, params.cwd.as_deref())?;
         let cols = params.cols.clamp(2, 1000);
         let rows = params.rows.clamp(2, 1000);
@@ -250,7 +262,9 @@ impl LocalTerminalManager {
                 .sessions
                 .lock()
                 .map_err(|_| coded_error(NOT_READY, "lock_poisoned", "terminal lock poisoned"))?;
-            guard.retain(|_, s| s.state.lock().map(|st| !st.closed).unwrap_or(false));
+            if guard.len() >= SHELL_MAX_SESSIONS {
+                guard.retain(|_, s| s.state.lock().map(|st| !st.closed).unwrap_or(false));
+            }
             if guard.len() >= SHELL_MAX_SESSIONS {
                 return Err(coded_error(
                     CONFLICT,
@@ -262,10 +276,38 @@ impl LocalTerminalManager {
 
         let session = spawn_platform_pty(&start_dir, cols, rows, self.idle_timeout)?;
         let shell_id = Uuid::new_v4().to_string();
-        let mut guard = self
-            .sessions
-            .lock()
-            .map_err(|_| coded_error(NOT_READY, "lock_poisoned", "terminal lock poisoned"))?;
+        let mut guard = match self.sessions.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                session.request_close();
+                return Err(coded_error(
+                    NOT_READY,
+                    "lock_poisoned",
+                    "terminal lock poisoned",
+                ));
+            }
+        };
+        if self.shutting_down.load(Ordering::Acquire) {
+            drop(guard);
+            session.request_close();
+            return Err(coded_error(
+                NOT_READY,
+                "terminal_unavailable",
+                "terminal manager is shutting down",
+            ));
+        }
+        if guard.len() >= SHELL_MAX_SESSIONS {
+            guard.retain(|_, s| s.state.lock().map(|st| !st.closed).unwrap_or(false));
+        }
+        if guard.len() >= SHELL_MAX_SESSIONS {
+            drop(guard);
+            session.request_close();
+            return Err(coded_error(
+                CONFLICT,
+                "shell_limit_reached",
+                "maximum concurrent terminal sessions reached",
+            ));
+        }
         guard.insert(shell_id.clone(), session);
 
         Ok(ShellOpenResult {
@@ -327,7 +369,7 @@ impl LocalTerminalManager {
         let max_bytes = params
             .max_bytes
             .unwrap_or(DEFAULT_OUTPUT_MAX_BYTES)
-            .clamp(1, MAX_OUTPUT_READ_BYTES);
+            .clamp(4, MAX_OUTPUT_READ_BYTES);
         let sess = self.get_session(&params.shell_id)?;
         let mut st = sess
             .state
@@ -408,14 +450,7 @@ impl LocalTerminalManager {
                 closed: false,
             });
         };
-        sess.close_flag.store(true, Ordering::Release);
-        if let Ok(mut writer) = sess.master_write.lock() {
-            let _ = writer.take();
-        }
-        #[cfg(windows)]
-        if let Ok(mut pty) = sess.conpty.lock() {
-            let _ = pty.take();
-        }
+        sess.request_close();
         let deadline = Instant::now() + Duration::from_millis(500);
         while Instant::now() < deadline {
             if sess.state.lock().map(|st| st.closed).unwrap_or(true) {
@@ -597,7 +632,8 @@ mod unix_pty {
     fn pick_user_shell() -> String {
         if let Ok(shell) = env::var("SHELL") {
             let trimmed = shell.trim();
-            if !trimmed.is_empty() && is_executable_file(Path::new(trimmed)) {
+            let path = Path::new(trimmed);
+            if !trimmed.is_empty() && path.is_absolute() && is_executable_file(path) {
                 return trimmed.to_string();
             }
         }
@@ -615,6 +651,8 @@ mod unix_pty {
         rows: u16,
         idle_timeout: Duration,
     ) -> Result<Arc<LocalSession>, RpcError> {
+        use std::sync::{Condvar, mpsc};
+
         let ws = Winsize {
             ws_row: rows,
             ws_col: cols,
@@ -663,14 +701,6 @@ mod unix_pty {
             .stderr(Stdio::from(slave_stderr));
         attach_controlling_tty_pre_exec(&mut cmd);
 
-        let mut child = cmd.spawn().map_err(|err| {
-            coded_error(
-                NOT_READY,
-                "shell_spawn_failed",
-                format!("failed to spawn local shell '{shell_prog}': {}", err.kind()),
-            )
-        })?;
-
         let master_write = File::from(master_fd);
         let mut master_read = File::from(master_read_fd);
         let close_flag = Arc::new(AtomicBool::new(false));
@@ -684,35 +714,44 @@ mod unix_pty {
             signal: None,
             note: None,
         }));
+        let reader_done = Arc::new((Mutex::new(false), Condvar::new()));
 
-        let read_state = Arc::clone(&state);
-        thread::spawn(move || {
-            let mut chunk = [0u8; 4096];
-            loop {
-                match master_read.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if let Ok(mut st) = read_state.lock() {
-                            st.ring.push(&chunk[..n]);
-                        }
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                }
-            }
-        });
-
+        // Spawn the child on the long-lived reaper thread so Linux
+        // `PR_SET_PDEATHSIG` binds to a persistent thread rather than an
+        // ephemeral Tokio `spawn_blocking` worker thread (which exits after
+        // ~10s idle and would otherwise SIGKILL the live shell).
+        let (spawn_tx, spawn_rx) = mpsc::sync_channel::<Result<(), RpcError>>(1);
         let reaper_flag = Arc::clone(&close_flag);
         let reaper_state = Arc::clone(&state);
-        let child_pgid = i32::try_from(child.id()).ok().map(Pid::from_raw);
-        let kill_session = move |child: &mut std::process::Child| {
-            if let Some(pgid) = child_pgid {
-                let _ = killpg(pgid, Signal::SIGHUP);
-                let _ = killpg(pgid, Signal::SIGKILL);
-            }
-            let _ = child.kill();
-        };
+        let reaper_reader_done = Arc::clone(&reader_done);
         thread::spawn(move || {
+            let mut child = match cmd.spawn() {
+                Ok(child) => {
+                    let _ = spawn_tx.send(Ok(()));
+                    child
+                }
+                Err(err) => {
+                    let _ = spawn_tx.send(Err(coded_error(
+                        NOT_READY,
+                        "shell_spawn_failed",
+                        format!("failed to spawn local shell '{shell_prog}': {}", err.kind()),
+                    )));
+                    return;
+                }
+            };
+            // Drop `cmd` immediately so our copies of the slave fds close and
+            // master reads receive EOF as soon as the shell process exits.
+            drop(cmd);
+
+            let child_pgid = i32::try_from(child.id()).ok().map(Pid::from_raw);
+            let kill_session = move |child: &mut std::process::Child| {
+                if let Some(pgid) = child_pgid {
+                    let _ = killpg(pgid, Signal::SIGHUP);
+                    let _ = killpg(pgid, Signal::SIGKILL);
+                }
+                let _ = child.kill();
+            };
+
             let mut close_reason: Option<&'static str> = None;
             let status = loop {
                 match child.try_wait() {
@@ -741,11 +780,66 @@ mod unix_pty {
                     }
                 }
             };
+
+            // Give the reader thread a bounded window to drain final PTY bytes
+            // before publishing `closed = true` (bounded so a detached child
+            // holding the slave fd open cannot wedge the reaper).
+            let (lock, cvar) = &*reaper_reader_done;
+            if let Ok(mut done) = lock.lock() {
+                let deadline = Instant::now() + Duration::from_millis(100);
+                while !*done {
+                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    let Ok((guard, timeout)) = cvar.wait_timeout(done, remaining) else {
+                        break;
+                    };
+                    done = guard;
+                    if timeout.timed_out() {
+                        break;
+                    }
+                }
+            }
+
             if let Ok(mut st) = reaper_state.lock() {
                 st.closed = true;
                 st.exit_code = status.and_then(|s| s.code());
                 st.signal = status.and_then(|s| s.signal());
                 st.note = Some(close_reason.unwrap_or("shell exited").to_string());
+            }
+        });
+
+        match spawn_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Err(err),
+            Err(_) => {
+                return Err(coded_error(
+                    NOT_READY,
+                    "shell_spawn_failed",
+                    "local shell spawn thread exited unexpectedly",
+                ));
+            }
+        }
+
+        let read_state = Arc::clone(&state);
+        thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match master_read.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if let Ok(mut st) = read_state.lock() {
+                            st.ring.push(&chunk[..n]);
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            let (lock, cvar) = &*reader_done;
+            if let Ok(mut done) = lock.lock() {
+                *done = true;
+                cvar.notify_all();
             }
         });
 
@@ -791,7 +885,7 @@ mod windows_pty {
         ptr, thread,
     };
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, S_OK, WAIT_OBJECT_0},
+        Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, S_OK, WAIT_FAILED, WAIT_OBJECT_0},
         System::{
             Console::{COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole},
             Pipes::CreatePipe,
@@ -800,8 +894,8 @@ mod windows_pty {
                 DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
                 InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
                 PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, ResumeThread,
-                STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, UpdateProcThreadAttribute,
-                WaitForSingleObject,
+                STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
+                UpdateProcThreadAttribute, WaitForSingleObject,
             },
         },
     };
@@ -942,6 +1036,9 @@ mod windows_pty {
     fn find_on_path(binary: &str) -> Option<PathBuf> {
         let path_var = env::var_os("PATH")?;
         for dir in env::split_paths(&path_var) {
+            if !dir.is_absolute() {
+                continue;
+            }
             let candidate = dir.join(binary);
             if candidate.is_file() {
                 return Some(candidate);
@@ -967,26 +1064,35 @@ mod windows_pty {
     }
 
     fn build_unicode_env_block() -> Vec<u16> {
-        let mut merged: BTreeMap<String, (String, String)> = BTreeMap::new();
-        for (k, v) in env::vars() {
-            if k.is_empty() || k.contains('=') || k.contains('\0') || v.contains('\0') {
+        let mut merged: BTreeMap<Vec<u16>, (Vec<u16>, Vec<u16>)> = BTreeMap::new();
+        for (k, v) in env::vars_os() {
+            let kw: Vec<u16> = k.encode_wide().collect();
+            let vw: Vec<u16> = v.encode_wide().collect();
+            if kw.is_empty() || kw.contains(&(b'=' as u16)) || kw.contains(&0) || vw.contains(&0) {
                 continue;
             }
-            merged.insert(k.to_ascii_uppercase(), (k, v));
+            let key_upper: Vec<u16> = kw
+                .iter()
+                .map(|&u| {
+                    if (b'a' as u16..=b'z' as u16).contains(&u) {
+                        u - 32
+                    } else {
+                        u
+                    }
+                })
+                .collect();
+            merged.insert(key_upper, (kw, vw));
         }
-        merged.insert(
-            "TERM".to_string(),
-            ("TERM".to_string(), "xterm-256color".to_string()),
-        );
-        merged.insert(
-            "COLORTERM".to_string(),
-            ("COLORTERM".to_string(), "truecolor".to_string()),
-        );
+        for (name, val) in [("TERM", "xterm-256color"), ("COLORTERM", "truecolor")] {
+            let kw: Vec<u16> = name.encode_utf16().collect();
+            let vw: Vec<u16> = val.encode_utf16().collect();
+            merged.insert(kw.clone(), (kw, vw));
+        }
         let mut wide = Vec::new();
         for (k, v) in merged.into_values() {
-            wide.extend(k.encode_utf16());
+            wide.extend_from_slice(&k);
             wide.push(b'=' as u16);
-            wide.extend(v.encode_utf16());
+            wide.extend_from_slice(&v);
             wide.push(0);
         }
         wide.push(0);
@@ -999,6 +1105,11 @@ mod windows_pty {
         rows: u16,
         idle_timeout: Duration,
     ) -> Result<Arc<LocalSession>, RpcError> {
+        // Declared first so on any early error return, `pty_out_read` and
+        // `pty_in_write` are dropped *before* `ClosePseudoConsole` runs,
+        // preventing ConPTY teardown from blocking when no reader exists.
+        let mut conpty_slot: Option<OwnedPseudoConsole>;
+
         let (pty_in_read, pty_in_write) = create_pipe().map_err(|err| {
             coded_error(
                 NOT_READY,
@@ -1036,12 +1147,12 @@ mod windows_pty {
                 format!("CreatePseudoConsole failed (0x{:08x})", hr as u32),
             ));
         }
-        let conpty = OwnedPseudoConsole(raw_hpc);
+        conpty_slot = Some(OwnedPseudoConsole(raw_hpc));
         // Close our copies of the ConPTY-owned ends immediately so EOF fires when ConPTY closes.
         drop(pty_in_read);
         drop(pty_out_write);
 
-        let attr_list = ProcThreadAttrList::with_pseudoconsole(conpty.0).map_err(|err| {
+        let attr_list = ProcThreadAttrList::with_pseudoconsole(raw_hpc).map_err(|err| {
             coded_error(
                 NOT_READY,
                 "pty_open_failed",
@@ -1100,7 +1211,12 @@ mod windows_pty {
         let proc_handle = OwnedHandle(pi.hProcess);
         let thread_handle = OwnedHandle(pi.hThread);
         if let Err(err) = job.assign_raw_handle(proc_handle.raw()) {
-            job.terminate(1);
+            // Process is not yet in `job`; terminate it directly so it is not
+            // leaked in a suspended state attached to `conpty`.
+            // SAFETY: `proc_handle` is a live handle to the newly created process.
+            unsafe {
+                let _ = TerminateProcess(proc_handle.raw(), 1);
+            }
             return Err(coded_error(
                 NOT_READY,
                 "shell_spawn_failed",
@@ -1122,6 +1238,14 @@ mod windows_pty {
         drop(thread_handle);
         drop(attr_list);
 
+        let Some(conpty) = conpty_slot.take() else {
+            job.terminate(1);
+            return Err(coded_error(
+                NOT_READY,
+                "pty_open_failed",
+                "ConPTY handle unexpectedly missing",
+            ));
+        };
         let master_write = pty_in_write.into_file();
         let mut master_read = pty_out_read.into_file();
         let conpty = Arc::new(Mutex::new(Some(conpty)));
@@ -1138,7 +1262,7 @@ mod windows_pty {
         }));
 
         let read_state = Arc::clone(&state);
-        thread::spawn(move || {
+        let reader_handle = thread::spawn(move || {
             let mut chunk = [0u8; 4096];
             loop {
                 match master_read.read(&mut chunk) {
@@ -1163,6 +1287,11 @@ mod windows_pty {
                 // SAFETY: `proc_handle` is a live process handle owned by this thread.
                 let waited = unsafe { WaitForSingleObject(proc_handle.raw(), 25) };
                 if waited == WAIT_OBJECT_0 {
+                    break;
+                }
+                if waited == WAIT_FAILED {
+                    close_reason = Some("shell wait error");
+                    job.terminate(1);
                     break;
                 }
                 if reaper_flag.load(Ordering::Acquire) {
@@ -1195,12 +1324,16 @@ mod windows_pty {
             } else {
                 None
             };
-            // Drop ConPTY outside `reaper_state` lock so the reader thread cannot deadlock.
+            // Terminate any lingering child processes in `job` before closing
+            // ConPTY so `ClosePseudoConsole` returns promptly and signals EOF
+            // on the output pipe, then join `reader_handle` before marking closed
+            // so fast-exit trailing output is never truncated.
+            drop(job);
+            drop(proc_handle);
             if let Ok(mut guard) = reaper_conpty.lock() {
                 let _ = guard.take();
             }
-            drop(job);
-            drop(proc_handle);
+            let _ = reader_handle.join();
             if let Ok(mut st) = reaper_state.lock() {
                 st.closed = true;
                 st.exit_code = exit_code;
@@ -1331,5 +1464,68 @@ mod tests {
             })
             .unwrap();
         assert!(closed.closed);
+    }
+
+    #[test]
+    fn local_pty_survives_spawning_thread_exit_and_drains_fast_exit_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = Arc::new(LocalTerminalManager::new(Duration::from_secs(60)));
+        let mgr_open = Arc::clone(&mgr);
+        let root = dir.path().to_path_buf();
+        // Open on a short-lived thread that exits immediately (mimicking Tokio
+        // `spawn_blocking` worker retirement on Linux with `PR_SET_PDEATHSIG`).
+        let opened = std::thread::spawn(move || {
+            mgr_open
+                .open(
+                    &root,
+                    ShellOpenParams {
+                        cols: 80,
+                        rows: 24,
+                        cwd: None,
+                        confirm_account_shell: false,
+                    },
+                )
+                .unwrap()
+        })
+        .join()
+        .unwrap();
+
+        std::thread::sleep(Duration::from_millis(120));
+        let cmd = if cfg!(windows) {
+            "echo PA_FAST_EXIT_OK; exit 0\r\n"
+        } else {
+            "echo PA_FAST_EXIT_OK && exit 0\n"
+        };
+        mgr.input(ShellInputParams {
+            shell_id: opened.shell_id.clone(),
+            data: cmd.to_string(),
+        })
+        .unwrap();
+
+        let mut offset = 0u64;
+        let mut acc = String::new();
+        let mut saw_closed = false;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && !saw_closed {
+            let chunk = mgr
+                .output(ShellOutputParams {
+                    shell_id: opened.shell_id.clone(),
+                    offset,
+                    max_bytes: Some(2), // exercises minimum-4 UTF-8 clamp
+                })
+                .unwrap();
+            offset = chunk.next_offset;
+            acc.push_str(&chunk.output);
+            if chunk.closed && !chunk.has_more {
+                saw_closed = true;
+            } else if !chunk.has_more {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        }
+        assert!(saw_closed, "shell should exit cleanly; acc={acc:?}");
+        assert!(
+            acc.contains("PA_FAST_EXIT_OK"),
+            "trailing output before fast exit must not be lost; got: {acc:?}"
+        );
     }
 }

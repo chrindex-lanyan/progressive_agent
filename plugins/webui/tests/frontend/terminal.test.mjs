@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import vm from 'node:vm';
 import {
   createTerminalView,
   isTerminalAvailable,
@@ -507,4 +509,33 @@ test('terminal drains has_more chunks on exit, guards stale input flushes, and r
   // Resolve any leftover promise if created.
   if (resolveFirstInput) resolveFirstInput();
   view.dispose();
+});
+
+test('vendored xterm.js, addon-fit.js, and katex.min.js parse and expose browser globals intact', () => {
+  const xtermSrc = readFileSync(new URL('../../static/vendor/xterm.js', import.meta.url), 'utf8');
+  const fitSrc = readFileSync(new URL('../../static/vendor/addon-fit.js', import.meta.url), 'utf8');
+  const katexSrc = readFileSync(new URL('../../static/vendor/katex.min.js', import.meta.url), 'utf8');
+
+  // Guard against text-encoding/line-ending corruption of embedded C0/C1 literals.
+  assert.ok(xtermSrc.includes('e.FS="\x1c",e.GS="\x1d",e.RS="\x1e"'));
+  assert.ok(xtermSrc.includes('e.NEL="\u0085"'));
+  assert.ok(xtermSrc.includes('e.CSI="\u009b"'));
+
+  const ctx = {
+    navigator: {userAgent: 'Mozilla/5.0', platform: 'Win32'},
+    document: {
+      createElement: () => ({style: {}}),
+      head: {appendChild: () => {}},
+    },
+  };
+  ctx.window = ctx;
+  ctx.self = ctx;
+  ctx.globalThis = ctx;
+
+  vm.runInNewContext(xtermSrc, ctx, {filename: 'xterm.js'});
+  vm.runInNewContext(fitSrc, ctx, {filename: 'addon-fit.js'});
+  new vm.Script(katexSrc, {filename: 'katex.min.js'});
+
+  assert.equal(typeof ctx.Terminal, 'function');
+  assert.equal(typeof ctx.FitAddon?.FitAddon, 'function');
 });

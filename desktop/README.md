@@ -13,11 +13,11 @@ Progressive Agent 的桌面壳（支持 **Linux x86_64** 与 **Windows x64**）�
   日志轮转。无图形库依赖，可直接 `cargo test`。
 - `src-tauri/`：薄 Tauri 2 壳，独立 `Cargo.lock`，调用 `shell-core` 与平台原生对话框
   （Linux 复用 GTK3/WebKitGTK，Windows 使用 Win32 API 与 WebView2，均不注册任何 Tauri IPC 命令）。
-- `runtime/`：打包前暂存 Core、WebUI、可选 SSH 插件和 `runtime-manifest.json` 的目录
+- `runtime/`：打包前暂存 Core、WebUI、预置 DeepSeek 插件（`pa-provider-deepseek`）、SSH 插件（含双架构 Linux `pa-helper`）和 `runtime-manifest.json` 的目录
   （产物被 `.gitignore` 忽略，不提交到仓库）。
 - `scripts/stage-runtime.sh`（Linux）与 `scripts/stage-runtime.py` / `scripts/stage-runtime.ps1`（Windows）：把构建产物复制到 `runtime/` 并原子生成 `runtime-manifest.json`。
 
-## 已实现（Phase 1 + Phase 2 代码 + Phase 3 配置准备）
+## 已实现能力
 
 - 启动参数：支持 `-c, --config <PATH>`（透传给 Core）、`-d, --data-dir <DIR>`
   （相对路径按调用方当前工作目录解析）、`-h, --help` 与 `-V, --version`。
@@ -25,7 +25,7 @@ Progressive Agent 的桌面壳（支持 **Linux x86_64** 与 **Windows x64**）�
   `[workspaces].data_dir`（须为绝对路径）/ 顶层 `data_dir`（相对路径按配置文件所在目录锚定）→
   Linux `~/.progressive-agent`（无 `HOME` 时回退 `XDG_STATE_HOME/progressive-agent`）；
   Windows `%USERPROFILE%\.progressive-agent`（无 `USERPROFILE`/`HOME` 时回退 `%LOCALAPPDATA%\progressive-agent`）。
-- 启动前探测 `workspaces/registry.lock`（Linux 默认多工作区模式）、`registry.lock`
+- 启动前探测 `workspaces/registry.lock`（Linux / Windows 默认多工作区模式）、`registry.lock`
   （显式 `[workspaces]` 模式）和 `instance.lock`（单工作区模式），不创建锁文件；
   启动失败时按本次启动的 `core.stderr.log` 偏移识别锁冲突并直接提示退出，不进入崩溃重启。
 - 启动 Core 时传入 `--no-ingress-overlay`（以及可选 `--config <ABS_PATH>`），防止已有浏览器模式保存的
@@ -36,13 +36,12 @@ Progressive Agent 的桌面壳（支持 **Linux x86_64** 与 **Windows x64**）�
   SHA-256 一致，防止同版本重打包或缓存篡改沿用旧文件。
 - 选择空闲 loopback 端口；每次启动生成 32 字节随机 token，经
   `PA_DEBUG_UI_TOKEN` 注入，日志和 Debug 输出均不包含 token。
-- Core 独立进程组启动，`PR_SET_PDEATHSIG=SIGTERM`；退出时 SIGTERM 进程组，
-  超时 SIGKILL；即使 Core 领导进程已提前崩溃退出，也会继续清理同进程组残余子进程。
+- 进程树监督与退出回收：Linux 使用独立进程组 + `PR_SET_PDEATHSIG=SIGTERM`（退出时 SIGTERM 进程组、超时 SIGKILL）；Windows 使用 Win32 Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）并先通过关闭 Core 私有 stdin 触发优雅退出、超时再终止 Job。
 - 单实例：第二次启动只恢复并聚焦已有窗口，不启动第二个 Core
-  （`tauri-plugin-single-instance`；Linux 依赖 DBus）；若二次启动传入了与当前实例不同的
+  （`tauri-plugin-single-instance`；Linux 依赖 DBus，Windows 使用命名互斥体）；若二次启动传入了与当前实例不同的
   `--config` / `--data-dir`，会弹出明确提示，避免静默忽略参数。
-- 托盘菜单与可见性探测：通过会话 DBus 探测 `org.kde.StatusNotifierWatcher` 的
-  `IsStatusNotifierHostRegistered` 确认系统托盘宿主存在；菜单提供显示主窗口、
+- 托盘菜单与可见性探测：Linux 通过会话 DBus 探测 `org.kde.StatusNotifierWatcher` 的
+  `IsStatusNotifierHostRegistered` 确认系统托盘宿主存在，Windows 使用系统托盘图标；菜单提供显示主窗口、
   打开日志目录、版本信息、退出（Linux AppIndicator 点击通常展开菜单，菜单首项可唤起主窗口）；
   仅在检测到托盘宿主且 Core 未陷入致命错误时关闭窗口隐藏到托盘；若启动或恢复已彻底失败且无活动 Core，
   关闭窗口会直接退出进程，避免残留空壳阻塞后续单实例启动；无托盘宿主时弹出原生退出确认对话框。
@@ -50,15 +49,15 @@ Progressive Agent 的桌面壳（支持 **Linux x86_64** 与 **Windows x64**）�
   包含日志目录复制入口的原生错误对话框，不静默丢弃。
 - 轮询 `GET /healthz`（仅 2xx 才解析就绪状态，忽略启动期 503）就绪后 `POST /api/login`，
   从 `Set-Cookie` 解析 `pa_workbench_session` 或 `pa_session`；Linux 上直接通过 WebKitGTK
-  `CookieManager::add_cookie` 并在其 GIO 完成回调中确认写入后再执行 `load_uri` 导航到
+  `CookieManager::add_cookie`、Windows 上通过 WebView2 `set_cookie` 写入并核对后再导航到
   `http://127.0.0.1:<port>/`（避免与异步导航竞态），失败时保留一次性同源
   `fetch('/api/login')` 回退（token 不进 URL、用后立即清零）。主窗口同时注册文档起始初始化脚本，
   在 loopback origin 首次加载 `theme.js` 前写入 `progressive-agent.ui-boot-hint`，消除冷启动短暂闪烁登录页。
 - 主窗口导航、下载与窗口集成：
   - 只允许精确的 loopback origin；`on_navigation` 与 `on_new_window` 均拒绝新建窗口
-    并将其他 HTTP(S) 链接交给 `xdg-open`；`file:`、`javascript:`、`data:` 一律拒绝。
-  - `xdg-open` 启动失败或非零退出时，弹出包含可复制 URL/路径的原生错误对话框。
-  - `on_download` 校验应用同源或同源 `blob:`，弹出原生保存对话框（`GtkFileChooserNative`，
+    并将其他 HTTP(S) 链接交给系统默认应用打开（Linux `xdg-open`，Windows `ShellExecuteW`）；`file:`、`javascript:`、`data:` 一律拒绝。
+  - 外链打开失败或非零退出时，弹出包含可复制 URL/路径的原生错误对话框。
+  - `on_download` 校验应用同源或同源 `blob:`，弹出原生保存对话框（Linux `GtkFileChooserNative`，Windows 延迟 WebView2 下载 + Win32 `GetSaveFileNameW`；
     取消即中止下载，下载失败弹原生错误提示）。
   - 禁用 Tauri 拖拽拦截（让 HTML5 拖拽直达 WebUI）、启用剪贴板访问、同步 `document.title`
     到原生窗口标题。
@@ -79,15 +78,11 @@ Progressive Agent 的桌面壳（支持 **Linux x86_64** 与 **Windows x64**）�
   `scripts/license_inventory.py` 支持 `--manifest-dir desktop` 与
   `--manifest-dir desktop/src-tauri` 生成和核对桌面端依赖许可证清单。
 
-## 尚待实机完成（Phase 3 打包与 Ubuntu 22.04 验收）
+## 实机验收关注项
 
-- Ubuntu 22.04（WebKitGTK 4.1 + GTK3 + AppIndicator）真实链接构建与 AppImage 打包。
-- 实机验收：`WebviewWindow::set_cookie` 行为与回退路径、GNOME/KDE 托盘可见性
-  （含 GNOME 未装 AppIndicator 扩展时的关闭行为）、DBus 单实例、原生下载/拖拽/剪贴板、
-  AppImage 手动替换升级和进程回收。
-- 发布说明与 SHA-256 清单；品牌图标已与 WebUI 共用 `icon.svg` 并重新生成
-  `src-tauri/icons/` PNG，打包前需在目标系统复核 AppImage/托盘显示效果。
-- 基于桌面锁文件补齐第三方许可证核对材料（含 WebKitGTK/GTK 等系统运行库声明）。
+- Linux AppImage 与 Windows 便携版 / NSIS 安装包在目标桌面环境上的实机交互核对：
+  登录 cookie 写入与回退路径、托盘可见性（含 GNOME 未装 AppIndicator 扩展时的关闭行为）、
+  单实例恢复与冲突提示、原生下载/拖拽/剪贴板、无边框窗口控制与进程回收。
 
 ## 构建
 
@@ -218,10 +213,12 @@ PA_DESKTOP_RUNTIME_DIR="$PWD/../runtime" cargo run
 桌面端可执行文件与 AppImage 支持按项目或环境指定配置文件和数据目录：
 
 ```bash
-./release-v0.1.0-progressive_agent-desktop-x86_64.AppImage --help
-./release-v0.1.0-progressive_agent-desktop-x86_64.AppImage \
+./release-vX.Y.Z-progressive_agent-desktop-x86_64.AppImage --help
+./release-vX.Y.Z-progressive_agent-desktop-x86_64.AppImage \
   --config ./config/local.toml \
   --data-dir ./.progressive-agent
+# Windows 便携版可执行文件同样支持 -c/--config 与 -d/--data-dir：
+# .\progressive-agent-desktop.exe --data-dir D:\pa-data
 ```
 
 - `-c, --config <PATH>`：指定 Core TOML 配置文件（支持相对路径，按调用方当前目录解析）。
@@ -262,8 +259,8 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-`src-tauri` 已用临时假 `pkg-config` 完成 `cargo check --all-targets` 和
-`cargo clippy --all-targets -- -D warnings`，用于捕获 Rust 类型/API 错误；
-这不等于真实链接构建。WebKitGTK `set_cookie` 行为、托盘可见性、DBus 单实例、
-AppImage 启动、原生对话框交互和进程回收必须在 Ubuntu 22.04（或等价 CI 容器）验证；
-当前开发机（Debian 12）缺少 `webkit2gtk-4.1`、GTK3、libsoup3 和 appindicator。
+具备完整 Tauri 依赖的环境（Linux 安装上述 WebKitGTK/GTK3/AppIndicator 开发包，或 Windows MSVC 环境）可直接校验 `src-tauri`：
+
+```bash
+cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+```

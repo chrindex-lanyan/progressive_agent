@@ -30,7 +30,7 @@ python3 scripts/license_inventory.py --output ./target/licenses-custom --export 
 
 ## 发布包说明
 
-[pack.sh](pack.sh) 构建的发布包附带本项目的 `LICENSE` 与本文件；如需全部依赖的许可原文，在源码仓库中按上述命令生成或导出即可。
+[pack.sh](pack.sh) 与 [pack.ps1](pack.ps1) 构建的发布包均附带本项目的 `LICENSE` 与本文件；如需全部依赖的许可原文，在源码仓库中按上述命令生成或导出即可。
 
 ## 补充说明
 

@@ -55,8 +55,8 @@ sha256sum -c SHA256SUMS
 需要 Rust `1.95.0`、C 编译器（`build-essential`）与 `bubblewrap`（完整开发、测试与打包说明见[开发运维与发布指南](docs/03-详细设计/开发运维与发布指南.md#source)）：
 
 ~~~bash
-# 1. 编译 Core 与内置 WebUI 二进制（Linux）
-cargo build --workspace --locked --bins
+# 1. 编译 Core 与内置 WebUI 二进制（Linux musl，与发布包共用缓存）
+cargo build --workspace --locked --target x86_64-unknown-linux-musl --bins
 
 # 2. 复制并校验本地配置
 cp -n config/example.toml config/local.toml
@@ -149,7 +149,8 @@ export PA_PROVIDER_API_KEY
 | **中间对话区** | 流式输出、可折叠思考/工具卡（带耗时与可读命令/Diff 视图，可切原始 JSON）、历史提问收纳、底部一体化输入栏（权限模式、模型与思考挡位、图片上传与用量遥测） |
 | **右侧 · 会话工具** | 用量与运行、任务清单、按需团队（含只读子智能体会话页）、大黑板草稿纸，以及会话导出与历史搜索 |
 | **右侧 · 工作区文件** | 文件树筛选、25+ 语言代码高亮查看与实时编辑、Markdown 渲染与常见图片缩放预览 |
-| **设置中心（⚙）** | 通用设置、服务商与模型、插件管理（安装预检、启停、热重载与运行日志）、运行参数、提示词、工具、已归档工作区与系统状态 |
+| **右侧 · 终端** | 基于 `@xterm/xterm` 的交互式终端，支持本地工作区（Linux PTY / Windows ConPTY）与远端 SSH 工作区 |
+| **设置中心（⚙）** | 通用设置、服务商与模型、插件管理（安装预检、启停、热重载与运行日志）、MCP 服务、运行参数、提示词、工具、已归档工作区、系统状态与关于 |
 
 ---
 

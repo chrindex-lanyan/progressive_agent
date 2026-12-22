@@ -415,6 +415,7 @@ impl HarnessSettingsFile {
     pub fn editable(&self) -> EditableSettings {
         let mut runtime = self.runtime.clone();
         runtime.team_enabled_by_default = false;
+        runtime.blackboard_enabled_by_default = true;
         EditableSettings {
             runtime,
             prompts: self.prompts.clone(),

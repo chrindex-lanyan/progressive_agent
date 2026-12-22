@@ -118,6 +118,7 @@ max_output_tokens = 4096
             data: self.state.clone(),
             default_workspace: None,
             team_enabled_by_default: false,
+            blackboard_enabled_by_default: true,
             provider_data: None,
             provider_credential_paths: vec![self.config.with_extension("key")],
             roots: vec![self.allowed.clone()],

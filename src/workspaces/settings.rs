@@ -22,10 +22,15 @@ const VERSION: u32 = 1;
 const MAX_BYTES: u64 = 4096;
 const MAX_REVISION: u64 = (1 << 53) - 1;
 
+fn default_blackboard_enabled() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub(super) struct Snapshot {
     revision: u64,
     team_enabled_by_default: bool,
+    blackboard_enabled_by_default: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -34,6 +39,8 @@ struct Disk {
     version: u32,
     revision: u64,
     team_enabled_by_default: bool,
+    #[serde(default = "default_blackboard_enabled")]
+    blackboard_enabled_by_default: bool,
     /// Retired fields accepted on load from older global-settings.json files.
     #[serde(default, skip_serializing, rename = "ai_approval")]
     _ai_approval: bool,
@@ -47,6 +54,8 @@ pub(super) struct Save {
     expected_revision: u64,
     #[serde(default, deserialize_with = "patch_value")]
     team_enabled_by_default: Option<bool>,
+    #[serde(default, deserialize_with = "patch_value")]
+    blackboard_enabled_by_default: Option<bool>,
 }
 
 fn patch_value<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
@@ -81,10 +90,15 @@ pub(super) struct Settings {
     // Release any retained publication fence before dropping the registry lock.
     registry: Arc<Registry>,
     team_enabled_by_default: AtomicBool,
+    blackboard_enabled_by_default: AtomicBool,
 }
 
 impl Settings {
-    pub fn open(registry: Arc<Registry>, startup_default: bool) -> Self {
+    pub fn open(
+        registry: Arc<Registry>,
+        startup_team_default: bool,
+        startup_blackboard_default: bool,
+    ) -> Self {
         #[cfg(unix)]
         let loaded = registry.socket_directory().and_then(|dir| load(&dir));
         #[cfg(windows)]
@@ -94,10 +108,11 @@ impl Settings {
         let snapshot = match loaded {
             Ok(snapshot) => Some(snapshot.unwrap_or(Snapshot {
                 revision: 0,
-                team_enabled_by_default: startup_default,
+                team_enabled_by_default: startup_team_default,
+                blackboard_enabled_by_default: startup_blackboard_default,
             })),
             Err(_) => {
-                log::warn!("global settings file unusable; team default disabled");
+                log::warn!("global settings file unusable; session defaults disabled");
                 None
             }
         };
@@ -107,11 +122,18 @@ impl Settings {
             team_enabled_by_default: AtomicBool::new(
                 snapshot.is_some_and(|snapshot| snapshot.team_enabled_by_default),
             ),
+            blackboard_enabled_by_default: AtomicBool::new(
+                snapshot.is_some_and(|snapshot| snapshot.blackboard_enabled_by_default),
+            ),
         }
     }
 
     pub fn team_enabled(&self) -> bool {
         self.team_enabled_by_default.load(Ordering::Acquire)
+    }
+
+    pub fn blackboard_enabled(&self) -> bool {
+        self.blackboard_enabled_by_default.load(Ordering::Acquire)
     }
 
     pub fn get(&self) -> Result<Snapshot, RpcError> {
@@ -122,6 +144,7 @@ impl Settings {
         json!({
             "revision": snapshot.revision,
             "team_enabled_by_default": snapshot.team_enabled_by_default,
+            "blackboard_enabled_by_default": snapshot.blackboard_enabled_by_default,
         })
     }
 
@@ -147,9 +170,9 @@ impl Settings {
                 "global settings revision out of range",
             ));
         }
-        let Some(team_enabled_by_default) = args.team_enabled_by_default else {
+        if args.team_enabled_by_default.is_none() && args.blackboard_enabled_by_default.is_none() {
             return Err(RpcError::invalid_params("global settings patch is empty"));
-        };
+        }
         let mut state = self.state.lock().map_err(|_| unavailable())?;
         let current = state.snapshot()?;
         if current.revision != args.expected_revision {
@@ -170,7 +193,12 @@ impl Settings {
         }
         let next = Snapshot {
             revision,
-            team_enabled_by_default,
+            team_enabled_by_default: args
+                .team_enabled_by_default
+                .unwrap_or(current.team_enabled_by_default),
+            blackboard_enabled_by_default: args
+                .blackboard_enabled_by_default
+                .unwrap_or(current.blackboard_enabled_by_default),
         };
         let dir = self
             .registry
@@ -186,6 +214,7 @@ impl Settings {
             version: VERSION,
             revision,
             team_enabled_by_default: next.team_enabled_by_default,
+            blackboard_enabled_by_default: next.blackboard_enabled_by_default,
             _ai_approval: false,
             _reminders: None,
         })
@@ -207,6 +236,8 @@ impl Settings {
         if sync_directory(&dir).is_err() {
             *state = Publication::DurabilityUnknown { _fence: dir };
             self.team_enabled_by_default.store(false, Ordering::Release);
+            self.blackboard_enabled_by_default
+                .store(false, Ordering::Release);
             return Err(
                 RpcError::new(wire::STORAGE_ERROR, "global settings durability unknown")
                     .with_data(json!({"code": "settings_durability_unknown"})),
@@ -215,6 +246,8 @@ impl Settings {
         *state = Publication::Ready(next);
         self.team_enabled_by_default
             .store(next.team_enabled_by_default, Ordering::Release);
+        self.blackboard_enabled_by_default
+            .store(next.blackboard_enabled_by_default, Ordering::Release);
         Ok(next)
     }
 
@@ -225,9 +258,9 @@ impl Settings {
                 "global settings revision out of range",
             ));
         }
-        let Some(team_enabled_by_default) = args.team_enabled_by_default else {
+        if args.team_enabled_by_default.is_none() && args.blackboard_enabled_by_default.is_none() {
             return Err(RpcError::invalid_params("global settings patch is empty"));
-        };
+        }
         let mut state = self.state.lock().map_err(|_| unavailable())?;
         let current = state.snapshot()?;
         if current.revision != args.expected_revision {
@@ -248,7 +281,12 @@ impl Settings {
         }
         let next = Snapshot {
             revision,
-            team_enabled_by_default,
+            team_enabled_by_default: args
+                .team_enabled_by_default
+                .unwrap_or(current.team_enabled_by_default),
+            blackboard_enabled_by_default: args
+                .blackboard_enabled_by_default
+                .unwrap_or(current.blackboard_enabled_by_default),
         };
         let dir = self
             .registry
@@ -281,6 +319,7 @@ impl Settings {
             version: VERSION,
             revision,
             team_enabled_by_default: next.team_enabled_by_default,
+            blackboard_enabled_by_default: next.blackboard_enabled_by_default,
             _ai_approval: false,
             _reminders: None,
         })
@@ -302,6 +341,8 @@ impl Settings {
         *state = Publication::Ready(next);
         self.team_enabled_by_default
             .store(next.team_enabled_by_default, Ordering::Release);
+        self.blackboard_enabled_by_default
+            .store(next.blackboard_enabled_by_default, Ordering::Release);
         Ok(next)
     }
 }
@@ -323,6 +364,7 @@ fn parse_settings_file(file: File, uid: u32) -> io::Result<Snapshot> {
     Ok(Snapshot {
         revision: disk.revision,
         team_enabled_by_default: disk.team_enabled_by_default,
+        blackboard_enabled_by_default: disk.blackboard_enabled_by_default,
     })
 }
 
@@ -381,7 +423,7 @@ mod tests {
     }
 
     fn open(registry: Arc<Registry>, team: bool) -> Settings {
-        Settings::open(registry, team)
+        Settings::open(registry, team, true)
     }
 
     fn patch(settings: &Settings, body: Value) -> Result<Value, RpcError> {
@@ -397,8 +439,9 @@ mod tests {
         let settings = open(reg.clone(), false);
         assert_eq!(
             settings.view(settings.get().unwrap()),
-            json!({"revision": 0, "team_enabled_by_default": false})
+            json!({"revision": 0, "team_enabled_by_default": false, "blackboard_enabled_by_default": true})
         );
+        assert!(settings.blackboard_enabled());
         let saved = patch(
             &settings,
             json!({"expected_revision": 0, "team_enabled_by_default": true}),
@@ -406,9 +449,19 @@ mod tests {
         .unwrap();
         assert_eq!(
             saved,
-            json!({"revision": 1, "team_enabled_by_default": true})
+            json!({"revision": 1, "team_enabled_by_default": true, "blackboard_enabled_by_default": true})
         );
         assert!(settings.team_enabled());
+        let saved_bb = patch(
+            &settings,
+            json!({"expected_revision": 1, "blackboard_enabled_by_default": false}),
+        )
+        .unwrap();
+        assert_eq!(
+            saved_bb,
+            json!({"revision": 2, "team_enabled_by_default": true, "blackboard_enabled_by_default": false})
+        );
+        assert!(!settings.blackboard_enabled());
         assert_eq!(
             patch(
                 &settings,
@@ -418,7 +471,7 @@ mod tests {
             .code,
             wire::CONFLICT
         );
-        // Reopen and also verify legacy file with retired ai_approval & reminders fields still loads.
+        // Reopen and also verify legacy file without blackboard_enabled_by_default still loads as true.
         let legacy = br#"{"version":1,"revision":3,"team_enabled_by_default":true,"ai_approval":true,"reminders":{"clock_notice_enabled":true}}"#;
         fs::write(reg.data.join(FILE), legacy).unwrap();
         #[cfg(unix)]
@@ -426,9 +479,10 @@ mod tests {
         let reopened = open(reg, false);
         assert_eq!(
             reopened.view(reopened.get().unwrap()),
-            json!({"revision": 3, "team_enabled_by_default": true})
+            json!({"revision": 3, "team_enabled_by_default": true, "blackboard_enabled_by_default": true})
         );
         assert!(reopened.team_enabled());
+        assert!(reopened.blackboard_enabled());
     }
 
     #[test]
@@ -455,12 +509,14 @@ mod tests {
                 Save {
                     expected_revision: 0,
                     team_enabled_by_default: Some(false),
+                    blackboard_enabled_by_default: None,
                 },
                 |_| Err(io::Error::other("sync failed")),
             )
             .unwrap_err();
         assert_eq!(err.code, wire::STORAGE_ERROR);
         assert!(!settings.team_enabled());
+        assert!(!settings.blackboard_enabled());
         assert!(settings.get().is_err());
     }
 }

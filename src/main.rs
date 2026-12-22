@@ -465,6 +465,7 @@ async fn run(arguments: Arguments) -> Result<()> {
     let harness_base = EditableSettings {
         runtime: progressive_agent::runtime::RuntimeSettings {
             team_enabled_by_default: false,
+            blackboard_enabled_by_default: true,
             ..config.runtime.clone()
         },
         prompts: config.prompts.clone(),
@@ -489,6 +490,7 @@ async fn run(arguments: Arguments) -> Result<()> {
         storage,
         config.max_clients,
         worker.is_none() && config.runtime.team_enabled_by_default,
+        worker.is_none() && config.runtime.blackboard_enabled_by_default,
     );
     if let Some(owner) = workspace_owner {
         core.configure_workspace_settings(owner, workspace_display)?;
@@ -1064,6 +1066,7 @@ async fn run_workspaces(
             provider_credential_paths,
             default_workspace,
             team_enabled_by_default: config.runtime.team_enabled_by_default,
+            blackboard_enabled_by_default: config.runtime.blackboard_enabled_by_default,
             protected_paths,
             remove_env,
             base_config: Some(config.clone()),

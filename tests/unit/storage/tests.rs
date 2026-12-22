@@ -672,7 +672,7 @@ impl Storage {
             .unwrap()
             .remove("tool_description_version");
         old.event.checksum = Some(event_digest(&old.event).unwrap());
-        self.prepare(&session, &old, false).unwrap();
+        self.prepare(&session, &old, false, false).unwrap();
         self.finish_operation(&old).unwrap()
     }
 }
@@ -3135,7 +3135,7 @@ fn prepared(storage: &mut Storage) -> (SessionInfo, Operation) {
         state: "prepared".into(),
         event,
     };
-    storage.prepare(&session, &operation, true).unwrap();
+    storage.prepare(&session, &operation, true, false).unwrap();
     (session, operation)
 }
 

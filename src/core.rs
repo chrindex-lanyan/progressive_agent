@@ -34,8 +34,9 @@ pub struct Core {
     // Client-private events must never enter the session-wide fan-out channel.
     client_events: broadcast::Sender<wire::CoreEvent>,
     history_access: Arc<crate::history_access::HistoryAccess>,
-    // Compatibility startup baseline for directly hosted ingress (not overlays).
+    // Compatibility startup baselines for directly hosted ingress (not overlays).
     team_enabled_by_default: bool,
+    blackboard_enabled_by_default: bool,
     team_runs: Arc<ActiveRunRegistry>,
     team_recovery_ok: AtomicBool,
     readiness_gate: Mutex<()>,
@@ -233,6 +234,7 @@ pub(crate) async fn persist_harness_save(
     // Accept the former workspace field from older clients, but it can
     // no longer alter session creation policy or live Harness state.
     settings.runtime.team_enabled_by_default = false;
+    settings.runtime.blackboard_enabled_by_default = true;
     check_harness_revision(current, expected_revision)?;
     settings.validate_rpc()?;
     let next = current
@@ -452,7 +454,7 @@ pub(crate) fn map_ingress_reset_error(error: crate::ingress_settings::ResetError
 }
 impl Core {
     pub fn new(storage: Storage, max_clients: usize) -> Arc<Self> {
-        Self::new_with_session_defaults(storage, max_clients, false)
+        Self::new_with_session_defaults(storage, max_clients, false, true)
     }
 
     #[doc(hidden)]
@@ -460,6 +462,7 @@ impl Core {
         storage: Storage,
         max_clients: usize,
         team_enabled_by_default: bool,
+        blackboard_enabled_by_default: bool,
     ) -> Arc<Self> {
         let (events, _) = broadcast::channel(128);
         let (client_events, _) = broadcast::channel(128);
@@ -477,6 +480,7 @@ impl Core {
             client_events,
             history_access,
             team_enabled_by_default,
+            blackboard_enabled_by_default,
             team_runs,
             team_recovery_ok: AtomicBool::new(false),
             readiness_gate: Mutex::new(()),
@@ -2034,7 +2038,13 @@ impl Core {
             "rpc.dispatch" => {
                 let request: wire::ForwardRequest = object(params)?;
                 let response = self
-                    .dispatch_registered(instance, request, operator, self.team_enabled_by_default)
+                    .dispatch_registered(
+                        instance,
+                        request,
+                        operator,
+                        self.team_enabled_by_default,
+                        self.blackboard_enabled_by_default,
+                    )
                     .await?;
                 Ok(json!({"response":response}))
             }
@@ -2046,9 +2056,16 @@ impl Core {
         instance: Uuid,
         request: wire::ForwardRequest,
         team_enabled_by_default: bool,
+        blackboard_enabled_by_default: bool,
     ) -> Result<Value, RpcError> {
-        self.dispatch_registered(instance, request, true, team_enabled_by_default)
-            .await
+        self.dispatch_registered(
+            instance,
+            request,
+            true,
+            team_enabled_by_default,
+            blackboard_enabled_by_default,
+        )
+        .await
     }
 
     async fn dispatch_registered(
@@ -2057,6 +2074,7 @@ impl Core {
         request: wire::ForwardRequest,
         operator: bool,
         team_enabled_by_default: bool,
+        blackboard_enabled_by_default: bool,
     ) -> Result<Value, RpcError> {
         if !self.is_ready() {
             return Err(RpcError::new(wire::NOT_READY, "core is not ready"));
@@ -2074,7 +2092,13 @@ impl Core {
         }
         let subject = request.client_ref.to_string();
         Ok(self
-            .envelope_with_access(request.request, &subject, operator, team_enabled_by_default)
+            .envelope_with_access(
+                request.request,
+                &subject,
+                operator,
+                team_enabled_by_default,
+                blackboard_enabled_by_default,
+            )
             .await)
     }
 
@@ -2084,6 +2108,7 @@ impl Core {
         subject: &str,
         operator: bool,
         team_enabled_by_default: bool,
+        blackboard_enabled_by_default: bool,
     ) -> Value {
         if let Some(items) = input.as_array() {
             if items.is_empty() || items.len() > wire::MAX_BATCH_ITEMS {
@@ -2095,7 +2120,13 @@ impl Core {
             let mut output = Vec::new();
             for item in items {
                 if let Some(value) = self
-                    .single(item.clone(), subject, operator, team_enabled_by_default)
+                    .single(
+                        item.clone(),
+                        subject,
+                        operator,
+                        team_enabled_by_default,
+                        blackboard_enabled_by_default,
+                    )
                     .await
                 {
                     output.push(value);
@@ -2107,9 +2138,15 @@ impl Core {
                 Value::Array(output)
             }
         } else {
-            self.single(input, subject, operator, team_enabled_by_default)
-                .await
-                .unwrap_or(Value::Null)
+            self.single(
+                input,
+                subject,
+                operator,
+                team_enabled_by_default,
+                blackboard_enabled_by_default,
+            )
+            .await
+            .unwrap_or(Value::Null)
         }
     }
     async fn single(
@@ -2118,6 +2155,7 @@ impl Core {
         subject: &str,
         operator: bool,
         team_enabled_by_default: bool,
+        blackboard_enabled_by_default: bool,
     ) -> Option<Value> {
         if let Err(error) = wire::validate_request(&input) {
             return Some(wire::failure(Value::Null, error));
@@ -2131,6 +2169,7 @@ impl Core {
                 subject,
                 operator,
                 team_enabled_by_default,
+                blackboard_enabled_by_default,
                 id.as_ref(),
             )
             .await;
@@ -2213,11 +2252,13 @@ impl Core {
             subject,
             operator,
             self.team_enabled_by_default,
+            self.blackboard_enabled_by_default,
             None,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn business_request(
         &self,
         method: &str,
@@ -2225,6 +2266,7 @@ impl Core {
         subject: &str,
         operator: bool,
         team_enabled_by_default: bool,
+        blackboard_enabled_by_default: bool,
         request_id: Option<&Value>,
     ) -> Result<Value, RpcError> {
         if method.starts_with("job.") {
@@ -4285,12 +4327,14 @@ impl Core {
                         selected
                     };
                     let team_enabled = operator && team_enabled_by_default;
+                    let blackboard_enabled = operator && blackboard_enabled_by_default;
                     let session = store.create_session_with_defaults(
                         args.operation_id,
                         args.title.as_deref(),
                         selection,
                         args.interactive.unwrap_or(true),
                         team_enabled,
+                        blackboard_enabled,
                     )?;
                     let event = store.events(session.id, 0, 1)?.into_iter().next();
                     Ok::<_, RpcError>((session, event))

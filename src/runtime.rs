@@ -92,6 +92,10 @@ fn default_max_team_members() -> u32 {
     crate::team::DEFAULT_MAX_TEAM_MEMBERS as u32
 }
 
+fn default_blackboard_enabled_by_default() -> bool {
+    true
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RuntimeSettings {
@@ -133,6 +137,10 @@ pub struct RuntimeSettings {
     /// may still send this field, but it is never published as Harness state.
     #[serde(skip_serializing)]
     pub team_enabled_by_default: bool,
+    /// Startup TOML baseline for per-session blackboard default (defaults ON).
+    /// Managed globally via `workbench.settings.{get,save}`, never Harness state.
+    #[serde(default = "default_blackboard_enabled_by_default", skip_serializing)]
+    pub blackboard_enabled_by_default: bool,
     /// Maximum active (non-archived) child members allowed per session team.
     #[serde(default = "default_max_team_members")]
     pub max_team_members: u32,
@@ -164,6 +172,7 @@ impl Default for RuntimeSettings {
             progress_reminder_minutes: crate::context::DEFAULT_REMINDER_MINUTES,
             kb_wrapup_reminder: false,
             team_enabled_by_default: false,
+            blackboard_enabled_by_default: default_blackboard_enabled_by_default(),
             max_team_members: default_max_team_members(),
             approval_timeout_seconds: 86400,
             compaction: crate::compaction::CompactionSettings::default(),

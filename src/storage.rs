@@ -406,7 +406,7 @@ impl Storage {
         selection: Option<ModelSelection>,
         interactive: bool,
     ) -> std::result::Result<SessionInfo, RpcError> {
-        self.create_session_with_defaults(operation_id, title, selection, interactive, false)
+        self.create_session_with_defaults(operation_id, title, selection, interactive, false, false)
     }
 
     pub(crate) fn create_session_with_defaults(
@@ -416,6 +416,7 @@ impl Storage {
         selection: Option<ModelSelection>,
         interactive: bool,
         team_enabled: bool,
+        blackboard_enabled: bool,
     ) -> std::result::Result<SessionInfo, RpcError> {
         if self.is_poisoned() {
             return Err(operation_error(
@@ -516,7 +517,7 @@ impl Storage {
             event,
         };
         // Even a failed COMMIT can have an uncertain durable outcome.
-        if let Err(error) = self.prepare(&session, &operation, team_enabled) {
+        if let Err(error) = self.prepare(&session, &operation, team_enabled, blackboard_enabled) {
             self.poisoned.store(true, Ordering::Release);
             return Err(operation_error(operation_id, "unknown", error));
         }
@@ -609,6 +610,7 @@ impl Storage {
         session: &SessionInfo,
         operation: &Operation,
         team_enabled: bool,
+        blackboard_enabled: bool,
     ) -> Result<()> {
         let event_json = serde_json::to_string(&operation.event)?;
         let tx = self.db.transaction()?;
@@ -625,11 +627,17 @@ impl Storage {
                 session.interactive
             ],
         )?;
-        // The initial mode commits with the creation operation. Recovery and
-        // idempotent retries never reapply it to the mutable session switch.
+        // Initial modes commit with the creation operation. Recovery and
+        // idempotent retries never reapply them to the mutable session switches.
         if team_enabled {
             tx.execute(
                 "INSERT INTO session_team_modes(session_id,enabled) VALUES (?1,1)",
+                [session.id.to_string()],
+            )?;
+        }
+        if blackboard_enabled {
+            tx.execute(
+                "INSERT INTO session_blackboard_modes(session_id,enabled) VALUES (?1,1)",
                 [session.id.to_string()],
             )?;
         }

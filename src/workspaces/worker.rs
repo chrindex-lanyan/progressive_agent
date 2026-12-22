@@ -454,6 +454,7 @@ impl Worker {
         client: &WorkerClient,
         request: Value,
         team_enabled_by_default: bool,
+        blackboard_enabled_by_default: bool,
     ) -> Result<Value, RpcError> {
         let record = self.registry.get(self.route_id)?;
         if let Err(error) = self.registry.verify(&record) {
@@ -470,6 +471,7 @@ impl Worker {
                     client_ref: client.reference,
                     request,
                     team_enabled_by_default,
+                    blackboard_enabled_by_default,
                 }),
                 timeout,
             )

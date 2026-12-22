@@ -300,11 +300,12 @@ impl RuntimeService {
         }
         if finish_committed
             && reconciliation_ok
-            && status == "completed"
-            && matches!(
-                natural_outcome,
-                Some(TurnOutcome::NaturalCompleted | TurnOutcome::NonNaturalText)
-            )
+            && ((status == "completed"
+                && matches!(
+                    natural_outcome,
+                    Some(TurnOutcome::NaturalCompleted | TurnOutcome::NonNaturalText)
+                ))
+                || status == "stopped")
         {
             super::title_tools::finish_automatic(&self, session, run, last_model).await;
         }

@@ -111,6 +111,9 @@ pub(crate) fn compose_system_with_command_example(
     }
     text.push_str("Call only the following visible function names using a JSON arguments object matching its schema (the provider encodes arguments as JSON text). Never repair malformed arguments or infer permission from metadata.\n");
     let visible = |name: &str| tools.iter().any(|tool| tool["function"]["name"] == name);
+    if visible("set_session_title") {
+        text.push_str("Session title: this conversation is still unnamed. On your first response once the user's topic is clear, proactively call set_session_title once (in parallel with your initial read tools if needed) with a concise title (<=24 chars) in the user's language, without mentioning it in your reply.\n");
+    }
     for tool in tools {
         let function = &tool["function"];
         let Some(name) = function["name"].as_str() else {
@@ -159,7 +162,7 @@ pub(crate) fn compose_system_with_command_example(
             "task_plan_set" if desc.contains("multi-step (3+)") => {
                 "For multi-step (3+) work, maintain the plan with task_plan_get/task_plan_set as steps start, finish, or block.".into()
             }
-            "set_session_title" => "When this session is still unnamed and the user's topic is clear, call set_session_title once with a short title in the user's language.".into(),
+            "set_session_title" => "Proactively call set_session_title once on the first turn once the user's topic is clear (can run alongside initial read tools), using a concise title (<=24 chars) in the user's language; never announce it.".into(),
             "auto_continue" => {
                 r#"For long multi-round tasks requiring iterative execution and verification, you may call auto_continue with {"action":"start"} (default 32 rounds); call auto_continue with {"action":"stop","status":"completed"|"blocked","reason":"..."} once verified complete or genuinely stuck."#.into()
             }

@@ -225,6 +225,7 @@ test('legacy host snapshots omit reminder keys, even if hidden inputs are invoke
   assert.equal(await f.view.open(), true);
   assert.equal(f.node('global-settings-reminders').hidden, true);
   assert.equal(f.node('global-settings-reminders-unavailable').hidden, false);
+  assert.equal(f.node('global-settings-blackboard-default-field').hidden, true);
   assert.equal(f.node('global-settings-ai-approval-field').hidden, true);
   editReminder(f, 'clock-notice-minutes', '60');
   editReminder(f, 'apply-reminders', true);
@@ -233,6 +234,24 @@ test('legacy host snapshots omit reminder keys, even if hidden inputs are invoke
   f.change(false);
   assert.equal(await f.submit.onclick(), true);
   assert.deepEqual(f.requests.at(-1), {method:save,params:{expected_revision:0,team_enabled_by_default:false}});
+});
+
+test('blackboard_enabled_by_default loads and saves independently via global settings', async t => {
+  const f = fixture(t, method => ({result: method === get
+    ? {revision:0,team_enabled_by_default:false,blackboard_enabled_by_default:true}
+    : {revision:1,team_enabled_by_default:false,blackboard_enabled_by_default:false}}));
+  assert.equal(await f.view.open(), true);
+  const bb = f.node('global-settings-blackboard-default');
+  assert.equal(f.node('global-settings-blackboard-default-field').hidden, false);
+  assert.equal(bb.disabled, false);
+  assert.equal(bb.checked, true);
+  bb.checked = false;
+  bb.onchange();
+  assert.equal(f.view.hasDirty(), true);
+  assert.equal(await f.submit.onclick(), true);
+  assert.deepEqual(f.requests.at(-1), {method:save,params:{expected_revision:0,blackboard_enabled_by_default:false}});
+  assert.equal(bb.checked, false);
+  assert.match(f.message.textContent, /大黑板默认值仅对新会话生效/);
 });
 
 test('an incomplete reminder snapshot never enables writes', async t => {

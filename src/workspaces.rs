@@ -91,8 +91,9 @@ pub struct Options {
     pub data: PathBuf,
     pub roots: Vec<PathBuf>,
     pub default_workspace: Option<DefaultWorkspace>,
-    /// Startup baseline used only when the workbench has no global settings file.
+    /// Startup baselines used only when the workbench has no global settings file.
     pub team_enabled_by_default: bool,
+    pub blackboard_enabled_by_default: bool,
     /// Display defaults until the operator publishes a host override.
     /// Core-owned host settings directory (config.data_dir in implicit mode,
     /// or workspaces.data_dir when omitted / explicit `[workspaces]` mode).
@@ -416,7 +417,7 @@ impl Host {
         let worker_client = client.connect(worker.clone()).await?;
         let reply = tokio::select! { biased;
             _ = client.closed.cancelled() => return Err(offline()),
-            reply = worker.forward(&worker_client, wire::request("workspace-init", "workspace.get", json!({})), false) => reply?,
+            reply = worker.forward(&worker_client, wire::request("workspace-init", "workspace.get", json!({})), false, false) => reply?,
         };
         if reply["id"] != "workspace-init"
             || reply["jsonrpc"] != "2.0"
@@ -1374,7 +1375,12 @@ impl Host {
             });
         let reply = tokio::select! { biased;
             _ = client.closed.cancelled() => return Err(offline()),
-            reply = worker.forward(&worker_client, request, self.settings.team_enabled()) => reply?,
+            reply = worker.forward(
+                &worker_client,
+                request,
+                self.settings.team_enabled(),
+                self.settings.blackboard_enabled(),
+            ) => reply?,
         };
         if observe && let Some(value) = reply.get("result").and_then(|r| r.get("workspace")) {
             worker.observe(value)?;
@@ -1739,6 +1745,7 @@ pub async fn run(
     let harness_base = crate::harness_settings::EditableSettings {
         runtime: crate::runtime::RuntimeSettings {
             team_enabled_by_default: false,
+            blackboard_enabled_by_default: true,
             ..base_config.runtime.clone()
         },
         prompts: base_config.prompts.clone(),
@@ -1775,6 +1782,7 @@ pub async fn run(
     let settings = Arc::new(Settings::open(
         registry.clone(),
         options.team_enabled_by_default,
+        options.blackboard_enabled_by_default,
     ));
     let (listener, socket) = socket::bind(&registry).await?;
     let host = Arc::new(Host {

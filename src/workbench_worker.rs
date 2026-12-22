@@ -786,6 +786,10 @@ async fn client_control(
     }
 }
 
+fn default_blackboard_enabled() -> bool {
+    true
+}
+
 /// This frame is only accepted over the private supervisor pipes. Neither
 /// public session.create nor the generic plugin forward accepts this policy bit.
 #[derive(serde::Serialize, Deserialize)]
@@ -794,6 +798,8 @@ pub(crate) struct WorkspaceForward {
     pub client_ref: Uuid,
     pub request: Value,
     pub team_enabled_by_default: bool,
+    #[serde(default = "default_blackboard_enabled")]
+    pub blackboard_enabled_by_default: bool,
     #[serde(default)]
     pub workspace_id: Option<Uuid>,
 }
@@ -810,6 +816,7 @@ async fn forward(core: &Core, instance: Uuid, value: Value) -> Result<Value, Rpc
             request: frame.request,
         },
         frame.team_enabled_by_default,
+        frame.blackboard_enabled_by_default,
     )
     .await
 }

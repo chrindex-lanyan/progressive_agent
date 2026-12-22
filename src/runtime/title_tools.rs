@@ -4,7 +4,7 @@ use crate::storage::{TITLE_EVENT, TITLE_MAX_CHARS, normalize_automatic_title};
 
 pub(super) const NAME: &str = "set_session_title";
 /// Fire one out-of-context automatic title request when a long unnamed run reaches this step.
-pub(super) const STEP_TITLE_TRIGGER: u32 = 40;
+pub(super) const STEP_TITLE_TRIGGER: u32 = 12;
 const TITLE_INFER_TIMEOUT: Duration = Duration::from_secs(15);
 const TITLE_INFER_SYSTEM: &str = "Generate a concise conversation title (at most 24 characters) in the same language as the user's message. Summarize the topic without personal data or secrets. Output ONLY the plain title text with no quotes, markdown, or prefix.";
 
@@ -178,6 +178,8 @@ pub(super) fn spawn_mid_run_inference(
             && runtime.available()
         {
             commit_automatic_title(&runtime, session, title).await;
+        } else if runtime.available() {
+            finish_local(&runtime, session, run).await;
         }
     });
 }
@@ -216,7 +218,7 @@ pub(super) async fn finish_local(runtime: &RuntimeService, session: Uuid, run: U
 
 pub(super) fn definition() -> Value {
     json!({"type":"function","function":{"name":NAME,
-        "description":"Give this unnamed conversation a short title. Early in the conversation, once the user's topic is clear, call this once with a concise title in the user's language. Summarize the topic, not personal data or secrets. Do not ask the user or announce the title in your reply. If already set, do not retry.",
+        "description":"Name this unnamed conversation. On your first turn as soon as the user's topic is clear, call this once (may run in parallel with initial read tools) with a concise title (<=24 chars) in the user's language. Summarize the topic without personal data or secrets, and do not mention the title in your reply. If already set, do not retry.",
         "parameters":{"type":"object","additionalProperties":false,"required":["title"],
             "properties":{"title":{"type":"string","minLength":1,"maxLength":TITLE_MAX_CHARS}}}}})
 }

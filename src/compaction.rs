@@ -2002,7 +2002,7 @@ fn validate_l2(plan: &Plan, l2: &PlanL2) -> Result<(), PlanError> {
         return Err(PlanError::InvalidPlan);
     }
     if let Some(hint) = &l2.blackboard_hint
-        && (hint.is_empty() || hint.len() > 256 || hint.chars().any(char::is_control))
+        && (hint.is_empty() || hint.len() > 512 || hint.chars().any(char::is_control))
     {
         return Err(PlanError::InvalidPlan);
     }

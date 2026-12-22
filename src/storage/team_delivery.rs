@@ -10,8 +10,11 @@
 use super::*;
 use rusqlite::Transaction;
 
-/// A wait result never forwards the whole stored body to a tool response.
-const MAX_WAIT_EXCERPT_BYTES: usize = 4096;
+/// Per-member cap for `team.wait` untrusted text (matches 256 KiB output cap).
+const MAX_WAIT_EXCERPT_BYTES: usize = MAX_MEMBER_OUTPUT_BYTES;
+/// Total untrusted text cap across all members in a single multi-member
+/// `team.wait` snapshot so the response stays safely below the 1 MiB RPC frame.
+const MAX_WAIT_SNAPSHOT_TEXT_BYTES: usize = 512 * 1024;
 
 fn delivery_state_conflict(operation: &'static str) -> RpcError {
     RpcError::new(CONFLICT, "member delivery state changed before the write")
@@ -28,15 +31,19 @@ fn wait_status(stored: &str, completion: Option<&str>) -> String {
     }
 }
 
-fn bounded_wait_excerpt(text: &str) -> String {
-    if text.len() <= MAX_WAIT_EXCERPT_BYTES {
-        return text.to_owned();
+fn bounded_wait_excerpt_with_limit(text: &str, limit: usize) -> (String, bool) {
+    if text.len() <= limit {
+        return (text.to_owned(), false);
     }
-    let mut end = MAX_WAIT_EXCERPT_BYTES;
+    let mut end = limit;
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }
-    text[..end].to_owned()
+    (text[..end].to_owned(), true)
+}
+
+fn bounded_wait_excerpt(text: &str) -> String {
+    bounded_wait_excerpt_with_limit(text, MAX_WAIT_EXCERPT_BYTES).0
 }
 
 impl Storage {
@@ -449,6 +456,7 @@ impl Storage {
                 .collect(),
         };
         let mut rows = Vec::with_capacity(watched.len());
+        let mut raw_texts: Vec<Option<String>> = Vec::with_capacity(watched.len());
         for member in watched {
             let queued: i64 = self
                 .db
@@ -493,7 +501,7 @@ impl Storage {
                 )
                 .optional()
                 .map_err(storage_error)?;
-            let (status, run_id, injected_at, untrusted_text, error_code) = match latest_run {
+            let (status, run_id, injected_at, completed_output, error_code) = match latest_run {
                 Some((run_id, stored, output, error_code, completion, injected_at)) => {
                     let st = if stored == "running" {
                         "running".to_owned()
@@ -502,11 +510,7 @@ impl Storage {
                     } else {
                         wait_status(&stored, completion.as_deref())
                     };
-                    let text = if st == "completed" {
-                        output.as_deref().map(bounded_wait_excerpt)
-                    } else {
-                        None
-                    };
+                    let text = if st == "completed" { output } else { None };
                     let err = if st == "queued" || st == "running" {
                         None
                     } else {
@@ -526,6 +530,7 @@ impl Storage {
                     None,
                 ),
             };
+            raw_texts.push(completed_output);
             rows.push(json!({
                 "member_id": member.id,
                 "name": member.name,
@@ -535,9 +540,30 @@ impl Storage {
                 "thinking_level": member.thinking_level,
                 "run_id": run_id,
                 "injected_at": injected_at,
-                "untrusted_text": untrusted_text,
+                "untrusted_text": Value::Null,
                 "error_code": error_code,
             }));
+        }
+        let total_raw: usize = raw_texts
+            .iter()
+            .filter_map(|text| text.as_deref().map(|s| s.len().min(MAX_WAIT_EXCERPT_BYTES)))
+            .sum();
+        let text_count = raw_texts.iter().filter(|t| t.is_some()).count();
+        let per_member_cap = if total_raw > MAX_WAIT_SNAPSHOT_TEXT_BYTES && text_count > 0 {
+            (MAX_WAIT_SNAPSHOT_TEXT_BYTES / text_count)
+                .max(4096)
+                .min(MAX_WAIT_EXCERPT_BYTES)
+        } else {
+            MAX_WAIT_EXCERPT_BYTES
+        };
+        for (row, output) in rows.iter_mut().zip(raw_texts.into_iter()) {
+            if let Some(text) = output {
+                let (excerpt, truncated) = bounded_wait_excerpt_with_limit(&text, per_member_cap);
+                row["untrusted_text"] = json!(excerpt);
+                if truncated {
+                    row["untrusted_text_truncated"] = json!(true);
+                }
+            }
         }
         Ok(json!({
             "members": rows,

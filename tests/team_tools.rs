@@ -2203,6 +2203,9 @@ async fn empty_final_text_fails_after_tool_evidence() {
         "file_list",
         json!({}),
     )]));
+    // Exhaust the default empty_reply_limit (3) so repeated empty completions fail.
+    fixture.mock.push(text_message(""));
+    fixture.mock.push(text_message(""));
     fixture.mock.push(text_message(""));
 
     let error = fixture
@@ -2211,7 +2214,7 @@ async fn empty_final_text_fails_after_tool_evidence() {
             json!({"session_id":session,"member_id":member,"input":"empty final","tools":true}),
         )
         .await
-        .expect_err("an empty final provider text is a protocol failure");
+        .expect_err("repeated empty final provider texts are a protocol failure");
     assert!(matches!(
         error.data.as_ref().unwrap()["code"].as_str(),
         Some("member_empty_output" | "member_no_text")
@@ -2219,15 +2222,19 @@ async fn empty_final_text_fails_after_tool_evidence() {
     let run_id = error_run_id(&error);
     let evidence = fixture.run_evidence(run_id);
     assert_eq!(evidence["status"], "failed");
-    assert_eq!(evidence["steps"], 2);
-    assert_eq!(evidence["requests"], 2);
+    assert_eq!(evidence["steps"], 4);
+    assert_eq!(evidence["requests"], 4);
     assert_eq!(evidence["tools_used"], 1);
     let rows = fixture.tool_rows(run_id);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["status"], "result");
-    assert_eq!(fixture.mock.count(), 2);
+    assert_eq!(fixture.mock.count(), 4);
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(fixture.mock.count(), 2, "no retry after empty final text");
+    assert_eq!(
+        fixture.mock.count(),
+        4,
+        "no retry after exhausting empty_reply_limit"
+    );
 }
 
 #[tokio::test]

@@ -232,6 +232,10 @@ impl Drop for ActivationSweep {
 
 type RuntimeStoreTask = Box<dyn FnOnce() + Send>;
 
+/// Bound concurrent in-flight member LLM requests so parallel child spawns do
+/// not stampede rate-limited enterprise gateways simultaneously.
+pub(super) const MAX_CONCURRENT_MEMBER_REQUESTS: usize = 4;
+
 pub struct RuntimeService {
     // Immutable pre-ledger evidence captured before activation, never reset by resume.
     legacy_budget: Mutex<HashMap<Uuid, crate::budget::LegacyUsage>>,
@@ -268,6 +272,7 @@ pub struct RuntimeService {
     events: broadcast::Sender<Value>,
     team_member_runs: OnceLock<Arc<ActiveRunRegistry>>,
     team_coordinator: OnceLock<std::sync::Weak<TeamCoordinator>>,
+    member_model_permits: Arc<tokio::sync::Semaphore>,
     generation: Uuid,
     coord: Mutex<Coordinator>,
     ready: AtomicBool,
@@ -621,8 +626,10 @@ fn presentation_message(message: &Value, operator_model_response: bool) -> (Valu
 /// remain complete.
 fn transcript_user_display(original: &str, origin: Option<&str>) -> Value {
     let fallback = || json!({"role":"user","content":original});
-    if !matches!(origin, Some("team_completion" | "team_manual_completion"))
-        || original.len() <= TRANSCRIPT_DISPLAY_BYTES
+    if !matches!(
+        origin,
+        Some("team_completion" | "team_manual_completion" | "team_message")
+    ) || original.len() <= TRANSCRIPT_DISPLAY_BYTES
     {
         return fallback();
     }
@@ -798,6 +805,9 @@ impl RuntimeService {
             mcp_manager: OnceLock::new(),
             team_member_runs: OnceLock::new(),
             team_coordinator: OnceLock::new(),
+            member_model_permits: Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_MEMBER_REQUESTS,
+            )),
             registry: RwLock::new(registry),
             catalog_source: RwLock::new(CatalogSource::Config),
             provider_settings: None,
@@ -2408,7 +2418,7 @@ fn bounded_transcript_row(item: &Value, budget: usize, operator: bool) -> Result
 }
 
 pub(crate) const TRANSCRIPT_DISPLAY_BYTES: usize = 96_000;
-const TRANSCRIPT_DISPLAY_REPORT_BYTES: usize = 8 * 1024;
+const TRANSCRIPT_DISPLAY_REPORT_BYTES: usize = 32 * 1024;
 const TRANSCRIPT_DISPLAY_REPORT_MARKER: &str = "\n\n[Harness: report preview truncated for the transcript; open the team member run details to read the full report]";
 pub(crate) const TRANSCRIPT_PREVIEW_BYTES: usize = 64 * 1024;
 pub(crate) const TRANSCRIPT_TOOL_ARGS_BYTES: usize = 32 * 1024;

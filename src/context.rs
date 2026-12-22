@@ -177,7 +177,7 @@ pub(crate) fn validate_job_notice(content: &str) -> Result<uuid::Uuid, RpcError>
     Ok(value.job_id)
 }
 
-const MAX_TEAM_MESSAGE_BYTES: usize = 32 * 1024;
+const MAX_TEAM_MESSAGE_BYTES: usize = MAX_COMPLETION_NOTICE_BYTES;
 
 #[derive(serde::Serialize)]
 struct TeamMessageDigest<'a> {
@@ -276,7 +276,7 @@ pub fn render_team_injection(
     content: &str,
 ) -> Result<InjectedMessage, RpcError> {
     if content.len() > MAX_TEAM_MESSAGE_BYTES {
-        return Err(RpcError::invalid_params("team message exceeds 32 KiB"));
+        return Err(RpcError::invalid_params("team message exceeds 512 KiB"));
     }
     if content != message.content || created_at != message.created_at {
         return Err(RpcError::invalid_params(

@@ -138,12 +138,6 @@ function noticeObject(value,origin) {
   // as a structured notice; member text or job JSON cannot impersonate one.
   if(origin==='team_message'){
     if(parsed.kind!=='member_message_completion')return null;
-    // The harness message-completion payload has no report. Drop any
-    // member-supplied report fields so a team message cannot impersonate the
-    // completion report UI.
-    delete parsed.untrusted_report;
-    delete parsed.untrusted_report_truncated;
-    delete parsed.untrusted_report_preview;
     return parsed;
   }
   if(origin==='team_completion')return Number.isInteger(parsed.notice_version)?parsed:null;

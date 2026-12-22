@@ -3503,7 +3503,7 @@ impl RuntimeService {
                     }
                     // A retry is the same frozen body/clock, a new admission and
                     // budgeted attempt. Cancellation interrupts backoff immediately.
-                    retry::wait_retry_backoff(&cancel, attempt).await?;
+                    retry::wait_retry_backoff(&cancel, attempt, error.retry_after()).await?;
                 }
             }
         }

@@ -286,10 +286,63 @@ fn completion_report_is_absent_for_failed_and_taskless_notices() {
         .iter()
         .find(|completion| completion.run_id == message_run.id)
         .expect("taskless completion exists");
-    assert!(!taskless.has_full_report);
+    assert!(taskless.has_full_report);
     assert_eq!(
         storage.completion_report(session, taskless.id).unwrap(),
-        None
+        Some(("taskless reply".to_owned(), false))
+    );
+}
+
+#[test]
+fn taskless_completion_and_wait_preserve_200k_report_and_bound_multi_member_snapshot() {
+    let (_temp, mut storage, session, member) = fixture();
+    let leader = storage.team(session).unwrap().unwrap().leader_member_id;
+    let large_report = "r".repeat(200 * 1024);
+    let message = storage
+        .send_message(session, Some(leader), Some(member.id), "big task")
+        .unwrap();
+    let run = storage
+        .start_member_message_run(
+            session,
+            Uuid::new_v4(),
+            member.id,
+            &selection(),
+            &tool_limits(),
+            message.id,
+            4,
+        )
+        .unwrap();
+    storage
+        .complete_member_run_progress(
+            session,
+            run.id,
+            member.id,
+            &large_report,
+            "stop",
+            None,
+            &MemberRunProgress::default(),
+        )
+        .unwrap();
+    let completion = storage
+        .completion_list(session, 10)
+        .unwrap()
+        .into_iter()
+        .find(|c| c.run_id == run.id)
+        .expect("completion row");
+    assert!(completion.has_full_report);
+    assert_eq!(
+        storage.completion_report(session, completion.id).unwrap(),
+        Some((large_report.clone(), false))
+    );
+    let snapshot = storage.team_wait_snapshot(session, None, 4).unwrap();
+    assert_eq!(
+        snapshot["members"][0]["untrusted_text"].as_str(),
+        Some(large_report.as_str())
+    );
+    assert!(
+        snapshot["members"][0]
+            .get("untrusted_text_truncated")
+            .is_none()
     );
 }
 
@@ -2565,7 +2618,10 @@ fn terminal_evidence_redacts_oversized_provider_fields_and_replays() {
     let run = start_tool(&mut storage, session, member.id);
     let provider_id = format!("{}\n", "p".repeat(300));
     let tool_name = format!("{}\n", "n".repeat(200));
-    let arguments = format!(r#"{{"path":"{}"}}"#, "x".repeat(256 * 1024));
+    let arguments = format!(
+        r#"{{"path":"{}"}}"#,
+        "x".repeat(MAX_MEMBER_TOOL_ARGUMENT_BYTES)
+    );
     record_tool_response(
         &mut storage,
         session,
@@ -2644,7 +2700,7 @@ fn budget_rejection_redacts_oversized_provider_fields_without_counting() {
     let run = start_tool_with_limits(&mut storage, session, member.id, &limits);
     let provider_id = "q".repeat(300);
     let tool_name = "n".repeat(200);
-    let arguments = "a".repeat(256 * 1024 + 1);
+    let arguments = "a".repeat(MAX_MEMBER_TOOL_ARGUMENT_BYTES + 1);
     record_tool_response(
         &mut storage,
         session,
@@ -2819,7 +2875,7 @@ fn stop_member_inserts_missing_and_settles_started_evidence_immediately() {
 fn startup_recovery_bounds_malformed_provider_evidence() {
     let (_root, mut storage, session, member) = fixture();
     let run = start_tool(&mut storage, session, member.id);
-    let arguments = "z".repeat(256 * 1024 + 1);
+    let arguments = "z".repeat(MAX_MEMBER_TOOL_ARGUMENT_BYTES + 1);
     record_tool_response(
         &mut storage,
         session,

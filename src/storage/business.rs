@@ -315,7 +315,7 @@ impl Storage {
         let content = if pending_only {
             "content"
         } else {
-            "CASE WHEN origin IN ('team_completion','team_manual_completion')
+            "CASE WHEN origin IN ('team_completion','team_manual_completion','team_message')
                   THEN substr(content,1,241) ELSE content END"
         };
         let query = format!(

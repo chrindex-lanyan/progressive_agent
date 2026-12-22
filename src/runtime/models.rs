@@ -87,6 +87,9 @@ impl RuntimeService {
             jobs: OnceLock::new(),
             team_member_runs: OnceLock::new(),
             team_coordinator: OnceLock::new(),
+            member_model_permits: Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_MEMBER_REQUESTS,
+            )),
             plugin_supervisor: OnceLock::new(),
             mcp_manager: OnceLock::new(),
             registry: RwLock::new(registry),

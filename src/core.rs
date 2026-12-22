@@ -3651,9 +3651,11 @@ impl Core {
             "team.message.list" => {
                 let args: ListTeamMessages = object(params)?;
                 let limit = args.limit.unwrap_or(100);
+                const LIST_FRAME_BUDGET_BYTES: usize = crate::wire::MAX_FRAME_BYTES / 2;
+                const SINGLE_MESSAGE_CLIP_BYTES: usize = 256 * 1024;
                 let messages = self
                     .with_store(move |store| {
-                        store
+                        let all = store
                             .messages(args.session_id, args.member_id, limit)?
                             .into_iter()
                             .map(|message| {
@@ -3668,7 +3670,37 @@ impl Core {
                                 }
                                 Ok(value)
                             })
-                            .collect::<Result<Vec<_>, RpcError>>()
+                            .collect::<Result<Vec<_>, RpcError>>()?;
+                        let mut kept_rev = Vec::with_capacity(all.len());
+                        let mut used_bytes = 2usize;
+                        for mut value in all.into_iter().rev() {
+                            let mut row_bytes = serde_json::to_vec(&value)
+                                .map(|b| b.len())
+                                .unwrap_or(LIST_FRAME_BUDGET_BYTES);
+                            if row_bytes > LIST_FRAME_BUDGET_BYTES
+                                && let Some(content) = value.get("content").and_then(Value::as_str)
+                            {
+                                let mut end = content.len().min(SINGLE_MESSAGE_CLIP_BYTES);
+                                while end > 0 && !content.is_char_boundary(end) {
+                                    end -= 1;
+                                }
+                                value["content"] = json!(&content[..end]);
+                                value["content_truncated"] = json!(true);
+                                row_bytes = serde_json::to_vec(&value)
+                                    .map(|b| b.len())
+                                    .unwrap_or(LIST_FRAME_BUDGET_BYTES);
+                            }
+                            if !kept_rev.is_empty()
+                                && used_bytes.saturating_add(row_bytes + 1)
+                                    > LIST_FRAME_BUDGET_BYTES
+                            {
+                                break;
+                            }
+                            used_bytes = used_bytes.saturating_add(row_bytes + 1);
+                            kept_rev.push(value);
+                        }
+                        kept_rev.reverse();
+                        Ok(kept_rev)
                     })
                     .await?;
                 Ok(Value::Array(messages))

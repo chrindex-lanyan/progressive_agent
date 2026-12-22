@@ -165,6 +165,14 @@ async fn call_team_spawn(
             .tool_rejection(session, slot, "invalid_team_spawn_arguments", true)
             .await;
     };
+    if !crate::team::valid_member_name(&req.name)
+        || !crate::team::valid_member_context(&req.context)
+        || !crate::team::valid_message(&req.task)
+    {
+        return runtime
+            .tool_rejection(session, slot, "invalid_team_spawn_arguments", true)
+            .await;
+    }
     let explicit_selection = match (req.provider_id, req.model_id) {
         (Some(provider_id), Some(model_id)) => Some(ModelSelection {
             provider_id,
@@ -806,26 +814,17 @@ impl RuntimeService {
         let mut protocol_retry_used = false;
         let mut attempt = 0u32;
         loop {
-            let request_id = Uuid::new_v4();
-            if cancel.is_cancelled() {
+            if cancel.is_cancelled() || !self.wait_member_send_allowed(session, &cancel).await {
                 return Err(problem("member invocation stopped"));
             }
+            let permit = self.acquire_member_model_permit(&cancel).await?;
+            if cancel.is_cancelled() || !self.member_send_allowed(session) {
+                drop(permit);
+                return Err(problem("member invocation stopped"));
+            }
+            let request_id = Uuid::new_v4();
             self.admit_budget(session, run, request_id, "member", &model, &body)
                 .await?;
-            let permit = match self.acquire_member_model_permit(&cancel).await {
-                Ok(permit) => permit,
-                Err(error) => {
-                    self.settle_budget(session, request_id, "not_sent", None)
-                        .await?;
-                    return Err(error);
-                }
-            };
-            if cancel.is_cancelled() || !self.wait_member_send_allowed(session, &cancel).await {
-                drop(permit);
-                self.settle_budget(session, request_id, "not_sent", None)
-                    .await?;
-                return Err(problem("member invocation stopped"));
-            }
             let admission = || {
                 if cancel.is_cancelled() || !self.member_send_allowed(session) {
                     return Err(chat::ProviderError::admission_refused());

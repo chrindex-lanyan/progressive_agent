@@ -544,19 +544,14 @@ impl Storage {
                 "error_code": error_code,
             }));
         }
-        let total_raw: usize = raw_texts
+        let lengths: Vec<Option<usize>> = raw_texts
             .iter()
-            .filter_map(|text| text.as_deref().map(|s| s.len().min(MAX_WAIT_EXCERPT_BYTES)))
-            .sum();
-        let text_count = raw_texts.iter().filter(|t| t.is_some()).count();
-        let per_member_cap = if total_raw > MAX_WAIT_SNAPSHOT_TEXT_BYTES && text_count > 0 {
-            (MAX_WAIT_SNAPSHOT_TEXT_BYTES / text_count).clamp(4096, MAX_WAIT_EXCERPT_BYTES)
-        } else {
-            MAX_WAIT_EXCERPT_BYTES
-        };
-        for (row, output) in rows.iter_mut().zip(raw_texts) {
+            .map(|text| text.as_deref().map(str::len))
+            .collect();
+        let caps = allocate_wait_snapshot_caps(&lengths);
+        for ((row, output), cap) in rows.iter_mut().zip(raw_texts).zip(caps) {
             if let Some(text) = output {
-                let (excerpt, truncated) = bounded_wait_excerpt_with_limit(&text, per_member_cap);
+                let (excerpt, truncated) = bounded_wait_excerpt_with_limit(&text, cap);
                 row["untrusted_text"] = json!(excerpt);
                 if truncated {
                     row["untrusted_text_truncated"] = json!(true);
@@ -890,5 +885,52 @@ impl Storage {
             .map_err(storage_error)?
             .flatten();
         Ok((None, consumed))
+    }
+}
+
+/// Water-filling allocation across completed outputs so tiny sibling summaries
+/// keep their full text without shrinking large reports.
+fn allocate_wait_snapshot_caps(lengths: &[Option<usize>]) -> Vec<usize> {
+    let mut caps = vec![MAX_WAIT_EXCERPT_BYTES; lengths.len()];
+    let mut sized: Vec<(usize, usize)> = lengths
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, len)| len.map(|n| (idx, n.min(MAX_WAIT_EXCERPT_BYTES))))
+        .collect();
+    sized.sort_by_key(|&(_, len)| len);
+    let mut remaining_budget = MAX_WAIT_SNAPSHOT_TEXT_BYTES;
+    let mut remaining_count = sized.len();
+    for (idx, need) in sized {
+        let fair = (remaining_budget / remaining_count).clamp(1024, MAX_WAIT_EXCERPT_BYTES);
+        let grant = need.min(fair);
+        caps[idx] = grant;
+        remaining_budget = remaining_budget.saturating_sub(grant);
+        remaining_count -= 1;
+    }
+    caps
+}
+
+#[cfg(test)]
+mod snapshot_cap_tests {
+    use super::*;
+
+    #[test]
+    fn water_filling_preserves_large_reports_alongside_tiny_siblings() {
+        // 7 tiny 200B siblings + 1 large 200 KiB report: under naive division
+        // the large report would drop to 32 KiB; water-filling keeps it full.
+        let mut lengths = vec![Some(200); 7];
+        lengths.push(Some(200 * 1024));
+        let caps = allocate_wait_snapshot_caps(&lengths);
+        assert_eq!(caps[0], 200);
+        assert_eq!(caps[7], 200 * 1024);
+
+        // 4 large 200 KiB reports share MAX_WAIT_SNAPSHOT_TEXT_BYTES evenly (128 KiB each).
+        let big = allocate_wait_snapshot_caps(&[
+            Some(200 * 1024),
+            Some(200 * 1024),
+            Some(200 * 1024),
+            Some(200 * 1024),
+        ]);
+        assert_eq!(big, vec![MAX_WAIT_SNAPSHOT_TEXT_BYTES / 4; 4]);
     }
 }

@@ -184,6 +184,8 @@ pub(super) struct Session {
     pub(super) pending_repeat_reminders: Vec<RepeatReminder>,
     /// Process-local remembered approvals for eligible low-risk tools in this session.
     pub(super) session_grants: HashSet<SessionGrantKey>,
+    /// Deduplicates concurrent mid-run and run-end out-of-context title inference.
+    pub(super) title_infer_in_flight: bool,
 }
 impl Session {
     pub(super) fn is_active(&self) -> bool {

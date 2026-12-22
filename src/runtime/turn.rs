@@ -3512,20 +3512,60 @@ impl RuntimeService {
 }
 
 /// Keep live streaming `model.preview` frames safely below `MAX_FRAME_BYTES`
-/// (1 MiB) so long outputs never get silently dropped on the JSON-RPC pipe.
+/// (1 MiB) by bounding the combined JSON-encoded size of `content` and
+/// `reasoning_content` even under heavy JSON escaping.
 fn bound_model_preview(mut preview: Value) -> Value {
+    const MAX_PREVIEW_TOTAL_BYTES: usize = 384 * 1024;
     const MAX_PREVIEW_FIELD_BYTES: usize = 256 * 1024;
+    const MARKER: &str = "\n… [live preview truncated]";
     if let Some(msg) = preview.get_mut("message").and_then(Value::as_object_mut) {
+        let mut remaining = MAX_PREVIEW_TOTAL_BYTES;
         for field in ["content", "reasoning_content"] {
-            if let Some(text) = msg.get(field).and_then(Value::as_str)
-                && text.len() > MAX_PREVIEW_FIELD_BYTES
-            {
-                let mut end = MAX_PREVIEW_FIELD_BYTES;
-                while end > 0 && !text.is_char_boundary(end) {
-                    end -= 1;
+            let cap = remaining.min(MAX_PREVIEW_FIELD_BYTES);
+            if let Some(text) = msg.get(field).and_then(Value::as_str).map(str::to_owned) {
+                let encoded_len = serde_json::to_vec(&text)
+                    .map(|v| v.len())
+                    .unwrap_or(usize::MAX);
+                if encoded_len > cap {
+                    let mut low = 0usize;
+                    let mut high = text.len().min(cap);
+                    while high > 0 && !text.is_char_boundary(high) {
+                        high -= 1;
+                    }
+                    let mut best: Option<String> = None;
+                    while low <= high {
+                        let mut mid = low + (high - low) / 2;
+                        while mid > low && !text.is_char_boundary(mid) {
+                            mid -= 1;
+                        }
+                        let cand = format!("{}{MARKER}", &text[..mid]);
+                        let cand_len = serde_json::to_vec(&cand)
+                            .map(|v| v.len())
+                            .unwrap_or(usize::MAX);
+                        if cand_len <= cap {
+                            best = Some(cand);
+                            if mid == high {
+                                break;
+                            }
+                            let mut next = mid + 1;
+                            while next <= high && !text.is_char_boundary(next) {
+                                next += 1;
+                            }
+                            low = next;
+                        } else {
+                            if mid == 0 {
+                                break;
+                            }
+                            high = mid - 1;
+                        }
+                    }
+                    let clipped = best.unwrap_or_else(|| MARKER.to_owned());
+                    let used = serde_json::to_vec(&clipped).map(|v| v.len()).unwrap_or(cap);
+                    msg.insert(field.into(), Value::String(clipped));
+                    remaining = remaining.saturating_sub(used);
+                } else {
+                    remaining = remaining.saturating_sub(encoded_len);
                 }
-                let clipped = format!("{}\n… [live preview truncated]", &text[..end]);
-                msg.insert(field.into(), Value::String(clipped));
             }
         }
     }
@@ -3890,6 +3930,32 @@ mod l2_candidate_tests {
         assert_eq!(
             l2_candidate_prior_count(None, "changed", Some(482), 482, "same"),
             None,
+        );
+    }
+
+    #[test]
+    fn bound_model_preview_caps_combined_escaped_size_safely_below_frame_limit() {
+        // Heavily escaped quotes/backslashes expand 2x; control chars expand 6x.
+        let escaped = "\x1b\"".repeat(120 * 1024);
+        let preview = serde_json::json!({
+            "message": {
+                "role": "assistant",
+                "content": escaped,
+                "reasoning_content": escaped,
+            }
+        });
+        let bounded = super::bound_model_preview(preview);
+        let encoded = serde_json::to_vec(&bounded).unwrap();
+        assert!(
+            encoded.len() < 400 * 1024,
+            "bounded preview frame too large: {} bytes",
+            encoded.len()
+        );
+        assert!(
+            bounded["message"]["content"]
+                .as_str()
+                .unwrap()
+                .ends_with("… [live preview truncated]")
         );
     }
 }

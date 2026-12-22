@@ -174,6 +174,7 @@ pub fn valid_task_status(status: &str) -> bool {
 
 pub fn valid_message(content: &str) -> bool {
     nonempty_bounded(content, MAX_MESSAGE_BYTES)
+        && serde_json::to_vec(content).is_ok_and(|encoded| encoded.len() <= MAX_MESSAGE_BYTES * 2)
 }
 
 /// A blackboard link is a workspace-relative reference only. It is never fetched.
@@ -694,25 +695,52 @@ pub fn encode_member_message_completion_notice(
 }
 
 /// Extract the full report from a `member_message_completion` notice stored
-/// under `origin = 'team_message'`.
+/// under `origin = 'team_message'`, verifying its identity and truncation fields.
 pub fn parse_member_message_completion_report(
     content: &str,
+    expected_run_id: Uuid,
+    expected_member_id: Uuid,
 ) -> Result<Option<(String, bool)>, &'static str> {
     let value: Value =
         serde_json::from_str(content).map_err(|_| "member message completion notice is invalid")?;
-    if value.get("kind").and_then(Value::as_str) != Some("member_message_completion") {
+    let Some(obj) = value.as_object() else {
+        return Err("member message completion notice must be an object");
+    };
+    if obj.get("kind").and_then(Value::as_str) != Some("member_message_completion") {
         return Ok(None);
     }
-    let Some(report) = value.get("untrusted_report").and_then(Value::as_str) else {
+    let notice_run = obj
+        .get("run_id")
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let notice_member = obj
+        .get("member_id")
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok());
+    if notice_run != Some(expected_run_id) || notice_member != Some(expected_member_id) {
+        return Err("member message completion notice identity mismatch");
+    }
+    let status = obj.get("status").and_then(Value::as_str);
+    let Some(report) = obj.get("untrusted_report") else {
         return Ok(None);
+    };
+    if status != Some("completed") {
+        return Err("non-completed member message notice must not carry a report");
+    }
+    let Some(report) = report.as_str() else {
+        return Err("member message completion report must be a string");
     };
     if report.trim().is_empty() || report.len() > MAX_COMPLETION_REPORT_BYTES {
         return Err("member message completion report is blank or too long");
     }
-    let truncated = value
-        .get("untrusted_report_truncated")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let truncated = match obj.get("untrusted_report_truncated") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return Err("member message completion truncation flag must be a boolean"),
+    };
+    if truncated && !report.ends_with(REPORT_TRUNCATION_MARKER) {
+        return Err("truncated member message completion report lacks marker");
+    }
     Ok(Some((report.to_owned(), truncated)))
 }
 

@@ -94,6 +94,32 @@ fn clean_inferred_title(raw: &str) -> Option<String> {
     normalize_automatic_title(&bounded)
 }
 
+struct TitleInferGuard<'a> {
+    runtime: &'a RuntimeService,
+    session: Uuid,
+}
+
+impl<'a> TitleInferGuard<'a> {
+    fn try_acquire(runtime: &'a RuntimeService, session: Uuid) -> Option<Self> {
+        let mut coord = runtime.lock();
+        let entry = coord.sessions.entry(session).or_default();
+        if entry.title_infer_in_flight {
+            return None;
+        }
+        entry.title_infer_in_flight = true;
+        Some(Self { runtime, session })
+    }
+}
+
+impl Drop for TitleInferGuard<'_> {
+    fn drop(&mut self) {
+        let mut coord = self.runtime.lock();
+        if let Some(entry) = coord.sessions.get_mut(&self.session) {
+            entry.title_infer_in_flight = false;
+        }
+    }
+}
+
 async fn infer_out_of_context(
     runtime: &RuntimeService,
     session: Uuid,
@@ -101,21 +127,17 @@ async fn infer_out_of_context(
     client: Arc<ChatClient>,
     base_config: ProviderConfig,
 ) -> Option<String> {
+    if !runtime.available() {
+        return None;
+    }
+    let _guard = TitleInferGuard::try_acquire(runtime, session)?;
     let (user_text, assistant_text) = runtime
         .db(move |store| store.title_context_for_run(session, run))
         .await
         .ok()??;
-    let mut excerpt = format!(
-        "User message:
-{user_text}"
-    );
+    let mut excerpt = format!("User message:\n{user_text}");
     if let Some(reply) = assistant_text {
-        excerpt.push_str(
-            "
-
-Assistant reply:
-",
-        );
+        excerpt.push_str("\n\nAssistant reply:\n");
         excerpt.push_str(&reply);
     }
     let mut config = crate::compaction::l2_summary_provider_config(&base_config);
@@ -126,7 +148,7 @@ Assistant reply:
         json!({"role": "user", "content": excerpt}),
     ];
     let body = crate::providers::chat::build_request(&config, &messages, &[]).ok()?;
-    let cancel = CancellationToken::new();
+    let cancel = runtime.shutdown_token.child_token();
     let completion =
         tokio::time::timeout(TITLE_INFER_TIMEOUT, aux_client.complete(body, cancel, None))
             .await
@@ -174,12 +196,12 @@ pub(super) fn spawn_mid_run_inference(
         if !pending {
             return;
         }
+        // Mid-run inference skips local fallback on transient provider failure
+        // so run completion still gets a clean chance to infer a better title.
         if let Some(title) = infer_out_of_context(&runtime, session, run, client, config).await
             && runtime.available()
         {
             commit_automatic_title(&runtime, session, title).await;
-        } else if runtime.available() {
-            finish_local(&runtime, session, run).await;
         }
     });
 }
@@ -190,6 +212,9 @@ pub(super) async fn finish_automatic(
     run: Uuid,
     model: Option<(Arc<ChatClient>, ProviderConfig)>,
 ) {
+    if !runtime.available() {
+        return;
+    }
     let pending = runtime
         .db(move |store| store.automatic_title_pending(session))
         .await
@@ -199,11 +224,14 @@ pub(super) async fn finish_automatic(
     }
     if let Some((client, config)) = model
         && let Some(title) = infer_out_of_context(runtime, session, run, client, config).await
+        && runtime.available()
         && commit_automatic_title(runtime, session, title).await
     {
         return;
     }
-    finish_local(runtime, session, run).await;
+    if runtime.available() {
+        finish_local(runtime, session, run).await;
+    }
 }
 
 pub(super) async fn finish_local(runtime: &RuntimeService, session: Uuid, run: Uuid) {

@@ -3694,7 +3694,7 @@ impl Core {
                 let args: ListTeamMessages = object(params)?;
                 let limit = args.limit.unwrap_or(100);
                 const LIST_FRAME_BUDGET_BYTES: usize = crate::wire::MAX_FRAME_BYTES / 2;
-                const SINGLE_MESSAGE_CLIP_BYTES: usize = 256 * 1024;
+                const SINGLE_MESSAGE_MAX_BYTES: usize = LIST_FRAME_BUDGET_BYTES - 64;
                 let messages = self
                     .with_store(move |store| {
                         let all = store
@@ -3718,19 +3718,44 @@ impl Core {
                         for mut value in all.into_iter().rev() {
                             let mut row_bytes = serde_json::to_vec(&value)
                                 .map(|b| b.len())
-                                .unwrap_or(LIST_FRAME_BUDGET_BYTES);
-                            if row_bytes > LIST_FRAME_BUDGET_BYTES
-                                && let Some(content) = value.get("content").and_then(Value::as_str)
+                                .unwrap_or(usize::MAX);
+                            if row_bytes > SINGLE_MESSAGE_MAX_BYTES
+                                && let Some(content) = value
+                                    .get("content")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
                             {
-                                let mut end = content.len().min(SINGLE_MESSAGE_CLIP_BYTES);
-                                while end > 0 && !content.is_char_boundary(end) {
-                                    end -= 1;
-                                }
-                                value["content"] = json!(&content[..end]);
                                 value["content_truncated"] = json!(true);
+                                let mut low = 0usize;
+                                let mut high = content.len().min(SINGLE_MESSAGE_MAX_BYTES);
+                                while high > 0 && !content.is_char_boundary(high) {
+                                    high -= 1;
+                                }
+                                while low < high {
+                                    let mut mid = low + (high - low).div_ceil(2);
+                                    while mid < high && !content.is_char_boundary(mid) {
+                                        mid += 1;
+                                    }
+                                    value["content"] = json!(&content[..mid]);
+                                    let encoded = serde_json::to_vec(&value)
+                                        .map(|b| b.len())
+                                        .unwrap_or(usize::MAX);
+                                    if encoded <= SINGLE_MESSAGE_MAX_BYTES {
+                                        low = mid;
+                                    } else {
+                                        if mid == high {
+                                            break;
+                                        }
+                                        high = mid.saturating_sub(1);
+                                        while high > low && !content.is_char_boundary(high) {
+                                            high -= 1;
+                                        }
+                                    }
+                                }
+                                value["content"] = json!(&content[..low]);
                                 row_bytes = serde_json::to_vec(&value)
                                     .map(|b| b.len())
-                                    .unwrap_or(LIST_FRAME_BUDGET_BYTES);
+                                    .unwrap_or(usize::MAX);
                             }
                             if !kept_rev.is_empty()
                                 && used_bytes.saturating_add(row_bytes + 1)
@@ -3837,7 +3862,7 @@ impl Core {
                 let args: InvokeTeamMember = object(params)?;
                 if !crate::team::valid_message(&args.input) {
                     return Err(RpcError::invalid_params(
-                        "member input must be nonblank and at most 32 KiB",
+                        "member input must be nonblank and at most 256 KiB",
                     ));
                 }
                 let task_id = args.task_id;

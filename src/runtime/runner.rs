@@ -298,16 +298,18 @@ impl RuntimeService {
                 .is_ok();
             finish_committed = journal_ok && run_ok && session_ok;
         }
-        if finish_committed
+        let completed_for_title = finish_committed
             && reconciliation_ok
-            && ((status == "completed"
-                && matches!(
-                    natural_outcome,
-                    Some(TurnOutcome::NaturalCompleted | TurnOutcome::NonNaturalText)
-                ))
-                || status == "stopped")
-        {
-            super::title_tools::finish_automatic(&self, session, run, last_model).await;
+            && self.available()
+            && status == "completed"
+            && matches!(
+                natural_outcome,
+                Some(TurnOutcome::NaturalCompleted | TurnOutcome::NonNaturalText)
+            );
+        let stopped_for_title =
+            finish_committed && reconciliation_ok && self.available() && status == "stopped";
+        if completed_for_title {
+            super::title_tools::finish_automatic(&self, session, run, last_model.clone()).await;
         }
         let (attempted_inputs, work_tools, auto_started_here) = {
             let c = self.lock();
@@ -340,6 +342,15 @@ impl RuntimeService {
         self.changed.notify_waiters();
         if let Ok(state) = self.state_window(session).await {
             self.emit("session.state", state);
+        }
+        // On operator Stop, release leadership and publish `stopped` first so
+        // Stop never stalls on a slow/dead provider; finish automatic titling
+        // asynchronously in the background if the runtime is still open.
+        if stopped_for_title && self.available() {
+            let runtime = self.clone();
+            tokio::spawn(async move {
+                super::title_tools::finish_automatic(&runtime, session, run, last_model).await;
+            });
         }
         // Read AFTER releasing leadership: submission racing turn completion
         // cannot lose its wakeup, and never shares a turn with an old leader.

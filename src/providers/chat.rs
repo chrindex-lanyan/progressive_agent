@@ -471,11 +471,12 @@ impl ProviderError {
     /// Whether this failure may be attempted again. Transient transport
     /// failures, attempt timeouts, and provider throttling/overload are
     /// retryable both as an HTTP status and as an SSE `error` event carried
-    /// inside a healthy HTTP 200 stream (where no status exists). A malformed
-    /// response tool-call identity is recoverable once because no assistant
+    /// inside a healthy HTTP 200 stream (where no status exists). Truncated
+    /// incomplete streams and malformed response tool-call identities are
+    /// recoverable at most once (`RetryPolicy::Once`) because no assistant
     /// message or tool dispatch was committed. Explicit quota exhaustion,
-    /// incomplete, other protocol, unsupported, configuration and policy
-    /// failures are not retried.
+    /// other protocol, unsupported, configuration and policy failures are not
+    /// retried.
     pub fn is_retryable(&self) -> bool {
         !matches!(self.retry, RetryPolicy::Never)
     }

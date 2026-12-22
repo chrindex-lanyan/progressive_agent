@@ -108,6 +108,7 @@ impl RuntimeService {
             ready: AtomicBool::new(false),
             recovered: AtomicBool::new(false),
             closing: AtomicBool::new(false),
+            shutdown_token: CancellationToken::new(),
             poisoned: AtomicBool::new(false),
             leaders: AtomicUsize::new(0),
             changed: Notify::new(),

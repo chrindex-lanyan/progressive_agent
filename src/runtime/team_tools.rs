@@ -341,9 +341,12 @@ impl Engine {
     }
 
     fn compact_oldest_tool_result(&mut self) -> bool {
-        // Keep the latest trailing tool-result batch intact so the model always
-        // sees the results of the step it just executed.
+        // Keep the latest trailing tool-result batch intact even when a
+        // tentative trailing user inbox message has been pushed for fitting.
         let mut protected_from = self.messages.len();
+        while protected_from > 0 && self.messages[protected_from - 1]["role"] == "user" {
+            protected_from -= 1;
+        }
         while protected_from > 0 && self.messages[protected_from - 1]["role"] == "tool" {
             protected_from -= 1;
         }
@@ -412,6 +415,8 @@ impl Engine {
             if bytes != 0 && next > MAX_INBOX_BYTES_PER_STEP {
                 break;
             }
+            let deferrable = !(first_wake && batch.ids.is_empty());
+            let saved_messages = deferrable.then(|| self.messages.clone());
             self.messages
                 .push(json!({"role":"user","content":rendered}));
             match self.fitting_request(first_wake && batch.ids.is_empty(), 3) {
@@ -420,12 +425,15 @@ impl Engine {
                     batch.ids.push(message.id);
                     bytes = next;
                 }
-                Err(error)
-                    if error_parts(&error).1 == "member_context_budget"
-                        && !(first_wake && batch.ids.is_empty()) =>
-                {
-                    // Deferred messages stay pending for a later boundary or wake.
-                    self.messages.pop();
+                Err(error) if error_parts(&error).1 == "member_context_budget" && deferrable => {
+                    // Deferred messages stay pending for a later boundary or wake;
+                    // restore pre-probe messages so failed probes never leave
+                    // behind unnecessary tool-result compactions.
+                    if let Some(previous) = saved_messages {
+                        self.messages = previous;
+                    } else {
+                        self.messages.pop();
+                    }
                     break;
                 }
                 Err(error) => return Err(error),
@@ -1444,6 +1452,38 @@ impl Engine {
             let mut attempt = 0u32;
             let completion = loop {
                 self.control()?;
+                // Wait for send eligibility and a member concurrency slot BEFORE
+                // admitting budget or preparing a durable step row so queued
+                // cancellations never leave unsettled `team_member_steps` rows.
+                if !self
+                    .runtime
+                    .wait_member_send_allowed(self.session, &self.token)
+                    .await
+                {
+                    return Err(if self.token.is_cancelled() {
+                        member_error("member_stopped", "cancelled", "member run was stopped")
+                    } else {
+                        problem("session stopped before member send")
+                    });
+                }
+                let permit = match self.runtime.acquire_member_model_permit(&self.token).await {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        return Err(member_error(
+                            "member_stopped",
+                            "cancelled",
+                            "member run was stopped",
+                        ));
+                    }
+                };
+                if self.control().is_err() || !self.runtime.member_send_allowed(self.session) {
+                    drop(permit);
+                    return Err(if self.token.is_cancelled() {
+                        member_error("member_stopped", "cancelled", "member run was stopped")
+                    } else {
+                        problem("session stopped before member send")
+                    });
+                }
                 step_index = step_index.checked_add(1).ok_or_else(|| {
                     member_error("member_step_overflow", "internal", "member step overflow")
                 })?;
@@ -1473,33 +1513,12 @@ impl Engine {
                     .prepare_step(step_index, &request, attempt_inbox.clone())
                     .await
                 {
+                    drop(permit);
                     self.settle_unsent_step(request_id, attempt_inbox).await?;
                     return Err(error);
                 }
                 self.steps = self.steps.saturating_add(1);
                 self.requests = self.requests.saturating_add(1);
-
-                let permit = match self.runtime.acquire_member_model_permit(&self.token).await {
-                    Ok(permit) => permit,
-                    Err(_) => {
-                        self.settle_unsent_step(request_id, attempt_inbox).await?;
-                        return Err(member_error(
-                            "member_stopped",
-                            "cancelled",
-                            "member run was stopped",
-                        ));
-                    }
-                };
-                if self.control().is_err()
-                    || !self
-                        .runtime
-                        .wait_member_send_allowed(self.session, &self.token)
-                        .await
-                {
-                    drop(permit);
-                    self.settle_unsent_step(request_id, attempt_inbox).await?;
-                    return Err(problem("session stopped before member send"));
-                }
                 let admission = || {
                     if self.control().is_err() || !self.runtime.member_send_allowed(self.session) {
                         return Err(chat::ProviderError::admission_refused());

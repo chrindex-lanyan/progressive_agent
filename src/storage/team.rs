@@ -2073,7 +2073,7 @@ impl Storage {
     ) -> std::result::Result<SendMessageOutcome, RpcError> {
         if !valid_message(content) {
             return Err(RpcError::invalid_params(
-                "team message must be nonblank and at most 32 KiB",
+                "team message must be nonblank and at most 256 KiB",
             ));
         }
         if recipient_member_id.is_none() {
@@ -2863,7 +2863,7 @@ impl Storage {
         }
         if !valid_message(input) {
             return Err(RpcError::invalid_params(
-                "member input must be nonblank and at most 32 KiB",
+                "member input must be nonblank and at most 256 KiB",
             ));
         }
         if let Some(selection) = selection {
@@ -3066,7 +3066,7 @@ impl Storage {
         }
         if !valid_message(input) {
             return Err(RpcError::invalid_params(
-                "member input must be nonblank and at most 32 KiB",
+                "member input must be nonblank and at most 256 KiB",
             ));
         }
         if let Some(selection) = selection {
@@ -6877,7 +6877,7 @@ impl Storage {
         let row = self
             .db
             .query_row(
-                "SELECT notice.origin,notice.content
+                "SELECT completion.run_id,completion.member_id,notice.origin,notice.content
                  FROM team_completions completion
                  JOIN teams team ON team.id=completion.team_id
                  JOIN inputs notice ON notice.id=completion.id
@@ -6886,11 +6886,18 @@ impl Storage {
                    AND notice.created_at=completion.created_at
                  WHERE completion.id=?1 AND team.root_session_id=?2",
                 params![completion_id.to_string(), session.to_string()],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
             )
             .optional()
             .map_err(storage_error)?;
-        let Some((origin, content)) = row else {
+        let Some((run_id, member_id, origin, content)) = row else {
             return Err(RpcError::new(NOT_FOUND, "team completion not found"));
         };
         let invalid = || {
@@ -6922,7 +6929,10 @@ impl Storage {
                 Ok(source.untrusted_report.map(|text| (text, truncated)))
             }
             "team_message" => {
-                parse_member_message_completion_report(&content).map_err(|_| invalid())
+                let run_id = Uuid::parse_str(&run_id).map_err(|_| invalid())?;
+                let member_id = Uuid::parse_str(&member_id).map_err(|_| invalid())?;
+                parse_member_message_completion_report(&content, run_id, member_id)
+                    .map_err(|_| invalid())
             }
             _ => Ok(None),
         }
@@ -7030,7 +7040,7 @@ impl Storage {
         }
         if !valid_message(task) {
             return Err(RpcError::invalid_params(
-                "task must be nonblank and at most 32 KiB",
+                "task must be nonblank and at most 256 KiB",
             ));
         }
         if let Some(selection) = model_selection {

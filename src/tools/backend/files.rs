@@ -391,7 +391,7 @@ impl Inner {
                     continue;
                 }
                 let absolute = self.root_path.join(&display);
-                if protection.contains(&absolute) {
+                if protection.contains(&absolute) || self.is_excluded_external_path(&absolute) {
                     continue;
                 }
                 let metadata = match directory.symlink_metadata(&name) {
@@ -494,7 +494,7 @@ impl Inner {
                 }
                 let relative = target.resolved.join(name);
                 let absolute = self.root_path.join(&relative);
-                if protection.contains(&absolute) {
+                if protection.contains(&absolute) || self.is_excluded_external_path(&absolute) {
                     continue;
                 }
                 // Never follow an entry symlink; omit links, hard links and devices.

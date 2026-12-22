@@ -277,28 +277,40 @@ impl SshConnection {
             }
         };
 
+        let connection = Arc::new(self);
         let (read_half, write_half) = channel.split();
         let dead = Arc::new(AtomicBool::new(false));
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let write_half = Arc::new(AsyncMutex::new(write_half));
         let next_id = Arc::new(AtomicU64::new(1));
-        let reader_task = tokio::spawn(run_helper_reader(
+        let reader_task = Arc::new(Mutex::new(Some(tokio::spawn(run_helper_reader(
             read_half,
             Arc::clone(&dead),
             Arc::clone(&pending),
-        ));
+        )))));
         // Periodic lightweight heartbeat so remote pa-helper's host-liveness
         // watchdog keeps live sessions up while promptly cleaning up orphaned
         // remote helpers if the host disappears.
+        let ping_conn = Arc::clone(&connection);
         let ping_dead = Arc::clone(&dead);
         let ping_writer = Arc::clone(&write_half);
         let ping_next_id = Arc::clone(&next_id);
         let ping_pending = Arc::clone(&pending);
+        let ping_reader = Arc::clone(&reader_task);
         let heartbeat_task = tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(60));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             interval.tick().await; // skip immediate tick
             let mut consecutive_timeouts = 0u32;
+            let tear_down = |reason: &str| {
+                ping_dead.store(true, Ordering::Release);
+                fail_all_pending(&ping_pending, reason);
+                if let Ok(mut task) = ping_reader.lock()
+                    && let Some(handle) = task.take()
+                {
+                    handle.abort();
+                }
+            };
             loop {
                 interval.tick().await;
                 if ping_dead.load(Ordering::Acquire) {
@@ -323,22 +335,51 @@ impl SshConnection {
                     if let Ok(mut map) = ping_pending.lock() {
                         map.remove(&req_id);
                     }
-                    ping_dead.store(true, Ordering::Release);
-                    fail_all_pending(&ping_pending, "SSH heartbeat write failed");
+                    tear_down("SSH heartbeat write failed");
+                    if let Ok(writer) = timeout(Duration::from_secs(2), ping_writer.lock()).await {
+                        let _ = writer.eof().await;
+                        let _ = writer.close().await;
+                    }
+                    ping_conn.disconnect().await;
                     break;
                 }
                 match timeout(Duration::from_secs(15), rx).await {
                     Ok(Ok(Ok(_))) => {
                         consecutive_timeouts = 0;
                     }
-                    _ => {
+                    Ok(Ok(Err(_))) | Ok(Err(_)) => {
                         if let Ok(mut map) = ping_pending.lock() {
                             map.remove(&req_id);
                         }
+                        if !ping_dead.load(Ordering::Acquire) {
+                            tear_down("SSH heartbeat channel error");
+                            if let Ok(writer) =
+                                timeout(Duration::from_secs(2), ping_writer.lock()).await
+                            {
+                                let _ = writer.eof().await;
+                                let _ = writer.close().await;
+                            }
+                            ping_conn.disconnect().await;
+                        }
+                        break;
+                    }
+                    Err(_) => {
+                        if let Ok(mut map) = ping_pending.lock() {
+                            map.remove(&req_id);
+                        }
+                        if ping_dead.load(Ordering::Acquire) {
+                            break;
+                        }
                         consecutive_timeouts = consecutive_timeouts.saturating_add(1);
                         if consecutive_timeouts >= 2 {
-                            ping_dead.store(true, Ordering::Release);
-                            fail_all_pending(&ping_pending, "SSH heartbeat timed out");
+                            tear_down("SSH heartbeat timed out");
+                            if let Ok(writer) =
+                                timeout(Duration::from_secs(2), ping_writer.lock()).await
+                            {
+                                let _ = writer.eof().await;
+                                let _ = writer.close().await;
+                            }
+                            ping_conn.disconnect().await;
                             break;
                         }
                     }
@@ -346,12 +387,12 @@ impl SshConnection {
             }
         });
         Ok(HelperChannel {
-            connection: self,
+            connection,
             dead,
             write_half,
             next_id,
             pending,
-            reader_task: Mutex::new(Some(reader_task)),
+            reader_task,
             heartbeat_task: Mutex::new(Some(heartbeat_task)),
         })
     }
@@ -373,12 +414,12 @@ type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, RpcError>
 /// behind a long-running `proc.exec`. Any framing/EOF error or RPC timeout fails
 /// closed, marks the channel dead, and wakes all pending callers immediately.
 pub struct HelperChannel {
-    connection: SshConnection,
+    connection: Arc<SshConnection>,
     dead: Arc<AtomicBool>,
     write_half: Arc<AsyncMutex<ChannelWriteHalf<Msg>>>,
     next_id: Arc<AtomicU64>,
     pending: PendingMap,
-    reader_task: Mutex<Option<JoinHandle<()>>>,
+    reader_task: Arc<Mutex<Option<JoinHandle<()>>>>,
     heartbeat_task: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -618,14 +659,13 @@ fn expand_key_path_with(
     mut env_var: impl FnMut(&str) -> Option<std::ffi::OsString>,
 ) -> std::path::PathBuf {
     #[cfg(windows)]
-    if let Some(rest) = raw
-        .strip_prefix("%USERPROFILE%\\")
-        .or_else(|| raw.strip_prefix("%USERPROFILE%/"))
-        .or_else(|| raw.strip_prefix("%userprofile%\\"))
-        .or_else(|| raw.strip_prefix("%userprofile%/"))
+    if raw.len() >= 14
+        && raw.is_char_boundary(14)
+        && raw[..13].eq_ignore_ascii_case("%userprofile%")
+        && matches!(raw.as_bytes()[13], b'\\' | b'/')
         && let Some(home) = env_var("USERPROFILE").filter(|h| !h.is_empty())
     {
-        return std::path::PathBuf::from(home).join(rest);
+        return std::path::PathBuf::from(home).join(&raw[14..]);
     }
     if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
         #[cfg(windows)]
@@ -671,15 +711,23 @@ async fn authenticate(
                 None => None,
             };
             let resolved_key_path = expand_key_path(path);
-            if let Err(io_err) = std::fs::metadata(&resolved_key_path) {
-                let msg = match io_err.kind() {
-                    std::io::ErrorKind::NotFound => "SSH private key file not found",
-                    std::io::ErrorKind::PermissionDenied => {
-                        "SSH private key file permission denied"
-                    }
-                    _ => "SSH private key file could not be accessed",
-                };
-                return Err(SshError::AuthFailed(msg.into()));
+            match std::fs::metadata(&resolved_key_path) {
+                Ok(meta) if meta.is_file() => {}
+                Ok(_) => {
+                    return Err(SshError::AuthFailed(
+                        "SSH private key path is not a regular file".into(),
+                    ));
+                }
+                Err(io_err) => {
+                    let msg = match io_err.kind() {
+                        std::io::ErrorKind::NotFound => "SSH private key file not found",
+                        std::io::ErrorKind::PermissionDenied => {
+                            "SSH private key file permission denied"
+                        }
+                        _ => "SSH private key file could not be accessed",
+                    };
+                    return Err(SshError::AuthFailed(msg.into()));
+                }
             }
             let key_pair = load_secret_key(
                 &resolved_key_path,

@@ -386,6 +386,7 @@ impl RuntimeService {
         ) && args["path"]
             .as_str()
             .is_some_and(crate::blackboard::is_virtual_path);
+        let mut external_dir_display: Option<String> = None;
         let host = if is_blackboard {
             let enabled_dir = self
                 .db(move |store| {
@@ -458,51 +459,57 @@ impl RuntimeService {
                 "file.read" | "file.list" | "file.glob" | "file.search"
             )
             && let Some(raw_path) = args["path"].as_str()
-            && {
-                let expanded = crate::tools::ToolHost::expand_home_path(raw_path);
-                self.tools.outside_workspace(&expanded)
-            }
         {
-            let expanded =
-                crate::tools::ToolHost::expand_home_path(args["path"].as_str().unwrap_or_default());
-            let is_file_read = slot.name == "file.read";
-            if is_file_read {
-                args["path"] = json!(expanded.to_string_lossy());
-            } else {
-                args["path"] = json!(".");
-            }
-            let tools = self.tools.clone();
-            let extra_roots = step
-                .settings
-                .skills
-                .extra_dirs
-                .values()
-                .cloned()
-                .collect::<Vec<_>>();
-            match tokio::task::spawn_blocking(move || {
-                if extra_skill_root_contains(&expanded, &extra_roots) {
-                    return Err(crate::tools::ToolError::new("sensitive_path_denied", false));
-                }
+            let expanded = crate::tools::ToolHost::expand_home_path(raw_path);
+            let tilde_expanded = raw_path == "~"
+                || raw_path.starts_with("~/")
+                || (cfg!(windows) && raw_path.starts_with("~\\"));
+            if self.tools.outside_workspace(&expanded) {
+                let is_file_read = slot.name == "file.read";
                 if is_file_read {
-                    tools.selected_file_reader(&expanded)
+                    args["path"] = json!(expanded.to_string_lossy());
                 } else {
-                    tools.selected_home_dir_reader(&expanded)
+                    external_dir_display = Some(expanded.to_string_lossy().into_owned());
+                    args["path"] = json!(".");
                 }
-            })
-            .await
-            .map_err(|_| problem("file read preparation failed"))?
-            {
-                Ok(reader) => Arc::new(reader),
-                Err(error) => {
-                    return self
-                        .settle_tool_rejection(
-                            session,
-                            slot,
-                            error.rejection_result(),
-                            error.format_error,
-                        )
-                        .await;
+                let tools = self.tools.clone();
+                let extra_roots = step
+                    .settings
+                    .skills
+                    .extra_dirs
+                    .values()
+                    .cloned()
+                    .collect::<Vec<_>>();
+                match tokio::task::spawn_blocking(move || {
+                    if extra_skill_root_contains(&expanded, &extra_roots) {
+                        return Err(crate::tools::ToolError::new("sensitive_path_denied", false));
+                    }
+                    if is_file_read {
+                        tools.selected_file_reader(&expanded)
+                    } else {
+                        tools.selected_home_dir_reader(&expanded, &extra_roots)
+                    }
+                })
+                .await
+                .map_err(|_| problem("file read preparation failed"))?
+                {
+                    Ok(reader) => Arc::new(reader),
+                    Err(error) => {
+                        return self
+                            .settle_tool_rejection(
+                                session,
+                                slot,
+                                error.rejection_result(),
+                                error.format_error,
+                            )
+                            .await;
+                    }
                 }
+            } else {
+                if tilde_expanded {
+                    args["path"] = json!(expanded.to_string_lossy());
+                }
+                self.tools.clone()
             }
         } else {
             self.tools.clone()
@@ -542,6 +549,7 @@ impl RuntimeService {
             prepared,
             help_result,
             is_blackboard,
+            external_dir_display,
         )
         .await
     }
@@ -718,6 +726,7 @@ impl RuntimeService {
         prepared: crate::tools::PreparedTool,
         help_result: Option<super::plan_tools::HelpResult>,
         is_blackboard: bool,
+        external_dir_display: Option<String>,
     ) -> Result<(), RpcError> {
         let call_id = slot.call_id;
         let read_only = self.session_team_read_only(session);
@@ -730,6 +739,10 @@ impl RuntimeService {
         let mut display_args = prepared.arguments.clone();
         if is_blackboard && let Some(obj) = display_args.as_object_mut() {
             obj.insert("path".into(), json!(crate::blackboard::VIRTUAL_PATH));
+        } else if let Some(external_dir) = external_dir_display
+            && let Some(obj) = display_args.as_object_mut()
+        {
+            obj.insert("path".into(), json!(external_dir));
         }
         let mut plan = json!({"call_id":call_id,"name":slot.name,"arguments":display_args,"risk":prepared.risk,"risk_reasons":prepared.risk_reasons,"summary":prepared.summary,"plan_hash":hash});
         let mut intent = json!({"run_id":run,"step_id":step.id,"call_id":call_id,"plan_hash":hash});

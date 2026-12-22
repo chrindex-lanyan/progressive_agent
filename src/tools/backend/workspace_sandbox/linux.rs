@@ -75,7 +75,7 @@ pub(in crate::tools::backend) fn bash_view_candidate(
     args: &[String],
     env: &BTreeMap<String, String>,
 ) -> bool {
-    program == Path::new("/usr/bin/bash")
+    matches!(program.to_str(), Some("/usr/bin/bash" | "/bin/bash"))
         && matches!(args, [flag, _] if matches!(flag.as_str(), "-c" | "-lc"))
         && env
             .keys()
@@ -226,13 +226,140 @@ const USER_BIN_FALLBACKS: &[&str] = &[
     ".bun/bin",
     ".deno/bin",
     ".pyenv/shims",
+    ".pyenv/bin",
     ".volta/bin",
     ".local/share/mise/shims",
     ".xmake",
     ".asdf/shims",
-    ".nix-profile/bin",
+    ".asdf/bin",
+    ".rbenv/shims",
+    ".rbenv/bin",
+    "miniconda3/bin",
+    "miniforge3/bin",
+    "mambaforge/bin",
+    "anaconda3/bin",
     ".npm-global/bin",
 ];
+
+fn compare_version_names(a: &str, b: &str) -> std::cmp::Ordering {
+    let parse = |s: &str| {
+        s.trim_start_matches('v')
+            .split(['.', '-', '_'])
+            .map(|part| part.parse::<u64>().ok())
+            .collect::<Vec<_>>()
+    };
+    let pa = parse(a);
+    let pb = parse(b);
+    for (xa, xb) in pa.iter().zip(pb.iter()) {
+        let ord = match (xa, xb) {
+            (Some(na), Some(nb)) => na.cmp(nb),
+            _ => std::cmp::Ordering::Equal,
+        };
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    pa.len().cmp(&pb.len()).then_with(|| a.cmp(b))
+}
+
+fn latest_versioned_bin(versions_dir: &Path, sub_rel: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(versions_dir).ok()?;
+    let mut names: Vec<String> = Vec::new();
+    for entry in entries.take(64).flatten() {
+        if let Some(name) = entry.file_name().to_str()
+            && !name.starts_with('.')
+            && versions_dir.join(name).join(sub_rel).is_dir()
+        {
+            names.push(name.to_owned());
+        }
+    }
+    names.sort_by(|a, b| compare_version_names(a, b));
+    names
+        .pop()
+        .map(|name| versions_dir.join(name).join(sub_rel))
+}
+
+/// Bounded discovery for version-manager toolchain bin directories under `$HOME`
+/// (`nvm`, `fnm`, `sdkman`) when launched without login shell init.
+fn discover_versioned_home_bins(home: &ResolvedHostHome) -> Vec<PathBuf> {
+    let mut bins = Vec::new();
+    let nvm_versions = home.raw.join(".nvm/versions/node");
+    if nvm_versions.is_dir() {
+        let mut pushed = false;
+        if let Ok(raw_alias) = std::fs::read_to_string(home.raw.join(".nvm/alias/default")) {
+            let alias = raw_alias.trim();
+            if !alias.is_empty()
+                && !alias.contains('/')
+                && !alias.contains('\\')
+                && !alias.contains("..")
+            {
+                let direct = nvm_versions.join(alias).join("bin");
+                if direct.is_dir() {
+                    bins.push(direct);
+                    pushed = true;
+                } else {
+                    let prefix = if alias.starts_with('v') {
+                        alias.to_owned()
+                    } else {
+                        format!("v{alias}")
+                    };
+                    if let Ok(entries) = std::fs::read_dir(&nvm_versions) {
+                        let mut matched: Vec<String> = entries
+                            .take(64)
+                            .flatten()
+                            .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+                            .filter(|name| {
+                                (name == &prefix
+                                    || name
+                                        .strip_prefix(&prefix)
+                                        .is_some_and(|r| r.starts_with('.')))
+                                    && nvm_versions.join(name).join("bin").is_dir()
+                            })
+                            .collect();
+                        matched.sort_by(|a, b| compare_version_names(a, b));
+                        if let Some(best) = matched.pop() {
+                            bins.push(nvm_versions.join(best).join("bin"));
+                            pushed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !pushed && let Some(latest) = latest_versioned_bin(&nvm_versions, "bin") {
+            bins.push(latest);
+        }
+    }
+    for fnm_root_rel in [".fnm", ".local/share/fnm"] {
+        let fnm_root = home.raw.join(fnm_root_rel);
+        let default_bin = fnm_root.join("aliases/default/bin");
+        if default_bin.is_dir() {
+            bins.push(default_bin);
+        } else if let Some(latest) =
+            latest_versioned_bin(&fnm_root.join("node-versions"), "installation/bin")
+        {
+            bins.push(latest);
+        }
+    }
+    let sdkman_candidates = home.raw.join(".sdkman/candidates");
+    if let Ok(entries) = std::fs::read_dir(&sdkman_candidates) {
+        let mut dirs: Vec<PathBuf> = entries
+            .take(32)
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name();
+                let name = name.to_str()?;
+                if name.starts_with('.') {
+                    return None;
+                }
+                let bin = sdkman_candidates.join(name).join("current/bin");
+                bin.is_dir().then_some(bin)
+            })
+            .collect();
+        dirs.sort();
+        bins.extend(dirs);
+    }
+    bins
+}
 
 struct ResolvedHostHome {
     raw: PathBuf,
@@ -465,6 +592,9 @@ fn build_sandbox_path(
         for rel in USER_BIN_FALLBACKS {
             push_if_valid(&home.raw.join(rel));
         }
+        for dir in discover_versioned_home_bins(home) {
+            push_if_valid(&dir);
+        }
     }
     if Path::new("/usr/local/bin").is_dir() && !entries.iter().any(|e| e == "/usr/local/bin") {
         entries.push("/usr/local/bin".into());
@@ -506,17 +636,30 @@ fn base_with_host_env(
     );
     static BWRAP_DISABLE_USERNS: OnceLock<bool> = OnceLock::new();
     let disable_userns = *BWRAP_DISABLE_USERNS.get_or_init(|| {
-        std::process::Command::new(BWRAP)
-            .env_clear()
-            .args([
-                "--unshare-user",
-                "--disable-userns",
-                "--ro-bind",
-                "/usr/bin",
-                "/usr/bin",
-                "--",
-                "/usr/bin/true",
-            ])
+        let mut probe = std::process::Command::new(BWRAP);
+        probe.env_clear().args([
+            "--unshare-user",
+            "--disable-userns",
+            "--ro-bind",
+            "/usr/bin",
+            "/usr/bin",
+            "--ro-bind",
+            "/usr/lib",
+            "/usr/lib",
+            "--ro-bind-try",
+            "/usr/lib64",
+            "/usr/lib64",
+        ]);
+        for (mount_path, usr_target) in [("/lib", "usr/lib"), ("/lib64", "usr/lib64")] {
+            if std::fs::symlink_metadata(mount_path).is_ok_and(|m| m.is_dir()) {
+                probe.args(["--ro-bind", mount_path, mount_path]);
+            } else {
+                probe.args(["--symlink", usr_target, mount_path]);
+            }
+        }
+        probe
+            .args(["--", "/usr/bin/true"])
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -573,18 +716,20 @@ fn base_with_host_env(
         "--ro-bind-try",
         "/etc/ld.so.conf.d",
         "/etc/ld.so.conf.d",
-        "--symlink",
-        "usr/bin",
-        "/bin",
-        "--symlink",
-        "usr/lib",
-        "/lib",
-        "--symlink",
-        "usr/lib64",
-        "/lib64",
-        "--symlink",
-        "usr/lib32",
-        "/lib32",
+    ]);
+    for (mount_path, usr_target) in [
+        ("/bin", "usr/bin"),
+        ("/lib", "usr/lib"),
+        ("/lib64", "usr/lib64"),
+        ("/lib32", "usr/lib32"),
+    ] {
+        if std::fs::symlink_metadata(mount_path).is_ok_and(|m| m.is_dir()) {
+            cmd.args(["--ro-bind", mount_path, mount_path]);
+        } else {
+            cmd.args(["--symlink", usr_target, mount_path]);
+        }
+    }
+    cmd.args([
         "--dev",
         "/dev",
         // argv[0] resolved through PATH is commonly only a bare name. Tools
@@ -623,7 +768,6 @@ fn base_with_host_env(
             ("CARGO_HOME", ".cargo"),
             ("GOPATH", "go"),
             ("PYENV_ROOT", ".pyenv"),
-            ("XMAKE_GLOBALDIR", ".xmake"),
         ] {
             let dir = home.canon.join(rel_dir);
             if let Ok(canon_dir) = std::fs::canonicalize(&dir)
@@ -1723,5 +1867,42 @@ echo SYM_OK
             String::from_utf8_lossy(&output2.stderr)
         );
         assert!(String::from_utf8_lossy(&output2.stdout).contains("HOME_SUPPRESSED"));
+    }
+
+    #[test]
+    fn discover_versioned_home_bins_resolves_nvm_fnm_and_sdkman() {
+        let tmp = tempfile::tempdir().unwrap();
+        let raw = tmp.path().to_path_buf();
+        let canon = std::fs::canonicalize(&raw).unwrap();
+        std::fs::create_dir_all(raw.join(".nvm/alias")).unwrap();
+        std::fs::create_dir_all(raw.join(".nvm/versions/node/v18.20.0/bin")).unwrap();
+        std::fs::create_dir_all(raw.join(".nvm/versions/node/v20.11.1/bin")).unwrap();
+        std::fs::create_dir_all(raw.join(".nvm/versions/node/v20.9.0/bin")).unwrap();
+        std::fs::write(raw.join(".nvm/alias/default"), "20\n").unwrap();
+        std::fs::create_dir_all(raw.join(".fnm/aliases/default/bin")).unwrap();
+        std::fs::create_dir_all(raw.join(".sdkman/candidates/java/current/bin")).unwrap();
+
+        let home = ResolvedHostHome {
+            raw: raw.clone(),
+            canon,
+        };
+        let bins = discover_versioned_home_bins(&home);
+        assert!(
+            bins.contains(&raw.join(".nvm/versions/node/v20.11.1/bin")),
+            "{bins:?}"
+        );
+        assert!(
+            bins.contains(&raw.join(".fnm/aliases/default/bin")),
+            "{bins:?}"
+        );
+        assert!(
+            bins.contains(&raw.join(".sdkman/candidates/java/current/bin")),
+            "{bins:?}"
+        );
+        assert!(bash_view_candidate(
+            Path::new("/bin/bash"),
+            &["-c".into(), "echo ok".into()],
+            &BTreeMap::new()
+        ));
     }
 }

@@ -1309,13 +1309,19 @@ impl Host {
                 let args: SshReconnect = parse(params)?;
                 let id = uuid(&args.workspace_id)?;
                 let record = self.registry.get(id)?;
+                if record.lifecycle.is_some_and(|life| life.archived) {
+                    return Err(RpcError::new(
+                        wire::CONFLICT,
+                        "workspace is archived; open and restore it explicitly",
+                    ));
+                }
                 let Some(ref target) = record.ssh else {
                     return Err(RpcError::invalid_params(
                         "workspace is not an SSH remote workspace",
                     ));
                 };
                 let worker = self.ready_worker(id, true).await?;
-                let reconnected = worker
+                let mut reply = worker
                     .ssh_reconnect(
                         &target.connection_id,
                         &target.remote_root,
@@ -1323,7 +1329,12 @@ impl Host {
                         args.helper_binary_path,
                     )
                     .await?;
-                Ok(json!({ "workspace_id": id, "reconnected": reconnected }))
+                if let Some(obj) = reply.as_object_mut() {
+                    obj.insert("workspace_id".into(), json!(id));
+                } else {
+                    reply = json!({ "workspace_id": id, "reconnected": false });
+                }
+                Ok(reply)
             }
             "workbench.add_ssh" => {
                 let target: pa_plugin_protocol::workspace::SshTarget = parse(params)?;

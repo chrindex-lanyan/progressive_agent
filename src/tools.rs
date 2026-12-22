@@ -215,10 +215,33 @@ impl ToolSettings {
     }
 }
 
+fn is_inherited_only_baseline_env(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "PATH"
+            | "CARGO_HOME"
+            | "RUSTUP_HOME"
+            | "GOPATH"
+            | "USERPROFILE"
+            | "APPDATA"
+            | "LOCALAPPDATA"
+            | "HOMEDRIVE"
+            | "HOMEPATH"
+            | "PROGRAMFILES"
+            | "PROGRAMFILES(X86)"
+            | "PROGRAMDATA"
+            | "SYSTEMROOT"
+            | "WINDIR"
+            | "SYSTEMDRIVE"
+            | "PATHEXT"
+    )
+}
+
 /// Environment names a command executor may inherit. The policy is shared with
 /// the runtime freeze path so startup validation and execution cannot drift.
 pub(crate) fn safe_inherited_environment_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("PATH") || safe_environment_name(name)
+    is_inherited_only_baseline_env(name) || safe_environment_name(name)
 }
 
 pub(crate) fn safe_environment_name(name: &str) -> bool {
@@ -227,6 +250,7 @@ pub(crate) fn safe_environment_name(name: &str) -> bool {
         && name.len() <= 128
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         && !name.as_bytes()[0].is_ascii_digit()
+        && !is_inherited_only_baseline_env(name)
         && ![
             "TOKEN",
             "SECRET",
@@ -916,8 +940,18 @@ mod unsupported {
         }
         pub(crate) fn publish_credential_protection(&self, _: CredentialProtection) {}
         pub(crate) fn retain_uncertain_credential_protection(&self, _: CredentialProtection) {}
+        pub(crate) fn expand_home_path(raw: &str) -> PathBuf {
+            PathBuf::from(raw)
+        }
         pub(crate) fn outside_workspace(&self, _: &Path) -> bool {
             false
+        }
+        pub(crate) fn selected_home_dir_reader(
+            &self,
+            _: &Path,
+            _: &[PathBuf],
+        ) -> Result<Self, ToolError> {
+            Err(err("unsupported_platform"))
         }
         pub(crate) fn selected_file_reader(&self, _: &Path) -> Result<Self, ToolError> {
             Err(err("unsupported_platform"))

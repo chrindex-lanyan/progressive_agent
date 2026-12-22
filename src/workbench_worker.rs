@@ -772,7 +772,7 @@ async fn client_control(
                 helper_binary_path: Option<String>,
             }
             let args: ReconnectArgs = params(value)?;
-            let reconnected = core
+            let reply = core
                 .workspace_ssh_reconnect(
                     args.connection_id,
                     args.remote_root,
@@ -780,7 +780,7 @@ async fn client_control(
                     args.helper_binary_path,
                 )
                 .await?;
-            Ok(json!({"reconnected": reconnected}))
+            Ok(reply)
         }
         _ => Err(RpcError::new(-32601, "unknown worker method")),
     }

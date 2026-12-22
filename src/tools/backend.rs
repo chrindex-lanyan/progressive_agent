@@ -147,6 +147,7 @@ async fn wait_deadline(not_after: Option<std::time::Instant>) {
 struct Inner {
     selected_read_file: Option<PathBuf>,
     read_only_external_dir: bool,
+    excluded_external_roots: Vec<PathBuf>,
     blackboard_only: bool,
     root: Dir,
     root_path: PathBuf,
@@ -545,29 +546,9 @@ pub(crate) fn expand_home_path(raw: &str) -> PathBuf {
 }
 
 fn is_safe_baseline_env_key(name: &str) -> bool {
-    [
-        "PATH",
-        "HOME",
-        "USERPROFILE",
-        "APPDATA",
-        "LOCALAPPDATA",
-        "HOMEDRIVE",
-        "HOMEPATH",
-        "CARGO_HOME",
-        "RUSTUP_HOME",
-        "GOPATH",
-        "XDG_CACHE_HOME",
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-        "TMP",
-        "TEMP",
-        "TMPDIR",
-        "ProgramFiles",
-        "ProgramFiles(x86)",
-        "ProgramData",
-    ]
-    .iter()
-    .any(|allowed| name.eq_ignore_ascii_case(allowed))
+    // Only inherited-only baseline keys rejected by `safe_environment_name` may
+    // skip the cross-workspace absolute-path environment risk check.
+    matches!(name, "PATH" | "CARGO_HOME" | "RUSTUP_HOME" | "GOPATH")
 }
 
 fn is_non_sensitive_home_path(path: &Path, protection: &Protection) -> bool {
@@ -584,10 +565,37 @@ fn is_non_sensitive_home_path(path: &Path, protection: &Protection) -> bool {
     if check_external_file_path(path).is_err() || protection.contains(path) {
         return false;
     }
-    if let Ok(canon) = std::fs::canonicalize(path)
-        && ((!canon.starts_with(&home) && !canon.starts_with(&home_canon))
-            || check_external_file_path(&canon).is_err()
-            || protection.contains(&canon))
+    let resolved = match std::fs::canonicalize(path) {
+        Ok(canon) => canon,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let mut tail = Vec::new();
+            let mut cur = path;
+            let canon_ancestor = loop {
+                if let Ok(canon) = std::fs::canonicalize(cur) {
+                    break Some(canon);
+                }
+                let Some(name) = cur.file_name() else {
+                    break None;
+                };
+                tail.push(name.to_os_string());
+                let Some(parent) = cur.parent() else {
+                    break None;
+                };
+                cur = parent;
+            };
+            let Some(mut resolved) = canon_ancestor else {
+                return false;
+            };
+            for part in tail.into_iter().rev() {
+                resolved.push(part);
+            }
+            resolved
+        }
+        Err(_) => return false,
+    };
+    if (!resolved.starts_with(&home) && !resolved.starts_with(&home_canon))
+        || check_external_file_path(&resolved).is_err()
+        || protection.contains(&resolved)
     {
         return false;
     }
@@ -847,6 +855,15 @@ impl Inner {
         self.check_scanned_handle_location(fd, expected, false)
     }
 
+    fn is_excluded_external_path(&self, absolute: &Path) -> bool {
+        self.read_only_external_dir
+            && (check_external_file_path(absolute).is_err()
+                || self
+                    .excluded_external_roots
+                    .iter()
+                    .any(|root| absolute.starts_with(root)))
+    }
+
     fn check_scanned_handle_location(
         &self,
         fd: i32,
@@ -858,8 +875,11 @@ impl Inner {
         // alias races in addition to cap-std's root-bounded resolution.
         let actual = std::fs::read_link(format!("/proc/self/fd/{fd}"))
             .map_err(|_| err("handle_location_unavailable"))?;
-        if self.selected_read_file.is_some() {
+        if self.selected_read_file.is_some() || self.read_only_external_dir {
             check_external_file_path(&actual)?;
+            if self.is_excluded_external_path(&actual) {
+                return Err(err("sensitive_path_denied"));
+            }
         }
         if self.protection()?.contains(&actual) {
             return Err(err("harness_path_protected"));

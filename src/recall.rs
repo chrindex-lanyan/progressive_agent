@@ -12,6 +12,7 @@ pub(crate) const NAMES: [&str; 2] = ["context.search", "context.event.get"];
 pub(crate) const MAX_RESULT: usize = 32_768;
 pub(crate) const MAX_RUN_BYTES: usize = 131_072;
 pub(crate) const MAX_CALLS: usize = 8;
+const MAX_CURSOR_BYTES: usize = 2048;
 const MAX_EVENTS: usize = 1000;
 const MAX_SCAN: usize = 1024 * 1024;
 
@@ -470,7 +471,10 @@ fn validate_search(args: &mut Search, all: &[Source<'_>]) -> Result<(), RpcError
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_')
         })
-        || args.cursor.as_ref().is_some_and(|s| s.len() > 2048)
+        || args
+            .cursor
+            .as_ref()
+            .is_some_and(|s| s.len() > MAX_CURSOR_BYTES)
     {
         return Err(RpcError::invalid_params("invalid recall query or limits"));
     }
@@ -1390,7 +1394,7 @@ pub(crate) fn validate_frozen(
             return Err(fail("recall_evidence_invalid"));
         }
         if let Some(text) = cursor {
-            if text.len() > 16_384 {
+            if text.len() > MAX_CURSOR_BYTES {
                 return Err(fail("recall_cursor_invalid"));
             }
             args.cursor = None;

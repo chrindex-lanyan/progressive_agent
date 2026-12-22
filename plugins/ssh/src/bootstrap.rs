@@ -349,7 +349,14 @@ pub async fn probe(
 
     let (state, needs_confirm, mut detail) =
         classify_helper_state(&env_probe, expected_sha.as_deref());
-    if !env_probe.bwrap_available && state == RemoteWorkspaceState::Ready {
+    if !env_probe.bwrap_available
+        && matches!(
+            state,
+            RemoteWorkspaceState::Ready
+                | RemoteWorkspaceState::HelperMissing
+                | RemoteWorkspaceState::HelperVersionMismatch
+        )
+    {
         let note = "remote host lacks bubblewrap (bwrap); command execution will be disabled (file tools still work)";
         detail = Some(match detail {
             Some(existing) => format!("{existing}; {note}"),

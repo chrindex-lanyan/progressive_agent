@@ -397,30 +397,24 @@ fn expand_home_path_impl(raw: &str) -> PathBuf {
 }
 
 fn is_safe_baseline_env_key(name: &str) -> bool {
+    // Only inherited-only baseline keys rejected by `safe_environment_name` may
+    // skip the cross-workspace absolute-path environment risk check.
     [
         "PATH",
-        "HOME",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "GOPATH",
         "USERPROFILE",
         "APPDATA",
         "LOCALAPPDATA",
         "HOMEDRIVE",
         "HOMEPATH",
-        "CARGO_HOME",
-        "RUSTUP_HOME",
-        "GOPATH",
-        "XDG_CACHE_HOME",
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-        "TMP",
-        "TEMP",
-        "TMPDIR",
         "ProgramFiles",
         "ProgramFiles(x86)",
         "ProgramData",
         "SystemRoot",
         "WINDIR",
         "SystemDrive",
-        "COMSPEC",
         "PATHEXT",
     ]
     .iter()
@@ -441,10 +435,37 @@ fn is_non_sensitive_home_path(path: &Path, protection: &Protection) -> bool {
     if check_external_file_path(path).is_err() || protection.contains(path) {
         return false;
     }
-    if let Ok(canon) = canonicalize_normalized(path)
-        && ((!path_within_root(&canon, &home) && !path_within_root(&canon, &home_canon))
-            || check_external_file_path(&canon).is_err()
-            || protection.contains(&canon))
+    let resolved = match canonicalize_normalized(path) {
+        Ok(canon) => canon,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let mut tail = Vec::new();
+            let mut cur = path;
+            let canon_ancestor = loop {
+                if let Ok(canon) = canonicalize_normalized(cur) {
+                    break Some(canon);
+                }
+                let Some(name) = cur.file_name() else {
+                    break None;
+                };
+                tail.push(name.to_os_string());
+                let Some(parent) = cur.parent() else {
+                    break None;
+                };
+                cur = parent;
+            };
+            let Some(mut resolved) = canon_ancestor else {
+                return false;
+            };
+            for part in tail.into_iter().rev() {
+                resolved.push(part);
+            }
+            resolved
+        }
+        Err(_) => return false,
+    };
+    if (!path_within_root(&resolved, &home) && !path_within_root(&resolved, &home_canon))
+        || check_external_file_path(&resolved).is_err()
+        || protection.contains(&resolved)
     {
         return false;
     }
@@ -470,16 +491,25 @@ fn check_external_file_path(path: &Path) -> Result<(), ToolError> {
         return Err(err("sensitive_path_denied"));
     }
     if let Some(home) = user_home_dir() {
-        let home_lower = home
-            .to_string_lossy()
-            .replace('/', "\\")
-            .to_ascii_lowercase();
-        let home_prefix = if home_lower.ends_with('\\') {
-            home_lower
-        } else {
-            format!("{home_lower}\\")
+        let prefix_of = |dir: &Path| {
+            let s = normalize_canonical_path(dir.to_path_buf())
+                .to_string_lossy()
+                .replace('/', "\\")
+                .to_ascii_lowercase();
+            if s.ends_with('\\') {
+                s
+            } else {
+                format!("{s}\\")
+            }
         };
-        if let Some(rel) = lower.strip_prefix(&home_prefix) {
+        let home_prefix = prefix_of(&home);
+        let home_canon_prefix = canonicalize_normalized(&home).ok().map(|c| prefix_of(&c));
+        let rel = lower.strip_prefix(&home_prefix).or_else(|| {
+            home_canon_prefix
+                .as_deref()
+                .and_then(|p| lower.strip_prefix(p))
+        });
+        if let Some(rel) = rel {
             const SENSITIVE_HOME_REL: &[&str] = &[
                 ".ssh",
                 ".gnupg",
@@ -500,11 +530,20 @@ fn check_external_file_path(path: &Path) -> Result<(), ToolError> {
                 ".zsh_history",
                 ".python_history",
                 r"appdata\local\google\chrome",
+                r"appdata\local\chromium",
                 r"appdata\local\microsoft\edge",
                 r"appdata\roaming\mozilla\firefox",
                 r"appdata\local\bravesoftware",
+                r"appdata\roaming\github cli",
+                r"appdata\roaming\gcloud",
                 r"appdata\roaming\microsoft\credentials",
                 r"appdata\local\microsoft\credentials",
+                r"appdata\roaming\microsoft\protect",
+                r"appdata\roaming\microsoft\vault",
+                r"appdata\local\microsoft\vault",
+                r"appdata\local\progressive-agent",
+                r"appdata\roaming\app.progressiveagent.desktop",
+                r"appdata\local\app.progressiveagent.desktop",
                 ".progressive-agent",
                 ".progressive-agent-server",
                 ".progressive_agent",
@@ -1074,6 +1113,7 @@ enum Plan {
 struct Inner {
     selected_read_file: Option<PathBuf>,
     read_only_external_dir: bool,
+    excluded_external_roots: Vec<PathBuf>,
     blackboard_only: bool,
     root_path: PathBuf,
     root_alias: PathBuf,
@@ -1803,6 +1843,7 @@ fn command_risks(
                         if v.to_str().is_some_and(|name| {
                             name.eq_ignore_ascii_case(".progressive-agent")
                                 || name.eq_ignore_ascii_case(".progressive-agent-server")
+                                || name.eq_ignore_ascii_case(".progressive_agent")
                                 || name.eq_ignore_ascii_case("provider-keys")
                         })
                 )
@@ -1925,9 +1966,21 @@ impl Inner {
         Ok(ProtectionSnapshot(paths))
     }
 
+    fn is_excluded_external_path(&self, absolute: &Path) -> bool {
+        self.read_only_external_dir
+            && (check_external_file_path(absolute).is_err()
+                || self
+                    .excluded_external_roots
+                    .iter()
+                    .any(|root| path_within_root(absolute, root)))
+    }
+
     fn check_confined_path(&self, absolute: &Path) -> Result<PathBuf, ToolError> {
-        if self.selected_read_file.is_some() {
+        if self.selected_read_file.is_some() || self.read_only_external_dir {
             check_external_file_path(absolute)?;
+            if self.is_excluded_external_path(absolute) {
+                return Err(err("sensitive_path_denied"));
+            }
         }
         if self.protection()?.contains(absolute) {
             return Err(err("harness_path_protected"));
@@ -2195,7 +2248,7 @@ impl Inner {
                     continue;
                 }
                 let absolute = directory_abs.join(&name);
-                if protection.contains(&absolute) {
+                if protection.contains(&absolute) || self.is_excluded_external_path(&absolute) {
                     continue;
                 }
                 let metadata = match fs::symlink_metadata(&absolute) {
@@ -2283,7 +2336,7 @@ impl Inner {
                     continue;
                 }
                 let absolute = target.absolute.join(name);
-                if protection.contains(&absolute) {
+                if protection.contains(&absolute) || self.is_excluded_external_path(&absolute) {
                     continue;
                 }
                 let metadata = match fs::symlink_metadata(&absolute) {
@@ -3514,6 +3567,7 @@ impl ToolHost {
         let inner = Arc::new(Inner {
             selected_read_file: None,
             read_only_external_dir: false,
+            excluded_external_roots: Vec::new(),
             blackboard_only: false,
             root_path,
             root_alias,
@@ -3650,7 +3704,11 @@ impl ToolHost {
 
     /// Bind one non-sensitive directory inside `%USERPROFILE%` / `$HOME` for
     /// read-only inspection (`file.list`, `file.glob`, `file.search`, `file.read`).
-    pub(crate) fn selected_home_dir_reader(&self, dir: &Path) -> Result<Self, ToolError> {
+    pub(crate) fn selected_home_dir_reader(
+        &self,
+        dir: &Path,
+        extra_excluded_roots: &[PathBuf],
+    ) -> Result<Self, ToolError> {
         if self.inner.selected_read_file.is_some()
             || self.inner.read_only_external_dir
             || !self.outside_workspace(dir)
@@ -3677,14 +3735,37 @@ impl ToolHost {
             return Err(err("outside_workspace"));
         }
         check_external_file_path(&canonical)?;
+        let mut excluded_roots = Vec::new();
+        for root in extra_excluded_roots {
+            excluded_roots.push(root.clone());
+            if let Ok(canon_root) = canonicalize_normalized(root)
+                && !excluded_roots.iter().any(|r| paths_equal(r, &canon_root))
+            {
+                excluded_roots.push(canon_root);
+            }
+        }
+        if excluded_roots
+            .iter()
+            .any(|root| path_within_root(dir, root) || path_within_root(&canonical, root))
+        {
+            return Err(err("sensitive_path_denied"));
+        }
         let protection = self.inner.snapshot_live_protection()?;
         if protection.contains(dir) || protection.contains(&canonical) {
             return Err(err("harness_path_protected"));
         }
         let mut reader = Self::with_root(&canonical, self.inner.settings.clone(), BTreeMap::new())?;
-        let inner = Arc::get_mut(&mut reader.inner).expect("new host is not shared");
-        inner.protection = self.inner.protection.clone();
-        inner.read_only_external_dir = true;
+        {
+            let inner = Arc::get_mut(&mut reader.inner).expect("new host is not shared");
+            inner.protection = self.inner.protection.clone();
+            inner.read_only_external_dir = true;
+            inner.excluded_external_roots = excluded_roots;
+        }
+        let opened_root = &reader.inner.root_path;
+        if !path_within_root(opened_root, &home) && !path_within_root(opened_root, &home_canon) {
+            return Err(err("outside_workspace"));
+        }
+        reader.inner.check_confined_path(opened_root)?;
         Ok(reader)
     }
 
@@ -5200,5 +5281,84 @@ mod tests {
             .block_on(host.execute(prepared, CancellationToken::new(), Box::new(|| Ok(()))));
         assert_eq!(outcome.status, "completed");
         assert_eq!(outcome.result["preview"], "root-readme");
+    }
+
+    #[test]
+    fn baseline_env_keys_cannot_be_model_overridden_and_nonexistent_home_escape_fails_closed() {
+        assert!(!crate::tools::safe_environment_name("CARGO_HOME"));
+        assert!(!crate::tools::safe_environment_name("USERPROFILE"));
+        assert!(crate::tools::safe_inherited_environment_name("CARGO_HOME"));
+        assert!(crate::tools::safe_inherited_environment_name("USERPROFILE"));
+        assert!(crate::tools::safe_inherited_environment_name(
+            "ProgramFiles(x86)"
+        ));
+
+        let protection = Protection::default();
+        assert!(!is_non_sensitive_home_path(
+            Path::new(r"C:\Windows\System32\nonexistent.txt"),
+            &protection
+        ));
+        if let Some(home) = user_home_dir() {
+            assert!(!is_non_sensitive_home_path(
+                &home.join(".ssh").join("future_key"),
+                &protection
+            ));
+            assert!(!is_non_sensitive_home_path(
+                &home.join(r"AppData\Roaming\GitHub CLI\hosts.yml"),
+                &protection
+            ));
+            assert!(is_non_sensitive_home_path(
+                &home.join("nonexistent-safe-notes-pa-test.txt"),
+                &protection
+            ));
+        }
+    }
+
+    #[test]
+    fn selected_home_dir_reader_hides_extra_excluded_roots_and_sensitive_children() {
+        let Some(home) = user_home_dir() else {
+            return;
+        };
+        let ws = tempfile::tempdir().unwrap();
+        let probe_parent = tempfile::tempdir_in(&home).unwrap();
+        let safe_dir = probe_parent.path().join("safe");
+        let extra_skill_root = probe_parent.path().join("skills-secret");
+        fs::create_dir_all(&safe_dir).unwrap();
+        fs::create_dir_all(&extra_skill_root).unwrap();
+        fs::write(safe_dir.join("ok.txt"), b"hello").unwrap();
+        fs::write(extra_skill_root.join("secret.md"), b"SKILL_SECRET").unwrap();
+
+        let host = ToolHost::new(ws.path(), ToolSettings::default()).unwrap();
+        let reader = host
+            .selected_home_dir_reader(probe_parent.path(), std::slice::from_ref(&extra_skill_root))
+            .unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let list_plan = reader
+            .prepare(Uuid::new_v4(), "file.list", json!({"path": "."}))
+            .unwrap();
+        let list_out =
+            rt.block_on(reader.execute(list_plan, CancellationToken::new(), Box::new(|| Ok(()))));
+        assert_eq!(list_out.status, "completed");
+        let names: Vec<&str> = list_out.result["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["name"].as_str())
+            .collect();
+        assert!(names.contains(&"safe"), "{names:?}");
+        assert!(!names.contains(&"skills-secret"), "{names:?}");
+
+        let search_plan = reader
+            .prepare(
+                Uuid::new_v4(),
+                "file.search",
+                json!({"path": ".", "query": "SKILL_SECRET"}),
+            )
+            .unwrap();
+        let search_out =
+            rt.block_on(reader.execute(search_plan, CancellationToken::new(), Box::new(|| Ok(()))));
+        assert_eq!(search_out.status, "completed");
+        assert_eq!(search_out.result["matches"].as_array().unwrap().len(), 0);
     }
 }

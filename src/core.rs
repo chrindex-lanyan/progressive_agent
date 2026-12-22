@@ -1190,9 +1190,9 @@ impl Core {
         remote_root: String,
         trust_host_key_sha256: Option<String>,
         helper_binary_path: Option<String>,
-    ) -> Result<bool, RpcError> {
+    ) -> Result<Value, RpcError> {
         let Some(runtime) = self.runtime.get() else {
-            return Ok(false);
+            return Ok(json!({ "reconnected": false }));
         };
         let backend = Arc::clone(runtime.workspace_backend());
         tokio::task::spawn_blocking(move || {

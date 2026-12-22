@@ -1578,7 +1578,7 @@ fn settings_defaults_and_send_sync_contract() {
             s.max_output_bytes,
             s.max_file_bytes
         ),
-        (30_000, 16_384, 1_048_576, 8_388_608)
+        (30_000, 65_536, 1_048_576, 8_388_608)
     );
     let executor: ExecutorSpec = serde_json::from_value(json!({"program":"/bin/sh"})).unwrap();
     assert!(executor.env_allowlist.is_empty());

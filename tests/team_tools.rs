@@ -2243,8 +2243,8 @@ async fn large_file_read_returns_preview_and_content_addressed_artifact() {
     fixture.start_team().await;
     let session = fixture.session().await;
     let member = fixture.member(session, "alpha", "tools", "alpha").await;
-    let content = "0123456789abcdef".repeat(1600);
-    assert_eq!(content.len(), 25_600);
+    let content = "0123456789abcdef".repeat(4500);
+    assert_eq!(content.len(), 72_000);
     std::fs::write(fixture.workspace.join("big.txt"), &content).unwrap();
     fixture.mock.push(calls_message(vec![call(
         "read-big",

@@ -1296,6 +1296,35 @@ impl Host {
                 }
                 Ok(json!({ "closed": closed }))
             }
+            "workbench.ssh.reconnect" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct SshReconnect {
+                    workspace_id: String,
+                    #[serde(default)]
+                    trust_host_key_sha256: Option<String>,
+                    #[serde(default)]
+                    helper_binary_path: Option<String>,
+                }
+                let args: SshReconnect = parse(params)?;
+                let id = uuid(&args.workspace_id)?;
+                let record = self.registry.get(id)?;
+                let Some(ref target) = record.ssh else {
+                    return Err(RpcError::invalid_params(
+                        "workspace is not an SSH remote workspace",
+                    ));
+                };
+                let worker = self.ready_worker(id, true).await?;
+                let reconnected = worker
+                    .ssh_reconnect(
+                        &target.connection_id,
+                        &target.remote_root,
+                        args.trust_host_key_sha256,
+                        args.helper_binary_path,
+                    )
+                    .await?;
+                Ok(json!({ "workspace_id": id, "reconnected": reconnected }))
+            }
             "workbench.add_ssh" => {
                 let target: pa_plugin_protocol::workspace::SshTarget = parse(params)?;
                 target.validate().map_err(|code| {

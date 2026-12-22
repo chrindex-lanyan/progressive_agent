@@ -9,9 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 pub(crate) const NAMES: [&str; 2] = ["context.search", "context.event.get"];
-pub(crate) const MAX_RESULT: usize = 8192;
-pub(crate) const MAX_RUN_BYTES: usize = 16384;
-pub(crate) const MAX_CALLS: usize = 4;
+pub(crate) const MAX_RESULT: usize = 32_768;
+pub(crate) const MAX_RUN_BYTES: usize = 131_072;
+pub(crate) const MAX_CALLS: usize = 8;
 const MAX_EVENTS: usize = 1000;
 const MAX_SCAN: usize = 1024 * 1024;
 

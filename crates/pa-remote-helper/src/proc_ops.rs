@@ -257,6 +257,10 @@ const USER_BIN_FALLBACKS: &[&str] = &[
     ".pyenv/shims",
     ".volta/bin",
     ".local/share/mise/shims",
+    ".xmake",
+    ".asdf/shims",
+    ".nix-profile/bin",
+    ".npm-global/bin",
 ];
 
 struct ResolvedHostHome {
@@ -624,7 +628,13 @@ fn build_bwrap_command_with_host_env(
             "1",
         ]);
     if let Some(home) = host_home.as_ref() {
-        for (env_name, rel_dir) in [("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo")] {
+        for (env_name, rel_dir) in [
+            ("RUSTUP_HOME", ".rustup"),
+            ("CARGO_HOME", ".cargo"),
+            ("GOPATH", "go"),
+            ("PYENV_ROOT", ".pyenv"),
+            ("XMAKE_GLOBALDIR", ".xmake"),
+        ] {
             let dir = home.canon.join(rel_dir);
             if let Ok(canon_dir) = std::fs::canonicalize(&dir)
                 && canon_dir.is_dir()

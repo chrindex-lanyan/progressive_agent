@@ -154,7 +154,7 @@ pub(in crate::tools::backend) fn scope(
             ),
             _,
         ) => true,
-        (Some("/usr/bin/bash" | "/usr/bin/dash"), ["-c", code]) => {
+        (Some("/usr/bin/bash" | "/bin/bash" | "/usr/bin/dash" | "/bin/dash"), ["-c", code]) => {
             const BUILTINS: &[&str] = &["printf", "echo", "pwd", "true", "false"];
             code.split_ascii_whitespace()
                 .next()
@@ -228,6 +228,10 @@ const USER_BIN_FALLBACKS: &[&str] = &[
     ".pyenv/shims",
     ".volta/bin",
     ".local/share/mise/shims",
+    ".xmake",
+    ".asdf/shims",
+    ".nix-profile/bin",
+    ".npm-global/bin",
 ];
 
 struct ResolvedHostHome {
@@ -500,10 +504,30 @@ fn base_with_host_env(
         &canonical_masks,
         mount_opt.as_deref(),
     );
+    static BWRAP_DISABLE_USERNS: OnceLock<bool> = OnceLock::new();
+    let disable_userns = *BWRAP_DISABLE_USERNS.get_or_init(|| {
+        std::process::Command::new(BWRAP)
+            .env_clear()
+            .args([
+                "--unshare-user",
+                "--disable-userns",
+                "--ro-bind",
+                "/usr/bin",
+                "/usr/bin",
+                "--",
+                "/usr/bin/true",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    });
     let mut cmd = std::process::Command::new(BWRAP);
-    cmd.env_clear().current_dir("/").args([
-        "--unshare-user",
-        "--disable-userns",
+    cmd.env_clear().current_dir("/").arg("--unshare-user");
+    if disable_userns {
+        cmd.arg("--disable-userns");
+    }
+    cmd.args([
         "--unshare-pid",
         "--unshare-net",
         "--unshare-ipc",
@@ -594,7 +618,13 @@ fn base_with_host_env(
         "1",
     ]);
     if let Some(home) = host_home.as_ref() {
-        for (env_name, rel_dir) in [("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo")] {
+        for (env_name, rel_dir) in [
+            ("RUSTUP_HOME", ".rustup"),
+            ("CARGO_HOME", ".cargo"),
+            ("GOPATH", "go"),
+            ("PYENV_ROOT", ".pyenv"),
+            ("XMAKE_GLOBALDIR", ".xmake"),
+        ] {
             let dir = home.canon.join(rel_dir);
             if let Ok(canon_dir) = std::fs::canonicalize(&dir)
                 && canon_dir.is_dir()

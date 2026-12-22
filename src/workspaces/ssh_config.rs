@@ -106,7 +106,7 @@ pub(super) fn discover_in(ssh_dir: &Path, home_dir: &Path) -> SshConfigDiscovery
         );
     }
 
-    let hosts = materialize_hosts(&blocks, home_dir);
+    let hosts = materialize_hosts(&blocks, ssh_dir, home_dir);
     let key_files = collect_key_files(ssh_dir, &hosts);
 
     SshConfigDiscovery {
@@ -456,7 +456,43 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-fn materialize_hosts(blocks: &[HostBlock], home_dir: &Path) -> Vec<SshHostPreset> {
+fn expand_identity_tokens(
+    raw: &str,
+    alias: &str,
+    host: &str,
+    port: u16,
+    remote_user: Option<&str>,
+) -> String {
+    let local_user = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_default();
+    let effective_remote = remote_user.unwrap_or(local_user.as_str());
+    let port_str = port.to_string();
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '%' {
+            match chars.next() {
+                Some('%') => out.push('%'),
+                Some('h') => out.push_str(host),
+                Some('n') => out.push_str(alias),
+                Some('p') => out.push_str(&port_str),
+                Some('r') => out.push_str(effective_remote),
+                Some('u') => out.push_str(&local_user),
+                Some(other) => {
+                    out.push('%');
+                    out.push(other);
+                }
+                None => out.push('%'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn materialize_hosts(blocks: &[HostBlock], ssh_dir: &Path, home_dir: &Path) -> Vec<SshHostPreset> {
     let mut aliases = Vec::new();
     let mut seen = HashSet::new();
     for block in blocks {
@@ -513,7 +549,22 @@ fn materialize_hosts(blocks: &[HostBlock], home_dir: &Path) -> Vec<SshHostPreset
                 user = block.user.clone();
             }
             for raw_id in &block.identity_files {
-                identity_candidates.push(expand_tilde(raw_id, home_dir));
+                let effective_host = host_name.as_deref().unwrap_or(alias.as_str());
+                let effective_port = port.unwrap_or(22);
+                let tokenized = expand_identity_tokens(
+                    raw_id,
+                    &alias,
+                    effective_host,
+                    effective_port,
+                    user.as_deref(),
+                );
+                let expanded = expand_tilde(&tokenized, home_dir);
+                let resolved = if expanded.is_absolute() {
+                    expanded
+                } else {
+                    ssh_dir.join(expanded)
+                };
+                identity_candidates.push(resolved);
             }
         }
 

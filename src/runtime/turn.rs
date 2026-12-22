@@ -3444,7 +3444,7 @@ impl RuntimeService {
             let result = loop {
                 tokio::select! { biased;
                     result=&mut completion=>break result,
-                    Some(preview)=rx.recv()=>self.emit("model.preview",json!({"session_id":session,"run_id":run,"step_id":step.id,"attempt_id":attempt_id,"preview":preview})),
+                    Some(preview)=rx.recv()=>self.emit("model.preview",json!({"session_id":session,"run_id":run,"step_id":step.id,"attempt_id":attempt_id,"preview":bound_model_preview(preview)})),
                 }
             };
             match result {
@@ -3509,6 +3509,27 @@ impl RuntimeService {
         }
         Err(problem("model retry exhausted"))
     }
+}
+
+/// Keep live streaming `model.preview` frames safely below `MAX_FRAME_BYTES`
+/// (1 MiB) so long outputs never get silently dropped on the JSON-RPC pipe.
+fn bound_model_preview(mut preview: Value) -> Value {
+    const MAX_PREVIEW_FIELD_BYTES: usize = 256 * 1024;
+    if let Some(msg) = preview.get_mut("message").and_then(Value::as_object_mut) {
+        for field in ["content", "reasoning_content"] {
+            if let Some(text) = msg.get(field).and_then(Value::as_str)
+                && text.len() > MAX_PREVIEW_FIELD_BYTES
+            {
+                let mut end = MAX_PREVIEW_FIELD_BYTES;
+                while end > 0 && !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let clipped = format!("{}\n… [live preview truncated]", &text[..end]);
+                msg.insert(field.into(), Value::String(clipped));
+            }
+        }
+    }
+    preview
 }
 
 #[cfg(test)]

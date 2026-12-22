@@ -453,10 +453,24 @@ impl RuntimeService {
         } else if !self.backend.location().is_local() && slot.name != "help" {
             return self.call_remote_tool(session, run, step, slot, args).await;
         } else if !self.session_team_read_only(session)
-            && slot.name == "file.read"
-            && let Some(path) = args["path"].as_str().map(std::path::PathBuf::from)
-            && self.tools.outside_workspace(&path)
+            && matches!(
+                slot.name.as_str(),
+                "file.read" | "file.list" | "file.glob" | "file.search"
+            )
+            && let Some(raw_path) = args["path"].as_str()
+            && {
+                let expanded = crate::tools::ToolHost::expand_home_path(raw_path);
+                self.tools.outside_workspace(&expanded)
+            }
         {
+            let expanded =
+                crate::tools::ToolHost::expand_home_path(args["path"].as_str().unwrap_or_default());
+            let is_file_read = slot.name == "file.read";
+            if is_file_read {
+                args["path"] = json!(expanded.to_string_lossy());
+            } else {
+                args["path"] = json!(".");
+            }
             let tools = self.tools.clone();
             let extra_roots = step
                 .settings
@@ -466,10 +480,14 @@ impl RuntimeService {
                 .cloned()
                 .collect::<Vec<_>>();
             match tokio::task::spawn_blocking(move || {
-                if extra_skill_root_contains(&path, &extra_roots) {
+                if extra_skill_root_contains(&expanded, &extra_roots) {
                     return Err(crate::tools::ToolError::new("sensitive_path_denied", false));
                 }
-                tools.selected_file_reader(&path)
+                if is_file_read {
+                    tools.selected_file_reader(&expanded)
+                } else {
+                    tools.selected_home_dir_reader(&expanded)
+                }
             })
             .await
             .map_err(|_| problem("file read preparation failed"))?

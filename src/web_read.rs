@@ -17,10 +17,10 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use url::{Host, Url};
 
-pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(25);
 pub(crate) const MAX_URL_BYTES: usize = 2_048;
 const SOURCE_BYTES: usize = 1_048_576;
-const BODY_BYTES: usize = 32_768;
+const BODY_BYTES: usize = 98_304;
 const TITLE_BYTES: usize = 1_024;
 const MAX_REDIRECTS: usize = 3;
 const MAX_ADDRESSES: usize = 64;

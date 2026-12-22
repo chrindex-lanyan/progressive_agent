@@ -1,7 +1,7 @@
 // Untrusted text is never parsed by an HTML parser. No browser globals at import time.
 export const MAX_CHARS=1024*1024;
 export const MAX_NODES=65536;
-export const HIGHLIGHT_MAX_TOKENS=8192;
+export const HIGHLIGHT_MAX_TOKENS=32768;
 // A conservative file-reference shape for inline code. It only opts a token
 // into a click callback; callers still decide whether the path is in scope.
 const FILE_REFERENCE=/^(?![a-z][a-z0-9+.-]*:\/\/)(?:\.\/)?(?:[^\s/]+\/)*[^\s/]+\.[A-Za-z0-9][A-Za-z0-9._-]{0,15}(?::L?\d+(?:-L?\d+)?)?$/i;

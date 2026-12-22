@@ -298,6 +298,7 @@ impl SshConnection {
             let mut interval = tokio::time::interval(Duration::from_secs(60));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             interval.tick().await; // skip immediate tick
+            let mut consecutive_timeouts = 0u32;
             loop {
                 interval.tick().await;
                 if ping_dead.load(Ordering::Acquire) {
@@ -322,13 +323,25 @@ impl SshConnection {
                     if let Ok(mut map) = ping_pending.lock() {
                         map.remove(&req_id);
                     }
+                    ping_dead.store(true, Ordering::Release);
+                    fail_all_pending(&ping_pending, "SSH heartbeat write failed");
                     break;
                 }
-                // Drain reply with bounded timeout; do not tear down on transient slow ping.
-                if timeout(Duration::from_secs(15), rx).await.is_err()
-                    && let Ok(mut map) = ping_pending.lock()
-                {
-                    map.remove(&req_id);
+                match timeout(Duration::from_secs(15), rx).await {
+                    Ok(Ok(Ok(_))) => {
+                        consecutive_timeouts = 0;
+                    }
+                    _ => {
+                        if let Ok(mut map) = ping_pending.lock() {
+                            map.remove(&req_id);
+                        }
+                        consecutive_timeouts = consecutive_timeouts.saturating_add(1);
+                        if consecutive_timeouts >= 2 {
+                            ping_dead.store(true, Ordering::Release);
+                            fail_all_pending(&ping_pending, "SSH heartbeat timed out");
+                            break;
+                        }
+                    }
                 }
             }
         });
@@ -604,6 +617,16 @@ fn expand_key_path_with(
     raw: &str,
     mut env_var: impl FnMut(&str) -> Option<std::ffi::OsString>,
 ) -> std::path::PathBuf {
+    #[cfg(windows)]
+    if let Some(rest) = raw
+        .strip_prefix("%USERPROFILE%\\")
+        .or_else(|| raw.strip_prefix("%USERPROFILE%/"))
+        .or_else(|| raw.strip_prefix("%userprofile%\\"))
+        .or_else(|| raw.strip_prefix("%userprofile%/"))
+        && let Some(home) = env_var("USERPROFILE").filter(|h| !h.is_empty())
+    {
+        return std::path::PathBuf::from(home).join(rest);
+    }
     if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
         #[cfg(windows)]
         let home = env_var("USERPROFILE")
@@ -648,12 +671,27 @@ async fn authenticate(
                 None => None,
             };
             let resolved_key_path = expand_key_path(path);
+            if let Err(io_err) = std::fs::metadata(&resolved_key_path) {
+                let msg = match io_err.kind() {
+                    std::io::ErrorKind::NotFound => "SSH private key file not found",
+                    std::io::ErrorKind::PermissionDenied => {
+                        "SSH private key file permission denied"
+                    }
+                    _ => "SSH private key file could not be accessed",
+                };
+                return Err(SshError::AuthFailed(msg.into()));
+            }
             let key_pair = load_secret_key(
                 &resolved_key_path,
                 passphrase.as_deref().map(String::as_str),
             )
             .map_err(|_| {
-                SshError::AuthFailed("failed to load or decrypt SSH private key file".into())
+                let msg = if passphrase.is_none() {
+                    "failed to load SSH private key (encrypted key may require passphrase_env, or key format is unsupported)"
+                } else {
+                    "failed to decrypt SSH private key (wrong passphrase or unsupported key format)"
+                };
+                SshError::AuthFailed(msg.into())
             })?;
             let hash_alg = timeout(op_timeout, handle.best_supported_rsa_hash())
                 .await

@@ -236,11 +236,11 @@ pub(crate) fn configure_no_window_tokio(cmd: &mut tokio::process::Command) {
     }
 }
 
-/// Preserve essential Windows OS runtime variables (`SystemRoot`, `WINDIR`,
-/// `SystemDrive`, `COMSPEC`, `TEMP`, `TMP`, `PATHEXT`) after `env_clear()` so
-/// Winsock, TLS/crypto, DLL loading, and Python/Node subprocesses stay functional.
+/// Preserve essential Windows OS and user-profile runtime variables after
+/// `env_clear()` so Winsock, TLS/crypto, DLL loading, and user-level dev
+/// toolchains (`cargo`, `rustup`, `python`, `node`, `uv`, `xmake`) stay functional.
 #[cfg(windows)]
-pub(crate) const WINDOWS_BASELINE_ENV_KEYS: [&str; 7] = [
+pub(crate) const WINDOWS_BASELINE_ENV_KEYS: [&str; 16] = [
     "SystemRoot",
     "WINDIR",
     "SystemDrive",
@@ -248,6 +248,15 @@ pub(crate) const WINDOWS_BASELINE_ENV_KEYS: [&str; 7] = [
     "TEMP",
     "TMP",
     "PATHEXT",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "HOME",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramData",
 ];
 
 pub(crate) fn inherit_windows_baseline_env_tokio(cmd: &mut tokio::process::Command) {

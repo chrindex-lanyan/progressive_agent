@@ -373,6 +373,84 @@ fn check_search_start_path(path: &Path) -> Result<(), ToolError> {
     Ok(())
 }
 
+fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .map(normalize_canonical_path)
+}
+
+fn expand_home_path_impl(raw: &str) -> PathBuf {
+    if raw == "~"
+        && let Some(home) = user_home_dir()
+    {
+        return home;
+    }
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
+        && let Some(home) = user_home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(raw)
+}
+
+fn is_safe_baseline_env_key(name: &str) -> bool {
+    [
+        "PATH",
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "GOPATH",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "TMP",
+        "TEMP",
+        "TMPDIR",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramData",
+        "SystemRoot",
+        "WINDIR",
+        "SystemDrive",
+        "COMSPEC",
+        "PATHEXT",
+    ]
+    .iter()
+    .any(|allowed| name.eq_ignore_ascii_case(allowed))
+}
+
+fn is_non_sensitive_home_path(path: &Path, protection: &Protection) -> bool {
+    let Some(home) = user_home_dir() else {
+        return false;
+    };
+    let home_canon = canonicalize_normalized(&home).unwrap_or_else(|_| home.clone());
+    if !path.is_absolute()
+        || path.components().any(|c| matches!(c, Component::ParentDir))
+        || (!path_within_root(path, &home) && !path_within_root(path, &home_canon))
+    {
+        return false;
+    }
+    if check_external_file_path(path).is_err() || protection.contains(path) {
+        return false;
+    }
+    if let Ok(canon) = canonicalize_normalized(path)
+        && ((!path_within_root(&canon, &home) && !path_within_root(&canon, &home_canon))
+            || check_external_file_path(&canon).is_err()
+            || protection.contains(&canon))
+    {
+        return false;
+    }
+    true
+}
+
 fn check_external_file_path(path: &Path) -> Result<(), ToolError> {
     check_sensitive(path)?;
     let lower = normalize_canonical_path(path.to_path_buf())
@@ -391,6 +469,56 @@ fn check_external_file_path(path: &Path) -> Result<(), ToolError> {
     {
         return Err(err("sensitive_path_denied"));
     }
+    if let Some(home) = user_home_dir() {
+        let home_lower = home
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        let home_prefix = if home_lower.ends_with('\\') {
+            home_lower
+        } else {
+            format!("{home_lower}\\")
+        };
+        if let Some(rel) = lower.strip_prefix(&home_prefix) {
+            const SENSITIVE_HOME_REL: &[&str] = &[
+                ".ssh",
+                ".gnupg",
+                ".aws",
+                ".azure",
+                ".kube",
+                ".docker",
+                ".gcloud",
+                r".config\gcloud",
+                r".config\gh",
+                r".config\hub",
+                ".password-store",
+                ".mozilla",
+                r".cargo\credentials",
+                r".cargo\credentials.toml",
+                r".gem\credentials",
+                ".bash_history",
+                ".zsh_history",
+                ".python_history",
+                r"appdata\local\google\chrome",
+                r"appdata\local\microsoft\edge",
+                r"appdata\roaming\mozilla\firefox",
+                r"appdata\local\bravesoftware",
+                r"appdata\roaming\microsoft\credentials",
+                r"appdata\local\microsoft\credentials",
+                ".progressive-agent",
+                ".progressive-agent-server",
+                ".progressive_agent",
+            ];
+            if SENSITIVE_HOME_REL.iter().any(|entry| {
+                rel == *entry
+                    || rel
+                        .strip_prefix(entry)
+                        .is_some_and(|rest| rest.starts_with('\\'))
+            }) {
+                return Err(err("sensitive_path_denied"));
+            }
+        }
+    }
     for ancestor in path.ancestors() {
         if matches!(
             ancestor
@@ -398,7 +526,12 @@ fn check_external_file_path(path: &Path) -> Result<(), ToolError> {
                 .and_then(|name| name.to_str())
                 .map(str::to_ascii_lowercase)
                 .as_deref(),
-            Some(".progressive-agent" | ".progressive-agent-server" | "provider-keys")
+            Some(
+                ".progressive-agent"
+                    | ".progressive-agent-server"
+                    | ".progressive_agent"
+                    | "provider-keys"
+            )
         ) || (ancestor.join("instance.lock").is_file()
             && ancestor.join("storage.sqlite3").is_file())
             || (ancestor.join("registry.lock").is_file()
@@ -940,6 +1073,7 @@ enum Plan {
 
 struct Inner {
     selected_read_file: Option<PathBuf>,
+    read_only_external_dir: bool,
     blackboard_only: bool,
     root_path: PathBuf,
     root_alias: PathBuf,
@@ -1284,7 +1418,10 @@ fn command_context_risks(
         value.contains("://")
             || value.contains("$(")
             || value.contains('`')
-            || (!name.eq_ignore_ascii_case("PATH") && is_cross_workspace_windows_token(value, root))
+            || Path::new(value)
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+            || (!is_safe_baseline_env_key(name) && is_cross_workspace_windows_token(value, root))
     }) {
         reasons.push("command_environment_risk".into());
     }
@@ -1673,10 +1810,10 @@ fn command_risks(
         add("command_protected_target");
     }
 
-    if path_words
-        .iter()
-        .any(|w| is_cross_workspace_windows_token(w, root))
-    {
+    if path_words.iter().any(|w| {
+        is_cross_workspace_windows_token(w, root)
+            && !is_non_sensitive_home_path(Path::new(w), protection)
+    }) {
         add("command_cross_workspace");
     }
 
@@ -3375,6 +3512,7 @@ impl ToolHost {
         };
         let inner = Arc::new(Inner {
             selected_read_file: None,
+            read_only_external_dir: false,
             blackboard_only: false,
             root_path,
             root_alias,
@@ -3499,10 +3637,54 @@ impl ToolHost {
         false
     }
 
+    pub(crate) fn expand_home_path(raw: &str) -> PathBuf {
+        expand_home_path_impl(raw)
+    }
+
     pub(crate) fn outside_workspace(&self, path: &Path) -> bool {
         path.is_absolute()
             && !path_within_root(path, &self.inner.root_path)
             && !path_within_root(path, &self.inner.root_alias)
+    }
+
+    /// Bind one non-sensitive directory inside `%USERPROFILE%` / `$HOME` for
+    /// read-only inspection (`file.list`, `file.glob`, `file.search`, `file.read`).
+    pub(crate) fn selected_home_dir_reader(&self, dir: &Path) -> Result<Self, ToolError> {
+        if self.inner.selected_read_file.is_some()
+            || self.inner.read_only_external_dir
+            || !self.outside_workspace(dir)
+            || dir.as_os_str().len() > MAX_PATH
+            || dir
+                .components()
+                .any(|part| matches!(part, Component::ParentDir))
+        {
+            return Err(err("outside_workspace"));
+        }
+        let Some(home) = user_home_dir() else {
+            return Err(err("outside_workspace"));
+        };
+        let home_canon = canonicalize_normalized(&home).unwrap_or_else(|_| home.clone());
+        if !path_within_root(dir, &home) && !path_within_root(dir, &home_canon) {
+            return Err(err("outside_workspace"));
+        }
+        check_external_file_path(dir)?;
+        let canonical = canonicalize_normalized(dir).map_err(io_error)?;
+        if !fs::metadata(&canonical).map_err(io_error)?.is_dir() {
+            return Err(err("not_directory"));
+        }
+        if !path_within_root(&canonical, &home) && !path_within_root(&canonical, &home_canon) {
+            return Err(err("outside_workspace"));
+        }
+        check_external_file_path(&canonical)?;
+        let protection = self.inner.snapshot_live_protection()?;
+        if protection.contains(dir) || protection.contains(&canonical) {
+            return Err(err("harness_path_protected"));
+        }
+        let mut reader = Self::with_root(&canonical, self.inner.settings.clone(), BTreeMap::new())?;
+        let inner = Arc::get_mut(&mut reader.inner).expect("new host is not shared");
+        inner.protection = self.inner.protection.clone();
+        inner.read_only_external_dir = true;
+        Ok(reader)
     }
 
     pub(crate) fn selected_file_reader(&self, path: &Path) -> Result<Self, ToolError> {
@@ -3705,6 +3887,14 @@ impl ToolHost {
                 || arguments["path"]
                     .as_str()
                     .is_none_or(|p| !paths_equal(Path::new(p), path)))
+        {
+            return Err(err("outside_workspace"));
+        }
+        if self.inner.read_only_external_dir
+            && !matches!(
+                name,
+                "file.list" | "file.glob" | "file.search" | "file.read"
+            )
         {
             return Err(err("outside_workspace"));
         }
@@ -4024,12 +4214,14 @@ impl ToolHost {
         } else {
             plan_policy(&plan)
         };
-        let instruction_scopes =
-            if self.inner.selected_read_file.is_some() || self.inner.blackboard_only {
-                Vec::new()
-            } else {
-                instruction_scopes(&plan)
-            };
+        let instruction_scopes = if self.inner.selected_read_file.is_some()
+            || self.inner.read_only_external_dir
+            || self.inner.blackboard_only
+        {
+            Vec::new()
+        } else {
+            instruction_scopes(&plan)
+        };
         let mut prepared = PreparedTool {
             call_id,
             name: name.to_owned(),

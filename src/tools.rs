@@ -47,7 +47,7 @@ impl Default for ToolSettings {
             executors: BTreeMap::new(),
             document_python: None,
             timeout_ms: 30_000,
-            preview_bytes: 16_384,
+            preview_bytes: 65_536,
             max_output_bytes: 1_048_576,
             max_file_bytes: 8_388_608,
         }

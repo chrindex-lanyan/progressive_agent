@@ -1522,6 +1522,11 @@ fn common_transient_provider_error_codes_retry_without_reading_messages() {
             error.is_retryable(),
             "mid-stream incomplete {code} must be retryable"
         );
+        assert_eq!(
+            error.retry_policy(),
+            RetryPolicy::Once,
+            "mid-stream incomplete {code} must retry at most once"
+        );
     }
     for code in [
         "output_length",

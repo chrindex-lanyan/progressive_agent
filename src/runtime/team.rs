@@ -814,14 +814,10 @@ impl RuntimeService {
         let mut protocol_retry_used = false;
         let mut attempt = 0u32;
         loop {
-            if cancel.is_cancelled() || !self.wait_member_send_allowed(session, &cancel).await {
-                return Err(problem("member invocation stopped"));
-            }
-            let permit = self.acquire_member_model_permit(&cancel).await?;
-            if cancel.is_cancelled() || !self.member_send_allowed(session) {
-                drop(permit);
-                return Err(problem("member invocation stopped"));
-            }
+            let permit = self
+                .acquire_member_send_permit(session, &cancel)
+                .await
+                .map_err(|_| problem("member invocation stopped"))?;
             let request_id = Uuid::new_v4();
             self.admit_budget(session, run, request_id, "member", &model, &body)
                 .await?;

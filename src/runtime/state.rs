@@ -184,8 +184,9 @@ pub(super) struct Session {
     pub(super) pending_repeat_reminders: Vec<RepeatReminder>,
     /// Process-local remembered approvals for eligible low-risk tools in this session.
     pub(super) session_grants: HashSet<SessionGrantKey>,
-    /// Deduplicates concurrent mid-run and run-end out-of-context title inference.
-    pub(super) title_infer_in_flight: bool,
+    /// Serializes mid-run and run-end out-of-context title inference + commit so
+    /// run completion waits for an in-flight mid-run AI title instead of clobbering it.
+    pub(super) title_infer_lock: Arc<tokio::sync::Mutex<()>>,
 }
 impl Session {
     pub(super) fn is_active(&self) -> bool {

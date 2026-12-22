@@ -73,6 +73,10 @@ pub(crate) fn is_virtual_path(path: &str) -> bool {
     path.trim() == VIRTUAL_PATH
 }
 
+/// Legacy system-context guidance preserved verbatim for pre-v0.2.7 protected
+/// continuation snapshots so upgrading never triggers `continuation_prefix_changed`.
+pub(crate) const LEGACY_PROMPT_GUIDANCE: &str = "Session blackboard is enabled at @blackboard.md (<=64 KiB, session-private): use file_read, file_edit, file_write, or file_search with path \"@blackboard.md\" to keep key goals, constraints, and paths across compactions (not visible to bash).";
+
 /// Concise system-context guidance injected only when session blackboard is enabled.
 pub(crate) fn prompt_guidance() -> &'static str {
     "Session blackboard is enabled at @blackboard.md (<=64 KiB, session-private; writes are auto-allowed even in read-only mode, not visible to shell commands). For complex or multi-step work, use file_read/file_write/file_edit/file_search on \"@blackboard.md\" to pin key goals, constraints, decisions, and file paths so they survive context compactions; skip it for trivial single-turn questions."

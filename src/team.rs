@@ -172,9 +172,47 @@ pub fn valid_task_status(status: &str) -> bool {
     TASK_STATUSES.contains(&status)
 }
 
+/// Exact JSON-encoded byte length of `s` (including surrounding quotes `"..."`),
+/// matching `serde_json::to_string(s).len()` with zero heap allocation.
+pub(crate) fn json_string_encoded_len(s: &str) -> usize {
+    let mut len = 2usize;
+    for b in s.bytes() {
+        len += match b {
+            b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        };
+    }
+    len
+}
+
+/// Longest UTF-8 prefix of `s` whose JSON-encoded byte length (including quotes)
+/// is at most `max_encoded`, plus whether truncation occurred.
+pub(crate) fn truncate_str_to_json_encoded_len(s: &str, max_encoded: usize) -> (&str, bool) {
+    if max_encoded < 2 {
+        return ("", !s.is_empty());
+    }
+    let mut encoded = 2usize;
+    let mut last_fit = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let ch_len = match ch {
+            '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
+            '\x00'..='\x1f' => 6,
+            _ => ch.len_utf8(),
+        };
+        if encoded + ch_len > max_encoded {
+            return (&s[..last_fit], true);
+        }
+        encoded += ch_len;
+        last_fit = idx + ch.len_utf8();
+    }
+    (s, false)
+}
+
 pub fn valid_message(content: &str) -> bool {
+    // Keep 4 KiB envelope headroom inside MAX_MEMBER_TOOL_ARGUMENT_BYTES (512 KiB).
     nonempty_bounded(content, MAX_MESSAGE_BYTES)
-        && serde_json::to_vec(content).is_ok_and(|encoded| encoded.len() <= MAX_MESSAGE_BYTES * 2)
+        && json_string_encoded_len(content) <= MAX_MESSAGE_BYTES * 2 - 4096
 }
 
 /// A blackboard link is a workspace-relative reference only. It is never fetched.

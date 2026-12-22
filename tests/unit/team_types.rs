@@ -153,3 +153,19 @@ fn valid_message_bounds_escaped_json_and_member_completion_report_checks_identit
     .to_string();
     assert!(parse_member_message_completion_report(&bad_flag, run_id, member_id).is_err());
 }
+
+#[test]
+fn json_string_encoded_len_matches_serde_json_across_all_ascii_and_unicode() {
+    let mut sample = String::new();
+    for b in 0u8..=127 {
+        sample.push(b as char);
+    }
+    sample.push_str("中文测试🚀é");
+    assert_eq!(
+        json_string_encoded_len(&sample),
+        serde_json::to_string(&sample).unwrap().len()
+    );
+    let (clipped, trunc) = truncate_str_to_json_encoded_len(&sample, 40);
+    assert!(trunc);
+    assert!(serde_json::to_string(clipped).unwrap().len() <= 40);
+}

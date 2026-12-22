@@ -24,6 +24,7 @@ pub(super) struct PrefixLayout {
     follow_user_language: bool,
     tool_examples: prompts::ToolExampleLayout,
     command_example: prompts::CommandExample,
+    legacy_blackboard_guidance: bool,
     /// Exact wire definitions owned by a validated protected response. These
     /// are compatibility data, never the current execution registry.
     frozen_tools: Option<Vec<Value>>,
@@ -39,6 +40,7 @@ impl PrefixLayout {
             frozen_tools: None,
             frozen_system: None,
             command_example: prompts::CommandExample::Policy,
+            legacy_blackboard_guidance: false,
             follow_user_language: version != TitleVersion::Legacy,
             tool_examples: match version {
                 TitleVersion::Legacy => prompts::ToolExampleLayout::Legacy,
@@ -77,12 +79,13 @@ impl PrefixLayout {
     }
 
     pub(super) fn compose(&self, raw: &str, environment: &Value, tools: &[Value]) -> String {
-        let mut base = prompts::compose_system_with_command_example(
+        let mut base = prompts::compose_system_with_options(
             raw,
             environment,
             tools,
             self.tool_examples,
             self.command_example,
+            self.legacy_blackboard_guidance,
         );
         if self.follow_user_language {
             base.push_str(prompts::RESPONSE_LANGUAGE_GUIDANCE);
@@ -505,6 +508,7 @@ impl RuntimeService {
             layout.follow_user_language = false;
             layout.tool_examples = prompts::ToolExampleLayout::Legacy;
             layout.command_example = prompts::CommandExample::Legacy;
+            layout.legacy_blackboard_guidance = true;
             let system_bytes = latest
                 .payload
                 .get("system_asset")
@@ -532,6 +536,9 @@ impl RuntimeService {
                     system_bytes.ok_or_else(|| problem("protected snapshot lacks system asset"))?;
                 if let Some(base) = system.get(..offset) {
                     layout.command_example = prompts::CommandExample::from_frozen_base(base);
+                    let legacy_bb = crate::blackboard::LEGACY_PROMPT_GUIDANCE.as_bytes();
+                    layout.legacy_blackboard_guidance =
+                        base.windows(legacy_bb.len()).any(|w| w == legacy_bb);
                     layout.follow_user_language =
                         base.ends_with(prompts::RESPONSE_LANGUAGE_GUIDANCE.as_bytes());
                     layout.tool_examples = if latest.payload["tool_name_mapping"]
@@ -3513,59 +3520,34 @@ impl RuntimeService {
 
 /// Keep live streaming `model.preview` frames safely below `MAX_FRAME_BYTES`
 /// (1 MiB) by bounding the combined JSON-encoded size of `content` and
-/// `reasoning_content` even under heavy JSON escaping.
+/// `reasoning_content` in a single zero-allocation scan.
 fn bound_model_preview(mut preview: Value) -> Value {
     const MAX_PREVIEW_TOTAL_BYTES: usize = 384 * 1024;
     const MAX_PREVIEW_FIELD_BYTES: usize = 256 * 1024;
     const MARKER: &str = "\n… [live preview truncated]";
+    let marker_extra = crate::team::json_string_encoded_len(MARKER).saturating_sub(2);
     if let Some(msg) = preview.get_mut("message").and_then(Value::as_object_mut) {
         let mut remaining = MAX_PREVIEW_TOTAL_BYTES;
         for field in ["content", "reasoning_content"] {
             let cap = remaining.min(MAX_PREVIEW_FIELD_BYTES);
-            if let Some(text) = msg.get(field).and_then(Value::as_str).map(str::to_owned) {
-                let encoded_len = serde_json::to_vec(&text)
-                    .map(|v| v.len())
-                    .unwrap_or(usize::MAX);
-                if encoded_len > cap {
-                    let mut low = 0usize;
-                    let mut high = text.len().min(cap);
-                    while high > 0 && !text.is_char_boundary(high) {
-                        high -= 1;
-                    }
-                    let mut best: Option<String> = None;
-                    while low <= high {
-                        let mut mid = low + (high - low) / 2;
-                        while mid > low && !text.is_char_boundary(mid) {
-                            mid -= 1;
-                        }
-                        let cand = format!("{}{MARKER}", &text[..mid]);
-                        let cand_len = serde_json::to_vec(&cand)
-                            .map(|v| v.len())
-                            .unwrap_or(usize::MAX);
-                        if cand_len <= cap {
-                            best = Some(cand);
-                            if mid == high {
-                                break;
-                            }
-                            let mut next = mid + 1;
-                            while next <= high && !text.is_char_boundary(next) {
-                                next += 1;
-                            }
-                            low = next;
-                        } else {
-                            if mid == 0 {
-                                break;
-                            }
-                            high = mid - 1;
-                        }
-                    }
-                    let clipped = best.unwrap_or_else(|| MARKER.to_owned());
-                    let used = serde_json::to_vec(&clipped).map(|v| v.len()).unwrap_or(cap);
-                    msg.insert(field.into(), Value::String(clipped));
-                    remaining = remaining.saturating_sub(used);
+            let action = msg.get(field).and_then(Value::as_str).map(|text| {
+                let encoded_len = crate::team::json_string_encoded_len(text);
+                if encoded_len <= cap {
+                    (None, encoded_len)
                 } else {
-                    remaining = remaining.saturating_sub(encoded_len);
+                    let prefix_budget = cap.saturating_sub(marker_extra);
+                    let (prefix, _) =
+                        crate::team::truncate_str_to_json_encoded_len(text, prefix_budget);
+                    let clipped = format!("{prefix}{MARKER}");
+                    let used = crate::team::json_string_encoded_len(&clipped);
+                    (Some(clipped), used)
                 }
+            });
+            if let Some((clipped, used)) = action {
+                if let Some(clipped) = clipped {
+                    msg.insert(field.into(), Value::String(clipped));
+                }
+                remaining = remaining.saturating_sub(used);
             }
         }
     }

@@ -31,19 +31,24 @@ fn wait_status(stored: &str, completion: Option<&str>) -> String {
     }
 }
 
-fn bounded_wait_excerpt_with_limit(text: &str, limit: usize) -> (String, bool) {
-    if text.len() <= limit {
-        return (text.to_owned(), false);
+fn bounded_wait_excerpt_with_limit(text: &str, max_encoded_bytes: usize) -> (String, bool) {
+    let mut slice = text;
+    let mut truncated = false;
+    if slice.len() > MAX_WAIT_EXCERPT_BYTES {
+        let mut end = MAX_WAIT_EXCERPT_BYTES;
+        while end > 0 && !slice.is_char_boundary(end) {
+            end -= 1;
+        }
+        slice = &slice[..end];
+        truncated = true;
     }
-    let mut end = limit;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    (text[..end].to_owned(), true)
+    let (fitted, enc_trunc) =
+        crate::team::truncate_str_to_json_encoded_len(slice, max_encoded_bytes);
+    (fitted.to_owned(), truncated || enc_trunc)
 }
 
 fn bounded_wait_excerpt(text: &str) -> String {
-    bounded_wait_excerpt_with_limit(text, MAX_WAIT_EXCERPT_BYTES).0
+    bounded_wait_excerpt_with_limit(text, MAX_WAIT_SNAPSHOT_TEXT_BYTES).0
 }
 
 impl Storage {
@@ -544,11 +549,15 @@ impl Storage {
                 "error_code": error_code,
             }));
         }
-        let lengths: Vec<Option<usize>> = raw_texts
+        let encoded_lengths: Vec<Option<usize>> = raw_texts
             .iter()
-            .map(|text| text.as_deref().map(str::len))
+            .map(|text| {
+                text.as_deref().map(|s| {
+                    crate::team::json_string_encoded_len(s).min(MAX_WAIT_SNAPSHOT_TEXT_BYTES)
+                })
+            })
             .collect();
-        let caps = allocate_wait_snapshot_caps(&lengths);
+        let caps = allocate_wait_snapshot_caps(&encoded_lengths);
         for ((row, output), cap) in rows.iter_mut().zip(raw_texts).zip(caps) {
             if let Some(text) = output {
                 let (excerpt, truncated) = bounded_wait_excerpt_with_limit(&text, cap);
@@ -888,20 +897,21 @@ impl Storage {
     }
 }
 
-/// Water-filling allocation across completed outputs so tiny sibling summaries
-/// keep their full text without shrinking large reports.
-fn allocate_wait_snapshot_caps(lengths: &[Option<usize>]) -> Vec<usize> {
-    let mut caps = vec![MAX_WAIT_EXCERPT_BYTES; lengths.len()];
-    let mut sized: Vec<(usize, usize)> = lengths
+/// Water-filling allocation across completed outputs measured in JSON-encoded
+/// bytes so tiny sibling summaries keep their full text without shrinking large
+/// reports AND escaped payloads (ANSI/quotes) never overflow the 1 MiB RPC frame.
+fn allocate_wait_snapshot_caps(encoded_lengths: &[Option<usize>]) -> Vec<usize> {
+    let mut caps = vec![MAX_WAIT_SNAPSHOT_TEXT_BYTES; encoded_lengths.len()];
+    let mut sized: Vec<(usize, usize)> = encoded_lengths
         .iter()
         .enumerate()
-        .filter_map(|(idx, len)| len.map(|n| (idx, n.min(MAX_WAIT_EXCERPT_BYTES))))
+        .filter_map(|(idx, len)| len.map(|n| (idx, n.min(MAX_WAIT_SNAPSHOT_TEXT_BYTES))))
         .collect();
     sized.sort_by_key(|&(_, len)| len);
     let mut remaining_budget = MAX_WAIT_SNAPSHOT_TEXT_BYTES;
     let mut remaining_count = sized.len();
     for (idx, need) in sized {
-        let fair = (remaining_budget / remaining_count).clamp(1024, MAX_WAIT_EXCERPT_BYTES);
+        let fair = (remaining_budget / remaining_count).clamp(1024, MAX_WAIT_SNAPSHOT_TEXT_BYTES);
         let grant = need.min(fair);
         caps[idx] = grant;
         remaining_budget = remaining_budget.saturating_sub(grant);
@@ -915,7 +925,7 @@ mod snapshot_cap_tests {
     use super::*;
 
     #[test]
-    fn water_filling_preserves_large_reports_alongside_tiny_siblings() {
+    fn water_filling_preserves_large_reports_and_bounds_escaped_json_below_frame_limit() {
         // 7 tiny 200B siblings + 1 large 200 KiB report: under naive division
         // the large report would drop to 32 KiB; water-filling keeps it full.
         let mut lengths = vec![Some(200); 7];
@@ -932,5 +942,22 @@ mod snapshot_cap_tests {
             Some(200 * 1024),
         ]);
         assert_eq!(big, vec![MAX_WAIT_SNAPSHOT_TEXT_BYTES / 4; 4]);
+
+        // Hostile ANSI / quote-heavy outputs stay strictly below 1 MiB when serialized.
+        let ansi = "\x1b".repeat(250 * 1024);
+        let quotes = "\"".repeat(250 * 1024);
+        let enc_lens = vec![
+            Some(crate::team::json_string_encoded_len(&ansi).min(MAX_WAIT_SNAPSHOT_TEXT_BYTES)),
+            Some(crate::team::json_string_encoded_len(&quotes).min(MAX_WAIT_SNAPSHOT_TEXT_BYTES)),
+        ];
+        let esc_caps = allocate_wait_snapshot_caps(&enc_lens);
+        let (a_out, a_trunc) = bounded_wait_excerpt_with_limit(&ansi, esc_caps[0]);
+        let (q_out, q_trunc) = bounded_wait_excerpt_with_limit(&quotes, esc_caps[1]);
+        assert!(a_trunc && q_trunc);
+        let total_wire = serde_json::to_vec(&json!([a_out, q_out])).unwrap().len();
+        assert!(
+            total_wire <= MAX_WAIT_SNAPSHOT_TEXT_BYTES + 16,
+            "escaped wait snapshot exceeded budget: {total_wire}"
+        );
     }
 }

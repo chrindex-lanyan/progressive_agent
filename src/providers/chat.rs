@@ -558,7 +558,7 @@ pub(super) fn fail(kind: &'static str, code: &'static str) -> ProviderError {
                 | "unterminated_sse_event"
                 | "provider_aborted"
                 | "plugin_exited",
-            ) => RetryPolicy::Bounded,
+            ) => RetryPolicy::Once,
             _ => RetryPolicy::Never,
         },
         retry_after: None,

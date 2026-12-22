@@ -1455,28 +1455,21 @@ impl Engine {
                 // Wait for send eligibility and a member concurrency slot BEFORE
                 // admitting budget or preparing a durable step row so queued
                 // cancellations never leave unsettled `team_member_steps` rows.
-                if !self
+                let permit = match self
                     .runtime
-                    .wait_member_send_allowed(self.session, &self.token)
+                    .acquire_member_send_permit(self.session, &self.token)
                     .await
                 {
-                    return Err(if self.token.is_cancelled() {
-                        member_error("member_stopped", "cancelled", "member run was stopped")
-                    } else {
-                        problem("session stopped before member send")
-                    });
-                }
-                let permit = match self.runtime.acquire_member_model_permit(&self.token).await {
                     Ok(permit) => permit,
-                    Err(_) => {
-                        return Err(member_error(
-                            "member_stopped",
-                            "cancelled",
-                            "member run was stopped",
-                        ));
+                    Err(cancelled) => {
+                        return Err(if cancelled {
+                            member_error("member_stopped", "cancelled", "member run was stopped")
+                        } else {
+                            problem("session stopped before member send")
+                        });
                     }
                 };
-                if self.control().is_err() || !self.runtime.member_send_allowed(self.session) {
+                if self.control().is_err() {
                     drop(permit);
                     return Err(if self.token.is_cancelled() {
                         member_error("member_stopped", "cancelled", "member run was stopped")

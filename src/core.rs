@@ -3726,33 +3726,61 @@ impl Core {
                                     .map(str::to_owned)
                             {
                                 value["content_truncated"] = json!(true);
-                                let mut low = 0usize;
-                                let mut high = content.len().min(SINGLE_MESSAGE_MAX_BYTES);
-                                while high > 0 && !content.is_char_boundary(high) {
-                                    high -= 1;
-                                }
-                                while low < high {
-                                    let mut mid = low + (high - low).div_ceil(2);
-                                    while mid < high && !content.is_char_boundary(mid) {
-                                        mid += 1;
-                                    }
-                                    value["content"] = json!(&content[..mid]);
-                                    let encoded = serde_json::to_vec(&value)
-                                        .map(|b| b.len())
-                                        .unwrap_or(usize::MAX);
-                                    if encoded <= SINGLE_MESSAGE_MAX_BYTES {
-                                        low = mid;
-                                    } else {
-                                        if mid == high {
-                                            break;
+                                value["content"] = json!("");
+                                let overhead = serde_json::to_vec(&value)
+                                    .map(|b| b.len())
+                                    .unwrap_or(SINGLE_MESSAGE_MAX_BYTES);
+                                let content_budget =
+                                    SINGLE_MESSAGE_MAX_BYTES.saturating_sub(overhead) + 2;
+                                // Keep `member_message_completion` payloads valid JSON
+                                // by shrinking only `untrusted_report` when possible.
+                                let compacted = serde_json::from_str::<Value>(&content)
+                                    .ok()
+                                    .and_then(|mut parsed| {
+                                        let obj = parsed.as_object_mut()?;
+                                        if obj.get("kind").and_then(Value::as_str)
+                                            != Some("member_message_completion")
+                                        {
+                                            return None;
                                         }
-                                        high = mid.saturating_sub(1);
-                                        while high > low && !content.is_char_boundary(high) {
-                                            high -= 1;
-                                        }
-                                    }
-                                }
-                                value["content"] = json!(&content[..low]);
+                                        let report = obj
+                                            .get("untrusted_report")
+                                            .and_then(Value::as_str)
+                                            .map(str::to_owned)?;
+                                        obj.insert("untrusted_report".into(), json!(""));
+                                        obj.insert(
+                                            "untrusted_report_truncated".into(),
+                                            json!(true),
+                                        );
+                                        let base_str = serde_json::to_string(&*obj).ok()?;
+                                        let base_outer =
+                                            crate::team::json_string_encoded_len(&base_str);
+                                        // Double-escaping expands report at most 2x beyond single escape.
+                                        let inner_budget = content_budget
+                                            .saturating_sub(base_outer)
+                                            .saturating_sub(64)
+                                            / 2;
+                                        let (clipped, _) =
+                                            crate::team::truncate_str_to_json_encoded_len(
+                                                &report,
+                                                inner_budget,
+                                            );
+                                        obj.insert("untrusted_report".into(), json!(clipped));
+                                        let candidate = serde_json::to_string(&*obj).ok()?;
+                                        (crate::team::json_string_encoded_len(&candidate)
+                                            <= content_budget)
+                                            .then_some(candidate)
+                                    });
+                                let final_content = match compacted {
+                                    Some(json_notice) => json_notice,
+                                    None => crate::team::truncate_str_to_json_encoded_len(
+                                        &content,
+                                        content_budget,
+                                    )
+                                    .0
+                                    .to_owned(),
+                                };
+                                value["content"] = json!(final_content);
                                 row_bytes = serde_json::to_vec(&value)
                                     .map(|b| b.len())
                                     .unwrap_or(usize::MAX);

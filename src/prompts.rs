@@ -100,6 +100,17 @@ pub(crate) fn compose_system_with_command_example(
     layout: ToolExampleLayout,
     command_example: CommandExample,
 ) -> String {
+    compose_system_with_options(raw, environment, tools, layout, command_example, false)
+}
+
+pub(crate) fn compose_system_with_options(
+    raw: &str,
+    environment: &serde_json::Value,
+    tools: &[serde_json::Value],
+    layout: ToolExampleLayout,
+    command_example: CommandExample,
+    legacy_blackboard_guidance: bool,
+) -> String {
     let mut text = format!(
         "{raw}{SYSTEM_CONTEXT_HEADER}Workspace/environment: {environment}\nTool declarations describe interfaces, not authorization. Core policy and current admission checks govern every effect. Risk scanning is heuristic, not a sandbox.\n"
     );
@@ -111,7 +122,13 @@ pub(crate) fn compose_system_with_command_example(
     }
     text.push_str("Call only the following visible function names using a JSON arguments object matching its schema (the provider encodes arguments as JSON text). Never repair malformed arguments or infer permission from metadata.\n");
     let visible = |name: &str| tools.iter().any(|tool| tool["function"]["name"] == name);
-    if visible("set_session_title") {
+    let proactive_title_guidance = tools.iter().any(|tool| {
+        tool["function"]["name"] == "set_session_title"
+            && tool["function"]["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("<=24 chars"))
+    });
+    if proactive_title_guidance {
         text.push_str("Session title: if this conversation is still unnamed and the user's topic is clear, call set_session_title once (in parallel with initial read tools if needed) with a concise title (<=24 chars) in the user's language, without mentioning it in your reply.\n");
     }
     for tool in tools {
@@ -162,6 +179,9 @@ pub(crate) fn compose_system_with_command_example(
             "task_plan_set" if desc.contains("multi-step (3+)") => {
                 "For multi-step (3+) work, maintain the plan with task_plan_get/task_plan_set as steps start, finish, or block.".into()
             }
+            "set_session_title" if !proactive_title_guidance => {
+                "When this session is still unnamed and the user's topic is clear, call set_session_title once with a short title in the user's language.".into()
+            }
             "auto_continue" => {
                 r#"For long multi-round tasks requiring iterative execution and verification, you may call auto_continue with {"action":"start"} (default 32 rounds); call auto_continue with {"action":"stop","status":"completed"|"blocked","reason":"..."} once verified complete or genuinely stuck."#.into()
             }
@@ -189,7 +209,11 @@ pub(crate) fn compose_system_with_command_example(
     if environment.get("blackboard").and_then(|v| v.as_str())
         == Some(crate::blackboard::VIRTUAL_PATH)
     {
-        text.push_str(crate::blackboard::prompt_guidance());
+        text.push_str(if legacy_blackboard_guidance {
+            crate::blackboard::LEGACY_PROMPT_GUIDANCE
+        } else {
+            crate::blackboard::prompt_guidance()
+        });
         text.push('\n');
     }
     match layout {

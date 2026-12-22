@@ -94,30 +94,9 @@ fn clean_inferred_title(raw: &str) -> Option<String> {
     normalize_automatic_title(&bounded)
 }
 
-struct TitleInferGuard<'a> {
-    runtime: &'a RuntimeService,
-    session: Uuid,
-}
-
-impl<'a> TitleInferGuard<'a> {
-    fn try_acquire(runtime: &'a RuntimeService, session: Uuid) -> Option<Self> {
-        let mut coord = runtime.lock();
-        let entry = coord.sessions.entry(session).or_default();
-        if entry.title_infer_in_flight {
-            return None;
-        }
-        entry.title_infer_in_flight = true;
-        Some(Self { runtime, session })
-    }
-}
-
-impl Drop for TitleInferGuard<'_> {
-    fn drop(&mut self) {
-        let mut coord = self.runtime.lock();
-        if let Some(entry) = coord.sessions.get_mut(&self.session) {
-            entry.title_infer_in_flight = false;
-        }
-    }
+fn title_infer_lock(runtime: &RuntimeService, session: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+    let mut coord = runtime.lock();
+    Arc::clone(&coord.sessions.entry(session).or_default().title_infer_lock)
 }
 
 async fn infer_out_of_context(
@@ -130,7 +109,6 @@ async fn infer_out_of_context(
     if !runtime.available() {
         return None;
     }
-    let _guard = TitleInferGuard::try_acquire(runtime, session)?;
     let (user_text, assistant_text) = runtime
         .db(move |store| store.title_context_for_run(session, run))
         .await
@@ -189,6 +167,11 @@ pub(super) fn spawn_mid_run_inference(
         if !runtime.available() {
             return;
         }
+        // Hold the per-session lock across BOTH inference and commit so
+        // overlapping triggers skip immediately while run-end awaits our commit.
+        let Ok(_guard) = title_infer_lock(&runtime, session).try_lock_owned() else {
+            return;
+        };
         let pending = runtime
             .db(move |store| store.automatic_title_pending(session))
             .await
@@ -212,6 +195,17 @@ pub(super) async fn finish_automatic(
     run: Uuid,
     model: Option<(Arc<ChatClient>, ProviderConfig)>,
 ) {
+    if !runtime.available() {
+        return;
+    }
+    // Wait for any in-flight mid-run inference to commit (or cancel promptly
+    // on shutdown) before re-checking pending status, so finish_local never
+    // clobbers a mid-run AI title that is about to succeed.
+    let lock = title_infer_lock(runtime, session);
+    let _guard = tokio::select! { biased;
+        _ = runtime.shutdown_token.cancelled() => return,
+        guard = lock.lock_owned() => guard,
+    };
     if !runtime.available() {
         return;
     }

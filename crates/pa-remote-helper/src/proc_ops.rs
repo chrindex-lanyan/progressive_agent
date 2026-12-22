@@ -1319,7 +1319,10 @@ fn read_bounded_stream<R: Read>(pipe: Option<R>, cap: usize) -> (Vec<u8>, bool) 
             push_tail(&mut tail, rest_of_raw, tail_cap);
             raw.clear();
             raw.shrink_to_fit();
-            push_tail(&mut tail, data, tail_cap);
+            let head_need = head_cap.saturating_sub(head.len());
+            let from_data = data.len().min(head_need);
+            head.extend_from_slice(&data[..from_data]);
+            push_tail(&mut tail, &data[from_data..], tail_cap);
         } else if use_head_tail {
             push_tail(&mut tail, data, tail_cap);
         }

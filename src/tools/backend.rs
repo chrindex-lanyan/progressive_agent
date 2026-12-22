@@ -574,6 +574,13 @@ fn is_non_sensitive_home_path(path: &Path, protection: &Protection) -> bool {
                 if let Ok(canon) = std::fs::canonicalize(cur) {
                     break Some(canon);
                 }
+                // Fail closed if any non-canonicalizable component exists as a
+                // dangling symlink (or cannot be inspected cleanly).
+                match std::fs::symlink_metadata(cur) {
+                    Ok(_) => return false,
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => return false,
+                    Err(_) => {}
+                }
                 let Some(name) = cur.file_name() else {
                     break None;
                 };
@@ -877,7 +884,12 @@ impl Inner {
             .map_err(|_| err("handle_location_unavailable"))?;
         if self.selected_read_file.is_some() || self.read_only_external_dir {
             check_external_file_path(&actual)?;
-            if self.is_excluded_external_path(&actual) {
+            if self.read_only_external_dir
+                && self
+                    .excluded_external_roots
+                    .iter()
+                    .any(|root| actual.starts_with(root))
+            {
                 return Err(err("sensitive_path_denied"));
             }
         }

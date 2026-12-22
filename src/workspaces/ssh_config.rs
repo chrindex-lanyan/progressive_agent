@@ -465,13 +465,29 @@ fn expand_identity_tokens(
     home_dir: &Path,
 ) -> String {
     let local_user = std::env::var("USER")
-        .or_else(|_| std::env::var("USERNAME"))
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var("USERNAME").ok().filter(|v| !v.is_empty()))
         .unwrap_or_default();
     let effective_remote = remote_user.unwrap_or(local_user.as_str());
     let home_str = home_dir.to_string_lossy();
     let port_str = port.to_string();
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars();
+    // On Windows, expand a leading `%USERPROFILE%\` or `%USERPROFILE%/` before
+    // OpenSSH `%` token expansion so `%u` never corrupts `%userprofile%`.
+    #[cfg(windows)]
+    let (prefix, rest) = if raw.len() >= 14
+        && raw.as_bytes()[..13].eq_ignore_ascii_case(b"%userprofile%")
+        && matches!(raw.as_bytes()[13], b'\\' | b'/')
+    {
+        (format!("{}{}", home_str, &raw[13..14]), &raw[14..])
+    } else {
+        (String::new(), raw)
+    };
+    #[cfg(not(windows))]
+    let (prefix, rest) = (String::new(), raw);
+    let mut out = String::with_capacity(prefix.len() + rest.len());
+    out.push_str(&prefix);
+    let mut chars = rest.chars();
     while let Some(ch) = chars.next() {
         if ch == '%' {
             match chars.next() {
@@ -885,5 +901,39 @@ mod tests {
             result.hosts[0].identity_file,
             expected_key
         );
+
+        #[cfg(windows)]
+        {
+            fs::write(
+                ssh_dir.join("config"),
+                concat!(
+                    "Host win-upper\n",
+                    "    HostName 10.9.8.7\n",
+                    "    Port 2222\n",
+                    "    User ops\n",
+                    "    IdentityFile %USERPROFILE%\\.ssh\\id_%h_%p_%r\n\n",
+                    "Host win-lower\n",
+                    "    HostName 10.9.8.7\n",
+                    "    Port 2222\n",
+                    "    User ops\n",
+                    "    IdentityFile %userprofile%\\.ssh\\id_%h_%p_%r\n",
+                ),
+            )
+            .unwrap();
+            let win_res = discover_in(&ssh_dir, tmp.path());
+            assert_eq!(win_res.hosts.len(), 2);
+            for preset in &win_res.hosts {
+                assert!(
+                    preset
+                        .identity_file
+                        .as_deref()
+                        .is_some_and(|p| crate::platform::paths_equal(Path::new(p), &expected_key)),
+                    "preset {} got={:?}, expected={:?}",
+                    preset.alias,
+                    preset.identity_file,
+                    expected_key
+                );
+            }
+        }
     }
 }

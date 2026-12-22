@@ -444,6 +444,13 @@ fn is_non_sensitive_home_path(path: &Path, protection: &Protection) -> bool {
                 if let Ok(canon) = canonicalize_normalized(cur) {
                     break Some(canon);
                 }
+                // Fail closed if any missing-target component is an existing
+                // dangling symlink/reparse point or cannot be inspected cleanly.
+                match fs::symlink_metadata(cur) {
+                    Ok(_) => return false,
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => return false,
+                    Err(_) => {}
+                }
                 let Some(name) = cur.file_name() else {
                     break None;
                 };
@@ -1978,7 +1985,12 @@ impl Inner {
     fn check_confined_path(&self, absolute: &Path) -> Result<PathBuf, ToolError> {
         if self.selected_read_file.is_some() || self.read_only_external_dir {
             check_external_file_path(absolute)?;
-            if self.is_excluded_external_path(absolute) {
+            if self.read_only_external_dir
+                && self
+                    .excluded_external_roots
+                    .iter()
+                    .any(|root| path_within_root(absolute, root))
+            {
                 return Err(err("sensitive_path_denied"));
             }
         }

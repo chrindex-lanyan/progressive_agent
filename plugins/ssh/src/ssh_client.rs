@@ -287,6 +287,8 @@ impl SshConnection {
             read_half,
             Arc::clone(&dead),
             Arc::clone(&pending),
+            Arc::clone(&write_half),
+            Arc::clone(&connection),
         )))));
         // Periodic lightweight heartbeat so remote pa-helper's host-liveness
         // watchdog keeps live sessions up while promptly cleaning up orphaned
@@ -336,11 +338,7 @@ impl SshConnection {
                         map.remove(&req_id);
                     }
                     tear_down("SSH heartbeat write failed");
-                    if let Ok(writer) = timeout(Duration::from_secs(2), ping_writer.lock()).await {
-                        let _ = writer.eof().await;
-                        let _ = writer.close().await;
-                    }
-                    ping_conn.disconnect().await;
+                    teardown_transport(&ping_writer, &ping_conn).await;
                     break;
                 }
                 match timeout(Duration::from_secs(15), rx).await {
@@ -353,13 +351,7 @@ impl SshConnection {
                         }
                         if !ping_dead.load(Ordering::Acquire) {
                             tear_down("SSH heartbeat channel error");
-                            if let Ok(writer) =
-                                timeout(Duration::from_secs(2), ping_writer.lock()).await
-                            {
-                                let _ = writer.eof().await;
-                                let _ = writer.close().await;
-                            }
-                            ping_conn.disconnect().await;
+                            teardown_transport(&ping_writer, &ping_conn).await;
                         }
                         break;
                     }
@@ -373,13 +365,7 @@ impl SshConnection {
                         consecutive_timeouts = consecutive_timeouts.saturating_add(1);
                         if consecutive_timeouts >= 2 {
                             tear_down("SSH heartbeat timed out");
-                            if let Ok(writer) =
-                                timeout(Duration::from_secs(2), ping_writer.lock()).await
-                            {
-                                let _ = writer.eof().await;
-                                let _ = writer.close().await;
-                            }
-                            ping_conn.disconnect().await;
+                            teardown_transport(&ping_writer, &ping_conn).await;
                             break;
                         }
                     }
@@ -521,10 +507,6 @@ impl HelperChannel {
     pub async fn close(&self) {
         self.dead.store(true, Ordering::Release);
         fail_all_pending(&self.pending, "pa-helper channel closed");
-        if let Ok(writer) = timeout(Duration::from_secs(2), self.write_half.lock()).await {
-            let _ = writer.eof().await;
-            let _ = writer.close().await;
-        }
         if let Ok(mut task) = self.heartbeat_task.lock()
             && let Some(handle) = task.take()
         {
@@ -535,8 +517,21 @@ impl HelperChannel {
         {
             handle.abort();
         }
-        self.connection.disconnect().await;
+        teardown_transport(&self.write_half, &self.connection).await;
     }
+}
+
+async fn teardown_transport(
+    write_half: &Arc<AsyncMutex<ChannelWriteHalf<Msg>>>,
+    connection: &Arc<SshConnection>,
+) {
+    let _ = timeout(Duration::from_secs(2), async {
+        let writer = write_half.lock().await;
+        let _ = writer.eof().await;
+        let _ = writer.close().await;
+    })
+    .await;
+    let _ = timeout(Duration::from_secs(2), connection.disconnect()).await;
 }
 
 impl Drop for HelperChannel {
@@ -628,6 +623,8 @@ async fn run_helper_reader(
     mut read_half: ChannelReadHalf,
     dead: Arc<AtomicBool>,
     pending: PendingMap,
+    write_half: Arc<AsyncMutex<ChannelWriteHalf<Msg>>>,
+    connection: Arc<SshConnection>,
 ) {
     let mut buffer: Vec<u8> = Vec::with_capacity(4096);
     let failure_reason: String = loop {
@@ -652,6 +649,7 @@ async fn run_helper_reader(
 
     dead.store(true, Ordering::Release);
     fail_all_pending(&pending, &failure_reason);
+    teardown_transport(&write_half, &connection).await;
 }
 
 fn expand_key_path_with(
@@ -660,8 +658,7 @@ fn expand_key_path_with(
 ) -> std::path::PathBuf {
     #[cfg(windows)]
     if raw.len() >= 14
-        && raw.is_char_boundary(14)
-        && raw[..13].eq_ignore_ascii_case("%userprofile%")
+        && raw.as_bytes()[..13].eq_ignore_ascii_case(b"%userprofile%")
         && matches!(raw.as_bytes()[13], b'\\' | b'/')
         && let Some(home) = env_var("USERPROFILE").filter(|h| !h.is_empty())
     {
@@ -862,6 +859,26 @@ mod tests {
                 ),
                 std::path::PathBuf::from(r"C:\home\tester").join("id_ed25519")
             );
+            assert_eq!(
+                expand_key_path_with(
+                    r"%UserProfile%\.ssh\id_ed25519",
+                    env_from(&[("USERPROFILE", r"C:\Users\tester")])
+                ),
+                std::path::PathBuf::from(r"C:\Users\tester").join(r".ssh\id_ed25519")
+            );
+            // Multi-byte UTF-8 characters spanning byte index 13 must never panic.
+            for non_ascii in [
+                r"C:\Users\René\.ssh\id_ed25519",
+                r"C:\Users\li张\.ssh\id_ed25519",
+            ] {
+                assert_eq!(
+                    expand_key_path_with(
+                        non_ascii,
+                        env_from(&[("USERPROFILE", r"C:\Users\tester")])
+                    ),
+                    std::path::PathBuf::from(non_ascii)
+                );
+            }
         }
         #[cfg(not(windows))]
         {

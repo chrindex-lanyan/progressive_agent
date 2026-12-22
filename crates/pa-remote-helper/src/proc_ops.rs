@@ -277,18 +277,7 @@ fn compare_version_names(a: &str, b: &str) -> std::cmp::Ordering {
             .map(|part| part.parse::<u64>().ok())
             .collect::<Vec<_>>()
     };
-    let pa = parse(a);
-    let pb = parse(b);
-    for (xa, xb) in pa.iter().zip(pb.iter()) {
-        let ord = match (xa, xb) {
-            (Some(na), Some(nb)) => na.cmp(nb),
-            _ => std::cmp::Ordering::Equal,
-        };
-        if ord != std::cmp::Ordering::Equal {
-            return ord;
-        }
-    }
-    pa.len().cmp(&pb.len()).then_with(|| a.cmp(b))
+    parse(a).cmp(&parse(b)).then_with(|| a.cmp(b))
 }
 
 fn latest_versioned_bin(versions_dir: &Path, sub_rel: &str) -> Option<PathBuf> {
@@ -1330,12 +1319,20 @@ fn read_bounded_stream<R: Read>(pipe: Option<R>, cap: usize) -> (Vec<u8>, bool) 
     if !truncated || !use_head_tail {
         return (raw, truncated);
     }
-    // Trim partial UTF-8 sequence split at the head/tail cut boundaries.
-    let head_valid_len = match std::str::from_utf8(&head) {
-        Ok(_) => head.len(),
-        Err(err) => err.valid_up_to(),
-    };
-    head.truncate(head_valid_len);
+    // Trim only a trailing incomplete multi-byte UTF-8 sequence split at the
+    // end of `head`, preserving valid output even after earlier non-UTF-8 bytes.
+    let trailing_cont = head
+        .iter()
+        .rev()
+        .take(3)
+        .take_while(|&&b| (b & 0b1100_0000) == 0b1000_0000)
+        .count();
+    let check_start = head.len().saturating_sub(trailing_cont + 1);
+    if let Err(err) = std::str::from_utf8(&head[check_start..])
+        && err.error_len().is_none()
+    {
+        head.truncate(check_start + err.valid_up_to());
+    }
     let mut tail_vec: Vec<u8> = tail.into_iter().collect();
     let skip_cont = tail_vec
         .iter()
@@ -1636,5 +1633,16 @@ echo REMOTE_OK
         assert!(text.starts_with("BUILD_START\n"));
         assert!(text.contains("bytes omitted"));
         assert!(text.ends_with("\nERROR: test failed\n"));
+
+        // An early invalid non-UTF-8 byte must not wipe the rest of `head`.
+        let mut with_bad_byte = b"PRE\xffPOST_HEAD_OK\n".to_vec();
+        with_bad_byte.extend_from_slice(&vec![b'x'; 2000]);
+        with_bad_byte.extend_from_slice(b"\nTAIL_OK\n");
+        let (clipped2, trunc2) =
+            read_bounded_stream(Some(std::io::Cursor::new(&with_bad_byte)), 512);
+        assert!(trunc2);
+        let text2 = String::from_utf8_lossy(&clipped2);
+        assert!(text2.contains("POST_HEAD_OK"), "head wiped: {text2}");
+        assert!(text2.ends_with("\nTAIL_OK\n"));
     }
 }

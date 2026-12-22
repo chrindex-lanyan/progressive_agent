@@ -739,7 +739,7 @@ impl RuntimeService {
         let mut display_args = prepared.arguments.clone();
         if is_blackboard && let Some(obj) = display_args.as_object_mut() {
             obj.insert("path".into(), json!(crate::blackboard::VIRTUAL_PATH));
-        } else if let Some(external_dir) = external_dir_display
+        } else if let Some(external_dir) = external_dir_display.as_deref()
             && let Some(obj) = display_args.as_object_mut()
         {
             obj.insert("path".into(), json!(external_dir));
@@ -965,6 +965,58 @@ impl RuntimeService {
                     "session.blackboard.changed",
                     json!({"session_id": session, "enabled": true}),
                 );
+            }
+        } else if let Some(external_dir) = external_dir_display.as_deref()
+            && let Some(obj) = outcome.result.as_object_mut()
+        {
+            let base = std::path::Path::new(external_dir);
+            let qualify = |rel: &str| {
+                let rel_path = std::path::Path::new(rel);
+                if rel.is_empty() || rel == "." {
+                    external_dir.to_owned()
+                } else if rel_path.is_absolute() {
+                    rel.to_owned()
+                } else {
+                    base.join(rel_path).to_string_lossy().into_owned()
+                }
+            };
+            if obj.get("path").is_some_and(Value::is_string) {
+                obj.insert("path".into(), json!(external_dir));
+            }
+            if slot.name == "file.glob"
+                && let Some(entries) = obj.get_mut("entries").and_then(Value::as_array_mut)
+            {
+                for item in entries {
+                    if let Some(m) = item.as_object_mut()
+                        && let Some(rel) = m.get("path").and_then(Value::as_str).map(str::to_owned)
+                    {
+                        m.insert("path".into(), json!(qualify(&rel)));
+                    }
+                }
+            }
+            if slot.name == "file.search" {
+                if let Some(matches) = obj.get_mut("matches").and_then(Value::as_array_mut) {
+                    for item in matches {
+                        if let Some(m) = item.as_object_mut()
+                            && let Some(rel) =
+                                m.get("path").and_then(Value::as_str).map(str::to_owned)
+                        {
+                            m.insert("path".into(), json!(qualify(&rel)));
+                        }
+                    }
+                }
+                if let Some(files) = obj.get_mut("files").and_then(Value::as_array_mut) {
+                    for item in files {
+                        if let Some(rel) = item.as_str().map(str::to_owned) {
+                            *item = json!(qualify(&rel));
+                        } else if let Some(m) = item.as_object_mut()
+                            && let Some(rel) =
+                                m.get("path").and_then(Value::as_str).map(str::to_owned)
+                        {
+                            m.insert("path".into(), json!(qualify(&rel)));
+                        }
+                    }
+                }
             }
         }
         let format_error = outcome.result["format_error"] == true;

@@ -689,7 +689,7 @@ details[open]>summary{margin-bottom:8px}
 .history-search-button .wf-icon{width:15px;height:15px}
 #export-panel .export-format-row{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:8px;margin-top:10px}
 #export-panel .export-format-row>label{margin:0;font-size:12px;color:var(--muted);white-space:nowrap}
-#export-panel .export-format-row>select{height:36px;min-height:36px}
+#export-panel .export-format-row>select{height:auto;min-height:36px;line-height:1.35}
 #export-panel .export-format-hint{margin:6px 0 0}
 #export-panel .export-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
 #export-panel .export-actions>button{flex:1 1 0;min-width:0;height:36px;min-height:36px}
@@ -5353,7 +5353,8 @@ div.settings-toggle-row{cursor:default}
   min-width:0;
   max-width:min(200px,100%);
   min-height:30px;
-  padding:4px 8px;
+  padding:4px 26px 4px 8px;
+  line-height:1.35;
   font-size:12.5px;
 }
 .subagent-session-page #team-observer-refresh{

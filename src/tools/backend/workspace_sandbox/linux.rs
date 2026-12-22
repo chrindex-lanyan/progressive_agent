@@ -248,18 +248,7 @@ fn compare_version_names(a: &str, b: &str) -> std::cmp::Ordering {
             .map(|part| part.parse::<u64>().ok())
             .collect::<Vec<_>>()
     };
-    let pa = parse(a);
-    let pb = parse(b);
-    for (xa, xb) in pa.iter().zip(pb.iter()) {
-        let ord = match (xa, xb) {
-            (Some(na), Some(nb)) => na.cmp(nb),
-            _ => std::cmp::Ordering::Equal,
-        };
-        if ord != std::cmp::Ordering::Equal {
-            return ord;
-        }
-    }
-    pa.len().cmp(&pb.len()).then_with(|| a.cmp(b))
+    parse(a).cmp(&parse(b)).then_with(|| a.cmp(b))
 }
 
 fn latest_versioned_bin(versions_dir: &Path, sub_rel: &str) -> Option<PathBuf> {
@@ -613,6 +602,22 @@ fn base() -> Result<std::process::Command, ToolError> {
     base_with_host_env(host_home.as_deref(), host_path.as_deref(), &[])
 }
 
+fn host_true_path() -> &'static str {
+    if Path::new("/usr/bin/true").exists() {
+        "/usr/bin/true"
+    } else {
+        "/bin/true"
+    }
+}
+
+fn host_bash_path() -> &'static str {
+    if Path::new("/usr/bin/bash").exists() {
+        "/usr/bin/bash"
+    } else {
+        "/bin/bash"
+    }
+}
+
 fn base_with_host_env(
     raw_home: Option<&Path>,
     host_path: Option<&OsStr>,
@@ -650,7 +655,11 @@ fn base_with_host_env(
             "/usr/lib64",
             "/usr/lib64",
         ]);
-        for (mount_path, usr_target) in [("/lib", "usr/lib"), ("/lib64", "usr/lib64")] {
+        for (mount_path, usr_target) in [
+            ("/bin", "usr/bin"),
+            ("/lib", "usr/lib"),
+            ("/lib64", "usr/lib64"),
+        ] {
             if std::fs::symlink_metadata(mount_path).is_ok_and(|m| m.is_dir()) {
                 probe.args(["--ro-bind", mount_path, mount_path]);
             } else {
@@ -658,7 +667,7 @@ fn base_with_host_env(
             }
         }
         probe
-            .args(["--", "/usr/bin/true"])
+            .args(["--", host_true_path()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -816,9 +825,10 @@ fn configure_probe(
     scope: Scope,
 ) -> Result<Option<BashReceipt>, ToolError> {
     let receipt = prepare_bash_receipt(command, scope)?;
+    let true_bin = host_true_path();
     let target = if scope == Scope::ReadOnlyView {
         let source = open(
-            Path::new("/usr/bin/true"),
+            Path::new(true_bin),
             OFlag::O_PATH | OFlag::O_CLOEXEC,
             Mode::empty(),
         )
@@ -832,11 +842,11 @@ fn configure_probe(
         );
         "/workspace/probe"
     } else {
-        "/usr/bin/true"
+        true_bin
     };
     command.arg("--");
     if receipt.is_some() {
-        command.args(["/usr/bin/bash", "-c"]);
+        command.args([host_bash_path(), "-c"]);
     }
     command.arg(target);
     Ok(receipt)
@@ -1904,5 +1914,36 @@ echo SYM_OK
             &["-c".into(), "echo ok".into()],
             &BTreeMap::new()
         ));
+
+        // Verify strict total-order transitivity on mixed numeric/non-numeric names.
+        let mut mixed = [
+            "v20.0.1",
+            "system-1.0",
+            "v18.2.0",
+            "v20.10.0-rc.1",
+            "v20.10.0-0.2",
+            "v20.10.0-1.0",
+            "v20.1.0",
+            "v20.1.0-alpha",
+        ];
+        mixed.sort_by(|a, b| compare_version_names(a, b));
+        for i in 0..mixed.len() {
+            for j in 0..mixed.len() {
+                for k in 0..mixed.len() {
+                    let ab = compare_version_names(mixed[i], mixed[j]);
+                    let bc = compare_version_names(mixed[j], mixed[k]);
+                    let ac = compare_version_names(mixed[i], mixed[k]);
+                    if ab.is_le() && bc.is_le() {
+                        assert!(
+                            ac.is_le(),
+                            "non-transitive: {} <= {} <= {}",
+                            mixed[i],
+                            mixed[j],
+                            mixed[k]
+                        );
+                    }
+                }
+            }
+        }
     }
 }

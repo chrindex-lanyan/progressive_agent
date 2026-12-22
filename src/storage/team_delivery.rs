@@ -550,13 +550,11 @@ impl Storage {
             .sum();
         let text_count = raw_texts.iter().filter(|t| t.is_some()).count();
         let per_member_cap = if total_raw > MAX_WAIT_SNAPSHOT_TEXT_BYTES && text_count > 0 {
-            (MAX_WAIT_SNAPSHOT_TEXT_BYTES / text_count)
-                .max(4096)
-                .min(MAX_WAIT_EXCERPT_BYTES)
+            (MAX_WAIT_SNAPSHOT_TEXT_BYTES / text_count).clamp(4096, MAX_WAIT_EXCERPT_BYTES)
         } else {
             MAX_WAIT_EXCERPT_BYTES
         };
-        for (row, output) in rows.iter_mut().zip(raw_texts.into_iter()) {
+        for (row, output) in rows.iter_mut().zip(raw_texts) {
             if let Some(text) = output {
                 let (excerpt, truncated) = bounded_wait_excerpt_with_limit(&text, per_member_cap);
                 row["untrusted_text"] = json!(excerpt);

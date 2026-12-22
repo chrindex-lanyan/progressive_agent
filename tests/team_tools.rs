@@ -467,6 +467,16 @@ async fn fixture_profile_options(
             env_allowlist: Vec::new(),
         },
     );
+    let host_script = temp.path().join("host-script.sh");
+    std::fs::write(&host_script, "#!/bin/sh\necho host\n").unwrap();
+    std::fs::set_permissions(&host_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    tool_settings.executors.insert(
+        "host_script".into(),
+        ExecutorSpec {
+            program: host_script,
+            env_allowlist: Vec::new(),
+        },
+    );
     let tools = Arc::new(ToolHost::new(&workspace, tool_settings).unwrap());
     let core = Core::new(store, 8);
     core.configure_catalog_runtime(tools, catalog, PromptSettings::default(), settings.clone())
@@ -1083,7 +1093,7 @@ async fn oversized_member_tool_arguments_are_a_bounded_denial() {
     fixture.mock.push(calls_message(vec![call(
         "write-1",
         "file_write",
-        json!({"path":"large.txt","content":"x".repeat(300 * 1024),"create_new":true}),
+        json!({"path":"large.txt","content":"x".repeat(550 * 1024),"create_new":true}),
     )]));
     fixture.mock.push(text_message("too large"));
 
@@ -1121,7 +1131,7 @@ async fn workspace_write_host_command_is_silently_denied_without_approvals() {
     fixture.mock.push(calls_message(vec![call(
         "command-1",
         "command_execute",
-        json!({"scripts":[{"executor":"python3","args":["-c","print('x')"]}]}),
+        json!({"scripts":[{"executor":"host_script","args":[]}]}),
     )]));
     fixture.mock.push(text_message("host command denied"));
 
@@ -3618,6 +3628,16 @@ async fn multi_model_team_fixture(max_team_members: u32) -> Fixture {
         "python3".into(),
         ExecutorSpec {
             program: "/usr/bin/python3".into(),
+            env_allowlist: Vec::new(),
+        },
+    );
+    let host_script = temp.path().join("host-script.sh");
+    std::fs::write(&host_script, "#!/bin/sh\necho host\n").unwrap();
+    std::fs::set_permissions(&host_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    tool_settings.executors.insert(
+        "host_script".into(),
+        ExecutorSpec {
+            program: host_script,
             env_allowlist: Vec::new(),
         },
     );

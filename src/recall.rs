@@ -451,7 +451,7 @@ fn validate_search(args: &mut Search, all: &[Source<'_>]) -> Result<(), RpcError
         || args.query.trim().is_empty()
         || !matches!(args.case_mode.as_str(), "sensitive" | "ascii_insensitive")
         || !(1..=8).contains(&args.limit)
-        || !(64..=512).contains(&args.snippet_bytes)
+        || !(64..=2048).contains(&args.snippet_bytes)
         || args.neighbor_events > 1
         || args.event_kinds.iter().any(|v| {
             !matches!(
@@ -988,7 +988,7 @@ fn get(
     previous: &[Previous],
     max_bytes: usize,
 ) -> Result<Value, RpcError> {
-    if args.event_id.is_nil() || args.max_bytes == 0 || args.max_bytes > 2048 {
+    if args.event_id.is_nil() || args.max_bytes == 0 || args.max_bytes > 16_384 {
         return Err(RpcError::invalid_params("invalid recall read limit"));
     }
     let source = all
@@ -1390,7 +1390,7 @@ pub(crate) fn validate_frozen(
             return Err(fail("recall_evidence_invalid"));
         }
         if let Some(text) = cursor {
-            if text.len() > 2048 {
+            if text.len() > 16_384 {
                 return Err(fail("recall_cursor_invalid"));
             }
             args.cursor = None;
@@ -1453,7 +1453,7 @@ pub(crate) fn validate_frozen(
         let start = number(&result["start_offset"])?;
         let end = number(&result["next_offset"])?;
         if args.max_bytes == 0
-            || args.max_bytes > 2048
+            || args.max_bytes > 16_384
             || Some(start) != args.offset
             || start < range.0
             || end > range.1

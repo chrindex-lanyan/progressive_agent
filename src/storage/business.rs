@@ -315,8 +315,11 @@ impl Storage {
         let content = if pending_only {
             "content"
         } else {
-            "CASE WHEN origin IN ('team_completion','team_manual_completion','team_message')
-                  THEN substr(content,1,241) ELSE content END"
+            "CASE WHEN origin IN ('team_completion','team_manual_completion')
+                  THEN substr(content,1,241)
+                  WHEN origin = 'team_message' AND length(content) > 4096
+                  THEN substr(content,1,4096)
+                  ELSE content END"
         };
         let query = format!(
             "SELECT id,session_id,operation_id,{content},created_at,consumed_by,origin,{images}

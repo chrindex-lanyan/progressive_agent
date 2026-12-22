@@ -1418,9 +1418,10 @@ fn command_context_risks(
         value.contains("://")
             || value.contains("$(")
             || value.contains('`')
-            || Path::new(value)
-                .components()
-                .any(|c| matches!(c, Component::ParentDir))
+            || (!name.eq_ignore_ascii_case("PATH")
+                && Path::new(value)
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir)))
             || (!is_safe_baseline_env_key(name) && is_cross_workspace_windows_token(value, root))
     }) {
         reasons.push("command_environment_risk".into());

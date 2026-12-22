@@ -1116,9 +1116,12 @@ fn command_context_risks(
         v.contains("://")
             || v.contains("$(")
             || v.contains(char::from(96))
-            || Path::new(v)
-                .components()
-                .any(|c| matches!(c, Component::ParentDir))
+            // Host PATH is frozen/overwritten by the sandbox and may legitimately
+            // contain relative parent segments like `/opt/foo/../bar`.
+            || (name != "PATH"
+                && Path::new(v)
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir)))
             // PATH and baseline user-home/toolchain env vars are safe host
             // prefixes; model overrides remain rejected by freeze_environment.
             || (!is_safe_baseline_env_key(name)

@@ -304,7 +304,14 @@ async fn recall_shared_quota_counts_duplicates_and_survives_storage_reopen() {
     f.runtime.call(f.session, run, &step, &again).await.unwrap();
     assert_eq!(outcome(&f, &again).await["result"]["status"], "duplicate");
     let args = json!({"view_ref":found["result"]["view_ref"],"event_id":id});
-    for expected in ["ok", "duplicate"] {
+    for expected in [
+        "ok",
+        "duplicate",
+        "duplicate",
+        "duplicate",
+        "duplicate",
+        "duplicate",
+    ] {
         let get = slot("context.event.get", args.clone());
         f.runtime.call(f.session, run, &step, &get).await.unwrap();
         assert_eq!(outcome(&f, &get).await["result"]["status"], expected);
@@ -322,9 +329,9 @@ async fn recall_shared_quota_counts_duplicates_and_survives_storage_reopen() {
     let read = |r: &AssetRef| f.runtime.store.lock().unwrap().read_asset(r);
     let (count, bytes, prior) =
         crate::recall::previous(&read, &h, f.session, run, u64::MAX).unwrap();
-    assert_eq!(count, 5);
-    assert_eq!(prior.len(), 4);
-    assert!(bytes < 16384);
+    assert_eq!(count, crate::recall::MAX_CALLS + 1);
+    assert_eq!(prior.len(), crate::recall::MAX_CALLS);
+    assert!(bytes < crate::recall::MAX_RUN_BYTES);
     let session = f.session;
     let workspace = f.workspace.clone();
     let data = f._temp.path().join("data");
@@ -338,7 +345,10 @@ async fn recall_shared_quota_counts_duplicates_and_survives_storage_reopen() {
     let (count2, bytes2, prior2) =
         crate::recall::previous(&|r| store.read_asset(r), &recovered, session, run, u64::MAX)
             .unwrap();
-    assert_eq!((count2, bytes2, prior2.len()), (count, bytes, 4));
+    assert_eq!(
+        (count2, bytes2, prior2.len()),
+        (count, bytes, crate::recall::MAX_CALLS)
+    );
     drop(store);
     drop(temp);
 }
@@ -389,7 +399,7 @@ async fn recall_disabled_member_and_stop_deny_before_history_access() {
 async fn recall_registry_is_opt_in_and_matches_named_and_generic_help() {
     use tool_description::Version::{OptionalV2, RequiredV1};
     for (version, expected_delta) in [
-        (OptionalV2, 2_678),
+        (OptionalV2, 2_683),
         (RequiredV1, super::R02_MAIN_SCHEMA_BUDGET_DELTA),
     ] {
         let mut f = fixture(Vec::new(), settings()).await;
@@ -434,17 +444,20 @@ async fn recall_cumulative_result_bytes_include_metadata_and_failures() {
     let (f, run, step, _) = seeded().await;
     let mut total = 0usize;
     let mut limited = false;
-    for query in ["old", "ld", "d", "o"] {
+    for query in ["old", "ld", "d", "o", "ol", "old ", "ld ", "d o"] {
         let call = slot(
             "context.search",
-            json!({"query":query,"limit":8,"snippet_bytes":512}),
+            json!({"query":query,"limit":8,"snippet_bytes":2048}),
         );
         f.runtime.call(f.session, run, &step, &call).await.unwrap();
         let value = outcome(&f, &call).await;
         let bytes = encode(&value).unwrap().len();
-        assert!(bytes <= 8192);
+        assert!(bytes <= crate::recall::MAX_RESULT);
         total += bytes;
-        assert!(total <= 16384, "run returned {total} bytes");
+        assert!(
+            total <= crate::recall::MAX_RUN_BYTES,
+            "run returned {total} bytes"
+        );
         if value["status"] == "failed" {
             assert_eq!(value["result"]["message"], "recall_budget_exceeded");
             limited = true;
@@ -452,7 +465,7 @@ async fn recall_cumulative_result_bytes_include_metadata_and_failures() {
     }
     assert!(
         limited,
-        "fixture must exhaust bytes before admitting four full results"
+        "fixture must exhaust bytes before admitting eight full results"
     );
 }
 

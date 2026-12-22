@@ -1268,25 +1268,87 @@ fn read_bounded_stream<R: Read>(pipe: Option<R>, cap: usize) -> (Vec<u8>, bool) 
     let Some(mut reader) = pipe else {
         return (Vec::new(), false);
     };
-    let mut out = Vec::new();
+    const MARKER_RESERVE: usize = 64;
+    let use_head_tail = cap >= 256;
+    let body_budget = cap.saturating_sub(MARKER_RESERVE);
+    let head_cap = body_budget * 2 / 5;
+    let tail_cap = body_budget.saturating_sub(head_cap);
+
+    let mut raw = Vec::new();
+    let mut head = Vec::new();
+    let mut tail: VecDeque<u8> = VecDeque::new();
     let mut truncated = false;
+    let mut total_bytes: u64 = 0;
     let mut chunk = [0u8; 4096];
+    let push_tail = |tail: &mut VecDeque<u8>, slice: &[u8], limit: usize| {
+        if limit == 0 || slice.is_empty() {
+            return;
+        }
+        if slice.len() >= limit {
+            tail.clear();
+            tail.extend(slice[slice.len() - limit..].iter().copied());
+        } else {
+            let overflow = tail.len().saturating_add(slice.len()).saturating_sub(limit);
+            if overflow > 0 {
+                tail.drain(..overflow);
+            }
+            tail.extend(slice.iter().copied());
+        }
+    };
     while let Ok(n) = reader.read(&mut chunk) {
         if n == 0 {
             break;
         }
-        let room = cap.saturating_sub(out.len());
-        if room > 0 {
-            let take = n.min(room);
-            out.extend_from_slice(&chunk[..take]);
-            if take < n {
-                truncated = true;
+        total_bytes = total_bytes.saturating_add(n as u64);
+        let data = &chunk[..n];
+        if !truncated {
+            let room = cap.saturating_sub(raw.len());
+            if data.len() <= room {
+                raw.extend_from_slice(data);
+                continue;
             }
-        } else {
             truncated = true;
+            if !use_head_tail {
+                raw.extend_from_slice(&data[..room]);
+                continue;
+            }
+            // Transition once on overflow: keep 40% head + 60% rolling tail.
+            let initial_head_len = raw.len().min(head_cap);
+            head.extend_from_slice(&raw[..initial_head_len]);
+            let rest_of_raw = &raw[initial_head_len..];
+            push_tail(&mut tail, rest_of_raw, tail_cap);
+            raw.clear();
+            raw.shrink_to_fit();
+            push_tail(&mut tail, data, tail_cap);
+        } else if use_head_tail {
+            push_tail(&mut tail, data, tail_cap);
         }
     }
-    (out, truncated)
+    if !truncated || !use_head_tail {
+        return (raw, truncated);
+    }
+    // Trim partial UTF-8 sequence split at the head/tail cut boundaries.
+    let head_valid_len = match std::str::from_utf8(&head) {
+        Ok(_) => head.len(),
+        Err(err) => err.valid_up_to(),
+    };
+    head.truncate(head_valid_len);
+    let mut tail_vec: Vec<u8> = tail.into_iter().collect();
+    let skip_cont = tail_vec
+        .iter()
+        .take(3)
+        .take_while(|&&b| (b & 0b1100_0000) == 0b1000_0000)
+        .count();
+    if skip_cont > 0 {
+        tail_vec.drain(..skip_cont);
+    }
+    let omitted = total_bytes.saturating_sub((head.len() + tail_vec.len()) as u64);
+    let marker = format!("\n... [{omitted} bytes omitted] ...\n");
+    let mut out = Vec::with_capacity(head.len() + marker.len() + tail_vec.len());
+    out.extend_from_slice(&head);
+    out.extend_from_slice(marker.as_bytes());
+    out.extend_from_slice(&tail_vec);
+    (out, true)
 }
 
 fn pump_pipe_to_ring<R: Read>(pipe: Option<R>, inner: Arc<Mutex<JobEntry>>) {
@@ -1547,5 +1609,29 @@ echo REMOTE_OK
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(String::from_utf8_lossy(&out.stdout).contains("REMOTE_OK"));
+    }
+
+    #[test]
+    fn read_bounded_stream_preserves_head_and_tail_when_overflowing() {
+        let head = b"BUILD_START\n";
+        let middle = "中".repeat(1200);
+        let tail = b"\nERROR: test failed\n";
+        let mut payload = Vec::new();
+        payload.extend_from_slice(head);
+        payload.extend_from_slice(middle.as_bytes());
+        payload.extend_from_slice(tail);
+
+        let (exact, truncated_exact) =
+            read_bounded_stream(Some(std::io::Cursor::new(&payload)), payload.len());
+        assert!(!truncated_exact);
+        assert_eq!(exact, payload);
+
+        let (clipped, truncated) = read_bounded_stream(Some(std::io::Cursor::new(&payload)), 512);
+        assert!(truncated);
+        assert!(clipped.len() <= 512, "len {} > 512", clipped.len());
+        let text = String::from_utf8_lossy(&clipped);
+        assert!(text.starts_with("BUILD_START\n"));
+        assert!(text.contains("bytes omitted"));
+        assert!(text.ends_with("\nERROR: test failed\n"));
     }
 }

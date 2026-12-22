@@ -1086,3 +1086,72 @@ pub use unsupported::{PreparedTool, ToolHost};
 #[cfg(all(test, target_os = "linux", not(target_env = "uclibc")))]
 #[path = "../tests/unit/tools/tests.rs"]
 mod tests;
+
+/// Build a bounded inline preview for command output.
+/// When `text` exceeds `limit` and `limit >= 256`, keeps ~40% head and ~60% tail
+/// separated by an omission marker so compiler errors, stack traces, and test
+/// summaries at the bottom remain visible without reading the full artifact.
+/// For tiny limits (`limit < 256`), keeps a plain UTF-8 prefix.
+pub(crate) fn preview_head_tail(text: &str, limit: usize) -> (String, bool) {
+    if text.len() <= limit {
+        return (text.to_owned(), false);
+    }
+    if limit < 256 {
+        let mut end = limit.min(text.len());
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        return (text[..end].to_owned(), true);
+    }
+    const MARKER_RESERVE: usize = 80;
+    let body_budget = limit.saturating_sub(MARKER_RESERVE);
+    let head_budget = body_budget * 2 / 5;
+    let tail_budget = body_budget.saturating_sub(head_budget);
+
+    let mut head_end = head_budget.min(text.len());
+    while head_end > 0 && !text.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = text.len().saturating_sub(tail_budget);
+    while tail_start < text.len() && !text.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    if tail_start <= head_end {
+        let mut end = limit.min(text.len());
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        return (text[..end].to_owned(), true);
+    }
+    let omitted = tail_start.saturating_sub(head_end);
+    let marker = format!("\n... [{omitted} bytes omitted; full output saved in artifact] ...\n");
+    let mut out =
+        String::with_capacity((head_end + marker.len() + (text.len() - tail_start)).min(limit));
+    out.push_str(&text[..head_end]);
+    out.push_str(&marker);
+    out.push_str(&text[tail_start..]);
+    (out, true)
+}
+
+#[cfg(test)]
+mod preview_head_tail_tests {
+    use super::preview_head_tail;
+
+    #[test]
+    fn head_tail_preserves_top_and_bottom_and_respects_utf8_and_tiny_limits() {
+        assert_eq!(preview_head_tail("short", 1024), ("short".into(), false));
+        // Tiny limits preserve legacy head-prefix behavior for existing unit tests.
+        assert_eq!(preview_head_tail("abcdefgh", 4), ("abcd".into(), true));
+
+        let head = "HEADER_LINE: build started\n";
+        let middle = "中".repeat(2000);
+        let tail = "\nERROR[E0308]: mismatched types\ntest result: FAILED. 1 failed\n";
+        let full = format!("{head}{middle}{tail}");
+        let (preview, truncated) = preview_head_tail(&full, 512);
+        assert!(truncated);
+        assert!(preview.len() <= 512, "preview len {} > 512", preview.len());
+        assert!(preview.starts_with(head));
+        assert!(preview.contains("bytes omitted; full output saved in artifact"));
+        assert!(preview.ends_with(tail));
+    }
+}

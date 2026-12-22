@@ -3470,16 +3470,16 @@ fn stream_result(
     let len = bytes.len();
     let (text, encoding) = crate::platform::decode_command_output(&bytes);
     let utf8_exact = encoding == "utf-8";
-    let preview = preview_text(&text, preview_limit);
+    let (preview, preview_truncated) = crate::tools::preview_head_tail(&text, preview_limit);
     let mut value = json!({
         "preview": preview,
         "bytes": len,
         "sha256": digest,
         "complete": complete,
-        "preview_truncated": preview.len() != text.len(),
+        "preview_truncated": preview_truncated,
         "encoding": encoding,
     });
-    if len > preview_limit || !utf8_exact || preview.len() != text.len() {
+    if len > preview_limit || !utf8_exact || preview_truncated {
         let asset = artifact(
             bytes,
             if utf8_exact {

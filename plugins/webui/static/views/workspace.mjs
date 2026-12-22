@@ -1034,6 +1034,12 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
   scroller.addEventListener('click',event=>{observeOuterScroll();holdCard(event);syncHistoryControls();rememberScroll();},{capture:true});
   scroller.addEventListener('focusin',event=>{if(!restoringFocus)holdCard(event);});
   let scrollSyncRaf=0;
+  function cancelPendingScrollSync(){
+    if(scrollSyncRaf&&typeof globalThis.cancelAnimationFrame==='function'){
+      globalThis.cancelAnimationFrame(scrollSyncRaf);
+      scrollSyncRaf=0;
+    }
+  }
   function scheduleScrollSync(){
     if(typeof globalThis.requestAnimationFrame!=='function'){
       syncHistoryControls();rememberScroll();
@@ -1041,7 +1047,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     }
     if(!scrollSyncRaf)scrollSyncRaf=globalThis.requestAnimationFrame(()=>{
       scrollSyncRaf=0;
-      syncHistoryControls();rememberScroll();
+      observeOuterScroll();syncHistoryControls();
     });
   }
   scroller.addEventListener('wheel',event=>{
@@ -1093,7 +1099,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       previewRaf=0;
     }
   }
-  function clearTranscript(){cancelPendingPreviewFrame();runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();turnGroupsByKey.clear();reasoningNodesByKey.clear();turnFoldOpen.clear();windowRevision=0;windowUnitKeys=[];lastWindow={start:0,end:0,total:0};pendingJump=null;windowShiftDirection=null;foldOps=null;lastRunsState=null;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
+  function clearTranscript(){cancelPendingPreviewFrame();cancelPendingScrollSync();runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();turnGroupsByKey.clear();reasoningNodesByKey.clear();turnFoldOpen.clear();windowRevision=0;windowUnitKeys=[];lastWindow={start:0,end:0,total:0};pendingJump=null;windowShiftDirection=null;foldOps=null;lastRunsState=null;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
   function initialHistory(scroller,transcript,session){
     const welcome=$('transcript-empty');
     welcome.hidden=!!session||rowsByKey.size>0;

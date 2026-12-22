@@ -106,3 +106,23 @@ test('omitting onPreviewChange preserves the legacy full render callback',async 
   f.frame('model.preview',modelPreview(1));
   assert.equal(f.renders.length,before+1);assert.equal(f.node('preview-text').textContent,'Frame 1');
 });
+
+test('ring eviction keeping events.size constant still invalidates acceptPreview fast path',async t=>{
+  const {acceptPreview,retainRecords} = await import('../../static/state.mjs');
+  const f=fixture(t);await f.events.reconcile();
+  const limits={count:4,bytes:1024*1024};
+  retainRecords(f.state.events,[
+    {seq:'1',event_id:'e1',type:'audit.note'},
+    {seq:'2',event_id:'e2',type:'audit.note'},
+    {seq:'3',event_id:'e3',type:'audit.note'},
+    {seq:'4',event_id:'e4',type:'audit.note'},
+  ],limits);
+  assert.equal(f.state.events.size,4);
+  assert.equal(acceptPreview(f.state,{session_id:'fixture',...modelPreview(1)}),true);
+  // Retaining a terminal model.failed evicts e1 so events.size stays 4.
+  retainRecords(f.state.events,[
+    {seq:'5',event_id:'e5',type:'model.failed',session_id:'fixture',payload:{run_id:'run',step_id:'step',attempt_id:'try'}},
+  ],limits);
+  assert.equal(f.state.events.size,4);
+  assert.equal(acceptPreview(f.state,{session_id:'fixture',...modelPreview(2)}),false);
+});

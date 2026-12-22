@@ -341,11 +341,18 @@ export function createUsageView(state) {
   function hideCompaction() { setHidden('usage-compaction', true); setHidden('usage-predicted-trigger', true); setHidden('usage-compaction-history', true); }
   let lastRenderSig = null;
   function render() {
+    if (historyEpoch !== state.epoch) {
+      historyEpoch = state.epoch;
+      historyLimit = COMPACTION_HISTORY_INITIAL;
+      historySig = '';
+      const box = $('usage-compaction-history');
+      if (box) box.open = false;
+    }
     const session = state.session;
     const usage = state.data?.usage ?? null;
     const sig = JSON.stringify([
       session?.id ?? null,
-      state.sessionEpoch ?? null,
+      state.epoch ?? null,
       historyLimit,
       usage,
       state.data?.window ?? null,
@@ -474,13 +481,6 @@ export function createUsageView(state) {
     if (compaction.visible && triggerText) set('usage-compaction-trigger', triggerText);
     setHidden('usage-predicted-trigger', compaction.visible || !triggerText);
     if (!compaction.visible && triggerText) set('usage-predicted-trigger', triggerText);
-    if (historyEpoch !== state.epoch) {
-      historyEpoch = state.epoch;
-      historyLimit = COMPACTION_HISTORY_INITIAL;
-      historySig = '';
-      const box = $('usage-compaction-history');
-      if (box) box.open = false;
-    }
     const histBox = $('usage-compaction-history');
     const histList = $('usage-compaction-history-list');
     const histMore = $('usage-compaction-history-more');

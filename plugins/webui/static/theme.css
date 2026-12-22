@@ -361,7 +361,7 @@ input[type="checkbox"]:focus-visible, input[type="radio"]:focus-visible {
 input, select, textarea, #session-search,
 .settings-dialog input, .settings-dialog select,
 .composer #composer-input, .composer textarea {
-  background: var(--field-bg);
+  background-color: var(--field-bg);
   color: var(--text);
   border-color: var(--field-line);
 }

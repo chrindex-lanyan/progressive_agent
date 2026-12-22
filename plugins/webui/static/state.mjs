@@ -151,7 +151,15 @@ export function sessionIdFromHash(hash) {
   const match=/^#session=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(memberPageFromHash(hash)?.parent ?? String(hash??''));
   return match?match[1].toLowerCase():null;
 }
+const mapRevs = new WeakMap();
+function bumpMapRev(map) {
+  mapRevs.set(map, (mapRevs.get(map) ?? 0) + 1);
+}
+function mapRev(map) {
+  return mapRevs.get(map) ?? 0;
+}
 export function selectSession(s,session) {
+  previewGuard.delete(s);
   s.epoch++; s.session=session; s.data=null; s.sessionStateStale=false; s.events=new Map(); s.messages=new Map();
   s.eventCursor='0'; s.transcriptCursor='0'; s.timeline=timeline(); s.preview=null; s.retiredPreviewKeys=new Set();
   s.promptDirty=false; s.modelDirty=false; s.modelOptimistic=null; s.approvals=[]; s.approvalMutation=0; s.questions=[];
@@ -169,6 +177,7 @@ export function mergeRecords(map,records,idField='event_id') {
     if (typeof key !== 'string' || !key) throw new Error('Missing durable record identity');
     map.set(key,record);
   }
+  if (records.length) bumpMapRev(map);
   return [...map.values()].sort((a,b)=>decimal(a.seq)<decimal(b.seq)?-1:decimal(a.seq)>decimal(b.seq)?1:0);
 }
 // Retained JSON is charged at three bytes per UTF-16 unit (covers UTF-8 and
@@ -188,6 +197,7 @@ export function retainRecords(map,records,limits,idField='event_id') {
     bytes+=size;first=i;
   }
   for(let i=0;i<first;i++)map.delete(sorted[i][idField]);
+  if (first > 0) bumpMapRev(map);
   return {bytes,dropped:first,firstSeq:sorted[first]?.seq};
 }
 export const RETIRED_PREVIEW_LIMIT=1024;
@@ -286,7 +296,18 @@ export function acceptPreview(s,p) {
   const key=previewKey(p);
   if (s.retiredPreviewKeys.has(key)) return false;
   const guard=previewGuard.get(s);
-  const sameAttempt=!!(guard&&guard.sessionId===p.session_id&&guard.key===key&&guard.eventsSize===s.events.size&&guard.messagesSize===s.messages.size&&s.preview&&previewKey(s.preview)===key);
+  const sameAttempt=!!(guard
+    && guard.sessionId===p.session_id
+    && guard.key===key
+    && guard.eventsMap===s.events
+    && guard.messagesMap===s.messages
+    && guard.eventsRev===mapRev(s.events)
+    && guard.messagesRev===mapRev(s.messages)
+    && guard.eventsSize===s.events.size
+    && guard.messagesSize===s.messages.size
+    && guard.eventCursor===s.eventCursor
+    && guard.transcriptCursor===s.transcriptCursor
+    && s.preview&&previewKey(s.preview)===key);
   if (!sameAttempt) {
     if (publishedResponse(s,p)) return false;
     for (const e of s.events.values()) {
@@ -296,7 +317,18 @@ export function acceptPreview(s,p) {
   }
   if (s.preview && previewKey(s.preview)!==key) retirePreview(s,previewKey(s.preview));
   s.preview=p;
-  previewGuard.set(s,{sessionId:p.session_id,key,eventsSize:s.events.size,messagesSize:s.messages.size});
+  previewGuard.set(s,{
+    sessionId:p.session_id,
+    key,
+    eventsMap:s.events,
+    messagesMap:s.messages,
+    eventsRev:mapRev(s.events),
+    messagesRev:mapRev(s.messages),
+    eventsSize:s.events.size,
+    messagesSize:s.messages.size,
+    eventCursor:s.eventCursor,
+    transcriptCursor:s.transcriptCursor,
+  });
   return true;
 }
 export function clearPreview(s) { previewGuard.delete(s); if(s.preview) retirePreview(s,previewKey(s.preview)); s.preview=null; }

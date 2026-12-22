@@ -43,7 +43,7 @@ export function usableThinkingLevel(policy, id, mapping, maxOutput) {
 }
 
 function thinkingHint(policy) {
-  const seed = '开启时预填最多 4 个可用挡位。';
+  const seed = '开启时预填最多 5 个可用挡位，并默认设为 high。';
   if (policy.mode !== 'chat_effort' && policy.mode !== 'responses_effort') {
     return '仅添加端点和模型实际支持的选项。' + seed + '保存后由 Core 校验。';
   }
@@ -57,12 +57,11 @@ function thinkingHint(policy) {
 }
 
 function defaultLevelSeed(policy, maxLevels) {
-  const limit = Math.max(0, Math.min(4, Number.isSafeInteger(maxLevels) ? maxLevels : 4));
+  const limit = Math.max(0, Math.min(5, Number.isSafeInteger(maxLevels) ? maxLevels : 5));
   if (!limit) return [];
   if (policy.mode === 'anthropic_thinking') {
     const preferred = ['low','medium','high','max'].filter(id => policy.efforts.includes(id));
-    const ids = [...preferred];
-    for (const id of policy.efforts) if (ids.length < limit && !ids.includes(id)) ids.push(id);
+    const ids = preferred.length ? preferred : policy.efforts.slice(0, limit);
     if (!ids.length) {
       const id = policy.modes.includes('adaptive') ? 'adaptive' : policy.modes[0];
       if (!id) return [];
@@ -79,7 +78,7 @@ function defaultLevelSeed(policy, maxLevels) {
   }
   const preferred = policy.mode === 'deepseek'
     ? ['none','low','high','max']
-    : ['none','low','medium','high'];
+    : ['none','low','medium','high','max'];
   const ids = preferred.filter(id => policy.efforts.includes(id));
   for (const id of policy.efforts) if (ids.length < limit && !ids.includes(id)) ids.push(id);
   return ids.slice(0, limit).map(id => ({
@@ -216,6 +215,7 @@ export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit
         if (seed.mapping) mappings.set(seed.id, seed.mapping);
         if (seed.manualBudget) pendingBudgets.set(seed.id, '');
       }
+      if (usable().includes('high')) defaultLevel = 'high';
     }
     publish(); render();
   };

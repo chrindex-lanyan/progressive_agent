@@ -33,6 +33,8 @@ input,select,textarea{width:100%;min-width:0;border:1px solid var(--field-line);
 /* WebKitGTK gives native selects an extra ~8px intrinsic height; normalize
    select appearance consistently across WebKitGTK and Chromium. */
 select{appearance:none;-webkit-appearance:none;line-height:1.35;padding-right:28px;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath fill='none' stroke='%2378756e' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round' d='M3 4.5L6 7.5L9 4.5'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 9px center;background-size:12px 12px}
+:root[data-theme="dark"] select{background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath fill='none' stroke='%23a3a3a3' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round' d='M3 4.5L6 7.5L9 4.5'/%3E%3C/svg%3E")}
+@media(forced-colors:active){select{appearance:auto;-webkit-appearance:auto;padding-right:10px;background-image:none}}
 textarea{resize:vertical;line-height:1.6}
 input[type=checkbox]{width:auto;accent-color:var(--blue)}
 label{display:block;font-size:12px;font-weight:500;margin:8px 0 4px;color:var(--muted-strong)}
@@ -804,7 +806,13 @@ details[open]>summary{margin-bottom:8px}
 .settings-foot #settings-reload{flex:none;margin-right:0}
 .settings-foot-feedback{flex:1 1 auto;min-width:0;display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px}
 .settings-foot-feedback>.status{margin:0;font-size:12px;line-height:1.4;overflow-wrap:anywhere}
-.settings-foot-feedback>.status:empty,.settings-foot-feedback>#settings-dirty:empty,.settings-foot-feedback>.status:not(:empty)~#settings-dirty[data-state="clean"],.settings-foot-feedback>.settings-foot-restart:not([hidden])~#settings-dirty[data-state="clean"]{display:none}
+.settings-foot-feedback>.status:empty,.settings-foot-feedback>#settings-dirty:empty,.settings-foot-feedback>.status:not([hidden]):not(:empty)~#settings-dirty[data-state="clean"],.settings-foot-feedback>.settings-foot-restart:not([hidden])~#settings-dirty[data-state="clean"]{display:none}
+.settings-foot-feedback:not(:has(> :not([hidden]):not(:empty))){display:none}
+@media(max-width:960px){
+  .settings-dialog>.settings-foot{flex-wrap:wrap;gap:8px}
+  .settings-foot-feedback{order:-1;flex:1 1 100%}
+  .settings-foot>.actions,.settings-foot-actions{flex-wrap:wrap}
+}
 .settings-foot-feedback>#settings-dirty{margin:0;min-height:0;font-size:12px;line-height:1.4;color:var(--muted)}
 .settings-foot-restart{margin:0;padding:3px 10px;border:1px solid var(--warn-line);border-radius:999px;background:var(--warn-bg);color:var(--warn);font-size:12px;font-weight:500;line-height:1.35;max-width:100%;overflow-wrap:anywhere}
 .settings-foot>.actions,.settings-foot-actions{flex:none;display:flex;align-items:center;justify-content:flex-end;gap:8px;margin:0;margin-left:auto}
@@ -1020,7 +1028,6 @@ div.settings-toggle-row{cursor:default}
 .settings-system-grid dt{font-size:var(--text-xs);color:var(--muted)}
 .settings-warning{color:var(--warn);font-size:12px;padding:7px 0;border-bottom:1px dashed var(--line);overflow-wrap:anywhere}
 #settings-system-warnings .empty{list-style:none}
-#settings-dirty{min-height:1.2em;margin:12px 0 2px}
 #settings-panel-ingress .settings-grid{margin-bottom:8px}
 #settings-panel-ingress .settings-field textarea{min-height:76px}
 .settings-readonly{border:1px solid var(--line-soft);border-radius:9px;padding:12px 14px;margin:8px 0 12px;background:var(--soft)}
@@ -2593,13 +2600,13 @@ div.settings-toggle-row{cursor:default}
   color:var(--muted-strong);
   transform:translateY(1px);
 }
-:root[data-style="material-design"] :is(#settings-dialog,#inspector) :is(h1,h2,h3,h4,h5,h6,dt):has(> .field-help-trigger){
+:root[data-style="material-design"] :is(#settings-dialog,#inspector,#workspace-lifecycle) :is(h1,h2,h3,h4,h5,h6,dt):has(> .field-help-trigger){
   display:flex;
   align-items:center;
   flex-wrap:wrap;
   gap:2px .35rem;
 }
-:root[data-style="material-design"] :is(#settings-dialog,#inspector) :is(h1,h2,h3,h4,h5,h6,dt):has(> .field-help-trigger) > .field-help-trigger,
+:root[data-style="material-design"] :is(#settings-dialog,#inspector,#workspace-lifecycle) :is(h1,h2,h3,h4,h5,h6,dt):has(> .field-help-trigger) > .field-help-trigger,
 :root[data-style="material-design"] .field-help-heading > .field-help-trigger{
   margin-inline-start:0;
 }

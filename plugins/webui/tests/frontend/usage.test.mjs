@@ -547,6 +547,25 @@ test('compaction history stays collapsed by default, paginates 5 at a time, and 
   more.onclick();
   assert.equal(f.node('usage-compaction-history-list').children.length, 7);
   assert.equal(more.hidden, true);
+
+  // Switching to a new session (epoch++) resets historyLimit and allows
+  // expanding "显示更多" again without hitting a stale memoization signature.
+  f.state.epoch += 1;
+  f.state.session = {id: 'session-2'};
+  f.state.data = null;
+  f.view.render();
+  f.state.data = {usage: {
+    requests: 10, missing_usage: 0, totals: null, budget: {},
+    compaction: {
+      mode: 'manual', summary_requests: 3, covered_count: 20, before: 900_000, after: 300_000,
+      history_total: 7, history: rows,
+    },
+  }};
+  f.view.render();
+  assert.equal(f.node('usage-compaction-history-list').children.length, 5);
+  assert.equal(more.hidden, false);
+  more.onclick();
+  assert.equal(f.node('usage-compaction-history-list').children.length, 7);
 });
 
 test('compaction predicted trigger renders token units with protocol provenance and token history rows', t => {

@@ -523,10 +523,11 @@ test('settings and session tools share a centered measure and consistent disclos
   assert.match(styles, /#inspector-session-space \.actions button:not\(\.field-help-trigger\):not\(\.icon-button\):not\(\.list-fold-toggle\),\s*:root\[data-style="material-design"\] #inspector-session-space > details button:not\(\.field-help-trigger\):not\(\.icon-button\):not\(\.list-fold-toggle\)\{[^}]*min-height:32px/);
   assert.match(styles, /:root\[data-style="material-design"\] \.field-help-trigger\{[^}]*width:18px;\s*height:18px;/);
   assert.match(styles, /:root\[data-style="material-design"\] \.field-help-trigger::before\{[^}]*transform:translateY\(1px\)/);
-  assert.match(styles, /:root\[data-style="material-design"\] :is\(#settings-dialog,#inspector\) :is\(h1,h2,h3,h4,h5,h6,dt\):has\(> \.field-help-trigger\)\{[^}]*display:flex;[^}]*align-items:center/);
+  assert.match(styles, /:root\[data-style="material-design"\] :is\(#settings-dialog,#inspector,#workspace-lifecycle\) :is\(h1,h2,h3,h4,h5,h6,dt\):has\(> \.field-help-trigger\)\{[^}]*display:flex;[^}]*align-items:center/);
   assert.doesNotMatch(styles, /backdrop-filter:blur/);
   assert.match(styles, /\.msg-row\{[^}]*contain:layout style/);
   assert.match(styles, /\.settings-foot-feedback\{[^}]*flex:1 1 auto;min-width:0/);
+  assert.doesNotMatch(theme, /\bselect\b[^\{]*\{[^}]*\bbackground:/, 'theme.css must use background-color on select to preserve custom chevron SVG');
   assert.match(styles, /\.field-help-heading\{[^}]*display:inline-flex;[^}]*align-items:center/);
   assert.match(html, /<details id="settings-compaction-fine-tune" class="settings-subadvanced">/);
 });

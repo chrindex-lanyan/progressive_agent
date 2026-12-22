@@ -119,7 +119,7 @@ test('provider settings stay compact, measurable in browser and WebKitGTK, and e
   assert.match(styles, /@media\(max-width:700px\)\{[\s\S]*?\.settings-providers>\.settings-provider:not\(\.is-active\)\{display:block\}/);
   assert.match(styles, /\.settings-model-tabs\{[^}]*display:flex/);
   assert.match(styles, /\.settings-model-pane\[hidden\],\.settings-model-tab\[hidden\]\{display:none!important\}/);
-  assert.match(styles, /\.settings-dialog select\{height:36px;padding-top:0;padding-bottom:0\}/);
+  assert.match(styles, /\.settings-dialog select\{height:auto;padding:6px 28px 6px 10px;line-height:1\.35\}/);
   assert.match(styles, /\.settings-discovery-dialog>\.settings-head\{flex:none\}/);
   assert.match(styles, /\.settings-discovery-dialog>\.settings-body\{flex:0 1 auto;min-height:0\}/);
   assert.match(styles, /\.settings-thinking-mapping\{[^}]*--thinking-label-col:84px[\.\s\S]*?\.settings-thinking-mapping fieldset\{[^}]*display:grid;grid-template-columns:var\(--thinking-label-col\) minmax\(0,1fr\)/);
@@ -132,7 +132,7 @@ test('provider settings stay compact, measurable in browser and WebKitGTK, and e
 });
 
 test('WebKitGTK fallbacks normalize native select heights without overlaying field hints', () => {
-  assert.match(styles, /@supports not \(field-sizing:\s*content\)\{\s*select\{height:38px;padding-top:0;padding-bottom:0\}/);
+  assert.match(styles, /select\{appearance:none;-webkit-appearance:none;line-height:1\.35;padding-right:28px;/);
   assert.doesNotMatch(styles, /\.settings-field:focus-within>\.hint\{[^}]*position:absolute/);
   assert.match(styles, /\.settings-field:focus-within>\.hint\{[^}]*position:static|margin:4px 0 0/);
   assert.match(read('composer-sizing.mjs'), /supportsFieldSizing/);
@@ -423,7 +423,7 @@ test('workspace file panes expose symmetric collapse toggles with matching style
   assert.match(styles, /\.wf-viewer-title-row \.wf-pane-toggle\{[^}]*width:24px;[^}]*height:24px;[^}]*border-radius:6px/);
   assert.match(styles, /\.wf-viewer-head\{[^}]*gap:4px;[^}]*padding:0;[^}]*border:0;[^}]*background:transparent/);
   assert.match(styles, /\.wf-viewer-meta\{[^}]*font-size:10\.5px;[^}]*line-height:1/);
-  assert.match(styles, /\.wf-viewer-actions button\{[^}]*height:24px;[^}]*font-size:10\.5px/);
+  assert.match(styles, /\.wf-viewer-actions button\{[^}]*min-height:26px;[^}]*font-size:10\.5px/);
   assert.match(styles, /\.wf-viewer-actions button\.icon-button\{[^}]*width:24px;[^}]*height:24px/);
   assert.match(styles, /\.wf-pane-toggle\[aria-expanded="false"\]\{[^}]*background:var\(--tint\)/);
 });
@@ -523,7 +523,10 @@ test('settings and session tools share a centered measure and consistent disclos
   assert.match(styles, /#inspector-session-space \.actions button:not\(\.field-help-trigger\):not\(\.icon-button\):not\(\.list-fold-toggle\),\s*:root\[data-style="material-design"\] #inspector-session-space > details button:not\(\.field-help-trigger\):not\(\.icon-button\):not\(\.list-fold-toggle\)\{[^}]*min-height:32px/);
   assert.match(styles, /:root\[data-style="material-design"\] \.field-help-trigger\{[^}]*width:18px;\s*height:18px;/);
   assert.match(styles, /:root\[data-style="material-design"\] \.field-help-trigger::before\{[^}]*transform:translateY\(1px\)/);
-  assert.match(styles, /:root\[data-style="material-design"\] :is\(h1,h2,h3,h4,h5,h6,dt\):has\(> \.field-help-trigger\)\{[^}]*display:flex;[^}]*align-items:center/);
+  assert.match(styles, /:root\[data-style="material-design"\] :is\(#settings-dialog,#inspector\) :is\(h1,h2,h3,h4,h5,h6,dt\):has\(> \.field-help-trigger\)\{[^}]*display:flex;[^}]*align-items:center/);
+  assert.doesNotMatch(styles, /backdrop-filter:blur/);
+  assert.match(styles, /\.msg-row\{[^}]*contain:layout style/);
+  assert.match(styles, /\.settings-foot-feedback\{[^}]*flex:1 1 auto;min-width:0/);
   assert.match(styles, /\.field-help-heading\{[^}]*display:inline-flex;[^}]*align-items:center/);
   assert.match(html, /<details id="settings-compaction-fine-tune" class="settings-subadvanced">/);
 });

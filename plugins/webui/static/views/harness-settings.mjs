@@ -1081,7 +1081,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       else for (const warning of list.slice(0, 50)) {
         const code = textOf(warning);
         const labels = {
-          tools_restart_pending: '工具配置已保存，需重启 Core 后生效。',
+          tools_restart_pending: '工具设置已保存，重启应用后生效。',
           settings_file_invalid: '启动时未能加载保存的设置，已回退到启动配置；原文件已保留，下次保存会覆盖。',
           settings_file_insecure: '设置文件权限或链接不安全，已忽略；请检查 0600 权限和符号链接。',
           settings_file_oversized: '设置文件超过 1 MiB，已忽略。',
@@ -1096,13 +1096,14 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     const toolsRestart = restart.includes('tools');
     const restartNote = $('settings-tools-restart-note');
     if (restartNote) {
-      restartNote.hidden = !toolsRestart;
-      restartNote.textContent = toolsRestart ? '工具配置已保存，需要重启 Core 后生效；当前运行中的轮次不受影响。' : '';
+      restartNote.hidden = true;
+      restartNote.textContent = '';
     }
     const banner = $('settings-restart-banner');
     if (banner) {
       banner.hidden = !toolsRestart;
-      banner.textContent = toolsRestart ? '工具配置已保存，需要重启 Core 后生效；当前运行中的轮次不受影响。在重启前，本页会持续显示此提示。' : '';
+      banner.textContent = toolsRestart ? '工具设置需重启应用后生效' : '';
+      banner.title = toolsRestart ? '工具设置已保存，重启应用后生效；当前运行中的对话不受影响。' : '';
     }
   }
   function render() {
@@ -1174,7 +1175,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     applySchema(result.schema); render(); notify();
   }
   function checkedRevision() {
-    if (revision === null) setStatus('Harness 设置版本不可用；请重新读取后再试（未发送）。', 'is-error');
+    if (revision === null) setStatus('设置版本不可用，请重新读取后再试。', 'is-error');
     return revision;
   }
   async function load() {
@@ -1194,8 +1195,8 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
   }
   async function save() {
     if (!harnessSupported(state) || busy) return;
-    if (!loaded || !draft) { setStatus('请先读取 Harness 设置再保存。', 'is-error'); return; }
-    if (!plain(response?.schema?.fields)) { setStatus('Core 未提供设置校验规则，无法保存；请升级 Core 或重新读取。', 'is-error'); return; }
+    if (!loaded || !draft) { setStatus('请先读取设置再保存。', 'is-error'); return; }
+    if (!plain(response?.schema?.fields)) { setStatus('服务端未提供设置校验规则，无法保存；请重新读取后再试。', 'is-error'); return; }
     const expectedRevision = checkedRevision();
     if (expectedRevision === null) return;
     // Core replaces the entire Harness configuration. Saving on another page
@@ -1210,23 +1211,22 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       return;
     }
     if (toolsChanged(draft, response) && typeof globalThis.confirm === 'function'
-        && !globalThis.confirm('工具配置变更可能扩大命令执行与环境变量暴露面；保存只持久化，需要重启 Core 后才生效。继续保存？')) {
-      setStatus('已取消保存；工具配置草稿仍保留，未写入服务端。');
+        && !globalThis.confirm('修改工具执行器或限制会影响命令执行范围，保存后需重启应用生效。继续保存？')) {
+      setStatus('已取消保存；工具设置草稿仍保留。');
       return;
     }
     const settings = toHarnessSettings(submitted);
     const params = {settings};
     params.expected_revision = expectedRevision;
-    busy = 'save'; notify(); setStatus('正在保存 Harness 设置… 不会自动重试');
+    busy = 'save'; notify(); setStatus('正在保存设置…');
     const request = ++requestSequence;
     try {
       const result = await callGlobalOrScoped('harness.settings.save', params);
       if (!current(request)) return;
       applyResponse(validResponse(result, 'harness.settings.save'), retainedRuntime);
-      const restart = Array.isArray(response?.restart_required) && response.restart_required.includes('tools');
-      const saved = retainedRuntime ? '已保存 Harness 设置；运行参数草稿仍保留，解锁后可单独保存。'
-        : '已保存 Harness 设置。';
-      setStatus(saved + (restart ? '工具设置需重启 Core 后生效。' : ''), 'is-ok');
+      const saved = retainedRuntime ? '设置已保存（运行参数草稿仍保留，解锁后可单独保存）。'
+        : '设置已保存。';
+      setStatus(saved, 'is-ok');
     } catch (error) {
       if (current(request)) {
         if (isRevisionConflict(error)) {
@@ -1240,12 +1240,12 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
   async function reset() {
     if (!harnessSupported(state) || busy) return;
     if (!runtimeUnlocked) { setStatus('恢复启动配置会同时重置运行参数，请先在「运行参数」页解锁编辑后再试（未发送）。', 'is-error'); return; }
-    if (!loaded) { setStatus('请先读取 Harness 设置再恢复启动配置。', 'is-error'); return; }
+    if (!loaded) { setStatus('请先读取设置再恢复启动配置。', 'is-error'); return; }
     const expectedRevision = checkedRevision();
     if (expectedRevision === null) return;
     if (typeof globalThis.confirm === 'function'
-        && !globalThis.confirm('恢复服务端启动 Harness 配置？这会恢复运行参数、提示词和工具设置，替换当前 Harness 草稿，并移除 harness-settings.json。')) return;
-    busy = 'reset'; notify(); setStatus('正在恢复服务端 Harness 配置… 不会自动重试');
+        && !globalThis.confirm('恢复服务端启动配置？这会重置运行参数、提示词和工具设置。')) return;
+    busy = 'reset'; notify(); setStatus('正在恢复服务端配置…');
     const request = ++requestSequence;
     const params = {};
     params.expected_revision = expectedRevision;
@@ -1253,7 +1253,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       const result = await callGlobalOrScoped('harness.settings.reset', params);
       if (!current(request)) return;
       applyResponse(validResponse(result, 'harness.settings.reset'));
-      setStatus('已恢复服务端启动 Harness 配置。', 'is-ok');
+      setStatus('已恢复服务端启动配置。', 'is-ok');
     } catch (error) {
       if (current(request)) {
         if (isRevisionConflict(error)) setStatus('设置已在其他窗口更新，请重新读取后再恢复；本地草稿保留，不会自动覆盖。', 'is-error');
@@ -1324,7 +1324,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     const detectedStatus = $('settings-detected-executors-status');
     if (detectedStatus) detectedStatus.textContent = '';
     const banner = $('settings-restart-banner');
-    if (banner) { banner.hidden = true; banner.textContent = ''; }
+    if (banner) { banner.hidden = true; banner.textContent = ''; banner.title = ''; }
     const note = $('settings-tools-restart-note');
     if (note) { note.hidden = true; note.textContent = ''; }
     notify();
@@ -1611,11 +1611,11 @@ export function createIngressView(state, {rpc, onError = fallbackOnError,
     catch (error) { setStatus(String(error.message ?? error), 'is-error'); return; }
     const errors = validateIngressPayload(params);
     if (errors.length) { setStatus('本地校验未通过：' + errors.slice(0, 6).join('；') + '（未发送）', 'is-error'); return; }
-    if (!confirmWrite('修改插件启动命令/参数会扩大执行面，保存后需重启 Core 才生效。继续保存？',
+    if (!confirmWrite('修改插件启动命令或参数会扩大执行面，保存后需重启应用才生效。继续保存？',
       '已取消保存；插件草稿仍保留。')) return;
     params.expected_revision = expectedRevision;
-    return send('save', params, '正在保存插件设置… 不会自动重试。',
-      '已保存插件启动设置；当前进程未改变，必须重启 Core 后才生效。', error => {
+    return send('save', params, '正在保存插件设置…',
+      '已保存插件启动设置，重启应用后生效。', error => {
         if (isRevisionConflict(error)) setStatus('插件设置已在其他窗口更新；请“重新读取”后再保存，草稿保留。', 'is-error');
         else if (error?.code === -32602 && error?.data?.field) setStatus('插件设置校验失败：' + ingressFieldLabel(error.data.field) + '（' + String(error.data.code ?? 'invalid') + '）；草稿保留，未热应用。', 'is-error');
         else onError(error, 'settings-status');
@@ -1626,9 +1626,9 @@ export function createIngressView(state, {rpc, onError = fallbackOnError,
     if (!loaded) { setStatus('请先读取插件设置再恢复启动配置。', 'is-error'); return; }
     const expectedRevision = checkedRevision();
     if (expectedRevision === null) return;
-    if (!confirmWrite('恢复启动配置会删除已保存的插件设置；当前进程不变，需重启 Core 后才生效。继续恢复？')) return;
-    return send('reset', {expected_revision: expectedRevision}, '正在恢复插件启动配置… 不会自动重试。',
-      '已恢复启动配置；当前进程未改变，需重启 Core 后才生效。', error => {
+    if (!confirmWrite('恢复启动配置会删除已保存的插件设置，需重启应用后才生效。继续恢复？')) return;
+    return send('reset', {expected_revision: expectedRevision}, '正在恢复插件启动配置…',
+      '已恢复启动配置，重启应用后生效。', error => {
         if (isRevisionConflict(error)) setStatus('插件设置已在其他窗口更新；请重新读取后再恢复。', 'is-error');
         else onError(error, 'settings-status');
       });

@@ -657,8 +657,8 @@ const composerAttachments=bindComposerAttachments($);
 $('composer-form').onsubmit=e=>{e.preventDefault();if(/^\s*\/skill\b/i.test($('composer-input').value))composerSlash.invalidateSkills();composerSlash.close();actions.send();};
 $('composer-permission-mode').onchange=permission.change;
 $('composer-input').oninput=()=>{if(state.session)state.drafts.set(state.session.id,$('composer-input').value);fitComposerTextarea($('composer-input'),undefined,{force:true});composerSlash.sync();};
-window.addEventListener('resize',()=>{fitComposerTextarea($('composer-input'));composerPickers.refit();});
-if(typeof ResizeObserver==='function'){const input=$('composer-input');new ResizeObserver(()=>fitComposerTextarea(input)).observe(input);}
+window.addEventListener('resize',()=>{const input=$('composer-input');if(input?.dataset)delete input.dataset.fitComposerW;fitComposerTextarea(input);composerPickers.refit();});
+if(typeof ResizeObserver==='function'){const input=$('composer-input');let fitRaf=0;new ResizeObserver(()=>{if(fitRaf)return;fitRaf=requestAnimationFrame(()=>{fitRaf=0;fitComposerTextarea(input);});}).observe(input);}
 $('composer-images').oninput=()=>{const paths=$('composer-images').value;if(state.session)state.imageDrafts.set(state.session.id,paths);composerAttachments.summarize(paths);};
 $('composer-image-files').onchange=event=>{
   const input=event.currentTarget,files=Array.from(input.files??[]);input.value='';

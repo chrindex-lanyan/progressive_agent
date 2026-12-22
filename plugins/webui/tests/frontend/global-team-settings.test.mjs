@@ -474,8 +474,8 @@ test('host global capabilities unlock provider, harness, ingress and system with
     assert.equal(f.node('settings-tab-' + tab).disabled, false, tab + ' must be enabled via hostCapabilities');
     assert.equal(f.node('settings-tab-' + tab).hidden, false, tab + ' must be visible');
   }
-  assert.equal(f.node('settings-no-workspace').hidden, false);
-  assert.match(f.node('settings-no-workspace').textContent, /尚未选择工作区。全部全局设置均可直接修改。/);
+  assert.equal(f.node('settings-no-workspace').hidden, true);
+  assert.equal(f.node('settings-no-workspace').textContent, '');
   // Open settings on general tab and check "通用设置" title + save copy.
   await f.view.open('global');
   assert.equal(f.node('settings-title').textContent, '设置中心 · 通用设置');
@@ -531,7 +531,7 @@ test('no-workspace banner accurately distinguishes full, partial and legacy host
   assert.equal(f.node('settings-no-workspace').hidden, false);
   assert.equal(
     f.node('settings-no-workspace').textContent,
-    '尚未选择工作区。可以修改通用设置；服务商、运行参数等工作区设置需要先打开工作区。',
+    '当前可修改通用设置；其余灰显页面需先打开对应工作区。',
   );
   // Partial host capabilities (provider enabled, harness/ingress/kb still disabled)
   f.state.hostCapabilities = new Set([
@@ -543,7 +543,7 @@ test('no-workspace banner accurately distinguishes full, partial and legacy host
   assert.equal(f.node('settings-tab-runtime').disabled, true);
   assert.equal(
     f.node('settings-no-workspace').textContent,
-    '尚未选择工作区。当前可用的全局设置可直接修改；其余灰显页面需要先打开工作区。',
+    '当前可用的全局设置可直接修改；其余灰显页面需先打开对应工作区。',
   );
 });
 

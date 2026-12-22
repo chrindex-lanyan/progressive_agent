@@ -722,8 +722,8 @@ export function renderPreview(box,reply,thoughtBox,thinking,meta,frame) {
   const newAttempt=thoughtBox.getAttribute('data-attempt')!==key;
   // The native disclosure owns the user's choice between frames of this attempt.
   if(newAttempt){thoughtBox.setAttribute('data-attempt',key);thoughtBox.open=!!key;}
-  const follow=thoughtBox.open&&(newAttempt||thinking.scrollHeight-thinking.scrollTop-thinking.clientHeight<=8);
   const changed=thinking.textContent!==thought;
+  const follow=!!thought&&thoughtBox.open&&(newAttempt||!changed||thinking.scrollHeight-thinking.scrollTop-thinking.clientHeight<=8);
   if(changed)thinking.textContent=thought;
   if(thought&&follow&&(changed||newAttempt))thinking.scrollTop=thinking.scrollHeight;
   const preview=content?clipped(content):'';

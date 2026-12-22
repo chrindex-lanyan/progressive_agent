@@ -1105,6 +1105,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     } else if (harnessAvailable()) {
       node.textContent = harness?.isLoaded() ? (harness.isDirty() ? '有未保存修改' : '已同步') : '';
     } else node.textContent = '';
+    if (node.dataset) node.dataset.state = node.textContent === '已同步' ? 'clean' : '';
   }
   function syncButtons() {
     const discard = $('settings-discard');
@@ -3000,17 +3001,16 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     syncProviderRail();
     const workspaceNote = $('settings-no-workspace');
     if (workspaceNote) {
-      workspaceNote.hidden = !locked;
-      if (locked) {
-        const otherTabs = Object.keys(TAB_IDS).filter(tab => tab !== 'global' && tab !== 'archive' && tab !== 'mcp' && tab !== 'about');
-        const disabledTabs = otherTabs.filter(tab => !tabs.includes(tab));
-        const enabledOtherTabs = otherTabs.filter(tab => tabs.includes(tab));
-        workspaceNote.textContent = disabledTabs.length === 0
-          ? '尚未选择工作区。全部全局设置均可直接修改。'
-          : enabledOtherTabs.length > 0
-            ? '尚未选择工作区。当前可用的全局设置可直接修改；其余灰显页面需要先打开工作区。'
-            : '尚未选择工作区。可以修改通用设置；服务商、运行参数等工作区设置需要先打开工作区。';
-      }
+      const otherTabs = Object.keys(TAB_IDS).filter(tab => tab !== 'global' && tab !== 'archive' && tab !== 'mcp' && tab !== 'about');
+      const disabledTabs = otherTabs.filter(tab => !tabs.includes(tab));
+      const enabledOtherTabs = otherTabs.filter(tab => tabs.includes(tab));
+      const showPartialNote = locked && disabledTabs.length > 0;
+      workspaceNote.hidden = !showPartialNote;
+      workspaceNote.textContent = showPartialNote
+        ? (enabledOtherTabs.length > 0
+          ? '当前可用的全局设置可直接修改；其余灰显页面需先打开对应工作区。'
+          : '当前可修改通用设置；其余灰显页面需先打开对应工作区。')
+        : '';
     }
     for (const [tab, buttonId] of Object.entries(TAB_IDS)) {
       const button = $(buttonId);

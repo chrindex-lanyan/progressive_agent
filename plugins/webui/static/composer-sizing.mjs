@@ -9,12 +9,18 @@ export function supportsFieldSizing(win = globalThis) {
 
 export function fitComposerTextarea(input, win = globalThis, {force = false} = {}) {
   if (!input?.style || supportsFieldSizing(win)) return false;
+  const value = typeof input.value === 'string' ? input.value : '';
+  const clientWidth = Number(input.clientWidth) || 0;
+  if (!force && clientWidth > 0 && input.style.height
+      && input.dataset?.fitComposerVal === value
+      && input.dataset?.fitComposerW === String(clientWidth)) return true;
   const styleOf = win?.getComputedStyle?.bind?.(win);
   const rect = input.getBoundingClientRect?.();
   if (!styleOf || !rect || !(rect.width > 0)) return false;
   const computed = styleOf(input);
   if (!computed || computed.display === 'none' || computed.visibility === 'hidden') return false;
   const key = [
+    value,
     Math.round(rect.width * 100) / 100,
     computed.minHeight,
     computed.maxHeight,
@@ -25,7 +31,13 @@ export function fitComposerTextarea(input, win = globalThis, {force = false} = {
     computed.borderTopWidth,
     computed.borderBottomWidth,
   ].join('\0');
-  if (!force && input.dataset?.fitComposerKey === key && input.style.height) return true;
+  if (!force && input.dataset?.fitComposerKey === key && input.style.height) {
+    if (clientWidth > 0 && input.dataset) {
+      input.dataset.fitComposerVal = value;
+      input.dataset.fitComposerW = String(clientWidth);
+    }
+    return true;
+  }
   const border = (parseFloat(computed.borderTopWidth) || 0) + (parseFloat(computed.borderBottomWidth) || 0);
   const scrollTop = input.scrollTop || 0;
   input.style.height = '0px';
@@ -36,6 +48,12 @@ export function fitComposerTextarea(input, win = globalThis, {force = false} = {
   }
   input.style.height = Math.ceil(content + border) + 'px';
   input.scrollTop = scrollTop;
-  if (input.dataset) input.dataset.fitComposerKey = key;
+  if (input.dataset) {
+    input.dataset.fitComposerKey = key;
+    if (clientWidth > 0) {
+      input.dataset.fitComposerVal = value;
+      input.dataset.fitComposerW = String(clientWidth);
+    }
+  }
   return true;
 }

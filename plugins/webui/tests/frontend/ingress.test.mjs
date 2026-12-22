@@ -60,7 +60,7 @@ test('ingress panel folds startup editing and keeps the default view compact', (
   assert.ok(start>0&&end>start);
   const section=html.slice(start,end);
   assert.match(section,/^<details id="settings-ingress-legacy-details"[^>]*><summary>高级：内置 WebUI 启动设置<\/summary>/);
-  assert.match(section,/改动在重启 Core 后生效/);
+  assert.match(section,/改动在重启应用后生效/);
   assert.doesNotMatch(section,/通常无需修改|仅配置可信程序/);
   assert.doesNotMatch(section,/启动设置在重启 Core 后生效|当前编辑来源：|状态只读；重启会断开旧连接|settings-ingress-restart-note/);
   assert.match(section,/<details id="settings-ingress-readonly-details"[^>]*><summary>状态与诊断<\/summary>/);
@@ -163,7 +163,7 @@ test('ingress view loads, tracks dirty, saves full object/CAS and keeps draft on
   assert.equal(f.calls[1].params.ingress.name, 'renamed');
   assert.equal(f.calls[1].params.ingress.config.mode, 'safe');
   assert.equal(f.view.isDirty(), false);
-  assert.ok(f.statuses.some(entry => /必须重启 Core/.test(entry.text)));
+  assert.ok(f.statuses.some(entry => /重启应用后生效/.test(entry.text)));
   const conflict = new Error('revision mismatch');
   conflict.code = -32020; conflict.data = {code: 'ingress_settings_revision_mismatch', current_revision: 4};
   const g = fixture(t, {handler(method) {
@@ -185,7 +185,7 @@ test('ingress reset confirms, sends CAS and reports restart-only', async t => {
   await f.view.reset();
   assert.equal(f.calls.at(-1).method, 'ingress.settings.reset');
   assert.equal(f.calls.at(-1).params.expected_revision, 0);
-  assert.match(f.statuses.at(-1).text, /需重启 Core/);
+  assert.match(f.statuses.at(-1).text, /重启应用后生效/);
 });
 
 test('rejected ingress overlay shows startup settings and saves with the rejected revision', async t => {
@@ -311,8 +311,8 @@ test('ingress save and reset require explicit restart/execution-surface confirma
   assert.equal(f.calls.filter(call => call.method === 'ingress.settings.save').length, 0);
   assert.equal(f.calls.filter(call => call.method === 'ingress.settings.reset').length, 0);
   assert.match(messages[0], /扩大执行面/);
-  assert.match(messages[0], /需重启 Core/);
-  assert.match(messages[1], /重启 Core/);
+  assert.match(messages[0], /需重启应用/);
+  assert.match(messages[1], /重启应用/);
 });
 
 test('a scoped reply cannot repopulate the ingress form after switching workspaces before render', async t => {

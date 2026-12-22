@@ -279,18 +279,27 @@ export function publishedResponse(s,p) {
   }
   return false;
 }
+const previewGuard = new WeakMap();
 export function acceptPreview(s,p) {
   if (p.session_id!==s.session?.id || !p.run_id || !p.step_id || !p.attempt_id || !p.preview?.message) return false;
   if (s.data?.active_run_id!==p.run_id || s.data?.controls?.user_stopped || s.data?.control_persistence_pending) return false;
-  if(publishedResponse(s,p)||[...s.events.values()].some(e=>committedModelResponse(e,p)||
-    (e.type==='model.failed'&&(!e.session_id||e.session_id===p.session_id)&&e.payload?.run_id===p.run_id&&
-      e.payload?.step_id===p.step_id&&e.payload?.attempt_id===p.attempt_id)))return false;
   const key=previewKey(p);
   if (s.retiredPreviewKeys.has(key)) return false;
+  const guard=previewGuard.get(s);
+  const sameAttempt=!!(guard&&guard.sessionId===p.session_id&&guard.key===key&&guard.eventsSize===s.events.size&&guard.messagesSize===s.messages.size&&s.preview&&previewKey(s.preview)===key);
+  if (!sameAttempt) {
+    if (publishedResponse(s,p)) return false;
+    for (const e of s.events.values()) {
+      if (committedModelResponse(e,p)||(e.type==='model.failed'&&(!e.session_id||e.session_id===p.session_id)&&e.payload?.run_id===p.run_id&&
+        e.payload?.step_id===p.step_id&&e.payload?.attempt_id===p.attempt_id)) return false;
+    }
+  }
   if (s.preview && previewKey(s.preview)!==key) retirePreview(s,previewKey(s.preview));
-  s.preview=p; return true;
+  s.preview=p;
+  previewGuard.set(s,{sessionId:p.session_id,key,eventsSize:s.events.size,messagesSize:s.messages.size});
+  return true;
 }
-export function clearPreview(s) { if(s.preview) retirePreview(s,previewKey(s.preview)); s.preview=null; }
+export function clearPreview(s) { previewGuard.delete(s); if(s.preview) retirePreview(s,previewKey(s.preview)); s.preview=null; }
 // A stop discards the live preview; keep the already-streamed text locally so
 // the operator can still read/copy it. This is presentation-only residue, not
 // a durable event, and is explicitly labelled as interrupted (WDC-001).

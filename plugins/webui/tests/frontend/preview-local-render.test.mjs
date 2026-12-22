@@ -68,9 +68,10 @@ test('accepted frames update synchronously without rendering or sorting the reta
   assert.equal(f.replaces.get('control-chips'),chips);
   assert.equal(f.calls.length,calls);
   assert.ok(children.every((child,i)=>child===f.node('transcript-list').children[i]));
-  // acceptPreview itself still visits the bounded rings, exactly once per frame.
-  assert.equal(f.state.messages.visits,messageCount*12);
-  assert.equal(f.state.events.visits,eventCount*12);
+  // acceptPreview verifies the bounded rings on the first frame of an attempt
+  // and fast-paths subsequent deltas while event/message sizes stay unchanged.
+  assert.equal(f.state.messages.visits,messageCount);
+  assert.equal(f.state.events.visits,eventCount);
   assert.deepEqual(f.errors,[]);
 });
 

@@ -259,9 +259,11 @@ export function createWorkspaceFilesView(state, {
   let copiedPath = null;
   let creating = false;
   let draftText = '';
-  let saving = false;
-  let loadingMore = false;
+  let savingToken = 0;
+  let loadingMoreToken = 0;
   let conflictActive = false;
+  const isSaving = () => savingToken !== 0 && savingToken === openToken;
+  const isLoadingMore = () => loadingMoreToken !== 0 && loadingMoreToken === openToken;
   let activeObjectUrl = null;
   let activeDocHandle = null;
   let docPreviewLoading = false;
@@ -791,12 +793,12 @@ export function createWorkspaceFilesView(state, {
   }
 
   async function loadMoreText() {
-    if (!currentFile || !currentFile.has_more || currentFile.encoding !== 'utf8' || loadingMore) return;
+    if (!currentFile || !currentFile.has_more || currentFile.encoding !== 'utf8' || isLoadingMore()) return;
     const myEpoch = epoch;
     const myToken = openToken;
     const targetPath = currentFile.path;
     const offset = Number(currentFile.next_offset || 0);
-    loadingMore = true;
+    loadingMoreToken = myToken;
     setStatus('正在加载更多内容…');
     renderViewer();
     try {
@@ -816,15 +818,15 @@ export function createWorkspaceFilesView(state, {
     } catch (error) {
       if (myEpoch === epoch && myToken === openToken) handleError(error, '继续读取失败');
     } finally {
-      if (myEpoch === epoch) {
-        loadingMore = false;
+      if (myEpoch === epoch && loadingMoreToken === myToken) {
+        loadingMoreToken = 0;
         if (myToken === openToken) renderViewer();
       }
     }
   }
 
   async function saveEntry() {
-    if (!currentFile || !editing || saving) return false;
+    if (!currentFile || !editing || isSaving()) return false;
     if (typeof currentFile.sha256 !== 'string' || !currentFile.sha256) {
       setStatus('缺少文件摘要，请重读后再保存。', 'is-error');
       return false;
@@ -833,7 +835,7 @@ export function createWorkspaceFilesView(state, {
     const myToken = openToken;
     const targetPath = currentFile.path;
     const contentToSave = draftText;
-    saving = true;
+    savingToken = myToken;
     conflictActive = false;
     setStatus('正在保存…');
     renderViewer();
@@ -872,8 +874,8 @@ export function createWorkspaceFilesView(state, {
       }
       return false;
     } finally {
-      if (myEpoch === epoch) {
-        saving = false;
+      if (myEpoch === epoch && savingToken === myToken) {
+        savingToken = 0;
         if (myToken === openToken) renderViewer();
       }
     }
@@ -1152,15 +1154,16 @@ export function createWorkspaceFilesView(state, {
           wordWrap = !wordWrap;
           renderViewer();
         };
-        const saveBtn = el(doc, 'button', 'primary', saving ? '保存中…' : '保存');
+        const savingHere = isSaving();
+        const saveBtn = el(doc, 'button', 'primary', savingHere ? '保存中…' : '保存');
         saveBtn.type = 'button';
         saveBtn.id = 'wf-save-btn';
-        saveBtn.disabled = saving || !dirty;
+        saveBtn.disabled = savingHere || !dirty;
         saveBtn.onclick = () => void saveEntry();
         const cancelBtn = el(doc, 'button', '', '放弃');
         cancelBtn.type = 'button';
         cancelBtn.id = 'wf-discard-btn';
-        cancelBtn.disabled = saving;
+        cancelBtn.disabled = savingHere;
         cancelBtn.onclick = () => {
           if (!guardDirty('退出编辑')) return;
           draftText = String(currentFile.content ?? '');
@@ -1367,9 +1370,10 @@ export function createWorkspaceFilesView(state, {
         }
       }
       if (currentFile.has_more) {
-        const more = el(doc, 'button', 'wf-load-more', loadingMore ? '正在加载更多内容…' : `继续加载（已读 ${formatFileBytes(currentFile.next_offset)} / ${formatFileBytes(currentFile.bytes)}）`);
+        const loadingHere = isLoadingMore();
+        const more = el(doc, 'button', 'wf-load-more', loadingHere ? '正在加载更多内容…' : `继续加载（已读 ${formatFileBytes(currentFile.next_offset)} / ${formatFileBytes(currentFile.bytes)}）`);
         more.type = 'button';
-        more.disabled = loadingMore;
+        more.disabled = loadingHere;
         more.onclick = () => void loadMoreText();
         nodes.push(more);
       }
@@ -1444,7 +1448,7 @@ export function createWorkspaceFilesView(state, {
         const dirty = hasDirty();
         if (refs.viewerDirty) refs.viewerDirty.hidden = !dirty;
         const saveBtn = byId('wf-save-btn');
-        if (saveBtn) saveBtn.disabled = saving || !dirty;
+        if (saveBtn) saveBtn.disabled = isSaving() || !dirty;
         syncEditorHighlight();
       };
       refs.editor.oninput = updateEditorState;
@@ -1455,7 +1459,7 @@ export function createWorkspaceFilesView(state, {
       refs.editor.addEventListener?.('keydown', event => {
         if ((event.ctrlKey || event.metaKey) && event.key?.toLowerCase?.() === 's') {
           event.preventDefault();
-          if (hasDirty() && !saving) void saveEntry();
+          if (hasDirty() && !isSaving()) void saveEntry();
           return;
         }
         if (event.key === 'Tab' && Number.isFinite(refs.editor.selectionStart) && Number.isFinite(refs.editor.selectionEnd)) {
@@ -1524,8 +1528,8 @@ export function createWorkspaceFilesView(state, {
     docBinaryBytes = null;
     docRichFallback = false;
     draftText = '';
-    saving = false;
-    loadingMore = false;
+    savingToken = 0;
+    loadingMoreToken = 0;
     conflictActive = false;
     setNewBusy(false);
     if (refs.filter) refs.filter.value = '';

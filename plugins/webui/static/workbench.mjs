@@ -1484,7 +1484,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     markCurrent();tooltip.position();
   }
   function initialize(workspaces,current){
-    rows=workspaces;selected=current;selecting=false;filterQuery='';
+    rows=workspaces;selected=current;selecting=false;pickerSelecting=false;filterQuery='';
     const search=$('workbench-search');if(search)search.value='';
     $('workbench-add').hidden=false;$('workbench-sessions').hidden=true;$('workbench-managed').hidden=false;$('workbench-legacy-note').hidden=true;
     renderList();busy();
@@ -1495,7 +1495,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
   }
   function bindCurrentBranch(){
     const branch=branches.get(selected?.id);
-    if(branch){branch.opened=selected;load(branch);noteReady(branch,selected);pumpLoads();}
+    if(branch){branch.opened=selected;load(branch,{force:branch.needsOpen||branch.missingDir,opened:selected});noteReady(branch,selected);pumpLoads();}
     publishCurrentSessions();
   }
   function setCurrent(row){
@@ -1506,7 +1506,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     bindCurrentBranch();
   }
   function reset(){sshState.busy=false;sshState.loadingConfig=false;sshState.configLoaded=false;sshState.configGeneration++;sshState.hosts=[];sshState.keyFiles=[];sshState.selectedAlias=null;resetSshProbe(sshDom());
-    scopeGeneration++;browseGeneration++;selecting=false;browsing=false;selected=null;sessionId=null;rows=[];filterQuery='';
+    scopeGeneration++;browseGeneration++;selecting=false;pickerSelecting=false;browsing=false;selected=null;sessionId=null;rows=[];filterQuery='';
     const search=$('workbench-search');if(search)search.value='';
     clock.clearInterval(activityTimer);activityTimer=null;clock.clearInterval(timeTimer);timeTimer=null;for(const id of [...connPollTimers.keys()])clearConnPoll(id);tooltip.close();closeSessionMenu();
     pendingLoads.clear();createOperations.clear();opening.clear();renderList();

@@ -5151,8 +5151,12 @@ div.settings-toggle-row{cursor:default}
   padding:5px 6px;
   background:var(--card-bg);
   box-shadow:var(--recess-shadow);
-  scrollbar-width:thin;
-  scrollbar-color:var(--line-strong) transparent;
+}
+@supports not selector(::-webkit-scrollbar){
+  :root[data-style="material-design"] #task-plan-rows{
+    scrollbar-width:thin;
+    scrollbar-color:var(--line-strong) transparent;
+  }
 }
 :root[data-style="material-design"] #task-plan-rows::-webkit-scrollbar{
   width:6px;

@@ -9,6 +9,7 @@ import {
   mountPdfPreview,
   mountPptxPreview,
   renderOfficePreview,
+  sanitizeDocxCssText,
   sanitizeDocumentHref,
   validateDocxZipBounds,
 } from '../../static/views/document-preview.mjs';
@@ -287,6 +288,29 @@ test('validateDocxZipBounds rejects oversized uncompressed ZIP entries and sprea
   view.setUint32(46 + 12, 46, true); // CD size
   view.setUint32(46 + 16, 0, true); // CD offset
   assert.throws(() => validateDocxZipBounds(buf), /uncompressed size limit/);
+
+  // Non-PK preamble before a ZIP EOCD must fail fast instead of bypassing bounds checks.
+  const preamble = new Uint8Array(buf.length + 1);
+  preamble[0] = 0x00;
+  preamble.set(buf, 1);
+  assert.throws(() => validateDocxZipBounds(preamble), /Invalid ZIP archive/);
+
+  // Partial ZIP64 EOCD sentinels (diskNumber / cdDisk / diskEntries === 0xffff) must be rejected.
+  const zip64 = new Uint8Array(22);
+  const z64View = new DataView(zip64.buffer);
+  zip64[0] = 0x50; zip64[1] = 0x4b;
+  z64View.setUint32(0, 0x06054b50, true);
+  z64View.setUint16(4, 0xffff, true);
+  assert.throws(() => validateDocxZipBounds(zip64), /ZIP64/);
+
+  // CSS sanitizer strips quoted URLs containing opposite quotes/parens, image-set, and CSS escapes.
+  assert.equal(sanitizeDocxCssText(`background:url("https://evil.invalid/a'b")`), 'background:none');
+  assert.equal(sanitizeDocxCssText(`background:url('/static/icon.svg?x=)')`), 'background:none');
+  assert.equal(sanitizeDocxCssText(`background:image-set("https://evil.invalid/x.png" 1x)`), 'background:none');
+  assert.equal(sanitizeDocxCssText(`@\\69 mport "https://evil.invalid/a.css";color:red`), 'color:red');
+  assert.equal(sanitizeDocxCssText(`background:\\75 rl(https://evil.invalid/x.png)`), 'background:none');
+  const safeData = `background:url("data:image/png;base64,iVBORw0KGgo=")`;
+  assert.equal(sanitizeDocxCssText(safeData), safeData);
 
   const darkDoc = {
     documentElement: {dataset: {theme: 'dark'}},

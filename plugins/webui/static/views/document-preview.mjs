@@ -173,8 +173,11 @@ export function validateDocxZipBounds(input) {
   const bytes = input instanceof Uint8Array
     ? input
     : (input instanceof ArrayBuffer ? new Uint8Array(input) : null);
-  if (!bytes || bytes.byteLength < 22 || bytes[0] !== 0x50 || bytes[1] !== 0x4b) {
+  if (!bytes || bytes.byteLength < 22) {
     return;
+  }
+  if (bytes[0] !== 0x50 || bytes[1] !== 0x4b) {
+    throw new Error('Invalid ZIP archive');
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const minPos = Math.max(0, bytes.byteLength - 65557);
@@ -186,10 +189,20 @@ export function validateDocxZipBounds(input) {
     }
   }
   if (eocd < 0) throw new Error('Invalid ZIP archive');
+  const diskNum = view.getUint16(eocd + 4, true);
+  const cdDisk = view.getUint16(eocd + 6, true);
+  const diskEntries = view.getUint16(eocd + 8, true);
   const entryCount = view.getUint16(eocd + 10, true);
   const cdSize = view.getUint32(eocd + 12, true);
   const cdOffset = view.getUint32(eocd + 16, true);
-  if (entryCount === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+  if (
+    diskNum === 0xffff
+    || cdDisk === 0xffff
+    || diskEntries === 0xffff
+    || entryCount === 0xffff
+    || cdSize === 0xffffffff
+    || cdOffset === 0xffffffff
+  ) {
     throw new Error('ZIP64 archive exceeds client preview limits');
   }
   if (entryCount > DOCX_MAX_ZIP_ENTRIES) {
@@ -219,11 +232,24 @@ export function validateDocxZipBounds(input) {
   }
 }
 
-function sanitizeDocxCssText(css) {
-  let out = String(css ?? '');
+function decodeCssEscapes(css) {
+  return String(css ?? '')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/\\([0-9a-fA-F]{1,6})\s?|\\([^\r\n\f])/g, (_m, hex, ch) => {
+      if (hex) {
+        const cp = Number.parseInt(hex, 16);
+        return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+      }
+      return ch ?? '';
+    });
+}
+
+export function sanitizeDocxCssText(css) {
+  let out = decodeCssEscapes(css);
   out = out.replace(/@import\b[^;{}]*(?:;|$)/gi, '');
-  out = out.replace(/url\(\s*(['"]?)([^)'"]*)\1\s*\)/gi, (match, _q, raw) => {
-    const trimmed = String(raw || '').trim();
+  out = out.replace(/(?:-webkit-)?image-set\s*\([^)]*\)/gi, 'none');
+  out = out.replace(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)/gi, (match, dq, sq, bare) => {
+    const trimmed = String(dq ?? sq ?? bare ?? '').trim();
     return /^data:image\/(?:png|jpe?g|gif|webp|bmp);base64,[A-Za-z0-9+/=\s]+$/i.test(trimmed)
       ? match
       : 'none';
@@ -242,7 +268,7 @@ function sanitizeDocxRenderedDom(styleContainer, bodyContainer) {
   if (bodyContainer && typeof bodyContainer.querySelectorAll === 'function') {
     for (const styled of bodyContainer.querySelectorAll('[style]')) {
       const raw = styled.getAttribute?.('style');
-      if (typeof raw === 'string' && /url\s*\(|@import/i.test(raw)) {
+      if (typeof raw === 'string' && /url\s*\(|image-set\s*\(|@import|\\|\/\*/i.test(raw)) {
         styled.setAttribute?.('style', sanitizeDocxCssText(raw));
       }
     }

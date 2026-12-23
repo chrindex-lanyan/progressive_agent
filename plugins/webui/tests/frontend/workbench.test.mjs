@@ -1053,3 +1053,58 @@ test('client.activity forwards connection_state only when present and valid', as
   payload = {workspace: {workspace_id: A, connection_state: 'bogus'}, running_session_ids: [], pending_approval_session_ids: []};
   assert.deepEqual(await client.activity(A), {running: new Set(), pendingApproval: new Set()});
 });
+
+test('setCurrent force-reloads a remote branch that settled with needsOpen while deep-link open was in flight', async () => {
+  const remoteA = {...row(A, 'ssh://u@host:22/srv/app'), status: 'stopped', location: 'remote', connection_state: 'disconnected'};
+  const readyA = {...remoteA, status: 'ready', connection_state: 'connected'};
+  let listCalls = 0;
+  const f = picker({
+    directorySessions: async () => null,
+    sessions: async () => {
+      listCalls++;
+      return {sessions: [{id: S, title: 'Remote Session'}], next_cursor: null, has_more: false};
+    },
+  });
+  f.view.initialize([remoteA], null);
+  await settle();
+
+  const [branchA] = f.get('workbench-list').children;
+  const noteA = descendants(branchA).find(n => n.className === 'workbench-branch-note');
+  const archiveA = descendants(branchA).find(n => n.tagName === 'BUTTON' && n.textContent === '已归档会话');
+  assert.match(noteA.textContent, /尚未连接/);
+  assert.equal(archiveA.hidden, true);
+  assert.equal(listCalls, 0);
+
+  // When bootstrap's workbench.open() resolves and calls setCurrent(readyA),
+  // bindCurrentBranch must force-reload sessions instead of staying stuck on needsOpen.
+  f.view.setCurrent(readyA);
+  await settle();
+  assert.equal(listCalls, 1);
+  assert.equal(archiveA.hidden, false);
+  assert.equal(descendants(branchA).find(n => n.dataset.sessionId === S)?.textContent, 'Remote Session');
+});
+
+test('reset and initialize clear pickerSelecting so logout mid-add does not permanently lock buttons', async () => {
+  const hangingAdd = defer();
+  const localA = {...row(A, '/host/alpha'), status: 'ready', location: 'local', connection_state: 'connected'};
+  const f = picker({
+    directorySessions: async () => ({workspace: localA, sessions: [], next_cursor: null, has_more: false}),
+    browse: async () => ({current: '/host/new', parent: '/host', selectable: true, directories: []}),
+    add: () => hangingAdd.promise,
+  });
+  f.view.initialize([localA], localA);
+  await settle();
+
+  f.get('workbench-add').onclick();
+  await settle();
+  f.get('workbench-directory-confirm').onclick();
+  assert.equal(f.get('workbench-add').disabled, true, 'pickerSelecting disables add button while add is in flight');
+
+  // Simulate logout before add resolves, then resolve the stale add and re-login.
+  f.view.reset();
+  hangingAdd.resolve(localA);
+  await settle();
+  f.view.initialize([localA], localA);
+  await settle();
+  assert.equal(f.get('workbench-add').disabled, false, 'add button must be re-enabled after reset/initialize');
+});

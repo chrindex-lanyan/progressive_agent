@@ -3279,6 +3279,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
         harness.renderSystem?.();
         harness.renderSkillDiagnostics?.();
       }
+      if (activeTab === 'runtime' && isOpen()) harness.renderCompactionThreshold?.();
     } else {
       lastSystemSignature = null;
     }

@@ -16,6 +16,7 @@ const COMPACTION_SOFT_AUTO_RATIO_NUM = 17;
 const COMPACTION_SOFT_AUTO_RATIO_DEN = 20;
 const COMPACTION_SOFT_AUTO_CAP_TOKENS = 500_000;
 const COMPACTION_FIXED_WIRE_MARGIN = 256;
+const COMPACTION_DEFAULT_OUTPUT_TOKENS = 128 * 1024;
 const ID_PATTERN = /^[A-Za-z0-9_. -]+$/;
 const ENV_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const SKILL_ALIAS_PATTERN = /^[A-Za-z0-9_.-]{1,64}$/;
@@ -88,29 +89,45 @@ function lookupCatalogModel(catalog, selection) {
   const model = plain(provider?.models) ? provider.models[selection.model_id] : null;
   return plain(model) ? model : null;
 }
+function modelCapabilities(model) {
+  if (!plain(model)) return null;
+  return plain(model.capabilities) ? model.capabilities : model;
+}
+function effectiveOutputReserve(modelWindow, caps, explicitOutputTokens) {
+  if (positiveInt(explicitOutputTokens)) return explicitOutputTokens;
+  const maxOut = positiveInt(caps?.max_output_tokens);
+  if (!maxOut) return 0;
+  const fallback = Math.min(maxOut, COMPACTION_DEFAULT_OUTPUT_TOKENS);
+  if (caps?.max_output_source === 'default_fallback') {
+    return Math.min(fallback, Math.max(1, Math.floor(modelWindow / 4)));
+  }
+  return fallback;
+}
 function resolveCompactionModel(state) {
+  const activeModel = lookupCatalogModel(state?.catalog, currentModelSelection(state));
+  const activeCaps = modelCapabilities(activeModel);
+  if (positiveInt(activeCaps?.context_window)) {
+    return {
+      source: 'session',
+      modelWindow: activeCaps.context_window,
+      maxOutputTokens: effectiveOutputReserve(activeCaps.context_window, activeCaps, activeModel.output_tokens),
+    };
+  }
   const sessionCaps = state?.data?.configuration?.capabilities;
   if (positiveInt(sessionCaps?.context_window)) {
     return {
       source: 'session',
       modelWindow: sessionCaps.context_window,
-      maxOutputTokens: positiveInt(sessionCaps?.max_output_tokens) ?? 0,
-    };
-  }
-  const activeModel = lookupCatalogModel(state?.catalog, currentModelSelection(state));
-  if (positiveInt(activeModel?.context_window)) {
-    return {
-      source: 'session',
-      modelWindow: activeModel.context_window,
-      maxOutputTokens: positiveInt(activeModel.output_tokens) ?? positiveInt(activeModel.max_output_tokens) ?? 0,
+      maxOutputTokens: effectiveOutputReserve(sessionCaps.context_window, sessionCaps, activeModel?.output_tokens),
     };
   }
   const defaultModel = lookupCatalogModel(state?.catalog, state?.catalog?.default);
-  if (positiveInt(defaultModel?.context_window)) {
+  const defaultCaps = modelCapabilities(defaultModel);
+  if (positiveInt(defaultCaps?.context_window)) {
     return {
       source: 'default',
-      modelWindow: defaultModel.context_window,
-      maxOutputTokens: positiveInt(defaultModel.output_tokens) ?? positiveInt(defaultModel.max_output_tokens) ?? 0,
+      modelWindow: defaultCaps.context_window,
+      maxOutputTokens: effectiveOutputReserve(defaultCaps.context_window, defaultCaps, defaultModel.output_tokens),
     };
   }
   const runtimeCaps = state?.info?.model_runtime?.capabilities;
@@ -118,7 +135,7 @@ function resolveCompactionModel(state) {
     return {
       source: 'default',
       modelWindow: runtimeCaps.context_window,
-      maxOutputTokens: positiveInt(runtimeCaps?.max_output_tokens) ?? 0,
+      maxOutputTokens: effectiveOutputReserve(runtimeCaps.context_window, runtimeCaps, null),
     };
   }
   return {source: null, modelWindow: null, maxOutputTokens: 0};
@@ -161,6 +178,7 @@ export function compactionThresholdPreview({
     hardLimitTokens = Math.min(outputSafe, ratioCap);
     if (hardLimitTokens === 0) {
       softTokens = 0;
+      if (isAuto) effectivePct = 0;
     } else if (!isAuto) {
       const target = Math.floor((effectiveWindow * clampedCustom) / 100);
       const maxSoft = Math.floor((hardLimitTokens * 19) / 20);
@@ -177,7 +195,11 @@ export function compactionThresholdPreview({
   const sliderValue = Math.min(SOFT_TRIGGER_PCT_MAX, Math.max(SOFT_TRIGGER_PCT_MIN, effectivePct));
   const zone = compactionThresholdZone(sliderValue);
   const badgeText = isAuto
-    ? (windowTokens !== null ? `自动 · ${effectivePct}%（${zone.label}）` : '自动（默认策略）')
+    ? (windowTokens === null
+      ? '自动（默认策略）'
+      : hardLimitTokens === 0
+        ? '自动 · 预算不足'
+        : `自动 · ${effectivePct}%（${zone.label}）`)
     : `${clampedCustom}% · ${zone.label}`;
 
   let summary;
@@ -639,7 +661,6 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     'runtime.max_team_members': 'settings-runtime-max-team-members',
     'runtime.context_policy.inspection_reasoning_bytes': 'settings-policy-threshold',
     'runtime.compaction.l2_enabled': 'settings-compaction-l2-enabled',
-    'runtime.compaction.soft_trigger_pct': 'settings-compaction-soft-pct',
     'runtime.compaction.l1_keep_recent_messages': 'settings-compaction-keep-recent',
     'runtime.compaction.l1_min_result_bytes': 'settings-compaction-min-result-bytes',
     'runtime.compaction.l1_preview_bytes': 'settings-compaction-preview-bytes',
@@ -663,6 +684,14 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       const unit = Object.hasOwn(UNITS, spec.unit) ? UNITS[spec.unit] : '';
       node.title = bounds ? '允许范围：' + spec.min + '–' + spec.max + (unit ? ' ' + unit : '') : '';
       if (bounds && spec.nullable) node.title += '；可留空';
+    }
+    const softNode = $('settings-compaction-soft-pct');
+    if (softNode) {
+      softNode.min = String(SOFT_TRIGGER_PCT_MIN);
+      softNode.max = String(SOFT_TRIGGER_PCT_MAX);
+      softNode.title = plain(fields['runtime.compaction.soft_trigger_pct'])
+        ? `允许范围：${SOFT_TRIGGER_PCT_MIN}–${SOFT_TRIGGER_PCT_MAX}%（点击「恢复自动」恢复默认策略）`
+        : 'Core 未声明该设置项';
     }
     for (const level of ['global', 'workspace']) {
       const spec = fields['prompts.' + level], node = $('settings-prompt-' + level);
@@ -1554,7 +1583,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
   const detectedRefresh = $('settings-refresh-executors');
   if (detectedRefresh) detectedRefresh.onclick = () => void refreshDetectedExecutors();
   renderRuntimeEditing();
-  return {render, renderSystem, renderSkillDiagnostics, load, save, reset, clear, collapseDetails, refreshDetectedExecutors,
+  return {render, renderCompactionThreshold, renderSystem, renderSkillDiagnostics, load, save, reset, clear, collapseDetails, refreshDetectedExecutors,
     toggleRuntimeEditing, lockRuntime: () => {
       setRuntimeUnlocked(false);
       // Settings sync locks Runtime on connection changes, too.

@@ -1135,6 +1135,14 @@ test('compactionThresholdPreview mirrors Core soft/hard thresholds across window
   assert.equal(noModel.sliderValue, 50);
   assert.equal(noModel.badgeText, '自动（默认策略）');
   assert.match(noModel.summary, /配置模型后显示实时换算/);
+
+  const exhausted = compactionThresholdPreview({
+    softPct: null, contextBudget: '100000', modelWindow: 1_000_000, maxOutputTokens: 128_000, source: 'session',
+  });
+  assert.equal(exhausted.hardLimitTokens, 0);
+  assert.equal(exhausted.softTokens, 0);
+  assert.equal(exhausted.effectivePct, 0);
+  assert.equal(exhausted.badgeText, '自动 · 预算不足');
 });
 
 test('soft_trigger_pct stays absent on older Core and validates bounds when advertised', () => {
@@ -1260,4 +1268,61 @@ test('soft compaction slider stays hidden when older Core omits its schema', asy
   await f.view.load();
   assert.equal(f.node('settings-compaction-threshold-field').hidden, true);
   assert.equal(f.node('settings-compaction-soft-pct').disabled, true);
+});
+
+test('soft compaction slider reads sanitized catalog capabilities and Core-equivalent output reserve', async t => {
+  const response = clone(getResult);
+  response.effective.runtime.context_budget_tokens = null;
+  response.effective.runtime.compaction.soft_trigger_pct = null;
+  response.defaults.runtime.compaction.soft_trigger_pct = null;
+  response.schema.fields['runtime.compaction.soft_trigger_pct'] = {...integer(25, 72), nullable: true, unit: 'percent'};
+  const f = fixture(t, method => {
+    if (method === 'harness.settings.get') return clone(response);
+    throw new Error('Unexpected RPC ' + method);
+  });
+
+  // 1) No active session: falls back to sanitized state.catalog.default,
+  //    clamping default_fallback max_output_tokens (131072) to window/4 (32K) just like Core.
+  f.state.catalog = {
+    default: {provider_id: 'p1', model_id: 'fallback128k'},
+    providers: {
+      p1: {
+        models: {
+          fallback128k: {
+            capabilities: {
+              context_window: 128_000,
+              max_output_tokens: 131_072,
+              max_output_source: 'default_fallback',
+            },
+            output_tokens: null,
+          },
+          explicit200k: {
+            capabilities: {
+              context_window: 200_000,
+              max_output_tokens: 64_000,
+              max_output_source: 'declared',
+            },
+            output_tokens: 16_384,
+          },
+        },
+      },
+    },
+  };
+  await f.view.load();
+  const range = f.node('settings-compaction-soft-pct');
+  const summary = f.node('settings-compaction-soft-summary');
+  assert.equal(range.min, '25');
+  assert.equal(range.max, '72');
+  assert.match(range.title, /恢复自动/);
+  assert.doesNotMatch(range.title, /可留空/);
+  assert.match(summary.textContent, /默认模型（窗口 128K，预留输出 32K）：软阈值 81\.4K tok · 硬上限 95\.7K tok/);
+
+  // 2) Active session with explicit output_tokens (16K < 64K ceiling):
+  //    uses 16.4K output reserve and reflects renderCompactionThreshold() live refresh.
+  f.state.data = {
+    metadata: {selection: {provider_id: 'p1', model_id: 'explicit200k'}},
+    configuration: {capabilities: {context_window: 200_000, max_output_tokens: 64_000, max_output_source: 'declared'}},
+  };
+  f.view.renderCompactionThreshold();
+  assert.match(summary.textContent, /当前模型（窗口 200K，预留输出 16\.4K）：软阈值 136K tok · 硬上限 160K tok/);
 });

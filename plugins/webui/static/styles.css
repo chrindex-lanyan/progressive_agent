@@ -7945,7 +7945,8 @@ html[data-desktop-shell="true"] #inspector > .section-heading{
 /* Soft-compaction threshold zone bar and slider */
 .settings-compaction-threshold{margin:8px 0 12px;padding:10px 12px;border:1px solid var(--line-soft);border-radius:var(--radius-sm);background:var(--soft);display:flex;flex-direction:column;gap:8px}
 .settings-compaction-threshold-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
-.settings-compaction-threshold-head>label{margin:0;font-size:12.5px;font-weight:600;color:var(--text-strong)}
+.settings-compaction-threshold-head>label,
+:root[data-style="material-design"] .settings-dialog .settings-compaction-threshold-head>label{margin:0;font-size:12.5px;font-weight:600;color:var(--text-strong)}
 .settings-compaction-threshold-meta{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .settings-compaction-zone-badge{font-size:11.5px;font-weight:600;padding:2px 8px;border-radius:999px;border:1px solid transparent;line-height:1.35}
 .settings-compaction-zone-badge.is-focus{background:var(--ok-bg);color:var(--ok);border-color:var(--ok-line)}
@@ -7970,7 +7971,7 @@ html[data-desktop-shell="true"] #inspector > .section-heading{
 .settings-compaction-hard-mark{position:absolute;left:80%;top:4px;bottom:4px;width:2px;margin-left:-1px;border-radius:1px;background:var(--danger);pointer-events:none;z-index:1}
 .settings-compaction-range,
 :root[data-style="material-design"] .settings-dialog input.settings-compaction-range[type=range]{
-  position:absolute;left:calc(25% - 8px);width:calc(47% + 16px);height:24px;min-height:0;margin:0;padding:0;border:0;border-radius:0;background:transparent;box-shadow:none;-webkit-appearance:none;appearance:none;cursor:pointer;z-index:2;
+  position:absolute;top:0;left:calc(25% - 8px);width:calc(47% + 16px);height:24px;min-height:0;margin:0;padding:0;border:0;border-radius:0;background:transparent;box-shadow:none;-webkit-appearance:none;appearance:none;cursor:pointer;z-index:2;
 }
 :root[data-style="material-design"] .settings-dialog input.settings-compaction-range[type=range]:focus,
 :root[data-style="material-design"] .settings-dialog input.settings-compaction-range[type=range]:focus-visible{
@@ -7981,7 +7982,7 @@ html[data-desktop-shell="true"] #inspector > .section-heading{
 .settings-compaction-range::-webkit-slider-runnable-track{height:8px;background:transparent;border:0}
 .settings-compaction-range::-moz-range-track{height:8px;background:transparent;border:0}
 .settings-compaction-range::-webkit-slider-thumb{
-  -webkit-appearance:none;appearance:none;width:16px;height:16px;margin-top:-4px;border-radius:50%;
+  -webkit-appearance:none;appearance:none;width:16px;height:16px;margin-top:-4px;border-radius:50%;box-sizing:border-box;
   background:var(--thumb-accent);border:2px solid var(--card-bg);box-shadow:var(--shadow-sm);
 }
 .settings-compaction-range::-moz-range-thumb{
@@ -8011,7 +8012,8 @@ html[data-desktop-shell="true"] #inspector > .section-heading{
 .settings-compaction-dot.is-balanced{background:var(--compaction-balanced)}
 .settings-compaction-dot.is-capacity{background:var(--compaction-capacity)}
 .settings-compaction-dot.is-hard{background:var(--compaction-hard)}
-.settings-compaction-summary{margin:0;font-size:11.5px;line-height:1.5;color:var(--muted-strong)}
+.settings-compaction-summary,
+:root[data-style="material-design"] .settings-dialog .settings-field>.settings-compaction-summary{margin:0;font-size:11.5px;line-height:1.5;color:var(--muted-strong)}
 @media(forced-colors:active){
   .settings-compaction-range,:root[data-style="material-design"] .settings-dialog input.settings-compaction-range[type=range]{appearance:auto;-webkit-appearance:auto}
 }

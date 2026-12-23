@@ -122,6 +122,7 @@ impl ProcessResult {
                 Some("workspace_sandbox_exit_status_ambiguous")
             }
             Some(scope) if scope.bash() => None,
+            Some(Scope::MaskedHost) => None,
             None => None,
             // Legacy scopes do not carry a target startup receipt.
             Some(_) => (!self.business_success).then_some(UNCONFIRMED),

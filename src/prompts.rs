@@ -204,6 +204,20 @@ pub(crate) fn compose_system_with_options(
                 text.push_str(" For known long noninteractive work, choose job_start before execution and track that same ID.");
             }
         }
+        if name == "command_execute"
+            && function["parameters"]["properties"]
+                .get("escalate")
+                .is_some()
+        {
+            let has_host = function["parameters"]["properties"]["escalate"]["enum"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|v| v == "host"));
+            if has_host {
+                text.push_str(" Only when a command genuinely needs network access or host paths outside the workspace sandbox, set escalate (\"network\" or \"host\") with a brief justification; every escalated call requires one-time human approval and keeps sensitive directory masks active.");
+            } else {
+                text.push_str(" Only when a command genuinely needs network access inside the workspace sandbox, set escalate=\"network\" with a brief justification; every escalated call requires one-time human approval and keeps sensitive directory masks active.");
+            }
+        }
         text.push('\n');
     }
     if environment.get("blackboard").and_then(|v| v.as_str())

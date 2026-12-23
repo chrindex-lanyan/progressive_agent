@@ -381,4 +381,48 @@ fn workflow_guidance_gates_on_current_tool_descriptions() {
     );
     assert!(current_composed.contains("Session title: if this conversation is still unnamed"));
     assert!(current_composed.contains(crate::blackboard::prompt_guidance()));
+
+    // Escalation guidance is strictly gated on the escalate property so legacy
+    // frozen command_execute schemas reconstruct byte-for-byte identically.
+    let legacy_cmd = vec![json!({
+        "type":"function",
+        "function":{
+            "name":"command_execute",
+            "description":"Run commands.",
+            "parameters":{"type":"object","properties":{"scripts":{"type":"array"}}}
+        }
+    })];
+    let legacy_cmd_prompt = compose_system("fixture", &json!({}), &legacy_cmd);
+    assert!(!legacy_cmd_prompt.contains("set escalate"));
+
+    let remote_net_cmd = vec![json!({
+        "type":"function",
+        "function":{
+            "name":"command_execute",
+            "description":"Run remote commands.",
+            "parameters":{"type":"object","properties":{
+                "scripts":{"type":"array"},
+                "escalate":{"type":"string","enum":["network"]},
+                "justification":{"type":"string"}
+            }}
+        }
+    })];
+    let remote_cmd_prompt = compose_system("fixture", &json!({}), &remote_net_cmd);
+    assert!(remote_cmd_prompt.contains("escalate=\"network\""));
+    assert!(!remote_cmd_prompt.contains("(\"network\" or \"host\")"));
+
+    let local_linux_cmd = vec![json!({
+        "type":"function",
+        "function":{
+            "name":"command_execute",
+            "description":"Run local commands.",
+            "parameters":{"type":"object","properties":{
+                "scripts":{"type":"array"},
+                "escalate":{"type":"string","enum":["network","host"]},
+                "justification":{"type":"string"}
+            }}
+        }
+    })];
+    let local_cmd_prompt = compose_system("fixture", &json!({}), &local_linux_cmd);
+    assert!(local_cmd_prompt.contains("(\"network\" or \"host\")"));
 }

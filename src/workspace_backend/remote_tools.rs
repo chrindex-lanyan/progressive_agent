@@ -311,6 +311,10 @@ struct CommandArgs {
     description: Option<String>,
     #[serde(default, deserialize_with = "present")]
     timeout_ms: Option<u64>,
+    #[serde(default, deserialize_with = "present")]
+    escalate: Option<crate::tools::CommandEscalation>,
+    #[serde(default, deserialize_with = "present")]
+    justification: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -386,10 +390,12 @@ enum RemoteAction {
         scripts: Vec<PreparedScript>,
         batch_timeout_ms: u64,
         read_only: bool,
+        allow_network: bool,
     },
     JobStart {
         script: PreparedScript,
         read_only: bool,
+        allow_network: bool,
     },
     JobRead {
         job_id: String,
@@ -413,6 +419,8 @@ pub struct RemoteToolPlan {
     pub confined_remote_workspace: bool,
     pub command_cwds: Vec<String>,
     pub command_execution_boundaries: Vec<String>,
+    pub(crate) command_escalation: Option<crate::tools::CommandEscalationPlan>,
+    pub command_network_access: Vec<bool>,
     action: RemoteAction,
 }
 
@@ -594,7 +602,7 @@ pub fn remote_tool_definitions(handshake: &HandshakeResult) -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "command.execute",
-                "description": "Run commands sequentially in the remote workspace inside mandatory Bubblewrap (bwrap) isolation: remote_root mounted at /workspace (read-only in read-only mode), private /tmp, no network. Fails closed with bwrap_required if remote bwrap is absent.",
+                "description": "Run commands sequentially in the remote workspace inside mandatory Bubblewrap (bwrap) isolation: remote_root mounted at /workspace (read-only in read-only mode), private /tmp, no network. Set escalate=\"network\" with justification only when a command genuinely needs network access (requires one-shot human approval while keeping workspace filesystem isolation and sensitive directory masks). Fails closed with bwrap_required if remote bwrap is absent.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
@@ -602,7 +610,18 @@ pub fn remote_tool_definitions(handshake: &HandshakeResult) -> Vec<Value> {
                     "properties": {
                         "description": {"type": "string", "minLength": 1, "maxLength": 80},
                         "scripts": {"type": "array", "minItems": 1, "maxItems": MAX_SCRIPTS, "items": script_schema},
-                        "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT_MS, "default": DEFAULT_TIMEOUT_MS}
+                        "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT_MS, "default": DEFAULT_TIMEOUT_MS},
+                        "escalate": {
+                            "type": "string",
+                            "enum": ["network"],
+                            "description": "Optional one-shot network escalation requiring human approval (never remembered). Keeps Bubblewrap workspace filesystem isolation and sensitive directory masks active."
+                        },
+                        "justification": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": crate::tools::MAX_ESCALATION_JUSTIFICATION_CHARS,
+                            "description": "Required when escalate is set; brief single-line reason shown to the operator for approval."
+                        }
                     }
                 }
             }
@@ -613,7 +632,7 @@ pub fn remote_tool_definitions(handshake: &HandshakeResult) -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "job.start",
-                "description": "Start one remote background job inside mandatory Bubblewrap (bwrap) isolation (optional timeout_ms up to 30 minutes for long builds or tests). Returns a job_id for job.read.",
+                "description": "Start one remote background job inside mandatory Bubblewrap (bwrap) isolation (optional timeout_ms up to 30 minutes for long builds or tests). Supports escalate=\"network\" with justification for one-shot human-approved network access inside the sandbox. Returns a job_id for job.read.",
                 "parameters": {
                     "type": "object",
                     "additionalProperties": false,
@@ -621,7 +640,18 @@ pub fn remote_tool_definitions(handshake: &HandshakeResult) -> Vec<Value> {
                     "properties": {
                         "description": {"type": "string", "minLength": 1, "maxLength": 80},
                         "scripts": {"type": "array", "minItems": 1, "maxItems": 1, "items": job_script_schema},
-                        "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_JOB_TIMEOUT_MS, "default": DEFAULT_TIMEOUT_MS}
+                        "timeout_ms": {"type": "integer", "minimum": 1, "maximum": MAX_JOB_TIMEOUT_MS, "default": DEFAULT_TIMEOUT_MS},
+                        "escalate": {
+                            "type": "string",
+                            "enum": ["network"],
+                            "description": "Optional one-shot network escalation requiring human approval (never remembered). Keeps Bubblewrap workspace filesystem isolation and sensitive directory masks active."
+                        },
+                        "justification": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": crate::tools::MAX_ESCALATION_JUSTIFICATION_CHARS,
+                            "description": "Required when escalate is set; brief single-line reason shown to the operator for approval."
+                        }
                     }
                 }
             }
@@ -672,11 +702,25 @@ pub fn remote_tool_definitions(handshake: &HandshakeResult) -> Vec<Value> {
 fn prepare_scripts(
     args: CommandArgs,
     single_only: bool,
-) -> Result<(Vec<PreparedScript>, u64), ToolError> {
+) -> Result<
+    (
+        Vec<PreparedScript>,
+        u64,
+        Option<crate::tools::CommandEscalationPlan>,
+    ),
+    ToolError,
+> {
     if args.description.as_ref().is_some_and(|title| {
         title.trim().is_empty() || title.chars().count() > 80 || title.chars().any(char::is_control)
     }) {
         return Err(format_err("invalid_command_description"));
+    }
+    let escalation = crate::tools::validate_command_escalation(args.escalate, args.justification)?;
+    if escalation
+        .as_ref()
+        .is_some_and(|esc| esc.scope == crate::tools::CommandEscalation::Host)
+    {
+        return Err(plain_err("remote_host_escalation_unsupported"));
     }
     let max_timeout = if single_only {
         MAX_JOB_TIMEOUT_MS
@@ -750,7 +794,7 @@ fn prepare_scripts(
             timeout_ms: item_timeout,
         });
     }
-    Ok((prepared, batch_timeout))
+    Ok((prepared, batch_timeout, escalation))
 }
 
 pub fn prepare_remote_tool(
@@ -776,6 +820,7 @@ pub fn prepare_remote_tool(
         }
     };
 
+    let mut command_escalation: Option<crate::tools::CommandEscalationPlan> = None;
     let (action, risk, mutating, confined, summary, risk_reasons) = match name {
         SYSTEM_TIME_TOOL => {
             if !arguments.as_object().is_some_and(serde_json::Map::is_empty) {
@@ -1072,44 +1117,93 @@ pub fn prepare_remote_tool(
         "command.execute" => {
             require_exec()?;
             let a: CommandArgs = decode(&arguments)?;
-            let (scripts, batch_timeout_ms) = prepare_scripts(a, false)?;
+            let (scripts, batch_timeout_ms, escalation) = prepare_scripts(a, false)?;
             let read_only = mode == PermissionMode::ReadOnly;
-            let summary = format!(
-                "Execute {} remote command(s) in bwrap sandbox ({})",
-                scripts.len(),
-                if read_only { "read-only" } else { "writable" }
-            );
+            let allow_network = escalation.is_some();
+            let summary = if allow_network {
+                format!(
+                    "Execute {} remote command(s) in bwrap sandbox ({}, one-shot network escalation; requires human approval)",
+                    scripts.len(),
+                    if read_only { "read-only" } else { "writable" }
+                )
+            } else {
+                format!(
+                    "Execute {} remote command(s) in bwrap sandbox ({})",
+                    scripts.len(),
+                    if read_only { "read-only" } else { "writable" }
+                )
+            };
+            let (risk, confined, risk_reasons) = match &escalation {
+                Some(esc) => (
+                    Risk::Manual,
+                    false,
+                    vec![esc.scope.risk_reason().to_string()],
+                ),
+                None => (
+                    Risk::Ask,
+                    true,
+                    vec!["remote bwrap sandbox command execution".to_string()],
+                ),
+            };
+            command_escalation = escalation;
             (
                 RemoteAction::CommandExecute {
                     scripts,
                     batch_timeout_ms,
                     read_only,
+                    allow_network,
                 },
-                Risk::Ask,
+                risk,
                 !read_only,
-                true,
+                confined,
                 summary,
-                vec!["remote bwrap sandbox command execution".to_string()],
+                risk_reasons,
             )
         }
         "job.start" => {
             require_exec()?;
             let a: CommandArgs = decode(&arguments)?;
-            let (mut scripts, _) = prepare_scripts(a, true)?;
+            let (mut scripts, _, escalation) = prepare_scripts(a, true)?;
             let script = scripts.remove(0);
             let read_only = mode == PermissionMode::ReadOnly;
-            let summary = format!(
-                "Start remote background job {} in bwrap sandbox ({})",
-                script.program,
-                if read_only { "read-only" } else { "writable" }
-            );
+            let allow_network = escalation.is_some();
+            let summary = if allow_network {
+                format!(
+                    "Start remote background job {} in bwrap sandbox ({}, one-shot network escalation; requires human approval)",
+                    script.program,
+                    if read_only { "read-only" } else { "writable" }
+                )
+            } else {
+                format!(
+                    "Start remote background job {} in bwrap sandbox ({})",
+                    script.program,
+                    if read_only { "read-only" } else { "writable" }
+                )
+            };
+            let (risk, confined, risk_reasons) = match &escalation {
+                Some(esc) => (
+                    Risk::Manual,
+                    false,
+                    vec![esc.scope.risk_reason().to_string()],
+                ),
+                None => (
+                    Risk::Ask,
+                    true,
+                    vec!["remote bwrap background job start".to_string()],
+                ),
+            };
+            command_escalation = escalation;
             (
-                RemoteAction::JobStart { script, read_only },
-                Risk::Ask,
+                RemoteAction::JobStart {
+                    script,
+                    read_only,
+                    allow_network,
+                },
+                risk,
                 !read_only,
-                true,
+                confined,
                 summary,
-                vec!["remote bwrap background job start".to_string()],
+                risk_reasons,
             )
         }
         "job.read" => {
@@ -1155,9 +1249,12 @@ pub fn prepare_remote_tool(
             _ => remote_root.to_string(),
         }
     };
-    let (command_cwds, command_execution_boundaries) = match &action {
+    let (command_cwds, command_execution_boundaries, command_network_access) = match &action {
         RemoteAction::CommandExecute {
-            scripts, read_only, ..
+            scripts,
+            read_only,
+            allow_network,
+            ..
         } => {
             let boundary = if *read_only {
                 "bubblewrap_read_only_workspace"
@@ -1170,9 +1267,14 @@ pub fn prepare_remote_tool(
                     .map(|s| resolve_remote_cwd(s.cwd.as_deref()))
                     .collect(),
                 vec![boundary.to_string(); scripts.len()],
+                vec![*allow_network; scripts.len()],
             )
         }
-        RemoteAction::JobStart { script, read_only } => {
+        RemoteAction::JobStart {
+            script,
+            read_only,
+            allow_network,
+        } => {
             let boundary = if *read_only {
                 "bubblewrap_read_only_workspace"
             } else {
@@ -1181,15 +1283,18 @@ pub fn prepare_remote_tool(
             (
                 vec![resolve_remote_cwd(script.cwd.as_deref())],
                 vec![boundary.to_string()],
+                vec![*allow_network],
             )
         }
-        _ => (Vec::new(), Vec::new()),
+        _ => (Vec::new(), Vec::new(), Vec::new()),
     };
 
     let digest_input = serde_json::to_vec(&json!({
         "name": name,
         "arguments": arguments,
         "location": location.display_path(),
+        "command_escalation": command_escalation,
+        "command_network_access": command_network_access,
     }))
     .map_err(|_| plain_err("plan_encoding_failed"))?;
     let digest = format!("{:x}", Sha256::digest(digest_input));
@@ -1206,6 +1311,8 @@ pub fn prepare_remote_tool(
         confined_remote_workspace: confined,
         command_cwds,
         command_execution_boundaries,
+        command_escalation,
+        command_network_access,
         action,
     })
 }
@@ -1979,6 +2086,7 @@ pub async fn execute_remote_tool(
             scripts,
             batch_timeout_ms,
             read_only,
+            allow_network,
         } => {
             let batch_deadline =
                 not_after.min(Instant::now() + Duration::from_millis(batch_timeout_ms));
@@ -2014,7 +2122,7 @@ pub async fn execute_remote_tool(
                     timeout_ms: Some(effective_timeout_ms),
                     max_output_bytes: None,
                     read_only,
-                    allow_network: false,
+                    allow_network,
                 };
                 let rpc_timeout = Duration::from_millis(effective_timeout_ms)
                     .saturating_add(Duration::from_secs(15));
@@ -2161,14 +2269,18 @@ pub async fn execute_remote_tool(
                 artifacts: Vec::new(),
             }
         }
-        RemoteAction::JobStart { script, read_only } => {
+        RemoteAction::JobStart {
+            script,
+            read_only,
+            allow_network,
+        } => {
             let params = JobStartParams {
                 program: script.program,
                 args: script.args,
                 cwd: script.cwd,
                 env: script.env,
                 read_only,
-                allow_network: false,
+                allow_network,
             };
             match await_remote_rpc(
                 backend,
@@ -2971,6 +3083,77 @@ for raw in sys.stdin:
         assert_eq!(revoked.status, "interrupted");
         assert_eq!(revoked.effect, "none");
         assert_eq!(revoked.result["not_executed"], true);
+
+        // 8. Remote command escalation contract: advertises network only, rejects host,
+        // forces Risk::Manual + non-confined on network escalation, and binds justification in digest.
+        let defs = remote_tool_definitions(&handshake(&[
+            "fs", "search", "exec", "job", "sandbox", "shell",
+        ]));
+        let cmd_def = defs
+            .iter()
+            .find(|d| d["function"]["name"] == "command.execute")
+            .unwrap();
+        assert_eq!(
+            cmd_def["function"]["parameters"]["properties"]["escalate"]["enum"],
+            json!(["network"])
+        );
+
+        let host_err = backend
+            .prepare_remote_tool(
+                Uuid::new_v4(),
+                "command.execute",
+                json!({
+                    "description": "try host",
+                    "scripts": [{"executor": "sh", "args": ["-c", "true"]}],
+                    "escalate": "host",
+                    "justification": "attempt host escape"
+                }),
+                PermissionMode::WorkspaceWrite,
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(host_err.code, "remote_host_escalation_unsupported");
+
+        let net_plan_a = backend
+            .prepare_remote_tool(
+                Uuid::new_v4(),
+                "command.execute",
+                json!({
+                    "description": "fetch deps",
+                    "scripts": [{"executor": "sh", "args": ["-c", "echo net"]}],
+                    "escalate": "network",
+                    "justification": "fetch crate index"
+                }),
+                PermissionMode::WorkspaceWrite,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(net_plan_a.risk, Risk::Manual);
+        assert!(!net_plan_a.confined_remote_workspace);
+        assert_eq!(net_plan_a.command_network_access, vec![true]);
+        assert_eq!(
+            net_plan_a.risk_reasons,
+            vec!["command_escalated_network".to_string()]
+        );
+        assert_eq!(
+            net_plan_a.command_escalation.as_ref().map(|e| e.scope),
+            Some(crate::tools::CommandEscalation::Network)
+        );
+        let net_plan_b = backend
+            .prepare_remote_tool(
+                Uuid::new_v4(),
+                "command.execute",
+                json!({
+                    "description": "fetch deps",
+                    "scripts": [{"executor": "sh", "args": ["-c", "echo net"]}],
+                    "escalate": "network",
+                    "justification": "different reason"
+                }),
+                PermissionMode::WorkspaceWrite,
+            )
+            .unwrap()
+            .unwrap();
+        assert_ne!(net_plan_a.digest, net_plan_b.digest);
 
         supervisor.shutdown().await;
     }

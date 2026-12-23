@@ -580,6 +580,7 @@ fn bash_workspace_root_scan_budget_does_not_rule_out_a_verified_explicit_cwd() {
             Scope::BashWorkspace,
             cwd,
             false,
+            false,
             &cancel,
             deadline,
         )

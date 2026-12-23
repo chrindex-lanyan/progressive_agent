@@ -91,10 +91,9 @@ mod wire_help;
 // allowance covers the two H-06 schemas and their composed guidance without
 // changing the large-history boundary or any negative-budget fixture.
 const H06_TOOL_SCHEMA_BUDGET_DELTA: usize = 4096;
-// H-05 adds command-compatible job start/read schemas. Keep an allowance for
-// the main registry, composed prompt and generic-help repeated definition.
-// The measured two-tool delta is 5135 bytes; retain headroom without hiding growth.
-const H05_TOOL_SCHEMA_BUDGET_DELTA: usize = 6144;
+// H-05 adds command-compatible job start/read schemas (including concise one-shot
+// escalation params on Linux). Keep tight headroom without hiding accidental growth.
+const H05_TOOL_SCHEMA_BUDGET_DELTA: usize = 6656;
 // H-10 adds one structured-question schema to the main registry and generic help.
 const H10_TOOL_SCHEMA_BUDGET_DELTA: usize = 2304;
 const R01_TOOL_SCHEMA_BUDGET_DELTA: usize = 4096;

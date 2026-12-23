@@ -105,11 +105,17 @@ pub(super) enum Scope {
     WorkingDirectory,
     BashWorkspace,
     BashWorkingDirectory,
+    MaskedHost,
+    BashMaskedHost,
 }
 
 impl Scope {
+    pub(super) fn is_masked_host(self) -> bool {
+        matches!(self, Self::MaskedHost | Self::BashMaskedHost)
+    }
+
     pub(super) fn permits_workspace_writes(self) -> bool {
-        self.whole_workspace_writable() || self.directory_only()
+        self.whole_workspace_writable() || self.directory_only() || self.is_masked_host()
     }
 
     pub(super) fn whole_workspace_writable(self) -> bool {
@@ -123,7 +129,10 @@ impl Scope {
     pub(super) fn bash(self) -> bool {
         matches!(
             self,
-            Self::ReadOnlyView | Self::BashWorkspace | Self::BashWorkingDirectory
+            Self::ReadOnlyView
+                | Self::BashWorkspace
+                | Self::BashWorkingDirectory
+                | Self::BashMaskedHost
         )
     }
 
@@ -141,6 +150,7 @@ impl Scope {
             Self::WorkingDirectory | Self::BashWorkingDirectory => {
                 "os_sandboxed_working_directory_command"
             }
+            Self::MaskedHost | Self::BashMaskedHost => "command_escalated_host",
         }
     }
 }
@@ -155,15 +165,19 @@ pub(super) struct BatchPreflight {
     workspace: Option<Result<(), ToolError>>,
     bash_workspace: Option<Result<(), ToolError>>,
     runtime: Option<Result<(), ToolError>>,
+    masked_host: Option<Result<(), ToolError>>,
+    bash_masked_host: Option<Result<(), ToolError>>,
 }
 
 impl BatchPreflight {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn verify(
         &mut self,
         inner: &Inner,
         candidate: Scope,
         cwd: &DirectoryTarget,
         legacy: bool,
+        allow_network: bool,
         cancel: &CancellationToken,
         deadline: std::time::Instant,
     ) -> Result<Scope, ToolError> {
@@ -176,19 +190,22 @@ impl BatchPreflight {
         let ready = match scope {
             Scope::ReadOnlyView => {
                 // An earlier item may have a different cwd in the filtered view.
-                prepare_scope(inner, scope, cwd, cancel, deadline)?;
+                prepare_scope(inner, scope, cwd, allow_network, cancel, deadline)?;
                 return Ok(scope);
             }
             Scope::RuntimeOnly => &mut self.runtime,
             Scope::ReadOnlyWorkspace => &mut self.read_only_workspace,
             Scope::Workspace => &mut self.workspace,
             Scope::BashWorkspace => &mut self.bash_workspace,
+            Scope::MaskedHost => &mut self.masked_host,
+            Scope::BashMaskedHost => &mut self.bash_masked_host,
             Scope::WorkingDirectory | Scope::BashWorkingDirectory => {
                 unreachable!("only selected as a narrower fallback")
             }
         };
-        let prepared =
-            ready.get_or_insert_with(|| prepare_scope(inner, scope, cwd, cancel, deadline));
+        let prepared = ready.get_or_insert_with(|| {
+            prepare_scope(inner, scope, cwd, allow_network, cancel, deadline)
+        });
         match prepared {
             Ok(()) => Ok(scope),
             Err(error)
@@ -214,7 +231,7 @@ impl BatchPreflight {
                 } else {
                     Scope::WorkingDirectory
                 };
-                prepare_scope(inner, narrower, cwd, cancel, deadline)?;
+                prepare_scope(inner, narrower, cwd, allow_network, cancel, deadline)?;
                 Ok(narrower)
             }
             Err(error) => Err(ToolError::new(error.code, error.format_error)),

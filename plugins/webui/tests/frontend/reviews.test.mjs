@@ -872,3 +872,45 @@ test('a same-scope summary refresh keeps the automatic inspection without a seco
   assert.equal(rebuilt.querySelector('[aria-label="允许当前待审批操作"]').disabled,false);
 });
 
+test('escalated command approval renders scope badge, masked-host boundary, network warning, and justification', async t => {
+  const f = fixture(t, {
+    inspectApproval: async id => ({
+      session_id: 'session-1',
+      approval_id: id,
+      can_allow: true,
+      can_remember_session: false,
+      display: {
+        description: '拉取外部依赖',
+        escalation: {scope: 'host', justification: '需要访问宿主机缓存目录并联网下载依赖'},
+        commands: [{
+          executor: '/usr/bin/bash',
+          argv: ['-c', 'cargo fetch'],
+          cwd: '/home/dev/repo',
+          execution_boundary: 'bubblewrap_masked_host',
+          network_access: true,
+        }],
+      },
+    }),
+  });
+  f.state.approvals = [{
+    ...f.state.approvals[0],
+    request: {
+      ...f.state.approvals[0].request,
+      tool: 'command.execute',
+      risk: 'manual',
+      risk_reasons: ['command_escalated_host'],
+    },
+  }];
+  f.state.capabilities.add('approval.inspect');
+  f.state.capabilities.add('approval.session_grant');
+  f.view();
+  for (let n = 0; n < 4; n++) await Promise.resolve();
+  const row = firstApproval(f);
+  const text = descendants(row).map(n => n.textContent).join('\n');
+  assert.match(text, /单次宿主机提权/);
+  assert.match(text, /提权范围：单次宿主机提权（保留敏感目录与受保护路径屏蔽，无工作区路径隔离）/);
+  assert.match(text, /模型申请理由（仅供参考）：需要访问宿主机缓存目录并联网下载依赖/);
+  assert.match(text, /Bubblewrap 宿主机提权隔离/);
+  assert.equal(row.querySelector('[data-decision="allow_session"]'), null, 'escalated approval must never offer remember_session');
+});
+

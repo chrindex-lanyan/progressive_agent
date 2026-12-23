@@ -50,6 +50,69 @@ test('spreadsheet preview renders sheet tabs, formula bar, and prevents XSS inje
   handle.dispose();
 });
 
+test('spreadsheet preview renders merged cells, styles, frozen panes, column widths, and zoom', () => {
+  const styledDoc = {
+    createElement(tag) {
+      const node = doc.createElement(tag);
+      node.style = {};
+      return node;
+    },
+  };
+  const host = styledDoc.createElement('div');
+  const inspected = {
+    format: 'xlsx',
+    kind: 'spreadsheet',
+    sheets: ['Report'],
+    active_sheet: 'Report',
+    start_row: 0,
+    start_col: 0,
+    merges: [[0, 0, 0, 2], [1, 0, 2, 0]],
+    col_widths: [180, 120, 120],
+    row_heights: [[0, 40]],
+    freeze_rows: 1,
+    freeze_cols: 1,
+    styles: [
+      {b: true, bg: '#1F4E79', h: 'center', v: 'middle', w: true, bd: '2111'},
+      {bg: '#FFF2CC'},
+    ],
+    rows: [
+      [{v: 'Quarterly Summary', s: 0}],
+      [{v: 'Group\nAlpha', s: 1}, {v: '12.5%', t: 'n'}, {v: '¥1,200.00', t: 'n'}],
+      [{v: ''}, {v: '2025-01-21'}, {v: '99', t: 'n'}],
+    ],
+    warnings: [],
+  };
+  const handle = renderOfficePreview(styledDoc, host, inspected);
+  const nodes = descendants(host);
+  const cells = nodes.filter(n => n.tagName === 'TD');
+  // 3x3 = 9 cells minus 2 covered in A1:C1 minus 1 covered in A2:A3 = 6 rendered TDs
+  assert.equal(cells.length, 6);
+  const banner = cells[0];
+  assert.equal(banner.colSpan, 3);
+  assert.equal(banner.style.backgroundColor, '#1F4E79');
+  assert.equal(banner.style.color, '#f8fafc', 'dark fill without explicit fg auto-picks light contrast text');
+  assert.equal(banner.style.fontWeight, '600');
+  assert.equal(banner.style.textAlign, 'center');
+  assert.ok(banner.className.includes('is-wrap'));
+  assert.ok(banner.className.includes('is-frozen-row'));
+  assert.ok(!banner.className.includes('is-frozen-col'), 'wide banner crossing freeze_cols must not stick horizontally');
+  banner.onclick();
+  assert.equal(nodes.find(n => n.className === 'wf-formula-ref').textContent, 'A1:C1');
+
+  const groupCell = cells[1];
+  assert.equal(groupCell.rowSpan, 2);
+  assert.equal(groupCell.style.color, '#1a1d24', 'light fill without explicit fg auto-picks dark contrast text');
+  assert.ok(groupCell.className.includes('is-frozen-col'));
+
+  const numCell = cells[2];
+  assert.equal(numCell.style.textAlign, 'right', 'numeric cells default to right alignment');
+
+  const zoomIn = nodes.find(n => n.tagName === 'BUTTON' && n.textContent === '+');
+  zoomIn.onclick();
+  assert.equal(descendants(host).find(n => n.className === 'wf-doc-zoom').textContent, '115%');
+  handle.dispose();
+});
+
 test('word and presentation previews render structured content safely and revoke image blobs on dispose', () => {
   const created = [];
   const revoked = [];

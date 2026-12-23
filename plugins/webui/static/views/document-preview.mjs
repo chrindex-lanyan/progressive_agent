@@ -73,29 +73,191 @@ function renderSimpleTable(doc, rows) {
   return wrap;
 }
 
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+
+function isSafeHex(color) {
+  return typeof color === 'string' && HEX_COLOR_RE.test(color);
+}
+
+function srgbLinear(byte) {
+  const c = byte / 255;
+  return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+}
+
+function relativeLuminance(hex) {
+  const r = srgbLinear(parseInt(hex.slice(1, 3), 16));
+  const g = srgbLinear(parseInt(hex.slice(3, 5), 16));
+  const b = srgbLinear(parseInt(hex.slice(5, 7), 16));
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+function visualTextWidth(text) {
+  let width = 0;
+  for (const ch of String(text || '')) {
+    const cp = ch.codePointAt(0) || 0;
+    width += (cp > 0x2e7f) ? 1.8 : 1;
+  }
+  return width;
+}
+
+function borderSpec(code, hasBg, bgIsLight) {
+  if (hasBg) {
+    if (code === '2') return bgIsLight ? '2px solid rgba(15,23,42,0.72)' : '2px solid rgba(248,250,252,0.78)';
+    if (code === '1') return bgIsLight ? '1px solid rgba(15,23,42,0.28)' : '1px solid rgba(248,250,252,0.34)';
+    return '';
+  }
+  if (code === '2') return '2px solid var(--text-strong)';
+  if (code === '1') return '1px solid var(--line)';
+  return '';
+}
+
+function applySheetCellStyle(td, st, isNumeric, zoom, isDarkTheme = false) {
+  if (!td.style) return;
+  if (st && typeof st === 'object') {
+    if (st.b) td.style.fontWeight = '600';
+    if (st.i) td.style.fontStyle = 'italic';
+    if (st.u && st.st) td.style.textDecoration = 'underline line-through';
+    else if (st.u) td.style.textDecoration = 'underline';
+    else if (st.st) td.style.textDecoration = 'line-through';
+    const hasBg = isSafeHex(st.bg);
+    const bgIsLight = hasBg ? relativeLuminance(st.bg) > 0.18 : !isDarkTheme;
+    if (hasBg) td.style.backgroundColor = st.bg;
+    if (isSafeHex(st.fg)) {
+      if (hasBg) {
+        td.style.color = st.fg;
+      } else {
+        const fgLum = relativeLuminance(st.fg);
+        const legibleOnSurface = isDarkTheme ? fgLum >= 0.22 : fgLum <= 0.55;
+        if (legibleOnSurface) td.style.color = st.fg;
+      }
+    } else if (hasBg) {
+      td.style.color = bgIsLight ? '#1a1d24' : '#f8fafc';
+    }
+    if (st.h === 'left' || st.h === 'center' || st.h === 'right' || st.h === 'justify') {
+      td.style.textAlign = st.h;
+    } else if (isNumeric) {
+      td.style.textAlign = 'right';
+    }
+    if (st.v === 'top' || st.v === 'middle' || st.v === 'bottom') {
+      td.style.verticalAlign = st.v;
+    }
+    if (Number.isFinite(Number(st.fs)) && Number(st.fs) >= 10 && Number(st.fs) <= 24) {
+      td.style.fontSize = `${Math.round(Number(st.fs) * zoom)}px`;
+    }
+    if (typeof st.bd === 'string' && st.bd.length === 4) {
+      const [t, r, b, l] = st.bd;
+      const bt = borderSpec(t, hasBg, bgIsLight); if (bt) td.style.borderTop = bt;
+      const br = borderSpec(r, hasBg, bgIsLight); if (br) td.style.borderRight = br;
+      const bb = borderSpec(b, hasBg, bgIsLight); if (bb) td.style.borderBottom = bb;
+      const bl = borderSpec(l, hasBg, bgIsLight); if (bl) td.style.borderLeft = bl;
+    }
+  } else if (isNumeric) {
+    td.style.textAlign = 'right';
+  }
+}
+
 function renderSpreadsheet(doc, container, inspected, {onSelectSheet} = {}) {
   const root = el(doc, 'div', 'wf-doc-surface wf-sheet-surface');
   const sheets = Array.isArray(inspected?.sheets) ? inspected.sheets : [];
   const activeSheet = inspected?.active_sheet ?? sheets[0] ?? '';
 
-  if (sheets.length > 0) {
-    const tabBar = el(doc, 'div', 'wf-sheet-tabs');
-    tabBar.setAttribute('role', 'tablist');
-    tabBar.setAttribute('aria-label', '工作表切换');
-    for (const name of sheets) {
-      const btn = el(doc, 'button', name === activeSheet ? 'wf-sheet-tab is-active' : 'wf-sheet-tab', String(name));
-      btn.type = 'button';
-      btn.setAttribute('role', 'tab');
-      btn.setAttribute('aria-selected', String(name === activeSheet));
-      btn.onclick = () => {
-        if (name !== activeSheet && typeof onSelectSheet === 'function') {
-          onSelectSheet(String(name));
-        }
-      };
-      tabBar.append(btn);
-    }
-    root.append(tabBar);
+  const rows = Array.isArray(inspected?.rows) ? inspected.rows : [];
+  const startRow = Number.isFinite(Number(inspected?.start_row)) ? Number(inspected.start_row) : 0;
+  const startCol = Number.isFinite(Number(inspected?.start_col)) ? Number(inspected.start_col) : 0;
+  const styles = Array.isArray(inspected?.styles) ? inspected.styles : [];
+  const rawMerges = Array.isArray(inspected?.merges) ? inspected.merges : [];
+  const explicitWidths = Array.isArray(inspected?.col_widths) ? inspected.col_widths : [];
+  const rawRowHeights = Array.isArray(inspected?.row_heights) ? inspected.row_heights : [];
+  const freezeRows = Math.max(0, Math.min(16, Number(inspected?.freeze_rows) || 0));
+  const freezeCols = Math.max(0, Math.min(8, Number(inspected?.freeze_cols) || 0));
+
+  let colCount = 0;
+  for (const row of rows) {
+    if (Array.isArray(row) && row.length > colCount) colCount = row.length;
   }
+  const mergeStarts = new Map();
+  const coveredCells = new Set();
+  for (const m of rawMerges) {
+    if (!Array.isArray(m) || m.length !== 4) continue;
+    const [r1, c1, r2, c2] = m.map(Number);
+    if (!Number.isInteger(r1) || !Number.isInteger(c1) || !Number.isInteger(r2) || !Number.isInteger(c2)) continue;
+    if (r1 < 0 || c1 < 0 || r2 < r1 || c2 < c1 || r1 >= rows.length) continue;
+    const clampedR2 = Math.min(r2, rows.length - 1);
+    if (c2 + 1 > colCount) colCount = c2 + 1;
+    if (r1 === clampedR2 && c1 === c2) continue;
+    mergeStarts.set(`${r1},${c1}`, {rowSpan: clampedR2 - r1 + 1, colSpan: c2 - c1 + 1, r2: clampedR2, c2});
+    for (let mr = r1; mr <= clampedR2; mr++) {
+      for (let mc = c1; mc <= c2; mc++) {
+        if (mr !== r1 || mc !== c1) coveredCells.add(`${mr},${mc}`);
+      }
+    }
+  }
+
+  const rowHeightMap = new Map();
+  for (const pair of rawRowHeights) {
+    if (Array.isArray(pair) && pair.length === 2) {
+      const r = Number(pair[0]), px = Number(pair[1]);
+      if (Number.isInteger(r) && r >= 0 && Number.isFinite(px) && px >= 18 && px <= 260) {
+        rowHeightMap.set(r, px);
+      }
+    }
+  }
+
+  // Estimate natural widths for columns lacking explicit OOXML col widths,
+  // skipping horizontal merge anchors so wide banner titles don't bloat col A.
+  const baseColWidths = [];
+  const sampleLimit = Math.min(rows.length, 80);
+  for (let c = 0; c < colCount; c++) {
+    const explicit = Number(explicitWidths[c]);
+    if (Number.isFinite(explicit) && explicit > 0) {
+      baseColWidths.push(Math.round(Math.max(40, Math.min(420, explicit))));
+      continue;
+    }
+    let maxUnits = 5;
+    for (let r = 0; r < sampleLimit; r++) {
+      if (coveredCells.has(`${r},${c}`)) continue;
+      const m = mergeStarts.get(`${r},${c}`);
+      if (m && m.colSpan > 1) continue;
+      const entry = Array.isArray(rows[r]) ? rows[r][c] : null;
+      const val = entry && typeof entry === 'object' ? String(entry.v ?? '') : String(entry ?? '');
+      if (!val) continue;
+      for (const line of val.split('\n')) {
+        const w = visualTextWidth(line);
+        if (w > maxUnits) maxUnits = w;
+      }
+    }
+    baseColWidths.push(Math.round(Math.max(72, Math.min(280, maxUnits * 7.8 + 20))));
+  }
+
+  let zoom = 1.0;
+  const ZOOM_STEPS = [0.75, 0.85, 1.0, 1.15, 1.3];
+  const topBar = el(doc, 'div', 'wf-sheet-bar');
+  const tabBar = el(doc, 'div', 'wf-sheet-tabs');
+  tabBar.setAttribute('role', 'tablist');
+  tabBar.setAttribute('aria-label', '工作表切换');
+  for (const name of sheets) {
+    const btn = el(doc, 'button', name === activeSheet ? 'wf-sheet-tab is-active' : 'wf-sheet-tab', String(name));
+    btn.type = 'button';
+    btn.setAttribute('role', 'tab');
+    btn.setAttribute('aria-selected', String(name === activeSheet));
+    btn.onclick = () => {
+      if (name !== activeSheet && typeof onSelectSheet === 'function') {
+        onSelectSheet(String(name));
+      }
+    };
+    tabBar.append(btn);
+  }
+  const zoomGroup = el(doc, 'div', 'wf-doc-bar-group wf-sheet-zoom');
+  const zoomOutBtn = el(doc, 'button', 'wf-doc-btn', '−');
+  zoomOutBtn.type = 'button';
+  zoomOutBtn.title = '缩小表格';
+  const zoomLabel = el(doc, 'span', 'wf-doc-zoom', '100%');
+  const zoomInBtn = el(doc, 'button', 'wf-doc-btn', '+');
+  zoomInBtn.type = 'button';
+  zoomInBtn.title = '放大表格';
+  zoomGroup.append(zoomOutBtn, zoomLabel, zoomInBtn);
+  topBar.append(tabBar, zoomGroup);
+  root.append(topBar);
 
   const formulaBar = el(doc, 'div', 'wf-formula-bar');
   const cellRefEl = el(doc, 'span', 'wf-formula-ref', '—');
@@ -106,67 +268,181 @@ function renderSpreadsheet(doc, container, inspected, {onSelectSheet} = {}) {
   const warnBox = renderWarnings(doc, inspected?.warnings);
   if (warnBox) root.append(warnBox);
 
-  const rows = Array.isArray(inspected?.rows) ? inspected.rows : [];
-  const startRow = Number.isFinite(Number(inspected?.start_row)) ? Number(inspected.start_row) : 0;
-  const startCol = Number.isFinite(Number(inspected?.start_col)) ? Number(inspected.start_col) : 0;
-  let colCount = 0;
-  for (const row of rows) {
-    if (Array.isArray(row) && row.length > colCount) colCount = row.length;
-  }
-
   if (rows.length === 0 || colCount === 0) {
+    zoomOutBtn.disabled = true;
+    zoomInBtn.disabled = true;
     root.append(el(doc, 'p', 'hint wf-pad-note', '当前工作表为空。'));
     container.replaceChildren(root);
     return {dispose() {}};
   }
 
   const wrap = el(doc, 'div', 'wf-sheet-wrap');
-  const table = el(doc, 'table', 'wf-sheet-table');
-  const thead = el(doc, 'thead');
-  const headTr = el(doc, 'tr');
-  headTr.append(el(doc, 'th', 'wf-sheet-corner', ''));
-  for (let c = 0; c < colCount; c++) {
-    headTr.append(el(doc, 'th', 'wf-sheet-col-head', colIndexToLetters(startCol + c)));
-  }
-  thead.append(headTr);
-  table.append(thead);
+  const ROW_HEAD_WIDTH = 44;
+  const COL_HEAD_HEIGHT = 24;
+  let disposed = false;
 
-  const tbody = el(doc, 'tbody');
-  let selectedCell = null;
-  for (let r = 0; r < rows.length; r++) {
-    const tr = el(doc, 'tr');
-    const rowNum = startRow + r + 1;
-    tr.append(el(doc, 'th', 'wf-sheet-row-head', String(rowNum)));
-    const cells = Array.isArray(rows[r]) ? rows[r] : [];
+  function renderGrid() {
+    zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
+    zoomOutBtn.disabled = zoom <= ZOOM_STEPS[0];
+    zoomInBtn.disabled = zoom >= ZOOM_STEPS[ZOOM_STEPS.length - 1];
+
+    const scaledWidths = baseColWidths.map(w => Math.round(w * zoom));
+    const totalWidth = ROW_HEAD_WIDTH + scaledWidths.reduce((a, b) => a + b, 0);
+    const colOffsets = [];
+    let accLeft = ROW_HEAD_WIDTH;
     for (let c = 0; c < colCount; c++) {
-      const entry = cells[c];
-      const val = entry && typeof entry === 'object' ? String(entry.v ?? '') : String(entry ?? '');
-      const formula = entry && typeof entry === 'object' && typeof entry.f === 'string' ? entry.f : '';
-      const td = el(doc, 'td', formula ? 'wf-sheet-cell has-formula' : 'wf-sheet-cell', val);
-      if (formula) {
-        td.title = `${formula} → ${val}`;
-      }
-      const refText = `${colIndexToLetters(startCol + c)}${rowNum}`;
-      td.onclick = () => {
-        if (selectedCell) selectedCell.classList?.remove?.('is-selected');
-        selectedCell = td;
-        td.classList?.add?.('is-selected');
-        cellRefEl.textContent = refText;
-        if (formula) {
-          cellExprEl.textContent = val ? `${formula}   ⇒   ${val}` : formula;
-        } else {
-          cellExprEl.textContent = val || '（空单元格）';
-        }
-      };
-      tr.append(td);
+      colOffsets.push(accLeft);
+      accLeft += scaledWidths[c];
     }
-    tbody.append(tr);
+
+    const table = el(doc, 'table', 'wf-sheet-table');
+    if (table.style) {
+      table.style.width = `${totalWidth}px`;
+      table.style.fontSize = `${Math.round(12 * zoom)}px`;
+    }
+    const colgroup = el(doc, 'colgroup');
+    const rowHeadCol = el(doc, 'col');
+    if (rowHeadCol.style) rowHeadCol.style.width = `${ROW_HEAD_WIDTH}px`;
+    colgroup.append(rowHeadCol);
+    for (let c = 0; c < colCount; c++) {
+      const colEl = el(doc, 'col');
+      if (colEl.style) colEl.style.width = `${scaledWidths[c]}px`;
+      colgroup.append(colEl);
+    }
+    table.append(colgroup);
+
+    const thead = el(doc, 'thead');
+    const headTr = el(doc, 'tr');
+    const corner = el(doc, 'th', 'wf-sheet-corner', '');
+    headTr.append(corner);
+    for (let c = 0; c < colCount; c++) {
+      const cls = c < freezeCols
+        ? (c === freezeCols - 1 ? 'wf-sheet-col-head is-frozen-col is-freeze-col-edge' : 'wf-sheet-col-head is-frozen-col')
+        : 'wf-sheet-col-head';
+      const th = el(doc, 'th', cls, colIndexToLetters(startCol + c));
+      if (c < freezeCols && th.style) th.style.left = `${colOffsets[c]}px`;
+      headTr.append(th);
+    }
+    thead.append(headTr);
+    table.append(thead);
+
+    const tbody = el(doc, 'tbody');
+    let selectedCell = null;
+    const frozenRowEls = [];
+    let estTop = COL_HEAD_HEIGHT;
+    for (let r = 0; r < rows.length; r++) {
+      const isFrozenRow = r < freezeRows;
+      const tr = el(doc, 'tr', isFrozenRow ? 'wf-sheet-row is-frozen-row' : 'wf-sheet-row');
+      const explicitHt = rowHeightMap.get(r);
+      const scaledHt = explicitHt ? Math.round(explicitHt * zoom) : 0;
+      if (scaledHt && tr.style) tr.style.height = `${scaledHt}px`;
+      const rowNum = startRow + r + 1;
+      const rowHead = el(
+        doc,
+        'th',
+        isFrozenRow
+          ? (r === freezeRows - 1 ? 'wf-sheet-row-head is-frozen-row is-freeze-row-edge' : 'wf-sheet-row-head is-frozen-row')
+          : 'wf-sheet-row-head',
+        String(rowNum),
+      );
+      if (isFrozenRow && rowHead.style) rowHead.style.top = `${estTop}px`;
+      tr.append(rowHead);
+
+      const cells = Array.isArray(rows[r]) ? rows[r] : [];
+      const rowFrozenCells = isFrozenRow ? [rowHead] : [];
+      const isDarkTheme = doc?.documentElement?.dataset?.theme === 'dark';
+      for (let c = 0; c < colCount; c++) {
+        if (coveredCells.has(`${r},${c}`)) continue;
+        const merge = mergeStarts.get(`${r},${c}`);
+        const entry = cells[c];
+        const val = entry && typeof entry === 'object' ? String(entry.v ?? '') : String(entry ?? '');
+        const formula = entry && typeof entry === 'object' && typeof entry.f === 'string' ? entry.f : '';
+        const styleIdx = entry && typeof entry === 'object' && Number.isInteger(entry.s) ? entry.s : -1;
+        const st = styleIdx >= 0 ? styles[styleIdx] : null;
+        const isNumeric = entry && typeof entry === 'object' && entry.t === 'n';
+        // Only stick a cell along an axis if its full merged span stays inside
+        // the frozen pane; otherwise a wide banner would slide over scrolling cells.
+        const cellFrozenRow = isFrozenRow && (!merge || merge.r2 < freezeRows);
+        const cellFrozenCol = c < freezeCols && (!merge || merge.c2 < freezeCols);
+        const wrapText = Boolean(st?.w) || val.includes('\n') || (merge && merge.rowSpan > 1);
+
+        const clsParts = ['wf-sheet-cell'];
+        if (formula) clsParts.push('has-formula');
+        if (wrapText) clsParts.push('is-wrap');
+        if (cellFrozenRow) clsParts.push('is-frozen-row');
+        if (cellFrozenCol) clsParts.push('is-frozen-col');
+        if (cellFrozenRow && ((merge ? merge.r2 : r) === freezeRows - 1)) clsParts.push('is-freeze-row-edge');
+        if (cellFrozenCol && ((merge ? merge.c2 : c) === freezeCols - 1)) clsParts.push('is-freeze-col-edge');
+
+        const td = el(doc, 'td', clsParts.join(' '), val);
+        if (merge) {
+          if (merge.rowSpan > 1) td.rowSpan = merge.rowSpan;
+          if (merge.colSpan > 1) td.colSpan = merge.colSpan;
+        }
+        applySheetCellStyle(td, st, isNumeric, zoom, isDarkTheme);
+        if (cellFrozenRow && td.style) td.style.top = `${estTop}px`;
+        if (cellFrozenCol && td.style) td.style.left = `${colOffsets[c]}px`;
+        if (cellFrozenRow) rowFrozenCells.push(td);
+        if (formula) td.title = `${formula} → ${val}`;
+
+        const refStart = `${colIndexToLetters(startCol + c)}${rowNum}`;
+        const refText = merge
+          ? `${refStart}:${colIndexToLetters(startCol + merge.c2)}${startRow + merge.r2 + 1}`
+          : refStart;
+        td.onclick = () => {
+          if (selectedCell) selectedCell.classList?.remove?.('is-selected');
+          selectedCell = td;
+          td.classList?.add?.('is-selected');
+          cellRefEl.textContent = refText;
+          if (formula) {
+            cellExprEl.textContent = val ? `${formula}   ⇒   ${val}` : formula;
+          } else {
+            cellExprEl.textContent = val || '（空单元格）';
+          }
+        };
+        tr.append(td);
+      }
+      if (isFrozenRow) {
+        frozenRowEls.push({tr, cells: rowFrozenCells});
+        estTop += scaledHt || Math.round(25 * zoom);
+      }
+      tbody.append(tr);
+    }
+    table.append(tbody);
+    wrap.replaceChildren(table);
+
+    // Refine sticky top offsets from actual rendered row heights in real browsers.
+    if (frozenRowEls.length > 0 && typeof globalThis.requestAnimationFrame === 'function') {
+      globalThis.requestAnimationFrame(() => {
+        if (disposed) return;
+        let topPx = headTr.offsetHeight || COL_HEAD_HEIGHT;
+        for (const item of frozenRowEls) {
+          for (const cellEl of item.cells) {
+            if (cellEl.style) cellEl.style.top = `${topPx}px`;
+          }
+          topPx += item.tr.offsetHeight || Math.round(25 * zoom);
+        }
+      });
+    }
   }
-  table.append(tbody);
-  wrap.append(table);
+
+  zoomOutBtn.onclick = () => {
+    const idx = ZOOM_STEPS.indexOf(zoom);
+    if (idx > 0) { zoom = ZOOM_STEPS[idx - 1]; renderGrid(); }
+  };
+  zoomInBtn.onclick = () => {
+    const idx = ZOOM_STEPS.indexOf(zoom);
+    if (idx >= 0 && idx < ZOOM_STEPS.length - 1) { zoom = ZOOM_STEPS[idx + 1]; renderGrid(); }
+  };
+
+  renderGrid();
   root.append(wrap);
   container.replaceChildren(root);
-  return {dispose() {}};
+  return {
+    dispose() {
+      disposed = true;
+    },
+  };
 }
 
 function renderWord(doc, container, inspected, {urlApi = globalThis.URL} = {}) {

@@ -589,17 +589,27 @@ test('workspace file panes collapse symmetrically and preserve drafts', async ()
   const viewerToggle = doc.getElementById('wf-viewer-toggle');
 
   assert.equal(view.state().treeCollapsed, false);
-  assert.equal(view.state().viewerCollapsed, false);
+  assert.equal(view.state().viewerCollapsed, true);
+  assert.equal(shell.classList.contains('is-viewer-collapsed'), true);
+  assert.equal(viewer.classList.contains('is-collapsed'), true);
+  assert.equal(doc.getElementById('wf-viewer-head').hidden, false);
   assert.equal(treeToggle.getAttribute('aria-expanded'), 'true');
-  assert.equal(viewerToggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(viewerToggle.getAttribute('aria-expanded'), 'false');
   assert.equal(treeToggle.title, '折叠文件列表');
-  assert.equal(viewerToggle.title, '折叠预览与编辑');
+  assert.equal(viewerToggle.title, '展开预览与编辑');
 
-  // With no selected file there is no viewer body to collapse.
+  // Even with no selected file, the viewer pane can be expanded and collapsed freely.
   viewerToggle.onclick();
   assert.equal(view.state().viewerCollapsed, false);
+  assert.equal(shell.classList.contains('is-viewer-collapsed'), false);
+  assert.equal(viewerToggle.getAttribute('aria-expanded'), 'true');
+  viewerToggle.onclick();
+  assert.equal(view.state().viewerCollapsed, true);
+  assert.equal(shell.classList.contains('is-viewer-collapsed'), true);
+  assert.equal(viewerToggle.getAttribute('aria-expanded'), 'false');
 
   await view.openEntry('a.txt');
+  assert.equal(view.state().viewerCollapsed, false);
   treeToggle.onclick();
   assert.equal(view.state().treeCollapsed, true);
   assert.equal(view.state().viewerCollapsed, false);
@@ -665,17 +675,17 @@ test('workspace file panes collapse symmetrically and preserve drafts', async ()
   assert.equal(view.state().editing, true);
   assert.equal(doc.getElementById('wf-editor').value, 'beta changed\n');
 
-  // Workspace reset restores the default expanded layout.
+  // Workspace reset restores the default full-height tree layout (empty viewer collapsed).
   viewerToggle.onclick();
   assert.equal(view.state().viewerCollapsed, true);
   view.reset();
   assert.equal(view.state().treeCollapsed, false);
-  assert.equal(view.state().viewerCollapsed, false);
+  assert.equal(view.state().viewerCollapsed, true);
   assert.equal(shell.classList.contains('is-tree-collapsed'), false);
-  assert.equal(shell.classList.contains('is-viewer-collapsed'), false);
-  assert.equal(viewer.classList.contains('is-collapsed'), false);
+  assert.equal(shell.classList.contains('is-viewer-collapsed'), true);
+  assert.equal(viewer.classList.contains('is-collapsed'), true);
   assert.equal(treeToggle.getAttribute('aria-expanded'), 'true');
-  assert.equal(viewerToggle.getAttribute('aria-expanded'), 'true');
+  assert.equal(viewerToggle.getAttribute('aria-expanded'), 'false');
 });
 test('switching to another file while saveEntry is in flight does not corrupt the newly opened file', async () => {
   const {doc, state} = buildFixture();

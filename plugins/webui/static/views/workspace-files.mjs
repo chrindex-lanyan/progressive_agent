@@ -245,7 +245,7 @@ export function createWorkspaceFilesView(state, {
   let markdownRaw = false;
   let svgRaw = false;
   let treeCollapsed = false;
-  let viewerCollapsed = false;
+  let viewerCollapsed = true;
   let wordWrap = false;
   let imageActualSize = false;
   let imageDimensions = null; // {width, height} | null
@@ -330,7 +330,6 @@ export function createWorkspaceFilesView(state, {
   }
 
   function toggleViewerPane() {
-    if (!currentFile && !viewerCollapsed) return;
     viewerCollapsed = !viewerCollapsed;
     applyPaneLayout();
   }
@@ -1032,7 +1031,7 @@ export function createWorkspaceFilesView(state, {
     if (refs.downloadBtn) refs.downloadBtn.disabled = !hasFile;
     if (refs.copyBtn) refs.copyBtn.disabled = !hasFile || currentFile?.encoding !== 'utf8';
     if (refs.viewerEmpty) refs.viewerEmpty.hidden = hasFile;
-    if (refs.viewerHead) refs.viewerHead.hidden = !hasFile;
+    if (refs.viewerHead) refs.viewerHead.hidden = false;
     if (refs.conflictBanner) {
       refs.conflictBanner.hidden = !hasFile || !conflictActive;
       if (refs.conflictText && conflictActive) {
@@ -1040,7 +1039,19 @@ export function createWorkspaceFilesView(state, {
       }
     }
     if (!hasFile) {
-      if (refs.viewerBody) refs.viewerBody.replaceChildren();
+      if (refs.viewerPath) {
+        refs.viewerPath.textContent = '预览与编辑（未选择文件）';
+        refs.viewerPath.title = '';
+        refs.viewerPath.classList?.toggle?.('is-placeholder', true);
+      }
+      if (refs.viewerMeta) refs.viewerMeta.textContent = '';
+      if (refs.viewerDirty) refs.viewerDirty.hidden = true;
+      if (refs.viewerActions) refs.viewerActions.replaceChildren();
+      if (refs.viewerBody) {
+        refs.viewerBody.hidden = true;
+        refs.viewerBody.classList?.remove?.('is-code-surface', 'is-image-surface', 'is-doc-surface');
+        refs.viewerBody.replaceChildren();
+      }
       if (refs.editorWrap) refs.editorWrap.hidden = true;
       return;
     }
@@ -1065,6 +1076,7 @@ export function createWorkspaceFilesView(state, {
     if (refs.viewerPath) {
       refs.viewerPath.textContent = currentFile.path;
       refs.viewerPath.title = currentFile.path;
+      refs.viewerPath.classList?.toggle?.('is-placeholder', false);
     }
     if (refs.viewerMeta) {
       const parts = [];
@@ -1429,7 +1441,7 @@ export function createWorkspaceFilesView(state, {
     markdownRaw = false;
     svgRaw = false;
     treeCollapsed = false;
-    viewerCollapsed = false;
+    viewerCollapsed = true;
     imageActualSize = false;
     imageDimensions = null;
     imageLoadError = false;

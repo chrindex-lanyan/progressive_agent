@@ -427,8 +427,8 @@ test('workspace file panes expose symmetric collapse toggles with matching style
   const viewerToggle = viewerHead.match(/<button id="wf-viewer-toggle"[\s\S]*?<\/button>/)[0];
   assert.match(viewerToggle, /class="icon-button wf-pane-toggle"/);
   assert.match(viewerToggle, /aria-controls="wf-viewer-body wf-editor-wrap"/);
-  assert.match(viewerToggle, /aria-expanded="true"/);
-  assert.match(viewerToggle, /title="折叠预览与编辑"/);
+  assert.match(viewerToggle, /aria-expanded="false"/);
+  assert.match(viewerToggle, /title="展开预览与编辑"/);
   assert.match(viewerToggle, /<svg class="wf-icon"/);
   assert.ok(viewerHead.indexOf('id="wf-viewer-toggle"') < viewerHead.indexOf('id="wf-viewer-path"'), 'viewer toggle sits left of the filename');
   assert.match(styles, /#wf-shell\.is-tree-collapsed \.wf-tree\{[^}]*display:none/);

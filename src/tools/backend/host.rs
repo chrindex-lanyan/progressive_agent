@@ -730,11 +730,16 @@ impl ToolHost {
                     let (mut risk_reasons, sandbox_scope, allow_network) = if escalation_scope
                         == Some(CommandEscalation::Host)
                     {
+                        // Only non-login `bash -c` uses BashMaskedHost startup
+                        // receipts: `bash -lc` sources host login profiles before
+                        // `$BASH_ENV`, which can alter BASH_ENV or inherit the fd.
                         let host_scope = if workspace_sandbox::bash_view_candidate(
                             &program_path,
                             &script.args,
                             &env,
-                        ) {
+                        ) && script.args.first().map(String::as_str)
+                            == Some("-c")
+                        {
                             workspace_sandbox::Scope::BashMaskedHost
                         } else {
                             workspace_sandbox::Scope::MaskedHost

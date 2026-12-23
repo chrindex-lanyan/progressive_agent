@@ -707,18 +707,28 @@ fn masked_host_unmaskable_path(path: &Path) -> bool {
     path == Path::new("/") || path.starts_with("/proc") || path.starts_with("/dev")
 }
 
+fn host_home_env() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn passwd_home_dir() -> Option<PathBuf> {
+    nix::unistd::User::from_uid(nix::unistd::Uid::current())
+        .ok()
+        .flatten()
+        .map(|user| user.dir)
+        .filter(|path| !path.as_os_str().is_empty())
+}
+
 /// Resolve the user's host home for `MaskedHost` fail-closed.
 /// Unlike workspace RO sandboxes, `--bind / /` exposes the full filesystem
 /// read-write, so failing to resolve a maskable home MUST fail closed instead
 /// of silently dropping `SENSITIVE_HOME_*` masks.
 fn resolve_masked_host_home(raw: Option<&Path>) -> Result<ResolvedHostHome, ToolError> {
-    let candidate = match raw {
+    let candidate = match raw.filter(|p| !p.as_os_str().is_empty()) {
         Some(path) => path.to_path_buf(),
-        None => nix::unistd::User::from_uid(nix::unistd::Uid::current())
-            .ok()
-            .flatten()
-            .map(|user| user.dir)
-            .ok_or_else(|| err("workspace_sandbox_unavailable"))?,
+        None => passwd_home_dir().ok_or_else(|| err("workspace_sandbox_unavailable"))?,
     };
     if !candidate.is_absolute() || masked_host_unmaskable_path(&candidate) {
         return Err(err("workspace_sandbox_unavailable"));
@@ -735,26 +745,58 @@ fn resolve_masked_host_home(raw: Option<&Path>) -> Result<ResolvedHostHome, Tool
 }
 
 fn path_covered_by_masked_dir(path: &Path, masked_dirs: &[PathBuf]) -> bool {
-    masked_dirs.iter().any(|dir| {
-        if !path.starts_with(dir) {
-            return false;
-        }
-        // Walk upward to the deepest existing ancestor of `path` to ensure no
-        // symlink between `dir` and `path` redirects outside `dir`.
-        let mut cursor = path;
-        loop {
-            if let Ok(canon) = std::fs::canonicalize(cursor) {
-                return canon.starts_with(dir);
-            }
-            if cursor == dir {
-                return true;
-            }
-            let Some(parent) = cursor.parent() else {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(lmeta) if lmeta.file_type().is_symlink() => {
+            // A symlink is covered only if its parent is canonically inside a
+            // masked directory AND (if reachable) its canonical target is also
+            // inside a masked directory.
+            let parent_covered = path
+                .parent()
+                .and_then(|parent| std::fs::canonicalize(parent).ok())
+                .is_some_and(|canon_parent| {
+                    masked_dirs.iter().any(|dir| canon_parent.starts_with(dir))
+                });
+            if !parent_covered {
                 return false;
-            };
-            cursor = parent;
+            }
+            match std::fs::canonicalize(path) {
+                Ok(canon_target) => masked_dirs.iter().any(|dir| canon_target.starts_with(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                Err(_) => false,
+            }
         }
-    })
+        Ok(_) => std::fs::canonicalize(path)
+            .ok()
+            .is_some_and(|canon| masked_dirs.iter().any(|dir| canon.starts_with(dir))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Walk up across missing leaves (e.g. reserved credential paths
+            // under a masked data_dir or symlinked /home -> /var/home) to the
+            // deepest existing ancestor.
+            let mut cursor = path;
+            while let Some(parent) = cursor.parent() {
+                match std::fs::symlink_metadata(parent) {
+                    Ok(_) => {
+                        return std::fs::canonicalize(parent).ok().is_some_and(|canon| {
+                            masked_dirs.iter().any(|dir| canon.starts_with(dir))
+                        });
+                    }
+                    Err(pe) if pe.kind() == std::io::ErrorKind::NotFound => {
+                        cursor = parent;
+                    }
+                    Err(_) => return false,
+                }
+            }
+            false
+        }
+        Err(_) => false,
+    }
 }
 
 fn plan_masked_host_overlays(
@@ -764,13 +806,27 @@ fn plan_masked_host_overlays(
     let mut dir_masks: Vec<PathBuf> = Vec::new();
     let mut file_masks: Vec<PathBuf> = Vec::new();
 
-    // 1. Best-effort sensitive home directories/files and /run/WSL.
-    let mut sensitive_candidates: Vec<PathBuf> = Vec::new();
-    for rel in SENSITIVE_HOME_DIRS {
-        sensitive_candidates.push(masked_home.canon.join(rel));
+    // 1. Best-effort sensitive home directories/files (covering both active
+    // `$HOME` and the current UID's `/etc/passwd` home when overridden) and /run/WSL.
+    let mut sensitive_homes: Vec<PathBuf> = vec![masked_home.canon.clone()];
+    if let Some(pw_dir) = passwd_home_dir()
+        && pw_dir.is_absolute()
+        && !masked_host_unmaskable_path(&pw_dir)
+        && let Ok(pw_canon) = std::fs::canonicalize(&pw_dir)
+        && pw_canon.is_dir()
+        && !masked_host_unmaskable_path(&pw_canon)
+        && !sensitive_homes.contains(&pw_canon)
+    {
+        sensitive_homes.push(pw_canon);
     }
-    for rel in SENSITIVE_HOME_FILES {
-        sensitive_candidates.push(masked_home.canon.join(rel));
+    let mut sensitive_candidates: Vec<PathBuf> = Vec::new();
+    for home_root in &sensitive_homes {
+        for rel in SENSITIVE_HOME_DIRS {
+            sensitive_candidates.push(home_root.join(rel));
+        }
+        for rel in SENSITIVE_HOME_FILES {
+            sensitive_candidates.push(home_root.join(rel));
+        }
     }
     if Path::new("/run/WSL").exists() {
         sensitive_candidates.push(PathBuf::from("/run/WSL"));
@@ -831,23 +887,6 @@ fn plan_masked_host_overlays(
     let mut extra_dirs: Vec<PathBuf> = Vec::new();
     for raw in protected_masks {
         if path_covered_by_masked_dir(raw, &applied_dirs) {
-            // If a covered symlink points outside the masked parent, also mask
-            // its canonical target when reachable.
-            if let Ok(lmeta) = std::fs::symlink_metadata(raw)
-                && lmeta.file_type().is_symlink()
-                && let Ok(canon) = std::fs::canonicalize(raw)
-            {
-                if masked_host_unmaskable_path(&canon) {
-                    return Err(err("workspace_sandbox_protected_path_unavailable"));
-                }
-                if let Ok(meta) = std::fs::metadata(&canon) {
-                    if meta.is_dir() && !applied_dirs.iter().any(|p| canon.starts_with(p)) {
-                        extra_dirs.push(canon);
-                    } else if meta.is_file() {
-                        file_masks.push(canon);
-                    }
-                }
-            }
             continue;
         }
         let lmeta = std::fs::symlink_metadata(raw)
@@ -899,23 +938,26 @@ fn plan_masked_host_overlays(
     Ok((applied_dirs, file_masks))
 }
 
-fn build_masked_host_command(
-    raw_home: Option<&Path>,
-    host_path: Option<&OsStr>,
-    protected_masks: &[PathBuf],
+struct MaskedHostPlan {
+    masked_home: ResolvedHostHome,
+    applied_dirs: Vec<PathBuf>,
+    file_masks: Vec<PathBuf>,
+    host_path: Option<OsString>,
+}
+
+fn build_masked_host_command_from_plan(
+    plan: &MaskedHostPlan,
 ) -> Result<std::process::Command, ToolError> {
     verify_bwrap_binary()?;
-    let masked_home = resolve_masked_host_home(raw_home)?;
-    let (applied_dirs, file_masks) = plan_masked_host_overlays(&masked_home, protected_masks)?;
-    let toolchain_home = usable_host_home(Some(&masked_home.raw))
-        .filter(|home| !applied_dirs.iter().any(|m| home.canon.starts_with(m)));
+    let toolchain_home = usable_host_home(Some(&plan.masked_home.raw))
+        .filter(|home| !plan.applied_dirs.iter().any(|m| home.canon.starts_with(m)));
     let mount_opt = std::fs::canonicalize("/opt")
         .ok()
-        .filter(|opt| opt.is_dir() && !applied_dirs.iter().any(|m| opt.starts_with(m)));
+        .filter(|opt| opt.is_dir() && !plan.applied_dirs.iter().any(|m| opt.starts_with(m)));
     let sandbox_path = build_sandbox_path(
         toolchain_home.as_ref(),
-        host_path,
-        &applied_dirs,
+        plan.host_path.as_deref(),
+        &plan.applied_dirs,
         mount_opt.as_deref(),
     );
     let mut cmd = std::process::Command::new(BWRAP);
@@ -940,10 +982,10 @@ fn build_masked_host_command(
         "--proc",
         "/proc",
     ]);
-    for dir in &applied_dirs {
+    for dir in &plan.applied_dirs {
         cmd.arg("--tmpfs").arg(dir).arg("--remount-ro").arg(dir);
     }
-    for file in &file_masks {
+    for file in &plan.file_masks {
         cmd.arg("--ro-bind").arg("/dev/null").arg(file);
     }
     let home_env = toolchain_home
@@ -968,13 +1010,28 @@ fn build_masked_host_command(
             if let Ok(canon_dir) = std::fs::canonicalize(&dir)
                 && canon_dir.is_dir()
                 && canon_dir.starts_with(&home.canon)
-                && !applied_dirs.iter().any(|m| canon_dir.starts_with(m))
+                && !plan.applied_dirs.iter().any(|m| canon_dir.starts_with(m))
             {
                 cmd.arg("--setenv").arg(env_name).arg(&canon_dir);
             }
         }
     }
     Ok(cmd)
+}
+
+fn build_masked_host_command(
+    raw_home: Option<&Path>,
+    host_path: Option<&OsStr>,
+    protected_masks: &[PathBuf],
+) -> Result<std::process::Command, ToolError> {
+    let masked_home = resolve_masked_host_home(raw_home)?;
+    let (applied_dirs, file_masks) = plan_masked_host_overlays(&masked_home, protected_masks)?;
+    build_masked_host_command_from_plan(&MaskedHostPlan {
+        masked_home,
+        applied_dirs,
+        file_masks,
+        host_path: host_path.map(OsStr::to_os_string),
+    })
 }
 
 fn base_with_host_env(
@@ -1143,7 +1200,7 @@ fn probe(scope: Scope, check: &impl Fn() -> Result<(), ToolError>) -> Result<(),
             &MASKED_HOST_READY
         };
         return probe_cached(ready, check, || {
-            let host_home = std::env::var_os("HOME").map(PathBuf::from);
+            let host_home = host_home_env();
             let host_path = std::env::var_os("PATH");
             let mut command =
                 build_masked_host_command(host_home.as_deref(), host_path.as_deref(), &[])?;
@@ -1430,7 +1487,7 @@ pub(in crate::tools::backend) async fn prepare_launch(
             check_scan_budget(end.into_std())
         })
     });
-    let mounts = tokio::select! { biased;
+    let (mounts, masked_host_cmd) = tokio::select! { biased;
         _ = cancel.cancelled() => Err(err("cancelled")),
         _ = tokio::time::sleep_until(end) => Err(err(if end == deadline {
             "timeout"
@@ -1439,24 +1496,11 @@ pub(in crate::tools::backend) async fn prepare_launch(
         })),
         result = worker => result.map_err(|_| err("workspace_sandbox_scan_failed"))?,
     }?;
-    let host_home = std::env::var_os("HOME").map(PathBuf::from);
-    let host_path = std::env::var_os("PATH");
-    let mut cmd = if scope.is_masked_host() {
-        // MaskedHost keeps the workspace accessible over `--bind / /`, while
-        // masking all sensitive home entries, `/run/WSL`, and every live PA
-        // Protection entry anywhere on `/` (failing closed on lookup failure).
-        let registered = inner.protection()?.snapshot();
-        let mut protected_masks = Vec::new();
-        for entry in &registered {
-            for path in entry.paths() {
-                protected_masks.push(path.to_path_buf());
-            }
-            if let Some(live) = entry.live()? {
-                protected_masks.push(live);
-            }
-        }
-        build_masked_host_command(host_home.as_deref(), host_path.as_deref(), &protected_masks)?
+    let mut cmd = if let Some(cmd) = masked_host_cmd {
+        cmd
     } else {
+        let host_home = host_home_env();
+        let host_path = std::env::var_os("PATH");
         // Mask the workspace root and any PA protected paths inside host `$HOME`
         // (or `/usr/local`, `/opt`) so workspace scopes (`ReadOnlyView`,
         // `WorkingDirectory`, `RuntimeOnly`) cannot be bypassed via the RO host
@@ -1667,10 +1711,11 @@ impl Inner {
         cwd_id: Identity,
         allow_network: bool,
         check: &impl Fn() -> Result<(), ToolError>,
-    ) -> Result<Vec<ViewMount>, ToolError> {
+    ) -> Result<(Vec<ViewMount>, Option<std::process::Command>), ToolError> {
         check()?;
         if scope.is_masked_host() {
-            let host_home = std::env::var_os("HOME").map(PathBuf::from);
+            let host_home = host_home_env();
+            let host_path = std::env::var_os("PATH");
             let masked_home = resolve_masked_host_home(host_home.as_deref())?;
             let registered = self.protection()?.snapshot();
             let mut protected_masks = Vec::new();
@@ -1683,10 +1728,17 @@ impl Inner {
                     protected_masks.push(live);
                 }
             }
-            let _ = plan_masked_host_overlays(&masked_home, &protected_masks)?;
+            let (applied_dirs, file_masks) =
+                plan_masked_host_overlays(&masked_home, &protected_masks)?;
+            let cmd = build_masked_host_command_from_plan(&MaskedHostPlan {
+                masked_home,
+                applied_dirs,
+                file_masks,
+                host_path,
+            })?;
             self.check_handle_location(self.root.as_raw_fd(), Path::new("."))?;
             check()?;
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Some(cmd)));
         }
         let view = scope == Scope::ReadOnlyView;
         let mounted_relative = match scope {
@@ -1763,11 +1815,11 @@ impl Inner {
             }
         }
         if view {
-            return self.view_mounts(excluded, cwd, cwd_id, check);
+            return Ok((self.view_mounts(excluded, cwd, cwd_id, check)?, None));
         }
         let Some(relative) = mounted_relative else {
             check()?;
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         };
         // Keep traversal relative to the directory capability, not a path in
         // the host's ambient namespace. Check the opened cwd is the same inode
@@ -1794,7 +1846,7 @@ impl Inner {
             }
             return Err(err(reason));
         }
-        Ok(Vec::new())
+        Ok((Vec::new(), None))
     }
 
     fn scan_tree(
@@ -2454,6 +2506,16 @@ echo MASKED_HOST_OK
                 .unwrap_err()
                 .code,
             "workspace_sandbox_protected_path_unavailable"
+        );
+        // Missing reservation behind a symlinked ancestor (e.g. /home -> /var/home)
+        // whose real data dir is already masked must succeed.
+        let home_alias = tmp.path().join("home-alias");
+        std::os::unix::fs::symlink(&home, &home_alias).unwrap();
+        let retired_under_alias = home_alias.join(".progressive-agent/provider-keys/old.key");
+        assert!(
+            plan_masked_host_overlays(&masked_home, std::slice::from_ref(&retired_under_alias))
+                .is_ok(),
+            "missing reservation under masked dir via symlinked ancestor must be covered"
         );
         assert_eq!(
             resolve_masked_host_home(Some(Path::new("/dev")))

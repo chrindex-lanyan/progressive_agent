@@ -484,16 +484,21 @@ impl HelperChannel {
 
         match timeout(rpc_timeout, rx).await {
             Ok(Ok(reply)) => reply,
-            Ok(Err(_)) => Err(RpcError::new(NOT_READY, "pa-helper channel closed")),
+            Ok(Err(_)) => Err(
+                RpcError::new(NOT_READY, "pa-helper channel closed").with_data(serde_json::json!({
+                    "code": "remote_disconnected",
+                    "state": "disconnected",
+                })),
+            ),
             Err(_) => {
                 // Keep the multiplexed SSH helper channel alive on single-RPC
                 // read timeouts so running background jobs and emergency PTYs
                 // are not torn down; framing integrity is preserved by req_id.
                 self.remove_pending(req_id);
-                Err(RpcError::new(
-                    NOT_READY,
-                    format!("helper RPC '{method}' timed out"),
-                ))
+                Err(
+                    RpcError::new(NOT_READY, format!("helper RPC '{method}' timed out"))
+                        .with_data(serde_json::json!({ "code": "timeout" })),
+                )
             }
         }
     }

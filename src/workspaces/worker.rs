@@ -34,6 +34,7 @@ pub(super) struct Worker {
     pub(super) core_id: Uuid,
     connections: tokio::sync::Mutex<HashMap<Uuid, Arc<WorkerClient>>>,
     subscribed: Mutex<HashMap<Uuid, broadcast::Sender<Value>>>,
+    connection_state: Mutex<(&'static str, u64)>,
     max_clients: usize,
 }
 pub(super) struct WorkerClient {
@@ -55,6 +56,16 @@ struct ObservedWorkspace {
     workspace_dir: PathBuf,
     lifecycle: String,
     revision: u64,
+    #[serde(default)]
+    connection_state: Option<String>,
+}
+fn normalize_connection_state(raw: &str) -> Option<&'static str> {
+    match raw {
+        "connecting" => Some("connecting"),
+        "connected" => Some("connected"),
+        "disconnected" => Some("disconnected"),
+        _ => None,
+    }
 }
 fn invalid_ready() -> RpcError {
     RpcError::new(-32099, "workspace worker failed startup validation")
@@ -327,6 +338,7 @@ impl Worker {
             core_id: ready.workspace_id,
             connections: tokio::sync::Mutex::new(HashMap::new()),
             subscribed: Mutex::new(HashMap::new()),
+            connection_state: Mutex::new((if is_ssh { "connecting" } else { "connected" }, 1)),
             max_clients: ready.max_clients,
         });
         let input_worker = worker.clone();
@@ -580,6 +592,43 @@ impl Worker {
             )
             .await
     }
+    pub fn connection_state(&self) -> &'static str {
+        self.connection_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+    }
+    pub fn set_connection_state(&self, state: &'static str) -> u64 {
+        let mut guard = self
+            .connection_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.0 = state;
+        guard.1 = guard.1.wrapping_add(1);
+        guard.1
+    }
+    pub fn try_begin_connecting(&self) -> Option<u64> {
+        let mut guard = self
+            .connection_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.0 != "disconnected" {
+            return None;
+        }
+        guard.0 = "connecting";
+        guard.1 = guard.1.wrapping_add(1);
+        Some(guard.1)
+    }
+    pub fn finish_connecting(&self, expected_epoch: u64, state: &'static str) {
+        let mut guard = self
+            .connection_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.1 == expected_epoch {
+            guard.0 = state;
+            guard.1 = guard.1.wrapping_add(1);
+        }
+    }
     pub fn observe(&self, workspace: &Value) -> Result<(), RpcError> {
         let value: ObservedWorkspace =
             serde_json::from_value(workspace.clone()).map_err(|_| offline())?;
@@ -589,6 +638,13 @@ impl Worker {
         {
             self.bridge.disconnect();
             return Err(offline());
+        }
+        if let Some(state) = value
+            .connection_state
+            .as_deref()
+            .and_then(normalize_connection_state)
+        {
+            self.set_connection_state(state);
         }
         let archived = match value.lifecycle.as_str() {
             "active" => false,

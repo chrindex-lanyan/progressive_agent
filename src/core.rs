@@ -2731,7 +2731,9 @@ impl Core {
                     let mut workspace = self.with_store(|store| store.workspace_info()).await?;
                     if let Some(runtime) = self.runtime.get() {
                         let backend = runtime.workspace_backend();
+                        let conn_state = backend.refresh_connection_state().await;
                         workspace["location"] = json!(backend.location().wire_location());
+                        workspace["connection_state"] = json!(conn_state);
                         if !backend.location().is_local() {
                             workspace["remote_root"] = json!(backend.location().display_path());
                             workspace["capabilities"] = json!(backend.capabilities());

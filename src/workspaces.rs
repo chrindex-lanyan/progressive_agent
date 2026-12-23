@@ -331,7 +331,40 @@ impl Host {
             "stopped"
         }
     }
-    async fn ready_worker(&self, id: Uuid, launch: bool) -> Result<Arc<Worker>, RpcError> {
+    fn remote_connection_state(&self, id: Uuid) -> &'static str {
+        let Some(slot) = self.slots.lock().unwrap().get(&id).cloned() else {
+            return "disconnected";
+        };
+        if slot.starting.load(Ordering::Acquire) {
+            return "connecting";
+        }
+        if let Some(worker) = slot
+            .live
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|w| !w.bridge.stop.is_cancelled())
+        {
+            return worker.connection_state();
+        }
+        "disconnected"
+    }
+    fn connection_state_with_local_ok(&self, record: &Record, local_ok: bool) -> &'static str {
+        if record.ssh.is_some() {
+            return self.remote_connection_state(record.id);
+        }
+        if !local_ok {
+            return "disconnected";
+        }
+        let starting = self
+            .slots
+            .lock()
+            .unwrap()
+            .get(&record.id)
+            .is_some_and(|slot| slot.starting.load(Ordering::Acquire));
+        if starting { "connecting" } else { "connected" }
+    }
+    async fn ready_worker(&self, id: Uuid, launch: bool) -> Result<(Arc<Worker>, bool), RpcError> {
         if self.stop.is_cancelled() {
             return Err(unavailable());
         }
@@ -347,7 +380,7 @@ impl Host {
         if let Some(worker) = current.as_ref()
             && !worker.bridge.stop.is_cancelled()
         {
-            return Ok(worker.clone());
+            return Ok((worker.clone(), false));
         }
         if !launch {
             return Err(unavailable());
@@ -382,7 +415,7 @@ impl Host {
                 if p_now == p_seen && h_now == h_seen && m_now == m_seen && g_now == g_seen {
                     *live = Some(worker.clone());
                     *current = Some(worker.clone());
-                    return Ok(worker);
+                    return Ok((worker, true));
                 }
                 (p_now, h_now, m_now, g_now)
             };
@@ -424,7 +457,7 @@ impl Host {
         if client.closed.is_cancelled() {
             return Err(offline());
         }
-        let worker = self.ready_worker(id, true).await?;
+        let (worker, freshly_started) = self.ready_worker(id, true).await?;
         let worker_client = client.connect(worker.clone()).await?;
         let reply = tokio::select! { biased;
             _ = client.closed.cancelled() => return Err(offline()),
@@ -437,7 +470,26 @@ impl Host {
             return Err(unavailable());
         }
         worker.observe(&reply["result"]["workspace"])?;
-        self.registry.get(id)
+        let record = self.registry.get(id)?;
+        if !freshly_started
+            && let Some(target) = record.ssh.clone()
+            && let Some(epoch) = worker.try_begin_connecting()
+        {
+            let reconnect_worker = worker.clone();
+            tokio::spawn(async move {
+                let state = match reconnect_worker
+                    .ssh_reconnect(&target.connection_id, &target.remote_root, None, None)
+                    .await
+                {
+                    Ok(res) if res.get("reconnected").and_then(Value::as_bool) == Some(true) => {
+                        "connected"
+                    }
+                    _ => "disconnected",
+                };
+                reconnect_worker.finish_connecting(epoch, state);
+            });
+        }
+        Ok(record)
     }
     async fn session_catalog_page(
         &self,
@@ -482,7 +534,8 @@ impl Host {
         if client.closed.is_cancelled() || self.stop.is_cancelled() {
             return Err(offline());
         }
-        let mut workspace = record.row(self.status(id));
+        let conn_state = self.connection_state_with_local_ok(&record, true);
+        let mut workspace = record.row(self.status(id), conn_state);
         workspace["archived"] = json!(archived);
         page["workspace"] = workspace;
         Ok(page)
@@ -1141,11 +1194,28 @@ impl Host {
             }
             "workbench.list" => {
                 parse::<Empty>(params)?;
-                let rows: Vec<_> = self
-                    .registry
-                    .list()?
+                let registry = self.registry.clone();
+                let listed: Vec<(Record, bool)> = tokio::task::spawn_blocking(move || {
+                    let records = registry.list()?;
+                    Ok::<_, RpcError>(
+                        records
+                            .into_iter()
+                            .map(|record| {
+                                let local_ok =
+                                    record.ssh.is_some() || registry.verify(&record).is_ok();
+                                (record, local_ok)
+                            })
+                            .collect(),
+                    )
+                })
+                .await
+                .map_err(|_| storage_unavailable())??;
+                let rows: Vec<_> = listed
                     .iter()
-                    .map(|r| r.row(self.status(r.id)))
+                    .map(|(r, local_ok)| {
+                        let conn = self.connection_state_with_local_ok(r, *local_ok);
+                        r.row(self.status(r.id), conn)
+                    })
                     .collect();
                 Ok(json!({"workspaces": rows}))
             }
@@ -1170,12 +1240,14 @@ impl Host {
                         "workspace is archived; open and restore it explicitly",
                     ));
                 }
-                Ok(json!({"workspace":row.row("ready")}))
+                let conn = self.connection_state_with_local_ok(&row, true);
+                Ok(json!({"workspace":row.row("ready", conn)}))
             }
             "workbench.open" => {
                 let args: Open = parse(params)?;
                 let row = self.open(uuid(&args.workspace_id)?, client).await?;
-                Ok(json!({"workspace":row.row("ready")}))
+                let conn = self.connection_state_with_local_ok(&row, true);
+                Ok(json!({"workspace":row.row("ready", conn)}))
             }
             "workbench.ssh.config" => {
                 parse::<Empty>(params)?;
@@ -1236,9 +1308,13 @@ impl Host {
                     let trust = trust.clone();
                     let helper_path = helper_path.clone();
                     async move {
-                        let _ = worker
+                        if let Ok(reply) = worker
                             .ssh_reconnect(&conn_id, &remote_root, trust, helper_path)
-                            .await;
+                            .await
+                            && reply.get("reconnected").and_then(Value::as_bool) == Some(true)
+                        {
+                            worker.set_connection_state("connected");
+                        }
                     }
                 }))
                 .await;
@@ -1306,7 +1382,18 @@ impl Host {
                 let worker_replies =
                     futures_util::future::join_all(live.into_iter().map(|(_, worker)| {
                         let params = params.clone();
-                        async move { worker.ssh_close(params).await.ok().flatten() }
+                        async move {
+                            let reply = worker.ssh_close(params).await.ok().flatten();
+                            if reply
+                                .as_ref()
+                                .and_then(|v| v.get("closed"))
+                                .and_then(Value::as_u64)
+                                .is_some_and(|n| n > 0)
+                            {
+                                worker.set_connection_state("disconnected");
+                            }
+                            reply
+                        }
                     }))
                     .await;
                 let mut closed: u64 = host_res
@@ -1349,15 +1436,35 @@ impl Host {
                         "workspace is not an SSH remote workspace",
                     ));
                 };
-                let worker = self.ready_worker(id, true).await?;
-                let mut reply = worker
+                let (worker, _) = self.ready_worker(id, true).await?;
+                let epoch = worker.set_connection_state("connecting");
+                let reply = worker
                     .ssh_reconnect(
                         &target.connection_id,
                         &target.remote_root,
                         args.trust_host_key_sha256,
                         args.helper_binary_path,
                     )
-                    .await?;
+                    .await;
+                let mut reply = match reply {
+                    Ok(reply) => {
+                        let reconnected =
+                            reply.get("reconnected").and_then(Value::as_bool) == Some(true);
+                        worker.finish_connecting(
+                            epoch,
+                            if reconnected {
+                                "connected"
+                            } else {
+                                "disconnected"
+                            },
+                        );
+                        reply
+                    }
+                    Err(err) => {
+                        worker.finish_connecting(epoch, "disconnected");
+                        return Err(err);
+                    }
+                };
                 if let Some(obj) = reply.as_object_mut() {
                     obj.insert("workspace_id".into(), json!(id));
                 } else {
@@ -1383,7 +1490,8 @@ impl Host {
                         "workspace is archived; open and restore it explicitly",
                     ));
                 }
-                Ok(json!({"workspace": row.row("ready")}))
+                let conn = self.connection_state_with_local_ok(&row, true);
+                Ok(json!({"workspace": row.row("ready", conn)}))
             }
             _ => Err(RpcError::new(-32601, "workbench method not found")),
         }
@@ -1400,7 +1508,7 @@ impl Host {
         if !valid_request(&request) {
             return Err(RpcError::new(-32600, "invalid request"));
         }
-        let worker = self.ready_worker(id, false).await?;
+        let (worker, _) = self.ready_worker(id, false).await?;
         let _worker_client = client.connect(worker).await?;
         let record = self.registry.get(id)?;
         let method = request["method"].as_str().unwrap_or_default();
@@ -1431,7 +1539,7 @@ impl Host {
         if client.closed.is_cancelled() {
             return Err(offline());
         }
-        let worker = self.ready_worker(id, false).await?;
+        let (worker, _) = self.ready_worker(id, false).await?;
         let worker_client = client.connect(worker.clone()).await?;
         let observe = request
             .get("method")
@@ -2131,7 +2239,7 @@ async fn subscribe(
 ) -> Result<Option<(Uuid, Arc<Worker>, broadcast::Receiver<Value>)>, RpcError> {
     let args: Open = parse(params)?;
     let id = uuid(&args.workspace_id)?;
-    let worker = host.ready_worker(id, false).await?;
+    let (worker, _) = host.ready_worker(id, false).await?;
     let worker_client = client.connect(worker.clone()).await?;
     let mut subscriptions = client.subscriptions.lock().unwrap();
     if client.closed.is_cancelled() {

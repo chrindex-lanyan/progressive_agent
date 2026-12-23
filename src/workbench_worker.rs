@@ -767,6 +767,12 @@ async fn client_control(
             }
             Ok(json!({}))
         }
+        _ => Err(RpcError::new(-32601, "unknown worker method")),
+    }
+}
+
+async fn ssh_control(core: &Arc<Core>, method: &str, value: Value) -> Result<Value, RpcError> {
+    match method {
         "workbench.worker.ssh_status" => Ok(core
             .workspace_ssh_status(value)
             .await?
@@ -787,15 +793,13 @@ async fn client_control(
                 helper_binary_path: Option<String>,
             }
             let args: ReconnectArgs = params(value)?;
-            let reply = core
-                .workspace_ssh_reconnect(
-                    args.connection_id,
-                    args.remote_root,
-                    args.trust_host_key_sha256,
-                    args.helper_binary_path,
-                )
-                .await?;
-            Ok(reply)
+            core.workspace_ssh_reconnect(
+                args.connection_id,
+                args.remote_root,
+                args.trust_host_key_sha256,
+                args.helper_binary_path,
+            )
+            .await
         }
         _ => Err(RpcError::new(-32601, "unknown worker method")),
     }
@@ -975,7 +979,25 @@ async fn serve(
                         if pending.len() < WORK_LIMIT {
                             let core = Arc::clone(core);
                             pending.spawn(async move {
-                                response(id,forward(&core,instance,value).await)
+                                response(id, forward(&core, instance, value).await)
+                            });
+                            continue;
+                        }
+                        wire::failure(id, RpcError::new(-32042, "worker has too many in-flight requests"))
+                    } else if matches!(
+                        method,
+                        "workbench.worker.ssh_reconnect"
+                            | "workbench.worker.ssh_status"
+                            | "workbench.worker.ssh_close"
+                    ) {
+                        // Run slow SSH network/plugin control RPCs concurrently off the
+                        // serve loop so client opens, settings reloads, and offline
+                        // session reads never stall behind an unreachable remote host.
+                        if pending.len() < WORK_LIMIT {
+                            let core = Arc::clone(core);
+                            let method_owned = method.to_owned();
+                            pending.spawn(async move {
+                                response(id, ssh_control(&core, &method_owned, value).await)
                             });
                             continue;
                         }

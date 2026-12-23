@@ -1235,10 +1235,28 @@ impl Storage {
             rows.next()?.is_none(),
             "choose one of the existing workspace roots explicitly"
         );
-        ensure!(
-            crate::platform::paths_equal(&crate::platform::canonicalize_normalized(&root)?, &root),
-            "stored workspace root is no longer canonical"
-        );
+        match crate::platform::canonicalize_normalized(&root) {
+            Ok(canonical) => {
+                ensure!(
+                    crate::platform::paths_equal(&canonical, &root),
+                    "stored workspace root is no longer canonical"
+                );
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Allow a deleted legacy default directory to surface as a
+                // missing/disconnected entry instead of crashing Core startup,
+                // while still rejecting dangling symlinks or relative paths.
+                ensure!(
+                    root.is_absolute() && root.parent().is_some(),
+                    "stored workspace root is invalid"
+                );
+                match std::fs::symlink_metadata(&root) {
+                    Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {}
+                    _ => anyhow::bail!("stored workspace root is no longer canonical"),
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
         Ok((root, id))
     }
 

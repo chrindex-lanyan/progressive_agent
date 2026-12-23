@@ -10,7 +10,10 @@
 use std::{
     fmt,
     path::{Component, Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -40,8 +43,56 @@ use crate::{
 };
 
 const REMOTE_FS_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const REMOTE_SSH_OPEN_TIMEOUT: Duration = Duration::from_secs(20);
+const REMOTE_STATUS_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+const REMOTE_STATUS_PROBE_INTERVAL: Duration = Duration::from_secs(2);
 pub(crate) const MAX_REMOTE_EDIT_BYTES: u64 = 512 * 1024;
 const REMOTE_IMAGE_CHUNK_BYTES: usize = 384 * 1024;
+
+/// Live connection state of a workspace backend exposed to the workbench UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteConnectionState {
+    Connecting,
+    Connected,
+    Disconnected,
+}
+
+impl RemoteConnectionState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Connecting => "connecting",
+            Self::Connected => "connected",
+            Self::Disconnected => "disconnected",
+        }
+    }
+}
+
+fn normalize_remote_root_key(root: &str) -> &str {
+    let trimmed = root.trim_end_matches('/');
+    if trimmed.is_empty() { "/" } else { trimmed }
+}
+
+fn is_remote_disconnect_error(err: &RpcError) -> bool {
+    if err.code != crate::wire::NOT_READY {
+        return false;
+    }
+    let Some(data) = err.data.as_ref() else {
+        return false;
+    };
+    if data.get("state").and_then(Value::as_str) == Some("disconnected") {
+        return true;
+    }
+    matches!(
+        data.get("code").and_then(Value::as_str),
+        Some(
+            "remote_disconnected"
+                | "remote_session_not_open"
+                | "remote_effect_unknown"
+                | "plugin_not_running"
+                | "plugin_disconnected"
+        )
+    )
+}
 
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_CONNECTION_ID_BYTES: usize = 128;
@@ -367,6 +418,14 @@ impl WorkspaceTerminalOp {
 pub trait WorkspaceBackend: Send + Sync {
     fn location(&self) -> &WorkspaceLocation;
     fn capabilities(&self) -> WorkspaceCapabilities;
+    fn connection_state(&self) -> &'static str {
+        "connected"
+    }
+    fn refresh_connection_state<'a>(
+        &'a self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = &'static str> + Send + 'a>> {
+        Box::pin(async move { self.connection_state() })
+    }
     fn context_info(&self) -> Value;
     fn definitions(&self) -> Vec<Value>;
     fn executor_info(&self) -> Vec<Value>;
@@ -491,6 +550,14 @@ impl WorkspaceBackend for LocalBackend {
         WorkspaceCapabilities::local(self.tools.local_os_sandbox_available())
     }
 
+    fn connection_state(&self) -> &'static str {
+        if self.tools.workspace_root().is_dir() {
+            "connected"
+        } else {
+            "disconnected"
+        }
+    }
+
     fn context_info(&self) -> Value {
         self.tools.context_info()
     }
@@ -573,6 +640,10 @@ pub struct PluginWorkspaceBackend {
     location: WorkspaceLocation,
     plugin_id: String,
     handshake: RwLock<HandshakeResult>,
+    connection_state: RwLock<RemoteConnectionState>,
+    connection_epoch: AtomicU64,
+    ssh_open_lock: Arc<tokio::sync::Mutex<()>>,
+    last_status_probe: std::sync::Mutex<Option<std::time::Instant>>,
     ssh_target: Option<SshTarget>,
     supervisor: Arc<PluginSupervisor>,
     runtime_handle: Option<tokio::runtime::Handle>,
@@ -585,10 +656,19 @@ impl PluginWorkspaceBackend {
         handshake: HandshakeResult,
         supervisor: Arc<PluginSupervisor>,
     ) -> Self {
+        let initial_state = if handshake.has_capability("fs") {
+            RemoteConnectionState::Connected
+        } else {
+            RemoteConnectionState::Disconnected
+        };
         Self {
             location,
             plugin_id,
             handshake: RwLock::new(handshake),
+            connection_state: RwLock::new(initial_state),
+            connection_epoch: AtomicU64::new(1),
+            ssh_open_lock: Arc::new(tokio::sync::Mutex::new(())),
+            last_status_probe: std::sync::Mutex::new(None),
             ssh_target: None,
             supervisor,
             runtime_handle: tokio::runtime::Handle::try_current().ok(),
@@ -598,6 +678,135 @@ impl PluginWorkspaceBackend {
     pub fn with_ssh_target(mut self, target: SshTarget) -> Self {
         self.ssh_target = Some(target);
         self
+    }
+
+    pub fn with_connection_state(self, state: RemoteConnectionState) -> Self {
+        self.set_connection_state(state);
+        self
+    }
+
+    pub fn current_connection_state(&self) -> RemoteConnectionState {
+        *self
+            .connection_state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set_connection_state(&self, state: RemoteConnectionState) -> u64 {
+        let mut guard = self
+            .connection_state
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = state;
+        self.connection_epoch
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    pub fn apply_ssh_open_outcome(&self, capabilities: Option<Vec<String>>) {
+        match capabilities {
+            Some(caps) => {
+                self.handshake
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .capabilities = caps;
+                self.set_connection_state(RemoteConnectionState::Connected);
+            }
+            None => {
+                self.handshake
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .capabilities
+                    .clear();
+                self.set_connection_state(RemoteConnectionState::Disconnected);
+            }
+        }
+    }
+
+    fn disconnect_if_epoch_matches(&self, expected_epoch: u64) -> bool {
+        let mut guard = self
+            .connection_state
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.connection_epoch.load(Ordering::Acquire) != expected_epoch
+            || *guard != RemoteConnectionState::Connected
+        {
+            return false;
+        }
+        self.handshake
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .capabilities
+            .clear();
+        *guard = RemoteConnectionState::Disconnected;
+        self.connection_epoch.fetch_add(1, Ordering::AcqRel);
+        true
+    }
+
+    /// Initiates a non-blocking background `ssh.open` for this worker so
+    /// unreachable remote hosts never stall worker readiness or the UI.
+    pub fn spawn_background_ssh_open(
+        self: &Arc<Self>,
+        trust_host_key_sha256: Option<String>,
+        helper_binary_path: Option<String>,
+    ) {
+        let Some(target) = self.ssh_target.clone() else {
+            return;
+        };
+        let backend = Arc::clone(self);
+        tokio::spawn(async move {
+            let Ok(_guard) = backend.ssh_open_lock.try_lock() else {
+                return;
+            };
+            backend.set_connection_state(RemoteConnectionState::Connecting);
+            let open_params = json!(SshOpenParams {
+                auth_secret: resolve_ssh_auth_secret(&target),
+                target: target.clone(),
+                trust_host_key_sha256,
+                helper_binary_path,
+            });
+            match backend
+                .supervisor
+                .call_daemon_rpc(
+                    &backend.plugin_id,
+                    METHOD_SSH_OPEN,
+                    open_params,
+                    REMOTE_SSH_OPEN_TIMEOUT,
+                )
+                .await
+            {
+                Ok(raw) => match serde_json::from_value::<SshOpenResult>(raw) {
+                    Ok(opened) if opened.state == RemoteWorkspaceState::Ready => {
+                        backend.apply_ssh_open_outcome(Some(opened.capabilities));
+                    }
+                    Ok(opened) => {
+                        log::warn!(
+                            "ssh workspace {} opened without ready pa-helper ({:?}); tools will fail closed",
+                            target.connection_id,
+                            opened.state
+                        );
+                        backend.apply_ssh_open_outcome(None);
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "malformed ssh.open reply: {err}; degrading workspace capabilities"
+                        );
+                        backend.apply_ssh_open_outcome(None);
+                    }
+                },
+                Err(err) => {
+                    // ADR-094 #2: workspace and sessions still open when helper is absent/unreachable,
+                    // while all remote tools fail closed with explicit unavailable errors.
+                    log::warn!(
+                        "ssh.open failed for {} ({}): {}; workspace opened with unavailable tools",
+                        target.connection_id,
+                        target.remote_root,
+                        err.message
+                    );
+                    backend.apply_ssh_open_outcome(None);
+                }
+            }
+        });
     }
 
     pub fn plugin_id(&self) -> &str {
@@ -642,9 +851,17 @@ impl PluginWorkspaceBackend {
             remote_root: remote_root.to_string(),
             params: if params.is_null() { json!({}) } else { params },
         });
-        self.supervisor
+        let epoch = self.connection_epoch.load(Ordering::Acquire);
+        let result = self
+            .supervisor
             .call_daemon_rpc(&self.plugin_id, method, envelope, rpc_timeout)
-            .await
+            .await;
+        if let Err(err) = &result
+            && is_remote_disconnect_error(err)
+        {
+            self.disconnect_if_epoch_matches(epoch);
+        }
+        result
     }
 
     fn block_on_rpc<F, T>(&self, fut: F) -> Result<T, RpcError>
@@ -1018,6 +1235,71 @@ impl WorkspaceBackend for PluginWorkspaceBackend {
         WorkspaceCapabilities::from_handshake(&hs)
     }
 
+    fn connection_state(&self) -> &'static str {
+        self.current_connection_state().as_str()
+    }
+
+    fn refresh_connection_state<'a>(
+        &'a self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = &'static str> + Send + 'a>> {
+        Box::pin(async move {
+            let state = self.current_connection_state();
+            if state != RemoteConnectionState::Connected {
+                return state.as_str();
+            }
+            let Ok((my_conn, my_root)) = self.remote_scope() else {
+                return state.as_str();
+            };
+            {
+                let mut last = self
+                    .last_status_probe
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let now = std::time::Instant::now();
+                if last.is_some_and(|prev| now.duration_since(prev) < REMOTE_STATUS_PROBE_INTERVAL)
+                {
+                    return state.as_str();
+                }
+                *last = Some(now);
+            }
+            let expected_root = normalize_remote_root_key(my_root);
+            let epoch = self.connection_epoch.load(Ordering::Acquire);
+            match self
+                .supervisor
+                .call_daemon_rpc(
+                    &self.plugin_id,
+                    METHOD_SSH_STATUS,
+                    json!({ "connection_id": my_conn }),
+                    REMOTE_STATUS_PROBE_TIMEOUT,
+                )
+                .await
+            {
+                Ok(val) => {
+                    let active =
+                        val.get("sessions")
+                            .and_then(Value::as_array)
+                            .is_some_and(|sessions| {
+                                sessions.iter().any(|s| {
+                                    s.get("connection_id").and_then(Value::as_str) == Some(my_conn)
+                                        && s.get("remote_root").and_then(Value::as_str).is_some_and(
+                                            |r| normalize_remote_root_key(r) == expected_root,
+                                        )
+                                })
+                            });
+                    if !active {
+                        self.disconnect_if_epoch_matches(epoch);
+                    }
+                    self.current_connection_state().as_str()
+                }
+                Err(err) if is_remote_disconnect_error(&err) => {
+                    self.disconnect_if_epoch_matches(epoch);
+                    self.current_connection_state().as_str()
+                }
+                Err(_) => self.current_connection_state().as_str(),
+            }
+        })
+    }
+
     fn context_info(&self) -> Value {
         let hs = self.handshake_snapshot();
         serde_json::json!({
@@ -1102,23 +1384,26 @@ impl WorkspaceBackend for PluginWorkspaceBackend {
     }
 
     fn workspace_ssh_close(&self, params: Value) -> Result<Option<Value>, RpcError> {
-        let val = self.block_on_rpc(self.supervisor.call_daemon_rpc(
-            &self.plugin_id,
-            METHOD_SSH_CLOSE,
-            params,
-            Duration::from_secs(15),
-        ))??;
-        if val
-            .get("closed")
-            .and_then(Value::as_u64)
-            .is_some_and(|n| n > 0)
-        {
-            self.handshake
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .capabilities
-                .clear();
-        }
+        let val = self.block_on_rpc(async {
+            let _guard = self.ssh_open_lock.lock().await;
+            let val = self
+                .supervisor
+                .call_daemon_rpc(
+                    &self.plugin_id,
+                    METHOD_SSH_CLOSE,
+                    params,
+                    Duration::from_secs(15),
+                )
+                .await?;
+            if val
+                .get("closed")
+                .and_then(Value::as_u64)
+                .is_some_and(|n| n > 0)
+            {
+                self.apply_ssh_open_outcome(None);
+            }
+            Ok::<Value, RpcError>(val)
+        })??;
         Ok(Some(val))
     }
 
@@ -1145,34 +1430,53 @@ impl WorkspaceBackend for PluginWorkspaceBackend {
             helper_binary_path,
             auth_secret,
         });
-        let raw = self.block_on_rpc(self.supervisor.call_daemon_rpc(
-            &self.plugin_id,
-            METHOD_SSH_OPEN,
-            open_params,
-            Duration::from_secs(35),
-        ))??;
-        let opened: SshOpenResult = serde_json::from_value(raw).map_err(|_| {
-            RpcError::new(crate::wire::NOT_READY, "malformed ssh.open reconnect reply")
-        })?;
-        if opened.state == RemoteWorkspaceState::Ready {
-            self.handshake
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .capabilities = opened.capabilities;
-            Ok(json!({ "reconnected": true, "state": opened.state }))
-        } else {
-            let mut reply = json!({
-                "reconnected": false,
-                "state": opened.state,
-            });
-            if let Some(detail) = opened.detail {
-                reply["detail"] = json!(detail);
+        self.block_on_rpc(async {
+            let _guard = self.ssh_open_lock.lock().await;
+            self.set_connection_state(RemoteConnectionState::Connecting);
+            let raw = match self
+                .supervisor
+                .call_daemon_rpc(
+                    &self.plugin_id,
+                    METHOD_SSH_OPEN,
+                    open_params,
+                    REMOTE_SSH_OPEN_TIMEOUT,
+                )
+                .await
+            {
+                Ok(raw) => raw,
+                Err(err) => {
+                    self.apply_ssh_open_outcome(None);
+                    return Err(err);
+                }
+            };
+            let opened: SshOpenResult = match serde_json::from_value(raw) {
+                Ok(opened) => opened,
+                Err(_) => {
+                    self.apply_ssh_open_outcome(None);
+                    return Err(RpcError::new(
+                        crate::wire::NOT_READY,
+                        "malformed ssh.open reconnect reply",
+                    ));
+                }
+            };
+            if opened.state == RemoteWorkspaceState::Ready {
+                self.apply_ssh_open_outcome(Some(opened.capabilities));
+                Ok(json!({ "reconnected": true, "state": opened.state }))
+            } else {
+                self.apply_ssh_open_outcome(None);
+                let mut reply = json!({
+                    "reconnected": false,
+                    "state": opened.state,
+                });
+                if let Some(detail) = opened.detail {
+                    reply["detail"] = json!(detail);
+                }
+                if let Some(host_key) = opened.host_key {
+                    reply["host_key"] = json!(host_key);
+                }
+                Ok(reply)
             }
-            if let Some(host_key) = opened.host_key {
-                reply["host_key"] = json!(host_key);
-            }
-            Ok(reply)
-        }
+        })?
     }
 
     fn prepare_remote_tool(
@@ -1818,5 +2122,37 @@ for raw in sys.stdin:
         assert_eq!(err.code(), "workspace_plugin_unavailable");
 
         supervisor.shutdown().await;
+    }
+
+    #[test]
+    fn local_backend_connection_state_tracks_missing_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("project");
+        std::fs::create_dir(&ws).unwrap();
+        let backend = LocalBackend::open(&ws, ToolSettings::default()).unwrap();
+        assert_eq!(backend.connection_state(), "connected");
+        std::fs::remove_dir(&ws).unwrap();
+        assert_eq!(backend.connection_state(), "disconnected");
+    }
+
+    #[test]
+    fn remote_disconnect_error_classification_ignores_command_timeout() {
+        let disconnected = RpcError::new(crate::wire::NOT_READY, "dropped")
+            .with_data(json!({ "code": "remote_disconnected", "state": "disconnected" }));
+        assert!(is_remote_disconnect_error(&disconnected));
+
+        let plugin_down = RpcError::new(crate::wire::NOT_READY, "plugin exited")
+            .with_data(json!({ "code": "plugin_disconnected" }));
+        assert!(is_remote_disconnect_error(&plugin_down));
+
+        let bare_not_ready = RpcError::new(crate::wire::NOT_READY, "unclassified timeout");
+        assert!(!is_remote_disconnect_error(&bare_not_ready));
+
+        let cmd_timeout = RpcError::new(crate::wire::NOT_READY, "command timed out")
+            .with_data(json!({ "code": "timeout" }));
+        assert!(!is_remote_disconnect_error(&cmd_timeout));
+
+        let not_found = RpcError::new(crate::wire::NOT_FOUND, "missing file");
+        assert!(!is_remote_disconnect_error(&not_found));
     }
 }

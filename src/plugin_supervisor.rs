@@ -293,6 +293,7 @@ impl PluginSupervisor {
                     wire::NOT_READY,
                     format!("plugin '{plugin_id}' is not running"),
                 )
+                .with_data(json!({ "code": "plugin_not_running" }))
             })?;
             let state_ok = if expected_gen.is_some() {
                 slot.state.is_active()
@@ -303,7 +304,8 @@ impl PluginSupervisor {
                 return Err(RpcError::new(
                     wire::NOT_READY,
                     format!("plugin '{plugin_id}' is not ready for RPC"),
-                ));
+                )
+                .with_data(json!({ "code": "plugin_not_running" })));
             }
             if let Some(gen_id) = expected_gen
                 && slot.generation != gen_id
@@ -311,13 +313,15 @@ impl PluginSupervisor {
                 return Err(RpcError::new(
                     wire::NOT_READY,
                     format!("plugin '{plugin_id}' generation changed"),
-                ));
+                )
+                .with_data(json!({ "code": "plugin_disconnected" })));
             }
             let stdin = slot.stdin.clone().ok_or_else(|| {
                 RpcError::new(
                     wire::NOT_READY,
                     format!("plugin '{plugin_id}' stdin is closed"),
                 )
+                .with_data(json!({ "code": "plugin_disconnected" }))
             })?;
             let req_id = slot.next_rpc_id;
             slot.next_rpc_id = slot.next_rpc_id.wrapping_add(1).max(1);
@@ -351,7 +355,8 @@ impl PluginSupervisor {
             return Err(RpcError::new(
                 wire::NOT_READY,
                 format!("failed to write RPC '{method}' to plugin '{plugin_id}'"),
-            ));
+            )
+            .with_data(json!({ "code": "plugin_disconnected" })));
         }
 
         match timeout(rpc_timeout, rx).await {
@@ -359,13 +364,15 @@ impl PluginSupervisor {
             Ok(Err(_)) => Err(RpcError::new(
                 wire::NOT_READY,
                 format!("plugin '{plugin_id}' disconnected during '{method}'"),
-            )),
+            )
+            .with_data(json!({ "code": "plugin_disconnected" }))),
             Err(_) => {
                 self.remove_pending_rpc(plugin_id, my_gen, req_id);
                 Err(RpcError::new(
                     wire::NOT_READY,
                     format!("plugin '{plugin_id}' timed out handling '{method}'"),
-                ))
+                )
+                .with_data(json!({ "code": "timeout" })))
             }
         }
     }

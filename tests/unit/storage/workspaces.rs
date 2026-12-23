@@ -440,3 +440,32 @@ fn workspace_lifecycle_large_inventory_is_bounded_and_never_partially_archived()
         0
     );
 }
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn existing_default_workspace_allows_deleted_root_but_rejects_dangling_symlink() {
+    let (root, data, workspace, storage, _) = fixture();
+    let expected_id = storage.selected_workspace_id();
+    let canonical_ws = crate::platform::canonicalize_normalized(&workspace).unwrap();
+    let unrelated = root.path().join("unrelated");
+    fs::create_dir(&unrelated).unwrap();
+    drop(storage);
+
+    // Deleting the saved default directory lets existing_default_workspace succeed
+    // so workbench startup can degrade cleanly instead of crashing Core.
+    fs::remove_dir(&workspace).unwrap();
+    let (saved_root, saved_id) = Storage::existing_default_workspace(&data, &unrelated, true)
+        .expect("deleted default workspace should still resolve its saved binding");
+    assert_eq!(saved_id, expected_id);
+    assert!(crate::platform::paths_equal(&saved_root, &canonical_ws));
+
+    // Explicit mismatched lookup still fails when allow_unique_saved_root is false.
+    assert!(Storage::existing_default_workspace(&data, &unrelated, false).is_err());
+
+    // Replacing the deleted directory with a dangling symlink must still fail closed.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.path().join("nowhere"), &workspace).unwrap();
+        assert!(Storage::existing_default_workspace(&data, &unrelated, true).is_err());
+    }
+}

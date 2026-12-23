@@ -1179,6 +1179,7 @@ impl RuntimeService {
                     keep_recent_messages,
                     false,
                     None,
+                    None,
                 )
                 .await?;
             let l1 = L1Parts {
@@ -1221,6 +1222,8 @@ impl RuntimeService {
             .and_then(|state| state.owner.as_ref())
             .map_or(0, |owner| owner.requests);
         let l1_anchor = Self::scan_protocol_anchor(&history, step, Some(3), checkpoint_id);
+        let (base_sources, base_verified) = self.build_l1_inputs(session, &ids, &history).await?;
+        let mut cached_l1_inputs = Some((base_sources, base_verified));
         // Sticky L1 fast path: when the previous main step was L1-only (`pv=3`),
         // reuse its exact pinned transform set without mutating newer tail tool
         // outputs as long as the reused request stays admissible and below soft
@@ -1229,13 +1232,15 @@ impl RuntimeService {
         if prev_main_pv == Some(3)
             && !manual
             && !overflow_recovery
+            && let Some((ref sources, ref verified)) = cached_l1_inputs
             && let Some(sticky_draft) = self
                 .l1_plan_sticky(
-                    session,
                     step,
                     &ids,
                     &history,
                     &view,
+                    sources,
+                    verified,
                     settings,
                     keep_recent_messages,
                 )
@@ -1286,6 +1291,7 @@ impl RuntimeService {
                     keep_recent_messages,
                     use_l1_pins,
                     settings.l2_enabled.then(|| budget.summary_input_budget()),
+                    cached_l1_inputs.take(),
                 )
                 .await?;
             // Only clone history/view if active pins actually filled
@@ -2799,11 +2805,12 @@ impl RuntimeService {
     #[allow(clippy::too_many_arguments)]
     async fn l1_plan_sticky(
         &self,
-        session: Uuid,
         step: &Step,
         ids: &[Uuid],
         history: &[JournalEvent],
         view: &[Value],
+        sources: &[crate::compaction::MessageSource],
+        verified: &std::collections::BTreeSet<Uuid>,
         settings: &crate::compaction::CompactionSettings,
         keep_recent_messages: usize,
     ) -> Result<Option<crate::compaction::L1Draft>, RpcError> {
@@ -2817,12 +2824,11 @@ impl RuntimeService {
         if pinned.is_empty() {
             return Ok(None);
         }
-        let (sources, verified) = self.build_l1_inputs(session, ids, history).await?;
         let contract = crate::compaction::chat_completions_v1();
         let mut limits = settings.l1_limits();
         limits.keep_recent_messages = keep_recent_messages;
         let Ok(Some(draft)) = crate::compaction::plan_l1_pinned_only(
-            view, &sources, &limits, &verified, &contract, &pinned,
+            view, sources, &limits, verified, &contract, &pinned,
         ) else {
             return Ok(None);
         };
@@ -2846,6 +2852,10 @@ impl RuntimeService {
         keep_recent_messages: usize,
         use_pins: bool,
         l2_pin_budget: Option<usize>,
+        precomputed: Option<(
+            Vec<crate::compaction::MessageSource>,
+            std::collections::BTreeSet<Uuid>,
+        )>,
     ) -> Result<
         (
             Vec<crate::compaction::MessageSource>,
@@ -2855,7 +2865,10 @@ impl RuntimeService {
         ),
         RpcError,
     > {
-        let (sources, verified) = self.build_l1_inputs(session, ids, history).await?;
+        let (sources, verified) = match precomputed {
+            Some(inputs) => inputs,
+            None => self.build_l1_inputs(session, ids, history).await?,
+        };
         let contract = crate::compaction::chat_completions_v1();
         let mut limits = settings.l1_limits();
         limits.keep_recent_messages = keep_recent_messages;

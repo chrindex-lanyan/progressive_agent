@@ -261,7 +261,14 @@ pub(super) fn project(
             history,
             predicted_compaction_trigger(
                 model_window,
-                last_main_output_reserve.or(max_output_tokens),
+                effective_predicted_output_reserve(
+                    model_window,
+                    max_output_tokens,
+                    max_output_source,
+                    last_main_output_reserve,
+                    last_main_selection,
+                    configuration.get("selection").filter(|value| !value.is_null()),
+                ),
                 configured_budget,
                 last_main_request_bytes,
                 resolve_current_input_tokens(
@@ -416,9 +423,36 @@ fn predicted_compaction_trigger(
     ))
 }
 
+fn effective_predicted_output_reserve(
+    model_window: Option<u32>,
+    max_output_tokens: Option<u64>,
+    max_output_source: &str,
+    last_main_output_reserve: Option<u64>,
+    last_main_selection: Option<&Value>,
+    current_selection: Option<&Value>,
+) -> Option<u64> {
+    if let Some(reserve) = last_main_output_reserve
+        && (current_selection.is_none() || last_main_selection == current_selection)
+    {
+        return Some(reserve);
+    }
+    let raw = max_output_tokens?;
+    if max_output_source == "default_fallback"
+        && let Some(window) = model_window
+    {
+        let default_cap = u64::from(crate::providers::catalog::DEFAULT_OUTPUT_TOKENS);
+        let quarter_window = u64::from((window / 4).max(1));
+        return Some(raw.min(default_cap).min(quarter_window));
+    }
+    Some(raw)
+}
+
 fn snapshot_input_estimate(event: &JournalEvent, field: &str) -> Option<u64> {
     let total = event.payload[field].as_u64()?;
-    if event.payload["context_estimator"].as_str() == Some(crate::compaction::ESTIMATOR) {
+    if event.payload["context_estimator"]
+        .as_str()
+        .is_some_and(|e| e == crate::compaction::ESTIMATOR || e.contains("_plus_output_plus_256"))
+    {
         let reserve = event.payload["provider_config"]["max_output_tokens"]
             .as_u64()
             .unwrap_or(0);
@@ -584,12 +618,16 @@ fn compaction_projection(history: &[JournalEvent], predicted: Option<(u64, Value
         } else {
             None
         };
-        let fold_into_previous = match (&sig, &last_compaction_sig) {
-            (Some(curr @ CompactionRunSig::Pv3 { .. }), Some(prev)) => curr == prev,
-            (Some(curr @ CompactionRunSig::Pv4 { .. }), Some(prev)) => {
-                l2_reused == Some(true) && curr == prev
+        let fold_into_previous = if row_mode == "manual" {
+            false
+        } else {
+            match (&sig, &last_compaction_sig) {
+                (Some(curr @ CompactionRunSig::Pv3 { .. }), Some(prev)) => curr == prev,
+                (Some(curr @ CompactionRunSig::Pv4 { .. }), Some(prev)) => {
+                    l2_reused == Some(true) && curr == prev
+                }
+                _ => false,
             }
-            _ => false,
         };
         if fold_into_previous && let Some(prev_row) = history_rows.last_mut() {
             let next_count = prev_row["reused_steps"]

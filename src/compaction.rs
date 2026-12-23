@@ -1768,6 +1768,9 @@ fn plan_l1_inner(
             ));
             continue;
         }
+        if pinned_only && !pinned_replacements.contains_key(&source.event_id) {
+            continue;
+        }
         let tool = protected
             .tool_name(index)
             .ok_or(PlanError::Structure)?

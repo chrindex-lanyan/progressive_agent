@@ -939,6 +939,93 @@ fn compaction_history_folds_consecutive_pv4_reuses_and_breaks_on_failure() {
 }
 
 #[test]
+fn compaction_projection_handles_legacy_estimators_manual_reuse_and_model_switch_reserve() {
+    // 1. Legacy `_plus_output_plus_256` estimator still subtracts reserve + 256 so
+    //    700K input + 128K reserve + 256 = 828_256 stays classified as soft_pressure (< 800K).
+    let mut legacy = snapshot(10, Some(2_000_000));
+    legacy.payload["purpose"] = json!("main");
+    legacy.payload["projection_version"] = json!(3);
+    legacy.payload["selection"] = json!({"provider_id": "big", "model_id": "m1"});
+    legacy.payload["provider_config"] = json!({"max_output_tokens": 128_000});
+    legacy.payload["context_estimator"] = json!("bytes_3_2_plus_output_plus_256");
+    legacy.payload["context_estimate_before_tokens"] = json!(700_000 + 128_000 + 256);
+    legacy.payload["context_estimate_tokens"] = json!(420_000 + 128_000 + 256);
+    legacy.payload["context_plan_summary"] = json!({
+        "l1": {"transforms": 8, "replaced_bytes": 40_000},
+        "l2": null
+    });
+
+    // 2. Explicit manual /compact reusing an automatic L2 summary must NOT fold into the automatic row.
+    let mk_pv4 = |seq: u64, mode: &str, reused: bool| {
+        let mut s = snapshot(seq, Some(1_000_000));
+        s.payload["purpose"] = json!("main");
+        s.payload["projection_version"] = json!(4);
+        s.payload["selection"] = json!({"provider_id": "big", "model_id": "m1"});
+        s.payload["provider_config"] = json!({"max_output_tokens": 128_000});
+        s.payload["context_estimator"] = json!(crate::compaction::ESTIMATOR);
+        s.payload["context_estimate_before_tokens"] = json!(600_000 + 128_000 + 256);
+        s.payload["context_estimate_tokens"] = json!(200_000 + 128_000 + 256);
+        s.payload["context_plan_summary"] = json!({
+            "l1": {"transforms": 2, "replaced_bytes": 10_000},
+            "l2": {"covered": {"count": 12}, "summary_asset": {"sha256": "sha_same", "bytes": 256}}
+        });
+        let summary = event(
+            seq + 1,
+            "context.summary",
+            json!({
+                "status": "ok",
+                "mode": mode,
+                "reused": reused,
+                "main_snapshot_event_id": s.event_id,
+                "covered_count": 12,
+                "summary_asset": {"sha256": "sha_same", "bytes": 256},
+            }),
+        );
+        (s, summary)
+    };
+    let (s_auto, sum_auto) = mk_pv4(20, "automatic", false);
+    let (s_manual, sum_manual) = mk_pv4(22, "manual", true);
+
+    // 3. Switching to a smaller 128K default_fallback model must ignore the previous
+    //    model's 128K reserve and clamp fallback max_output_tokens to window/4 = 32K.
+    let switched_config = json!({
+        "selection": {"provider_id": "small", "model_id": "m2"},
+        "capabilities": {
+            "context_window": 128_000,
+            "context_window_source": "declared",
+            "max_output_tokens": 131_072,
+            "max_output_source": "default_fallback",
+        }
+    });
+    let projected = project(
+        &[legacy, s_auto, sum_auto, s_manual, sum_manual],
+        &switched_config,
+        &RuntimeSettings::default(),
+    );
+    let rows = projected["compaction"]["history"].as_array().unwrap();
+    assert_eq!(
+        rows.len(),
+        3,
+        "manual reuse must remain a separate history row"
+    );
+    assert_eq!(rows[0]["seq"], "22");
+    assert_eq!(rows[0]["mode"], "manual");
+    assert_eq!(rows[0]["outcome"], "reused");
+    assert_eq!(rows[1]["seq"], "20");
+    assert_eq!(rows[1]["mode"], "automatic");
+    assert!(rows[1].get("reused_steps").is_none());
+    assert_eq!(rows[2]["seq"], "10");
+    assert_eq!(rows[2]["before_bytes"], 700_000);
+    assert_eq!(rows[2]["after_bytes"], 420_000);
+
+    // strict_limit for 128K window with clamped 32K reserve = min(128K - 32K - 256, 80%*128K) = 95_744.
+    assert_eq!(
+        projected["compaction"]["predicted_trigger"]["strict_limit_tokens"],
+        95_744
+    );
+}
+
+#[test]
 fn predicted_trigger_never_falls_back_from_pv2_to_compacted_pv4_anchor() {
     let selection = json!({"provider_id": "deepseek", "model_id": "deepseek-chat"});
     let mut s1 = snapshot(1, Some(400_000));

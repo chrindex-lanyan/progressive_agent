@@ -777,6 +777,16 @@ impl PluginWorkspaceBackend {
             {
                 Ok(raw) => match serde_json::from_value::<SshOpenResult>(raw) {
                     Ok(opened) if opened.state == RemoteWorkspaceState::Ready => {
+                        if !opened.bwrap_available {
+                            log::warn!(
+                                "ssh workspace {} ready with degraded sandbox: {}",
+                                target.connection_id,
+                                opened
+                                    .detail
+                                    .as_deref()
+                                    .unwrap_or("remote bwrap unavailable")
+                            );
+                        }
                         backend.apply_ssh_open_outcome(Some(opened.capabilities));
                     }
                     Ok(opened) => {
@@ -1384,6 +1394,18 @@ impl WorkspaceBackend for PluginWorkspaceBackend {
     }
 
     fn workspace_ssh_close(&self, params: Value) -> Result<Option<Value>, RpcError> {
+        if let Ok((my_conn, my_root)) = self.remote_scope()
+            && let Some(cid) = params.get("connection_id").and_then(Value::as_str)
+        {
+            if cid != my_conn {
+                return Ok(Some(json!({ "closed": 0 })));
+            }
+            if let Some(root) = params.get("remote_root").and_then(Value::as_str)
+                && normalize_remote_root_key(root) != normalize_remote_root_key(my_root)
+            {
+                return Ok(Some(json!({ "closed": 0 })));
+            }
+        }
         let val = self.block_on_rpc(async {
             let _guard = self.ssh_open_lock.lock().await;
             let val = self
@@ -1417,7 +1439,10 @@ impl WorkspaceBackend for PluginWorkspaceBackend {
         let Ok((my_conn, my_root)) = self.remote_scope() else {
             return Ok(json!({ "reconnected": false }));
         };
-        if my_conn != connection_id || (!remote_root.is_empty() && my_root != remote_root) {
+        if my_conn != connection_id
+            || (!remote_root.is_empty()
+                && normalize_remote_root_key(my_root) != normalize_remote_root_key(remote_root))
+        {
             return Ok(json!({ "reconnected": false }));
         }
         let Some(target) = self.ssh_target.clone() else {
@@ -1461,7 +1486,11 @@ impl WorkspaceBackend for PluginWorkspaceBackend {
             };
             if opened.state == RemoteWorkspaceState::Ready {
                 self.apply_ssh_open_outcome(Some(opened.capabilities));
-                Ok(json!({ "reconnected": true, "state": opened.state }))
+                let mut reply = json!({ "reconnected": true, "state": opened.state });
+                if let Some(detail) = opened.detail {
+                    reply["detail"] = json!(detail);
+                }
+                Ok(reply)
             } else {
                 self.apply_ssh_open_outcome(None);
                 let mut reply = json!({

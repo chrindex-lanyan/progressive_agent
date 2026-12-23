@@ -120,17 +120,17 @@ pub(crate) fn validate_proxy_url(raw: &str) -> Result<String, &'static str> {
         return Err(INVALID_PROXY);
     }
     let url = Url::parse(raw).map_err(|_| INVALID_PROXY)?;
-    let authority = raw
-        .split_once("://")
-        .map(|(_, rest)| rest.split('/').next().unwrap_or(""));
-    if !matches!(url.scheme(), "http" | "https")
+    let (_, rest) = raw.split_once("://").ok_or(INVALID_PROXY)?;
+    let authority = rest.split('/').next().unwrap_or("");
+    if raw.contains('\\')
+        || !matches!(url.scheme(), "http" | "https")
         || url.host_str().is_none()
         || url.query().is_some()
         || url.fragment().is_some()
         || !matches!(url.path(), "" | "/")
         || url.password().is_some()
         || !url.username().is_empty()
-        || authority.is_some_and(|a| a.contains('@'))
+        || authority.contains('@')
     {
         return Err(INVALID_PROXY);
     }
@@ -370,9 +370,14 @@ async fn destination(
                 // fall back to bare hostname on resolvers that reject trailing dots
                 // while still enforcing public_address on every returned IP.
                 let fqdn = format!("{lookup_host}.");
-                (fqdn.as_str(), port)
-                    .to_socket_addrs()
-                    .or_else(|_| (lookup_host.as_str(), port).to_socket_addrs())
+                let resolved = match (fqdn.as_str(), port).to_socket_addrs() {
+                    Ok(addresses) => Ok(addresses),
+                    Err(_) => {
+                        check_time(&cancel, deadline)?;
+                        (lookup_host.as_str(), port).to_socket_addrs()
+                    }
+                };
+                resolved
                     .map(|addresses| addresses.take(MAX_ADDRESSES + 1).collect())
                     .map_err(|_| WebReadError::with_detail(DNS, "DNS lookup failed"))
             })
@@ -812,10 +817,8 @@ fn decompress_entity(
                 cancel,
                 deadline,
             ) {
-                Ok((out, dec_truncated)) if !out.is_empty() || raw.is_empty() => {
-                    Ok((out, source_truncated || dec_truncated))
-                }
-                _ => {
+                Ok((out, dec_truncated)) => Ok((out, source_truncated || dec_truncated)),
+                Err(err) if err.code == CONTENT_ENCODING_ERROR => {
                     let (out, dec_truncated) = read_bounded_decoder(
                         DeflateDecoder::new(Cursor::new(raw)),
                         SOURCE_BYTES,
@@ -825,6 +828,7 @@ fn decompress_entity(
                     )?;
                     Ok((out, source_truncated || dec_truncated))
                 }
+                Err(err) => Err(err),
             }
         }
     }

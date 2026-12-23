@@ -688,3 +688,27 @@ fn web_read_excludes_hidden_title_head_root_and_body() {
         );
     }
 }
+
+#[test]
+fn decompress_entity_accepts_valid_empty_zlib_deflate_and_proxy_rejects_malformed_authority() {
+    let cancel = CancellationToken::new();
+    // Valid empty zlib stream (deflate of 0 bytes): 78 9c 03 00 00 00 00 01
+    let empty_zlib: &[u8] = &[0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01];
+    let (decoded, truncated) = decompress_entity(
+        ContentEncoding::Deflate,
+        empty_zlib,
+        false,
+        &cancel,
+        deadline(),
+    )
+    .expect("valid empty zlib deflate stream must decode cleanly");
+    assert!(decoded.is_empty());
+    assert!(!truncated);
+
+    assert!(validate_proxy_url("http:@127.0.0.1:7890").is_err());
+    assert!(validate_proxy_url("http://127.0.0.1:7890\\foo").is_err());
+    assert_eq!(
+        validate_proxy_url("http://127.0.0.1:7890/").as_deref(),
+        Ok("http://127.0.0.1:7890")
+    );
+}

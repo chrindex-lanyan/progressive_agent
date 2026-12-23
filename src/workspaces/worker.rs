@@ -34,8 +34,55 @@ pub(super) struct Worker {
     pub(super) core_id: Uuid,
     connections: tokio::sync::Mutex<HashMap<Uuid, Arc<WorkerClient>>>,
     subscribed: Mutex<HashMap<Uuid, broadcast::Sender<Value>>>,
-    connection_state: Mutex<(&'static str, u64)>,
+    connection_state: Mutex<ConnectionState>,
     max_clients: usize,
+}
+#[derive(Debug, Clone, Copy)]
+struct ConnectionState {
+    state: &'static str,
+    op_epoch: u64,
+    in_flight: bool,
+}
+impl ConnectionState {
+    fn new(initial: &'static str) -> Self {
+        Self {
+            state: initial,
+            op_epoch: 1,
+            in_flight: false,
+        }
+    }
+    fn set(&mut self, state: &'static str) -> u64 {
+        self.state = state;
+        self.in_flight = false;
+        self.op_epoch = self.op_epoch.wrapping_add(1);
+        self.op_epoch
+    }
+    fn begin_connecting(&mut self) -> u64 {
+        self.state = "connecting";
+        self.in_flight = true;
+        self.op_epoch = self.op_epoch.wrapping_add(1);
+        self.op_epoch
+    }
+    fn try_begin_connecting(&mut self) -> Option<u64> {
+        if self.state != "disconnected" || self.in_flight {
+            return None;
+        }
+        Some(self.begin_connecting())
+    }
+    fn finish_connecting(&mut self, expected_epoch: u64, state: &'static str) {
+        if self.op_epoch == expected_epoch {
+            self.state = state;
+            self.in_flight = false;
+            self.op_epoch = self.op_epoch.wrapping_add(1);
+        }
+    }
+    fn observe(&mut self, state: &'static str) {
+        // Passive workspace.get observations must not overwrite an explicit
+        // in-flight reconnect or bump op_epoch and discard its finish_connecting.
+        if !self.in_flight {
+            self.state = state;
+        }
+    }
 }
 pub(super) struct WorkerClient {
     reference: Uuid,
@@ -338,7 +385,11 @@ impl Worker {
             core_id: ready.workspace_id,
             connections: tokio::sync::Mutex::new(HashMap::new()),
             subscribed: Mutex::new(HashMap::new()),
-            connection_state: Mutex::new((if is_ssh { "connecting" } else { "connected" }, 1)),
+            connection_state: Mutex::new(ConnectionState::new(if is_ssh {
+                "connecting"
+            } else {
+                "connected"
+            })),
             max_clients: ready.max_clients,
         });
         let input_worker = worker.clone();
@@ -467,7 +518,6 @@ impl Worker {
         request: Value,
         team_enabled_by_default: bool,
         blackboard_enabled_by_default: bool,
-        web_read_proxy: Option<String>,
     ) -> Result<Value, RpcError> {
         let record = self.registry.get(self.route_id)?;
         if let Err(error) = self.registry.verify(&record) {
@@ -485,7 +535,6 @@ impl Worker {
                     request,
                     team_enabled_by_default,
                     blackboard_enabled_by_default,
-                    web_read_proxy,
                 }),
                 timeout,
             )
@@ -564,7 +613,7 @@ impl Worker {
             .request_with_timeout(
                 "workbench.worker.ssh_close",
                 params,
-                Duration::from_secs(15),
+                Duration::from_secs(30),
             )
             .await?;
         Ok((!reply.is_null()).then_some(reply))
@@ -596,38 +645,31 @@ impl Worker {
         self.connection_state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .0
+            .state
     }
     pub fn set_connection_state(&self, state: &'static str) -> u64 {
-        let mut guard = self
-            .connection_state
+        self.connection_state
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.0 = state;
-        guard.1 = guard.1.wrapping_add(1);
-        guard.1
+            .unwrap_or_else(|e| e.into_inner())
+            .set(state)
+    }
+    pub fn begin_connecting(&self) -> u64 {
+        self.connection_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .begin_connecting()
     }
     pub fn try_begin_connecting(&self) -> Option<u64> {
-        let mut guard = self
-            .connection_state
+        self.connection_state
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if guard.0 != "disconnected" {
-            return None;
-        }
-        guard.0 = "connecting";
-        guard.1 = guard.1.wrapping_add(1);
-        Some(guard.1)
+            .unwrap_or_else(|e| e.into_inner())
+            .try_begin_connecting()
     }
     pub fn finish_connecting(&self, expected_epoch: u64, state: &'static str) {
-        let mut guard = self
-            .connection_state
+        self.connection_state
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if guard.1 == expected_epoch {
-            guard.0 = state;
-            guard.1 = guard.1.wrapping_add(1);
-        }
+            .unwrap_or_else(|e| e.into_inner())
+            .finish_connecting(expected_epoch, state);
     }
     pub fn observe(&self, workspace: &Value) -> Result<(), RpcError> {
         let value: ObservedWorkspace =
@@ -644,7 +686,10 @@ impl Worker {
             .as_deref()
             .and_then(normalize_connection_state)
         {
-            self.set_connection_state(state);
+            self.connection_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .observe(state);
         }
         let archived = match value.lifecycle.as_str() {
             "active" => false,
@@ -659,5 +704,49 @@ impl Worker {
                 archived,
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ConnectionState;
+
+    #[test]
+    fn passive_observe_does_not_invalidate_in_flight_reconnect_finish() {
+        let mut cs = ConnectionState::new("disconnected");
+        let epoch = cs.try_begin_connecting().expect("should begin connecting");
+        assert_eq!(cs.state, "connecting");
+        assert!(cs.try_begin_connecting().is_none());
+
+        // Polling workspace.get during an in-flight reconnect must neither clobber
+        // "connecting" nor bump op_epoch and drop finish_connecting.
+        cs.observe("disconnected");
+        assert_eq!(cs.state, "connecting");
+        cs.observe("connecting");
+        assert_eq!(cs.state, "connecting");
+
+        cs.finish_connecting(epoch, "connected");
+        assert_eq!(cs.state, "connected");
+
+        // Once settled, passive observations update state normally.
+        cs.observe("disconnected");
+        assert_eq!(cs.state, "disconnected");
+    }
+
+    #[test]
+    fn explicit_close_or_newer_reconnect_supersedes_old_finish() {
+        let mut cs = ConnectionState::new("disconnected");
+        let old_epoch = cs.try_begin_connecting().unwrap();
+        // Explicit ssh_close cancels the older reconnect outcome.
+        cs.set("disconnected");
+        cs.finish_connecting(old_epoch, "connected");
+        assert_eq!(cs.state, "disconnected");
+
+        let e1 = cs.begin_connecting();
+        let e2 = cs.begin_connecting();
+        cs.finish_connecting(e1, "disconnected");
+        assert_eq!(cs.state, "connecting");
+        cs.finish_connecting(e2, "connected");
+        assert_eq!(cs.state, "connected");
     }
 }

@@ -1372,6 +1372,8 @@ mod ssh_registry_tests {
         fs::create_dir_all(&gone_dir).unwrap();
         fs::create_dir_all(&default_dir).unwrap();
         let default_id = Uuid::new_v4();
+        let canonical_default = crate::platform::canonicalize_normalized(&default_dir).unwrap();
+        let canonical_state = crate::platform::canonicalize_normalized(&state_root).unwrap();
 
         // Register both a default workspace and two regular workspaces.
         let reg = Registry::open(
@@ -1379,8 +1381,8 @@ mod ssh_registry_tests {
             vec![projects.clone()],
             Vec::new(),
             Some(DefaultWorkspace {
-                root: crate::platform::canonicalize_normalized(&default_dir).unwrap(),
-                data: crate::platform::canonicalize_normalized(&state_root).unwrap(),
+                root: canonical_default.clone(),
+                data: canonical_state.clone(),
                 id: default_id,
             }),
         )
@@ -1399,8 +1401,8 @@ mod ssh_registry_tests {
             vec![projects],
             Vec::new(),
             Some(DefaultWorkspace {
-                root: default_dir,
-                data: crate::platform::canonicalize_normalized(&state_root).unwrap(),
+                root: canonical_default,
+                data: canonical_state,
                 id: default_id,
             }),
         )

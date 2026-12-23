@@ -820,8 +820,6 @@ pub(crate) struct WorkspaceForward {
     #[serde(default = "default_blackboard_enabled")]
     pub blackboard_enabled_by_default: bool,
     #[serde(default)]
-    pub web_read_proxy: Option<String>,
-    #[serde(default)]
     pub workspace_id: Option<Uuid>,
 }
 
@@ -830,7 +828,6 @@ async fn forward(core: &Core, instance: Uuid, value: Value) -> Result<Value, Rpc
     if let Some(workspace) = frame.workspace_id {
         core.bind_workbench_route(workspace)?;
     }
-    core.set_web_read_proxy(frame.web_read_proxy);
     core.dispatch_from_workspace_host(
         instance,
         wire::ForwardRequest {

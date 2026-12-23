@@ -399,6 +399,7 @@ impl Host {
         let mut h_seen = self.harness_gen.load(Ordering::SeqCst);
         let mut m_seen = self.mcp_gen.load(Ordering::SeqCst);
         let mut g_seen = self.global_gen.load(Ordering::SeqCst);
+        let mut synced_proxy: Option<String> = None;
         let worker = Worker::start(self, record).await?;
         loop {
             if self.stop.is_cancelled() {
@@ -406,22 +407,30 @@ impl Host {
                 worker.reaped.cancelled().await;
                 return Err(unavailable());
             }
-            let (p_now, h_now, m_now, g_now) = {
+            let (p_now, h_now, m_now, g_now, desired_proxy) = {
                 let mut live = slot.live.lock().unwrap();
                 let p_now = self.provider_gen.load(Ordering::SeqCst);
                 let h_now = self.harness_gen.load(Ordering::SeqCst);
                 let m_now = self.mcp_gen.load(Ordering::SeqCst);
                 let g_now = self.global_gen.load(Ordering::SeqCst);
-                if p_now == p_seen && h_now == h_seen && m_now == m_seen && g_now == g_seen {
+                let desired_proxy = self.settings.web_read_proxy();
+                if p_now == p_seen
+                    && h_now == h_seen
+                    && m_now == m_seen
+                    && g_now == g_seen
+                    && desired_proxy == synced_proxy
+                {
                     *live = Some(worker.clone());
                     *current = Some(worker.clone());
                     return Ok((worker, true));
                 }
-                (p_now, h_now, m_now, g_now)
+                (p_now, h_now, m_now, g_now, desired_proxy)
             };
-            // A provider, harness, MCP, or global write committed while this worker was starting
-            // (or reloading). Catch up BEFORE publishing into `slot.live`.
-            let proxy_update = (g_now != g_seen).then(|| self.settings.web_read_proxy());
+            // A provider, harness, MCP, or global write committed before/during worker startup
+            // (or reloading). Sync BEFORE publishing into `slot.live` so inline reload_settings
+            // is the single writer for `web_read_proxy`.
+            let proxy_changed = g_now != g_seen || desired_proxy != synced_proxy;
+            let proxy_update = proxy_changed.then(|| desired_proxy.clone());
             if let Err(error) = worker
                 .reload_settings(
                     p_now != p_seen,
@@ -439,6 +448,9 @@ impl Host {
             h_seen = h_now;
             m_seen = m_now;
             g_seen = g_now;
+            if proxy_changed {
+                synced_proxy = desired_proxy;
+            }
         }
     }
     async fn restart_worker_if_live(&self, id: Uuid) {
@@ -461,7 +473,7 @@ impl Host {
         let worker_client = client.connect(worker.clone()).await?;
         let reply = tokio::select! { biased;
             _ = client.closed.cancelled() => return Err(offline()),
-            reply = worker.forward(&worker_client, wire::request("workspace-init", "workspace.get", json!({})), false, false, self.settings.web_read_proxy()) => reply?,
+            reply = worker.forward(&worker_client, wire::request("workspace-init", "workspace.get", json!({})), false, false) => reply?,
         };
         if reply["id"] != "workspace-init"
             || reply["jsonrpc"] != "2.0"
@@ -1437,7 +1449,7 @@ impl Host {
                     ));
                 };
                 let (worker, _) = self.ready_worker(id, true).await?;
-                let epoch = worker.set_connection_state("connecting");
+                let epoch = worker.begin_connecting();
                 let reply = worker
                     .ssh_reconnect(
                         &target.connection_id,
@@ -1557,7 +1569,6 @@ impl Host {
                 request,
                 self.settings.team_enabled(),
                 self.settings.blackboard_enabled(),
-                self.settings.web_read_proxy(),
             ) => reply?,
         };
         if observe && let Some(value) = reply.get("result").and_then(|r| r.get("workspace")) {

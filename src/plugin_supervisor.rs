@@ -201,7 +201,8 @@ impl Default for Slot {
 impl Slot {
     fn fail_all_pending(&mut self, reason: &str) {
         for (_, tx) in self.pending_rpc.drain() {
-            let _ = tx.send(Err(RpcError::new(wire::NOT_READY, reason)));
+            let _ = tx.send(Err(RpcError::new(wire::NOT_READY, reason)
+                .with_data(json!({ "code": "plugin_disconnected" }))));
         }
     }
 

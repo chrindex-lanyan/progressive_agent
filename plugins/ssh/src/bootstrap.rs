@@ -50,6 +50,7 @@ pub struct OpenedHelperSession {
     pub connection_id: String,
     pub remote_root: String,
     pub handshake: HelperHandshakeResult,
+    pub bwrap_error: Option<String>,
     pub channel: HelperChannel,
 }
 
@@ -864,6 +865,7 @@ pub async fn open_helper_session(
         connection_id: conn_id,
         remote_root: params.target.remote_root,
         handshake,
+        bwrap_error: env_probe.bwrap_error,
         channel,
     }))
 }

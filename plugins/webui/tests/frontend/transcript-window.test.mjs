@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import {createEvents} from '../../static/events.mjs';
 import {createWorkspaceView} from '../../static/views/workspace.mjs';
 import {formatLocalTime} from '../../static/time.mjs';
@@ -207,7 +208,7 @@ test('completed model steps replace live thinking with a closed, reopenable tran
   assert.equal(folds()[0],fold);assert.equal(fold.open,true,'reconciliation must preserve a reopened transcript card');
 });
 
-test('compatibility notices independently use only durable main responses for the observed run',async t=>{
+test('compat response metadata does not display redundant compatibility notices in main header',async t=>{
   const nodes=new Map(),node=id=>{
     if(!nodes.has(id))nodes.set(id,Object.assign(new Node('div'),{id,scrollTop:0,scrollHeight:0,clientHeight:0}));
     return nodes.get(id);
@@ -219,63 +220,23 @@ test('compatibility notices independently use only durable main responses for th
 
   const state=createState();state.authenticated=true;state.capabilities.add(TRANSCRIPT_WINDOW);
   selectSession(state,{id:'s'});
-  const records=[],reads=[];
-  let active='run',firstVisible=0;
-  const view=createWorkspaceView(state,()=>{}),notice=node('responses-reasoning-compat-notice');
-  const anthropicNotice=node('anthropic-thinking-compat-notice');
-  const assertHidden=notice=>{assert.equal(notice.hidden,true);assert.equal(notice.textContent,'');};
-  const controller=createEvents({state,rpc:{async call(method,args){
-    if(method==='session.state')return {session:{id:'s'},active_run_id:active,runs:[{id:'run',status:'completed'}]};
-    reads.push([method,args]);
+  const records=[];
+  const view=createWorkspaceView(state,()=>{});
+  const controller=createEvents({state,rpc:{async call(method){
+    if(method==='session.state')return {session:{id:'s'},active_run_id:'run',runs:[{id:'run',status:'running'}]};
     const next=String(records.length);
     if(method==='session.transcript')return {messages:[],next_seq:next,has_older:false};
-    assert.equal(method,'session.events');
-    return {events:records.slice(args.tail?firstVisible:Number(args.after_seq)),next_seq:next,has_more:false};
+    return {events:records,next_seq:next,has_more:false};
   }},onChange:()=>view.render(),onError:e=>assert.fail(e)});
-  const add=(type,overrides={},session_id='s')=>{
-    const seq=String(records.length+1);
-    records.push({type,session_id,seq,event_id:'event-'+seq,payload:{purpose:'main',run_id:'run',step_id:'step',...overrides}});
-  };
-  const responses={responses_reasoning_compat:'missing_encrypted_content',reasoning_content:'private-reasoning',encrypted_content:'private-ciphertext'};
-  const anthropic={anthropic_thinking_compat:'missing_signature',thinking:'private-thinking',signature:'private-signature',data:'private-redacted-thinking'};
-  const metadata={...responses,...anthropic};
-  add('model.failed',{metadata});
-  add('model.response',{purpose:'auto_approval',metadata});
-  add('model.response',{run_id:'old-run',metadata});
-  add('model.response',{metadata},'other-session');
-  add('model.response',{metadata:{responses_reasoning_compat:'private-unknown-mode',anthropic_thinking_compat:'private-unknown-mode'}});
+  records.push({type:'model.response',session_id:'s',seq:'1',event_id:'event-1',payload:{
+    purpose:'main',run_id:'run',step_id:'step',
+    metadata:{responses_reasoning_compat:'missing_encrypted_content',anthropic_thinking_compat:'missing_signature'},
+  }});
   await controller.reconcile();
-  assertHidden(notice);assertHidden(anthropicNotice);
-
-  assert.equal(acceptPreview(state,{session_id:'s',run_id:'run',step_id:'pending-step',attempt_id:'retry',preview:{message:{role:'assistant',content:'draft'},metadata}}),true);
-  view.render();assertHidden(notice);assertHidden(anthropicNotice);
-  add('model.response',{step_id:'pending-step',metadata:anthropic});
-  await controller.reconcile();
-  assertHidden(notice);
-  const expectedAnthropic='思考兼容：上游未返回 Anthropic 思考签名。已按此模型的显式兼容设置允许用空签名回放思考；空签名不是有效签名。';
-  assert.equal(anthropicNotice.hidden,false);assert.equal(anthropicNotice.textContent,expectedAnthropic);
-  add('model.response',{step_id:'responses-step',metadata:responses});
-  await controller.reconcile();
-  const expected='推理兼容：上游未返回加密推理数据。已按显式兼容模式保留原推理条目，供同一模型后续续接；这不等同于加密续接。';
-  assert.equal(notice.hidden,false);assert.equal(notice.textContent,expected);assert.equal(state.preview,null);
-  add('progress.reminder');
-  add('model.response',{step_id:'more',metadata});
-  add('model.response',{step_id:'final'});
-  await controller.reconcile();await controller.reconcile();
-  assert.equal(notice.textContent,expected);assert.equal(anthropicNotice.textContent,expectedAnthropic);
-  assert.equal(state.events.size,records.length);
-
-  active=null;selectSession(state,{id:'s'});view.render();assertHidden(notice);assertHidden(anthropicNotice);
-  const priorReads=reads.length;await controller.reconcile();
-  assert.ok(reads.slice(priorReads).some(([method,args])=>method==='session.events'&&args.tail));
-  assert.equal(notice.hidden,false);assert.equal(notice.textContent,expected);
-  assert.equal(anthropicNotice.hidden,false);assert.equal(anthropicNotice.textContent,expectedAnthropic);
-  active='unmarked-run';await controller.reconcile();
-  assertHidden(notice);assertHidden(anthropicNotice);
-
-  active=null;firstVisible=records.length-1;selectSession(state,{id:'s'});
-  await controller.reconcile();
-  assertHidden(notice);assertHidden(anthropicNotice);
+  assert.equal(nodes.has('responses-reasoning-compat-notice'),false);
+  assert.equal(nodes.has('anthropic-thinking-compat-notice'),false);
+  const html=fs.readFileSync(new URL('../../static/index.html',import.meta.url),'utf8');
+  assert.doesNotMatch(html,/responses-reasoning-compat-notice|anthropic-thinking-compat-notice/);
 });
 
 test('late transcript patches merge in sequence without moving live or open history cursors',async()=>{

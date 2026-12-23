@@ -12,6 +12,7 @@ export const TRANSCRIPT_ROW_LIMIT=800;
 export const TURN_FOLD_BATCH=48;
 export const TURN_FOLD_WINDOW=144;
 export const TURN_LIVE_TAIL=3;
+export const TURN_RULER_LIMIT=10;
 export const HISTORY_EDGE_THRESHOLD=192;
 function isPendingToolEntry(entry){
   return !!entry?.row?.call&&!entry?.row?.result;
@@ -935,6 +936,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
   const activityScroller=()=>{const panel=$('activity-details');return panel?.dataset.tabActive==='true' ? $('inspector') : null;};
   const rowLimit=TRANSCRIPT_ROW_LIMIT,FOLD_BATCH=TURN_FOLD_BATCH,FOLD_WINDOW=TURN_FOLD_WINDOW,EDGE_THRESHOLD=HISTORY_EDGE_THRESHOLD;
   let rowsByKey=new Map(),dividersByKey=new Map(),turnGroupsByKey=new Map(),reasoningNodesByKey=new Map(),turnFoldOpen=new Map(),historyNavigation,historyEdges=null,historyGapNode=null,initialNotice;
+  let rulerTurns=[],rulerButtons=new Map(),rulerSignature='',activeRulerKey=null;
   let windowRevision=0,windowUnitKeys=[],lastWindow={start:0,end:0,total:0},pendingJump=null,windowShiftDirection=null,foldOps=null;
   const scroller=$('conversation-scroll');
   const lazyPreview=createTranscriptPreview(state,scroller,{rpc:previewRpc,onUnauthorized:onPreviewUnauthorized});
@@ -1017,12 +1019,12 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
   }
   function scheduleScrollSync(){
     if(typeof globalThis.requestAnimationFrame!=='function'){
-      syncHistoryControls();rememberScroll();
+      syncHistoryControls();syncTurnRulerActive();rememberScroll();
       return;
     }
     if(!scrollSyncRaf)scrollSyncRaf=globalThis.requestAnimationFrame(()=>{
       scrollSyncRaf=0;
-      observeOuterScroll();syncHistoryControls();
+      observeOuterScroll();syncHistoryControls();syncTurnRulerActive();
     });
   }
   scroller.addEventListener('wheel',event=>{
@@ -1074,7 +1076,135 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       previewRaf=0;
     }
   }
-  function clearTranscript(){cancelPendingPreviewFrame();cancelPendingScrollSync();runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();turnGroupsByKey.clear();reasoningNodesByKey.clear();turnFoldOpen.clear();windowRevision=0;windowUnitKeys=[];lastWindow={start:0,end:0,total:0};pendingJump=null;windowShiftDirection=null;foldOps=null;lastRunsState=null;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
+  function clearTranscript(){cancelPendingPreviewFrame();cancelPendingScrollSync();runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();turnGroupsByKey.clear();reasoningNodesByKey.clear();turnFoldOpen.clear();rulerTurns=[];rulerButtons.clear();rulerSignature='';activeRulerKey=null;const ruler=$('turn-ruler');if(ruler){ruler.hidden=true;ruler.replaceChildren();}windowRevision=0;windowUnitKeys=[];lastWindow={start:0,end:0,total:0};pendingJump=null;windowShiftDirection=null;foldOps=null;lastRunsState=null;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
+  function turnPromptSnippet(item){
+    const raw=typeof item?.display_content==='string'?item.display_content:typeof item?.message?.content==='string'?item.message.content:'';
+    const compact=raw.replace(/\s+/g,' ').trim();
+    if(!compact)return '';
+    return compact.length>28?compact.slice(0,28)+'…':compact;
+  }
+  function turnTargetNode(key){
+    return dividersByKey.get('div:'+key)??rowsByKey.get(key)?.node??null;
+  }
+  function paintTurnRulerActive(){
+    for(const [key,btn] of rulerButtons){
+      const active=key===activeRulerKey;
+      const nextClass='turn-ruler-item'+(active?' is-active':'');
+      if(btn.className!==nextClass)btn.className=nextClass;
+      if(active)btn.setAttribute('aria-current','location');
+      else btn.removeAttribute?.('aria-current');
+    }
+  }
+  function syncTurnRulerActive(){
+    if(!rulerTurns.length){activeRulerKey=null;return;}
+    let nextKey=null;
+    const pane=scroller.getBoundingClientRect?.();
+    if(following&&atDataTail()){
+      nextKey=rulerTurns.at(-1).key;
+    }else if(pane&&(pane.height>0||pane.bottom>pane.top)){
+      const cutoff=pane.top+Math.min(120,Math.max(48,(pane.bottom-pane.top)*0.3));
+      let firstVisible=null;
+      for(const turn of rulerTurns){
+        const node=turnTargetNode(turn.key);
+        const rect=node?.getBoundingClientRect?.();
+        if(!rect||typeof rect.top!=='number')continue;
+        if(firstVisible===null&&rect.bottom>pane.top)firstVisible=turn.key;
+        if(rect.top<=cutoff)nextKey=turn.key;
+      }
+      if(nextKey===null)nextKey=firstVisible??(atBottom()?rulerTurns.at(-1).key:rulerTurns[0].key);
+    }else{
+      nextKey=activeRulerKey&&rulerButtons.has(activeRulerKey)?activeRulerKey:rulerTurns.at(-1).key;
+    }
+    if(nextKey!==activeRulerKey){
+      activeRulerKey=nextKey;
+      paintTurnRulerActive();
+    }
+  }
+  function scrollToTurnKey(key){
+    const target=turnTargetNode(key);
+    if(!target)return false;
+    const pane=scroller.getBoundingClientRect?.();
+    const rect=target.getBoundingClientRect?.();
+    if(pane&&rect&&typeof rect.top==='number'&&typeof pane.top==='number'){
+      scroller.scrollTop=Math.max(0,(scroller.scrollTop??0)+(rect.top-pane.top)-12);
+    }else if(typeof target.scrollIntoView==='function'){
+      target.scrollIntoView({block:'start'});
+    }
+    activeRulerKey=key;
+    paintTurnRulerActive();
+    return true;
+  }
+  function jumpToTurn(key){
+    if(!key)return;
+    following=false;reader=null;
+    const target=turnTargetNode(key);
+    if(target&&(scroller.contains?.(target)||$('transcript-list')?.contains?.(target))){
+      scrollToTurnKey(key);
+      syncHistoryControls();
+      rememberScroll();
+      return;
+    }
+    pendingJump={turnKey:key};
+    windowRevision++;
+    renderConversation();
+  }
+  function renderTurnRuler(allEntries){
+    const ruler=$('turn-ruler');
+    if(!ruler)return;
+    if(!state.session){
+      rulerTurns=[];rulerButtons.clear();rulerSignature='';activeRulerKey=null;
+      ruler.hidden=true;ruler.replaceChildren();
+      return;
+    }
+    const allTurns=[];
+    for(const entry of allEntries){
+      if(!entry.turnMeta?.userTurn)continue;
+      const number=Number.isSafeInteger(entry.turnMeta.turnIndex)&&entry.turnMeta.turnIndex>0
+        ?entry.turnMeta.turnIndex:allTurns.length+1;
+      allTurns.push({key:entry.key,number,snippet:turnPromptSnippet(entry.row?.item)});
+    }
+    const visible=allTurns.slice(-TURN_RULER_LIMIT);
+    const hasEarlier=allTurns.length>TURN_RULER_LIMIT||olderAvailable();
+    const fadeTop=visible.length>=4||hasEarlier;
+    rulerTurns=visible;
+    if(visible.length<2){
+      rulerButtons.clear();rulerSignature='';activeRulerKey=null;
+      ruler.hidden=true;ruler.replaceChildren();
+      return;
+    }
+    ruler.hidden=false;
+    ruler.dataset.fadeTop=String(fadeTop);
+    ruler.dataset.hasEarlier=String(hasEarlier);
+    const sig=JSON.stringify(visible.map(t=>[t.key,t.number,t.snippet]));
+    if(sig!==rulerSignature){
+      rulerSignature=sig;
+      const nextButtons=new Map(),nodes=[];
+      for(const turn of visible){
+        const btn=el(document,'button','turn-ruler-item');
+        btn.type='button';
+        btn.dataset.turnKey=turn.key;
+        btn.dataset.turnNumber=String(turn.number);
+        const heading=`第 ${turn.number} 轮`;
+        const fullTitle=turn.snippet?`${heading} · ${turn.snippet}`:heading;
+        btn.setAttribute('aria-label',`跳转到${fullTitle}`);
+        btn.setAttribute('title',fullTitle);
+        const tick=el(document,'span','turn-ruler-tick');
+        tick.setAttribute('aria-hidden','true');
+        const tip=el(document,'span','turn-ruler-tip');
+        tip.setAttribute('aria-hidden','true');
+        tip.append(el(document,'strong','turn-ruler-tip-num',heading));
+        if(turn.snippet)tip.append(el(document,'span','turn-ruler-tip-text',turn.snippet));
+        btn.append(tick,tip);
+        btn.onclick=()=>jumpToTurn(turn.key);
+        nextButtons.set(turn.key,btn);
+        nodes.push(btn);
+      }
+      rulerButtons=nextButtons;
+      patchChildren(ruler,nodes);
+      if(!activeRulerKey||!rulerButtons.has(activeRulerKey))activeRulerKey=visible.at(-1).key;
+      paintTurnRulerActive();
+    }
+  }
   function initialHistory(scroller,transcript,session){
     const welcome=$('transcript-empty');
     welcome.hidden=!!session||rowsByKey.size>0;
@@ -1413,6 +1543,10 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       let range;
       if(!state.session)range=[0,0];
       else if(pendingJump==='latest')range=tailRange();
+      else if(pendingJump&&typeof pendingJump==='object'&&pendingJump.turnKey){
+        const unitKey=entryUnitKey.get(pendingJump.turnKey);
+        range=unitKey!==undefined?aroundRange(indexByKey.get(unitKey)):tailRange();
+      }
       else if(pendingJump==='earliest'&&timeline.requestDirection!=='earliest')range=headRange();
       else if(pendingJump==='earliest'){
         const surviving=windowUnitKeys.map(key=>indexByKey.get(key)).filter(index=>index!==undefined);
@@ -1791,6 +1925,9 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       const appliedJump=pendingJump;
       if(appliedJump==='latest'){
         pendingJump=null;following=true;scroller.scrollTop=bottom();
+      }else if(appliedJump&&typeof appliedJump==='object'&&appliedJump.turnKey){
+        pendingJump=null;following=false;
+        scrollToTurnKey(appliedJump.turnKey);
       }else if(appliedJump==='earliest'&&timeline.requestDirection!=='earliest'){
         pendingJump=null;scroller.scrollTop=0;
       }else if(!pendingJump&&!following&&anchors.length){
@@ -1812,6 +1949,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
           finally{restoringFocus=false;}
         }
       }
+      renderTurnRuler(allEntries);
     }
     initialHistory(scroller,transcript,session);
     const archiveView=state.timeline.archive;
@@ -1827,6 +1965,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     syncHistoryControls();
     beforeTail?.({following});
     if(following&&!waiting)scroller.scrollTop=bottom();
+    syncTurnRulerActive();
     rememberScroll();
   }
   function renderConversation(beforeTail){

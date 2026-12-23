@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createState,selectSession} from '../../static/state.mjs';
-import {createWorkspaceView,selectLiveTailRange,TURN_FOLD_BATCH,TURN_FOLD_WINDOW,TURN_LIVE_TAIL} from '../../static/views/workspace.mjs';
+import {createWorkspaceView,selectLiveTailRange,TURN_FOLD_BATCH,TURN_FOLD_WINDOW,TURN_LIVE_TAIL,TURN_RULER_LIMIT} from '../../static/views/workspace.mjs';
 import {Node,doc,descendants} from './fake-dom.mjs';
 
 function fixture(t){
@@ -520,4 +520,64 @@ test('collapsed live tail CSS applies bottom-to-top mist fade when earlier steps
   assert.match(styles, /\.turn-work-tail\[data-has-earlier="true"\]>:nth-last-child\(3\)\{opacity:\.62\}/);
   assert.match(styles, /\.turn-work-tail\[data-has-earlier="true"\]>:nth-last-child\(2\)\{opacity:\.82\}/);
   assert.match(styles, /\.turn-work-tail\[data-has-earlier="true"\]>:nth-last-child\(1\)\{opacity:1\}/);
+});
+
+test('turn ruler shows at most the latest ten turns with tooltips, top fade, and click-to-jump', t => {
+  const f = fixture(t);
+  const scroller = f.node('conversation-scroll');
+  const ruler = f.node('turn-ruler');
+  scroller.getBoundingClientRect = () => ({top: 100, bottom: 500, height: 400});
+
+  // Single turn keeps the ruler hidden.
+  f.set('u1', 'user.message', 1, {turn_index: 1, message: {role: 'user', content: '第一轮问题'}});
+  f.set('a1', 'model.response', 2, {run_id: 'r1', message: {role: 'assistant', content: '回答 1'}});
+  f.render();
+  assert.equal(ruler.hidden, true);
+  assert.equal(ruler.children.length, 0);
+
+  // 14 turns -> ruler caps to the latest 10 (turns 5..14) with top fade enabled.
+  let seq = 3;
+  for (let turn = 2; turn <= 14; turn++) {
+    f.set('u' + turn, 'user.message', seq++, {turn_index: turn, message: {role: 'user', content: `第${turn}轮需求说明`}});
+    f.set('a' + turn, 'model.response', seq++, {run_id: 'r' + turn, message: {role: 'assistant', content: '回答 ' + turn}});
+  }
+  const transcript = f.render();
+  assert.equal(ruler.hidden, false);
+  assert.equal(ruler.children.length, TURN_RULER_LIMIT);
+  assert.equal(ruler.dataset.fadeTop, 'true');
+  assert.equal(ruler.dataset.hasEarlier, 'true');
+  assert.deepEqual(
+    ruler.children.map(btn => btn.dataset.turnNumber),
+    ['5', '6', '7', '8', '9', '10', '11', '12', '13', '14'],
+  );
+  // Hover tooltip carries turn number and prompt preview; latest turn starts active.
+  assert.match(ruler.children[0].getAttribute('title'), /^第 5 轮 · 第5轮需求说明$/);
+  assert.match(ruler.children[0].textContent, /第 5 轮/);
+  assert.match(ruler.children.at(-1).className, /\bis-active\b/);
+  assert.equal(ruler.children.at(-1).getAttribute('aria-current'), 'location');
+
+  // Clicking turn 7 scrolls directly to turn 7's divider and updates active indicator.
+  const turn7Divider = transcript.children.find(child => child.className === 'turn-divider' && /第 7 轮/.test(child.textContent));
+  assert.ok(turn7Divider);
+  scroller.scrollTop = 900;
+  turn7Divider.getBoundingClientRect = () => ({top: 260, bottom: 280});
+  const turn7Btn = ruler.children.find(btn => btn.dataset.turnNumber === '7');
+  turn7Btn.onclick();
+  // 900 + (260 - 100) - 12 = 1048
+  assert.equal(scroller.scrollTop, 1048);
+  assert.match(turn7Btn.className, /\bis-active\b/);
+  assert.equal(turn7Btn.getAttribute('aria-current'), 'location');
+  assert.doesNotMatch(ruler.children.at(-1).className, /\bis-active\b/);
+
+  // Clearing session hides and empties the ruler.
+  selectSession(f.state, null);
+  f.render();
+  assert.equal(ruler.hidden, true);
+  assert.equal(ruler.children.length, 0);
+
+  // CSS rules define top-3 progressive tick fade and Material button reset with zero hex.
+  const styles = readFileSync(new URL('../../static/styles.css', import.meta.url), 'utf8');
+  assert.match(styles, /\.turn-ruler\[data-fade-top="true"\] \.turn-ruler-item:nth-child\(1\):not\(\.is-active\) \.turn-ruler-tick\{opacity:\.26\}/);
+  assert.match(styles, /\.turn-ruler\[data-fade-top="true"\] \.turn-ruler-item:nth-child\(2\):not\(\.is-active\) \.turn-ruler-tick\{opacity:\.48\}/);
+  assert.match(styles, /\.turn-ruler\[data-fade-top="true"\] \.turn-ruler-item:nth-child\(3\):not\(\.is-active\) \.turn-ruler-tick\{opacity:\.72\}/);
 });

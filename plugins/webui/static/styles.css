@@ -474,6 +474,38 @@ pre{font-family:var(--font-mono);white-space:pre-wrap;overflow-wrap:anywhere;max
 .turn-work-edge:hover{background:var(--state-hover,var(--soft));border-color:var(--line-strong);color:var(--text-strong)}
 .turn-work-edge:focus-visible{outline:2px solid var(--focus,var(--blue));outline-offset:2px}
 
+/* Right-edge turn ruler: latest 10 turns with top-edge fade, hover index tooltip & click-to-jump. */
+.turn-ruler{position:absolute;right:14px;top:calc(50% - 20px);transform:translateY(-50%);z-index:3;display:flex;flex-direction:column;align-items:flex-end;gap:2px;padding:6px 2px;pointer-events:auto;user-select:none}
+.turn-ruler[hidden]{display:none}
+.turn-ruler-item,:root[data-style="material-design"] button.turn-ruler-item{position:relative;display:flex;align-items:center;justify-content:flex-end;width:26px;height:14px;min-height:0;margin:0;padding:0 3px;border:0;border-radius:4px;background:transparent;box-shadow:none;color:var(--muted);cursor:pointer;transition:opacity var(--duration,140ms) var(--ease,ease)}
+.turn-ruler-item:hover:not(:disabled),:root[data-style="material-design"] button.turn-ruler-item:hover:not(:disabled),
+.turn-ruler-item:active:not(:disabled),:root[data-style="material-design"] button.turn-ruler-item:active:not(:disabled){background:transparent;border:0;box-shadow:none}
+.turn-ruler-item:focus-visible,:root[data-style="material-design"] button.turn-ruler-item:focus-visible{outline:2px solid var(--focus,var(--blue));outline-offset:1px;background:transparent;box-shadow:none}
+.turn-ruler-tick{display:block;width:12px;height:3px;border-radius:999px;background:var(--line-strong);transition:width var(--duration,140ms) var(--ease,ease),background-color var(--duration,140ms) var(--ease,ease),opacity var(--duration,140ms) var(--ease,ease)}
+.turn-ruler-item:hover .turn-ruler-tick,.turn-ruler-item:focus-visible .turn-ruler-tick{width:18px;background:var(--text-strong)}
+.turn-ruler-item.is-active .turn-ruler-tick{width:18px;height:3.5px;background:var(--blue)}
+.turn-ruler-item.is-active:hover .turn-ruler-tick,.turn-ruler-item.is-active:focus-visible .turn-ruler-tick{width:20px;background:var(--blue)}
+/* Bottom-to-top fade on the earliest 2-3 visible ticks while keeping tooltips crisp at full opacity. */
+.turn-ruler[data-fade-top="true"] .turn-ruler-item:nth-child(1):not(.is-active) .turn-ruler-tick{opacity:.26}
+.turn-ruler[data-fade-top="true"] .turn-ruler-item:nth-child(2):not(.is-active) .turn-ruler-tick{opacity:.48}
+.turn-ruler[data-fade-top="true"] .turn-ruler-item:nth-child(3):not(.is-active) .turn-ruler-tick{opacity:.72}
+.turn-ruler[data-fade-top="true"]:hover .turn-ruler-item:nth-child(-n+3):not(.is-active) .turn-ruler-tick,
+.turn-ruler[data-fade-top="true"]:focus-within .turn-ruler-item:nth-child(-n+3):not(.is-active) .turn-ruler-tick{opacity:.82}
+.turn-ruler[data-fade-top="true"] .turn-ruler-item:hover .turn-ruler-tick,
+.turn-ruler[data-fade-top="true"] .turn-ruler-item:focus-visible .turn-ruler-tick,
+.turn-ruler .turn-ruler-item.is-active .turn-ruler-tick{opacity:1}
+.turn-ruler-tip{position:absolute;right:calc(100% + 8px);top:50%;transform:translateY(-50%) translateX(4px);display:inline-flex;align-items:center;gap:6px;max-width:240px;padding:4px 9px;border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--card-bg,var(--paper));color:var(--text);box-shadow:var(--shadow-sm);font-size:11.5px;line-height:1.35;white-space:nowrap;pointer-events:none;opacity:0;visibility:hidden;transition:opacity var(--duration,140ms) var(--ease,ease),transform var(--duration,140ms) var(--ease,ease),visibility 0s linear var(--duration,140ms)}
+.turn-ruler-tip-num{font-weight:650;color:var(--text-strong);flex:none}
+.turn-ruler-item.is-active .turn-ruler-tip-num{color:var(--blue)}
+.turn-ruler-tip-text{min-width:0;overflow:hidden;text-overflow:ellipsis;color:var(--muted-strong)}
+.turn-ruler-item:hover .turn-ruler-tip,.turn-ruler-item:focus-visible .turn-ruler-tip{opacity:1;visibility:visible;transform:translateY(-50%) translateX(0);transition:opacity var(--duration,140ms) var(--ease,ease),transform var(--duration,140ms) var(--ease,ease),visibility 0s}
+@media (max-width:720px){
+  .turn-ruler{display:none}
+}
+@media (prefers-reduced-motion:reduce){
+  .turn-ruler-item,.turn-ruler-tick,.turn-ruler-tip{transition:none}
+}
+
 
 /* Streaming preview & interrupted residue */
 .preview,#preview-box{width:100%;max-width:var(--measure-chat);margin:10px auto;padding:12px 15px;border:1px solid var(--line);border-radius:var(--radius-md);background:var(--soft);text-align:start}

@@ -730,10 +730,10 @@ fn predicted_trigger_prefers_protocol_prompt_tokens_and_calibrates() {
     let trig = &projected["compaction"]["predicted_trigger"];
     assert_eq!(trig["unit"], "tokens");
     assert_eq!(trig["strict_limit_tokens"], 868_672);
-    assert_eq!(trig["soft_pressure_tokens"], 781_805);
+    assert_eq!(trig["soft_pressure_tokens"], 500_000);
     assert_eq!(trig["current_input_tokens"], 31_686);
     assert_eq!(trig["current_source"], "protocol");
-    assert_eq!(trig["soft_pressure_percent"], 4.0);
+    assert_eq!(trig["soft_pressure_percent"], 6.3);
     assert_eq!(projected["last"]["estimated_input_tokens"], 28_000);
 
     // Next snapshot in flight before response arrives: calibrated = 31_686 + (38_000 - 28_000) = 41_686.

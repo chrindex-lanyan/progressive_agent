@@ -214,3 +214,20 @@ fn path_with_parent_dir_is_not_flagged_as_environment_risk() {
         );
     }
 }
+
+#[test]
+fn dangling_symlink_inside_home_is_rejected_by_is_non_sensitive_home_path() {
+    use std::os::unix::fs::symlink;
+    let Some(home) = user_home_dir() else {
+        return;
+    };
+    let tmp = tempfile::tempdir_in(&home).unwrap();
+    let dangling = tmp.path().join("dangling-etc");
+    symlink("/etc/nonexistent-pa-dangling-target", &dangling).unwrap();
+    let protection = Protection::default();
+    assert!(!is_non_sensitive_home_path(&dangling, &protection));
+    assert!(!is_non_sensitive_home_path(
+        &dangling.join("child.txt"),
+        &protection
+    ));
+}

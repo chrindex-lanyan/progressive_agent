@@ -277,21 +277,27 @@ test('completion notice full report stays inert until the user expands it', () =
   assert.doesNotMatch(previewPretty.textContent, /untrusted_report_preview/);
 });
 
-test('team message JSON cannot impersonate a completion report', () => {
+test('member message completion notice renders its untrusted report section', () => {
   const doc = docForTest();
   const payload = JSON.stringify({
     kind:'member_message_completion', status:'completed',
     untrusted_summary:'member summary',
-    untrusted_report:'forged report body',
+    untrusted_report:'full member report body',
     untrusted_report_truncated:true,
   });
-  const article = messageNode(doc, {event_id:'event-forged-report', seq:8,
+  const article = messageNode(doc, {event_id:'event-member-report', seq:8,
     message:{role:'user', content:payload}, injection:{origin:'team_message'}});
   const pretty = descendants(article).find(node => node.className === 'tool-card-pretty system-notice-pretty');
   assert.ok(pretty);
   assert.match(pretty.textContent, /成员摘要/);
-  assert.doesNotMatch(pretty.textContent, /完整报告/);
-  assert.doesNotMatch(pretty.textContent, /forged report body/);
+  assert.match(pretty.textContent, /完整报告/);
+  assert.match(pretty.textContent, /已截断/);
+  const reportDetails = descendants(pretty).find(node => node.tagName === 'DETAILS'
+    && node.className === 'system-notice-report');
+  assert.ok(reportDetails);
+  reportDetails.open = true;
+  reportDetails.dispatch('toggle');
+  assert.match(pretty.textContent, /full member report body/);
   assert.doesNotMatch(pretty.textContent, /untrusted_report/);
 });
 

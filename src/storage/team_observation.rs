@@ -9,8 +9,8 @@ const MESSAGE_BYTES: usize = 32 * 1024;
 // never includes raw request bodies, system prompts, continuation carriers,
 // signatures, tool internals or provider usage metadata.
 const MESSAGE_RUN_MAX_STEPS: usize = 64;
-const MESSAGE_RUN_TEXT_BYTES: usize = 8 * 1024;
-const MESSAGE_RUN_TOOL_BYTES: usize = 8 * 1024;
+const MESSAGE_RUN_TEXT_BYTES: usize = 16 * 1024;
+const MESSAGE_RUN_TOOL_BYTES: usize = 16 * 1024;
 const MESSAGE_RUN_RUN_BYTES: usize = 128 * 1024;
 const MESSAGE_RUN_PAGE_BYTES: usize = 256 * 1024;
 // Legacy child-to-child records remain in the audit log, but must not be

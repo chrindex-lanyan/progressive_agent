@@ -22,8 +22,11 @@ pub(super) fn member_tool_names(_runtime: &RuntimeService) -> Vec<&'static str> 
         .copied()
         .collect()
 }
-pub(super) const MAX_MEMBER_REQUEST_BYTES: usize = 1024 * 1024;
+pub(super) const MAX_MEMBER_REQUEST_BYTES: usize = 6 * 1024 * 1024;
 pub(super) const MAX_MEMBER_TOOL_RESULT_BYTES: usize = 1024 * 1024;
+const MEMBER_COMPACTED_TOOL_KEEP_BYTES: usize = 2048;
+const MEMBER_COMPACTED_TOOL_MARKER: &str =
+    "\n[Harness: earlier member tool output compacted to stay within context budget]";
 
 pub struct MemberToolRunSuccess {
     pub resolved: ModelSelection,
@@ -306,14 +309,19 @@ impl Engine {
     }
 
     fn build_checked_request(&self) -> Result<Value, RpcError> {
-        let request = chat::build_request(&self.model.config, &self.messages, &self.definitions)
-            .map_err(|error| {
-                member_error(
-                    error.code(),
-                    "protocol",
-                    "member tool request configuration is unsupported",
-                )
-            })?;
+        let request = chat::build_request_with_fallback(
+            &self.model.config,
+            &self.messages,
+            &self.definitions,
+            true,
+        )
+        .map_err(|error| {
+            member_error(
+                error.code(),
+                "protocol",
+                "member tool request configuration is unsupported",
+            )
+        })?;
         let encoded = encode(&request)?;
         let bytes = encoded.len();
         let input_tokens = crate::compaction::estimate_tokens(&encoded);
@@ -332,16 +340,54 @@ impl Engine {
         Ok(request)
     }
 
+    fn compact_oldest_tool_result(&mut self) -> bool {
+        // Keep the latest trailing tool-result batch intact even when a
+        // tentative trailing user inbox message has been pushed for fitting.
+        let mut protected_from = self.messages.len();
+        while protected_from > 0 && self.messages[protected_from - 1]["role"] == "user" {
+            protected_from -= 1;
+        }
+        while protected_from > 0 && self.messages[protected_from - 1]["role"] == "tool" {
+            protected_from -= 1;
+        }
+        for message in self.messages[..protected_from].iter_mut() {
+            if message["role"] != "tool" {
+                continue;
+            }
+            let Some(content) = message["content"].as_str() else {
+                continue;
+            };
+            if content.len() <= MEMBER_COMPACTED_TOOL_KEEP_BYTES
+                || content.ends_with(MEMBER_COMPACTED_TOOL_MARKER)
+            {
+                continue;
+            }
+            let mut end = MEMBER_COMPACTED_TOOL_KEEP_BYTES
+                .saturating_sub(MEMBER_COMPACTED_TOOL_MARKER.len())
+                .min(content.len());
+            while end > 0 && !content.is_char_boundary(end) {
+                end -= 1;
+            }
+            let mut compacted = content[..end].to_owned();
+            compacted.push_str(MEMBER_COMPACTED_TOOL_MARKER);
+            message["content"] = Value::String(compacted);
+            return true;
+        }
+        false
+    }
+
     fn fitting_request(&mut self, trim_history: bool, keep: usize) -> Result<Value, RpcError> {
         loop {
             match self.build_checked_request() {
-                Err(error)
-                    if trim_history
-                        && self.messages.len() > keep
-                        && error_parts(&error).1 == "member_context_budget" =>
-                {
-                    // Only the first, not-yet-sent wake request may drop old history.
-                    self.messages.remove(1);
+                Err(error) if error_parts(&error).1 == "member_context_budget" => {
+                    if trim_history && self.messages.len() > keep {
+                        // Only the first, not-yet-sent wake request may drop old history.
+                        self.messages.remove(1);
+                    } else if self.compact_oldest_tool_result() {
+                        continue;
+                    } else {
+                        return Err(error);
+                    }
                 }
                 request => return request,
             }
@@ -369,6 +415,8 @@ impl Engine {
             if bytes != 0 && next > MAX_INBOX_BYTES_PER_STEP {
                 break;
             }
+            let deferrable = !(first_wake && batch.ids.is_empty());
+            let saved_messages = deferrable.then(|| self.messages.clone());
             self.messages
                 .push(json!({"role":"user","content":rendered}));
             match self.fitting_request(first_wake && batch.ids.is_empty(), 3) {
@@ -377,12 +425,15 @@ impl Engine {
                     batch.ids.push(message.id);
                     bytes = next;
                 }
-                Err(error)
-                    if error_parts(&error).1 == "member_context_budget"
-                        && !(first_wake && batch.ids.is_empty()) =>
-                {
-                    // Deferred messages stay pending for a later boundary or wake.
-                    self.messages.pop();
+                Err(error) if error_parts(&error).1 == "member_context_budget" && deferrable => {
+                    // Deferred messages stay pending for a later boundary or wake;
+                    // restore pre-probe messages so failed probes never leave
+                    // behind unnecessary tool-result compactions.
+                    if let Some(previous) = saved_messages {
+                        self.messages = previous;
+                    } else {
+                        self.messages.pop();
+                    }
                     break;
                 }
                 Err(error) => return Err(error),
@@ -1392,6 +1443,7 @@ impl Engine {
 
     async fn run(&mut self) -> Result<MemberToolRunSuccess, RpcError> {
         let mut step_index = 0u32;
+        let mut empty_replies = 0u32;
         loop {
             self.control()?;
             let (request, inbox) = self.request_with_deliveries().await?;
@@ -1400,6 +1452,31 @@ impl Engine {
             let mut attempt = 0u32;
             let completion = loop {
                 self.control()?;
+                // Wait for send eligibility and a member concurrency slot BEFORE
+                // admitting budget or preparing a durable step row so queued
+                // cancellations never leave unsettled `team_member_steps` rows.
+                let permit = match self
+                    .runtime
+                    .acquire_member_send_permit(self.session, &self.token)
+                    .await
+                {
+                    Ok(permit) => permit,
+                    Err(cancelled) => {
+                        return Err(if cancelled {
+                            member_error("member_stopped", "cancelled", "member run was stopped")
+                        } else {
+                            problem("session stopped before member send")
+                        });
+                    }
+                };
+                if self.control().is_err() {
+                    drop(permit);
+                    return Err(if self.token.is_cancelled() {
+                        member_error("member_stopped", "cancelled", "member run was stopped")
+                    } else {
+                        problem("session stopped before member send")
+                    });
+                }
                 step_index = step_index.checked_add(1).ok_or_else(|| {
                     member_error("member_step_overflow", "internal", "member step overflow")
                 })?;
@@ -1429,23 +1506,19 @@ impl Engine {
                     .prepare_step(step_index, &request, attempt_inbox.clone())
                     .await
                 {
+                    drop(permit);
                     self.settle_unsent_step(request_id, attempt_inbox).await?;
                     return Err(error);
                 }
                 self.steps = self.steps.saturating_add(1);
                 self.requests = self.requests.saturating_add(1);
-
-                if self.control().is_err() || !self.runtime.member_send_allowed(self.session) {
-                    self.settle_unsent_step(request_id, attempt_inbox).await?;
-                    return Err(problem("session stopped before member send"));
-                }
                 let admission = || {
                     if self.control().is_err() || !self.runtime.member_send_allowed(self.session) {
                         return Err(chat::ProviderError::admission_refused());
                     }
                     Ok(())
                 };
-                match self
+                let outcome = self
                     .model
                     .client
                     .complete_with_admission(
@@ -1454,8 +1527,9 @@ impl Engine {
                         None,
                         Some(&admission),
                     )
-                    .await
-                {
+                    .await;
+                drop(permit);
+                match outcome {
                     Ok(completion) => {
                         self.runtime
                             .settle_budget(
@@ -1486,12 +1560,13 @@ impl Engine {
                             attempts,
                             &mut protocol_retry_used,
                         );
+                        let retry_after = error.retry_after();
                         let error = provider_error(error);
                         self.record_step(step_index, None, Some(&error)).await?;
                         if !retryable {
                             return Err(error);
                         }
-                        if super::retry::wait_retry_backoff(&self.token, attempt)
+                        if super::retry::wait_retry_backoff(&self.token, attempt, retry_after)
                             .await
                             .is_err()
                         {
@@ -1516,13 +1591,33 @@ impl Engine {
                 }
             };
             if slots.is_empty() {
-                let valid = completion.message["content"]
-                    .as_str()
-                    .is_some_and(|content| {
-                        !content.trim().is_empty()
-                            && content.len() <= crate::team::MAX_MEMBER_OUTPUT_BYTES
-                    });
-                if !valid {
+                let content = completion.message["content"].as_str();
+                let is_empty = content.is_none_or(|text| text.trim().is_empty());
+                let is_oversized =
+                    content.is_some_and(|text| text.len() > crate::team::MAX_MEMBER_OUTPUT_BYTES);
+                if is_empty {
+                    empty_replies = empty_replies.saturating_add(1);
+                    if empty_replies < self.settings.empty_reply_limit {
+                        self.record_step(step_index, Some(&completion), None)
+                            .await?;
+                        if super::retry::wait_retry_backoff(
+                            &self.token,
+                            empty_replies.saturating_sub(1),
+                            None,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            return Err(member_error(
+                                "member_stopped",
+                                "cancelled",
+                                "member run was stopped",
+                            ));
+                        }
+                        continue;
+                    }
+                }
+                if is_empty || is_oversized {
                     let error = member_error(
                         "member_empty_output",
                         "protocol",
@@ -1541,6 +1636,7 @@ impl Engine {
                     progress,
                 });
             }
+            empty_replies = 0;
             self.record_step(step_index, Some(&completion), None)
                 .await?;
             self.messages.push(completion.message.clone());

@@ -255,9 +255,127 @@ const USER_BIN_FALLBACKS: &[&str] = &[
     ".bun/bin",
     ".deno/bin",
     ".pyenv/shims",
+    ".pyenv/bin",
     ".volta/bin",
     ".local/share/mise/shims",
+    ".xmake",
+    ".asdf/shims",
+    ".asdf/bin",
+    ".rbenv/shims",
+    ".rbenv/bin",
+    "miniconda3/bin",
+    "miniforge3/bin",
+    "mambaforge/bin",
+    "anaconda3/bin",
+    ".npm-global/bin",
 ];
+
+fn compare_version_names(a: &str, b: &str) -> std::cmp::Ordering {
+    let parse = |s: &str| {
+        s.trim_start_matches('v')
+            .split(['.', '-', '_'])
+            .map(|part| part.parse::<u64>().ok())
+            .collect::<Vec<_>>()
+    };
+    parse(a).cmp(&parse(b)).then_with(|| a.cmp(b))
+}
+
+fn latest_versioned_bin(versions_dir: &Path, sub_rel: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(versions_dir).ok()?;
+    let mut names: Vec<String> = Vec::new();
+    for entry in entries.take(64).flatten() {
+        if let Some(name) = entry.file_name().to_str()
+            && !name.starts_with('.')
+            && versions_dir.join(name).join(sub_rel).is_dir()
+        {
+            names.push(name.to_owned());
+        }
+    }
+    names.sort_by(|a, b| compare_version_names(a, b));
+    names
+        .pop()
+        .map(|name| versions_dir.join(name).join(sub_rel))
+}
+
+fn discover_versioned_home_bins(home: &ResolvedHostHome) -> Vec<PathBuf> {
+    let mut bins = Vec::new();
+    let nvm_versions = home.raw.join(".nvm/versions/node");
+    if nvm_versions.is_dir() {
+        let mut pushed = false;
+        if let Ok(raw_alias) = std::fs::read_to_string(home.raw.join(".nvm/alias/default")) {
+            let alias = raw_alias.trim();
+            if !alias.is_empty()
+                && !alias.contains('/')
+                && !alias.contains('\\')
+                && !alias.contains("..")
+            {
+                let direct = nvm_versions.join(alias).join("bin");
+                if direct.is_dir() {
+                    bins.push(direct);
+                    pushed = true;
+                } else {
+                    let prefix = if alias.starts_with('v') {
+                        alias.to_owned()
+                    } else {
+                        format!("v{alias}")
+                    };
+                    if let Ok(entries) = std::fs::read_dir(&nvm_versions) {
+                        let mut matched: Vec<String> = entries
+                            .take(64)
+                            .flatten()
+                            .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+                            .filter(|name| {
+                                (name == &prefix
+                                    || name
+                                        .strip_prefix(&prefix)
+                                        .is_some_and(|r| r.starts_with('.')))
+                                    && nvm_versions.join(name).join("bin").is_dir()
+                            })
+                            .collect();
+                        matched.sort_by(|a, b| compare_version_names(a, b));
+                        if let Some(best) = matched.pop() {
+                            bins.push(nvm_versions.join(best).join("bin"));
+                            pushed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !pushed && let Some(latest) = latest_versioned_bin(&nvm_versions, "bin") {
+            bins.push(latest);
+        }
+    }
+    for fnm_root_rel in [".fnm", ".local/share/fnm"] {
+        let fnm_root = home.raw.join(fnm_root_rel);
+        let default_bin = fnm_root.join("aliases/default/bin");
+        if default_bin.is_dir() {
+            bins.push(default_bin);
+        } else if let Some(latest) =
+            latest_versioned_bin(&fnm_root.join("node-versions"), "installation/bin")
+        {
+            bins.push(latest);
+        }
+    }
+    let sdkman_candidates = home.raw.join(".sdkman/candidates");
+    if let Ok(entries) = std::fs::read_dir(&sdkman_candidates) {
+        let mut dirs: Vec<PathBuf> = entries
+            .take(32)
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name();
+                let name = name.to_str()?;
+                if name.starts_with('.') {
+                    return None;
+                }
+                let bin = sdkman_candidates.join(name).join("current/bin");
+                bin.is_dir().then_some(bin)
+            })
+            .collect();
+        dirs.sort();
+        bins.extend(dirs);
+    }
+    bins
+}
 
 struct ResolvedHostHome {
     raw: PathBuf,
@@ -485,6 +603,9 @@ fn build_sandbox_path(
         for rel in USER_BIN_FALLBACKS {
             push_if_valid(&home.raw.join(rel));
         }
+        for dir in discover_versioned_home_bins(home) {
+            push_if_valid(&dir);
+        }
     }
     for base_bin in ["/usr/local/bin", "/usr/bin", "/bin"] {
         if !entries.iter().any(|e| e == base_bin) {
@@ -624,7 +745,12 @@ fn build_bwrap_command_with_host_env(
             "1",
         ]);
     if let Some(home) = host_home.as_ref() {
-        for (env_name, rel_dir) in [("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo")] {
+        for (env_name, rel_dir) in [
+            ("RUSTUP_HOME", ".rustup"),
+            ("CARGO_HOME", ".cargo"),
+            ("GOPATH", "go"),
+            ("PYENV_ROOT", ".pyenv"),
+        ] {
             let dir = home.canon.join(rel_dir);
             if let Ok(canon_dir) = std::fs::canonicalize(&dir)
                 && canon_dir.is_dir()
@@ -1131,25 +1257,98 @@ fn read_bounded_stream<R: Read>(pipe: Option<R>, cap: usize) -> (Vec<u8>, bool) 
     let Some(mut reader) = pipe else {
         return (Vec::new(), false);
     };
-    let mut out = Vec::new();
+    const MARKER_RESERVE: usize = 64;
+    let use_head_tail = cap >= 256;
+    let body_budget = cap.saturating_sub(MARKER_RESERVE);
+    let head_cap = body_budget * 2 / 5;
+    let tail_cap = body_budget.saturating_sub(head_cap);
+
+    let mut raw = Vec::new();
+    let mut head = Vec::new();
+    let mut tail: VecDeque<u8> = VecDeque::new();
     let mut truncated = false;
+    let mut total_bytes: u64 = 0;
     let mut chunk = [0u8; 4096];
+    let push_tail = |tail: &mut VecDeque<u8>, slice: &[u8], limit: usize| {
+        if limit == 0 || slice.is_empty() {
+            return;
+        }
+        if slice.len() >= limit {
+            tail.clear();
+            tail.extend(slice[slice.len() - limit..].iter().copied());
+        } else {
+            let overflow = tail.len().saturating_add(slice.len()).saturating_sub(limit);
+            if overflow > 0 {
+                tail.drain(..overflow);
+            }
+            tail.extend(slice.iter().copied());
+        }
+    };
     while let Ok(n) = reader.read(&mut chunk) {
         if n == 0 {
             break;
         }
-        let room = cap.saturating_sub(out.len());
-        if room > 0 {
-            let take = n.min(room);
-            out.extend_from_slice(&chunk[..take]);
-            if take < n {
-                truncated = true;
+        total_bytes = total_bytes.saturating_add(n as u64);
+        let data = &chunk[..n];
+        if !truncated {
+            let room = cap.saturating_sub(raw.len());
+            if data.len() <= room {
+                raw.extend_from_slice(data);
+                continue;
             }
-        } else {
             truncated = true;
+            if !use_head_tail {
+                raw.extend_from_slice(&data[..room]);
+                continue;
+            }
+            // Transition once on overflow: keep 40% head + 60% rolling tail.
+            let initial_head_len = raw.len().min(head_cap);
+            head.extend_from_slice(&raw[..initial_head_len]);
+            let rest_of_raw = &raw[initial_head_len..];
+            push_tail(&mut tail, rest_of_raw, tail_cap);
+            raw.clear();
+            raw.shrink_to_fit();
+            let head_need = head_cap.saturating_sub(head.len());
+            let from_data = data.len().min(head_need);
+            head.extend_from_slice(&data[..from_data]);
+            push_tail(&mut tail, &data[from_data..], tail_cap);
+        } else if use_head_tail {
+            push_tail(&mut tail, data, tail_cap);
         }
     }
-    (out, truncated)
+    if !truncated || !use_head_tail {
+        return (raw, truncated);
+    }
+    // Trim only a trailing incomplete multi-byte UTF-8 sequence split at the
+    // end of `head`, preserving valid output even after earlier non-UTF-8 bytes.
+    let trailing_cont = head
+        .iter()
+        .rev()
+        .take(3)
+        .take_while(|&&b| (b & 0b1100_0000) == 0b1000_0000)
+        .count();
+    let check_start = head.len().saturating_sub(trailing_cont + 1);
+    if let Err(err) = std::str::from_utf8(&head[check_start..])
+        && err.error_len().is_none()
+    {
+        head.truncate(check_start + err.valid_up_to());
+    }
+    let mut tail_vec: Vec<u8> = tail.into_iter().collect();
+    let skip_cont = tail_vec
+        .iter()
+        .take(3)
+        .take_while(|&&b| (b & 0b1100_0000) == 0b1000_0000)
+        .count();
+    if skip_cont > 0 {
+        tail_vec.drain(..skip_cont);
+    }
+    let omitted = total_bytes.saturating_sub((head.len() + tail_vec.len()) as u64);
+    let marker = format!("\n... [{omitted} bytes omitted] ...\n");
+    let mut out = Vec::with_capacity(head.len() + marker.len() + tail_vec.len());
+    out.extend_from_slice(&head);
+    out.extend_from_slice(marker.as_bytes());
+    out.extend_from_slice(&tail_vec);
+    (out, true)
 }
 
 fn pump_pipe_to_ring<R: Read>(pipe: Option<R>, inner: Arc<Mutex<JobEntry>>) {
@@ -1410,5 +1609,40 @@ echo REMOTE_OK
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(String::from_utf8_lossy(&out.stdout).contains("REMOTE_OK"));
+    }
+
+    #[test]
+    fn read_bounded_stream_preserves_head_and_tail_when_overflowing() {
+        let head = b"BUILD_START\n";
+        let middle = "中".repeat(1200);
+        let tail = b"\nERROR: test failed\n";
+        let mut payload = Vec::new();
+        payload.extend_from_slice(head);
+        payload.extend_from_slice(middle.as_bytes());
+        payload.extend_from_slice(tail);
+
+        let (exact, truncated_exact) =
+            read_bounded_stream(Some(std::io::Cursor::new(&payload)), payload.len());
+        assert!(!truncated_exact);
+        assert_eq!(exact, payload);
+
+        let (clipped, truncated) = read_bounded_stream(Some(std::io::Cursor::new(&payload)), 512);
+        assert!(truncated);
+        assert!(clipped.len() <= 512, "len {} > 512", clipped.len());
+        let text = String::from_utf8_lossy(&clipped);
+        assert!(text.starts_with("BUILD_START\n"));
+        assert!(text.contains("bytes omitted"));
+        assert!(text.ends_with("\nERROR: test failed\n"));
+
+        // An early invalid non-UTF-8 byte must not wipe the rest of `head`.
+        let mut with_bad_byte = b"PRE\xffPOST_HEAD_OK\n".to_vec();
+        with_bad_byte.extend_from_slice(&vec![b'x'; 2000]);
+        with_bad_byte.extend_from_slice(b"\nTAIL_OK\n");
+        let (clipped2, trunc2) =
+            read_bounded_stream(Some(std::io::Cursor::new(&with_bad_byte)), 512);
+        assert!(trunc2);
+        let text2 = String::from_utf8_lossy(&clipped2);
+        assert!(text2.contains("POST_HEAD_OK"), "head wiped: {text2}");
+        assert!(text2.ends_with("\nTAIL_OK\n"));
     }
 }

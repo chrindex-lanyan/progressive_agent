@@ -91,7 +91,14 @@ export function installPaneResizers({
     if (!handle) return null;
     const limits = PANE_LIMITS[name];
     const direction = side === 'left' ? 1 : -1;
-    let dragging = false, startX = 0, startWidth = 0, pointerId = null;
+    let dragging = false, startX = 0, startWidth = 0, pointerId = null, moveRaf = 0, pendingWidth = null;
+    const cancelMoveRaf = () => {
+      if (moveRaf && typeof globalThis.cancelAnimationFrame === 'function') {
+        globalThis.cancelAnimationFrame(moveRaf);
+        moveRaf = 0;
+      }
+      pendingWidth = null;
+    };
 
     const currentLimit = () => paneLimit(name);
     const commit = () => { try { bridge?.write(layout); } catch { /* Storage may be blocked. */ } };
@@ -103,6 +110,12 @@ export function installPaneResizers({
     const end = (event, persist = true) => {
       if (!dragging) return;
       dragging = false;
+      const finalWidth = pendingWidth;
+      cancelMoveRaf();
+      if (finalWidth !== null) {
+        layout = {...layout, [name]: normalizePaneWidth(finalWidth, {...limits, max: currentLimit()})};
+        apply();
+      }
       root.body?.removeAttribute('data-resizing');
       handle.removeAttribute('data-dragging');
       try { handle.releasePointerCapture?.(pointerId ?? event?.pointerId); } catch { /* Capture may be gone. */ }
@@ -124,7 +137,20 @@ export function installPaneResizers({
     });
     handle.addEventListener('pointermove', event => {
       if (!dragging) return;
-      setWidth(startWidth + direction * (event.clientX - startX));
+      const next = startWidth + direction * (event.clientX - startX);
+      if (typeof globalThis.requestAnimationFrame !== 'function') {
+        setWidth(next);
+        return;
+      }
+      pendingWidth = next;
+      if (!moveRaf) {
+        moveRaf = globalThis.requestAnimationFrame(() => {
+          moveRaf = 0;
+          const target = pendingWidth;
+          pendingWidth = null;
+          if (target !== null) setWidth(target);
+        });
+      }
     });
     handle.addEventListener('pointerup', event => end(event));
     handle.addEventListener('pointercancel', event => end(event, false));

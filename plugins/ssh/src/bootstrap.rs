@@ -39,6 +39,7 @@ struct RemoteEnvProbe {
     os: String,
     arch_raw: String,
     home: String,
+    bwrap_available: bool,
     installed_versions: Vec<String>,
     expected_helper_sha256: Option<String>,
     canonical_root: Option<String>,
@@ -129,6 +130,7 @@ async fn probe_remote_env(
             "printf \"OS=%s\\n\" \"$(uname -s 2>/dev/null || echo unknown)\"; ",
             "printf \"ARCH=%s\\n\" \"$(uname -m 2>/dev/null || echo unknown)\"; ",
             "printf \"HOME=%s\\n\" \"$HOME\"; ",
+            "if command -v bwrap >/dev/null 2>&1; then printf \"BWRAP=1\\n\"; else printf \"BWRAP=0\\n\"; fi; ",
             "BASE=\"$HOME/.progressive-agent-server/helper\"; ",
             "if [ -d \"$BASE\" ]; then ",
             "  for d in \"$BASE\"/*; do ",
@@ -156,6 +158,7 @@ async fn probe_remote_env(
     let mut os = String::new();
     let mut arch_raw = String::new();
     let mut home = String::new();
+    let mut bwrap_available = false;
     let mut installed_versions = Vec::new();
     let mut expected_helper_sha256 = None;
     let mut canonical_root = None;
@@ -167,6 +170,8 @@ async fn probe_remote_env(
             arch_raw = v.trim().to_string();
         } else if let Some(v) = line.strip_prefix("HOME=") {
             home = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("BWRAP=") {
+            bwrap_available = v.trim() == "1";
         } else if let Some(v) = line.strip_prefix("VER=") {
             let v = v.trim();
             if !v.is_empty() {
@@ -198,6 +203,7 @@ async fn probe_remote_env(
         os,
         arch_raw,
         home,
+        bwrap_available,
         installed_versions,
         expected_helper_sha256,
         canonical_root,
@@ -341,7 +347,22 @@ pub async fn probe(
         Err(_) => None,
     };
 
-    let (state, needs_confirm, detail) = classify_helper_state(&env_probe, expected_sha.as_deref());
+    let (state, needs_confirm, mut detail) =
+        classify_helper_state(&env_probe, expected_sha.as_deref());
+    if !env_probe.bwrap_available
+        && matches!(
+            state,
+            RemoteWorkspaceState::Ready
+                | RemoteWorkspaceState::HelperMissing
+                | RemoteWorkspaceState::HelperVersionMismatch
+        )
+    {
+        let note = "remote host lacks bubblewrap (bwrap); command execution will be disabled (file tools still work)";
+        detail = Some(match detail {
+            Some(existing) => format!("{existing}; {note}"),
+            None => note.to_string(),
+        });
+    }
 
     Ok(SshProbeResult {
         state,
@@ -705,6 +726,7 @@ pub async fn open_helper_session(
     }
 
     if !env_probe.home.starts_with('/') {
+        conn.disconnect().await;
         return Ok(Err(SshOpenResult {
             state: RemoteWorkspaceState::Unavailable,
             connection_id: conn_id,
@@ -1056,6 +1078,7 @@ mod tests {
             os: "Linux".into(),
             arch_raw: "x86_64".into(),
             home: "/home/u".into(),
+            bwrap_available: true,
             installed_versions: vec![EXPECTED_HELPER_VERSION.to_string()],
             expected_helper_sha256: None,
             canonical_root: Some("/srv/app".into()),

@@ -24,7 +24,7 @@ use serde_json::Value;
 use crate::fs_ops::{normalize_rel_path, resolve_existing_confined};
 
 const DEFAULT_GLOB_LIMIT: usize = 200;
-const MAX_GLOB_LIMIT: usize = 500;
+const MAX_GLOB_LIMIT: usize = 2_000;
 const DEFAULT_SEARCH_LIMIT: usize = 200;
 const MAX_SEARCH_LIMIT: usize = 2_000;
 const MAX_SEARCH_CONTEXT: usize = 3;
@@ -33,7 +33,7 @@ const SEARCH_REGEX_SIZE_LIMIT: usize = 4 * 1024 * 1024;
 const SEARCH_REGEX_DFA_SIZE_LIMIT: usize = 2 * 1024 * 1024;
 const MAX_WALK_NODES: usize = 20_000;
 const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_LINE_PREVIEW_CHARS: usize = 512;
+const MAX_LINE_PREVIEW_CHARS: usize = 1_024;
 const MAX_RG_STDOUT_BYTES: usize = 4 * 1024 * 1024;
 
 const SENSITIVE_RG_EXCLUDES: &[&str] = &[

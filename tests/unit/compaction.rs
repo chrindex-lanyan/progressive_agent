@@ -1478,8 +1478,12 @@ fn context_budget_scheme_a_derives_consistent_monotone_limits() {
 
     let b1m = ContextBudget::new(1_000_000, 128_000, None);
     assert_eq!(b1m.main_strict_limit(), 871_744);
-    assert_eq!(b1m.soft_pressure_byte_limit(), 784_570);
+    assert_eq!(b1m.soft_pressure_byte_limit(), 500_000);
     assert_eq!(b1m.window_fallback_limit(), Some(881_744));
+
+    // Explicit user cap overrides the default 500K soft-pressure sweet-spot ceiling.
+    let b1m_explicit = ContextBudget::new(1_000_000, 128_000, Some(1_000_000));
+    assert_eq!(b1m_explicit.soft_pressure_byte_limit(), 784_570);
 
     // A cap above window does not raise effective_window, but caps the fallback.
     let over = ContextBudget::new(1_000_000, 128, Some(1_000_900));

@@ -15,6 +15,95 @@ impl RuntimeService {
                     && s.is_active()
             })
     }
+
+    /// Wait briefly if a member send is blocked solely by a transient session
+    /// management lock (such as a live setting or title update). Hard session
+    /// stops, budget exhaustion, review gates, or cancellation fail immediately.
+    pub(super) async fn wait_member_send_allowed_until(
+        &self,
+        session: Uuid,
+        cancel: &CancellationToken,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        const POLL_INTERVAL: Duration = Duration::from_millis(50);
+        loop {
+            if cancel.is_cancelled() || self.closing.load(Ordering::SeqCst) || self.is_poisoned() {
+                return false;
+            }
+            let wait_for_management = {
+                let coordinator = self.lock();
+                match coordinator.sessions.get(&session) {
+                    None => return true,
+                    Some(s) => {
+                        if s.controls.user_stopped
+                            || s.controls.needs_review
+                            || s.controls.budget_exhausted
+                            || !s.is_active()
+                        {
+                            return false;
+                        }
+                        s.management.is_some()
+                    }
+                }
+            };
+            if !wait_for_management {
+                return true;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let sleep_for = (deadline - now).min(POLL_INTERVAL);
+            tokio::select! { biased;
+                _ = cancel.cancelled() => return false,
+                _ = tokio::time::sleep(sleep_for) => {}
+            }
+        }
+    }
+
+    /// Wait for transient session management locks to clear and acquire a
+    /// member model concurrency permit. If a transient management lock begins
+    /// while waiting for the semaphore, drops the permit and retries within the
+    /// shared 2-second deadline instead of aborting the member step.
+    pub(super) async fn acquire_member_send_permit(
+        &self,
+        session: Uuid,
+        cancel: &CancellationToken,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, bool> {
+        const MANAGEMENT_WAIT_BUDGET: Duration = Duration::from_secs(2);
+        let deadline = tokio::time::Instant::now() + MANAGEMENT_WAIT_BUDGET;
+        loop {
+            if !self
+                .wait_member_send_allowed_until(session, cancel, deadline)
+                .await
+            {
+                return Err(cancel.is_cancelled());
+            }
+            let permit = match self.acquire_member_model_permit(cancel).await {
+                Ok(permit) => permit,
+                Err(_) => return Err(true),
+            };
+            if self.member_send_allowed(session) {
+                return Ok(permit);
+            }
+            drop(permit);
+            // Retry only when blocked solely by a transient management lock
+            // within the shared deadline; hard stops/cancels fail immediately.
+            let transient_management = !cancel.is_cancelled()
+                && !self.closing.load(Ordering::SeqCst)
+                && !self.is_poisoned()
+                && self.lock().sessions.get(&session).is_some_and(|s| {
+                    !s.controls.user_stopped
+                        && !s.controls.needs_review
+                        && !s.controls.budget_exhausted
+                        && s.is_active()
+                        && s.management.is_some()
+                });
+            if !transient_management || tokio::time::Instant::now() >= deadline {
+                return Err(cancel.is_cancelled());
+            }
+        }
+    }
     pub(super) fn budget_projection(
         &self,
         session: Uuid,

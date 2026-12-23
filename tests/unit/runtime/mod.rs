@@ -109,7 +109,7 @@ pub(super) const DESCRIPTION_TOOL_SCHEMA_BUDGET_DELTA: usize = 4096;
 const HELP_LOOP_BUDGET_TOKENS: usize = 65536;
 // Compaction thresholds cover the main request only, not a repeated help result.
 pub(super) const R01_MAIN_SCHEMA_BUDGET_DELTA: usize = 1884;
-pub(super) const R02_MAIN_SCHEMA_BUDGET_DELTA: usize = 3098;
+pub(super) const R02_MAIN_SCHEMA_BUDGET_DELTA: usize = 3103;
 
 // Preserve the original raw-vs-L2 boundary when JOB adds read-only diagnostics
 // and completion guidance. Charge the measured main-request byte delta only;

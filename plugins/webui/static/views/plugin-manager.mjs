@@ -127,7 +127,7 @@ function isDaemonActive(plugin) {
 function applySuffix(result) {
   if (result?.hot_reload_error) return `（热重载异常：${result.hot_reload_error}）`;
   if (result?.hot_reloaded === true && result?.restart_required !== true) return '，已热重载生效。';
-  return '，重启 Core 后生效。';
+  return '，重启应用后生效。';
 }
 
 function shortDigest(digest) {
@@ -1054,7 +1054,7 @@ export function createPluginManagerView(state, {
   async function uninstallPlugin(plugin) {
     if (plugin?.protected || busy) return false;
     const label = text(plugin.title, plugin.id);
-    if (!confirm(`确认卸载插件「${label}」并删除其独立配置？重启 Core 后生效。`)) return false;
+    if (!confirm(`确认卸载插件「${label}」并删除其独立配置？重启应用后生效。`)) return false;
     busy = 'uninstall';
     render();
     const token = ++sequence;

@@ -16,7 +16,7 @@ fn wait_guard_timeout(timeout_ms: u64) -> Duration {
 
 pub(super) fn send_definition(leader: bool) -> Value {
     let mut required = vec!["content"];
-    let mut properties = json!({"content":{"type":"string","minLength":1,"maxLength":32768}});
+    let mut properties = json!({"content":{"type":"string","minLength":1,"maxLength":262144}});
     if leader {
         required.push("member_id");
         properties["member_id"] =

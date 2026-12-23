@@ -338,4 +338,47 @@ fn workflow_guidance_gates_on_current_tool_descriptions() {
     assert!(parallel.contains("team_wait"));
     assert!(parallel.contains("team_archive"));
     assert!(!parallel.contains("subagent_run"));
+
+    // Legacy frozen tool definitions and pre-v0.2.7 blackboard sessions preserve
+    // exact historical prompt text so protected continuations never break on upgrade.
+    let legacy_title_tool = vec![json!({
+        "type":"function",
+        "function":{
+            "name":"set_session_title",
+            "description":"Give this unnamed conversation a short title.",
+            "parameters":{"type":"object","properties":{}}
+        }
+    })];
+    let legacy_composed = compose_system_with_options(
+        "fixture",
+        &json!({"blackboard": crate::blackboard::VIRTUAL_PATH}),
+        &legacy_title_tool,
+        ToolExampleLayout::OptionalActionLabel,
+        CommandExample::Policy,
+        true,
+    );
+    assert!(!legacy_composed.contains("Session title: if this conversation is still unnamed"));
+    assert!(legacy_composed.contains(
+        "- set_session_title\nWhen this session is still unnamed and the user's topic is clear, call set_session_title once with a short title in the user's language.\n"
+    ));
+    assert!(legacy_composed.contains(crate::blackboard::LEGACY_PROMPT_GUIDANCE));
+
+    let current_title_tool = vec![json!({
+        "type":"function",
+        "function":{
+            "name":"set_session_title",
+            "description":"Name this unnamed conversation with a concise title (<=24 chars).",
+            "parameters":{"type":"object","properties":{}}
+        }
+    })];
+    let current_composed = compose_system_with_options(
+        "fixture",
+        &json!({"blackboard": crate::blackboard::VIRTUAL_PATH}),
+        &current_title_tool,
+        ToolExampleLayout::OptionalActionLabel,
+        CommandExample::Policy,
+        false,
+    );
+    assert!(current_composed.contains("Session title: if this conversation is still unnamed"));
+    assert!(current_composed.contains(crate::blackboard::prompt_guidance()));
 }

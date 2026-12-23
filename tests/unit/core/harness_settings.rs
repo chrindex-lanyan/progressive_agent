@@ -91,6 +91,7 @@ async fn trusted_creation_default_only_initializes_new_operator_sessions() {
                 "test",
                 operator,
                 default,
+                true,
                 None,
             )
             .await

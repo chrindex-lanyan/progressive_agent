@@ -91,8 +91,9 @@ pub struct Options {
     pub data: PathBuf,
     pub roots: Vec<PathBuf>,
     pub default_workspace: Option<DefaultWorkspace>,
-    /// Startup baseline used only when the workbench has no global settings file.
+    /// Startup baselines used only when the workbench has no global settings file.
     pub team_enabled_by_default: bool,
+    pub blackboard_enabled_by_default: bool,
     /// Display defaults until the operator publishes a host override.
     /// Core-owned host settings directory (config.data_dir in implicit mode,
     /// or workspaces.data_dir when omitted / explicit `[workspaces]` mode).
@@ -416,7 +417,7 @@ impl Host {
         let worker_client = client.connect(worker.clone()).await?;
         let reply = tokio::select! { biased;
             _ = client.closed.cancelled() => return Err(offline()),
-            reply = worker.forward(&worker_client, wire::request("workspace-init", "workspace.get", json!({})), false) => reply?,
+            reply = worker.forward(&worker_client, wire::request("workspace-init", "workspace.get", json!({})), false, false) => reply?,
         };
         if reply["id"] != "workspace-init"
             || reply["jsonrpc"] != "2.0"
@@ -1295,6 +1296,46 @@ impl Host {
                 }
                 Ok(json!({ "closed": closed }))
             }
+            "workbench.ssh.reconnect" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct SshReconnect {
+                    workspace_id: String,
+                    #[serde(default)]
+                    trust_host_key_sha256: Option<String>,
+                    #[serde(default)]
+                    helper_binary_path: Option<String>,
+                }
+                let args: SshReconnect = parse(params)?;
+                let id = uuid(&args.workspace_id)?;
+                let record = self.registry.get(id)?;
+                if record.lifecycle.is_some_and(|life| life.archived) {
+                    return Err(RpcError::new(
+                        wire::CONFLICT,
+                        "workspace is archived; open and restore it explicitly",
+                    ));
+                }
+                let Some(ref target) = record.ssh else {
+                    return Err(RpcError::invalid_params(
+                        "workspace is not an SSH remote workspace",
+                    ));
+                };
+                let worker = self.ready_worker(id, true).await?;
+                let mut reply = worker
+                    .ssh_reconnect(
+                        &target.connection_id,
+                        &target.remote_root,
+                        args.trust_host_key_sha256,
+                        args.helper_binary_path,
+                    )
+                    .await?;
+                if let Some(obj) = reply.as_object_mut() {
+                    obj.insert("workspace_id".into(), json!(id));
+                } else {
+                    reply = json!({ "workspace_id": id, "reconnected": false });
+                }
+                Ok(reply)
+            }
             "workbench.add_ssh" => {
                 let target: pa_plugin_protocol::workspace::SshTarget = parse(params)?;
                 target.validate().map_err(|code| {
@@ -1374,7 +1415,12 @@ impl Host {
             });
         let reply = tokio::select! { biased;
             _ = client.closed.cancelled() => return Err(offline()),
-            reply = worker.forward(&worker_client, request, self.settings.team_enabled()) => reply?,
+            reply = worker.forward(
+                &worker_client,
+                request,
+                self.settings.team_enabled(),
+                self.settings.blackboard_enabled(),
+            ) => reply?,
         };
         if observe && let Some(value) = reply.get("result").and_then(|r| r.get("workspace")) {
             worker.observe(value)?;
@@ -1739,6 +1785,7 @@ pub async fn run(
     let harness_base = crate::harness_settings::EditableSettings {
         runtime: crate::runtime::RuntimeSettings {
             team_enabled_by_default: false,
+            blackboard_enabled_by_default: true,
             ..base_config.runtime.clone()
         },
         prompts: base_config.prompts.clone(),
@@ -1775,6 +1822,7 @@ pub async fn run(
     let settings = Arc::new(Settings::open(
         registry.clone(),
         options.team_enabled_by_default,
+        options.blackboard_enabled_by_default,
     ));
     let (listener, socket) = socket::bind(&registry).await?;
     let host = Arc::new(Host {

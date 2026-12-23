@@ -47,7 +47,7 @@ impl Default for ToolSettings {
             executors: BTreeMap::new(),
             document_python: None,
             timeout_ms: 30_000,
-            preview_bytes: 16_384,
+            preview_bytes: 65_536,
             max_output_bytes: 1_048_576,
             max_file_bytes: 8_388_608,
         }
@@ -215,10 +215,33 @@ impl ToolSettings {
     }
 }
 
+fn is_inherited_only_baseline_env(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "PATH"
+            | "CARGO_HOME"
+            | "RUSTUP_HOME"
+            | "GOPATH"
+            | "USERPROFILE"
+            | "APPDATA"
+            | "LOCALAPPDATA"
+            | "HOMEDRIVE"
+            | "HOMEPATH"
+            | "PROGRAMFILES"
+            | "PROGRAMFILES(X86)"
+            | "PROGRAMDATA"
+            | "SYSTEMROOT"
+            | "WINDIR"
+            | "SYSTEMDRIVE"
+            | "PATHEXT"
+    )
+}
+
 /// Environment names a command executor may inherit. The policy is shared with
 /// the runtime freeze path so startup validation and execution cannot drift.
 pub(crate) fn safe_inherited_environment_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case("PATH") || safe_environment_name(name)
+    is_inherited_only_baseline_env(name) || safe_environment_name(name)
 }
 
 pub(crate) fn safe_environment_name(name: &str) -> bool {
@@ -227,6 +250,7 @@ pub(crate) fn safe_environment_name(name: &str) -> bool {
         && name.len() <= 128
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         && !name.as_bytes()[0].is_ascii_digit()
+        && !is_inherited_only_baseline_env(name)
         && ![
             "TOKEN",
             "SECRET",
@@ -916,8 +940,18 @@ mod unsupported {
         }
         pub(crate) fn publish_credential_protection(&self, _: CredentialProtection) {}
         pub(crate) fn retain_uncertain_credential_protection(&self, _: CredentialProtection) {}
+        pub(crate) fn expand_home_path(raw: &str) -> PathBuf {
+            PathBuf::from(raw)
+        }
         pub(crate) fn outside_workspace(&self, _: &Path) -> bool {
             false
+        }
+        pub(crate) fn selected_home_dir_reader(
+            &self,
+            _: &Path,
+            _: &[PathBuf],
+        ) -> Result<Self, ToolError> {
+            Err(err("unsupported_platform"))
         }
         pub(crate) fn selected_file_reader(&self, _: &Path) -> Result<Self, ToolError> {
             Err(err("unsupported_platform"))
@@ -1052,3 +1086,72 @@ pub use unsupported::{PreparedTool, ToolHost};
 #[cfg(all(test, target_os = "linux", not(target_env = "uclibc")))]
 #[path = "../tests/unit/tools/tests.rs"]
 mod tests;
+
+/// Build a bounded inline preview for command output.
+/// When `text` exceeds `limit` and `limit >= 256`, keeps ~40% head and ~60% tail
+/// separated by an omission marker so compiler errors, stack traces, and test
+/// summaries at the bottom remain visible without reading the full artifact.
+/// For tiny limits (`limit < 256`), keeps a plain UTF-8 prefix.
+pub(crate) fn preview_head_tail(text: &str, limit: usize) -> (String, bool) {
+    if text.len() <= limit {
+        return (text.to_owned(), false);
+    }
+    if limit < 256 {
+        let mut end = limit.min(text.len());
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        return (text[..end].to_owned(), true);
+    }
+    const MARKER_RESERVE: usize = 80;
+    let body_budget = limit.saturating_sub(MARKER_RESERVE);
+    let head_budget = body_budget * 2 / 5;
+    let tail_budget = body_budget.saturating_sub(head_budget);
+
+    let mut head_end = head_budget.min(text.len());
+    while head_end > 0 && !text.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = text.len().saturating_sub(tail_budget);
+    while tail_start < text.len() && !text.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    if tail_start <= head_end {
+        let mut end = limit.min(text.len());
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        return (text[..end].to_owned(), true);
+    }
+    let omitted = tail_start.saturating_sub(head_end);
+    let marker = format!("\n... [{omitted} bytes omitted; full output saved in artifact] ...\n");
+    let mut out =
+        String::with_capacity((head_end + marker.len() + (text.len() - tail_start)).min(limit));
+    out.push_str(&text[..head_end]);
+    out.push_str(&marker);
+    out.push_str(&text[tail_start..]);
+    (out, true)
+}
+
+#[cfg(test)]
+mod preview_head_tail_tests {
+    use super::preview_head_tail;
+
+    #[test]
+    fn head_tail_preserves_top_and_bottom_and_respects_utf8_and_tiny_limits() {
+        assert_eq!(preview_head_tail("short", 1024), ("short".into(), false));
+        // Tiny limits preserve legacy head-prefix behavior for existing unit tests.
+        assert_eq!(preview_head_tail("abcdefgh", 4), ("abcd".into(), true));
+
+        let head = "HEADER_LINE: build started\n";
+        let middle = "中".repeat(2000);
+        let tail = "\nERROR[E0308]: mismatched types\ntest result: FAILED. 1 failed\n";
+        let full = format!("{head}{middle}{tail}");
+        let (preview, truncated) = preview_head_tail(&full, 512);
+        assert!(truncated);
+        assert!(preview.len() <= 512, "preview len {} > 512", preview.len());
+        assert!(preview.starts_with(head));
+        assert!(preview.contains("bytes omitted; full output saved in artifact"));
+        assert!(preview.ends_with(tail));
+    }
+}

@@ -58,7 +58,7 @@ pub(super) fn spawn_definition(max_members: usize, models: &[Value]) -> Value {
         "description":description,
         "parameters":{"type":"object","additionalProperties":false,"required":["name","task"],"properties":{
             "name":{"type":"string","minLength":1,"maxLength":64,"description":"Unique active member name."},
-            "task":{"type":"string","minLength":1,"maxLength":32768,"description":"Initial task sent immediately to wake this child agent."},
+            "task":{"type":"string","minLength":1,"maxLength":262144,"description":"Initial task sent immediately to wake this child agent."},
             "context":{"type":"string","maxLength":8192,"description":"Optional leader task context. Appended as task data after the fixed member role; it cannot override approval or report rules."},
             "provider_id":{"type":"string","minLength":1,"maxLength":64,"description":"Optional provider ID (must be paired with model_id)."},
             "model_id":{"type":"string","minLength":1,"maxLength":128,"description":"Optional model ID (must be paired with provider_id)."},
@@ -165,6 +165,14 @@ async fn call_team_spawn(
             .tool_rejection(session, slot, "invalid_team_spawn_arguments", true)
             .await;
     };
+    if !crate::team::valid_member_name(&req.name)
+        || !crate::team::valid_member_context(&req.context)
+        || !crate::team::valid_message(&req.task)
+    {
+        return runtime
+            .tool_rejection(session, slot, "invalid_team_spawn_arguments", true)
+            .await;
+    }
     let explicit_selection = match (req.provider_id, req.model_id) {
         (Some(provider_id), Some(model_id)) => Some(ModelSelection {
             provider_id,
@@ -734,6 +742,31 @@ impl RuntimeService {
         Ok((spawn, spawn, dispatch && mode))
     }
 
+    /// Gate concurrent in-flight member provider HTTP requests and add a short
+    /// jittered stagger when other member requests are already running, keeping
+    /// single-member requests zero-overhead while avoiding gateway thundering herds.
+    pub(super) async fn acquire_member_model_permit(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, RpcError> {
+        let contended =
+            self.member_model_permits.available_permits() < super::MAX_CONCURRENT_MEMBER_REQUESTS;
+        let permit = tokio::select! { biased;
+            _ = cancel.cancelled() => return Err(problem("member invocation stopped")),
+            acquired = self.member_model_permits.clone().acquire_owned() => {
+                acquired.map_err(|_| problem("member request limiter closed"))?
+            }
+        };
+        if contended {
+            let jitter_ms = 150 + (Uuid::new_v4().as_u128() % 201) as u64;
+            tokio::select! { biased;
+                _ = cancel.cancelled() => return Err(problem("member invocation stopped")),
+                _ = tokio::time::sleep(Duration::from_millis(jitter_ms)) => {}
+            }
+        }
+        Ok(permit)
+    }
+
     pub async fn member_turn_with_cancel(
         &self,
         session: Uuid,
@@ -764,14 +797,16 @@ impl RuntimeService {
         }
         let model =
             super::team_tools::member_history_compatible_model(resolve_model()?, messages, false)?;
-        let body = chat::build_request(&model.config, messages, &[]).map_err(|error| {
-            RpcError::new(CONFLICT, "member request configuration is unsupported").with_data(
-                json!({
-                    "kind": error.kind(),
-                    "code": error.code(),
-                }),
-            )
-        })?;
+        let body = chat::build_request_with_fallback(&model.config, messages, &[], true).map_err(
+            |error| {
+                RpcError::new(CONFLICT, "member request configuration is unsupported").with_data(
+                    json!({
+                        "kind": error.kind(),
+                        "code": error.code(),
+                    }),
+                )
+            },
+        )?;
         // Non-tool members use the same bounded retry policy as the main
         // conversation path. Every replay keeps the frozen body, is freshly
         // admitted, and can be interrupted while waiting for backoff.
@@ -779,17 +814,13 @@ impl RuntimeService {
         let mut protocol_retry_used = false;
         let mut attempt = 0u32;
         loop {
+            let permit = self
+                .acquire_member_send_permit(session, &cancel)
+                .await
+                .map_err(|_| problem("member invocation stopped"))?;
             let request_id = Uuid::new_v4();
-            if cancel.is_cancelled() {
-                return Err(problem("member invocation stopped"));
-            }
             self.admit_budget(session, run, request_id, "member", &model, &body)
                 .await?;
-            if cancel.is_cancelled() || !self.member_send_allowed(session) {
-                self.settle_budget(session, request_id, "not_sent", None)
-                    .await?;
-                return Err(problem("member invocation stopped"));
-            }
             let admission = || {
                 if cancel.is_cancelled() || !self.member_send_allowed(session) {
                     return Err(chat::ProviderError::admission_refused());
@@ -800,6 +831,7 @@ impl RuntimeService {
                 .client
                 .complete_with_admission(body.clone(), cancel.clone(), None, Some(&admission))
                 .await;
+            drop(permit);
             self.settle_budget(
                 session,
                 request_id,
@@ -833,6 +865,7 @@ impl RuntimeService {
                         attempts,
                         &mut protocol_retry_used,
                     );
+                    let retry_after = error.retry_after();
                     if !retryable {
                         return Err(
                             RpcError::new(NOT_READY, "member provider invocation failed")
@@ -843,7 +876,7 @@ impl RuntimeService {
                                 })),
                         );
                     }
-                    if super::retry::wait_retry_backoff(&cancel, attempt)
+                    if super::retry::wait_retry_backoff(&cancel, attempt, retry_after)
                         .await
                         .is_err()
                     {

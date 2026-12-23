@@ -24,6 +24,7 @@ pub(super) struct PrefixLayout {
     follow_user_language: bool,
     tool_examples: prompts::ToolExampleLayout,
     command_example: prompts::CommandExample,
+    legacy_blackboard_guidance: bool,
     /// Exact wire definitions owned by a validated protected response. These
     /// are compatibility data, never the current execution registry.
     frozen_tools: Option<Vec<Value>>,
@@ -39,6 +40,7 @@ impl PrefixLayout {
             frozen_tools: None,
             frozen_system: None,
             command_example: prompts::CommandExample::Policy,
+            legacy_blackboard_guidance: false,
             follow_user_language: version != TitleVersion::Legacy,
             tool_examples: match version {
                 TitleVersion::Legacy => prompts::ToolExampleLayout::Legacy,
@@ -77,12 +79,13 @@ impl PrefixLayout {
     }
 
     pub(super) fn compose(&self, raw: &str, environment: &Value, tools: &[Value]) -> String {
-        let mut base = prompts::compose_system_with_command_example(
+        let mut base = prompts::compose_system_with_options(
             raw,
             environment,
             tools,
             self.tool_examples,
             self.command_example,
+            self.legacy_blackboard_guidance,
         );
         if self.follow_user_language {
             base.push_str(prompts::RESPONSE_LANGUAGE_GUIDANCE);
@@ -505,6 +508,7 @@ impl RuntimeService {
             layout.follow_user_language = false;
             layout.tool_examples = prompts::ToolExampleLayout::Legacy;
             layout.command_example = prompts::CommandExample::Legacy;
+            layout.legacy_blackboard_guidance = true;
             let system_bytes = latest
                 .payload
                 .get("system_asset")
@@ -532,6 +536,9 @@ impl RuntimeService {
                     system_bytes.ok_or_else(|| problem("protected snapshot lacks system asset"))?;
                 if let Some(base) = system.get(..offset) {
                     layout.command_example = prompts::CommandExample::from_frozen_base(base);
+                    let legacy_bb = crate::blackboard::LEGACY_PROMPT_GUIDANCE.as_bytes();
+                    layout.legacy_blackboard_guidance =
+                        base.windows(legacy_bb.len()).any(|w| w == legacy_bb);
                     layout.follow_user_language =
                         base.ends_with(prompts::RESPONSE_LANGUAGE_GUIDANCE.as_bytes());
                     layout.tool_examples = if latest.payload["tool_name_mapping"]
@@ -3444,7 +3451,7 @@ impl RuntimeService {
             let result = loop {
                 tokio::select! { biased;
                     result=&mut completion=>break result,
-                    Some(preview)=rx.recv()=>self.emit("model.preview",json!({"session_id":session,"run_id":run,"step_id":step.id,"attempt_id":attempt_id,"preview":preview})),
+                    Some(preview)=rx.recv()=>self.emit("model.preview",json!({"session_id":session,"run_id":run,"step_id":step.id,"attempt_id":attempt_id,"preview":bound_model_preview(preview)})),
                 }
             };
             match result {
@@ -3503,12 +3510,48 @@ impl RuntimeService {
                     }
                     // A retry is the same frozen body/clock, a new admission and
                     // budgeted attempt. Cancellation interrupts backoff immediately.
-                    retry::wait_retry_backoff(&cancel, attempt).await?;
+                    retry::wait_retry_backoff(&cancel, attempt, error.retry_after()).await?;
                 }
             }
         }
         Err(problem("model retry exhausted"))
     }
+}
+
+/// Keep live streaming `model.preview` frames safely below `MAX_FRAME_BYTES`
+/// (1 MiB) by bounding the combined JSON-encoded size of `content` and
+/// `reasoning_content` in a single zero-allocation scan.
+fn bound_model_preview(mut preview: Value) -> Value {
+    const MAX_PREVIEW_TOTAL_BYTES: usize = 384 * 1024;
+    const MAX_PREVIEW_FIELD_BYTES: usize = 256 * 1024;
+    const MARKER: &str = "\n… [live preview truncated]";
+    let marker_extra = crate::team::json_string_encoded_len(MARKER).saturating_sub(2);
+    if let Some(msg) = preview.get_mut("message").and_then(Value::as_object_mut) {
+        let mut remaining = MAX_PREVIEW_TOTAL_BYTES;
+        for field in ["content", "reasoning_content"] {
+            let cap = remaining.min(MAX_PREVIEW_FIELD_BYTES);
+            let action = msg.get(field).and_then(Value::as_str).map(|text| {
+                let encoded_len = crate::team::json_string_encoded_len(text);
+                if encoded_len <= cap {
+                    (None, encoded_len)
+                } else {
+                    let prefix_budget = cap.saturating_sub(marker_extra);
+                    let (prefix, _) =
+                        crate::team::truncate_str_to_json_encoded_len(text, prefix_budget);
+                    let clipped = format!("{prefix}{MARKER}");
+                    let used = crate::team::json_string_encoded_len(&clipped);
+                    (Some(clipped), used)
+                }
+            });
+            if let Some((clipped, used)) = action {
+                if let Some(clipped) = clipped {
+                    msg.insert(field.into(), Value::String(clipped));
+                }
+                remaining = remaining.saturating_sub(used);
+            }
+        }
+    }
+    preview
 }
 
 #[cfg(test)]
@@ -3869,6 +3912,32 @@ mod l2_candidate_tests {
         assert_eq!(
             l2_candidate_prior_count(None, "changed", Some(482), 482, "same"),
             None,
+        );
+    }
+
+    #[test]
+    fn bound_model_preview_caps_combined_escaped_size_safely_below_frame_limit() {
+        // Heavily escaped quotes/backslashes expand 2x; control chars expand 6x.
+        let escaped = "\x1b\"".repeat(120 * 1024);
+        let preview = serde_json::json!({
+            "message": {
+                "role": "assistant",
+                "content": escaped,
+                "reasoning_content": escaped,
+            }
+        });
+        let bounded = super::bound_model_preview(preview);
+        let encoded = serde_json::to_vec(&bounded).unwrap();
+        assert!(
+            encoded.len() < 400 * 1024,
+            "bounded preview frame too large: {} bytes",
+            encoded.len()
+        );
+        assert!(
+            bounded["message"]["content"]
+                .as_str()
+                .unwrap()
+                .ends_with("… [live preview truncated]")
         );
     }
 }

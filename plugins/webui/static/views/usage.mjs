@@ -256,7 +256,10 @@ function runCounters(data) {
 }
 function latestMainTps(usage) {
   const steps = Array.isArray(usage?.steps) ? usage.steps : [];
-  const step = [...steps].reverse().find(item => item?.purpose === 'main');
+  let step = null;
+  for (let i = steps.length - 1; i >= 0; i--) {
+    if (steps[i]?.purpose === 'main') { step = steps[i]; break; }
+  }
   const duration = integer(step?.request_duration_ms);
   const completion = integer(step?.usage?.completion_tokens);
   if (!step || duration === null || duration <= 0 || completion === null) return {text: '—'};
@@ -336,8 +339,27 @@ export function createUsageView(state) {
   }
   function setHidden(id, hidden) { const node = $(id); if (node) node.hidden = hidden; }
   function hideCompaction() { setHidden('usage-compaction', true); setHidden('usage-predicted-trigger', true); setHidden('usage-compaction-history', true); }
+  let lastRenderSig = null;
   function render() {
+    if (historyEpoch !== state.epoch) {
+      historyEpoch = state.epoch;
+      historyLimit = COMPACTION_HISTORY_INITIAL;
+      historySig = '';
+      const box = $('usage-compaction-history');
+      if (box) box.open = false;
+    }
     const session = state.session;
+    const usage = state.data?.usage ?? null;
+    const sig = JSON.stringify([
+      session?.id ?? null,
+      state.epoch ?? null,
+      historyLimit,
+      usage,
+      state.data?.window ?? null,
+      state.data?.window ? null : (state.data?.runs ?? null),
+    ]);
+    if (sig === lastRenderSig) return;
+    lastRenderSig = sig;
     const pulse = sessionPulseView(state.data);
     setHidden('session-pulse', !session);
     for (const [id, value] of Object.entries({
@@ -355,7 +377,6 @@ export function createUsageView(state) {
       }
     }
     if (!$('usage-panel')) return;
-    const usage = state.data?.usage;
     setHidden('usage-inspection', true);
     set('usage-inspection', '');
     if (!session) {
@@ -460,13 +481,6 @@ export function createUsageView(state) {
     if (compaction.visible && triggerText) set('usage-compaction-trigger', triggerText);
     setHidden('usage-predicted-trigger', compaction.visible || !triggerText);
     if (!compaction.visible && triggerText) set('usage-predicted-trigger', triggerText);
-    if (historyEpoch !== state.epoch) {
-      historyEpoch = state.epoch;
-      historyLimit = COMPACTION_HISTORY_INITIAL;
-      historySig = '';
-      const box = $('usage-compaction-history');
-      if (box) box.open = false;
-    }
     const histBox = $('usage-compaction-history');
     const histList = $('usage-compaction-history-list');
     const histMore = $('usage-compaction-history-more');

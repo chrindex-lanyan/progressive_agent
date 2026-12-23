@@ -386,6 +386,7 @@ impl RuntimeService {
         ) && args["path"]
             .as_str()
             .is_some_and(crate::blackboard::is_virtual_path);
+        let mut external_dir_display: Option<String> = None;
         let host = if is_blackboard {
             let enabled_dir = self
                 .db(move |store| {
@@ -453,38 +454,62 @@ impl RuntimeService {
         } else if !self.backend.location().is_local() && slot.name != "help" {
             return self.call_remote_tool(session, run, step, slot, args).await;
         } else if !self.session_team_read_only(session)
-            && slot.name == "file.read"
-            && let Some(path) = args["path"].as_str().map(std::path::PathBuf::from)
-            && self.tools.outside_workspace(&path)
+            && matches!(
+                slot.name.as_str(),
+                "file.read" | "file.list" | "file.glob" | "file.search"
+            )
+            && let Some(raw_path) = args["path"].as_str()
         {
-            let tools = self.tools.clone();
-            let extra_roots = step
-                .settings
-                .skills
-                .extra_dirs
-                .values()
-                .cloned()
-                .collect::<Vec<_>>();
-            match tokio::task::spawn_blocking(move || {
-                if extra_skill_root_contains(&path, &extra_roots) {
-                    return Err(crate::tools::ToolError::new("sensitive_path_denied", false));
+            let expanded = crate::tools::ToolHost::expand_home_path(raw_path);
+            let tilde_expanded = raw_path == "~"
+                || raw_path.starts_with("~/")
+                || (cfg!(windows) && raw_path.starts_with("~\\"));
+            if self.tools.outside_workspace(&expanded) {
+                let is_file_read = slot.name == "file.read";
+                if is_file_read {
+                    args["path"] = json!(expanded.to_string_lossy());
+                } else {
+                    external_dir_display = Some(expanded.to_string_lossy().into_owned());
+                    args["path"] = json!(".");
                 }
-                tools.selected_file_reader(&path)
-            })
-            .await
-            .map_err(|_| problem("file read preparation failed"))?
-            {
-                Ok(reader) => Arc::new(reader),
-                Err(error) => {
-                    return self
-                        .settle_tool_rejection(
-                            session,
-                            slot,
-                            error.rejection_result(),
-                            error.format_error,
-                        )
-                        .await;
+                let tools = self.tools.clone();
+                let extra_roots = step
+                    .settings
+                    .skills
+                    .extra_dirs
+                    .values()
+                    .cloned()
+                    .collect::<Vec<_>>();
+                match tokio::task::spawn_blocking(move || {
+                    if extra_skill_root_contains(&expanded, &extra_roots) {
+                        return Err(crate::tools::ToolError::new("sensitive_path_denied", false));
+                    }
+                    if is_file_read {
+                        tools.selected_file_reader(&expanded)
+                    } else {
+                        tools.selected_home_dir_reader(&expanded, &extra_roots)
+                    }
+                })
+                .await
+                .map_err(|_| problem("file read preparation failed"))?
+                {
+                    Ok(reader) => Arc::new(reader),
+                    Err(error) => {
+                        return self
+                            .settle_tool_rejection(
+                                session,
+                                slot,
+                                error.rejection_result(),
+                                error.format_error,
+                            )
+                            .await;
+                    }
                 }
+            } else {
+                if tilde_expanded {
+                    args["path"] = json!(expanded.to_string_lossy());
+                }
+                self.tools.clone()
             }
         } else {
             self.tools.clone()
@@ -524,6 +549,7 @@ impl RuntimeService {
             prepared,
             help_result,
             is_blackboard,
+            external_dir_display,
         )
         .await
     }
@@ -700,6 +726,7 @@ impl RuntimeService {
         prepared: crate::tools::PreparedTool,
         help_result: Option<super::plan_tools::HelpResult>,
         is_blackboard: bool,
+        external_dir_display: Option<String>,
     ) -> Result<(), RpcError> {
         let call_id = slot.call_id;
         let read_only = self.session_team_read_only(session);
@@ -712,6 +739,10 @@ impl RuntimeService {
         let mut display_args = prepared.arguments.clone();
         if is_blackboard && let Some(obj) = display_args.as_object_mut() {
             obj.insert("path".into(), json!(crate::blackboard::VIRTUAL_PATH));
+        } else if let Some(external_dir) = external_dir_display.as_deref()
+            && let Some(obj) = display_args.as_object_mut()
+        {
+            obj.insert("path".into(), json!(external_dir));
         }
         let mut plan = json!({"call_id":call_id,"name":slot.name,"arguments":display_args,"risk":prepared.risk,"risk_reasons":prepared.risk_reasons,"summary":prepared.summary,"plan_hash":hash});
         let mut intent = json!({"run_id":run,"step_id":step.id,"call_id":call_id,"plan_hash":hash});
@@ -934,6 +965,58 @@ impl RuntimeService {
                     "session.blackboard.changed",
                     json!({"session_id": session, "enabled": true}),
                 );
+            }
+        } else if let Some(external_dir) = external_dir_display.as_deref()
+            && let Some(obj) = outcome.result.as_object_mut()
+        {
+            let base = std::path::Path::new(external_dir);
+            let qualify = |rel: &str| {
+                let rel_path = std::path::Path::new(rel);
+                if rel.is_empty() || rel == "." {
+                    external_dir.to_owned()
+                } else if rel_path.is_absolute() {
+                    rel.to_owned()
+                } else {
+                    base.join(rel_path).to_string_lossy().into_owned()
+                }
+            };
+            if obj.get("path").is_some_and(Value::is_string) {
+                obj.insert("path".into(), json!(external_dir));
+            }
+            if slot.name == "file.glob"
+                && let Some(entries) = obj.get_mut("entries").and_then(Value::as_array_mut)
+            {
+                for item in entries {
+                    if let Some(m) = item.as_object_mut()
+                        && let Some(rel) = m.get("path").and_then(Value::as_str).map(str::to_owned)
+                    {
+                        m.insert("path".into(), json!(qualify(&rel)));
+                    }
+                }
+            }
+            if slot.name == "file.search" {
+                if let Some(matches) = obj.get_mut("matches").and_then(Value::as_array_mut) {
+                    for item in matches {
+                        if let Some(m) = item.as_object_mut()
+                            && let Some(rel) =
+                                m.get("path").and_then(Value::as_str).map(str::to_owned)
+                        {
+                            m.insert("path".into(), json!(qualify(&rel)));
+                        }
+                    }
+                }
+                if let Some(files) = obj.get_mut("files").and_then(Value::as_array_mut) {
+                    for item in files {
+                        if let Some(rel) = item.as_str().map(str::to_owned) {
+                            *item = json!(qualify(&rel));
+                        } else if let Some(m) = item.as_object_mut()
+                            && let Some(rel) =
+                                m.get("path").and_then(Value::as_str).map(str::to_owned)
+                        {
+                            m.insert("path".into(), json!(qualify(&rel)));
+                        }
+                    }
+                }
             }
         }
         let format_error = outcome.result["format_error"] == true;

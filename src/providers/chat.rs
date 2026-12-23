@@ -423,6 +423,10 @@ pub(crate) enum RetryPolicy {
     Once,
 }
 
+/// Cap server-supplied `Retry-After` hints so a broken upstream cannot stall a
+/// turn indefinitely.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+
 /// Deliberately has no derived Debug: neither credentials nor audit data may leak.
 /// Display/Debug contain ONLY static codes and an optional numeric HTTP status.
 pub struct ProviderError {
@@ -430,6 +434,7 @@ pub struct ProviderError {
     code: &'static str,
     status: Option<u16>,
     retry: RetryPolicy,
+    retry_after: Option<Duration>,
     partial: Option<Value>,
 }
 
@@ -452,14 +457,26 @@ impl ProviderError {
         self.status
     }
 
+    /// Optional bounded retry delay parsed from an upstream `Retry-After`
+    /// header on a retryable HTTP status.
+    pub fn retry_after(&self) -> Option<Duration> {
+        self.retry_after
+    }
+
+    pub(super) fn with_retry_after(mut self, delay: Duration) -> Self {
+        self.retry_after = Some(delay.min(MAX_RETRY_AFTER));
+        self
+    }
+
     /// Whether this failure may be attempted again. Transient transport
     /// failures, attempt timeouts, and provider throttling/overload are
     /// retryable both as an HTTP status and as an SSE `error` event carried
-    /// inside a healthy HTTP 200 stream (where no status exists). A malformed
-    /// response tool-call identity is recoverable once because no assistant
+    /// inside a healthy HTTP 200 stream (where no status exists). Truncated
+    /// incomplete streams and malformed response tool-call identities are
+    /// recoverable at most once (`RetryPolicy::Once`) because no assistant
     /// message or tool dispatch was committed. Explicit quota exhaustion,
-    /// incomplete, other protocol, unsupported, configuration and policy
-    /// failures are not retried.
+    /// other protocol, unsupported, configuration and policy failures are not
+    /// retried.
     pub fn is_retryable(&self) -> bool {
         !matches!(self.retry, RetryPolicy::Never)
     }
@@ -526,10 +543,25 @@ pub(super) fn fail(kind: &'static str, code: &'static str) -> ProviderError {
         kind,
         code,
         status: None,
-        retry: match kind {
-            "transport" | "rate_limit" | "server" | "timeout" => RetryPolicy::Bounded,
+        retry: match (kind, code) {
+            ("transport" | "rate_limit" | "server" | "timeout", _) => RetryPolicy::Bounded,
+            // Mid-stream SSE drops/aborts leave no committed assistant turn or
+            // tool dispatch, so replaying the same frozen request is safe.
+            // Semantic incomplete outcomes (output_length, restricted_output,
+            // context_window_exceeded) remain non-retryable.
+            (
+                "incomplete",
+                "missing_done"
+                | "missing_finish"
+                | "missing_terminal"
+                | "missing_stop_reason"
+                | "unterminated_sse_event"
+                | "provider_aborted"
+                | "plugin_exited",
+            ) => RetryPolicy::Once,
             _ => RetryPolicy::Never,
         },
+        retry_after: None,
         partial: None,
     }
 }
@@ -568,9 +600,17 @@ pub(super) fn classify_provider_error(code: Option<&str>, fallback: &'static str
         Some(code) if is_quota_exhaustion(code) => {
             fail("rate_limit", "provider_rate_limit").without_retry()
         }
-        Some("rate_limit_exceeded" | "rate_limit_error" | "rate_limit" | "too_many_requests") => {
-            fail("rate_limit", "provider_rate_limit")
-        }
+        Some(
+            "rate_limit_exceeded"
+            | "rate_limit_error"
+            | "rate_limit"
+            | "too_many_requests"
+            | "throttled"
+            | "throttling"
+            | "concurrency_limit_exceeded"
+            | "too_many_concurrent_requests"
+            | "requests_limit_exceeded",
+        ) => fail("rate_limit", "provider_rate_limit"),
         Some(
             "server_error"
             | "internal_error"
@@ -586,7 +626,14 @@ pub(super) fn classify_provider_error(code: Option<&str>, fallback: &'static str
             | "api_error"
             | "timeout"
             | "timeout_error"
-            | "gateway_timeout",
+            | "gateway_timeout"
+            | "upstream_error"
+            | "upstream_timeout"
+            | "bad_gateway"
+            | "gateway_error"
+            | "connection_error"
+            | "capacity_exceeded"
+            | "temporarily_unavailable",
         ) => fail("server", "provider_server_error"),
         _ => fail("protocol", fallback),
     }
@@ -604,6 +651,26 @@ pub(super) fn http_error(status: u16) -> ProviderError {
     }
 }
 
+fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(seconds) = raw.parse::<u64>() {
+        return Some(Duration::from_secs(seconds).min(MAX_RETRY_AFTER));
+    }
+    if let Ok(target) = chrono::DateTime::parse_from_rfc2822(raw) {
+        let delta = target.signed_duration_since(chrono::Utc::now());
+        let millis = delta.num_milliseconds().max(0) as u64;
+        return Some(Duration::from_millis(millis).min(MAX_RETRY_AFTER));
+    }
+    None
+}
+
 /// Only complete, small 429/400/413 JSON bodies with structured error codes can
 /// refine the status-based classification (`insufficient_quota`/`quota_exceeded`
 /// on 429; `context_length_exceeded`/`model_context_window_exceeded` on 400/413).
@@ -617,7 +684,12 @@ pub(super) async fn inference_http_error(
 ) -> ProviderError {
     const MAX_ERROR_BYTES: usize = 4096;
     let status = response.status();
-    let fallback = http_error(status.as_u16());
+    let mut fallback = http_error(status.as_u16());
+    if fallback.is_retryable()
+        && let Some(delay) = parse_retry_after(response.headers())
+    {
+        fallback = fallback.with_retry_after(delay);
+    }
     let probe_body = matches!(
         status,
         reqwest::StatusCode::TOO_MANY_REQUESTS
@@ -1212,6 +1284,8 @@ impl ChatClient {
             .default_headers(headers)
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
+            .tcp_keepalive(Duration::from_secs(30))
+            .pool_idle_timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_millis(config.connect_timeout_ms));
         if let Some(proxy) = proxy {
             builder = builder.proxy(

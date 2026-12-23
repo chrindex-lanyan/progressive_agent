@@ -467,6 +467,16 @@ async fn fixture_profile_options(
             env_allowlist: Vec::new(),
         },
     );
+    let host_script = temp.path().join("host-script.sh");
+    std::fs::write(&host_script, "#!/bin/sh\necho host\n").unwrap();
+    std::fs::set_permissions(&host_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    tool_settings.executors.insert(
+        "host_script".into(),
+        ExecutorSpec {
+            program: host_script,
+            env_allowlist: Vec::new(),
+        },
+    );
     let tools = Arc::new(ToolHost::new(&workspace, tool_settings).unwrap());
     let core = Core::new(store, 8);
     core.configure_catalog_runtime(tools, catalog, PromptSettings::default(), settings.clone())
@@ -1083,7 +1093,7 @@ async fn oversized_member_tool_arguments_are_a_bounded_denial() {
     fixture.mock.push(calls_message(vec![call(
         "write-1",
         "file_write",
-        json!({"path":"large.txt","content":"x".repeat(300 * 1024),"create_new":true}),
+        json!({"path":"large.txt","content":"x".repeat(550 * 1024),"create_new":true}),
     )]));
     fixture.mock.push(text_message("too large"));
 
@@ -1121,7 +1131,7 @@ async fn workspace_write_host_command_is_silently_denied_without_approvals() {
     fixture.mock.push(calls_message(vec![call(
         "command-1",
         "command_execute",
-        json!({"scripts":[{"executor":"python3","args":["-c","print('x')"]}]}),
+        json!({"scripts":[{"executor":"host_script","args":[]}]}),
     )]));
     fixture.mock.push(text_message("host command denied"));
 
@@ -2203,6 +2213,9 @@ async fn empty_final_text_fails_after_tool_evidence() {
         "file_list",
         json!({}),
     )]));
+    // Exhaust the default empty_reply_limit (3) so repeated empty completions fail.
+    fixture.mock.push(text_message(""));
+    fixture.mock.push(text_message(""));
     fixture.mock.push(text_message(""));
 
     let error = fixture
@@ -2211,7 +2224,7 @@ async fn empty_final_text_fails_after_tool_evidence() {
             json!({"session_id":session,"member_id":member,"input":"empty final","tools":true}),
         )
         .await
-        .expect_err("an empty final provider text is a protocol failure");
+        .expect_err("repeated empty final provider texts are a protocol failure");
     assert!(matches!(
         error.data.as_ref().unwrap()["code"].as_str(),
         Some("member_empty_output" | "member_no_text")
@@ -2219,15 +2232,19 @@ async fn empty_final_text_fails_after_tool_evidence() {
     let run_id = error_run_id(&error);
     let evidence = fixture.run_evidence(run_id);
     assert_eq!(evidence["status"], "failed");
-    assert_eq!(evidence["steps"], 2);
-    assert_eq!(evidence["requests"], 2);
+    assert_eq!(evidence["steps"], 4);
+    assert_eq!(evidence["requests"], 4);
     assert_eq!(evidence["tools_used"], 1);
     let rows = fixture.tool_rows(run_id);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["status"], "result");
-    assert_eq!(fixture.mock.count(), 2);
+    assert_eq!(fixture.mock.count(), 4);
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(fixture.mock.count(), 2, "no retry after empty final text");
+    assert_eq!(
+        fixture.mock.count(),
+        4,
+        "no retry after exhausting empty_reply_limit"
+    );
 }
 
 #[tokio::test]
@@ -2236,8 +2253,8 @@ async fn large_file_read_returns_preview_and_content_addressed_artifact() {
     fixture.start_team().await;
     let session = fixture.session().await;
     let member = fixture.member(session, "alpha", "tools", "alpha").await;
-    let content = "0123456789abcdef".repeat(1600);
-    assert_eq!(content.len(), 25_600);
+    let content = "0123456789abcdef".repeat(4500);
+    assert_eq!(content.len(), 72_000);
     std::fs::write(fixture.workspace.join("big.txt"), &content).unwrap();
     fixture.mock.push(calls_message(vec![call(
         "read-big",
@@ -3611,6 +3628,16 @@ async fn multi_model_team_fixture(max_team_members: u32) -> Fixture {
         "python3".into(),
         ExecutorSpec {
             program: "/usr/bin/python3".into(),
+            env_allowlist: Vec::new(),
+        },
+    );
+    let host_script = temp.path().join("host-script.sh");
+    std::fs::write(&host_script, "#!/bin/sh\necho host\n").unwrap();
+    std::fs::set_permissions(&host_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    tool_settings.executors.insert(
+        "host_script".into(),
+        ExecutorSpec {
+            program: host_script,
             env_allowlist: Vec::new(),
         },
     );

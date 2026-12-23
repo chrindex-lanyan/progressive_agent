@@ -266,8 +266,8 @@ impl Default for CompactionSettings {
             l1_enabled: true,
             l2_enabled: true,
             l1_keep_recent_messages: 8,
-            l1_min_result_bytes: 2048,
-            l1_preview_bytes: 2048,
+            l1_min_result_bytes: 8192,
+            l1_preview_bytes: 8192,
             l1_head_ratio_pct: 75,
             l1_max_transforms: 64,
             l1_min_savings_bytes: 1024,
@@ -829,6 +829,12 @@ pub(crate) struct ContextBudget {
     pub operator_cap: Option<usize>,
 }
 
+/// Default soft-compaction sweet-spot ceiling (500K input tokens) when no
+/// explicit `context_budget_tokens` is configured on >500K-window models
+/// (such as 1M-window models whose reasoning quality degrades past ~500K).
+/// Explicit user `context_budget_tokens` (`Some(cap)`) overrides this ceiling.
+pub(crate) const DEFAULT_SOFT_PRESSURE_CEILING_TOKENS: u64 = 500_000;
+
 impl ContextBudget {
     pub(crate) fn new(model_window: u32, output_reserve: u32, operator_cap: Option<usize>) -> Self {
         Self {
@@ -885,11 +891,17 @@ impl ContextBudget {
         (limit > strict).then_some(limit)
     }
 
-    /// Proactive token pressure threshold (90% of `main_strict_limit`), at most
-    /// `main_strict_limit` (strictly below whenever `main_strict_limit >= 10`).
+    /// Proactive token pressure threshold: 90% of `main_strict_limit`, capped
+    /// at `DEFAULT_SOFT_PRESSURE_CEILING_TOKENS` (500K) when no explicit
+    /// `operator_cap` (`context_budget_tokens`) is configured.
     pub(crate) fn soft_pressure_token_limit(self) -> u64 {
         let strict = self.main_strict_limit();
-        strict.saturating_sub(strict / 10)
+        let ratio_limit = strict.saturating_sub(strict / 10);
+        if self.operator_cap.is_none() {
+            ratio_limit.min(DEFAULT_SOFT_PRESSURE_CEILING_TOKENS)
+        } else {
+            ratio_limit
+        }
     }
 
     /// Compatibility alias returning `soft_pressure_token_limit` as `usize`.
@@ -2002,7 +2014,7 @@ fn validate_l2(plan: &Plan, l2: &PlanL2) -> Result<(), PlanError> {
         return Err(PlanError::InvalidPlan);
     }
     if let Some(hint) = &l2.blackboard_hint
-        && (hint.is_empty() || hint.len() > 256 || hint.chars().any(char::is_control))
+        && (hint.is_empty() || hint.len() > 512 || hint.chars().any(char::is_control))
     {
         return Err(PlanError::InvalidPlan);
     }

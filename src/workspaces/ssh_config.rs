@@ -106,7 +106,7 @@ pub(super) fn discover_in(ssh_dir: &Path, home_dir: &Path) -> SshConfigDiscovery
         );
     }
 
-    let hosts = materialize_hosts(&blocks, home_dir);
+    let hosts = materialize_hosts(&blocks, ssh_dir, home_dir);
     let key_files = collect_key_files(ssh_dir, &hosts);
 
     SshConfigDiscovery {
@@ -456,7 +456,62 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-fn materialize_hosts(blocks: &[HostBlock], home_dir: &Path) -> Vec<SshHostPreset> {
+fn expand_identity_tokens(
+    raw: &str,
+    alias: &str,
+    host: &str,
+    port: u16,
+    remote_user: Option<&str>,
+    home_dir: &Path,
+) -> String {
+    let local_user = std::env::var("USER")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var("USERNAME").ok().filter(|v| !v.is_empty()))
+        .unwrap_or_default();
+    let effective_remote = remote_user.unwrap_or(local_user.as_str());
+    let home_str = home_dir.to_string_lossy();
+    let port_str = port.to_string();
+    // On Windows, expand a leading `%USERPROFILE%\` or `%USERPROFILE%/` before
+    // OpenSSH `%` token expansion so `%u` never corrupts `%userprofile%`.
+    #[cfg(windows)]
+    let (prefix, rest) = if raw.len() >= 14
+        && raw.as_bytes()[..13].eq_ignore_ascii_case(b"%userprofile%")
+        && matches!(raw.as_bytes()[13], b'\\' | b'/')
+    {
+        (format!("{}{}", home_str, &raw[13..14]), &raw[14..])
+    } else {
+        (String::new(), raw)
+    };
+    #[cfg(not(windows))]
+    let (prefix, rest) = (String::new(), raw);
+    let mut out = String::with_capacity(prefix.len() + rest.len());
+    out.push_str(&prefix);
+    let mut chars = rest.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '%' {
+            match chars.next() {
+                Some('%') => out.push('%'),
+                Some('d') => out.push_str(&home_str),
+                Some('h') => out.push_str(host),
+                Some('n') => out.push_str(alias),
+                Some('p') => out.push_str(&port_str),
+                Some('r') => out.push_str(effective_remote),
+                Some('u') => out.push_str(&local_user),
+                Some(other) => {
+                    out.push('%');
+                    out.push(other);
+                }
+                None => out.push('%'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn materialize_hosts(blocks: &[HostBlock], ssh_dir: &Path, home_dir: &Path) -> Vec<SshHostPreset> {
     let mut aliases = Vec::new();
     let mut seen = HashSet::new();
     for block in blocks {
@@ -487,7 +542,7 @@ fn materialize_hosts(blocks: &[HostBlock], home_dir: &Path) -> Vec<SshHostPreset
         let mut host_name: Option<String> = None;
         let mut port: Option<u16> = None;
         let mut user: Option<String> = None;
-        let mut identity_candidates: Vec<PathBuf> = Vec::new();
+        let mut raw_identities: Vec<&str> = Vec::new();
 
         for block in blocks {
             let Some(patterns) = &block.patterns else {
@@ -513,9 +568,33 @@ fn materialize_hosts(blocks: &[HostBlock], home_dir: &Path) -> Vec<SshHostPreset
                 user = block.user.clone();
             }
             for raw_id in &block.identity_files {
-                identity_candidates.push(expand_tilde(raw_id, home_dir));
+                raw_identities.push(raw_id.as_str());
             }
         }
+
+        // OpenSSH expands IdentityFile tokens (%h, %p, %r, %d, ...) against the
+        // final resolved HostName/Port/User across all matching Host blocks.
+        let effective_host = host_name.as_deref().unwrap_or(alias.as_str());
+        let effective_port = port.unwrap_or(22);
+        let identity_candidates: Vec<PathBuf> = raw_identities
+            .into_iter()
+            .map(|raw_id| {
+                let tokenized = expand_identity_tokens(
+                    raw_id,
+                    &alias,
+                    effective_host,
+                    effective_port,
+                    user.as_deref(),
+                    home_dir,
+                );
+                let expanded = expand_tilde(&tokenized, home_dir);
+                if expanded.is_absolute() {
+                    expanded
+                } else {
+                    ssh_dir.join(expanded)
+                }
+            })
+            .collect();
 
         let identity_file = identity_candidates
             .iter()
@@ -787,5 +866,74 @@ mod tests {
         assert_eq!(result.hosts[1].alias, "dev");
         assert_eq!(result.hosts[1].port, 22);
         assert_eq!(result.hosts[1].username.as_deref(), Some("dev_user"));
+    }
+
+    #[test]
+    fn identity_file_tokens_expand_against_final_resolved_host_port_user() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ssh_dir = tmp.path().join(".ssh");
+        fs::create_dir_all(&ssh_dir).unwrap();
+        let expected_key = ssh_dir.join("id_10.9.8.7_2222_ops");
+        fs::write(&expected_key, "PRIVATE").unwrap();
+        // Wildcard block appears BEFORE the concrete Host block and defines
+        // IdentityFile using %h/%p/%r/%d; tokens must resolve against final values.
+        fs::write(
+            ssh_dir.join("config"),
+            concat!(
+                "Host *\n",
+                "    IdentityFile %d/.ssh/id_%h_%p_%r\n\n",
+                "Host app-prod\n",
+                "    HostName 10.9.8.7\n",
+                "    Port 2222\n",
+                "    User ops\n",
+            ),
+        )
+        .unwrap();
+        let result = discover_in(&ssh_dir, tmp.path());
+        assert_eq!(result.hosts.len(), 1);
+        assert_eq!(result.hosts[0].alias, "app-prod");
+        assert!(
+            result.hosts[0]
+                .identity_file
+                .as_deref()
+                .is_some_and(|p| crate::platform::paths_equal(Path::new(p), &expected_key)),
+            "got={:?}, expected={:?}",
+            result.hosts[0].identity_file,
+            expected_key
+        );
+
+        #[cfg(windows)]
+        {
+            fs::write(
+                ssh_dir.join("config"),
+                concat!(
+                    "Host win-upper\n",
+                    "    HostName 10.9.8.7\n",
+                    "    Port 2222\n",
+                    "    User ops\n",
+                    "    IdentityFile %USERPROFILE%\\.ssh\\id_%h_%p_%r\n\n",
+                    "Host win-lower\n",
+                    "    HostName 10.9.8.7\n",
+                    "    Port 2222\n",
+                    "    User ops\n",
+                    "    IdentityFile %userprofile%\\.ssh\\id_%h_%p_%r\n",
+                ),
+            )
+            .unwrap();
+            let win_res = discover_in(&ssh_dir, tmp.path());
+            assert_eq!(win_res.hosts.len(), 2);
+            for preset in &win_res.hosts {
+                assert!(
+                    preset
+                        .identity_file
+                        .as_deref()
+                        .is_some_and(|p| crate::platform::paths_equal(Path::new(p), &expected_key)),
+                    "preset {} got={:?}, expected={:?}",
+                    preset.alias,
+                    preset.identity_file,
+                    expected_key
+                );
+            }
+        }
     }
 }

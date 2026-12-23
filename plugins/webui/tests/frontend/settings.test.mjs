@@ -510,6 +510,7 @@ test('enabling thinking seeds four protocol-aware DeepSeek levels without implic
   assert.equal(a.f.view.draft().providers[0].models[0].thinking_levels,'');
   const on=a.field('reasoning-thinking'); on.checked=true; on.onchange({target:on});
   assert.equal(a.f.view.draft().providers[0].models[0].thinking_levels,'none, low, high, max');
+  assert.equal(a.f.view.draft().providers[0].models[0].default_thinking_level,'high');
 });
 
 test('enabling thinking seeds advertised effort ladders and explicit mappings when implicit mapping is absent', async t => {
@@ -521,13 +522,15 @@ test('enabling thinking seeds advertised effort ladders and explicit mappings wh
     const checkbox=a.field('reasoning-thinking');
     checkbox.checked=true; checkbox.onchange({target:checkbox});
     const draftModel=a.f.view.draft().providers[0].models[0];
-    assert.equal(draftModel.thinking_levels,'none, low, medium, high');
+    assert.equal(draftModel.thinking_levels,'none, low, medium, high, max');
+    assert.equal(draftModel.default_thinking_level,'high');
     assert.deepEqual(JSON.parse(draftModel.thinking_level_mapText),{});
     assert.doesNotMatch(a.field('reasoning-status').textContent,/待补配置/);
     assert.deepEqual(validateDraft(a.f.view.draft(),providerLimits,openAIThinkingMatrix),[]);
     await a.f.view.save();
     assert.deepEqual(a.model().thinking_level_map,{});
-    assert.deepEqual(a.model().thinking_levels,['none','low','medium','high']);
+    assert.deepEqual(a.model().thinking_levels,['none','low','medium','high','max']);
+    assert.equal(a.model().default_thinking_level,'high');
   }
   const catalog=dynamicCatalog(false), model=catalog.providers.legacy.models.default;
   Object.assign(model,{thinking:false,thinking_levels:[],thinking_level_map:{},default_thinking_level:null});
@@ -557,6 +560,7 @@ test('enabling thinking seeds the available Anthropic ladder with adaptive effor
   const checkbox=a.field('reasoning-thinking'); checkbox.checked=true; checkbox.onchange({target:checkbox});
   const draftModel=a.f.view.draft().providers[0].models[0];
   assert.equal(draftModel.thinking_levels,'low, medium, high, max');
+  assert.equal(draftModel.default_thinking_level,'high');
   assert.deepEqual(JSON.parse(draftModel.thinking_level_mapText),{
     low:{anthropic_thinking:{type:'adaptive'},reasoning_effort:'low'},
     medium:{anthropic_thinking:{type:'adaptive'},reasoning_effort:'medium'},

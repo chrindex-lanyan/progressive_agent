@@ -40,7 +40,7 @@ use crate::{
 };
 
 const REMOTE_FS_RPC_TIMEOUT: Duration = Duration::from_secs(30);
-pub(crate) const MAX_REMOTE_EDIT_BYTES: u64 = 256 * 1024;
+pub(crate) const MAX_REMOTE_EDIT_BYTES: u64 = 512 * 1024;
 const REMOTE_IMAGE_CHUNK_BYTES: usize = 384 * 1024;
 
 const MAX_PATH_BYTES: usize = 4096;
@@ -439,8 +439,8 @@ pub trait WorkspaceBackend: Send + Sync {
         _remote_root: &str,
         _trust_host_key_sha256: Option<String>,
         _helper_binary_path: Option<String>,
-    ) -> Result<bool, RpcError> {
-        Ok(false)
+    ) -> Result<Value, RpcError> {
+        Ok(json!({ "reconnected": false }))
     }
 
     /// Explicit opt-in bridge for local-only subsystems (local `ToolHost`
@@ -1005,15 +1005,15 @@ impl WorkspaceBackend for PluginWorkspaceBackend {
         remote_root: &str,
         trust_host_key_sha256: Option<String>,
         helper_binary_path: Option<String>,
-    ) -> Result<bool, RpcError> {
+    ) -> Result<Value, RpcError> {
         let Ok((my_conn, my_root)) = self.remote_scope() else {
-            return Ok(false);
+            return Ok(json!({ "reconnected": false }));
         };
         if my_conn != connection_id || (!remote_root.is_empty() && my_root != remote_root) {
-            return Ok(false);
+            return Ok(json!({ "reconnected": false }));
         }
         let Some(target) = self.ssh_target.clone() else {
-            return Ok(false);
+            return Ok(json!({ "reconnected": false }));
         };
         let auth_secret = resolve_ssh_auth_secret(&target);
         let open_params = json!(SshOpenParams {
@@ -1036,9 +1036,19 @@ impl WorkspaceBackend for PluginWorkspaceBackend {
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .capabilities = opened.capabilities;
-            Ok(true)
+            Ok(json!({ "reconnected": true, "state": opened.state }))
         } else {
-            Ok(false)
+            let mut reply = json!({
+                "reconnected": false,
+                "state": opened.state,
+            });
+            if let Some(detail) = opened.detail {
+                reply["detail"] = json!(detail);
+            }
+            if let Some(host_key) = opened.host_key {
+                reply["host_key"] = json!(host_key);
+            }
+            Ok(reply)
         }
     }
 

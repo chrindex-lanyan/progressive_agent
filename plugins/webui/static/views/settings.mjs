@@ -102,6 +102,7 @@ const GLOBAL_REMINDER_FIELDS = Object.freeze([
 function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange = () => {}}) {
   const switches = [
     ['team_enabled_by_default', $('global-settings-team-default')],
+    ['blackboard_enabled_by_default', $('global-settings-blackboard-default')],
     ['ai_approval', $('global-settings-ai-approval')],
   ];
   const reminders = GLOBAL_REMINDER_FIELDS.map(([key, id, label]) => [key, $(id), label]);
@@ -148,6 +149,8 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
     }
     const unavailableNote = $('global-settings-reminders-unavailable');
     if (unavailableNote) unavailableNote.hidden = baseline === null || supported || unavailable;
+    const bbField = $('global-settings-blackboard-default-field');
+    if (bbField) bbField.hidden = baseline !== null && !Object.hasOwn(baseline.values, 'blackboard_enabled_by_default');
     const aiField = $('global-settings-ai-approval-field');
     if (aiField) aiField.hidden = baseline !== null && !Object.hasOwn(baseline.values, 'ai_approval');
     const section = $('global-settings-reminders');
@@ -182,6 +185,7 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
   function snapshot(result) {
     if (!plain(result) || !Number.isSafeInteger(result.revision) || result.revision < 0
         || typeof result.team_enabled_by_default !== 'boolean'
+        || (Object.hasOwn(result, 'blackboard_enabled_by_default') && typeof result.blackboard_enabled_by_default !== 'boolean')
         || (Object.hasOwn(result, 'ai_approval') && typeof result.ai_approval !== 'boolean')) {
       throw new Error('通用设置响应无效');
     }
@@ -256,11 +260,14 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
       needsRead = false;
       if (saving) {
         const saved = patch.reminders ? '提醒设置从下一次尚未准备的主模型请求起生效。' : '';
-        note('通用设置已保存。' + saved + (Object.hasOwn(patch, 'team_enabled_by_default') ? '团队默认值仅对新会话生效。' : '')
+        note('通用设置已保存。' + saved
+          + (Object.hasOwn(patch, 'team_enabled_by_default') ? '团队默认值仅对新会话生效。' : '')
+          + (Object.hasOwn(patch, 'blackboard_enabled_by_default') ? '大黑板默认值仅对新会话生效。' : '')
           + (Object.hasOwn(patch, 'ai_approval') ? 'AI 自动审批从下一模型步骤生效。' : ''), 'is-ok');
       } else if (hasDirty()) {
         const setting = value => value ? '开启' : '关闭';
         const actual = '新会话默认启用团队：' + setting(latest.values.team_enabled_by_default)
+          + (Object.hasOwn(latest.values, 'blackboard_enabled_by_default') ? '；新会话默认启用大黑板：' + setting(latest.values.blackboard_enabled_by_default) : '')
           + (Object.hasOwn(latest.values, 'ai_approval') ? '；AI 自动审批：' + setting(latest.values.ai_approval) : '') + '。';
         note('服务端当前：' + actual + '草稿已保留，请核对后保存或放弃。', 'is-ok');
       } else {
@@ -1098,6 +1105,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     } else if (harnessAvailable()) {
       node.textContent = harness?.isLoaded() ? (harness.isDirty() ? '有未保存修改' : '已同步') : '';
     } else node.textContent = '';
+    if (node.dataset) node.dataset.state = node.textContent === '已同步' ? 'clean' : '';
   }
   function syncButtons() {
     const discard = $('settings-discard');
@@ -2993,17 +3001,16 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     syncProviderRail();
     const workspaceNote = $('settings-no-workspace');
     if (workspaceNote) {
-      workspaceNote.hidden = !locked;
-      if (locked) {
-        const otherTabs = Object.keys(TAB_IDS).filter(tab => tab !== 'global' && tab !== 'archive' && tab !== 'mcp' && tab !== 'about');
-        const disabledTabs = otherTabs.filter(tab => !tabs.includes(tab));
-        const enabledOtherTabs = otherTabs.filter(tab => tabs.includes(tab));
-        workspaceNote.textContent = disabledTabs.length === 0
-          ? '尚未选择工作区。全部全局设置均可直接修改。'
-          : enabledOtherTabs.length > 0
-            ? '尚未选择工作区。当前可用的全局设置可直接修改；其余灰显页面需要先打开工作区。'
-            : '尚未选择工作区。可以修改通用设置；服务商、运行参数等工作区设置需要先打开工作区。';
-      }
+      const otherTabs = Object.keys(TAB_IDS).filter(tab => tab !== 'global' && tab !== 'archive' && tab !== 'mcp' && tab !== 'about');
+      const disabledTabs = otherTabs.filter(tab => !tabs.includes(tab));
+      const enabledOtherTabs = otherTabs.filter(tab => tabs.includes(tab));
+      const showPartialNote = locked && disabledTabs.length > 0;
+      workspaceNote.hidden = !showPartialNote;
+      workspaceNote.textContent = showPartialNote
+        ? (enabledOtherTabs.length > 0
+          ? '当前可用的全局设置可直接修改；其余灰显页面需先打开对应工作区。'
+          : '当前可修改通用设置；其余灰显页面需先打开对应工作区。')
+        : '';
     }
     for (const [tab, buttonId] of Object.entries(TAB_IDS)) {
       const button = $(buttonId);

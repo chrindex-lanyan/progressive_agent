@@ -359,9 +359,10 @@ test('view loads, renders fields, save payload and restart hint', async t => {
   assert.equal(f.node('settings-system-data-dir').textContent, '/var/lib/pa');
   assert.equal(f.node('settings-system-ingress').textContent, 'loopback');
   assert.equal(f.node('settings-system-restart').textContent, '工具');
-  assert.equal(f.node('settings-tools-restart-note').hidden, false);
+  assert.equal(f.node('settings-tools-restart-note').hidden, true);
   assert.equal(f.node('settings-restart-banner').hidden, false);
-  assert.match(f.node('settings-restart-banner').textContent, /需要重启 Core/);
+  assert.match(f.node('settings-restart-banner').textContent, /重启应用后生效/);
+  assert.doesNotMatch(f.node('settings-restart-banner').textContent, /Core/);
   f.view.toggleRuntimeEditing();
   f.node('settings-runtime-empty-reply-limit').value = '3';
   f.node('settings-runtime-empty-reply-limit').oninput();
@@ -376,8 +377,8 @@ test('view loads, renders fields, save payload and restart hint', async t => {
   assert.equal(saved.params.settings.prompts.workspace, 'Workspace instructions');
   assert.equal(f.view.isDirty(), false);
   assert.equal(f.node('settings-system-revision').textContent, '8');
-  assert.match(f.node('settings-status').textContent, /已保存 Harness 设置/);
-  assert.match(f.node('settings-status').textContent, /工具设置需重启/);
+  assert.match(f.node('settings-status').textContent, /设置已保存/);
+  assert.doesNotMatch(f.node('settings-status').textContent, /Core|Harness/);
   await f.view.save();
   assert.equal(f.calls[2].params.expected_revision, 8);
 });
@@ -442,10 +443,11 @@ test('save response restart note is cleared by a later get without changes', asy
   });
   await f.view.load();
   assert.equal(f.node('settings-tools-restart-note').hidden, true);
+  assert.equal(f.node('settings-restart-banner').hidden, true);
   await f.view.save();
-  assert.equal(f.node('settings-tools-restart-note').hidden, false);
+  assert.equal(f.node('settings-tools-restart-note').hidden, true);
   assert.equal(f.node('settings-restart-banner').hidden, false);
-  assert.match(f.node('settings-tools-restart-note').textContent, /需要重启 Core/);
+  assert.match(f.node('settings-restart-banner').textContent, /重启应用后生效/);
   getRestart = [];
   await f.view.load();
   assert.equal(f.node('settings-tools-restart-note').hidden, true);
@@ -571,9 +573,10 @@ test('settings center markup has labels for every harness control and no passwor
     const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     assert.match(dialog, new RegExp('for="' + escaped + '"'), 'missing label for ' + id);
   }
-  const body = dialog.slice(dialog.indexOf('<div class="settings-body">'));
-  assert.ok(body.indexOf('settings-restart-banner') < body.indexOf('id="settings-panel-runtime"'));
-  assert.ok(body.indexOf('settings-restart-banner') < body.indexOf('id="settings-panel-tools"'));
+  const foot = dialog.slice(dialog.indexOf('<footer class="settings-foot">'));
+  assert.ok(foot.includes('id="settings-restart-banner"'), 'restart notice lives in footer feedback area');
+  assert.ok(foot.includes('id="settings-dirty"'), 'dirty notice lives in footer feedback area');
+  assert.equal(dialog.includes('id="settings-tools-restart-note"'), false, 'duplicate tools restart banner removed');
   assert.match(dialog, /id="settings-runtime-context-budget"[^>]*placeholder="跟随当前模型"/);
   assert.match(dialog, /留空跟随模型窗口；填写时取与窗口的较小值。/);
 });

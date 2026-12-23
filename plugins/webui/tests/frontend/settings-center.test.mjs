@@ -155,7 +155,7 @@ test('both capability groups expose tabs and route provider/harness operations',
   assert.equal(Object.hasOwn(f.calls[2].params.settings.runtime, 'ai_approval'), false);
   assert.equal(f.calls[2].params.settings.runtime.approval_timeout_seconds, 86400);
   assert.equal(Object.hasOwn(f.calls[2].params.settings, 'provider'), false);
-  assert.match(f.node('settings-status').textContent, /已保存 Harness 设置/);
+  assert.match(f.node('settings-status').textContent, /设置已保存/);
 });
 const reminderFields = [
   ['clock_notice_interval_minutes', 'settings-clock-notice-minutes', 30, 10, 120],
@@ -702,7 +702,7 @@ test('host capabilities route provider discovery and keep kb gated when no works
   };
   f.view.sync();
   assert.equal(f.node('settings-tab-provider').disabled, false);
-  assert.equal(f.node('settings-no-workspace').textContent, '尚未选择工作区。当前可用的全局设置可直接修改；其余灰显页面需要先打开工作区。');
+  assert.equal(f.node('settings-no-workspace').textContent, '当前可用的全局设置可直接修改；其余灰显页面需先打开对应工作区。');
   assert.equal(f.view.discoverySupported(), true);
   f.view.open('provider');
   await settle();

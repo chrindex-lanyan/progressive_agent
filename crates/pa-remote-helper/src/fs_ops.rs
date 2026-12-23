@@ -30,7 +30,7 @@ pub const MAX_REL_PATH_BYTES: usize = 1024;
 const MAX_LIST_LIMIT: usize = 500;
 const MAX_TEXT_READ_BYTES: usize = 256 * 1024;
 const MAX_BINARY_CHUNK_BYTES: usize = 384 * 1024;
-const MAX_WRITE_BYTES: usize = 256 * 1024;
+const MAX_WRITE_BYTES: usize = 512 * 1024;
 const MAX_HASH_BYTES: u64 = 8 * 1024 * 1024;
 
 struct TempFileGuard {
@@ -623,7 +623,7 @@ pub fn write(root_canon: &Path, params: FsWriteParams) -> Result<FsWriteResult, 
                 return Err(coded_error(
                     -32602,
                     "workspace_file_too_large",
-                    "file exceeds maximum inline edit size (256 KiB)",
+                    "file exceeds maximum inline edit size (512 KiB)",
                 ));
             }
             if params.content.contains('\0') {
@@ -650,7 +650,7 @@ pub fn write(root_canon: &Path, params: FsWriteParams) -> Result<FsWriteResult, 
                 return Err(coded_error(
                     -32602,
                     "workspace_file_too_large",
-                    "decoded payload exceeds maximum inline write size (256 KiB)",
+                    "decoded payload exceeds maximum inline write size (512 KiB)",
                 ));
             }
             decoded

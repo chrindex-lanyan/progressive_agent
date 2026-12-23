@@ -98,11 +98,11 @@ pub const MAX_MEMBER_NAME_BYTES: usize = 64;
 pub const MAX_MEMBER_CONTEXT_BYTES: usize = 8192;
 /// Durable member tool-intent arguments are bounded independently of the
 /// workspace tool schema; larger calls must be refused before they reach the
-/// storage layer.
-pub(crate) const MAX_MEMBER_TOOL_ARGUMENT_BYTES: usize = 256 * 1024;
+/// storage layer. Allows a 256 KiB team message body plus JSON escaping overhead.
+pub(crate) const MAX_MEMBER_TOOL_ARGUMENT_BYTES: usize = 512 * 1024;
 pub const DEFAULT_MAX_TEAM_MEMBERS: usize = 8;
 pub const MAX_TEAM_MEMBERS: usize = 32;
-pub const MAX_MESSAGE_BYTES: usize = 32 * 1024;
+pub const MAX_MESSAGE_BYTES: usize = 256 * 1024;
 pub const MAX_MEMBER_OUTPUT_BYTES: usize = 256 * 1024;
 pub const MAX_TASK_SUBJECT_BYTES: usize = 256;
 pub const MAX_TASK_DESCRIPTION_BYTES: usize = 8192;
@@ -115,15 +115,15 @@ pub const MAX_BOARD_LINK_BYTES: usize = 4096;
 pub const DEFAULT_BOARD_LOCK_TTL_MS: u64 = 60_000;
 pub const MAX_BOARD_LOCK_TTL_MS: u64 = 3_600_000;
 pub const MEMBER_HISTORY_LIMIT: usize = 50;
-pub const MEMBER_HISTORY_BYTES: usize = 64 * 1024;
+pub const MEMBER_HISTORY_BYTES: usize = 768 * 1024;
 /// Maximum number of running-member inbox messages delivered at one step
 /// boundary. Anything above the cap stays above the drain cursor and is offered
 /// again at a later boundary instead of enlarging one request without bound.
 pub const MAX_INBOX_MESSAGES_PER_STEP: usize = 4;
 /// Byte budget for messages delivered at one step boundary. A single message may
-/// exceed it because the message bound is 32 KiB; the cap then applies to the
+/// exceed it because the message bound is 256 KiB; the cap then applies to the
 /// following messages of the same boundary.
-pub const MAX_INBOX_BYTES_PER_STEP: usize = 32 * 1024;
+pub const MAX_INBOX_BYTES_PER_STEP: usize = 256 * 1024;
 
 pub const MEMBER_ROLE_LEADER: &str = "leader";
 pub const MEMBER_ROLE_MEMBER: &str = "member";
@@ -172,8 +172,47 @@ pub fn valid_task_status(status: &str) -> bool {
     TASK_STATUSES.contains(&status)
 }
 
+/// Exact JSON-encoded byte length of `s` (including surrounding quotes `"..."`),
+/// matching `serde_json::to_string(s).len()` with zero heap allocation.
+pub(crate) fn json_string_encoded_len(s: &str) -> usize {
+    let mut len = 2usize;
+    for b in s.bytes() {
+        len += match b {
+            b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        };
+    }
+    len
+}
+
+/// Longest UTF-8 prefix of `s` whose JSON-encoded byte length (including quotes)
+/// is at most `max_encoded`, plus whether truncation occurred.
+pub(crate) fn truncate_str_to_json_encoded_len(s: &str, max_encoded: usize) -> (&str, bool) {
+    if max_encoded < 2 {
+        return ("", !s.is_empty());
+    }
+    let mut encoded = 2usize;
+    let mut last_fit = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let ch_len = match ch {
+            '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
+            '\x00'..='\x1f' => 6,
+            _ => ch.len_utf8(),
+        };
+        if encoded + ch_len > max_encoded {
+            return (&s[..last_fit], true);
+        }
+        encoded += ch_len;
+        last_fit = idx + ch.len_utf8();
+    }
+    (s, false)
+}
+
 pub fn valid_message(content: &str) -> bool {
+    // Keep 4 KiB envelope headroom inside MAX_MEMBER_TOOL_ARGUMENT_BYTES (512 KiB).
     nonempty_bounded(content, MAX_MESSAGE_BYTES)
+        && json_string_encoded_len(content) <= MAX_MESSAGE_BYTES * 2 - 4096
 }
 
 /// A blackboard link is a workspace-relative reference only. It is never fetched.
@@ -641,6 +680,106 @@ fn truncate_completion_report(report: &str, fits: impl Fn(&str) -> bool) -> Opti
     let mut candidate: String = chars[..low].iter().collect();
     candidate.push_str(REPORT_TRUNCATION_MARKER);
     Some(candidate)
+}
+
+/// Build the canonical JSON notice for a taskless member run completion,
+/// carrying up to `MAX_COMPLETION_REPORT_BYTES` (256 KiB) of `untrusted_report`
+/// when completed and fitting inside `MAX_COMPLETION_NOTICE_BYTES` (512 KiB).
+pub fn encode_member_message_completion_notice(
+    run_id: Uuid,
+    member_id: Uuid,
+    status: &str,
+    error_code: Option<&str>,
+    summary: &str,
+    report: Option<&str>,
+) -> String {
+    let encode_payload = |report_text: Option<&str>, truncated: bool| -> String {
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "kind".into(),
+            serde_json::json!("member_message_completion"),
+        );
+        obj.insert("run_id".into(), serde_json::json!(run_id));
+        obj.insert("member_id".into(), serde_json::json!(member_id));
+        obj.insert("status".into(), serde_json::json!(status));
+        obj.insert("error_code".into(), serde_json::json!(error_code));
+        obj.insert("untrusted_summary".into(), serde_json::json!(summary));
+        if let Some(text) = report_text {
+            obj.insert("untrusted_report".into(), serde_json::json!(text));
+            if truncated {
+                obj.insert("untrusted_report_truncated".into(), serde_json::json!(true));
+            }
+        }
+        Value::Object(obj).to_string()
+    };
+    let report = (status == "completed").then_some(report).flatten();
+    let Some(report) = bounded_completion_report(report) else {
+        return encode_payload(None, false);
+    };
+    if report.len() <= MAX_COMPLETION_REPORT_BYTES {
+        let direct = encode_payload(Some(report), false);
+        if direct.len() <= MAX_COMPLETION_NOTICE_BYTES {
+            return direct;
+        }
+    }
+    truncate_completion_report(report, |candidate| {
+        candidate.len() <= MAX_COMPLETION_REPORT_BYTES
+            && encode_payload(Some(candidate), true).len() <= MAX_COMPLETION_NOTICE_BYTES
+    })
+    .map_or_else(
+        || encode_payload(None, false),
+        |clipped| encode_payload(Some(&clipped), true),
+    )
+}
+
+/// Extract the full report from a `member_message_completion` notice stored
+/// under `origin = 'team_message'`, verifying its identity and truncation fields.
+pub fn parse_member_message_completion_report(
+    content: &str,
+    expected_run_id: Uuid,
+    expected_member_id: Uuid,
+) -> Result<Option<(String, bool)>, &'static str> {
+    let value: Value =
+        serde_json::from_str(content).map_err(|_| "member message completion notice is invalid")?;
+    let Some(obj) = value.as_object() else {
+        return Err("member message completion notice must be an object");
+    };
+    if obj.get("kind").and_then(Value::as_str) != Some("member_message_completion") {
+        return Ok(None);
+    }
+    let notice_run = obj
+        .get("run_id")
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok());
+    let notice_member = obj
+        .get("member_id")
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok());
+    if notice_run != Some(expected_run_id) || notice_member != Some(expected_member_id) {
+        return Err("member message completion notice identity mismatch");
+    }
+    let status = obj.get("status").and_then(Value::as_str);
+    let Some(report) = obj.get("untrusted_report") else {
+        return Ok(None);
+    };
+    if status != Some("completed") {
+        return Err("non-completed member message notice must not carry a report");
+    }
+    let Some(report) = report.as_str() else {
+        return Err("member message completion report must be a string");
+    };
+    if report.trim().is_empty() || report.len() > MAX_COMPLETION_REPORT_BYTES {
+        return Err("member message completion report is blank or too long");
+    }
+    let truncated = match obj.get("untrusted_report_truncated") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return Err("member message completion truncation flag must be a boolean"),
+    };
+    if truncated && !report.ends_with(REPORT_TRUNCATION_MARKER) {
+        return Err("truncated member message completion report lacks marker");
+    }
+    Ok(Some((report.to_owned(), truncated)))
 }
 
 /// Authoritative fields used to construct and validate one automatic terminal

@@ -225,6 +225,7 @@ test('legacy host snapshots omit reminder keys, even if hidden inputs are invoke
   assert.equal(await f.view.open(), true);
   assert.equal(f.node('global-settings-reminders').hidden, true);
   assert.equal(f.node('global-settings-reminders-unavailable').hidden, false);
+  assert.equal(f.node('global-settings-blackboard-default-field').hidden, true);
   assert.equal(f.node('global-settings-ai-approval-field').hidden, true);
   editReminder(f, 'clock-notice-minutes', '60');
   editReminder(f, 'apply-reminders', true);
@@ -233,6 +234,24 @@ test('legacy host snapshots omit reminder keys, even if hidden inputs are invoke
   f.change(false);
   assert.equal(await f.submit.onclick(), true);
   assert.deepEqual(f.requests.at(-1), {method:save,params:{expected_revision:0,team_enabled_by_default:false}});
+});
+
+test('blackboard_enabled_by_default loads and saves independently via global settings', async t => {
+  const f = fixture(t, method => ({result: method === get
+    ? {revision:0,team_enabled_by_default:false,blackboard_enabled_by_default:true}
+    : {revision:1,team_enabled_by_default:false,blackboard_enabled_by_default:false}}));
+  assert.equal(await f.view.open(), true);
+  const bb = f.node('global-settings-blackboard-default');
+  assert.equal(f.node('global-settings-blackboard-default-field').hidden, false);
+  assert.equal(bb.disabled, false);
+  assert.equal(bb.checked, true);
+  bb.checked = false;
+  bb.onchange();
+  assert.equal(f.view.hasDirty(), true);
+  assert.equal(await f.submit.onclick(), true);
+  assert.deepEqual(f.requests.at(-1), {method:save,params:{expected_revision:0,blackboard_enabled_by_default:false}});
+  assert.equal(bb.checked, false);
+  assert.match(f.message.textContent, /大黑板默认值仅对新会话生效/);
 });
 
 test('an incomplete reminder snapshot never enables writes', async t => {
@@ -455,8 +474,8 @@ test('host global capabilities unlock provider, harness, ingress and system with
     assert.equal(f.node('settings-tab-' + tab).disabled, false, tab + ' must be enabled via hostCapabilities');
     assert.equal(f.node('settings-tab-' + tab).hidden, false, tab + ' must be visible');
   }
-  assert.equal(f.node('settings-no-workspace').hidden, false);
-  assert.match(f.node('settings-no-workspace').textContent, /尚未选择工作区。全部全局设置均可直接修改。/);
+  assert.equal(f.node('settings-no-workspace').hidden, true);
+  assert.equal(f.node('settings-no-workspace').textContent, '');
   // Open settings on general tab and check "通用设置" title + save copy.
   await f.view.open('global');
   assert.equal(f.node('settings-title').textContent, '设置中心 · 通用设置');
@@ -512,7 +531,7 @@ test('no-workspace banner accurately distinguishes full, partial and legacy host
   assert.equal(f.node('settings-no-workspace').hidden, false);
   assert.equal(
     f.node('settings-no-workspace').textContent,
-    '尚未选择工作区。可以修改通用设置；服务商、运行参数等工作区设置需要先打开工作区。',
+    '当前可修改通用设置；其余灰显页面需先打开对应工作区。',
   );
   // Partial host capabilities (provider enabled, harness/ingress/kb still disabled)
   f.state.hostCapabilities = new Set([
@@ -524,7 +543,7 @@ test('no-workspace banner accurately distinguishes full, partial and legacy host
   assert.equal(f.node('settings-tab-runtime').disabled, true);
   assert.equal(
     f.node('settings-no-workspace').textContent,
-    '尚未选择工作区。当前可用的全局设置可直接修改；其余灰显页面需要先打开工作区。',
+    '当前可用的全局设置可直接修改；其余灰显页面需先打开对应工作区。',
   );
 });
 

@@ -772,7 +772,7 @@ async fn client_control(
                 helper_binary_path: Option<String>,
             }
             let args: ReconnectArgs = params(value)?;
-            let reconnected = core
+            let reply = core
                 .workspace_ssh_reconnect(
                     args.connection_id,
                     args.remote_root,
@@ -780,10 +780,14 @@ async fn client_control(
                     args.helper_binary_path,
                 )
                 .await?;
-            Ok(json!({"reconnected": reconnected}))
+            Ok(reply)
         }
         _ => Err(RpcError::new(-32601, "unknown worker method")),
     }
+}
+
+fn default_blackboard_enabled() -> bool {
+    true
 }
 
 /// This frame is only accepted over the private supervisor pipes. Neither
@@ -794,6 +798,8 @@ pub(crate) struct WorkspaceForward {
     pub client_ref: Uuid,
     pub request: Value,
     pub team_enabled_by_default: bool,
+    #[serde(default = "default_blackboard_enabled")]
+    pub blackboard_enabled_by_default: bool,
     #[serde(default)]
     pub workspace_id: Option<Uuid>,
 }
@@ -810,6 +816,7 @@ async fn forward(core: &Core, instance: Uuid, value: Value) -> Result<Value, Rpc
             request: frame.request,
         },
         frame.team_enabled_by_default,
+        frame.blackboard_enabled_by_default,
     )
     .await
 }

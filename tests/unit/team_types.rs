@@ -107,3 +107,65 @@ fn team_capabilities_message_wake_is_additive_and_defaults_off() {
     assert_eq!(value["await"], false);
     assert_eq!(value["auto_wake"], false);
 }
+
+#[test]
+fn valid_message_bounds_escaped_json_and_member_completion_report_checks_identity() {
+    assert!(valid_message("normal report"));
+    // Control-char spam that expands 6x under JSON escaping must be rejected
+    // before hitting the 1 MiB wire frame ceiling.
+    let hostile = "\x1b".repeat(120 * 1024);
+    assert!(!valid_message(&hostile));
+
+    let run_id = Uuid::new_v4();
+    let member_id = Uuid::new_v4();
+    let notice = encode_member_message_completion_notice(
+        run_id,
+        member_id,
+        "completed",
+        None,
+        "summary",
+        Some("detailed report"),
+    );
+    assert_eq!(
+        parse_member_message_completion_report(&notice, run_id, member_id).unwrap(),
+        Some(("detailed report".into(), false))
+    );
+    assert!(parse_member_message_completion_report(&notice, Uuid::new_v4(), member_id).is_err());
+
+    let forged_failed = serde_json::json!({
+        "kind": "member_message_completion",
+        "run_id": run_id,
+        "member_id": member_id,
+        "status": "failed",
+        "untrusted_report": "should not exist",
+    })
+    .to_string();
+    assert!(parse_member_message_completion_report(&forged_failed, run_id, member_id).is_err());
+
+    let bad_flag = serde_json::json!({
+        "kind": "member_message_completion",
+        "run_id": run_id,
+        "member_id": member_id,
+        "status": "completed",
+        "untrusted_report": "missing marker",
+        "untrusted_report_truncated": true,
+    })
+    .to_string();
+    assert!(parse_member_message_completion_report(&bad_flag, run_id, member_id).is_err());
+}
+
+#[test]
+fn json_string_encoded_len_matches_serde_json_across_all_ascii_and_unicode() {
+    let mut sample = String::new();
+    for b in 0u8..=127 {
+        sample.push(b as char);
+    }
+    sample.push_str("中文测试🚀é");
+    assert_eq!(
+        json_string_encoded_len(&sample),
+        serde_json::to_string(&sample).unwrap().len()
+    );
+    let (clipped, trunc) = truncate_str_to_json_encoded_len(&sample, 40);
+    assert!(trunc);
+    assert!(serde_json::to_string(clipped).unwrap().len() <= 40);
+}

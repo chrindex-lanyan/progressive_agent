@@ -313,10 +313,10 @@ fn stream_result(
     let len = bytes.len();
     let valid = std::str::from_utf8(&bytes).is_ok();
     let text = String::from_utf8_lossy(&bytes);
-    let preview = preview_text(&text, preview_limit);
+    let (preview, preview_truncated) = crate::tools::preview_head_tail(&text, preview_limit);
     let mut value = json!({"preview":preview,"bytes":len,"sha256":digest,
-            "complete":complete,"preview_truncated":preview.len()!=text.len(),"encoding":if valid {"utf-8"} else {"lossy-utf-8"}});
-    if len > preview_limit || !valid || preview.len() != text.len() {
+            "complete":complete,"preview_truncated":preview_truncated,"encoding":if valid {"utf-8"} else {"lossy-utf-8"}});
+    if len > preview_limit || !valid || preview_truncated {
         let asset = artifact(
             bytes,
             if valid {

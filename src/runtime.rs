@@ -92,6 +92,10 @@ fn default_max_team_members() -> u32 {
     crate::team::DEFAULT_MAX_TEAM_MEMBERS as u32
 }
 
+fn default_blackboard_enabled_by_default() -> bool {
+    true
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RuntimeSettings {
@@ -133,6 +137,10 @@ pub struct RuntimeSettings {
     /// may still send this field, but it is never published as Harness state.
     #[serde(skip_serializing)]
     pub team_enabled_by_default: bool,
+    /// Startup TOML baseline for per-session blackboard default (defaults ON).
+    /// Managed globally via `workbench.settings.{get,save}`, never Harness state.
+    #[serde(default = "default_blackboard_enabled_by_default", skip_serializing)]
+    pub blackboard_enabled_by_default: bool,
     /// Maximum active (non-archived) child members allowed per session team.
     #[serde(default = "default_max_team_members")]
     pub max_team_members: u32,
@@ -164,6 +172,7 @@ impl Default for RuntimeSettings {
             progress_reminder_minutes: crate::context::DEFAULT_REMINDER_MINUTES,
             kb_wrapup_reminder: false,
             team_enabled_by_default: false,
+            blackboard_enabled_by_default: default_blackboard_enabled_by_default(),
             max_team_members: default_max_team_members(),
             approval_timeout_seconds: 86400,
             compaction: crate::compaction::CompactionSettings::default(),
@@ -232,6 +241,10 @@ impl Drop for ActivationSweep {
 
 type RuntimeStoreTask = Box<dyn FnOnce() + Send>;
 
+/// Bound concurrent in-flight member LLM requests so parallel child spawns do
+/// not stampede rate-limited enterprise gateways simultaneously.
+pub(super) const MAX_CONCURRENT_MEMBER_REQUESTS: usize = 4;
+
 pub struct RuntimeService {
     // Immutable pre-ledger evidence captured before activation, never reset by resume.
     legacy_budget: Mutex<HashMap<Uuid, crate::budget::LegacyUsage>>,
@@ -268,11 +281,13 @@ pub struct RuntimeService {
     events: broadcast::Sender<Value>,
     team_member_runs: OnceLock<Arc<ActiveRunRegistry>>,
     team_coordinator: OnceLock<std::sync::Weak<TeamCoordinator>>,
+    member_model_permits: Arc<tokio::sync::Semaphore>,
     generation: Uuid,
     coord: Mutex<Coordinator>,
     ready: AtomicBool,
     recovered: AtomicBool,
     closing: AtomicBool,
+    shutdown_token: CancellationToken,
     poisoned: AtomicBool,
     storage_poisoned: Arc<AtomicBool>,
     transcript_preview_cache: Arc<Mutex<Option<Arc<DecodedTranscriptPreview>>>>,
@@ -621,8 +636,10 @@ fn presentation_message(message: &Value, operator_model_response: bool) -> (Valu
 /// remain complete.
 fn transcript_user_display(original: &str, origin: Option<&str>) -> Value {
     let fallback = || json!({"role":"user","content":original});
-    if !matches!(origin, Some("team_completion" | "team_manual_completion"))
-        || original.len() <= TRANSCRIPT_DISPLAY_BYTES
+    if !matches!(
+        origin,
+        Some("team_completion" | "team_manual_completion" | "team_message")
+    ) || original.len() <= TRANSCRIPT_DISPLAY_BYTES
     {
         return fallback();
     }
@@ -632,6 +649,13 @@ fn transcript_user_display(original: &str, origin: Option<&str>) -> Value {
     let Some(object) = notice.as_object_mut() else {
         return fallback();
     };
+    // Only rewrite structured `member_message_completion` payloads under
+    // `team_message`; ordinary user/member JSON text stays untouched.
+    if origin == Some("team_message")
+        && object.get("kind").and_then(Value::as_str) != Some("member_message_completion")
+    {
+        return fallback();
+    }
     let Some(report) = object
         .get("untrusted_report")
         .and_then(Value::as_str)
@@ -639,20 +663,54 @@ fn transcript_user_display(original: &str, origin: Option<&str>) -> Value {
     else {
         return fallback();
     };
-    let mut end = report.len().min(TRANSCRIPT_DISPLAY_REPORT_BYTES);
-    while !report.is_char_boundary(end) {
-        end -= 1;
-    }
-    let mut preview = report[..end].to_owned();
-    preview.push_str(TRANSCRIPT_DISPLAY_REPORT_MARKER);
-    object.insert("untrusted_report".into(), json!(preview));
     object.insert("untrusted_report_truncated".into(), json!(true));
     // Display-only discriminator: the full report is available through
     // team.completion.report, not in this transcript row.
     object.insert("untrusted_report_preview".into(), json!(true));
-    match serde_json::to_string(&notice) {
-        Ok(content) => json!({"role":"user","content":content}),
-        Err(_) => fallback(),
+    let mut low = 0usize;
+    let mut high = report.len().min(TRANSCRIPT_DISPLAY_REPORT_BYTES);
+    while high > 0 && !report.is_char_boundary(high) {
+        high -= 1;
+    }
+    let mut best: Option<String> = None;
+    let build_notice = |object: &mut serde_json::Map<String, Value>, end: usize| {
+        let mut preview = report[..end].to_owned();
+        preview.push_str(TRANSCRIPT_DISPLAY_REPORT_MARKER);
+        object.insert("untrusted_report".into(), json!(preview));
+        serde_json::to_string(object).ok()
+    };
+    if let Some(encoded) = build_notice(object, high)
+        && encoded.len() <= TRANSCRIPT_DISPLAY_BYTES
+    {
+        return json!({"role":"user","content":encoded});
+    }
+    while low <= high {
+        let mut mid = low + (high - low) / 2;
+        while mid > low && !report.is_char_boundary(mid) {
+            mid -= 1;
+        }
+        if let Some(encoded) = build_notice(object, mid)
+            && encoded.len() <= TRANSCRIPT_DISPLAY_BYTES
+        {
+            best = Some(encoded);
+            if mid == high {
+                break;
+            }
+            let mut next = mid + 1;
+            while next <= high && !report.is_char_boundary(next) {
+                next += 1;
+            }
+            low = next;
+        } else {
+            if mid == 0 {
+                break;
+            }
+            high = mid - 1;
+        }
+    }
+    match best.or_else(|| build_notice(object, 0)) {
+        Some(content) => json!({"role":"user","content":content}),
+        None => fallback(),
     }
 }
 
@@ -798,6 +856,9 @@ impl RuntimeService {
             mcp_manager: OnceLock::new(),
             team_member_runs: OnceLock::new(),
             team_coordinator: OnceLock::new(),
+            member_model_permits: Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_MEMBER_REQUESTS,
+            )),
             registry: RwLock::new(registry),
             catalog_source: RwLock::new(CatalogSource::Config),
             provider_settings: None,
@@ -817,6 +878,7 @@ impl RuntimeService {
             ready: AtomicBool::new(false),
             recovered: AtomicBool::new(false),
             closing: AtomicBool::new(false),
+            shutdown_token: CancellationToken::new(),
             poisoned: AtomicBool::new(false),
             leaders: AtomicUsize::new(0),
             changed: Notify::new(),
@@ -1938,6 +2000,7 @@ impl RuntimeService {
     }
     pub fn shutdown(&self) {
         self.closing.store(true, Ordering::SeqCst);
+        self.shutdown_token.cancel();
         self.ready.store(false, Ordering::SeqCst);
         for s in self.lock().sessions.values() {
             if let Some(o) = &s.owner {
@@ -2408,7 +2471,7 @@ fn bounded_transcript_row(item: &Value, budget: usize, operator: bool) -> Result
 }
 
 pub(crate) const TRANSCRIPT_DISPLAY_BYTES: usize = 96_000;
-const TRANSCRIPT_DISPLAY_REPORT_BYTES: usize = 8 * 1024;
+const TRANSCRIPT_DISPLAY_REPORT_BYTES: usize = 32 * 1024;
 const TRANSCRIPT_DISPLAY_REPORT_MARKER: &str = "\n\n[Harness: report preview truncated for the transcript; open the team member run details to read the full report]";
 pub(crate) const TRANSCRIPT_PREVIEW_BYTES: usize = 64 * 1024;
 pub(crate) const TRANSCRIPT_TOOL_ARGS_BYTES: usize = 32 * 1024;
@@ -3046,5 +3109,44 @@ impl RuntimeService {
             })
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod display_framing_tests {
+    use super::*;
+
+    #[test]
+    fn transcript_user_display_only_rewrites_member_completion_and_bounds_escaped_size() {
+        // Ordinary JSON team_message with an `untrusted_report` key must NOT be rewritten.
+        let regular = json!({
+            "kind": "custom_payload",
+            "untrusted_report": "x".repeat(TRANSCRIPT_DISPLAY_BYTES + 4096),
+        })
+        .to_string();
+        let regular_out = transcript_user_display(&regular, Some("team_message"));
+        assert_eq!(regular_out["content"].as_str(), Some(regular.as_str()));
+
+        // Heavily escaped member_message_completion report stays strictly <= TRANSCRIPT_DISPLAY_BYTES.
+        let escaped_report = "\x1b".repeat(TRANSCRIPT_DISPLAY_BYTES);
+        let notice = json!({
+            "kind": "member_message_completion",
+            "run_id": Uuid::new_v4(),
+            "member_id": Uuid::new_v4(),
+            "status": "completed",
+            "untrusted_report": escaped_report,
+        })
+        .to_string();
+        let bounded = transcript_user_display(&notice, Some("team_message"));
+        let content = bounded["content"].as_str().unwrap();
+        assert!(
+            content.len() <= TRANSCRIPT_DISPLAY_BYTES,
+            "encoded display length {} exceeded {}",
+            content.len(),
+            TRANSCRIPT_DISPLAY_BYTES
+        );
+        let parsed: Value = serde_json::from_str(content).unwrap();
+        assert_eq!(parsed["untrusted_report_preview"], json!(true));
+        assert_eq!(parsed["untrusted_report_truncated"], json!(true));
     }
 }

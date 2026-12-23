@@ -34,8 +34,9 @@ pub struct Core {
     // Client-private events must never enter the session-wide fan-out channel.
     client_events: broadcast::Sender<wire::CoreEvent>,
     history_access: Arc<crate::history_access::HistoryAccess>,
-    // Compatibility startup baseline for directly hosted ingress (not overlays).
+    // Compatibility startup baselines for directly hosted ingress (not overlays).
     team_enabled_by_default: bool,
+    blackboard_enabled_by_default: bool,
     team_runs: Arc<ActiveRunRegistry>,
     team_recovery_ok: AtomicBool,
     readiness_gate: Mutex<()>,
@@ -233,6 +234,7 @@ pub(crate) async fn persist_harness_save(
     // Accept the former workspace field from older clients, but it can
     // no longer alter session creation policy or live Harness state.
     settings.runtime.team_enabled_by_default = false;
+    settings.runtime.blackboard_enabled_by_default = true;
     check_harness_revision(current, expected_revision)?;
     settings.validate_rpc()?;
     let next = current
@@ -452,7 +454,7 @@ pub(crate) fn map_ingress_reset_error(error: crate::ingress_settings::ResetError
 }
 impl Core {
     pub fn new(storage: Storage, max_clients: usize) -> Arc<Self> {
-        Self::new_with_session_defaults(storage, max_clients, false)
+        Self::new_with_session_defaults(storage, max_clients, false, true)
     }
 
     #[doc(hidden)]
@@ -460,6 +462,7 @@ impl Core {
         storage: Storage,
         max_clients: usize,
         team_enabled_by_default: bool,
+        blackboard_enabled_by_default: bool,
     ) -> Arc<Self> {
         let (events, _) = broadcast::channel(128);
         let (client_events, _) = broadcast::channel(128);
@@ -477,6 +480,7 @@ impl Core {
             client_events,
             history_access,
             team_enabled_by_default,
+            blackboard_enabled_by_default,
             team_runs,
             team_recovery_ok: AtomicBool::new(false),
             readiness_gate: Mutex::new(()),
@@ -1186,9 +1190,9 @@ impl Core {
         remote_root: String,
         trust_host_key_sha256: Option<String>,
         helper_binary_path: Option<String>,
-    ) -> Result<bool, RpcError> {
+    ) -> Result<Value, RpcError> {
         let Some(runtime) = self.runtime.get() else {
-            return Ok(false);
+            return Ok(json!({ "reconnected": false }));
         };
         let backend = Arc::clone(runtime.workspace_backend());
         tokio::task::spawn_blocking(move || {
@@ -2034,7 +2038,13 @@ impl Core {
             "rpc.dispatch" => {
                 let request: wire::ForwardRequest = object(params)?;
                 let response = self
-                    .dispatch_registered(instance, request, operator, self.team_enabled_by_default)
+                    .dispatch_registered(
+                        instance,
+                        request,
+                        operator,
+                        self.team_enabled_by_default,
+                        self.blackboard_enabled_by_default,
+                    )
                     .await?;
                 Ok(json!({"response":response}))
             }
@@ -2046,9 +2056,16 @@ impl Core {
         instance: Uuid,
         request: wire::ForwardRequest,
         team_enabled_by_default: bool,
+        blackboard_enabled_by_default: bool,
     ) -> Result<Value, RpcError> {
-        self.dispatch_registered(instance, request, true, team_enabled_by_default)
-            .await
+        self.dispatch_registered(
+            instance,
+            request,
+            true,
+            team_enabled_by_default,
+            blackboard_enabled_by_default,
+        )
+        .await
     }
 
     async fn dispatch_registered(
@@ -2057,6 +2074,7 @@ impl Core {
         request: wire::ForwardRequest,
         operator: bool,
         team_enabled_by_default: bool,
+        blackboard_enabled_by_default: bool,
     ) -> Result<Value, RpcError> {
         if !self.is_ready() {
             return Err(RpcError::new(wire::NOT_READY, "core is not ready"));
@@ -2074,7 +2092,13 @@ impl Core {
         }
         let subject = request.client_ref.to_string();
         Ok(self
-            .envelope_with_access(request.request, &subject, operator, team_enabled_by_default)
+            .envelope_with_access(
+                request.request,
+                &subject,
+                operator,
+                team_enabled_by_default,
+                blackboard_enabled_by_default,
+            )
             .await)
     }
 
@@ -2084,6 +2108,7 @@ impl Core {
         subject: &str,
         operator: bool,
         team_enabled_by_default: bool,
+        blackboard_enabled_by_default: bool,
     ) -> Value {
         if let Some(items) = input.as_array() {
             if items.is_empty() || items.len() > wire::MAX_BATCH_ITEMS {
@@ -2095,7 +2120,13 @@ impl Core {
             let mut output = Vec::new();
             for item in items {
                 if let Some(value) = self
-                    .single(item.clone(), subject, operator, team_enabled_by_default)
+                    .single(
+                        item.clone(),
+                        subject,
+                        operator,
+                        team_enabled_by_default,
+                        blackboard_enabled_by_default,
+                    )
                     .await
                 {
                     output.push(value);
@@ -2107,9 +2138,15 @@ impl Core {
                 Value::Array(output)
             }
         } else {
-            self.single(input, subject, operator, team_enabled_by_default)
-                .await
-                .unwrap_or(Value::Null)
+            self.single(
+                input,
+                subject,
+                operator,
+                team_enabled_by_default,
+                blackboard_enabled_by_default,
+            )
+            .await
+            .unwrap_or(Value::Null)
         }
     }
     async fn single(
@@ -2118,6 +2155,7 @@ impl Core {
         subject: &str,
         operator: bool,
         team_enabled_by_default: bool,
+        blackboard_enabled_by_default: bool,
     ) -> Option<Value> {
         if let Err(error) = wire::validate_request(&input) {
             return Some(wire::failure(Value::Null, error));
@@ -2131,6 +2169,7 @@ impl Core {
                 subject,
                 operator,
                 team_enabled_by_default,
+                blackboard_enabled_by_default,
                 id.as_ref(),
             )
             .await;
@@ -2213,11 +2252,13 @@ impl Core {
             subject,
             operator,
             self.team_enabled_by_default,
+            self.blackboard_enabled_by_default,
             None,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn business_request(
         &self,
         method: &str,
@@ -2225,6 +2266,7 @@ impl Core {
         subject: &str,
         operator: bool,
         team_enabled_by_default: bool,
+        blackboard_enabled_by_default: bool,
         request_id: Option<&Value>,
     ) -> Result<Value, RpcError> {
         if method.starts_with("job.") {
@@ -3651,9 +3693,11 @@ impl Core {
             "team.message.list" => {
                 let args: ListTeamMessages = object(params)?;
                 let limit = args.limit.unwrap_or(100);
+                const LIST_FRAME_BUDGET_BYTES: usize = crate::wire::MAX_FRAME_BYTES / 2;
+                const SINGLE_MESSAGE_MAX_BYTES: usize = LIST_FRAME_BUDGET_BYTES - 64;
                 let messages = self
                     .with_store(move |store| {
-                        store
+                        let all = store
                             .messages(args.session_id, args.member_id, limit)?
                             .into_iter()
                             .map(|message| {
@@ -3668,7 +3712,90 @@ impl Core {
                                 }
                                 Ok(value)
                             })
-                            .collect::<Result<Vec<_>, RpcError>>()
+                            .collect::<Result<Vec<_>, RpcError>>()?;
+                        let mut kept_rev = Vec::with_capacity(all.len());
+                        let mut used_bytes = 2usize;
+                        for mut value in all.into_iter().rev() {
+                            let mut row_bytes = serde_json::to_vec(&value)
+                                .map(|b| b.len())
+                                .unwrap_or(usize::MAX);
+                            if row_bytes > SINGLE_MESSAGE_MAX_BYTES
+                                && let Some(content) = value
+                                    .get("content")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
+                            {
+                                value["content_truncated"] = json!(true);
+                                value["content"] = json!("");
+                                let overhead = serde_json::to_vec(&value)
+                                    .map(|b| b.len())
+                                    .unwrap_or(SINGLE_MESSAGE_MAX_BYTES);
+                                let content_budget =
+                                    SINGLE_MESSAGE_MAX_BYTES.saturating_sub(overhead) + 2;
+                                // Keep `member_message_completion` payloads valid JSON
+                                // by shrinking only `untrusted_report` when possible.
+                                let compacted = serde_json::from_str::<Value>(&content)
+                                    .ok()
+                                    .and_then(|mut parsed| {
+                                        let obj = parsed.as_object_mut()?;
+                                        if obj.get("kind").and_then(Value::as_str)
+                                            != Some("member_message_completion")
+                                        {
+                                            return None;
+                                        }
+                                        let report = obj
+                                            .get("untrusted_report")
+                                            .and_then(Value::as_str)
+                                            .map(str::to_owned)?;
+                                        obj.insert("untrusted_report".into(), json!(""));
+                                        obj.insert(
+                                            "untrusted_report_truncated".into(),
+                                            json!(true),
+                                        );
+                                        let base_str = serde_json::to_string(&*obj).ok()?;
+                                        let base_outer =
+                                            crate::team::json_string_encoded_len(&base_str);
+                                        // Double-escaping expands report at most 2x beyond single escape.
+                                        let inner_budget = content_budget
+                                            .saturating_sub(base_outer)
+                                            .saturating_sub(64)
+                                            / 2;
+                                        let (clipped, _) =
+                                            crate::team::truncate_str_to_json_encoded_len(
+                                                &report,
+                                                inner_budget,
+                                            );
+                                        obj.insert("untrusted_report".into(), json!(clipped));
+                                        let candidate = serde_json::to_string(&*obj).ok()?;
+                                        (crate::team::json_string_encoded_len(&candidate)
+                                            <= content_budget)
+                                            .then_some(candidate)
+                                    });
+                                let final_content = match compacted {
+                                    Some(json_notice) => json_notice,
+                                    None => crate::team::truncate_str_to_json_encoded_len(
+                                        &content,
+                                        content_budget,
+                                    )
+                                    .0
+                                    .to_owned(),
+                                };
+                                value["content"] = json!(final_content);
+                                row_bytes = serde_json::to_vec(&value)
+                                    .map(|b| b.len())
+                                    .unwrap_or(usize::MAX);
+                            }
+                            if !kept_rev.is_empty()
+                                && used_bytes.saturating_add(row_bytes + 1)
+                                    > LIST_FRAME_BUDGET_BYTES
+                            {
+                                break;
+                            }
+                            used_bytes = used_bytes.saturating_add(row_bytes + 1);
+                            kept_rev.push(value);
+                        }
+                        kept_rev.reverse();
+                        Ok(kept_rev)
                     })
                     .await?;
                 Ok(Value::Array(messages))
@@ -3763,7 +3890,7 @@ impl Core {
                 let args: InvokeTeamMember = object(params)?;
                 if !crate::team::valid_message(&args.input) {
                     return Err(RpcError::invalid_params(
-                        "member input must be nonblank and at most 32 KiB",
+                        "member input must be nonblank and at most 256 KiB",
                     ));
                 }
                 let task_id = args.task_id;
@@ -4253,12 +4380,14 @@ impl Core {
                         selected
                     };
                     let team_enabled = operator && team_enabled_by_default;
+                    let blackboard_enabled = operator && blackboard_enabled_by_default;
                     let session = store.create_session_with_defaults(
                         args.operation_id,
                         args.title.as_deref(),
                         selection,
                         args.interactive.unwrap_or(true),
                         team_enabled,
+                        blackboard_enabled,
                     )?;
                     let event = store.events(session.id, 0, 1)?.into_iter().next();
                     Ok::<_, RpcError>((session, event))

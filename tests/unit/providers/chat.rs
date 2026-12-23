@@ -1488,6 +1488,9 @@ fn common_transient_provider_error_codes_retry_without_reading_messages() {
     for code in [
         "rate_limit",
         "too_many_requests",
+        "throttled",
+        "concurrency_limit_exceeded",
+        "too_many_concurrent_requests",
         "internal_server_error",
         "service_unavailable_error",
         "server_overloaded",
@@ -1495,12 +1498,52 @@ fn common_transient_provider_error_codes_retry_without_reading_messages() {
         "engine_overloaded",
         "server_busy",
         "gateway_timeout",
+        "upstream_error",
+        "bad_gateway",
+        "capacity_exceeded",
+        "temporarily_unavailable",
         "timeout",
         "timeout_error",
     ] {
         let error = classify_provider_error(Some(code), "provider_error");
         assert!(error.is_retryable(), "{code} must be retryable: {error}");
     }
+    for code in [
+        "missing_done",
+        "missing_finish",
+        "missing_terminal",
+        "missing_stop_reason",
+        "unterminated_sse_event",
+        "provider_aborted",
+        "plugin_exited",
+    ] {
+        let error = fail("incomplete", code);
+        assert!(
+            error.is_retryable(),
+            "mid-stream incomplete {code} must be retryable"
+        );
+        assert_eq!(
+            error.retry_policy(),
+            RetryPolicy::Once,
+            "mid-stream incomplete {code} must retry at most once"
+        );
+    }
+    for code in [
+        "output_length",
+        "restricted_output",
+        "context_window_exceeded",
+    ] {
+        let error = fail("incomplete", code);
+        assert!(
+            !error.is_retryable(),
+            "semantic incomplete {code} must not be retryable"
+        );
+    }
+    let mut headers = HeaderMap::new();
+    headers.insert(reqwest::header::RETRY_AFTER, "7".parse().unwrap());
+    assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(7)));
+    headers.insert(reqwest::header::RETRY_AFTER, "999".parse().unwrap());
+    assert_eq!(parse_retry_after(&headers), Some(MAX_RETRY_AFTER));
 }
 
 #[tokio::test]

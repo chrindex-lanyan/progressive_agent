@@ -146,6 +146,8 @@ async fn wait_deadline(not_after: Option<std::time::Instant>) {
 
 struct Inner {
     selected_read_file: Option<PathBuf>,
+    read_only_external_dir: bool,
+    excluded_external_roots: Vec<PathBuf>,
     blackboard_only: bool,
     root: Dir,
     root_path: PathBuf,
@@ -522,6 +524,91 @@ fn check_search_start_path(path: &Path) -> Result<(), ToolError> {
     Ok(())
 }
 
+pub(crate) fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
+pub(crate) fn expand_home_path(raw: &str) -> PathBuf {
+    if raw == "~"
+        && let Some(home) = user_home_dir()
+    {
+        return home;
+    }
+    if let Some(rest) = raw.strip_prefix("~/")
+        && let Some(home) = user_home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(raw)
+}
+
+fn is_safe_baseline_env_key(name: &str) -> bool {
+    // Only inherited-only baseline keys rejected by `safe_environment_name` may
+    // skip the cross-workspace absolute-path environment risk check.
+    matches!(name, "PATH" | "CARGO_HOME" | "RUSTUP_HOME" | "GOPATH")
+}
+
+fn is_non_sensitive_home_path(path: &Path, protection: &Protection) -> bool {
+    let Some(home) = user_home_dir() else {
+        return false;
+    };
+    let home_canon = std::fs::canonicalize(&home).unwrap_or_else(|_| home.clone());
+    if !path.is_absolute()
+        || path.components().any(|c| matches!(c, Component::ParentDir))
+        || (!path.starts_with(&home) && !path.starts_with(&home_canon))
+    {
+        return false;
+    }
+    if check_external_file_path(path).is_err() || protection.contains(path) {
+        return false;
+    }
+    let resolved = match std::fs::canonicalize(path) {
+        Ok(canon) => canon,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let mut tail = Vec::new();
+            let mut cur = path;
+            let canon_ancestor = loop {
+                if let Ok(canon) = std::fs::canonicalize(cur) {
+                    break Some(canon);
+                }
+                // Fail closed if any non-canonicalizable component exists as a
+                // dangling symlink (or cannot be inspected cleanly).
+                match std::fs::symlink_metadata(cur) {
+                    Ok(_) => return false,
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => return false,
+                    Err(_) => {}
+                }
+                let Some(name) = cur.file_name() else {
+                    break None;
+                };
+                tail.push(name.to_os_string());
+                let Some(parent) = cur.parent() else {
+                    break None;
+                };
+                cur = parent;
+            };
+            let Some(mut resolved) = canon_ancestor else {
+                return false;
+            };
+            for part in tail.into_iter().rev() {
+                resolved.push(part);
+            }
+            resolved
+        }
+        Err(_) => return false,
+    };
+    if (!resolved.starts_with(&home) && !resolved.starts_with(&home_canon))
+        || check_external_file_path(&resolved).is_err()
+        || protection.contains(&resolved)
+    {
+        return false;
+    }
+    true
+}
+
 fn check_external_file_path(path: &Path) -> Result<(), ToolError> {
     check_sensitive(path)?;
     if [
@@ -539,11 +626,61 @@ fn check_external_file_path(path: &Path) -> Result<(), ToolError> {
     {
         return Err(err("sensitive_path_denied"));
     }
+    // Protect critical privacy directories and credential files under $HOME.
+    if let Some(home) = user_home_dir() {
+        let home_canon = std::fs::canonicalize(&home).unwrap_or_else(|_| home.clone());
+        let rel = path
+            .strip_prefix(&home)
+            .or_else(|_| path.strip_prefix(&home_canon))
+            .ok();
+        if let Some(rel) = rel {
+            const SENSITIVE_HOME_REL: &[&str] = &[
+                ".ssh",
+                ".gnupg",
+                ".aws",
+                ".azure",
+                ".kube",
+                ".docker",
+                ".gcloud",
+                ".config/gcloud",
+                ".config/gh",
+                ".config/hub",
+                ".password-store",
+                ".local/share/keyrings",
+                ".local/share/kwalletd",
+                ".local/share/kcookiejar",
+                ".mozilla",
+                ".config/google-chrome",
+                ".config/chromium",
+                ".config/BraveSoftware",
+                ".config/microsoft-edge",
+                ".cargo/credentials",
+                ".cargo/credentials.toml",
+                ".gem/credentials",
+                ".bash_history",
+                ".zsh_history",
+                ".python_history",
+                ".local/share/app.progressiveagent.desktop",
+                ".local/state/progressive-agent",
+                ".progressive-agent",
+                ".progressive-agent-server",
+                ".progressive_agent",
+            ];
+            if SENSITIVE_HOME_REL.iter().any(|p| rel.starts_with(p)) {
+                return Err(err("sensitive_path_denied"));
+            }
+        }
+    }
     // Workbenches may live outside this process's own configured data directory.
     for ancestor in path.ancestors() {
         if matches!(
             ancestor.file_name().and_then(|name| name.to_str()),
-            Some(".progressive-agent" | ".progressive-agent-server" | "provider-keys")
+            Some(
+                ".progressive-agent"
+                    | ".progressive-agent-server"
+                    | ".progressive_agent"
+                    | "provider-keys"
+            )
         ) || ancestor.join("instance.lock").is_file()
             && ancestor.join("storage.sqlite3").is_file()
             || ancestor.join("registry.lock").is_file() && ancestor.join("registry.json").is_file()
@@ -725,6 +862,15 @@ impl Inner {
         self.check_scanned_handle_location(fd, expected, false)
     }
 
+    fn is_excluded_external_path(&self, absolute: &Path) -> bool {
+        self.read_only_external_dir
+            && (check_external_file_path(absolute).is_err()
+                || self
+                    .excluded_external_roots
+                    .iter()
+                    .any(|root| absolute.starts_with(root)))
+    }
+
     fn check_scanned_handle_location(
         &self,
         fd: i32,
@@ -736,8 +882,16 @@ impl Inner {
         // alias races in addition to cap-std's root-bounded resolution.
         let actual = std::fs::read_link(format!("/proc/self/fd/{fd}"))
             .map_err(|_| err("handle_location_unavailable"))?;
-        if self.selected_read_file.is_some() {
+        if self.selected_read_file.is_some() || self.read_only_external_dir {
             check_external_file_path(&actual)?;
+            if self.read_only_external_dir
+                && self
+                    .excluded_external_roots
+                    .iter()
+                    .any(|root| actual.starts_with(root))
+            {
+                return Err(err("sensitive_path_denied"));
+            }
         }
         if self.protection()?.contains(&actual) {
             return Err(err("harness_path_protected"));
@@ -994,14 +1148,17 @@ fn command_context_risks(
         v.contains("://")
             || v.contains("$(")
             || v.contains(char::from(96))
-            // PATH is an operator-allowlisted search list overwritten inside
-            // bwrap, not a single target path; freeze_environment rejects model
-            // overrides and shell-injection checks above still apply.
-            || (!name.eq_ignore_ascii_case("PATH")
-                && ((Path::new(v).is_absolute() && !Path::new(v).starts_with(root))
-                    || Path::new(v)
-                        .components()
-                        .any(|c| matches!(c, Component::ParentDir))))
+            // Host PATH is frozen/overwritten by the sandbox and may legitimately
+            // contain relative parent segments like `/opt/foo/../bar`.
+            || (name != "PATH"
+                && Path::new(v)
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir)))
+            // PATH and baseline user-home/toolchain env vars are safe host
+            // prefixes; model overrides remain rejected by freeze_environment.
+            || (!is_safe_baseline_env_key(name)
+                && Path::new(v).is_absolute()
+                && !Path::new(v).starts_with(root))
     }) {
         reasons.push("command_environment_risk".into());
     }
@@ -1155,13 +1312,16 @@ fn command_risks(
     }) {
         add("command_protected_target");
     }
-    // Conservative: outside path arguments may hide writes in a nominally
-    // read-oriented program. cwd itself is separately capability validated.
+    // Outside path arguments may hide writes in a nominally read-oriented
+    // program; non-sensitive user-home toolchain/file paths are exempted here
+    // while sensitive privacy paths remain caught by command_credentials /
+    // command_protected_target / bwrap masks.
     if path_words.iter().any(|w| {
-        (Path::new(w).is_absolute() && !Path::new(w).starts_with(root))
-            || Path::new(w)
-                .components()
-                .any(|c| matches!(c, Component::ParentDir))
+        let p = Path::new(w);
+        p.components().any(|c| matches!(c, Component::ParentDir))
+            || (p.is_absolute()
+                && !p.starts_with(root)
+                && !is_non_sensitive_home_path(p, protection))
     }) {
         add("command_cross_workspace");
     }

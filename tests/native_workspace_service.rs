@@ -118,6 +118,7 @@ max_output_tokens = 4096
             data: self.state.clone(),
             default_workspace: None,
             team_enabled_by_default: false,
+            blackboard_enabled_by_default: true,
             provider_data: None,
             provider_credential_paths: vec![self.config.with_extension("key")],
             roots: vec![self.allowed.clone()],
@@ -1451,26 +1452,47 @@ async fn oversized_preview(overflow_in_worker: bool) {
                 "model.preview",
                 json!({
                     "session_id":id,"run_id":id,"step_id":id,"attempt_id":id,
-                    "preview":{"type":"preview","message":{"role":"assistant","content":""}}
+                    "preview":{"type":"preview","message":{
+                        "role":"assistant","content":"",
+                        "tool_calls":[{"id":"call-1","type":"function","function":{"name":"unknown_noop","arguments":""}}]
+                    }}
                 })
             ),
         }),
     );
-    // At the exact worker limit, replacing client_ref with workspace_id
+    // Live text/reasoning previews are bounded at 256 KiB; exercise the exact
+    // worker/socket MAX_FRAME_BYTES overflow fallback via a large streaming tool_calls
+    // payload. At the exact worker limit, replacing client_ref with workspace_id
     // makes only the outer frame two bytes too long.
-    let content = "a"
+    let args = "a"
         .repeat(wire::MAX_FRAME_BYTES - empty.to_string().len() + usize::from(overflow_in_worker));
-    let (headers, reply) = chat_reply(json!({"role":"assistant","content":content}), "stop");
+    let (headers, reply) = chat_reply(
+        json!({
+            "role":"assistant",
+            "content":"",
+            "tool_calls":[{"index":0,"id":"call-1","type":"function","function":{"name":"unknown_noop","arguments":args}}]
+        }),
+        "tool_calls",
+    );
     let (preview, finish) = reply.split_at(reply.find("\n\n").unwrap() + 2);
     let (preview, finish) = (preview.to_owned(), finish.to_owned());
     let release = Arc::new(Notify::new());
     let finish_gate = release.clone();
+    let call_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let model = Router::new().route(
         "/chat/completions",
         post(move || {
-            let (preview, finish, finish_gate) =
-                (preview.clone(), finish.clone(), finish_gate.clone());
+            let (preview, finish, finish_gate, call_count) = (
+                preview.clone(),
+                finish.clone(),
+                finish_gate.clone(),
+                call_count.clone(),
+            );
             async move {
+                if call_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+                    let (h, ok) = chat_reply(json!({"role":"assistant","content":"ok"}), "stop");
+                    return (h, axum::body::Body::from(ok));
+                }
                 let body = futures_util::stream::iter([Ok::<_, std::convert::Infallible>(preview)])
                     .chain(futures_util::stream::once(async move {
                         finish_gate.notified().await;
@@ -2341,7 +2363,23 @@ async fn host_and_scoped_settings_saves_hot_reload_into_already_running_sibling_
     run_one_turn(&mut client, &b, &session_b_v2, 1, "check host hot reload").await;
     {
         let requests = model.requests.lock().unwrap();
-        let req = requests.last().unwrap();
+        let req = requests
+            .iter()
+            .rev()
+            .find(|r| {
+                r["messages"][0]["content"]
+                    .as_str()
+                    .is_some_and(|s| !s.starts_with("Generate a concise conversation title"))
+                    && r["messages"].as_array().is_some_and(|ms| {
+                        ms.iter().any(|m| {
+                            m["role"] == "user"
+                                && m["content"]
+                                    .as_str()
+                                    .is_some_and(|c| c.contains("check host hot reload"))
+                        })
+                    })
+            })
+            .expect("main turn request recorded");
         assert_eq!(req["model"], "loopback-hot-v2", "{req}");
         let system = req["messages"][0]["content"].as_str().unwrap();
         assert!(system.contains("HOST_HOT_PROMPT_V1"), "{system}");
@@ -2409,7 +2447,23 @@ async fn host_and_scoped_settings_saves_hot_reload_into_already_running_sibling_
     .await;
     {
         let requests = model.requests.lock().unwrap();
-        let req = requests.last().unwrap();
+        let req = requests
+            .iter()
+            .rev()
+            .find(|r| {
+                r["messages"][0]["content"]
+                    .as_str()
+                    .is_some_and(|s| !s.starts_with("Generate a concise conversation title"))
+                    && r["messages"].as_array().is_some_and(|ms| {
+                        ms.iter().any(|m| {
+                            m["role"] == "user"
+                                && m["content"]
+                                    .as_str()
+                                    .is_some_and(|c| c.contains("check scoped A hot reload"))
+                        })
+                    })
+            })
+            .expect("scoped main turn request recorded");
         assert_eq!(req["model"], "loopback-hot-v3", "{req}");
         let system = req["messages"][0]["content"].as_str().unwrap();
         assert!(system.contains("SCOPED_A_HOT_PROMPT_V2"), "{system}");

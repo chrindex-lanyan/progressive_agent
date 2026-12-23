@@ -201,7 +201,7 @@ fn insert_missing_tool_evidence(
     Ok(inserted)
 }
 
-const MAX_CLOSING_TEXT_BYTES: usize = MAX_MESSAGE_BYTES.saturating_sub(512);
+const MAX_CLOSING_TEXT_BYTES: usize = 64 * 1024;
 
 fn bounded_closing_text(content: &str) -> Option<String> {
     if content.trim().is_empty() {
@@ -2073,7 +2073,7 @@ impl Storage {
     ) -> std::result::Result<SendMessageOutcome, RpcError> {
         if !valid_message(content) {
             return Err(RpcError::invalid_params(
-                "team message must be nonblank and at most 32 KiB",
+                "team message must be nonblank and at most 256 KiB",
             ));
         }
         if recipient_member_id.is_none() {
@@ -2863,7 +2863,7 @@ impl Storage {
         }
         if !valid_message(input) {
             return Err(RpcError::invalid_params(
-                "member input must be nonblank and at most 32 KiB",
+                "member input must be nonblank and at most 256 KiB",
             ));
         }
         if let Some(selection) = selection {
@@ -3066,7 +3066,7 @@ impl Storage {
         }
         if !valid_message(input) {
             return Err(RpcError::invalid_params(
-                "member input must be nonblank and at most 32 KiB",
+                "member input must be nonblank and at most 256 KiB",
             ));
         }
         if let Some(selection) = selection {
@@ -5179,7 +5179,7 @@ impl Storage {
         report: Option<&str>,
     ) -> std::result::Result<(), RpcError> {
         if run.task_id.is_none() {
-            Self::insert_member_message_completion_notice(tx, session, run, completion)
+            Self::insert_member_message_completion_notice(tx, session, run, completion, report)
         } else if run.dispatch_id.is_some() {
             Self::insert_auto_completion_notice(tx, session, run, completion, report).map(|_| ())
         } else {
@@ -5195,6 +5195,7 @@ impl Storage {
         session: Uuid,
         run: &MemberRun,
         completion: &CompletionView,
+        report: Option<&str>,
     ) -> std::result::Result<(), RpcError> {
         if run.task_id.is_some() {
             return Ok(());
@@ -5206,12 +5207,14 @@ impl Storage {
             |row| uuid_column(row, 0),
         ).optional().map_err(storage_error)?;
         let Some(leader) = leader else { return Ok(()) };
-        let content = json!({
-            "kind":"member_message_completion", "run_id":run.id, "member_id":run.member_id,
-            "status":completion.status, "error_code":completion.error_code,
-            "untrusted_summary":completion.summary,
-        })
-        .to_string();
+        let content = encode_member_message_completion_notice(
+            run.id,
+            run.member_id,
+            &completion.status,
+            completion.error_code.as_deref(),
+            &completion.summary,
+            report,
+        );
         let id = completion.id.to_string();
         tx.execute(
             "INSERT INTO team_messages(id,team_id,member_id,sender_member_id,recipient_member_id,role,content,status,created_at)
@@ -6830,7 +6833,7 @@ impl Storage {
                 "SELECT completion.id,completion.member_id,completion.run_id,completion.task_id,
                         completion.status,completion.summary,completion.error_kind,
                         completion.error_code,completion.created_at,notice.id,
-                        CASE WHEN notice.origin IN ('team_completion','team_manual_completion')
+                        CASE WHEN notice.origin IN ('team_completion','team_manual_completion','team_message')
                                    AND instr(notice.content,'\"untrusted_report\":') > 0
                              THEN 1 ELSE 0 END
                  FROM team_completions completion
@@ -6874,7 +6877,7 @@ impl Storage {
         let row = self
             .db
             .query_row(
-                "SELECT notice.origin,notice.content
+                "SELECT completion.run_id,completion.member_id,notice.origin,notice.content
                  FROM team_completions completion
                  JOIN teams team ON team.id=completion.team_id
                  JOIN inputs notice ON notice.id=completion.id
@@ -6883,11 +6886,18 @@ impl Storage {
                    AND notice.created_at=completion.created_at
                  WHERE completion.id=?1 AND team.root_session_id=?2",
                 params![completion_id.to_string(), session.to_string()],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
             )
             .optional()
             .map_err(storage_error)?;
-        let Some((origin, content)) = row else {
+        let Some((run_id, member_id, origin, content)) = row else {
             return Err(RpcError::new(NOT_FOUND, "team completion not found"));
         };
         let invalid = || {
@@ -6917,6 +6927,12 @@ impl Storage {
                 }
                 let truncated = source.untrusted_report_truncated;
                 Ok(source.untrusted_report.map(|text| (text, truncated)))
+            }
+            "team_message" => {
+                let run_id = Uuid::parse_str(&run_id).map_err(|_| invalid())?;
+                let member_id = Uuid::parse_str(&member_id).map_err(|_| invalid())?;
+                parse_member_message_completion_report(&content, run_id, member_id)
+                    .map_err(|_| invalid())
             }
             _ => Ok(None),
         }
@@ -7024,7 +7040,7 @@ impl Storage {
         }
         if !valid_message(task) {
             return Err(RpcError::invalid_params(
-                "task must be nonblank and at most 32 KiB",
+                "task must be nonblank and at most 256 KiB",
             ));
         }
         if let Some(selection) = model_selection {

@@ -1033,6 +1033,23 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
   scroller.addEventListener('pointerdown',holdCard,{capture:true,passive:true});
   scroller.addEventListener('click',event=>{observeOuterScroll();holdCard(event);syncHistoryControls();rememberScroll();},{capture:true});
   scroller.addEventListener('focusin',event=>{if(!restoringFocus)holdCard(event);});
+  let scrollSyncRaf=0;
+  function cancelPendingScrollSync(){
+    if(scrollSyncRaf&&typeof globalThis.cancelAnimationFrame==='function'){
+      globalThis.cancelAnimationFrame(scrollSyncRaf);
+      scrollSyncRaf=0;
+    }
+  }
+  function scheduleScrollSync(){
+    if(typeof globalThis.requestAnimationFrame!=='function'){
+      syncHistoryControls();rememberScroll();
+      return;
+    }
+    if(!scrollSyncRaf)scrollSyncRaf=globalThis.requestAnimationFrame(()=>{
+      scrollSyncRaf=0;
+      observeOuterScroll();syncHistoryControls();
+    });
+  }
   scroller.addEventListener('wheel',event=>{
     if(event.ctrlKey||!(event.deltaY||event.deltaX))return;
     const box=nestedViewport(event.target);
@@ -1046,7 +1063,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       if(atBottom()&&atDataTail())follow();
       else{maybeScrollLoad('down');maybeSlideFoldWindows('down');}
     }else return;
-    syncHistoryControls();rememberScroll();
+    scheduleScrollSync();
   },{passive:true});
   scroller.addEventListener('scroll',event=>{
     if(event.target===scroller){
@@ -1061,7 +1078,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       if(box!==thinking||box.scrollTop!==liveThinkingTop)hold(box);
       if(box===thinking)liveThinkingTop=box.scrollTop;
     }
-    syncHistoryControls();rememberScroll();
+    scheduleScrollSync();
   },{capture:true,passive:true});
   scroller.addEventListener('keydown',event=>{
     if(event.ctrlKey||event.altKey||event.metaKey)return;
@@ -1075,7 +1092,14 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       }
     }
   });
-  function clearTranscript(){runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();turnGroupsByKey.clear();reasoningNodesByKey.clear();turnFoldOpen.clear();windowRevision=0;windowUnitKeys=[];lastWindow={start:0,end:0,total:0};pendingJump=null;windowShiftDirection=null;foldOps=null;lastRunsState=null;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
+  let previewRaf=0;
+  function cancelPendingPreviewFrame(){
+    if(previewRaf&&typeof globalThis.cancelAnimationFrame==='function'){
+      globalThis.cancelAnimationFrame(previewRaf);
+      previewRaf=0;
+    }
+  }
+  function clearTranscript(){cancelPendingPreviewFrame();cancelPendingScrollSync();runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();turnGroupsByKey.clear();reasoningNodesByKey.clear();turnFoldOpen.clear();windowRevision=0;windowUnitKeys=[];lastWindow={start:0,end:0,total:0};pendingJump=null;windowShiftDirection=null;foldOps=null;lastRunsState=null;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
   function initialHistory(scroller,transcript,session){
     const welcome=$('transcript-empty');
     welcome.hidden=!!session||rowsByKey.size>0;
@@ -1757,6 +1781,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     rememberScroll();
   }
   function renderConversation(beforeTail){
+    cancelPendingPreviewFrame();
     // Native scroll position changes before the browser delivers its event.
     observeOuterScroll();
     const waiting=awaitingQuestion();
@@ -1765,10 +1790,19 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     renderInterruptedPreviews();
     finishConversation(waiting,beforeTail);
   }
-  function renderPreviewFrame(){
+  function flushPreviewFrame(){
+    previewRaf=0;
     observeOuterScroll();
     renderLivePreview(state.preview);
     finishConversation(awaitingQuestion());
+  }
+  function renderPreviewFrame(){
+    if(!state.preview||typeof globalThis.requestAnimationFrame!=='function'){
+      cancelPendingPreviewFrame();
+      flushPreviewFrame();
+      return;
+    }
+    if(!previewRaf)previewRaf=globalThis.requestAnimationFrame(flushPreviewFrame);
   }
   function sessions(header=sessionHeader(state)){
     const activePendingId=pendingApprovalId(state)?state.session?.id??null:null;

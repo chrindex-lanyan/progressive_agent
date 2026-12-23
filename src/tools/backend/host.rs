@@ -120,6 +120,8 @@ impl ToolHost {
         };
         let inner = Arc::new(Inner {
             selected_read_file: None,
+            read_only_external_dir: false,
+            excluded_external_roots: Vec::new(),
             blackboard_only: false,
             root,
             root_path,
@@ -184,10 +186,86 @@ impl ToolHost {
         Ok(move |path: &Path| snapshot.contains(path))
     }
 
+    pub(crate) fn expand_home_path(raw: &str) -> PathBuf {
+        super::expand_home_path(raw)
+    }
+
     pub(crate) fn outside_workspace(&self, path: &Path) -> bool {
         path.is_absolute()
             && !path.starts_with(&self.inner.root_path)
             && !path.starts_with(&self.inner.root_alias)
+    }
+
+    /// Bind one non-sensitive directory inside `$HOME` for read-only
+    /// inspection (`file.list`, `file.glob`, `file.search`, `file.read`).
+    pub(crate) fn selected_home_dir_reader(
+        &self,
+        dir: &Path,
+        extra_excluded_roots: &[PathBuf],
+    ) -> Result<Self, ToolError> {
+        if self.inner.selected_read_file.is_some()
+            || self.inner.read_only_external_dir
+            || !self.outside_workspace(dir)
+            || dir.as_os_str().len() > MAX_PATH
+            || dir
+                .components()
+                .any(|part| matches!(part, Component::ParentDir))
+        {
+            return Err(err("outside_workspace"));
+        }
+        let Some(home) = super::user_home_dir() else {
+            return Err(err("outside_workspace"));
+        };
+        let home_canon = std::fs::canonicalize(&home).unwrap_or_else(|_| home.clone());
+        if !dir.starts_with(&home) && !dir.starts_with(&home_canon) {
+            return Err(err("outside_workspace"));
+        }
+        check_external_file_path(dir)?;
+        let canonical = dir.canonicalize().map_err(io_error)?;
+        if !canonical.is_dir() {
+            return Err(err("not_directory"));
+        }
+        if !canonical.starts_with(&home) && !canonical.starts_with(&home_canon) {
+            return Err(err("outside_workspace"));
+        }
+        check_external_file_path(&canonical)?;
+        let mut excluded_roots = Vec::new();
+        for root in extra_excluded_roots {
+            excluded_roots.push(root.clone());
+            if let Ok(canon_root) = std::fs::canonicalize(root)
+                && !excluded_roots.contains(&canon_root)
+            {
+                excluded_roots.push(canon_root);
+            }
+        }
+        if excluded_roots
+            .iter()
+            .any(|root| dir.starts_with(root) || canonical.starts_with(root))
+        {
+            return Err(err("sensitive_path_denied"));
+        }
+        let protection = self.inner.snapshot_live_protection()?;
+        if protection.contains(dir) || protection.contains(&canonical) {
+            return Err(err("harness_path_protected"));
+        }
+        let mut reader = Self::with_root(&canonical, self.inner.settings.clone(), BTreeMap::new())?;
+        {
+            let inner = Arc::get_mut(&mut reader.inner).expect("new host is not shared");
+            inner.protection = self.inner.protection.clone();
+            inner.read_only_external_dir = true;
+            inner.excluded_external_roots = excluded_roots;
+        }
+        // Re-verify the opened root handle after binding so a symlink swap
+        // between `canonicalize` and `open_ambient_dir` cannot escape `$HOME`
+        // or expose a protected/sensitive directory.
+        let opened_root = &reader.inner.root_path;
+        if !opened_root.starts_with(&home) && !opened_root.starts_with(&home_canon) {
+            return Err(err("outside_workspace"));
+        }
+        reader
+            .inner
+            .check_handle_location(reader.inner.root.as_raw_fd(), Path::new("."))?;
+        Ok(reader)
     }
 
     /// Bind one known ordinary file, sharing the live credential and harness exclusions.
@@ -347,6 +425,14 @@ impl ToolHost {
         if let Some(path) = &self.inner.selected_read_file
             && (name != "file.read"
                 || arguments["path"].as_str().map(Path::new) != Some(path.as_path()))
+        {
+            return Err(err("outside_workspace"));
+        }
+        if self.inner.read_only_external_dir
+            && !matches!(
+                name,
+                "file.list" | "file.glob" | "file.search" | "file.read"
+            )
         {
             return Err(err("outside_workspace"));
         }
@@ -756,12 +842,14 @@ impl ToolHost {
         } else {
             plan_policy(&plan)
         };
-        let instruction_scopes =
-            if self.inner.selected_read_file.is_some() || self.inner.blackboard_only {
-                Vec::new()
-            } else {
-                instruction_scopes(&plan)
-            };
+        let instruction_scopes = if self.inner.selected_read_file.is_some()
+            || self.inner.read_only_external_dir
+            || self.inner.blackboard_only
+        {
+            Vec::new()
+        } else {
+            instruction_scopes(&plan)
+        };
         let mut p = PreparedTool {
             call_id,
             name: name.into(),

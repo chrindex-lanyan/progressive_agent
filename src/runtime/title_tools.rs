@@ -4,7 +4,7 @@ use crate::storage::{TITLE_EVENT, TITLE_MAX_CHARS, normalize_automatic_title};
 
 pub(super) const NAME: &str = "set_session_title";
 /// Fire one out-of-context automatic title request when a long unnamed run reaches this step.
-pub(super) const STEP_TITLE_TRIGGER: u32 = 40;
+pub(super) const STEP_TITLE_TRIGGER: u32 = 12;
 const TITLE_INFER_TIMEOUT: Duration = Duration::from_secs(15);
 const TITLE_INFER_SYSTEM: &str = "Generate a concise conversation title (at most 24 characters) in the same language as the user's message. Summarize the topic without personal data or secrets. Output ONLY the plain title text with no quotes, markdown, or prefix.";
 
@@ -94,6 +94,11 @@ fn clean_inferred_title(raw: &str) -> Option<String> {
     normalize_automatic_title(&bounded)
 }
 
+fn title_infer_lock(runtime: &RuntimeService, session: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+    let mut coord = runtime.lock();
+    Arc::clone(&coord.sessions.entry(session).or_default().title_infer_lock)
+}
+
 async fn infer_out_of_context(
     runtime: &RuntimeService,
     session: Uuid,
@@ -101,21 +106,16 @@ async fn infer_out_of_context(
     client: Arc<ChatClient>,
     base_config: ProviderConfig,
 ) -> Option<String> {
+    if !runtime.available() {
+        return None;
+    }
     let (user_text, assistant_text) = runtime
         .db(move |store| store.title_context_for_run(session, run))
         .await
         .ok()??;
-    let mut excerpt = format!(
-        "User message:
-{user_text}"
-    );
+    let mut excerpt = format!("User message:\n{user_text}");
     if let Some(reply) = assistant_text {
-        excerpt.push_str(
-            "
-
-Assistant reply:
-",
-        );
+        excerpt.push_str("\n\nAssistant reply:\n");
         excerpt.push_str(&reply);
     }
     let mut config = crate::compaction::l2_summary_provider_config(&base_config);
@@ -126,7 +126,7 @@ Assistant reply:
         json!({"role": "user", "content": excerpt}),
     ];
     let body = crate::providers::chat::build_request(&config, &messages, &[]).ok()?;
-    let cancel = CancellationToken::new();
+    let cancel = runtime.shutdown_token.child_token();
     let completion =
         tokio::time::timeout(TITLE_INFER_TIMEOUT, aux_client.complete(body, cancel, None))
             .await
@@ -167,6 +167,11 @@ pub(super) fn spawn_mid_run_inference(
         if !runtime.available() {
             return;
         }
+        // Hold the per-session lock across BOTH inference and commit so
+        // overlapping triggers skip immediately while run-end awaits our commit.
+        let Ok(_guard) = title_infer_lock(&runtime, session).try_lock_owned() else {
+            return;
+        };
         let pending = runtime
             .db(move |store| store.automatic_title_pending(session))
             .await
@@ -174,6 +179,8 @@ pub(super) fn spawn_mid_run_inference(
         if !pending {
             return;
         }
+        // Mid-run inference skips local fallback on transient provider failure
+        // so run completion still gets a clean chance to infer a better title.
         if let Some(title) = infer_out_of_context(&runtime, session, run, client, config).await
             && runtime.available()
         {
@@ -188,6 +195,20 @@ pub(super) async fn finish_automatic(
     run: Uuid,
     model: Option<(Arc<ChatClient>, ProviderConfig)>,
 ) {
+    if !runtime.available() {
+        return;
+    }
+    // Wait for any in-flight mid-run inference to commit (or cancel promptly
+    // on shutdown) before re-checking pending status, so finish_local never
+    // clobbers a mid-run AI title that is about to succeed.
+    let lock = title_infer_lock(runtime, session);
+    let _guard = tokio::select! { biased;
+        _ = runtime.shutdown_token.cancelled() => return,
+        guard = lock.lock_owned() => guard,
+    };
+    if !runtime.available() {
+        return;
+    }
     let pending = runtime
         .db(move |store| store.automatic_title_pending(session))
         .await
@@ -197,11 +218,14 @@ pub(super) async fn finish_automatic(
     }
     if let Some((client, config)) = model
         && let Some(title) = infer_out_of_context(runtime, session, run, client, config).await
+        && runtime.available()
         && commit_automatic_title(runtime, session, title).await
     {
         return;
     }
-    finish_local(runtime, session, run).await;
+    if runtime.available() {
+        finish_local(runtime, session, run).await;
+    }
 }
 
 pub(super) async fn finish_local(runtime: &RuntimeService, session: Uuid, run: Uuid) {
@@ -216,7 +240,7 @@ pub(super) async fn finish_local(runtime: &RuntimeService, session: Uuid, run: U
 
 pub(super) fn definition() -> Value {
     json!({"type":"function","function":{"name":NAME,
-        "description":"Give this unnamed conversation a short title. Early in the conversation, once the user's topic is clear, call this once with a concise title in the user's language. Summarize the topic, not personal data or secrets. Do not ask the user or announce the title in your reply. If already set, do not retry.",
+        "description":"Name this unnamed conversation. On your first turn as soon as the user's topic is clear, call this once (may run in parallel with initial read tools) with a concise title (<=24 chars) in the user's language. Summarize the topic without personal data or secrets, and do not mention the title in your reply. If already set, do not retry.",
         "parameters":{"type":"object","additionalProperties":false,"required":["title"],
             "properties":{"title":{"type":"string","minLength":1,"maxLength":TITLE_MAX_CHARS}}}}})
 }

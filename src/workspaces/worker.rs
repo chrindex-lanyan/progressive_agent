@@ -454,6 +454,7 @@ impl Worker {
         client: &WorkerClient,
         request: Value,
         team_enabled_by_default: bool,
+        blackboard_enabled_by_default: bool,
     ) -> Result<Value, RpcError> {
         let record = self.registry.get(self.route_id)?;
         if let Err(error) = self.registry.verify(&record) {
@@ -470,6 +471,7 @@ impl Worker {
                     client_ref: client.reference,
                     request,
                     team_enabled_by_default,
+                    blackboard_enabled_by_default,
                 }),
                 timeout,
             )
@@ -557,12 +559,11 @@ impl Worker {
         remote_root: &str,
         trust_host_key_sha256: Option<String>,
         helper_binary_path: Option<String>,
-    ) -> Result<bool, RpcError> {
+    ) -> Result<Value, RpcError> {
         if self.bridge.stop.is_cancelled() {
-            return Ok(false);
+            return Ok(json!({ "reconnected": false }));
         }
-        let reply = self
-            .bridge
+        self.bridge
             .request_with_timeout(
                 "workbench.worker.ssh_reconnect",
                 json!({
@@ -573,11 +574,7 @@ impl Worker {
                 }),
                 Duration::from_secs(40),
             )
-            .await?;
-        Ok(reply
-            .get("reconnected")
-            .and_then(Value::as_bool)
-            .unwrap_or(false))
+            .await
     }
     pub fn observe(&self, workspace: &Value) -> Result<(), RpcError> {
         let value: ObservedWorkspace =

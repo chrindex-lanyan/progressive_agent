@@ -277,27 +277,42 @@ impl SshConnection {
             }
         };
 
+        let connection = Arc::new(self);
         let (read_half, write_half) = channel.split();
         let dead = Arc::new(AtomicBool::new(false));
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let write_half = Arc::new(AsyncMutex::new(write_half));
         let next_id = Arc::new(AtomicU64::new(1));
-        let reader_task = tokio::spawn(run_helper_reader(
+        let reader_task = Arc::new(Mutex::new(Some(tokio::spawn(run_helper_reader(
             read_half,
             Arc::clone(&dead),
             Arc::clone(&pending),
-        ));
+            Arc::clone(&write_half),
+            Arc::clone(&connection),
+        )))));
         // Periodic lightweight heartbeat so remote pa-helper's host-liveness
         // watchdog keeps live sessions up while promptly cleaning up orphaned
         // remote helpers if the host disappears.
+        let ping_conn = Arc::clone(&connection);
         let ping_dead = Arc::clone(&dead);
         let ping_writer = Arc::clone(&write_half);
         let ping_next_id = Arc::clone(&next_id);
         let ping_pending = Arc::clone(&pending);
+        let ping_reader = Arc::clone(&reader_task);
         let heartbeat_task = tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(60));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             interval.tick().await; // skip immediate tick
+            let mut consecutive_timeouts = 0u32;
+            let tear_down = |reason: &str| {
+                ping_dead.store(true, Ordering::Release);
+                fail_all_pending(&ping_pending, reason);
+                if let Ok(mut task) = ping_reader.lock()
+                    && let Some(handle) = task.take()
+                {
+                    handle.abort();
+                }
+            };
             loop {
                 interval.tick().await;
                 if ping_dead.load(Ordering::Acquire) {
@@ -322,23 +337,48 @@ impl SshConnection {
                     if let Ok(mut map) = ping_pending.lock() {
                         map.remove(&req_id);
                     }
+                    tear_down("SSH heartbeat write failed");
+                    teardown_transport(&ping_writer, &ping_conn).await;
                     break;
                 }
-                // Drain reply with bounded timeout; do not tear down on transient slow ping.
-                if timeout(Duration::from_secs(15), rx).await.is_err()
-                    && let Ok(mut map) = ping_pending.lock()
-                {
-                    map.remove(&req_id);
+                match timeout(Duration::from_secs(15), rx).await {
+                    Ok(Ok(Ok(_))) => {
+                        consecutive_timeouts = 0;
+                    }
+                    Ok(Ok(Err(_))) | Ok(Err(_)) => {
+                        if let Ok(mut map) = ping_pending.lock() {
+                            map.remove(&req_id);
+                        }
+                        if !ping_dead.load(Ordering::Acquire) {
+                            tear_down("SSH heartbeat channel error");
+                            teardown_transport(&ping_writer, &ping_conn).await;
+                        }
+                        break;
+                    }
+                    Err(_) => {
+                        if let Ok(mut map) = ping_pending.lock() {
+                            map.remove(&req_id);
+                        }
+                        if ping_dead.load(Ordering::Acquire) {
+                            break;
+                        }
+                        consecutive_timeouts = consecutive_timeouts.saturating_add(1);
+                        if consecutive_timeouts >= 2 {
+                            tear_down("SSH heartbeat timed out");
+                            teardown_transport(&ping_writer, &ping_conn).await;
+                            break;
+                        }
+                    }
                 }
             }
         });
         Ok(HelperChannel {
-            connection: self,
+            connection,
             dead,
             write_half,
             next_id,
             pending,
-            reader_task: Mutex::new(Some(reader_task)),
+            reader_task,
             heartbeat_task: Mutex::new(Some(heartbeat_task)),
         })
     }
@@ -360,12 +400,12 @@ type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, RpcError>
 /// behind a long-running `proc.exec`. Any framing/EOF error or RPC timeout fails
 /// closed, marks the channel dead, and wakes all pending callers immediately.
 pub struct HelperChannel {
-    connection: SshConnection,
+    connection: Arc<SshConnection>,
     dead: Arc<AtomicBool>,
     write_half: Arc<AsyncMutex<ChannelWriteHalf<Msg>>>,
     next_id: Arc<AtomicU64>,
     pending: PendingMap,
-    reader_task: Mutex<Option<JoinHandle<()>>>,
+    reader_task: Arc<Mutex<Option<JoinHandle<()>>>>,
     heartbeat_task: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -467,10 +507,6 @@ impl HelperChannel {
     pub async fn close(&self) {
         self.dead.store(true, Ordering::Release);
         fail_all_pending(&self.pending, "pa-helper channel closed");
-        if let Ok(writer) = timeout(Duration::from_secs(2), self.write_half.lock()).await {
-            let _ = writer.eof().await;
-            let _ = writer.close().await;
-        }
         if let Ok(mut task) = self.heartbeat_task.lock()
             && let Some(handle) = task.take()
         {
@@ -481,8 +517,21 @@ impl HelperChannel {
         {
             handle.abort();
         }
-        self.connection.disconnect().await;
+        teardown_transport(&self.write_half, &self.connection).await;
     }
+}
+
+async fn teardown_transport(
+    write_half: &Arc<AsyncMutex<ChannelWriteHalf<Msg>>>,
+    connection: &Arc<SshConnection>,
+) {
+    let _ = timeout(Duration::from_secs(2), async {
+        let writer = write_half.lock().await;
+        let _ = writer.eof().await;
+        let _ = writer.close().await;
+    })
+    .await;
+    let _ = timeout(Duration::from_secs(2), connection.disconnect()).await;
 }
 
 impl Drop for HelperChannel {
@@ -574,6 +623,8 @@ async fn run_helper_reader(
     mut read_half: ChannelReadHalf,
     dead: Arc<AtomicBool>,
     pending: PendingMap,
+    write_half: Arc<AsyncMutex<ChannelWriteHalf<Msg>>>,
+    connection: Arc<SshConnection>,
 ) {
     let mut buffer: Vec<u8> = Vec::with_capacity(4096);
     let failure_reason: String = loop {
@@ -598,12 +649,21 @@ async fn run_helper_reader(
 
     dead.store(true, Ordering::Release);
     fail_all_pending(&pending, &failure_reason);
+    teardown_transport(&write_half, &connection).await;
 }
 
 fn expand_key_path_with(
     raw: &str,
     mut env_var: impl FnMut(&str) -> Option<std::ffi::OsString>,
 ) -> std::path::PathBuf {
+    #[cfg(windows)]
+    if raw.len() >= 14
+        && raw.as_bytes()[..13].eq_ignore_ascii_case(b"%userprofile%")
+        && matches!(raw.as_bytes()[13], b'\\' | b'/')
+        && let Some(home) = env_var("USERPROFILE").filter(|h| !h.is_empty())
+    {
+        return std::path::PathBuf::from(home).join(&raw[14..]);
+    }
     if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
         #[cfg(windows)]
         let home = env_var("USERPROFILE")
@@ -648,12 +708,35 @@ async fn authenticate(
                 None => None,
             };
             let resolved_key_path = expand_key_path(path);
+            match std::fs::metadata(&resolved_key_path) {
+                Ok(meta) if meta.is_file() => {}
+                Ok(_) => {
+                    return Err(SshError::AuthFailed(
+                        "SSH private key path is not a regular file".into(),
+                    ));
+                }
+                Err(io_err) => {
+                    let msg = match io_err.kind() {
+                        std::io::ErrorKind::NotFound => "SSH private key file not found",
+                        std::io::ErrorKind::PermissionDenied => {
+                            "SSH private key file permission denied"
+                        }
+                        _ => "SSH private key file could not be accessed",
+                    };
+                    return Err(SshError::AuthFailed(msg.into()));
+                }
+            }
             let key_pair = load_secret_key(
                 &resolved_key_path,
                 passphrase.as_deref().map(String::as_str),
             )
             .map_err(|_| {
-                SshError::AuthFailed("failed to load or decrypt SSH private key file".into())
+                let msg = if passphrase.is_none() {
+                    "failed to load SSH private key (encrypted key may require passphrase_env, or key format is unsupported)"
+                } else {
+                    "failed to decrypt SSH private key (wrong passphrase or unsupported key format)"
+                };
+                SshError::AuthFailed(msg.into())
             })?;
             let hash_alg = timeout(op_timeout, handle.best_supported_rsa_hash())
                 .await
@@ -776,6 +859,26 @@ mod tests {
                 ),
                 std::path::PathBuf::from(r"C:\home\tester").join("id_ed25519")
             );
+            assert_eq!(
+                expand_key_path_with(
+                    r"%UserProfile%\.ssh\id_ed25519",
+                    env_from(&[("USERPROFILE", r"C:\Users\tester")])
+                ),
+                std::path::PathBuf::from(r"C:\Users\tester").join(r".ssh\id_ed25519")
+            );
+            // Multi-byte UTF-8 characters spanning byte index 13 must never panic.
+            for non_ascii in [
+                r"C:\Users\René\.ssh\id_ed25519",
+                r"C:\Users\li张\.ssh\id_ed25519",
+            ] {
+                assert_eq!(
+                    expand_key_path_with(
+                        non_ascii,
+                        env_from(&[("USERPROFILE", r"C:\Users\tester")])
+                    ),
+                    std::path::PathBuf::from(non_ascii)
+                );
+            }
         }
         #[cfg(not(windows))]
         {

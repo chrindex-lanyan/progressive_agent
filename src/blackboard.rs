@@ -73,9 +73,13 @@ pub(crate) fn is_virtual_path(path: &str) -> bool {
     path.trim() == VIRTUAL_PATH
 }
 
+/// Legacy system-context guidance preserved verbatim for pre-v0.2.7 protected
+/// continuation snapshots so upgrading never triggers `continuation_prefix_changed`.
+pub(crate) const LEGACY_PROMPT_GUIDANCE: &str = "Session blackboard is enabled at @blackboard.md (<=64 KiB, session-private): use file_read, file_edit, file_write, or file_search with path \"@blackboard.md\" to keep key goals, constraints, and paths across compactions (not visible to bash).";
+
 /// Concise system-context guidance injected only when session blackboard is enabled.
 pub(crate) fn prompt_guidance() -> &'static str {
-    "Session blackboard is enabled at @blackboard.md (<=64 KiB, session-private): use file_read, file_edit, file_write, or file_search with path \"@blackboard.md\" to keep key goals, constraints, and paths across compactions (not visible to bash)."
+    "Session blackboard is enabled at @blackboard.md (<=64 KiB, session-private; writes are auto-allowed even in read-only mode, not visible to shell commands). For complex or multi-step work, use file_read/file_write/file_edit/file_search on \"@blackboard.md\" to pin key goals, constraints, decisions, and file paths so they survive context compactions; skip it for trivial single-turn questions."
 }
 
 /// Format the 1-line post-compaction pointer reminder for an enabled blackboard.
@@ -86,11 +90,11 @@ pub(crate) fn l2_compaction_hint(enabled: bool, lines: usize, bytes: usize) -> O
     }
     if bytes > 0 {
         Some(format!(
-            "Blackboard: Session blackboard is enabled at {VIRTUAL_PATH} ({lines} lines, {bytes} bytes). Use file_read / file_edit / file_write / file_search on \"{VIRTUAL_PATH}\" if you need pinned constraints, goals, or document paths (not visible to bash)."
+            "Blackboard: {VIRTUAL_PATH} has saved notes ({lines} lines, {bytes} bytes). Read \"{VIRTUAL_PATH}\" with file_read to recover pinned goals, constraints, decisions, and key paths before continuing (not visible to shell commands)."
         ))
     } else {
         Some(format!(
-            "Blackboard: Session blackboard is enabled at {VIRTUAL_PATH} (empty). Use file_write / file_edit on \"{VIRTUAL_PATH}\" to pin key goals, constraints, or document paths across compactions (not visible to bash)."
+            "Blackboard: Session blackboard is enabled at {VIRTUAL_PATH} (empty). Use file_write or file_edit on \"{VIRTUAL_PATH}\" to pin key goals, constraints, decisions, or file paths across compactions (not visible to shell commands)."
         ))
     }
 }

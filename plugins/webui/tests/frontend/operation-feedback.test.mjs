@@ -109,6 +109,15 @@ test('approval stays pending until a matching reply and closes before full recon
   assert.match(f.root.textContent,/已记录.*未确认/);assert.doesNotMatch(f.root.textContent,/已生效/);
 });
 
+test('effective approval clears transient feedback card instead of occupying chat space',async t=>{
+  const f=fixture(t);f.state.data.pending_approval_id='decision';f.state.approvals=[{id:'decision',status:'pending'}];
+  const decide=f.view.decide('decision',true,'fixture ok'),request=f.reads[0];
+  assert.match(f.root.textContent,/批准提交中/);
+  request.resolve({approval:{id:'decision',status:'approved'},effective:true});await decide;
+  assert.equal(f.root.hidden,true);
+  assert.equal(f.root.textContent,'');
+});
+
 test('late responses never paint in another session and do not leave an endless spinner on return',async t=>{
   const f=fixture(t);f.node('composer-input').value='first session';
   const send=f.view.send(),request=f.reads[0];

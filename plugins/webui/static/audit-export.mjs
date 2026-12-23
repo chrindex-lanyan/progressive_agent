@@ -1,4 +1,5 @@
 import {context, current, decimal} from './state.mjs';
+import {cancelStatusAutoClear, scheduleStatusAutoClear, STATUS_AUTO_CLEAR_MS} from './views/dom.mjs';
 
 const PAGE_SIZE = 100;
 const MAX_PAGES = 50;
@@ -93,6 +94,7 @@ export function createAuditExport({state, rpc, button, status, download=download
       scope = key;
       pending = null;
       status.textContent = '';
+      cancelStatusAutoClear(status);
     }
     button.disabled = !session || pending !== null;
   }
@@ -109,6 +111,7 @@ export function createAuditExport({state, rpc, button, status, download=download
     const read = (method, args) => workbench ? rpc.callAt(workspace,method,args,RPC_TIMEOUT_MS) : rpc.call(method,args,RPC_TIMEOUT_MS);
     pending = ticket;
     render();
+    cancelStatusAutoClear(status);
     status.textContent = '正在读取当前会话的审计元数据…';
     try {
       const events = [];
@@ -138,10 +141,12 @@ export function createAuditExport({state, rpc, button, status, download=download
       const report = {format:'progressive-agent-audit-metadata',schema_version:1,session_id:ctx.session_id,
         workspace_id:workspaceId,scan_through_seq:after,scan_limit_reached:full,events};
       if (!download(report,'session-audit-'+ctx.session_id+'.json',valid) || !valid()) return false;
-      status.textContent = '已导出 '+events.length+' 条'+(full?'（达 '+SCAN_LIMIT+' 条上限）':'');
+      const doneText = '已导出 '+events.length+' 条'+(full?'（达 '+SCAN_LIMIT+' 条上限）':'');
+      status.textContent = doneText;
+      scheduleStatusAutoClear(status, doneText, undefined, STATUS_AUTO_CLEAR_MS);
       return true;
     } catch {
-      if (valid()) status.textContent = '导出失败，请重试';
+      if (valid()) { cancelStatusAutoClear(status); status.textContent = '导出失败，请重试'; }
       return false;
     } finally {
       if (pending === ticket) { pending = null; render(); }

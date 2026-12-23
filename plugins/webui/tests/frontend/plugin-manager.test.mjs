@@ -104,6 +104,7 @@ test('bundled preset plugins show built-in origin while retaining user controls'
     },
   });
   await view.load();
+  assert.equal(doc.getElementById('pm-status').textContent, '');
   const cards = descendants(doc.getElementById('pm-list'));
   const presetCard = cards.find(node => node.dataset?.pluginId === 'ssh');
   const localCard = cards.find(node => node.dataset?.pluginId === 'demo');

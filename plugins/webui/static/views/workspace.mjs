@@ -1,7 +1,7 @@
 import {el,boundedPre,clipped,patchChildren} from '../renderers/safe.mjs';
 import {messageNode,messageReasoningNode,renderPreview,followReasoningOnOpen,transcriptRows,toolCard} from '../renderers/messages.mjs';
 import {decimal,mergeRecords,TRANSCRIPT_WINDOW,eligibility,workspaceWritable,context,current,operationId,activeSession,pendingApprovalId,permissionScope,outcomeAcknowledgementSupported,outcomeAcknowledgementEligible,sessionSettingBlock,LIVE_SESSION_SETTINGS,SESSION_PERMISSION_SET,currentModelSelection,settleModelOptimistic} from '../state.mjs';
-import {$,status,option,capabilityControls} from './dom.mjs';
+import {$,status,option,capabilityControls,STATUS_AUTO_CLEAR_MS} from './dom.mjs';
 import {formatLocalTime,formatTimeRange} from '../time.mjs';
 import {matchesSession} from '../search-match.mjs';
 import {imageInputAvailable,imageMetadataNodes} from '../images.mjs';
@@ -317,7 +317,7 @@ export function createPermissionControls(state,{rpc,render,refresh,onError,confi
       try{accepted=confirm(PERMISSION_CONFIRM)===true;}catch{/* no trustworthy confirmation */}
       const selectable=stillSelectable();
       if(key!==selection.key)return;
-      if(!accepted){status(target,previous?'已取消这次选择；上次更新仍待确认。':'已取消，权限未改变。');return;}
+      if(!accepted){status(target,previous?'已取消这次选择；上次更新仍待确认。':'已取消，权限未改变。','',{autoClearMs:previous?0:STATUS_AUTO_CLEAR_MS});return;}
       if(!selectable){status(target,'会话状态已变化，未切换权限。','is-error');return;}
     }
     let operation_id;

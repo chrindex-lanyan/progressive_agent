@@ -243,7 +243,7 @@ body[data-resizing="true"]{cursor:col-resize;-webkit-user-select:none;user-selec
 .session-attention,:root[data-style="material-design"] button.session-attention{margin-left:6px;min-height:26px;padding:2px 10px;border-radius:999px;font-size:12px;font-weight:600;line-height:1.25;background:var(--warn-bg);color:var(--warn);border-color:var(--warn-line);box-shadow:none}
 .session-attention:hover:not(:disabled),:root[data-style="material-design"] button.session-attention:hover:not(:disabled),:root[data-style="material-design"] button.session-attention:active:not(:disabled){background:var(--warn-bg);border-color:var(--warn);color:var(--warn);box-shadow:none}
 .control-strip{padding:6px var(--pad-x);color:var(--muted);font-size:var(--text-xs);display:flex;gap:6px;flex-wrap:wrap}
-.chat-status{margin:0!important;padding:0 var(--pad-x)}
+#chat-status,.chat-status{margin:0!important;padding:5px var(--pad-x) 2px}
 .status{font-size:12px;min-height:0;overflow-wrap:anywhere;color:var(--muted);margin:8px 0}
 .status:empty{display:none}
 .notice{margin:8px var(--pad-x);padding:9px 13px;background:var(--soft);border:1px solid var(--line);border-radius:var(--radius-sm);font-size:12.5px;line-height:1.55;color:var(--text)}
@@ -1202,7 +1202,7 @@ div.settings-toggle-row{cursor:default}
   .chat-header .status-chip{margin-left:4px}
   .conversation-scroll{padding:14px var(--pad-x)}
   .control-strip{padding:6px var(--pad-x)}
-  .chat-status{padding:0 var(--pad-x)}
+  #chat-status,.chat-status{padding:4px var(--pad-x) 2px}
   .msg-row{padding:11px 12px;margin-bottom:14px}
   .msg-row.msg-assistant{padding:2px 0;margin-bottom:18px}
   .msg-row.msg-user{max-width:92%;padding:10px 13px}

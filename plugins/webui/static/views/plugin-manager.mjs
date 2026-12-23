@@ -1,5 +1,6 @@
 import {el} from '../renderers/safe.mjs';
 import {callGlobalOrScopedRpc, humanizeError} from '../rpc.mjs';
+import {cancelStatusAutoClear, scheduleStatusAutoClear, STATUS_AUTO_CLEAR_MS} from './dom.mjs';
 
 const ERROR_MESSAGES = Object.freeze({
   plugin_protected: '内置受保护插件不允许禁用、卸载或覆盖。',
@@ -268,11 +269,18 @@ export function createPluginManagerView(state, {
     onPluginsChanged?.(enabledProviderIds());
   }
 
-  function setStatus(id, message, kind = '') {
+  function setStatus(id, message, kind = '', options = null) {
     const node = $(id);
     if (!node) return;
-    node.textContent = message || '';
-    node.className = kind ? 'status ' + kind : 'status';
+    const text = message || '';
+    const className = kind ? 'status ' + kind : 'status';
+    node.textContent = text;
+    node.className = className;
+    const delayMs = options && typeof options.autoClearMs === 'number'
+      ? options.autoClearMs
+      : (kind === 'is-ok' && text ? STATUS_AUTO_CLEAR_MS : 0);
+    if (delayMs > 0 && text) scheduleStatusAutoClear(node, text, className, delayMs);
+    else cancelStatusAutoClear(node);
   }
 
   function clear() {
@@ -902,7 +910,7 @@ export function createPluginManagerView(state, {
         renderedConfig = null;
       }
       notifyPluginsChanged();
-      if (!quiet) setStatus('pm-status', `共 ${plugins.length} 个已安装插件`, 'is-ok');
+      if (!quiet) setStatus('pm-status', '');
       return true;
     } catch (error) {
       if (!current(token)) return false;
@@ -932,7 +940,7 @@ export function createPluginManagerView(state, {
       const result = await callPlugin('inspect', {path: target});
       if (!current(token)) return false;
       inspected = result;
-      setStatus('pm-status', '预检通过，请确认后安装。', 'is-ok');
+      setStatus('pm-status', '预检通过，请确认后安装。', 'is-ok', {autoClearMs: 0});
       return true;
     } catch (error) {
       if (!current(token)) return false;

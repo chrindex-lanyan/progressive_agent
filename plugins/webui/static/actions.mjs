@@ -1,7 +1,7 @@
 import {context,current,operationId,submission,eligibility,clearPreview,retainInterruptedPreview,hasUnconfirmedUploadSubmit,outcomeAcknowledgementEligible,approvalScope,approvalChecks,pendingApprovalId,isTerminalApprovalStatus,sessionSettingBlock,LIVE_SESSION_SETTINGS,settleModelOptimistic} from './state.mjs';
 import {clipped} from './renderers/safe.mjs';
 import {isNetworkUnreachableText,isTransientBannerText} from './rpc.mjs';
-import {$,status} from './views/dom.mjs';
+import {$,status,STATUS_AUTO_CLEAR_MS} from './views/dom.mjs';
 import {questionOperationId} from './views/questions.mjs';
 import {imageInputAvailable,imageSources} from './images.mjs';
 import {fitComposerTextarea} from './composer-sizing.mjs';
@@ -38,7 +38,9 @@ export function confirmLogout(state,dirty,confirm){
   return confirm(messages.join('')+'继续退出？');
 }
 
-export function createActions({state,rpc,render,refresh,loadSessions,onError,imageUploads=null,feedback=null,confirm=message=>globalThis.confirm?.(message)===true}) {
+export const RESUME_STATUS_CLEAR_MS=STATUS_AUTO_CLEAR_MS;
+
+export function createActions({state,rpc,render,refresh,loadSessions,onError,imageUploads=null,feedback=null,confirm=message=>globalThis.confirm?.(message)===true,clock=globalThis}) {
   let inputTimeout=null;
   function clearInputBanner(node){
     const banner=$('chat-status');
@@ -59,7 +61,7 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
     if(Number.isSafeInteger(currentRevision)&&Number.isSafeInteger(incomingRevision)&&incomingRevision<currentRevision)return false;
     state.data=projection;return true;
   }
-  async function action(method,params,{target='chat-status',busy='action',operation=false,accept=null,reject=null,observe=null,project=true,lifecycleChange=false,message='已记录'}={}) {
+  async function action(method,params,{target='chat-status',busy='action',operation=false,accept=null,reject=null,observe=null,project=true,lifecycleChange=false,message='已记录',autoClearMs=undefined,showSubmitting=true}={}) {
     if(!state.session||state.busy.has(busy))return;
     if(!state.capabilities.has(method))return status(target,'服务端未声明 '+method+' 能力','is-error');
     const ctx=context(state);state.busy.add(busy);if(lifecycleChange)state.busy.add('lifecycle');render();
@@ -69,8 +71,10 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
         params=await params(ctx);
         if(!params||!current(state,ctx))return;
       }
-      status(target,'提交中…');
-      submittingNode=$(target).childNodes[0];
+      if(showSubmitting){
+        status(target,'提交中…');
+        submittingNode=$(target).childNodes[0];
+      }
       const result=await rpc.call(method,{session_id:ctx.session_id,...(operation?{operation_id:typeof operation==='string'?operation:operationId()}:{}),...params});
       observe?.(result);
       if(!current(state,ctx))return;
@@ -81,7 +85,11 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
           if(!projectState(projection)&&result?.metadata&&state.data)projectMetadata(state.data,result.metadata);
         }else if(result?.metadata&&state.data)projectMetadata(state.data,result.metadata);
       }
-      if(accept)accept(result,ctx);status(target,typeof message==='function'?message(result):message,'is-ok');refresh();return result;
+      if(accept)accept(result,ctx);
+      const finalText=typeof message==='function'?message(result):message;
+      const clearMs=typeof autoClearMs==='function'?autoClearMs(result):autoClearMs;
+      status(target,finalText,finalText?'is-ok':'',{...(clearMs===undefined?{}:{autoClearMs:clearMs}),clock});
+      refresh();return result;
     }catch(error){
       observe?.(null,error);
       if(current(state,ctx)){if(reject)reject(error,target,submittingNode);else onError(error,target);}
@@ -95,7 +103,7 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
       result.input.operation_id===pending.operation&&typeof result.input.id==='string';
     const definitivelyRejected=error=>['image_upload_unavailable','image_upload_submit_rejected'].includes(error?.data?.code);
     return action('session.submit',pending.params,{
-      operation:pending.operation,project:!pending.hasUploads,
+      operation:pending.operation,project:!pending.hasUploads,showSubmitting:false,autoClearMs:0,
       observe(result,error){
         if(error){feedback?.update(local,definitivelyRejected(error)||error?.code===-32602?'failed':'unknown');return;}
         if(matches(result)&&(!pending.hasUploads||attachmentAckMatches(result,session,pending)))
@@ -177,7 +185,7 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
     const pending=state.pendingSubmissions.get(state.session.id);
     if(pending?.hasUploads)return submitDraft(pending,true);
   }
-  function stop(mode){const e=eligibility(state);if(!e.active||!e.settled)return;return action('session.stop',{mode},{busy:'stop',accept:()=>{retainInterruptedPreview(state);clearPreview(state);},message:'停止请求已记录 · '+mode});}
+  function stop(mode){const e=eligibility(state);if(!e.active||!e.settled)return;return action('session.stop',{mode},{busy:'stop',accept:()=>{retainInterruptedPreview(state);clearPreview(state);},message:mode==='boundary'?'已请求本步结束后停止':'已请求立即停止'});}
   function resume(){
     if(!eligibility(state).resume)return;
     const reset=$('reset-budget').checked;
@@ -188,7 +196,7 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
       // run. Report that no-op honestly instead of claiming the run resumed.
       if(!reset&&result?.controls?.budget_exhausted===true)
         throw Error('预算仍然耗尽，运行未恢复；请开启「重置预算」后再恢复');
-    },message:'恢复请求已记录'});
+    },message:'恢复请求已记录',autoClearMs:RESUME_STATUS_CLEAR_MS});
   }
   function acknowledgeUnknown(){
     if(!outcomeAcknowledgementEligible(state)||state.busy.has('action'))return;
@@ -198,7 +206,7 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
       const snapshot=await rpc.call('tool.verification.list',{session_id:ctx.session_id});
       if(!current(state,ctx))return;
       if(!outcomeAcknowledgementEligible(state)){
-        status('chat-status','会话状态已更新；未提交确认。');return;
+        status('chat-status','会话状态已更新；未提交确认。','',{autoClearMs:STATUS_AUTO_CLEAR_MS,clock});return;
       }
       if(snapshot?.session_id!==ctx.session_id||!Array.isArray(snapshot.unresolved)
         ||!Number.isSafeInteger(snapshot.unresolved_total)||snapshot.unresolved_total<0){
@@ -209,20 +217,20 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
       // Reconcile that exact receipt; do not acknowledge a different call by retry.
       const recorded=total===0?snapshot.verifications?.find?.(item=>item?.resolution==='acknowledged_unknown'):null;
       const call=total>0?snapshot.unresolved[0]:recorded;
-      if(!call){refresh();status('chat-status','没有可记录的未知结果；已请求刷新会话状态');return;}
+      if(!call){refresh();status('chat-status','没有可记录的未知结果；已请求刷新会话状态','',{autoClearMs:STATUS_AUTO_CLEAR_MS,clock});return;}
       if(!UUID.test(call.call_id??'')||!UUID.test(call.primary_event_id??'')||
         (recorded&&!UUID.test(recorded.operation_id??'')))throw Error('未知结果缺少有效的记录标识');
       if(!recorded){
         const tool=typeof call.tool==='string'?clipped(call.tool,80):'工具';
         const seq=typeof call.primary_seq==='string'&&/^[1-9][0-9]{0,19}$/.test(call.primary_seq)?' #'+call.primary_seq:'';
         if(!confirm('共有 '+total+' 个待处理结果。将 '+tool+seq+' 仍记为未知（既不认定成功，也不认定未执行）？\n\n请先核对受影响的文件或外部系统，不要直接重复该操作。记录不会启动模型或重跑命令。')){
-          status('chat-status','未记录；会话状态不变');return;
+          status('chat-status','未记录；会话状态不变','',{autoClearMs:STATUS_AUTO_CLEAR_MS,clock});return;
         }
       }
       const params={operation_id:recorded?.operation_id??operationId(),call_id:call.call_id,primary_event_id:call.primary_event_id};
       request={session_id:ctx.session_id,...params};
       return params;
-    },{project:false,
+    },{project:false,autoClearMs:0,
       accept(result){
         const record=result?.verification;
         // Older Core advertises the same RPC. Allow only its complete receipt,
@@ -257,7 +265,7 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
       reject(error,target){refresh();onError(error,target);}});
   }
   async function lifecycle(kind){const e=eligibility(state);if(!e.manage||!['archive','restore','delete'].includes(kind)||(kind==='archive'&&!e.active)||(kind==='restore'&&e.active)||(kind==='delete'&&e.life==='deleted'))return;if(kind==='delete'&&$('delete-confirm').hidden)return;
-    return action('session.'+kind,{}, {operation:true,lifecycleChange:true,target:'management-status',accept(){ $('delete-confirm').hidden=true;loadSessions();},message:result=>kind==='restore'?(result?.requires_resume?'会话已恢复；仍需显式 Resume，停止、预算与 unknown 不会自动清除':'会话已恢复'):'生命周期操作已记录'});
+    return action('session.'+kind,{}, {operation:true,lifecycleChange:true,target:'management-status',accept(){ $('delete-confirm').hidden=true;loadSessions();},autoClearMs:result=>kind==='restore'&&result?.requires_resume?0:STATUS_AUTO_CLEAR_MS,message:result=>kind==='restore'?(result?.requires_resume?'会话已恢复；仍需显式 Resume，停止、预算与 unknown 不会自动清除':'会话已恢复'):'生命周期操作已记录'});
   }
   function projectModelReceipt(result,ctx){
     if(!current(state,ctx)||!state.data)return false;
@@ -322,7 +330,7 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
       const result=await rpc.call('question.answer',{session_id:ctx.session_id,question_id:id,operation_id,text:answer.text??null,option_ids:answer.option_ids??[]});
       if(!current(state,ctx))return;
       acceptQuestion(result);
-      status('questions-status',result.late===true?'回答已过期':result.already_answered===true||result.replayed===true?'已记录（未重复提交）':'已回答',result.late===true?'is-error':'is-ok');
+      status('questions-status',result.late===true?'回答已过期':result.already_answered===true||result.replayed===true?'已记录（未重复提交）':'已回答',result.late===true?'is-error':'is-ok',{clock});
       refresh();return result;
     }catch(error){if(current(state,ctx)){refresh();onError(error,'questions-status');}}
     finally{if(current(state,ctx)){state.busy.delete(busy);render();}}
@@ -395,7 +403,7 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
       state.approvalMutation++;
       state.approvals=state.approvals.map(a=>a.id!==id?a:state.capabilities.has('approval.window')
         ?{...a,status:record.status,updated_at:record.updated_at}:record);
-      status('approvals-status',result.already_decided?'已处理':result.effective?(rememberSession&&result.remembered!==false?'已记录（本会话记住允许）':'已记录'):'已记录（未生效）','is-ok');
+      status('approvals-status',result.already_decided?'已处理':result.effective?(rememberSession&&result.remembered!==false?'已记录（本会话记住允许）':'已记录'):'已记录（未生效）','is-ok',{clock});
       // A successful decision proves the link is healthy; drop a stale
       // "无法连接本地 Core" banner left by an earlier failure (PA-RA-3).
       {const b=$('chat-status');if(b&&(b.dataset?.transient==='true'||isNetworkUnreachableText(b.textContent)||isTransientBannerText(b.textContent))){b.title='';status('chat-status','');}}
@@ -414,7 +422,7 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
   }
   async function probe(){const binding=state.data?.metadata?.selection??state.data?.configuration?.selection;if(!binding||!state.capabilities.has('provider.test')||state.busy.has('probe'))return;
     const ctx=context(state);state.busy.add('probe');render();status('model-probe-status','手动 GET 模型列表… 不调用推理');
-    try{const r=await rpc.call('provider.test',binding);if(!current(state,ctx))return;$('model-probe-result').textContent=clipped(r,16000);$('model-probe-result').hidden=false;status('model-probe-status',`已完成连接探测，不代表推理可用。是否调用推理：${r.inference_called===false?'否':r.inference_called===true?'是':'不可得'}`,'is-ok');}
+    try{const r=await rpc.call('provider.test',binding);if(!current(state,ctx))return;$('model-probe-result').textContent=clipped(r,16000);$('model-probe-result').hidden=false;status('model-probe-status',`已完成连接探测，不代表推理可用。是否调用推理：${r.inference_called===false?'否':r.inference_called===true?'是':'不可得'}`,'is-ok',{autoClearMs:0});}
     catch(e){if(current(state,ctx))onError(e,'model-probe-status');}finally{if(current(state,ctx)){state.busy.delete('probe');render();}}
   }
   function reconcileLocalInput(){

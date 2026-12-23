@@ -5,6 +5,7 @@ import {MISSING_WORKSPACE_ID,WORKSPACE_OPEN_FAILED} from './workspace-copy.mjs';
 import {formatLocalTime,formatRelativeTime} from './time.mjs';
 import {uiIcon} from './ui-icons.mjs';
 import {matchesWorkspace,matchesWorkspaceSession} from './search-match.mjs';
+import {cancelStatusAutoClear,scheduleStatusAutoClear,STATUS_AUTO_CLEAR_MS} from './views/dom.mjs';
 
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const workspaceId=value=>typeof value==='string'&&UUID.test(value)?value.toLowerCase():null;
@@ -421,7 +422,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     if(!menuState)return;
     const id=menuState.id;
     closeSessionMenu({restoreFocus:true});
-    void copyText(id).then(ok=>message(ok?'已复制会话 ID：'+id:'会话 ID：'+id));
+    void copyText(id).then(ok=>message(ok?'已复制会话 ID：'+id:'会话 ID：'+id,false,{autoClear:ok}));
   };
   menuArchive.onclick=async()=>{
     if(!menuState||menuArchive.disabled)return;
@@ -434,7 +435,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
       }else{
         if(!branch.ready)await open(branch.item.id);
         await client.archiveSession(branch.item.id,id,newOperation());
-        message('已归档会话');
+        message('已归档会话',false,{autoClear:true});
       }
       if(menuState===activeMenu)closeSessionMenu();
       void load(branch,{force:true});
@@ -455,7 +456,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
       }else{
         if(!branch.ready)await open(branch.item.id);
         await client.stopSession(branch.item.id,id,'immediate');
-        message('已发送停止请求');
+        message('已发送停止请求',false,{autoClear:true});
       }
       if(menuState===activeMenu)closeSessionMenu();
       void refreshActivity();
@@ -617,7 +618,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
         branch.opened=nextRow;
         noteReady(branch,nextRow);
         showSessions(branch);
-        message(`已安装并连接远端 pa-helper${ver?' '+ver:''}。`);
+        message(`已安装并连接远端 pa-helper${ver?' '+ver:''}。`,false,{autoClear:true});
         load(branch,{force:true,opened:nextRow});
         refreshActivity();
         return true;
@@ -654,7 +655,14 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
       return false;
     }
   }
-  function message(text,error=false){const node=$('workbench-status');node.textContent=text;node.classList.toggle('is-error',error);}
+  function message(text,error=false,{autoClear=false}={}){
+    const node=$('workbench-status');
+    if(!node)return;
+    node.textContent=text;
+    node.classList?.toggle?.('is-error',error);
+    if(autoClear&&!error&&text)scheduleStatusAutoClear(node,text,undefined,STATUS_AUTO_CLEAR_MS,clock);
+    else cancelStatusAutoClear(node);
+  }
   function pickerMessage(text,error=false){const node=$('workbench-directory-status');node.textContent=text;node.classList.toggle('is-error',error);}
   let pickerMode='local';
   const sshState={
@@ -1697,7 +1705,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
       if(isArchivedWorkspace(row))renderList();
       if(picker){
         renderList();
-        message(known?'该目录已登记为「'+row.name+'」；未重复添加。':'已登记工作区「'+row.name+'」。');
+        message(known?'该目录已登记为「'+row.name+'」；未重复添加。':'已登记工作区「'+row.name+'」。',false,{autoClear:true});
         report(known?'该目录已登记为「'+row.name+'」；未重复添加。':'');
         dialog.close();
         const branch=branches.get(row.id);if(branch){setCollapsed(branch,false);branch.opened=row;void load(branch,{force:true});}return true;

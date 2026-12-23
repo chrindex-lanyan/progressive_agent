@@ -1,7 +1,7 @@
 // Harness settings (runtime/prompts/tools). Read/write is capability gated;
 // no provider credentials or secret values are edited here.
 import {el} from '../renderers/safe.mjs';
-import {$,status} from './dom.mjs';
+import {$,status,STATUS_AUTO_CLEAR_MS} from './dom.mjs';
 import {describeSkillConfiguration} from './skills.mjs';
 import {compactTokens} from './usage.mjs';
 import {context,current as currentSession,currentModelSelection,HARNESS_CAPABILITIES,displayedHarnessCapabilities,harnessSupported,ingressDomain,ingressOperationSupported,hasGlobalOrScopedCapability,hasScopedCapability} from '../state.mjs';
@@ -634,7 +634,7 @@ function ingressText(readOnly) {
   return '不可得';
 }
 
-export function createHarnessView(state, {rpc, onError = fallbackOnError, onStatus = (text, kind) => status('settings-status', text, kind),
+export function createHarnessView(state, {rpc, onError = fallbackOnError, onStatus = (text, kind, opts) => status('settings-status', text, kind, opts),
   onDirty = () => {}, onBusyChange = () => {}, onRender = () => {}} = {}) {
   let response = null, draft = null, loaded = false, busy = null, requestSequence = 0, revision = null;
   let runtimeUnlocked = false, runtimeDirty = false, nonRuntimeDirty = false;
@@ -647,7 +647,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
   let detectSequence = 0, detectBusy = false, detectedExecutors = [], detectedLoaded = false;
   const doc = globalThis.document;
   const callGlobalOrScoped = (method, params, timeout) => callGlobalOrScopedRpc(state, rpc, method, params, timeout, HARNESS_CAPABILITIES);
-  const setStatus = (text, kind) => onStatus(text, kind);
+  const setStatus = (text, kind, opts) => onStatus(text, kind, opts);
   function notify() { renderRuntimeEditing(); onBusyChange(); onDirty(isDirty()); }
   const SCHEMA_FIELD_IDS = {
     ...Object.fromEntries(Object.entries(REMINDER_FIELDS).map(([field, {id}]) => ['runtime.' + field, id])),
@@ -1463,7 +1463,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     }
     if (toolsChanged(draft, response) && typeof globalThis.confirm === 'function'
         && !globalThis.confirm('修改工具执行器或限制会影响命令执行范围，保存后需重启应用生效。继续保存？')) {
-      setStatus('已取消保存；工具设置草稿仍保留。');
+      setStatus('已取消保存；工具设置草稿仍保留。', '', {autoClearMs: STATUS_AUTO_CLEAR_MS});
       return;
     }
     const settings = toHarnessSettings(submitted);
@@ -1726,7 +1726,7 @@ export function validateIngressPayload(payload) {
 }
 
 export function createIngressView(state, {rpc, onError = fallbackOnError,
-  onStatus = (text, kind) => status('settings-status', text, kind),
+  onStatus = (text, kind, opts) => status('settings-status', text, kind, opts),
   onDirty = () => {}, onBusyChange = () => {}} = {}) {
   const doc = globalThis.document;
   // A revision and its draft belong to the endpoint that served the read.
@@ -1753,7 +1753,7 @@ export function createIngressView(state, {rpc, onError = fallbackOnError,
   const setText = (id, value) => { const node = $(id); if (node) node.textContent = value; };
   function current(request) { return request === sequence && owner !== null && !syncSource(); }
   function notify() { onBusyChange(); onDirty(dirty); }
-  function setStatus(text, kind = '') { onStatus(text, kind); }
+  function setStatus(text, kind = '', opts) { onStatus(text, kind, opts); }
   function bind() {
     for (const [key, id] of Object.entries(fieldIds)) {
       const node = $(id); if (!node) continue;
@@ -1849,7 +1849,7 @@ export function createIngressView(state, {rpc, onError = fallbackOnError,
     const request = sequence;
     const confirmed = typeof globalThis.confirm !== 'function' || globalThis.confirm(question);
     if (!current(request)) return false;
-    if (!confirmed && cancelled) setStatus(cancelled);
+    if (!confirmed && cancelled) setStatus(cancelled, '', {autoClearMs: STATUS_AUTO_CLEAR_MS});
     return confirmed;
   }
   async function save() {

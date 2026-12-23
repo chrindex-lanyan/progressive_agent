@@ -110,8 +110,11 @@ fn char_token_units(ch: char) -> u128 {
     }
 }
 
-/// Deterministic script-weighted token estimate (`ceil(units / 360)`).
-pub fn estimate_tokens(bytes: &[u8]) -> u64 {
+/// Deterministic vision token budget per inline image when scoring request
+/// payloads (avoids charging base64 pixel strings at text rates).
+pub const VISION_IMAGE_ESTIMATE_TOKENS: u64 = 1_600;
+
+fn raw_token_units(bytes: &[u8]) -> u128 {
     let mut units: u128 = 0;
     for chunk in bytes.utf8_chunks() {
         for ch in chunk.valid().chars() {
@@ -119,7 +122,90 @@ pub fn estimate_tokens(bytes: &[u8]) -> u64 {
         }
         units = units.saturating_add(TOKEN_UNITS * (chunk.invalid().len() as u128));
     }
-    u64::try_from(units.div_ceil(TOKEN_UNITS)).unwrap_or(u64::MAX)
+    units
+}
+
+/// Deterministic script-weighted token estimate (`ceil(units / 360)`).
+pub fn estimate_tokens(bytes: &[u8]) -> u64 {
+    u64::try_from(raw_token_units(bytes).div_ceil(TOKEN_UNITS)).unwrap_or(u64::MAX)
+}
+
+fn collect_inline_image_base64(value: &Value, count: &mut u64, b64_ascii_bytes: &mut u64) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                collect_inline_image_base64(item, count, b64_ascii_bytes);
+            }
+        }
+        Value::Object(map) => {
+            let kind = map.get("type").and_then(Value::as_str);
+            if kind == Some("image")
+                && let Some(src) = map.get("source").and_then(Value::as_object)
+                && src.get("type").and_then(Value::as_str) == Some("base64")
+                && let Some(data) = src.get("data").and_then(Value::as_str)
+                && data.is_ascii()
+            {
+                *count = count.saturating_add(1);
+                *b64_ascii_bytes = b64_ascii_bytes.saturating_add(data.len() as u64);
+                return;
+            }
+            if kind == Some("input_image")
+                && let Some(url) = map.get("image_url").and_then(Value::as_str)
+                && let Some((_, b64)) = url.split_once(";base64,")
+                && url.starts_with("data:image/")
+                && b64.is_ascii()
+            {
+                *count = count.saturating_add(1);
+                *b64_ascii_bytes = b64_ascii_bytes.saturating_add(b64.len() as u64);
+                return;
+            }
+            if kind == Some("image_url")
+                && let Some(url) = map
+                    .get("image_url")
+                    .and_then(|v| v.get("url"))
+                    .and_then(Value::as_str)
+                && let Some((_, b64)) = url.split_once(";base64,")
+                && url.starts_with("data:image/")
+                && b64.is_ascii()
+            {
+                *count = count.saturating_add(1);
+                *b64_ascii_bytes = b64_ascii_bytes.saturating_add(b64.len() as u64);
+                return;
+            }
+            for child in map.values() {
+                if matches!(child, Value::Array(_) | Value::Object(_)) {
+                    collect_inline_image_base64(child, count, b64_ascii_bytes);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Estimate tokens for a serialized provider request body.
+/// Text-only payloads match `estimate_tokens(body_bytes)` identically; inline
+/// base64 image payloads are charged `VISION_IMAGE_ESTIMATE_TOKENS` per image
+/// instead of raw base64 ASCII length so screenshots do not trip context limits.
+pub fn estimate_request_tokens(body: &Value, body_bytes: &[u8]) -> u64 {
+    let mut image_count = 0u64;
+    let mut b64_ascii_bytes = 0u64;
+    for key in ["messages", "input"] {
+        if let Some(seq) = body.get(key) {
+            collect_inline_image_base64(seq, &mut image_count, &mut b64_ascii_bytes);
+        }
+    }
+    if image_count == 0 {
+        return estimate_tokens(body_bytes);
+    }
+    let total_units = raw_token_units(body_bytes);
+    let image_ascii_units = 100u128.saturating_mul(u128::from(b64_ascii_bytes));
+    let text_tokens = u64::try_from(
+        total_units
+            .saturating_sub(image_ascii_units)
+            .div_ceil(TOKEN_UNITS),
+    )
+    .unwrap_or(u64::MAX);
+    text_tokens.saturating_add(image_count.saturating_mul(VISION_IMAGE_ESTIMATE_TOKENS))
 }
 
 /// Authoritative provider `usage.prompt_tokens` paired with the deterministic

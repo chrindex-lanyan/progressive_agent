@@ -9,8 +9,18 @@ const formats=new Map([
   ['application/vnd.openxmlformats-officedocument.wordprocessingml.document','DOCX'],
   ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet','XLSX'],
   ['application/vnd.openxmlformats-officedocument.presentationml.presentation','PPTX'],
+  ['image/png','PNG 图片'],['image/jpeg','JPEG 图片'],['image/webp','WebP 图片'],['image/gif','GIF 图片'],
   ['application/octet-stream','文件'],
 ]);
+function toolLabel(tool){
+  if(tools.has(tool))return tools.get(tool);
+  if(typeof tool==='string'&&tool.startsWith('mcp__')&&tool.length>5)return 'MCP 工具成果';
+  if(typeof tool==='string'&&tool.startsWith('plugin_')&&tool.includes('__'))return '插件成果';
+  return null;
+}
+function isImageMediaType(mediaType){
+  return mediaType==='image/png'||mediaType==='image/jpeg'||mediaType==='image/webp'||mediaType==='image/gif';
+}
 export function artifactDeliveryAvailable(state){
   return state.capabilities.has('session.transcript.artifacts')&&state.capabilities.has('session.asset');
 }
@@ -20,7 +30,7 @@ function validArtifact(item){
     &&Number.isSafeInteger(item.asset?.bytes)&&item.asset.bytes>=0&&item.asset.bytes<=16*1024*1024
     &&/^[0-9a-f]{64}$/.test(item.asset?.sha256??'')&&formats.has(item.media_type)
     &&typeof item.filename==='string'&&/^[a-z0-9][a-z0-9._-]{0,179}$/.test(item.filename)
-    &&/\.(txt|pdf|docx|xlsx|pptx|bin)$/.test(item.filename);
+    &&/\.(txt|pdf|docx|xlsx|pptx|png|jpg|webp|gif|bin)$/.test(item.filename);
 }
 function documentFormat(mediaType){
   const format=formats.get(mediaType);
@@ -39,8 +49,8 @@ export function createArtifactViews(state,{rpc,urlApi=globalThis.URL}={}){
   function clear(){if(active)release(active);}
   function sync(){if(active&&!live(active))release(active);}
   function addDownload(doc,root,container,ctx,connection,item,available,previewPath){
-    const format=documentFormat(item.media_type);
-    const button=el(doc,'button','',format?'下载到本机打开':'准备下载'),status=el(doc,'p','hint'),actions=el(doc,'div','artifact-actions'),preview=el(doc,'div');
+    const format=documentFormat(item.media_type),image=isImageMediaType(item.media_type);
+    const button=el(doc,'button','',format?'下载到本机打开':(image?'预览图片':'准备下载')),status=el(doc,'p','hint'),actions=el(doc,'div','artifact-actions'),preview=el(doc,'div');
     button.type='button';container.append(button,status,actions,preview);
     button.onclick=async()=>{
       if(button.disabled)return;
@@ -52,7 +62,7 @@ export function createArtifactViews(state,{rpc,urlApi=globalThis.URL}={}){
         const bytes=await collectArchive({rpc,meta:{archive:item.asset},ctx,isCurrent:()=>live(entry),strictPages:true,
           onProgress:(n,total)=>{if(live(entry))status.textContent=`正在读取并校验：${n} / ${total} 字节`;}});
         if(!bytes||!live(entry))return;
-        entry.url=urlApi.createObjectURL(new Blob([bytes],{type:format?item.media_type:'application/octet-stream'}));
+        entry.url=urlApi.createObjectURL(new Blob([bytes],{type:(format||image)?item.media_type:'application/octet-stream'}));
         const link=el(doc,'a','','下载 '+item.filename);link.href=entry.url;link.download=item.filename;
         link.onclick=event=>{if(!live(entry)){event.preventDefault();if(active===entry)release(entry);}};
         close.textContent='收起成果';close.onclick=()=>{if(active===entry)release(entry);};
@@ -66,6 +76,10 @@ export function createArtifactViews(state,{rpc,urlApi=globalThis.URL}={}){
             if(bytes.length>MAX_TEXT_PREVIEW_BYTES)preview.append(el(doc,'p','hint','仅预览前 256 KiB，完整内容请下载。'));
             show.disabled=true;
           };actions.append(show);
+        }else if(image){
+          const box=el(doc,'div','artifact-preview-image'),img=el(doc,'img','');
+          img.src=entry.url;img.alt=item.filename;
+          box.append(img);preview.replaceChildren(box);
         }
         if(format){
           status.textContent='已校验并请求下载到此设备。可从浏览器下载列表用默认应用打开；需要再次保存时点击文件链接。';
@@ -76,14 +90,15 @@ export function createArtifactViews(state,{rpc,urlApi=globalThis.URL}={}){
     };
   }
   function nodes(doc,record,fileReadPath){
-    const display=record?.artifact_display;
-    if(record?.type!=='tool.result'||record?.message?.role!=='tool'||display?.version!==1||!tools.has(display.tool)
+    const display=record?.artifact_display,label=toolLabel(display?.tool);
+    if(record?.type!=='tool.result'||record?.message?.role!=='tool'||display?.version!==1||!label
       ||!Array.isArray(display.items)||display.items.length>128)return [];
     const ctx=context(state),connection=state.connectionEpoch;
     return display.items.filter(validArtifact).map(item=>{
       const root=el(doc,'details','tool-artifact');root.dataset.artifactIndex=String(item.artifact_index);root.open=false;
+      root.addEventListener?.('toggle',()=>{if(!root.open&&active?.root===root)release(active);});
       const summary=el(doc,'summary','tool-artifact-summary');
-      summary.append(el(doc,'strong','',`${tools.get(display.tool)} · ${formats.get(item.media_type)}`));
+      summary.append(el(doc,'strong','',`${label} · ${formats.get(item.media_type)}`));
       summary.append(el(doc,'span','artifact-summary-meta',`${item.filename} · ${item.asset.bytes} 字节`));
       root.append(summary);
       const body=el(doc,'div','tool-artifact-body');

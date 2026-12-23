@@ -29,20 +29,23 @@ pub(super) struct Origin {
     tool: Tool,
     started: bool,
 }
-#[derive(Copy, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) enum Tool {
     File,
     Command,
     Inspect,
     Write,
+    Mcp(String),
+    Plugin(String),
 }
 impl Tool {
-    pub(super) fn name(self) -> &'static str {
+    pub(super) fn name(&self) -> &str {
         match self {
             Self::File => "file.read",
             Self::Command => "command.execute",
             Self::Inspect => "document.inspect",
             Self::Write => "document.write",
+            Self::Mcp(name) | Self::Plugin(name) => name.as_str(),
         }
     }
     fn from_name(name: Option<&str>, documents: bool) -> Option<Self> {
@@ -51,6 +54,22 @@ impl Tool {
             Some("command.execute") => Some(Self::Command),
             Some("document.inspect") if documents => Some(Self::Inspect),
             Some("document.write") if documents => Some(Self::Write),
+            Some(other)
+                if other.starts_with("mcp__")
+                    && other.len() > 5
+                    && other.len() <= 256
+                    && !other.chars().any(char::is_control) =>
+            {
+                Some(Self::Mcp(other.to_owned()))
+            }
+            Some(other)
+                if other.starts_with("plugin_")
+                    && other.contains("__")
+                    && other.len() <= 256
+                    && !other.chars().any(char::is_control) =>
+            {
+                Some(Self::Plugin(other.to_owned()))
+            }
             _ => None,
         }
     }
@@ -134,7 +153,7 @@ pub(super) fn event_call(event: &JournalEvent) -> Option<Uuid> {
 struct Origins {
     documents: bool,
     calls: HashMap<Uuid, CallEvidence>,
-    results: HashMap<Uuid, &'static str>,
+    results: HashMap<Uuid, String>,
 }
 impl Origins {
     fn visit(&mut self, event: &JournalEvent) {
@@ -149,7 +168,7 @@ impl Origins {
             return;
         };
         if let Some(tool) = evidence.observe(event, call, self.documents) {
-            self.results.insert(event.event_id, tool.name());
+            self.results.insert(event.event_id, tool.name().to_owned());
         }
     }
 }
@@ -159,7 +178,7 @@ impl Origins {
 pub(crate) fn transcript_artifact_origins(
     journal: &[JournalEvent],
     window: &[&JournalEvent],
-) -> HashMap<Uuid, &'static str> {
+) -> HashMap<Uuid, String> {
     // The first intent is the only one which can allocate an origin.
     // Before the first subsequent result, the earliest duplicate intent
     // or a second start invalidates it. Later records cannot reallocate it.
@@ -297,6 +316,10 @@ fn projected_artifacts(tool: &str, value: &Value) -> Value {
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
             "application/vnd.openxmlformats-officedocument.presentationml.presentation" => "pptx",
+            "image/png" => "png",
+            "image/jpeg" => "jpg",
+            "image/webp" => "webp",
+            "image/gif" => "gif",
             _ => "bin",
         };
         if tool == "document.write"
@@ -309,9 +332,27 @@ fn projected_artifacts(tool: &str, value: &Value) -> Value {
         }
         // Filenames are Core-generated, never executable extensions supplied
         // by tool output. The source path is display-only and never read again.
+        let safe_prefix: String = tool
+            .chars()
+            .take(64)
+            .map(|c| {
+                let lower = c.to_ascii_lowercase();
+                if lower.is_ascii_alphanumeric() || matches!(lower, '-' | '_') {
+                    lower
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let safe_prefix = safe_prefix.trim_matches(|c| c == '-' || c == '_');
+        let safe_prefix = if safe_prefix.is_empty() {
+            "tool"
+        } else {
+            safe_prefix
+        };
         let filename = format!(
             "{}-{}-{}.{}",
-            tool.replace('.', "-"),
+            safe_prefix,
             &artifact.asset.sha256[..12],
             index + 1,
             extension
@@ -328,3 +369,101 @@ fn projected_artifacts(tool: &str, value: &Value) -> Value {
 }
 
 impl Storage {}
+
+#[cfg(test)]
+mod mcp_artifact_origin_tests {
+    use super::*;
+
+    #[test]
+    fn mcp_tool_image_result_emits_verified_artifact_display() {
+        let run_id = Uuid::new_v4();
+        let step_id = Uuid::new_v4();
+        let call_id = Uuid::new_v4();
+        let result_event_id = Uuid::new_v4();
+        let plan_hash = "a".repeat(64);
+        let asset_sha = "b".repeat(64);
+        let intent = JournalEvent {
+            schema_version: 1,
+            seq: "1".into(),
+            event_id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            kind: "tool.intent".into(),
+            payload: json!({
+                "run_id": run_id,
+                "step_id": step_id,
+                "call_id": call_id,
+                "plan_hash": plan_hash,
+                "plan": {
+                    "call_id": call_id,
+                    "name": "mcp__playwright__browser_take_screenshot",
+                    "plan_hash": plan_hash,
+                }
+            }),
+            checksum: None,
+        };
+        let started = JournalEvent {
+            schema_version: 1,
+            seq: "2".into(),
+            event_id: Uuid::new_v4(),
+            session_id: intent.session_id,
+            created_at: "2026-01-01T00:00:01Z".into(),
+            kind: "tool.started".into(),
+            payload: json!({
+                "run_id": run_id,
+                "step_id": step_id,
+                "call_id": call_id,
+                "plan_hash": plan_hash,
+            }),
+            checksum: None,
+        };
+        let envelope = json!({
+            "status": "completed",
+            "effect": "none",
+            "result": {"text": "ok"},
+            "artifacts": [{
+                "asset": {"sha256": asset_sha, "bytes": 1234},
+                "media_type": "image/png"
+            }]
+        });
+        let message = json!({
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "content": envelope.to_string(),
+        });
+        let result = JournalEvent {
+            schema_version: 1,
+            seq: "3".into(),
+            event_id: result_event_id,
+            session_id: intent.session_id,
+            created_at: "2026-01-01T00:00:02Z".into(),
+            kind: "tool.result".into(),
+            payload: json!({
+                "call_id": call_id,
+                "status": "completed",
+                "effect": "none",
+                "primary_result_event_id": result_event_id,
+                "message": message,
+            }),
+            checksum: None,
+        };
+        let journal = vec![intent, started, result];
+        let window = vec![&journal[2]];
+        let origins = transcript_artifact_origins(&journal, &window);
+        let tool_name = origins
+            .get(&result_event_id)
+            .expect("MCP tool result must receive artifact origin");
+        assert_eq!(tool_name, "mcp__playwright__browser_take_screenshot");
+        let display = transcript_artifacts(tool_name, &journal[2], &message);
+        assert_eq!(display["version"], 1);
+        assert_eq!(display["tool"], "mcp__playwright__browser_take_screenshot");
+        assert_eq!(display["items"][0]["media_type"], "image/png");
+        assert_eq!(
+            display["items"][0]["filename"],
+            format!(
+                "mcp__playwright__browser_take_screenshot-{}-1.png",
+                &asset_sha[..12]
+            )
+        );
+    }
+}

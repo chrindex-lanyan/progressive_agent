@@ -8,8 +8,8 @@ pub use settings::{
     McpTransportKind, validate_server_id,
 };
 pub use transport::{
-    MAX_MCP_TOOL_OUTPUT_BYTES, McpCallResult, McpClient, McpInitializeInfo, McpToolInfo,
-    McpTransportError,
+    MAX_MCP_TOOL_OUTPUT_BYTES, McpCallImage, McpCallResult, McpClient, McpInitializeInfo,
+    McpToolInfo, McpTransportError,
 };
 
 use crate::wire::RpcError;

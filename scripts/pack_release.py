@@ -2294,8 +2294,8 @@ def _readme_text(ctx: BuildContext) -> str:
 - progressive-agent：核心宿主进程。
 - plugins/deepseek/：原生 Rust DeepSeek 预置插件（pa-provider-deepseek），实现模型对话流与网页搜索，使用已有官方 API Key。
 - plugins/ssh/：原生 Rust SSH 远程工作区预置插件（pa-workspace-ssh），完整携带 Linux `x86_64` 与 `aarch64` 静态 musl `pa-helper`（位于 `plugins/ssh/helpers/{{x86_64,aarch64}}/pa-helper`）。
-- PDF、DOCX、XLSX、PPTX 可在 WebUI 点“下载到本机打开”，由浏览器下载到当前设备，用本机默认应用打开。
-- 包内不包含文档解析/预览插件或 Python 虚拟环境；需要领域文档处理时，通过清单式外部 tool 插件按需接入。
+- PDF、DOCX、XLSX、PPTX 支持在 WebUI 文件面板内进行零外部依赖的只读预览（内嵌纯 Rust/JS 预览组件），也可点“下载到本机打开”由浏览器下载到当前设备用本机默认应用打开。
+- 包内不包含 Python 虚拟环境或 LibreOffice 转换依赖；需要领域文档写入/处理时，通过清单式外部 tool 插件或 MCP 按需接入。
 - plugins/webui/webui：Rust 正式 WebUI 预置插件，静态资源已嵌入可执行文件；这是唯一的预置 UI。
 - config/default.toml：默认配置；在包根目录无参数启动时自动加载。
 - config/example.toml：示例配置（内容便于复制后通过 --config 使用）。
@@ -2336,7 +2336,7 @@ python3 scripts/license_inventory.py
 python3 scripts/license_inventory.py --export target/third-party-licenses.tar.gz
 ~~~
 
-Core 与 Rust 预置插件（WebUI、DeepSeek、SSH）的依赖统一由 Cargo.lock 锁定；WebUI 内嵌 `KaTeX v0.16.47` 与 `@xterm/xterm v5.5.0` / `@xterm/addon-fit v0.10.0`（均为 MIT 许可，源文件见 `plugins/webui/static/vendor/`）；DeepSeek 插件是原生 Rust 预置插件（`plugins/deepseek/pa-provider-deepseek`），运行时不依赖 Python 3 或虚拟环境。
+Core 与 Rust 预置插件（WebUI、DeepSeek、SSH）的依赖统一由 Cargo.lock 锁定；WebUI 内嵌 `KaTeX v0.16.47`、`@xterm/xterm v5.5.0`、`@xterm/addon-fit v0.10.0`、`pdfjs-dist v4.10.38`、`JSZip v3.10.1`、`docx-preview v0.4.0` 与 `@aiden0z/pptx-renderer v1.2.4`（含打包的 `Apache ECharts v6`、`ZRender`、`pako` 与 `tslib`；源文件见 `plugins/webui/static/vendor/`，各组件适用 MIT / Apache-2.0 / BSD-3-Clause / 0BSD 许可，详见 `THIRD_PARTY_NOTICES.md`）；DeepSeek 插件是原生 Rust 预置插件（`plugins/deepseek/pa-provider-deepseek`），运行时不依赖 Python 3 或虚拟环境。
 
 ## 配置检查
 

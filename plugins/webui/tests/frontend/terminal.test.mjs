@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
 import {
+  TERMINAL_FONT_FAMILY,
   createTerminalView,
   isTerminalAvailable,
   readTerminalTheme,
@@ -538,4 +539,49 @@ test('vendored xterm.js, addon-fit.js, and katex.min.js parse and expose browser
 
   assert.equal(typeof ctx.Terminal, 'function');
   assert.equal(typeof ctx.FitAddon?.FitAddon, 'function');
+});
+
+test('terminal font stack separates compact Latin monospace from CJK sans fallback with tight metrics', async () => {
+  const families = TERMINAL_FONT_FAMILY.split(',').map(part => part.trim().replace(/^['"]|['"]$/g, ''));
+  assert.notEqual(families[0], 'ui-monospace', 'ui-monospace must not short-circuit named compact Latin fonts');
+  assert.equal(families.includes('Noto Sans Mono CJK SC'), false, 'avoid wide CJK-mono metrics in terminal chain');
+
+  const firstLatinIdx = families.indexOf('JetBrains Mono');
+  const firstCjkIdx = families.indexOf('PingFang SC');
+  const genericMonoIdx = families.indexOf('monospace');
+  assert.ok(firstLatinIdx === 0);
+  assert.ok(firstCjkIdx > firstLatinIdx, 'Latin monospace fonts must precede CJK fallbacks');
+  assert.ok(genericMonoIdx > firstCjkIdx, 'generic monospace must come last');
+
+  const doc = makeDoc('light');
+  const {FakeTerminal, FakeFitAddon, instances} = makeFakeXtermEnv();
+  const state = {authenticated: true, workbench: true, workspaceId: 'ws-1', capabilities: new Set(['workspace.terminal.open'])};
+  const rpc = {
+    async call(method) {
+      if (method === 'workspace.terminal.open') return {shell_id: 'sh-font', cols: 80, rows: 24};
+      return {output: '', next_offset: 0, has_more: false, lossy: false, closed: true, exit_code: 0};
+    },
+  };
+  const view = createTerminalView(state, {
+    rpc,
+    document: doc,
+    window: {
+      requestAnimationFrame: fn => fn(),
+      navigator: {platform: 'Linux'},
+      getComputedStyle: () => ({getPropertyValue: () => ''}),
+    },
+    TerminalCtor: FakeTerminal,
+    FitAddonCtor: FakeFitAddon,
+    setTimeoutFn: () => 1,
+    clearTimeoutFn: () => {},
+  });
+  view.bind();
+  view.setVisible(true);
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(instances.length, 1);
+  assert.equal(instances[0].options.fontFamily, TERMINAL_FONT_FAMILY);
+  assert.equal(instances[0].options.fontSize, 12.5);
+  assert.equal(instances[0].options.lineHeight, 1.15);
+  assert.equal(instances[0].options.letterSpacing, 0);
+  view.dispose();
 });

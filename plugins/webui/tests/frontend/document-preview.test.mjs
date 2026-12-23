@@ -1,9 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  calculateDocxFit,
   colIndexToLetters,
+  fixDocxSymbolBullets,
+  installDocumentLinkSafety,
+  mountDocxPreview,
   mountPdfPreview,
+  mountPptxPreview,
   renderOfficePreview,
+  sanitizeDocumentHref,
+  validateDocxZipBounds,
 } from '../../static/views/document-preview.mjs';
 import {doc, descendants} from './fake-dom.mjs';
 
@@ -218,4 +225,231 @@ test('mountPdfPreview loads via injected pdfjs loader with isEvalSupported:false
   assert.deepEqual(renderedPages, [1, 2]);
   handle.dispose();
   assert.equal(destroyed, true);
+});
+
+test('document link sanitizer blocks unsafe schemes and strips dangerous href attributes', () => {
+  assert.equal(sanitizeDocumentHref('https://example.org/docs?a=1'), 'https://example.org/docs?a=1');
+  assert.equal(sanitizeDocumentHref('#section-2'), '#section-2');
+  for (const bad of ['javascript:alert(1)', 'java\nscript:alert(1)', 'data:text/html,<script>', 'file:///etc/passwd', '#bad href', '']) {
+    assert.equal(sanitizeDocumentHref(bad), null, bad);
+  }
+
+  const root = doc.createElement('div');
+  const badLink = doc.createElement('a');
+  badLink.setAttribute('href', 'javascript:alert(1)');
+  badLink.removeAttribute = key => { delete badLink.attributes[key]; };
+  const okLink = doc.createElement('a');
+  okLink.setAttribute('href', 'https://example.org');
+  okLink.setAttribute('target', '_blank');
+  okLink.removeAttribute = key => { delete okLink.attributes[key]; };
+  const hashLink = doc.createElement('a');
+  hashLink.setAttribute('href', '#section-2');
+  hashLink.removeAttribute = key => { delete hashLink.attributes[key]; };
+  root.querySelectorAll = () => [badLink, okLink, hashLink];
+  const jumped = [];
+  const dispose = installDocumentLinkSafety(root, {onAnchor: id => jumped.push(id)});
+  assert.equal(badLink.getAttribute('href'), null);
+  assert.equal(badLink.getAttribute('aria-disabled'), 'true');
+  assert.equal(badLink.getAttribute('title'), null);
+  assert.equal(okLink.getAttribute('href'), null, 'external href is removed so auxclick/context-menu cannot navigate');
+  assert.equal(okLink.getAttribute('target'), null);
+  assert.equal(okLink.getAttribute('aria-disabled'), 'true');
+  assert.equal(okLink.getAttribute('title'), 'https://example.org/');
+  assert.equal(hashLink.getAttribute('href'), '#section-2');
+
+  let prevented = false;
+  root.dispatch('click', {
+    target: {closest: () => hashLink},
+    preventDefault() { prevented = true; },
+  });
+  assert.equal(prevented, true);
+  assert.deepEqual(jumped, ['section-2']);
+  let auxPrevented = false;
+  root.dispatch('auxclick', {
+    target: {closest: () => okLink},
+    preventDefault() { auxPrevented = true; },
+  });
+  assert.equal(auxPrevented, true);
+  dispose();
+});
+
+test('validateDocxZipBounds rejects oversized uncompressed ZIP entries and spreadsheet dark theme drops dark fg without bg', () => {
+  // Craft a minimal ZIP central directory + EOCD declaring one 100 MiB uncompressed entry.
+  const buf = new Uint8Array(46 + 22);
+  const view = new DataView(buf.buffer);
+  buf[0] = 0x50; buf[1] = 0x4b; // PK
+  // Central directory header at offset 0 (minimal synthetic test)
+  view.setUint32(0, 0x02014b50, true);
+  view.setUint32(24, 100 * 1024 * 1024, true); // uncompressed size = 100 MiB
+  // EOCD at offset 46
+  view.setUint32(46, 0x06054b50, true);
+  view.setUint16(46 + 10, 1, true); // total entries = 1
+  view.setUint32(46 + 12, 46, true); // CD size
+  view.setUint32(46 + 16, 0, true); // CD offset
+  assert.throws(() => validateDocxZipBounds(buf), /uncompressed size limit/);
+
+  const darkDoc = {
+    documentElement: {dataset: {theme: 'dark'}},
+    createElement(tag) {
+      const node = doc.createElement(tag);
+      node.style = {};
+      return node;
+    },
+  };
+  const host = darkDoc.createElement('div');
+  const handle = renderOfficePreview(darkDoc, host, {
+    format: 'xlsx',
+    kind: 'spreadsheet',
+    sheets: ['Dark'],
+    active_sheet: 'Dark',
+    start_row: 0,
+    start_col: 0,
+    styles: [{fg: '#1F4E79'}, {fg: '#93C5FD'}],
+    rows: [[{v: 'DarkText', s: 0}, {v: 'LightText', s: 1}]],
+    warnings: [],
+  });
+  const tds = descendants(host).filter(n => n.tagName === 'TD');
+  assert.equal(tds[0].style.color, undefined, 'dark fg without bg must fall back to theme text in dark mode');
+  assert.equal(tds[1].style.color, '#93C5FD', 'light fg without bg stays visible in dark mode');
+  handle.dispose();
+});
+
+test('fixDocxSymbolBullets maps private-use Symbol glyphs and calculateDocxFit shrinks without upscaling', () => {
+  const styleContainer = doc.createElement('div');
+  const styleEl = doc.createElement('style');
+  styleEl.textContent = '.list::before{content:"\uf0b7";}.sq::before{content:"\uf0a7";}';
+  styleContainer.querySelectorAll = () => [styleEl];
+  fixDocxSymbolBullets(styleContainer);
+  assert.equal(styleEl.textContent, '.list::before{content:"\u2022";}.sq::before{content:"\u25aa";}');
+
+  assert.deepEqual(calculateDocxFit({availableWidth: 400, naturalWidth: 800, naturalHeight: 1000}), {
+    scale: 0.5,
+    width: 400,
+    height: 500,
+  });
+  assert.deepEqual(calculateDocxFit({availableWidth: 1200, naturalWidth: 800, naturalHeight: 1000}), {
+    scale: 1,
+    width: 800,
+    height: 1000,
+  });
+});
+
+test('mountDocxPreview passes ZCode safe layout options, scales fit-frame, and triggers fallback on error', async () => {
+  const styledDoc = {
+    createElement(tag) {
+      const node = doc.createElement(tag);
+      node.style = {};
+      return node;
+    },
+  };
+  const host = styledDoc.createElement('div');
+  host.clientWidth = 500;
+  let capturedOpts = null;
+  const handle = mountDocxPreview(styledDoc, host, {
+    bytes: new Uint8Array([0x50, 0x4b, 0x03, 0x04]),
+    docxLoader: async () => ({
+      async renderAsync(_buf, bodyEl, styleEl, opts) {
+        capturedOpts = opts;
+        const wrapper = styledDoc.createElement('div');
+        wrapper.className = `${opts.className}-wrapper`;
+        const sec1 = styledDoc.createElement('section');
+        sec1.className = opts.className;
+        const sec2 = styledDoc.createElement('section');
+        sec2.className = opts.className;
+        wrapper.append(sec1, sec2);
+        bodyEl.append(wrapper);
+        bodyEl.querySelector = sel => (sel === `.${opts.className}-wrapper` ? wrapper : null);
+        bodyEl.querySelectorAll = sel => (sel === `section.${opts.className}` ? [sec1, sec2] : []);
+        const st = styledDoc.createElement('style');
+        st.textContent = 'li::before{content:"\uf0b7"}';
+        styleEl.append(st);
+        styleEl.querySelectorAll = sel => (sel === 'style' ? [st] : []);
+      },
+    }),
+    win: {},
+  });
+  await handle.ready;
+  assert.equal(capturedOpts.ignoreLastRenderedPageBreak, true);
+  assert.equal(capturedOpts.experimental, false);
+  assert.equal(capturedOpts.renderAltChunks, false);
+  assert.equal(capturedOpts.ignoreFonts, true);
+  assert.equal(capturedOpts.breakPages, true);
+  assert.match(host.textContent, /共 2 页/);
+  handle.dispose();
+
+  let fallbackErr = null;
+  const errHandle = mountDocxPreview(styledDoc, host, {
+    bytes: new Uint8Array([1, 2, 3]),
+    docxLoader: async () => ({
+      async renderAsync() { throw new Error('corrupt docx'); },
+    }),
+    onFallback: err => { fallbackErr = err; },
+    win: {},
+  });
+  await errHandle.ready;
+  assert.match(String(fallbackErr?.message), /corrupt docx/);
+  errHandle.dispose();
+});
+
+test('mountPptxPreview renders lazy slides with pdfjs:false, paginates, zooms, and revokes media cache on dispose', async () => {
+  const styledDoc = {
+    createElement(tag) {
+      const node = doc.createElement(tag);
+      node.style = {};
+      return node;
+    },
+  };
+  const host = styledDoc.createElement('div');
+  host.clientWidth = 524;
+  const renderedSlides = [];
+  let capturedRenderOpts = null;
+  let slideDisposed = 0;
+  const revoked = [];
+  const handle = mountPptxPreview(styledDoc, host, {
+    bytes: new Uint8Array([0x50, 0x4b, 0x03, 0x04]),
+    urlApi: {revokeObjectURL(u) { revoked.push(u); }},
+    pptxLoader: async () => ({
+      RECOMMENDED_ZIP_LIMITS: {maxEntries: 500},
+      async parseZipLazyMedia() { return {mock: true}; },
+      buildPresentation() {
+        return {
+          width: 960,
+          height: 540,
+          slides: [{id: 's1'}, {id: 's2'}],
+        };
+      },
+      materializeSlideNodes() {},
+      renderSlide(_pres, slide, opts) {
+        renderedSlides.push(slide.id);
+        capturedRenderOpts = opts;
+        opts.mediaUrlCache.set(`media-${slide.id}`, `blob:pptx-${slide.id}`);
+        const elNode = styledDoc.createElement('div');
+        elNode.textContent = `Slide ${slide.id}`;
+        return {
+          element: elNode,
+          ready: Promise.resolve(),
+          dispose() { slideDisposed++; },
+        };
+      },
+    }),
+    win: {},
+  });
+  await handle.ready;
+  assert.deepEqual(renderedSlides, ['s1']);
+  assert.equal(capturedRenderOpts.pdfjs, false);
+  assert.match(host.textContent, /\/ 2/);
+  assert.match(host.textContent, /Slide s1/);
+
+  const nextBtn = descendants(host).find(n => n.tagName === 'BUTTON' && n.textContent === '下一页');
+  nextBtn.onclick();
+  assert.deepEqual(renderedSlides, ['s1', 's2']);
+  assert.equal(slideDisposed, 1);
+
+  const zoomInBtn = descendants(host).find(n => n.tagName === 'BUTTON' && n.textContent === '+');
+  zoomInBtn.onclick();
+  assert.notEqual(descendants(host).find(n => n.className === 'wf-doc-zoom').textContent, '适应');
+
+  handle.dispose();
+  assert.equal(slideDisposed, 2);
+  assert.deepEqual(revoked, ['blob:pptx-s1', 'blob:pptx-s2']);
 });

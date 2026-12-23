@@ -369,7 +369,7 @@ test('unsupported binary files can fall back to the host default application', a
   assert.deepEqual(calls.map(call => call[0]), ['workspace.files.read', 'workspace.files.open_external']);
 });
 
-test('office documents render read-only structural preview in-page via inspect_document without opening externally', async () => {
+test('office documents render high-fidelity docx/pptx preview in-page and fall back to inspect_document on error', async () => {
   const {doc, state} = buildFixture([
     'workspace.files.list',
     'workspace.files.read',
@@ -377,21 +377,37 @@ test('office documents render read-only structural preview in-page via inspect_d
     'workspace.files.inspect_document',
   ]);
   const calls = [];
+  const sampleBase64 = Buffer.from('PK\x03\x04mock-zip-bytes').toString('base64');
   const rpc = {
     async call(method, params) {
       calls.push([method, params]);
       if (method === 'workspace.files.read') {
+        if (params.encoding === 'base64') {
+          return {
+            path: params.path, bytes: 18, offset: 0, chunk_bytes: 18, next_offset: 18,
+            has_more: false, sha256: 'b'.repeat(64), encoding: 'base64', content: sampleBase64,
+            binary: true, truncated: false, writable: false,
+          };
+        }
+        const isPptx = params.path.endsWith('.pptx');
         return {
-          path: params.path, bytes: 120, offset: 0, chunk_bytes: 0, next_offset: 0,
+          path: params.path, bytes: 18, offset: 0, chunk_bytes: 0, next_offset: 0,
           has_more: true, sha256: 'b'.repeat(64), encoding: 'omitted', content: null,
           binary: true, truncated: false, writable: false,
-          media: {extension: 'docx', kind: 'document', mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', display_aware: false},
+          media: {
+            extension: isPptx ? 'pptx' : 'docx',
+            kind: 'document',
+            mime: isPptx
+              ? 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+              : 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+            display_aware: false,
+          },
         };
       }
       if (method === 'workspace.files.inspect_document') {
         return {
           path: params.path,
-          bytes: 120,
+          bytes: 18,
           document: {
             format: 'docx',
             kind: 'word',
@@ -405,9 +421,63 @@ test('office documents render read-only structural preview in-page via inspect_d
     },
     async host() { return {}; },
   };
-  const view = createWorkspaceFilesView(state, {document: doc, rpc, confirmDiscard: () => true});
+
+  let failDocx = false;
+  let pptxMounted = false;
+  const view = createWorkspaceFilesView(state, {
+    document: doc,
+    rpc,
+    confirmDiscard: () => true,
+    docxLoader: async () => ({
+      async renderAsync(_buf, bodyContainer) {
+        if (failDocx) throw new Error('corrupt docx');
+        const section = doc.createElement('section');
+        section.className = 'docx';
+        section.textContent = 'Rich Word Body';
+        bodyContainer.append(section);
+      },
+    }),
+    pptxLoader: async () => ({
+      RECOMMENDED_ZIP_LIMITS: {maxEntries: 500},
+      async parseZipLazyMedia() {
+        return new Map();
+      },
+      buildPresentation() {
+        return {width: 960, height: 540, slides: [{index: 0}]};
+      },
+      materializeSlideNodes() {},
+      renderSlide() {
+        pptxMounted = true;
+        const slideEl = doc.createElement('div');
+        slideEl.textContent = 'Rich Slide Deck';
+        return {element: slideEl, ready: Promise.resolve(), dispose() {}};
+      },
+    }),
+  });
+
+  // 1) High-fidelity DOCX renders without calling inspect_document or open_external.
   assert.equal(await view.openEntry('plan.docx', {externalFallback: true}), true);
-  assert.deepEqual(calls.map(call => call[0]), ['workspace.files.read', 'workspace.files.inspect_document']);
+  await new Promise(r => setTimeout(r, 10));
+  assert.deepEqual(calls.map(call => call[0]), ['workspace.files.read', 'workspace.files.read']);
+  assert.match(doc.getElementById('wf-viewer-body').textContent, /Rich Word Body/);
+
+  // 2) High-fidelity PPTX renders without calling inspect_document or open_external.
+  calls.length = 0;
+  assert.equal(await view.openEntry('deck.pptx', {externalFallback: true}), true);
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(pptxMounted, true);
+  assert.deepEqual(calls.map(call => call[0]), ['workspace.files.read', 'workspace.files.read']);
+  assert.match(doc.getElementById('wf-viewer-body').textContent, /Rich Slide Deck/);
+
+  // 3) When high-fidelity DOCX rendering fails, falls back to inspect_document automatically.
+  calls.length = 0;
+  failDocx = true;
+  assert.equal(await view.openEntry('broken.docx', {externalFallback: true}), true);
+  await new Promise(r => setTimeout(r, 15));
+  assert.deepEqual(
+    calls.map(call => call[0]),
+    ['workspace.files.read', 'workspace.files.read', 'workspace.files.inspect_document'],
+  );
   assert.match(doc.getElementById('wf-viewer-body').textContent, /Release Checklist/);
 });
 

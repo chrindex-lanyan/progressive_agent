@@ -1272,29 +1272,29 @@ div.settings-toggle-row{cursor:default}
    (Firefox); in WebKitGTK 2.50+ declaring scrollbar-width disables
    ::-webkit-scrollbar and falls back to GTK3's hidden overlay scrollbars. */
 @supports not selector(::-webkit-scrollbar){
-  :root[data-style="material-design"] :is(.conversation-scroll,#session-sidebar,.inspector,.reasoning-viewport,.markdown pre,.tool-card-content pre,.settings-dialog>.settings-body,.settings-sidebar,.settings-tabs,.settings-discovery-list,.pending-approval-dock,.composer-slash-menu,.composer-picker-menu,.run-actions-menu,.workbench-directory-dialog,.workbench-directory-list,.workbench-ssh-presets,.workbench-ssh-dir-list,.wf-tree,.wf-viewer-body,.wf-editor-input,.wf-pdf-stage,.wf-sheet-wrap,.wf-word-surface,.wf-slide-stage,.xterm-viewport,.about-license-text){
+  :root[data-style="material-design"] :is(.conversation-scroll,#session-sidebar,.inspector,.reasoning-viewport,.markdown pre,.tool-card-content pre,.settings-dialog>.settings-body,.settings-sidebar,.settings-tabs,.settings-discovery-list,.pending-approval-dock,.composer-slash-menu,.composer-picker-menu,.run-actions-menu,.workbench-directory-dialog,.workbench-directory-list,.workbench-ssh-presets,.workbench-ssh-dir-list,.wf-tree,.wf-viewer-body,.wf-editor-input,.wf-pdf-stage,.wf-docx-stage,.wf-sheet-wrap,.wf-formula-expr,.wf-word-surface,.wf-slide-stage,.wf-pptx-stage,.xterm-viewport,.about-license-text){
     scrollbar-width:thin;
     scrollbar-color:var(--line-strong) transparent;
   }
 }
-:root[data-style="material-design"] :is(.conversation-scroll,#session-sidebar,.inspector,.reasoning-viewport,.markdown pre,.tool-card-content pre,.settings-dialog>.settings-body,.settings-sidebar,.settings-tabs,.settings-discovery-list,.pending-approval-dock,.composer-slash-menu,.composer-picker-menu,.run-actions-menu,.workbench-directory-dialog,.workbench-directory-list,.workbench-ssh-presets,.workbench-ssh-dir-list,.wf-tree,.wf-viewer-body,.wf-editor-input,.wf-pdf-stage,.wf-sheet-wrap,.wf-word-surface,.wf-slide-stage,.xterm-viewport,.about-license-text)::-webkit-scrollbar{
+:root[data-style="material-design"] :is(.conversation-scroll,#session-sidebar,.inspector,.reasoning-viewport,.markdown pre,.tool-card-content pre,.settings-dialog>.settings-body,.settings-sidebar,.settings-tabs,.settings-discovery-list,.pending-approval-dock,.composer-slash-menu,.composer-picker-menu,.run-actions-menu,.workbench-directory-dialog,.workbench-directory-list,.workbench-ssh-presets,.workbench-ssh-dir-list,.wf-tree,.wf-viewer-body,.wf-editor-input,.wf-pdf-stage,.wf-docx-stage,.wf-sheet-wrap,.wf-formula-expr,.wf-word-surface,.wf-slide-stage,.wf-pptx-stage,.xterm-viewport,.about-license-text)::-webkit-scrollbar{
   width:8px;
   height:8px;
 }
-:root[data-style="material-design"] :is(.conversation-scroll,#session-sidebar,.inspector,.reasoning-viewport,.markdown pre,.tool-card-content pre,.settings-dialog>.settings-body,.settings-sidebar,.settings-tabs,.settings-discovery-list,.pending-approval-dock,.composer-slash-menu,.composer-picker-menu,.run-actions-menu,.workbench-directory-dialog,.workbench-directory-list,.workbench-ssh-presets,.workbench-ssh-dir-list,.wf-tree,.wf-viewer-body,.wf-editor-input,.wf-pdf-stage,.wf-sheet-wrap,.wf-word-surface,.wf-slide-stage,.xterm-viewport,.about-license-text)::-webkit-scrollbar-track{
+:root[data-style="material-design"] :is(.conversation-scroll,#session-sidebar,.inspector,.reasoning-viewport,.markdown pre,.tool-card-content pre,.settings-dialog>.settings-body,.settings-sidebar,.settings-tabs,.settings-discovery-list,.pending-approval-dock,.composer-slash-menu,.composer-picker-menu,.run-actions-menu,.workbench-directory-dialog,.workbench-directory-list,.workbench-ssh-presets,.workbench-ssh-dir-list,.wf-tree,.wf-viewer-body,.wf-editor-input,.wf-pdf-stage,.wf-docx-stage,.wf-sheet-wrap,.wf-formula-expr,.wf-word-surface,.wf-slide-stage,.wf-pptx-stage,.xterm-viewport,.about-license-text)::-webkit-scrollbar-track{
   background:transparent;
 }
-:root[data-style="material-design"] :is(.conversation-scroll,#session-sidebar,.inspector,.reasoning-viewport,.markdown pre,.tool-card-content pre,.settings-dialog>.settings-body,.settings-sidebar,.settings-tabs,.settings-discovery-list,.pending-approval-dock,.composer-slash-menu,.composer-picker-menu,.run-actions-menu,.workbench-directory-dialog,.workbench-directory-list,.workbench-ssh-presets,.workbench-ssh-dir-list,.wf-tree,.wf-viewer-body,.wf-editor-input,.wf-pdf-stage,.wf-sheet-wrap,.wf-word-surface,.wf-slide-stage,.xterm-viewport,.about-license-text)::-webkit-scrollbar-thumb{
+:root[data-style="material-design"] :is(.conversation-scroll,#session-sidebar,.inspector,.reasoning-viewport,.markdown pre,.tool-card-content pre,.settings-dialog>.settings-body,.settings-sidebar,.settings-tabs,.settings-discovery-list,.pending-approval-dock,.composer-slash-menu,.composer-picker-menu,.run-actions-menu,.workbench-directory-dialog,.workbench-directory-list,.workbench-ssh-presets,.workbench-ssh-dir-list,.wf-tree,.wf-viewer-body,.wf-editor-input,.wf-pdf-stage,.wf-docx-stage,.wf-sheet-wrap,.wf-formula-expr,.wf-word-surface,.wf-slide-stage,.wf-pptx-stage,.xterm-viewport,.about-license-text)::-webkit-scrollbar-thumb{
   background:var(--line-strong);
   border-radius:999px;
   border:2px solid transparent;
   background-clip:padding-box;
 }
-:root[data-style="material-design"] :is(.conversation-scroll,#session-sidebar,.inspector,.reasoning-viewport,.markdown pre,.tool-card-content pre,.settings-dialog>.settings-body,.settings-sidebar,.settings-tabs,.settings-discovery-list,.pending-approval-dock,.composer-slash-menu,.composer-picker-menu,.run-actions-menu,.workbench-directory-dialog,.workbench-directory-list,.workbench-ssh-presets,.workbench-ssh-dir-list,.wf-tree,.wf-viewer-body,.wf-editor-input,.wf-pdf-stage,.wf-sheet-wrap,.wf-word-surface,.wf-slide-stage,.xterm-viewport,.about-license-text)::-webkit-scrollbar-thumb:hover{
+:root[data-style="material-design"] :is(.conversation-scroll,#session-sidebar,.inspector,.reasoning-viewport,.markdown pre,.tool-card-content pre,.settings-dialog>.settings-body,.settings-sidebar,.settings-tabs,.settings-discovery-list,.pending-approval-dock,.composer-slash-menu,.composer-picker-menu,.run-actions-menu,.workbench-directory-dialog,.workbench-directory-list,.workbench-ssh-presets,.workbench-ssh-dir-list,.wf-tree,.wf-viewer-body,.wf-editor-input,.wf-pdf-stage,.wf-docx-stage,.wf-sheet-wrap,.wf-formula-expr,.wf-word-surface,.wf-slide-stage,.wf-pptx-stage,.xterm-viewport,.about-license-text)::-webkit-scrollbar-thumb:hover{
   background:var(--muted);
   background-clip:padding-box;
 }
-:root[data-style="material-design"] :is(.conversation-scroll,#session-sidebar,.inspector,.reasoning-viewport,.markdown pre,.tool-card-content pre,.settings-dialog>.settings-body,.settings-sidebar,.settings-tabs,.settings-discovery-list,.pending-approval-dock,.composer-slash-menu,.composer-picker-menu,.run-actions-menu,.workbench-directory-dialog,.workbench-directory-list,.workbench-ssh-presets,.workbench-ssh-dir-list,.wf-tree,.wf-viewer-body,.wf-editor-input,.wf-pdf-stage,.wf-sheet-wrap,.wf-word-surface,.wf-slide-stage,.xterm-viewport,.about-license-text)::-webkit-scrollbar-corner{
+:root[data-style="material-design"] :is(.conversation-scroll,#session-sidebar,.inspector,.reasoning-viewport,.markdown pre,.tool-card-content pre,.settings-dialog>.settings-body,.settings-sidebar,.settings-tabs,.settings-discovery-list,.pending-approval-dock,.composer-slash-menu,.composer-picker-menu,.run-actions-menu,.workbench-directory-dialog,.workbench-directory-list,.workbench-ssh-presets,.workbench-ssh-dir-list,.wf-tree,.wf-viewer-body,.wf-editor-input,.wf-pdf-stage,.wf-docx-stage,.wf-sheet-wrap,.wf-formula-expr,.wf-word-surface,.wf-slide-stage,.wf-pptx-stage,.xterm-viewport,.about-license-text)::-webkit-scrollbar-corner{
   background:transparent;
 }
 
@@ -7933,3 +7933,11 @@ html[data-desktop-shell="true"] #inspector > .section-heading{
 .wf-slide-notes{flex:none;padding:10px 12px;border:1px dashed var(--line);border-radius:var(--radius-sm);background:var(--card-bg)}
 .wf-slide-notes-head{margin:0 0 4px;font-size:11.5px;color:var(--muted-strong)}
 .wf-slide-notes-body{margin:0;font-size:12px;line-height:1.55;color:var(--muted);white-space:pre-wrap;overflow-wrap:anywhere}
+.wf-docx-stage{align-items:stretch}
+.wf-docx-fit-viewport{width:100%;min-width:0;flex:none}
+.wf-docx-fit-frame{position:relative;margin:0 auto;flex:none}
+.wf-docx-fit-content{position:absolute;left:0;top:0;width:max-content;transform-origin:top left;color:rgb(17 24 39)}
+.wf-pptx-stage{align-items:flex-start}
+.wf-pptx-stage>.wf-pad-note{margin:0 auto}
+.wf-pptx-frame{position:relative;flex:none;margin:0 auto;overflow:hidden;background:white;border:1px solid var(--line);border-radius:4px;box-shadow:var(--shadow-sm)}
+.wf-pptx-host{position:absolute;left:0;top:0;transform-origin:top left;color:rgb(17 24 39)}

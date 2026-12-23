@@ -9,6 +9,7 @@ const staticFiles = (() => {
   const files = [];
   const walk = dir => {
     for (const entry of readdirSync(dir, {withFileTypes: true})) {
+      if (entry.isDirectory() && entry.name === 'vendor') continue;
       const path = dir.replace(/[\\/]$/, '') + '/' + entry.name;
       if (entry.isDirectory()) walk(path);
       else if (/\.(?:html|css|m?js)$/.test(entry.name)) files.push([path, readFileSync(path, 'utf8')]);

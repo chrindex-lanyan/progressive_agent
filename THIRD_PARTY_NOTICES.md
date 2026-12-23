@@ -39,4 +39,7 @@ python3 scripts/license_inventory.py --output ./target/licenses-custom --export 
   - `KaTeX v0.16.47`（MIT，Copyright (c) 2013-2020 Khan Academy and other contributors，位于 `plugins/webui/static/vendor/katex.min.js`）
   - `@xterm/xterm v5.5.0` 与 `@xterm/addon-fit v0.10.0`（MIT，Copyright (c) The xterm.js authors，位于 `plugins/webui/static/vendor/xterm.js`、`plugins/webui/static/vendor/xterm.css`、`plugins/webui/static/vendor/addon-fit.js`）
   - `pdfjs-dist v4.10.38`（Apache-2.0，Copyright (c) Mozilla Foundation，位于 `plugins/webui/static/vendor/pdfjs/pdf.min.mjs`、`plugins/webui/static/vendor/pdfjs/pdf.worker.min.mjs`（取自上游 `legacy/build/`）及精简 CJK `plugins/webui/static/vendor/pdfjs/cmaps/*.bcmap`）
+  - `JSZip v3.10.1`（MIT OR GPL-3.0-or-later，本仓库按 MIT 使用，Copyright (c) 2009-2016 Stuart Knightley, David Duponchel, Franz Buchinger, António Afonso，位于 `plugins/webui/static/vendor/office/jszip.min.mjs`）
+  - `docx-preview v0.4.0`（Apache-2.0，Copyright (c) Volodymyr Baydalka，位于 `plugins/webui/static/vendor/office/docx-preview.min.mjs`）
+  - `@aiden0z/pptx-renderer v1.2.4`（Apache-2.0，含其浏览器单文件构建中内嵌的 `Apache ECharts v6`（Apache-2.0）、`ZRender`（BSD-3-Clause，Copyright (c) 2013 Baidu Inc.）、`JSZip v3.10.1` + `pako`（MIT）与 `tslib`（0BSD，Copyright (c) Microsoft Corporation），位于 `plugins/webui/static/vendor/office/pptx-renderer.browser.mjs`，已附加针对 ECharts 气泡图 tooltip 文本转义、外链子资源阻断、图表颜色校验与中止清理的安全补丁）
 - **其他组件**：生成清单覆盖 `Cargo.lock` 中的全部依赖（含 `ring` 等混合许可组件及其原始 `LICENSE` 文本）。若二次分发涉及 Rust 标准库、musl、SQLite、WebKitGTK/GTK 等系统运行库或工具链组件，请结合实际发行方式一并核对。

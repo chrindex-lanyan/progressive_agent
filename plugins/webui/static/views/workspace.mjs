@@ -13,6 +13,28 @@ export const TURN_FOLD_BATCH=48;
 export const TURN_FOLD_WINDOW=144;
 export const TURN_LIVE_TAIL=3;
 export const HISTORY_EDGE_THRESHOLD=192;
+function isPendingToolEntry(entry){
+  return !!entry?.row?.call&&!entry?.row?.result;
+}
+export function selectLiveTailRange(entries,limit=TURN_LIVE_TAIL){
+  const total=Array.isArray(entries)?entries.length:0;
+  if(limit<=0||total===0)return {start:total,end:total};
+  if(total<=limit)return {start:0,end:total};
+  // Track the active execution frontier: the latest non-pending entry (model
+  // response, notice, or completed tool result) plus at most one immediately
+  // following pending tool call so multi-tool batches show executing/completed
+  // steps rather than unstarted calls at the end of the batch.
+  let lastActive=-1;
+  for(let i=total-1;i>=0;i--){
+    if(!isPendingToolEntry(entries[i])){lastActive=i;break;}
+  }
+  let end;
+  if(lastActive<0)end=Math.min(total,limit);
+  else if(lastActive<total-1&&isPendingToolEntry(entries[lastActive+1]))end=Math.max(limit,lastActive+2);
+  else end=total;
+  end=Math.min(total,end);
+  return {start:Math.max(0,end-limit),end};
+}
 const THINKING_SET='session.thinking.set';
 const THINKING_LEVEL_LABELS={none:'关闭',minimal:'最低',low:'低',medium:'中',high:'高',xhigh:'很高',max:'最高',ultra:'极高'};
 const LIFECYCLE_LABELS={active:'活跃',archived:'已归档',deleted:'已删除'};
@@ -1449,6 +1471,8 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         patchChildren(cached.body,[]);
         patchChildren(cached.tail,[]);
         cached.tail.hidden=true;
+        delete cached.tail.dataset.hasEarlier;
+        delete cached.tail.dataset.hasQueued;
         cached.foldStart=cached.foldEnd=undefined;
         cached.node.dataset.workSteps='0';
         cached.earlierEdge=cached.laterEdge=null;
@@ -1464,12 +1488,15 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         }
         return '过程';
       };
-      const turnWorkLabel=(spec,totalSteps,liveTail,open)=>{
+      const turnWorkLabel=(spec,totalSteps,liveTail,open,tailRange=null,entriesLen=0)=>{
         const base=turnWorkBaseLabel(spec);
         if(!liveTail)return base;
         if(open)return `${base} · 共 ${totalSteps} 步`;
-        const hidden=Math.max(0,totalSteps-TURN_LIVE_TAIL);
-        return `${base} · 已收起 ${hidden} 步（共 ${totalSteps} 步）`;
+        const hiddenBefore=tailRange?tailRange.start:Math.max(0,totalSteps-TURN_LIVE_TAIL);
+        const queuedAfter=tailRange?Math.max(0,entriesLen-tailRange.end):0;
+        if(hiddenBefore>0&&queuedAfter>0)return `${base} · 已收起 ${hiddenBefore} 步 · 待执行 ${queuedAfter} 步（共 ${totalSteps} 步）`;
+        if(queuedAfter>0)return `${base} · 待执行 ${queuedAfter} 步（共 ${totalSteps} 步）`;
+        return `${base} · 已收起 ${hiddenBefore} 步（共 ${totalSteps} 步）`;
       };
       const turnWorkTitle=(spec,collapsible,liveTail,open)=>{
         if(!collapsible)return '本轮当前步骤已全部显示';
@@ -1481,7 +1508,8 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         if(!source)return;
         const entries=source.entries,hasReasoning=!!(source.spec.splitReasoning&&source.spec.finalItem&&source.reasoningKey);
         const entryKeepCount=hasReasoning?Math.max(0,TURN_LIVE_TAIL-1):TURN_LIVE_TAIL;
-        const tailEntries=entryKeepCount>0?entries.slice(-entryKeepCount):[];
+        const tailRange=source.tailRange??selectLiveTailRange(entries,entryKeepCount);
+        const tailEntries=entryKeepCount>0?entries.slice(tailRange.start,tailRange.end):[];
         const tailSet=new Set(tailEntries);
         const children=[],steps=[];
         for(const entry of tailEntries){
@@ -1498,6 +1526,8 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         cached.foldStart=cached.foldEnd=undefined;
         patchChildren(cached.tail,children);
         cached.tail.hidden=!children.length;
+        cached.tail.dataset.hasEarlier=String(tailRange.start>0);
+        cached.tail.dataset.hasQueued=String(tailRange.end<entries.length);
         cached.node.dataset.workSteps=String(children.length);
       };
       const renderFoldBody=cached=>{
@@ -1515,6 +1545,8 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         cached.foldStart=start;cached.foldEnd=end;
         patchChildren(cached.tail,[]);
         cached.tail.hidden=true;
+        delete cached.tail.dataset.hasEarlier;
+        delete cached.tail.dataset.hasQueued;
         const windowEntries=entries.slice(start,end),windowSet=new Set(windowEntries);
         const children=[],steps=[];
         if(start>0){
@@ -1657,19 +1689,21 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         cached.syncHeader=isOpen=>{
           const src=cached.source;
           if(!src)return;
-          const nextLabel=turnWorkLabel(src.spec,src.totalSteps,src.liveTail,isOpen);
+          const nextLabel=turnWorkLabel(src.spec,src.totalSteps,src.liveTail,isOpen,src.tailRange,src.entries.length);
           if(cached.label.textContent!==nextLabel)cached.label.textContent=nextLabel;
           cached.summary.setAttribute('title',turnWorkTitle(src.spec,src.collapsible,src.liveTail,isOpen));
         };
         cached.shift=direction=>shiftFoldWindow(cached,direction);
         const previousSource=cached.source;
+        const hasReasoning=!!(spec.splitReasoning&&spec.finalItem&&reasoningKey);
+        const tailRange=liveTail?selectLiveTailRange(bucket.work,hasReasoning?Math.max(0,TURN_LIVE_TAIL-1):TURN_LIVE_TAIL):null;
         cached.node.dataset.turnKey=spec.key;
         cached.node.dataset.turnStatus=spec.status;
         cached.details.dataset.collapsible=String(collapsible);
         cached.details.dataset.status=spec.status;
         cached.details.dataset.foldKey=JSON.stringify([spec.key,'work']);
         cached.summary.setAttribute('aria-disabled',String(!collapsible));
-        cached.source={entries:bucket.work,spec,reasoningKey,totalSteps,liveTail,collapsible};
+        cached.source={entries:bucket.work,spec,reasoningKey,totalSteps,liveTail,collapsible,tailRange};
         cached.syncHeader(open);
         cached.programmaticOpen=open;
         cached.details.open=open;

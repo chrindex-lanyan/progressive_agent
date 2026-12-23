@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import {createState,selectSession} from '../../static/state.mjs';
-import {createWorkspaceView,TURN_FOLD_BATCH,TURN_FOLD_WINDOW,TURN_LIVE_TAIL} from '../../static/views/workspace.mjs';
+import {createWorkspaceView,selectLiveTailRange,TURN_FOLD_BATCH,TURN_FOLD_WINDOW,TURN_LIVE_TAIL} from '../../static/views/workspace.mjs';
 import {Node,doc,descendants} from './fake-dom.mjs';
 
 function fixture(t){
@@ -461,4 +462,62 @@ test('long running, failed, stopped, and mid-turn tail windows stay bounded to t
   assert.equal(stopped.details[0].open, false);
   assert.equal(stopped.details[0].children[0].textContent, '已停止 · 已收起 117 步（共 120 步）');
   assert.equal(stopped.tail[0].children.length, TURN_LIVE_TAIL);
+});
+
+test('multi-tool batch tracks the active executing frontier instead of unstarted trailing calls', t => {
+  const f = fixture(t);
+  f.set('u1', 'user.message', 1, {turn_index: 1, message: {role: 'user', content: '批量读文件'}});
+  f.set('m0', 'model.response', 2, {run_id: 'run-1', request_duration_ms: 200, message: {
+    role: 'assistant', reasoning_content: '第一步规划', content: '',
+    tool_calls: [{id: 'c0', function: {name: 'file_list', arguments: '{}'}}],
+  }});
+  f.set('r0', 'tool.result', 3, {duration_ms: 100, message: {role: 'tool', tool_call_id: 'c0', content: 'dir'}});
+  f.set('m1', 'model.response', 4, {run_id: 'run-1', request_duration_ms: 200, message: {
+    role: 'assistant', reasoning_content: '批量读取六个文件', content: '',
+    tool_calls: [1, 2, 3, 4, 5, 6].map(n => ({id: 'b' + n, function: {name: 'file_read', arguments: JSON.stringify({path: `file-${n}.txt`})}})),
+  }});
+  f.state.data = {session: {id: 'turn-session'}, active_run_id: 'run-1', controls: {}, runs: [{id: 'run-1', status: 'active'}]};
+
+  // Before any result in the 6-tool batch arrives, show [r0, m1, b1(pending)], not unstarted b4..b6.
+  let view = f.work(f.render());
+  assert.equal(view.tail[0].children.length, TURN_LIVE_TAIL);
+  assert.equal(view.tail[0].dataset.hasEarlier, 'true');
+  assert.equal(view.tail[0].dataset.hasQueued, 'true');
+  assert.match(view.tail[0].textContent, /批量读取六个文件/);
+  assert.match(view.tail[0].textContent, /file-1\.txt/);
+  assert.doesNotMatch(view.tail[0].textContent, /file-6\.txt/);
+  assert.equal(view.details[0].children[0].textContent, '正在工作 · 已收起 1 步 · 待执行 5 步（共 9 步）');
+
+  // After b1 finishes, frontier slides to [m1, b1(done), b2(pending)].
+  f.set('rb1', 'tool.result', 5, {duration_ms: 120, message: {role: 'tool', tool_call_id: 'b1', content: 'body-1'}});
+  view = f.work(f.render());
+  assert.match(view.tail[0].textContent, /file-1\.txt/);
+  assert.match(view.tail[0].textContent, /file-2\.txt/);
+  assert.doesNotMatch(view.tail[0].textContent, /file-6\.txt/);
+  assert.equal(view.details[0].children[0].textContent, '正在工作 · 已收起 2 步 · 待执行 4 步（共 9 步）');
+
+  // After b2..b5 finish, frontier reaches [b4(done), b5(done), b6(pending)] with 0 queued after.
+  for (let n = 2; n <= 5; n++) {
+    f.set('rb' + n, 'tool.result', 4 + n, {duration_ms: 100, message: {role: 'tool', tool_call_id: 'b' + n, content: 'body-' + n}});
+  }
+  view = f.work(f.render());
+  assert.equal(view.tail[0].dataset.hasEarlier, 'true');
+  assert.equal(view.tail[0].dataset.hasQueued, 'false');
+  assert.match(view.tail[0].textContent, /file-4\.txt/);
+  assert.match(view.tail[0].textContent, /file-5\.txt/);
+  assert.match(view.tail[0].textContent, /file-6\.txt/);
+  assert.equal(view.details[0].children[0].textContent, '正在工作 · 已收起 6 步（共 9 步）');
+
+  // Pure helper edge case: all-pending first batch keeps start=0 (no top mist) and shows first 3 calls.
+  const allPending = [1, 2, 3, 4, 5].map(n => ({row: {call: {id: 'p' + n}}}));
+  assert.deepEqual(selectLiveTailRange(allPending, 3), {start: 0, end: 3});
+});
+
+test('collapsed live tail CSS applies bottom-to-top mist fade when earlier steps are folded', () => {
+  const styles = readFileSync(new URL('../../static/styles.css', import.meta.url), 'utf8');
+  assert.match(styles, /\.turn-work-tail\[data-has-earlier="true"\]\{[^}]*-webkit-mask-image:linear-gradient\(to bottom,/);
+  assert.match(styles, /\.turn-work-tail\[data-has-earlier="true"\]\{[^}]*mask-image:linear-gradient\(to bottom,/);
+  assert.match(styles, /\.turn-work-tail\[data-has-earlier="true"\]>:nth-last-child\(3\)\{opacity:\.62\}/);
+  assert.match(styles, /\.turn-work-tail\[data-has-earlier="true"\]>:nth-last-child\(2\)\{opacity:\.82\}/);
+  assert.match(styles, /\.turn-work-tail\[data-has-earlier="true"\]>:nth-last-child\(1\)\{opacity:1\}/);
 });

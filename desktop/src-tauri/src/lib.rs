@@ -281,6 +281,11 @@ impl ShellState {
 }
 
 pub fn run(launch: LaunchOptions) {
+    // Pin GLib prgname before GTK initializes so Wayland xdg_toplevel app_id
+    // and X11 WM_CLASS always match `progressive-agent-desktop.desktop`.
+    #[cfg(target_os = "linux")]
+    gtk::glib::set_prgname(Some(shell::APP_DESKTOP_ID));
+
     let state = Arc::new(ShellState::new(launch));
     let single_instance_state = state.clone();
     let setup_state = state.clone();
@@ -358,6 +363,9 @@ pub fn run(launch: LaunchOptions) {
             });
         })
         .setup(move |app| {
+            #[cfg(target_os = "linux")]
+            gtk::Window::set_default_icon_name(shell::APP_DESKTOP_ID);
+
             let nav_state = setup_state.clone();
             let nav_handle = app.handle().clone();
             let new_win_state = setup_state.clone();

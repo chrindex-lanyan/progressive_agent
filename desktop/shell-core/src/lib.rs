@@ -6,6 +6,7 @@
 
 pub mod auth;
 pub mod cli;
+pub mod desktop_entry;
 pub mod external;
 pub mod graphics;
 pub mod ingress;
@@ -27,6 +28,11 @@ pub use auth::{
 pub use cli::{
     CliAction, LaunchOptions, parse_args, single_instance_conflict_notice, usage_text,
     validate_launch_options,
+};
+pub use desktop_entry::{
+    APP_DESKTOP_ID, DesktopEntrySync, MANAGED_DESKTOP_MARKER, NO_DESKTOP_ENTRY_ENV,
+    escape_desktop_exec_arg, render_managed_desktop_entry, resolve_xdg_data_home,
+    sync_appimage_desktop_entry,
 };
 pub use external::{
     OpenFailure, OpenTargetKind, format_open_failure, open_external_target, open_with_xdg_open,

@@ -972,7 +972,9 @@ fn dispatch_timeout(request: &Value) -> Duration {
         Some("provider.models.discover") => DISCOVERY_REQUEST_TIMEOUT,
         Some("session.export") => EXPORT_REQUEST_TIMEOUT,
         Some("mcp.server.refresh") => MCP_REFRESH_REQUEST_TIMEOUT,
-        Some("job.wait" | "job.cancel" | "session.stop") => JOB_CONTROL_REQUEST_TIMEOUT,
+        Some("job.wait" | "job.cancel" | "session.stop" | "workspace.files.inspect_document") => {
+            JOB_CONTROL_REQUEST_TIMEOUT
+        }
         _ => REQUEST_TIMEOUT,
     };
     request.as_array().map_or_else(

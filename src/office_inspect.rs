@@ -12,11 +12,11 @@
 //!   DOM `textContent` / Blob URLs.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use calamine::{Data, Reader, open_workbook_auto_from_rs};
+use calamine::{Data, DataRef, Ods, Reader, Xls, XlsOptions, Xlsx, open_workbook_from_rs};
 use quick_xml::Reader as XmlReader;
 use quick_xml::events::Event;
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Cursor, Read};
 use zip::ZipArchive;
 
@@ -37,6 +37,9 @@ const MAX_IMAGE_REFS_PER_CONTAINER: usize = 32;
 const MAX_SHEET_ROWS: usize = 500;
 const MAX_SHEET_COLS: usize = 64;
 const MAX_SHEET_TEXT_BYTES: usize = 260 * 1024;
+const MAX_SPREADSHEET_DENSE_CELLS: usize = 500_000;
+const MAX_SHEET_NAME_BYTES: usize = 256;
+const MAX_SHEETS_LIST_BYTES: usize = 32 * 1024;
 
 const MAX_DOCX_BLOCKS: usize = 1200;
 const MAX_TABLE_ROWS: usize = 200;
@@ -44,6 +47,7 @@ const MAX_TABLE_COLS: usize = 32;
 const MAX_TEXT_TOTAL_BYTES: usize = 240 * 1024;
 
 const MAX_PPTX_SLIDES: usize = 80;
+const MAX_SLIDE_PARAGRAPHS: usize = 200;
 
 // Keep raw embedded image bytes <= 300 KiB (~400 KiB Base64) so text + images
 // stay comfortably below MAX_DOCUMENT_JSON_BYTES (700 KiB).
@@ -162,6 +166,141 @@ fn verify_zip_inflated_bounds(bytes: &[u8]) -> Result<(), OfficeInspectError> {
     Ok(())
 }
 
+fn verify_ods_repeat_bounds(bytes: &[u8]) -> Result<(), OfficeInspectError> {
+    let mut archive = open_zip_checked(bytes)?;
+    let mut total_inflated = 0usize;
+    let Some(content_xml) = read_zip_entry_bounded(
+        &mut archive,
+        "content.xml",
+        MAX_XML_ENTRY_BYTES,
+        &mut total_inflated,
+    )?
+    else {
+        return Ok(());
+    };
+    let mut reader = XmlReader::from_reader(content_xml.as_slice());
+    let mut buf = Vec::new();
+    let mut cur_row_repeat: usize = 1;
+    let mut cur_row_cols: usize = 0;
+    let mut cur_row_has_data = false;
+    let mut pending_empty_rows: usize = 0;
+    let mut max_cols: usize = 1;
+    let mut expanded_cells: usize = 0;
+    let mut in_cell = false;
+    let mut cur_cell_repeat: usize = 1;
+    let mut cur_cell_has_data = false;
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => match local_name(e.name().as_ref()) {
+                "table" => {
+                    pending_empty_rows = 0;
+                    max_cols = 1;
+                    expanded_cells = 0;
+                }
+                "table-row" => {
+                    cur_row_repeat = 1;
+                    cur_row_cols = 0;
+                    cur_row_has_data = false;
+                    for attr in e.attributes().flatten() {
+                        if local_name(attr.key.as_ref()) == "number-rows-repeated"
+                            && let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                            && let Ok(n) = v.trim().parse::<usize>()
+                        {
+                            cur_row_repeat = n.max(1);
+                        }
+                    }
+                }
+                "table-cell" | "covered-table-cell" => {
+                    in_cell = true;
+                    cur_cell_repeat = 1;
+                    cur_cell_has_data = false;
+                    for attr in e.attributes().flatten() {
+                        let key = local_name(attr.key.as_ref());
+                        if key == "number-columns-repeated"
+                            && let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                            && let Ok(n) = v.trim().parse::<usize>()
+                        {
+                            cur_cell_repeat = n.max(1);
+                        } else if matches!(key, "value" | "value-type" | "formula") {
+                            cur_cell_has_data = true;
+                        }
+                    }
+                }
+                "p" if in_cell => cur_cell_has_data = true,
+                _ => {}
+            },
+            Ok(Event::Empty(e)) => match local_name(e.name().as_ref()) {
+                "table-cell" | "covered-table-cell" => {
+                    let mut repeat = 1usize;
+                    let mut has_data = false;
+                    for attr in e.attributes().flatten() {
+                        let key = local_name(attr.key.as_ref());
+                        if key == "number-columns-repeated"
+                            && let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                            && let Ok(n) = v.trim().parse::<usize>()
+                        {
+                            repeat = n.max(1);
+                        } else if matches!(key, "value" | "value-type" | "formula") {
+                            has_data = true;
+                        }
+                    }
+                    if has_data {
+                        cur_row_cols = cur_row_cols.saturating_add(repeat);
+                        cur_row_has_data = true;
+                        if cur_row_cols > MAX_SPREADSHEET_DENSE_CELLS {
+                            return Err(OfficeInspectError::new(
+                                "document_limit_exceeded",
+                                "ODS spreadsheet exceeds cell preview limit",
+                            ));
+                        }
+                    } else {
+                        cur_row_cols = cur_row_cols.saturating_add(repeat);
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::End(e)) => match local_name(e.name().as_ref()) {
+                "table-cell" | "covered-table-cell" if in_cell => {
+                    in_cell = false;
+                    cur_row_cols = cur_row_cols.saturating_add(cur_cell_repeat);
+                    if cur_cell_has_data {
+                        cur_row_has_data = true;
+                        if cur_row_cols > MAX_SPREADSHEET_DENSE_CELLS {
+                            return Err(OfficeInspectError::new(
+                                "document_limit_exceeded",
+                                "ODS spreadsheet exceeds cell preview limit",
+                            ));
+                        }
+                    }
+                }
+                "table-row" => {
+                    if cur_row_has_data {
+                        max_cols = max_cols.max(cur_row_cols.max(1));
+                        let total_rows_added = pending_empty_rows.saturating_add(cur_row_repeat);
+                        expanded_cells = expanded_cells
+                            .saturating_add(total_rows_added.saturating_mul(max_cols));
+                        pending_empty_rows = 0;
+                        if expanded_cells > MAX_SPREADSHEET_DENSE_CELLS {
+                            return Err(OfficeInspectError::new(
+                                "document_limit_exceeded",
+                                "ODS spreadsheet exceeds cell preview limit",
+                            ));
+                        }
+                    } else {
+                        pending_empty_rows = pending_empty_rows.saturating_add(cur_row_repeat);
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(())
+}
+
 fn enforce_json_frame_budget(
     doc: &mut Value,
     items_key: &str,
@@ -175,6 +314,36 @@ fn enforce_json_frame_budget(
         return;
     }
     let mut trimmed = false;
+    // For presentations, drop embedded images from trailing slides first so
+    // text/tables on early slides survive rather than popping the whole slide.
+    if items_key == "slides" {
+        loop {
+            if serde_json::to_vec(doc)
+                .map(|v| v.len())
+                .unwrap_or(usize::MAX)
+                <= MAX_DOCUMENT_JSON_BYTES
+            {
+                break;
+            }
+            let dropped_img = doc
+                .get_mut("slides")
+                .and_then(Value::as_array_mut)
+                .is_some_and(|slides| {
+                    for slide in slides.iter_mut().rev() {
+                        if let Some(imgs) = slide.get_mut("images").and_then(Value::as_array_mut)
+                            && imgs.pop().is_some()
+                        {
+                            return true;
+                        }
+                    }
+                    false
+                });
+            if !dropped_img {
+                break;
+            }
+            trimmed = true;
+        }
+    }
     loop {
         if serde_json::to_vec(doc)
             .map(|v| v.len())
@@ -219,64 +388,42 @@ fn enforce_json_frame_budget(
     }
 }
 
-fn inspect_spreadsheet(
-    format: &str,
-    bytes: &[u8],
-    requested_sheet: Option<&str>,
-) -> Result<Value, OfficeInspectError> {
-    // Stream-verify actual decompressed ZIP entry and total sizes before handing
-    // the buffer to calamine (ZIP header sizes are untrusted).
-    if matches!(format, "xlsx" | "ods") {
-        verify_zip_inflated_bounds(bytes)?;
-    }
-
-    let mut workbook = open_workbook_auto_from_rs(Cursor::new(bytes)).map_err(|err| {
-        OfficeInspectError::new(
-            "invalid_document",
-            format!("unable to parse spreadsheet: {err}"),
-        )
-    })?;
-    let mut sheets = workbook.sheet_names().to_vec();
-    if sheets.len() > 256 {
-        sheets.truncate(256);
-    }
-    if sheets.is_empty() {
-        return Ok(json!({
-            "format": format,
-            "kind": "spreadsheet",
-            "sheets": [],
-            "active_sheet": Value::Null,
-            "total_rows": 0,
-            "total_cols": 0,
-            "truncated_rows": false,
-            "truncated_cols": false,
-            "rows": [],
-            "warnings": ["工作簿不含可读取的工作表。"],
-        }));
-    }
-
-    let active_sheet = match requested_sheet {
-        Some(name) if !name.is_empty() => {
-            if !sheets.iter().any(|s| s == name) {
-                return Err(OfficeInspectError::new(
-                    "invalid_sheet",
-                    format!("sheet not found: {name}"),
-                ));
-            }
-            name.to_owned()
+fn cap_sheet_names(raw: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut total_bytes = 0usize;
+    for name in raw.into_iter().take(256) {
+        let mut capped = String::new();
+        push_capped_str(&mut capped, &name, MAX_SHEET_NAME_BYTES);
+        let cost = capped.len().saturating_add(4);
+        if total_bytes.saturating_add(cost) > MAX_SHEETS_LIST_BYTES {
+            break;
         }
-        _ => sheets[0].clone(),
-    };
+        total_bytes = total_bytes.saturating_add(cost);
+        out.push(capped);
+    }
+    out
+}
 
-    let range = workbook.worksheet_range(&active_sheet).map_err(|err| {
-        OfficeInspectError::new(
-            "invalid_document",
-            format!("unable to read sheet {active_sheet}: {err}"),
-        )
-    })?;
-    let formulas = workbook.worksheet_formula(&active_sheet).ok();
-    let (start_row, start_col) = range.start().unwrap_or((0, 0));
-    let (total_rows, total_cols) = range.get_size();
+struct SpreadsheetBounds {
+    start_row: u32,
+    start_col: u32,
+    total_rows: usize,
+    total_cols: usize,
+}
+
+fn build_spreadsheet_doc(
+    format: &str,
+    sheets: Vec<String>,
+    active_sheet: String,
+    bounds: SpreadsheetBounds,
+    get_cell: impl Fn(usize, usize) -> (String, Option<String>),
+) -> Value {
+    let SpreadsheetBounds {
+        start_row,
+        start_col,
+        total_rows,
+        total_cols,
+    } = bounds;
     let max_rows = total_rows.min(MAX_SHEET_ROWS);
     let max_cols = total_cols.min(MAX_SHEET_COLS);
     let mut truncated_rows = total_rows > MAX_SHEET_ROWS;
@@ -290,20 +437,15 @@ fn inspect_spreadsheet(
         let mut last_non_empty = 0usize;
         let mut budget_hit = false;
         for c in 0..max_cols {
-            let mut val = range.get((r, c)).map(format_cell_value).unwrap_or_default();
+            let (mut val, formula) = get_cell(r, c);
             if val.len() > MAX_ELEMENT_TEXT_BYTES {
                 let mut capped = String::new();
                 push_capped_str(&mut capped, &val, MAX_ELEMENT_TEXT_BYTES);
                 val = capped;
             }
-            let formula = formulas
-                .as_ref()
-                .and_then(|f| {
-                    let abs_r = start_row.saturating_add(r as u32);
-                    let abs_c = start_col.saturating_add(c as u32);
-                    f.get_value((abs_r, abs_c))
-                })
-                .map(|s| s.trim())
+            let formula = formula
+                .as_deref()
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(|s| {
                     let raw = if s.starts_with('=') {
@@ -382,7 +524,249 @@ fn inspect_spreadsheet(
         "truncated_rows",
         "工作表数据量较大，已按预览字节上限截断后续行。",
     );
-    Ok(doc)
+    doc
+}
+
+fn select_active_sheet(
+    sheets: &[String],
+    requested_sheet: Option<&str>,
+) -> Result<String, OfficeInspectError> {
+    match requested_sheet {
+        Some(name) if !name.is_empty() => {
+            if !sheets.iter().any(|s| s == name) {
+                return Err(OfficeInspectError::new(
+                    "invalid_sheet",
+                    format!("sheet not found: {name}"),
+                ));
+            }
+            Ok(name.to_owned())
+        }
+        _ => Ok(sheets[0].clone()),
+    }
+}
+
+fn empty_spreadsheet_doc(format: &str) -> Value {
+    json!({
+        "format": format,
+        "kind": "spreadsheet",
+        "sheets": [],
+        "active_sheet": Value::Null,
+        "total_rows": 0,
+        "total_cols": 0,
+        "truncated_rows": false,
+        "truncated_cols": false,
+        "rows": [],
+        "warnings": ["工作簿不含可读取的工作表。"],
+    })
+}
+
+fn inspect_xlsx(bytes: &[u8], requested_sheet: Option<&str>) -> Result<Value, OfficeInspectError> {
+    verify_zip_inflated_bounds(bytes)?;
+    let mut wb: Xlsx<Cursor<&[u8]>> = open_workbook_from_rs(Cursor::new(bytes)).map_err(|err| {
+        OfficeInspectError::new("invalid_document", format!("unable to parse xlsx: {err}"))
+    })?;
+    let all_sheets = wb.sheet_names().to_vec();
+    if all_sheets.is_empty() {
+        return Ok(empty_spreadsheet_doc("xlsx"));
+    }
+    let active_sheet = select_active_sheet(&all_sheets, requested_sheet)?;
+    let sheets = cap_sheet_names(all_sheets);
+
+    // Stream cells in one pass without materializing a dense calamine Range so
+    // sheets with stray far coordinates (e.g. A1 + XFD1048576) stay O(window).
+    let mut reader = wb.worksheet_cells_reader(&active_sheet).map_err(|err| {
+        OfficeInspectError::new(
+            "invalid_document",
+            format!("unable to read sheet {active_sheet}: {err}"),
+        )
+    })?;
+    let mut start_row: Option<u32> = None;
+    let mut start_col: Option<u32> = None;
+    let mut max_row: u32 = 0;
+    let mut max_col: u32 = 0;
+    let mut window: BTreeMap<(u32, u32), (String, Option<String>)> = BTreeMap::new();
+    while let Some(cell) = reader.next_cell_with_formula().map_err(|err| {
+        OfficeInspectError::new(
+            "invalid_document",
+            format!("unable to stream sheet {active_sheet}: {err}"),
+        )
+    })? {
+        let val = format_cell_value_ref(&cell.value);
+        let formula = cell.formula.filter(|f| !f.trim().is_empty());
+        if val.is_empty() && formula.is_none() {
+            continue;
+        }
+        let (r, c) = cell.pos;
+        let sr = match start_row {
+            Some(prev) => prev.min(r),
+            None => r,
+        };
+        start_row = Some(sr);
+        let sc = match start_col {
+            Some(prev) => prev.min(c),
+            None => c,
+        };
+        start_col = Some(sc);
+        max_row = max_row.max(r);
+        max_col = max_col.max(c);
+        if r >= sr
+            && (r - sr) < MAX_SHEET_ROWS as u32
+            && c >= sc
+            && (c - sc) < MAX_SHEET_COLS as u32
+            && window.len() < MAX_SHEET_ROWS * MAX_SHEET_COLS
+        {
+            window.insert((r, c), (val, formula));
+        }
+    }
+    let bounds = match (start_row, start_col) {
+        (Some(sr), Some(sc)) => SpreadsheetBounds {
+            start_row: sr,
+            start_col: sc,
+            total_rows: (max_row.saturating_sub(sr) as usize).saturating_add(1),
+            total_cols: (max_col.saturating_sub(sc) as usize).saturating_add(1),
+        },
+        _ => SpreadsheetBounds {
+            start_row: 0,
+            start_col: 0,
+            total_rows: 0,
+            total_cols: 0,
+        },
+    };
+    let (sr, sc) = (bounds.start_row, bounds.start_col);
+    Ok(build_spreadsheet_doc(
+        "xlsx",
+        sheets,
+        active_sheet,
+        bounds,
+        |r, c| {
+            let abs = (sr.saturating_add(r as u32), sc.saturating_add(c as u32));
+            window.get(&abs).cloned().unwrap_or_default()
+        },
+    ))
+}
+
+fn inspect_spreadsheet(
+    format: &str,
+    bytes: &[u8],
+    requested_sheet: Option<&str>,
+) -> Result<Value, OfficeInspectError> {
+    if format == "xlsx" {
+        return inspect_xlsx(bytes, requested_sheet);
+    }
+    if format == "ods" {
+        verify_zip_inflated_bounds(bytes)?;
+        verify_ods_repeat_bounds(bytes)?;
+        let mut workbook: Ods<Cursor<&[u8]>> =
+            open_workbook_from_rs(Cursor::new(bytes)).map_err(|err| {
+                OfficeInspectError::new("invalid_document", format!("unable to parse ods: {err}"))
+            })?;
+        let all_sheets = workbook.sheet_names().to_vec();
+        if all_sheets.is_empty() {
+            return Ok(empty_spreadsheet_doc(format));
+        }
+        let active_sheet = select_active_sheet(&all_sheets, requested_sheet)?;
+        let sheets = cap_sheet_names(all_sheets);
+        let range = workbook.worksheet_range(&active_sheet).map_err(|err| {
+            OfficeInspectError::new(
+                "invalid_document",
+                format!("unable to read sheet {active_sheet}: {err}"),
+            )
+        })?;
+        let formulas = workbook.worksheet_formula(&active_sheet).ok();
+        let (start_row, start_col) = range.start().unwrap_or((0, 0));
+        let (total_rows, total_cols) = range.get_size();
+        return Ok(build_spreadsheet_doc(
+            format,
+            sheets,
+            active_sheet,
+            SpreadsheetBounds {
+                start_row,
+                start_col,
+                total_rows,
+                total_cols,
+            },
+            |r, c| {
+                let val = range.get((r, c)).map(format_cell_value).unwrap_or_default();
+                let formula = formulas.as_ref().and_then(|f| {
+                    f.get_value((
+                        start_row.saturating_add(r as u32),
+                        start_col.saturating_add(c as u32),
+                    ))
+                    .cloned()
+                });
+                (val, formula)
+            },
+        ));
+    }
+
+    // Legacy `.xls`: cap total allocated cells via XlsOptions::max_cells.
+    let mut opts = XlsOptions::default();
+    opts.max_cells = MAX_SPREADSHEET_DENSE_CELLS;
+    let mut workbook = Xls::new_with_options(Cursor::new(bytes), opts).map_err(|err| {
+        let code = if err.to_string().contains("max") || err.to_string().contains("limit") {
+            "document_limit_exceeded"
+        } else {
+            "invalid_document"
+        };
+        OfficeInspectError::new(code, format!("unable to parse xls: {err}"))
+    })?;
+    let all_sheets = workbook.sheet_names().to_vec();
+    if all_sheets.is_empty() {
+        return Ok(empty_spreadsheet_doc(format));
+    }
+    let active_sheet = select_active_sheet(&all_sheets, requested_sheet)?;
+    let sheets = cap_sheet_names(all_sheets);
+    let range = workbook.worksheet_range(&active_sheet).map_err(|err| {
+        OfficeInspectError::new(
+            "invalid_document",
+            format!("unable to read sheet {active_sheet}: {err}"),
+        )
+    })?;
+    let formulas = workbook.worksheet_formula(&active_sheet).ok();
+    let (start_row, start_col) = range.start().unwrap_or((0, 0));
+    let (total_rows, total_cols) = range.get_size();
+    Ok(build_spreadsheet_doc(
+        format,
+        sheets,
+        active_sheet,
+        SpreadsheetBounds {
+            start_row,
+            start_col,
+            total_rows,
+            total_cols,
+        },
+        |r, c| {
+            let val = range.get((r, c)).map(format_cell_value).unwrap_or_default();
+            let formula = formulas.as_ref().and_then(|f| {
+                f.get_value((
+                    start_row.saturating_add(r as u32),
+                    start_col.saturating_add(c as u32),
+                ))
+                .cloned()
+            });
+            (val, formula)
+        },
+    ))
+}
+
+fn format_cell_value_ref(cell: &DataRef<'_>) -> String {
+    match cell {
+        DataRef::Empty => String::new(),
+        DataRef::String(s) => s.clone(),
+        DataRef::SharedString(s) => (*s).to_owned(),
+        DataRef::Int(n) => n.to_string(),
+        DataRef::Float(f) => {
+            if f.is_finite() && f.fract() == 0.0 && f.abs() < 1e15 {
+                format!("{:.0}", f)
+            } else {
+                f.to_string()
+            }
+        }
+        DataRef::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_owned(),
+        DataRef::DateTime(dt) => dt.to_string(),
+        DataRef::DateTimeIso(s) | DataRef::DurationIso(s) => s.clone(),
+        DataRef::Error(e) => format!("#{e:?}"),
+    }
 }
 
 fn format_cell_value(cell: &Data) -> String {
@@ -708,6 +1092,16 @@ fn inspect_docx(bytes: &[u8]) -> Result<Value, OfficeInspectError> {
     loop {
         if parsed.len() >= MAX_DOCX_BLOCKS || text_bytes >= MAX_TEXT_TOTAL_BYTES {
             truncated = true;
+            // Flush any partially accumulated table rows so a large table does
+            // not disappear completely when truncated mid-table.
+            if !cur_row.is_empty() && cur_table.len() < MAX_TABLE_ROWS {
+                cur_table.push(std::mem::take(&mut cur_row));
+            }
+            if !cur_table.is_empty() {
+                parsed.push(ParsedBlock::Table {
+                    rows: std::mem::take(&mut cur_table),
+                });
+            }
             break;
         }
         match reader.read_event_into(&mut buf) {
@@ -1065,8 +1459,12 @@ fn parse_pptx_slide_xml(xml: &[u8]) -> Result<ParsedSlideXml, OfficeInspectError
     let mut cur_table: Vec<Vec<String>> = Vec::new();
     let mut cur_row: Vec<String> = Vec::new();
     let mut cur_cell = String::new();
+    let mut slide_bytes = 0usize;
 
     loop {
+        if slide_bytes >= MAX_TEXT_TOTAL_BYTES {
+            break;
+        }
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 let name = e.name();
@@ -1189,9 +1587,11 @@ fn parse_pptx_slide_xml(xml: &[u8]) -> Result<ParsedSlideXml, OfficeInspectError
                         in_p = false;
                         let trimmed = cur_p.trim();
                         if !trimmed.is_empty() {
+                            slide_bytes =
+                                slide_bytes.saturating_add(trimmed.len().saturating_add(16));
                             if sp_is_title && title.is_none() {
                                 title = Some(trimmed.to_owned());
-                            } else {
+                            } else if paragraphs.len() < MAX_SLIDE_PARAGRAPHS {
                                 paragraphs.push(trimmed.to_owned());
                             }
                         }
@@ -1199,7 +1599,10 @@ fn parse_pptx_slide_xml(xml: &[u8]) -> Result<ParsedSlideXml, OfficeInspectError
                     "tc" if in_tbl_depth == 1 && in_tc => {
                         in_tc = false;
                         if cur_row.len() < MAX_TABLE_COLS {
-                            cur_row.push(cur_cell.trim().to_owned());
+                            let trimmed = cur_cell.trim().to_owned();
+                            slide_bytes =
+                                slide_bytes.saturating_add(trimmed.len().saturating_add(16));
+                            cur_row.push(trimmed);
                         }
                     }
                     "tr" if in_tbl_depth == 1 && in_tr => {
@@ -1240,12 +1643,16 @@ fn parse_pptx_notes_xml(xml: &[u8]) -> String {
     let mut reader = XmlReader::from_reader(xml);
     let mut buf = Vec::new();
     let mut lines: Vec<String> = Vec::new();
+    let mut total_bytes = 0usize;
     let mut cur = String::new();
     let mut in_p = false;
     let mut in_t = false;
     let mut in_slidenum = false;
 
     loop {
+        if total_bytes >= MAX_ELEMENT_TEXT_BYTES {
+            break;
+        }
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 let name = e.name();
@@ -1286,6 +1693,8 @@ fn parse_pptx_notes_xml(xml: &[u8]) -> String {
                         in_p = false;
                         let trimmed = cur.trim();
                         if !trimmed.is_empty() {
+                            total_bytes =
+                                total_bytes.saturating_add(trimmed.len().saturating_add(1));
                             lines.push(trimmed.to_owned());
                         }
                     }
@@ -1733,5 +2142,70 @@ mod tests {
             MAX_DOCUMENT_JSON_BYTES
         );
         assert_eq!(big_res["truncated"], true);
+    }
+
+    #[test]
+    fn sparse_xlsx_far_coordinates_stream_without_dense_oom_and_docx_flushes_truncated_table() {
+        // 1. XLSX with cells at A1 and XFD1048576 (16384 x 1048576 span) must stream
+        // cleanly without allocating a dense calamine Range.
+        let content_types = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>"#;
+        let root_rels = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#;
+        let workbook = br#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Sparse" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#;
+        let wb_rels = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#;
+        let sheet1 = br#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1"><v>42</v></c></row>
+    <row r="1048576"><c r="XFD1048576"><v>99</v></c></row>
+  </sheetData>
+</worksheet>"#;
+        let bytes = build_zip(&[
+            ("[Content_Types].xml", content_types),
+            ("_rels/.rels", root_rels),
+            ("xl/workbook.xml", workbook),
+            ("xl/_rels/workbook.xml.rels", wb_rels),
+            ("xl/worksheets/sheet1.xml", sheet1),
+        ]);
+        let res = inspect_document("xlsx", &bytes, None).unwrap();
+        assert_eq!(res["total_rows"], 1_048_576);
+        assert_eq!(res["total_cols"], 16_384);
+        assert_eq!(res["truncated_rows"], true);
+        assert_eq!(res["truncated_cols"], true);
+        assert_eq!(res["rows"][0][0]["v"], "42");
+
+        // 2. DOCX truncated mid-table flushes already-accumulated table rows.
+        let mut table_doc = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl>"#,
+        );
+        let cell_payload = "x".repeat(4000);
+        for i in 0..80 {
+            table_doc.push_str("<w:tr><w:tc><w:p><w:r><w:t>");
+            table_doc.push_str(&format!("row-{i}-{cell_payload}"));
+            table_doc.push_str("</w:t></w:r></w:p></w:tc></w:tr>");
+        }
+        table_doc.push_str("</w:tbl></w:body></w:document>");
+        let table_bytes = build_zip(&[("word/document.xml", table_doc.as_bytes())]);
+        let table_res = inspect_document("docx", &table_bytes, None).unwrap();
+        assert_eq!(table_res["truncated"], true);
+        let blocks = table_res["blocks"].as_array().unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["type"], "table");
+        assert!(!blocks[0]["rows"].as_array().unwrap().is_empty());
     }
 }

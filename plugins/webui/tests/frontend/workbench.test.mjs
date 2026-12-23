@@ -1052,6 +1052,166 @@ test('client.activity forwards connection_state only when present and valid', as
   assert.deepEqual(await client.activity(A), {running: new Set(), pendingApproval: new Set(), connectionState: 'connecting'});
   payload = {workspace: {workspace_id: A, connection_state: 'bogus'}, running_session_ids: [], pending_approval_session_ids: []};
   assert.deepEqual(await client.activity(A), {running: new Set(), pendingApproval: new Set()});
+  payload = {
+    workspace: {
+      workspace_id: A,
+      connection_state: 'disconnected',
+      remote_state: 'helper_version_mismatch',
+      remote_detail: 'installed pa-helper versions ["0.2.6"] do not match expected 0.2.9',
+    },
+    running_session_ids: [],
+    pending_approval_session_ids: [],
+  };
+  assert.deepEqual(await client.activity(A), {
+    running: new Set(),
+    pendingApproval: new Set(),
+    connectionState: 'disconnected',
+    remoteState: 'helper_version_mismatch',
+    remoteDetail: 'installed pa-helper versions ["0.2.6"] do not match expected 0.2.9',
+  });
+});
+
+test('client.sshInstallHelperForWorkspace sends workspace_id with explicit confirm_install and extended timeout', async () => {
+  const calls = [];
+  const client = createWorkbenchClient({
+    host: async (method, params, timeout) => {
+      calls.push({method, params, timeout});
+      return {installed: true, helper_version: '0.2.9', workspace_id: A, reconnected: true};
+    },
+  });
+  await assert.rejects(() => client.sshInstallHelperForWorkspace(''), /工作区/);
+  const res = await client.sshInstallHelperForWorkspace(A, 'SHA256:abc');
+  assert.equal(res.reconnected, true);
+  assert.deepEqual(calls, [{
+    method: 'workbench.ssh.install_helper',
+    params: {workspace_id: A, confirm_install: true, trust_host_key_sha256: 'SHA256:abc'},
+    timeout: 140000,
+  }]);
+});
+
+test('reconnect helper version mismatch reveals inline upgrade action that installs and reconnects', async () => {
+  let remote = {...row(B, 'ssh://u@host:22/srv/app'), status: 'ready', location: 'remote', connection_state: 'disconnected'};
+  const installDeferred = defer();
+  const installCalls = [];
+  let sessionListLoads = 0;
+  const f = picker({
+    directorySessions: async () => ({
+      workspace: remote,
+      sessions: [{id: S, title: 'Existing Remote Session'}],
+      next_cursor: null,
+      has_more: false,
+    }),
+    sessions: async () => {
+      sessionListLoads++;
+      return {sessions: [{id: S, title: 'Existing Remote Session'}], next_cursor: null, has_more: false};
+    },
+    activity: async () => ({running: new Set(), pendingApproval: new Set(), connectionState: remote.connection_state}),
+    sshReconnect: async id => ({
+      workspace_id: id,
+      reconnected: false,
+      state: 'helper_version_mismatch',
+      detail: 'installed pa-helper versions ["0.2.6"] do not match expected 0.2.9; upgrade confirmation required',
+    }),
+    sshInstallHelperForWorkspace: id => {
+      installCalls.push(id);
+      return installDeferred.promise;
+    },
+  });
+  f.view.initialize([remote], null);
+  await settle();
+
+  const [branchB] = f.get('workbench-list').children;
+  const dot = descendants(branchB).find(n => n.className === 'workbench-conn-dot');
+  const noteNode = descendants(branchB).find(n => n.className === 'workbench-branch-note');
+  const reconnectBtn = descendants(branchB).find(n => 'workspaceReconnect' in n.dataset);
+  const installBtn = descendants(branchB).find(n => 'workspaceInstallHelper' in n.dataset);
+  assert.equal(installBtn.hidden, true, 'upgrade button stays hidden until mismatch is detected');
+
+  // Reconnect detects helper_version_mismatch and surfaces inline "升级 helper" action.
+  reconnectBtn.onclick();
+  await settle();
+  assert.equal(dot.dataset.conn, 'disconnected');
+  assert.equal(installBtn.hidden, false);
+  assert.equal(installBtn.textContent, '升级 helper');
+  assert.match(noteNode.textContent, /版本不匹配.*升级 helper/);
+  assert.match(f.get('workbench-status').textContent, /升级 helper/);
+
+  // Clicking "升级 helper" switches dot yellow and disables button while uploading.
+  installBtn.onclick();
+  assert.deepEqual(installCalls, [B]);
+  assert.equal(dot.dataset.conn, 'connecting');
+  assert.equal(installBtn.hidden, false);
+  assert.equal(installBtn.disabled, true);
+  assert.equal(installBtn.textContent, '正在安装 helper…');
+
+  // Resolving install+reconnect flips dot green, hides actions, clears notice and reloads sessions.
+  remote = {...remote, status: 'ready', connection_state: 'connected'};
+  installDeferred.resolve({workspace_id: B, installed: true, helper_version: '0.2.9', reconnected: true});
+  await settle();
+  assert.equal(dot.dataset.conn, 'connected');
+  assert.equal(installBtn.hidden, true);
+  assert.equal(reconnectBtn.hidden, true);
+  assert.equal(noteNode.textContent, '');
+  assert.match(f.get('workbench-status').textContent, /已安装并连接远端 pa-helper 0\.2\.9/);
+  assert.equal(sessionListLoads, 0, 'directorySessions handles reload cleanly');
+});
+
+test('background activity helper_missing reveals install action and failure keeps it retryable', async () => {
+  const remote = {...row(B, 'ssh://u@host:22/srv/app'), status: 'ready', location: 'remote', connection_state: 'connecting'};
+  let activityReply = {
+    running: new Set(),
+    pendingApproval: new Set(),
+    connectionState: 'disconnected',
+    remoteState: 'helper_missing',
+    remoteDetail: 'pa-helper 0.2.9 is not installed',
+  };
+  const errors = [];
+  let installAttempt = 0;
+  const f = picker({
+    directorySessions: async () => ({workspace: remote, sessions: [], next_cursor: null, has_more: false}),
+    activity: async () => activityReply,
+    sshReconnect: async () => ({workspace_id: B, reconnected: false, state: 'helper_missing'}),
+    sshInstallHelperForWorkspace: async () => {
+      installAttempt++;
+      if (installAttempt === 1) throw new Error('远端磁盘空间不足');
+      return {
+        workspace_id: B,
+        installed: true,
+        helper_version: '0.2.9',
+        reconnected: false,
+        reconnect_state: 'unreachable',
+        reconnect_detail: 'ssh closed',
+      };
+    },
+  }, {}, {onError: err => errors.push(err)});
+  f.view.initialize([remote], null);
+  await settle();
+
+  const [branchB] = f.get('workbench-list').children;
+  const dot = descendants(branchB).find(n => n.className === 'workbench-conn-dot');
+  const noteNode = descendants(branchB).find(n => n.className === 'workbench-branch-note');
+  const installBtn = descendants(branchB).find(n => 'workspaceInstallHelper' in n.dataset);
+  assert.equal(dot.dataset.conn, 'disconnected');
+  assert.equal(installBtn.hidden, false);
+  assert.equal(installBtn.textContent, '安装 helper');
+  assert.match(noteNode.textContent, /未安装 pa-helper/);
+
+  // First install attempt fails: dot returns to red and button stays visible for retry.
+  installBtn.onclick();
+  await settle();
+  assert.equal(dot.dataset.conn, 'disconnected');
+  assert.equal(installBtn.hidden, false);
+  assert.equal(installBtn.disabled, false);
+  assert.match(f.get('workbench-status').textContent, /安装远端 helper 失败：远端磁盘空间不足/);
+  assert.equal(errors.length, 1);
+
+  // Second attempt uploads helper but post-install reconnect reports unreachable:
+  // surfaces diagnostic without hanging and hides helper install button.
+  installBtn.onclick();
+  await settle();
+  assert.equal(dot.dataset.conn, 'disconnected');
+  assert.equal(installBtn.hidden, true);
+  assert.match(f.get('workbench-status').textContent, /已安装 pa-helper 0\.2\.9，但重连未就绪：ssh closed/);
 });
 
 test('setCurrent force-reloads a remote branch that settled with needsOpen while deep-link open was in flight', async () => {

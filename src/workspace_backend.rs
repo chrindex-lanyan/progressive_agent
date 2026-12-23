@@ -421,6 +421,9 @@ pub trait WorkspaceBackend: Send + Sync {
     fn connection_state(&self) -> &'static str {
         "connected"
     }
+    fn remote_diagnostic(&self) -> Option<(RemoteWorkspaceState, Option<String>)> {
+        None
+    }
     fn refresh_connection_state<'a>(
         &'a self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = &'static str> + Send + 'a>> {
@@ -641,6 +644,7 @@ pub struct PluginWorkspaceBackend {
     plugin_id: String,
     handshake: RwLock<HandshakeResult>,
     connection_state: RwLock<RemoteConnectionState>,
+    remote_diagnostic: RwLock<Option<(RemoteWorkspaceState, Option<String>)>>,
     connection_epoch: AtomicU64,
     ssh_open_lock: Arc<tokio::sync::Mutex<()>>,
     last_status_probe: std::sync::Mutex<Option<std::time::Instant>>,
@@ -666,6 +670,7 @@ impl PluginWorkspaceBackend {
             plugin_id,
             handshake: RwLock::new(handshake),
             connection_state: RwLock::new(initial_state),
+            remote_diagnostic: RwLock::new(None),
             connection_epoch: AtomicU64::new(1),
             ssh_open_lock: Arc::new(tokio::sync::Mutex::new(())),
             last_status_probe: std::sync::Mutex::new(None),
@@ -703,6 +708,13 @@ impl PluginWorkspaceBackend {
             .wrapping_add(1)
     }
 
+    fn set_remote_diagnostic(&self, diag: Option<(RemoteWorkspaceState, Option<String>)>) {
+        *self
+            .remote_diagnostic
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = diag;
+    }
+
     pub fn apply_ssh_open_outcome(&self, capabilities: Option<Vec<String>>) {
         match capabilities {
             Some(caps) => {
@@ -710,6 +722,7 @@ impl PluginWorkspaceBackend {
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
                     .capabilities = caps;
+                self.set_remote_diagnostic(None);
                 self.set_connection_state(RemoteConnectionState::Connected);
             }
             None => {
@@ -795,12 +808,14 @@ impl PluginWorkspaceBackend {
                             target.connection_id,
                             opened.state
                         );
+                        backend.set_remote_diagnostic(Some((opened.state, opened.detail)));
                         backend.apply_ssh_open_outcome(None);
                     }
                     Err(err) => {
                         log::warn!(
                             "malformed ssh.open reply: {err}; degrading workspace capabilities"
                         );
+                        backend.set_remote_diagnostic(None);
                         backend.apply_ssh_open_outcome(None);
                     }
                 },
@@ -813,6 +828,7 @@ impl PluginWorkspaceBackend {
                         target.remote_root,
                         err.message
                     );
+                    backend.set_remote_diagnostic(None);
                     backend.apply_ssh_open_outcome(None);
                 }
             }
@@ -1249,6 +1265,16 @@ impl WorkspaceBackend for PluginWorkspaceBackend {
         self.current_connection_state().as_str()
     }
 
+    fn remote_diagnostic(&self) -> Option<(RemoteWorkspaceState, Option<String>)> {
+        if self.current_connection_state() == RemoteConnectionState::Connected {
+            return None;
+        }
+        self.remote_diagnostic
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     fn refresh_connection_state<'a>(
         &'a self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = &'static str> + Send + 'a>> {
@@ -1422,6 +1448,7 @@ impl WorkspaceBackend for PluginWorkspaceBackend {
                 .and_then(Value::as_u64)
                 .is_some_and(|n| n > 0)
             {
+                self.set_remote_diagnostic(None);
                 self.apply_ssh_open_outcome(None);
             }
             Ok::<Value, RpcError>(val)
@@ -1470,6 +1497,7 @@ impl WorkspaceBackend for PluginWorkspaceBackend {
             {
                 Ok(raw) => raw,
                 Err(err) => {
+                    self.set_remote_diagnostic(None);
                     self.apply_ssh_open_outcome(None);
                     return Err(err);
                 }
@@ -1477,6 +1505,7 @@ impl WorkspaceBackend for PluginWorkspaceBackend {
             let opened: SshOpenResult = match serde_json::from_value(raw) {
                 Ok(opened) => opened,
                 Err(_) => {
+                    self.set_remote_diagnostic(None);
                     self.apply_ssh_open_outcome(None);
                     return Err(RpcError::new(
                         crate::wire::NOT_READY,
@@ -1492,6 +1521,7 @@ impl WorkspaceBackend for PluginWorkspaceBackend {
                 }
                 Ok(reply)
             } else {
+                self.set_remote_diagnostic(Some((opened.state, opened.detail.clone())));
                 self.apply_ssh_open_outcome(None);
                 let mut reply = json!({
                     "reconnected": false,
@@ -2183,5 +2213,44 @@ for raw in sys.stdin:
 
         let not_found = RpcError::new(crate::wire::NOT_FOUND, "missing file");
         assert!(!is_remote_disconnect_error(&not_found));
+    }
+
+    #[test]
+    fn remote_diagnostic_tracks_mismatch_and_clears_on_ready() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = Arc::new(crate::plugin_registry::PluginRegistry::new(
+            tmp.path().join("data"),
+        ));
+        let supervisor = PluginSupervisor::new(registry);
+        let backend = PluginWorkspaceBackend::new(
+            WorkspaceLocation::ssh("dev-box", "/srv/app").unwrap(),
+            "ssh".into(),
+            HandshakeResult {
+                protocol: pa_plugin_protocol::workspace::protocol_version(),
+                backend_id: "ssh".into(),
+                plugin_version: "0.2.9".into(),
+                capabilities: Vec::new(),
+            },
+            supervisor,
+        );
+        assert_eq!(backend.remote_diagnostic(), None);
+
+        backend.set_remote_diagnostic(Some((
+            RemoteWorkspaceState::HelperVersionMismatch,
+            Some("installed pa-helper versions [\"0.2.6\"] do not match expected 0.2.9".into()),
+        )));
+        backend.apply_ssh_open_outcome(None);
+        assert_eq!(backend.connection_state(), "disconnected");
+        assert_eq!(
+            backend.remote_diagnostic(),
+            Some((
+                RemoteWorkspaceState::HelperVersionMismatch,
+                Some("installed pa-helper versions [\"0.2.6\"] do not match expected 0.2.9".into()),
+            ))
+        );
+
+        backend.apply_ssh_open_outcome(Some(vec!["fs".into()]));
+        assert_eq!(backend.connection_state(), "connected");
+        assert_eq!(backend.remote_diagnostic(), None);
     }
 }

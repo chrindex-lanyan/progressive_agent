@@ -185,6 +185,7 @@ input[type="search"]::-webkit-search-cancel-button{cursor:pointer}
 .workbench-branch-actions{display:flex;gap:4px;flex-wrap:wrap;margin-top:2px;padding:4px 0 1px;border-top:1px solid var(--line-soft)}
 .workbench-branch-actions:not(:has(> button:not([hidden]))){display:none}
 .workbench-branch-actions button{font-size:var(--text-xs);padding:3px 7px;min-height:26px;color:var(--muted)}
+.workbench-branch-actions button[data-workspace-install-helper]{color:var(--blue);font-weight:500}
 .workbench-current{font-size:12px;font-weight:600;color:var(--text-strong);overflow-wrap:anywhere;margin:2px 0 8px;padding:6px 10px;border:1px solid var(--line-soft);border-radius:8px;background:var(--soft)}
 .workbench-current:not([data-workspace-id=""]){display:flex;align-items:center;white-space:nowrap}
 .workbench-current>.workbench-name+span{flex:none;margin-inline-start:6px;color:var(--muted);font-weight:400}

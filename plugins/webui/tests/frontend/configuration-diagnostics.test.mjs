@@ -1,9 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {configurationDiagnostics, createWorkspaceView} from '../../static/views/workspace.mjs';
+import {createWorkspaceView} from '../../static/views/workspace.mjs';
 import {createState} from '../../static/state.mjs';
-import {createArtifactViews} from '../../static/artifacts.mjs';
 import {createWorkspaceLifecycle,WORKSPACE_LIFECYCLE_CAPABILITIES} from '../../static/views/workspace-lifecycle.mjs';
 import {Node} from './fake-dom.mjs';
 import {installFakeDocument} from './fake-document.mjs';
@@ -12,87 +11,29 @@ function documentFixture(t) {
   return {node: installFakeDocument(t), state: createState()};
 }
 
-test('configuration diagnostics distinguishes missing and null fields', () => {
-  const view = configurationDiagnostics({
-    available: true, recovered: false, settings_valid: true,
-    prompt_source: 'session', prompt_bytes: 0, unavailable_reason: null,
-    capabilities: {
-      context_window: 32768, context_window_source: 'declared', max_output_tokens: 4096,
-      vision: true, thinking: false, thinking_levels: ['low', 'high'],
-      default_thinking_level: null, tools: true, future_flag: '<unsafe>',
-    },
-  });
-  assert.equal(view.present, true);
-  assert.equal(view.capabilitiesPresent, true);
-  const fields = Object.fromEntries(view.fields.map(field => [field.key, field.text]));
-  assert.equal(fields.available, 'true');
-  assert.equal(fields.recovered, 'false');
-  assert.equal(fields.settings_valid, 'true');
-  assert.equal(fields.prompt_source, 'session');
-  assert.equal(fields.prompt_bytes, '0');
-  assert.equal(fields.unavailable_reason, 'null（无）');
-  const caps = Object.fromEntries(view.capabilityRows.map(row => [row.key, row.text]));
-  assert.equal(caps.context_window, '32768');
-  assert.equal(caps.thinking_levels, 'low, high');
-  assert.equal(caps.default_thinking_level, 'null');
-  assert.equal(caps['capabilities.future_flag'], '<unsafe>');
-  assert.equal(view.capabilityRows.length, 9);
-  const missing = configurationDiagnostics({available: true});
-  const missingFields = Object.fromEntries(missing.fields.map(field => [field.key, field.text]));
-  assert.equal(missingFields.recovered, '缺失');
-  assert.equal(missingFields.prompt_bytes, '缺失');
-  assert.equal(missingFields.unavailable_reason, '缺失');
-  assert.equal(missing.capabilityRows.every(row => row.text === '缺失'), true);
+test('model diagnostics omits redundant raw protocol tables while keeping probe controls and workspace id', () => {
+  const html = readFileSync(new URL('../../static/index.html', import.meta.url), 'utf8');
+  assert.doesNotMatch(html, /id="model-state"/);
+  assert.doesNotMatch(html, /id="model-config-diagnostics"/);
+  assert.doesNotMatch(html, /id="model-capabilities"/);
+  assert.match(html, /id="model-refresh-catalog-btn"/);
+  assert.match(html, /id="model-probe-btn"/);
+  assert.match(html, /id="model-workspace"/);
+  assert.match(html, /id="model-context-note"/);
 });
 
-test('rendered computed configuration is session-sourced, complete, and text-only', t => {
+test('common session panels localize status without exposing raw internal diagnostics', t => {
   const {node, state} = documentFixture(t);
-  const session = {id: 'aaaaaaaa-1111-2222-3333-444444444444', title: 'config'};
-  state.sessions = [session];
-  state.session = session;
-  state.data = {configuration: {
-    available: true, recovered: true, settings_valid: false,
-    prompt_source: '  <img src=x onerror=window.bad=1>  ', prompt_bytes: 0,
-    unavailable_reason: null,
-    capabilities: {
-      context_window: 64000, vision: true, thinking: false, tools: true,
-      thinking_levels: ['low', 'high'], default_thinking_level: null,
-    },
-  }};
-  const view = createWorkspaceView(state, () => {});
-  view.render();
-  assert.match(node('model-config-source').textContent, /session\.state\.configuration/);
-  assert.equal(node('model-config-available').textContent, 'true');
-  assert.equal(node('model-config-recovered').textContent, 'true');
-  assert.equal(node('model-config-settings_valid').textContent, 'false');
-  assert.equal(node('model-config-prompt_source').textContent, '  <img src=x onerror=window.bad=1>  ');
-  assert.equal(node('model-config-prompt_bytes').textContent, '0');
-  assert.equal(node('model-config-unavailable_reason').textContent, 'null（无）');
-  const caps = node('model-capabilities').textContent;
-  for (const expected of ['context_window', '64000', 'vision', 'true', 'thinking', 'false',
-    'tools', 'thinking_levels', 'low, high', 'default_thinking_level', 'null']) {
-    assert.ok(caps.includes(expected), 'missing ' + expected);
-  }
-  assert.ok(caps.includes('context_window_source') && caps.includes('max_output_tokens'));
-  assert.equal(node('model-capabilities').childNodes.length, 8);
-  assert.doesNotMatch(node('model-capabilities').childNodes.map(child => child.textContent).join(''), /<img/);
-  assert.equal(node('model-config-source').childNodes.length, 0);
-});
-
-test('common session panels localize status without replacing identifiers or protocol diagnostics', t => {
-  const {node, state} = documentFixture(t);
-  const session = {id: 'aaaaaaaa-1111-2222-3333-444444444444', title: 'My Session', status: 'completed'};
+  const session = {id: 'aaaaaaaa-1111-2222-3333-444444444444', title: 'My Session', status: 'completed', workspace_id: 'ws-123'};
   state.session = session; state.sessions = [session];
   state.data = {session, metadata: {lifecycle: 'archived', selection: {provider_id: 'p-raw', model_id: 'm-raw'}},
     configuration: {declared: true, configured: true, ready: false, prompt_source: 'session_append',
       capabilities: {context_window_source: 'legacy_harness_budget'}}};
   const view = createWorkspaceView(state, () => {});
   view.render();
-  assert.equal(node('model-config-prompt_source').textContent, '会话追加');
-  assert.equal(node('model-config-prompt_source').title, 'session_append');
-  assert.equal(node('model-state').textContent, '已声明：是 · 已配置：是 · 就绪：否 · 连接已验证：未知');
-  assert.match(node('model-config-source').title, /ready=false/);
-  assert.match(node('model-capabilities').textContent, /legacy_harness_budget/);
+  assert.equal(node('model-workspace').textContent, 'ws-123');
+  assert.equal(node('model-context-note').hidden, false);
+  assert.match(node('model-context-note').textContent, /沿用旧版运行预算/);
   assert.doesNotMatch(node('model-context-note').textContent, /legacy_harness_budget/);
   assert.equal(node('model-binding').textContent, 'm-raw');
   assert.equal(node('model-binding').title, '服务商：p-raw · 请求模型：未知 · 模型 ID：m-raw');
@@ -100,27 +41,6 @@ test('common session panels localize status without replacing identifiers or pro
   assert.equal(node('chat-meta').textContent, session.id + ' · 已归档');
   assert.match(node('session-list').textContent, /My Session已归档 · aaaaaaaa/);
   assert.equal(node('session-list').children[0].children[0].dataset.sessionId, session.id);
-});
-
-test('old Core without configuration degrades to explicit missing text without RPC', t => {
-  const {node, state} = documentFixture(t);
-  state.sessions = [];
-  state.session = null;
-  state.data = null;
-  state.info = {model_runtime: {configured: false, ready: false}};
-  const view = createWorkspaceView(state, () => {});
-  view.render();
-  assert.match(node('model-config-source').textContent, /system\.info\.model_runtime/);
-  for (const id of ['model-config-available', 'model-config-recovered', 'model-config-settings_valid',
-    'model-config-prompt_source', 'model-config-prompt_bytes', 'model-config-unavailable_reason']) {
-    assert.equal(node(id).textContent, '缺失', id);
-    assert.equal(node(id).getAttribute('data-missing'), 'true', id);
-  }
-  assert.match(node('model-capabilities-note').textContent, /当前 Core 未提供模型能力/);
-  assert.equal(node('model-capabilities').childNodes.length, 8);
-  state.info = {};
-  view.render();
-  assert.match(node('model-config-source').textContent, /不可得/);
 });
 
 test('prompt mode render preserves dirty drafts and defaults old metadata to override', t => {
@@ -150,12 +70,13 @@ test('prompt mode render preserves dirty drafts and defaults old metadata to ove
   assert.match(node('prompt-mode').title, /追加不可用/);
 });
 
-test('configuration diagnostics has narrow wrapped styles and no HTML sinks', () => {
+test('usage metric cards wrap labels and values safely without HTML sinks', () => {
   const css = readFileSync(new URL('../../static/styles.css', import.meta.url), 'utf8');
   const source = readFileSync(new URL('../../static/views/workspace.mjs', import.meta.url), 'utf8');
-  assert.match(css, /#model-config-diagnostics/);
-  assert.match(css, /#model-config-source,#model-capabilities-note\{overflow-wrap:anywhere\}/);
-  assert.match(css, /#model-config-diagnostics \.usage-grid\{margin:6px 0\}/);
+  assert.match(css, /\.usage-grid\{[^}]*minmax\(min\(100%,145px\),1fr\)/);
+  assert.match(css, /\.usage-metric dt\{[^}]*overflow-wrap:anywhere/);
+  assert.match(css, /\.usage-metric dd\{[^}]*overflow-wrap:anywhere/);
+  assert.match(css, /\.settings-system-grid dt\{[^}]*overflow-wrap:anywhere/);
   assert.doesNotMatch(source, /innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
 });
 

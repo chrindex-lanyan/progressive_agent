@@ -493,7 +493,7 @@ dialog::backdrop, .settings-dialog::backdrop,
 .settings-nav-group { color: var(--text); }
 label, summary, .settings-dialog label, .inspector label, .inspector > details > summary,
 .settings-model-head h4, .settings-models-head h4, .settings-executor-head h4,
-.settings-thinking-mapping h5, #model-config-diagnostics h3, #model-config-diagnostics h4,
+.settings-thinking-mapping h5,
 .settings-prompt-view,
 .question-text, .usage-metric dd { color: var(--text); }
 .eyebrow, .settings-head .eyebrow, .workspace-label, .connection, .session-meta,

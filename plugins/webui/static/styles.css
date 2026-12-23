@@ -685,7 +685,7 @@ details[open]>summary{margin-bottom:8px}
 .inspector label{margin-top:12px;font-size:12px;color:var(--muted-strong)}
 .inspector button{font-size:12px}
 .inspector .actions{gap:7px}
-.inspector #model-state,.inspector #model-context-note{font-size:var(--text-xs)}
+.inspector #model-context-note{font-size:var(--text-xs)}
 .actions{display:flex;gap:7px;flex-wrap:wrap;margin-top:10px}
 #history-form{display:flex;flex-direction:column;gap:10px}
 #history-form>label{margin:0}
@@ -755,19 +755,13 @@ details[open]>summary{margin-bottom:8px}
 .history-reference{font-size:12px;overflow-wrap:anywhere;color:var(--muted)}
 
 /* Usage metrics & model diagnostics */
-.usage-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:8px 10px;margin:10px 0}
+.usage-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,145px),1fr));gap:8px 10px;margin:10px 0}
 .usage-metric{min-width:0;border:1px solid var(--line);border-radius:8px;padding:8px 10px;background:var(--card-bg)}
-.usage-metric dt{font-size:var(--text-xs);color:var(--muted);font-weight:550}
+.usage-metric dt{font-size:var(--text-xs);color:var(--muted);font-weight:550;overflow-wrap:anywhere;word-break:break-word}
 .usage-metric dd{margin:3px 0 0;font-size:15px;font-weight:650;color:var(--text-strong);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .usage-warning{margin:8px 0;font-size:12px}
 #usage-panel .empty{margin:8px 0}
 #usage-panel .usage-exact{display:inline-block;max-width:100%;margin-inline-start:.35em;color:var(--muted);font-size:.78em;font-weight:400;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
-#model-config-diagnostics{margin-top:10px;padding-top:8px;border-top:1px dashed var(--line)}
-#model-config-diagnostics h3{font-size:13px;margin:0 0 4px}
-#model-config-diagnostics h4{font-size:12px;margin:10px 0 2px}
-#model-config-diagnostics .usage-grid{margin:6px 0}
-#model-config-diagnostics .usage-metric dd{font-size:12px;font-weight:500;line-height:1.45}
-#model-config-source,#model-capabilities-note{overflow-wrap:anywhere}
 
 /* Settings Center dialog (3-surface layering, zero 5-layer nested borders) */
 .settings-entry{display:flex;align-items:center;gap:5px;min-height:34px;padding:5px 10px;font-size:12px}
@@ -1033,7 +1027,7 @@ div.settings-toggle-row{cursor:default}
 .settings-restart-note{margin:0}
 .settings-system-grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));margin:10px 0 4px}
 .settings-system-grid dd{margin:3px 0 0;overflow-wrap:anywhere;font-size:12.5px}
-.settings-system-grid dt{font-size:var(--text-xs);color:var(--muted)}
+.settings-system-grid dt{font-size:var(--text-xs);color:var(--muted);overflow-wrap:anywhere;word-break:break-word}
 .settings-warning{color:var(--warn);font-size:12px;padding:7px 0;border-bottom:1px dashed var(--line);overflow-wrap:anywhere}
 #settings-system-warnings .empty{list-style:none}
 #settings-panel-ingress .settings-grid{margin-bottom:8px}
@@ -6670,11 +6664,6 @@ button.list-fold-toggle.list-fold-toggle-inline{
   padding-top:10px;
   border-top:1px solid var(--line-soft);
 }
-:root[data-style="material-design"] #inspector-session-space #model-config-diagnostics{
-  margin-top:10px;
-  padding-top:10px;
-  border-top:1px solid var(--line-soft);
-}
 :root[data-style="material-design"] #inspector-session-space details > label{
   margin:10px 0 4px;
   font-size:12px;
@@ -6696,7 +6685,7 @@ button.list-fold-toggle.list-fold-toggle-inline{
   line-height:1.55;
 }
 :root[data-style="material-design"] #inspector-session-space .usage-grid{
-  grid-template-columns:repeat(auto-fit,minmax(118px,1fr));
+  grid-template-columns:repeat(auto-fit,minmax(min(100%,124px),1fr));
   gap:8px;
   margin:8px 0;
 }

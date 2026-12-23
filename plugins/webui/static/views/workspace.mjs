@@ -14,7 +14,6 @@ export const TURN_FOLD_WINDOW=144;
 export const HISTORY_EDGE_THRESHOLD=192;
 const THINKING_SET='session.thinking.set';
 const THINKING_LEVEL_LABELS={none:'关闭',minimal:'最低',low:'低',medium:'中',high:'高',xhigh:'很高',max:'最高',ultra:'极高'};
-const PROMPT_SOURCE_LABELS={builtin:'内置提示',global:'全局提示',workspace:'工作区提示',session:'会话覆盖',session_append:'会话追加'};
 const LIFECYCLE_LABELS={active:'活跃',archived:'已归档',deleted:'已删除'};
 const RUN_STATUS_LABELS={active:'运行中',running:'运行中',waiting_approval:'等待审批',waiting_question:'等待回答',completed:'已完成',stopped:'已停止',failed:'失败',cancelled:'已取消',budget_exhausted:'预算耗尽'};
 const HEADER_STATUS_ICONS={running:'running',paused:'paused','waiting-approval':'paused','waiting-answer':'paused',waiting_approval:'paused',waiting_question:'paused',budget_exhausted:'paused',stopping:'paused',stopped:'stopped',cancelled:'stopped'};
@@ -342,54 +341,6 @@ export function createPermissionControls(state,{rpc,render,refresh,onError,confi
   return {sync,change};
 }
 
-export const MODEL_CAPABILITY_FIELDS = Object.freeze([
-  ['context_window', 'context_window'],
-  ['context_window_source', 'context_window_source'],
-  ['max_output_tokens', 'max_output_tokens'],
-  ['vision', 'vision'],
-  ['thinking', 'thinking'],
-  ['thinking_levels', 'thinking_levels'],
-  ['default_thinking_level', 'default_thinking_level'],
-  ['tools', 'tools'],
-]);
-function plainObject(value) { return !!value && typeof value === 'object' && !Array.isArray(value); }
-function diagnosticText(value) {
-  if (value === null) return 'null';
-  if (typeof value === 'boolean') return value ? 'true' : 'false';
-  if (Array.isArray(value)) return value.length ? value.map(item => String(item)).join(', ') : '[]';
-  if (plainObject(value)) {
-    try { return clipped(JSON.stringify(value), 1200); }
-    catch { return '不可得'; }
-  }
-  return clipped(String(value), 1200);
-}
-export function configurationDiagnostics(configuration) {
-  const present = plainObject(configuration);
-  const config = present ? configuration : {};
-  const field = (key, nullText = 'null') => {
-    const exists = Object.hasOwn(config, key);
-    return {key, appears:exists, text:!exists ? '缺失' : config[key] === null ? nullText : diagnosticText(config[key])};
-  };
-  const fields = [
-    field('available'), field('recovered'), field('settings_valid'),
-    field('prompt_source'), field('prompt_bytes'), field('unavailable_reason', 'null（无）'),
-  ];
-  const capabilities = present && plainObject(config.capabilities) ? config.capabilities : null;
-  const known = new Set(MODEL_CAPABILITY_FIELDS.map(item => item[0]));
-  const capabilityRows = MODEL_CAPABILITY_FIELDS.map(([key]) => {
-    const exists = !!capabilities && Object.hasOwn(capabilities, key);
-    return {key, appears:exists,
-      text:!exists ? '缺失' : capabilities[key] === null ? 'null' : diagnosticText(capabilities[key])};
-  });
-  if (capabilities) {
-    for (const key of Object.keys(capabilities).sort()) {
-      if (known.has(key)) continue;
-      capabilityRows.push({key:'capabilities.' + key, appears:true,
-        text:capabilities[key] === null ? 'null' : diagnosticText(capabilities[key])});
-    }
-  }
-  return {present, fields, capabilitiesPresent:!!capabilities, capabilityRows};
-}
 export function filterSessions(sessions, query) {
   const source = Array.isArray(sessions) ? sessions : [];
   if (!String(query ?? '').trim()) return source.slice();
@@ -1852,38 +1803,6 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     for(const [mid,m] of Object.entries(p?.models??{}))$('model-select').append(option(mid,m.label||mid,m.enabled===false||p.enabled===false));
     $('model-select').value=old;
   }
-  function renderConfiguration() {
-    const configuration = state.data?.configuration ?? state.info?.model_runtime;
-    const source = state.data?.configuration
-      ? 'session.state.configuration（当前会话）'
-      : state.info?.model_runtime
-        ? 'system.info.model_runtime（当前无会话状态或尚未加载）'
-        : '不可得（旧 Core 或尚未读取；本页不会自动发 RPC）';
-    const sourceNode = $('model-config-source');
-    sourceNode.textContent = source;
-    sourceNode.title = configuration ? ['declared','configured','ready','connectivity_verified']
-      .filter(key=>Object.hasOwn(configuration,key)).map(key=>key+'='+diagnosticText(configuration[key])).join(' · ') : '';
-    const view = configurationDiagnostics(configuration);
-    for (const field of view.fields) {
-      const node = $('model-config-' + field.key);
-      const promptSource = field.key==='prompt_source' && field.appears;
-      node.textContent = promptSource ? labelFor(PROMPT_SOURCE_LABELS,configuration.prompt_source,field.text) : field.text;
-      if(field.key==='prompt_source')node.title = promptSource ? field.text : '';
-      node.setAttribute('data-missing', String(!field.appears));
-    }
-    const host = $('model-capabilities');
-    host.replaceChildren();
-    for (const row of view.capabilityRows) {
-      const item = el(document, 'div', 'usage-metric');
-      item.setAttribute('data-capability', row.key);
-      item.setAttribute('data-missing', String(!row.appears));
-      item.append(el(document, 'dt', '', row.key), el(document, 'dd', '', row.text));
-      host.append(item);
-    }
-    $('model-capabilities-note').textContent = view.capabilitiesPresent
-      ? '模型能力来自已解析的配置；未知扩展字段按原始协议名称只读展示。'
-      : '当前 Core 未提供模型能力；不推断图像输入、思考、工具调用或上下文窗口。';
-  }
   function syncRunActions(){
     const session=state.session,d=state.data,e=eligibility(state),blocked=state.busy.has('action');
     const reset=!!$('reset-budget')?.checked;
@@ -1930,7 +1849,6 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     if(approvalChip){approvalChip.hidden=!session;approvalChip.textContent=!session?'':(pending?'待审批':'无待审批');
       approvalChip.className='badge status-chip '+(pending?'is-warn':'is-ok');
       approvalChip.title=pending?'有审批请求待处理；可从聊天顶部跳转到输入框上方的审批卡。':'当前会话没有待审批请求。';}
-    $('model-state').textContent=modelStateText(c);
     $('model-workspace').textContent=d?.session?.workspace_id??'—';
     const legacyBudget=c?.capabilities?.context_window_source==='legacy_harness_budget';
     $('model-context-note').hidden=!legacyBudget;
@@ -2131,7 +2049,6 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     $('restore-btn').disabled=!state.capabilities.has('session.restore')||!e.manage||e.active||blocked;
     $('export-btn').disabled=$('export-btn').disabled||!session||state.busy.has('export');
     $('model-probe-btn').disabled=!state.capabilities.has('provider.test')||!binding||state.busy.has('probe');
-    renderConfiguration();
     sessions(header);
   }
   return {render,renderPreviewFrame,syncRunActions,sessions,search,catalog,models,clearTranscript,focusTitle:()=>titles?.focus()};

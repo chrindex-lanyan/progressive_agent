@@ -550,8 +550,9 @@ test('turn ruler shows at most the latest ten turns with tooltips, top fade, and
     ruler.children.map(btn => btn.dataset.turnNumber),
     ['5', '6', '7', '8', '9', '10', '11', '12', '13', '14'],
   );
-  // Hover tooltip carries turn number and prompt preview; latest turn starts active.
-  assert.match(ruler.children[0].getAttribute('title'), /^第 5 轮 · 第5轮需求说明$/);
+  // Hover tooltip carries turn number and prompt preview without duplicating native title; latest turn starts active.
+  assert.equal(ruler.children[0].getAttribute('title'), null);
+  assert.match(ruler.children[0].getAttribute('aria-label'), /第 5 轮 · 第5轮需求说明$/);
   assert.match(ruler.children[0].textContent, /第 5 轮/);
   assert.match(ruler.children.at(-1).className, /\bis-active\b/);
   assert.equal(ruler.children.at(-1).getAttribute('aria-current'), 'location');
@@ -580,4 +581,111 @@ test('turn ruler shows at most the latest ten turns with tooltips, top fade, and
   assert.match(styles, /\.turn-ruler\[data-fade-top="true"\] \.turn-ruler-item:nth-child\(1\):not\(\.is-active\) \.turn-ruler-tick\{opacity:\.26\}/);
   assert.match(styles, /\.turn-ruler\[data-fade-top="true"\] \.turn-ruler-item:nth-child\(2\):not\(\.is-active\) \.turn-ruler-tick\{opacity:\.48\}/);
   assert.match(styles, /\.turn-ruler\[data-fade-top="true"\] \.turn-ruler-item:nth-child\(3\):not\(\.is-active\) \.turn-ruler-tick\{opacity:\.72\}/);
+});
+
+test('turn ruler preserves bottom-clamped jumps, clears off-screen active state, avoids fake numbers, and live fold never teleports to top', t => {
+  const f = fixture(t);
+  const scroller = f.node('conversation-scroll');
+  const ruler = f.node('turn-ruler');
+  scroller.getBoundingClientRect = () => ({top: 100, bottom: 500, height: 400});
+  scroller.clientHeight = 400;
+  scroller.scrollHeight = 1400;
+
+  // Tail window with older history and only 3 unnumbered user turns:
+  // must NOT fabricate "第 1 轮" and must NOT fade the latest turn.
+  f.state.capabilities.add('session.transcript.window');
+  f.state.timeline.liveBefore = '99';
+  let seq = 100;
+  for (let i = 1; i <= 3; i++) {
+    f.set('old-u' + i, 'user.message', seq++, {message: {role: 'user', content: `尾巴轮 ${i}`}});
+    f.set('old-a' + i, 'model.response', seq++, {run_id: 'or' + i, message: {role: 'assistant', content: `回复 ${i}`}});
+  }
+  const tailTranscript = f.render();
+  assert.equal(ruler.hidden, false);
+  assert.equal(ruler.dataset.fadeTop, 'false');
+  assert.equal(ruler.children[0].dataset.turnNumber, '');
+  assert.match(ruler.children[0].textContent, /对话轮次/);
+  assert.doesNotMatch(ruler.children[0].textContent, /第 1 轮/);
+
+  // Bottom-clamped jump to the 2nd turn (below cutoff at bottom) stays pinned across scroll sync,
+  // and scrolling well above all ruler turns clears active highlight instead of selecting an off-screen turn.
+  const divs = tailTranscript.children.filter(c => c.className === 'turn-divider');
+  assert.equal(divs.length, 3);
+  scroller.scrollTop = 1000;
+  divs[0].getBoundingClientRect = () => ({top: 110, bottom: 130});
+  divs[1].getBoundingClientRect = () => ({top: 320, bottom: 340});
+  divs[2].getBoundingClientRect = () => ({top: 420, bottom: 440});
+  // Clicking turn 2 sets scrollTop (clamped in test to 1000 via getter/setter simulation) and keeps turn 2 active on scroll event.
+  let pinnedTop = 1000;
+  Object.defineProperty(scroller, 'scrollTop', {
+    configurable: true,
+    get: () => pinnedTop,
+    set: v => { pinnedTop = Math.min(1000, Math.max(0, v)); },
+  });
+  ruler.children[1].onclick();
+  assert.match(ruler.children[1].className, /\bis-active\b/);
+  scroller.dispatch('scroll', {target: scroller});
+  assert.match(ruler.children[1].className, /\bis-active\b/, 'scroll sync must not snap bottom-clamped ruler jump back');
+
+  // Scroll up above all ruler turns -> all ruler rects are below pane.bottom (500) -> no active tick.
+  pinnedTop = 0;
+  divs[0].getBoundingClientRect = () => ({top: 620, bottom: 640});
+  divs[1].getBoundingClientRect = () => ({top: 820, bottom: 840});
+  divs[2].getBoundingClientRect = () => ({top: 980, bottom: 1000});
+  scroller.dispatch('scroll', {target: scroller});
+  assert.ok(ruler.children.every(btn => !btn.className.includes('is-active')));
+
+  // Live fold auto-collapse from 3 tail steps to 0 on completion uses .turn-work group anchor,
+  // never teleporting scrollTop to 0; and stopped unfinished batch shows "未执行".
+  const f2 = fixture(t);
+  const sc2 = f2.node('conversation-scroll');
+  sc2.getBoundingClientRect = () => ({top: 100, bottom: 500, height: 400});
+  sc2.clientHeight = 400;
+  sc2.scrollHeight = 1600;
+  sc2.scrollTop = 650;
+  f2.state.data = {
+    session: {id: 's1'},
+    active_run_id: 'r-live',
+    controls: {},
+    runs: [{id: 'r-live', status: 'running'}],
+  };
+  f2.set('u1', 'user.message', 1, {turn_index: 1, message: {role: 'user', content: 'run'}});
+  f2.set('m1', 'model.response', 2, {
+    run_id: 'r-live',
+    message: {
+      role: 'assistant',
+      tool_calls: Array.from({length: 6}, (_, i) => ({id: 'c' + i, function: {name: 'file.read', arguments: '{}'}})),
+    },
+  });
+  f2.set('t0', 'tool.result', 3, {run_id: 'r-live', duration_ms: 80, message: {role: 'tool', tool_call_id: 'c0', content: 'a'}});
+  const liveTranscript = f2.render();
+  const groupNode = liveTranscript.children.find(c => c.className === 'turn-work');
+  assert.ok(groupNode);
+  // Stop run with unfinished batch -> label says "未执行" rather than "待执行".
+  f2.state.data = {
+    session: {id: 's1'},
+    active_run_id: null,
+    controls: {user_stopped: true},
+    runs: [{id: 'r-live', status: 'stopped'}],
+  };
+  f2.render();
+  assert.match(groupNode.textContent, /未执行 \d+ 步/);
+  assert.doesNotMatch(groupNode.textContent, /待执行/);
+
+  // Simulate user holding scroll while only the group's tail is visible, then turn completes and auto-folds tail to 0.
+  sc2.scrollTop = 650;
+  sc2.dispatch('wheel', {deltaY: -40, target: sc2});
+  const tailNode = groupNode.children.find(c => c.className === 'turn-work-tail');
+  assert.ok(tailNode && tailNode.children.length > 0);
+  tailNode.children[0].getBoundingClientRect = () => ({top: 220, bottom: 380});
+  groupNode.getBoundingClientRect = () => ({top: 180, bottom: 420});
+  f2.state.data = {
+    session: {id: 's1'},
+    active_run_id: null,
+    controls: {},
+    runs: [{id: 'r-live', status: 'completed'}],
+  };
+  f2.set('final', 'model.response', 4, {run_id: 'r-live', message: {role: 'assistant', content: 'done'}});
+  f2.render();
+  assert.equal(sc2.scrollTop, 650, 'auto-folding live tail on completion must not teleport scrollTop to 0');
 });

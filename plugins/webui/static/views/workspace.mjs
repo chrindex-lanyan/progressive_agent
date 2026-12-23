@@ -936,7 +936,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
   const activityScroller=()=>{const panel=$('activity-details');return panel?.dataset.tabActive==='true' ? $('inspector') : null;};
   const rowLimit=TRANSCRIPT_ROW_LIMIT,FOLD_BATCH=TURN_FOLD_BATCH,FOLD_WINDOW=TURN_FOLD_WINDOW,EDGE_THRESHOLD=HISTORY_EDGE_THRESHOLD;
   let rowsByKey=new Map(),dividersByKey=new Map(),turnGroupsByKey=new Map(),reasoningNodesByKey=new Map(),turnFoldOpen=new Map(),historyNavigation,historyEdges=null,historyGapNode=null,initialNotice;
-  let rulerTurns=[],rulerButtons=new Map(),rulerSignature='',activeRulerKey=null;
+  let rulerTurns=[],rulerButtons=new Map(),rulerSignature='',activeRulerKey=null,pinnedRuler=null,lastArchiveKey=null;
   let windowRevision=0,windowUnitKeys=[],lastWindow={start:0,end:0,total:0},pendingJump=null,windowShiftDirection=null,foldOps=null;
   const scroller=$('conversation-scroll');
   const lazyPreview=createTranscriptPreview(state,scroller,{rpc:previewRpc,onUnauthorized:onPreviewUnauthorized});
@@ -978,7 +978,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
   function rememberScroll(){lastTop=scroller.scrollTop;lastBottom=bottom();}
   function focusConversation(){scroller.setAttribute('tabindex','-1');scroller.focus?.({preventScroll:true});}
   function hold(box){following=false;reader=box??null;}
-  function follow(){following=true;reader=null;}
+  function follow(){following=true;reader=null;pinnedRuler=null;}
   const atDataTail=()=>lastWindow.end>=lastWindow.total;
   function observeOuterScroll(){
     const top=scroller.scrollTop,end=bottom();
@@ -1076,7 +1076,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       previewRaf=0;
     }
   }
-  function clearTranscript(){cancelPendingPreviewFrame();cancelPendingScrollSync();runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();turnGroupsByKey.clear();reasoningNodesByKey.clear();turnFoldOpen.clear();rulerTurns=[];rulerButtons.clear();rulerSignature='';activeRulerKey=null;const ruler=$('turn-ruler');if(ruler){ruler.hidden=true;ruler.replaceChildren();}windowRevision=0;windowUnitKeys=[];lastWindow={start:0,end:0,total:0};pendingJump=null;windowShiftDirection=null;foldOps=null;lastRunsState=null;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
+  function clearTranscript(){cancelPendingPreviewFrame();cancelPendingScrollSync();runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();turnGroupsByKey.clear();reasoningNodesByKey.clear();turnFoldOpen.clear();rulerTurns=[];rulerButtons.clear();rulerSignature='';activeRulerKey=null;pinnedRuler=null;lastArchiveKey=null;const ruler=$('turn-ruler');if(ruler){ruler.hidden=true;ruler.replaceChildren();}windowRevision=0;windowUnitKeys=[];lastWindow={start:0,end:0,total:0};pendingJump=null;windowShiftDirection=null;foldOps=null;lastRunsState=null;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
   function turnPromptSnippet(item){
     const raw=typeof item?.display_content==='string'?item.display_content:typeof item?.message?.content==='string'?item.message.content:'';
     const compact=raw.replace(/\s+/g,' ').trim();
@@ -1096,24 +1096,30 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     }
   }
   function syncTurnRulerActive(){
-    if(!rulerTurns.length){activeRulerKey=null;return;}
+    if(!rulerTurns.length){activeRulerKey=null;pinnedRuler=null;return;}
     let nextKey=null;
     const pane=scroller.getBoundingClientRect?.();
-    if(following&&atDataTail()){
-      nextKey=rulerTurns.at(-1).key;
-    }else if(pane&&(pane.height>0||pane.bottom>pane.top)){
-      const cutoff=pane.top+Math.min(120,Math.max(48,(pane.bottom-pane.top)*0.3));
-      let firstVisible=null;
-      for(const turn of rulerTurns){
-        const node=turnTargetNode(turn.key);
-        const rect=node?.getBoundingClientRect?.();
-        if(!rect||typeof rect.top!=='number')continue;
-        if(firstVisible===null&&rect.bottom>pane.top)firstVisible=turn.key;
-        if(rect.top<=cutoff)nextKey=turn.key;
-      }
-      if(nextKey===null)nextKey=firstVisible??(atBottom()?rulerTurns.at(-1).key:rulerTurns[0].key);
+    const currentTop=scroller.scrollTop??0;
+    if(pinnedRuler&&rulerButtons.has(pinnedRuler.key)&&Math.abs(currentTop-pinnedRuler.scrollTop)<=1){
+      nextKey=pinnedRuler.key;
     }else{
-      nextKey=activeRulerKey&&rulerButtons.has(activeRulerKey)?activeRulerKey:rulerTurns.at(-1).key;
+      pinnedRuler=null;
+      if((following||(atBottom()&&bottom()>0))&&atDataTail()){
+        nextKey=rulerTurns.at(-1).key;
+      }else if(pane&&(pane.height>0||pane.bottom>pane.top)){
+        const cutoff=pane.top+Math.min(120,Math.max(48,(pane.bottom-pane.top)*0.3));
+        let firstVisible=null;
+        for(const turn of rulerTurns){
+          const node=turnTargetNode(turn.key);
+          const rect=node?.getBoundingClientRect?.();
+          if(!rect||typeof rect.top!=='number')continue;
+          if(firstVisible===null&&rect.bottom>pane.top&&rect.top<pane.bottom)firstVisible=turn.key;
+          if(rect.top<=cutoff)nextKey=turn.key;
+        }
+        if(nextKey===null)nextKey=firstVisible??(atBottom()&&atDataTail()?rulerTurns.at(-1).key:null);
+      }else{
+        nextKey=activeRulerKey&&rulerButtons.has(activeRulerKey)?activeRulerKey:rulerTurns.at(-1).key;
+      }
     }
     if(nextKey!==activeRulerKey){
       activeRulerKey=nextKey;
@@ -1130,12 +1136,14 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     }else if(typeof target.scrollIntoView==='function'){
       target.scrollIntoView({block:'start'});
     }
+    pinnedRuler={key,scrollTop:scroller.scrollTop??0};
     activeRulerKey=key;
     paintTurnRulerActive();
     return true;
   }
   function jumpToTurn(key){
     if(!key)return;
+    pendingJump=null;
     following=false;reader=null;
     const target=turnTargetNode(key);
     if(target&&(scroller.contains?.(target)||$('transcript-list')?.contains?.(target))){
@@ -1152,23 +1160,23 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const ruler=$('turn-ruler');
     if(!ruler)return;
     if(!state.session){
-      rulerTurns=[];rulerButtons.clear();rulerSignature='';activeRulerKey=null;
+      rulerTurns=[];rulerButtons.clear();rulerSignature='';activeRulerKey=null;pinnedRuler=null;
       ruler.hidden=true;ruler.replaceChildren();
       return;
     }
-    const allTurns=[];
+    const allTurns=[],allowFallbackNumber=!olderAvailable();
     for(const entry of allEntries){
       if(!entry.turnMeta?.userTurn)continue;
       const number=Number.isSafeInteger(entry.turnMeta.turnIndex)&&entry.turnMeta.turnIndex>0
-        ?entry.turnMeta.turnIndex:allTurns.length+1;
+        ?entry.turnMeta.turnIndex:(allowFallbackNumber?allTurns.length+1:null);
       allTurns.push({key:entry.key,number,snippet:turnPromptSnippet(entry.row?.item)});
     }
     const visible=allTurns.slice(-TURN_RULER_LIMIT);
     const hasEarlier=allTurns.length>TURN_RULER_LIMIT||olderAvailable();
-    const fadeTop=visible.length>=4||hasEarlier;
+    const fadeTop=visible.length>=4;
     rulerTurns=visible;
     if(visible.length<2){
-      rulerButtons.clear();rulerSignature='';activeRulerKey=null;
+      rulerButtons.clear();rulerSignature='';activeRulerKey=null;pinnedRuler=null;
       ruler.hidden=true;ruler.replaceChildren();
       return;
     }
@@ -1183,11 +1191,10 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         const btn=el(document,'button','turn-ruler-item');
         btn.type='button';
         btn.dataset.turnKey=turn.key;
-        btn.dataset.turnNumber=String(turn.number);
-        const heading=`第 ${turn.number} 轮`;
+        btn.dataset.turnNumber=turn.number===null?'':String(turn.number);
+        const heading=turn.number===null?'对话轮次':`第 ${turn.number} 轮`;
         const fullTitle=turn.snippet?`${heading} · ${turn.snippet}`:heading;
         btn.setAttribute('aria-label',`跳转到${fullTitle}`);
-        btn.setAttribute('title',fullTitle);
         const tick=el(document,'span','turn-ruler-tick');
         tick.setAttribute('aria-hidden','true');
         const tip=el(document,'span','turn-ruler-tip');
@@ -1445,6 +1452,12 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
           activeIndex=[...entry.node.querySelectorAll?.(focusSelector)??[]].indexOf(active);
         }
       }
+      if(!pendingJump&&(!following||awaitingQuestion)){
+        for(const [groupKey,group] of turnGroupsByKey){
+          const rect=group.node?.getBoundingClientRect?.();
+          if(visible(rect))anchors.push({groupKey,top:rect.top});
+        }
+      }
       const options={imageNodes:imageViews?.nodes,artifactNodes:artifactViews?.nodes,toolEffect:id=>effects.get(id),expandTranscript:canExpand?lazyPreview.bind:null,fileLink:typeof openFile==='function'?(path=>void openFile(path)):null};
       const makeEntries=(segmentRecords,segmentIndex,historical)=>{
         const rows=transcriptRows(segmentRecords);
@@ -1628,8 +1641,9 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         if(open)return `${base} · 共 ${totalSteps} 步`;
         const hiddenBefore=tailRange?tailRange.start:Math.max(0,totalSteps-TURN_LIVE_TAIL);
         const queuedAfter=tailRange?Math.max(0,entriesLen-tailRange.end):0;
-        if(hiddenBefore>0&&queuedAfter>0)return `${base} · 已收起 ${hiddenBefore} 步 · 待执行 ${queuedAfter} 步（共 ${totalSteps} 步）`;
-        if(queuedAfter>0)return `${base} · 待执行 ${queuedAfter} 步（共 ${totalSteps} 步）`;
+        const queuedLabel=spec.status==='stopped'||spec.status==='failed'?'未执行':'待执行';
+        if(hiddenBefore>0&&queuedAfter>0)return `${base} · 已收起 ${hiddenBefore} 步 · ${queuedLabel} ${queuedAfter} 步（共 ${totalSteps} 步）`;
+        if(queuedAfter>0)return `${base} · ${queuedLabel} ${queuedAfter} 步（共 ${totalSteps} 步）`;
         return `${base} · 已收起 ${hiddenBefore} 步（共 ${totalSteps} 步）`;
       };
       const turnWorkTitle=(spec,collapsible,liveTail,open)=>{
@@ -1921,21 +1935,30 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       windowUnitKeys=units.slice(range[0],range[1]).map(unit=>unit.key);
       lastWindow={start:range[0],end:range[1],total:units.length};
       windowShiftDirection=null;
+      const archiveKey=archive?JSON.stringify([archive.before??null,archive.after??null]):null;
+      const archiveSwitched=archiveKey!==lastArchiveKey;
+      lastArchiveKey=archiveKey;
       if(reader&&!scroller.contains(reader))reader=null;
       const appliedJump=pendingJump;
       if(appliedJump==='latest'){
-        pendingJump=null;following=true;scroller.scrollTop=bottom();
+        pendingJump=null;following=true;pinnedRuler=null;scroller.scrollTop=bottom();
       }else if(appliedJump&&typeof appliedJump==='object'&&appliedJump.turnKey){
         pendingJump=null;following=false;
         scrollToTurnKey(appliedJump.turnKey);
       }else if(appliedJump==='earliest'&&timeline.requestDirection!=='earliest'){
-        pendingJump=null;scroller.scrollTop=0;
+        pendingJump=null;pinnedRuler=null;scroller.scrollTop=0;
       }else if(!pendingJump&&!following&&anchors.length){
         const retained=key=>{const entry=rowsByKey.get(rekeyed.get(key)??key);return entry?.node?entry:null;};
-        const anchor=anchors.find(({key,reading})=>retained(key)&&(!reading||scroller.contains(reading)&&disclosureOf(reading)?.open));
-        const top=(anchor?.reading??retained(anchor?.key)?.node)?.getBoundingClientRect?.().top;
+        const anchorNode=item=>{
+          if(item.reading)return scroller.contains(item.reading)&&disclosureOf(item.reading)?.open?item.reading:null;
+          if(item.key!==undefined)return retained(item.key)?.node??null;
+          if(item.groupKey!==undefined)return turnGroupsByKey.get(item.groupKey)?.node??null;
+          return null;
+        };
+        const anchor=anchors.find(item=>anchorNode(item));
+        const top=anchor?anchorNode(anchor)?.getBoundingClientRect?.().top:undefined;
         if(top!==undefined)scroller.scrollTop=Math.max(0,(scroller.scrollTop??0)+top-anchor.top);
-        else scroller.scrollTop=0;
+        else if(archiveSwitched)scroller.scrollTop=0;
       }
       if(activeKey){
         const newKey=rekeyed.get(activeKey)??activeKey;

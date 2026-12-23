@@ -74,6 +74,9 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
       if(showSubmitting){
         status(target,'提交中…');
         submittingNode=$(target).childNodes[0];
+      }else{
+        const live=$(target);
+        if(live&&String(live.className??'').includes('is-error')){live.title='';status(target,'');}
       }
       const result=await rpc.call(method,{session_id:ctx.session_id,...(operation?{operation_id:typeof operation==='string'?operation:operationId()}:{}),...params});
       observe?.(result);

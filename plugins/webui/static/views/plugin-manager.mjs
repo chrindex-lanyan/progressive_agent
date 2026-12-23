@@ -1041,7 +1041,7 @@ export function createPluginManagerView(state, {
         ? '（提示：' + result.config_warnings.map(warningText).join('；') + '）' : '';
       setStatus('pm-status', result?.changed
         ? `已更新 ${id} 至 v${result.plugin?.version ?? ''}${applySuffix(result)}${cfgWarn}`
-        : `${id} 已是最新清单。${cfgWarn}`, result?.hot_reload_error ? 'is-error' : 'is-ok');
+        : `${id} 已是最新清单。${cfgWarn}`, result?.hot_reload_error ? 'is-error' : 'is-ok', cfgWarn ? {autoClearMs: 0} : null);
       if (selectedId === id) {
         busy = null;
         await openDetail(id);

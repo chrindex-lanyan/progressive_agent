@@ -95,9 +95,11 @@ test('resume, stop and slash command banners auto-clear after 4s without wiping 
   timers[2].fn();
   assert.equal(f.node('chat-status').textContent,'新的错误提示');
 
-  // Normal message send never flashes "提交中…" into #chat-status.
+  // Normal message send never flashes "提交中…" into #chat-status, and clears a stale error while in flight.
   let seenDuringSend=null;
   const fSend=fixture(async()=>{seenDuringSend=fSend.node('chat-status').textContent;return {};},null,null,undefined,undefined,fakeClock);
+  fSend.node('chat-status').textContent='旧的发送错误';
+  fSend.node('chat-status').className='status is-error';
   fSend.node('composer-input').value='hello';
   await fSend.actions.send();
   assert.equal(seenDuringSend,'');

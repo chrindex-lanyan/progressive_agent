@@ -169,8 +169,8 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
     }
     return '';
   }
-  function note(text = '', kind = '') {
-    if ($('global-settings-status')) status('global-settings-status', text, kind);
+  function note(text = '', kind = '', opts = null) {
+    if ($('global-settings-status')) status('global-settings-status', text, kind, opts);
   }
   function sync() {
     const ready = available() && !unavailable && busy === null;
@@ -331,7 +331,7 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
           + (Object.hasOwn(latest.values, 'blackboard_enabled_by_default') ? '；新会话默认启用大黑板：' + setting(latest.values.blackboard_enabled_by_default) : '')
           + (Object.hasOwn(latest.values, 'ai_approval') ? '；AI 自动审批：' + setting(latest.values.ai_approval) : '')
           + (Object.hasOwn(latest.values, 'web_read_proxy') ? '；网页读取代理：' + (latest.values.web_read_proxy || '直连') : '') + '。';
-        note('服务端当前：' + actual + '草稿已保留，请核对后保存或放弃。', 'is-ok');
+        note('服务端当前：' + actual + '草稿已保留，请核对后保存或放弃。', 'is-ok', {autoClearMs: 0});
       } else {
         note();
       }

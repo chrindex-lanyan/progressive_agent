@@ -325,13 +325,21 @@ pub fn run(launch: LaunchOptions) {
                 window.app_handle().exit(0);
                 return;
             }
-            if close_tray_available.load(Ordering::SeqCst) && tray_host_visible() {
+            let tray_created = close_tray_available.load(Ordering::SeqCst);
+            let tray_visible = tray_created && tray_host_visible();
+            if tray_visible {
                 // With a live system tray host the window can be hidden safely;
                 // the tray menu is the only path that stops Core.
                 api.prevent_close();
                 let _ = window.hide();
                 return;
             }
+            close_state.log(
+                "info",
+                &format!(
+                    "window close will confirm quit (tray_created={tray_created}, tray_visible={tray_visible})"
+                ),
+            );
             // Without a tray, closing stops Core and any active run; ask first.
             api.prevent_close();
             if !close_state.try_begin_close_confirm() {
@@ -559,6 +567,44 @@ pub fn run(launch: LaunchOptions) {
     });
 }
 
+#[cfg(target_os = "linux")]
+fn configure_linux_font_rendering(window: &tauri::WebviewWindow) {
+    use gtk::prelude::GtkSettingsExt;
+
+    if std::env::var_os("PA_DESKTOP_PRESERVE_GTK_XFT").is_some_and(|v| !v.is_empty() && v != "0") {
+        return;
+    }
+    let Some(settings) = gtk::Settings::default() else {
+        return;
+    };
+    if settings.gtk_xft_antialias() <= 0 {
+        settings.set_gtk_xft_antialias(1);
+    }
+    if settings.gtk_xft_hinting() <= 0 {
+        settings.set_gtk_xft_hinting(1);
+    }
+    let hintstyle = settings
+        .gtk_xft_hintstyle()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    if hintstyle.is_empty() || hintstyle.eq_ignore_ascii_case("hintnone") {
+        settings.set_gtk_xft_hintstyle(Some("hintslight"));
+    }
+    let scale = window.scale_factor().unwrap_or(1.0);
+    if scale <= 1.5 {
+        let rgba = settings
+            .gtk_xft_rgba()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        if rgba.is_empty() || rgba.eq_ignore_ascii_case("none") {
+            // GNOME defaults to grayscale antialiasing, which softens WebKitGTK
+            // text on 1x/1.25x/1.5x displays; enable RGB subpixel rendering unless
+            // the user configured a specific subpixel order (bgr/vrgb/vbgr).
+            settings.set_gtk_xft_rgba(Some("rgb"));
+        }
+    }
+}
+
 /// Minimal Win32-style window controls for the frameless Linux shell.
 ///
 /// The WebUI is served from the loopback origin and has no Tauri IPC access.
@@ -569,6 +615,7 @@ fn attach_linux_window_controls(window: &tauri::WebviewWindow) {
     use javascriptcore::ValueExt;
     use webkit2gtk::{SettingsExt, UserContentManagerExt, WebViewExt};
 
+    configure_linux_font_rendering(window);
     const HANDLER: &str = "paDesktopWindow";
     let control_window = window.clone();
     let fallback_window = window.clone();
@@ -1056,47 +1103,62 @@ fn setup_tray(
             }
         })
         .build(app)?;
-    let visible = tray_host_visible();
-    if !visible {
-        state.log(
-            "info",
-            "system tray host (StatusNotifierWatcher) is not registered; window close will confirm quit",
-        );
-    }
-    available.store(visible, Ordering::SeqCst);
+    // Record that our tray icon was constructed; live host visibility is
+    // probed dynamically on window close so startup races with GNOME Shell
+    // extensions never permanently disable hide-to-tray.
+    available.store(true, Ordering::SeqCst);
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
 fn tray_host_visible() -> bool {
     use gtk::gio::{BusType, Cancellable, DBusCallFlags, bus_get_sync};
-    use gtk::glib::{Variant, VariantTy, prelude::ToVariant};
+    use gtk::glib::{Variant, prelude::ToVariant};
 
     let Ok(bus) = bus_get_sync(BusType::Session, None::<&Cancellable>) else {
         return false;
     };
-    let params = (
+    for service in [
         "org.kde.StatusNotifierWatcher",
-        "IsStatusNotifierHostRegistered",
-    )
-        .to_variant();
-    let Ok(reply) = bus.call_sync(
-        Some("org.kde.StatusNotifierWatcher"),
-        "/StatusNotifierWatcher",
-        "org.freedesktop.DBus.Properties",
-        "Get",
-        Some(&params),
-        Some(VariantTy::TUPLE),
+        "org.freedesktop.StatusNotifierWatcher",
+    ] {
+        let host_params = (service, "IsStatusNotifierHostRegistered").to_variant();
+        if let Ok(reply) = bus.call_sync(
+            Some(service),
+            "/StatusNotifierWatcher",
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            Some(&host_params),
+            None,
+            DBusCallFlags::NONE,
+            500,
+            None::<&Cancellable>,
+        ) && let Some(boxed) = reply.try_child_get::<Variant>(0).ok().flatten()
+            && boxed.get::<bool>().unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    // Fallback: check whether any StatusNotifierHost bus name is registered.
+    if let Ok(reply) = bus.call_sync(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "ListNames",
+        None,
+        None,
         DBusCallFlags::NONE,
         500,
         None::<&Cancellable>,
-    ) else {
-        return false;
-    };
-    let Some(boxed) = reply.try_child_get::<Variant>(0).ok().flatten() else {
-        return false;
-    };
-    boxed.get::<bool>().unwrap_or(false)
+    ) && let Some(names) = reply.try_child_get::<Vec<String>>(0).ok().flatten()
+        && names.iter().any(|name| {
+            name.starts_with("org.kde.StatusNotifierHost-")
+                || name.starts_with("org.freedesktop.StatusNotifierHost-")
+        })
+    {
+        return true;
+    }
+    false
 }
 
 #[cfg(not(target_os = "linux"))]

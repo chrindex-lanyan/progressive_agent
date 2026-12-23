@@ -33,7 +33,8 @@ pub use external::{
     run_open_command,
 };
 pub use graphics::{
-    WEBKIT_DISABLE_DMABUF_RENDERER, nvidia_drm_active, should_disable_dmabuf_renderer,
+    FONTCONFIG_FILE, FONTCONFIG_PATH, WEBKIT_DISABLE_DMABUF_RENDERER, missing_host_fontconfig_env,
+    nvidia_drm_active, should_disable_dmabuf_renderer,
 };
 pub use ingress::{DEFAULT_IDLE_TIMEOUT_SECONDS, build_ingress_json};
 pub use instance::{InstanceState, probe_instance_lock, stderr_indicates_instance_in_use};

@@ -7,16 +7,16 @@
   --topbar-h:42px;
   --measure-chat:56rem;
   --pad-x:clamp(16px,2vw,24px);
-  --text-xs:11.5px;
-  --text-sm:12.5px;
-  --text-base:13.5px;
-  --text-body:13.5px;
+  --text-xs:12px;
+  --text-sm:13px;
+  --text-base:14px;
+  --text-body:14px;
   --radius-xs:5px;
   --radius-sm:7px;
   --radius-md:10px;
   --radius-lg:14px;
   font-family:var(--font-sans);
-  font-synthesis:none;
+  font-synthesis:weight style;
   color:var(--text);
   background:var(--canvas);
 }

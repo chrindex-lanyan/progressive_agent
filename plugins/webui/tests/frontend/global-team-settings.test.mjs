@@ -561,3 +561,60 @@ test('host settings read RPCs retry transient 503 once like scoped reads', async
     assert.equal(calls, 2, method + ' must retry 503 once');
   }
 });
+
+test('web_read_proxy validates, normalizes, saves, clears, and stays hidden on legacy hosts', async t => {
+  let current = {revision: 0, team_enabled_by_default: false, blackboard_enabled_by_default: true, web_read_proxy: null};
+  const f = fixture(t, (method, params) => {
+    if (method === get) return {result: current};
+    current = {
+      ...current,
+      revision: current.revision + 1,
+      web_read_proxy: params.web_read_proxy,
+    };
+    return {result: current};
+  });
+  assert.equal(await f.view.open(), true);
+  const section = f.node('global-settings-web-read-proxy-field');
+  const input = f.node('global-settings-web-read-proxy');
+  const validation = f.node('global-settings-web-read-proxy-validation');
+  assert.equal(section.hidden, false);
+  assert.equal(input.disabled, false);
+  assert.equal(input.value, '');
+
+  for (const bad of ['socks5://127.0.0.1:1080', 'http://user:pass@127.0.0.1:7890', 'http://127.0.0.1:7890/path', 'bad-proxy']) {
+    input.value = bad;
+    input.oninput();
+    assert.equal(f.submit.disabled, true, bad);
+    assert.equal(validation.hidden, false, bad);
+    assert.equal(await f.submit.onclick(), false, bad);
+  }
+  assert.equal(f.requests.length, 1);
+
+  input.value = '  HTTP://127.0.0.1:7890/  ';
+  input.oninput();
+  assert.equal(validation.hidden, true);
+  assert.equal(f.submit.disabled, false);
+  assert.equal(await f.submit.onclick(), true);
+  assert.deepEqual(f.requests.at(-1), {
+    method: save,
+    params: {expected_revision: 0, web_read_proxy: 'http://127.0.0.1:7890'},
+  });
+  assert.equal(input.value, 'http://127.0.0.1:7890');
+  assert.match(f.message.textContent, /网页读取代理已更新并立即生效/);
+
+  input.value = '   ';
+  input.oninput();
+  assert.equal(f.submit.disabled, false);
+  assert.equal(await f.submit.onclick(), true);
+  assert.deepEqual(f.requests.at(-1), {
+    method: save,
+    params: {expected_revision: 1, web_read_proxy: null},
+  });
+  assert.equal(input.value, '');
+  assert.match(f.message.textContent, /网页读取代理已清除，恢复直连/);
+
+  const legacy = fixture(t, () => ({result: {revision: 0, team_enabled_by_default: false}}));
+  assert.equal(await legacy.view.open(), true);
+  assert.equal(legacy.node('global-settings-web-read-proxy-field').hidden, true);
+  assert.equal(legacy.node('global-settings-web-read-proxy').disabled, true);
+});

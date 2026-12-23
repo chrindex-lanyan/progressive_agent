@@ -52,6 +52,21 @@ pub const ASSETS: &[StaticAsset] = &[
         body: include_str!("../static/vendor/pdfjs/pdf.worker.min.mjs"),
     },
     StaticAsset {
+        path: "/static/vendor/office/jszip.min.mjs",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../static/vendor/office/jszip.min.mjs"),
+    },
+    StaticAsset {
+        path: "/static/vendor/office/docx-preview.min.mjs",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../static/vendor/office/docx-preview.min.mjs"),
+    },
+    StaticAsset {
+        path: "/static/vendor/office/pptx-renderer.browser.mjs",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../static/vendor/office/pptx-renderer.browser.mjs"),
+    },
+    StaticAsset {
         path: "/static/views/terminal.mjs",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../static/views/terminal.mjs"),

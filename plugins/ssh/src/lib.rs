@@ -406,7 +406,14 @@ impl PluginRuntime {
                             bwrap_available: opened.handshake.bwrap_available,
                             capabilities: opened.handshake.capabilities.clone(),
                             host_key: None,
-                            detail: None,
+                            detail: (!opened.handshake.bwrap_available).then(|| {
+                                match opened.bwrap_error.as_deref() {
+                                    Some(err) if !err.is_empty() => format!(
+                                        "remote bubblewrap (bwrap) unavailable ({err}); command execution disabled (file tools still work)"
+                                    ),
+                                    _ => "remote bubblewrap (bwrap) unavailable; command execution disabled (file tools still work)".to_string(),
+                                }
+                            }),
                         };
                         let previous = self.sessions.lock().await.insert(key, Arc::new(opened));
                         if let Some(old) = previous {

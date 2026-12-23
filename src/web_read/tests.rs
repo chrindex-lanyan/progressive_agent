@@ -1,4 +1,7 @@
 use super::*;
+use flate2::Compression;
+use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
+use std::io::Write as _;
 use std::sync::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -9,6 +12,24 @@ fn request(url: &str) -> WebReadRequest {
 
 fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(5)
+}
+
+fn gzip_bytes(data: &[u8]) -> Vec<u8> {
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(data).unwrap();
+    enc.finish().unwrap()
+}
+
+fn zlib_bytes(data: &[u8]) -> Vec<u8> {
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(data).unwrap();
+    enc.finish().unwrap()
+}
+
+fn raw_deflate_bytes(data: &[u8]) -> Vec<u8> {
+    let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(data).unwrap();
+    enc.finish().unwrap()
 }
 
 #[test]
@@ -67,6 +88,38 @@ fn web_read_url_is_closed_canonical_and_public() {
         request("https://[2606:4700:4700::1111]/").url(),
         "https://[2606:4700:4700::1111]/"
     );
+}
+
+#[test]
+fn web_read_proxy_url_validation_matches_http_proxy_policy() {
+    assert_eq!(
+        validate_proxy_url("HTTP://127.0.0.1:7890/").unwrap(),
+        "http://127.0.0.1:7890"
+    );
+    assert_eq!(
+        validate_proxy_url("https://proxy.corp.local:8443").unwrap(),
+        "https://proxy.corp.local:8443"
+    );
+    assert_eq!(
+        validate_proxy_url("http://[::1]:10809").unwrap(),
+        "http://[::1]:10809"
+    );
+    for bad in [
+        "",
+        " http://127.0.0.1:7890",
+        "http://127.0.0.1:7890 ",
+        "socks5://127.0.0.1:1080",
+        "http://user:pass@127.0.0.1:7890",
+        "http://@127.0.0.1:7890",
+        "http://127.0.0.1:7890/proxy",
+        "http://127.0.0.1:7890?k=v",
+        "http://127.0.0.1:7890#frag",
+        "http://127.0.0.1:7890\n",
+        "ftp://127.0.0.1:21",
+        "not-a-url",
+    ] {
+        assert_eq!(validate_proxy_url(bad).unwrap_err(), INVALID_PROXY, "{bad}");
+    }
 }
 
 #[tokio::test]
@@ -169,11 +222,15 @@ async fn serve(
 
 async fn on_fixture(socket: SocketAddr, path: &str) -> Result<WebReadResult, WebReadError> {
     let input = request(&format!("http://fixture.example{path}"));
-    test_support::with_transport(socket, fetch(&input, &CancellationToken::new(), deadline())).await
+    test_support::with_transport(
+        socket,
+        fetch(&input, None, &CancellationToken::new(), deadline()),
+    )
+    .await
 }
 
 #[tokio::test]
-async fn web_read_follows_only_three_same_origin_hops_and_extracts_static_text() {
+async fn web_read_follows_up_to_five_public_redirects_and_blocks_private_targets() {
     const SOURCE: &[u8] = b"<!doctype html><title>Headline &amp; source</title><meta http-equiv='refresh' content='0;url=/refresh'><main><p>Hello <b>world</b><p>Next<br>Line<script>request('/script')</script><style>bad</style><template>bad</template><i hidden>bad</i><iframe src='/frame'>bad</iframe><img src='/pixel'></main>";
     let (address, requests, server) = serve(|path| match path {
         "/start?key=public" => response(
@@ -181,8 +238,22 @@ async fn web_read_follows_only_three_same_origin_hops_and_extracts_static_text()
             "Location: /two\r\nSet-Cookie: private=1\r\n",
             b"",
         ),
-        "/two" => response("302 Found", "Location: //fixture.example/three\r\n", b""),
+        "/two" => response(
+            "302 Found",
+            "Location: //other.fixture.example/three\r\n",
+            b"",
+        ),
         "/three" => response(
+            "303 See Other",
+            "Location: http://fixture.example/four\r\n",
+            b"",
+        ),
+        "/four" => response(
+            "307 Temporary Redirect",
+            "Location: http://other.fixture.example/five\r\n",
+            b"",
+        ),
+        "/five" => response(
             "308 Redirect",
             "Location: http://fixture.example/end?q=kept#anchor\r\n",
             b"",
@@ -192,12 +263,13 @@ async fn web_read_follows_only_three_same_origin_hops_and_extracts_static_text()
             "Content-Type: text/html; charset=\"UTF-8\"\r\n",
             SOURCE,
         ),
-        "/cross" => response(
-            "307 Redirect",
-            "Location: https://fixture.example/secure\r\n",
+        "/private-ip" => response("302 Found", "Location: http://127.0.0.1/secret\r\n", b""),
+        "/private-local" => response("307 Redirect", "Location: http://host.local/no\r\n", b""),
+        "/bad-port" => response(
+            "302 Found",
+            "Location: http://other.fixture.example:8080/no\r\n",
             b"",
         ),
-        "/cross-host" => response("307 Redirect", "Location: http://example.org/no\r\n", b""),
         "/relative-user" => response("302 Found", "Location: //@fixture.example/secret\r\n", b""),
         "/repeat" => response("302 Found", "Location: /repeat\r\n", b""),
         _ => panic!("unexpected HTTP request: {path}"),
@@ -217,9 +289,11 @@ async fn web_read_follows_only_three_same_origin_hops_and_extracts_static_text()
     );
     assert!(result.untrusted);
     assert!(!result.truncated);
+
     for (path, code) in [
-        ("/cross", REDIRECT_ORIGIN),
-        ("/cross-host", REDIRECT_ORIGIN),
+        ("/private-ip", REDIRECT),
+        ("/private-local", REDIRECT),
+        ("/bad-port", REDIRECT),
         ("/relative-user", REDIRECT),
         ("/repeat", REDIRECT_LIMIT),
     ] {
@@ -227,12 +301,19 @@ async fn web_read_follows_only_three_same_origin_hops_and_extracts_static_text()
         assert_eq!(error.code(), code, "{path}");
         assert!(error.http_status().is_some());
     }
+
     let collected = requests.lock().unwrap().clone();
-    assert_eq!(collected.len(), 11);
+    // 6 hops for /start + 1 each for the 4 rejected redirects + 6 for /repeat (initial + 5 redirects) = 16
+    assert_eq!(collected.len(), 16);
     for request in collected {
         let lower = request.to_ascii_lowercase();
-        assert!(lower.contains("\r\nhost: fixture.example\r\n"), "{request}");
-        assert!(lower.contains("\r\naccept-encoding: identity\r\n"));
+        assert!(
+            lower.contains("\r\nhost: fixture.example\r\n")
+                || lower.contains("\r\nhost: other.fixture.example\r\n"),
+            "{request}"
+        );
+        assert!(lower.contains("\r\nuser-agent: mozilla/5.0 (compatible; progressiveagent/"));
+        assert!(lower.contains("\r\naccept-encoding: gzip, deflate\r\n"));
         for header in ["cookie", "authorization", "proxy-authorization", "referer"] {
             assert!(!lower.contains(&format!("\r\n{header}:")), "{request}");
         }
@@ -253,10 +334,20 @@ fn chunked_text(bytes: usize) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn web_read_checks_source_and_output_bounds_and_reports_typed_errors() {
-    let (address, _, server) = serve(|path| match path {
+async fn web_read_supports_compression_charsets_media_types_and_bounded_truncation() {
+    let (gbk_body, _, _) = encoding_rs::GBK.encode("<title>中文标题</title><p>中文正文</p>");
+    let gbk_body = gbk_body.into_owned();
+    let (gbk_meta_body, _, _) =
+        encoding_rs::GBK.encode("<meta charset=\"gbk\"><title>元标签</title><p>自动识别编码</p>");
+    let gbk_meta_body = gbk_meta_body.into_owned();
+    let gzip_html = gzip_bytes(b"<title>Gzip</title><p>compressed ok</p>");
+    let zlib_plain = zlib_bytes(b"zlib deflate ok");
+    let raw_deflate_plain = raw_deflate_bytes(b"raw deflate ok");
+    let gzip_bomb = gzip_bytes(&vec![b'z'; SOURCE_BYTES + 65_536]);
+
+    let (address, _, server) = serve(move |path| match path {
         "/exact" => chunked_text(SOURCE_BYTES),
-        "/over" => chunked_text(SOURCE_BYTES + 1),
+        "/over" => chunked_text(SOURCE_BYTES + 1024),
         "/html" => response(
             "200 OK",
             "Content-Type: text/html\r\n",
@@ -272,11 +363,47 @@ async fn web_read_checks_source_and_output_bounds_and_reports_typed_errors() {
             "Content-Type: text/plain\r\nContent-Encoding: identity\r\n",
             b"\xef\xbb\xbfplain\ntext",
         ),
-        "/utf8" => response("200 OK", "Content-Type: text/plain\r\n", b"\xff"),
-        "/charset" => response(
+        "/markdown" => response(
+            "200 OK",
+            "Content-Type: text/markdown; charset=utf-8\r\n",
+            b"# Title\n\nBody",
+        ),
+        "/json" => response(
+            "200 OK",
+            "Content-Type: application/json\r\n",
+            br#"{"ok":true}"#,
+        ),
+        "/utf8-lossy" => response("200 OK", "Content-Type: text/plain\r\n", b"ok-\xff-end"),
+        "/latin1" => response(
             "200 OK",
             "Content-Type: text/html; charset=iso-8859-1\r\n",
-            b"hello",
+            b"<p>caf\xe9</p>",
+        ),
+        "/gbk" => response(
+            "200 OK",
+            "Content-Type: text/html; charset=gbk\r\n",
+            &gbk_body,
+        ),
+        "/gbk-meta" => response("200 OK", "Content-Type: text/html\r\n", &gbk_meta_body),
+        "/gzip-ok" => response(
+            "200 OK",
+            "Content-Type: text/html\r\nContent-Encoding: gzip\r\n",
+            &gzip_html,
+        ),
+        "/zlib-ok" => response(
+            "200 OK",
+            "Content-Type: text/plain\r\nContent-Encoding: deflate\r\n",
+            &zlib_plain,
+        ),
+        "/raw-deflate-ok" => response(
+            "200 OK",
+            "Content-Type: text/plain\r\nContent-Encoding: deflate\r\n",
+            &raw_deflate_plain,
+        ),
+        "/gzip-bomb" => response(
+            "200 OK",
+            "Content-Type: text/plain\r\nContent-Encoding: gzip\r\n",
+            &gzip_bomb,
         ),
         "/duplicate-type" => response(
             "200 OK",
@@ -284,9 +411,14 @@ async fn web_read_checks_source_and_output_bounds_and_reports_typed_errors() {
             b"hello",
         ),
         "/media" => response("200 OK", "Content-Type: application/pdf\r\n", b"%PDF"),
-        "/gzip" => response(
+        "/bad-gzip" => response(
             "200 OK",
             "Content-Type: text/plain\r\nContent-Encoding: gzip\r\n",
+            b"not-valid-gzip",
+        ),
+        "/brotli" => response(
+            "200 OK",
+            "Content-Type: text/plain\r\nContent-Encoding: br\r\n",
             b"hello",
         ),
         "/status" => response(
@@ -297,6 +429,7 @@ async fn web_read_checks_source_and_output_bounds_and_reports_typed_errors() {
         _ => panic!("unexpected HTTP request: {path}"),
     })
     .await;
+
     let exact = on_fixture(address, "/exact").await.unwrap();
     assert_eq!(exact.body, "x".repeat(BODY_BYTES));
     assert_eq!(
@@ -304,27 +437,118 @@ async fn web_read_checks_source_and_output_bounds_and_reports_typed_errors() {
         format!("{:x}", Sha256::digest(vec![b'x'; SOURCE_BYTES]))
     );
     assert!(exact.truncated);
+
+    // Oversized responses truncate cleanly at SOURCE_BYTES instead of failing hard.
+    let over = on_fixture(address, "/over").await.unwrap();
+    assert_eq!(over.body, "x".repeat(BODY_BYTES));
+    assert!(over.truncated);
+
     let html = on_fixture(address, "/html").await.unwrap();
     assert_eq!(html.title.unwrap(), "x".repeat(TITLE_BYTES - 1));
     assert_eq!(html.body, "a".repeat(BODY_BYTES - 2));
     assert!(html.truncated);
+
     let plain = on_fixture(address, "/plain").await.unwrap();
     assert_eq!(plain.body, "plain\ntext");
     assert_eq!(plain.title, None);
     assert!(!plain.truncated);
+
+    let md = on_fixture(address, "/markdown").await.unwrap();
+    assert_eq!(md.media_type, "text/markdown");
+    assert_eq!(md.body, "# Title\n\nBody");
+
+    let json_doc = on_fixture(address, "/json").await.unwrap();
+    assert_eq!(json_doc.media_type, "application/json");
+    assert_eq!(json_doc.body, r#"{"ok":true}"#);
+
+    let lossy = on_fixture(address, "/utf8-lossy").await.unwrap();
+    assert_eq!(lossy.body, "ok-\u{fffd}-end");
+
+    let latin1 = on_fixture(address, "/latin1").await.unwrap();
+    assert_eq!(latin1.body, "café");
+
+    let gbk = on_fixture(address, "/gbk").await.unwrap();
+    assert_eq!(gbk.title.as_deref(), Some("中文标题"));
+    assert_eq!(gbk.body, "中文正文");
+
+    let gbk_meta = on_fixture(address, "/gbk-meta").await.unwrap();
+    assert_eq!(gbk_meta.title.as_deref(), Some("元标签"));
+    assert_eq!(gbk_meta.body, "自动识别编码");
+
+    let gz = on_fixture(address, "/gzip-ok").await.unwrap();
+    assert_eq!(gz.title.as_deref(), Some("Gzip"));
+    assert_eq!(gz.body, "compressed ok");
+    assert!(!gz.truncated);
+
+    let zl = on_fixture(address, "/zlib-ok").await.unwrap();
+    assert_eq!(zl.body, "zlib deflate ok");
+
+    let raw = on_fixture(address, "/raw-deflate-ok").await.unwrap();
+    assert_eq!(raw.body, "raw deflate ok");
+
+    let bomb = on_fixture(address, "/gzip-bomb").await.unwrap();
+    assert_eq!(bomb.body, "z".repeat(BODY_BYTES));
+    assert!(bomb.truncated);
+
     for (path, code, status) in [
-        ("/over", SOURCE_LIMIT, None),
-        ("/utf8", UTF8, None),
-        ("/charset", MEDIA_TYPE, None),
         ("/duplicate-type", MEDIA_TYPE, None),
         ("/media", MEDIA_TYPE, None),
-        ("/gzip", CONTENT_ENCODING_ERROR, None),
+        ("/bad-gzip", CONTENT_ENCODING_ERROR, None),
+        ("/brotli", CONTENT_ENCODING_ERROR, None),
         ("/status", HTTP, Some(403)),
     ] {
         let error = on_fixture(address, path).await.unwrap_err();
         assert_eq!(error.code(), code, "{path}");
         assert_eq!(error.http_status(), status, "{path}");
+        assert!(error.detail().is_some(), "{path}");
     }
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
+async fn web_read_uses_explicit_global_proxy_and_still_blocks_private_redirect_targets() {
+    let (proxy_addr, proxy_requests, server) = serve(|target| match target {
+        "http://example.org/proxied" => response(
+            "200 OK",
+            "Content-Type: text/html\r\n",
+            b"<title>Via Proxy</title><p>hello from proxy</p>",
+        ),
+        "http://example.org/redirect-private" => {
+            response("302 Found", "Location: http://127.0.0.1/secret\r\n", b"")
+        }
+        other => panic!("unexpected proxy request target: {other}"),
+    })
+    .await;
+    let proxy_url = format!("http://{proxy_addr}");
+
+    let ok_req = request("http://example.org/proxied");
+    let res = fetch(
+        &ok_req,
+        Some(proxy_url.as_str()),
+        &CancellationToken::new(),
+        deadline(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.title.as_deref(), Some("Via Proxy"));
+    assert_eq!(res.body, "hello from proxy");
+
+    let ssrf_req = request("http://example.org/redirect-private");
+    let err = fetch(
+        &ssrf_req,
+        Some(proxy_url.as_str()),
+        &CancellationToken::new(),
+        deadline(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), REDIRECT);
+    assert_eq!(err.http_status(), Some(302));
+
+    let collected = proxy_requests.lock().unwrap().clone();
+    assert_eq!(collected.len(), 2);
+    assert!(collected[0].starts_with("GET http://example.org/proxied HTTP/1.1\r\n"));
     server.abort();
     assert!(server.await.unwrap_err().is_cancelled());
 }
@@ -358,7 +582,7 @@ async fn web_read_cancel_and_deadline_close_an_inflight_socket() {
             } else {
                 500
             });
-        let error = test_support::with_transport(address, fetch(&request, &cancel, limit))
+        let error = test_support::with_transport(address, fetch(&request, None, &cancel, limit))
             .await
             .unwrap_err();
         assert_eq!(
@@ -447,8 +671,13 @@ fn web_read_excludes_hidden_title_head_root_and_body() {
         let entity = Entity {
             url: url.clone(),
             fetched_at: Utc::now(),
-            media: Media::Html,
+            meta: ResponseMeta {
+                media: Media::Html("text/html"),
+                encoding: ContentEncoding::Identity,
+                charset: None,
+            },
             bytes: html.as_bytes().to_vec(),
+            source_truncated: false,
         };
         let result = extract(url.to_string(), entity, &cancel, deadline()).unwrap();
         assert_eq!(result.title.as_deref(), expected_title, "{html}");
@@ -458,4 +687,28 @@ fn web_read_excludes_hidden_title_head_root_and_body() {
             format!("{:x}", Sha256::digest(html.as_bytes()))
         );
     }
+}
+
+#[test]
+fn decompress_entity_accepts_valid_empty_zlib_deflate_and_proxy_rejects_malformed_authority() {
+    let cancel = CancellationToken::new();
+    // Valid empty zlib stream (deflate of 0 bytes): 78 9c 03 00 00 00 00 01
+    let empty_zlib: &[u8] = &[0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01];
+    let (decoded, truncated) = decompress_entity(
+        ContentEncoding::Deflate,
+        empty_zlib,
+        false,
+        &cancel,
+        deadline(),
+    )
+    .expect("valid empty zlib deflate stream must decode cleanly");
+    assert!(decoded.is_empty());
+    assert!(!truncated);
+
+    assert!(validate_proxy_url("http:@127.0.0.1:7890").is_err());
+    assert!(validate_proxy_url("http://127.0.0.1:7890\\foo").is_err());
+    assert_eq!(
+        validate_proxy_url("http://127.0.0.1:7890/").as_deref(),
+        Ok("http://127.0.0.1:7890")
+    );
 }

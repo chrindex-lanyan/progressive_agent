@@ -1207,6 +1207,12 @@ impl Core {
         .map_err(|_| internal())?
     }
 
+    pub(crate) fn set_web_read_proxy(&self, proxy: Option<String>) {
+        if let Some(runtime) = self.runtime.get() {
+            runtime.set_web_read_proxy(proxy);
+        }
+    }
+
     pub(crate) async fn reload_harness_settings_from_disk(&self) -> Result<(), RpcError> {
         let state = self.harness_state()?;
         if self.stopping.load(Ordering::Acquire) {
@@ -2725,7 +2731,9 @@ impl Core {
                     let mut workspace = self.with_store(|store| store.workspace_info()).await?;
                     if let Some(runtime) = self.runtime.get() {
                         let backend = runtime.workspace_backend();
+                        let conn_state = backend.refresh_connection_state().await;
                         workspace["location"] = json!(backend.location().wire_location());
+                        workspace["connection_state"] = json!(conn_state);
                         if !backend.location().is_local() {
                             workspace["remote_root"] = json!(backend.location().display_path());
                             workspace["capabilities"] = json!(backend.capabilities());

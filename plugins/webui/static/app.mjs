@@ -406,13 +406,19 @@ async function bootstrap(){
   showAuthenticated();workbenchHydrating=true;
   try{
     const rawHash=location.hash,ctx=context(state);
-    const wanted=()=>current(state,ctx)&&location.hash===rawHash;
+    const wanted=()=>current(state,ctx)&&location.hash===rawHash&&!state.workspaceId;
     workbench.initialize(registered,null);render();
+    workbenchHydrating=false;
     const link=workbench.resolveLink(rawHash);
     $('chat-title').textContent='选择或新建会话';
     $('connection-status').textContent='已登录工作台';
     if(!link){
       if(rawHash)workbench.message(MISSING_WORKSPACE_ID,true);
+      return;
+    }
+    const linkedRow=registered.find(item=>item.id===link.workspace);
+    if(linkedRow&&linkedRow.location==='local'&&linkedRow.connection_state==='disconnected'){
+      workbench.message(WORKSPACE_OPEN_FAILED+'本地工作区目录不存在或不可访问。',true);
       return;
     }
     try{
@@ -773,6 +779,7 @@ const appMenu=createAppMenu({onSettings:()=>settings.open(),onReconnect:()=>{
   if(state.workbench){
     void loadHostInfo();
     if(!state.workspaceId){void workbench.refresh();return;}
+    void workbench.reconnect?.(state.workspaceId);
   }
   settings.pluginStatusView?.clear?.();events.reconnect();
 },onLogout:logout}).bind();

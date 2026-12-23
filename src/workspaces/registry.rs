@@ -97,7 +97,7 @@ impl Record {
         crate::workspace_backend::WorkspaceLocation::local(self.path.clone())
     }
 
-    pub fn row(&self, status: &str) -> Value {
+    pub fn row(&self, status: &str, connection_state: &str) -> Value {
         let (display_name, display_path) = if let Some(ssh) = &self.ssh {
             let tail = ssh
                 .remote_root
@@ -125,6 +125,7 @@ impl Record {
             "path": display_path,
             "status": status,
             "location": self.location().wire_location(),
+            "connection_state": connection_state,
             "archived": self.lifecycle.is_some_and(|l| l.archived),
         });
         if let Some(ssh) = &self.ssh {
@@ -166,7 +167,7 @@ struct LocatedDir {
 
 struct DefaultStore {
     root: PathBuf,
-    root_identity: Identity,
+    root_identity: Option<Identity>,
     data: PathBuf,
     data_identity: Identity,
     id: Uuid,
@@ -212,7 +213,11 @@ impl DefaultStore {
             "default workspace must not be contained in its private store"
         );
         check_private(&default.data, uid)?;
-        let root_identity = path_identity(&default.root)?;
+        let root_identity = match path_identity(&default.root) {
+            Ok(identity) => Some(identity),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
         let data_identity = path_identity(&default.data)?;
         Ok(Self {
             root: default.root,
@@ -228,12 +233,15 @@ impl DefaultStore {
             && record.id == self.id
             && record.core_id == Some(self.id)
             && crate::platform::paths_equal(&record.path, &self.root)
-            && record.identity == self.root_identity
+            && self
+                .root_identity
+                .is_none_or(|identity| record.identity == identity)
     }
 
     fn verify(&self, uid: u32) -> io::Result<()> {
         check_private(&self.data, uid)?;
-        if path_identity(&self.root)? != self.root_identity
+        let root_identity = self.root_identity.ok_or_else(mode_error)?;
+        if path_identity(&self.root)? != root_identity
             || path_identity(&self.data)? != self.data_identity
         {
             return Err(mode_error());
@@ -560,7 +568,7 @@ impl Registry {
                 self.default
                     .as_ref()
                     .filter(|default| crate::platform::paths_equal(&default.root, &record.path))
-                    .map(|default| default.root_identity)
+                    .and_then(|default| default.root_identity)
             } else {
                 record.path.to_str().and_then(|path| {
                     let located = self.locate(path).ok()?;
@@ -584,18 +592,21 @@ impl Registry {
             (None, None) => Ok(()),
             (Some(default), Some(record)) if default.matches(record) => Ok(()),
             (Some(default), None) => {
+                let Some(root_identity) = default.root_identity else {
+                    return Ok(());
+                };
                 anyhow::ensure!(
                     state.records.len() < MAX_WORKSPACES
                         && state.records.values().all(|record| record.id != default.id
                             && record.core_id != Some(default.id)
-                            && record.identity != default.root_identity
+                            && record.identity != root_identity
                             && !overlap(&record.path, &default.root)),
                     "default workspace conflicts with an existing registry entry"
                 );
                 let record = Record {
                     id: default.id,
                     path: default.root.clone(),
-                    identity: default.root_identity,
+                    identity: root_identity,
                     core_id: Some(default.id),
                     lifecycle: None,
                     default: true,
@@ -854,8 +865,9 @@ impl Registry {
         records: &BTreeMap<Uuid, Record>,
     ) -> bool {
         if let Some(default) = &self.default
+            && let Some(root_identity) = default.root_identity
             && crate::platform::paths_equal(path, &default.root)
-            && identity == default.root_identity
+            && identity == root_identity
         {
             return records.get(&default.id).is_some_and(|record| {
                 default.matches(record) && !record.lifecycle.is_some_and(|l| l.archived)
@@ -1311,8 +1323,9 @@ mod ssh_registry_tests {
         assert!(rec.verify_check_dir(&data));
         reg.verify(&rec).unwrap();
 
-        let row = rec.row("ready");
+        let row = rec.row("ready", "connected");
         assert_eq!(row["location"], "remote");
+        assert_eq!(row["connection_state"], "connected");
         assert_eq!(row["path"], "ssh://deploy@10.0.0.8:2222/srv/app");
         assert_eq!(row["name"], "app (deploy@10.0.0.8)");
         assert_eq!(row["ssh"]["connection_id"], "prod-1");
@@ -1343,5 +1356,67 @@ mod ssh_registry_tests {
                 .unwrap_or_else(|_| data.join("ssh-roots"));
             crate::platform::path_within_root(&self.path, &roots) && self.path.is_dir()
         }
+    }
+
+    #[test]
+    fn registry_opens_cleanly_when_registered_or_default_local_folder_is_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_root = tmp.path().join("state");
+        create_private(&state_root, current_uid()).unwrap();
+        let ws_data = state_root.join("workspaces");
+        let projects = tmp.path().join("projects");
+        let existing_dir = projects.join("existing");
+        let gone_dir = projects.join("gone");
+        let default_dir = tmp.path().join("legacy-default");
+        fs::create_dir_all(&existing_dir).unwrap();
+        fs::create_dir_all(&gone_dir).unwrap();
+        fs::create_dir_all(&default_dir).unwrap();
+        let default_id = Uuid::new_v4();
+        let canonical_default = crate::platform::canonicalize_normalized(&default_dir).unwrap();
+        let canonical_state = crate::platform::canonicalize_normalized(&state_root).unwrap();
+
+        // Register both a default workspace and two regular workspaces.
+        let reg = Registry::open(
+            &ws_data,
+            vec![projects.clone()],
+            Vec::new(),
+            Some(DefaultWorkspace {
+                root: canonical_default.clone(),
+                data: canonical_state.clone(),
+                id: default_id,
+            }),
+        )
+        .unwrap();
+        let existing_rec = reg.add(existing_dir.to_str().unwrap()).unwrap();
+        let gone_rec = reg.add(gone_dir.to_str().unwrap()).unwrap();
+        drop(reg);
+
+        // Delete both the regular workspace folder and the legacy default folder.
+        fs::remove_dir(&gone_dir).unwrap();
+        fs::remove_dir(&default_dir).unwrap();
+
+        // Reopening Registry must succeed without crashing Core.
+        let reloaded = Registry::open(
+            &ws_data,
+            vec![projects],
+            Vec::new(),
+            Some(DefaultWorkspace {
+                root: canonical_default,
+                data: canonical_state,
+                id: default_id,
+            }),
+        )
+        .unwrap();
+        assert!(
+            reloaded
+                .verify(&reloaded.get(existing_rec.id).unwrap())
+                .is_ok()
+        );
+        assert!(
+            reloaded
+                .verify(&reloaded.get(gone_rec.id).unwrap())
+                .is_err()
+        );
+        assert!(reloaded.verify(&reloaded.get(default_id).unwrap()).is_err());
     }
 }

@@ -97,6 +97,38 @@ const GLOBAL_REMINDER_FIELDS = Object.freeze([
   ['progress_reminder_steps', 'global-settings-progress-reminder-steps', '主模型步骤（步）'],
 ]);
 
+function parseWebReadProxy(raw) {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return {ok: true, value: null};
+  if (bytes(trimmed) > 2048 || /[\u0000-\u001f\u007f\s]/.test(trimmed)) {
+    return {ok: false, error: '代理地址不能包含空白或控制字符，且不超过 2048 字节。'};
+  }
+  const schemeSep = trimmed.indexOf('://');
+  if (schemeSep <= 0) {
+    return {ok: false, error: '代理地址需以 http:// 或 https:// 开头。'};
+  }
+  const authority = trimmed.slice(schemeSep + 3).split('/')[0] ?? '';
+  if (authority.includes('@')) {
+    return {ok: false, error: '代理地址不允许内嵌用户名或密码。'};
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return {ok: false, error: '代理地址格式无效，例如 http://127.0.0.1:7890。'};
+  }
+  if (!['http:', 'https:'].includes(parsed.protocol) || !parsed.hostname) {
+    return {ok: false, error: '代理地址仅支持 http:// 或 https:// 协议。'};
+  }
+  if (parsed.username || parsed.password) {
+    return {ok: false, error: '代理地址不允许内嵌用户名或密码。'};
+  }
+  if ((parsed.pathname && parsed.pathname !== '/') || parsed.search || parsed.hash) {
+    return {ok: false, error: '代理地址不能包含路径、查询参数或锚点。'};
+  }
+  return {ok: true, value: parsed.href.replace(/\/$/, '')};
+}
+
 // This revision and draft belong to the authenticated host, not a worker, even
 // when a workspace or session is selected in the same document.
 function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange = () => {}}) {
@@ -105,6 +137,7 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
     ['blackboard_enabled_by_default', $('global-settings-blackboard-default')],
     ['ai_approval', $('global-settings-ai-approval')],
   ];
+  const proxyInput = $('global-settings-web-read-proxy');
   const reminders = GLOBAL_REMINDER_FIELDS.map(([key, id, label]) => [key, $(id), label]);
   const apply = $('global-settings-apply-reminders');
   const reloadButton = $('global-settings-reload'), discardButton = $('global-settings-discard');
@@ -115,6 +148,13 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
   const available = () => !!(state.authenticated && state.workbench && typeof rpc?.host === 'function');
   const edits = () => Object.entries(draft).filter(([key, value]) => baseline !== null && value !== baseline.values[key]);
   const hasDirty = () => applyReminders || edits().length > 0;
+  const proxySupported = () => Object.hasOwn(baseline?.values ?? {}, 'web_read_proxy');
+  const proxyDirty = () => proxySupported() && (draft.web_read_proxy ?? '') !== (baseline.values.web_read_proxy ?? '');
+  const proxyError = () => {
+    if (!proxyDirty()) return '';
+    const parsed = parseWebReadProxy(draft.web_read_proxy);
+    return parsed.ok ? '' : parsed.error;
+  };
   const reminderPatch = () => baseline?.source != null &&
     (applyReminders || reminders.some(([key]) => draft[key] !== baseline.values[key]));
   function reminderError() {
@@ -153,6 +193,16 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
     if (bbField) bbField.hidden = baseline !== null && !Object.hasOwn(baseline.values, 'blackboard_enabled_by_default');
     const aiField = $('global-settings-ai-approval-field');
     if (aiField) aiField.hidden = baseline !== null && !Object.hasOwn(baseline.values, 'ai_approval');
+    const proxyField = $('global-settings-web-read-proxy-field');
+    if (proxyField) proxyField.hidden = baseline === null || !proxySupported();
+    if (proxyInput) {
+      proxyInput.disabled = !ready || !proxySupported();
+      const text = proxySupported() ? (draft.web_read_proxy ?? '') : '';
+      if (proxyInput.value !== text) proxyInput.value = text;
+    }
+    const pError = proxyError();
+    const pValidation = $('global-settings-web-read-proxy-validation');
+    if (pValidation) { pValidation.textContent = pError; pValidation.hidden = !pError; }
     const section = $('global-settings-reminders');
     if (section) section.hidden = !supported;
     const source = $('global-settings-reminder-source');
@@ -166,9 +216,9 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
     const validation = $('global-settings-reminder-validation');
     if (validation) { validation.textContent = error; validation.hidden = !error; }
     if (reloadButton) reloadButton.disabled = !ready;
-    const writable = reminderPatch() || switches.some(([key]) =>
+    const writable = reminderPatch() || proxyDirty() || switches.some(([key]) =>
       Object.hasOwn(baseline?.values ?? {}, key) && draft[key] !== baseline.values[key]);
-    if (saveButton) saveButton.disabled = !ready || needsRead || !writable || !!error;
+    if (saveButton) saveButton.disabled = !ready || needsRead || !writable || !!error || !!pError;
     if (discardButton) { discardButton.hidden = !hasDirty(); discardButton.disabled = busy !== null; }
     if (dirtyNote) {
       dirtyNote.hidden = !hasDirty();
@@ -186,10 +236,12 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
     if (!plain(result) || !Number.isSafeInteger(result.revision) || result.revision < 0
         || typeof result.team_enabled_by_default !== 'boolean'
         || (Object.hasOwn(result, 'blackboard_enabled_by_default') && typeof result.blackboard_enabled_by_default !== 'boolean')
-        || (Object.hasOwn(result, 'ai_approval') && typeof result.ai_approval !== 'boolean')) {
+        || (Object.hasOwn(result, 'ai_approval') && typeof result.ai_approval !== 'boolean')
+        || (Object.hasOwn(result, 'web_read_proxy') && result.web_read_proxy !== null && typeof result.web_read_proxy !== 'string')) {
       throw new Error('通用设置响应无效');
     }
     const values = Object.fromEntries(switches.filter(([key]) => Object.hasOwn(result, key)).map(([key]) => [key, result[key]]));
+    if (Object.hasOwn(result, 'web_read_proxy')) values.web_read_proxy = result.web_read_proxy ?? '';
     const configured = ['reminders','reminders_source','reminder_bounds'].some(key => Object.hasOwn(result, key));
     const bounds = {}, source = configured ? result.reminders_source : null;
     if (configured) {
@@ -230,6 +282,11 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
     const changes = edits(), previous = baseline;
     const patch = saving ? Object.fromEntries(switches.filter(([key]) => Object.hasOwn(previous.values, key)
       && draft[key] !== previous.values[key]).map(([key]) => [key, draft[key]])) : {};
+    if (saving && proxyDirty()) {
+      const parsed = parseWebReadProxy(draft.web_read_proxy);
+      if (!parsed.ok) { note(parsed.error, 'is-error'); return false; }
+      patch.web_read_proxy = parsed.value;
+    }
     if (saving && reminderPatch()) {
       const invalid = reminderError();
       if (invalid) { note(invalid, 'is-error'); return false; }
@@ -248,6 +305,7 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
       const latest = snapshot(result);
       if (saving && (latest.revision <= previous.revision
           || switches.some(([key]) => Object.hasOwn(patch, key) && latest.values[key] !== patch[key])
+          || (Object.hasOwn(patch, 'web_read_proxy') && latest.values.web_read_proxy !== (patch.web_read_proxy ?? ''))
           || (patch.reminders && (latest.source !== 'global' || reminders.some(([key]) => latest.values[key] !== draft[key]))))) {
         throw new Error('保存结果与请求不符');
       }
@@ -263,12 +321,16 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
         note('通用设置已保存。' + saved
           + (Object.hasOwn(patch, 'team_enabled_by_default') ? '团队默认值仅对新会话生效。' : '')
           + (Object.hasOwn(patch, 'blackboard_enabled_by_default') ? '大黑板默认值仅对新会话生效。' : '')
-          + (Object.hasOwn(patch, 'ai_approval') ? 'AI 自动审批从下一模型步骤生效。' : ''), 'is-ok');
+          + (Object.hasOwn(patch, 'ai_approval') ? 'AI 自动审批从下一模型步骤生效。' : '')
+          + (Object.hasOwn(patch, 'web_read_proxy')
+            ? (patch.web_read_proxy ? '网页读取代理已更新并立即生效。' : '网页读取代理已清除，恢复直连。')
+            : ''), 'is-ok');
       } else if (hasDirty()) {
         const setting = value => value ? '开启' : '关闭';
         const actual = '新会话默认启用团队：' + setting(latest.values.team_enabled_by_default)
           + (Object.hasOwn(latest.values, 'blackboard_enabled_by_default') ? '；新会话默认启用大黑板：' + setting(latest.values.blackboard_enabled_by_default) : '')
-          + (Object.hasOwn(latest.values, 'ai_approval') ? '；AI 自动审批：' + setting(latest.values.ai_approval) : '') + '。';
+          + (Object.hasOwn(latest.values, 'ai_approval') ? '；AI 自动审批：' + setting(latest.values.ai_approval) : '')
+          + (Object.hasOwn(latest.values, 'web_read_proxy') ? '；网页读取代理：' + (latest.values.web_read_proxy || '直连') : '') + '。';
         note('服务端当前：' + actual + '草稿已保留，请核对后保存或放弃。', 'is-ok');
       } else {
         note();
@@ -286,6 +348,12 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
   for (const [key, node, label] of [...switches, ...reminders]) if (node) node[label ? 'oninput' : 'onchange'] = () => {
     if (node.disabled) return;
     draft = {...draft, [key]: label ? node.value : node.checked};
+    if (!needsRead) note();
+    update();
+  };
+  if (proxyInput) proxyInput.oninput = () => {
+    if (proxyInput.disabled) return;
+    draft = {...draft, web_read_proxy: proxyInput.value};
     if (!needsRead) note();
     update();
   };

@@ -689,6 +689,12 @@ fn params<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, RpcError> {
     serde_json::from_value(value).map_err(|_| RpcError::invalid_params("invalid worker params"))
 }
 
+fn deserialize_patch_option<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
 /// Internal hot-reload control frame sent only by the Workbench supervisor over
 /// the private worker stdio pipe after host-global settings are persisted.
 #[derive(serde::Serialize, Deserialize)]
@@ -702,6 +708,12 @@ pub(crate) struct WorkerReloadSettings {
     pub mcp: bool,
     #[serde(default)]
     pub mcp_refresh_server: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_patch_option"
+    )]
+    pub web_read_proxy: Option<Option<String>>,
 }
 
 async fn client_control(
@@ -750,8 +762,17 @@ async fn client_control(
                 core.reload_mcp_settings_from_disk(args.mcp_refresh_server.as_deref())
                     .await?;
             }
+            if let Some(proxy) = args.web_read_proxy {
+                core.set_web_read_proxy(proxy);
+            }
             Ok(json!({}))
         }
+        _ => Err(RpcError::new(-32601, "unknown worker method")),
+    }
+}
+
+async fn ssh_control(core: &Arc<Core>, method: &str, value: Value) -> Result<Value, RpcError> {
+    match method {
         "workbench.worker.ssh_status" => Ok(core
             .workspace_ssh_status(value)
             .await?
@@ -772,15 +793,13 @@ async fn client_control(
                 helper_binary_path: Option<String>,
             }
             let args: ReconnectArgs = params(value)?;
-            let reply = core
-                .workspace_ssh_reconnect(
-                    args.connection_id,
-                    args.remote_root,
-                    args.trust_host_key_sha256,
-                    args.helper_binary_path,
-                )
-                .await?;
-            Ok(reply)
+            core.workspace_ssh_reconnect(
+                args.connection_id,
+                args.remote_root,
+                args.trust_host_key_sha256,
+                args.helper_binary_path,
+            )
+            .await
         }
         _ => Err(RpcError::new(-32601, "unknown worker method")),
     }
@@ -957,7 +976,25 @@ async fn serve(
                         if pending.len() < WORK_LIMIT {
                             let core = Arc::clone(core);
                             pending.spawn(async move {
-                                response(id,forward(&core,instance,value).await)
+                                response(id, forward(&core, instance, value).await)
+                            });
+                            continue;
+                        }
+                        wire::failure(id, RpcError::new(-32042, "worker has too many in-flight requests"))
+                    } else if matches!(
+                        method,
+                        "workbench.worker.ssh_reconnect"
+                            | "workbench.worker.ssh_status"
+                            | "workbench.worker.ssh_close"
+                    ) {
+                        // Run slow SSH network/plugin control RPCs concurrently off the
+                        // serve loop so client opens, settings reloads, and offline
+                        // session reads never stall behind an unreachable remote host.
+                        if pending.len() < WORK_LIMIT {
+                            let core = Arc::clone(core);
+                            let method_owned = method.to_owned();
+                            pending.spawn(async move {
+                                response(id, ssh_control(&core, &method_owned, value).await)
                             });
                             continue;
                         }

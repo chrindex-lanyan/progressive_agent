@@ -37,16 +37,30 @@ fn main() -> ExitCode {
     }
 
     #[cfg(target_os = "linux")]
-    if shell::should_disable_dmabuf_renderer(
-        |name| std::env::var_os(name),
-        shell::nvidia_drm_active(),
-    ) {
-        // SAFETY: Called at process entry before any threads or GTK/WebKitGTK
-        // subsystems are initialized. Mitigates WebKitGTK 4.1 DMABUF compositing
-        // corruption on Wayland and GBM allocation failures on NVIDIA drivers
-        // while still honoring explicit user overrides.
-        unsafe {
-            std::env::set_var(shell::WEBKIT_DISABLE_DMABUF_RENDERER, "1");
+    {
+        if std::env::var_os("APPDIR").is_some_and(|v| !v.is_empty()) {
+            for (key, value) in shell::missing_host_fontconfig_env(
+                |name| std::env::var_os(name),
+                std::path::Path::new("/etc/fonts"),
+            ) {
+                // SAFETY: Called at process entry before any threads or GTK/fontconfig
+                // subsystems are initialized so AppImage inherits host FreeType hinting.
+                unsafe {
+                    std::env::set_var(key, value);
+                }
+            }
+        }
+        if shell::should_disable_dmabuf_renderer(
+            |name| std::env::var_os(name),
+            shell::nvidia_drm_active(),
+        ) {
+            // SAFETY: Called at process entry before any threads or GTK/WebKitGTK
+            // subsystems are initialized. Mitigates WebKitGTK 4.1 DMABUF compositing
+            // corruption on Wayland and GBM allocation failures on NVIDIA drivers
+            // while still honoring explicit user overrides.
+            unsafe {
+                std::env::set_var(shell::WEBKIT_DISABLE_DMABUF_RENDERER, "1");
+            }
         }
     }
 

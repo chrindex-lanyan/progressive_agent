@@ -877,3 +877,234 @@ test('active workbench search refreshes when async sessions arrive and branch lo
   assert.equal(branchA.hidden, false);
   assert.equal(f.get('workbench-empty').hidden, true);
 });
+
+test('workspace status dots reflect connected, connecting and disconnected states and update via activity polling and reconnect', async () => {
+  const localOk = {...row(A, '/host/local'), location: 'local', connection_state: 'connected'};
+  let remote = {...row(B, 'ssh://u@host:22/srv/app'), status: 'stopped', location: 'remote', connection_state: 'disconnected'};
+  let activityConn = 'connecting';
+  const reconnectCalls = [];
+  const f = picker({
+    directorySessions: async id => ({workspace: id === A ? localOk : remote, sessions: [], next_cursor: null, has_more: false}),
+    open: async id => {
+      if (id === B) {
+        remote = {...remote, status: 'ready', connection_state: 'connecting'};
+        return remote;
+      }
+      return localOk;
+    },
+    activity: async id => (id === B
+      ? {running: new Set(), pendingApproval: new Set(), connectionState: activityConn}
+      : {running: new Set(), pendingApproval: new Set(), connectionState: 'connected'}),
+    sshReconnect: async id => {
+      reconnectCalls.push(id);
+      remote = {...remote, status: 'ready', connection_state: 'connected'};
+      activityConn = 'connected';
+      return {workspace_id: id, reconnected: true, state: 'ready'};
+    },
+  });
+  f.view.initialize([localOk, remote], null);
+  await settle();
+
+  const [branchA, branchB] = f.get('workbench-list').children;
+  const dotOf = branch => descendants(branch).find(n => n.className === 'workbench-conn-dot');
+  assert.equal(dotOf(branchA).hidden, false);
+  assert.equal(dotOf(branchA).dataset.conn, 'connected');
+  assert.equal(dotOf(branchB).hidden, false);
+  assert.equal(dotOf(branchB).dataset.conn, 'disconnected');
+
+  // Opening remote workspace flips dot to yellow ('connecting') and marks branch ready so
+  // activity polling transitions to green ('connected') even without setCurrent().
+  const opened = await f.view.open(B);
+  assert.equal(opened.connection_state, 'connecting');
+  assert.equal(dotOf(branchB).dataset.conn, 'connecting');
+  activityConn = 'connected';
+  f.view.refreshActivity(B);
+  await settle();
+  assert.equal(dotOf(branchB).dataset.conn, 'connected');
+  f.view.setCurrent({...opened, connection_state: 'connected'});
+
+  // Passive disconnect updates dot back to red ('disconnected') and reveals reconnect action.
+  activityConn = 'disconnected';
+  f.view.refreshActivity(B);
+  await settle();
+  assert.equal(dotOf(branchB).dataset.conn, 'disconnected');
+  const reconnectBtn = descendants(branchB).find(n => 'workspaceReconnect' in n.dataset);
+  assert.ok(reconnectBtn && !reconnectBtn.hidden);
+  reconnectBtn.onclick();
+  await settle();
+  assert.deepEqual(reconnectCalls, [B]);
+  assert.equal(dotOf(branchB).dataset.conn, 'connected');
+  assert.equal(reconnectBtn.hidden, true);
+});
+
+test('hanging remote workspace open never freezes sidebar controls or blocks switching to another workspace', async () => {
+  const hanging = defer();
+  const remoteA = {...row(A, 'ssh://u@dead:22/srv/app'), status: 'stopped', location: 'remote', connection_state: 'disconnected'};
+  const localB = {...row(B, '/host/healthy'), status: 'ready', location: 'local', connection_state: 'connected'};
+  const f = picker({
+    directorySessions: async id => ({
+      workspace: id === A ? remoteA : localB,
+      sessions: id === B ? [{id: S, title: 'Healthy Session'}] : [],
+      next_cursor: null,
+      has_more: false,
+    }),
+    open: id => (id === A ? hanging.promise : Promise.resolve(localB)),
+    verifySession: async (_row, sid) => ({id: sid, title: 'Healthy Session'}),
+  });
+  f.view.initialize([remoteA, localB], null);
+  await settle();
+
+  const [branchA, branchB] = f.get('workbench-list').children;
+  const dotA = descendants(branchA).find(n => n.className === 'workbench-conn-dot');
+  const slowSwitch = f.view.switchTo(A, null);
+  assert.equal(dotA.dataset.conn, 'connecting', 'in-flight open shows yellow dot');
+
+  // Other workspace actions and add-workspace button must stay enabled while A is hanging.
+  assert.equal(f.get('workbench-add').disabled, false);
+  const addB = descendants(branchB).find(n => 'workspaceNewSession' in n.dataset);
+  const manageB = descendants(branchB).find(n => 'workspaceManage' in n.dataset);
+  assert.equal(addB.disabled, false);
+  assert.equal(manageB.disabled, false);
+
+  // Clicking a session in B immediately preempts the hanging open on A.
+  const sessionB = descendants(branchB).find(n => n.dataset.sessionId === S);
+  sessionB.onclick();
+  await settle();
+  assert.deepEqual(f.selected, [[B, S]]);
+
+  // When the hanging open eventually fails, A turns red and does not clobber B.
+  hanging.reject(new Error('SSH timeout'));
+  assert.equal(await slowSwitch, false);
+  assert.equal(dotA.dataset.conn, 'disconnected');
+});
+
+test('missing local workspace folder shows red dot and inline notice without spawning a worker or blocking others', async () => {
+  const missingLocal = {...row(A, '/host/deleted'), status: 'stopped', location: 'local', connection_state: 'disconnected'};
+  const healthyLocal = {...row(B, '/host/alive'), status: 'ready', location: 'local', connection_state: 'connected'};
+  const opened = [], errors = [];
+  let dirRestored = false;
+  const f = picker({
+    open: async id => { opened.push(id); return id === B ? healthyLocal : {...missingLocal, connection_state: 'connected'}; },
+    directorySessions: async id => {
+      if (id === A) {
+        if (!dirRestored) throw Object.assign(new Error('directory is unavailable'), {code: -32602});
+        return {workspace: {...missingLocal, connection_state: 'connected'}, sessions: [{id: S, title: 'Recovered'}], next_cursor: null, has_more: false};
+      }
+      return {workspace: healthyLocal, sessions: [], next_cursor: null, has_more: false};
+    },
+  }, {}, {onError: err => errors.push(err)});
+  f.view.initialize([missingLocal, healthyLocal], null);
+  await settle();
+
+  assert.deepEqual(opened, [], 'missing local workspace must not trigger worker open on startup');
+  assert.deepEqual(errors, [], 'missing local folder must not fire global error toasts');
+  const [branchA] = f.get('workbench-list').children;
+  const dotA = descendants(branchA).find(n => n.className === 'workbench-conn-dot');
+  const noteA = descendants(branchA).find(n => n.className === 'workbench-branch-note');
+  const retryA = descendants(branchA).find(n => n.tagName === 'BUTTON' && n.textContent === '重试');
+  const archiveA = descendants(branchA).find(n => n.tagName === 'BUTTON' && n.textContent === '已归档会话');
+  assert.equal(dotA.dataset.conn, 'disconnected');
+  assert.match(noteA.textContent, /目录不存在/);
+  assert.equal(retryA.hidden, false);
+  assert.equal(archiveA.hidden, true, 'archive filter button must stay hidden when local directory is missing');
+
+  // Restoring the folder and clicking Retry turns the dot green and loads sessions.
+  dirRestored = true;
+  retryA.onclick();
+  await settle();
+  assert.equal(dotA.dataset.conn, 'connected');
+  assert.equal(archiveA.hidden, false);
+  assert.equal(descendants(branchA).find(n => n.dataset.sessionId === S)?.textContent, 'Recovered');
+});
+
+test('adding a workspace via directory picker succeeds even while a slow remote switch is hanging', async () => {
+  const hanging = defer();
+  const C = A.slice(0, -1) + '9';
+  const remoteA = {...row(A, 'ssh://u@dead:22/srv/app'), status: 'stopped', location: 'remote', connection_state: 'disconnected'};
+  const addedC = {...row(C, '/host/new-proj'), status: 'ready', location: 'local', connection_state: 'connected'};
+  const added = [];
+  const f = picker({
+    directorySessions: async id => ({workspace: id === A ? remoteA : addedC, sessions: [], next_cursor: null, has_more: false}),
+    open: id => (id === A ? hanging.promise : Promise.resolve(addedC)),
+    browse: async () => ({current: '/host/new-proj', parent: '/host', selectable: true, directories: []}),
+    add: async dir => { added.push(dir); return addedC; },
+  });
+  f.view.initialize([remoteA], null);
+  await settle();
+
+  const slowSwitch = f.view.switchTo(A, null);
+  f.get('workbench-add').onclick();
+  await settle();
+  assert.equal(f.dialog.open, true);
+  assert.equal(f.get('workbench-directory-confirm').disabled, false);
+  f.get('workbench-directory-confirm').onclick();
+  await settle();
+  assert.deepEqual(added, ['/host/new-proj']);
+  assert.equal(f.dialog.open, false);
+
+  hanging.reject(new Error('timeout'));
+  assert.equal(await slowSwitch, false);
+});
+
+test('client.activity forwards connection_state only when present and valid', async () => {
+  let payload = {workspace: {workspace_id: A, connection_state: 'connecting'}, running_session_ids: [], pending_approval_session_ids: []};
+  const client = createWorkbenchClient({callAt: async () => payload});
+  assert.deepEqual(await client.activity(A), {running: new Set(), pendingApproval: new Set(), connectionState: 'connecting'});
+  payload = {workspace: {workspace_id: A, connection_state: 'bogus'}, running_session_ids: [], pending_approval_session_ids: []};
+  assert.deepEqual(await client.activity(A), {running: new Set(), pendingApproval: new Set()});
+});
+
+test('setCurrent force-reloads a remote branch that settled with needsOpen while deep-link open was in flight', async () => {
+  const remoteA = {...row(A, 'ssh://u@host:22/srv/app'), status: 'stopped', location: 'remote', connection_state: 'disconnected'};
+  const readyA = {...remoteA, status: 'ready', connection_state: 'connected'};
+  let listCalls = 0;
+  const f = picker({
+    directorySessions: async () => null,
+    sessions: async () => {
+      listCalls++;
+      return {sessions: [{id: S, title: 'Remote Session'}], next_cursor: null, has_more: false};
+    },
+  });
+  f.view.initialize([remoteA], null);
+  await settle();
+
+  const [branchA] = f.get('workbench-list').children;
+  const noteA = descendants(branchA).find(n => n.className === 'workbench-branch-note');
+  const archiveA = descendants(branchA).find(n => n.tagName === 'BUTTON' && n.textContent === '已归档会话');
+  assert.match(noteA.textContent, /尚未连接/);
+  assert.equal(archiveA.hidden, true);
+  assert.equal(listCalls, 0);
+
+  // When bootstrap's workbench.open() resolves and calls setCurrent(readyA),
+  // bindCurrentBranch must force-reload sessions instead of staying stuck on needsOpen.
+  f.view.setCurrent(readyA);
+  await settle();
+  assert.equal(listCalls, 1);
+  assert.equal(archiveA.hidden, false);
+  assert.equal(descendants(branchA).find(n => n.dataset.sessionId === S)?.textContent, 'Remote Session');
+});
+
+test('reset and initialize clear pickerSelecting so logout mid-add does not permanently lock buttons', async () => {
+  const hangingAdd = defer();
+  const localA = {...row(A, '/host/alpha'), status: 'ready', location: 'local', connection_state: 'connected'};
+  const f = picker({
+    directorySessions: async () => ({workspace: localA, sessions: [], next_cursor: null, has_more: false}),
+    browse: async () => ({current: '/host/new', parent: '/host', selectable: true, directories: []}),
+    add: () => hangingAdd.promise,
+  });
+  f.view.initialize([localA], localA);
+  await settle();
+
+  f.get('workbench-add').onclick();
+  await settle();
+  f.get('workbench-directory-confirm').onclick();
+  assert.equal(f.get('workbench-add').disabled, true, 'pickerSelecting disables add button while add is in flight');
+
+  // Simulate logout before add resolves, then resolve the stale add and re-login.
+  f.view.reset();
+  hangingAdd.resolve(localA);
+  await settle();
+  f.view.initialize([localA], localA);
+  await settle();
+  assert.equal(f.get('workbench-add').disabled, false, 'add button must be re-enabled after reset/initialize');
+});

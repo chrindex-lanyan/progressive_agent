@@ -12,9 +12,13 @@
 //!   DOM `textContent` / Blob URLs.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use calamine::{Data, DataRef, Ods, Reader, Xls, XlsOptions, Xlsx, open_workbook_from_rs};
+use calamine::{
+    BorderStyle, Data, DataRef, Dimensions, ExcelDateTime, FillPattern, HorizontalAlignment, Ods,
+    Reader, Style, VerticalAlignment, Xls, XlsOptions, Xlsx, open_workbook_from_rs,
+};
 use quick_xml::Reader as XmlReader;
 use quick_xml::events::Event;
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Cursor, Read};
@@ -37,6 +41,8 @@ const MAX_IMAGE_REFS_PER_CONTAINER: usize = 32;
 const MAX_SHEET_ROWS: usize = 500;
 const MAX_SHEET_COLS: usize = 64;
 const MAX_SHEET_TEXT_BYTES: usize = 260 * 1024;
+const MAX_SHEET_STYLES: usize = 256;
+const MAX_SHEET_MERGES: usize = 512;
 const MAX_SPREADSHEET_DENSE_CELLS: usize = 500_000;
 const MAX_SHEET_NAME_BYTES: usize = 256;
 const MAX_SHEETS_LIST_BYTES: usize = 32 * 1024;
@@ -385,6 +391,71 @@ fn enforce_json_frame_budget(
                 break;
             }
         }
+        if items_key == "rows"
+            && let Some(row_count) = doc.get("rows").and_then(Value::as_array).map(Vec::len)
+            && let Some(obj) = doc.as_object_mut()
+        {
+            let mut max_rendered_cols = obj
+                .get("rows")
+                .and_then(Value::as_array)
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(|r| r.as_array().map(Vec::len))
+                        .max()
+                        .unwrap_or(0)
+                })
+                .unwrap_or(0);
+            if let Some(merges) = obj.get_mut("merges").and_then(Value::as_array_mut) {
+                merges.retain_mut(|entry| {
+                    let Some(arr) = entry.as_array_mut() else {
+                        return false;
+                    };
+                    let (Some(r1), Some(c1), Some(r2), Some(c2)) = (
+                        arr.first().and_then(Value::as_u64),
+                        arr.get(1).and_then(Value::as_u64),
+                        arr.get(2).and_then(Value::as_u64),
+                        arr.get(3).and_then(Value::as_u64),
+                    ) else {
+                        return false;
+                    };
+                    if row_count == 0 || (r1 as usize) >= row_count {
+                        return false;
+                    }
+                    let clipped_r2 = (r2 as usize).min(row_count - 1) as u64;
+                    arr[2] = json!(clipped_r2);
+                    if r1 == clipped_r2 && c1 == c2 {
+                        return false;
+                    }
+                    max_rendered_cols = max_rendered_cols.max((c2 as usize) + 1);
+                    true
+                });
+            }
+            if let Some(heights) = obj.get_mut("row_heights").and_then(Value::as_array_mut) {
+                heights.retain(|entry| {
+                    entry
+                        .as_array()
+                        .and_then(|arr| arr.first())
+                        .and_then(Value::as_u64)
+                        .is_some_and(|r| (r as usize) < row_count)
+                });
+            }
+            if let Some(fr) = obj.get("freeze_rows").and_then(Value::as_u64) {
+                let clamped = (fr as usize).min(row_count.saturating_sub(1));
+                if clamped == 0 {
+                    obj.remove("freeze_rows");
+                } else {
+                    obj.insert("freeze_rows".into(), json!(clamped));
+                }
+            }
+            if let Some(fc) = obj.get("freeze_cols").and_then(Value::as_u64) {
+                let clamped = (fc as usize).min(max_rendered_cols.saturating_sub(1));
+                if clamped == 0 {
+                    obj.remove("freeze_cols");
+                } else {
+                    obj.insert("freeze_cols".into(), json!(clamped));
+                }
+            }
+        }
     }
 }
 
@@ -404,6 +475,509 @@ fn cap_sheet_names(raw: Vec<String>) -> Vec<String> {
     out
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize)]
+struct CompactCellStyle {
+    #[serde(skip_serializing_if = "is_false")]
+    b: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    i: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    u: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    st: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fg: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bg: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    h: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    v: Option<&'static str>,
+    #[serde(skip_serializing_if = "is_false")]
+    w: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fs: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bd: Option<String>,
+}
+
+impl CompactCellStyle {
+    fn is_empty(&self) -> bool {
+        !self.b
+            && !self.i
+            && !self.u
+            && !self.st
+            && self.fg.is_none()
+            && self.bg.is_none()
+            && self.h.is_none()
+            && self.v.is_none()
+            && !self.w
+            && self.fs.is_none()
+            && self.bd.is_none()
+    }
+}
+
+fn border_code(style: BorderStyle) -> char {
+    match style {
+        BorderStyle::None => '0',
+        BorderStyle::Medium
+        | BorderStyle::Thick
+        | BorderStyle::Double
+        | BorderStyle::MediumDashed
+        | BorderStyle::MediumDashDot
+        | BorderStyle::MediumDashDotDot => '2',
+        _ => '1',
+    }
+}
+
+fn compact_style_from_calamine(style: &Style) -> CompactCellStyle {
+    let mut out = CompactCellStyle::default();
+    if let Some(fill) = &style.fill
+        && fill.pattern == FillPattern::Solid
+        && let Some(color) = fill.foreground_color
+        && (color.alpha > 0 || !color.is_black())
+        && !color.is_white()
+    {
+        out.bg = Some(color.to_string());
+    }
+    if let Some(font) = &style.font {
+        out.b = font.is_bold();
+        out.i = font.is_italic();
+        out.u = font.has_underline();
+        out.st = font.has_strikethrough();
+        if let Some(color) = font.color
+            && (color.alpha > 0 || !color.is_black())
+            && !(color.is_black() && out.bg.is_none())
+        {
+            out.fg = Some(color.to_string());
+        }
+        if let Some(pt) = font.size
+            && pt.is_finite()
+            && pt > 0.0
+            && !(10.5..=11.5).contains(&pt)
+        {
+            let px = (pt * 1.333).round().clamp(10.0, 24.0) as u16;
+            out.fs = Some(px);
+        }
+    }
+    if let Some(align) = &style.alignment {
+        out.h = match align.horizontal {
+            HorizontalAlignment::Left => Some("left"),
+            HorizontalAlignment::Center | HorizontalAlignment::CenterContinuous => Some("center"),
+            HorizontalAlignment::Right => Some("right"),
+            HorizontalAlignment::Justify | HorizontalAlignment::Distributed => Some("justify"),
+            _ => None,
+        };
+        out.v = match align.vertical {
+            VerticalAlignment::Top => Some("top"),
+            VerticalAlignment::Center => Some("middle"),
+            VerticalAlignment::Bottom => Some("bottom"),
+            _ => None,
+        };
+        out.w = align.wrap_text;
+    }
+    if let Some(borders) = &style.borders {
+        let mask = [
+            border_code(borders.top.style),
+            border_code(borders.right.style),
+            border_code(borders.bottom.style),
+            border_code(borders.left.style),
+        ];
+        if mask.iter().any(|&c| c != '0') {
+            out.bd = Some(mask.into_iter().collect());
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct SpreadsheetLayout {
+    merges: Vec<[usize; 4]>,
+    col_widths: Vec<u16>,
+    row_heights: Vec<[u16; 2]>,
+    freeze_rows: usize,
+    freeze_cols: usize,
+    styles: Vec<CompactCellStyle>,
+}
+
+#[derive(Default)]
+struct SheetCellData {
+    val: String,
+    formula: Option<String>,
+    style_idx: Option<usize>,
+    is_numeric: bool,
+}
+
+fn clip_merges_to_window(
+    raw: &[Dimensions],
+    start_row: u32,
+    start_col: u32,
+    max_rows: usize,
+    max_cols: usize,
+) -> Vec<[usize; 4]> {
+    if max_rows == 0 || max_cols == 0 {
+        return Vec::new();
+    }
+    let end_row_limit = start_row.saturating_add((max_rows - 1) as u32);
+    let end_col_limit = start_col.saturating_add((max_cols - 1) as u32);
+    let mut out: Vec<[usize; 4]> = Vec::new();
+    for dim in raw {
+        if out.len() >= MAX_SHEET_MERGES {
+            break;
+        }
+        let (sr, sc) = (dim.start.0.min(dim.end.0), dim.start.1.min(dim.end.1));
+        let (er, ec) = (dim.start.0.max(dim.end.0), dim.start.1.max(dim.end.1));
+        if er < start_row || sr > end_row_limit || ec < start_col || sc > end_col_limit {
+            continue;
+        }
+        let r1 = sr.saturating_sub(start_row) as usize;
+        let c1 = sc.saturating_sub(start_col) as usize;
+        let r2 = er.min(end_row_limit).saturating_sub(start_row) as usize;
+        let c2 = ec.min(end_col_limit).saturating_sub(start_col) as usize;
+        if r1 == r2 && c1 == c2 {
+            continue;
+        }
+        if out
+            .iter()
+            .any(|&[mr1, mc1, mr2, mc2]| r1 <= mr2 && r2 >= mr1 && c1 <= mc2 && c2 >= mc1)
+        {
+            continue;
+        }
+        out.push([r1, c1, r2, c2]);
+    }
+    out
+}
+
+fn parse_a1_cell_ref(cell: &str) -> Option<(u32, u32)> {
+    let bytes = cell.trim().as_bytes();
+    let mut i = 0usize;
+    let mut col: u32 = 0;
+    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+        let d = (bytes[i].to_ascii_uppercase() - b'A') as u32 + 1;
+        col = col.checked_mul(26)?.checked_add(d)?;
+        i += 1;
+    }
+    if col == 0 || i >= bytes.len() {
+        return None;
+    }
+    let row: u32 = std::str::from_utf8(&bytes[i..]).ok()?.parse().ok()?;
+    if row == 0 {
+        return None;
+    }
+    Some((row - 1, col - 1))
+}
+
+fn read_zip_entry_bounded_ci(
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+    name: &str,
+    max_entry_bytes: usize,
+    total_inflated: &mut usize,
+) -> Result<Option<Vec<u8>>, OfficeInspectError> {
+    if let Some(found) = read_zip_entry_bounded(archive, name, max_entry_bytes, total_inflated)? {
+        return Ok(Some(found));
+    }
+    let matched = archive
+        .file_names()
+        .flatten()
+        .find(|cand| cand.eq_ignore_ascii_case(name))
+        .map(|cand| cand.into_owned());
+    match matched {
+        Some(real_name) => {
+            read_zip_entry_bounded(archive, &real_name, max_entry_bytes, total_inflated)
+        }
+        None => Ok(None),
+    }
+}
+
+struct XlsxXmlLayout {
+    col_widths: Vec<u16>,
+    row_heights: Vec<[u16; 2]>,
+    freeze_rows: usize,
+    freeze_cols: usize,
+}
+
+fn resolve_xlsx_sheet_path(
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+    active_sheet: &str,
+    total_inflated: &mut usize,
+) -> Option<String> {
+    let wb_path =
+        read_zip_entry_bounded_ci(archive, "_rels/.rels", MAX_XML_ENTRY_BYTES, total_inflated)
+            .ok()
+            .flatten()
+            .and_then(|b| {
+                parse_rels(&b, "")
+                    .into_values()
+                    .find(|(_, ty)| {
+                        ty.ends_with("/officeDocument") || ty.ends_with("/strict/officeDocument")
+                    })
+                    .map(|(path, _)| path)
+            })
+            .unwrap_or_else(|| "xl/workbook.xml".to_owned());
+
+    let wb_xml = read_zip_entry_bounded_ci(archive, &wb_path, MAX_XML_ENTRY_BYTES, total_inflated)
+        .ok()
+        .flatten()?;
+    let (wb_dir, wb_file) = match wb_path.rsplit_once('/') {
+        Some((dir, file)) => (dir, file),
+        None => ("", wb_path.as_str()),
+    };
+    let rels_path = if wb_dir.is_empty() {
+        format!("_rels/{wb_file}.rels")
+    } else {
+        format!("{wb_dir}/_rels/{wb_file}.rels")
+    };
+    let wb_rels =
+        read_zip_entry_bounded_ci(archive, &rels_path, MAX_XML_ENTRY_BYTES, total_inflated)
+            .ok()
+            .flatten()
+            .map(|b| parse_rels(&b, wb_dir))
+            .unwrap_or_default();
+
+    let mut reader = XmlReader::from_reader(wb_xml.as_slice());
+    let mut buf = Vec::new();
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e) | Event::Empty(e)) if local_name(e.name().as_ref()) == "sheet" => {
+                let mut name = None;
+                let mut rid = None;
+                for attr in e.attributes().flatten() {
+                    let key = local_name(attr.key.as_ref());
+                    let Ok(val) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) else {
+                        continue;
+                    };
+                    if key == "name" {
+                        name = Some(val.into_owned());
+                    } else if key == "id" && attr.key.as_ref().contains(':') {
+                        rid = Some(val.into_owned());
+                    }
+                }
+                if name.as_deref() == Some(active_sheet)
+                    && let Some(rid) = rid
+                    && let Some((path, _)) = wb_rels.get(&rid)
+                {
+                    return Some(path.clone());
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    None
+}
+
+fn parse_xlsx_sheet_layout(
+    bytes: &[u8],
+    active_sheet: &str,
+    start_row: u32,
+    start_col: u32,
+    max_rows: usize,
+    max_cols: usize,
+) -> XlsxXmlLayout {
+    let mut layout = XlsxXmlLayout {
+        col_widths: vec![0; max_cols],
+        row_heights: Vec::new(),
+        freeze_rows: 0,
+        freeze_cols: 0,
+    };
+    if max_rows == 0 || max_cols == 0 {
+        return layout;
+    }
+    let Ok(mut archive) = open_zip_checked(bytes) else {
+        return layout;
+    };
+    let mut total_inflated = 0usize;
+    let Some(sheet_path) = resolve_xlsx_sheet_path(&mut archive, active_sheet, &mut total_inflated)
+    else {
+        return layout;
+    };
+    let Ok(Some(xml)) = read_zip_entry_bounded_ci(
+        &mut archive,
+        &sheet_path,
+        MAX_XML_ENTRY_BYTES,
+        &mut total_inflated,
+    ) else {
+        return layout;
+    };
+
+    let end_row = start_row.saturating_add(max_rows as u32);
+    let end_col = start_col.saturating_add(max_cols as u32);
+    let mut row_heights_buf = vec![0u16; max_rows];
+    let mut reader = XmlReader::from_reader(xml.as_slice());
+    let mut buf = Vec::new();
+    let mut in_sheet_data = false;
+    let mut next_row: u32 = 1;
+    let mut view_top_row: u32 = 0;
+    let mut view_left_col: u32 = 0;
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) if local_name(e.name().as_ref()) == "sheetData" => {
+                in_sheet_data = true;
+            }
+            Ok(Event::Start(e) | Event::Empty(e)) => match local_name(e.name().as_ref()) {
+                "sheetView" => {
+                    view_top_row = 0;
+                    view_left_col = 0;
+                    for attr in e.attributes().flatten() {
+                        if local_name(attr.key.as_ref()) == "topLeftCell"
+                            && let Ok(val) =
+                                attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                            && let Some((tr, tc)) = parse_a1_cell_ref(&val)
+                        {
+                            view_top_row = tr;
+                            view_left_col = tc;
+                        }
+                    }
+                }
+                "pane" => {
+                    let mut x_split: u32 = 0;
+                    let mut y_split: u32 = 0;
+                    let mut frozen = false;
+                    for attr in e.attributes().flatten() {
+                        let key = local_name(attr.key.as_ref());
+                        let Ok(val) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                        else {
+                            continue;
+                        };
+                        match key {
+                            "xSplit" => {
+                                if let Ok(v) = val.trim().parse::<f64>()
+                                    && v.is_finite()
+                                    && v >= 0.0
+                                {
+                                    x_split = v.round() as u32;
+                                }
+                            }
+                            "ySplit" => {
+                                if let Ok(v) = val.trim().parse::<f64>()
+                                    && v.is_finite()
+                                    && v >= 0.0
+                                {
+                                    y_split = v.round() as u32;
+                                }
+                            }
+                            "state" if matches!(val.as_ref(), "frozen" | "frozenSplit") => {
+                                frozen = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if frozen {
+                        let abs_freeze_row = if y_split > 0 {
+                            view_top_row.saturating_add(y_split)
+                        } else {
+                            0
+                        };
+                        let abs_freeze_col = if x_split > 0 {
+                            view_left_col.saturating_add(x_split)
+                        } else {
+                            0
+                        };
+                        layout.freeze_rows = (abs_freeze_row.saturating_sub(start_row) as usize)
+                            .min(max_rows.saturating_sub(1))
+                            .min(16);
+                        layout.freeze_cols = (abs_freeze_col.saturating_sub(start_col) as usize)
+                            .min(max_cols.saturating_sub(1))
+                            .min(8);
+                    }
+                }
+                "col" => {
+                    let mut min_c: Option<u32> = None;
+                    let mut max_c: Option<u32> = None;
+                    let mut width: Option<f64> = None;
+                    let mut hidden = false;
+                    for attr in e.attributes().flatten() {
+                        let key = local_name(attr.key.as_ref());
+                        let Ok(val) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                        else {
+                            continue;
+                        };
+                        match key {
+                            "min" => min_c = val.trim().parse::<u32>().ok(),
+                            "max" => max_c = val.trim().parse::<u32>().ok(),
+                            "width" => width = val.trim().parse::<f64>().ok(),
+                            "hidden" if matches!(val.as_ref(), "1" | "true") => hidden = true,
+                            _ => {}
+                        }
+                    }
+                    if !hidden
+                        && let (Some(c_min), Some(c_max), Some(w)) = (min_c, max_c, width)
+                        && c_min >= 1
+                        && c_max >= c_min
+                        && w.is_finite()
+                        && w > 0.0
+                    {
+                        let lo = (c_min - 1).max(start_col);
+                        let hi = (c_max - 1).min(end_col.saturating_sub(1));
+                        if lo <= hi {
+                            let px = (w * 7.5 + 12.0).round().clamp(40.0, 420.0) as u16;
+                            for abs_c in lo..=hi {
+                                let rel = (abs_c - start_col) as usize;
+                                if rel < layout.col_widths.len() {
+                                    layout.col_widths[rel] = px;
+                                }
+                            }
+                        }
+                    }
+                }
+                "row" if in_sheet_data => {
+                    let mut row_num: Option<u32> = None;
+                    let mut ht: Option<f64> = None;
+                    let mut hidden = false;
+                    for attr in e.attributes().flatten() {
+                        let key = local_name(attr.key.as_ref());
+                        let Ok(val) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                        else {
+                            continue;
+                        };
+                        match key {
+                            "r" => row_num = val.trim().parse::<u32>().ok(),
+                            "ht" => ht = val.trim().parse::<f64>().ok(),
+                            "hidden" if matches!(val.as_ref(), "1" | "true") => hidden = true,
+                            _ => {}
+                        }
+                    }
+                    let r1 = row_num.unwrap_or(next_row);
+                    next_row = r1.saturating_add(1);
+                    if !hidden
+                        && let Some(pt) = ht
+                        && r1 >= 1
+                        && pt.is_finite()
+                        && pt > 0.0
+                    {
+                        let abs_r = r1 - 1;
+                        if abs_r >= start_row && abs_r < end_row {
+                            let px = (pt * 1.333).round().clamp(20.0, 240.0) as u16;
+                            row_heights_buf[(abs_r - start_row) as usize] =
+                                if px >= 23 { px } else { 0 };
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::End(e)) if local_name(e.name().as_ref()) == "sheetData" => break,
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    layout.row_heights = row_heights_buf
+        .into_iter()
+        .enumerate()
+        .filter_map(|(r, px)| (px > 0).then_some([r as u16, px]))
+        .collect();
+    if layout.col_widths.iter().all(|&w| w == 0) {
+        layout.col_widths.clear();
+    }
+    layout
+}
+
 struct SpreadsheetBounds {
     start_row: u32,
     start_col: u32,
@@ -416,7 +990,8 @@ fn build_spreadsheet_doc(
     sheets: Vec<String>,
     active_sheet: String,
     bounds: SpreadsheetBounds,
-    get_cell: impl Fn(usize, usize) -> (String, Option<String>),
+    layout: SpreadsheetLayout,
+    get_cell: impl Fn(usize, usize) -> SheetCellData,
 ) -> Value {
     let SpreadsheetBounds {
         start_row,
@@ -432,18 +1007,30 @@ fn build_spreadsheet_doc(
     let mut text_bytes: usize = sheets.iter().map(|s| s.len().saturating_add(4)).sum();
     let mut rows_out: Vec<Value> = Vec::with_capacity(max_rows);
 
+    let mut row_merge_reach = vec![0usize; max_rows];
+    for &[r1, _, r2, c2] in &layout.merges {
+        for reach in row_merge_reach
+            .iter_mut()
+            .take(r2.min(max_rows.saturating_sub(1)) + 1)
+            .skip(r1.min(max_rows))
+        {
+            *reach = (*reach).max(c2 + 1);
+        }
+    }
+
     for r in 0..max_rows {
         let mut row_cells: Vec<Value> = Vec::with_capacity(max_cols);
-        let mut last_non_empty = 0usize;
+        let mut last_non_empty = row_merge_reach.get(r).copied().unwrap_or(0).min(max_cols);
         let mut budget_hit = false;
         for c in 0..max_cols {
-            let (mut val, formula) = get_cell(r, c);
-            if val.len() > MAX_ELEMENT_TEXT_BYTES {
+            let mut entry = get_cell(r, c);
+            if entry.val.len() > MAX_ELEMENT_TEXT_BYTES {
                 let mut capped = String::new();
-                push_capped_str(&mut capped, &val, MAX_ELEMENT_TEXT_BYTES);
-                val = capped;
+                push_capped_str(&mut capped, &entry.val, MAX_ELEMENT_TEXT_BYTES);
+                entry.val = capped;
             }
-            let formula = formula
+            let formula = entry
+                .formula
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -462,28 +1049,33 @@ fn build_spreadsheet_doc(
                     }
                 });
             // Charge generous JSON framing + escaping headroom per cell.
-            let cell_bytes = val
+            let cell_bytes = entry
+                .val
                 .len()
                 .saturating_mul(2)
                 .saturating_add(formula.as_ref().map_or(0, |f| f.len().saturating_mul(2)))
-                .saturating_add(24);
+                .saturating_add(28);
             if text_bytes.saturating_add(cell_bytes) > MAX_SHEET_TEXT_BYTES {
                 truncated_rows = true;
                 budget_hit = true;
                 break;
             }
             text_bytes = text_bytes.saturating_add(cell_bytes);
-            if !val.is_empty() || formula.is_some() {
-                last_non_empty = c + 1;
+            if !entry.val.is_empty() || formula.is_some() || entry.style_idx.is_some() {
+                last_non_empty = last_non_empty.max(c + 1);
             }
-            let cell = if let Some(f) = formula {
-                json!({"v": val, "f": f})
-            } else if val.is_empty() {
-                json!({"v": ""})
-            } else {
-                json!({"v": val})
-            };
-            row_cells.push(cell);
+            let mut obj = serde_json::Map::new();
+            obj.insert("v".into(), Value::String(entry.val));
+            if let Some(f) = formula {
+                obj.insert("f".into(), Value::String(f));
+            }
+            if let Some(s) = entry.style_idx {
+                obj.insert("s".into(), json!(s));
+            }
+            if entry.is_numeric {
+                obj.insert("t".into(), Value::String("n".into()));
+            }
+            row_cells.push(Value::Object(obj));
         }
         if budget_hit {
             warnings.push("工作表数据量较大，已按预览字节上限截断后续行。".into());
@@ -504,6 +1096,32 @@ fn build_spreadsheet_doc(
         ));
     }
 
+    let rendered_rows = rows_out.len();
+    let merges: Vec<[usize; 4]> = layout
+        .merges
+        .into_iter()
+        .filter_map(|[r1, c1, r2, c2]| {
+            if rendered_rows == 0 || r1 >= rendered_rows {
+                return None;
+            }
+            let r2 = r2.min(rendered_rows - 1);
+            (!(r1 == r2 && c1 == c2)).then_some([r1, c1, r2, c2])
+        })
+        .collect();
+    let rendered_cols = rows_out
+        .iter()
+        .filter_map(|r| r.as_array().map(Vec::len))
+        .max()
+        .unwrap_or(0)
+        .max(merges.iter().map(|m| m[3] + 1).max().unwrap_or(0));
+    let row_heights: Vec<[u16; 2]> = layout
+        .row_heights
+        .into_iter()
+        .filter(|[r, _]| (*r as usize) < rendered_rows)
+        .collect();
+    let freeze_rows = layout.freeze_rows.min(rendered_rows.saturating_sub(1));
+    let freeze_cols = layout.freeze_cols.min(rendered_cols.saturating_sub(1));
+
     let mut doc = json!({
         "format": format,
         "kind": "spreadsheet",
@@ -518,6 +1136,26 @@ fn build_spreadsheet_doc(
         "rows": rows_out,
         "warnings": warnings,
     });
+    if let Some(obj) = doc.as_object_mut() {
+        if !merges.is_empty() {
+            obj.insert("merges".into(), json!(merges));
+        }
+        if !layout.col_widths.is_empty() {
+            obj.insert("col_widths".into(), json!(layout.col_widths));
+        }
+        if !row_heights.is_empty() {
+            obj.insert("row_heights".into(), json!(row_heights));
+        }
+        if freeze_rows > 0 {
+            obj.insert("freeze_rows".into(), json!(freeze_rows));
+        }
+        if freeze_cols > 0 {
+            obj.insert("freeze_cols".into(), json!(freeze_cols));
+        }
+        if !layout.styles.is_empty() {
+            obj.insert("styles".into(), json!(layout.styles));
+        }
+    }
     enforce_json_frame_budget(
         &mut doc,
         "rows",
@@ -560,6 +1198,51 @@ fn empty_spreadsheet_doc(format: &str) -> Value {
     })
 }
 
+#[derive(Clone)]
+enum RawCellValue {
+    Empty,
+    Text(String),
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    DateTime(ExcelDateTime),
+}
+
+impl RawCellValue {
+    fn from_ref(cell: &DataRef<'_>) -> Self {
+        match cell {
+            DataRef::Empty => Self::Empty,
+            DataRef::String(s) => Self::Text(s.clone()),
+            DataRef::SharedString(s) => Self::Text((*s).to_owned()),
+            DataRef::Int(n) => Self::Int(*n),
+            DataRef::Float(f) => Self::Float(*f),
+            DataRef::Bool(b) => Self::Bool(*b),
+            DataRef::DateTime(dt) => Self::DateTime(*dt),
+            DataRef::DateTimeIso(s) | DataRef::DurationIso(s) => Self::Text(s.clone()),
+            DataRef::Error(e) => Self::Text(format!("#{e:?}")),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty) || matches!(self, Self::Text(s) if s.is_empty())
+    }
+
+    fn is_numeric(&self) -> bool {
+        matches!(self, Self::Int(_) | Self::Float(_))
+    }
+
+    fn format_display(&self, fmt_code: Option<&str>) -> String {
+        match self {
+            Self::Empty => String::new(),
+            Self::Text(s) => s.clone(),
+            Self::Int(n) => format_number_with_format(*n as f64, fmt_code),
+            Self::Float(f) => format_number_with_format(*f, fmt_code),
+            Self::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_owned(),
+            Self::DateTime(dt) => format_excel_datetime(dt),
+        }
+    }
+}
+
 fn inspect_xlsx(bytes: &[u8], requested_sheet: Option<&str>) -> Result<Value, OfficeInspectError> {
     verify_zip_inflated_bounds(bytes)?;
     let mut wb: Xlsx<Cursor<&[u8]>> = open_workbook_from_rs(Cursor::new(bytes)).map_err(|err| {
@@ -584,16 +1267,16 @@ fn inspect_xlsx(bytes: &[u8], requested_sheet: Option<&str>) -> Result<Value, Of
     let mut start_col: Option<u32> = None;
     let mut max_row: u32 = 0;
     let mut max_col: u32 = 0;
-    let mut window: BTreeMap<(u32, u32), (String, Option<String>)> = BTreeMap::new();
+    let mut window: BTreeMap<(u32, u32), (RawCellValue, Option<String>)> = BTreeMap::new();
     while let Some(cell) = reader.next_cell_with_formula().map_err(|err| {
         OfficeInspectError::new(
             "invalid_document",
             format!("unable to stream sheet {active_sheet}: {err}"),
         )
     })? {
-        let val = format_cell_value_ref(&cell.value);
+        let raw = RawCellValue::from_ref(&cell.value);
         let formula = cell.formula.filter(|f| !f.trim().is_empty());
-        if val.is_empty() && formula.is_none() {
+        if raw.is_empty() && formula.is_none() {
             continue;
         }
         let (r, c) = cell.pos;
@@ -615,9 +1298,27 @@ fn inspect_xlsx(bytes: &[u8], requested_sheet: Option<&str>) -> Result<Value, Of
             && (c - sc) < MAX_SHEET_COLS as u32
             && window.len() < MAX_SHEET_ROWS * MAX_SHEET_COLS
         {
-            window.insert((r, c), (val, formula));
+            window.insert((r, c), (raw, formula));
         }
     }
+    drop(reader);
+
+    let raw_merges = wb
+        .merge_cells_by_sheet_name(&active_sheet)
+        .unwrap_or_default();
+    if let (Some(sr), Some(sc)) = (start_row, start_col) {
+        let win_r_end = sr.saturating_add(MAX_SHEET_ROWS as u32);
+        let win_c_end = sc.saturating_add(MAX_SHEET_COLS as u32);
+        for dim in &raw_merges {
+            let (mr1, mc1) = (dim.start.0.min(dim.end.0), dim.start.1.min(dim.end.1));
+            let (mr2, mc2) = (dim.start.0.max(dim.end.0), dim.start.1.max(dim.end.1));
+            if mr1 >= sr && mr1 < win_r_end && mc1 >= sc && mc1 < win_c_end {
+                max_row = max_row.max(mr2.min(win_r_end - 1));
+                max_col = max_col.max(mc2.min(win_c_end - 1));
+            }
+        }
+    }
+
     let bounds = match (start_row, start_col) {
         (Some(sr), Some(sc)) => SpreadsheetBounds {
             start_row: sr,
@@ -633,14 +1334,96 @@ fn inspect_xlsx(bytes: &[u8], requested_sheet: Option<&str>) -> Result<Value, Of
         },
     };
     let (sr, sc) = (bounds.start_row, bounds.start_col);
+    let max_rows = bounds.total_rows.min(MAX_SHEET_ROWS);
+    let max_cols = bounds.total_cols.min(MAX_SHEET_COLS);
+
+    // Second streaming pass over the bounded preview window to capture cell styles
+    // and number format codes without dense allocation or per-cell cloning.
+    let mut style_palette: Vec<CompactCellStyle> = Vec::new();
+    let mut style_dedup: HashMap<CompactCellStyle, usize> = HashMap::new();
+    let mut palette_src: Vec<Style> = Vec::new();
+    let mut sid_to_compact: HashMap<usize, Option<usize>> = HashMap::new();
+    let mut cell_sids: HashMap<(u32, u32), usize> = HashMap::new();
+    if max_rows > 0
+        && max_cols > 0
+        && let Ok(mut style_reader) = wb.worksheet_cells_reader(&active_sheet)
+    {
+        palette_src = style_reader.styles().to_vec();
+        let win_r_end = sr.saturating_add(max_rows as u32);
+        let win_c_end = sc.saturating_add(max_cols as u32);
+        while let Ok(Some((r, c, sid))) = style_reader.next_style_id() {
+            if r < sr || r >= win_r_end || c < sc || c >= win_c_end {
+                continue;
+            }
+            if sid >= palette_src.len() {
+                continue;
+            }
+            let compact_idx = *sid_to_compact.entry(sid).or_insert_with(|| {
+                let compact = compact_style_from_calamine(&palette_src[sid]);
+                if compact.is_empty() {
+                    return None;
+                }
+                if let Some(&existing) = style_dedup.get(&compact) {
+                    Some(existing)
+                } else if style_palette.len() < MAX_SHEET_STYLES {
+                    let next_idx = style_palette.len();
+                    style_dedup.insert(compact.clone(), next_idx);
+                    style_palette.push(compact);
+                    Some(next_idx)
+                } else {
+                    None
+                }
+            });
+            let has_fmt = palette_src[sid].number_format.as_ref().is_some_and(|nf| {
+                !nf.format_code.is_empty() && !nf.format_code.eq_ignore_ascii_case("general")
+            });
+            if compact_idx.is_some() || has_fmt {
+                cell_sids.insert((r, c), sid);
+            }
+        }
+    }
+
+    let xml_layout = parse_xlsx_sheet_layout(bytes, &active_sheet, sr, sc, max_rows, max_cols);
+    let merges = clip_merges_to_window(&raw_merges, sr, sc, max_rows, max_cols);
+    let layout = SpreadsheetLayout {
+        merges,
+        col_widths: xml_layout.col_widths,
+        row_heights: xml_layout.row_heights,
+        freeze_rows: xml_layout.freeze_rows,
+        freeze_cols: xml_layout.freeze_cols,
+        styles: style_palette,
+    };
+
     Ok(build_spreadsheet_doc(
         "xlsx",
         sheets,
         active_sheet,
         bounds,
+        layout,
         |r, c| {
             let abs = (sr.saturating_add(r as u32), sc.saturating_add(c as u32));
-            window.get(&abs).cloned().unwrap_or_default()
+            let sid = cell_sids.get(&abs).copied();
+            let style_idx = sid.and_then(|id| sid_to_compact.get(&id).copied().flatten());
+            if let Some((raw, formula)) = window.get(&abs) {
+                let fmt = sid
+                    .and_then(|id| palette_src.get(id))
+                    .and_then(|st| st.number_format.as_ref())
+                    .map(|nf| nf.format_code.as_str())
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("general"));
+                SheetCellData {
+                    val: raw.format_display(fmt),
+                    formula: formula.clone(),
+                    style_idx,
+                    is_numeric: raw.is_numeric(),
+                }
+            } else {
+                SheetCellData {
+                    val: String::new(),
+                    formula: None,
+                    style_idx,
+                    is_numeric: false,
+                }
+            }
         },
     ))
 }
@@ -685,8 +1468,11 @@ fn inspect_spreadsheet(
                 total_rows,
                 total_cols,
             },
+            SpreadsheetLayout::default(),
             |r, c| {
-                let val = range.get((r, c)).map(format_cell_value).unwrap_or_default();
+                let cell = range.get((r, c));
+                let val = cell.map(format_cell_value).unwrap_or_default();
+                let is_numeric = matches!(cell, Some(Data::Int(_) | Data::Float(_)));
                 let formula = formulas.as_ref().and_then(|f| {
                     f.get_value((
                         start_row.saturating_add(r as u32),
@@ -694,7 +1480,12 @@ fn inspect_spreadsheet(
                     ))
                     .cloned()
                 });
-                (val, formula)
+                SheetCellData {
+                    val,
+                    formula,
+                    style_idx: None,
+                    is_numeric,
+                }
             },
         ));
     }
@@ -724,7 +1515,30 @@ fn inspect_spreadsheet(
     })?;
     let formulas = workbook.worksheet_formula(&active_sheet).ok();
     let (start_row, start_col) = range.start().unwrap_or((0, 0));
-    let (total_rows, total_cols) = range.get_size();
+    let (mut total_rows, mut total_cols) = range.get_size();
+    let raw_merges = workbook
+        .merge_cells_by_sheet_name(&active_sheet)
+        .unwrap_or_default();
+    if total_rows > 0 && total_cols > 0 {
+        let win_r_end = start_row.saturating_add(MAX_SHEET_ROWS as u32);
+        let win_c_end = start_col.saturating_add(MAX_SHEET_COLS as u32);
+        for dim in &raw_merges {
+            let (mr1, mc1) = (dim.start.0.min(dim.end.0), dim.start.1.min(dim.end.1));
+            let (mr2, mc2) = (dim.start.0.max(dim.end.0), dim.start.1.max(dim.end.1));
+            if mr1 >= start_row && mr1 < win_r_end && mc1 >= start_col && mc1 < win_c_end {
+                let span_r = (mr2.min(win_r_end - 1).saturating_sub(start_row) as usize) + 1;
+                let span_c = (mc2.min(win_c_end - 1).saturating_sub(start_col) as usize) + 1;
+                total_rows = total_rows.max(span_r);
+                total_cols = total_cols.max(span_c);
+            }
+        }
+    }
+    let max_rows = total_rows.min(MAX_SHEET_ROWS);
+    let max_cols = total_cols.min(MAX_SHEET_COLS);
+    let layout = SpreadsheetLayout {
+        merges: clip_merges_to_window(&raw_merges, start_row, start_col, max_rows, max_cols),
+        ..SpreadsheetLayout::default()
+    };
     Ok(build_spreadsheet_doc(
         format,
         sheets,
@@ -735,8 +1549,11 @@ fn inspect_spreadsheet(
             total_rows,
             total_cols,
         },
+        layout,
         |r, c| {
-            let val = range.get((r, c)).map(format_cell_value).unwrap_or_default();
+            let cell = range.get((r, c));
+            let val = cell.map(format_cell_value).unwrap_or_default();
+            let is_numeric = matches!(cell, Some(Data::Int(_) | Data::Float(_)));
             let formula = formulas.as_ref().and_then(|f| {
                 f.get_value((
                     start_row.saturating_add(r as u32),
@@ -744,29 +1561,255 @@ fn inspect_spreadsheet(
                 ))
                 .cloned()
             });
-            (val, formula)
+            SheetCellData {
+                val,
+                formula,
+                style_idx: None,
+                is_numeric,
+            }
         },
     ))
 }
 
-fn format_cell_value_ref(cell: &DataRef<'_>) -> String {
-    match cell {
-        DataRef::Empty => String::new(),
-        DataRef::String(s) => s.clone(),
-        DataRef::SharedString(s) => (*s).to_owned(),
-        DataRef::Int(n) => n.to_string(),
-        DataRef::Float(f) => {
-            if f.is_finite() && f.fract() == 0.0 && f.abs() < 1e15 {
-                format!("{:.0}", f)
+fn format_excel_datetime(dt: &ExcelDateTime) -> String {
+    let raw = dt.as_f64();
+    if !raw.is_finite() {
+        return dt.to_string();
+    }
+    if dt.is_duration() {
+        let total_secs = (raw.abs() * 86_400.0).round() as u64;
+        let h = total_secs / 3600;
+        let m = (total_secs % 3600) / 60;
+        let s = total_secs % 60;
+        let sign = if raw < 0.0 && total_secs > 0 { "-" } else { "" };
+        return format!("{sign}{h:02}:{m:02}:{s:02}");
+    }
+    let (y, m, d, hh, mm, ss, _) = dt.to_ymd_hms_milli();
+    if (0.0..1.0).contains(&raw) {
+        format!("{hh:02}:{mm:02}:{ss:02}")
+    } else if hh == 0 && mm == 0 && ss == 0 {
+        format!("{y:04}-{m:02}-{d:02}")
+    } else {
+        format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}")
+    }
+}
+
+fn format_with_thousands(num_str: &str) -> String {
+    let (sign, rest) = match num_str.strip_prefix('-') {
+        Some(r) => ("-", r),
+        None => ("", num_str),
+    };
+    let (int_part, frac_part) = match rest.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (rest, None),
+    };
+    let mut grouped = String::with_capacity(int_part.len() + int_part.len() / 3);
+    for (idx, ch) in int_part.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(ch);
+    }
+    let int_grouped: String = grouped.chars().rev().collect();
+    match frac_part {
+        Some(f) => format!("{sign}{int_grouped}.{f}"),
+        None => format!("{sign}{int_grouped}"),
+    }
+}
+
+fn normalize_negative_zero(s: String) -> String {
+    if let Some(rest) = s.strip_prefix('-')
+        && rest.chars().any(|c| c.is_ascii_digit())
+        && rest
+            .chars()
+            .filter(|c| c.is_ascii_digit())
+            .all(|c| c == '0')
+    {
+        return rest.to_owned();
+    }
+    s
+}
+
+fn detect_currency_symbol(ch: char) -> Option<&'static str> {
+    match ch {
+        '¥' | '￥' => Some("¥"),
+        '$' => Some("$"),
+        '€' => Some("€"),
+        '£' => Some("£"),
+        _ => None,
+    }
+}
+
+fn format_number_with_format(f: f64, fmt_code: Option<&str>) -> String {
+    if !f.is_finite() {
+        return f.to_string();
+    }
+    if let Some(code) = fmt_code {
+        // Inspect the primary positive section (before ';'), stripping bracket
+        // directives like `[Red]` / `[$¥-804]`, layout skips (`_c`/`*c`),
+        // escapes (`\c`), and quoted literals.
+        let section = code.split(';').next().unwrap_or(code);
+        let mut currency: Option<&'static str> = None;
+        let mut stripped = String::with_capacity(section.len());
+        let mut in_quotes = false;
+        let mut in_brackets = false;
+        let mut bracket_buf = String::new();
+        let mut escaped = false;
+        let mut skip_next = false;
+        for ch in section.chars() {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
+            if in_quotes {
+                if ch == '"' {
+                    in_quotes = false;
+                } else if currency.is_none() {
+                    currency = detect_currency_symbol(ch);
+                }
+                continue;
+            }
+            if escaped {
+                escaped = false;
+                if currency.is_none() {
+                    currency = detect_currency_symbol(ch);
+                }
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == '_' || ch == '*' {
+                skip_next = true;
+                continue;
+            }
+            if ch == '"' {
+                in_quotes = true;
+                continue;
+            }
+            if ch == '[' {
+                in_brackets = true;
+                bracket_buf.clear();
+                continue;
+            }
+            if ch == ']' && in_brackets {
+                in_brackets = false;
+                if let Some(rest) = bracket_buf.strip_prefix('$') {
+                    let sym = rest.split('-').next().unwrap_or("");
+                    currency = match sym {
+                        "¥" | "￥" => Some("¥"),
+                        "$" => Some("$"),
+                        "€" => Some("€"),
+                        "£" => Some("£"),
+                        _ => currency,
+                    };
+                }
+                continue;
+            }
+            if in_brackets {
+                bracket_buf.push(ch);
+                continue;
+            }
+            if currency.is_none() {
+                currency = detect_currency_symbol(ch);
+            }
+            stripped.push(ch);
+        }
+
+        let is_scientific = stripped.contains("E+")
+            || stripped.contains("E-")
+            || stripped.contains("e+")
+            || stripped.contains("e-");
+        if is_scientific {
+            let dec = stripped
+                .split_once('.')
+                .map(|(_, frac)| {
+                    frac.chars()
+                        .take_while(|c| matches!(c, '0' | '#' | '?'))
+                        .count()
+                        .min(8)
+                })
+                .unwrap_or(2);
+            return normalize_negative_zero(format!("{f:.dec$E}"));
+        }
+
+        let is_percent = stripped.contains('%');
+        // Distinguish grouping commas (between digit placeholders) from Excel's
+        // trailing scaling commas (immediately after the last digit placeholder).
+        let chars: Vec<char> = stripped.chars().collect();
+        let last_digit_pos = chars.iter().rposition(|c| matches!(c, '0' | '#' | '?'));
+        let mut scale_commas: i32 = 0;
+        let mut has_comma = false;
+        if let Some(last_d) = last_digit_pos {
+            let mut idx = last_d + 1;
+            while idx < chars.len() && chars[idx] == ',' {
+                scale_commas += 1;
+                idx += 1;
+            }
+            let first_d = chars
+                .iter()
+                .position(|c| matches!(c, '0' | '#' | '?'))
+                .unwrap_or(last_d);
+            has_comma = chars[first_d..last_d].contains(&',');
+        }
+
+        let decimals = stripped.split_once('.').map(|(_, frac)| {
+            frac.chars()
+                .take_while(|c| matches!(c, '0' | '#' | '?'))
+                .count()
+                .min(8)
+        });
+        if is_percent {
+            let scaled = f * 100.0;
+            let dec = decimals.unwrap_or(0);
+            let s = normalize_negative_zero(format!("{scaled:.dec$}"));
+            return format!("{s}%");
+        }
+        let has_digit_placeholder = last_digit_pos.is_some();
+        if has_comma
+            || scale_commas > 0
+            || decimals.is_some()
+            || currency.is_some()
+            || has_digit_placeholder
+        {
+            let scaled = if scale_commas > 0 {
+                f / 1000_f64.powi(scale_commas)
             } else {
-                f.to_string()
+                f
+            };
+            let dec = decimals.unwrap_or(0);
+            let formatted = normalize_negative_zero(format!("{scaled:.dec$}"));
+            let body = if has_comma {
+                format_with_thousands(&formatted)
+            } else {
+                formatted
+            };
+            if let Some(sym) = currency {
+                if let Some(neg) = body.strip_prefix('-') {
+                    return format!("-{sym}{neg}");
+                }
+                return format!("{sym}{body}");
+            }
+            return body;
+        }
+    }
+    if f.fract() == 0.0 && f.abs() < 1e15 {
+        return normalize_negative_zero(format!("{f:.0}"));
+    }
+    let raw_str = normalize_negative_zero(f.to_string());
+    // Trim common IEEE-754 decimal dust (e.g. 0.30000000000000004 -> 0.3)
+    // while keeping f * 1e10 strictly below 2^52 so large floats are never corrupted.
+    if f.abs() >= 1e-6 && f.abs() < 1e5 {
+        let rounded = (f * 1e10).round() / 1e10;
+        if (f - rounded).abs() <= 1e-12 * f.abs().max(1.0) {
+            let rounded_str = normalize_negative_zero(rounded.to_string());
+            if rounded_str.len() < raw_str.len() {
+                return rounded_str;
             }
         }
-        DataRef::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_owned(),
-        DataRef::DateTime(dt) => dt.to_string(),
-        DataRef::DateTimeIso(s) | DataRef::DurationIso(s) => s.clone(),
-        DataRef::Error(e) => format!("#{e:?}"),
     }
+    raw_str
 }
 
 fn format_cell_value(cell: &Data) -> String {
@@ -774,15 +1817,9 @@ fn format_cell_value(cell: &Data) -> String {
         Data::Empty => String::new(),
         Data::String(s) => s.clone(),
         Data::Int(n) => n.to_string(),
-        Data::Float(f) => {
-            if f.is_finite() && f.fract() == 0.0 && f.abs() < 1e15 {
-                format!("{:.0}", f)
-            } else {
-                f.to_string()
-            }
-        }
+        Data::Float(f) => format_number_with_format(*f, None),
         Data::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_owned(),
-        Data::DateTime(dt) => dt.to_string(),
+        Data::DateTime(dt) => format_excel_datetime(dt),
         Data::DateTimeIso(s) | Data::DurationIso(s) => s.clone(),
         Data::Error(e) => format!("#{e:?}"),
     }
@@ -863,12 +1900,13 @@ fn normalize_zip_rel(base_dir: &str, target: &str) -> Option<String> {
     {
         return None;
     }
-    let raw = if let Some(stripped) = target.strip_prefix('/') {
+    let normalized_target = target.replace('\\', "/");
+    let raw = if let Some(stripped) = normalized_target.strip_prefix('/') {
         stripped.to_owned()
     } else if base_dir.is_empty() {
-        target.to_owned()
+        normalized_target
     } else {
-        format!("{base_dir}/{target}")
+        format!("{base_dir}/{normalized_target}")
     };
     let mut parts: Vec<&str> = Vec::new();
     for seg in raw.split('/') {
@@ -2207,5 +3245,254 @@ mod tests {
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0]["type"], "table");
         assert!(!blocks[0]["rows"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn xlsx_extracts_merges_column_widths_row_heights_frozen_panes_styles_and_number_formats() {
+        let content_types = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>
+</Types>"#;
+        let root_rels = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#;
+        let workbook = br#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Report" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#;
+        let wb_rels = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>
+</Relationships>"#;
+        let shared = br#"<?xml version="1.0" encoding="UTF-8"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="2" uniqueCount="2">
+  <si><t>Quarterly Summary</t></si>
+  <si><t>Line 1&#10;Line 2</t></si>
+</sst>"#;
+        let styles = r#"<?xml version="1.0" encoding="UTF-8"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <numFmts count="2">
+    <numFmt numFmtId="164" formatCode="0.0%"/>
+    <numFmt numFmtId="165" formatCode="&quot;¥&quot;#,##0.00"/>
+  </numFmts>
+  <fonts count="2">
+    <font><sz val="11"/><name val="Calibri"/></font>
+    <font><b/><sz val="14"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font>
+  </fonts>
+  <fills count="3">
+    <fill><patternFill patternType="none"/></fill>
+    <fill><patternFill patternType="gray125"/></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FF1F4E79"/></patternFill></fill>
+  </fills>
+  <borders count="2">
+    <border/>
+    <border><left style="thin"/><right style="thin"/><top style="medium"/><bottom style="thin"/></border>
+  </borders>
+  <cellXfs count="5">
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>
+    <xf numFmtId="0" fontId="1" fillId="2" borderId="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">
+      <alignment horizontal="center" vertical="center" wrapText="1"/>
+    </xf>
+    <xf numFmtId="164" fontId="0" fillId="0" borderId="0" applyNumberFormat="1"/>
+    <xf numFmtId="165" fontId="0" fillId="0" borderId="0" applyNumberFormat="1"/>
+    <xf numFmtId="14" fontId="0" fillId="0" borderId="0" applyNumberFormat="1"/>
+  </cellXfs>
+</styleSheet>"#.as_bytes();
+        let sheet1 = br#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetViews>
+    <sheetView tabSelected="1" workbookViewId="0">
+      <pane xSplit="1" ySplit="1" topLeftCell="B2" activePane="bottomRight" state="frozen"/>
+    </sheetView>
+  </sheetViews>
+  <cols>
+    <col min="1" max="1" width="24" customWidth="1"/>
+    <col min="2" max="3" width="16" customWidth="1"/>
+  </cols>
+  <sheetData>
+    <row r="1" ht="30" customHeight="1">
+      <c r="A1" t="s" s="1"><v>0</v></c>
+    </row>
+    <row r="2">
+      <c r="A2" t="s" s="1"><v>1</v></c>
+      <c r="B2" s="2"><v>0.125</v></c>
+      <c r="C2" s="3"><v>12345.6</v></c>
+    </row>
+    <row r="3">
+      <c r="B3" s="4"><v>45678</v></c>
+    </row>
+  </sheetData>
+  <mergeCells count="2">
+    <mergeCell ref="A1:C1"/>
+    <mergeCell ref="A2:A3"/>
+  </mergeCells>
+</worksheet>"#;
+        let bytes = build_zip(&[
+            ("[Content_Types].xml", content_types),
+            ("_rels/.rels", root_rels),
+            ("xl/workbook.xml", workbook),
+            ("xl/_rels/workbook.xml.rels", wb_rels),
+            ("xl/styles.xml", styles),
+            ("xl/sharedStrings.xml", shared),
+            ("xl/worksheets/sheet1.xml", sheet1),
+        ]);
+
+        let res = inspect_document("xlsx", &bytes, None).unwrap();
+        assert_eq!(res["merges"], json!([[0, 0, 0, 2], [1, 0, 2, 0]]));
+        assert_eq!(res["freeze_rows"], 1);
+        assert_eq!(res["freeze_cols"], 1);
+        assert_eq!(res["col_widths"], json!([192, 132, 132]));
+        assert_eq!(res["row_heights"], json!([[0, 40]]));
+
+        let styles_arr = res["styles"].as_array().unwrap();
+        assert!(!styles_arr.is_empty());
+        let header_sid = res["rows"][0][0]["s"].as_u64().unwrap() as usize;
+        let header_style = &styles_arr[header_sid];
+        assert_eq!(header_style["b"], true);
+        assert_eq!(header_style["bg"], "#1F4E79");
+        assert_eq!(header_style["fg"], "#FFFFFF");
+        assert_eq!(header_style["h"], "center");
+        assert_eq!(header_style["v"], "middle");
+        assert_eq!(header_style["w"], true);
+        assert_eq!(header_style["bd"], "2111");
+
+        assert_eq!(res["rows"][1][1]["v"], "12.5%");
+        assert_eq!(res["rows"][1][1]["t"], "n");
+        assert_eq!(res["rows"][1][2]["v"], "¥12,345.60");
+        assert_eq!(res["rows"][2][1]["v"], "2025-01-21");
+    }
+
+    #[test]
+    fn number_date_formatting_styles_and_nonzero_offset_edge_cases() {
+        // Scientific notation, trailing scaling commas, integer format, negative zero, and large clean floats.
+        assert_eq!(
+            format_number_with_format(1.23e-9, Some("0.00E+00")),
+            "1.23E-9"
+        );
+        assert_eq!(
+            format_number_with_format(1_500_000.0, Some("$#,##0.0,,")),
+            "$1.5"
+        );
+        assert_eq!(
+            format_number_with_format(1_500_000.0, Some("0.0,")),
+            "1500.0"
+        );
+        assert_eq!(format_number_with_format(12.67, Some("0")), "13");
+        assert_eq!(format_number_with_format(-0.00001, Some("0.0%")), "0.0%");
+        assert_eq!(
+            format_number_with_format(1_000_000_000.1, None),
+            "1000000000.1"
+        );
+        assert_eq!(format_number_with_format(0.1 + 0.2, None), "0.3");
+        assert_eq!(format_number_with_format(12.34, Some("0.00_%")), "12.34");
+        assert_eq!(
+            format_number_with_format(42.5, Some("\\$#,##0.00")),
+            "$42.50"
+        );
+
+        // Midnight time-only serial (0.0) and tiny negative duration (-1e-7).
+        assert_eq!(
+            format_excel_datetime(&ExcelDateTime::new(
+                0.0,
+                calamine::ExcelDateTimeType::DateTime,
+                false,
+            )),
+            "00:00:00"
+        );
+        assert_eq!(
+            format_excel_datetime(&ExcelDateTime::new(
+                -1e-7,
+                calamine::ExcelDateTimeType::TimeDelta,
+                false,
+            )),
+            "00:00:00"
+        );
+
+        // Non-zero origin (C4 = row 3, col 2), duplicate <row> height dedup, auto fgColor not black, 00RRGGBB preserved.
+        let content_types = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+</Types>"#;
+        let root_rels = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>"#;
+        let workbook = br#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Offset" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#;
+        let wb_rels = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#;
+        let styles = br#"<?xml version="1.0" encoding="UTF-8"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <fonts count="2">
+    <font><sz val="11"/><name val="Calibri"/></font>
+    <font><sz val="11"/><color rgb="00123456"/><name val="Calibri"/></font>
+  </fonts>
+  <fills count="4">
+    <fill><patternFill patternType="none"/></fill>
+    <fill><patternFill patternType="gray125"/></fill>
+    <fill><patternFill patternType="solid"><fgColor auto="1"/><bgColor indexed="64"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="00FFF2CC"/></patternFill></fill>
+  </fills>
+  <borders count="1"><border/></borders>
+  <cellXfs count="3">
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>
+    <xf numFmtId="0" fontId="0" fillId="2" borderId="0" applyFill="1"/>
+    <xf numFmtId="0" fontId="1" fillId="3" borderId="0" applyFont="1" applyFill="1"/>
+  </cellXfs>
+</styleSheet>"#;
+        let sheet1 = br#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetViews>
+    <sheetView tabSelected="1" workbookViewId="0" topLeftCell="C4">
+      <pane xSplit="1" ySplit="1" state="frozen"/>
+    </sheetView>
+  </sheetViews>
+  <cols><col min="3" max="4" width="18" customWidth="1"/></cols>
+  <sheetData>
+    <row r="4" ht="28"><c r="C4" t="inlineStr" s="1"><is><t>AutoFill</t></is></c></row>
+    <row r="4" ht="36"/>
+    <row r="5"><c r="C5" t="inlineStr" s="2"><is><t>OpenPyXL</t></is></c><c r="D5"><v>7</v></c></row>
+  </sheetData>
+  <mergeCells count="1"><mergeCell ref="C4:D4"/></mergeCells>
+</worksheet>"#;
+        let bytes = build_zip(&[
+            ("[Content_Types].xml", content_types),
+            ("_rels/.rels", root_rels),
+            ("xl/workbook.xml", workbook),
+            ("xl/_rels/workbook.xml.rels", wb_rels),
+            ("xl/styles.xml", styles),
+            ("xl/worksheets/sheet1.xml", sheet1),
+        ]);
+        let res = inspect_document("xlsx", &bytes, None).unwrap();
+        assert_eq!(res["start_row"], 3);
+        assert_eq!(res["start_col"], 2);
+        assert_eq!(res["merges"], json!([[0, 0, 0, 1]]));
+        assert_eq!(res["freeze_rows"], 1);
+        assert_eq!(res["freeze_cols"], 1);
+        // Duplicate <row r="4"> must deduplicate to a single entry (latest height 36pt -> 48px).
+        assert_eq!(res["row_heights"], json!([[0, 48]]));
+        // Cell C4 had <fgColor auto="1"/> + <bgColor indexed="64"/> -> must NOT paint black #000000.
+        assert!(res["rows"][0][0].get("s").is_none());
+        // Cell C5 had 00FFF2CC fill + 00123456 font (alpha=0 from openpyxl) -> both preserved!
+        let sid = res["rows"][1][0]["s"].as_u64().unwrap() as usize;
+        assert_eq!(res["styles"][sid]["bg"], "#FFF2CC");
+        assert_eq!(res["styles"][sid]["fg"], "#123456");
     }
 }

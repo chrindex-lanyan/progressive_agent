@@ -52,12 +52,38 @@ const MAX_ENV_VARS: usize = 64;
 const MAX_ENV_VAL_BYTES: usize = 4096;
 const POLL_INTERVAL: Duration = Duration::from_millis(15);
 
-/// Locates an executable `bwrap` binary on `PATH` and probes whether it can create
-/// a working namespace sandbox on this host. Returns the resolved binary path so
+fn apply_usr_merge_mounts(cmd: &mut Command) {
+    for (mount_path, usr_target) in [
+        ("/bin", "usr/bin"),
+        ("/lib", "usr/lib"),
+        ("/lib64", "usr/lib64"),
+        ("/lib32", "usr/lib32"),
+        ("/sbin", "usr/sbin"),
+    ] {
+        let Ok(meta) = fs::symlink_metadata(mount_path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            cmd.args(["--ro-bind", mount_path, mount_path]);
+        } else if meta.file_type().is_symlink() {
+            cmd.args(["--symlink", usr_target, mount_path]);
+        }
+    }
+}
+
+/// Locates an executable `bwrap` binary on `PATH` (falling back to `/usr/bin/bwrap`
+/// for minimal non-login SSH environments) and probes whether it can create a
+/// working namespace sandbox on this host. Returns the resolved binary path so
 /// subsequent `Command::env_clear()` executions never rely on fallback PATH search.
 pub fn probe_bwrap() -> Option<PathBuf> {
-    let path_var = env::var_os("PATH")?;
-    for dir in env::split_paths(&path_var) {
+    let mut dirs: Vec<PathBuf> = env::var_os("PATH")
+        .map(|raw| env::split_paths(&raw).collect())
+        .unwrap_or_default();
+    let usr_bin = PathBuf::from("/usr/bin");
+    if !dirs.iter().any(|d| d == &usr_bin) {
+        dirs.push(usr_bin);
+    }
+    for dir in dirs {
         let candidate = dir.join("bwrap");
         let Ok(meta) = fs::metadata(&candidate) else {
             continue;
@@ -65,16 +91,23 @@ pub fn probe_bwrap() -> Option<PathBuf> {
         if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
             continue;
         }
-        if test_bwrap_binary(&candidate) {
-            return Some(candidate);
+        match test_bwrap_binary(&candidate) {
+            Ok(()) => return Some(candidate),
+            Err(reason) => {
+                eprintln!(
+                    "pa-helper: bwrap sandbox self-check failed ({}): {}",
+                    candidate.display(),
+                    reason
+                );
+                // First executable `bwrap` failed: fail closed rather than silently searching further.
+                return None;
+            }
         }
-        // First executable `bwrap` on PATH failed: fail closed rather than silently searching further.
-        return None;
     }
     None
 }
 
-fn test_bwrap_binary(bwrap_bin: &Path) -> bool {
+fn test_bwrap_binary(bwrap_bin: &Path) -> Result<(), String> {
     let mut cmd = Command::new(bwrap_bin);
     cmd.args([
         "--unshare-user",
@@ -90,33 +123,29 @@ fn test_bwrap_binary(bwrap_bin: &Path) -> bool {
         "--ro-bind",
         "/usr",
         "/usr",
-        "--ro-bind-try",
-        "/bin",
-        "/bin",
-        "--ro-bind-try",
-        "/lib",
-        "/lib",
-        "--ro-bind-try",
-        "/lib64",
-        "/lib64",
-        "--ro-bind-try",
-        "/lib32",
-        "/lib32",
-        "--dev",
-        "/dev",
-        "--proc",
-        "/proc",
-        "--tmpfs",
-        "/tmp",
-        "--",
-        "/bin/sh",
-        "-c",
-        "true",
+    ]);
+    apply_usr_merge_mounts(&mut cmd);
+    cmd.args([
+        "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--", "/bin/sh", "-c", "true",
     ])
     .stdin(Stdio::null())
     .stdout(Stdio::null())
-    .stderr(Stdio::null());
-    cmd.status().is_ok_and(|s| s.success())
+    .stderr(Stdio::piped());
+    match cmd.output() {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => {
+            let line = String::from_utf8_lossy(&out.stderr)
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("non-zero exit")
+                .chars()
+                .take(200)
+                .collect::<String>();
+            Err(line)
+        }
+        Err(err) => Err(err.to_string()),
+    }
 }
 
 fn bwrap_required_error() -> RpcError {
@@ -663,25 +692,9 @@ fn build_bwrap_command_with_host_env(
     if !allow_network {
         cmd.arg("--unshare-net");
     }
+    cmd.args(["--ro-bind", "/usr", "/usr"]);
+    apply_usr_merge_mounts(&mut cmd);
     cmd.args([
-        "--ro-bind",
-        "/usr",
-        "/usr",
-        "--ro-bind-try",
-        "/bin",
-        "/bin",
-        "--ro-bind-try",
-        "/lib",
-        "/lib",
-        "--ro-bind-try",
-        "/lib64",
-        "/lib64",
-        "--ro-bind-try",
-        "/lib32",
-        "/lib32",
-        "--ro-bind-try",
-        "/sbin",
-        "/sbin",
         "--ro-bind-try",
         "/etc/alternatives",
         "/etc/alternatives",

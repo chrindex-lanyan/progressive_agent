@@ -9,6 +9,7 @@ const staticFiles = (() => {
   const files = [];
   const walk = dir => {
     for (const entry of readdirSync(dir, {withFileTypes: true})) {
+      if (entry.isDirectory() && entry.name === 'vendor') continue;
       const path = dir.replace(/[\\/]$/, '') + '/' + entry.name;
       if (entry.isDirectory()) walk(path);
       else if (/\.(?:html|css|m?js)$/.test(entry.name)) files.push([path, readFileSync(path, 'utf8')]);
@@ -132,11 +133,31 @@ test('provider settings stay compact, measurable in browser and WebKitGTK, and e
 });
 
 test('WebKitGTK fallbacks normalize native select heights without overlaying field hints', () => {
+  assert.match(styles, /input:not\(\[type=checkbox\]\):not\(\[type=radio\]\)\{line-height:1\.35\}/);
   assert.match(styles, /select\{appearance:none;-webkit-appearance:none;line-height:1\.35;padding-right:28px;/);
   assert.doesNotMatch(styles, /\.settings-field:focus-within>\.hint\{[^}]*position:absolute/);
   assert.match(styles, /\.settings-field:focus-within>\.hint\{[^}]*position:static|margin:4px 0 0/);
   assert.match(read('composer-sizing.mjs'), /supportsFieldSizing/);
   assert.match(read('index.html'), /<textarea id="composer-input" rows="2"/);
+});
+
+test('WebKitGTK scrollable grids, flex popovers, and SSH/location rows resist item crushing and height drift', () => {
+  assert.match(styles, /\.workbench-ssh-presets\{[^}]*grid-auto-rows:max-content;align-content:start;align-items:start;[^}]*overflow-x:hidden;overflow-y:auto;/);
+  assert.match(styles, /@supports not selector\(::-webkit-scrollbar\)\{[\s\S]*?scrollbar-width:thin;/);
+  assert.match(styles, /\.workbench-ssh-presets,\.workbench-ssh-dir-list[^)]*\)::-webkit-scrollbar\{/);
+  assert.match(styles, /\.workbench-ssh-preset,:root\[data-style="material-design"\] button\.workbench-ssh-preset\{[^}]*width:100%;min-width:0;min-height:max-content;/);
+  assert.match(styles, /\.workbench-ssh-preset-alias\{[^}]*display:block;width:100%;flex:none;/);
+  assert.match(styles, /\.workbench-ssh-preset-meta\{[^}]*display:block;width:100%;flex:none;/);
+  assert.match(styles, /\.workbench-ssh-grid label,\.workbench-ssh-field\{[^}]*margin:0;/);
+  assert.match(styles, /\.workbench-ssh-pane input,\.workbench-ssh-pane select:not\(\.workbench-ssh-key-select\)\{[^}]*min-height:36px;font-size:var\(--text-sm\);line-height:1\.35\}/);
+  assert.match(styles, /\.workbench-location \.workbench-current,:root\[data-style="material-design"\] \.workbench-location \.workbench-current\{[^}]*margin:0;[^}]*overflow:hidden;text-overflow:ellipsis;white-space:nowrap\}/);
+  assert.match(styles, /\.composer-slash-head\{[^}]*flex:none;/);
+  assert.match(styles, /\.composer-slash-menu button\.composer-slash-item,[\s\S]*?\{[^}]*flex:none;/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.composer-picker-group-label\{[^}]*flex:none;/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.composer-picker-option\{[^}]*flex:none;/);
+  assert.match(styles, /\.settings-discovery-item\{[^}]*flex:none;/);
+  assert.match(styles, /\.wf-pdf-canvas\{[^}]*flex:none;/);
+  assert.match(styles, /\.wf-slide-card\{[^}]*flex:none;/);
 });
 
 test('verbose workspace guidance moves into secondary help', () => {
@@ -407,8 +428,8 @@ test('workspace file panes expose symmetric collapse toggles with matching style
   const viewerToggle = viewerHead.match(/<button id="wf-viewer-toggle"[\s\S]*?<\/button>/)[0];
   assert.match(viewerToggle, /class="icon-button wf-pane-toggle"/);
   assert.match(viewerToggle, /aria-controls="wf-viewer-body wf-editor-wrap"/);
-  assert.match(viewerToggle, /aria-expanded="true"/);
-  assert.match(viewerToggle, /title="折叠预览与编辑"/);
+  assert.match(viewerToggle, /aria-expanded="false"/);
+  assert.match(viewerToggle, /title="展开预览与编辑"/);
   assert.match(viewerToggle, /<svg class="wf-icon"/);
   assert.ok(viewerHead.indexOf('id="wf-viewer-toggle"') < viewerHead.indexOf('id="wf-viewer-path"'), 'viewer toggle sits left of the filename');
   assert.match(styles, /#wf-shell\.is-tree-collapsed \.wf-tree\{[^}]*display:none/);

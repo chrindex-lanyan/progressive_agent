@@ -13,7 +13,7 @@ Progressive Agent 的桌面壳（支持 **Linux x86_64** 与 **Windows x64**）�
   日志轮转。无图形库依赖，可直接 `cargo test`。
 - `src-tauri/`：薄 Tauri 2 壳，独立 `Cargo.lock`，调用 `shell-core` 与平台原生对话框
   （Linux 复用 GTK3/WebKitGTK，Windows 使用 Win32 API 与 WebView2，均不注册任何 Tauri IPC 命令）。
-- `runtime/`：打包前暂存 Core、WebUI、预置 DeepSeek 插件（`pa-provider-deepseek`）、SSH 插件（含双架构 Linux `pa-helper`）和 `runtime-manifest.json` 的目录
+- `runtime/`：打包前暂存 Core、WebUI、预置 DeepSeek 插件（`pa-provider-deepseek`）、SSH 插件（含双架构 Linux `pa-helper`）、许可文件与 `runtime-manifest.json` 的目录
   （产物被 `.gitignore` 忽略，不提交到仓库）。
 - `scripts/stage-runtime.sh`（Linux）与 `scripts/stage-runtime.py` / `scripts/stage-runtime.ps1`（Windows）：把构建产物复制到 `runtime/` 并原子生成 `runtime-manifest.json`。
 
@@ -40,8 +40,10 @@ Progressive Agent 的桌面壳（支持 **Linux x86_64** 与 **Windows x64**）�
 - 单实例：第二次启动只恢复并聚焦已有窗口，不启动第二个 Core
   （`tauri-plugin-single-instance`；Linux 依赖 DBus，Windows 使用命名互斥体）；若二次启动传入了与当前实例不同的
   `--config` / `--data-dir`，会弹出明确提示，避免静默忽略参数。
-- 托盘菜单与可见性探测：Linux 通过会话 DBus 探测 `org.kde.StatusNotifierWatcher` 的
-  `IsStatusNotifierHostRegistered` 确认系统托盘宿主存在，Windows 使用系统托盘图标；菜单提供显示主窗口、
+- 托盘菜单与可见性探测：Linux 在窗口关闭时实时通过会话 DBus 探测
+  `org.kde.StatusNotifierWatcher` / `org.freedesktop.StatusNotifierWatcher` 的
+  `IsStatusNotifierHostRegistered`（以及 `StatusNotifierHost-*` 名称回退）确认系统托盘宿主存在，
+  避免启动阶段与 GNOME AppIndicator 扩展竞态；Windows 使用系统托盘图标；菜单提供显示主窗口、
   打开日志目录、版本信息、退出（Linux AppIndicator 点击通常展开菜单，菜单首项可唤起主窗口）；
   仅在检测到托盘宿主且 Core 未陷入致命错误时关闭窗口隐藏到托盘；若启动或恢复已彻底失败且无活动 Core，
   关闭窗口会直接退出进程，避免残留空壳阻塞后续单实例启动；无托盘宿主时弹出原生退出确认对话框。
@@ -61,10 +63,10 @@ Progressive Agent 的桌面壳（支持 **Linux x86_64** 与 **Windows x64**）�
     取消即中止下载，下载失败弹原生错误提示）。
   - 禁用 Tauri 拖拽拦截（让 HTML5 拖拽直达 WebUI）、启用剪贴板访问、同步 `document.title`
     到原生窗口标题。
-  - 无边框窗口（`decorations(false)`，Linux 与 Windows 均启用）：WebUI 顶栏充当自定义标题栏，右侧提供
-    最小化/最大化/关闭按钮；壳层在 Linux 通过 WebKit 脚本消息处理器、在 Windows 通过 WebView2 `WebMessageReceived` 仅接受 `minimize`、`toggle-maximize`、`close`、`drag` 四个固定动作，不向页面开放 Tauri IPC。
-- Linux 图形兼容：进程入口在检测到 Wayland 会话或 NVIDIA DRM 节点（无可用 DRM 节点时
-  才回退检查 `nvidia-drm`/`nvidia` 内核模块）且用户未显式设置
+  - 无边框窗口（`decorations(false)`，Linux 与 Windows 均启用）：WebUI 顶栏与启动/错误页（`frontend/index.html`）均充当自定义标题栏，提供
+    拖拽与最小化/最大化/关闭按钮；壳层在 Linux 通过 WebKit 脚本消息处理器、在 Windows 通过 WebView2 `WebMessageReceived` 仅接受 `minimize`、`toggle-maximize`、`close`、`drag` 四个固定动作，不向页面开放 Tauri IPC；Linux 脚本处理器挂载失败时自动回退原生标题栏。
+- Linux 图形与字体渲染：进程入口在 AppImage（`APPDIR` 非空）且调用方未显式设置 `FONTCONFIG_PATH`/`FONTCONFIG_FILE` 时自动指向宿主机 `/etc/fonts`；GTK 初始化时对 `<= 1.5x` 缩放屏幕启用抗锯齿、轻微微调（`hintslight`）与 RGB 次像素渲染（可通过 `PA_DESKTOP_PRESERVE_GTK_XFT=1` 关闭），缓解 AppImage WebKitGTK 字体发虚问题。同时在检测到 Wayland 会话或 NVIDIA DRM 节点（无可用 DRM 节点时
+  才回退检查 `nvidia_drm`/`nvidia` 内核模块）且用户未显式设置
   `WEBKIT_DISABLE_DMABUF_RENDERER` 时，自动设置 `WEBKIT_DISABLE_DMABUF_RENDERER=1`，
   规避 WebKitGTK 4.1 DMA-BUF 渲染器在 NVIDIA 上的 GBM 分配失败
   （`Failed to create GBM buffer ... 权限不够`，窗口空白）及 Wayland 合成异常；混合显卡
@@ -81,8 +83,9 @@ Progressive Agent 的桌面壳（支持 **Linux x86_64** 与 **Windows x64**）�
 ## 实机验收关注项
 
 - Linux AppImage 与 Windows 便携版 / NSIS 安装包在目标桌面环境上的实机交互核对：
-  登录 cookie 写入与回退路径、托盘可见性（含 GNOME 未装 AppIndicator 扩展时的关闭行为）、
+  登录 cookie 写入与回退路径、托盘可见性（含 GNOME 装有/未装 AppIndicator 扩展时的关闭行为）、
   单实例恢复与冲突提示、原生下载/拖拽/剪贴板、无边框窗口控制与进程回收。
+- Ubuntu 22.04 较低 glibc 基线 AppImage 兼容构建复核。
 
 ## 构建
 
@@ -174,7 +177,7 @@ pkg-config --exists \
 若需要分步手工构建 musl Core/WebUI 再暂存 runtime（传 `--target x86_64-unknown-linux-musl` 与 `./pack.sh` 共用 `target/x86_64-unknown-linux-musl` 缓存）：
 
 ```bash
-cargo build --release --target x86_64-unknown-linux-musl --workspace --bins
+cargo build --release --locked --target x86_64-unknown-linux-musl --workspace --bins
 desktop/scripts/stage-runtime.sh
 ```
 
@@ -259,7 +262,7 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 ```
 
-具备完整 Tauri 依赖的环境（Linux 安装上述 WebKitGTK/GTK3/AppIndicator 开发包，或 Windows MSVC 环境）可直接校验 `src-tauri`：
+具备完整 Tauri 依赖的环境（Linux 安装上述 WebKitGTK/GTK3/AppIndicator 开发包，或 Windows MSVC 环境）可直接校验 `src-tauri`（`desktop/shell-core` 含 Linux 78 项 / Windows 68 项单元测试）：
 
 ```bash
 cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings

@@ -10,9 +10,38 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const WEBKIT_DISABLE_DMABUF_RENDERER: &str = "WEBKIT_DISABLE_DMABUF_RENDERER";
+pub const FONTCONFIG_PATH: &str = "FONTCONFIG_PATH";
+pub const FONTCONFIG_FILE: &str = "FONTCONFIG_FILE";
+
+/// Decide which host fontconfig variables should be exported on Linux so
+/// bundled AppImage libraries read the host's FreeType hinting and CJK
+/// fontconfig rules instead of falling back to unhinted defaults.
+///
+/// Explicit caller overrides always win: if either variable is already set,
+/// we avoid injecting the other (an absolute `FONTCONFIG_FILE` overrides a
+/// caller's `FONTCONFIG_PATH` in Fontconfig).
+pub fn missing_host_fontconfig_env(
+    env: impl Fn(&str) -> Option<OsString>,
+    etc_fonts_dir: &Path,
+) -> Vec<(&'static str, PathBuf)> {
+    let has_path = env(FONTCONFIG_PATH).is_some_and(|v| !v.is_empty());
+    let has_file = env(FONTCONFIG_FILE).is_some_and(|v| !v.is_empty());
+    if has_path || has_file {
+        return Vec::new();
+    }
+    let mut exports = Vec::new();
+    if etc_fonts_dir.is_dir() {
+        exports.push((FONTCONFIG_PATH, etc_fonts_dir.to_path_buf()));
+    }
+    let conf = etc_fonts_dir.join("fonts.conf");
+    if conf.is_file() {
+        exports.push((FONTCONFIG_FILE, conf));
+    }
+    exports
+}
 
 /// Decide whether the shell should export `WEBKIT_DISABLE_DMABUF_RENDERER=1`.
 ///
@@ -182,5 +211,34 @@ mod tests {
 
         let empty = tempfile::tempdir().unwrap();
         assert!(!nvidia_drm_active_in(empty.path()));
+    }
+
+    #[test]
+    fn host_fontconfig_exports_only_missing_existing_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let fonts = dir.path().join("fonts");
+        fs::create_dir_all(&fonts).unwrap();
+        fs::write(fonts.join("fonts.conf"), "<fontconfig/>").unwrap();
+
+        let all = super::missing_host_fontconfig_env(env(&[]), &fonts);
+        assert_eq!(
+            all,
+            vec![
+                (super::FONTCONFIG_PATH, fonts.clone()),
+                (super::FONTCONFIG_FILE, fonts.join("fonts.conf")),
+            ]
+        );
+
+        let preserved_file = super::missing_host_fontconfig_env(
+            env(&[("FONTCONFIG_FILE", "/custom/fonts.conf")]),
+            &fonts,
+        );
+        assert!(preserved_file.is_empty());
+
+        let preserved_path = super::missing_host_fontconfig_env(
+            env(&[("FONTCONFIG_PATH", "/custom/fonts")]),
+            &fonts,
+        );
+        assert!(preserved_path.is_empty());
     }
 }

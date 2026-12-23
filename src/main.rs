@@ -611,71 +611,29 @@ async fn run(arguments: Arguments) -> Result<()> {
             .ensure_workspace_backend("ssh")
             .await
             .map_err(|err| anyhow::anyhow!("ssh workspace plugin unavailable: {}", err.message))?;
-        let open_params = serde_json::json!(pa_plugin_protocol::workspace::SshOpenParams {
-            target: ssh_target.clone(),
-            trust_host_key_sha256: None,
-            helper_binary_path: None,
-            auth_secret: progressive_agent::workspace_backend::resolve_ssh_auth_secret(&ssh_target,),
-        });
-        match plugin_supervisor
-            .call_daemon_rpc(
-                &plugin_id,
-                pa_plugin_protocol::workspace::METHOD_SSH_OPEN,
-                open_params,
-                std::time::Duration::from_secs(35),
-            )
-            .await
-        {
-            Ok(raw) => {
-                match serde_json::from_value::<pa_plugin_protocol::workspace::SshOpenResult>(raw) {
-                    Ok(opened)
-                        if opened.state
-                            == pa_plugin_protocol::workspace::RemoteWorkspaceState::Ready =>
-                    {
-                        handshake.capabilities = opened.capabilities;
-                    }
-                    Ok(opened) => {
-                        log::warn!(
-                            "ssh workspace {} opened without ready pa-helper ({:?}); tools will fail closed",
-                            ssh_target.connection_id,
-                            opened.state
-                        );
-                        handshake.capabilities.clear();
-                    }
-                    Err(err) => {
-                        log::warn!(
-                            "malformed ssh.open reply: {err}; degrading workspace capabilities"
-                        );
-                        handshake.capabilities.clear();
-                    }
-                }
-            }
-            Err(err) => {
-                // ADR-094 #2: workspace and sessions still open when helper is absent/unreachable,
-                // while all remote tools fail closed with explicit unavailable errors.
-                log::warn!(
-                    "ssh.open failed for {} ({}): {}; workspace opened with unavailable tools",
-                    ssh_target.connection_id,
-                    ssh_target.remote_root,
-                    err.message
-                );
-                handshake.capabilities.clear();
-            }
-        }
+        // ADR-094 #2: emit workbench.ready immediately and connect SSH in the
+        // background so an unreachable remote host never blocks the harness or UI.
+        // Remote tools fail closed with explicit unavailable errors until ready.
+        handshake.capabilities.clear();
         let location = progressive_agent::workspace_backend::WorkspaceLocation::ssh(
             &ssh_target.connection_id,
             &ssh_target.remote_root,
         )
         .map_err(|err| anyhow::anyhow!("invalid ssh workspace location: {err}"))?;
-        Some(std::sync::Arc::new(
+        let backend = std::sync::Arc::new(
             progressive_agent::workspace_backend::PluginWorkspaceBackend::new(
                 location,
                 plugin_id,
                 handshake,
                 plugin_supervisor,
             )
-            .with_ssh_target(ssh_target),
-        ))
+            .with_ssh_target(ssh_target)
+            .with_connection_state(
+                progressive_agent::workspace_backend::RemoteConnectionState::Connecting,
+            ),
+        );
+        backend.spawn_background_ssh_open(None, None);
+        Some(backend)
     } else {
         None
     };
@@ -749,10 +707,23 @@ fn standalone_workspace_binding(
             .context("cannot resolve default workspace")?;
         (root, None)
     };
-    anyhow::ensure!(
-        root.is_dir() && root.parent().is_some(),
-        "default workspace must be an existing non-root directory"
-    );
+    if explicit_workspace || !has_database {
+        anyhow::ensure!(
+            root.is_dir() && root.parent().is_some(),
+            "default workspace must be an existing non-root directory"
+        );
+    } else {
+        anyhow::ensure!(
+            root.is_absolute() && root.parent().is_some(),
+            "default workspace must be an absolute non-root path"
+        );
+        if !root.is_dir() {
+            eprintln!(
+                "progressive-agent: default workspace {} no longer exists; starting workbench without opening it",
+                root.display()
+            );
+        }
+    }
     let id = match saved_id {
         Some(id) => id,
         None => Storage::open_default_workspace_with_settings(&data, &root, storage_settings)?
@@ -958,17 +929,22 @@ async fn run_workspaces(
                 .parent()
                 .filter(|p| p.parent().is_some())
                 .unwrap_or(&workspace.root);
+            let live_prior_root = prior_root.is_dir().then_some(prior_root);
             #[cfg(target_os = "linux")]
-            let roots = match home {
-                Some(home) if !prior_root.starts_with(&home) && !home.starts_with(prior_root) => {
+            let roots = match (home, live_prior_root) {
+                (Some(home), Some(prior))
+                    if !prior.starts_with(&home) && !home.starts_with(prior) =>
+                {
                     // Preserve access to already registered siblings of external projects.
-                    vec![home, prior_root.to_owned()]
+                    vec![home, prior.to_owned()]
                 }
-                Some(home) => vec![home],
-                None => vec![prior_root.to_owned()],
+                (Some(home), _) => vec![home],
+                (None, Some(prior)) => vec![prior.to_owned()],
+                (None, None) => Vec::new(),
             };
             #[cfg(windows)]
-            let roots = windows_default_picker_roots(home, Some(prior_root.to_owned()));
+            let roots =
+                windows_default_picker_roots(home, live_prior_root.map(std::path::Path::to_owned));
             let host_settings_dir = workspace.data.clone();
             (
                 workspace.data.join("workspaces"),

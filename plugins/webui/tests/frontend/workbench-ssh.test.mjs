@@ -574,3 +574,46 @@ test('SSH modal handles empty config, close mid-load, preset field reset, and br
   assert.equal($('workbench-ssh-root').value, '/home/dev');
   assert.match($('workbench-directory-status').textContent, /已定位到远端家目录/);
 });
+
+test('SSH probe renders bwrap sandbox warning detail even when helper state is ready', async () => {
+  const {doc, $} = makeFakeDoc();
+  const client = {
+    async sshConfig() { return {hosts: [], key_files: []}; },
+    async sshProbe() {
+      return {
+        state: 'ready',
+        os: 'linux',
+        arch: 'x86_64',
+        remote_home: '/home/dev',
+        expected_helper_version: '0.2.8',
+        detail: 'remote bubblewrap (bwrap) sandbox self-check failed (bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted); command execution will be disabled (file tools still work)',
+      };
+    },
+    async sshBrowse() {
+      return {current: '/home/dev', parent: '/home', home: '/home/dev', directories: [], truncated: false};
+    },
+    async sessions() { return {sessions: [], has_more: false, next_cursor: null}; },
+  };
+  const ctrl = createWorkbenchView({
+    document: doc,
+    client,
+    live: () => true,
+    onSelect: async () => {},
+    onError: () => {},
+    clock: {setInterval: () => 1, clearInterval: () => {}},
+  });
+  ctrl.bind();
+  ctrl.initialize([], null);
+
+  $('workbench-add').onclick();
+  $('workbench-mode-ssh').onclick();
+  $('workbench-ssh-host').value = '192.168.1.50';
+  $('workbench-ssh-user').value = 'dev';
+  $('workbench-ssh-key-path').value = '/home/dev/.ssh/id_ed25519';
+  $('workbench-ssh-probe').onclick();
+  await new Promise(r => setTimeout(r, 25));
+
+  assert.equal($('workbench-ssh-probe-fp').hidden, false);
+  assert.match($('workbench-ssh-probe-fp').textContent, /AppArmor/);
+  assert.match($('workbench-ssh-probe-fp').textContent, /RTM_NEWADDR/);
+});

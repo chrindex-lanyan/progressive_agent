@@ -755,16 +755,33 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
       if(ui.probeFp&&(expected||actual)){ui.probeFp.hidden=false;ui.probeFp.textContent=`预期 ${expected??'—'} / 实际 ${actual??'—'}`;}
       return;
     }
+    const formatProbeDetail=raw=>{
+      if(typeof raw!=='string'||!raw.trim())return '';
+      const text=raw.trim();
+      if(/RTM_NEWADDR|Operation not permitted|Permission denied/i.test(text)&&/bwrap/i.test(text)){
+        return `警告：远端 bwrap 沙箱自检失败（常见于 Ubuntu 24.04 AppArmor 限制非特权 userns，需为 /usr/bin/bwrap 配置 AppArmor profile），命令执行已禁用，仅文件工具可用。原始信息：${text}`;
+      }
+      if(/bwrap/i.test(text)&&/self-check failed/i.test(text)){
+        return `警告：远端 bwrap 沙箱自检失败，命令执行已禁用，仅文件工具可用。原始信息：${text}`;
+      }
+      if(/lacks bubblewrap|bwrap/i.test(text)){
+        return '警告：远端主机未安装 bubblewrap (bwrap)，命令执行已禁用（仅文件工具可用）。';
+      }
+      return text;
+    };
     if(st==='ready'){
       const ver=res?.expected_helper_version??res?.installed_helper_versions?.[0]??'';
       ui.probeCard.classList?.toggle?.('is-ready',true);
       ui.probeSummary.textContent=`就绪${plat?' · '+plat:''}${ver?' · pa-helper '+ver:''}`;
-      if(fp&&ui.probeFp){ui.probeFp.hidden=false;ui.probeFp.textContent=`${res.host_key.algorithm??'ssh'} · ${fp}`;}
+      const extra=[fp?`${res.host_key.algorithm??'ssh'} · ${fp}`:'',formatProbeDetail(res?.detail)].filter(Boolean);
+      if(extra.length&&ui.probeFp){ui.probeFp.hidden=false;ui.probeFp.textContent=extra.join('\n');}
       return;
     }
     if(res?.install_confirmation_required){
       const label=(st==='helper_version_mismatch'||st==='helper_upgrade_required')?'需升级 pa-helper':'缺少 pa-helper';
       ui.probeSummary.textContent=`${label}${plat?' · '+plat:''}${res?.expected_helper_version?' · 目标 '+res.expected_helper_version:''}`;
+      const detailText=formatProbeDetail(res?.detail);
+      if(detailText&&ui.probeFp){ui.probeFp.hidden=false;ui.probeFp.textContent=detailText;}
       if(ui.installBtn)ui.installBtn.hidden=false;
       return;
     }

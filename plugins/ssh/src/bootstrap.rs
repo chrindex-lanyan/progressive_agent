@@ -40,6 +40,7 @@ struct RemoteEnvProbe {
     arch_raw: String,
     home: String,
     bwrap_available: bool,
+    bwrap_error: Option<String>,
     installed_versions: Vec<String>,
     expected_helper_sha256: Option<String>,
     canonical_root: Option<String>,
@@ -130,7 +131,24 @@ async fn probe_remote_env(
             "printf \"OS=%s\\n\" \"$(uname -s 2>/dev/null || echo unknown)\"; ",
             "printf \"ARCH=%s\\n\" \"$(uname -m 2>/dev/null || echo unknown)\"; ",
             "printf \"HOME=%s\\n\" \"$HOME\"; ",
-            "if command -v bwrap >/dev/null 2>&1; then printf \"BWRAP=1\\n\"; else printf \"BWRAP=0\\n\"; fi; ",
+            "BWRAP_BIN=$(command -v bwrap 2>/dev/null || ([ -x /usr/bin/bwrap ] && printf /usr/bin/bwrap) || true); ",
+            "if [ -n \"$BWRAP_BIN\" ]; then ",
+            "  BWRAP_ARGS=\"--unshare-user --unshare-pid --unshare-net --unshare-ipc --unshare-uts --cap-drop ALL --die-with-parent --new-session --clearenv --ro-bind /usr /usr\"; ",
+            "  for p in bin lib lib64 lib32 sbin; do ",
+            "    if [ -L \"/$p\" ]; then BWRAP_ARGS=\"$BWRAP_ARGS --symlink usr/$p /$p\"; ",
+            "    elif [ -d \"/$p\" ]; then BWRAP_ARGS=\"$BWRAP_ARGS --ro-bind /$p /$p\"; fi; ",
+            "  done; ",
+            "  BWRAP_OUT=$(\"$BWRAP_BIN\" $BWRAP_ARGS --dev /dev --proc /proc --tmpfs /tmp -- /bin/sh -c true 2>&1); ",
+            "  if [ $? -eq 0 ]; then ",
+            "    printf \"BWRAP=1\\n\"; ",
+            "  else ",
+            "    printf \"BWRAP=0\\n\"; ",
+            "    BWRAP_LINE=$(printf \"%s\\n\" \"$BWRAP_OUT\" | awk \"NF{{print; exit}}\" | tr \"\\r\" \" \" | cut -c1-200); ",
+            "    [ -n \"$BWRAP_LINE\" ] && printf \"BWRAP_ERR=%s\\n\" \"$BWRAP_LINE\"; ",
+            "  fi; ",
+            "else ",
+            "  printf \"BWRAP=0\\n\"; ",
+            "fi; ",
             "BASE=\"$HOME/.progressive-agent-server/helper\"; ",
             "if [ -d \"$BASE\" ]; then ",
             "  for d in \"$BASE\"/*; do ",
@@ -159,6 +177,7 @@ async fn probe_remote_env(
     let mut arch_raw = String::new();
     let mut home = String::new();
     let mut bwrap_available = false;
+    let mut bwrap_error = None;
     let mut installed_versions = Vec::new();
     let mut expected_helper_sha256 = None;
     let mut canonical_root = None;
@@ -172,6 +191,11 @@ async fn probe_remote_env(
             home = v.trim().to_string();
         } else if let Some(v) = line.strip_prefix("BWRAP=") {
             bwrap_available = v.trim() == "1";
+        } else if let Some(v) = line.strip_prefix("BWRAP_ERR=") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                bwrap_error = Some(trimmed.chars().take(200).collect());
+            }
         } else if let Some(v) = line.strip_prefix("VER=") {
             let v = v.trim();
             if !v.is_empty() {
@@ -204,6 +228,7 @@ async fn probe_remote_env(
         arch_raw,
         home,
         bwrap_available,
+        bwrap_error,
         installed_versions,
         expected_helper_sha256,
         canonical_root,
@@ -357,10 +382,15 @@ pub async fn probe(
                 | RemoteWorkspaceState::HelperVersionMismatch
         )
     {
-        let note = "remote host lacks bubblewrap (bwrap); command execution will be disabled (file tools still work)";
+        let note = match env_probe.bwrap_error.as_deref() {
+            Some(err) => format!(
+                "remote bubblewrap (bwrap) sandbox self-check failed ({err}); command execution will be disabled (file tools still work)"
+            ),
+            None => "remote host lacks bubblewrap (bwrap); command execution will be disabled (file tools still work)".to_string(),
+        };
         detail = Some(match detail {
             Some(existing) => format!("{existing}; {note}"),
-            None => note.to_string(),
+            None => note,
         });
     }
 
@@ -1079,6 +1109,7 @@ mod tests {
             arch_raw: "x86_64".into(),
             home: "/home/u".into(),
             bwrap_available: true,
+            bwrap_error: None,
             installed_versions: vec![EXPECTED_HELPER_VERSION.to_string()],
             expected_helper_sha256: None,
             canonical_root: Some("/srv/app".into()),

@@ -5578,7 +5578,7 @@ div.settings-toggle-row{cursor:default}
 .workbench-ssh-probe-card.is-ready{border-color:var(--ok-line);background:var(--ok-bg)}
 .workbench-ssh-probe-card.is-error{border-color:var(--danger);background:var(--danger-bg)}
 .workbench-ssh-probe-summary{margin:0;font-size:12.5px;color:var(--text-strong)}
-.workbench-ssh-fp{margin:0;font-family:var(--font-mono);font-size:11.5px;color:var(--muted);word-break:break-all}
+.workbench-ssh-fp{margin:0;font-family:var(--font-mono);font-size:11.5px;color:var(--muted);white-space:pre-line;word-break:break-word}
 .workbench-ssh-browser{display:flex;flex-direction:column;gap:6px;padding:8px 10px;border:1px solid var(--line-soft);border-radius:var(--radius-sm);background:var(--soft)}
 .workbench-ssh-browser[hidden]{display:none}
 .workbench-ssh-browser-bar{margin:0}

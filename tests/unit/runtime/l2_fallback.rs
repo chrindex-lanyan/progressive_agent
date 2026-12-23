@@ -279,7 +279,7 @@ async fn local_summary_wire_over_window_shrinks_a_carried_prefix_extension() {
     .await;
     for content in [
         "a".repeat(900_000),
-        "b".repeat(331_875),
+        "b".repeat(200_000),
         "\"".repeat(QUOTES),
         "short tail".into(),
     ] {
@@ -294,7 +294,7 @@ async fn local_summary_wire_over_window_shrinks_a_carried_prefix_extension() {
     // With the first summary alone, b + quotes + this recent tail still
     // exceed the main window. The whole next delta cannot fit either, but
     // summarizing just b makes enough room without cutting any recent text.
-    context_turn(&f, &"x".repeat(111_000), false).await;
+    context_turn(&f, &"x".repeat(120_000), false).await;
     assert!(
         !controls(&f).await.budget_exhausted,
         "the shorter extension should admit main"
@@ -332,7 +332,7 @@ async fn local_summary_wire_over_window_shrinks_a_carried_prefix_extension() {
         );
         let entries = data["messages"].as_array().unwrap();
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0]["message"]["content"], "b".repeat(331_875));
+        assert_eq!(entries[0]["message"]["content"], "b".repeat(200_000));
     }
     check_frozen_export(&f);
 
@@ -367,7 +367,7 @@ async fn ctx04_strict_overflow_spends_one_extension_and_grows_coverage() {
             l2_reply("second wider"),
             text("main after extension"),
         ],
-        &[132_000, 102_000, 190_000, 1_000, 1_000],
+        &[132_000, 102_000, 150_000, 1_000, 1_000],
     )
     .await;
     context_turn(&f, "trigger one extension", false).await;
@@ -443,7 +443,7 @@ async fn ctx04_no_new_legal_end_keeps_the_first_candidate_for_window_fallback() 
             l2_reply("only bounded summary"),
             text("main within provider window"),
         ],
-        &[132_000, 217_850, 1_000, 1_000, 1_000],
+        &[132_000, 175_800],
     )
     .await;
     context_turn(&f, "no legal extension end", false).await;
@@ -472,7 +472,7 @@ async fn ctx04_extension_failure_keeps_the_first_candidate_without_a_third_call(
             text("not a summary output"),
             text("main after rejected extension"),
         ],
-        &[132_000, 102_000, 116_500, 1_000, 1_000],
+        &[132_000, 102_000, 72_500, 1_000, 1_000],
     )
     .await;
     context_turn(&f, "extension output is invalid", false).await;
@@ -555,10 +555,11 @@ async fn l2_plan_uses_the_same_adaptive_recent_keep_as_l1() {
 }
 
 const DECLARED_WINDOW: u32 = 220_000;
-// With a 220K token window, 292_500 3-byte hiragana chars ('あ' = 877.5 KB < 1 MiB journal
-// line) estimate as ~220K tokens under the 4.0 B/tok other-script estimator and land inside
-// the exact 1% window fallback band (strict 219_616 ..= fallback 221_816).
-const NEAR_TAIL: usize = 292_500;
+// With a 220K token window (80% hard cap = 176_000), 234_800 3-byte hiragana chars
+// ('あ' = 704.4 KB < 1 MiB journal line) estimate as ~176.1K tokens under the 4.0 B/tok
+// other-script estimator and land inside the exact 1% window fallback band
+// (strict 176_000 ..= fallback 178_200).
+const NEAR_TAIL: usize = 234_800;
 const CJK_MARKERS: [char; 10] = ['甲', '乙', '丙', '丁', '戊', '己', '庚', '辛', '壬', '癸'];
 
 async fn install_declared_deepseek(f: &mut Fixture, output_tokens: u32) {

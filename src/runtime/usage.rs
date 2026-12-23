@@ -381,14 +381,8 @@ fn predicted_compaction_trigger(
         .unwrap_or(0);
     let budget = crate::compaction::ContextBudget::new(window, reserve, operator_cap);
     let strict_limit_tokens = budget.main_strict_limit();
-    let soft_limit_ratio = budget.soft_pressure_token_limit();
-    let pressure_threshold_tokens = crate::compaction::pressure_threshold(
-        budget.model_window,
-        budget.output_reserve,
-        budget.input_budget_tokens() as usize,
-    );
-    let soft_pressure_tokens =
-        pressure_threshold_tokens.map_or(soft_limit_ratio, |pt| (pt as u64).min(soft_limit_ratio));
+    let soft_pressure_tokens = budget.soft_pressure_token_limit();
+    let pressure_threshold_tokens = (soft_pressure_tokens > 0).then_some(soft_pressure_tokens);
     let (current_input_tokens, current_source) = current_input;
     let soft_pressure_percent = match (current_input_tokens, soft_pressure_tokens) {
         (Some(current), soft) if soft > 0 => {

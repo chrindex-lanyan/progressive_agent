@@ -1028,19 +1028,15 @@ impl RuntimeService {
         step: &Step,
         body_input_tokens: u64,
         anchor: Option<crate::compaction::ProtocolTokenAnchor>,
-    ) -> (bool, Option<usize>, u64, &'static str) {
+    ) -> (bool, Option<u64>, u64, &'static str) {
         let budget = Self::context_budget(step);
         let (calibrated, source) =
             crate::compaction::calibrate_input_tokens(body_input_tokens, anchor);
-        let threshold = crate::compaction::pressure_threshold(
-            budget.model_window,
-            budget.output_reserve,
-            budget.input_budget_tokens() as usize,
-        );
-        // Proactive pressure trips at min(80% window / 64 Ki headroom, 90% strict
-        // input limit) using protocol-calibrated tokens when available.
-        let under_pressure = threshold.is_some_and(|limit| calibrated >= limit as u64)
-            || calibrated >= budget.soft_pressure_token_limit();
+        let soft_limit = budget.soft_pressure_token_limit();
+        // Proactive pressure trips at 85% of the hard gate (capped at 500K by
+        // default on large windows) using protocol-calibrated tokens when available.
+        let under_pressure = soft_limit > 0 && calibrated >= soft_limit;
+        let threshold = (soft_limit > 0).then_some(soft_limit);
         (under_pressure, threshold, calibrated, source)
     }
 
@@ -1115,11 +1111,10 @@ impl RuntimeService {
         let budget = Self::context_budget(step);
         let (under_pressure, threshold, calibrated_input, calibrated_source) =
             Self::compaction_pressure(step, body_input_tokens, raw_anchor);
-        let effective_soft_limit = threshold.map_or(budget.soft_pressure_token_limit(), |limit| {
-            (limit as u64).min(budget.soft_pressure_token_limit())
-        });
+        let effective_soft_limit = budget.soft_pressure_token_limit();
         let prev_main_pv = Self::last_main_snapshot_pv(&history, step, checkpoint_id);
         let stay_compacted = matches!(prev_main_pv, Some(3 | 4))
+            && effective_soft_limit > 0
             && calibrated_input >= effective_soft_limit.saturating_mul(95) / 100;
         let stay_l2 = prev_main_pv == Some(4) && stay_compacted;
         if raw_fits && !manual && !under_pressure && !stay_compacted && !overflow_recovery {

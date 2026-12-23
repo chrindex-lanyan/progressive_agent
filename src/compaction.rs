@@ -385,16 +385,7 @@ impl Default for CompactionSettings {
     }
 }
 
-/// Soft pressure follows DSH's 80% model-window cap and 64 Ki-token headroom.
-/// A small route with no room for headroom falls back to hard-gate compaction.
-pub(crate) fn pressure_threshold(window: u32, output: u32, input_cap: usize) -> Option<usize> {
-    let with_headroom = window.checked_sub(output)?.checked_sub(65_536)?;
-    let ratio_limit = (u64::from(window) * 4 / 5) as usize;
-    let threshold = ratio_limit.min(with_headroom as usize).min(input_cap);
-    (threshold > 0).then_some(threshold)
-}
-
-/// DSH-inspired legacy byte density helper retained for existing callers/tests.
+/// Legacy byte density helper retained for existing callers/tests.
 #[cfg(test)]
 pub(crate) fn pressure_input_tokens(provider_body_bytes: usize) -> usize {
     provider_body_bytes.div_ceil(4).saturating_add(256)
@@ -939,8 +930,22 @@ pub(crate) struct ContextBudget {
     pub operator_cap: Option<usize>,
 }
 
+/// Hard-gate input ceiling ratio (80% of `effective_window`).
+/// Reserves at least 20% headroom below the effective window (in addition to
+/// deducting `output_reserve + 256` whenever output exceeds 20%) so requests
+/// trigger hard compaction well before the provider's real context cliff.
+pub(crate) const HARD_LIMIT_WINDOW_RATIO_NUM: u64 = 4;
+pub(crate) const HARD_LIMIT_WINDOW_RATIO_DEN: u64 = 5;
+
+/// Proactive soft-pressure ratio relative to `main_strict_limit` (85% of hard
+/// ceiling, i.e. 68% of `effective_window` when hard ceiling is at its 80%
+/// ratio cap), leaving a smooth 15% buffer between soft and hard compaction
+/// across all window sizes.
+pub(crate) const SOFT_PRESSURE_STRICT_RATIO_NUM: u64 = 17;
+pub(crate) const SOFT_PRESSURE_STRICT_RATIO_DEN: u64 = 20;
+
 /// Default soft-compaction sweet-spot ceiling (500K input tokens) when no
-/// explicit `context_budget_tokens` is configured on >500K-window models
+/// explicit `context_budget_tokens` is configured on large-window models
 /// (such as 1M-window models whose reasoning quality degrades past ~500K).
 /// Explicit user `context_budget_tokens` (`Some(cap)`) overrides this ceiling.
 pub(crate) const DEFAULT_SOFT_PRESSURE_CEILING_TOKENS: u64 = 500_000;
@@ -968,10 +973,14 @@ impl ContextBudget {
             .saturating_sub(u64::from(self.output_reserve))
     }
 
-    /// Strict conservative body-byte limit (`body + output + 256 <= effective_window`).
+    /// Strict hard-gate input limit:
+    /// `min(effective_window - output_reserve - 256, 80% * model_window)`.
     pub(crate) fn main_strict_limit(self) -> u64 {
-        self.input_budget_tokens()
-            .saturating_sub(FIXED_WIRE_MARGIN_BYTES)
+        input_limit_bytes(
+            self.effective_window(),
+            u64::from(self.model_window),
+            u64::from(self.output_reserve),
+        )
     }
 
     /// Whether `input_tokens` exceeds the explicit operator cap (including when
@@ -1001,12 +1010,14 @@ impl ContextBudget {
         (limit > strict).then_some(limit)
     }
 
-    /// Proactive token pressure threshold: 90% of `main_strict_limit`, capped
-    /// at `DEFAULT_SOFT_PRESSURE_CEILING_TOKENS` (500K) when no explicit
+    /// Proactive token pressure threshold: 85% of `main_strict_limit` (68% of
+    /// `effective_window` when the 80% hard cap governs), capped at
+    /// `DEFAULT_SOFT_PRESSURE_CEILING_TOKENS` (500K) when no explicit
     /// `operator_cap` (`context_budget_tokens`) is configured.
     pub(crate) fn soft_pressure_token_limit(self) -> u64 {
         let strict = self.main_strict_limit();
-        let ratio_limit = strict.saturating_sub(strict / 10);
+        let ratio_limit =
+            strict.saturating_mul(SOFT_PRESSURE_STRICT_RATIO_NUM) / SOFT_PRESSURE_STRICT_RATIO_DEN;
         if self.operator_cap.is_none() {
             ratio_limit.min(DEFAULT_SOFT_PRESSURE_CEILING_TOKENS)
         } else {
@@ -1956,6 +1967,11 @@ pub fn validate_plan(plan: &Plan) -> Result<(), PlanError> {
         gate.window_tokens,
         gate.output_reserve_tokens,
     );
+    let legacy_strict_limit = legacy_input_limit_bytes(
+        gate.budget_tokens,
+        gate.window_tokens,
+        gate.output_reserve_tokens,
+    );
     let overhead = gate
         .output_reserve_tokens
         .saturating_add(FIXED_WIRE_MARGIN_BYTES);
@@ -1972,7 +1988,7 @@ pub fn validate_plan(plan: &Plan) -> Result<(), PlanError> {
         return Err(PlanError::InvalidPlan);
     }
     let measured_after = after_input;
-    let expected_limit = if let Some(fallback) = &gate.window_fallback {
+    let limit_matches = if let Some(fallback) = &gate.window_fallback {
         if fallback
             .explicit_input_cap
             .is_some_and(|cap| !(1..=16_777_216).contains(&cap))
@@ -1983,29 +1999,36 @@ pub fn validate_plan(plan: &Plan) -> Result<(), PlanError> {
             .explicit_input_cap
             .unwrap_or(gate.window_tokens)
             .min(gate.window_tokens);
-        if gate.budget_tokens != effective_window
-            || strict_limit == 0
-            || measured_after <= strict_limit
-        {
+        if gate.budget_tokens != effective_window {
             return Err(PlanError::InvalidPlan);
         }
-        let limit = l2_window_fallback_limit(
+        let current_fallback = l2_window_fallback_limit(
             gate.window_tokens,
             gate.output_reserve_tokens,
             fallback.explicit_input_cap,
         );
-        if limit <= strict_limit {
-            return Err(PlanError::InvalidPlan);
-        }
-        limit
+        let legacy_fallback = legacy_l2_window_fallback_limit(
+            gate.window_tokens,
+            gate.output_reserve_tokens,
+            fallback.explicit_input_cap,
+        );
+        let matches_current = strict_limit > 0
+            && current_fallback > strict_limit
+            && measured_after > strict_limit
+            && gate.input_limit_bytes == current_fallback;
+        let matches_legacy = legacy_strict_limit > 0
+            && legacy_fallback > legacy_strict_limit
+            && measured_after > legacy_strict_limit
+            && gate.input_limit_bytes == legacy_fallback;
+        matches_current || matches_legacy
     } else {
-        strict_limit
+        gate.input_limit_bytes == strict_limit || gate.input_limit_bytes == legacy_strict_limit
     };
     if gate.estimator != ESTIMATOR
         || gate.budget_tokens == 0
         || gate.window_tokens == 0
         || gate.input_limit_bytes == 0
-        || gate.input_limit_bytes != expected_limit
+        || !limit_matches
         || gate.after_body_bytes == 0
         || gate.after_body_bytes >= gate.before_body_bytes
         || measured_after > gate.input_limit_bytes
@@ -2188,24 +2211,36 @@ pub fn decode_plan(bytes: &[u8]) -> Result<Plan, PlanError> {
     Ok(plan)
 }
 
-/// Bytes allowed in the transformed request body under the existing two-gate
-/// policy: token budget minus the output reserve plus the 256-byte margin, and
-/// the model window minus the same margin.
-pub fn input_limit_bytes(
+/// Legacy (pre-80%-cap) input limit formula retained so persisted journal
+/// plans recorded by earlier versions continue to pass replay validation.
+pub(crate) fn legacy_input_limit_bytes(
     budget_tokens: u64,
     window_tokens: u64,
     output_reserve_tokens: u64,
 ) -> u64 {
     budget_tokens
-        .saturating_sub(output_reserve_tokens.saturating_add(256))
-        .min(window_tokens.saturating_sub(256))
+        .saturating_sub(output_reserve_tokens.saturating_add(FIXED_WIRE_MARGIN_BYTES))
+        .min(window_tokens.saturating_sub(FIXED_WIRE_MARGIN_BYTES))
 }
 
-/// Output-reserving window fallback limit. After a validated L2 reduction on
-/// a declared window, allows up to `min(1% * window, 16 KiB)` overrun above the
-/// strict input limit while never exceeding the operator cap (minus output and
-/// fixed margin) or the 2 MiB wire ceiling.
-pub(crate) fn l2_window_fallback_limit(window: u64, output: u64, explicit_cap: Option<u64>) -> u64 {
+/// Strict input token limit under the two-gate policy:
+/// `min(budget - output - 256, window - 256, 80% * window)`.
+/// The 80% ceiling caps the model's declared window so requests leave at least
+/// 20% headroom below the provider cliff, while an explicit smaller operator
+/// cap (`budget_tokens < window_tokens`) is honored directly minus
+/// `output_reserve + 256` without double-shrinking.
+pub fn input_limit_bytes(
+    budget_tokens: u64,
+    window_tokens: u64,
+    output_reserve_tokens: u64,
+) -> u64 {
+    let window_ratio_cap =
+        window_tokens.saturating_mul(HARD_LIMIT_WINDOW_RATIO_NUM) / HARD_LIMIT_WINDOW_RATIO_DEN;
+    legacy_input_limit_bytes(budget_tokens, window_tokens, output_reserve_tokens)
+        .min(window_ratio_cap)
+}
+
+fn legacy_l2_window_fallback_limit(window: u64, output: u64, explicit_cap: Option<u64>) -> u64 {
     if window <= output.saturating_add(FIXED_WIRE_MARGIN_BYTES) {
         return 0;
     }
@@ -2218,6 +2253,29 @@ pub(crate) fn l2_window_fallback_limit(window: u64, output: u64, explicit_cap: O
         .min(explicit_cap.map_or(u64::MAX, |cap| {
             cap.saturating_sub(output)
                 .saturating_sub(FIXED_WIRE_MARGIN_BYTES)
+        }))
+}
+
+/// Output-reserving window fallback limit. After a validated L2 reduction on
+/// a declared window, allows up to `min(1% * window, 16 KiB)` overrun above the
+/// strict input limit while never exceeding an explicit operator cap or the
+/// 2 MiB wire ceiling.
+pub(crate) fn l2_window_fallback_limit(window: u64, output: u64, explicit_cap: Option<u64>) -> u64 {
+    let strict = input_limit_bytes(window, window, output);
+    if strict == 0 {
+        return 0;
+    }
+    let margin = (window / 100).min(MAX_WINDOW_FALLBACK_OVERRUN_BYTES);
+    strict
+        .saturating_add(margin)
+        .min(MAX_WINDOW_FALLBACK_WIRE_BYTES)
+        .min(explicit_cap.map_or(u64::MAX, |cap| {
+            if cap <= window {
+                input_limit_bytes(cap, window, output)
+            } else {
+                cap.saturating_sub(output)
+                    .saturating_sub(FIXED_WIRE_MARGIN_BYTES)
+            }
         }))
 }
 

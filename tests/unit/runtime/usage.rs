@@ -729,7 +729,7 @@ fn predicted_trigger_prefers_protocol_prompt_tokens_and_calibrates() {
     );
     let trig = &projected["compaction"]["predicted_trigger"];
     assert_eq!(trig["unit"], "tokens");
-    assert_eq!(trig["strict_limit_tokens"], 868_672);
+    assert_eq!(trig["strict_limit_tokens"], 800_000);
     assert_eq!(trig["soft_pressure_tokens"], 500_000);
     assert_eq!(trig["current_input_tokens"], 31_686);
     assert_eq!(trig["current_source"], "protocol");
@@ -829,7 +829,7 @@ fn compaction_history_marks_unchanged_pv3_as_reused_and_subtracts_reserve_for_tr
         });
         s
     };
-    // before_total = 900_000 -> input_before = 900_000 - 131_072 - 256 = 768_672 <= strict_limit 868_672
+    // before_total = 900_000 -> input_before = 900_000 - 131_072 - 256 = 768_672 <= strict_limit 800_000
     // so trigger must be "soft_pressure", NOT falsely labeled "hard_gate".
     let s1 = mk_pv3(10, 57, 250_000, 900_000, 790_000);
     let s2 = mk_pv3(11, 57, 250_000, 902_000, 792_000);

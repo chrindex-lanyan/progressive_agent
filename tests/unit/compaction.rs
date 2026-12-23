@@ -1037,9 +1037,26 @@ fn l2_fallback_gate_eliminates_dead_zone_and_stays_monotone() {
         plan
     };
 
-    // 1M / 8192: strict = 991,552, fallback = 1,001,552 (no dead zone in [991_553, 999_744]).
+    // 1M / 8192: strict = 800,000 (80% cap), fallback = 810,000 (no dead zone).
     let mut strict_plan = v2_plan();
     strict_plan.gate = PlanGate {
+        input_limit_bytes: 800_000,
+        budget_tokens: 1_000_000,
+        window_tokens: 1_000_000,
+        output_reserve_tokens: 8_192,
+        before_body_bytes: 1_100_000,
+        after_body_bytes: 800_000,
+        before_estimate_tokens: 1_100_000 + 8_192 + 256,
+        after_estimate_tokens: 800_000 + 8_192 + 256,
+        estimator: ESTIMATOR.into(),
+        window_fallback: None,
+    };
+    strict_plan.l2 = Some(l2_segment(&strict_plan.gate));
+    assert!(encode_plan(&strict_plan).is_ok());
+
+    // Legacy persisted plans recorded before the 80% hard cap remain replay-valid.
+    let mut legacy_strict_plan = v2_plan();
+    legacy_strict_plan.gate = PlanGate {
         input_limit_bytes: 991_552,
         budget_tokens: 1_000_000,
         window_tokens: 1_000_000,
@@ -1051,43 +1068,43 @@ fn l2_fallback_gate_eliminates_dead_zone_and_stays_monotone() {
         estimator: ESTIMATOR.into(),
         window_fallback: None,
     };
-    strict_plan.l2 = Some(l2_segment(&strict_plan.gate));
-    assert!(encode_plan(&strict_plan).is_ok());
+    legacy_strict_plan.l2 = Some(l2_segment(&legacy_strict_plan.gate));
+    assert!(encode_plan(&legacy_strict_plan).is_ok());
 
-    for valid_after in [991_553, 995_000, 999_744, 1_001_552] {
+    for valid_after in [800_001, 805_000, 810_000] {
         let plan = make_fallback(1_000_000, 8_192, None, valid_after);
         assert_eq!(decode_plan(&encode_plan(&plan).unwrap()).unwrap(), plan);
     }
     // At or below strict must use v2, not v3.
-    assert!(encode_plan(&make_fallback(1_000_000, 8_192, None, 991_552)).is_err());
-    // Above fallback (including old unreserved 1,005,000) must be rejected.
-    assert!(encode_plan(&make_fallback(1_000_000, 8_192, None, 1_001_553)).is_err());
+    assert!(encode_plan(&make_fallback(1_000_000, 8_192, None, 800_000)).is_err());
+    // Above fallback must be rejected.
+    assert!(encode_plan(&make_fallback(1_000_000, 8_192, None, 810_001)).is_err());
     assert!(encode_plan(&make_fallback(1_000_000, 8_192, None, 1_005_000)).is_err());
 
     // budget_tokens = window + output is rejected for fallback plans.
-    let mut bad_budget = make_fallback(1_000_000, 8_192, None, 995_000);
+    let mut bad_budget = make_fallback(1_000_000, 8_192, None, 805_000);
     bad_budget.gate.budget_tokens = 1_008_192;
     assert!(encode_plan(&bad_budget).is_err());
 
     // Large output reserves (64K / 128K) keep bounded 1% fallback.
     assert!(encode_plan(&make_fallback(256_000, 64_000, None, 194_304)).is_ok());
     assert!(encode_plan(&make_fallback(256_000, 64_000, None, 194_305)).is_err());
-    assert!(encode_plan(&make_fallback(1_000_000, 128_000, None, 881_744)).is_ok());
-    assert!(encode_plan(&make_fallback(1_000_000, 128_000, None, 881_745)).is_err());
+    assert!(encode_plan(&make_fallback(1_000_000, 128_000, None, 810_000)).is_ok());
+    assert!(encode_plan(&make_fallback(1_000_000, 128_000, None, 810_001)).is_err());
 
     // Zero strict room rejects fallback even if margin > 256.
     assert!(encode_plan(&make_fallback(64_000, 64_000, None, 1)).is_err());
 
     // An explicit cap still wins even when it is above the model window.
-    let mut capped = make_fallback(1_000_000, 4_096, Some(1_000_900), 996_000);
-    assert_eq!(capped.gate.input_limit_bytes, 996_548);
+    let mut capped = make_fallback(256_000, 64_000, Some(257_000), 192_000);
+    assert_eq!(capped.gate.input_limit_bytes, 192_744);
     assert_eq!(
         plan_summary(&capped)["admission"],
         "provider_window_fallback"
     );
     assert!(encode_plan(&capped).is_ok());
-    capped.gate.after_body_bytes = 996_549;
-    capped.gate.after_estimate_tokens = 996_549 + 4_096 + 256;
+    capped.gate.after_body_bytes = 192_745;
+    capped.gate.after_estimate_tokens = 192_745 + 64_000 + 256;
     assert!(encode_plan(&capped).is_err());
 }
 
@@ -1449,10 +1466,20 @@ fn l2_summary_budget_and_wire_limits_are_exact() {
 
 #[test]
 fn context_budget_scheme_a_derives_consistent_monotone_limits() {
-    // 256K/64K: effective_window = min(window, cap); output deducted from both.
+    // 64K/8K and 128K/8K: 80% hard cap and 85% soft ratio stay strictly monotone.
+    let b64 = ContextBudget::new(64_000, 8_192, None);
+    assert_eq!(b64.main_strict_limit(), 51_200);
+    assert_eq!(b64.soft_pressure_byte_limit(), 43_520);
+
+    let b128 = ContextBudget::new(128_000, 8_192, None);
+    assert_eq!(b128.main_strict_limit(), 102_400);
+    assert_eq!(b128.soft_pressure_byte_limit(), 87_040);
+    assert!(b128.soft_pressure_byte_limit() > b64.soft_pressure_byte_limit());
+
+    // 256K/64K: output reserve (25%) exceeds 20%, so output deduction governs.
     let b256 = ContextBudget::new(256_000, 64_000, None);
     assert_eq!(b256.main_strict_limit(), 191_744);
-    assert_eq!(b256.soft_pressure_byte_limit(), 172_570);
+    assert_eq!(b256.soft_pressure_byte_limit(), 162_982);
     assert!(b256.soft_pressure_byte_limit() < b256.main_strict_limit() as usize);
     assert_eq!(b256.window_fallback_limit(), Some(194_304));
     assert_eq!(
@@ -1464,34 +1491,44 @@ fn context_budget_scheme_a_derives_consistent_monotone_limits() {
         None
     );
     assert!(ContextBudget::new(256_000, 64_000, Some(256_000)).exceeds_operator_cap(191_745));
-    // Under Scheme A, cap = 150K caps total window (150K - 64K - 256 = 85,744).
+    // Under Scheme A, cap = 150K caps total window (150K - 64K - 256 = 85,744 < 80% * 150K).
     let capped = ContextBudget::new(256_000, 64_000, Some(150_000));
     assert_eq!(capped.effective_window(), 150_000);
     assert_eq!(capped.main_strict_limit(), 85_744);
     assert_eq!(capped.summary_input_budget(), 83_952 * 24 / 5);
     assert_eq!(capped.window_fallback_limit(), None);
 
+    // 500K/64K: 80% hard cap = 400K, 85% soft = 340K.
     let b500 = ContextBudget::new(500_000, 64_000, None);
-    assert_eq!(b500.main_strict_limit(), 435_744);
-    assert_eq!(b500.soft_pressure_byte_limit(), 392_170);
-    assert_eq!(b500.window_fallback_limit(), Some(440_744));
+    assert_eq!(b500.main_strict_limit(), 400_000);
+    assert_eq!(b500.soft_pressure_byte_limit(), 340_000);
+    assert_eq!(b500.window_fallback_limit(), Some(405_000));
 
+    // 1M/128K: 80% hard cap = 800K, default soft sweet spot capped at 500K.
     let b1m = ContextBudget::new(1_000_000, 128_000, None);
-    assert_eq!(b1m.main_strict_limit(), 871_744);
+    assert_eq!(b1m.main_strict_limit(), 800_000);
     assert_eq!(b1m.soft_pressure_byte_limit(), 500_000);
-    assert_eq!(b1m.window_fallback_limit(), Some(881_744));
+    assert_eq!(b1m.window_fallback_limit(), Some(810_000));
 
     // Explicit user cap overrides the default 500K soft-pressure sweet-spot ceiling.
     let b1m_explicit = ContextBudget::new(1_000_000, 128_000, Some(1_000_000));
-    assert_eq!(b1m_explicit.soft_pressure_byte_limit(), 784_570);
+    assert_eq!(b1m_explicit.main_strict_limit(), 800_000);
+    assert_eq!(b1m_explicit.soft_pressure_byte_limit(), 680_000);
+    assert_eq!(b1m_explicit.window_fallback_limit(), None);
 
-    // A cap above window does not raise effective_window, but caps the fallback.
-    let over = ContextBudget::new(1_000_000, 128, Some(1_000_900));
-    assert_eq!(over.effective_window(), 1_000_000);
-    assert_eq!(over.main_strict_limit(), 999_616);
-    assert_eq!(over.window_fallback_limit(), Some(1_000_516));
-    assert!(!over.exceeds_operator_cap(1_000_000));
-    assert!(over.exceeds_operator_cap(1_000_517));
+    // A cap above window does not raise effective_window, and still caps fallback when binding.
+    let over = ContextBudget::new(256_000, 64_000, Some(257_000));
+    assert_eq!(over.effective_window(), 256_000);
+    assert_eq!(over.main_strict_limit(), 191_744);
+    assert_eq!(over.window_fallback_limit(), Some(192_744));
+    assert!(!over.exceeds_operator_cap(192_744));
+    assert!(over.exceeds_operator_cap(192_745));
+
+    // Explicit cap below 80% * model_window is honored directly (minus output + 256)
+    // without double-shrinking.
+    let explicit_small = ContextBudget::new(1_000_000, 128_000, Some(600_000));
+    assert_eq!(explicit_small.main_strict_limit(), 471_744);
+    assert_eq!(explicit_small.soft_pressure_token_limit(), 400_982);
 
     // Exhausted windows yield zero strict room and no window fallback.
     let tiny = ContextBudget::new(1_024, 2_048, None);
@@ -1514,12 +1551,17 @@ fn default_compaction_and_dsh_pressure_boundaries() {
             .enabled
     );
     assert_eq!(
-        pressure_threshold(1_000_000, 128_000, usize::MAX),
-        Some(800_000)
+        ContextBudget::new(1_000_000, 128_000, None).soft_pressure_token_limit(),
+        500_000
     );
-    assert_eq!(pressure_threshold(128_000, 8_192, usize::MAX), Some(54_272));
-    assert_eq!(pressure_threshold(128_000, 8_192, 40_000), Some(40_000));
-    assert_eq!(pressure_threshold(65_536, 1, usize::MAX), None);
+    assert_eq!(
+        ContextBudget::new(128_000, 8_192, None).soft_pressure_token_limit(),
+        87_040
+    );
+    assert_eq!(
+        ContextBudget::new(128_000, 8_192, Some(64_000)).soft_pressure_token_limit(),
+        47_219
+    );
     assert_eq!(pressure_input_tokens(1_025), 513);
 }
 
@@ -2087,7 +2129,7 @@ fn validate_plan_accepts_l1_l2_and_fallback_and_rejects_wire_overrun() {
         .expect("l1 draft")
     };
     let gate = PlanGate {
-        input_limit_bytes: 868_672,
+        input_limit_bytes: 800_000,
         budget_tokens: 1_000_000,
         window_tokens: 1_000_000,
         output_reserve_tokens: 131_072,
@@ -2119,15 +2161,15 @@ fn validate_plan_accepts_l1_l2_and_fallback_and_rejects_wire_overrun() {
     plan_v2.l2 = Some(l2_segment(&gate));
     validate_plan(&plan_v2).expect("v2 strict L2 plan is valid");
 
-    // v3: 1% window fallback L2 plan.
+    // v3: 1% window fallback L2 plan (800K + 10K = 810K).
     let fallback_limit = l2_window_fallback_limit(1_000_000, 131_072, None);
-    assert_eq!(fallback_limit, 868_672 + 10_000);
+    assert_eq!(fallback_limit, 800_000 + 10_000);
     let mut gate_v3 = gate.clone();
     gate_v3.input_limit_bytes = fallback_limit;
     gate_v3.before_body_bytes = 4_000_000;
     gate_v3.after_body_bytes = 3_490_000;
     gate_v3.before_estimate_tokens = 950_000 + 131_072 + 256;
-    gate_v3.after_estimate_tokens = 872_000 + 131_072 + 256;
+    gate_v3.after_estimate_tokens = 805_000 + 131_072 + 256;
     gate_v3.window_fallback = Some(L2WindowFallback {
         explicit_input_cap: None,
     });
@@ -2136,6 +2178,13 @@ fn validate_plan_accepts_l1_l2_and_fallback_and_rejects_wire_overrun() {
     plan_v3.gate = gate_v3.clone();
     plan_v3.l2 = Some(l2_segment(&gate_v3));
     validate_plan(&plan_v3).expect("v3 1% fallback L2 plan is valid");
+
+    // Legacy v3 persisted plan (pre-80%-cap: 868_672 + 10_000 = 878_672) remains replay-valid.
+    let mut legacy_v3 = plan_v3.clone();
+    legacy_v3.gate.input_limit_bytes = 868_672 + 10_000;
+    legacy_v3.gate.after_estimate_tokens = 872_000 + 131_072 + 256;
+    legacy_v3.l2 = Some(l2_segment(&legacy_v3.gate));
+    validate_plan(&legacy_v3).expect("legacy pre-80%-cap v3 plan stays replay-valid");
 
     // Reject v3 if after_input actually fits strict_limit.
     let mut bad_v3 = plan_v3;

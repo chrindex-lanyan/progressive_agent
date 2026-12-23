@@ -1207,6 +1207,12 @@ impl Core {
         .map_err(|_| internal())?
     }
 
+    pub(crate) fn set_web_read_proxy(&self, proxy: Option<String>) {
+        if let Some(runtime) = self.runtime.get() {
+            runtime.set_web_read_proxy(proxy);
+        }
+    }
+
     pub(crate) async fn reload_harness_settings_from_disk(&self) -> Result<(), RpcError> {
         let state = self.harness_state()?;
         if self.stopping.load(Ordering::Acquire) {

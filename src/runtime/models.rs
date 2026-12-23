@@ -83,6 +83,7 @@ impl RuntimeService {
             tools,
             instruction_user_file: RwLock::new(default_instruction_user_file()),
             skill_user_dir: RwLock::new(skills::default_user_dir()),
+            web_read_proxy: RwLock::new(None),
             history_access: OnceLock::new(),
             jobs: OnceLock::new(),
             team_member_runs: OnceLock::new(),

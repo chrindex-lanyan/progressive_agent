@@ -208,7 +208,8 @@ pub(super) async fn call(
     let admitted = Instant::now();
     let deadline = admitted + READ_TIMEOUT;
     let cancel = runtime.token(session, run)?.child_token();
-    let read = web_read::fetch(&request, &cancel, deadline);
+    let proxy = runtime.web_read_proxy();
+    let read = web_read::fetch(&request, proxy.as_deref(), &cancel, deadline);
     tokio::pin!(read);
     let result = tokio::select! {
         biased;
@@ -247,6 +248,9 @@ pub(super) async fn call(
                 let mut outcome = failure(error.code(), status);
                 if let Some(status) = error.http_status() {
                     outcome.result["http_status"] = json!(status);
+                }
+                if let Some(detail) = error.detail() {
+                    outcome.result["detail"] = json!(detail);
                 }
                 outcome
             }

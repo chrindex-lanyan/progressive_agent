@@ -689,6 +689,12 @@ fn params<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, RpcError> {
     serde_json::from_value(value).map_err(|_| RpcError::invalid_params("invalid worker params"))
 }
 
+fn deserialize_patch_option<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
 /// Internal hot-reload control frame sent only by the Workbench supervisor over
 /// the private worker stdio pipe after host-global settings are persisted.
 #[derive(serde::Serialize, Deserialize)]
@@ -702,6 +708,12 @@ pub(crate) struct WorkerReloadSettings {
     pub mcp: bool,
     #[serde(default)]
     pub mcp_refresh_server: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_patch_option"
+    )]
+    pub web_read_proxy: Option<Option<String>>,
 }
 
 async fn client_control(
@@ -749,6 +761,9 @@ async fn client_control(
             if args.mcp || args.mcp_refresh_server.is_some() {
                 core.reload_mcp_settings_from_disk(args.mcp_refresh_server.as_deref())
                     .await?;
+            }
+            if let Some(proxy) = args.web_read_proxy {
+                core.set_web_read_proxy(proxy);
             }
             Ok(json!({}))
         }
@@ -801,6 +816,8 @@ pub(crate) struct WorkspaceForward {
     #[serde(default = "default_blackboard_enabled")]
     pub blackboard_enabled_by_default: bool,
     #[serde(default)]
+    pub web_read_proxy: Option<String>,
+    #[serde(default)]
     pub workspace_id: Option<Uuid>,
 }
 
@@ -809,6 +826,7 @@ async fn forward(core: &Core, instance: Uuid, value: Value) -> Result<Value, Rpc
     if let Some(workspace) = frame.workspace_id {
         core.bind_workbench_route(workspace)?;
     }
+    core.set_web_read_proxy(frame.web_read_proxy);
     core.dispatch_from_workspace_host(
         instance,
         wire::ForwardRequest {

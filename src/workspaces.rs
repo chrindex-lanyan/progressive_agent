@@ -298,6 +298,7 @@ struct Host {
     provider_gen: AtomicU64,
     harness_gen: AtomicU64,
     mcp_gen: AtomicU64,
+    global_gen: AtomicU64,
     credential_reservations: Vec<(PathBuf, PathBuf)>,
     remove_env: Vec<String>,
     slots: Mutex<HashMap<Uuid, Arc<Slot>>>,
@@ -364,6 +365,7 @@ impl Host {
         let mut p_seen = self.provider_gen.load(Ordering::SeqCst);
         let mut h_seen = self.harness_gen.load(Ordering::SeqCst);
         let mut m_seen = self.mcp_gen.load(Ordering::SeqCst);
+        let mut g_seen = self.global_gen.load(Ordering::SeqCst);
         let worker = Worker::start(self, record).await?;
         loop {
             if self.stop.is_cancelled() {
@@ -371,22 +373,30 @@ impl Host {
                 worker.reaped.cancelled().await;
                 return Err(unavailable());
             }
-            let (p_now, h_now, m_now) = {
+            let (p_now, h_now, m_now, g_now) = {
                 let mut live = slot.live.lock().unwrap();
                 let p_now = self.provider_gen.load(Ordering::SeqCst);
                 let h_now = self.harness_gen.load(Ordering::SeqCst);
                 let m_now = self.mcp_gen.load(Ordering::SeqCst);
-                if p_now == p_seen && h_now == h_seen && m_now == m_seen {
+                let g_now = self.global_gen.load(Ordering::SeqCst);
+                if p_now == p_seen && h_now == h_seen && m_now == m_seen && g_now == g_seen {
                     *live = Some(worker.clone());
                     *current = Some(worker.clone());
                     return Ok(worker);
                 }
-                (p_now, h_now, m_now)
+                (p_now, h_now, m_now, g_now)
             };
-            // A provider, harness, or MCP write committed while this worker was starting
+            // A provider, harness, MCP, or global write committed while this worker was starting
             // (or reloading). Catch up BEFORE publishing into `slot.live`.
+            let proxy_update = (g_now != g_seen).then(|| self.settings.web_read_proxy());
             if let Err(error) = worker
-                .reload_settings(p_now != p_seen, h_now != h_seen, m_now != m_seen, None)
+                .reload_settings(
+                    p_now != p_seen,
+                    h_now != h_seen,
+                    m_now != m_seen,
+                    None,
+                    proxy_update,
+                )
                 .await
             {
                 worker.reaped.cancelled().await;
@@ -395,6 +405,7 @@ impl Host {
             p_seen = p_now;
             h_seen = h_now;
             m_seen = m_now;
+            g_seen = g_now;
         }
     }
     async fn restart_worker_if_live(&self, id: Uuid) {
@@ -417,7 +428,7 @@ impl Host {
         let worker_client = client.connect(worker.clone()).await?;
         let reply = tokio::select! { biased;
             _ = client.closed.cancelled() => return Err(offline()),
-            reply = worker.forward(&worker_client, wire::request("workspace-init", "workspace.get", json!({})), false, false) => reply?,
+            reply = worker.forward(&worker_client, wire::request("workspace-init", "workspace.get", json!({})), false, false, self.settings.web_read_proxy()) => reply?,
         };
         if reply["id"] != "workspace-init"
             || reply["jsonrpc"] != "2.0"
@@ -482,8 +493,9 @@ impl Host {
         harness: bool,
         mcp: bool,
         mcp_refresh_server: Option<&str>,
+        web_read_proxy: Option<Option<String>>,
     ) -> bool {
-        if !provider && !harness && !mcp {
+        if !provider && !harness && !mcp && web_read_proxy.is_none() {
             return true;
         }
         if self.stop.is_cancelled() {
@@ -504,20 +516,23 @@ impl Host {
             })
             .collect();
         let outcomes =
-            futures_util::future::join_all(workers.into_iter().map(|(id, worker)| async move {
-                let result = tokio::select! {
-                    biased;
-                    _ = self.stop.cancelled() => return false,
-                    result = worker.reload_settings(provider, harness, mcp, mcp_refresh_server.map(str::to_owned)) => result,
-                };
-                match result {
-                    Ok(()) => true,
-                    Err(error) => {
-                        log::warn!(
-                            "failed to hot-reload host settings for workspace worker {id}: {}",
-                            error.message
-                        );
-                        false
+            futures_util::future::join_all(workers.into_iter().map(|(id, worker)| {
+                let web_read_proxy = web_read_proxy.clone();
+                async move {
+                    let result = tokio::select! {
+                        biased;
+                        _ = self.stop.cancelled() => return false,
+                        result = worker.reload_settings(provider, harness, mcp, mcp_refresh_server.map(str::to_owned), web_read_proxy) => result,
+                    };
+                    match result {
+                        Ok(()) => true,
+                        Err(error) => {
+                            log::warn!(
+                                "failed to hot-reload host settings for workspace worker {id}: {}",
+                                error.message
+                            );
+                            false
+                        }
                     }
                 }
             }))
@@ -586,7 +601,7 @@ impl Host {
         self.provider_gen.fetch_add(1, Ordering::SeqCst);
         // Reload all running workers before pruning superseded managed key files.
         if self
-            .broadcast_settings_reload(true, false, false, None)
+            .broadcast_settings_reload(true, false, false, None, None)
             .await
         {
             crate::runtime::RuntimeService::prune_managed_keys_async(
@@ -728,7 +743,7 @@ impl Host {
         };
         self.harness_gen.fetch_add(1, Ordering::SeqCst);
         let _ = self
-            .broadcast_settings_reload(false, true, false, None)
+            .broadcast_settings_reload(false, true, false, None, None)
             .await;
         view
     }
@@ -985,7 +1000,7 @@ impl Host {
                     .await?;
                 self.mcp_gen.fetch_add(1, Ordering::SeqCst);
                 let _ = self
-                    .broadcast_settings_reload(false, false, true, None)
+                    .broadcast_settings_reload(false, false, true, None, None)
                     .await;
                 Ok(view)
             }
@@ -1002,7 +1017,7 @@ impl Host {
                     .await?;
                 self.mcp_gen.fetch_add(1, Ordering::SeqCst);
                 let _ = self
-                    .broadcast_settings_reload(false, false, true, None)
+                    .broadcast_settings_reload(false, false, true, None, None)
                     .await;
                 Ok(view)
             }
@@ -1028,7 +1043,7 @@ impl Host {
                 if let Some(id) = saved_id {
                     self.mcp_gen.fetch_add(1, Ordering::SeqCst);
                     let _ = self
-                        .broadcast_settings_reload(false, false, true, Some(id.as_str()))
+                        .broadcast_settings_reload(false, false, true, Some(id.as_str()), None)
                         .await;
                 }
                 Ok(res)
@@ -1070,12 +1085,26 @@ impl Host {
             }
             "workbench.settings.save" => {
                 let args: settings::Save = parse(params)?;
+                let proxy_touched = args.touches_web_read_proxy();
                 let settings = self.settings.clone();
-                tokio::task::spawn_blocking(move || {
+                let view = tokio::task::spawn_blocking(move || {
                     settings.save(args).map(|snapshot| settings.view(snapshot))
                 })
                 .await
-                .map_err(|_| storage_unavailable())?
+                .map_err(|_| storage_unavailable())??;
+                if proxy_touched {
+                    self.global_gen.fetch_add(1, Ordering::SeqCst);
+                    let _ = self
+                        .broadcast_settings_reload(
+                            false,
+                            false,
+                            false,
+                            None,
+                            Some(self.settings.web_read_proxy()),
+                        )
+                        .await;
+                }
+                Ok(view)
             }
             "workbench.ingress.settings.get" => {
                 parse::<Empty>(params)?;
@@ -1420,6 +1449,7 @@ impl Host {
                 request,
                 self.settings.team_enabled(),
                 self.settings.blackboard_enabled(),
+                self.settings.web_read_proxy(),
             ) => reply?,
         };
         if observe && let Some(value) = reply.get("result").and_then(|r| r.get("workspace")) {
@@ -1853,6 +1883,7 @@ pub async fn run(
         provider_gen: AtomicU64::new(0),
         harness_gen: AtomicU64::new(0),
         mcp_gen: AtomicU64::new(0),
+        global_gen: AtomicU64::new(0),
         credential_reservations,
         remove_env: options.remove_env,
         slots: Mutex::default(),

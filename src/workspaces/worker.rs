@@ -455,6 +455,7 @@ impl Worker {
         request: Value,
         team_enabled_by_default: bool,
         blackboard_enabled_by_default: bool,
+        web_read_proxy: Option<String>,
     ) -> Result<Value, RpcError> {
         let record = self.registry.get(self.route_id)?;
         if let Err(error) = self.registry.verify(&record) {
@@ -472,6 +473,7 @@ impl Worker {
                     request,
                     team_enabled_by_default,
                     blackboard_enabled_by_default,
+                    web_read_proxy,
                 }),
                 timeout,
             )
@@ -488,6 +490,7 @@ impl Worker {
         harness: bool,
         mcp: bool,
         mcp_refresh_server: Option<String>,
+        web_read_proxy: Option<Option<String>>,
     ) -> Result<(), RpcError> {
         if self.bridge.stop.is_cancelled() {
             return if self.reaped.is_cancelled() {
@@ -504,7 +507,8 @@ impl Worker {
                     provider,
                     harness,
                     mcp,
-                    mcp_refresh_server
+                    mcp_refresh_server,
+                    web_read_proxy,
                 }),
                 RELOAD_TIMEOUT,
             )

@@ -11,7 +11,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -19,18 +19,19 @@ use uuid::Uuid;
 
 const FILE: &str = "global-settings.json";
 const VERSION: u32 = 1;
-const MAX_BYTES: u64 = 4096;
+const MAX_BYTES: u64 = 8192;
 const MAX_REVISION: u64 = (1 << 53) - 1;
 
 fn default_blackboard_enabled() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(super) struct Snapshot {
     revision: u64,
     team_enabled_by_default: bool,
     blackboard_enabled_by_default: bool,
+    web_read_proxy: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -41,6 +42,8 @@ struct Disk {
     team_enabled_by_default: bool,
     #[serde(default = "default_blackboard_enabled")]
     blackboard_enabled_by_default: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    web_read_proxy: Option<String>,
     /// Retired fields accepted on load from older global-settings.json files.
     #[serde(default, skip_serializing, rename = "ai_approval")]
     _ai_approval: bool,
@@ -56,6 +59,30 @@ pub(super) struct Save {
     team_enabled_by_default: Option<bool>,
     #[serde(default, deserialize_with = "patch_value")]
     blackboard_enabled_by_default: Option<bool>,
+    #[serde(default, deserialize_with = "patch_value")]
+    web_read_proxy: Option<Option<String>>,
+}
+
+impl Save {
+    pub(super) fn touches_web_read_proxy(&self) -> bool {
+        self.web_read_proxy.is_some()
+    }
+}
+
+fn normalize_proxy_patch(raw: Option<String>) -> Result<Option<String>, RpcError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    crate::web_read::validate_proxy_url(trimmed)
+        .map(Some)
+        .map_err(|code| {
+            RpcError::invalid_params("invalid web_read_proxy URL")
+                .with_data(json!({ "code": code }))
+        })
 }
 
 fn patch_value<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
@@ -77,7 +104,7 @@ enum Publication {
 impl Publication {
     fn snapshot(&self) -> Result<Snapshot, RpcError> {
         match self {
-            Self::Ready(snapshot) => Ok(*snapshot),
+            Self::Ready(snapshot) => Ok(snapshot.clone()),
             Self::Unavailable => Err(unavailable()),
             #[cfg(unix)]
             Self::DurabilityUnknown { .. } => Err(unavailable()),
@@ -91,6 +118,7 @@ pub(super) struct Settings {
     registry: Arc<Registry>,
     team_enabled_by_default: AtomicBool,
     blackboard_enabled_by_default: AtomicBool,
+    web_read_proxy: RwLock<Option<String>>,
 }
 
 impl Settings {
@@ -110,21 +138,28 @@ impl Settings {
                 revision: 0,
                 team_enabled_by_default: startup_team_default,
                 blackboard_enabled_by_default: startup_blackboard_default,
+                web_read_proxy: None,
             })),
             Err(_) => {
                 log::warn!("global settings file unusable; session defaults disabled");
                 None
             }
         };
+        let team = snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.team_enabled_by_default);
+        let blackboard = snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.blackboard_enabled_by_default);
+        let proxy = snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.web_read_proxy.clone());
         Self {
             registry,
             state: Mutex::new(snapshot.map_or(Publication::Unavailable, Publication::Ready)),
-            team_enabled_by_default: AtomicBool::new(
-                snapshot.is_some_and(|snapshot| snapshot.team_enabled_by_default),
-            ),
-            blackboard_enabled_by_default: AtomicBool::new(
-                snapshot.is_some_and(|snapshot| snapshot.blackboard_enabled_by_default),
-            ),
+            team_enabled_by_default: AtomicBool::new(team),
+            blackboard_enabled_by_default: AtomicBool::new(blackboard),
+            web_read_proxy: RwLock::new(proxy),
         }
     }
 
@@ -136,6 +171,13 @@ impl Settings {
         self.blackboard_enabled_by_default.load(Ordering::Acquire)
     }
 
+    pub fn web_read_proxy(&self) -> Option<String> {
+        self.web_read_proxy
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
     pub fn get(&self) -> Result<Snapshot, RpcError> {
         self.state.lock().map_err(|_| unavailable())?.snapshot()
     }
@@ -145,6 +187,7 @@ impl Settings {
             "revision": snapshot.revision,
             "team_enabled_by_default": snapshot.team_enabled_by_default,
             "blackboard_enabled_by_default": snapshot.blackboard_enabled_by_default,
+            "web_read_proxy": snapshot.web_read_proxy,
         })
     }
 
@@ -170,9 +213,16 @@ impl Settings {
                 "global settings revision out of range",
             ));
         }
-        if args.team_enabled_by_default.is_none() && args.blackboard_enabled_by_default.is_none() {
+        if args.team_enabled_by_default.is_none()
+            && args.blackboard_enabled_by_default.is_none()
+            && args.web_read_proxy.is_none()
+        {
             return Err(RpcError::invalid_params("global settings patch is empty"));
         }
+        let next_proxy_patch = match args.web_read_proxy {
+            Some(raw) => Some(normalize_proxy_patch(raw)?),
+            None => None,
+        };
         let mut state = self.state.lock().map_err(|_| unavailable())?;
         let current = state.snapshot()?;
         if current.revision != args.expected_revision {
@@ -199,6 +249,10 @@ impl Settings {
             blackboard_enabled_by_default: args
                 .blackboard_enabled_by_default
                 .unwrap_or(current.blackboard_enabled_by_default),
+            web_read_proxy: match next_proxy_patch {
+                Some(proxy) => proxy,
+                None => current.web_read_proxy.clone(),
+            },
         };
         let dir = self
             .registry
@@ -215,6 +269,7 @@ impl Settings {
             revision,
             team_enabled_by_default: next.team_enabled_by_default,
             blackboard_enabled_by_default: next.blackboard_enabled_by_default,
+            web_read_proxy: next.web_read_proxy.clone(),
             _ai_approval: false,
             _reminders: None,
         })
@@ -238,16 +293,24 @@ impl Settings {
             self.team_enabled_by_default.store(false, Ordering::Release);
             self.blackboard_enabled_by_default
                 .store(false, Ordering::Release);
+            *self
+                .web_read_proxy
+                .write()
+                .unwrap_or_else(|error| error.into_inner()) = None;
             return Err(
                 RpcError::new(wire::STORAGE_ERROR, "global settings durability unknown")
                     .with_data(json!({"code": "settings_durability_unknown"})),
             );
         }
-        *state = Publication::Ready(next);
+        *state = Publication::Ready(next.clone());
         self.team_enabled_by_default
             .store(next.team_enabled_by_default, Ordering::Release);
         self.blackboard_enabled_by_default
             .store(next.blackboard_enabled_by_default, Ordering::Release);
+        *self
+            .web_read_proxy
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = next.web_read_proxy.clone();
         Ok(next)
     }
 
@@ -258,9 +321,16 @@ impl Settings {
                 "global settings revision out of range",
             ));
         }
-        if args.team_enabled_by_default.is_none() && args.blackboard_enabled_by_default.is_none() {
+        if args.team_enabled_by_default.is_none()
+            && args.blackboard_enabled_by_default.is_none()
+            && args.web_read_proxy.is_none()
+        {
             return Err(RpcError::invalid_params("global settings patch is empty"));
         }
+        let next_proxy_patch = match args.web_read_proxy {
+            Some(raw) => Some(normalize_proxy_patch(raw)?),
+            None => None,
+        };
         let mut state = self.state.lock().map_err(|_| unavailable())?;
         let current = state.snapshot()?;
         if current.revision != args.expected_revision {
@@ -287,6 +357,10 @@ impl Settings {
             blackboard_enabled_by_default: args
                 .blackboard_enabled_by_default
                 .unwrap_or(current.blackboard_enabled_by_default),
+            web_read_proxy: match next_proxy_patch {
+                Some(proxy) => proxy,
+                None => current.web_read_proxy.clone(),
+            },
         };
         let dir = self
             .registry
@@ -320,6 +394,7 @@ impl Settings {
             revision,
             team_enabled_by_default: next.team_enabled_by_default,
             blackboard_enabled_by_default: next.blackboard_enabled_by_default,
+            web_read_proxy: next.web_read_proxy.clone(),
             _ai_approval: false,
             _reminders: None,
         })
@@ -338,11 +413,15 @@ impl Settings {
             return Err(unavailable());
         }
         let _ = lock_file.unlock();
-        *state = Publication::Ready(next);
+        *state = Publication::Ready(next.clone());
         self.team_enabled_by_default
             .store(next.team_enabled_by_default, Ordering::Release);
         self.blackboard_enabled_by_default
             .store(next.blackboard_enabled_by_default, Ordering::Release);
+        *self
+            .web_read_proxy
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = next.web_read_proxy.clone();
         Ok(next)
     }
 }
@@ -361,10 +440,15 @@ fn parse_settings_file(file: File, uid: u32) -> io::Result<Snapshot> {
     if disk.version != VERSION || !(1..=MAX_REVISION).contains(&disk.revision) {
         return Err(invalid());
     }
+    let web_read_proxy = match disk.web_read_proxy {
+        Some(raw) => Some(crate::web_read::validate_proxy_url(&raw).map_err(|_| invalid())?),
+        None => None,
+    };
     Ok(Snapshot {
         revision: disk.revision,
         team_enabled_by_default: disk.team_enabled_by_default,
         blackboard_enabled_by_default: disk.blackboard_enabled_by_default,
+        web_read_proxy,
     })
 }
 
@@ -439,9 +523,10 @@ mod tests {
         let settings = open(reg.clone(), false);
         assert_eq!(
             settings.view(settings.get().unwrap()),
-            json!({"revision": 0, "team_enabled_by_default": false, "blackboard_enabled_by_default": true})
+            json!({"revision": 0, "team_enabled_by_default": false, "blackboard_enabled_by_default": true, "web_read_proxy": null})
         );
         assert!(settings.blackboard_enabled());
+        assert_eq!(settings.web_read_proxy(), None);
         let saved = patch(
             &settings,
             json!({"expected_revision": 0, "team_enabled_by_default": true}),
@@ -449,7 +534,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             saved,
-            json!({"revision": 1, "team_enabled_by_default": true, "blackboard_enabled_by_default": true})
+            json!({"revision": 1, "team_enabled_by_default": true, "blackboard_enabled_by_default": true, "web_read_proxy": null})
         );
         assert!(settings.team_enabled());
         let saved_bb = patch(
@@ -459,7 +544,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             saved_bb,
-            json!({"revision": 2, "team_enabled_by_default": true, "blackboard_enabled_by_default": false})
+            json!({"revision": 2, "team_enabled_by_default": true, "blackboard_enabled_by_default": false, "web_read_proxy": null})
         );
         assert!(!settings.blackboard_enabled());
         assert_eq!(
@@ -471,7 +556,7 @@ mod tests {
             .code,
             wire::CONFLICT
         );
-        // Reopen and also verify legacy file without blackboard_enabled_by_default still loads as true.
+        // Reopen and also verify legacy file without blackboard_enabled_by_default/web_read_proxy still loads cleanly.
         let legacy = br#"{"version":1,"revision":3,"team_enabled_by_default":true,"ai_approval":true,"reminders":{"clock_notice_enabled":true}}"#;
         fs::write(reg.data.join(FILE), legacy).unwrap();
         #[cfg(unix)]
@@ -479,10 +564,78 @@ mod tests {
         let reopened = open(reg, false);
         assert_eq!(
             reopened.view(reopened.get().unwrap()),
-            json!({"revision": 3, "team_enabled_by_default": true, "blackboard_enabled_by_default": true})
+            json!({"revision": 3, "team_enabled_by_default": true, "blackboard_enabled_by_default": true, "web_read_proxy": null})
         );
         assert!(reopened.team_enabled());
         assert!(reopened.blackboard_enabled());
+        assert_eq!(reopened.web_read_proxy(), None);
+    }
+
+    #[test]
+    fn persists_validates_and_clears_web_read_proxy() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = registry(dir.path());
+        let settings = open(reg.clone(), false);
+
+        for invalid in [
+            "socks5://127.0.0.1:1080",
+            "http://user:pass@127.0.0.1:7890",
+            "http://@127.0.0.1:7890",
+            "http://127.0.0.1:7890/path",
+            "http://127.0.0.1:7890?a=1",
+            "not-a-url",
+        ] {
+            let err = patch(
+                &settings,
+                json!({"expected_revision": 0, "web_read_proxy": invalid}),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, -32602, "{invalid}");
+        }
+        assert_eq!(settings.web_read_proxy(), None);
+
+        let saved = patch(
+            &settings,
+            json!({"expected_revision": 0, "web_read_proxy": "  HTTP://127.0.0.1:7890/  "}),
+        )
+        .unwrap();
+        assert_eq!(saved["revision"], 1);
+        assert_eq!(saved["web_read_proxy"], "http://127.0.0.1:7890");
+        assert_eq!(
+            settings.web_read_proxy().as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+
+        let reopened = open(reg.clone(), false);
+        assert_eq!(
+            reopened.web_read_proxy().as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+
+        let cleared_empty = patch(
+            &reopened,
+            json!({"expected_revision": 1, "web_read_proxy": "   "}),
+        )
+        .unwrap();
+        assert_eq!(cleared_empty["revision"], 2);
+        assert_eq!(cleared_empty["web_read_proxy"], Value::Null);
+        assert_eq!(reopened.web_read_proxy(), None);
+
+        let set_https = patch(
+            &reopened,
+            json!({"expected_revision": 2, "web_read_proxy": "https://proxy.example:8443"}),
+        )
+        .unwrap();
+        assert_eq!(set_https["web_read_proxy"], "https://proxy.example:8443");
+
+        let cleared_null = patch(
+            &reopened,
+            json!({"expected_revision": 3, "web_read_proxy": null}),
+        )
+        .unwrap();
+        assert_eq!(cleared_null["revision"], 4);
+        assert_eq!(cleared_null["web_read_proxy"], Value::Null);
+        assert_eq!(reopened.web_read_proxy(), None);
     }
 
     #[test]
@@ -510,6 +663,7 @@ mod tests {
                     expected_revision: 0,
                     team_enabled_by_default: Some(false),
                     blackboard_enabled_by_default: None,
+                    web_read_proxy: Some(Some("http://127.0.0.1:7890".into())),
                 },
                 |_| Err(io::Error::other("sync failed")),
             )
@@ -517,6 +671,7 @@ mod tests {
         assert_eq!(err.code, wire::STORAGE_ERROR);
         assert!(!settings.team_enabled());
         assert!(!settings.blackboard_enabled());
+        assert_eq!(settings.web_read_proxy(), None);
         assert!(settings.get().is_err());
     }
 }

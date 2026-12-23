@@ -354,6 +354,11 @@ pub fn chat_completions_v1() -> Contract {
     }
 }
 
+/// Allowed bounds for optional user-configured soft-compaction trigger
+/// percentage relative to the effective context window (`25..=72%`).
+pub const SOFT_TRIGGER_PCT_MIN: u8 = 25;
+pub const SOFT_TRIGGER_PCT_MAX: u8 = 72;
+
 /// L1/L2 compaction configuration; all three switches default to enabled.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -361,6 +366,9 @@ pub struct CompactionSettings {
     pub enabled: bool,
     pub l1_enabled: bool,
     pub l2_enabled: bool,
+    /// Optional soft-compaction trigger threshold as a percentage of the
+    /// effective context window (`25..=72`). `None` uses the automatic policy.
+    pub soft_trigger_pct: Option<u8>,
     pub l1_keep_recent_messages: usize,
     pub l1_min_result_bytes: usize,
     pub l1_preview_bytes: usize,
@@ -375,6 +383,7 @@ impl Default for CompactionSettings {
             enabled: true,
             l1_enabled: true,
             l2_enabled: true,
+            soft_trigger_pct: None,
             l1_keep_recent_messages: 8,
             l1_min_result_bytes: 8192,
             l1_preview_bytes: 8192,
@@ -393,6 +402,11 @@ pub(crate) fn pressure_input_tokens(provider_body_bytes: usize) -> usize {
 
 impl CompactionSettings {
     pub fn validate(&self) -> Result<(), &'static str> {
+        if let Some(pct) = self.soft_trigger_pct
+            && !(SOFT_TRIGGER_PCT_MIN..=SOFT_TRIGGER_PCT_MAX).contains(&pct)
+        {
+            return Err("compaction.soft_trigger_pct is outside supported bounds");
+        }
         if !(2..=64).contains(&self.l1_keep_recent_messages) {
             return Err("compaction.l1_keep_recent_messages is outside supported bounds");
         }
@@ -928,6 +942,7 @@ pub(crate) struct ContextBudget {
     pub model_window: u32,
     pub output_reserve: u32,
     pub operator_cap: Option<usize>,
+    pub soft_trigger_pct: Option<u8>,
 }
 
 /// Hard-gate input ceiling ratio (80% of `effective_window`).
@@ -956,7 +971,13 @@ impl ContextBudget {
             model_window,
             output_reserve,
             operator_cap,
+            soft_trigger_pct: None,
         }
+    }
+
+    pub(crate) fn with_soft_trigger_pct(mut self, pct: Option<u8>) -> Self {
+        self.soft_trigger_pct = pct;
+        self
     }
 
     /// Effective total context window (input + output reserve).
@@ -1010,12 +1031,26 @@ impl ContextBudget {
         (limit > strict).then_some(limit)
     }
 
-    /// Proactive token pressure threshold: 85% of `main_strict_limit` (68% of
-    /// `effective_window` when the 80% hard cap governs), capped at
-    /// `DEFAULT_SOFT_PRESSURE_CEILING_TOKENS` (500K) when no explicit
-    /// `operator_cap` (`context_budget_tokens`) is configured.
+    /// Proactive token pressure threshold.
+    ///
+    /// When `soft_trigger_pct` (`25..=72`) is set, targets that percentage of
+    /// `effective_window`, clamped to at most 95% of `main_strict_limit` so a
+    /// clean gap always remains before the hard gate.
+    ///
+    /// Otherwise defaults to 85% of `main_strict_limit` (68% of `effective_window`
+    /// when the 80% hard cap governs), capped at `DEFAULT_SOFT_PRESSURE_CEILING_TOKENS`
+    /// (500K) when no explicit `operator_cap` (`context_budget_tokens`) is configured.
     pub(crate) fn soft_pressure_token_limit(self) -> u64 {
         let strict = self.main_strict_limit();
+        if strict == 0 {
+            return 0;
+        }
+        if let Some(pct) = self.soft_trigger_pct {
+            let clamped = u64::from(pct.clamp(SOFT_TRIGGER_PCT_MIN, SOFT_TRIGGER_PCT_MAX));
+            let target = self.effective_window().saturating_mul(clamped) / 100;
+            let max_soft = strict.saturating_mul(19) / 20;
+            return target.min(max_soft).max(1);
+        }
         let ratio_limit =
             strict.saturating_mul(SOFT_PRESSURE_STRICT_RATIO_NUM) / SOFT_PRESSURE_STRICT_RATIO_DEN;
         if self.operator_cap.is_none() {

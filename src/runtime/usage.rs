@@ -277,6 +277,7 @@ pub(super) fn project(
                     last_main_request_bytes,
                 ),
                 settings.compaction.enabled,
+                settings.compaction.soft_trigger_pct,
             ),
         ),
     })
@@ -374,12 +375,14 @@ fn predicted_compaction_trigger(
     current_request_bytes: Option<u64>,
     current_input: (Option<u64>, Option<&'static str>),
     enabled: bool,
+    soft_trigger_pct: Option<u8>,
 ) -> Option<(u64, Value)> {
     let window = model_window?;
     let reserve = max_output_tokens
         .and_then(|v| u32::try_from(v).ok())
         .unwrap_or(0);
-    let budget = crate::compaction::ContextBudget::new(window, reserve, operator_cap);
+    let budget = crate::compaction::ContextBudget::new(window, reserve, operator_cap)
+        .with_soft_trigger_pct(soft_trigger_pct);
     let strict_limit_tokens = budget.main_strict_limit();
     let soft_pressure_tokens = budget.soft_pressure_token_limit();
     let pressure_threshold_tokens = (soft_pressure_tokens > 0).then_some(soft_pressure_tokens);

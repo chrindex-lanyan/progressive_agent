@@ -62,6 +62,15 @@
   --warn-line: #e9d1a9;
   --warn-dot: #de7814;
 
+  /* Context compaction threshold zones (0–25% low, 25–40% focus, 40–55% balanced,
+     55–72% capacity, 72–80% buffer, 80–100% hard gate & output reserve). */
+  --compaction-low: rgba(120, 115, 107, 0.26);
+  --compaction-focus: #2b9465;
+  --compaction-balanced: #0b73b3;
+  --compaction-capacity: #de7814;
+  --compaction-buffer: rgba(217, 94, 38, 0.45);
+  --compaction-hard: #c2334c;
+
   /* Tactile neutral-warm state layers & smooth deceleration motion. */
   --state-hover: rgba(36, 33, 29, 0.048);
   --state-pressed: rgba(36, 33, 29, 0.09);
@@ -226,6 +235,13 @@
   --warn-bg: #322b1e;
   --warn-line: #856b38;
   --warn-dot: #f5a623;
+
+  --compaction-low: rgba(163, 163, 163, 0.22);
+  --compaction-focus: #3fb87e;
+  --compaction-balanced: #3ea8e0;
+  --compaction-capacity: #e69d2c;
+  --compaction-buffer: rgba(238, 122, 66, 0.52);
+  --compaction-hard: #e26480;
 
   --state-hover: rgba(235, 235, 235, 0.07);
   --state-pressed: rgba(235, 235, 235, 0.14);

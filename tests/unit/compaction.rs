@@ -1530,9 +1530,37 @@ fn context_budget_scheme_a_derives_consistent_monotone_limits() {
     assert_eq!(explicit_small.main_strict_limit(), 471_744);
     assert_eq!(explicit_small.soft_pressure_token_limit(), 400_982);
 
+    // Optional soft_trigger_pct overrides soft threshold proportionally while keeping
+    // the 80% hard gate untouched and staying strictly below main_strict_limit.
+    let b1m_focus = ContextBudget::new(1_000_000, 128_000, None).with_soft_trigger_pct(Some(38));
+    assert_eq!(b1m_focus.main_strict_limit(), 800_000);
+    assert_eq!(b1m_focus.soft_pressure_token_limit(), 380_000);
+
+    let b1m_bulk = ContextBudget::new(1_000_000, 128_000, None).with_soft_trigger_pct(Some(65));
+    assert_eq!(b1m_bulk.main_strict_limit(), 800_000);
+    assert_eq!(b1m_bulk.soft_pressure_token_limit(), 650_000);
+
+    // When output_reserve > 20%, soft_trigger_pct still clamps at 95% of main_strict_limit.
+    let b256_high_out = ContextBudget::new(256_000, 64_000, None).with_soft_trigger_pct(Some(72));
+    assert_eq!(b256_high_out.main_strict_limit(), 191_744);
+    assert_eq!(b256_high_out.soft_pressure_token_limit(), 191_744 * 19 / 20);
+
+    // CompactionSettings validates soft_trigger_pct bounds (25..=72).
+    let mut cfg = CompactionSettings::default();
+    assert!(cfg.validate().is_ok());
+    cfg.soft_trigger_pct = Some(25);
+    assert!(cfg.validate().is_ok());
+    cfg.soft_trigger_pct = Some(72);
+    assert!(cfg.validate().is_ok());
+    cfg.soft_trigger_pct = Some(24);
+    assert!(cfg.validate().is_err());
+    cfg.soft_trigger_pct = Some(73);
+    assert!(cfg.validate().is_err());
+
     // Exhausted windows yield zero strict room and no window fallback.
     let tiny = ContextBudget::new(1_024, 2_048, None);
     assert_eq!(tiny.main_strict_limit(), 0);
+    assert_eq!(tiny.soft_pressure_token_limit(), 0);
     assert_eq!(tiny.window_fallback_limit(), None);
 }
 

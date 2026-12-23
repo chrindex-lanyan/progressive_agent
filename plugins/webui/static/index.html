@@ -352,8 +352,44 @@
     <div class="settings-grid"><div class="settings-field"><label for="settings-cumulative-requests">累计请求上限</label><input id="settings-cumulative-requests" type="number" placeholder="不限"></div><div class="settings-field"><label for="settings-cumulative-tokens">累计词元上限</label><input id="settings-cumulative-tokens" type="number" placeholder="不限"></div></div>
     <details><summary>模型价格</summary><div class="settings-field"><div class="settings-field-heading"><label for="settings-cumulative-prices">每百万词元单价（JSON）</label><button id="settings-cumulative-price-help-trigger" type="button" class="field-help-trigger" data-field-help aria-label="说明：模型价格" aria-controls="settings-cumulative-price-help" aria-expanded="false">说明</button></div><span id="settings-cumulative-price-help" class="field-help-panel" role="note" hidden>每项含 selection、version、currency、input_per_million、output_per_million、cached_input_per_million（无则 null）。缺价格或用量时费用未知。</span><textarea id="settings-cumulative-prices" rows="8" spellcheck="false" aria-describedby="settings-cumulative-price-help"></textarea></div></details>
   </section>
-  <h3>上下文压缩 <button id="settings-compaction-help-trigger" type="button" class="field-help-trigger" data-field-help aria-label="说明：自动压缩条件" aria-controls="settings-compaction-help" aria-expanded="false">说明</button><span id="settings-compaction-help" class="field-help-panel" role="note" hidden>默认开启。硬上限取「有效窗口 − 预留输出 − 256」与模型窗口 80% 的较小值；软阈值取硬上限的 85%（未显式设上限时超大窗口默认封顶 500K 词元）。</span></h3>
+  <h3>上下文压缩 <button id="settings-compaction-help-trigger" type="button" class="field-help-trigger" data-field-help aria-label="说明：自动压缩条件" aria-controls="settings-compaction-help" aria-expanded="false">说明</button><span id="settings-compaction-help" class="field-help-panel" role="note" hidden>默认开启。硬上限固定不超过模型窗口 80%（并扣除预留输出）；软阈值默认按硬上限 85%（大窗口默认封顶 500K），也可通过下方滑块在 25%–72% 之间自定义。</span></h3>
   <div class="settings-grid"><div class="settings-field settings-check-field"><label class="check" for="settings-compaction-enabled"><input id="settings-compaction-enabled" class="settings-toggle-input" type="checkbox" role="switch"> 启用上下文压缩</label></div></div>
+  <div id="settings-compaction-threshold-field" class="settings-field settings-compaction-threshold" hidden>
+    <div class="settings-compaction-threshold-head">
+      <label for="settings-compaction-soft-pct">软压缩触发阈值</label>
+      <div class="settings-compaction-threshold-meta">
+        <span id="settings-compaction-soft-badge" class="badge settings-compaction-zone-badge">自动（默认策略）</span>
+        <button id="settings-compaction-soft-auto" class="settings-compaction-auto-btn" type="button" disabled>恢复自动</button>
+      </div>
+    </div>
+    <div id="settings-compaction-meter" class="settings-compaction-meter is-auto" data-zone="balanced">
+      <div class="settings-compaction-track" aria-hidden="true">
+        <span class="settings-compaction-seg is-low" title="0–25% 低阈值预热区（不可选，避免频繁无效压缩）"></span>
+        <span class="settings-compaction-seg is-focus" title="25–40% 高专注区"></span>
+        <span class="settings-compaction-seg is-balanced" title="40–55% 平衡区"></span>
+        <span class="settings-compaction-seg is-capacity" title="55–72% 大容量 / 衰减区"></span>
+        <span class="settings-compaction-seg is-buffer" title="72–80% 硬上限前缓冲带"></span>
+        <span class="settings-compaction-seg is-hard" title="80–100% 硬上限与输出安全预留（不可调节）"></span>
+      </div>
+      <span class="settings-compaction-hard-mark" aria-hidden="true"></span>
+      <input id="settings-compaction-soft-pct" class="settings-compaction-range" type="range" min="25" max="72" step="1" value="50" aria-describedby="settings-compaction-soft-summary" disabled>
+    </div>
+    <div class="settings-compaction-scale" aria-hidden="true">
+      <span class="settings-compaction-tick is-p0">0%</span>
+      <span class="settings-compaction-tick is-p25">25%</span>
+      <span class="settings-compaction-tick is-p40">40%</span>
+      <span class="settings-compaction-tick is-p55">55%</span>
+      <span class="settings-compaction-tick is-p80">80%</span>
+      <span class="settings-compaction-tick is-p100">100%</span>
+    </div>
+    <div class="settings-compaction-legend" aria-hidden="true">
+      <span class="settings-compaction-legend-item"><i class="settings-compaction-dot is-focus"></i>高专注 (25–40%)</span>
+      <span class="settings-compaction-legend-item"><i class="settings-compaction-dot is-balanced"></i>平衡 (40–55%)</span>
+      <span class="settings-compaction-legend-item"><i class="settings-compaction-dot is-capacity"></i>大容量 (55–72%)</span>
+      <span class="settings-compaction-legend-item"><i class="settings-compaction-dot is-hard"></i>硬上限与预留 (80–100%)</span>
+    </div>
+    <p id="settings-compaction-soft-summary" class="hint settings-compaction-summary"></p>
+  </div>
   <details id="settings-compaction-advanced">
     <summary>高级压缩</summary>
     <div class="settings-inline-checks">

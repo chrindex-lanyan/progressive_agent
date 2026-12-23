@@ -471,3 +471,41 @@ fn l2_enabled_roundtrips_through_the_overlay() {
     assert!(!loaded.runtime.compaction.l2_enabled);
     assert_eq!(loaded.revision, 3);
 }
+
+#[test]
+fn soft_trigger_pct_schema_validation_and_overlay_compat() {
+    let schema = schema();
+    let spec = &schema["fields"]["runtime.compaction.soft_trigger_pct"];
+    assert_eq!(spec["type"], "integer");
+    assert_eq!(spec["nullable"], true);
+    assert_eq!(spec["min"], 25);
+    assert_eq!(spec["max"], 72);
+    assert_eq!(spec["unit"], "percent");
+
+    // Older overlays omitting soft_trigger_pct deserialize as None (auto).
+    let mut raw = serde_json::to_value(file(1)).unwrap();
+    raw["runtime"]["compaction"]
+        .as_object_mut()
+        .unwrap()
+        .remove("soft_trigger_pct");
+    let decoded: HarnessSettingsFile = serde_json::from_value(raw).unwrap();
+    assert_eq!(decoded.runtime.compaction.soft_trigger_pct, None);
+
+    // Out-of-range values fail validation cleanly.
+    let mut bad = editable();
+    bad.runtime.compaction.soft_trigger_pct = Some(24);
+    assert!(bad.validate_rpc().is_err());
+    bad.runtime.compaction.soft_trigger_pct = Some(73);
+    assert!(bad.validate_rpc().is_err());
+    bad.runtime.compaction.soft_trigger_pct = Some(38);
+    assert!(bad.validate_rpc().is_ok());
+
+    // Roundtrip through overlay storage.
+    let root = tempfile::tempdir().unwrap();
+    let owner = owner(&root);
+    let mut saved = file(4);
+    saved.runtime.compaction.soft_trigger_pct = Some(38);
+    owner.save(&saved).unwrap();
+    let loaded = owner.load().unwrap().unwrap();
+    assert_eq!(loaded.runtime.compaction.soft_trigger_pct, Some(38));
+}

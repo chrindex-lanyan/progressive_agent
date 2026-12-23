@@ -736,6 +736,19 @@ fn predicted_trigger_prefers_protocol_prompt_tokens_and_calibrates() {
     assert_eq!(trig["soft_pressure_percent"], 6.3);
     assert_eq!(projected["last"]["estimated_input_tokens"], 28_000);
 
+    // Custom soft_trigger_pct updates predicted soft threshold without moving 80% hard limit.
+    let mut custom_settings = RuntimeSettings::default();
+    custom_settings.compaction.soft_trigger_pct = Some(38);
+    let projected_custom = project(
+        &[s1.clone(), r1.clone()],
+        &configuration(Some(1_000_000), "declared"),
+        &custom_settings,
+    );
+    let trig_custom = &projected_custom["compaction"]["predicted_trigger"];
+    assert_eq!(trig_custom["strict_limit_tokens"], 800_000);
+    assert_eq!(trig_custom["soft_pressure_tokens"], 380_000);
+    assert_eq!(trig_custom["soft_pressure_percent"], 8.3);
+
     // Next snapshot in flight before response arrives: calibrated = 31_686 + (38_000 - 28_000) = 41_686.
     let mut s2 = snapshot(3, Some(145_000));
     s2.payload["purpose"] = json!("main");

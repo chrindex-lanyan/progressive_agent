@@ -783,6 +783,7 @@ impl RuntimeService {
             step.model.config.max_output_tokens,
             step.settings.context_budget_tokens,
         )
+        .with_soft_trigger_pct(step.settings.compaction.soft_trigger_pct)
     }
 
     fn body_input_tokens(config: &ProviderConfig, estimate: usize) -> u64 {

@@ -141,7 +141,9 @@ test('WebKitGTK fallbacks normalize native select heights without overlaying fie
 });
 
 test('WebKitGTK scrollable grids, flex popovers, and SSH/location rows resist item crushing and height drift', () => {
-  assert.match(styles, /\.workbench-ssh-presets\{[^}]*grid-auto-rows:max-content;align-content:start;align-items:start;/);
+  assert.match(styles, /\.workbench-ssh-presets\{[^}]*grid-auto-rows:max-content;align-content:start;align-items:start;[^}]*overflow-x:hidden;overflow-y:auto;/);
+  assert.match(styles, /@supports not selector\(::-webkit-scrollbar\)\{[\s\S]*?scrollbar-width:thin;/);
+  assert.match(styles, /\.workbench-ssh-presets,\.workbench-ssh-dir-list[^)]*\)::-webkit-scrollbar\{/);
   assert.match(styles, /\.workbench-ssh-preset,:root\[data-style="material-design"\] button\.workbench-ssh-preset\{[^}]*width:100%;min-width:0;min-height:max-content;/);
   assert.match(styles, /\.workbench-ssh-preset-alias\{[^}]*display:block;width:100%;flex:none;/);
   assert.match(styles, /\.workbench-ssh-preset-meta\{[^}]*display:block;width:100%;flex:none;/);

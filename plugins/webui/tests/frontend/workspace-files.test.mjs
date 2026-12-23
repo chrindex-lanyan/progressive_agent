@@ -410,6 +410,92 @@ test('office documents render read-only structural preview in-page via inspect_d
   assert.deepEqual(calls.map(call => call[0]), ['workspace.files.read', 'workspace.files.inspect_document']);
   assert.match(doc.getElementById('wf-viewer-body').textContent, /Release Checklist/);
 });
+
+test('rapid spreadsheet sheet switching ignores stale out-of-order inspect_document replies', async () => {
+  const {doc, state} = buildFixture([
+    'workspace.files.list',
+    'workspace.files.read',
+    'workspace.files.inspect_document',
+  ]);
+  const deferred = [];
+  const rpc = {
+    async call(method, params) {
+      if (method === 'workspace.files.read') {
+        return {
+          path: params.path, bytes: 120, offset: 0, chunk_bytes: 0, next_offset: 0,
+          has_more: true, sha256: 'c'.repeat(64), encoding: 'omitted', content: null,
+          binary: true, truncated: false, writable: false,
+          media: {extension: 'xlsx', kind: 'document', mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', display_aware: false},
+        };
+      }
+      if (method === 'workspace.files.inspect_document') {
+        if (!params.sheet) {
+          return {
+            path: params.path,
+            bytes: 120,
+            document: {
+              format: 'xlsx',
+              kind: 'spreadsheet',
+              sheets: ['Sheet1', 'Sheet2', 'Sheet3'],
+              active_sheet: 'Sheet1',
+              total_rows: 1,
+              total_cols: 1,
+              rows: [[{v: 'First'}]],
+              warnings: [],
+            },
+          };
+        }
+        return new Promise(resolve => {
+          deferred.push({sheet: params.sheet, resolve});
+        });
+      }
+      throw new Error('unexpected rpc ' + method);
+    },
+    async host() { return {}; },
+  };
+  const view = createWorkspaceFilesView(state, {document: doc, rpc, confirmDiscard: () => true});
+  await view.openEntry('book.xlsx');
+  const body = doc.getElementById('wf-viewer-body');
+  const tab2 = findButtons(body, b => b.textContent === 'Sheet2')[0];
+  const tab3 = findButtons(body, b => b.textContent === 'Sheet3')[0];
+  assert.ok(tab2 && tab3);
+  tab2.onclick();
+  tab3.onclick();
+  assert.equal(deferred.length, 2);
+  // Resolve Sheet3 first, then late Sheet2 out of order.
+  deferred[1].resolve({
+    path: 'book.xlsx',
+    bytes: 120,
+    document: {
+      format: 'xlsx',
+      kind: 'spreadsheet',
+      sheets: ['Sheet1', 'Sheet2', 'Sheet3'],
+      active_sheet: 'Sheet3',
+      total_rows: 1,
+      total_cols: 1,
+      rows: [[{v: 'WinnerThird'}]],
+      warnings: [],
+    },
+  });
+  await new Promise(r => setTimeout(r, 0));
+  deferred[0].resolve({
+    path: 'book.xlsx',
+    bytes: 120,
+    document: {
+      format: 'xlsx',
+      kind: 'spreadsheet',
+      sheets: ['Sheet1', 'Sheet2', 'Sheet3'],
+      active_sheet: 'Sheet2',
+      total_rows: 1,
+      total_cols: 1,
+      rows: [[{v: 'StaleSecond'}]],
+      warnings: [],
+    },
+  });
+  await new Promise(r => setTimeout(r, 0));
+  assert.match(body.textContent, /WinnerThird/);
+  assert.doesNotMatch(body.textContent, /StaleSecond/);
+});
 test('workspace files creates folders through the icon form', async () => {
   const {doc, state} = buildFixture(['workspace.files.list', 'workspace.files.read', 'workspace.files.write', 'workspace.files.mkdir']);
   const calls = [];

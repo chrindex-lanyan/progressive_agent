@@ -237,7 +237,9 @@ export function createWorkspaceFilesView(state, {
   const expanded = new Set(['']);
   const loadingDirs = new Set();
 
+  let readToken = 0;
   let openToken = 0;
+  let inspectToken = 0;
   let currentFile = null; // {path, bytes, sha256, encoding, content, binary, truncated, has_more, next_offset, writable, media}
   let editing = false;
   let markdownRaw = false;
@@ -558,23 +560,24 @@ export function createWorkspaceFilesView(state, {
   }
 
   async function loadOfficeInspection(path, sheet, myEpoch, myToken) {
+    const myInspectToken = ++inspectToken;
     docPreviewLoading = true;
     docPreviewError = '';
     renderViewer();
     try {
       const params = sheet ? {path, sheet} : {path};
       const reply = await rpc.call('workspace.files.inspect_document', params);
-      if (myEpoch !== epoch || myToken !== openToken || currentFile?.path !== path) return;
+      if (myEpoch !== epoch || myToken !== openToken || myInspectToken !== inspectToken || currentFile?.path !== path) return;
       docInspected = reply?.document ?? null;
       if (!docInspected) {
         docPreviewError = '未获取到可预览的文档结构。';
       }
     } catch (error) {
-      if (myEpoch !== epoch || myToken !== openToken || currentFile?.path !== path) return;
+      if (myEpoch !== epoch || myToken !== openToken || myInspectToken !== inspectToken || currentFile?.path !== path) return;
       if (error?.status === 401) onUnauthorized(error);
       docPreviewError = humanizeError(error) || '文档结构解析失败。';
     } finally {
-      if (myEpoch === epoch && myToken === openToken && currentFile?.path === path) {
+      if (myEpoch === epoch && myToken === openToken && myInspectToken === inspectToken && currentFile?.path === path) {
         docPreviewLoading = false;
         renderViewer();
       }
@@ -654,11 +657,13 @@ export function createWorkspaceFilesView(state, {
     if (!force && !guardDirty('切换文件')) return false;
     if (!syncCapabilityDom()) return false;
     const myEpoch = epoch;
-    const myToken = ++openToken;
+    const myReadToken = ++readToken;
     setStatus(`正在读取 ${path}…`);
     try {
       const res = await rpc.call('workspace.files.read', {path});
-      if (myEpoch !== epoch || myToken !== openToken) return false;
+      if (myEpoch !== epoch || myReadToken !== readToken) return false;
+      const myToken = ++openToken;
+      inspectToken++;
       conflictActive = false;
       markdownRaw = false;
       svgRaw = false;
@@ -733,7 +738,7 @@ export function createWorkspaceFilesView(state, {
       if (editing) refs.editor?.focus?.();
       return true;
     } catch (error) {
-      if (myEpoch === epoch && myToken === openToken) handleError(error, '读取文件失败');
+      if (myEpoch === epoch && myReadToken === readToken) handleError(error, '读取文件失败');
       return false;
     }
   }
@@ -1414,7 +1419,9 @@ export function createWorkspaceFilesView(state, {
     expanded.clear();
     expanded.add('');
     loadingDirs.clear();
+    readToken++;
     openToken++;
+    inspectToken++;
     if (copyTimer) { clearTimeout(copyTimer); copyTimer = null; }
     copiedPath = null;
     currentFile = null;

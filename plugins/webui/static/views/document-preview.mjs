@@ -480,6 +480,26 @@ export function mountPdfPreview(doc, container, {
 
   syncToolbar();
 
+  let resizeObserver = null;
+  let resizeTimer = null;
+  let lastStageWidth = stage.clientWidth || 0;
+  if (typeof win?.ResizeObserver === 'function') {
+    try {
+      resizeObserver = new win.ResizeObserver(() => {
+        if (disposed || !fitWidth || !pdfDoc) return;
+        const w = stage.clientWidth || 0;
+        if (w <= 0 || Math.abs(w - lastStageWidth) < 8) return;
+        lastStageWidth = w;
+        if (resizeTimer) clearTimeout(resizeTimer);
+        resizeTimer = setTimeout(() => {
+          resizeTimer = null;
+          if (!disposed && fitWidth && pdfDoc) void renderPage(pageNum);
+        }, 120);
+      });
+      resizeObserver.observe(stage);
+    } catch { /* ignore unsupported ResizeObserver */ }
+  }
+
   const ready = (async () => {
     try {
       const pdfjs = await pdfLoader();
@@ -518,6 +538,14 @@ export function mountPdfPreview(doc, container, {
     dispose() {
       disposed = true;
       renderSeq += 1;
+      if (resizeTimer) {
+        clearTimeout(resizeTimer);
+        resizeTimer = null;
+      }
+      if (resizeObserver) {
+        try { resizeObserver.disconnect(); } catch { /* ignore */ }
+        resizeObserver = null;
+      }
       if (activeRenderTask) {
         try { activeRenderTask.cancel(); } catch { /* ignore */ }
         activeRenderTask = null;

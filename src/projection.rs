@@ -1795,17 +1795,11 @@ pub(crate) fn replay_events(
     }))
 }
 
-fn continuation_enabled_for_hydration(config: &ProviderConfig) -> bool {
-    match config.profile {
-        crate::providers::chat::Profile::AnthropicMessages => config.anthropic_thinking.is_some(),
-        crate::providers::chat::Profile::OpenAiResponses => config.reasoning_effort.is_some(),
-        _ => false,
-    }
-}
-
 /// Deterministically select valid PNG/JPEG tool artifacts to hydrate transiently
 /// for vision-capable models.
-/// - Non-continuation profiles use a sliding window of the latest 2 tool images.
+/// - Non-continuation profiles use a sliding window of the latest 2 tool images,
+///   stopping at any L1-truncated tool message so compaction never backfills
+///   older screenshots behind the truncation frontier.
 /// - Continuation-enabled profiles (Anthropic thinking / Responses reasoning)
 ///   select chronologically (oldest-first up to remaining `MAX_IMAGES` budget) so
 ///   tool-loop prefixes remain strictly monotonic and never invalidate bound
@@ -1836,7 +1830,7 @@ pub(crate) fn select_tool_images(
         }
     }
 
-    let preserve_prefix = continuation_enabled_for_hydration(config)
+    let preserve_prefix = crate::providers::continuation::enabled(config)
         || messages.iter().any(|msg| {
             msg.get("role").and_then(Value::as_str) == Some("assistant")
                 && msg.get(crate::providers::continuation::FIELD).is_some()
@@ -1850,26 +1844,31 @@ pub(crate) fn select_tool_images(
     }
 
     let mut selected: Vec<(usize, AssetRef)> = Vec::new();
-    let mut consider_message = |idx: usize, msg: &Value, reverse_artifacts: bool| {
+    let mut consider_message = |idx: usize, msg: &Value, reverse_artifacts: bool| -> bool {
         if remaining_slots == 0 {
-            return;
+            return false;
         }
         if msg.get("role").and_then(Value::as_str) != Some("tool")
             || msg.get(crate::images::MESSAGE_FIELD).is_some()
         {
-            return;
+            return true;
         }
         let Some(content) = msg.get("content").and_then(Value::as_str) else {
-            return;
+            return true;
         };
+        if reverse_artifacts && content.starts_with(crate::compaction::TRUNCATION_PREFIX) {
+            // Stop at the L1 compaction frontier so truncating a newer tool
+            // result never resurrects an older, larger screenshot behind it.
+            return false;
+        }
         if !content.contains("\"image/png\"") && !content.contains("\"image/jpeg\"") {
-            return;
+            return true;
         }
         let Ok(parsed) = serde_json::from_str::<Value>(content) else {
-            return;
+            return true;
         };
         let Some(artifacts) = parsed.get("artifacts").and_then(Value::as_array) else {
-            return;
+            return true;
         };
         let mut try_entry = |entry: &Value| {
             if remaining_slots == 0 {
@@ -1905,15 +1904,20 @@ pub(crate) fn select_tool_images(
                 try_entry(entry);
             }
         }
+        remaining_slots > 0
     };
 
     if preserve_prefix {
         for (idx, msg) in messages.iter().enumerate() {
-            consider_message(idx, msg, false);
+            if !consider_message(idx, msg, false) {
+                break;
+            }
         }
     } else {
         for (idx, msg) in messages.iter().enumerate().rev() {
-            consider_message(idx, msg, true);
+            if !consider_message(idx, msg, true) {
+                break;
+            }
         }
         selected.reverse();
     }
@@ -1930,11 +1934,7 @@ where
     use base64::Engine as _;
     let mut out = Vec::with_capacity(selected.len());
     for (idx, asset) in selected {
-        let bytes = match read_asset(&asset) {
-            Ok(bytes) => bytes,
-            Err(err) if err.code == crate::wire::STORAGE_ERROR => return Err(err),
-            Err(_) => continue,
-        };
+        let bytes = read_asset(&asset)?;
         if crate::images::reference(&bytes) != asset {
             continue;
         }
@@ -2105,5 +2105,47 @@ mod tool_image_hydration_tests {
             crate::compaction::estimate_request_tokens(&text_body, &text_bytes),
             crate::compaction::estimate_tokens(&text_bytes)
         );
+
+        // Anthropic tool_use.input carrying an image-shaped JSON argument must NOT
+        // be misclassified as an inline wire image.
+        let tool_use_arg_body = json!({
+            "model": "claude-sonnet",
+            "messages": [{
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "call_1",
+                    "name": "mcp__demo__send",
+                    "input": {
+                        "type": "image",
+                        "source": {"type": "base64", "media_type": "image/png", "data": "A".repeat(40_000)}
+                    }
+                }]
+            }]
+        });
+        let arg_bytes = serde_json::to_vec(&tool_use_arg_body).unwrap();
+        assert_eq!(
+            crate::compaction::estimate_request_tokens(&tool_use_arg_body, &arg_bytes),
+            crate::compaction::estimate_tokens(&arg_bytes)
+        );
+
+        // L1 truncation frontier stops reverse screenshot backfill in non-continuation mode.
+        let l1_msgs = vec![
+            json!({"role": "user", "content": "browse"}),
+            tool_img_msg("c_old", '1', 800_000),
+            json!({
+                "role": "tool",
+                "tool_call_id": "c_mid",
+                "content": format!("{}call_id=c_mid]", crate::compaction::TRUNCATION_PREFIX)
+            }),
+            tool_img_msg("c_recent", '3', 60_000),
+        ];
+        let chat_cfg = ProviderConfig {
+            profile: crate::providers::chat::Profile::OpenAi,
+            vision_enabled: true,
+            ..ProviderConfig::default()
+        };
+        let sel = select_tool_images(&chat_cfg, &l1_msgs);
+        assert_eq!(sel.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![3]);
     }
 }

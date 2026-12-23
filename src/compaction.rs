@@ -130,55 +130,83 @@ pub fn estimate_tokens(bytes: &[u8]) -> u64 {
     u64::try_from(raw_token_units(bytes).div_ceil(TOKEN_UNITS)).unwrap_or(u64::MAX)
 }
 
-fn collect_inline_image_base64(value: &Value, count: &mut u64, b64_ascii_bytes: &mut u64) {
-    match value {
-        Value::Array(items) => {
-            for item in items {
-                collect_inline_image_base64(item, count, b64_ascii_bytes);
-            }
-        }
-        Value::Object(map) => {
-            let kind = map.get("type").and_then(Value::as_str);
-            if kind == Some("image")
-                && let Some(src) = map.get("source").and_then(Value::as_object)
-                && src.get("type").and_then(Value::as_str) == Some("base64")
-                && let Some(data) = src.get("data").and_then(Value::as_str)
-                && data.is_ascii()
-            {
-                *count = count.saturating_add(1);
-                *b64_ascii_bytes = b64_ascii_bytes.saturating_add(data.len() as u64);
-                return;
-            }
-            if kind == Some("input_image")
-                && let Some(url) = map.get("image_url").and_then(Value::as_str)
-                && let Some((_, b64)) = url.split_once(";base64,")
-                && url.starts_with("data:image/")
-                && b64.is_ascii()
-            {
-                *count = count.saturating_add(1);
-                *b64_ascii_bytes = b64_ascii_bytes.saturating_add(b64.len() as u64);
-                return;
-            }
-            if kind == Some("image_url")
-                && let Some(url) = map
-                    .get("image_url")
-                    .and_then(|v| v.get("url"))
-                    .and_then(Value::as_str)
-                && let Some((_, b64)) = url.split_once(";base64,")
-                && url.starts_with("data:image/")
-                && b64.is_ascii()
-            {
-                *count = count.saturating_add(1);
-                *b64_ascii_bytes = b64_ascii_bytes.saturating_add(b64.len() as u64);
-                return;
-            }
-            for child in map.values() {
-                if matches!(child, Value::Array(_) | Value::Object(_)) {
-                    collect_inline_image_base64(child, count, b64_ascii_bytes);
+fn collect_inline_image_part(part: &Value, count: &mut u64, b64_ascii_bytes: &mut u64) {
+    let Some(map) = part.as_object() else {
+        return;
+    };
+    let kind = map.get("type").and_then(Value::as_str);
+    if kind == Some("image")
+        && let Some(src) = map.get("source").and_then(Value::as_object)
+        && src.get("type").and_then(Value::as_str) == Some("base64")
+        && let Some(data) = src.get("data").and_then(Value::as_str)
+        && data.is_ascii()
+    {
+        *count = count.saturating_add(1);
+        *b64_ascii_bytes = b64_ascii_bytes.saturating_add(data.len() as u64);
+        return;
+    }
+    if kind == Some("input_image")
+        && let Some(url) = map.get("image_url").and_then(Value::as_str)
+        && let Some((_, b64)) = url.split_once(";base64,")
+        && url.starts_with("data:image/")
+        && b64.is_ascii()
+    {
+        *count = count.saturating_add(1);
+        *b64_ascii_bytes = b64_ascii_bytes.saturating_add(b64.len() as u64);
+        return;
+    }
+    if kind == Some("image_url")
+        && let Some(url) = map
+            .get("image_url")
+            .and_then(|v| v.get("url"))
+            .and_then(Value::as_str)
+        && let Some((_, b64)) = url.split_once(";base64,")
+        && url.starts_with("data:image/")
+        && b64.is_ascii()
+    {
+        *count = count.saturating_add(1);
+        *b64_ascii_bytes = b64_ascii_bytes.saturating_add(b64.len() as u64);
+    }
+}
+
+/// Inspect only closed-world provider wire image slots (never arbitrary tool
+/// arguments such as Anthropic `tool_use.input`).
+fn collect_inline_image_base64(body: &Value, count: &mut u64, b64_ascii_bytes: &mut u64) {
+    if let Some(messages) = body.get("messages").and_then(Value::as_array) {
+        for msg in messages {
+            if let Some(parts) = msg.get("content").and_then(Value::as_array) {
+                for part in parts {
+                    if part.get("type").and_then(Value::as_str) == Some("tool_result") {
+                        if let Some(nested) = part.get("content").and_then(Value::as_array) {
+                            for nested_part in nested {
+                                collect_inline_image_part(nested_part, count, b64_ascii_bytes);
+                            }
+                        }
+                    } else {
+                        collect_inline_image_part(part, count, b64_ascii_bytes);
+                    }
                 }
             }
         }
-        _ => {}
+    }
+    if let Some(input) = body.get("input").and_then(Value::as_array) {
+        for item in input {
+            let kind = item.get("type").and_then(Value::as_str);
+            if kind == Some("function_call_output") {
+                if let Some(outputs) = item.get("output").and_then(Value::as_array) {
+                    for part in outputs {
+                        collect_inline_image_part(part, count, b64_ascii_bytes);
+                    }
+                }
+            } else if (kind == Some("message") || kind.is_none())
+                && item.get("role").and_then(Value::as_str) == Some("user")
+                && let Some(parts) = item.get("content").and_then(Value::as_array)
+            {
+                for part in parts {
+                    collect_inline_image_part(part, count, b64_ascii_bytes);
+                }
+            }
+        }
     }
 }
 
@@ -189,11 +217,7 @@ fn collect_inline_image_base64(value: &Value, count: &mut u64, b64_ascii_bytes: 
 pub fn estimate_request_tokens(body: &Value, body_bytes: &[u8]) -> u64 {
     let mut image_count = 0u64;
     let mut b64_ascii_bytes = 0u64;
-    for key in ["messages", "input"] {
-        if let Some(seq) = body.get(key) {
-            collect_inline_image_base64(seq, &mut image_count, &mut b64_ascii_bytes);
-        }
-    }
+    collect_inline_image_base64(body, &mut image_count, &mut b64_ascii_bytes);
     if image_count == 0 {
         return estimate_tokens(body_bytes);
     }

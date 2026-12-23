@@ -9,17 +9,16 @@ const formats=new Map([
   ['application/vnd.openxmlformats-officedocument.wordprocessingml.document','DOCX'],
   ['application/vnd.openxmlformats-officedocument.spreadsheetml.sheet','XLSX'],
   ['application/vnd.openxmlformats-officedocument.presentationml.presentation','PPTX'],
-  ['image/png','PNG 图片'],['image/jpeg','JPEG 图片'],['image/webp','WebP 图片'],['image/gif','GIF 图片'],
+  ['image/png','PNG 图片'],['image/jpeg','JPEG 图片'],
   ['application/octet-stream','文件'],
 ]);
 function toolLabel(tool){
   if(tools.has(tool))return tools.get(tool);
   if(typeof tool==='string'&&tool.startsWith('mcp__')&&tool.length>5)return 'MCP 工具成果';
-  if(typeof tool==='string'&&tool.startsWith('plugin_')&&tool.includes('__'))return '插件成果';
   return null;
 }
 function isImageMediaType(mediaType){
-  return mediaType==='image/png'||mediaType==='image/jpeg'||mediaType==='image/webp'||mediaType==='image/gif';
+  return mediaType==='image/png'||mediaType==='image/jpeg';
 }
 export function artifactDeliveryAvailable(state){
   return state.capabilities.has('session.transcript.artifacts')&&state.capabilities.has('session.asset');
@@ -30,7 +29,7 @@ function validArtifact(item){
     &&Number.isSafeInteger(item.asset?.bytes)&&item.asset.bytes>=0&&item.asset.bytes<=16*1024*1024
     &&/^[0-9a-f]{64}$/.test(item.asset?.sha256??'')&&formats.has(item.media_type)
     &&typeof item.filename==='string'&&/^[a-z0-9][a-z0-9._-]{0,179}$/.test(item.filename)
-    &&/\.(txt|pdf|docx|xlsx|pptx|png|jpg|webp|gif|bin)$/.test(item.filename);
+    &&/\.(txt|pdf|docx|xlsx|pptx|png|jpg|bin)$/.test(item.filename);
 }
 function documentFormat(mediaType){
   const format=formats.get(mediaType);

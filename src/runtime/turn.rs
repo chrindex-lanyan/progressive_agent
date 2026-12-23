@@ -1316,7 +1316,9 @@ impl RuntimeService {
                     let l1_needs_l2 =
                         Self::gate_failure(step, after_bytes, after_input_tokens, l1_anchor)
                             .is_some()
-                            || after_input_tokens > budget.main_strict_limit();
+                            || after_input_tokens > budget.main_strict_limit()
+                            || after_bytes >= body_bytes
+                            || after_estimate >= estimate;
                     if l1_needs_l2 {
                         if !settings.l2_enabled {
                             if !pass_non_blocking {

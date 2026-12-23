@@ -36,7 +36,6 @@ pub(super) enum Tool {
     Inspect,
     Write,
     Mcp(String),
-    Plugin(String),
 }
 impl Tool {
     pub(super) fn name(&self) -> &str {
@@ -45,7 +44,7 @@ impl Tool {
             Self::Command => "command.execute",
             Self::Inspect => "document.inspect",
             Self::Write => "document.write",
-            Self::Mcp(name) | Self::Plugin(name) => name.as_str(),
+            Self::Mcp(name) => name.as_str(),
         }
     }
     fn from_name(name: Option<&str>, documents: bool) -> Option<Self> {
@@ -61,14 +60,6 @@ impl Tool {
                     && !other.chars().any(char::is_control) =>
             {
                 Some(Self::Mcp(other.to_owned()))
-            }
-            Some(other)
-                if other.starts_with("plugin_")
-                    && other.contains("__")
-                    && other.len() <= 256
-                    && !other.chars().any(char::is_control) =>
-            {
-                Some(Self::Plugin(other.to_owned()))
             }
             _ => None,
         }
@@ -318,8 +309,6 @@ fn projected_artifacts(tool: &str, value: &Value) -> Value {
             "application/vnd.openxmlformats-officedocument.presentationml.presentation" => "pptx",
             "image/png" => "png",
             "image/jpeg" => "jpg",
-            "image/webp" => "webp",
-            "image/gif" => "gif",
             _ => "bin",
         };
         if tool == "document.write"

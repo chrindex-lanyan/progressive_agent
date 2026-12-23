@@ -132,11 +132,29 @@ test('provider settings stay compact, measurable in browser and WebKitGTK, and e
 });
 
 test('WebKitGTK fallbacks normalize native select heights without overlaying field hints', () => {
+  assert.match(styles, /input:not\(\[type=checkbox\]\):not\(\[type=radio\]\)\{line-height:1\.35\}/);
   assert.match(styles, /select\{appearance:none;-webkit-appearance:none;line-height:1\.35;padding-right:28px;/);
   assert.doesNotMatch(styles, /\.settings-field:focus-within>\.hint\{[^}]*position:absolute/);
   assert.match(styles, /\.settings-field:focus-within>\.hint\{[^}]*position:static|margin:4px 0 0/);
   assert.match(read('composer-sizing.mjs'), /supportsFieldSizing/);
   assert.match(read('index.html'), /<textarea id="composer-input" rows="2"/);
+});
+
+test('WebKitGTK scrollable grids, flex popovers, and SSH/location rows resist item crushing and height drift', () => {
+  assert.match(styles, /\.workbench-ssh-presets\{[^}]*grid-auto-rows:max-content;align-content:start;align-items:start;/);
+  assert.match(styles, /\.workbench-ssh-preset,:root\[data-style="material-design"\] button\.workbench-ssh-preset\{[^}]*width:100%;min-width:0;min-height:max-content;/);
+  assert.match(styles, /\.workbench-ssh-preset-alias\{[^}]*display:block;width:100%;flex:none;/);
+  assert.match(styles, /\.workbench-ssh-preset-meta\{[^}]*display:block;width:100%;flex:none;/);
+  assert.match(styles, /\.workbench-ssh-grid label,\.workbench-ssh-field\{[^}]*margin:0;/);
+  assert.match(styles, /\.workbench-ssh-pane input,\.workbench-ssh-pane select:not\(\.workbench-ssh-key-select\)\{[^}]*min-height:36px;font-size:var\(--text-sm\);line-height:1\.35\}/);
+  assert.match(styles, /\.workbench-location \.workbench-current,:root\[data-style="material-design"\] \.workbench-location \.workbench-current\{[^}]*margin:0;[^}]*overflow:hidden;text-overflow:ellipsis;white-space:nowrap\}/);
+  assert.match(styles, /\.composer-slash-head\{[^}]*flex:none;/);
+  assert.match(styles, /\.composer-slash-menu button\.composer-slash-item,[\s\S]*?\{[^}]*flex:none;/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.composer-picker-group-label\{[^}]*flex:none;/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.composer-picker-option\{[^}]*flex:none;/);
+  assert.match(styles, /\.settings-discovery-item\{[^}]*flex:none;/);
+  assert.match(styles, /\.wf-pdf-canvas\{[^}]*flex:none;/);
+  assert.match(styles, /\.wf-slide-card\{[^}]*flex:none;/);
 });
 
 test('verbose workspace guidance moves into secondary help', () => {

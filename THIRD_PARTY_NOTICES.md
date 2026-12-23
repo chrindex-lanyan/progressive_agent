@@ -15,7 +15,7 @@ python3 scripts/license_inventory.py
 python3 scripts/license_inventory.py --check
 ```
 
-更新依赖后重新执行上述步骤即可。遇到缺少许可原文的依赖时，脚本会报错退出以提醒补充。
+更新依赖后重新执行上述步骤即可（桌面壳独立锁文件可用 `--manifest-dir desktop` 与 `--manifest-dir desktop/src-tauri`，详见 [desktop/README.md](desktop/README.md)）。遇到缺少许可原文的依赖时，脚本会报错退出以提醒补充。
 
 ## 导出归档
 
@@ -31,6 +31,8 @@ python3 scripts/license_inventory.py --output ./target/licenses-custom --export 
 ## 发布包说明
 
 [pack.sh](pack.sh) 与 [pack.ps1](pack.ps1) 构建的发布包均附带本项目的 `LICENSE` 与本文件；如需全部依赖的许可原文，在源码仓库中按上述命令生成或导出即可。
+
+<a id="document-dependencies"></a>
 
 ## 补充说明
 

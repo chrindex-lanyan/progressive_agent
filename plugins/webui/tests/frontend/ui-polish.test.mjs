@@ -596,7 +596,7 @@ test('light theme uses warm porcelain surfaces/ink, translucent glass tokens, an
 test('WebUI audit fixes eliminate undefined CSS tokens, pseudo-element collisions, dark contrast bugs, and CSS glyphs', () => {
   assert.doesNotMatch(styles, /var\(--(?:mono|code-fg|warn-text)\b/);
   assert.match(styles, /\.term-viewport\{[^}]*color:var\(--terminal-fg\)/);
-  assert.match(styles, /\.term-viewport\{[^}]*font-family:var\(--font-mono\)/);
+  assert.match(styles, /\.term-viewport\{[^}]*font-family:var\(--font-terminal\)/);
   assert.match(html, /id="inspector-space-terminal"[^>]*>终端<\/button>/);
   assert.doesNotMatch(html, /应急终端|账号权限边界|不是工作区沙箱/);
   const rpcSource = readFileSync(new URL('../../static/rpc.mjs', import.meta.url), 'utf8');

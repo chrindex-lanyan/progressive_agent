@@ -70,13 +70,14 @@ const WEBSOCKET_HEARTBEAT_MIN: Duration = Duration::from_millis(500);
 const BRIDGE_OFFLINE: i64 = -32099;
 const BRIDGE_TIMEOUT: i64 = -32098;
 const COOKIE_NAME: &str = "pa_session";
-// The page ships no inline scripts or eval, keeping script-src strictly 'self'.
+// The page ships no inline scripts or eval, keeping script-src and worker-src
+// strictly 'self' (worker-src enables the vendored PDF.js Web Worker).
 // style-src allows 'unsafe-inline' only because @xterm/xterm's DOM renderer
 // injects dynamic dimension/theme style sheets and cell style attributes.
 // Blob/data images come from attachment previews; /rpc and /ws are same-origin,
 // and the explicit loopback WebSocket sources keep the default deployment
 // working on user agents that do not treat ws: as part of 'self'.
-const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self'; connect-src 'self' ws://127.0.0.1:* ws://localhost:* ws://[::1]:* wss://127.0.0.1:* wss://localhost:* wss://[::1]:*; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'";
+const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self'; connect-src 'self' ws://127.0.0.1:* ws://localhost:* ws://[::1]:* wss://127.0.0.1:* wss://localhost:* wss://[::1]:*; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'";
 type PendingReply = oneshot::Sender<Result<Value, RpcError>>;
 
 /// Compiled assets supplied by a plugin. Request paths never address local files.
@@ -971,7 +972,9 @@ fn dispatch_timeout(request: &Value) -> Duration {
         Some("provider.models.discover") => DISCOVERY_REQUEST_TIMEOUT,
         Some("session.export") => EXPORT_REQUEST_TIMEOUT,
         Some("mcp.server.refresh") => MCP_REFRESH_REQUEST_TIMEOUT,
-        Some("job.wait" | "job.cancel" | "session.stop") => JOB_CONTROL_REQUEST_TIMEOUT,
+        Some("job.wait" | "job.cancel" | "session.stop" | "workspace.files.inspect_document") => {
+            JOB_CONTROL_REQUEST_TIMEOUT
+        }
         _ => REQUEST_TIMEOUT,
     };
     request.as_array().map_or_else(
@@ -1441,8 +1444,11 @@ struct PreparedAsset {
 
 impl PreparedAsset {
     fn new(asset: &StaticAsset) -> Self {
-        let cacheable = asset.path != "/";
-        let body = Bytes::from_static(asset.body.as_bytes());
+        Self::from_bytes(asset.path != "/", asset.content_type, asset.body.as_bytes())
+    }
+
+    fn from_bytes(cacheable: bool, content_type: &'static str, raw: &'static [u8]) -> Self {
+        let body = Bytes::from_static(raw);
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
         let gzip = encoder
             .write_all(&body)
@@ -1450,7 +1456,7 @@ impl PreparedAsset {
             .ok()
             .map(|bytes| AssetRepresentation::new(bytes.into(), cacheable));
         Self {
-            content_type: asset.content_type,
+            content_type,
             cache_control: HeaderValue::from_static(if cacheable {
                 "no-cache"
             } else {
@@ -1610,6 +1616,36 @@ fn public_router<S: Clone + Send + Sync + 'static>(
             get(move |request: HeaderMap| async move { compiled_asset_response(&asset, &request) }),
         );
     }
+    let cmaps: Arc<HashMap<&'static str, PreparedAsset>> = Arc::new(
+        crate::assets::PDFJS_CMAPS
+            .iter()
+            .filter_map(|asset| {
+                asset
+                    .path
+                    .strip_prefix("/static/vendor/pdfjs/cmaps/")
+                    .map(|name| {
+                        (
+                            name,
+                            PreparedAsset::from_bytes(true, asset.content_type, asset.body),
+                        )
+                    })
+            })
+            .collect(),
+    );
+    router = router.route(
+        "/static/vendor/pdfjs/cmaps/{name}",
+        get(
+            move |axum::extract::Path(name): axum::extract::Path<String>, request: HeaderMap| {
+                let cmaps = cmaps.clone();
+                async move {
+                    match cmaps.get(name.as_str()) {
+                        Some(asset) => compiled_asset_response(asset, &request),
+                        None => StatusCode::NOT_FOUND.into_response(),
+                    }
+                }
+            },
+        ),
+    );
     router
         .layer(axum::middleware::map_response(response_headers))
         .layer(DefaultBodyLimit::max(wire::MAX_FRAME_BYTES))

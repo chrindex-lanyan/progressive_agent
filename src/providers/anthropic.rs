@@ -229,7 +229,12 @@ fn project_messages(
             "tool" => {
                 only_keys(
                     message,
-                    &["role", "content", "tool_call_id"],
+                    &[
+                        "role",
+                        "content",
+                        "tool_call_id",
+                        crate::images::MESSAGE_FIELD,
+                    ],
                     "unknown_message_field",
                 )?;
                 let id = nonempty_string(message.get("tool_call_id"), "missing_tool_result_id")?;
@@ -241,13 +246,24 @@ fn project_messages(
                     .get("content")
                     .and_then(Value::as_str)
                     .ok_or_else(|| message_content_error(message.get("content")))?;
+                let tool_content = if images.is_empty() {
+                    json!(content)
+                } else {
+                    let mut parts =
+                        Vec::with_capacity(images.len() + usize::from(!content.is_empty()));
+                    if !content.is_empty() {
+                        parts.push(json!({"type":"text","text":content}));
+                    }
+                    parts.extend(images.iter().map(super::images::anthropic_block));
+                    Value::Array(parts)
+                };
                 push_blocks(
                     &mut turns,
                     "user",
                     vec![json!({
                         "type": "tool_result",
                         "tool_use_id": id,
-                        "content": content,
+                        "content": tool_content,
                     })],
                 )?;
             }
@@ -702,8 +718,38 @@ fn validate_messages(
                     if text_seen {
                         return Err(fail("protocol", "tool_result_after_text"));
                     }
-                    if !block.get("content").is_some_and(Value::is_string) {
-                        return Err(fail("unsupported", "message_content_type"));
+                    match block.get("content") {
+                        Some(Value::String(_)) => {}
+                        Some(Value::Array(parts))
+                            if !parts.is_empty()
+                                && parts.len() <= crate::images::MAX_IMAGES + 1 =>
+                        {
+                            let mut image_parts = parts.as_slice();
+                            if parts[0].get("type").and_then(Value::as_str) == Some("text") {
+                                let first = object(&parts[0])?;
+                                only_keys(first, &["type", "text"], "unknown_content_block_field")?;
+                                if first
+                                    .get("text")
+                                    .and_then(Value::as_str)
+                                    .is_none_or(str::is_empty)
+                                {
+                                    return Err(fail("unsupported", "message_content_type"));
+                                }
+                                image_parts = &parts[1..];
+                            }
+                            if image_parts.is_empty() {
+                                return Err(fail("unsupported", "message_content_type"));
+                            }
+                            for part in image_parts {
+                                super::images::validate_wire(
+                                    config,
+                                    part,
+                                    super::images::WireImage::Anthropic,
+                                    &mut image_budget,
+                                )?;
+                            }
+                        }
+                        _ => return Err(fail("unsupported", "message_content_type")),
                     }
                 }
                 _ => return Err(fail("unsupported", "content_block_type")),

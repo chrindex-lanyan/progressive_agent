@@ -1435,9 +1435,10 @@ fn project_snapshot_inner(
         return Err(problem("legacy root image snapshot cannot be projected"));
     }
     let legacy_parallel = stored_parallel_tool_calls(read, p).unwrap_or(false);
+    let hydrated = hydrate_tool_images(&config, &messages, read)?;
     let body = chat::build_request_for_snapshot(
         &config,
-        &messages,
+        &hydrated,
         &tools,
         continuation_reset,
         legacy_parallel,
@@ -1448,7 +1449,7 @@ fn project_snapshot_inner(
         if plan.gate.estimator != crate::compaction::ESTIMATOR {
             return Err(problem("frozen context request does not match its plan"));
         }
-        let body_units = crate::compaction::estimate_tokens(&bytes);
+        let body_units = crate::compaction::estimate_request_tokens(&body, &bytes);
         let estimate = body_units
             .saturating_add(u64::from(config.max_output_tokens))
             .saturating_add(256);
@@ -1792,4 +1793,359 @@ pub(crate) fn replay_events(
         "tools_called": false,
         "debug_request_copy_required": false,
     }))
+}
+
+/// Deterministically select valid PNG/JPEG tool artifacts to hydrate transiently
+/// for vision-capable models.
+/// - Non-continuation profiles use a sliding window of the latest 2 tool images,
+///   stopping at any L1-truncated tool message so compaction never backfills
+///   older screenshots behind the truncation frontier.
+/// - Continuation-enabled profiles (Anthropic thinking / Responses reasoning)
+///   select chronologically (oldest-first up to remaining `MAX_IMAGES` budget) so
+///   tool-loop prefixes remain strictly monotonic and never invalidate bound
+///   `provider_continuation` `request_sha256` digests mid-turn.
+pub(crate) fn select_tool_images(
+    config: &ProviderConfig,
+    messages: &[Value],
+) -> Vec<(usize, AssetRef)> {
+    const MAX_SLIDING_TOOL_IMAGES: usize = 2;
+
+    if !config.vision_enabled || config.profile == crate::providers::chat::Profile::DeepSeek {
+        return Vec::new();
+    }
+
+    let mut used_count = 0usize;
+    let mut used_bytes = 0u64;
+    for msg in messages {
+        if let Some(rows) = msg
+            .get(crate::images::MESSAGE_FIELD)
+            .and_then(Value::as_array)
+        {
+            used_count = used_count.saturating_add(rows.len());
+            for row in rows {
+                if let Some(b) = row.pointer("/asset/bytes").and_then(Value::as_u64) {
+                    used_bytes = used_bytes.saturating_add(b);
+                }
+            }
+        }
+    }
+
+    let preserve_prefix = crate::providers::continuation::enabled(config)
+        || messages.iter().any(|msg| {
+            msg.get("role").and_then(Value::as_str) == Some("assistant")
+                && msg.get(crate::providers::continuation::FIELD).is_some()
+        });
+    let mut remaining_slots = crate::images::MAX_IMAGES.saturating_sub(used_count);
+    if !preserve_prefix {
+        remaining_slots = remaining_slots.min(MAX_SLIDING_TOOL_IMAGES);
+    }
+    if remaining_slots == 0 {
+        return Vec::new();
+    }
+
+    let mut selected: Vec<(usize, AssetRef)> = Vec::new();
+    let mut consider_message = |idx: usize, msg: &Value, reverse_artifacts: bool| -> bool {
+        if remaining_slots == 0 {
+            return false;
+        }
+        if msg.get("role").and_then(Value::as_str) != Some("tool")
+            || msg.get(crate::images::MESSAGE_FIELD).is_some()
+        {
+            return true;
+        }
+        let Some(content) = msg.get("content").and_then(Value::as_str) else {
+            return true;
+        };
+        if reverse_artifacts && content.starts_with(crate::compaction::TRUNCATION_PREFIX) {
+            // Stop at the L1 compaction frontier so truncating a newer tool
+            // result never resurrects an older, larger screenshot behind it.
+            return false;
+        }
+        if !content.contains("\"image/png\"") && !content.contains("\"image/jpeg\"") {
+            return true;
+        }
+        let Ok(parsed) = serde_json::from_str::<Value>(content) else {
+            return true;
+        };
+        let Some(artifacts) = parsed.get("artifacts").and_then(Value::as_array) else {
+            return true;
+        };
+        let mut try_entry = |entry: &Value| {
+            if remaining_slots == 0 {
+                return;
+            }
+            let media_type = entry
+                .get("media_type")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !matches!(media_type, "image/png" | "image/jpeg") {
+                return;
+            }
+            let Ok(asset) = serde_json::from_value::<AssetRef>(entry["asset"].clone()) else {
+                return;
+            };
+            if asset.bytes == 0
+                || asset.bytes > crate::images::MAX_IMAGE_BYTES as u64
+                || used_bytes.saturating_add(asset.bytes)
+                    > crate::images::MAX_TOTAL_IMAGE_BYTES as u64
+            {
+                return;
+            }
+            used_bytes = used_bytes.saturating_add(asset.bytes);
+            remaining_slots -= 1;
+            selected.push((idx, asset));
+        };
+        if reverse_artifacts {
+            for entry in artifacts.iter().rev() {
+                try_entry(entry);
+            }
+        } else {
+            for entry in artifacts {
+                try_entry(entry);
+            }
+        }
+        remaining_slots > 0
+    };
+
+    if preserve_prefix {
+        for (idx, msg) in messages.iter().enumerate() {
+            if !consider_message(idx, msg, false) {
+                break;
+            }
+        }
+    } else {
+        for (idx, msg) in messages.iter().enumerate().rev() {
+            if !consider_message(idx, msg, true) {
+                break;
+            }
+        }
+        selected.reverse();
+    }
+    selected
+}
+
+pub(crate) fn load_selected_tool_images<F>(
+    selected: Vec<(usize, AssetRef)>,
+    mut read_asset: F,
+) -> Result<Vec<(usize, crate::images::InlineImage)>, RpcError>
+where
+    F: FnMut(&AssetRef) -> Result<Vec<u8>, RpcError>,
+{
+    use base64::Engine as _;
+    let mut out = Vec::with_capacity(selected.len());
+    for (idx, asset) in selected {
+        let bytes = read_asset(&asset)?;
+        if crate::images::reference(&bytes) != asset {
+            continue;
+        }
+        let Ok(info) = crate::images::inspect(&bytes) else {
+            continue;
+        };
+        let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        out.push((
+            idx,
+            crate::images::InlineImage {
+                asset,
+                media_type: info.media_type.to_owned(),
+                width: info.width,
+                height: info.height,
+                data_base64,
+            },
+        ));
+    }
+    Ok(out)
+}
+
+pub(crate) fn apply_tool_images<'a>(
+    messages: &'a [Value],
+    loaded: Vec<(usize, crate::images::InlineImage)>,
+) -> std::borrow::Cow<'a, [Value]> {
+    if loaded.is_empty() {
+        return std::borrow::Cow::Borrowed(messages);
+    }
+    let mut hydrated = messages.to_vec();
+    let mut by_message: std::collections::BTreeMap<usize, Vec<crate::images::InlineImage>> =
+        std::collections::BTreeMap::new();
+    for (idx, image) in loaded {
+        by_message.entry(idx).or_default().push(image);
+    }
+    for (idx, images) in by_message {
+        if let Some(obj) = hydrated.get_mut(idx).and_then(Value::as_object_mut)
+            && let Ok(encoded) = serde_json::to_value(images)
+        {
+            obj.insert(crate::images::MESSAGE_FIELD.into(), encoded);
+        }
+    }
+    std::borrow::Cow::Owned(hydrated)
+}
+
+pub(crate) fn hydrate_tool_images<'a, F>(
+    config: &ProviderConfig,
+    messages: &'a [Value],
+    read: F,
+) -> Result<std::borrow::Cow<'a, [Value]>, RpcError>
+where
+    F: FnMut(&AssetRef) -> Result<Vec<u8>, RpcError>,
+{
+    let selected = select_tool_images(config, messages);
+    if selected.is_empty() {
+        return Ok(std::borrow::Cow::Borrowed(messages));
+    }
+    let loaded = load_selected_tool_images(selected, read)?;
+    Ok(apply_tool_images(messages, loaded))
+}
+
+#[cfg(test)]
+mod tool_image_hydration_tests {
+    use super::*;
+
+    fn tool_img_msg(call_id: &str, sha_char: char, bytes: u64) -> Value {
+        let sha = sha_char.to_string().repeat(64);
+        let env = json!({
+            "status": "completed",
+            "effect": "none",
+            "result": {"text": "screenshot"},
+            "artifacts": [{
+                "asset": {"sha256": sha, "bytes": bytes},
+                "media_type": "image/png"
+            }]
+        });
+        json!({
+            "role": "tool",
+            "tool_call_id": call_id,
+            "content": env.to_string()
+        })
+    }
+
+    #[test]
+    fn sliding_window_vs_continuation_prefix_monotonic_selection() {
+        let msgs = vec![
+            json!({"role": "user", "content": "browse"}),
+            tool_img_msg("c1", '1', 1000),
+            tool_img_msg("c2", '2', 1000),
+            tool_img_msg("c3", '3', 1000),
+            tool_img_msg("c4", '4', 1000),
+            tool_img_msg("c5", '5', 1000),
+        ];
+
+        // Non-continuation Chat Completions keeps latest 2 tool images.
+        let chat_cfg = ProviderConfig {
+            profile: crate::providers::chat::Profile::OpenAi,
+            vision_enabled: true,
+            ..ProviderConfig::default()
+        };
+        let chat_sel = select_tool_images(&chat_cfg, &msgs);
+        assert_eq!(
+            chat_sel.iter().map(|(idx, _)| *idx).collect::<Vec<_>>(),
+            vec![4, 5]
+        );
+
+        // Continuation-enabled Anthropic thinking preserves monotonic prefix up to MAX_IMAGES (4).
+        let thinking_cfg = ProviderConfig {
+            profile: crate::providers::chat::Profile::AnthropicMessages,
+            vision_enabled: true,
+            anthropic_thinking: Some(crate::providers::chat::AnthropicThinking::Adaptive {}),
+            ..ProviderConfig::default()
+        };
+        let step2 = select_tool_images(&thinking_cfg, &msgs[..2]);
+        let step3 = select_tool_images(&thinking_cfg, &msgs[..3]);
+        let step4 = select_tool_images(&thinking_cfg, &msgs[..4]);
+        let step5 = select_tool_images(&thinking_cfg, &msgs[..5]);
+        let step6 = select_tool_images(&thinking_cfg, &msgs[..6]);
+        assert_eq!(step2.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(
+            step3.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(
+            step4.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            step5.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
+        assert_eq!(
+            step6.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
+    }
+
+    #[test]
+    fn estimate_request_tokens_does_not_charge_base64_screenshots_as_text() {
+        let fake_b64 = "A".repeat(750_000); // ~550 KiB PNG base64
+        let body = json!({
+            "model": "claude-sonnet",
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "call_1",
+                    "content": [
+                        {"type": "text", "text": "{\"status\":\"completed\"}"},
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": fake_b64}}
+                    ]
+                }]
+            }]
+        });
+        let raw_bytes = serde_json::to_vec(&body).unwrap();
+        let raw_text_est = crate::compaction::estimate_tokens(&raw_bytes);
+        let smart_est = crate::compaction::estimate_request_tokens(&body, &raw_bytes);
+        assert!(raw_text_est > 200_000, "raw est was {raw_text_est}");
+        assert!(
+            (crate::compaction::VISION_IMAGE_ESTIMATE_TOKENS..2_500).contains(&smart_est),
+            "smart est was {smart_est}"
+        );
+
+        // Text-only bodies match estimate_tokens identically.
+        let text_body =
+            json!({"model": "gpt-4o", "messages": [{"role": "user", "content": "hello world"}]});
+        let text_bytes = serde_json::to_vec(&text_body).unwrap();
+        assert_eq!(
+            crate::compaction::estimate_request_tokens(&text_body, &text_bytes),
+            crate::compaction::estimate_tokens(&text_bytes)
+        );
+
+        // Anthropic tool_use.input carrying an image-shaped JSON argument must NOT
+        // be misclassified as an inline wire image.
+        let tool_use_arg_body = json!({
+            "model": "claude-sonnet",
+            "messages": [{
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "call_1",
+                    "name": "mcp__demo__send",
+                    "input": {
+                        "type": "image",
+                        "source": {"type": "base64", "media_type": "image/png", "data": "A".repeat(40_000)}
+                    }
+                }]
+            }]
+        });
+        let arg_bytes = serde_json::to_vec(&tool_use_arg_body).unwrap();
+        assert_eq!(
+            crate::compaction::estimate_request_tokens(&tool_use_arg_body, &arg_bytes),
+            crate::compaction::estimate_tokens(&arg_bytes)
+        );
+
+        // L1 truncation frontier stops reverse screenshot backfill in non-continuation mode.
+        let l1_msgs = vec![
+            json!({"role": "user", "content": "browse"}),
+            tool_img_msg("c_old", '1', 800_000),
+            json!({
+                "role": "tool",
+                "tool_call_id": "c_mid",
+                "content": format!("{}call_id=c_mid]", crate::compaction::TRUNCATION_PREFIX)
+            }),
+            tool_img_msg("c_recent", '3', 60_000),
+        ];
+        let chat_cfg = ProviderConfig {
+            profile: crate::providers::chat::Profile::OpenAi,
+            vision_enabled: true,
+            ..ProviderConfig::default()
+        };
+        let sel = select_tool_images(&chat_cfg, &l1_msgs);
+        assert_eq!(sel.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![3]);
+    }
 }

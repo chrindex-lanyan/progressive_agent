@@ -21,8 +21,8 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 const PROTOCOL_VERSION: &str = "2025-03-26";
-const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
-const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STDERR_TAIL_BYTES: usize = 4 * 1024;
 const MAX_TOOLS_PAGES: usize = 16;
 const MAX_TOOLS_PER_SERVER: usize = 256;
@@ -69,11 +69,20 @@ pub struct McpInitializeInfo {
 }
 
 #[derive(Clone, Debug)]
+pub struct McpCallImage {
+    pub media_type: &'static str,
+    pub bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Debug)]
 pub struct McpCallResult {
     pub content_text: String,
     pub is_error: bool,
     pub truncated: bool,
     pub content_items: usize,
+    pub images: Vec<McpCallImage>,
 }
 
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, McpTransportError>>>>>;
@@ -1000,7 +1009,7 @@ impl SseParser {
     fn push(&mut self, bytes: &[u8]) -> Result<Vec<SseEvent>, McpTransportError> {
         if self.buf.len().saturating_add(bytes.len()) > MAX_HTTP_BODY_BYTES {
             return Err(McpTransportError::Protocol(
-                "SSE frame exceeded 4 MiB limit".into(),
+                "SSE frame exceeded 8 MiB limit".into(),
             ));
         }
         self.buf.extend_from_slice(bytes);
@@ -1032,7 +1041,7 @@ impl SseParser {
                 self.cur_data_bytes = self.cur_data_bytes.saturating_add(piece.len() + 1);
                 if self.cur_data_bytes > MAX_HTTP_BODY_BYTES {
                     return Err(McpTransportError::Protocol(
-                        "SSE event data exceeded 4 MiB limit".into(),
+                        "SSE event data exceeded 8 MiB limit".into(),
                     ));
                 }
                 self.cur_data.push(piece.to_owned());
@@ -1057,7 +1066,7 @@ async fn read_sse_jsonrpc_response(
         total = total.saturating_add(bytes.len());
         if total > MAX_HTTP_BODY_BYTES {
             return Err(McpTransportError::Protocol(
-                "SSE response exceeded 4 MiB limit".into(),
+                "SSE response exceeded 8 MiB limit".into(),
             ));
         }
         for event in parser.push(&bytes)? {
@@ -1249,12 +1258,17 @@ fn normalize_input_schema(schema: Option<&Value>) -> Value {
 }
 
 fn extract_call_result(result: &Value) -> McpCallResult {
+    use base64::Engine as _;
+
     let is_error = result
         .get("isError")
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let mut parts: Vec<String> = Vec::new();
     let mut content_items = 0usize;
+    let mut images: Vec<McpCallImage> = Vec::new();
+    let mut total_image_bytes = 0usize;
+    let max_b64_len = crate::images::MAX_IMAGE_BYTES.div_ceil(3) * 4;
     if let Some(items) = result.get("content").and_then(Value::as_array) {
         content_items = items.len();
         for item in items {
@@ -1290,7 +1304,53 @@ fn extract_call_result(result: &Value) -> McpCallResult {
                         .get("mimeType")
                         .and_then(Value::as_str)
                         .unwrap_or("image/*");
-                    parts.push(format!("[image omitted ({mime})]"));
+                    let Some(raw_data) = item.get("data").and_then(Value::as_str) else {
+                        parts.push(format!("[image omitted ({mime}: missing_data)]"));
+                        continue;
+                    };
+                    let trimmed = raw_data.trim();
+                    if images.len() >= crate::images::MAX_IMAGES {
+                        parts.push(format!("[image omitted ({mime}: count_limit)]"));
+                        continue;
+                    }
+                    if trimmed.is_empty() || trimmed.len() > max_b64_len {
+                        parts.push(format!("[image omitted ({mime}: size_limit)]"));
+                        continue;
+                    }
+                    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(trimmed)
+                    else {
+                        parts.push(format!("[image omitted ({mime}: invalid_base64)]"));
+                        continue;
+                    };
+                    if total_image_bytes.saturating_add(bytes.len())
+                        > crate::images::MAX_TOTAL_IMAGE_BYTES
+                    {
+                        parts.push(format!("[image omitted ({mime}: total_size_limit)]"));
+                        continue;
+                    }
+                    match crate::images::inspect(&bytes) {
+                        Ok(info) => {
+                            let len = bytes.len();
+                            total_image_bytes = total_image_bytes.saturating_add(len);
+                            images.push(McpCallImage {
+                                media_type: info.media_type,
+                                bytes,
+                                width: info.width,
+                                height: info.height,
+                            });
+                            parts.push(format!(
+                                "[image attached #{}: {} {}x{}, {} bytes]",
+                                images.len(),
+                                info.media_type,
+                                info.width,
+                                info.height,
+                                len
+                            ));
+                        }
+                        Err(reason) => {
+                            parts.push(format!("[image omitted ({mime}: {reason})]"));
+                        }
+                    }
                 }
                 "audio" => {
                     let mime = item
@@ -1325,6 +1385,7 @@ fn extract_call_result(result: &Value) -> McpCallResult {
         is_error,
         truncated,
         content_items,
+        images,
     }
 }
 
@@ -1356,4 +1417,48 @@ fn trim_ascii_whitespace(bytes: &[u8]) -> &[u8] {
         .rposition(|b| !b.is_ascii_whitespace())
         .map_or(start, |p| p + 1);
     &bytes[start..end]
+}
+
+#[cfg(test)]
+mod image_extract_tests {
+    use super::*;
+    use base64::Engine as _;
+
+    fn valid_tiny_png_b64() -> String {
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, 1, 1);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&[255, 0, 0, 255]).unwrap();
+        }
+        base64::engine::general_purpose::STANDARD.encode(&out)
+    }
+
+    #[test]
+    fn extract_call_result_captures_valid_png_and_gracefully_skips_invalid_images() {
+        let raw = json!({
+            "isError": false,
+            "content": [
+                {"type": "text", "text": "Captured viewport"},
+                {"type": "image", "mimeType": "image/png", "data": valid_tiny_png_b64()},
+                {"type": "image", "mimeType": "image/svg+xml", "data": "PHN2Zz48L3N2Zz4="},
+                {"type": "image", "mimeType": "image/png", "data": "%%%not-base64%%%"}
+            ]
+        });
+        let res = extract_call_result(&raw);
+        assert!(!res.is_error);
+        assert_eq!(res.images.len(), 1);
+        assert_eq!(res.images[0].media_type, "image/png");
+        assert_eq!(res.images[0].width, 1);
+        assert_eq!(res.images[0].height, 1);
+        assert!(res.content_text.contains("Captured viewport"));
+        assert!(
+            res.content_text
+                .contains("[image attached #1: image/png 1x1")
+        );
+        assert!(res.content_text.contains("[image omitted (image/svg+xml:"));
+        assert!(res.content_text.contains("invalid_base64"));
+    }
 }

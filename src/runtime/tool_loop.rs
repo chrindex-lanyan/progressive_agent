@@ -607,6 +607,12 @@ impl RuntimeService {
         if !prepared.command_cwds.is_empty() {
             plan["command_cwds"] = json!(prepared.command_cwds);
         }
+        if let Some(escalation) = &prepared.command_escalation {
+            plan["command_escalation"] = json!(escalation);
+        }
+        if !prepared.command_network_access.is_empty() {
+            plan["command_network_access"] = json!(prepared.command_network_access);
+        }
         let intent = json!({
             "run_id": run,
             "step_id": step.id,
@@ -753,6 +759,12 @@ impl RuntimeService {
         }
         if let Some(cwds) = host.approval_command_cwds(&prepared) {
             plan["command_cwds"] = json!(cwds.iter().map(|p| p.to_str()).collect::<Vec<_>>());
+        }
+        if let Some(escalation) = host.approval_command_escalation(&prepared) {
+            plan["command_escalation"] = json!(escalation);
+        }
+        if let Some(network_access) = host.approval_command_network_access(&prepared) {
+            plan["command_network_access"] = json!(network_access);
         }
         let mode = self.session_permission_mode(session);
         plan["permission_mode"] = json!(mode);

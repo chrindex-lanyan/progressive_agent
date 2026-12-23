@@ -284,6 +284,7 @@ async fn embedded_assets_headers_and_auth_recovery_work_in_a_foreign_directory()
             "script-src 'self'",
             "style-src 'self'",
             "connect-src 'self'",
+            "worker-src 'self'",
             "frame-ancestors 'none'",
             "base-uri 'none'",
             "form-action 'self'",
@@ -355,6 +356,33 @@ async fn embedded_assets_headers_and_auth_recovery_work_in_a_foreign_directory()
             }
         }
     }
+    let cmap_ok = client
+        .get(format!(
+            "{endpoint}/static/vendor/pdfjs/cmaps/Adobe-GB1-UCS2.bcmap"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cmap_ok.status(), 200);
+    assert_eq!(
+        cmap_ok.headers()["content-type"],
+        "application/octet-stream"
+    );
+    assert_eq!(cmap_ok.headers()["cache-control"], "no-cache");
+    assert!(cmap_ok.headers().get("etag").is_some());
+    assert!(
+        header(&cmap_ok, "content-security-policy").contains("worker-src 'self'"),
+        "CMap asset must keep CSP"
+    );
+    assert!(!cmap_ok.bytes().await.unwrap().is_empty());
+    let cmap_missing = client
+        .get(format!(
+            "{endpoint}/static/vendor/pdfjs/cmaps/nonexistent.bcmap"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cmap_missing.status(), 404);
     let version_response = client
         .get(format!("{endpoint}/version"))
         .header("Accept-Encoding", "gzip, identity;q=0")

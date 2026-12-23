@@ -73,6 +73,7 @@ const executionBoundaryLabels = new Map([
   ['bubblewrap_writable_cwd_only','Bubblewrap 隔离：仅将所选工作目录可写挂载到 /workspace，不挂载父目录或同级目录'],
   ['bubblewrap_writable_bash_workspace','Bubblewrap 隔离：Bash 可写入挂载到 /workspace 的主工作区（含根 Git 元数据）'],
   ['bubblewrap_writable_bash_cwd_only','Bubblewrap 隔离：Bash 仅可写入挂载到 /workspace 的所选工作目录，不挂载父目录或同级目录'],
+  ['bubblewrap_masked_host','Bubblewrap 宿主机提权隔离：可访问宿主机路径与网络，仍屏蔽敏感目录与受保护路径'],
 ]);
 function appendApprovalOperation(document, body, a, state) {
   const display=a?.display;
@@ -87,6 +88,17 @@ function appendApprovalOperation(document, body, a, state) {
     fact('接收会话',state.session?.title ? state.session.title+' · '+state.session.id : state.session?.id);
   }
   if(typeof display.description==='string') fact('用途',display.description);
+  if(display.escalation && typeof display.escalation==='object') {
+    const scopeLabel=display.escalation.scope==='host'
+      ?'单次宿主机提权（保留敏感目录与受保护路径屏蔽，无工作区路径隔离）'
+      :(display.escalation.scope==='network'
+        ?'单次联网（保留工作区文件系统沙箱与敏感目录屏蔽）'
+        :String(display.escalation.scope??''));
+    if(scopeLabel) body.append(el(document,'strong','approval-facts is-warn','提权范围：'+scopeLabel));
+    if(typeof display.escalation.justification==='string' && display.escalation.justification) {
+      fact('模型申请理由（仅供参考）',display.escalation.justification);
+    }
+  }
   if(typeof display.decision_note==='string') fact('审批备注',display.decision_note);
   if(display.ssh) {
     fact('SSH 主机',JSON.stringify(display.ssh.host));
@@ -103,11 +115,17 @@ function appendApprovalOperation(document, body, a, state) {
   for (const command of Array.isArray(display.commands)?display.commands:[]) {
     const boundary=command.execution_boundary, boundaryLabel=executionBoundaryLabels.get(boundary);
     const host=boundary==='host_no_os_sandbox';
+    const maskedHost=boundary==='bubblewrap_masked_host';
     const argvCommand=typeof command.executor==='string'&&Array.isArray(command.argv);
     if(host) {
       body.append(el(document,'strong','approval-facts is-error','执行边界：未隔离的宿主机执行'));
+    } else if(maskedHost) {
+      body.append(el(document,'strong','approval-facts is-warn','执行边界：'+boundaryLabel));
     } else if(argvCommand||boundary!=null) {
       fact('执行边界',boundaryLabel??'未知（无法确认隔离或挂载范围）');
+    }
+    if(command.network_access===true && !host && !maskedHost) {
+      body.append(el(document,'strong','approval-facts is-warn','网络访问：本次单次开启（工作区文件系统仍受沙箱约束）'));
     }
     if (typeof command.command==='string') {
       body.append(el(document,'pre','approval-command',JSON.stringify(command.command)));
@@ -191,6 +209,8 @@ const approvalSource = row => sourceLabels.get(row?.source) ?? '来源未知';
 const statusLabels = new Map(Object.entries({pending:'待处理',approved:'已允许',allowed:'已允许',denied:'已拒绝',expired:'已过期',cancelled:'已取消'}));
 const reasonLabels = new Map(Object.entries({
   command_without_os_sandbox:'命令没有操作系统隔离',
+  command_escalated_network:'命令申请单次联网（保留工作区文件沙箱与敏感目录屏蔽）',
+  command_escalated_host:'命令申请单次宿主机提权（保留敏感目录与受保护路径屏蔽）',
   os_sandboxed_working_directory_command:'仅挂载所选工作目录，不能访问父仓库',
   workspace_sandbox_git_metadata_requires_approval:'项目包含 Git 元数据',
   workspace_sandbox_sensitive_workspace_path:'项目包含敏感路径',
@@ -530,6 +550,11 @@ export function createReviewsView(state,{decide,inspectApproval,loadApprovalHist
           if(toolSourceText)badges.append(el(document,'span','approval-chip',toolSourceText));
           if(riskReasons.includes('command_without_os_sandbox')||riskReasons.includes('plugin_without_os_sandbox')||riskReasons.includes('mcp_without_os_sandbox')){
             badges.append(el(document,'span','approval-chip is-warn','无沙箱'));
+          }
+          if(riskReasons.includes('command_escalated_host')){
+            badges.append(el(document,'span','approval-chip is-warn','单次宿主机提权'));
+          } else if(riskReasons.includes('command_escalated_network')){
+            badges.append(el(document,'span','approval-chip is-warn','单次联网'));
           }
           const remaining=deadlineNode(document,value);
           if(remaining)badges.append(remaining);

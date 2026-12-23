@@ -719,8 +719,10 @@ impl RuntimeService {
             }
         };
         let body_bytes = encode(&body)?;
-        // Deterministic script-aware token estimate plus explicit output reserve and 256-token margin.
-        let input_tokens = crate::compaction::estimate_tokens(&body_bytes);
+        // Deterministic script-aware token estimate (excluding raw base64 image
+        // payloads in favor of VISION_IMAGE_ESTIMATE_TOKENS) plus output reserve
+        // and 256-token margin.
+        let input_tokens = crate::compaction::estimate_request_tokens(&body, &body_bytes);
         let estimate = usize::try_from(
             input_tokens
                 .saturating_add(u64::from(config.max_output_tokens))
@@ -730,9 +732,33 @@ impl RuntimeService {
         Ok((body, body_bytes, estimate, continuation_reset))
     }
 
+    /// Hydrate at most the latest 2 valid PNG/JPEG tool artifacts into transient
+    /// request messages for vision-capable models without altering journal events
+    /// or blocking L1/L2 compaction. Uses the exact same selection/hydration logic
+    /// as `projection::project_snapshot_inner` so recall and replay stay byte-identical.
+    async fn hydrate_tool_images<'a>(
+        &self,
+        config: &ProviderConfig,
+        messages: &'a [Value],
+    ) -> Result<std::borrow::Cow<'a, [Value]>, RpcError> {
+        let selected = crate::projection::select_tool_images(config, messages);
+        if selected.is_empty() {
+            return Ok(std::borrow::Cow::Borrowed(messages));
+        }
+        let loaded = self
+            .db(move |store| {
+                crate::projection::load_selected_tool_images(selected, |asset| {
+                    store.read_asset(asset)
+                })
+            })
+            .await?;
+        Ok(crate::projection::apply_tool_images(messages, loaded))
+    }
+
     /// Auxiliary reminders count toward the request gate but have no history
     /// event ID and must never become an L1/L2 coverage candidate.
-    fn measure_main_body(
+    async fn measure_main_body(
+        &self,
         step: &Step,
         messages: &mut Vec<Value>,
         tools: &[Value],
@@ -742,8 +768,11 @@ impl RuntimeService {
         // before propagating an encoding error or planning a compression range.
         let history_len = messages.len();
         messages.extend_from_slice(auxiliary);
-        let measured = Self::build_body(step, messages, tools)
-            .map(|(_, bytes, estimate)| (bytes.len(), estimate));
+        let hydrated = self.hydrate_tool_images(&step.model.config, messages).await;
+        let measured = hydrated.and_then(|hydrated| {
+            Self::build_body(step, &hydrated, tools)
+                .map(|(_, bytes, estimate)| (bytes.len(), estimate))
+        });
         messages.truncate(history_len);
         measured
     }
@@ -1075,8 +1104,9 @@ impl RuntimeService {
         view.push(crate::projection::stable_system_message(&prefix.system));
         view.extend(context);
         let checkpoint_id = Self::checkpoint_id_for_view(&ids, &history);
-        let (body_bytes, estimate) =
-            Self::measure_main_body(step, &mut view, &prefix.tools, auxiliary)?;
+        let (body_bytes, estimate) = self
+            .measure_main_body(step, &mut view, &prefix.tools, auxiliary)
+            .await?;
         let raw_anchor = Self::scan_protocol_anchor(&history, step, Some(2), checkpoint_id);
         let body_input_tokens = Self::body_input_tokens(&step.model.config, estimate);
         let gate = Self::gate_failure(step, body_bytes, body_input_tokens, raw_anchor);
@@ -1272,20 +1302,23 @@ impl RuntimeService {
                 l1_apply_ok = false;
             }
             if l1_apply_ok {
-                let measured =
-                    match Self::measure_main_body(step, &mut transformed, &prefix.tools, auxiliary)
-                    {
-                        Ok(value) => Some(value),
-                        Err(_) if pass_non_blocking => None,
-                        Err(_) => return self.block_context(session, failure, base_detail).await,
-                    };
+                let measured = match self
+                    .measure_main_body(step, &mut transformed, &prefix.tools, auxiliary)
+                    .await
+                {
+                    Ok(value) => Some(value),
+                    Err(_) if pass_non_blocking => None,
+                    Err(_) => return self.block_context(session, failure, base_detail).await,
+                };
                 if let Some((after_bytes, after_estimate)) = measured {
                     let after_input_tokens =
                         Self::body_input_tokens(&step.model.config, after_estimate);
                     let l1_needs_l2 =
                         Self::gate_failure(step, after_bytes, after_input_tokens, l1_anchor)
                             .is_some()
-                            || after_input_tokens > budget.main_strict_limit();
+                            || after_input_tokens > budget.main_strict_limit()
+                            || after_bytes >= body_bytes
+                            || after_estimate >= estimate;
                     if l1_needs_l2 {
                         if !settings.l2_enabled {
                             if !pass_non_blocking {
@@ -1739,12 +1772,9 @@ impl RuntimeService {
                             blackboard_hint,
                             &step.model.config,
                         );
-                        let (previous_bytes, previous_estimate) = Self::measure_main_body(
-                            step,
-                            &mut previous_view,
-                            &prefix.tools,
-                            auxiliary,
-                        )?;
+                        let (previous_bytes, previous_estimate) = self
+                            .measure_main_body(step, &mut previous_view, &prefix.tools, auxiliary)
+                            .await?;
                         let previous_input =
                             Self::body_input_tokens(&step.model.config, previous_estimate);
                         Self::l2_admission(
@@ -2204,25 +2234,27 @@ impl RuntimeService {
             blackboard_hint.as_deref(),
             &step.model.config,
         );
-        let (mut after_bytes, mut after_estimate) =
-            match Self::measure_main_body(step, &mut applied_view, &prefix.tools, auxiliary) {
-                Ok(value) => value,
-                Err(_) => {
-                    let mut detail = base_detail.clone();
-                    detail["l2"] = json!({"stage": "final_request"});
-                    return self
-                        .l2_failure(
-                            session,
-                            failure,
-                            "l2_summary_request_invalid",
-                            detail,
-                            fail_non_blocking,
-                            fail_manual,
-                            deferred_failure.filter(|_| defer_block),
-                        )
-                        .await;
-                }
-            };
+        let (mut after_bytes, mut after_estimate) = match self
+            .measure_main_body(step, &mut applied_view, &prefix.tools, auxiliary)
+            .await
+        {
+            Ok(value) => value,
+            Err(_) => {
+                let mut detail = base_detail.clone();
+                detail["l2"] = json!({"stage": "final_request"});
+                return self
+                    .l2_failure(
+                        session,
+                        failure,
+                        "l2_summary_request_invalid",
+                        detail,
+                        fail_non_blocking,
+                        fail_manual,
+                        deferred_failure.filter(|_| defer_block),
+                    )
+                    .await;
+            }
+        };
         // C2: one bounded, append-only continuation. The first candidate is
         // still over the strict gate; use its rendered summary as prior data and
         // ask for one wider coverage. This cannot loop: only a first candidate
@@ -2288,12 +2320,10 @@ impl RuntimeService {
                             blackboard_hint.as_deref(),
                             &step.model.config,
                         );
-                        match Self::measure_main_body(
-                            step,
-                            &mut second_view,
-                            &prefix.tools,
-                            auxiliary,
-                        ) {
+                        match self
+                            .measure_main_body(step, &mut second_view, &prefix.tools, auxiliary)
+                            .await
+                        {
                             Ok((second_bytes, second_estimate))
                                 if second_bytes < after_bytes
                                     && Self::l2_admission(
@@ -3154,8 +3184,9 @@ impl RuntimeService {
         if let Some(extra) = &auxiliary {
             messages.extend(extra.clone());
         }
+        let hydrated = self.hydrate_tool_images(&config, &messages).await?;
         let (body, body_bytes, estimate, body_reset) =
-            Self::build_body_with_config(&config, &messages, &prefix.tools)?;
+            Self::build_body_with_config(&config, &hydrated, &prefix.tools)?;
         let continuation_reset = body_reset || pre_stripped_continuation;
         if let Some(pending) = compaction {
             if pending.plan.gate.after_body_bytes != body_bytes.len() as u64

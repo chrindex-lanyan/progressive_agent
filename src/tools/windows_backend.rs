@@ -3928,6 +3928,17 @@ impl ToolHost {
         )
     }
 
+    pub(crate) fn approval_command_escalation(
+        &self,
+        _: &PreparedTool,
+    ) -> Option<CommandEscalationPlan> {
+        None
+    }
+
+    pub(crate) fn approval_command_network_access(&self, _: &PreparedTool) -> Option<Vec<bool>> {
+        None
+    }
+
     pub fn prepare(
         &self,
         call_id: Uuid,
@@ -4183,6 +4194,9 @@ impl ToolHost {
                         || title.chars().any(char::is_control)
                 }) {
                     return Err(format_err("invalid_command_description"));
+                }
+                if a.escalate.is_some() || a.justification.is_some() {
+                    return Err(format_err("command_escalation_unsupported"));
                 }
                 let max_timeout_ms = if name == "job.start" {
                     s.timeout_ms.max(MAX_JOB_TIMEOUT_MS)

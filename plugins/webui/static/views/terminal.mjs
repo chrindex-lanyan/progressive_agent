@@ -19,7 +19,10 @@ const MAX_BURST_READS = 8;
 const MAX_INPUT_CHUNK_CHARS = 16 * 1024;
 const DEFAULT_COLS = 96;
 const DEFAULT_ROWS = 28;
-const TERMINAL_FONT_FAMILY = "ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Monaco, Consolas, 'Cascadia Mono', 'JetBrains Mono', 'Noto Sans Mono CJK SC', monospace";
+// Compact Latin monospace fonts precede CJK sans fallbacks so Latin cells stay
+// narrow while CJK glyphs render cleanly in xterm's 2-column cells without
+// inheriting wide CJK-mono metrics or OS ui-monospace short-circuiting.
+export const TERMINAL_FONT_FAMILY = "'JetBrains Mono', 'Cascadia Mono', 'Fira Code', 'SF Mono', Consolas, 'Ubuntu Mono', 'Liberation Mono', Menlo, 'DejaVu Sans Mono', 'PingFang SC', 'Microsoft YaHei UI', 'Noto Sans CJK SC', 'Source Han Sans SC', 'WenQuanYi Micro Hei', monospace";
 
 const LIGHT_FALLBACK_THEME = {
   background: '#faf9f7',
@@ -227,8 +230,9 @@ export function createTerminalView(state, {
       cursorBlink: true,
       cursorStyle: 'bar',
       fontFamily: TERMINAL_FONT_FAMILY,
-      fontSize: 13,
-      lineHeight: 1.32,
+      fontSize: 12.5,
+      lineHeight: 1.15,
+      letterSpacing: 0,
       scrollback: 5000,
       convertEol: false,
       theme: readTerminalTheme(doc, win),

@@ -710,16 +710,29 @@ fn build_bwrap_command_with_host_env(
         mount_opt.as_deref(),
     );
     if allow_network {
+        // Resolve /etc/resolv.conf symlinks (e.g. systemd-resolved under /run)
+        // so DNS works without exposing /run inside the sandbox.
+        if let Ok(canon) = std::fs::canonicalize("/etc/resolv.conf")
+            && canon.is_file()
+        {
+            cmd.arg("--ro-bind-try").arg(canon).arg("/etc/resolv.conf");
+        }
         cmd.args([
             "--ro-bind-try",
-            "/etc/resolv.conf",
-            "/etc/resolv.conf",
+            "/etc/hosts",
+            "/etc/hosts",
+            "--ro-bind-try",
+            "/etc/nsswitch.conf",
+            "/etc/nsswitch.conf",
             "--ro-bind-try",
             "/etc/ssl",
             "/etc/ssl",
             "--ro-bind-try",
             "/etc/ca-certificates",
             "/etc/ca-certificates",
+            "--ro-bind-try",
+            "/etc/pki",
+            "/etc/pki",
         ]);
     }
     cmd.arg(if read_only { "--ro-bind" } else { "--bind" })

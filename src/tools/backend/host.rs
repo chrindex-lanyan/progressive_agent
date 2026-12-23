@@ -29,7 +29,12 @@ fn check_read_preflight(
     Ok(())
 }
 
-fn command_summary(name: &str, scripts: &[Script], mode: Option<PermissionMode>) -> String {
+fn command_summary(
+    name: &str,
+    scripts: &[Script],
+    mode: Option<PermissionMode>,
+    escalation: Option<&CommandEscalationPlan>,
+) -> String {
     let action = if name == "job.start" {
         "Start background job with"
     } else {
@@ -56,6 +61,16 @@ fn command_summary(name: &str, scripts: &[Script], mode: Option<PermissionMode>)
         "{action} {} registered command(s); {isolated} OS-isolated ({mounted} with writable project mount); execution boundary in script order: {boundaries}",
         scripts.len(),
     );
+    if let Some(esc) = escalation {
+        match esc.scope {
+            CommandEscalation::Network => summary.push_str(
+                ". One-shot network escalation enabled inside the Bubblewrap workspace sandbox (sensitive directory masks remain active); requires human approval",
+            ),
+            CommandEscalation::Host => summary.push_str(
+                ". One-shot masked-host Bubblewrap escalation (host filesystem and network accessible, while sensitive home directories and protected paths remain masked); requires human approval",
+            ),
+        }
+    }
     if scripts.iter().any(|script| {
         script
             .sandbox_scope
@@ -67,11 +82,15 @@ fn command_summary(name: &str, scripts: &[Script], mode: Option<PermissionMode>)
         .iter()
         .any(|script| script.sandbox_scope == Some(workspace_sandbox::Scope::ReadOnlyView))
     {
-        summary.push_str(". Bash uses a filtered, read-only project view, private temporary space, and no network");
+        if scripts.iter().any(|script| script.allow_network) {
+            summary.push_str(". Bash uses a filtered, read-only project view, private temporary space, and one-shot network access");
+        } else {
+            summary.push_str(". Bash uses a filtered, read-only project view, private temporary space, and no network");
+        }
     }
     if isolated != scripts.len() {
         summary.push_str(". Host commands run with the service account's host filesystem and network permissions (no OS sandbox)");
-        if mode == Some(PermissionMode::DangerFullAccess) {
+        if mode == Some(PermissionMode::DangerFullAccess) && escalation.is_none() {
             summary.push_str(" under danger-full-access");
         } else {
             summary.push_str(" and require human approval");
@@ -637,6 +656,12 @@ impl ToolHost {
                 }) {
                     return Err(format_err("invalid_command_description"));
                 }
+                let escalation = validate_command_escalation(a.escalate, a.justification)?;
+                let escalation_scope = escalation.as_ref().map(|esc| esc.scope);
+                let read_only = mode == Some(PermissionMode::ReadOnly);
+                if read_only && escalation_scope == Some(CommandEscalation::Host) {
+                    return Err(err("read_only_host_escalation_denied"));
+                }
                 let max_timeout_ms = if name == "job.start" {
                     s.timeout_ms.max(crate::tools::MAX_JOB_TIMEOUT_MS)
                 } else {
@@ -654,7 +679,13 @@ impl ToolHost {
                 let mut total = 0usize;
                 let mut scripts = Vec::with_capacity(count);
                 let mut preflight = workspace_sandbox::BatchPreflight::default();
-                let read_only = mode == Some(PermissionMode::ReadOnly);
+                let effective_sandbox_mode = if escalation_scope == Some(CommandEscalation::Network)
+                    && mode == Some(PermissionMode::DangerFullAccess)
+                {
+                    Some(PermissionMode::WorkspaceWrite)
+                } else {
+                    mode
+                };
                 let end =
                     deadline.min(std::time::Instant::now() + Duration::from_millis(timeout_ms));
                 for (ordinal, script) in a.scripts.into_iter().enumerate() {
@@ -690,95 +721,142 @@ impl ToolHost {
                     let program_path = std::fs::canonicalize(&spec.program)
                         .map_err(|_| err("executor_unavailable"))?;
                     let root = &self.inner.root_path;
-                    let ctx_risks = command_context_risks(&program_path, &env, root);
-                    let bash = matches!(
-                        mode,
-                        Some(PermissionMode::ReadOnly | PermissionMode::WorkspaceWrite)
-                    ) && workspace_sandbox::bash_view_candidate(
-                        &program_path,
-                        &script.args,
-                        &env,
-                    ) && ctx_risks.is_empty();
-                    let sandboxed_workspace = !bash
-                        && mode == Some(PermissionMode::WorkspaceWrite)
-                        && workspace_sandbox::workspace_write_candidate(&program_path, &env, root)
-                        && ctx_risks.is_empty();
-                    let mut risk_reasons = if bash || sandboxed_workspace {
-                        // The verified Bubblewrap mount & network namespace limits
-                        // this command rather than brittle per-tool argv heuristics.
-                        Vec::new()
-                    } else {
-                        command_risks(
-                            &program_path,
-                            &script.args,
-                            &env,
-                            &cwd,
-                            root,
-                            &*self.inner.protection()?,
-                        )
-                    };
                     // Trusted configuration paths, metadata only; never argv paths.
                     let m = std::fs::metadata(&spec.program)
                         .map_err(|_| err("executor_unavailable"))?;
                     if !m.is_file() || m.mode() & 0o111 == 0 {
                         return Err(err("executor_unavailable"));
                     }
-                    let candidate = if bash {
-                        Some(if read_only {
-                            workspace_sandbox::Scope::ReadOnlyView
+                    let (mut risk_reasons, sandbox_scope, allow_network) = if escalation_scope
+                        == Some(CommandEscalation::Host)
+                    {
+                        // Only non-login `bash -c` uses BashMaskedHost startup
+                        // receipts: `bash -lc` sources host login profiles before
+                        // `$BASH_ENV`, which can alter BASH_ENV or inherit the fd.
+                        let host_scope = if workspace_sandbox::bash_view_candidate(
+                            &program_path,
+                            &script.args,
+                            &env,
+                        ) && script.args.first().map(String::as_str)
+                            == Some("-c")
+                        {
+                            workspace_sandbox::Scope::BashMaskedHost
                         } else {
-                            workspace_sandbox::Scope::BashWorkspace
-                        })
-                    } else if sandboxed_workspace {
-                        Some(
-                            workspace_sandbox::scope(&program_path, &script.args, &env)
-                                .unwrap_or(workspace_sandbox::Scope::Workspace),
-                        )
-                    } else {
-                        workspace_sandbox::scope(&program_path, &script.args, &env)
-                    };
-                    let sandbox_scope = if mode == Some(PermissionMode::DangerFullAccess) {
-                        risk_reasons.push("danger_full_access_host_execution".into());
-                        None
-                    } else if let Some(scope) = candidate.filter(|_| risk_reasons.is_empty()) {
-                        match preflight.verify(
+                            workspace_sandbox::Scope::MaskedHost
+                        };
+                        let scope = preflight.verify(
                             &self.inner,
-                            scope,
+                            host_scope,
                             &cwd,
-                            mode.is_none(),
+                            false,
+                            true,
                             cancel,
                             end,
-                        ) {
-                            Ok(scope) => Some(scope),
-                            Err(error)
-                                if bash
-                                    || read_only
-                                    || matches!(error.code, "cancelled" | "timeout") =>
-                            {
-                                if bash
-                                    && !read_only
-                                    && let Some(hint) =
-                                        workspace_sandbox::bash_writable_rejection_hint(error.code)
-                                {
-                                    return Err(error.with_command_preflight(ordinal, hint));
-                                }
-                                return Err(error);
-                            }
-                            Err(error) => {
-                                // This is a distinct, explicitly human-only plan. A
-                                // frozen sandboxed plan never takes this route at launch.
-                                risk_reasons.push(error.code.into());
-                                None
-                            }
-                        }
-                    } else if read_only {
-                        return Err(err("read_only_command_requires_verified_sandbox"));
+                        )?;
+                        (Vec::new(), Some(scope), true)
                     } else {
-                        if mode.is_some() && candidate.is_none() {
-                            risk_reasons.push("workspace_sandbox_command_not_supported".into());
-                        }
-                        None
+                        let ctx_risks = command_context_risks(&program_path, &env, root);
+                        let bash = matches!(
+                            effective_sandbox_mode,
+                            Some(PermissionMode::ReadOnly | PermissionMode::WorkspaceWrite)
+                        ) && workspace_sandbox::bash_view_candidate(
+                            &program_path,
+                            &script.args,
+                            &env,
+                        ) && ctx_risks.is_empty();
+                        let sandboxed_workspace = !bash
+                            && effective_sandbox_mode == Some(PermissionMode::WorkspaceWrite)
+                            && workspace_sandbox::workspace_write_candidate(
+                                &program_path,
+                                &env,
+                                root,
+                            )
+                            && ctx_risks.is_empty();
+                        let mut risk_reasons = if bash || sandboxed_workspace {
+                            // The verified Bubblewrap mount & network namespace limits
+                            // this command rather than brittle per-tool argv heuristics.
+                            Vec::new()
+                        } else {
+                            command_risks(
+                                &program_path,
+                                &script.args,
+                                &env,
+                                &cwd,
+                                root,
+                                &*self.inner.protection()?,
+                            )
+                        };
+                        let candidate = if bash {
+                            Some(if read_only {
+                                workspace_sandbox::Scope::ReadOnlyView
+                            } else {
+                                workspace_sandbox::Scope::BashWorkspace
+                            })
+                        } else if sandboxed_workspace {
+                            Some(
+                                workspace_sandbox::scope(&program_path, &script.args, &env)
+                                    .unwrap_or(workspace_sandbox::Scope::Workspace),
+                            )
+                        } else {
+                            workspace_sandbox::scope(&program_path, &script.args, &env)
+                        };
+                        let network_escalation =
+                            escalation_scope == Some(CommandEscalation::Network);
+                        let sandbox_scope = if !network_escalation
+                            && mode == Some(PermissionMode::DangerFullAccess)
+                        {
+                            risk_reasons.push("danger_full_access_host_execution".into());
+                            None
+                        } else if let Some(scope) = candidate.filter(|_| risk_reasons.is_empty()) {
+                            match preflight.verify(
+                                &self.inner,
+                                scope,
+                                &cwd,
+                                effective_sandbox_mode.is_none(),
+                                network_escalation,
+                                cancel,
+                                end,
+                            ) {
+                                Ok(scope) => Some(scope),
+                                Err(error)
+                                    if bash
+                                        || read_only
+                                        || network_escalation
+                                        || matches!(error.code, "cancelled" | "timeout") =>
+                                {
+                                    if bash
+                                        && !read_only
+                                        && let Some(hint) =
+                                            workspace_sandbox::bash_writable_rejection_hint(
+                                                error.code,
+                                            )
+                                    {
+                                        return Err(error.with_command_preflight(ordinal, hint));
+                                    }
+                                    return Err(error);
+                                }
+                                Err(error) => {
+                                    // This is a distinct, explicitly human-only plan. A
+                                    // frozen sandboxed plan never takes this route at launch.
+                                    risk_reasons.push(error.code.into());
+                                    None
+                                }
+                            }
+                        } else if read_only {
+                            return Err(err("read_only_command_requires_verified_sandbox"));
+                        } else if network_escalation {
+                            return Err(err("workspace_sandbox_command_not_supported"));
+                        } else {
+                            if mode.is_some() && candidate.is_none() {
+                                risk_reasons.push("workspace_sandbox_command_not_supported".into());
+                            }
+                            None
+                        };
+                        (risk_reasons, sandbox_scope, network_escalation)
                     };
+                    // Keep `risk_reasons` sorted/deduped cleanly.
+                    risk_reasons.sort();
+                    risk_reasons.dedup();
                     check_start(cancel, Some(deadline))?;
                     scripts.push(Script {
                         spec: spec.clone(),
@@ -798,14 +876,16 @@ impl ToolHost {
                         env,
                         risk_reasons,
                         sandbox_scope,
+                        allow_network,
                     });
                 }
-                let summary = command_summary(name, &scripts, mode);
+                let summary = command_summary(name, &scripts, mode, escalation.as_ref());
                 (
                     Plan::Command {
                         scripts,
                         timeout_ms,
                         mode,
+                        escalation,
                     },
                     Risk::Ask, // Final route is derived from the frozen plan below.
                     summary,

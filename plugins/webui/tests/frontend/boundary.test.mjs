@@ -21,8 +21,14 @@ function walk(dir) {
   const result = [];
   for (const entry of readdirSync(dir, {withFileTypes: true})) {
     const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) result.push(...walk(full));
-    else if (entry.name.endsWith('.mjs')) result.push(full);
+    // Third-party vendored libraries live under static/vendor/ and are governed
+    // by strict same-origin CSP rather than first-party module rules.
+    if (entry.isDirectory()) {
+      if (path.relative(STATIC, full) === 'vendor') continue;
+      result.push(...walk(full));
+    } else if (entry.name.endsWith('.mjs')) {
+      result.push(full);
+    }
   }
   return result;
 }

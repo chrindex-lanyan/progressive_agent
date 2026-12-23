@@ -189,6 +189,7 @@ struct Script {
     env: BTreeMap<String, String>,
     risk_reasons: Vec<String>,
     sandbox_scope: Option<workspace_sandbox::Scope>,
+    allow_network: bool,
 }
 
 impl Script {
@@ -232,6 +233,7 @@ enum Plan {
         scripts: Vec<Script>,
         timeout_ms: u64,
         mode: Option<PermissionMode>,
+        escalation: Option<CommandEscalationPlan>,
     },
     Help {
         names: Option<Vec<String>>,
@@ -288,6 +290,29 @@ impl ToolHost {
                 .collect(),
         )
     }
+
+    pub(crate) fn approval_command_escalation(
+        &self,
+        prepared: &PreparedTool,
+    ) -> Option<CommandEscalationPlan> {
+        let Plan::Command { escalation, .. } = &prepared.plan else {
+            return None;
+        };
+        (prepared.host_id == self.inner.host_id)
+            .then(|| escalation.clone())
+            .flatten()
+    }
+
+    pub(crate) fn approval_command_network_access(
+        &self,
+        prepared: &PreparedTool,
+    ) -> Option<Vec<bool>> {
+        let Plan::Command { scripts, .. } = &prepared.plan else {
+            return None;
+        };
+        (prepared.host_id == self.inner.host_id)
+            .then(|| scripts.iter().map(|script| script.allow_network).collect())
+    }
 }
 
 impl PreparedTool {
@@ -297,6 +322,7 @@ impl PreparedTool {
         let Plan::Command {
             scripts,
             mode: Some(PermissionMode::DangerFullAccess),
+            escalation: None,
             ..
         } = &self.plan
         else {
@@ -330,6 +356,7 @@ impl PreparedTool {
         let Plan::Command {
             scripts,
             mode: Some(mode),
+            escalation: None,
             ..
         } = &self.plan
         else {
@@ -387,11 +414,19 @@ impl fmt::Debug for PreparedTool {
 fn plan_policy(plan: &Plan) -> (Risk, Vec<String>) {
     match plan {
         Plan::GetSystemTime => (Risk::Allow, vec!["host_clock_read_only".into()]),
-        Plan::Command { scripts, mode, .. } => {
+        Plan::Command {
+            scripts,
+            mode,
+            escalation,
+            ..
+        } => {
             let mut reasons: Vec<String> = scripts
                 .iter()
                 .flat_map(|s| s.risk_reasons.iter().cloned())
                 .collect();
+            if let Some(esc) = escalation {
+                reasons.push(esc.scope.risk_reason().into());
+            }
             if scripts.iter().any(|s| s.sandbox_scope.is_none()) {
                 reasons.push("command_without_os_sandbox".into());
             }
@@ -448,13 +483,15 @@ fn plan_binding(plan: &Plan) -> Value {
             scripts,
             timeout_ms,
             mode,
-        } => json!({"timeout_ms":timeout_ms,"permission_mode":mode,
+            escalation,
+        } => json!({"timeout_ms":timeout_ms,"permission_mode":mode,"escalation":escalation,
                 "scripts":scripts.iter().map(|s| {
                     use workspace_sandbox::Scope;
                     let mut binding = json!({"spec":s.spec,"program_path":s.program_path,
                         "program_id":s.program_id,"program_stamp":s.program_stamp,"args":s.args,"cwd":directory_binding(&s.cwd),
                         "timeout_ms":s.timeout_ms,"env":s.env,"risk_reasons":s.risk_reasons,"workspace_sandbox":s.sandbox_scope.is_some(),
                         "workspace_mounted":s.sandbox_scope.map(|scope| scope != Scope::RuntimeOnly),
+                        "allow_network":s.allow_network,
                         "execution_boundary":s.execution_boundary()});
                     if s.sandbox_scope.is_some_and(Scope::directory_only) { binding["working_directory_only"] = json!(true); }
                     binding

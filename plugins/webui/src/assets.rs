@@ -37,6 +37,21 @@ pub const ASSETS: &[StaticAsset] = &[
         body: include_str!("../static/views/workspace-files.mjs"),
     },
     StaticAsset {
+        path: "/static/views/document-preview.mjs",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../static/views/document-preview.mjs"),
+    },
+    StaticAsset {
+        path: "/static/vendor/pdfjs/pdf.min.mjs",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../static/vendor/pdfjs/pdf.min.mjs"),
+    },
+    StaticAsset {
+        path: "/static/vendor/pdfjs/pdf.worker.min.mjs",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../static/vendor/pdfjs/pdf.worker.min.mjs"),
+    },
+    StaticAsset {
         path: "/static/views/terminal.mjs",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../static/views/terminal.mjs"),
@@ -325,5 +340,281 @@ pub const ASSETS: &[StaticAsset] = &[
         path: "/static/workspace-copy.mjs",
         content_type: "text/javascript; charset=utf-8",
         body: include_str!("../static/workspace-copy.mjs"),
+    },
+];
+
+/// Binary CJK CMap tables vendored from Apache-2.0 `pdfjs-dist` and served
+/// under `/static/vendor/pdfjs/cmaps/{name}` without touching the filesystem.
+pub struct BinaryAsset {
+    pub path: &'static str,
+    pub content_type: &'static str,
+    pub body: &'static [u8],
+}
+
+pub const PDFJS_CMAPS: &[BinaryAsset] = &[
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/Adobe-CNS1-0.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/Adobe-CNS1-0.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/Adobe-CNS1-1.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/Adobe-CNS1-1.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/Adobe-CNS1-2.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/Adobe-CNS1-2.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/Adobe-CNS1-3.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/Adobe-CNS1-3.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/Adobe-CNS1-4.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/Adobe-CNS1-4.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/Adobe-CNS1-5.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/Adobe-CNS1-5.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/Adobe-CNS1-6.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/Adobe-CNS1-6.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/Adobe-CNS1-UCS2.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/Adobe-CNS1-UCS2.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/Adobe-GB1-0.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/Adobe-GB1-0.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/Adobe-GB1-1.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/Adobe-GB1-1.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/Adobe-GB1-2.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/Adobe-GB1-2.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/Adobe-GB1-3.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/Adobe-GB1-3.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/Adobe-GB1-4.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/Adobe-GB1-4.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/Adobe-GB1-5.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/Adobe-GB1-5.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/Adobe-GB1-UCS2.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/Adobe-GB1-UCS2.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/Adobe-Japan1-0.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/Adobe-Japan1-0.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/Adobe-Japan1-1.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/Adobe-Japan1-1.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/Adobe-Japan1-2.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/Adobe-Japan1-2.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/Adobe-Japan1-3.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/Adobe-Japan1-3.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/Adobe-Japan1-4.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/Adobe-Japan1-4.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/Adobe-Japan1-5.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/Adobe-Japan1-5.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/Adobe-Japan1-6.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/Adobe-Japan1-6.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/Adobe-Japan1-UCS2.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/Adobe-Japan1-UCS2.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/Adobe-Korea1-0.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/Adobe-Korea1-0.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/Adobe-Korea1-1.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/Adobe-Korea1-1.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/Adobe-Korea1-2.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/Adobe-Korea1-2.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/Adobe-Korea1-UCS2.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/Adobe-Korea1-UCS2.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/ETen-B5-H.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/ETen-B5-H.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/ETen-B5-V.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/ETen-B5-V.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/GB-EUC-H.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/GB-EUC-H.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/GB-EUC-V.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/GB-EUC-V.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/GBK2K-H.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/GBK2K-H.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/GBK2K-V.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/GBK2K-V.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/GBK-EUC-H.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/GBK-EUC-H.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/GBK-EUC-V.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/GBK-EUC-V.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/GBpc-EUC-H.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/GBpc-EUC-H.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/GBpc-EUC-V.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/GBpc-EUC-V.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/UniCNS-UCS2-H.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/UniCNS-UCS2-H.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/UniCNS-UCS2-V.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/UniCNS-UCS2-V.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/UniCNS-UTF16-H.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/UniCNS-UTF16-H.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/UniCNS-UTF16-V.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/UniCNS-UTF16-V.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/UniGB-UCS2-H.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/UniGB-UCS2-H.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/UniGB-UCS2-V.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/UniGB-UCS2-V.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/UniGB-UTF16-H.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/UniGB-UTF16-H.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/UniGB-UTF16-V.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/UniGB-UTF16-V.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/UniJIS-UCS2-H.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/UniJIS-UCS2-H.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/UniJIS-UCS2-V.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/UniJIS-UCS2-V.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/UniJIS-UTF16-H.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/UniJIS-UTF16-H.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/UniJIS-UTF16-V.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/UniJIS-UTF16-V.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/UniKS-UCS2-H.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/UniKS-UCS2-H.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/UniKS-UCS2-V.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/UniKS-UCS2-V.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/UniKS-UTF16-H.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/UniKS-UTF16-H.bcmap"),
+    },
+    BinaryAsset {
+        path: "/static/vendor/pdfjs/cmaps/UniKS-UTF16-V.bcmap",
+        content_type: "application/octet-stream",
+        body: include_bytes!("../static/vendor/pdfjs/cmaps/UniKS-UTF16-V.bcmap"),
     },
 ];

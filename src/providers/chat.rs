@@ -1833,6 +1833,7 @@ fn project_messages(
         return Err(fail("configuration", "empty_messages"));
     }
     let mut pending = HashSet::<&str>::new();
+    let mut pending_tool_images: Vec<crate::images::InlineImage> = Vec::new();
     let mut image_budget = super::images::ImageBudget::default();
     let mut canonical = true;
     for message in messages {
@@ -1948,7 +1949,7 @@ fn project_messages(
             None
         };
         if let Some(projected) = projected.as_deref_mut() {
-            let content = if images.is_empty() {
+            let content = if images.is_empty() || role == "tool" {
                 content.cloned().unwrap_or(Value::Null)
             } else {
                 let mut parts = vec![json!({"type":"text","text":content.unwrap()})];
@@ -1967,6 +1968,24 @@ fn project_messages(
                 output.insert("reasoning_content".into(), reasoning.clone());
             }
             projected.push(Value::Object(output));
+            if role == "tool" && !images.is_empty() {
+                pending_tool_images.extend(images);
+            }
+            if role == "tool" && pending.is_empty() && !pending_tool_images.is_empty() {
+                // OpenAI Chat Completions only accepts string content in role="tool";
+                // attach hydrated tool screenshots in one follow-up user message once
+                // the contiguous tool-result batch completes.
+                let mut parts = vec![json!({
+                    "type": "text",
+                    "text": "[Attached images from preceding tool result(s)]"
+                })];
+                parts.extend(
+                    pending_tool_images
+                        .drain(..)
+                        .map(|img| super::images::chat_block(&img)),
+                );
+                projected.push(json!({"role": "user", "content": parts}));
+            }
         } else {
             // All these keys except content already had to be present to be
             // counted. Extras (including private image inputs) would be dropped.

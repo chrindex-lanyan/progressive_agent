@@ -299,6 +299,7 @@ pub enum WorkspaceFileOp {
     Write,
     Mkdir,
     OpenExternal,
+    InspectDocument,
 }
 
 impl WorkspaceFileOp {
@@ -309,6 +310,7 @@ impl WorkspaceFileOp {
             "workspace.files.write" => Some(Self::Write),
             "workspace.files.mkdir" => Some(Self::Mkdir),
             "workspace.files.open_external" => Some(Self::OpenExternal),
+            "workspace.files.inspect_document" => Some(Self::InspectDocument),
             _ => None,
         }
     }
@@ -537,6 +539,9 @@ impl WorkspaceBackend for LocalBackend {
                 }
                 WorkspaceFileOp::Mkdir => crate::workspace_files::mkdir(root, params, check),
                 WorkspaceFileOp::Write => crate::workspace_files::write(root, params, check),
+                WorkspaceFileOp::InspectDocument => {
+                    crate::workspace_files::inspect_document(root, params, check)
+                }
             }
         }
     }
@@ -683,6 +688,124 @@ impl PluginWorkspaceBackend {
                 "opening files in a local desktop application is unavailable for remote workspaces",
             )
             .with_data(json!({ "code": "remote_open_external_unsupported" }))),
+            WorkspaceFileOp::InspectDocument => {
+                use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+                const MAX_REMOTE_OFFICE_CHUNKS: usize = 64;
+                const REMOTE_OFFICE_INSPECT_DEADLINE: Duration = Duration::from_secs(25);
+                let req: crate::workspace_files::InspectDocumentParams =
+                    serde_json::from_value(if params.is_null() { json!({}) } else { params })
+                        .map_err(|_| {
+                            RpcError::invalid_params(
+                                "invalid workspace.files.inspect_document parameters",
+                            )
+                        })?;
+                let trimmed_path = req.path.trim();
+                let media = classify_media_by_extension(trimmed_path);
+                if !crate::office_inspect::is_supported_extension(media.extension) {
+                    return Err(
+                        RpcError::invalid_params("unsupported Office document format")
+                            .with_data(json!({ "code": "unsupported_document_format" })),
+                    );
+                }
+                let deadline = std::time::Instant::now() + REMOTE_OFFICE_INSPECT_DEADLINE;
+                let mut offset = 0u64;
+                let mut bytes = Vec::new();
+                let mut resolved_path;
+                let mut sha256: Option<String> = None;
+                let mut chunks = 0usize;
+                loop {
+                    chunks += 1;
+                    if chunks > MAX_REMOTE_OFFICE_CHUNKS {
+                        return Err(RpcError::new(
+                            crate::wire::NOT_READY,
+                            "document chunk count exceeded preview limit",
+                        )
+                        .with_data(json!({ "code": "document_limit_exceeded" })));
+                    }
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Err(RpcError::new(
+                            crate::wire::NOT_READY,
+                            "timed out reading remote document for preview",
+                        )
+                        .with_data(json!({ "code": "timeout" })));
+                    }
+                    let raw = self
+                        .call_remote_method(
+                            METHOD_FS_READ,
+                            json!(FsReadParams {
+                                path: req.path.clone(),
+                                offset,
+                                max_bytes: Some(384 * 1024),
+                                encoding: FsReadEncoding::Base64,
+                            }),
+                            remaining.min(REMOTE_FS_RPC_TIMEOUT),
+                        )
+                        .await?;
+                    let parsed: FsReadResult = serde_json::from_value(raw).map_err(|_| {
+                        RpcError::new(crate::wire::NOT_READY, "malformed remote fs.read response")
+                    })?;
+                    resolved_path = parsed.path;
+                    if sha256.is_none() {
+                        sha256 = parsed.sha256;
+                    }
+                    if parsed.bytes > crate::office_inspect::MAX_OFFICE_INSPECT_BYTES as u64 {
+                        return Err(RpcError::new(
+                            crate::wire::NOT_READY,
+                            "document exceeds 16 MiB preview limit",
+                        )
+                        .with_data(json!({ "code": "document_too_large" })));
+                    }
+                    let Some(chunk_b64) = parsed.content.as_deref() else {
+                        break;
+                    };
+                    let decoded = BASE64.decode(chunk_b64).map_err(|_| {
+                        RpcError::new(
+                            crate::wire::NOT_READY,
+                            "invalid base64 chunk from remote fs.read",
+                        )
+                    })?;
+                    if decoded.is_empty() {
+                        break;
+                    }
+                    if bytes.len().saturating_add(decoded.len())
+                        > crate::office_inspect::MAX_OFFICE_INSPECT_BYTES
+                    {
+                        return Err(RpcError::new(
+                            crate::wire::NOT_READY,
+                            "document exceeds 16 MiB preview limit",
+                        )
+                        .with_data(json!({ "code": "document_too_large" })));
+                    }
+                    bytes.extend_from_slice(&decoded);
+                    if !parsed.has_more || parsed.next_offset <= offset {
+                        break;
+                    }
+                    offset = parsed.next_offset;
+                }
+                let resolved_media = classify_media_by_extension(&resolved_path);
+                let ext = if crate::office_inspect::is_supported_extension(resolved_media.extension)
+                {
+                    resolved_media.extension
+                } else {
+                    return Err(
+                        RpcError::invalid_params("unsupported Office document format")
+                            .with_data(json!({ "code": "unsupported_document_format" })),
+                    );
+                };
+                let inspected =
+                    crate::office_inspect::inspect_document(ext, &bytes, req.sheet.as_deref())
+                        .map_err(|err| {
+                            RpcError::new(crate::wire::NOT_READY, err.message)
+                                .with_data(json!({ "code": err.code }))
+                        })?;
+                Ok(json!({
+                    "path": resolved_path,
+                    "bytes": bytes.len(),
+                    "sha256": sha256,
+                    "document": inspected,
+                }))
+            }
             WorkspaceFileOp::List => {
                 let raw = self
                     .call_remote_method(METHOD_FS_LIST, params, REMOTE_FS_RPC_TIMEOUT)

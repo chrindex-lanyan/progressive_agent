@@ -2814,7 +2814,8 @@ impl Core {
             | "workspace.files.read"
             | "workspace.files.write"
             | "workspace.files.mkdir"
-            | "workspace.files.open_external" => {
+            | "workspace.files.open_external"
+            | "workspace.files.inspect_document" => {
                 if !operator {
                     return Err(RpcError::new(
                         wire::NOT_FOUND,

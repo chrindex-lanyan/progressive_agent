@@ -376,7 +376,15 @@ fn project_messages(
                 }
             }
             "tool" => {
-                only_message_keys(message, &["role", "content", "tool_call_id"])?;
+                only_message_keys(
+                    message,
+                    &[
+                        "role",
+                        "content",
+                        "tool_call_id",
+                        crate::images::MESSAGE_FIELD,
+                    ],
+                )?;
                 let id = nonempty_string(message.get("tool_call_id"), "missing_tool_result_id")?;
                 if !pending.remove(id) {
                     return Err(fail("protocol", "orphan_or_duplicate_tool_result"));
@@ -385,10 +393,17 @@ fn project_messages(
                     .get("content")
                     .and_then(Value::as_str)
                     .ok_or_else(|| content_error(message.get("content")))?;
+                let output = if images.is_empty() {
+                    json!(content)
+                } else {
+                    let mut parts = vec![json!({"type":"input_text","text":content})];
+                    parts.extend(images.iter().map(super::images::responses_block));
+                    Value::Array(parts)
+                };
                 input.push(json!({
                     "type": "function_call_output",
                     "call_id": id,
-                    "output": content,
+                    "output": output,
                 }));
             }
             _ => return Err(fail("unsupported", "message_role")),
@@ -688,8 +703,30 @@ fn validate_input<'a>(
                 if !pending.remove(id) {
                     return Err(fail("protocol", "orphan_or_duplicate_tool_result"));
                 }
-                if !item.get("output").is_some_and(Value::is_string) {
-                    return Err(fail("unsupported", "tool_output_type"));
+                match item.get("output") {
+                    Some(Value::String(_)) => {}
+                    Some(Value::Array(parts))
+                        if (2..=crate::images::MAX_IMAGES + 1).contains(&parts.len()) =>
+                    {
+                        let first = object(&parts[0])?;
+                        if first
+                            .keys()
+                            .any(|k| !["type", "text"].contains(&k.as_str()))
+                            || first.get("type").and_then(Value::as_str) != Some("input_text")
+                            || !first.get("text").is_some_and(Value::is_string)
+                        {
+                            return Err(fail("unsupported", "tool_output_type"));
+                        }
+                        for part in &parts[1..] {
+                            super::images::validate_wire(
+                                config,
+                                part,
+                                super::images::WireImage::Responses,
+                                &mut image_budget,
+                            )?;
+                        }
+                    }
+                    _ => return Err(fail("unsupported", "tool_output_type")),
                 }
             }
             _ => return Err(fail("unsupported", "input_item_type")),

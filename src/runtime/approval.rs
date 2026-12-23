@@ -245,9 +245,75 @@ pub(super) fn inspection(plan: &Value) -> Option<Value> {
             let boundaries = plan["command_execution_boundaries"]
                 .as_array()
                 .filter(|values| values.len() == scripts.len())?;
+            let network_flags = match plan.get("command_network_access") {
+                Some(value) if !value.is_null() => {
+                    let flags = value
+                        .as_array()
+                        .filter(|items| items.len() == scripts.len())?;
+                    let mut parsed = Vec::with_capacity(flags.len());
+                    for flag in flags {
+                        parsed.push(flag.as_bool()?);
+                    }
+                    Some(parsed)
+                }
+                _ => None,
+            };
             let mut remaining = INSPECTION_BYTES;
+            let escalation_scope = match plan.get("command_escalation") {
+                Some(esc) if !esc.is_null() => {
+                    let scope = esc
+                        .get("scope")?
+                        .as_str()
+                        .filter(|s| matches!(*s, "network" | "host"))?;
+                    let justification =
+                        inspect_text(esc.get("justification")?, false).filter(|s| {
+                            !s.trim().is_empty()
+                                && s.chars().count()
+                                    <= crate::tools::MAX_ESCALATION_JUSTIFICATION_CHARS
+                        })?;
+                    if args.get("escalate").and_then(Value::as_str) != Some(scope)
+                        || args
+                            .get("justification")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            != Some(justification)
+                    {
+                        return None;
+                    }
+                    remaining = remaining.checked_sub(justification.len() + scope.len())?;
+                    display["escalation"] = json!({"scope": scope, "justification": justification});
+                    Some(scope)
+                }
+                _ => {
+                    if args.get("escalate").is_some_and(|v| !v.is_null())
+                        || args.get("justification").is_some_and(|v| !v.is_null())
+                    {
+                        return None;
+                    }
+                    None
+                }
+            };
+            match escalation_scope {
+                Some("host") | Some("network") => {
+                    let flags = network_flags.as_ref()?;
+                    if !flags.iter().all(|allowed| *allowed) {
+                        return None;
+                    }
+                }
+                None => {
+                    if network_flags
+                        .as_ref()
+                        .is_some_and(|flags| flags.iter().any(|allowed| *allowed))
+                    {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
             let mut commands = Vec::new();
-            for ((script, cwd), boundary) in scripts.iter().zip(cwds).zip(boundaries) {
+            for (idx, ((script, cwd), boundary)) in
+                scripts.iter().zip(cwds).zip(boundaries).enumerate()
+            {
                 let execution_boundary = boundary.as_str().filter(|b| {
                     matches!(
                         *b,
@@ -259,12 +325,26 @@ pub(super) fn inspection(plan: &Value) -> Option<Value> {
                             | "bubblewrap_writable_cwd_only"
                             | "bubblewrap_writable_bash_workspace"
                             | "bubblewrap_writable_bash_cwd_only"
+                            | "bubblewrap_masked_host"
                     )
                 })?;
+                match escalation_scope {
+                    Some("host") if execution_boundary != "bubblewrap_masked_host" => return None,
+                    Some("network")
+                        if matches!(
+                            execution_boundary,
+                            "host_no_os_sandbox" | "bubblewrap_masked_host"
+                        ) =>
+                    {
+                        return None;
+                    }
+                    None if execution_boundary == "bubblewrap_masked_host" => return None,
+                    _ => {}
+                }
                 let executor =
                     inspect_text(&script["executor"], false).filter(|s| !s.trim().is_empty())?;
-                let cwd =
-                    inspect_text(cwd, false).filter(|s| std::path::Path::new(s).is_absolute())?;
+                let cwd = inspect_text(cwd, false)
+                    .filter(|s| std::path::Path::new(s).is_absolute() || s.starts_with('/'))?;
                 let mut argv = Vec::new();
                 for arg in script["args"].as_array()?.iter() {
                     let arg = inspect_text(arg, true)?;
@@ -275,7 +355,11 @@ pub(super) fn inspection(plan: &Value) -> Option<Value> {
                 let env_overrides = script
                     .get("env")
                     .is_some_and(|env| env.as_object().is_some_and(|env| !env.is_empty()));
-                commands.push(json!({"executor":executor,"argv":argv,"cwd":cwd,"env_overrides":env_overrides,"execution_boundary":execution_boundary}));
+                let mut item = json!({"executor":executor,"argv":argv,"cwd":cwd,"env_overrides":env_overrides,"execution_boundary":execution_boundary});
+                if let Some(flags) = &network_flags {
+                    item["network_access"] = json!(flags[idx]);
+                }
+                commands.push(item);
             }
             display["commands"] = commands.into();
         }
@@ -560,6 +644,8 @@ fn public_risks(value: &Value) -> Vec<&str> {
                 matches!(
                     *code,
                     "command_without_os_sandbox"
+                        | "command_escalated_network"
+                        | "command_escalated_host"
                         | "command_deletion"
                         | "workspace_mutation"
                         | "read_only_workspace_write_requires_approval"
@@ -1250,5 +1336,105 @@ impl RuntimeService {
             self.wait_control(session, run, step.id).await?;
         }
         Ok(decision)
+    }
+}
+
+#[cfg(test)]
+mod escalation_inspection_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn inspection_validates_masked_host_and_escalation_binding_and_rejects_tampering() {
+        let valid_plan = json!({
+            "name": "command.execute",
+            "arguments": {
+                "description": "Fetch crates",
+                "scripts": [{"executor": "/usr/bin/bash", "args": ["-c", "cargo fetch"]}],
+                "escalate": "host",
+                "justification": "download external crates"
+            },
+            "command_cwds": ["/home/dev/repo"],
+            "command_execution_boundaries": ["bubblewrap_masked_host"],
+            "command_network_access": [true],
+            "command_escalation": {
+                "scope": "host",
+                "justification": "download external crates"
+            }
+        });
+        let display = inspection(&valid_plan).expect("valid masked_host inspection");
+        assert_eq!(display["escalation"]["scope"], "host");
+        assert_eq!(
+            display["escalation"]["justification"],
+            "download external crates"
+        );
+        assert_eq!(
+            display["commands"][0]["execution_boundary"],
+            "bubblewrap_masked_host"
+        );
+        assert_eq!(display["commands"][0]["network_access"], true);
+
+        // Tampered scope between plan.command_escalation and arguments fails closed.
+        let mut tampered_scope = valid_plan.clone();
+        tampered_scope["arguments"]["escalate"] = json!("network");
+        assert!(inspection(&tampered_scope).is_none());
+
+        // Missing command_escalation while arguments carries escalate fails closed.
+        let mut missing_plan_esc = valid_plan.clone();
+        missing_plan_esc
+            .as_object_mut()
+            .unwrap()
+            .remove("command_escalation");
+        assert!(inspection(&missing_plan_esc).is_none());
+
+        // Bidi spoofing in justification fails closed.
+        let mut bidi_esc = valid_plan.clone();
+        bidi_esc["command_escalation"]["justification"] = json!("safe\u{202e}evil");
+        bidi_esc["arguments"]["justification"] = json!("safe\u{202e}evil");
+        assert!(inspection(&bidi_esc).is_none());
+
+        // Cross-field contradiction: host escalation paired with non-masked-host boundary fails closed.
+        let mut wrong_boundary = valid_plan.clone();
+        wrong_boundary["command_execution_boundaries"] = json!(["host_no_os_sandbox"]);
+        assert!(inspection(&wrong_boundary).is_none());
+
+        // Cross-field contradiction: network escalation paired with masked_host or network=false fails closed.
+        let mut net_wrong_boundary = valid_plan.clone();
+        net_wrong_boundary["arguments"]["escalate"] = json!("network");
+        net_wrong_boundary["command_escalation"]["scope"] = json!("network");
+        assert!(inspection(&net_wrong_boundary).is_none());
+
+        let mut net_false_flag = net_wrong_boundary.clone();
+        net_false_flag["command_execution_boundaries"] = json!(["bubblewrap_writable_workspace"]);
+        net_false_flag["command_network_access"] = json!([false]);
+        assert!(inspection(&net_false_flag).is_none());
+
+        // Non-escalated plan carrying masked_host or network=true fails closed.
+        let mut unescalated_bad = valid_plan.clone();
+        unescalated_bad
+            .as_object_mut()
+            .unwrap()
+            .remove("command_escalation");
+        unescalated_bad["arguments"]
+            .as_object_mut()
+            .unwrap()
+            .remove("escalate");
+        unescalated_bad["arguments"]
+            .as_object_mut()
+            .unwrap()
+            .remove("justification");
+        assert!(inspection(&unescalated_bad).is_none());
+
+        // public_risks exposes both escalation risk reasons.
+        let raw_risks = json!([
+            "command_escalated_network",
+            "command_escalated_host",
+            "unknown_internal_tag"
+        ]);
+        let risks = public_risks(&raw_risks);
+        assert_eq!(
+            risks,
+            vec!["command_escalated_network", "command_escalated_host"]
+        );
     }
 }

@@ -31,6 +31,7 @@ pub const CAPABILITIES: &[&str] = &[
     "workspace.files.write",
     "workspace.files.mkdir",
     "workspace.files.open_external",
+    "workspace.files.inspect_document",
 ];
 
 const MAX_REL_PATH_BYTES: usize = 1024;
@@ -71,6 +72,14 @@ enum ReadEncoding {
 #[serde(deny_unknown_fields)]
 struct OpenExternalParams {
     path: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct InspectDocumentParams {
+    pub(crate) path: String,
+    #[serde(default)]
+    pub(crate) sheet: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -792,6 +801,74 @@ where
         }
         Ok(json!({"opened": true, "path": norm}))
     }
+}
+
+pub(crate) fn inspect_document<F>(
+    workspace_root: &Path,
+    params: Value,
+    is_protected: F,
+) -> Result<Value, RpcError>
+where
+    F: Fn(&Path) -> Result<bool, String>,
+{
+    let args: InspectDocumentParams = parse_params(params)?;
+    let (rel, norm) = normalize_rel_path(&args.path, false)?;
+    let root_canon = canonical_root(workspace_root)?;
+    let file_canon = resolve_existing_confined(&root_canon, &rel, &is_protected)?;
+    let meta = fs::metadata(&file_canon)
+        .map_err(|_| RpcError::new(wire::NOT_READY, "unable to stat workspace file"))?;
+    if !meta.is_file() {
+        return Err(RpcError::invalid_params(
+            "target path is not a regular file",
+        ));
+    }
+    let media = classify_media_by_extension(&norm);
+    if !crate::office_inspect::is_supported_extension(media.extension) {
+        return Err(coded_error(
+            -32602,
+            "unsupported_document_format",
+            "unsupported Office document format",
+        ));
+    }
+    let file_len = meta.len();
+    if file_len > crate::office_inspect::MAX_OFFICE_INSPECT_BYTES as u64 {
+        return Err(coded_error(
+            wire::NOT_READY,
+            "document_too_large",
+            format!(
+                "document exceeds {} MiB preview limit",
+                crate::office_inspect::MAX_OFFICE_INSPECT_BYTES / (1024 * 1024)
+            ),
+        ));
+    }
+    let mut file = File::open(&file_canon)
+        .map_err(|_| RpcError::new(wire::NOT_READY, "unable to read workspace file"))?;
+    let mut bytes = Vec::with_capacity(file_len as usize);
+    std::io::Read::by_ref(&mut file)
+        .take((crate::office_inspect::MAX_OFFICE_INSPECT_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| RpcError::new(wire::NOT_READY, "unable to read workspace file"))?;
+    if bytes.len() > crate::office_inspect::MAX_OFFICE_INSPECT_BYTES {
+        return Err(coded_error(
+            wire::NOT_READY,
+            "document_too_large",
+            "document exceeds preview size limit",
+        ));
+    }
+    let sha256 = if bytes.len() as u64 <= MAX_HASH_BYTES {
+        Some(sha256_hex(&bytes))
+    } else {
+        None
+    };
+    let inspected =
+        crate::office_inspect::inspect_document(media.extension, &bytes, args.sheet.as_deref())
+            .map_err(|err| coded_error(wire::NOT_READY, err.code, err.message))?;
+    Ok(json!({
+        "path": norm,
+        "bytes": bytes.len(),
+        "sha256": sha256,
+        "document": inspected,
+    }))
 }
 
 pub(crate) fn write<F>(

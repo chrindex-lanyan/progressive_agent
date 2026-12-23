@@ -124,7 +124,9 @@ impl Bridge {
 pub(super) fn dispatch_timeout(request: &Value) -> Duration {
     let timeout = |item: &Value| match item.get("method").and_then(Value::as_str) {
         Some("provider.models.discover") => DISCOVERY_REQUEST_TIMEOUT,
-        Some("job.wait" | "job.cancel" | "session.stop") => JOB_CONTROL_REQUEST_TIMEOUT,
+        Some("job.wait" | "job.cancel" | "session.stop" | "workspace.files.inspect_document") => {
+            JOB_CONTROL_REQUEST_TIMEOUT
+        }
         _ => REQUEST_TIMEOUT,
     };
     request.as_array().map_or_else(

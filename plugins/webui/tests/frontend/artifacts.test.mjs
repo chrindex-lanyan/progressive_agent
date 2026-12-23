@@ -194,3 +194,26 @@ function previewFixture({handlePreview=pdfResult,handleInputPreview,handleCancel
   return {state,view,row,root,image,calls,timeouts,created,revoked};
 }
 const drainMicrotasks=async()=>{for(let i=0;i<8;i++)await Promise.resolve();};
+
+test('MCP image artifacts render verified inline thumbnail preview and revoke blob on collapse', async () => {
+  const f = fixture({bytes: PNG, media: 'image/png'});
+  f.row.artifact_display.tool = 'mcp__playwright__browser_take_screenshot';
+  Object.assign(f.row.artifact_display.items[0], {
+    media_type: 'image/png',
+    filename: 'mcp__playwright__browser_take_screenshot-123-1.png',
+    source_path: null,
+  });
+  const [root] = f.view.nodes(doc, f.row);
+  assert.ok(root, 'MCP tool artifact should be rendered');
+  assert.match(root.textContent, /MCP 工具成果 · PNG 图片/);
+  const btn = find(root, '预览图片');
+  assert.ok(btn, 'image artifact exposes preview button');
+  await btn.onclick();
+  assert.equal(f.created.length, 1);
+  assert.equal(f.created[0].type, 'image/png');
+  const img = descendants(root).find(node => node.tagName === 'IMG');
+  assert.ok(img, 'inline IMG thumbnail rendered after SHA-256 verification');
+  assert.equal(img.src, 'blob:artifact-1');
+  find(root, '收起成果').onclick();
+  assert.deepEqual(f.revoked, ['blob:artifact-1']);
+});

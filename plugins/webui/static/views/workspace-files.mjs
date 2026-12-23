@@ -10,6 +10,13 @@ import {humanizeError} from '../rpc.mjs';
 import {boundedPre, el, markdown} from '../renderers/safe.mjs';
 import {copyPlainText} from '../renderers/messages.mjs';
 import {buildCodeViewer, detectLanguage, indentUnitFor, renderHighlightBackdrop, HIGHLIGHT_BACKDROP_MAX_CHARS} from '../renderers/code-highlight.mjs';
+import {
+  OFFICE_PREVIEW_EXTS,
+  OFFICE_PREVIEW_MAX_BYTES,
+  PDF_PREVIEW_MAX_BYTES,
+  mountPdfPreview,
+  renderOfficePreview,
+} from './document-preview.mjs';
 
 const IMAGE_INLINE_EXTS = new Set(['png', 'jpeg', 'webp', 'gif', 'bmp', 'ico', 'avif']);
 const IMAGE_MIME_BY_EXT = new Map([
@@ -230,7 +237,9 @@ export function createWorkspaceFilesView(state, {
   const expanded = new Set(['']);
   const loadingDirs = new Set();
 
+  let readToken = 0;
   let openToken = 0;
+  let inspectToken = 0;
   let currentFile = null; // {path, bytes, sha256, encoding, content, binary, truncated, has_more, next_offset, writable, media}
   let editing = false;
   let markdownRaw = false;
@@ -249,8 +258,21 @@ export function createWorkspaceFilesView(state, {
   let loadingMore = false;
   let conflictActive = false;
   let activeObjectUrl = null;
+  let activeDocHandle = null;
+  let docPreviewLoading = false;
+  let docPreviewError = '';
+  let docInspected = null;
+  let docPdfBytes = null;
+
+  function disposeDocPreview() {
+    if (activeDocHandle) {
+      try { activeDocHandle.dispose?.(); } catch { /* ignore */ }
+      activeDocHandle = null;
+    }
+  }
 
   function revokeImageUrl() {
+    disposeDocPreview();
     if (activeObjectUrl && urlApi && typeof urlApi.revokeObjectURL === 'function') {
       try { urlApi.revokeObjectURL(activeObjectUrl); } catch { /* ignore */ }
     }
@@ -500,8 +522,8 @@ export function createWorkspaceFilesView(state, {
     }
   }
 
-  async function loadImageChunks(path, totalBytes, myEpoch, myToken) {
-    if (totalBytes > IMAGE_MAX_BYTES) return null;
+  async function loadBinaryChunks(path, totalBytes, maxBytes, myEpoch, myToken) {
+    if (totalBytes > maxBytes) return null;
     let offset = 0;
     const chunks = [];
     while (offset < totalBytes || (totalBytes === 0 && chunks.length === 0)) {
@@ -517,6 +539,49 @@ export function createWorkspaceFilesView(state, {
       offset = Number(part.next_offset);
     }
     return chunks;
+  }
+
+  function base64ChunksToUint8Array(chunks) {
+    const parts = [];
+    let total = 0;
+    for (const chunk of chunks) {
+      if (!chunk) continue;
+      const bytes = base64Bytes(chunk);
+      parts.push(bytes);
+      total += bytes.length;
+    }
+    const merged = new Uint8Array(total);
+    let pos = 0;
+    for (const p of parts) {
+      merged.set(p, pos);
+      pos += p.length;
+    }
+    return merged;
+  }
+
+  async function loadOfficeInspection(path, sheet, myEpoch, myToken) {
+    const myInspectToken = ++inspectToken;
+    docPreviewLoading = true;
+    docPreviewError = '';
+    renderViewer();
+    try {
+      const params = sheet ? {path, sheet} : {path};
+      const reply = await rpc.call('workspace.files.inspect_document', params);
+      if (myEpoch !== epoch || myToken !== openToken || myInspectToken !== inspectToken || currentFile?.path !== path) return;
+      docInspected = reply?.document ?? null;
+      if (!docInspected) {
+        docPreviewError = '未获取到可预览的文档结构。';
+      }
+    } catch (error) {
+      if (myEpoch !== epoch || myToken !== openToken || myInspectToken !== inspectToken || currentFile?.path !== path) return;
+      if (error?.status === 401) onUnauthorized(error);
+      docPreviewError = humanizeError(error) || '文档结构解析失败。';
+    } finally {
+      if (myEpoch === epoch && myToken === openToken && myInspectToken === inspectToken && currentFile?.path === path) {
+        docPreviewLoading = false;
+        renderViewer();
+      }
+    }
   }
 
   function syncEditorHighlight() {
@@ -592,22 +657,32 @@ export function createWorkspaceFilesView(state, {
     if (!force && !guardDirty('切换文件')) return false;
     if (!syncCapabilityDom()) return false;
     const myEpoch = epoch;
-    const myToken = ++openToken;
+    const myReadToken = ++readToken;
     setStatus(`正在读取 ${path}…`);
-    conflictActive = false;
-    markdownRaw = false;
-    svgRaw = false;
-    imageActualSize = false;
-    imageDimensions = null;
-    imageLoadError = false;
     try {
       const res = await rpc.call('workspace.files.read', {path});
-      if (myEpoch !== epoch || myToken !== openToken) return false;
+      if (myEpoch !== epoch || myReadToken !== readToken) return false;
+      const myToken = ++openToken;
+      inspectToken++;
+      conflictActive = false;
+      markdownRaw = false;
+      svgRaw = false;
+      imageActualSize = false;
+      imageDimensions = null;
+      imageLoadError = false;
+      docPreviewLoading = false;
+      docPreviewError = '';
+      docInspected = null;
+      docPdfBytes = null;
       revokeImageUrl();
       currentFile = res;
       draftText = res?.encoding === 'utf8' ? String(res.content ?? '') : '';
       editing = !!(startEdit && res?.writable && res?.encoding === 'utf8');
       const ext = normalizedDocExt(path, res?.media);
+      const isPdf = res?.encoding !== 'utf8' && ext === 'pdf';
+      const isOffice = res?.encoding !== 'utf8'
+        && OFFICE_PREVIEW_EXTS.has(ext)
+        && state?.capabilities?.has?.('workspace.files.inspect_document') === true;
       if (ext === 'svg' && res?.encoding === 'utf8') {
         const built = textToSvgBlobUrl(String(res.content ?? ''), urlApi);
         if (built.revoke) activeObjectUrl = built.url;
@@ -624,12 +699,12 @@ export function createWorkspaceFilesView(state, {
       // A transcript click should still do something useful when the file has
       // no in-page viewer. The Core RPC performs the same workspace confinement
       // before handing the absolute path to the host's default application.
-      const unsupported = res?.encoding !== 'utf8' && !IMAGE_INLINE_EXTS.has(ext);
+      const unsupported = res?.encoding !== 'utf8' && !IMAGE_INLINE_EXTS.has(ext) && !isPdf && !isOffice;
       if (externalFallback && unsupported) await openExternal(path);
 
       const canonicalPath = res?.path || path;
       if (res?.encoding === 'omitted' && IMAGE_INLINE_EXTS.has(ext) && Number(res.bytes) <= IMAGE_MAX_BYTES) {
-        const chunks = await loadImageChunks(canonicalPath, Number(res.bytes), myEpoch, myToken);
+        const chunks = await loadBinaryChunks(canonicalPath, Number(res.bytes), IMAGE_MAX_BYTES, myEpoch, myToken);
         if (myEpoch === epoch && myToken === openToken && currentFile?.path === canonicalPath && chunks !== null) {
           const mime = (res.media?.mime && res.media.mime !== 'application/octet-stream')
             ? res.media.mime
@@ -639,11 +714,31 @@ export function createWorkspaceFilesView(state, {
           currentFile = {...currentFile, _imageUrl: built.url};
           renderViewer();
         }
+      } else if (isPdf && Number(res.bytes) > 0 && Number(res.bytes) <= PDF_PREVIEW_MAX_BYTES) {
+        docPreviewLoading = true;
+        renderViewer();
+        try {
+          const chunks = await loadBinaryChunks(canonicalPath, Number(res.bytes), PDF_PREVIEW_MAX_BYTES, myEpoch, myToken);
+          if (myEpoch === epoch && myToken === openToken && currentFile?.path === canonicalPath && chunks !== null) {
+            docPdfBytes = base64ChunksToUint8Array(chunks);
+            docPreviewLoading = false;
+            renderViewer();
+          }
+        } catch (err) {
+          if (myEpoch === epoch && myToken === openToken && currentFile?.path === canonicalPath) {
+            if (err?.status === 401) onUnauthorized(err);
+            docPreviewLoading = false;
+            docPreviewError = humanizeError(err) || 'PDF 文件读取失败。';
+            renderViewer();
+          }
+        }
+      } else if (isOffice && Number(res.bytes) > 0 && Number(res.bytes) <= OFFICE_PREVIEW_MAX_BYTES) {
+        await loadOfficeInspection(canonicalPath, null, myEpoch, myToken);
       }
       if (editing) refs.editor?.focus?.();
       return true;
     } catch (error) {
-      if (myEpoch === epoch && myToken === openToken) handleError(error, '读取文件失败');
+      if (myEpoch === epoch && myReadToken === readToken) handleError(error, '读取文件失败');
       return false;
     }
   }
@@ -651,6 +746,7 @@ export function createWorkspaceFilesView(state, {
   async function loadMoreText() {
     if (!currentFile || !currentFile.has_more || currentFile.encoding !== 'utf8' || loadingMore) return;
     const myEpoch = epoch;
+    const myToken = openToken;
     const targetPath = currentFile.path;
     const offset = Number(currentFile.next_offset || 0);
     loadingMore = true;
@@ -662,7 +758,7 @@ export function createWorkspaceFilesView(state, {
         encoding: 'utf8',
         offset,
       });
-      if (myEpoch !== epoch || currentFile?.path !== targetPath) return;
+      if (myEpoch !== epoch || myToken !== openToken || currentFile?.path !== targetPath) return;
       currentFile = {
         ...currentFile,
         content: String(currentFile.content ?? '') + String(part?.content ?? ''),
@@ -671,11 +767,11 @@ export function createWorkspaceFilesView(state, {
       };
       setStatus('');
     } catch (error) {
-      if (myEpoch === epoch) handleError(error, '继续读取失败');
+      if (myEpoch === epoch && myToken === openToken) handleError(error, '继续读取失败');
     } finally {
       if (myEpoch === epoch) {
         loadingMore = false;
-        renderViewer();
+        if (myToken === openToken) renderViewer();
       }
     }
   }
@@ -731,7 +827,7 @@ export function createWorkspaceFilesView(state, {
     } finally {
       if (myEpoch === epoch) {
         saving = false;
-        renderViewer();
+        if (myToken === openToken) renderViewer();
       }
     }
   }
@@ -953,7 +1049,12 @@ export function createWorkspaceFilesView(state, {
     const isMarkdown = ext === 'md' || ext === 'markdown';
     const isSvg = ext === 'svg' && currentFile.encoding === 'utf8';
     const isRasterImage = currentFile.encoding !== 'utf8' && IMAGE_INLINE_EXTS.has(ext);
+    const isPdf = currentFile.encoding !== 'utf8' && ext === 'pdf';
+    const isOffice = currentFile.encoding !== 'utf8'
+      && OFFICE_PREVIEW_EXTS.has(ext)
+      && state?.capabilities?.has?.('workspace.files.inspect_document') === true;
     const showingImage = isRasterImage || (isSvg && !svgRaw);
+    const showingDoc = isPdf || isOffice;
     const showingCode = currentFile.encoding === 'utf8' && (!isMarkdown || markdownRaw) && (!isSvg || svgRaw);
     const detected = detectLanguage(currentFile.path);
     const lineCount = currentFile.encoding === 'utf8'
@@ -973,12 +1074,15 @@ export function createWorkspaceFilesView(state, {
       } else if (isRasterImage) {
         parts.push(ext.toUpperCase());
         if (imageDimensions) parts.push(`${imageDimensions.width} × ${imageDimensions.height} px`);
+      } else if (showingDoc) {
+        parts.push(ext.toUpperCase());
       } else if (currentFile.media?.mime) {
         parts.push(currentFile.media.mime);
       }
       parts.push(formatFileBytes(currentFile.bytes));
       if (isSvg && imageDimensions && !svgRaw) parts.push(`${imageDimensions.width} × ${imageDimensions.height} px`);
-      if (currentFile.truncated && !currentFile.binary) parts.push('分段只读');
+      if (showingDoc) parts.push('只读预览');
+      else if (currentFile.truncated && !currentFile.binary) parts.push('分段只读');
       else if (!currentFile.writable && currentFile.encoding === 'utf8') parts.push('只读');
       refs.viewerMeta.textContent = parts.join(' · ');
     }
@@ -1091,6 +1195,46 @@ export function createWorkspaceFilesView(state, {
     refs.viewerBody.hidden = false;
     refs.viewerBody.classList.toggle('is-code-surface', showingCode);
     refs.viewerBody.classList.toggle('is-image-surface', showingImage);
+    refs.viewerBody.classList.toggle('is-doc-surface', showingDoc);
+    disposeDocPreview();
+
+    if (isPdf) {
+      if (Number(currentFile.bytes) === 0) {
+        refs.viewerBody.replaceChildren(el(doc, 'p', 'hint wf-pad-note', 'PDF 文件为空。'));
+      } else if (Number(currentFile.bytes) > PDF_PREVIEW_MAX_BYTES) {
+        refs.viewerBody.replaceChildren(el(doc, 'p', 'hint wf-pad-note', `PDF 超过 ${formatFileBytes(PDF_PREVIEW_MAX_BYTES)} 页内预览上限，请下载或用系统默认程序打开。`));
+      } else if (docPreviewError) {
+        refs.viewerBody.replaceChildren(el(doc, 'p', 'hint wf-pad-note', docPreviewError));
+      } else if (docPreviewLoading || !docPdfBytes) {
+        refs.viewerBody.replaceChildren(el(doc, 'p', 'hint wf-pad-note', '正在加载 PDF 文件…'));
+      } else {
+        activeDocHandle = mountPdfPreview(doc, refs.viewerBody, {bytes: docPdfBytes});
+      }
+      return;
+    }
+
+    if (isOffice) {
+      if (Number(currentFile.bytes) === 0) {
+        refs.viewerBody.replaceChildren(el(doc, 'p', 'hint wf-pad-note', '文档文件为空。'));
+      } else if (Number(currentFile.bytes) > OFFICE_PREVIEW_MAX_BYTES) {
+        refs.viewerBody.replaceChildren(el(doc, 'p', 'hint wf-pad-note', `文档超过 ${formatFileBytes(OFFICE_PREVIEW_MAX_BYTES)} 页内预览上限，请下载或用系统默认程序打开。`));
+      } else if (docPreviewError) {
+        refs.viewerBody.replaceChildren(el(doc, 'p', 'hint wf-pad-note', docPreviewError));
+      } else if (docPreviewLoading || !docInspected) {
+        refs.viewerBody.replaceChildren(el(doc, 'p', 'hint wf-pad-note', '正在解析文档结构…'));
+      } else {
+        const targetPath = currentFile.path;
+        const myEpoch = epoch;
+        const myToken = openToken;
+        activeDocHandle = renderOfficePreview(doc, refs.viewerBody, docInspected, {
+          urlApi,
+          onSelectSheet: sheetName => {
+            void loadOfficeInspection(targetPath, sheetName, myEpoch, myToken);
+          },
+        });
+      }
+      return;
+    }
 
     const nodes = [];
     if (showingImage) {
@@ -1275,7 +1419,9 @@ export function createWorkspaceFilesView(state, {
     expanded.clear();
     expanded.add('');
     loadingDirs.clear();
+    readToken++;
     openToken++;
+    inspectToken++;
     if (copyTimer) { clearTimeout(copyTimer); copyTimer = null; }
     copiedPath = null;
     currentFile = null;
@@ -1287,6 +1433,10 @@ export function createWorkspaceFilesView(state, {
     imageActualSize = false;
     imageDimensions = null;
     imageLoadError = false;
+    docPreviewLoading = false;
+    docPreviewError = '';
+    docInspected = null;
+    docPdfBytes = null;
     draftText = '';
     saving = false;
     loadingMore = false;

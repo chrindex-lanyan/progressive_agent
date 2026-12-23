@@ -297,6 +297,12 @@ pub fn classify_media_by_extension(path: &str) -> MediaClassification {
             "document",
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         ),
+        Some("xls") => ("xls", "document", "application/vnd.ms-excel"),
+        Some("ods") => (
+            "ods",
+            "document",
+            "application/vnd.oasis.opendocument.spreadsheet",
+        ),
         Some("pptx") => (
             "pptx",
             "document",

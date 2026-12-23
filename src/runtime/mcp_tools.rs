@@ -225,32 +225,66 @@ pub(super) async fn call(
 
     let cancel = runtime.token(session, run)?.child_token();
     let invoke_res = manager.call_tool(&slot.name, args, cancel.clone()).await;
+    let build_artifacts = |images: Vec<crate::mcp::McpCallImage>| {
+        let mut artifacts = Vec::with_capacity(images.len());
+        let mut image_meta = Vec::with_capacity(images.len());
+        for (idx, img) in images.into_iter().enumerate() {
+            let len = img.bytes.len();
+            image_meta.push(json!({
+                "artifact_index": idx,
+                "media_type": img.media_type,
+                "width": img.width,
+                "height": img.height,
+                "bytes": len,
+            }));
+            artifacts.push(crate::tools::Artifact {
+                sha256: super::digest(&img.bytes),
+                media_type: img.media_type.to_owned(),
+                bytes: img.bytes,
+            });
+        }
+        (artifacts, image_meta)
+    };
     let outcome = match invoke_res {
-        Ok(res) if !res.is_error => ToolOutcome {
-            status: "completed".into(),
-            effect: effect_label.into(),
-            result: json!({
+        Ok(res) if !res.is_error => {
+            let (artifacts, image_meta) = build_artifacts(res.images);
+            let mut result = json!({
                 "content": res.content_text,
                 "truncated": res.truncated,
                 "untrusted": true,
                 "server": meta.server_id,
                 "tool": meta.tool_name,
-            }),
-            artifacts: Vec::new(),
-        },
-        Ok(res) => ToolOutcome {
-            status: "failed".into(),
-            effect: if meta.read_only { "none" } else { "write" }.into(),
-            result: json!({
+            });
+            if !image_meta.is_empty() {
+                result["images"] = Value::Array(image_meta);
+            }
+            ToolOutcome {
+                status: "completed".into(),
+                effect: effect_label.into(),
+                result,
+                artifacts,
+            }
+        }
+        Ok(res) => {
+            let (artifacts, image_meta) = build_artifacts(res.images);
+            let mut result = json!({
                 "code": "mcp_tool_error",
                 "message": res.content_text,
                 "truncated": res.truncated,
                 "untrusted": true,
                 "server": meta.server_id,
                 "tool": meta.tool_name,
-            }),
-            artifacts: Vec::new(),
-        },
+            });
+            if !image_meta.is_empty() {
+                result["images"] = Value::Array(image_meta);
+            }
+            ToolOutcome {
+                status: "failed".into(),
+                effect: if meta.read_only { "none" } else { "write" }.into(),
+                result,
+                artifacts,
+            }
+        }
         Err(crate::mcp::McpTransportError::Cancelled) => ToolOutcome {
             status: "cancelled".into(),
             effect: if meta.read_only { "none" } else { "unknown" }.into(),

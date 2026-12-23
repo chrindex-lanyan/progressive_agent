@@ -2011,27 +2011,6 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         if(failure.textContent!==message)failure.textContent=message;
       }else if(failure.textContent)failure.textContent='';
     }
-    const reasoningCompatibility=$('responses-reasoning-compat-notice');
-    if(reasoningCompatibility){
-      const runId=d?.active_run_id??lastRun?.id;
-      // One warning per observed run, independent of preview, retry or later steps.
-      const used=!!session?.id&&!!runId&&[...state.events.values()].some(event=>
-        event.session_id===session.id&&event.type==='model.response'&&event.payload?.run_id===runId&&
-        event.payload.purpose==='main'&&event.payload.metadata?.responses_reasoning_compat==='missing_encrypted_content');
-      const message=used?'推理兼容：上游未返回加密推理数据。已按显式兼容模式保留原推理条目，供同一模型后续续接；这不等同于加密续接。':'';
-      if(reasoningCompatibility.textContent!==message)reasoningCompatibility.textContent=message;
-      reasoningCompatibility.hidden=!used;
-    }
-    const thinkingCompatibility=$('anthropic-thinking-compat-notice');
-    if(thinkingCompatibility){
-      const runId=d?.active_run_id??lastRun?.id;
-      const used=!!session?.id&&!!runId&&[...state.events.values()].some(event=>
-        event.session_id===session.id&&event.type==='model.response'&&event.payload?.run_id===runId&&
-        event.payload.purpose==='main'&&event.payload.metadata?.anthropic_thinking_compat==='missing_signature');
-      const message=used?'思考兼容：上游未返回 Anthropic 思考签名。已按此模型的显式兼容设置允许用空签名回放思考；空签名不是有效签名。':'';
-      if(thinkingCompatibility.textContent!==message)thinkingCompatibility.textContent=message;
-      thinkingCompatibility.hidden=!used;
-    }
     const activityLabel=$('activity-status-label');
     if(activityLabel.textContent!==activity.label)activityLabel.textContent=activity.label;
     if(activityNode.dataset.state!==activity.state){

@@ -1671,6 +1671,56 @@ pub(crate) fn plan_l1_with_pinned(
     pinned_replacements: &BTreeMap<Uuid, String>,
     oversized_content_bytes: Option<usize>,
 ) -> Result<Option<(L1Draft, bool)>, PlanError> {
+    plan_l1_inner(
+        messages,
+        sources,
+        limits,
+        verified_calls,
+        contract,
+        pinned_replacements,
+        oversized_content_bytes,
+        false,
+    )
+}
+
+/// Plans only the exact verbatim-matching pinned L1 transforms without mutating
+/// newer tail tool outputs, keeping the prompt prefix cache-stable while the
+/// already-compacted request remains below soft pressure.
+pub(crate) fn plan_l1_pinned_only(
+    messages: &[Value],
+    sources: &[MessageSource],
+    limits: &L1Limits,
+    verified_calls: &BTreeSet<Uuid>,
+    contract: &Contract,
+    pinned_replacements: &BTreeMap<Uuid, String>,
+) -> Result<Option<L1Draft>, PlanError> {
+    if pinned_replacements.is_empty() {
+        return Ok(None);
+    }
+    plan_l1_inner(
+        messages,
+        sources,
+        limits,
+        verified_calls,
+        contract,
+        pinned_replacements,
+        None,
+        true,
+    )
+    .map(|planned| planned.map(|(draft, _)| draft))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_l1_inner(
+    messages: &[Value],
+    sources: &[MessageSource],
+    limits: &L1Limits,
+    verified_calls: &BTreeSet<Uuid>,
+    contract: &Contract,
+    pinned_replacements: &BTreeMap<Uuid, String>,
+    oversized_content_bytes: Option<usize>,
+    pinned_only: bool,
+) -> Result<Option<(L1Draft, bool)>, PlanError> {
     if has_provider_continuation(messages) || !contract.allows(KIND_TOOL_RESULT_REPLACE) {
         return Ok(None);
     }
@@ -1751,13 +1801,16 @@ pub(crate) fn plan_l1_with_pinned(
             continue;
         }
         let replacement_sha256 = digest(truncated.content.as_bytes());
+        let matches_pin = pinned_replacements
+            .get(&source.event_id)
+            .is_some_and(|expected| expected == &replacement_sha256);
+        if pinned_only && !matches_pin {
+            continue;
+        }
         let tier =
             if oversized_content_bytes.is_some_and(|limit| limit > 0 && content_bytes >= limit) {
                 0
-            } else if pinned_replacements
-                .get(&source.event_id)
-                .is_some_and(|expected| expected == &replacement_sha256)
-            {
+            } else if matches_pin {
                 1
             } else {
                 2

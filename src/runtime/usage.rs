@@ -416,6 +416,31 @@ fn predicted_compaction_trigger(
     ))
 }
 
+fn snapshot_input_estimate(event: &JournalEvent, field: &str) -> Option<u64> {
+    let total = event.payload[field].as_u64()?;
+    if event.payload["context_estimator"].as_str() == Some(crate::compaction::ESTIMATOR) {
+        let reserve = event.payload["provider_config"]["max_output_tokens"]
+            .as_u64()
+            .unwrap_or(0);
+        Some(total.saturating_sub(reserve).saturating_sub(256))
+    } else {
+        Some(total)
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum CompactionRunSig {
+    Pv3 {
+        transforms: u64,
+        replaced_bytes: Option<u64>,
+    },
+    Pv4 {
+        summary_asset: String,
+        l1_transforms: Option<u64>,
+        l1_replaced_bytes: Option<u64>,
+    },
+}
+
 fn compaction_projection(history: &[JournalEvent], predicted: Option<(u64, Value)>) -> Value {
     let (strict_limit_bytes, predicted_trigger) = match predicted {
         Some((strict, value)) => (Some(strict), value),
@@ -446,8 +471,28 @@ fn compaction_projection(history: &[JournalEvent], predicted: Option<(u64, Value
         }
     }
     let mut history_rows: Vec<Value> = Vec::new();
-    let mut last_pv3_signature: Option<(Option<u64>, Option<u64>)> = None;
+    let mut last_compaction_sig: Option<CompactionRunSig> = None;
     for event in history {
+        if event.kind == "context.summary" && event.payload["status"] != "ok" {
+            let status = event.payload["status"].as_str().unwrap_or("unknown");
+            let mode = match event.payload["mode"].as_str() {
+                Some("manual") => "manual",
+                _ => "automatic",
+            };
+            let reason = event.payload["reason"]
+                .as_str()
+                .or_else(|| event.payload["error"]["code"].as_str());
+            history_rows.push(json!({
+                "seq": event.seq,
+                "created_at": event.created_at,
+                "mode": mode,
+                "trigger": if mode == "manual" { "manual" } else { "automatic" },
+                "outcome": status,
+                "reason": reason,
+            }));
+            last_compaction_sig = None;
+            continue;
+        }
         if event.kind == "request.snapshot" && event.payload["purpose"] == "context_summary" {
             summary_requests = summary_requests.saturating_add(1);
         }
@@ -462,7 +507,7 @@ fn compaction_projection(history: &[JournalEvent], predicted: Option<(u64, Value
         let version = event.payload["projection_version"].as_u64();
         if !matches!(version, Some(3 | 4)) {
             if is_main {
-                last_pv3_signature = None;
+                last_compaction_sig = None;
             }
             continue;
         }
@@ -479,11 +524,13 @@ fn compaction_projection(history: &[JournalEvent], predicted: Option<(u64, Value
         } else {
             Value::Null
         };
+        let before_input = snapshot_input_estimate(event, "context_estimate_before_tokens");
+        let after_input = snapshot_input_estimate(event, "context_estimate_tokens");
         let plan = json!({
             "projection_version": version,
             "format_version": event.payload["context_plan_format_version"],
-            "before_estimate_tokens": event.payload["context_estimate_before_tokens"],
-            "after_estimate_tokens": event.payload["context_estimate_tokens"],
+            "before_estimate_tokens": before_input,
+            "after_estimate_tokens": after_input,
             "l1": {
                 "applied": summary["l1"]["transforms"],
                 "replaced_bytes": summary["l1"]["replaced_bytes"],
@@ -494,9 +541,7 @@ fn compaction_projection(history: &[JournalEvent], predicted: Option<(u64, Value
             .as_str()
             .unwrap_or("")
             .to_owned();
-        let before_bytes = event.payload["context_estimate_before_tokens"].as_u64();
-        let after_bytes = event.payload["context_estimate_tokens"].as_u64();
-        let saved_bytes = match (before_bytes, after_bytes) {
+        let saved_input = match (before_input, after_input) {
             (Some(before), Some(after)) => Some(before.saturating_sub(after)),
             _ => None,
         };
@@ -515,67 +560,65 @@ fn compaction_projection(history: &[JournalEvent], predicted: Option<(u64, Value
             .or_else(|| summary["l1"]["transforms"].as_u64());
         let l1_replaced_bytes = summary["l1"]["replaced_bytes"].as_u64();
         let row_unit = "tokens";
-        let reserve = event.payload["provider_config"]["max_output_tokens"]
-            .as_u64()
-            .unwrap_or(0);
-        let before_input_for_gate =
-            before_bytes.map(|b| b.saturating_sub(reserve).saturating_sub(256));
         let trigger = if row_mode == "manual" {
             "manual"
-        } else if matches!((before_input_for_gate, strict_limit_bytes), (Some(b), Some(limit)) if limit > 0 && b > limit)
+        } else if matches!((before_input, strict_limit_bytes), (Some(b), Some(limit)) if limit > 0 && b > limit)
         {
             "hard_gate"
         } else {
             "soft_pressure"
         };
-        let l1_reused = if version == Some(3) {
-            let sig = (l1_transforms, l1_replaced_bytes);
-            let reused = last_pv3_signature
-                .is_some_and(|prev| prev == sig && l1_transforms.is_some_and(|n| n > 0));
-            last_pv3_signature = Some(sig);
-            reused
+        let sig = if version == Some(3) {
+            l1_transforms
+                .filter(|&n| n > 0)
+                .map(|transforms| CompactionRunSig::Pv3 {
+                    transforms,
+                    replaced_bytes: l1_replaced_bytes,
+                })
+        } else if !summary_asset.is_empty() {
+            Some(CompactionRunSig::Pv4 {
+                summary_asset: summary_asset.clone(),
+                l1_transforms,
+                l1_replaced_bytes,
+            })
         } else {
-            last_pv3_signature = None;
-            false
+            None
         };
-        history_rows.push(json!({
-            "seq": event.seq,
-            "created_at": event.created_at,
-            "projection_version": version,
-            "mode": row_mode,
-            "trigger": trigger,
-            "outcome": if l2_reused == Some(true) || l1_reused { "reused" } else { "applied" },
-            "unit": row_unit,
-            "before_bytes": before_bytes,
-            "after_bytes": after_bytes,
-            "saved_bytes": saved_bytes,
-            "l1_transforms": l1_transforms,
-            "l1_replaced_bytes": l1_replaced_bytes,
-            "l2_covered_count": if version == Some(4) { summary["l2"]["covered"]["count"].as_u64() } else { None },
-            "l2_reused": l2_reused,
-        }));
-        plans.push((event.event_id, summary_asset, plan));
-    }
-    for event in history {
-        if event.kind != "context.summary" || event.payload["status"] == "ok" {
-            continue;
+        let fold_into_previous = match (&sig, &last_compaction_sig) {
+            (Some(curr @ CompactionRunSig::Pv3 { .. }), Some(prev)) => curr == prev,
+            (Some(curr @ CompactionRunSig::Pv4 { .. }), Some(prev)) => {
+                l2_reused == Some(true) && curr == prev
+            }
+            _ => false,
+        };
+        if fold_into_previous && let Some(prev_row) = history_rows.last_mut() {
+            let next_count = prev_row["reused_steps"]
+                .as_u64()
+                .unwrap_or(0)
+                .saturating_add(1);
+            prev_row["reused_steps"] = json!(next_count);
+            prev_row["latest_seq"] = json!(event.seq);
+            prev_row["latest_created_at"] = json!(event.created_at);
+        } else {
+            history_rows.push(json!({
+                "seq": event.seq,
+                "created_at": event.created_at,
+                "projection_version": version,
+                "mode": row_mode,
+                "trigger": trigger,
+                "outcome": if l2_reused == Some(true) { "reused" } else { "applied" },
+                "unit": row_unit,
+                "before_bytes": before_input,
+                "after_bytes": after_input,
+                "saved_bytes": saved_input,
+                "l1_transforms": l1_transforms,
+                "l1_replaced_bytes": l1_replaced_bytes,
+                "l2_covered_count": if version == Some(4) { summary["l2"]["covered"]["count"].as_u64() } else { None },
+                "l2_reused": l2_reused,
+            }));
+            last_compaction_sig = sig;
         }
-        let status = event.payload["status"].as_str().unwrap_or("unknown");
-        let mode = match event.payload["mode"].as_str() {
-            Some("manual") => "manual",
-            _ => "automatic",
-        };
-        let reason = event.payload["reason"]
-            .as_str()
-            .or_else(|| event.payload["error"]["code"].as_str());
-        history_rows.push(json!({
-            "seq": event.seq,
-            "created_at": event.created_at,
-            "mode": mode,
-            "trigger": if mode == "manual" { "manual" } else { "automatic" },
-            "outcome": status,
-            "reason": reason,
-        }));
+        plans.push((event.event_id, summary_asset, plan));
     }
     history_rows.sort_by(|a, b| {
         let sa = a["seq"]

@@ -2236,3 +2236,90 @@ fn validate_plan_accepts_l1_l2_and_fallback_and_rejects_wire_overrun() {
         PlanError::InvalidPlan
     );
 }
+
+#[test]
+fn plan_l1_pinned_only_keeps_verbatim_pins_without_mutating_new_candidates() {
+    let payload = |n: usize| {
+        format!(
+            "{{\"status\":\"ok\",\"effect\":\"read\",\"result\":{{\"payload\":\"{}\"}},\"artifacts\":[]}}",
+            "x".repeat(n)
+        )
+    };
+    let make_pair = |seq_base: u64, cid: &str, bytes: usize| {
+        let call_uuid = Uuid::new_v4();
+        let call_msg = assistant_call(cid, "file.read");
+        let call_src = source("model.completed", seq_base, None);
+        let res_msg = tool_message(cid, &payload(bytes));
+        let res_src = source(
+            "tool.result",
+            seq_base + 1,
+            Some(facts(call_uuid, cid, "ok", "read")),
+        );
+        (call_msg, call_src, res_msg, res_src)
+    };
+
+    let (c_old, s_c_old, m_old, s_old) = make_pair(1, "call_old", 8_000);
+    let (c_new, s_c_new, m_new, s_new) = make_pair(3, "call_new", 24_000);
+    let messages = vec![
+        json!({"role": "system", "content": "sys"}),
+        c_old,
+        m_old,
+        c_new,
+        m_new,
+        json!({"role": "user", "content": "recent1"}),
+        json!({"role": "user", "content": "recent2"}),
+    ];
+    let sources = vec![
+        s_c_old,
+        s_old.clone(),
+        s_c_new,
+        s_new,
+        source("user.message", 5, None),
+        source("user.message", 6, None),
+    ];
+    let mut lim = limits();
+    lim.max_transforms = 16;
+    let full = plan_l1(&messages, &sources, &lim, &BTreeSet::new(), &contract())
+        .unwrap()
+        .unwrap();
+    assert_eq!(full.transforms.len(), 2);
+    let old_sha = full
+        .transforms
+        .iter()
+        .find(|t| t.target_event_id == s_old.event_id)
+        .unwrap()
+        .replacement_asset
+        .sha256
+        .clone();
+
+    let mut pinned = BTreeMap::new();
+    pinned.insert(s_old.event_id, old_sha);
+    let sticky = plan_l1_pinned_only(
+        &messages,
+        &sources,
+        &lim,
+        &BTreeSet::new(),
+        &contract(),
+        &pinned,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(sticky.transforms.len(), 1);
+    assert_eq!(sticky.transforms[0].target_event_id, s_old.event_id);
+    assert_eq!(sticky.candidates, 2);
+
+    // A stale hash never matches pinned-only mode.
+    pinned.insert(s_old.event_id, "0".repeat(64));
+    assert!(
+        plan_l1_pinned_only(
+            &messages,
+            &sources,
+            &lim,
+            &BTreeSet::new(),
+            &contract(),
+            &pinned,
+        )
+        .unwrap()
+        .is_none()
+    );
+}

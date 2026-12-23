@@ -1221,6 +1221,55 @@ impl RuntimeService {
             .and_then(|state| state.owner.as_ref())
             .map_or(0, |owner| owner.requests);
         let l1_anchor = Self::scan_protocol_anchor(&history, step, Some(3), checkpoint_id);
+        // Sticky L1 fast path: when the previous main step was L1-only (`pv=3`),
+        // reuse its exact pinned transform set without mutating newer tail tool
+        // outputs as long as the reused request stays admissible and below soft
+        // pressure. This keeps the prompt prefix byte-identical for KV caching
+        // instead of busting cache on every step as new tool results age out.
+        if prev_main_pv == Some(3)
+            && !manual
+            && !overflow_recovery
+            && let Some(sticky_draft) = self
+                .l1_plan_sticky(
+                    session,
+                    step,
+                    &ids,
+                    &history,
+                    &view,
+                    settings,
+                    keep_recent_messages,
+                )
+                .await?
+        {
+            let mut sticky_view = view.clone();
+            if sticky_draft.apply(&mut sticky_view, &ids).is_ok()
+                && let Ok((after_bytes, after_estimate)) = self
+                    .measure_main_body(step, &mut sticky_view, &prefix.tools, auxiliary)
+                    .await
+            {
+                let after_input_tokens =
+                    Self::body_input_tokens(&step.model.config, after_estimate);
+                let sticky_ok = after_bytes < body_bytes
+                    && after_estimate < estimate
+                    && Self::gate_failure(step, after_bytes, after_input_tokens, l1_anchor)
+                        .is_none()
+                    && after_input_tokens <= budget.main_strict_limit()
+                    && !Self::compaction_pressure(step, after_input_tokens, l1_anchor).0;
+                if sticky_ok
+                    && let Ok(pending) = Self::finalize_l1_only_plan(
+                        sticky_draft,
+                        budget,
+                        body_bytes,
+                        after_bytes,
+                        estimate,
+                        after_estimate,
+                        prefix.clone(),
+                    )
+                {
+                    return Ok(Some(pending));
+                }
+            }
+        }
         let mut use_l1_pins = true;
         let mut prior_l2_failure: Option<DeferredL2Failure> = None;
         let mut pass_history = history;
@@ -1404,31 +1453,17 @@ impl RuntimeService {
                         }
                         if !skip_l1_only {
                             if let Some(draft) = draft {
-                                // Record the effective total context window so `input_limit_bytes`
-                                // deducts output_reserve_tokens + 256 and matches `main_strict_limit()`.
-                                let gate = crate::compaction::PlanGate {
-                                    input_limit_bytes: budget.main_strict_limit(),
-                                    budget_tokens: budget.effective_window(),
-                                    window_tokens: u64::from(budget.model_window),
-                                    output_reserve_tokens: u64::from(budget.output_reserve),
-                                    before_body_bytes: body_bytes as u64,
-                                    after_body_bytes: after_bytes as u64,
-                                    before_estimate_tokens: estimate as u64,
-                                    after_estimate_tokens: after_estimate as u64,
-                                    estimator: crate::compaction::ESTIMATOR.into(),
-                                    window_fallback: None,
-                                };
-                                let contract = crate::compaction::chat_completions_v1();
-                                let replacements = l1.replacements;
-                                let plan = match draft.into_plan(
-                                    &contract,
-                                    crate::compaction::PlanMeta {
-                                        created_at: now(),
-                                        gate,
-                                    },
+                                match Self::finalize_l1_only_plan(
+                                    draft,
+                                    budget,
+                                    body_bytes,
+                                    after_bytes,
+                                    estimate,
+                                    after_estimate,
+                                    prefix.clone(),
                                 ) {
-                                    Ok(plan) => Some(plan),
-                                    Err(_) if pass_non_blocking => None,
+                                    Ok(pending) => pass_pending = Some(pending),
+                                    Err(_) if pass_non_blocking => {}
                                     Err(error) => {
                                         return self
                                             .block_context(
@@ -1440,34 +1475,6 @@ impl RuntimeService {
                                                 }),
                                             )
                                             .await;
-                                    }
-                                };
-                                if let Some(plan) = plan {
-                                    let plan_bytes = match crate::compaction::encode_plan(&plan) {
-                                        Ok(bytes) => Some(bytes),
-                                        Err(_) if pass_non_blocking => None,
-                                        Err(error) => {
-                                            return self
-                                                .block_context(
-                                                    session,
-                                                    failure,
-                                                    json!({
-                                                        "before_body_bytes": body_bytes as u64,
-                                                        "l1_error": error.code(),
-                                                    }),
-                                                )
-                                                .await;
-                                        }
-                                    };
-                                    if let Some(plan_bytes) = plan_bytes {
-                                        pass_pending = Some(PendingCompaction {
-                                            plan,
-                                            plan_bytes,
-                                            replacements,
-                                            summary: None,
-                                            summary_audit: None,
-                                            prefix: prefix.clone(),
-                                        });
                                     }
                                 }
                             } else if !pass_non_blocking {
@@ -2664,26 +2671,62 @@ impl RuntimeService {
         Ok(Some((pinned, None)))
     }
 
-    /// Builds frozen message sources from the main-view events and asks the
-    /// pure planner for a draft. Structural refusal or no candidate returns None.
-    #[allow(clippy::too_many_arguments)]
-    async fn l1_plan(
+    fn finalize_l1_only_plan(
+        draft: crate::compaction::L1Draft,
+        budget: crate::compaction::ContextBudget,
+        before_body_bytes: usize,
+        after_body_bytes: usize,
+        before_estimate: usize,
+        after_estimate: usize,
+        prefix: MainPrefix,
+    ) -> Result<PendingCompaction, crate::compaction::PlanError> {
+        // Record the effective total context window so `input_limit_bytes`
+        // deducts output_reserve_tokens + 256 and matches `main_strict_limit()`.
+        let gate = crate::compaction::PlanGate {
+            input_limit_bytes: budget.main_strict_limit(),
+            budget_tokens: budget.effective_window(),
+            window_tokens: u64::from(budget.model_window),
+            output_reserve_tokens: u64::from(budget.output_reserve),
+            before_body_bytes: before_body_bytes as u64,
+            after_body_bytes: after_body_bytes as u64,
+            before_estimate_tokens: before_estimate as u64,
+            after_estimate_tokens: after_estimate as u64,
+            estimator: crate::compaction::ESTIMATOR.into(),
+            window_fallback: None,
+        };
+        let contract = crate::compaction::chat_completions_v1();
+        let replacements = draft
+            .replacements
+            .iter()
+            .map(|replacement| (replacement.target_event_id, replacement.content.clone()))
+            .collect();
+        let plan = draft.into_plan(
+            &contract,
+            crate::compaction::PlanMeta {
+                created_at: now(),
+                gate,
+            },
+        )?;
+        let plan_bytes = crate::compaction::encode_plan(&plan)?;
+        Ok(PendingCompaction {
+            plan,
+            plan_bytes,
+            replacements,
+            summary: None,
+            summary_audit: None,
+            prefix,
+        })
+    }
+
+    async fn build_l1_inputs(
         &self,
         session: Uuid,
-        step: &Step,
         ids: &[Uuid],
         history: &[JournalEvent],
-        view: &[Value],
-        settings: &crate::compaction::CompactionSettings,
-        keep_recent_messages: usize,
-        use_pins: bool,
-        l2_pin_budget: Option<usize>,
     ) -> Result<
         (
             Vec<crate::compaction::MessageSource>,
-            Option<crate::compaction::L1Draft>,
-            bool,
-            bool,
+            std::collections::BTreeSet<Uuid>,
         ),
         RpcError,
     > {
@@ -2750,6 +2793,69 @@ impl RuntimeService {
                 facts.verified = verified.contains(&facts.call_id);
             }
         }
+        Ok((sources, verified))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn l1_plan_sticky(
+        &self,
+        session: Uuid,
+        step: &Step,
+        ids: &[Uuid],
+        history: &[JournalEvent],
+        view: &[Value],
+        settings: &crate::compaction::CompactionSettings,
+        keep_recent_messages: usize,
+    ) -> Result<Option<crate::compaction::L1Draft>, RpcError> {
+        let checkpoint_id = Self::checkpoint_id_for_view(ids, history);
+        let Some((pinned, None)) = self
+            .latest_pinned_l1(history, step, checkpoint_id, false)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if pinned.is_empty() {
+            return Ok(None);
+        }
+        let (sources, verified) = self.build_l1_inputs(session, ids, history).await?;
+        let contract = crate::compaction::chat_completions_v1();
+        let mut limits = settings.l1_limits();
+        limits.keep_recent_messages = keep_recent_messages;
+        let Ok(Some(draft)) = crate::compaction::plan_l1_pinned_only(
+            view, &sources, &limits, &verified, &contract, &pinned,
+        ) else {
+            return Ok(None);
+        };
+        if draft.transforms.len() != pinned.len() {
+            return Ok(None);
+        }
+        Ok(Some(draft))
+    }
+
+    /// Builds frozen message sources from the main-view events and asks the
+    /// pure planner for a draft. Structural refusal or no candidate returns None.
+    #[allow(clippy::too_many_arguments)]
+    async fn l1_plan(
+        &self,
+        session: Uuid,
+        step: &Step,
+        ids: &[Uuid],
+        history: &[JournalEvent],
+        view: &[Value],
+        settings: &crate::compaction::CompactionSettings,
+        keep_recent_messages: usize,
+        use_pins: bool,
+        l2_pin_budget: Option<usize>,
+    ) -> Result<
+        (
+            Vec<crate::compaction::MessageSource>,
+            Option<crate::compaction::L1Draft>,
+            bool,
+            bool,
+        ),
+        RpcError,
+    > {
+        let (sources, verified) = self.build_l1_inputs(session, ids, history).await?;
         let contract = crate::compaction::chat_completions_v1();
         let mut limits = settings.l1_limits();
         limits.keep_recent_messages = keep_recent_messages;

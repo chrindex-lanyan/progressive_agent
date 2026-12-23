@@ -2,7 +2,7 @@
 // an explicitly confirmed restart of the current managed ingress; there is no
 // install, upgrade, marketplace, stop or remove control.
 import {el} from '../renderers/safe.mjs';
-import {$,status} from './dom.mjs';
+import {$,status,STATUS_AUTO_CLEAR_MS} from './dom.mjs';
 import {PLUGIN_STATUS_CAPABILITY,pluginStatusSupported} from '../state.mjs';
 
 export const PLUGIN_RESTART_CAPABILITY = 'plugin.restart';
@@ -31,9 +31,9 @@ export function pluginRestartSupported(state) {
   return pluginStatusSupported(state) && !!state?.capabilities?.has?.(PLUGIN_RESTART_CAPABILITY);
 }
 
-export function createPluginStatusView(state, {rpc, onStatus = (value, kind) => status('settings-plugin-status-note', value, kind)} = {}) {
+export function createPluginStatusView(state, {rpc, onStatus = (value, kind, opts) => status('settings-plugin-status-note', value, kind, opts)} = {}) {
   let response = null, loaded = false, busy = null, sequence = 0, accepted = false;
-  const setStatus = (value, kind) => onStatus(value, kind);
+  const setStatus = (value, kind, opts) => onStatus(value, kind, opts);
   function current(request) { return request === sequence && state.authenticated; }
   function renderRestartNote() {
     const note = $('settings-plugin-status-restart-note');
@@ -172,7 +172,7 @@ export function createPluginStatusView(state, {rpc, onStatus = (value, kind) => 
     let confirmed = false;
     try { confirmed = globalThis.confirm(RESTART_CONFIRM); } catch { confirmed = false; }
     if (!confirmed) {
-      setStatus('已取消重启；未发送任何请求。', '');
+      setStatus('已取消重启；未发送任何请求。', '', {autoClearMs: STATUS_AUTO_CLEAR_MS});
       return false;
     }
     busy = 'restart'; render();
@@ -184,7 +184,7 @@ export function createPluginStatusView(state, {rpc, onStatus = (value, kind) => 
       if (!plain(result) || result.accepted !== true) throw new Error('Core 未确认接受插件重启请求');
       accepted = true;
       render();
-      setStatus('已接受重启请求；连接将断开，请重新连接后刷新插件状态。', 'is-ok');
+      setStatus('已接受重启请求；连接将断开，请重新连接后刷新插件状态。', 'is-ok', {autoClearMs: 0});
       return true;
     } catch (error) {
       if (current(request)) {

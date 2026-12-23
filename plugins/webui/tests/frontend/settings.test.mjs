@@ -2424,7 +2424,7 @@ test('bottom provider collapse preserves DOM edits, active settings tab and focu
   assert.equal(f.view.draft().providers[0].name,'Unsaved provider name');
 });
 
-test('collapseAll closes a newly expanded provider and reports the collapsed state', async t => {
+test('collapseAll closes a newly expanded provider without cluttering settings status', async t => {
   const f = fixture(t);
   await f.view.open();
   f.view.addProvider();
@@ -2437,7 +2437,7 @@ test('collapseAll closes a newly expanded provider and reports the collapsed sta
   assert.equal(body().hidden, true);
   assert.equal(f.node('settings-body').scrollTop, 0);
   assert.equal(f.node('team-observer-body').scrollTop, 40);
-  assert.match(f.node('settings-status').textContent, /已收起/);
+  assert.equal(f.node('settings-status').textContent, '');
 });
 
 

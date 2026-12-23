@@ -50,6 +50,13 @@ fn main() -> ExitCode {
                 }
             }
         }
+        if let Err(error) = shell::sync_appimage_desktop_entry(
+            |name| std::env::var_os(name),
+            std::env::current_exe().ok().as_deref(),
+            include_bytes!("../icons/128x128.png"),
+        ) {
+            eprintln!("progressive-agent-desktop: skipped AppImage desktop entry sync: {error}");
+        }
         if shell::should_disable_dmabuf_renderer(
             |name| std::env::var_os(name),
             shell::nvidia_drm_active(),

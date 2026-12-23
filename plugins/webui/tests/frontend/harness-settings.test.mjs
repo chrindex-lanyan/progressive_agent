@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createState,HARNESS_CAPABILITIES,harnessSupported,selectSession} from '../../static/state.mjs';
 import {createRpc} from '../../static/rpc.mjs';
-import {createHarnessView, fromHarnessResponse,
+import {compactionThresholdPreview, createHarnessView, fromHarnessResponse,
   toHarnessSettings, toolsChanged, validateHarness} from '../../static/views/harness-settings.mjs';
 import {Node,descendants} from './fake-dom.mjs';
 
@@ -1078,4 +1078,251 @@ test('skill snapshot and body status apply semantic is-ok and is-error classes',
   resolveDetect({executors: [{name: 'python3', program: '/usr/bin/python3'}]});
   await addPromise;
   assert.equal(f.node('settings-executors').children.length, 0);
+});
+
+test('compactionThresholdPreview mirrors Core soft/hard thresholds across windows and caps', () => {
+  const auto1M = compactionThresholdPreview({
+    softPct: null, contextBudget: '', modelWindow: 1_000_000, maxOutputTokens: 128_000, source: 'session',
+  });
+  assert.equal(auto1M.isAuto, true);
+  assert.equal(auto1M.hardLimitTokens, 800_000);
+  assert.equal(auto1M.softTokens, 500_000);
+  assert.equal(auto1M.effectivePct, 50);
+  assert.equal(auto1M.zone.id, 'balanced');
+  assert.equal(auto1M.badgeText, '自动 · 50%（平衡区）');
+  assert.match(auto1M.summary, /当前模型（窗口 1M，预留输出 128K）：软阈值 500K tok · 硬上限 800K tok/);
+
+  const focus1M = compactionThresholdPreview({
+    softPct: '38', contextBudget: '', modelWindow: 1_000_000, maxOutputTokens: 128_000, source: 'session',
+  });
+  assert.equal(focus1M.isAuto, false);
+  assert.equal(focus1M.softTokens, 380_000);
+  assert.equal(focus1M.hardLimitTokens, 800_000);
+  assert.equal(focus1M.zone.id, 'focus');
+  assert.equal(focus1M.badgeText, '38% · 高专注区');
+
+  const auto200K = compactionThresholdPreview({
+    softPct: '', contextBudget: '', modelWindow: 200_000, maxOutputTokens: 16_000, source: 'default',
+  });
+  assert.equal(auto200K.hardLimitTokens, 160_000);
+  assert.equal(auto200K.softTokens, 136_000);
+  assert.equal(auto200K.effectivePct, 68);
+  assert.equal(auto200K.zone.id, 'capacity');
+
+  const clampedHighOut = compactionThresholdPreview({
+    softPct: 72, contextBudget: '', modelWindow: 256_000, maxOutputTokens: 64_000, source: 'session',
+  });
+  assert.equal(clampedHighOut.hardLimitTokens, 191_744);
+  assert.equal(clampedHighOut.softTokens, 182_156);
+  assert.equal(clampedHighOut.clampedByOutput, true);
+  assert.match(clampedHighOut.summary, /收紧至硬上限 95%/);
+
+  const capped = compactionThresholdPreview({
+    softPct: 40, contextBudget: '256000', modelWindow: 1_000_000, maxOutputTokens: 64_000, source: 'session',
+  });
+  assert.equal(capped.effectiveWindow, 256_000);
+  assert.equal(capped.hardLimitTokens, 191_744);
+  assert.equal(capped.softTokens, 102_400);
+  assert.match(capped.summary, /受输入预算约束/);
+
+  const disabled = compactionThresholdPreview({
+    softPct: 38, modelWindow: 1_000_000, maxOutputTokens: 128_000, enabled: false,
+  });
+  assert.match(disabled.summary, /已关闭/);
+
+  const noModel = compactionThresholdPreview({softPct: null, modelWindow: null});
+  assert.equal(noModel.isAuto, true);
+  assert.equal(noModel.sliderValue, 50);
+  assert.equal(noModel.badgeText, '自动（默认策略）');
+  assert.match(noModel.summary, /配置模型后显示实时换算/);
+
+  const exhausted = compactionThresholdPreview({
+    softPct: null, contextBudget: '100000', modelWindow: 1_000_000, maxOutputTokens: 128_000, source: 'session',
+  });
+  assert.equal(exhausted.hardLimitTokens, 0);
+  assert.equal(exhausted.softTokens, 0);
+  assert.equal(exhausted.effectivePct, 0);
+  assert.equal(exhausted.badgeText, '自动 · 预算不足');
+});
+
+test('soft_trigger_pct stays absent on older Core and validates bounds when advertised', () => {
+  const oldDraft = fromHarnessResponse(clone(getResult));
+  assert.equal(oldDraft.runtime.compaction.soft_trigger_pct_supported, false);
+  assert.equal(Object.hasOwn(toHarnessSettings(oldDraft).runtime.compaction, 'soft_trigger_pct'), false);
+
+  const partial = clone(getResult);
+  partial.effective.runtime.compaction.soft_trigger_pct = 42;
+  const partialDraft = fromHarnessResponse(partial);
+  assert.equal(partialDraft.runtime.compaction.soft_trigger_pct_supported, false);
+  assert.deepEqual(validateHarness(partialDraft, {schema: partial.schema}), []);
+  assert.equal(toHarnessSettings(partialDraft).runtime.compaction.soft_trigger_pct, 42);
+
+  const response = clone(getResult);
+  response.effective.runtime.compaction.soft_trigger_pct = null;
+  response.defaults.runtime.compaction.soft_trigger_pct = null;
+  response.schema.fields['runtime.compaction.soft_trigger_pct'] = {...integer(25, 72), nullable: true, unit: 'percent'};
+  const draft = fromHarnessResponse(response);
+  assert.equal(draft.runtime.compaction.soft_trigger_pct_supported, true);
+  assert.equal(draft.runtime.compaction.soft_trigger_pct, '');
+  assert.deepEqual(validateHarness(draft, {schema: response.schema}), []);
+  assert.equal(toHarnessSettings(draft).runtime.compaction.soft_trigger_pct, null);
+
+  draft.runtime.compaction.soft_trigger_pct = '38';
+  assert.deepEqual(validateHarness(draft, {schema: response.schema}), []);
+  assert.equal(toHarnessSettings(draft).runtime.compaction.soft_trigger_pct, 38);
+
+  for (const invalid of ['24', '73', '38.5', '0']) {
+    draft.runtime.compaction.soft_trigger_pct = invalid;
+    assert.ok(
+      validateHarness(draft, {schema: response.schema}).some(error => error.includes('软压缩触发阈值')),
+      invalid,
+    );
+  }
+});
+
+test('soft compaction slider respects runtime lock, compaction toggle, live model readout and auto reset', async t => {
+  const response = clone(getResult);
+  response.effective.runtime.context_budget_tokens = null;
+  response.effective.runtime.compaction.soft_trigger_pct = null;
+  response.defaults.runtime.compaction.soft_trigger_pct = null;
+  response.schema.fields['runtime.compaction.soft_trigger_pct'] = {...integer(25, 72), nullable: true, unit: 'percent'};
+  const savedPayloads = [];
+  const f = fixture(t, (method, params) => {
+    if (method === 'harness.settings.get') return clone(response);
+    if (method === 'harness.settings.save') {
+      savedPayloads.push(params.settings.runtime.compaction.soft_trigger_pct);
+      const next = clone(response);
+      next.effective.runtime.compaction.soft_trigger_pct = params.settings.runtime.compaction.soft_trigger_pct;
+      return {...next, saved: true, source: 'settings', revision: 8 + savedPayloads.length};
+    }
+    throw new Error('Unexpected RPC ' + method);
+  });
+  f.state.data = {configuration: {capabilities: {context_window: 1_000_000, max_output_tokens: 128_000}}};
+
+  await f.view.load();
+  const field = f.node('settings-compaction-threshold-field');
+  const range = f.node('settings-compaction-soft-pct');
+  const autoBtn = f.node('settings-compaction-soft-auto');
+  const badge = f.node('settings-compaction-soft-badge');
+  const summary = f.node('settings-compaction-soft-summary');
+
+  // Visible when supported, locked until runtime editing is unlocked.
+  assert.equal(field.hidden, false);
+  assert.equal(range.disabled, true);
+  assert.equal(autoBtn.disabled, true);
+  assert.equal(range.value, '50');
+  assert.equal(badge.textContent, '自动 · 50%（平衡区）');
+  assert.match(summary.textContent, /软阈值 500K tok · 硬上限 800K tok/);
+  range.value = '38';
+  range.oninput();
+  assert.equal(f.view.draft().runtime.compaction.soft_trigger_pct, '');
+
+  // Unlock runtime editing, drag slider to 38%, verify live readout & save.
+  f.view.toggleRuntimeEditing();
+  assert.equal(range.disabled, false);
+  assert.equal(autoBtn.disabled, true, 'already in auto mode');
+  range.value = '38';
+  range.oninput();
+  assert.equal(f.view.draft().runtime.compaction.soft_trigger_pct, '38');
+  assert.equal(badge.textContent, '38% · 高专注区');
+  assert.match(summary.textContent, /软阈值 380K tok · 硬上限 800K tok/);
+  assert.equal(autoBtn.disabled, false);
+
+  // Typing an explicit context budget immediately updates token conversion.
+  const budget = f.node('settings-runtime-context-budget');
+  budget.value = '400000';
+  budget.oninput();
+  assert.match(summary.textContent, /软阈值 152K tok/);
+  budget.value = '';
+  budget.oninput();
+  assert.match(summary.textContent, /软阈值 380K tok/);
+
+  await f.view.save();
+  assert.deepEqual(savedPayloads, [38]);
+
+  // Turning off compaction disables slider & auto button without wiping draft.
+  const enabledCheck = f.node('settings-compaction-enabled');
+  enabledCheck.checked = false;
+  enabledCheck.onchange();
+  assert.equal(range.disabled, true);
+  assert.equal(autoBtn.disabled, true);
+  assert.match(summary.textContent, /已关闭/);
+  assert.equal(f.view.draft().runtime.compaction.soft_trigger_pct, '38');
+
+  enabledCheck.checked = true;
+  enabledCheck.onchange();
+  assert.equal(range.disabled, false);
+  assert.equal(autoBtn.disabled, false);
+
+  // One-click auto reset restores null and saves cleanly.
+  autoBtn.onclick();
+  assert.equal(f.view.draft().runtime.compaction.soft_trigger_pct, '');
+  assert.equal(autoBtn.disabled, true);
+  assert.equal(badge.textContent, '自动 · 50%（平衡区）');
+  await f.view.save();
+  assert.deepEqual(savedPayloads, [38, null]);
+});
+
+test('soft compaction slider stays hidden when older Core omits its schema', async t => {
+  const f = fixture(t);
+  await f.view.load();
+  assert.equal(f.node('settings-compaction-threshold-field').hidden, true);
+  assert.equal(f.node('settings-compaction-soft-pct').disabled, true);
+});
+
+test('soft compaction slider reads sanitized catalog capabilities and Core-equivalent output reserve', async t => {
+  const response = clone(getResult);
+  response.effective.runtime.context_budget_tokens = null;
+  response.effective.runtime.compaction.soft_trigger_pct = null;
+  response.defaults.runtime.compaction.soft_trigger_pct = null;
+  response.schema.fields['runtime.compaction.soft_trigger_pct'] = {...integer(25, 72), nullable: true, unit: 'percent'};
+  const f = fixture(t, method => {
+    if (method === 'harness.settings.get') return clone(response);
+    throw new Error('Unexpected RPC ' + method);
+  });
+
+  // 1) No active session: falls back to sanitized state.catalog.default,
+  //    clamping default_fallback max_output_tokens (131072) to window/4 (32K) just like Core.
+  f.state.catalog = {
+    default: {provider_id: 'p1', model_id: 'fallback128k'},
+    providers: {
+      p1: {
+        models: {
+          fallback128k: {
+            capabilities: {
+              context_window: 128_000,
+              max_output_tokens: 131_072,
+              max_output_source: 'default_fallback',
+            },
+            output_tokens: null,
+          },
+          explicit200k: {
+            capabilities: {
+              context_window: 200_000,
+              max_output_tokens: 64_000,
+              max_output_source: 'declared',
+            },
+            output_tokens: 16_384,
+          },
+        },
+      },
+    },
+  };
+  await f.view.load();
+  const range = f.node('settings-compaction-soft-pct');
+  const summary = f.node('settings-compaction-soft-summary');
+  assert.equal(range.min, '25');
+  assert.equal(range.max, '72');
+  assert.match(range.title, /恢复自动/);
+  assert.doesNotMatch(range.title, /可留空/);
+  assert.match(summary.textContent, /默认模型（窗口 128K，预留输出 32K）：软阈值 81\.4K tok · 硬上限 95\.7K tok/);
+
+  // 2) Active session with explicit output_tokens (16K < 64K ceiling):
+  //    uses 16.4K output reserve and reflects renderCompactionThreshold() live refresh.
+  f.state.data = {
+    metadata: {selection: {provider_id: 'p1', model_id: 'explicit200k'}},
+    configuration: {capabilities: {context_window: 200_000, max_output_tokens: 64_000, max_output_source: 'declared'}},
+  };
+  f.view.renderCompactionThreshold();
+  assert.match(summary.textContent, /当前模型（窗口 200K，预留输出 16\.4K）：软阈值 136K tok · 硬上限 160K tok/);
 });

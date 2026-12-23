@@ -2737,6 +2737,13 @@ impl Core {
                         if !backend.location().is_local() {
                             workspace["remote_root"] = json!(backend.location().display_path());
                             workspace["capabilities"] = json!(backend.capabilities());
+                            if let Some((remote_state, remote_detail)) = backend.remote_diagnostic()
+                            {
+                                workspace["remote_state"] = json!(remote_state);
+                                if let Some(detail) = remote_detail {
+                                    workspace["remote_detail"] = json!(detail);
+                                }
+                            }
                         }
                     }
                     let (running_session_ids, pending_approval_session_ids) =

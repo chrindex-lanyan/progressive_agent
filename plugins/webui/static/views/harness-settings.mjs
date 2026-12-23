@@ -1,12 +1,22 @@
 // Harness settings (runtime/prompts/tools). Read/write is capability gated;
 // no provider credentials or secret values are edited here.
 import {el} from '../renderers/safe.mjs';
-import {$,status} from './dom.mjs';
+import {$,status,STATUS_AUTO_CLEAR_MS} from './dom.mjs';
 import {describeSkillConfiguration} from './skills.mjs';
-import {context,current as currentSession,HARNESS_CAPABILITIES,displayedHarnessCapabilities,harnessSupported,ingressDomain,ingressOperationSupported,hasGlobalOrScopedCapability,hasScopedCapability} from '../state.mjs';
+import {compactTokens} from './usage.mjs';
+import {context,current as currentSession,currentModelSelection,HARNESS_CAPABILITIES,displayedHarnessCapabilities,harnessSupported,ingressDomain,ingressOperationSupported,hasGlobalOrScopedCapability,hasScopedCapability} from '../state.mjs';
 import {callGlobalOrScopedRpc,isRevisionConflict} from '../rpc.mjs';
 
 export const PROMPT_MAX_BYTES = 128 * 1024;
+export const SOFT_TRIGGER_PCT_MIN = 25;
+export const SOFT_TRIGGER_PCT_MAX = 72;
+const COMPACTION_HARD_RATIO_NUM = 4;
+const COMPACTION_HARD_RATIO_DEN = 5;
+const COMPACTION_SOFT_AUTO_RATIO_NUM = 17;
+const COMPACTION_SOFT_AUTO_RATIO_DEN = 20;
+const COMPACTION_SOFT_AUTO_CAP_TOKENS = 500_000;
+const COMPACTION_FIXED_WIRE_MARGIN = 256;
+const COMPACTION_DEFAULT_OUTPUT_TOKENS = 128 * 1024;
 const ID_PATTERN = /^[A-Za-z0-9_. -]+$/;
 const ENV_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const SKILL_ALIAS_PATTERN = /^[A-Za-z0-9_.-]{1,64}$/;
@@ -65,6 +75,154 @@ function envList(text) {
 }
 let generatedKey = 0;
 function nextKey() { generatedKey += 1; return 'e' + generatedKey; }
+function positiveInt(value) { return Number.isSafeInteger(value) && value > 0 ? value : null; }
+function parseBudgetInput(raw) {
+  if (raw === '' || raw === null || raw === undefined) return null;
+  if (typeof raw === 'number') return positiveInt(raw);
+  const text = String(raw).trim();
+  if (!/^[1-9][0-9]*$/.test(text)) return null;
+  return positiveInt(Number(text));
+}
+function lookupCatalogModel(catalog, selection) {
+  if (!plain(catalog?.providers) || !plain(selection)) return null;
+  const provider = catalog.providers[selection.provider_id];
+  const model = plain(provider?.models) ? provider.models[selection.model_id] : null;
+  return plain(model) ? model : null;
+}
+function modelCapabilities(model) {
+  if (!plain(model)) return null;
+  return plain(model.capabilities) ? model.capabilities : model;
+}
+function effectiveOutputReserve(modelWindow, caps, explicitOutputTokens) {
+  if (positiveInt(explicitOutputTokens)) return explicitOutputTokens;
+  const maxOut = positiveInt(caps?.max_output_tokens);
+  if (!maxOut) return 0;
+  const fallback = Math.min(maxOut, COMPACTION_DEFAULT_OUTPUT_TOKENS);
+  if (caps?.max_output_source === 'default_fallback') {
+    return Math.min(fallback, Math.max(1, Math.floor(modelWindow / 4)));
+  }
+  return fallback;
+}
+function resolveCompactionModel(state) {
+  const activeModel = lookupCatalogModel(state?.catalog, currentModelSelection(state));
+  const activeCaps = modelCapabilities(activeModel);
+  if (positiveInt(activeCaps?.context_window)) {
+    return {
+      source: 'session',
+      modelWindow: activeCaps.context_window,
+      maxOutputTokens: effectiveOutputReserve(activeCaps.context_window, activeCaps, activeModel.output_tokens),
+    };
+  }
+  const sessionCaps = state?.data?.configuration?.capabilities;
+  if (positiveInt(sessionCaps?.context_window)) {
+    return {
+      source: 'session',
+      modelWindow: sessionCaps.context_window,
+      maxOutputTokens: effectiveOutputReserve(sessionCaps.context_window, sessionCaps, activeModel?.output_tokens),
+    };
+  }
+  const defaultModel = lookupCatalogModel(state?.catalog, state?.catalog?.default);
+  const defaultCaps = modelCapabilities(defaultModel);
+  if (positiveInt(defaultCaps?.context_window)) {
+    return {
+      source: 'default',
+      modelWindow: defaultCaps.context_window,
+      maxOutputTokens: effectiveOutputReserve(defaultCaps.context_window, defaultCaps, defaultModel.output_tokens),
+    };
+  }
+  const runtimeCaps = state?.info?.model_runtime?.capabilities;
+  if (positiveInt(runtimeCaps?.context_window)) {
+    return {
+      source: 'default',
+      modelWindow: runtimeCaps.context_window,
+      maxOutputTokens: effectiveOutputReserve(runtimeCaps.context_window, runtimeCaps, null),
+    };
+  }
+  return {source: null, modelWindow: null, maxOutputTokens: 0};
+}
+
+export function compactionThresholdZone(pct) {
+  if (pct <= 40) return {id: 'focus', label: '高专注区'};
+  if (pct <= 55) return {id: 'balanced', label: '平衡区'};
+  return {id: 'capacity', label: '大容量区'};
+}
+
+export function compactionThresholdPreview({
+  softPct = null,
+  contextBudget = null,
+  modelWindow = null,
+  maxOutputTokens = 0,
+  enabled = true,
+  source = null,
+} = {}) {
+  const rawPct = softPct === '' || softPct === null || softPct === undefined ? null : Number(softPct);
+  const customPct = Number.isSafeInteger(rawPct) ? rawPct : null;
+  const isAuto = customPct === null;
+  const clampedCustom = customPct === null
+    ? null
+    : Math.min(SOFT_TRIGGER_PCT_MAX, Math.max(SOFT_TRIGGER_PCT_MIN, customPct));
+  const windowTokens = positiveInt(modelWindow);
+  const operatorCap = parseBudgetInput(contextBudget);
+  const outputReserve = positiveInt(maxOutputTokens) ?? 0;
+
+  let effectiveWindow = null;
+  let hardLimitTokens = null;
+  let softTokens = null;
+  let effectivePct = clampedCustom ?? 50;
+  let clampedByOutput = false;
+
+  if (windowTokens !== null) {
+    effectiveWindow = operatorCap !== null ? Math.min(windowTokens, operatorCap) : windowTokens;
+    const outputSafe = Math.max(0, effectiveWindow - outputReserve - COMPACTION_FIXED_WIRE_MARGIN);
+    const ratioCap = Math.floor((windowTokens * COMPACTION_HARD_RATIO_NUM) / COMPACTION_HARD_RATIO_DEN);
+    hardLimitTokens = Math.min(outputSafe, ratioCap);
+    if (hardLimitTokens === 0) {
+      softTokens = 0;
+      if (isAuto) effectivePct = 0;
+    } else if (!isAuto) {
+      const target = Math.floor((effectiveWindow * clampedCustom) / 100);
+      const maxSoft = Math.floor((hardLimitTokens * 19) / 20);
+      clampedByOutput = target > maxSoft;
+      softTokens = Math.max(1, Math.min(target, maxSoft));
+      effectivePct = clampedCustom;
+    } else {
+      const ratioLimit = Math.floor((hardLimitTokens * COMPACTION_SOFT_AUTO_RATIO_NUM) / COMPACTION_SOFT_AUTO_RATIO_DEN);
+      softTokens = operatorCap === null ? Math.min(ratioLimit, COMPACTION_SOFT_AUTO_CAP_TOKENS) : ratioLimit;
+      effectivePct = effectiveWindow > 0 ? Math.round((softTokens * 100) / effectiveWindow) : 50;
+    }
+  }
+
+  const sliderValue = Math.min(SOFT_TRIGGER_PCT_MAX, Math.max(SOFT_TRIGGER_PCT_MIN, effectivePct));
+  const zone = compactionThresholdZone(sliderValue);
+  const badgeText = isAuto
+    ? (windowTokens === null
+      ? '自动（默认策略）'
+      : hardLimitTokens === 0
+        ? '自动 · 预算不足'
+        : `自动 · ${effectivePct}%（${zone.label}）`)
+    : `${clampedCustom}% · ${zone.label}`;
+
+  let summary;
+  if (!enabled) {
+    summary = '上下文压缩已关闭；重新启用后按当前阈值生效。';
+  } else if (windowTokens === null) {
+    summary = isAuto
+      ? '自动策略：大窗口软阈值默认封顶 500K，常规窗口取硬上限 85%；硬上限固定不超过模型窗口 80%（配置模型后显示实时换算）。'
+      : `自定义软阈值：有效窗口的 ${clampedCustom}%；硬上限固定不超过模型窗口 80%（配置模型后显示实时换算）。`;
+  } else {
+    const scopeLabel = source === 'session' ? '当前模型' : '默认模型';
+    const windowParts = [`窗口 ${compactTokens(effectiveWindow)}`];
+    if (operatorCap !== null && operatorCap < windowTokens) windowParts.push('受输入预算约束');
+    if (outputReserve > 0) windowParts.push(`预留输出 ${compactTokens(outputReserve)}`);
+    const clampNote = clampedByOutput ? '（已按预留输出收紧至硬上限 95%）' : '';
+    summary = `${scopeLabel}（${windowParts.join('，')}）：软阈值 ${compactTokens(softTokens)} tok${clampNote} · 硬上限 ${compactTokens(hardLimitTokens)} tok`;
+  }
+
+  return {
+    isAuto, sliderValue, effectivePct, zone, badgeText, summary,
+    effectiveWindow, hardLimitTokens, softTokens, clampedByOutput,
+  };
+}
 
 export function fromHarnessResponse(response) {
   const effective = plain(response?.effective) ? response.effective : {};
@@ -83,6 +241,7 @@ export function fromHarnessResponse(response) {
   const skillsSupported = !!skillsSchema && skillsShape;
   const l2Supported = Object.hasOwn(compaction, 'l2_enabled')
     || Object.hasOwn(schemaFields, 'runtime.compaction.l2_enabled');
+  const softTriggerSupported = plain(schemaFields['runtime.compaction.soft_trigger_pct']);
   const prompts = plain(effective.prompts) ? effective.prompts : {};
   const promptDefaults = plain(defaults.prompts) ? defaults.prompts : {};
   const tools = plain(effective.tools) ? effective.tools : {};
@@ -120,6 +279,8 @@ export function fromHarnessResponse(response) {
         l1_enabled: boolOf(compaction.l1_enabled, boolOf(compactionDefaults.l1_enabled, false)),
         l2_enabled: boolOf(compaction.l2_enabled, boolOf(compactionDefaults.l2_enabled, false)),
         l2_enabled_supported: l2Supported,
+        soft_trigger_pct: nullableIntText(compaction.soft_trigger_pct, compactionDefaults.soft_trigger_pct),
+        soft_trigger_pct_supported: softTriggerSupported,
         l1_keep_recent_messages: num(compaction.l1_keep_recent_messages, compactionDefaults.l1_keep_recent_messages),
         l1_min_result_bytes: num(compaction.l1_min_result_bytes, compactionDefaults.l1_min_result_bytes),
         l1_preview_bytes: num(compaction.l1_preview_bytes, compactionDefaults.l1_preview_bytes),
@@ -193,6 +354,10 @@ export function toHarnessSettings(draft) {
   // local default remains true for rendering. A Core with the field gets it.
   if (compaction.l2_enabled_supported !== false) compactionPayload.l2_enabled = !!compaction.l2_enabled;
   else delete compactionPayload.l2_enabled;
+  if (compaction.soft_trigger_pct_supported) {
+    compactionPayload.soft_trigger_pct = compaction.soft_trigger_pct === '' || compaction.soft_trigger_pct == null
+      ? null : Number(compaction.soft_trigger_pct);
+  }
   const runtimePayload = {
     context_budget_tokens: runtime.context_budget_tokens === '' || runtime.context_budget_tokens == null
       ? null : Number(runtime.context_budget_tokens),
@@ -209,6 +374,7 @@ export function toHarnessSettings(draft) {
     if (Object.hasOwn(originalRuntime, field)) runtimePayload[field] = clone(originalRuntime[field]);
   }
   delete runtimePayload.compaction.l2_enabled_supported;
+  delete runtimePayload.compaction.soft_trigger_pct_supported;
   if (runtime.tool_failure_help_threshold_supported) runtimePayload.tool_failure_help_threshold = Number(runtime.tool_failure_help_threshold);
   if (runtime.max_team_members_supported) runtimePayload.max_team_members = Number(runtime.max_team_members);
   if (runtime.context_policy?.supported) {
@@ -270,6 +436,7 @@ const FIELD_LABELS = {
   'runtime.context_policy.inspection_reasoning_bytes': '推理检查阈值',
   'runtime.cumulative.max_requests': '会话累计请求上限',
   'runtime.cumulative.max_tokens': '会话累计词元上限',
+  'runtime.compaction.soft_trigger_pct': '软压缩触发阈值',
   'runtime.compaction.l1_keep_recent_messages': '保留最近消息数',
   'runtime.compaction.l1_min_result_bytes': '工具结果压缩门槛',
   'runtime.compaction.l1_preview_bytes': '压缩预览大小',
@@ -373,6 +540,9 @@ export function validateHarness(draft, {schema = null} = {}) {
   const compaction = plain(runtime.compaction) ? runtime.compaction : null;
   if (!compaction) errors.push('缺少上下文压缩设置');
   else {
+    if (compaction.soft_trigger_pct_supported) {
+      schemaInteger(compaction.soft_trigger_pct, 'runtime.compaction.soft_trigger_pct', fields, errors);
+    }
     for (const field of ['l1_keep_recent_messages', 'l1_min_result_bytes', 'l1_preview_bytes',
       'l1_head_ratio_pct', 'l1_max_transforms', 'l1_min_savings_bytes']) {
       schemaInteger(compaction[field], 'runtime.compaction.' + field, fields, errors);
@@ -464,7 +634,7 @@ function ingressText(readOnly) {
   return '不可得';
 }
 
-export function createHarnessView(state, {rpc, onError = fallbackOnError, onStatus = (text, kind) => status('settings-status', text, kind),
+export function createHarnessView(state, {rpc, onError = fallbackOnError, onStatus = (text, kind, opts) => status('settings-status', text, kind, opts),
   onDirty = () => {}, onBusyChange = () => {}, onRender = () => {}} = {}) {
   let response = null, draft = null, loaded = false, busy = null, requestSequence = 0, revision = null;
   let runtimeUnlocked = false, runtimeDirty = false, nonRuntimeDirty = false;
@@ -477,7 +647,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
   let detectSequence = 0, detectBusy = false, detectedExecutors = [], detectedLoaded = false;
   const doc = globalThis.document;
   const callGlobalOrScoped = (method, params, timeout) => callGlobalOrScopedRpc(state, rpc, method, params, timeout, HARNESS_CAPABILITIES);
-  const setStatus = (text, kind) => onStatus(text, kind);
+  const setStatus = (text, kind, opts) => onStatus(text, kind, opts);
   function notify() { renderRuntimeEditing(); onBusyChange(); onDirty(isDirty()); }
   const SCHEMA_FIELD_IDS = {
     ...Object.fromEntries(Object.entries(REMINDER_FIELDS).map(([field, {id}]) => ['runtime.' + field, id])),
@@ -515,6 +685,14 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       node.title = bounds ? '允许范围：' + spec.min + '–' + spec.max + (unit ? ' ' + unit : '') : '';
       if (bounds && spec.nullable) node.title += '；可留空';
     }
+    const softNode = $('settings-compaction-soft-pct');
+    if (softNode) {
+      softNode.min = String(SOFT_TRIGGER_PCT_MIN);
+      softNode.max = String(SOFT_TRIGGER_PCT_MAX);
+      softNode.title = plain(fields['runtime.compaction.soft_trigger_pct'])
+        ? `允许范围：${SOFT_TRIGGER_PCT_MIN}–${SOFT_TRIGGER_PCT_MAX}%（点击「恢复自动」恢复默认策略）`
+        : 'Core 未声明该设置项';
+    }
     for (const level of ['global', 'workspace']) {
       const spec = fields['prompts.' + level], node = $('settings-prompt-' + level);
       if (plain(spec) && node && Number.isSafeInteger(spec.max_bytes)) node.maxLength = spec.max_bytes;
@@ -539,6 +717,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
       } else node.disabled = !editable || supported?.() === false;
     }
     renderSkillEditControls();
+    renderCompactionThreshold();
     if (runtimeToggle) {
       runtimeToggle.disabled = !canUnlockRuntime();
       runtimeToggle.textContent = runtimeUnlocked ? '锁定编辑' : '解锁编辑';
@@ -575,8 +754,58 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
   function setSkillStatus(value, kind = '') { if ($('settings-skills-loaded-status')) status('settings-skills-loaded-status', value, kind); }
   function setHidden(id, hidden) { const node = $(id); if (node) node.hidden = !!hidden; }
 
-  for (const [id, field] of [['settings-runtime-context-budget', 'context_budget_tokens'],
-    ['settings-runtime-empty-reply-limit', 'empty_reply_limit'], ['settings-runtime-model-retry-limit', 'model_retry_limit']]) {
+  function renderCompactionThreshold() {
+    const field = $('settings-compaction-threshold-field');
+    const supported = !!draft && draft.runtime.compaction.soft_trigger_pct_supported === true;
+    if (field) field.hidden = !supported;
+    if (!supported) {
+      const range = $('settings-compaction-soft-pct');
+      if (range) range.disabled = true;
+      const autoButton = $('settings-compaction-soft-auto');
+      if (autoButton) autoButton.disabled = true;
+      return;
+    }
+    const enabled = !!draft.runtime.compaction.enabled;
+    const editable = runtimeEditable();
+    const model = resolveCompactionModel(state);
+    const preview = compactionThresholdPreview({
+      softPct: draft.runtime.compaction.soft_trigger_pct,
+      contextBudget: draft.runtime.context_budget_tokens,
+      modelWindow: model.modelWindow,
+      maxOutputTokens: model.maxOutputTokens,
+      enabled,
+      source: model.source,
+    });
+    const range = $('settings-compaction-soft-pct');
+    if (range) {
+      range.value = String(preview.sliderValue);
+      range.disabled = !editable || !enabled;
+      range.setAttribute?.('aria-valuetext', preview.badgeText);
+    }
+    const autoButton = $('settings-compaction-soft-auto');
+    if (autoButton) autoButton.disabled = !editable || !enabled || preview.isAuto;
+    const meter = $('settings-compaction-meter');
+    if (meter) {
+      meter.dataset.zone = preview.zone.id;
+      meter.className = 'settings-compaction-meter'
+        + (preview.isAuto ? ' is-auto' : '')
+        + (!enabled ? ' is-disabled' : '');
+    }
+    const badge = $('settings-compaction-soft-badge');
+    if (badge) {
+      badge.textContent = preview.badgeText;
+      badge.className = 'badge settings-compaction-zone-badge is-' + preview.zone.id
+        + (preview.isAuto ? ' is-auto' : '');
+    }
+    setText('settings-compaction-soft-summary', preview.summary);
+  }
+
+  bindRuntime('settings-runtime-context-budget', value => {
+    draft.runtime.context_budget_tokens = value;
+    renderCompactionThreshold();
+  });
+  for (const [id, field] of [['settings-runtime-empty-reply-limit', 'empty_reply_limit'],
+    ['settings-runtime-model-retry-limit', 'model_retry_limit']]) {
     bindRuntime(id, value => { draft.runtime[field] = value; });
   }
   const remindersManaged = () => state.workbench && response?.reminders_managed === true;
@@ -591,7 +820,29 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
   bindRuntime('settings-policy-threshold', value => { draft.runtime.context_policy.inspection_reasoning_bytes = value; });
   bindRuntime('settings-failure-help-threshold', value => { draft.runtime.tool_failure_help_threshold = value; });
   bindRuntime('settings-runtime-max-team-members', value => { draft.runtime.max_team_members = value; });
-  bindRuntimeCheck('settings-compaction-enabled', value => { draft.runtime.compaction.enabled = value; });
+  bindRuntimeCheck('settings-compaction-enabled', value => {
+    draft.runtime.compaction.enabled = value;
+    renderCompactionThreshold();
+  });
+  const softRange = $('settings-compaction-soft-pct');
+  if (softRange) {
+    softRange.oninput = () => {
+      if (!draft || !runtimeEditable() || !draft.runtime.compaction.soft_trigger_pct_supported || !draft.runtime.compaction.enabled) return;
+      draft.runtime.compaction.soft_trigger_pct = String(softRange.value);
+      markDirty(true);
+      renderCompactionThreshold();
+    };
+  }
+  const softAuto = $('settings-compaction-soft-auto');
+  if (softAuto) {
+    softAuto.onclick = () => {
+      if (!draft || !runtimeEditable() || !draft.runtime.compaction.soft_trigger_pct_supported || !draft.runtime.compaction.enabled) return;
+      if (draft.runtime.compaction.soft_trigger_pct === '') return;
+      draft.runtime.compaction.soft_trigger_pct = '';
+      markDirty(true);
+      renderCompactionThreshold();
+    };
+  }
   bindRuntime('settings-cumulative-requests', value => { draft.runtime.cumulative.max_requests = value; });
   bindRuntime('settings-cumulative-tokens', value => { draft.runtime.cumulative.max_tokens = value; });
   bindRuntime('settings-cumulative-prices', value => { draft.runtime.cumulative.pricesText = value; });
@@ -1212,7 +1463,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
     }
     if (toolsChanged(draft, response) && typeof globalThis.confirm === 'function'
         && !globalThis.confirm('修改工具执行器或限制会影响命令执行范围，保存后需重启应用生效。继续保存？')) {
-      setStatus('已取消保存；工具设置草稿仍保留。');
+      setStatus('已取消保存；工具设置草稿仍保留。', '', {autoClearMs: STATUS_AUTO_CLEAR_MS});
       return;
     }
     const settings = toHarnessSettings(submitted);
@@ -1332,7 +1583,7 @@ export function createHarnessView(state, {rpc, onError = fallbackOnError, onStat
   const detectedRefresh = $('settings-refresh-executors');
   if (detectedRefresh) detectedRefresh.onclick = () => void refreshDetectedExecutors();
   renderRuntimeEditing();
-  return {render, renderSystem, renderSkillDiagnostics, load, save, reset, clear, collapseDetails, refreshDetectedExecutors,
+  return {render, renderCompactionThreshold, renderSystem, renderSkillDiagnostics, load, save, reset, clear, collapseDetails, refreshDetectedExecutors,
     toggleRuntimeEditing, lockRuntime: () => {
       setRuntimeUnlocked(false);
       // Settings sync locks Runtime on connection changes, too.
@@ -1475,7 +1726,7 @@ export function validateIngressPayload(payload) {
 }
 
 export function createIngressView(state, {rpc, onError = fallbackOnError,
-  onStatus = (text, kind) => status('settings-status', text, kind),
+  onStatus = (text, kind, opts) => status('settings-status', text, kind, opts),
   onDirty = () => {}, onBusyChange = () => {}} = {}) {
   const doc = globalThis.document;
   // A revision and its draft belong to the endpoint that served the read.
@@ -1502,7 +1753,7 @@ export function createIngressView(state, {rpc, onError = fallbackOnError,
   const setText = (id, value) => { const node = $(id); if (node) node.textContent = value; };
   function current(request) { return request === sequence && owner !== null && !syncSource(); }
   function notify() { onBusyChange(); onDirty(dirty); }
-  function setStatus(text, kind = '') { onStatus(text, kind); }
+  function setStatus(text, kind = '', opts) { onStatus(text, kind, opts); }
   function bind() {
     for (const [key, id] of Object.entries(fieldIds)) {
       const node = $(id); if (!node) continue;
@@ -1598,7 +1849,7 @@ export function createIngressView(state, {rpc, onError = fallbackOnError,
     const request = sequence;
     const confirmed = typeof globalThis.confirm !== 'function' || globalThis.confirm(question);
     if (!current(request)) return false;
-    if (!confirmed && cancelled) setStatus(cancelled);
+    if (!confirmed && cancelled) setStatus(cancelled, '', {autoClearMs: STATUS_AUTO_CLEAR_MS});
     return confirmed;
   }
   async function save() {

@@ -729,12 +729,25 @@ fn predicted_trigger_prefers_protocol_prompt_tokens_and_calibrates() {
     );
     let trig = &projected["compaction"]["predicted_trigger"];
     assert_eq!(trig["unit"], "tokens");
-    assert_eq!(trig["strict_limit_tokens"], 868_672);
+    assert_eq!(trig["strict_limit_tokens"], 800_000);
     assert_eq!(trig["soft_pressure_tokens"], 500_000);
     assert_eq!(trig["current_input_tokens"], 31_686);
     assert_eq!(trig["current_source"], "protocol");
     assert_eq!(trig["soft_pressure_percent"], 6.3);
     assert_eq!(projected["last"]["estimated_input_tokens"], 28_000);
+
+    // Custom soft_trigger_pct updates predicted soft threshold without moving 80% hard limit.
+    let mut custom_settings = RuntimeSettings::default();
+    custom_settings.compaction.soft_trigger_pct = Some(38);
+    let projected_custom = project(
+        &[s1.clone(), r1.clone()],
+        &configuration(Some(1_000_000), "declared"),
+        &custom_settings,
+    );
+    let trig_custom = &projected_custom["compaction"]["predicted_trigger"];
+    assert_eq!(trig_custom["strict_limit_tokens"], 800_000);
+    assert_eq!(trig_custom["soft_pressure_tokens"], 380_000);
+    assert_eq!(trig_custom["soft_pressure_percent"], 8.3);
 
     // Next snapshot in flight before response arrives: calibrated = 31_686 + (38_000 - 28_000) = 41_686.
     let mut s2 = snapshot(3, Some(145_000));
@@ -814,7 +827,7 @@ fn predicted_trigger_scopes_anchors_by_projection_version() {
 }
 
 #[test]
-fn compaction_history_marks_unchanged_pv3_as_reused_and_subtracts_reserve_for_trigger() {
+fn compaction_history_folds_unchanged_pv3_and_reports_pure_input_tokens() {
     let mk_pv3 = |seq: u64, transforms: u64, replaced: u64, before_total: u64, after_total: u64| {
         let mut s = snapshot(seq, Some(2_000_000));
         s.payload["purpose"] = json!("main");
@@ -829,8 +842,9 @@ fn compaction_history_marks_unchanged_pv3_as_reused_and_subtracts_reserve_for_tr
         });
         s
     };
-    // before_total = 900_000 -> input_before = 900_000 - 131_072 - 256 = 768_672 <= strict_limit 868_672
-    // so trigger must be "soft_pressure", NOT falsely labeled "hard_gate".
+    // before_total = 900_000 -> input_before = 900_000 - 131_072 - 256 = 768_672 <= strict_limit 800_000
+    // so trigger must be "soft_pressure", NOT falsely labeled "hard_gate", and displayed tokens must
+    // exclude output_reserve + 256 to match the pure-input threshold scale.
     let s1 = mk_pv3(10, 57, 250_000, 900_000, 790_000);
     let s2 = mk_pv3(11, 57, 250_000, 902_000, 792_000);
     let s3 = mk_pv3(12, 58, 260_000, 905_000, 793_000);
@@ -840,18 +854,175 @@ fn compaction_history_marks_unchanged_pv3_as_reused_and_subtracts_reserve_for_tr
         &configuration(Some(1_000_000), "declared"),
         &RuntimeSettings::default(),
     );
+    let plan = &projected["compaction"]["plan"];
+    assert_eq!(plan["before_estimate_tokens"], 905_000 - 131_072 - 256);
+    assert_eq!(plan["after_estimate_tokens"], 793_000 - 131_072 - 256);
+
+    // s2 reuses s1's exact L1 signature and folds into s1 with reused_steps=1.
     let rows = projected["compaction"]["history"].as_array().unwrap();
-    assert_eq!(rows.len(), 3);
-    // Newest first: s3 (applied), s2 (reused), s1 (applied)
+    assert_eq!(projected["compaction"]["history_total"], 2);
+    assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["seq"], "12");
     assert_eq!(rows[0]["outcome"], "applied");
     assert_eq!(rows[0]["trigger"], "soft_pressure");
-    assert_eq!(rows[1]["seq"], "11");
-    assert_eq!(rows[1]["outcome"], "reused");
+    assert_eq!(rows[0]["before_bytes"], 905_000 - 131_072 - 256);
+    assert_eq!(rows[0]["after_bytes"], 793_000 - 131_072 - 256);
+    assert_eq!(rows[0]["saved_bytes"], 112_000);
+    assert!(rows[0].get("reused_steps").is_none());
+
+    assert_eq!(rows[1]["seq"], "10");
+    assert_eq!(rows[1]["outcome"], "applied");
     assert_eq!(rows[1]["trigger"], "soft_pressure");
+    assert_eq!(rows[1]["before_bytes"], 900_000 - 131_072 - 256);
+    assert_eq!(rows[1]["after_bytes"], 790_000 - 131_072 - 256);
+    assert_eq!(rows[1]["saved_bytes"], 110_000);
+    assert_eq!(rows[1]["reused_steps"], 1);
+    assert_eq!(rows[1]["latest_seq"], "11");
+}
+
+#[test]
+fn compaction_history_folds_consecutive_pv4_reuses_and_breaks_on_failure() {
+    let mk_pv4 = |seq: u64, sha: &str, reused: bool| {
+        let mut s = snapshot(seq, Some(1_000_000));
+        s.payload["purpose"] = json!("main");
+        s.payload["projection_version"] = json!(4);
+        s.payload["provider_config"] = json!({"max_output_tokens": 128_000});
+        s.payload["context_estimator"] = json!(crate::compaction::ESTIMATOR);
+        s.payload["context_estimate_before_tokens"] = json!(650_000 + 128_000 + 256);
+        s.payload["context_estimate_tokens"] = json!(220_000 + 128_000 + 256);
+        s.payload["context_plan_summary"] = json!({
+            "l1": {"transforms": 4, "replaced_bytes": 40_000},
+            "l2": {"covered": {"count": 20}, "summary_asset": {"sha256": sha, "bytes": 512}}
+        });
+        let summary = event(
+            seq + 1,
+            "context.summary",
+            json!({
+                "status": "ok",
+                "mode": "automatic",
+                "reused": reused,
+                "main_snapshot_event_id": s.event_id,
+                "covered_count": 20,
+                "summary_asset": {"sha256": sha, "bytes": 512},
+            }),
+        );
+        (s, summary)
+    };
+    let (s1, sum1) = mk_pv4(10, "sha_a", false);
+    let (s2, sum2) = mk_pv4(12, "sha_a", true);
+    let (s3, sum3) = mk_pv4(14, "sha_a", true);
+    let failed = event(
+        16,
+        "context.summary",
+        json!({"status": "failed", "mode": "automatic", "reason": "summary_timeout"}),
+    );
+    let (s4, sum4) = mk_pv4(18, "sha_a", true);
+
+    let projected = project(
+        &[s1, sum1, s2, sum2, s3, sum3, failed, s4, sum4],
+        &configuration(Some(1_000_000), "declared"),
+        &RuntimeSettings::default(),
+    );
+    let rows = projected["compaction"]["history"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    // Newest first: post-failure reuse (not folded across failure), failure row, initial applied + 2 reuses.
+    assert_eq!(rows[0]["seq"], "18");
+    assert_eq!(rows[0]["outcome"], "reused");
+    assert_eq!(rows[0]["before_bytes"], 650_000);
+    assert_eq!(rows[0]["after_bytes"], 220_000);
+    assert_eq!(rows[1]["seq"], "16");
+    assert_eq!(rows[1]["outcome"], "failed");
     assert_eq!(rows[2]["seq"], "10");
     assert_eq!(rows[2]["outcome"], "applied");
-    assert_eq!(rows[2]["trigger"], "soft_pressure");
+    assert_eq!(rows[2]["reused_steps"], 2);
+    assert_eq!(rows[2]["latest_seq"], "14");
+}
+
+#[test]
+fn compaction_projection_handles_legacy_estimators_manual_reuse_and_model_switch_reserve() {
+    // 1. Legacy `_plus_output_plus_256` estimator still subtracts reserve + 256 so
+    //    700K input + 128K reserve + 256 = 828_256 stays classified as soft_pressure (< 800K).
+    let mut legacy = snapshot(10, Some(2_000_000));
+    legacy.payload["purpose"] = json!("main");
+    legacy.payload["projection_version"] = json!(3);
+    legacy.payload["selection"] = json!({"provider_id": "big", "model_id": "m1"});
+    legacy.payload["provider_config"] = json!({"max_output_tokens": 128_000});
+    legacy.payload["context_estimator"] = json!("bytes_3_2_plus_output_plus_256");
+    legacy.payload["context_estimate_before_tokens"] = json!(700_000 + 128_000 + 256);
+    legacy.payload["context_estimate_tokens"] = json!(420_000 + 128_000 + 256);
+    legacy.payload["context_plan_summary"] = json!({
+        "l1": {"transforms": 8, "replaced_bytes": 40_000},
+        "l2": null
+    });
+
+    // 2. Explicit manual /compact reusing an automatic L2 summary must NOT fold into the automatic row.
+    let mk_pv4 = |seq: u64, mode: &str, reused: bool| {
+        let mut s = snapshot(seq, Some(1_000_000));
+        s.payload["purpose"] = json!("main");
+        s.payload["projection_version"] = json!(4);
+        s.payload["selection"] = json!({"provider_id": "big", "model_id": "m1"});
+        s.payload["provider_config"] = json!({"max_output_tokens": 128_000});
+        s.payload["context_estimator"] = json!(crate::compaction::ESTIMATOR);
+        s.payload["context_estimate_before_tokens"] = json!(600_000 + 128_000 + 256);
+        s.payload["context_estimate_tokens"] = json!(200_000 + 128_000 + 256);
+        s.payload["context_plan_summary"] = json!({
+            "l1": {"transforms": 2, "replaced_bytes": 10_000},
+            "l2": {"covered": {"count": 12}, "summary_asset": {"sha256": "sha_same", "bytes": 256}}
+        });
+        let summary = event(
+            seq + 1,
+            "context.summary",
+            json!({
+                "status": "ok",
+                "mode": mode,
+                "reused": reused,
+                "main_snapshot_event_id": s.event_id,
+                "covered_count": 12,
+                "summary_asset": {"sha256": "sha_same", "bytes": 256},
+            }),
+        );
+        (s, summary)
+    };
+    let (s_auto, sum_auto) = mk_pv4(20, "automatic", false);
+    let (s_manual, sum_manual) = mk_pv4(22, "manual", true);
+
+    // 3. Switching to a smaller 128K default_fallback model must ignore the previous
+    //    model's 128K reserve and clamp fallback max_output_tokens to window/4 = 32K.
+    let switched_config = json!({
+        "selection": {"provider_id": "small", "model_id": "m2"},
+        "capabilities": {
+            "context_window": 128_000,
+            "context_window_source": "declared",
+            "max_output_tokens": 131_072,
+            "max_output_source": "default_fallback",
+        }
+    });
+    let projected = project(
+        &[legacy, s_auto, sum_auto, s_manual, sum_manual],
+        &switched_config,
+        &RuntimeSettings::default(),
+    );
+    let rows = projected["compaction"]["history"].as_array().unwrap();
+    assert_eq!(
+        rows.len(),
+        3,
+        "manual reuse must remain a separate history row"
+    );
+    assert_eq!(rows[0]["seq"], "22");
+    assert_eq!(rows[0]["mode"], "manual");
+    assert_eq!(rows[0]["outcome"], "reused");
+    assert_eq!(rows[1]["seq"], "20");
+    assert_eq!(rows[1]["mode"], "automatic");
+    assert!(rows[1].get("reused_steps").is_none());
+    assert_eq!(rows[2]["seq"], "10");
+    assert_eq!(rows[2]["before_bytes"], 700_000);
+    assert_eq!(rows[2]["after_bytes"], 420_000);
+
+    // strict_limit for 128K window with clamped 32K reserve = min(128K - 32K - 256, 80%*128K) = 95_744.
+    assert_eq!(
+        projected["compaction"]["predicted_trigger"]["strict_limit_tokens"],
+        95_744
+    );
 }
 
 #[test]

@@ -7,6 +7,7 @@
 // - Space selection stays strictly in memory (no browser persistence per boundary policy).
 
 import {humanizeError} from '../rpc.mjs';
+import {cancelStatusAutoClear, scheduleStatusAutoClear, STATUS_AUTO_CLEAR_MS} from './dom.mjs';
 import {boundedPre, el, markdown} from '../renderers/safe.mjs';
 import {copyPlainText} from '../renderers/messages.mjs';
 import {buildCodeViewer, detectLanguage, indentUnitFor, renderHighlightBackdrop, HIGHLIGHT_BACKDROP_MAX_CHARS} from '../renderers/code-highlight.mjs';
@@ -255,8 +256,6 @@ export function createWorkspaceFilesView(state, {
   let imageActualSize = false;
   let imageDimensions = null; // {width, height} | null
   let imageLoadError = false;
-  let copyTimer = null;
-  let copiedPath = null;
   let creating = false;
   let draftText = '';
   let savingToken = 0;
@@ -287,10 +286,17 @@ export function createWorkspaceFilesView(state, {
     activeObjectUrl = null;
   }
 
-  function setStatus(msg, tone = '') {
+  function setStatus(msg, tone = '', options = null) {
     if (!refs.status) return;
-    refs.status.textContent = msg || '';
-    refs.status.className = tone ? `status ${tone}` : 'status';
+    const text = msg || '';
+    const className = tone ? `status ${tone}` : 'status';
+    refs.status.textContent = text;
+    refs.status.className = className;
+    const delayMs = options && typeof options.autoClearMs === 'number'
+      ? options.autoClearMs
+      : (tone === 'is-ok' && text ? STATUS_AUTO_CLEAR_MS : 0);
+    if (delayMs > 0 && text) scheduleStatusAutoClear(refs.status, text, className, delayMs);
+    else cancelStatusAutoClear(refs.status);
   }
 
   function handleError(error, fallback) {
@@ -673,7 +679,7 @@ export function createWorkspaceFilesView(state, {
     }
     try {
       await rpc.call('workspace.files.open_external', {path});
-      setStatus('已请求系统默认程序打开 ' + path);
+      setStatus('已请求系统默认程序打开 ' + path, '', {autoClearMs: STATUS_AUTO_CLEAR_MS});
       return true;
     } catch (error) {
       handleError(error, '系统打开失败');
@@ -977,14 +983,7 @@ export function createWorkspaceFilesView(state, {
       setStatus('复制失败，请手动选中内容复制。', 'is-error');
       return false;
     }
-    copiedPath = currentFile.path;
-    setStatus('已复制文件内容', 'is-ok');
-    if (copyTimer) clearTimeout(copyTimer);
-    copyTimer = setTimeout(() => {
-      copyTimer = null;
-      copiedPath = null;
-      if (myEpoch === epoch && refs.status?.textContent === '已复制文件内容') setStatus('');
-    }, 1500);
+    setStatus('已复制文件内容', 'is-ok', {autoClearMs: 1500});
     return true;
   }
 
@@ -1511,8 +1510,6 @@ export function createWorkspaceFilesView(state, {
     readToken++;
     openToken++;
     inspectToken++;
-    if (copyTimer) { clearTimeout(copyTimer); copyTimer = null; }
-    copiedPath = null;
     currentFile = null;
     editing = false;
     markdownRaw = false;

@@ -613,3 +613,37 @@ test('compaction predicted trigger renders token units with protocol provenance 
   }});
   assert.match(f2.node('usage-predicted-trigger').textContent, /分语种估算，26\.8%/);
 });
+
+test('compaction history distinguishes L1 reuse from L2 summary reuse and shows folded reuse step count', t => {
+  const f = fixture(t, {usage: {
+    requests: 8, missing_usage: 0, totals: null, budget: {},
+    compaction: {
+      mode: 'automatic', summary_requests: 0, before: 590_000, after: 430_000,
+      history_total: 3,
+      history: [
+        {
+          seq: '50', created_at: '2026-12-23T01:57:00Z',
+          projection_version: 3, mode: 'automatic', trigger: 'soft_pressure', outcome: 'applied',
+          unit: 'tokens', before_bytes: 590_000, after_bytes: 430_000, l1_transforms: 56, reused_steps: 5,
+        },
+        {
+          seq: '42', created_at: '2026-12-23T01:55:00Z',
+          projection_version: 3, mode: 'automatic', trigger: 'soft_pressure', outcome: 'reused',
+          unit: 'tokens', before_bytes: 580_000, after_bytes: 425_000, l1_transforms: 56,
+        },
+        {
+          seq: '30', created_at: '2026-12-23T01:50:00Z',
+          projection_version: 4, mode: 'automatic', trigger: 'soft_pressure', outcome: 'reused',
+          unit: 'tokens', before_bytes: 650_000, after_bytes: 220_000, l1_transforms: 4, l2_covered_count: 18,
+        },
+      ],
+    },
+  }});
+  const items = f.node('usage-compaction-history-list').children;
+  assert.equal(items.length, 3);
+  assert.match(items[0].textContent, /已应用/);
+  assert.match(items[0].textContent, /后续沿用 5 步/);
+  assert.match(items[1].textContent, /沿用 L1/);
+  assert.doesNotMatch(items[1].textContent, /复用摘要/);
+  assert.match(items[2].textContent, /复用摘要/);
+});

@@ -3117,7 +3117,7 @@ async fn l1_compacts_only_a_blocking_request_and_replays_exactly() {
             text("second done"),
         ],
         RuntimeSettings {
-            context_budget_tokens: Some(36_000),
+            context_budget_tokens: Some(45_000),
             compaction: crate::compaction::CompactionSettings {
                 enabled: true,
                 l2_enabled: false,
@@ -3675,7 +3675,7 @@ async fn proactive_l2_attempts_before_hard_gate_and_falls_back_if_summary_is_inv
     let hard_input = main.payload["context_estimate_tokens"].as_u64().unwrap() as usize - 128;
 
     for (summary, expect_compacted) in [(l2_reply("proactive"), true), (text("not JSON"), false)] {
-        let cap = hard_input + hard_input / 20;
+        let cap = hard_input * 100 / 74;
         let f = fixture(
             vec![summary, text("done")],
             RuntimeSettings {
@@ -3725,7 +3725,7 @@ async fn l2_frozen_l1_keep_eight_never_covers_the_recent_window() {
         RuntimeSettings {
             // Preserve the large-history L1/L2 boundary: raw remains over
             // budget after tool-description de-duplication; legal v4 fits.
-            context_budget_tokens: Some(22000),
+            context_budget_tokens: Some(27_500),
             compaction: crate::compaction::CompactionSettings {
                 enabled: true,
                 l1_keep_recent_messages: 8,
@@ -3738,8 +3738,8 @@ async fn l2_frozen_l1_keep_eight_never_covers_the_recent_window() {
     f.runtime.hydrate(f.session).await.unwrap();
     f.runtime.bind_session_model(f.session).await.unwrap();
     for content in [
-        "old-large".repeat(4527),
-        "old-large".repeat(4527),
+        "old-large".repeat(5600),
+        "old-large".repeat(5600),
         "small".into(),
         "small".into(),
         "small".into(),

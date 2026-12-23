@@ -1,6 +1,48 @@
 import {el} from '../renderers/safe.mjs';
 export const $=id=>document.getElementById(id);
-export function status(id,message,kind='') {const n=$(id);n.textContent=message??'';n.className='status '+kind;if(n?.dataset?.transient)delete n.dataset.transient;}
+export const STATUS_AUTO_CLEAR_MS=4000;
+const statusTimers=new WeakMap();
+export function cancelStatusAutoClear(node){
+  const entry=node&&statusTimers.get(node);
+  if(!entry)return;
+  entry.clearTimeout?.(entry.timer);
+  statusTimers.delete(node);
+}
+export function scheduleStatusAutoClear(node,text,expectedClassName,delayMs=STATUS_AUTO_CLEAR_MS,clock=globalThis){
+  cancelStatusAutoClear(node);
+  if(!node||!text||!(delayMs>0)||typeof clock?.setTimeout!=='function')return;
+  const writtenNode=node.childNodes?.[0]??null;
+  const entry={timer:null,clearTimeout:clock.clearTimeout?.bind(clock)};
+  const timer=clock.setTimeout(()=>{
+    if(statusTimers.get(node)!==entry)return;
+    statusTimers.delete(node);
+    if(expectedClassName!==undefined){if(node.className!==expectedClassName)return;}
+    else if(node.classList?.contains?.('is-error')||String(node.className??'').includes('is-error'))return;
+    const same=writtenNode?node.childNodes?.[0]===writtenNode:node.textContent===text;
+    if(!same)return;
+    node.title='';
+    node.textContent='';
+    if(expectedClassName!==undefined)node.className='status ';
+    if(node.dataset?.transient)delete node.dataset.transient;
+  },delayMs);
+  timer?.unref?.();
+  entry.timer=timer;
+  statusTimers.set(node,entry);
+}
+export function status(id,message,kind='',options=null) {
+  const n=$(id);
+  if(!n)return;
+  const text=message??'';
+  const className='status '+kind;
+  n.textContent=text;
+  n.className=className;
+  if(n.dataset?.transient)delete n.dataset.transient;
+  const delayMs=options&&typeof options.autoClearMs==='number'
+    ?options.autoClearMs
+    :(kind==='is-ok'&&text?STATUS_AUTO_CLEAR_MS:0);
+  if(delayMs>0&&text)scheduleStatusAutoClear(n,text,className,delayMs,options?.clock??globalThis);
+  else cancelStatusAutoClear(n);
+}
 export function option(value,label,disabled=false){const o=el(document,'option','',label);o.value=value;o.disabled=disabled;return o;}
 export function toggleInspector(open) {$('inspector').hidden=!open;const resizer=$('inspector-resizer');if(resizer)resizer.hidden=!open;$('inspector-toggle').setAttribute('aria-expanded',String(open));if(!open)$('inspector-toggle').focus();}
 export function capabilityControls(state) {

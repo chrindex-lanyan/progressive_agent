@@ -365,6 +365,12 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
     // A notification is an invalidation hint, never the source of the card or cursor.
     void loadIncrementalTranscript(readingContext(),seq);
   }
+  function noteToolResult(event){
+    if(!state.capabilities.has(TRANSCRIPT_WINDOW)||!state.timeline.messageReady)return;
+    let seq;try{seq=decimal(event.seq);}catch{return;}
+    if(seq<=decimal(state.transcriptCursor))return;
+    void loadIncrementalTranscript(readingContext(),seq);
+  }
   function loadInitialTranscript(ctx){
     const timeline=state.timeline;
     if(timeline.initialRequest)return timeline.initialRequest;
@@ -593,6 +599,7 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
         if(frame.method==='session.event'&&p.event?.type==='blackboard.updated')onBlackboardChanged();
         if(frame.method==='tasknode.updated'||(frame.method==='session.event'&&p.event?.type==='tasknode.updated'))planHint={ctx:context(state),connection:state.connectionEpoch};
         if(frame.method==='session.event'&&p.event?.type==='model.response')noteModelResponse(p.event);
+        if(frame.method==='session.event'&&p.event?.type==='tool.result')noteToolResult(p.event);
         schedule();
       }
     };

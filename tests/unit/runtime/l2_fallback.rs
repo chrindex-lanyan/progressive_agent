@@ -279,7 +279,7 @@ async fn local_summary_wire_over_window_shrinks_a_carried_prefix_extension() {
     .await;
     for content in [
         "a".repeat(900_000),
-        "b".repeat(331_875),
+        "b".repeat(200_000),
         "\"".repeat(QUOTES),
         "short tail".into(),
     ] {
@@ -294,7 +294,7 @@ async fn local_summary_wire_over_window_shrinks_a_carried_prefix_extension() {
     // With the first summary alone, b + quotes + this recent tail still
     // exceed the main window. The whole next delta cannot fit either, but
     // summarizing just b makes enough room without cutting any recent text.
-    context_turn(&f, &"x".repeat(111_000), false).await;
+    context_turn(&f, &"x".repeat(120_000), false).await;
     assert!(
         !controls(&f).await.budget_exhausted,
         "the shorter extension should admit main"
@@ -332,7 +332,7 @@ async fn local_summary_wire_over_window_shrinks_a_carried_prefix_extension() {
         );
         let entries = data["messages"].as_array().unwrap();
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0]["message"]["content"], "b".repeat(331_875));
+        assert_eq!(entries[0]["message"]["content"], "b".repeat(200_000));
     }
     check_frozen_export(&f);
 
@@ -367,7 +367,7 @@ async fn ctx04_strict_overflow_spends_one_extension_and_grows_coverage() {
             l2_reply("second wider"),
             text("main after extension"),
         ],
-        &[132_000, 102_000, 190_000, 1_000, 1_000],
+        &[132_000, 102_000, 150_000, 1_000, 1_000],
     )
     .await;
     context_turn(&f, "trigger one extension", false).await;
@@ -443,7 +443,7 @@ async fn ctx04_no_new_legal_end_keeps_the_first_candidate_for_window_fallback() 
             l2_reply("only bounded summary"),
             text("main within provider window"),
         ],
-        &[132_000, 217_850, 1_000, 1_000, 1_000],
+        &[132_000, 175_800],
     )
     .await;
     context_turn(&f, "no legal extension end", false).await;
@@ -472,7 +472,7 @@ async fn ctx04_extension_failure_keeps_the_first_candidate_without_a_third_call(
             text("not a summary output"),
             text("main after rejected extension"),
         ],
-        &[132_000, 102_000, 116_500, 1_000, 1_000],
+        &[132_000, 102_000, 72_500, 1_000, 1_000],
     )
     .await;
     context_turn(&f, "extension output is invalid", false).await;
@@ -555,10 +555,11 @@ async fn l2_plan_uses_the_same_adaptive_recent_keep_as_l1() {
 }
 
 const DECLARED_WINDOW: u32 = 220_000;
-// With a 220K token window, 292_500 3-byte hiragana chars ('あ' = 877.5 KB < 1 MiB journal
-// line) estimate as ~220K tokens under the 4.0 B/tok other-script estimator and land inside
-// the exact 1% window fallback band (strict 219_616 ..= fallback 221_816).
-const NEAR_TAIL: usize = 292_500;
+// With a 220K token window (80% hard cap = 176_000), 234_800 3-byte hiragana chars
+// ('あ' = 704.4 KB < 1 MiB journal line) estimate as ~176.1K tokens under the 4.0 B/tok
+// other-script estimator and land inside the exact 1% window fallback band
+// (strict 176_000 ..= fallback 178_200).
+const NEAR_TAIL: usize = 234_800;
 const CJK_MARKERS: [char; 10] = ['甲', '乙', '丙', '丁', '戊', '己', '庚', '辛', '壬', '癸'];
 
 async fn install_declared_deepseek(f: &mut Fixture, output_tokens: u32) {
@@ -2134,4 +2135,150 @@ async fn l1_only_pv3_pins_transforms_against_larger_tail_outputs() {
         plan.l1.transforms[0].target_event_id, small_tool_id,
         "pv=3 must keep earlier L1 transform pinned instead of evicting it for a larger tail output"
     );
+}
+
+#[tokio::test]
+async fn l1_only_pv3_reuses_pinned_set_without_mutating_new_tail_until_soft_pressure_returns() {
+    // Window=256K, reserve=4096 -> hard=204.8K, soft=174_080.
+    // Turn 1 seeds pv=2 anchor above soft pressure (185K).
+    // Turn 2 enters pv=3 and truncates tool A (`L1 = 1`), seeding pv=3 anchor at 130K (< 174K).
+    // Turn 3 produces another large eligible tool B; Turn 4 still stays below soft pressure
+    // with only tool A truncated, so sticky L1 MUST NOT mutate tool B (preserving prompt cache).
+    // Turn 4 reports pv=3 prompt_tokens=176K (>= 174K soft limit), so Turn 5 expands L1 to [A, B].
+    let mut t1_done = text("a listed");
+    t1_done.1["__mock_usage"] =
+        json!({"prompt_tokens": 185_000, "completion_tokens": 10, "total_tokens": 185_010});
+    let mut t2_pv3 = text("turn 2 pv3");
+    t2_pv3.1["__mock_usage"] =
+        json!({"prompt_tokens": 130_000, "completion_tokens": 10, "total_tokens": 130_010});
+    let mut t3_done = text("b listed");
+    t3_done.1["__mock_usage"] =
+        json!({"prompt_tokens": 136_000, "completion_tokens": 10, "total_tokens": 136_010});
+    let mut t4_sticky = text("turn 4 sticky");
+    t4_sticky.1["__mock_usage"] =
+        json!({"prompt_tokens": 176_000, "completion_tokens": 10, "total_tokens": 176_010});
+    let mut t5_expand = text("turn 5 expand");
+    t5_expand.1["__mock_usage"] =
+        json!({"prompt_tokens": 140_000, "completion_tokens": 10, "total_tokens": 140_010});
+
+    let mut f = fixture(
+        vec![
+            calls(&[("list_a", "file.list", json!({"path":"dir_a","limit":256}))]),
+            t1_done,
+            t2_pv3,
+            calls(&[("list_b", "file.list", json!({"path":"dir_b","limit":256}))]),
+            t3_done,
+            t4_sticky,
+            t5_expand,
+        ],
+        RuntimeSettings {
+            compaction: crate::compaction::CompactionSettings {
+                enabled: true,
+                l1_enabled: true,
+                l2_enabled: false,
+                l1_max_transforms: 16,
+                l1_min_result_bytes: 2_048,
+                l1_preview_bytes: 2_048,
+                l1_min_savings_bytes: 1_024,
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    for dir_name in ["dir_a", "dir_b"] {
+        let dir = f.workspace.join(dir_name);
+        std::fs::create_dir(&dir).unwrap();
+        for idx in 0..100usize {
+            std::fs::write(dir.join(format!("{idx:04}-{}", "f".repeat(150))), b"").unwrap();
+        }
+    }
+    install_declared_window_with_tools(&mut f, 256_000, 4_096).await;
+    f.runtime.activate();
+
+    context_turn(&f, "list a", false).await;
+    let tool_a_id = events(&f)
+        .await
+        .into_iter()
+        .find(|e| e.kind == "tool.result")
+        .expect("tool A")
+        .event_id;
+    for msg in ["pad-1", "pad-2"] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(msg.into()))
+            .await
+            .unwrap();
+    }
+    context_turn(&f, "turn 2 compacts a", false).await;
+    context_turn(&f, "list b", false).await;
+    let tool_b_id = events(&f)
+        .await
+        .into_iter()
+        .filter(|e| e.kind == "tool.result")
+        .nth(1)
+        .expect("tool B")
+        .event_id;
+    for msg in ["after-1", "after-2"] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(msg.into()))
+            .await
+            .unwrap();
+    }
+    // Turn 4: tool B is outside keep_recent_messages and eligible for L1,
+    // but sticky L1 (tool A only) stays below soft pressure so tool B stays untouched.
+    context_turn(&f, "turn 4 sticky reuse", false).await;
+    let snap_t4 = events(&f)
+        .await
+        .into_iter()
+        .rev()
+        .find(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+        .expect("turn 4 main snapshot");
+    assert_eq!(snap_t4.payload["projection_version"], 3);
+    let plan_ref_t4: crate::journal::AssetRef =
+        serde_json::from_value(snap_t4.payload["context_plan_asset"].clone()).unwrap();
+    let plan_t4 = crate::compaction::decode_plan(
+        &f.runtime
+            .store
+            .lock()
+            .unwrap()
+            .read_asset(&plan_ref_t4)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        plan_t4.l1.transforms.len(),
+        1,
+        "sticky pv=3 must keep only pinned tool A while below soft pressure"
+    );
+    assert_eq!(plan_t4.l1.transforms[0].target_event_id, tool_a_id);
+
+    // Turn 5: calibrated pv=3 input is now >= soft pressure (176K >= 174K),
+    // so L1 expands in a batch to include both tool A and tool B.
+    context_turn(&f, "turn 5 expands batch", false).await;
+    let snap_t5 = events(&f)
+        .await
+        .into_iter()
+        .rev()
+        .find(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+        .expect("turn 5 main snapshot");
+    assert_eq!(snap_t5.payload["projection_version"], 3);
+    let plan_ref_t5: crate::journal::AssetRef =
+        serde_json::from_value(snap_t5.payload["context_plan_asset"].clone()).unwrap();
+    let plan_t5 = crate::compaction::decode_plan(
+        &f.runtime
+            .store
+            .lock()
+            .unwrap()
+            .read_asset(&plan_ref_t5)
+            .unwrap(),
+    )
+    .unwrap();
+    let ids_t5: Vec<_> = plan_t5
+        .l1
+        .transforms
+        .iter()
+        .map(|t| t.target_event_id)
+        .collect();
+    assert_eq!(ids_t5, vec![tool_a_id, tool_b_id]);
 }

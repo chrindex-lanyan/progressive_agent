@@ -306,6 +306,13 @@ const TRIGGER_LABELS = {manual: '手动', hard_gate: '硬上限', soft_pressure:
 const SOURCE_LABELS = {protocol: '协议回传', protocol_calibrated: '协议校准', script_heuristic: '分语种估算', byte_heuristic: '字节估算'};
 const OUTCOME_LABELS = {applied: '已应用', reused: '复用摘要', skipped: '已跳过', failed: '失败', rejected: '已拒绝'};
 const OUTCOME_TONES = {applied: 'is-ok', reused: 'is-ok', skipped: 'is-warn', failed: 'is-error', rejected: 'is-error'};
+function compactionOutcomeLabel(row, outKey) {
+  if (outKey === 'reused') {
+    const isL2 = row.projection_version === 4 || (firstInteger(row.l2_covered_count) ?? 0) > 0;
+    return isL2 ? '复用摘要' : '沿用 L1';
+  }
+  return OUTCOME_LABELS[outKey] ?? outKey;
+}
 function compactionClock(raw) {
   const label = formatLocalTime(raw);
   if (!label) return '';
@@ -505,7 +512,7 @@ export function createUsageView(state) {
             const outKey = safeText(row.outcome, 24) ?? 'applied';
             const outChip = document.createElement('span');
             outChip.className = 'badge ' + (OUTCOME_TONES[outKey] ?? '');
-            outChip.textContent = OUTCOME_LABELS[outKey] ?? outKey;
+            outChip.textContent = compactionOutcomeLabel(row, outKey);
             top.append(modeChip, outChip);
             const trigKey = safeText(row.trigger, 32);
             if (trigKey && TRIGGER_LABELS[trigKey] && trigKey !== row.mode) {
@@ -536,6 +543,8 @@ export function createUsageView(state) {
             if (l1 !== null && l1 > 0) detailParts.push(`L1 ${l1}`);
             const l2 = firstInteger(row.l2_covered_count);
             if (l2 !== null && l2 > 0) detailParts.push(`L2 ${l2} 条`);
+            const reusedSteps = firstInteger(row.reused_steps);
+            if (reusedSteps !== null && reusedSteps > 0) detailParts.push(`后续沿用 ${reusedSteps} 步`);
             const reason = safeText(row.reason, 64);
             if (reason) detailParts.push(reason);
             if (detailParts.length) {

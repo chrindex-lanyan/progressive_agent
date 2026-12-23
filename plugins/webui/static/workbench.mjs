@@ -5,6 +5,7 @@ import {MISSING_WORKSPACE_ID,WORKSPACE_OPEN_FAILED} from './workspace-copy.mjs';
 import {formatLocalTime,formatRelativeTime} from './time.mjs';
 import {uiIcon} from './ui-icons.mjs';
 import {matchesWorkspace,matchesWorkspaceSession} from './search-match.mjs';
+import {cancelStatusAutoClear,scheduleStatusAutoClear,STATUS_AUTO_CLEAR_MS} from './views/dom.mjs';
 
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const workspaceId=value=>typeof value==='string'&&UUID.test(value)?value.toLowerCase():null;
@@ -112,12 +113,17 @@ export function createWorkbenchClient(rpc){
     },
     async sshInstallHelper(target,trustHostKeySha256){
       const params={target,confirm_install:true,...(trustHostKeySha256?{trust_host_key_sha256:trustHostKeySha256}:{})};
-      return rpc.host('workbench.ssh.install_helper',params,100000);
+      return rpc.host('workbench.ssh.install_helper',params,140000);
+    },
+    async sshInstallHelperForWorkspace(id,trustHostKeySha256){
+      const workspace_id=workspaceId(id);if(!workspace_id)throw new Error(MISSING_WORKSPACE_ID);
+      const params={workspace_id,confirm_install:true,...(trustHostKeySha256?{trust_host_key_sha256:trustHostKeySha256}:{})};
+      return rpc.host('workbench.ssh.install_helper',params,140000);
     },
     async addSsh(target){const r=await rpc.host('workbench.add_ssh',target,65000),row=checkedWorkspace(r?.workspace);if(!validConnection(row))throw new Error('工作区尚未就绪。');return row;},
     async sshReconnect(id){
       const workspace_id=workspaceId(id);if(!workspace_id)throw new Error(MISSING_WORKSPACE_ID);
-      return rpc.host('workbench.ssh.reconnect',{workspace_id},30000);
+      return rpc.host('workbench.ssh.reconnect',{workspace_id},50000);
     },
     async open(id){
       const workspace_id=workspaceId(id);if(!workspace_id)throw new Error(MISSING_WORKSPACE_ID);
@@ -148,7 +154,15 @@ export function createWorkbenchClient(rpc){
         ||!Array.isArray(pendingApprovalIds)||pendingApprovalIds.some(value=>!workspaceId(value)))throw new Error('宿主返回了无效的运行状态。');
       const connState=result?.workspace?.connection_state;
       const validConn=connState==='connected'||connState==='connecting'||connState==='disconnected'?connState:null;
-      return {running:new Set(runningIds.map(workspaceId)),pendingApproval:new Set(pendingApprovalIds.map(workspaceId)),...(validConn?{connectionState:validConn}:{})};
+      const remoteState=typeof result?.workspace?.remote_state==='string'&&result.workspace.remote_state?result.workspace.remote_state:null;
+      const remoteDetail=typeof result?.workspace?.remote_detail==='string'&&result.workspace.remote_detail?result.workspace.remote_detail:null;
+      return {
+        running:new Set(runningIds.map(workspaceId)),
+        pendingApproval:new Set(pendingApprovalIds.map(workspaceId)),
+        ...(validConn?{connectionState:validConn}:{}),
+        ...(remoteState?{remoteState}:{}),
+        ...(remoteDetail?{remoteDetail}:{}),
+      };
     },
     async create(row,operation,title){
       const name=typeof title==='string'?title.trim().slice(0,200):'';
@@ -408,7 +422,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     if(!menuState)return;
     const id=menuState.id;
     closeSessionMenu({restoreFocus:true});
-    void copyText(id).then(ok=>message(ok?'已复制会话 ID：'+id:'会话 ID：'+id));
+    void copyText(id).then(ok=>message(ok?'已复制会话 ID：'+id:'会话 ID：'+id,false,{autoClear:ok}));
   };
   menuArchive.onclick=async()=>{
     if(!menuState||menuArchive.disabled)return;
@@ -421,7 +435,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
       }else{
         if(!branch.ready)await open(branch.item.id);
         await client.archiveSession(branch.item.id,id,newOperation());
-        message('已归档会话');
+        message('已归档会话',false,{autoClear:true});
       }
       if(menuState===activeMenu)closeSessionMenu();
       void load(branch,{force:true});
@@ -442,7 +456,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
       }else{
         if(!branch.ready)await open(branch.item.id);
         await client.stopSession(branch.item.id,id,'immediate');
-        message('已发送停止请求');
+        message('已发送停止请求',false,{autoClear:true});
       }
       if(menuState===activeMenu)closeSessionMenu();
       void refreshActivity();
@@ -491,6 +505,9 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     if(item.location==='local')return 'connected';
     return null;
   }
+  function needsHelperInstall(state){
+    return state==='helper_missing'||state==='helper_version_mismatch'||state==='helper_upgrade_required';
+  }
   function filterButtonHidden(branch){
     return (!branch.loaded&&!branch.error)||branch.missingDir||branch.needsOpen;
   }
@@ -503,6 +520,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
       if(branch&&branches.get(id)===branch&&opening.get(id)===request&&branch.connPass===connPass){
         branch.connecting=false;
         branch.opened=row;
+        if(row.connection_state==='connected'){branch.remoteState=null;branch.remoteDetail=null;}
         applyBranchRow(branch,row);
         if(row.connection_state==='connecting'&&row.status==='ready'&&!isArchivedWorkspace(row)){
           branch.ready=true;
@@ -526,8 +544,9 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
   async function reconnectRemote(branch){
     if(!branch||branch.item.location!=='remote')return false;
     const id=branch.item.id;
-    if(!live()||branches.get(id)!==branch||branch.connecting||typeof client.sshReconnect!=='function')return false;
+    if(!live()||branches.get(id)!==branch||branch.connecting||branch.installingHelper||typeof client.sshReconnect!=='function')return false;
     const connPass=++branch.connPass;
+    clearConnPoll(id);
     branch.connecting=true;
     applyBranchRow(branch,{...branch.item,connection_state:'connecting'});
     mark(branch);
@@ -538,17 +557,28 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
       branch.connecting=false;
       if(ok){
         const nextRow={...branch.item,status:'ready',connection_state:'connected'};
+        branch.remoteState=null;
+        branch.remoteDetail=null;
         branch.needsOpen=false;
         applyBranchRow(branch,nextRow);
         branch.opened=nextRow;
         noteReady(branch,nextRow);
-        mark(branch);
+        showSessions(branch);
         message('');
         load(branch,{force:true,opened:nextRow});
       }else{
+        const nextState=typeof res?.state==='string'&&res.state?res.state:null;
+        const nextDetail=typeof res?.detail==='string'&&res.detail?res.detail:null;
+        branch.remoteState=nextState;
+        branch.remoteDetail=nextDetail;
         applyBranchRow(branch,{...branch.item,connection_state:'disconnected'});
         showSessions(branch);
-        message('远端工作区暂不可达：'+(res?.detail||res?.state||'未就绪'),true);
+        if(needsHelperInstall(nextState)){
+          const actionLabel=nextState==='helper_missing'?'安装 helper':'升级 helper';
+          message(`远端 pa-helper ${nextState==='helper_missing'?'未安装':'版本不匹配'}，请点击「${actionLabel}」`+(nextDetail?'：'+nextDetail:''),true);
+        }else{
+          message('远端工作区暂不可达：'+(nextDetail||nextState||'未就绪'),true);
+        }
       }
       return ok;
     }catch(error){
@@ -562,7 +592,77 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
       return false;
     }
   }
-  function message(text,error=false){const node=$('workbench-status');node.textContent=text;node.classList.toggle('is-error',error);}
+  async function installRemoteHelper(branch){
+    if(!branch||branch.item.location!=='remote')return false;
+    const id=branch.item.id;
+    if(!live()||branches.get(id)!==branch||branch.connecting||branch.installingHelper||pickerSelecting||typeof client.sshInstallHelperForWorkspace!=='function')return false;
+    const connPass=++branch.connPass;
+    clearConnPoll(id);
+    branch.connecting=true;
+    branch.installingHelper=true;
+    applyBranchRow(branch,{...branch.item,connection_state:'connecting'});
+    showSessions(branch);
+    message('正在上传并安装远端 pa-helper…');
+    try{
+      const res=await client.sshInstallHelperForWorkspace(id);
+      if(!live()||branches.get(id)!==branch||branch.connPass!==connPass)return false;
+      branch.connecting=false;
+      branch.installingHelper=false;
+      const ver=typeof res?.helper_version==='string'&&res.helper_version?res.helper_version:'';
+      if(res?.reconnected===true){
+        const nextRow={...branch.item,status:'ready',connection_state:'connected'};
+        branch.remoteState=null;
+        branch.remoteDetail=null;
+        branch.needsOpen=false;
+        applyBranchRow(branch,nextRow);
+        branch.opened=nextRow;
+        noteReady(branch,nextRow);
+        showSessions(branch);
+        message(`已安装并连接远端 pa-helper${ver?' '+ver:''}。`,false,{autoClear:true});
+        load(branch,{force:true,opened:nextRow});
+        refreshActivity();
+        return true;
+      }
+      const reconnectState=typeof res?.reconnect_state==='string'&&res.reconnect_state?res.reconnect_state:null;
+      const reconnectDetail=typeof res?.reconnect_detail==='string'&&res.reconnect_detail?res.reconnect_detail:null;
+      if(reconnectState||reconnectDetail){
+        branch.remoteState=reconnectState;
+        branch.remoteDetail=reconnectDetail;
+        applyBranchRow(branch,{...branch.item,connection_state:'disconnected'});
+        showSessions(branch);
+        message(`已安装 pa-helper${ver?' '+ver:''}，但重连未就绪：`+(reconnectDetail||reconnectState),true);
+        return false;
+      }
+      if(typeof client.sshReconnect==='function'){
+        message(`已安装 pa-helper${ver?' '+ver:''}，正在重新连接…`);
+        return await reconnectRemote(branch);
+      }
+      branch.remoteState=null;
+      branch.remoteDetail=null;
+      applyBranchRow(branch,{...branch.item,connection_state:'disconnected'});
+      showSessions(branch);
+      message(`已安装 pa-helper${ver?' '+ver:''}，请点击「重新连接」。`);
+      return false;
+    }catch(error){
+      if(live()&&branches.get(id)===branch&&branch.connPass===connPass){
+        branch.connecting=false;
+        branch.installingHelper=false;
+        applyBranchRow(branch,{...branch.item,connection_state:'disconnected'});
+        showSessions(branch);
+        message('安装远端 helper 失败：'+note(error),true);
+        onError(error);
+      }
+      return false;
+    }
+  }
+  function message(text,error=false,{autoClear=false}={}){
+    const node=$('workbench-status');
+    if(!node)return;
+    node.textContent=text;
+    node.classList?.toggle?.('is-error',error);
+    if(autoClear&&!error&&text)scheduleStatusAutoClear(node,text,undefined,STATUS_AUTO_CLEAR_MS,clock);
+    else cancelStatusAutoClear(node);
+  }
   function pickerMessage(text,error=false){const node=$('workbench-directory-status');node.textContent=text;node.classList.toggle('is-error',error);}
   let pickerMode='local';
   const sshState={
@@ -1171,7 +1271,11 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
         branch.connDot.hidden=false;
         branch.connDot.dataset.conn=connState;
         const connLabel=connState==='connected'?'已连接':connState==='connecting'?'连接中':(item.location==='local'?'目录不存在':'已断连');
-        const connTitle=connState==='connected'?'已连接':connState==='connecting'?'正在连接…':(item.location==='local'?'本地工作区目录不存在或不可访问':'远端工作区已断连');
+        const connTitle=connState==='connected'?'已连接'
+          :connState==='connecting'?'正在连接…'
+          :item.location==='local'?'本地工作区目录不存在或不可访问'
+          :needsHelperInstall(branch.remoteState)?(branch.remoteState==='helper_missing'?'远端未安装 pa-helper':'远端 pa-helper 版本不匹配，需升级')
+          :'远端工作区已断连';
         branch.connDot.setAttribute('aria-label',connLabel);
         branch.connDot.title=connTitle;
       }else{
@@ -1184,7 +1288,15 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     if(branch.reconnect){
       const showReconnect=item.location==='remote'&&connState==='disconnected'&&typeof client.sshReconnect==='function';
       branch.reconnect.hidden=!showReconnect;
-      branch.reconnect.disabled=branch.connecting||pickerSelecting;
+      branch.reconnect.disabled=branch.connecting||branch.installingHelper||pickerSelecting;
+    }
+    if(branch.installHelper){
+      const canInstall=typeof client.sshInstallHelperForWorkspace==='function';
+      const showInstall=item.location==='remote'&&canInstall&&(branch.installingHelper||(connState==='disconnected'&&needsHelperInstall(branch.remoteState)));
+      branch.installHelper.hidden=!showInstall;
+      branch.installHelper.textContent=branch.installingHelper?'正在安装 helper…':(branch.remoteState==='helper_missing'?'安装 helper':'升级 helper');
+      branch.installHelper.disabled=branch.connecting||branch.installingHelper||pickerSelecting;
+      branch.installHelper.title=branch.remoteDetail||'';
     }
     branch.status.textContent=labels[item.status]??'';
     add.disabled=pickerSelecting;manage.disabled=pickerSelecting;
@@ -1228,9 +1340,13 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
       if(nextBtn){menuState.trigger=nextBtn;syncSessionMenu();}else closeSessionMenu();
     }
     branch.sessionButtons=buttons;items.replaceChildren(...list);
+    const helperHint=!branch.installingHelper&&branch.item.location==='remote'&&workspaceConnectionState(branch)==='disconnected'&&needsHelperInstall(branch.remoteState)
+      ?(branch.remoteState==='helper_missing'?'远端未安装 pa-helper，请点击「安装 helper」':'远端 pa-helper 版本不匹配，请点击「升级 helper」')
+      :'';
     const isLoadingEmpty=branch.loading&&!branch.sessions.size;
     notice.textContent=isLoadingEmpty?'正在加载会话…'
       :branch.missingDir?'工作区目录不存在或不可访问，请检查路径后重试'
+      :helperHint?helperHint
       :branch.needsOpen?'远端工作区尚未连接，点击重新连接或新建会话后查看'
       :branch.error?'无法读取会话：'+note(branch.error)
       :branch.loaded&&!branch.sessions.size?(branch.lifecycle==='archived'?'没有已归档的会话':'没有会话'):'';
@@ -1276,7 +1392,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
   async function readActivity(branch){
     if(!branch.ready)return;
     const id=branch.item.id,current=()=>live()&&branches.get(id)===branch;
-    let running,pendingApproval,connectionState=null;
+    let running,pendingApproval,connectionState=null,remoteState=null,remoteDetail=null;
     try{
       const activity=await client.activity(id);
       if(activity instanceof Set){running=activity;pendingApproval=new Set();}
@@ -1286,6 +1402,8 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
         if(activity?.connectionState==='connected'||activity?.connectionState==='connecting'||activity?.connectionState==='disconnected'){
           connectionState=activity.connectionState;
         }
+        if(typeof activity?.remoteState==='string'&&activity.remoteState)remoteState=activity.remoteState;
+        if(typeof activity?.remoteDetail==='string'&&activity.remoteDetail)remoteDetail=activity.remoteDetail;
       }
     }catch(error){
       if(!current())return;
@@ -1304,14 +1422,31 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     if(connChanged){
       applyBranchRow(branch,{...branch.item,connection_state:connectionState});
     }
+    let diagChanged=false;
+    if(!branch.connecting&&!branch.installingHelper){
+      if(connectionState==='connected'){
+        diagChanged=branch.remoteState!==null||branch.remoteDetail!==null;
+        branch.remoteState=null;
+        branch.remoteDetail=null;
+      }else if(connectionState==='disconnected'){
+        if(remoteState!==branch.remoteState||remoteDetail!==branch.remoteDetail){
+          branch.remoteState=remoteState;
+          branch.remoteDetail=remoteDetail;
+          diagChanged=true;
+        }
+      }
+    }
     if(!branch.connecting){
       if(connectionState==='connecting')scheduleConnPoll(id,1500);
       else clearConnPoll(id);
     }
-    if(!connChanged&&sameSet(running,branch.runningSessions)&&sameSet(pendingApproval,branch.pendingApprovalSessions))return;
+    const badgesChanged=!sameSet(running,branch.runningSessions)||!sameSet(pendingApproval,branch.pendingApprovalSessions);
+    if(!connChanged&&!diagChanged&&!badgesChanged)return;
     branch.runningSessions=running;
     branch.pendingApprovalSessions=pendingApproval;
-    mark(branch);if(id===selected?.id)markCurrent();
+    if(diagChanged||connChanged)showSessions(branch);
+    else mark(branch);
+    if(id===selected?.id)markCurrent();
   }
   function publishCurrentSessions(){
     // Authorization and upload recovery can reuse the visible active summaries.
@@ -1396,15 +1531,17 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     const items=doc.createElement('ul'),notice=doc.createElement('p');notice.className='workbench-branch-note';notice.setAttribute('role','status');
     const actions=doc.createElement('div');actions.className='workbench-branch-actions';
     const reconnect=button('重新连接');reconnect.dataset.workspaceReconnect='';reconnect.hidden=true;
+    const installHelper=button('安装 helper');installHelper.dataset.workspaceInstallHelper='';installHelper.hidden=true;
     const more=button('加载更多'),retry=button('重试'),filter=button('已归档会话');more.hidden=retry.hidden=filter.hidden=true;
-    actions.append(reconnect,retry,more,filter);panel.append(items,notice,actions);head.append(toggle,status,tools);li.append(head,panel);
-    const branch={item,li,toggle,panel,add,manage,name,connDot,reconnect,status,items,notice,more,retry,filter,pass:0,connPass:0,ready:false,connecting:false,missingDir:false,needsOpen:false,loading:false,inFlight:false,loaded:false,error:null,collapsed:collapsedByWorkspace[item.id]??true,
+    actions.append(reconnect,installHelper,retry,more,filter);panel.append(items,notice,actions);head.append(toggle,status,tools);li.append(head,panel);
+    const branch={item,li,toggle,panel,add,manage,name,connDot,reconnect,installHelper,status,items,notice,more,retry,filter,pass:0,connPass:0,ready:false,connecting:false,installingHelper:false,remoteState:null,remoteDetail:null,missingDir:false,needsOpen:false,loading:false,inFlight:false,loaded:false,error:null,collapsed:collapsedByWorkspace[item.id]??true,
       searchAutoExpanded:false,searchToggleOverride:null,
       lifecycle:'active',cursor:null,opened:null,sessions:new Map(),activeSessions:[],sessionButtons:new Map(),runningSessions:new Set(),pendingApprovalSessions:new Set()};
     toggle.onclick=()=>toggleBranch(branch);
     add.onclick=()=>void run(()=>open(item.id),null,{create:true,replace:true});
     manage.onclick=()=>{manageTrigger=doc.activeElement??null;void manageWorkspace(item.id);};
     reconnect.onclick=()=>void reconnectRemote(branch);
+    installHelper.onclick=()=>void installRemoteHelper(branch);
     more.onclick=()=>void load(branch,{more:true});retry.onclick=()=>void load(branch,{force:true});
     filter.onclick=()=>{branch.lifecycle=branch.lifecycle==='active'?'archived':'active';branch.sessions.clear();branch.cursor=null;branch.loaded=false;void load(branch,{force:true});};
     return branch;
@@ -1568,7 +1705,7 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
       if(isArchivedWorkspace(row))renderList();
       if(picker){
         renderList();
-        message(known?'该目录已登记为「'+row.name+'」；未重复添加。':'已登记工作区「'+row.name+'」。');
+        message(known?'该目录已登记为「'+row.name+'」；未重复添加。':'已登记工作区「'+row.name+'」。',false,{autoClear:true});
         report(known?'该目录已登记为「'+row.name+'」；未重复添加。':'');
         dialog.close();
         const branch=branches.get(row.id);if(branch){setCollapsed(branch,false);branch.opened=row;void load(branch,{force:true});}return true;
@@ -1687,6 +1824,6 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     const current=selected?{...selected,archived:isArchivedWorkspace(selected)}:null;
     return {total:visible.length,names:visible.map(row=>row.name),current};
   }
-  const api={initialize,setCurrent,open,reconnect:id=>{const branch=branches.get(id);return branch?reconnectRemote(branch):Promise.resolve(false);},reset,showLegacy,message,switchTo,manage:manageWorkspace,setSession,refresh,refreshCurrent,refreshActivity,refreshSessionStatus,noteSessionActivity,noteCurrentLifecycle,resolveLink:hash=>resolveWorkbenchLink(hash,rows),bind,isOpen:()=>dialog.open,chrome};
+  const api={initialize,setCurrent,open,reconnect:id=>{const branch=branches.get(id);return branch?reconnectRemote(branch):Promise.resolve(false);},installHelper:id=>{const branch=branches.get(id);return branch?installRemoteHelper(branch):Promise.resolve(false);},reset,showLegacy,message,switchTo,manage:manageWorkspace,setSession,refresh,refreshCurrent,refreshActivity,refreshSessionStatus,noteSessionActivity,noteCurrentLifecycle,resolveLink:hash=>resolveWorkbenchLink(hash,rows),bind,isOpen:()=>dialog.open,chrome};
   return api;
 }

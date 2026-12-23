@@ -175,6 +175,14 @@ impl EditableSettings {
             .validate()
             .map_err(|_| range_error("runtime", "context_policy.inspection_reasoning_bytes"))?;
         let compaction = &runtime.compaction;
+        if let Some(pct) = compaction.soft_trigger_pct {
+            ranged!(
+                (crate::compaction::SOFT_TRIGGER_PCT_MIN..=crate::compaction::SOFT_TRIGGER_PCT_MAX)
+                    .contains(&pct),
+                "runtime",
+                "compaction.soft_trigger_pct"
+            );
+        }
         ranged!(
             (2..=64).contains(&compaction.l1_keep_recent_messages),
             "runtime",
@@ -300,9 +308,17 @@ pub fn schema() -> Value {
             "runtime.approval_timeout_seconds": integer(1, 2_592_000, "seconds", "Deadline for a human approval."),
             "runtime.skills.extra_dirs": {"type":"object","max_items":8,"description":"Named additional read-only Skills roots. Save absolute paths; aliases keep identities stable."},
             "runtime.skills.disabled": {"type":"array","description":"Source-qualified skill identities disabled for new steps."},
-            "runtime.compaction.enabled": boolean("Enable context compaction for new steps (default on). Soft pressure estimates tokens with a script-aware heuristic (ASCII ~3.6 B/tok, CJK ~4.8 B/tok, other scripts ~4.0 B/tok) plus framing and uses min(80% of model context, window minus reserved output and 65,536 tokens, operator input cap). Compaction also starts at 90% of the conservative hard limit, even when no positive soft threshold exists. The hard limit remains unchanged."),
+            "runtime.compaction.enabled": boolean("Enable context compaction for new steps (default on). Hard gate uses min(effective_window - output_reserve - 256, 80% of model context window). Automatic soft pressure uses 85% of the hard gate (capped at 500,000 tokens on large windows without an explicit context_budget_tokens) unless overridden by soft_trigger_pct."),
             "runtime.compaction.l1_enabled": boolean("Enable L1 result truncation when compaction is enabled."),
             "runtime.compaction.l2_enabled": boolean("Enable automatic and manual L2 summary compaction when compaction is enabled; false never calls the summary model."),
+            "runtime.compaction.soft_trigger_pct": {
+                "type": "integer",
+                "nullable": true,
+                "min": crate::compaction::SOFT_TRIGGER_PCT_MIN,
+                "max": crate::compaction::SOFT_TRIGGER_PCT_MAX,
+                "unit": "percent",
+                "description": "Optional soft-compaction trigger threshold as a percentage of the effective context window (25-72%). Null uses the automatic policy (85% of the hard gate, capped at 500K tokens on large windows without an explicit context_budget_tokens).",
+            },
             "runtime.compaction.l1_keep_recent_messages": integer(2, 64, "messages", "Recent messages never compacted."),
             "runtime.compaction.l1_min_result_bytes": integer(512, 16_777_216, "bytes", "Minimum tool result size eligible for L1 compaction."),
             "runtime.compaction.l1_preview_bytes": integer(256, 65_536, "bytes", "Visible preview bytes kept around a compacted result; must not exceed l1_min_result_bytes."),

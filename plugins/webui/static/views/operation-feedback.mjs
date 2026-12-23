@@ -29,6 +29,7 @@ export function createOperationFeedback(state,document,root){
     const nodes=[];
     for(const [key,item] of list??[]){
       if(item.kind==='input'&&(operations.has(item.id)||(item.inputId&&inputs.has(item.inputId)))){list.delete(key);continue;}
+      if(item.kind==='approval'&&item.stage==='effective'){list.delete(key);continue;}
       if(item.kind==='approval'&&item.stage==='unknown'){
         const status=checks?.get(item.id)?.result;
         if(['approved','denied'].includes(status))update(item,'recorded',{verb:status==='approved'?'批准':'拒绝'});

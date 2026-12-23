@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {webcrypto} from 'node:crypto';
+import {readFileSync} from 'node:fs';
 import {createState,selectSession,approvalChecks,currentModelSelection} from '../../static/state.mjs';
-import {createActions,confirmLogout} from '../../static/actions.mjs';
+import {createActions,confirmLogout,RESUME_STATUS_CLEAR_MS} from '../../static/actions.mjs';
+import {status,STATUS_AUTO_CLEAR_MS} from '../../static/views/dom.mjs';
 import {applyApprovalList,createEvents} from '../../static/events.mjs';
 import {Node,doc} from './fake-dom.mjs';
 const ACK_ID='37c2c51d-17df-420f-a25a-1abfa332dbcb';
@@ -15,7 +17,7 @@ function uploadAck(params){
     content:params.text,images:params.images.map(ackImage),
   }};
 }
-function fixture(handler=async()=>({}),imageUploads=null,documentUploads=null,confirm,onRefresh){
+function fixture(handler=async()=>({}),imageUploads=null,documentUploads=null,confirm,onRefresh,clock=globalThis){
   if(imageUploads)imageUploads={
     readyMetadata:sources=>sources.map(source=>{
       const image=ackImage(source);
@@ -38,7 +40,7 @@ function fixture(handler=async()=>({}),imageUploads=null,documentUploads=null,co
   const calls=[],errors=[],refreshes=[];const rpc={async call(method,params){calls.push({method,params});return handler(method,params);}};
   const actions=createActions({state,rpc,render(){},refresh(){refreshes.push('reconcile');onRefresh?.();},loadSessions(){},onError:(error,target)=>{
     errors.push(error);if(target){node(target).textContent=error.message;node(target).className='status is-error';}
-  },imageUploads,documentUploads,confirm});
+  },imageUploads,documentUploads,confirm,clock});
   return {state,node,calls,errors,refreshes,actions,rpc};
 }
 test('resume without resetting reports a preserved budget stop and keeps context retry success',async()=>{
@@ -61,6 +63,90 @@ test('resume without resetting reports a preserved budget stop and keeps context
     }
   }
 });
+test('resume, stop and slash command banners auto-clear after 4s without wiping newer status or persistent notices',async()=>{
+  const timers=[];
+  const fakeClock={
+    setTimeout(fn,ms){const t={fn,ms,cleared:false,unref(){}};timers.push(t);return t;},
+    clearTimeout(t){if(t)t.cleared=true;},
+  };
+  const f=fixture(async()=>({session:{id:'a'},metadata:{lifecycle:'active'},controls:{user_stopped:false,budget_exhausted:false}}),null,null,undefined,undefined,fakeClock);
+  f.state.data.controls={user_stopped:true};
+  await f.actions.resume();
+  assert.equal(f.node('chat-status').textContent,'恢复请求已记录');
+  assert.equal(timers.length,1);
+  assert.equal(timers[0].ms,RESUME_STATUS_CLEAR_MS);
+  timers[0].fn();
+  assert.equal(f.node('chat-status').textContent,'');
+
+  // Stop uses Chinese copy and auto-clears after 4s.
+  await f.actions.stop('immediate');
+  assert.equal(f.node('chat-status').textContent,'已请求立即停止');
+  assert.equal(timers.length,2);
+  timers[1].fn();
+  assert.equal(f.node('chat-status').textContent,'');
+
+  // Slash command confirmation auto-clears, and a newer error cancels / overrides it.
+  f.node('composer-input').value='/compact';
+  await f.actions.send();
+  assert.equal(f.node('chat-status').textContent,'命令已处理');
+  assert.equal(timers.length,3);
+  f.node('chat-status').textContent='新的错误提示';
+  f.node('chat-status').className='status is-error';
+  timers[2].fn();
+  assert.equal(f.node('chat-status').textContent,'新的错误提示');
+
+  // Normal message send never flashes "提交中…" into #chat-status, and clears a stale error while in flight.
+  let seenDuringSend=null;
+  const fSend=fixture(async()=>{seenDuringSend=fSend.node('chat-status').textContent;return {};},null,null,undefined,undefined,fakeClock);
+  fSend.node('chat-status').textContent='旧的发送错误';
+  fSend.node('chat-status').className='status is-error';
+  fSend.node('composer-input').value='hello';
+  await fSend.actions.send();
+  assert.equal(seenDuringSend,'');
+  assert.equal(fSend.node('chat-status').textContent,'');
+
+  // Stopped-session queued guidance persists (autoClearMs: 0).
+  const timersBeforeQueued=timers.length;
+  fSend.state.data.controls={user_stopped:true};
+  fSend.node('composer-input').value='queued while stopped';
+  await fSend.actions.send();
+  assert.match(fSend.node('chat-status').textContent,/消息已排队/);
+  assert.equal(timers.length,timersBeforeQueued);
+});
+test('status helper auto-clears is-ok notices after 4s, respects opt-out and errors, and styles #chat-status by id',()=>{
+  const timers=[];
+  const fakeClock={
+    setTimeout(fn,ms){const t={fn,ms,cleared:false,unref(){}};timers.push(t);return t;},
+    clearTimeout(t){if(t)t.cleared=true;},
+  };
+  const f=fixture();
+  status('model-status','模型已保存','is-ok',{clock:fakeClock});
+  assert.equal(f.node('model-status').textContent,'模型已保存');
+  assert.equal(timers.length,1);
+  assert.equal(timers[0].ms,STATUS_AUTO_CLEAR_MS);
+  timers[0].fn();
+  assert.equal(f.node('model-status').textContent,'');
+  assert.equal(f.node('model-status').className,'status ');
+
+  // Opt-out with autoClearMs: 0 keeps actionable is-ok notices persistent.
+  status('model-probe-status','探测完成','is-ok',{autoClearMs:0,clock:fakeClock});
+  assert.equal(timers.length,1);
+  assert.equal(f.node('model-probe-status').textContent,'探测完成');
+
+  // An error cancels any pending is-ok timer and stays persistent.
+  status('model-status','保存成功','is-ok',{clock:fakeClock});
+  assert.equal(timers.length,2);
+  status('model-status','保存失败','is-error',{clock:fakeClock});
+  assert.equal(timers[1].cleared,true);
+  timers[1].fn();
+  assert.equal(f.node('model-status').textContent,'保存失败');
+  assert.equal(f.node('model-status').className,'status is-error');
+
+  // CSS targets #chat-status directly so replacing className never drops horizontal padding.
+  const css=readFileSync(new URL('../../static/styles.css',import.meta.url),'utf8');
+  assert.match(css,/#chat-status,\.chat-status\{margin:0!important;padding:/);
+});
+
 test('actual send action keeps unknown slash draft and never submits it as model input',async()=>{
   const f=fixture(async()=>{throw new Error('unknown command');});f.node('composer-input').value='  /unknown preserve  ';
   await f.actions.send();assert.equal(f.calls.length,1);assert.equal(f.calls[0].method,'session.command');assert.equal(f.node('composer-input').value,'  /unknown preserve  ');assert.equal(f.errors.length,1);

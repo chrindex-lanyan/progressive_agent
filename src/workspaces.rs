@@ -1294,8 +1294,8 @@ impl Host {
                 .await
             }
             "workbench.ssh.install_helper" => {
-                let mut args: pa_plugin_protocol::workspace::SshInstallHelperParams =
-                    parse(params)?;
+                let (target_workspace_id, mut args) =
+                    resolve_install_helper_params(&self.registry, params)?;
                 if args.auth_secret.is_none() {
                     args.auth_secret =
                         crate::workspace_backend::resolve_ssh_auth_secret(&args.target);
@@ -1304,32 +1304,87 @@ impl Host {
                 let remote_root = args.target.remote_root.clone();
                 let trust = args.trust_host_key_sha256.clone();
                 let helper_path = args.helper_binary_path.clone();
-                let res = self
+                let mut res = self
                     .ssh_plugin_rpc(
                         pa_plugin_protocol::workspace::METHOD_SSH_INSTALL_HELPER,
                         json!(args),
                         Duration::from_secs(90),
                     )
                     .await?;
-                // Workers run independently; refresh capabilities on any already-open
-                // SSH worker matching this target so degraded workspaces recover live.
-                let live = self.live_workers();
-                let _ = futures_util::future::join_all(live.into_iter().map(|(_, worker)| {
-                    let conn_id = conn_id.clone();
-                    let remote_root = remote_root.clone();
-                    let trust = trust.clone();
-                    let helper_path = helper_path.clone();
-                    async move {
-                        if let Ok(reply) = worker
-                            .ssh_reconnect(&conn_id, &remote_root, trust, helper_path)
-                            .await
-                            && reply.get("reconnected").and_then(Value::as_bool) == Some(true)
-                        {
-                            worker.set_connection_state("connected");
+                // Reconnect the targeted workspace (starting its worker if needed) and
+                // refresh capabilities on any other live SSH worker matching this connection.
+                let mut target_reconnected = false;
+                let mut reconnect_state: Option<Value> = None;
+                let mut reconnect_detail: Option<Value> = None;
+                if let Some(id) = target_workspace_id {
+                    match self.ready_worker(id, true).await {
+                        Ok((worker, _)) => {
+                            let epoch = worker.begin_connecting();
+                            match worker
+                                .ssh_reconnect(
+                                    &conn_id,
+                                    &remote_root,
+                                    trust.clone(),
+                                    helper_path.clone(),
+                                )
+                                .await
+                            {
+                                Ok(reply)
+                                    if reply.get("reconnected").and_then(Value::as_bool)
+                                        == Some(true) =>
+                                {
+                                    worker.finish_connecting(epoch, "connected");
+                                    target_reconnected = true;
+                                }
+                                Ok(reply) => {
+                                    worker.finish_connecting(epoch, "disconnected");
+                                    reconnect_state = reply.get("state").cloned();
+                                    reconnect_detail = reply.get("detail").cloned();
+                                }
+                                Err(err) => {
+                                    worker.finish_connecting(epoch, "disconnected");
+                                    reconnect_detail = Some(json!(err.message));
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            reconnect_detail = Some(json!(err.message));
                         }
                     }
-                }))
-                .await;
+                }
+                let live = self.live_workers();
+                let _ =
+                    futures_util::future::join_all(live.into_iter().filter_map(|(wid, worker)| {
+                        if target_workspace_id == Some(wid) {
+                            return None;
+                        }
+                        let conn_id = conn_id.clone();
+                        let trust = trust.clone();
+                        let helper_path = helper_path.clone();
+                        Some(async move {
+                            if let Ok(reply) =
+                                worker.ssh_reconnect(&conn_id, "", trust, helper_path).await
+                                && reply.get("reconnected").and_then(Value::as_bool) == Some(true)
+                            {
+                                worker.set_connection_state("connected");
+                            }
+                        })
+                    }))
+                    .await;
+                if let Some(id) = target_workspace_id
+                    && let Some(obj) = res.as_object_mut()
+                {
+                    obj.insert("workspace_id".into(), json!(id));
+                    obj.insert("reconnected".into(), json!(target_reconnected));
+                    if !target_reconnected {
+                        if let Some(st) = reconnect_state {
+                            obj.insert("reconnect_state".into(), st);
+                        }
+                        if let Some(detail) = reconnect_detail {
+                            obj.insert("reconnect_detail".into(), detail);
+                        }
+                    }
+                }
                 Ok(res)
             }
             "workbench.ssh.status" => {
@@ -2292,5 +2347,158 @@ async fn send_events(
         ) {
             break;
         }
+    }
+}
+
+fn resolve_install_helper_params(
+    registry: &Registry,
+    params: Value,
+) -> Result<
+    (
+        Option<Uuid>,
+        pa_plugin_protocol::workspace::SshInstallHelperParams,
+    ),
+    RpcError,
+> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct WorkspaceInstallHelper {
+        workspace_id: String,
+        confirm_install: bool,
+        #[serde(default)]
+        trust_host_key_sha256: Option<String>,
+        #[serde(default)]
+        helper_binary_path: Option<String>,
+    }
+    if params.get("workspace_id").is_some() && params.get("target").is_none() {
+        let req: WorkspaceInstallHelper = parse(params)?;
+        if !req.confirm_install {
+            return Err(RpcError::invalid_params(
+                "confirm_install must be true to install or upgrade pa-helper",
+            ));
+        }
+        let id = uuid(&req.workspace_id)?;
+        let record = registry.get(id)?;
+        if record.lifecycle.is_some_and(|life| life.archived) {
+            return Err(RpcError::new(
+                wire::CONFLICT,
+                "workspace is archived; open and restore it explicitly",
+            ));
+        }
+        let Some(target) = record.ssh else {
+            return Err(RpcError::invalid_params(
+                "workspace is not an SSH remote workspace",
+            ));
+        };
+        Ok((
+            Some(id),
+            pa_plugin_protocol::workspace::SshInstallHelperParams {
+                target,
+                confirm_install: true,
+                trust_host_key_sha256: req.trust_host_key_sha256,
+                helper_binary_path: req.helper_binary_path,
+                auth_secret: None,
+            },
+        ))
+    } else {
+        Ok((
+            None,
+            parse::<pa_plugin_protocol::workspace::SshInstallHelperParams>(params)?,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pa_plugin_protocol::workspace::{SshAuthRef, SshTarget};
+
+    fn sample_ssh_target() -> SshTarget {
+        SshTarget {
+            connection_id: "lanyan@192.168.3.32:22".into(),
+            host: "192.168.3.32".into(),
+            port: 22,
+            username: "lanyan".into(),
+            remote_root: "/home/lanyan/gitcode/andren".into(),
+            auth: SshAuthRef::KeyFile {
+                path: "/home/user/.ssh/id_ed25519".into(),
+                passphrase_env: None,
+            },
+            timeout_ms: None,
+        }
+    }
+
+    #[test]
+    fn resolve_install_helper_params_validates_workspace_id_and_preserves_target_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let root = tmp.path().join("workspaces");
+        let local_dir = root.join("local_proj");
+        std::fs::create_dir_all(&local_dir).unwrap();
+
+        let reg = Registry::open(&data, vec![root], vec![], None).unwrap();
+        let local_rec = reg.add(&local_dir.to_string_lossy()).unwrap();
+        let ssh_rec = reg.add_ssh(sample_ssh_target()).unwrap();
+
+        // confirm_install=false must be rejected (ADR-094).
+        let err = resolve_install_helper_params(
+            &reg,
+            json!({ "workspace_id": ssh_rec.id, "confirm_install": false }),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, -32602);
+
+        // Local workspace must be rejected.
+        let err = resolve_install_helper_params(
+            &reg,
+            json!({ "workspace_id": local_rec.id, "confirm_install": true }),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, -32602);
+
+        // Active SSH workspace with confirm_install=true resolves registered target.
+        let (wid, parsed) = resolve_install_helper_params(
+            &reg,
+            json!({
+                "workspace_id": ssh_rec.id,
+                "confirm_install": true,
+                "trust_host_key_sha256": "SHA256:test"
+            }),
+        )
+        .unwrap();
+        assert_eq!(wid, Some(ssh_rec.id));
+        assert!(parsed.confirm_install);
+        assert_eq!(parsed.target.connection_id, "lanyan@192.168.3.32:22");
+        assert_eq!(parsed.target.remote_root, "/home/lanyan/gitcode/andren");
+        assert_eq!(parsed.trust_host_key_sha256.as_deref(), Some("SHA256:test"));
+
+        // Archived SSH workspace must be rejected with CONFLICT.
+        reg.observe(
+            ssh_rec.id,
+            ssh_rec.id,
+            Lifecycle {
+                revision: 1,
+                archived: true,
+            },
+        )
+        .unwrap();
+        let err = resolve_install_helper_params(
+            &reg,
+            json!({ "workspace_id": ssh_rec.id, "confirm_install": true }),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, wire::CONFLICT);
+
+        // Legacy explicit target payload still parses with target_workspace_id = None.
+        let (wid, parsed) = resolve_install_helper_params(
+            &reg,
+            json!({
+                "target": sample_ssh_target(),
+                "confirm_install": true
+            }),
+        )
+        .unwrap();
+        assert_eq!(wid, None);
+        assert!(parsed.confirm_install);
     }
 }

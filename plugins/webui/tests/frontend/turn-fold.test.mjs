@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import {createState,selectSession} from '../../static/state.mjs';
-import {createWorkspaceView,TURN_FOLD_BATCH,TURN_FOLD_WINDOW} from '../../static/views/workspace.mjs';
+import {createWorkspaceView,selectLiveTailRange,TURN_FOLD_BATCH,TURN_FOLD_WINDOW,TURN_LIVE_TAIL,TURN_RULER_LIMIT} from '../../static/views/workspace.mjs';
 import {Node,doc,descendants} from './fake-dom.mjs';
 
 function fixture(t){
@@ -23,7 +24,12 @@ function fixture(t){
   const render=()=>{view.render();return node('transcript-list');};
   const work=transcript=>{
     const groups=descendants(transcript).filter(child=>child.className==='turn-work');
-    return {groups,details:groups.map(group=>descendants(group).find(child=>child.className==='turn-work-details')),body:groups.map(group=>descendants(group).find(child=>child.className==='turn-work-body'))};
+    return {
+      groups,
+      details:groups.map(group=>descendants(group).find(child=>child.className==='turn-work-details')),
+      body:groups.map(group=>descendants(group).find(child=>child.className==='turn-work-body')),
+      tail:groups.map(group=>descendants(group).find(child=>child.className==='turn-work-tail')),
+    };
   };
   return {state,node,view,render,work,set};
 }
@@ -303,4 +309,383 @@ test('earlier completed work segments stay collapsed when a later run starts wit
   assert.equal(details.length, 1);
   assert.equal(details[0].open, false);
   assert.doesNotMatch(details[0].children[0].textContent, /正在工作/);
+});
+
+test('running turns above three steps default collapsed to the latest three and toggle cleanly', t => {
+  const f = fixture(t);
+  f.set('u1', 'user.message', 1, {turn_index: 1, message: {role: 'user', content: '执行多步任务'}});
+  let seq = 2;
+  const addPair = i => {
+    f.set('m' + i, 'model.response', seq++, {run_id: 'run-1', request_duration_ms: 500, message: {
+      role: 'assistant', reasoning_content: '思考 ' + i, content: '',
+      tool_calls: [{id: 'call-' + i, function: {name: 'file_read', arguments: JSON.stringify({path: 'f' + i + '.txt'})}}],
+    }});
+    f.set('r' + i, 'tool.result', seq++, {duration_ms: 500, message: {role: 'tool', tool_call_id: 'call-' + i, content: '结果 ' + i}});
+  };
+  for (let i = 0; i < 3; i++) addPair(i); // 6 work steps total
+  f.state.data = {session: {id: 'turn-session'}, active_run_id: 'run-1', controls: {}, runs: [{id: 'run-1', status: 'active'}]};
+
+  const initial = f.work(f.render());
+  assert.equal(initial.groups.length, 1);
+  assert.equal(initial.details[0].open, false);
+  assert.equal(initial.details[0].dataset.collapsible, 'true');
+  assert.equal(initial.body[0].children.length, 0, 'earlier steps stay unmaterialized while collapsed');
+  assert.equal(initial.tail[0].hidden, false);
+  assert.equal(initial.tail[0].children.length, TURN_LIVE_TAIL);
+  assert.equal(initial.details[0].children[0].textContent, '正在工作 · 已收起 3 步（共 6 步）');
+  assert.doesNotMatch(initial.tail[0].textContent, /思考 0\b/);
+  assert.match(initial.tail[0].textContent, /结果 1\b/);
+  assert.match(initial.tail[0].textContent, /思考 2\b/);
+  assert.match(initial.tail[0].textContent, /结果 2\b/);
+
+  // New step arrives while collapsed: latest-three tail slides and reuses surviving DOM nodes.
+  const keptNode = initial.tail[0].children[2]; // r2
+  addPair(3); // 8 work steps total (m3, r3 added -> tail is r2, m3, r3)
+  const slid = f.work(f.render());
+  assert.equal(slid.tail[0].children.length, TURN_LIVE_TAIL);
+  assert.equal(slid.tail[0].children[0], keptNode, 'surviving tail step reuses DOM node');
+  assert.equal(slid.details[0].children[0].textContent, '正在工作 · 已收起 5 步（共 8 步）');
+  assert.doesNotMatch(slid.tail[0].textContent, /思考 2\b/);
+  assert.match(slid.tail[0].textContent, /结果 3\b/);
+
+  // Manual expand moves into the full sliding body and hides the tail preview.
+  const tailNodeBeforeExpand = slid.tail[0].children[2]; // r3
+  slid.details[0].open = true;
+  slid.details[0].dispatch('toggle');
+  assert.equal(slid.tail[0].hidden, true);
+  assert.equal(slid.tail[0].children.length, 0);
+  assert.equal(slid.body[0].children.length, 8);
+  assert.equal(slid.body[0].children.at(-1), tailNodeBeforeExpand, 'expanding reuses tail DOM nodes');
+  assert.equal(slid.details[0].children[0].textContent, '正在工作 · 共 8 步');
+  assert.match(slid.body[0].textContent, /思考 0\b/);
+
+  // Manual collapse releases earlier DOM and restores the latest-three tail preview.
+  slid.details[0].open = false;
+  slid.details[0].dispatch('toggle');
+  assert.equal(slid.body[0].children.length, 0);
+  assert.equal(slid.tail[0].hidden, false);
+  assert.equal(slid.tail[0].children.length, TURN_LIVE_TAIL);
+  assert.equal(slid.tail[0].children.at(-1), tailNodeBeforeExpand);
+  assert.equal(slid.details[0].children[0].textContent, '正在工作 · 已收起 5 步（共 8 步）');
+});
+
+test('running-to-completed auto-folds untouched turns to zero steps but respects manual expansion', t => {
+  const buildLongRun = () => {
+    const f = fixture(t);
+    f.set('u1', 'user.message', 1, {turn_index: 1, message: {role: 'user', content: '多步检查'}});
+    let seq = 2;
+    for (let i = 0; i < 3; i++) {
+      f.set('m' + i, 'model.response', seq++, {run_id: 'run-1', request_duration_ms: 300, message: {
+        role: 'assistant', reasoning_content: '思考 ' + i, content: '',
+        tool_calls: [{id: 'c-' + i, function: {name: 'file_read', arguments: '{}'}}],
+      }});
+      f.set('r' + i, 'tool.result', seq++, {duration_ms: 300, message: {role: 'tool', tool_call_id: 'c-' + i, content: '结果 ' + i}});
+    }
+    f.state.data = {session: {id: 'turn-session'}, active_run_id: 'run-1', controls: {}, runs: [{id: 'run-1', status: 'active'}]};
+    return {f, nextSeq: seq};
+  };
+
+  // Case A: untouched during run -> folds cleanly to 0 materialized steps when completed.
+  {
+    const {f, nextSeq} = buildLongRun();
+    const live = f.work(f.render());
+    assert.equal(live.tail[0].children.length, TURN_LIVE_TAIL);
+    f.set('a1', 'model.response', nextSeq, {run_id: 'run-1', request_duration_ms: 200, message: {role: 'assistant', content: '全部完成'}});
+    f.state.data = {session: {id: 'turn-session'}, active_run_id: null, controls: {}, runs: [{id: 'run-1', status: 'completed'}]};
+    const done = f.work(f.render());
+    assert.equal(done.details[0].open, false);
+    assert.equal(done.body[0].children.length, 0);
+    assert.equal(done.tail[0].hidden, true);
+    assert.equal(done.tail[0].children.length, 0);
+    assert.match(done.details[0].children[0].textContent, /^已工作/);
+  }
+
+  // Case B: manually expanded during run -> stays expanded when completed.
+  {
+    const {f, nextSeq} = buildLongRun();
+    const live = f.work(f.render());
+    live.details[0].open = true;
+    live.details[0].dispatch('toggle');
+    assert.equal(live.body[0].children.length, 6);
+    f.set('a1', 'model.response', nextSeq, {run_id: 'run-1', request_duration_ms: 200, message: {role: 'assistant', content: '全部完成'}});
+    f.state.data = {session: {id: 'turn-session'}, active_run_id: null, controls: {}, runs: [{id: 'run-1', status: 'completed'}]};
+    const done = f.work(f.render());
+    assert.equal(done.details[0].open, true);
+    assert.equal(done.body[0].children.length, 6);
+    assert.equal(done.tail[0].hidden, true);
+  }
+});
+
+test('long running, failed, stopped, and mid-turn tail windows stay bounded to three steps until expanded', t => {
+  const f = fixture(t);
+  let seq = 1;
+  const pairs = 60; // 120 steps, intentionally without a user row (mid-turn tail window)
+  for (let i = 0; i < pairs; i++) {
+    f.set('m' + i, 'model.response', seq++, {run_id: 'run-1', request_duration_ms: 100, message: {
+      role: 'assistant', reasoning_content: '步骤思考 ' + i, content: '',
+      tool_calls: [{id: 'call-' + i, function: {name: 'file_read', arguments: '{}'}}],
+    }});
+    f.set('r' + i, 'tool.result', seq++, {duration_ms: 100, message: {role: 'tool', tool_call_id: 'call-' + i, content: '步骤结果 ' + i}});
+  }
+  f.state.data = {session: {id: 'turn-session'}, active_run_id: 'run-1', controls: {}, runs: [{id: 'run-1', status: 'active'}]};
+
+  const running = f.work(f.render());
+  assert.equal(running.groups.length, 1);
+  assert.equal(running.details[0].open, false);
+  assert.equal(running.body[0].children.length, 0);
+  assert.equal(running.tail[0].children.length, TURN_LIVE_TAIL);
+  assert.equal(running.details[0].children[0].textContent, '正在工作 · 已收起 117 步（共 120 步）');
+
+  // Expanding a long running turn opens only the latest TURN_FOLD_BATCH (48), never all 120.
+  running.details[0].open = true;
+  running.details[0].dispatch('toggle');
+  assert.ok(running.body[0].children.length <= TURN_FOLD_BATCH + 2);
+  assert.match(running.body[0].textContent, /加载更早过程（还有 72 步）/);
+  assert.match(running.body[0].textContent, /步骤结果 59\b/);
+  assert.doesNotMatch(running.body[0].textContent, /步骤思考 0\b/);
+
+  // Collapsing back releases the batch and shows latest 3; failed/stopped status keeps latest 3 too.
+  running.details[0].open = false;
+  running.details[0].dispatch('toggle');
+  assert.equal(running.body[0].children.length, 0);
+  assert.equal(running.tail[0].children.length, TURN_LIVE_TAIL);
+
+  f.state.data = {session: {id: 'turn-session'}, active_run_id: null, controls: {}, runs: [{id: 'run-1', status: 'failed'}]};
+  const failed = f.work(f.render());
+  assert.equal(failed.details[0].open, false);
+  assert.equal(failed.details[0].dataset.collapsible, 'true');
+  assert.equal(failed.details[0].children[0].textContent, '本轮失败 · 已收起 117 步（共 120 步）');
+  assert.equal(failed.tail[0].children.length, TURN_LIVE_TAIL);
+
+  f.state.data = {session: {id: 'turn-session'}, active_run_id: null, controls: {user_stopped: true}, runs: [{id: 'run-1', status: 'stopped'}]};
+  const stopped = f.work(f.render());
+  assert.equal(stopped.details[0].open, false);
+  assert.equal(stopped.details[0].children[0].textContent, '已停止 · 已收起 117 步（共 120 步）');
+  assert.equal(stopped.tail[0].children.length, TURN_LIVE_TAIL);
+});
+
+test('multi-tool batch tracks the active executing frontier instead of unstarted trailing calls', t => {
+  const f = fixture(t);
+  f.set('u1', 'user.message', 1, {turn_index: 1, message: {role: 'user', content: '批量读文件'}});
+  f.set('m0', 'model.response', 2, {run_id: 'run-1', request_duration_ms: 200, message: {
+    role: 'assistant', reasoning_content: '第一步规划', content: '',
+    tool_calls: [{id: 'c0', function: {name: 'file_list', arguments: '{}'}}],
+  }});
+  f.set('r0', 'tool.result', 3, {duration_ms: 100, message: {role: 'tool', tool_call_id: 'c0', content: 'dir'}});
+  f.set('m1', 'model.response', 4, {run_id: 'run-1', request_duration_ms: 200, message: {
+    role: 'assistant', reasoning_content: '批量读取六个文件', content: '',
+    tool_calls: [1, 2, 3, 4, 5, 6].map(n => ({id: 'b' + n, function: {name: 'file_read', arguments: JSON.stringify({path: `file-${n}.txt`})}})),
+  }});
+  f.state.data = {session: {id: 'turn-session'}, active_run_id: 'run-1', controls: {}, runs: [{id: 'run-1', status: 'active'}]};
+
+  // Before any result in the 6-tool batch arrives, show [r0, m1, b1(pending)], not unstarted b4..b6.
+  let view = f.work(f.render());
+  assert.equal(view.tail[0].children.length, TURN_LIVE_TAIL);
+  assert.equal(view.tail[0].dataset.hasEarlier, 'true');
+  assert.equal(view.tail[0].dataset.hasQueued, 'true');
+  assert.match(view.tail[0].textContent, /批量读取六个文件/);
+  assert.match(view.tail[0].textContent, /file-1\.txt/);
+  assert.doesNotMatch(view.tail[0].textContent, /file-6\.txt/);
+  assert.equal(view.details[0].children[0].textContent, '正在工作 · 已收起 1 步 · 待执行 5 步（共 9 步）');
+
+  // After b1 finishes, frontier slides to [m1, b1(done), b2(pending)].
+  f.set('rb1', 'tool.result', 5, {duration_ms: 120, message: {role: 'tool', tool_call_id: 'b1', content: 'body-1'}});
+  view = f.work(f.render());
+  assert.match(view.tail[0].textContent, /file-1\.txt/);
+  assert.match(view.tail[0].textContent, /file-2\.txt/);
+  assert.doesNotMatch(view.tail[0].textContent, /file-6\.txt/);
+  assert.equal(view.details[0].children[0].textContent, '正在工作 · 已收起 2 步 · 待执行 4 步（共 9 步）');
+
+  // After b2..b5 finish, frontier reaches [b4(done), b5(done), b6(pending)] with 0 queued after.
+  for (let n = 2; n <= 5; n++) {
+    f.set('rb' + n, 'tool.result', 4 + n, {duration_ms: 100, message: {role: 'tool', tool_call_id: 'b' + n, content: 'body-' + n}});
+  }
+  view = f.work(f.render());
+  assert.equal(view.tail[0].dataset.hasEarlier, 'true');
+  assert.equal(view.tail[0].dataset.hasQueued, 'false');
+  assert.match(view.tail[0].textContent, /file-4\.txt/);
+  assert.match(view.tail[0].textContent, /file-5\.txt/);
+  assert.match(view.tail[0].textContent, /file-6\.txt/);
+  assert.equal(view.details[0].children[0].textContent, '正在工作 · 已收起 6 步（共 9 步）');
+
+  // Pure helper edge case: all-pending first batch keeps start=0 (no top mist) and shows first 3 calls.
+  const allPending = [1, 2, 3, 4, 5].map(n => ({row: {call: {id: 'p' + n}}}));
+  assert.deepEqual(selectLiveTailRange(allPending, 3), {start: 0, end: 3});
+});
+
+test('collapsed live tail CSS applies bottom-to-top mist fade when earlier steps are folded', () => {
+  const styles = readFileSync(new URL('../../static/styles.css', import.meta.url), 'utf8');
+  assert.match(styles, /\.turn-work-tail\[data-has-earlier="true"\]\{[^}]*-webkit-mask-image:linear-gradient\(to bottom,/);
+  assert.match(styles, /\.turn-work-tail\[data-has-earlier="true"\]\{[^}]*mask-image:linear-gradient\(to bottom,/);
+  assert.match(styles, /\.turn-work-tail\[data-has-earlier="true"\]>:nth-last-child\(3\)\{opacity:\.62\}/);
+  assert.match(styles, /\.turn-work-tail\[data-has-earlier="true"\]>:nth-last-child\(2\)\{opacity:\.82\}/);
+  assert.match(styles, /\.turn-work-tail\[data-has-earlier="true"\]>:nth-last-child\(1\)\{opacity:1\}/);
+});
+
+test('turn ruler shows at most the latest ten turns with tooltips, top fade, and click-to-jump', t => {
+  const f = fixture(t);
+  const scroller = f.node('conversation-scroll');
+  const ruler = f.node('turn-ruler');
+  scroller.getBoundingClientRect = () => ({top: 100, bottom: 500, height: 400});
+
+  // Single turn keeps the ruler hidden.
+  f.set('u1', 'user.message', 1, {turn_index: 1, message: {role: 'user', content: '第一轮问题'}});
+  f.set('a1', 'model.response', 2, {run_id: 'r1', message: {role: 'assistant', content: '回答 1'}});
+  f.render();
+  assert.equal(ruler.hidden, true);
+  assert.equal(ruler.children.length, 0);
+
+  // 14 turns -> ruler caps to the latest 10 (turns 5..14) with top fade enabled.
+  let seq = 3;
+  for (let turn = 2; turn <= 14; turn++) {
+    f.set('u' + turn, 'user.message', seq++, {turn_index: turn, message: {role: 'user', content: `第${turn}轮需求说明`}});
+    f.set('a' + turn, 'model.response', seq++, {run_id: 'r' + turn, message: {role: 'assistant', content: '回答 ' + turn}});
+  }
+  const transcript = f.render();
+  assert.equal(ruler.hidden, false);
+  assert.equal(ruler.children.length, TURN_RULER_LIMIT);
+  assert.equal(ruler.dataset.fadeTop, 'true');
+  assert.equal(ruler.dataset.hasEarlier, 'true');
+  assert.deepEqual(
+    ruler.children.map(btn => btn.dataset.turnNumber),
+    ['5', '6', '7', '8', '9', '10', '11', '12', '13', '14'],
+  );
+  // Hover tooltip carries turn number and prompt preview without duplicating native title; latest turn starts active.
+  assert.equal(ruler.children[0].getAttribute('title'), null);
+  assert.match(ruler.children[0].getAttribute('aria-label'), /第 5 轮 · 第5轮需求说明$/);
+  assert.match(ruler.children[0].textContent, /第 5 轮/);
+  assert.match(ruler.children.at(-1).className, /\bis-active\b/);
+  assert.equal(ruler.children.at(-1).getAttribute('aria-current'), 'location');
+
+  // Clicking turn 7 scrolls directly to turn 7's divider and updates active indicator.
+  const turn7Divider = transcript.children.find(child => child.className === 'turn-divider' && /第 7 轮/.test(child.textContent));
+  assert.ok(turn7Divider);
+  scroller.scrollTop = 900;
+  turn7Divider.getBoundingClientRect = () => ({top: 260, bottom: 280});
+  const turn7Btn = ruler.children.find(btn => btn.dataset.turnNumber === '7');
+  turn7Btn.onclick();
+  // 900 + (260 - 100) - 12 = 1048
+  assert.equal(scroller.scrollTop, 1048);
+  assert.match(turn7Btn.className, /\bis-active\b/);
+  assert.equal(turn7Btn.getAttribute('aria-current'), 'location');
+  assert.doesNotMatch(ruler.children.at(-1).className, /\bis-active\b/);
+
+  // Clearing session hides and empties the ruler.
+  selectSession(f.state, null);
+  f.render();
+  assert.equal(ruler.hidden, true);
+  assert.equal(ruler.children.length, 0);
+
+  // CSS rules define top-3 progressive tick fade and Material button reset with zero hex.
+  const styles = readFileSync(new URL('../../static/styles.css', import.meta.url), 'utf8');
+  assert.match(styles, /\.turn-ruler\[data-fade-top="true"\] \.turn-ruler-item:nth-child\(1\):not\(\.is-active\) \.turn-ruler-tick\{opacity:\.26\}/);
+  assert.match(styles, /\.turn-ruler\[data-fade-top="true"\] \.turn-ruler-item:nth-child\(2\):not\(\.is-active\) \.turn-ruler-tick\{opacity:\.48\}/);
+  assert.match(styles, /\.turn-ruler\[data-fade-top="true"\] \.turn-ruler-item:nth-child\(3\):not\(\.is-active\) \.turn-ruler-tick\{opacity:\.72\}/);
+});
+
+test('turn ruler preserves bottom-clamped jumps, clears off-screen active state, avoids fake numbers, and live fold never teleports to top', t => {
+  const f = fixture(t);
+  const scroller = f.node('conversation-scroll');
+  const ruler = f.node('turn-ruler');
+  scroller.getBoundingClientRect = () => ({top: 100, bottom: 500, height: 400});
+  scroller.clientHeight = 400;
+  scroller.scrollHeight = 1400;
+
+  // Tail window with older history and only 3 unnumbered user turns:
+  // must NOT fabricate "第 1 轮" and must NOT fade the latest turn.
+  f.state.capabilities.add('session.transcript.window');
+  f.state.timeline.liveBefore = '99';
+  let seq = 100;
+  for (let i = 1; i <= 3; i++) {
+    f.set('old-u' + i, 'user.message', seq++, {message: {role: 'user', content: `尾巴轮 ${i}`}});
+    f.set('old-a' + i, 'model.response', seq++, {run_id: 'or' + i, message: {role: 'assistant', content: `回复 ${i}`}});
+  }
+  const tailTranscript = f.render();
+  assert.equal(ruler.hidden, false);
+  assert.equal(ruler.dataset.fadeTop, 'false');
+  assert.equal(ruler.children[0].dataset.turnNumber, '');
+  assert.match(ruler.children[0].textContent, /对话轮次/);
+  assert.doesNotMatch(ruler.children[0].textContent, /第 1 轮/);
+
+  // Bottom-clamped jump to the 2nd turn (below cutoff at bottom) stays pinned across scroll sync,
+  // and scrolling well above all ruler turns clears active highlight instead of selecting an off-screen turn.
+  const divs = tailTranscript.children.filter(c => c.className === 'turn-divider');
+  assert.equal(divs.length, 3);
+  scroller.scrollTop = 1000;
+  divs[0].getBoundingClientRect = () => ({top: 110, bottom: 130});
+  divs[1].getBoundingClientRect = () => ({top: 320, bottom: 340});
+  divs[2].getBoundingClientRect = () => ({top: 420, bottom: 440});
+  // Clicking turn 2 sets scrollTop (clamped in test to 1000 via getter/setter simulation) and keeps turn 2 active on scroll event.
+  let pinnedTop = 1000;
+  Object.defineProperty(scroller, 'scrollTop', {
+    configurable: true,
+    get: () => pinnedTop,
+    set: v => { pinnedTop = Math.min(1000, Math.max(0, v)); },
+  });
+  ruler.children[1].onclick();
+  assert.match(ruler.children[1].className, /\bis-active\b/);
+  scroller.dispatch('scroll', {target: scroller});
+  assert.match(ruler.children[1].className, /\bis-active\b/, 'scroll sync must not snap bottom-clamped ruler jump back');
+
+  // Scroll up above all ruler turns -> all ruler rects are below pane.bottom (500) -> no active tick.
+  pinnedTop = 0;
+  divs[0].getBoundingClientRect = () => ({top: 620, bottom: 640});
+  divs[1].getBoundingClientRect = () => ({top: 820, bottom: 840});
+  divs[2].getBoundingClientRect = () => ({top: 980, bottom: 1000});
+  scroller.dispatch('scroll', {target: scroller});
+  assert.ok(ruler.children.every(btn => !btn.className.includes('is-active')));
+
+  // Live fold auto-collapse from 3 tail steps to 0 on completion uses .turn-work group anchor,
+  // never teleporting scrollTop to 0; and stopped unfinished batch shows "未执行".
+  const f2 = fixture(t);
+  const sc2 = f2.node('conversation-scroll');
+  sc2.getBoundingClientRect = () => ({top: 100, bottom: 500, height: 400});
+  sc2.clientHeight = 400;
+  sc2.scrollHeight = 1600;
+  sc2.scrollTop = 650;
+  f2.state.data = {
+    session: {id: 's1'},
+    active_run_id: 'r-live',
+    controls: {},
+    runs: [{id: 'r-live', status: 'running'}],
+  };
+  f2.set('u1', 'user.message', 1, {turn_index: 1, message: {role: 'user', content: 'run'}});
+  f2.set('m1', 'model.response', 2, {
+    run_id: 'r-live',
+    message: {
+      role: 'assistant',
+      tool_calls: Array.from({length: 6}, (_, i) => ({id: 'c' + i, function: {name: 'file.read', arguments: '{}'}})),
+    },
+  });
+  f2.set('t0', 'tool.result', 3, {run_id: 'r-live', duration_ms: 80, message: {role: 'tool', tool_call_id: 'c0', content: 'a'}});
+  const liveTranscript = f2.render();
+  const groupNode = liveTranscript.children.find(c => c.className === 'turn-work');
+  assert.ok(groupNode);
+  // Stop run with unfinished batch -> label says "未执行" rather than "待执行".
+  f2.state.data = {
+    session: {id: 's1'},
+    active_run_id: null,
+    controls: {user_stopped: true},
+    runs: [{id: 'r-live', status: 'stopped'}],
+  };
+  f2.render();
+  assert.match(groupNode.textContent, /未执行 \d+ 步/);
+  assert.doesNotMatch(groupNode.textContent, /待执行/);
+
+  // Simulate user holding scroll while only the group's tail is visible, then turn completes and auto-folds tail to 0.
+  sc2.scrollTop = 650;
+  sc2.dispatch('wheel', {deltaY: -40, target: sc2});
+  const tailNode = groupNode.children.find(c => c.className === 'turn-work-tail');
+  assert.ok(tailNode && tailNode.children.length > 0);
+  tailNode.children[0].getBoundingClientRect = () => ({top: 220, bottom: 380});
+  groupNode.getBoundingClientRect = () => ({top: 180, bottom: 420});
+  f2.state.data = {
+    session: {id: 's1'},
+    active_run_id: null,
+    controls: {},
+    runs: [{id: 'r-live', status: 'completed'}],
+  };
+  f2.set('final', 'model.response', 4, {run_id: 'r-live', message: {role: 'assistant', content: 'done'}});
+  f2.render();
+  assert.equal(sc2.scrollTop, 650, 'auto-folding live tail on completion must not teleport scrollTop to 0');
 });

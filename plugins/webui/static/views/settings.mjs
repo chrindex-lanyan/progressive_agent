@@ -169,8 +169,8 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
     }
     return '';
   }
-  function note(text = '', kind = '') {
-    if ($('global-settings-status')) status('global-settings-status', text, kind);
+  function note(text = '', kind = '', opts = null) {
+    if ($('global-settings-status')) status('global-settings-status', text, kind, opts);
   }
   function sync() {
     const ready = available() && !unavailable && busy === null;
@@ -331,7 +331,7 @@ function createGlobalSettingsView(state, {rpc, onAuthError = () => {}, onChange 
           + (Object.hasOwn(latest.values, 'blackboard_enabled_by_default') ? '；新会话默认启用大黑板：' + setting(latest.values.blackboard_enabled_by_default) : '')
           + (Object.hasOwn(latest.values, 'ai_approval') ? '；AI 自动审批：' + setting(latest.values.ai_approval) : '')
           + (Object.hasOwn(latest.values, 'web_read_proxy') ? '；网页读取代理：' + (latest.values.web_read_proxy || '直连') : '') + '。';
-        note('服务端当前：' + actual + '草稿已保留，请核对后保存或放弃。', 'is-ok');
+        note('服务端当前：' + actual + '草稿已保留，请核对后保存或放弃。', 'is-ok', {autoClearMs: 0});
       } else {
         note();
       }
@@ -1103,12 +1103,12 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
         const [view, plugin, manager] = modules;
         const options = {rpc, onError, onDirty: renderDirty, onBusyChange: syncButtons};
         if (tab === 'mcp') {
-          mcp = view.createMcpSettingsView(state, {...options, onStatus: (text, kind) => {
-            if (activeTab === 'mcp') status('settings-status', text, kind);
+          mcp = view.createMcpSettingsView(state, {...options, onStatus: (text, kind, opts) => {
+            if (activeTab === 'mcp') status('settings-status', text, kind, opts);
           }});
         } else if (tab === 'ingress') {
-          ingress = view.createIngressView(state, {...options, onStatus: (text, kind) => {
-            if (activeTab === 'ingress') status('settings-status', text, kind);
+          ingress = view.createIngressView(state, {...options, onStatus: (text, kind, opts) => {
+            if (activeTab === 'ingress') status('settings-status', text, kind, opts);
           }});
           pluginStatus = plugin.createPluginStatusView(state, {rpc});
           pluginManager = manager.createPluginManagerView(state, {
@@ -2360,7 +2360,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     clearCredentialKeys.add(providerKey);
     recomputeDirty();
     renderProviders();
-    status('settings-status', '保存时将清除该服务商已保存的密钥；不会删除外部文件。', 'is-ok');
+    status('settings-status', '保存时将清除该服务商已保存的密钥；不会删除外部文件。', 'is-ok', {autoClearMs: 0});
   }
   function selectRailProvider(key, modelKey = null) {
     railProviderKey = key; railModelKey = modelKey;
@@ -2836,7 +2836,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       // now-stale pending write/clear claims from the credential summaries.
       renderDirty(); syncButtons();
       showCredentialReadBackWait(new Set([...credentialProviderIds, ...clearProviderIds]));
-      status('settings-status', PROVIDER_READBACK_PENDING, 'is-ok');
+      status('settings-status', PROVIDER_READBACK_PENDING, 'is-ok', {autoClearMs: 0});
       let fresh = null;
       try { fresh = await callGlobalOrScoped('provider.settings.get', {}); }
       catch (error) { if (error?.status === 401) throw error; }
@@ -2903,7 +2903,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       source = typeof result.source === 'string' ? result.source : 'config';
       renderDirty(); syncButtons();
       showCredentialReadBackWait();
-      status('settings-status', PROVIDER_READBACK_PENDING, 'is-ok');
+      status('settings-status', PROVIDER_READBACK_PENDING, 'is-ok', {autoClearMs: 0});
       const fresh = await callGlobalOrScoped('provider.settings.get', {});
       if (!current(request)) return;
       const catalog = editableFrom(fresh, 'provider.settings.get');
@@ -2936,18 +2936,13 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     const body = settingsScrollBody();
     if (body) body.scrollTop = 0;
   }
-  function collapseFeedback() {
-    if (activeTab === 'ingress' && !ingressAvailable()) status('settings-plugin-status-note', '已收起本页详情。', 'is-ok');
-    else status('settings-status', '已收起本页详情。', 'is-ok');
-  }
-  function collapseAll({quiet = false} = {}) {
+  function collapseAll() {
     collapseAllProviders();
     harness?.collapseDetails();
     mcp?.collapseDetails();
     for (const details of doc?.querySelectorAll?.('#settings-dialog details') ?? []) details.open = false;
     if (draft) renderProviders();
     renderDirty(); syncButtons(); scrollSettingsTop();
-    if (!quiet) collapseFeedback();
   }
   function hasWorkspaceDirty() { return !!((loaded && dirty) || harness?.isDirty() || ingress?.isDirty() || mcp?.isDirty()); }
   function hasDirty() { return hasWorkspaceDirty() || globalSettings.hasDirty(); }
@@ -3210,7 +3205,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       if (!discoveryCapability) {
         const hadDiscovery = !!discovery;
         closeDiscovery({silent: true});
-        if (hadDiscovery) status('settings-status', '服务端不再声明 provider.models.discover；发现功能已禁用，服务商设置仍可保存。', 'is-ok');
+        if (hadDiscovery) status('settings-status', '服务端不再声明 provider.models.discover；发现功能已禁用，服务商设置仍可保存。', 'is-ok', {autoClearMs: 0});
       }
     }
     lastDiscoveryCapability = discoveryCapability;
@@ -3279,6 +3274,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
         harness.renderSystem?.();
         harness.renderSkillDiagnostics?.();
       }
+      if (activeTab === 'runtime' && isOpen()) harness.renderCompactionThreshold?.();
     } else {
       lastSystemSignature = null;
     }

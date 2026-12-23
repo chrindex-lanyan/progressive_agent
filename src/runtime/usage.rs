@@ -261,7 +261,14 @@ pub(super) fn project(
             history,
             predicted_compaction_trigger(
                 model_window,
-                last_main_output_reserve.or(max_output_tokens),
+                effective_predicted_output_reserve(
+                    model_window,
+                    max_output_tokens,
+                    max_output_source,
+                    last_main_output_reserve,
+                    last_main_selection,
+                    configuration.get("selection").filter(|value| !value.is_null()),
+                ),
                 configured_budget,
                 last_main_request_bytes,
                 resolve_current_input_tokens(
@@ -277,6 +284,7 @@ pub(super) fn project(
                     last_main_request_bytes,
                 ),
                 settings.compaction.enabled,
+                settings.compaction.soft_trigger_pct,
             ),
         ),
     })
@@ -374,21 +382,17 @@ fn predicted_compaction_trigger(
     current_request_bytes: Option<u64>,
     current_input: (Option<u64>, Option<&'static str>),
     enabled: bool,
+    soft_trigger_pct: Option<u8>,
 ) -> Option<(u64, Value)> {
     let window = model_window?;
     let reserve = max_output_tokens
         .and_then(|v| u32::try_from(v).ok())
         .unwrap_or(0);
-    let budget = crate::compaction::ContextBudget::new(window, reserve, operator_cap);
+    let budget = crate::compaction::ContextBudget::new(window, reserve, operator_cap)
+        .with_soft_trigger_pct(soft_trigger_pct);
     let strict_limit_tokens = budget.main_strict_limit();
-    let soft_limit_ratio = budget.soft_pressure_token_limit();
-    let pressure_threshold_tokens = crate::compaction::pressure_threshold(
-        budget.model_window,
-        budget.output_reserve,
-        budget.input_budget_tokens() as usize,
-    );
-    let soft_pressure_tokens =
-        pressure_threshold_tokens.map_or(soft_limit_ratio, |pt| (pt as u64).min(soft_limit_ratio));
+    let soft_pressure_tokens = budget.soft_pressure_token_limit();
+    let pressure_threshold_tokens = (soft_pressure_tokens > 0).then_some(soft_pressure_tokens);
     let (current_input_tokens, current_source) = current_input;
     let soft_pressure_percent = match (current_input_tokens, soft_pressure_tokens) {
         (Some(current), soft) if soft > 0 => {
@@ -417,6 +421,58 @@ fn predicted_compaction_trigger(
             "soft_pressure_percent": soft_pressure_percent,
         }),
     ))
+}
+
+fn effective_predicted_output_reserve(
+    model_window: Option<u32>,
+    max_output_tokens: Option<u64>,
+    max_output_source: &str,
+    last_main_output_reserve: Option<u64>,
+    last_main_selection: Option<&Value>,
+    current_selection: Option<&Value>,
+) -> Option<u64> {
+    if let Some(reserve) = last_main_output_reserve
+        && (current_selection.is_none() || last_main_selection == current_selection)
+    {
+        return Some(reserve);
+    }
+    let raw = max_output_tokens?;
+    if max_output_source == "default_fallback"
+        && let Some(window) = model_window
+    {
+        let default_cap = u64::from(crate::providers::catalog::DEFAULT_OUTPUT_TOKENS);
+        let quarter_window = u64::from((window / 4).max(1));
+        return Some(raw.min(default_cap).min(quarter_window));
+    }
+    Some(raw)
+}
+
+fn snapshot_input_estimate(event: &JournalEvent, field: &str) -> Option<u64> {
+    let total = event.payload[field].as_u64()?;
+    if event.payload["context_estimator"]
+        .as_str()
+        .is_some_and(|e| e == crate::compaction::ESTIMATOR || e.contains("_plus_output_plus_256"))
+    {
+        let reserve = event.payload["provider_config"]["max_output_tokens"]
+            .as_u64()
+            .unwrap_or(0);
+        Some(total.saturating_sub(reserve).saturating_sub(256))
+    } else {
+        Some(total)
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum CompactionRunSig {
+    Pv3 {
+        transforms: u64,
+        replaced_bytes: Option<u64>,
+    },
+    Pv4 {
+        summary_asset: String,
+        l1_transforms: Option<u64>,
+        l1_replaced_bytes: Option<u64>,
+    },
 }
 
 fn compaction_projection(history: &[JournalEvent], predicted: Option<(u64, Value)>) -> Value {
@@ -449,8 +505,28 @@ fn compaction_projection(history: &[JournalEvent], predicted: Option<(u64, Value
         }
     }
     let mut history_rows: Vec<Value> = Vec::new();
-    let mut last_pv3_signature: Option<(Option<u64>, Option<u64>)> = None;
+    let mut last_compaction_sig: Option<CompactionRunSig> = None;
     for event in history {
+        if event.kind == "context.summary" && event.payload["status"] != "ok" {
+            let status = event.payload["status"].as_str().unwrap_or("unknown");
+            let mode = match event.payload["mode"].as_str() {
+                Some("manual") => "manual",
+                _ => "automatic",
+            };
+            let reason = event.payload["reason"]
+                .as_str()
+                .or_else(|| event.payload["error"]["code"].as_str());
+            history_rows.push(json!({
+                "seq": event.seq,
+                "created_at": event.created_at,
+                "mode": mode,
+                "trigger": if mode == "manual" { "manual" } else { "automatic" },
+                "outcome": status,
+                "reason": reason,
+            }));
+            last_compaction_sig = None;
+            continue;
+        }
         if event.kind == "request.snapshot" && event.payload["purpose"] == "context_summary" {
             summary_requests = summary_requests.saturating_add(1);
         }
@@ -465,7 +541,7 @@ fn compaction_projection(history: &[JournalEvent], predicted: Option<(u64, Value
         let version = event.payload["projection_version"].as_u64();
         if !matches!(version, Some(3 | 4)) {
             if is_main {
-                last_pv3_signature = None;
+                last_compaction_sig = None;
             }
             continue;
         }
@@ -482,11 +558,13 @@ fn compaction_projection(history: &[JournalEvent], predicted: Option<(u64, Value
         } else {
             Value::Null
         };
+        let before_input = snapshot_input_estimate(event, "context_estimate_before_tokens");
+        let after_input = snapshot_input_estimate(event, "context_estimate_tokens");
         let plan = json!({
             "projection_version": version,
             "format_version": event.payload["context_plan_format_version"],
-            "before_estimate_tokens": event.payload["context_estimate_before_tokens"],
-            "after_estimate_tokens": event.payload["context_estimate_tokens"],
+            "before_estimate_tokens": before_input,
+            "after_estimate_tokens": after_input,
             "l1": {
                 "applied": summary["l1"]["transforms"],
                 "replaced_bytes": summary["l1"]["replaced_bytes"],
@@ -497,9 +575,7 @@ fn compaction_projection(history: &[JournalEvent], predicted: Option<(u64, Value
             .as_str()
             .unwrap_or("")
             .to_owned();
-        let before_bytes = event.payload["context_estimate_before_tokens"].as_u64();
-        let after_bytes = event.payload["context_estimate_tokens"].as_u64();
-        let saved_bytes = match (before_bytes, after_bytes) {
+        let saved_input = match (before_input, after_input) {
             (Some(before), Some(after)) => Some(before.saturating_sub(after)),
             _ => None,
         };
@@ -518,67 +594,69 @@ fn compaction_projection(history: &[JournalEvent], predicted: Option<(u64, Value
             .or_else(|| summary["l1"]["transforms"].as_u64());
         let l1_replaced_bytes = summary["l1"]["replaced_bytes"].as_u64();
         let row_unit = "tokens";
-        let reserve = event.payload["provider_config"]["max_output_tokens"]
-            .as_u64()
-            .unwrap_or(0);
-        let before_input_for_gate =
-            before_bytes.map(|b| b.saturating_sub(reserve).saturating_sub(256));
         let trigger = if row_mode == "manual" {
             "manual"
-        } else if matches!((before_input_for_gate, strict_limit_bytes), (Some(b), Some(limit)) if limit > 0 && b > limit)
+        } else if matches!((before_input, strict_limit_bytes), (Some(b), Some(limit)) if limit > 0 && b > limit)
         {
             "hard_gate"
         } else {
             "soft_pressure"
         };
-        let l1_reused = if version == Some(3) {
-            let sig = (l1_transforms, l1_replaced_bytes);
-            let reused = last_pv3_signature
-                .is_some_and(|prev| prev == sig && l1_transforms.is_some_and(|n| n > 0));
-            last_pv3_signature = Some(sig);
-            reused
+        let sig = if version == Some(3) {
+            l1_transforms
+                .filter(|&n| n > 0)
+                .map(|transforms| CompactionRunSig::Pv3 {
+                    transforms,
+                    replaced_bytes: l1_replaced_bytes,
+                })
+        } else if !summary_asset.is_empty() {
+            Some(CompactionRunSig::Pv4 {
+                summary_asset: summary_asset.clone(),
+                l1_transforms,
+                l1_replaced_bytes,
+            })
         } else {
-            last_pv3_signature = None;
+            None
+        };
+        let fold_into_previous = if row_mode == "manual" {
             false
+        } else {
+            match (&sig, &last_compaction_sig) {
+                (Some(curr @ CompactionRunSig::Pv3 { .. }), Some(prev)) => curr == prev,
+                (Some(curr @ CompactionRunSig::Pv4 { .. }), Some(prev)) => {
+                    l2_reused == Some(true) && curr == prev
+                }
+                _ => false,
+            }
         };
-        history_rows.push(json!({
-            "seq": event.seq,
-            "created_at": event.created_at,
-            "projection_version": version,
-            "mode": row_mode,
-            "trigger": trigger,
-            "outcome": if l2_reused == Some(true) || l1_reused { "reused" } else { "applied" },
-            "unit": row_unit,
-            "before_bytes": before_bytes,
-            "after_bytes": after_bytes,
-            "saved_bytes": saved_bytes,
-            "l1_transforms": l1_transforms,
-            "l1_replaced_bytes": l1_replaced_bytes,
-            "l2_covered_count": if version == Some(4) { summary["l2"]["covered"]["count"].as_u64() } else { None },
-            "l2_reused": l2_reused,
-        }));
-        plans.push((event.event_id, summary_asset, plan));
-    }
-    for event in history {
-        if event.kind != "context.summary" || event.payload["status"] == "ok" {
-            continue;
+        if fold_into_previous && let Some(prev_row) = history_rows.last_mut() {
+            let next_count = prev_row["reused_steps"]
+                .as_u64()
+                .unwrap_or(0)
+                .saturating_add(1);
+            prev_row["reused_steps"] = json!(next_count);
+            prev_row["latest_seq"] = json!(event.seq);
+            prev_row["latest_created_at"] = json!(event.created_at);
+        } else {
+            history_rows.push(json!({
+                "seq": event.seq,
+                "created_at": event.created_at,
+                "projection_version": version,
+                "mode": row_mode,
+                "trigger": trigger,
+                "outcome": if l2_reused == Some(true) { "reused" } else { "applied" },
+                "unit": row_unit,
+                "before_bytes": before_input,
+                "after_bytes": after_input,
+                "saved_bytes": saved_input,
+                "l1_transforms": l1_transforms,
+                "l1_replaced_bytes": l1_replaced_bytes,
+                "l2_covered_count": if version == Some(4) { summary["l2"]["covered"]["count"].as_u64() } else { None },
+                "l2_reused": l2_reused,
+            }));
+            last_compaction_sig = sig;
         }
-        let status = event.payload["status"].as_str().unwrap_or("unknown");
-        let mode = match event.payload["mode"].as_str() {
-            Some("manual") => "manual",
-            _ => "automatic",
-        };
-        let reason = event.payload["reason"]
-            .as_str()
-            .or_else(|| event.payload["error"]["code"].as_str());
-        history_rows.push(json!({
-            "seq": event.seq,
-            "created_at": event.created_at,
-            "mode": mode,
-            "trigger": if mode == "manual" { "manual" } else { "automatic" },
-            "outcome": status,
-            "reason": reason,
-        }));
+        plans.push((event.event_id, summary_asset, plan));
     }
     history_rows.sort_by(|a, b| {
         let sa = a["seq"]

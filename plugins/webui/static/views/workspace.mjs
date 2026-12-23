@@ -1,7 +1,7 @@
 import {el,boundedPre,clipped,patchChildren} from '../renderers/safe.mjs';
 import {messageNode,messageReasoningNode,renderPreview,followReasoningOnOpen,transcriptRows,toolCard} from '../renderers/messages.mjs';
 import {decimal,mergeRecords,TRANSCRIPT_WINDOW,eligibility,workspaceWritable,context,current,operationId,activeSession,pendingApprovalId,permissionScope,outcomeAcknowledgementSupported,outcomeAcknowledgementEligible,sessionSettingBlock,LIVE_SESSION_SETTINGS,SESSION_PERMISSION_SET,currentModelSelection,settleModelOptimistic} from '../state.mjs';
-import {$,status,option,capabilityControls} from './dom.mjs';
+import {$,status,option,capabilityControls,STATUS_AUTO_CLEAR_MS} from './dom.mjs';
 import {formatLocalTime,formatTimeRange} from '../time.mjs';
 import {matchesSession} from '../search-match.mjs';
 import {imageInputAvailable,imageMetadataNodes} from '../images.mjs';
@@ -11,10 +11,33 @@ import {createTranscriptPreview} from './transcript-preview.mjs';
 export const TRANSCRIPT_ROW_LIMIT=800;
 export const TURN_FOLD_BATCH=48;
 export const TURN_FOLD_WINDOW=144;
+export const TURN_LIVE_TAIL=3;
+export const TURN_RULER_LIMIT=10;
 export const HISTORY_EDGE_THRESHOLD=192;
+function isPendingToolEntry(entry){
+  return !!entry?.row?.call&&!entry?.row?.result;
+}
+export function selectLiveTailRange(entries,limit=TURN_LIVE_TAIL){
+  const total=Array.isArray(entries)?entries.length:0;
+  if(limit<=0||total===0)return {start:total,end:total};
+  if(total<=limit)return {start:0,end:total};
+  // Track the active execution frontier: the latest non-pending entry (model
+  // response, notice, or completed tool result) plus at most one immediately
+  // following pending tool call so multi-tool batches show executing/completed
+  // steps rather than unstarted calls at the end of the batch.
+  let lastActive=-1;
+  for(let i=total-1;i>=0;i--){
+    if(!isPendingToolEntry(entries[i])){lastActive=i;break;}
+  }
+  let end;
+  if(lastActive<0)end=Math.min(total,limit);
+  else if(lastActive<total-1&&isPendingToolEntry(entries[lastActive+1]))end=Math.max(limit,lastActive+2);
+  else end=total;
+  end=Math.min(total,end);
+  return {start:Math.max(0,end-limit),end};
+}
 const THINKING_SET='session.thinking.set';
 const THINKING_LEVEL_LABELS={none:'关闭',minimal:'最低',low:'低',medium:'中',high:'高',xhigh:'很高',max:'最高',ultra:'极高'};
-const PROMPT_SOURCE_LABELS={builtin:'内置提示',global:'全局提示',workspace:'工作区提示',session:'会话覆盖',session_append:'会话追加'};
 const LIFECYCLE_LABELS={active:'活跃',archived:'已归档',deleted:'已删除'};
 const RUN_STATUS_LABELS={active:'运行中',running:'运行中',waiting_approval:'等待审批',waiting_question:'等待回答',completed:'已完成',stopped:'已停止',failed:'失败',cancelled:'已取消',budget_exhausted:'预算耗尽'};
 const HEADER_STATUS_ICONS={running:'running',paused:'paused','waiting-approval':'paused','waiting-answer':'paused',waiting_approval:'paused',waiting_question:'paused',budget_exhausted:'paused',stopping:'paused',stopped:'stopped',cancelled:'stopped'};
@@ -294,7 +317,7 @@ export function createPermissionControls(state,{rpc,render,refresh,onError,confi
       try{accepted=confirm(PERMISSION_CONFIRM)===true;}catch{/* no trustworthy confirmation */}
       const selectable=stillSelectable();
       if(key!==selection.key)return;
-      if(!accepted){status(target,previous?'已取消这次选择；上次更新仍待确认。':'已取消，权限未改变。');return;}
+      if(!accepted){status(target,previous?'已取消这次选择；上次更新仍待确认。':'已取消，权限未改变。','',{autoClearMs:previous?0:STATUS_AUTO_CLEAR_MS});return;}
       if(!selectable){status(target,'会话状态已变化，未切换权限。','is-error');return;}
     }
     let operation_id;
@@ -342,54 +365,6 @@ export function createPermissionControls(state,{rpc,render,refresh,onError,confi
   return {sync,change};
 }
 
-export const MODEL_CAPABILITY_FIELDS = Object.freeze([
-  ['context_window', 'context_window'],
-  ['context_window_source', 'context_window_source'],
-  ['max_output_tokens', 'max_output_tokens'],
-  ['vision', 'vision'],
-  ['thinking', 'thinking'],
-  ['thinking_levels', 'thinking_levels'],
-  ['default_thinking_level', 'default_thinking_level'],
-  ['tools', 'tools'],
-]);
-function plainObject(value) { return !!value && typeof value === 'object' && !Array.isArray(value); }
-function diagnosticText(value) {
-  if (value === null) return 'null';
-  if (typeof value === 'boolean') return value ? 'true' : 'false';
-  if (Array.isArray(value)) return value.length ? value.map(item => String(item)).join(', ') : '[]';
-  if (plainObject(value)) {
-    try { return clipped(JSON.stringify(value), 1200); }
-    catch { return '不可得'; }
-  }
-  return clipped(String(value), 1200);
-}
-export function configurationDiagnostics(configuration) {
-  const present = plainObject(configuration);
-  const config = present ? configuration : {};
-  const field = (key, nullText = 'null') => {
-    const exists = Object.hasOwn(config, key);
-    return {key, appears:exists, text:!exists ? '缺失' : config[key] === null ? nullText : diagnosticText(config[key])};
-  };
-  const fields = [
-    field('available'), field('recovered'), field('settings_valid'),
-    field('prompt_source'), field('prompt_bytes'), field('unavailable_reason', 'null（无）'),
-  ];
-  const capabilities = present && plainObject(config.capabilities) ? config.capabilities : null;
-  const known = new Set(MODEL_CAPABILITY_FIELDS.map(item => item[0]));
-  const capabilityRows = MODEL_CAPABILITY_FIELDS.map(([key]) => {
-    const exists = !!capabilities && Object.hasOwn(capabilities, key);
-    return {key, appears:exists,
-      text:!exists ? '缺失' : capabilities[key] === null ? 'null' : diagnosticText(capabilities[key])};
-  });
-  if (capabilities) {
-    for (const key of Object.keys(capabilities).sort()) {
-      if (known.has(key)) continue;
-      capabilityRows.push({key:'capabilities.' + key, appears:true,
-        text:capabilities[key] === null ? 'null' : diagnosticText(capabilities[key])});
-    }
-  }
-  return {present, fields, capabilitiesPresent:!!capabilities, capabilityRows};
-}
 export function filterSessions(sessions, query) {
   const source = Array.isArray(sessions) ? sessions : [];
   if (!String(query ?? '').trim()) return source.slice();
@@ -707,10 +682,11 @@ function annotateTranscriptTurns(rows,{state,older,canExpand}) {
     if(!isLastSegment&&hasFinal)status='completed';
     else if(!older&&isLastSegment&&isLastTurn&&matchesActiveRun)status=state.data?.controls?.user_stopped?'stopping':'running';
     else status=turnRunOutcome(state,older,runIds,isLastTurn)??(hasFinal?'completed':'stopped');
-    const collapsible=status==='completed';
+    const renderedWorkSteps=work.filter(index=>transcriptRowRenders(rows[index],null,canExpand)).length+(splitReasoning?1:0);
+    const collapsible=status==='completed'||renderedWorkSteps>TURN_LIVE_TAIL;
     // In a tail/history window that starts mid-turn there is no user boundary.
-    // Keep live/failed work flat until it completes; completed work segments
-    // (including those in a tail window) fold below their assistant answer.
+    // Keep short (<=3 step) live/failed work flat; longer live/failed segments
+    // and completed work fold cleanly behind a collapsible summary.
     if(!collapsible&&!hasUserRow)return;
     const durationMs=turnWorkDuration(rows,work,finalIndex);
     const anchorIndex=work.find(index=>isTurnWorkRow(rows[index]))??finalIndex;
@@ -960,6 +936,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
   const activityScroller=()=>{const panel=$('activity-details');return panel?.dataset.tabActive==='true' ? $('inspector') : null;};
   const rowLimit=TRANSCRIPT_ROW_LIMIT,FOLD_BATCH=TURN_FOLD_BATCH,FOLD_WINDOW=TURN_FOLD_WINDOW,EDGE_THRESHOLD=HISTORY_EDGE_THRESHOLD;
   let rowsByKey=new Map(),dividersByKey=new Map(),turnGroupsByKey=new Map(),reasoningNodesByKey=new Map(),turnFoldOpen=new Map(),historyNavigation,historyEdges=null,historyGapNode=null,initialNotice;
+  let rulerTurns=[],rulerButtons=new Map(),rulerSignature='',activeRulerKey=null,pinnedRuler=null,lastArchiveKey=null;
   let windowRevision=0,windowUnitKeys=[],lastWindow={start:0,end:0,total:0},pendingJump=null,windowShiftDirection=null,foldOps=null;
   const scroller=$('conversation-scroll');
   const lazyPreview=createTranscriptPreview(state,scroller,{rpc:previewRpc,onUnauthorized:onPreviewUnauthorized});
@@ -1001,7 +978,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
   function rememberScroll(){lastTop=scroller.scrollTop;lastBottom=bottom();}
   function focusConversation(){scroller.setAttribute('tabindex','-1');scroller.focus?.({preventScroll:true});}
   function hold(box){following=false;reader=box??null;}
-  function follow(){following=true;reader=null;}
+  function follow(){following=true;reader=null;pinnedRuler=null;}
   const atDataTail=()=>lastWindow.end>=lastWindow.total;
   function observeOuterScroll(){
     const top=scroller.scrollTop,end=bottom();
@@ -1042,12 +1019,12 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
   }
   function scheduleScrollSync(){
     if(typeof globalThis.requestAnimationFrame!=='function'){
-      syncHistoryControls();rememberScroll();
+      syncHistoryControls();syncTurnRulerActive();rememberScroll();
       return;
     }
     if(!scrollSyncRaf)scrollSyncRaf=globalThis.requestAnimationFrame(()=>{
       scrollSyncRaf=0;
-      observeOuterScroll();syncHistoryControls();
+      observeOuterScroll();syncHistoryControls();syncTurnRulerActive();
     });
   }
   scroller.addEventListener('wheel',event=>{
@@ -1099,7 +1076,142 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       previewRaf=0;
     }
   }
-  function clearTranscript(){cancelPendingPreviewFrame();cancelPendingScrollSync();runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();turnGroupsByKey.clear();reasoningNodesByKey.clear();turnFoldOpen.clear();windowRevision=0;windowUnitKeys=[];lastWindow={start:0,end:0,total:0};pendingJump=null;windowShiftDirection=null;foldOps=null;lastRunsState=null;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
+  function clearTranscript(){cancelPendingPreviewFrame();cancelPendingScrollSync();runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();turnGroupsByKey.clear();reasoningNodesByKey.clear();turnFoldOpen.clear();rulerTurns=[];rulerButtons.clear();rulerSignature='';activeRulerKey=null;pinnedRuler=null;lastArchiveKey=null;const ruler=$('turn-ruler');if(ruler){ruler.hidden=true;ruler.replaceChildren();}windowRevision=0;windowUnitKeys=[];lastWindow={start:0,end:0,total:0};pendingJump=null;windowShiftDirection=null;foldOps=null;lastRunsState=null;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
+  function turnPromptSnippet(item){
+    const raw=typeof item?.display_content==='string'?item.display_content:typeof item?.message?.content==='string'?item.message.content:'';
+    const compact=raw.replace(/\s+/g,' ').trim();
+    if(!compact)return '';
+    return compact.length>28?compact.slice(0,28)+'…':compact;
+  }
+  function turnTargetNode(key){
+    return dividersByKey.get('div:'+key)??rowsByKey.get(key)?.node??null;
+  }
+  function paintTurnRulerActive(){
+    for(const [key,btn] of rulerButtons){
+      const active=key===activeRulerKey;
+      const nextClass='turn-ruler-item'+(active?' is-active':'');
+      if(btn.className!==nextClass)btn.className=nextClass;
+      if(active)btn.setAttribute('aria-current','location');
+      else btn.removeAttribute?.('aria-current');
+    }
+  }
+  function syncTurnRulerActive(){
+    if(!rulerTurns.length){activeRulerKey=null;pinnedRuler=null;return;}
+    let nextKey=null;
+    const pane=scroller.getBoundingClientRect?.();
+    const currentTop=scroller.scrollTop??0;
+    if(pinnedRuler&&rulerButtons.has(pinnedRuler.key)&&Math.abs(currentTop-pinnedRuler.scrollTop)<=1){
+      nextKey=pinnedRuler.key;
+    }else{
+      pinnedRuler=null;
+      if((following||(atBottom()&&bottom()>0))&&atDataTail()){
+        nextKey=rulerTurns.at(-1).key;
+      }else if(pane&&(pane.height>0||pane.bottom>pane.top)){
+        const cutoff=pane.top+Math.min(120,Math.max(48,(pane.bottom-pane.top)*0.3));
+        let firstVisible=null;
+        for(const turn of rulerTurns){
+          const node=turnTargetNode(turn.key);
+          const rect=node?.getBoundingClientRect?.();
+          if(!rect||typeof rect.top!=='number')continue;
+          if(firstVisible===null&&rect.bottom>pane.top&&rect.top<pane.bottom)firstVisible=turn.key;
+          if(rect.top<=cutoff)nextKey=turn.key;
+        }
+        if(nextKey===null)nextKey=firstVisible??(atBottom()&&atDataTail()?rulerTurns.at(-1).key:null);
+      }else{
+        nextKey=activeRulerKey&&rulerButtons.has(activeRulerKey)?activeRulerKey:rulerTurns.at(-1).key;
+      }
+    }
+    if(nextKey!==activeRulerKey){
+      activeRulerKey=nextKey;
+      paintTurnRulerActive();
+    }
+  }
+  function scrollToTurnKey(key){
+    const target=turnTargetNode(key);
+    if(!target)return false;
+    const pane=scroller.getBoundingClientRect?.();
+    const rect=target.getBoundingClientRect?.();
+    if(pane&&rect&&typeof rect.top==='number'&&typeof pane.top==='number'){
+      scroller.scrollTop=Math.max(0,(scroller.scrollTop??0)+(rect.top-pane.top)-12);
+    }else if(typeof target.scrollIntoView==='function'){
+      target.scrollIntoView({block:'start'});
+    }
+    pinnedRuler={key,scrollTop:scroller.scrollTop??0};
+    activeRulerKey=key;
+    paintTurnRulerActive();
+    return true;
+  }
+  function jumpToTurn(key){
+    if(!key)return;
+    pendingJump=null;
+    following=false;reader=null;
+    const target=turnTargetNode(key);
+    if(target&&(scroller.contains?.(target)||$('transcript-list')?.contains?.(target))){
+      scrollToTurnKey(key);
+      syncHistoryControls();
+      rememberScroll();
+      return;
+    }
+    pendingJump={turnKey:key};
+    windowRevision++;
+    renderConversation();
+  }
+  function renderTurnRuler(allEntries){
+    const ruler=$('turn-ruler');
+    if(!ruler)return;
+    if(!state.session){
+      rulerTurns=[];rulerButtons.clear();rulerSignature='';activeRulerKey=null;pinnedRuler=null;
+      ruler.hidden=true;ruler.replaceChildren();
+      return;
+    }
+    const allTurns=[],allowFallbackNumber=!olderAvailable();
+    for(const entry of allEntries){
+      if(!entry.turnMeta?.userTurn)continue;
+      const number=Number.isSafeInteger(entry.turnMeta.turnIndex)&&entry.turnMeta.turnIndex>0
+        ?entry.turnMeta.turnIndex:(allowFallbackNumber?allTurns.length+1:null);
+      allTurns.push({key:entry.key,number,snippet:turnPromptSnippet(entry.row?.item)});
+    }
+    const visible=allTurns.slice(-TURN_RULER_LIMIT);
+    const hasEarlier=allTurns.length>TURN_RULER_LIMIT||olderAvailable();
+    const fadeTop=visible.length>=4;
+    rulerTurns=visible;
+    if(visible.length<2){
+      rulerButtons.clear();rulerSignature='';activeRulerKey=null;pinnedRuler=null;
+      ruler.hidden=true;ruler.replaceChildren();
+      return;
+    }
+    ruler.hidden=false;
+    ruler.dataset.fadeTop=String(fadeTop);
+    ruler.dataset.hasEarlier=String(hasEarlier);
+    const sig=JSON.stringify(visible.map(t=>[t.key,t.number,t.snippet]));
+    if(sig!==rulerSignature){
+      rulerSignature=sig;
+      const nextButtons=new Map(),nodes=[];
+      for(const turn of visible){
+        const btn=el(document,'button','turn-ruler-item');
+        btn.type='button';
+        btn.dataset.turnKey=turn.key;
+        btn.dataset.turnNumber=turn.number===null?'':String(turn.number);
+        const heading=turn.number===null?'对话轮次':`第 ${turn.number} 轮`;
+        const fullTitle=turn.snippet?`${heading} · ${turn.snippet}`:heading;
+        btn.setAttribute('aria-label',`跳转到${fullTitle}`);
+        const tick=el(document,'span','turn-ruler-tick');
+        tick.setAttribute('aria-hidden','true');
+        const tip=el(document,'span','turn-ruler-tip');
+        tip.setAttribute('aria-hidden','true');
+        tip.append(el(document,'strong','turn-ruler-tip-num',heading));
+        if(turn.snippet)tip.append(el(document,'span','turn-ruler-tip-text',turn.snippet));
+        btn.append(tick,tip);
+        btn.onclick=()=>jumpToTurn(turn.key);
+        nextButtons.set(turn.key,btn);
+        nodes.push(btn);
+      }
+      rulerButtons=nextButtons;
+      patchChildren(ruler,nodes);
+      if(!activeRulerKey||!rulerButtons.has(activeRulerKey))activeRulerKey=visible.at(-1).key;
+      paintTurnRulerActive();
+    }
+  }
   function initialHistory(scroller,transcript,session){
     const welcome=$('transcript-empty');
     welcome.hidden=!!session||rowsByKey.size>0;
@@ -1340,6 +1452,12 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
           activeIndex=[...entry.node.querySelectorAll?.(focusSelector)??[]].indexOf(active);
         }
       }
+      if(!pendingJump&&(!following||awaitingQuestion)){
+        for(const [groupKey,group] of turnGroupsByKey){
+          const rect=group.node?.getBoundingClientRect?.();
+          if(visible(rect))anchors.push({groupKey,top:rect.top});
+        }
+      }
       const options={imageNodes:imageViews?.nodes,artifactNodes:artifactViews?.nodes,toolEffect:id=>effects.get(id),expandTranscript:canExpand?lazyPreview.bind:null,fileLink:typeof openFile==='function'?(path=>void openFile(path)):null};
       const makeEntries=(segmentRecords,segmentIndex,historical)=>{
         const rows=transcriptRows(segmentRecords);
@@ -1438,6 +1556,10 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       let range;
       if(!state.session)range=[0,0];
       else if(pendingJump==='latest')range=tailRange();
+      else if(pendingJump&&typeof pendingJump==='object'&&pendingJump.turnKey){
+        const unitKey=entryUnitKey.get(pendingJump.turnKey);
+        range=unitKey!==undefined?aroundRange(indexByKey.get(unitKey)):tailRange();
+      }
       else if(pendingJump==='earliest'&&timeline.requestDirection!=='earliest')range=headRange();
       else if(pendingJump==='earliest'){
         const surviving=windowUnitKeys.map(key=>indexByKey.get(key)).filter(index=>index!==undefined);
@@ -1489,24 +1611,91 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       };
       const releaseGroup=cached=>{
         const source=cached.source;
-        if(!source)return;
-        for(const entry of source.entries)entry.node=null;
-        if(source.reasoningKey)reasoningNodesByKey.delete(source.reasoningKey);
+        if(source){
+          for(const entry of source.entries)entry.node=null;
+          if(source.reasoningKey)reasoningNodesByKey.delete(source.reasoningKey);
+        }
         patchChildren(cached.body,[]);
+        patchChildren(cached.tail,[]);
+        cached.tail.hidden=true;
+        delete cached.tail.dataset.hasEarlier;
+        delete cached.tail.dataset.hasQueued;
+        cached.foldStart=cached.foldEnd=undefined;
         cached.node.dataset.workSteps='0';
         cached.earlierEdge=cached.laterEdge=null;
+      };
+      const turnWorkBaseLabel=spec=>{
+        if(spec.status==='running')return '正在工作';
+        if(spec.status==='stopping')return '正在停止';
+        if(spec.status==='stopped')return '已停止';
+        if(spec.status==='failed')return '本轮失败';
+        if(spec.status==='completed'||spec.finalRowKey===null||includedKeys.has(spec.finalRowKey)){
+          const duration=formatWorkDuration(spec.durationMs);
+          return duration?`已工作 ${duration}`:'已工作';
+        }
+        return '过程';
+      };
+      const turnWorkLabel=(spec,totalSteps,liveTail,open,tailRange=null,entriesLen=0)=>{
+        const base=turnWorkBaseLabel(spec);
+        if(!liveTail)return base;
+        if(open)return `${base} · 共 ${totalSteps} 步`;
+        const hiddenBefore=tailRange?tailRange.start:Math.max(0,totalSteps-TURN_LIVE_TAIL);
+        const queuedAfter=tailRange?Math.max(0,entriesLen-tailRange.end):0;
+        const queuedLabel=spec.status==='stopped'||spec.status==='failed'?'未执行':'待执行';
+        if(hiddenBefore>0&&queuedAfter>0)return `${base} · 已收起 ${hiddenBefore} 步 · ${queuedLabel} ${queuedAfter} 步（共 ${totalSteps} 步）`;
+        if(queuedAfter>0)return `${base} · ${queuedLabel} ${queuedAfter} 步（共 ${totalSteps} 步）`;
+        return `${base} · 已收起 ${hiddenBefore} 步（共 ${totalSteps} 步）`;
+      };
+      const turnWorkTitle=(spec,collapsible,liveTail,open)=>{
+        if(!collapsible)return '本轮当前步骤已全部显示';
+        if(liveTail)return open?`收起更早过程，仅显示最新 ${TURN_LIVE_TAIL} 步`:`展开全部过程（当前仅显示最新 ${TURN_LIVE_TAIL} 步）`;
+        return '展开或收起本轮过程';
+      };
+      const renderFoldTail=cached=>{
+        const source=cached.source;
+        if(!source)return;
+        const entries=source.entries,hasReasoning=!!(source.spec.splitReasoning&&source.spec.finalItem&&source.reasoningKey);
+        const entryKeepCount=hasReasoning?Math.max(0,TURN_LIVE_TAIL-1):TURN_LIVE_TAIL;
+        const tailRange=source.tailRange??selectLiveTailRange(entries,entryKeepCount);
+        const tailEntries=entryKeepCount>0?entries.slice(tailRange.start,tailRange.end):[];
+        const tailSet=new Set(tailEntries);
+        const children=[],steps=[];
+        for(const entry of tailEntries){
+          const node=nodeForEntry(entry);
+          if(node){children.push(node);steps.push(entry);}
+        }
+        if(hasReasoning){
+          const node=makeReasoningNode(source.reasoningKey,source.spec.finalItem);
+          if(node)children.push(node);
+        }
+        for(const entry of entries)if(!tailSet.has(entry)&&entry.node)entry.node=null;
+        patchChildren(cached.body,[]);
+        cached.earlierEdge=cached.laterEdge=null;
+        cached.foldStart=cached.foldEnd=undefined;
+        patchChildren(cached.tail,children);
+        cached.tail.hidden=!children.length;
+        cached.tail.dataset.hasEarlier=String(tailRange.start>0);
+        cached.tail.dataset.hasQueued=String(tailRange.end<entries.length);
+        cached.node.dataset.workSteps=String(children.length);
       };
       const renderFoldBody=cached=>{
         const source=cached.source;
         if(!source)return;
         const entries=source.entries,total=entries.length;
-        let start=Math.max(0,Math.min(cached.foldStart??0,total));
-        let end=Math.max(start,Math.min(cached.foldEnd??Math.min(total,FOLD_BATCH),total));
+        if(cached.foldStart===undefined||cached.foldEnd===undefined){
+          const tailWindow=source.spec.status!=='completed'&&total>FOLD_BATCH;
+          cached.foldStart=tailWindow?total-FOLD_BATCH:0;
+          cached.foldEnd=tailWindow?total:Math.min(total,FOLD_BATCH);
+        }
+        let start=Math.max(0,Math.min(cached.foldStart,total));
+        let end=Math.max(start,Math.min(cached.foldEnd,total));
         if(start===end&&total>0){start=0;end=Math.min(total,FOLD_BATCH);}
         cached.foldStart=start;cached.foldEnd=end;
+        patchChildren(cached.tail,[]);
+        cached.tail.hidden=true;
+        delete cached.tail.dataset.hasEarlier;
+        delete cached.tail.dataset.hasQueued;
         const windowEntries=entries.slice(start,end),windowSet=new Set(windowEntries);
-        for(const entry of entries)if(!windowSet.has(entry)&&entry.node)entry.node=null;
-        if(source.reasoningKey&&end!==total)reasoningNodesByKey.delete(source.reasoningKey);
         const children=[],steps=[];
         if(start>0){
           const edge=cached.earlierEdge??el(document,'button','turn-work-edge turn-work-earlier');
@@ -1527,6 +1716,8 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
           edge.setAttribute('aria-label','加载更多过程');
           cached.laterEdge=edge;children.push(edge);
         }else cached.laterEdge=null;
+        for(const entry of entries)if(!windowSet.has(entry)&&entry.node)entry.node=null;
+        if(source.reasoningKey&&end!==total)reasoningNodesByKey.delete(source.reasoningKey);
         patchChildren(cached.body,children);
         cached.node.dataset.workSteps=String(steps.length);
       };
@@ -1586,7 +1777,9 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       const buildTurnGroup=(spec,bucket)=>{
         const reasoningKey=spec.splitReasoning&&spec.finalItem?'turn-reasoning:'+spec.finalItem.event_id:null;
         if(!bucket.work.length&&!reasoningKey)return null;
-        const collapsible=spec.collapsible;
+        const totalSteps=bucket.work.length+(reasoningKey?1:0);
+        const liveTail=spec.status!=='completed'&&totalSteps>TURN_LIVE_TAIL;
+        const collapsible=spec.status==='completed'||liveTail;
         const open=collapsible?turnFoldOpen.get(spec.key)===true:true;
         let cached=turnGroupsByKey.get(spec.key);
         if(!cached){
@@ -1600,8 +1793,10 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
           summary.append(label,chevron);
           const body=el(document,'div','turn-work-body');
           details.append(summary,body);
-          node.append(details);
-          cached={node,details,summary,label,body,groupKey:spec.key,source:null,programmaticOpen:false,render:null,shift:null};
+          const tail=el(document,'div','turn-work-tail');
+          tail.hidden=true;
+          node.append(details,tail);
+          cached={node,details,summary,label,body,tail,groupKey:spec.key,source:null,programmaticOpen:false,render:null,renderTail:null,syncHeader:null,shift:null};
           summary.onclick=event=>{if(details.dataset.collapsible!=='true')event.preventDefault?.();};
           details.addEventListener('toggle',()=>{
             if(details.open===cached.programmaticOpen)return;
@@ -1613,12 +1808,23 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
             cached.programmaticOpen=openNow;
             turnFoldOpen.set(cached.groupKey,openNow);
             summary.setAttribute('aria-expanded',String(openNow));
-            if(openNow)cached.render?.();
-            else{
-              const hadFocus=!!cached.source&&cached.source.entries.some(entry=>entry.node?.contains?.(document.activeElement));
-              releaseGroup(cached);
+            cached.syncHeader?.(openNow);
+            if(openNow){
+              cached.render?.();
               lazyPreview.sync();
-              if(hadFocus)summary.focus?.({preventScroll:true});
+            }else{
+              const activeEl=document.activeElement;
+              const hadFocus=!!cached.source&&cached.source.entries.some(entry=>entry.node?.contains?.(activeEl));
+              if(cached.source?.liveTail){
+                cached.renderTail?.();
+                lazyPreview.sync();
+                const keptFocus=!!cached.tail.contains?.(activeEl);
+                if(hadFocus&&!keptFocus)summary.focus?.({preventScroll:true});
+              }else{
+                releaseGroup(cached);
+                lazyPreview.sync();
+                if(hadFocus)summary.focus?.({preventScroll:true});
+              }
             }
           });
           turnGroupsByKey.set(spec.key,cached);
@@ -1627,41 +1833,31 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         // them at this render's closures so late effect/options updates do not
         // reopen a fold using a stale toolEffect or row renderer.
         cached.render=()=>renderFoldBody(cached);
+        cached.renderTail=()=>renderFoldTail(cached);
+        cached.syncHeader=isOpen=>{
+          const src=cached.source;
+          if(!src)return;
+          const nextLabel=turnWorkLabel(src.spec,src.totalSteps,src.liveTail,isOpen,src.tailRange,src.entries.length);
+          if(cached.label.textContent!==nextLabel)cached.label.textContent=nextLabel;
+          cached.summary.setAttribute('title',turnWorkTitle(src.spec,src.collapsible,src.liveTail,isOpen));
+        };
         cached.shift=direction=>shiftFoldWindow(cached,direction);
         const previousSource=cached.source;
-        if(!open&&previousSource){
-          for(const entry of previousSource.entries)entry.node=null;
-          if(previousSource.reasoningKey)reasoningNodesByKey.delete(previousSource.reasoningKey);
-          patchChildren(cached.body,[]);
-          cached.earlierEdge=cached.laterEdge=null;
-        }
-        let labelText;
-        if(spec.status==='running')labelText='正在工作';
-        else if(spec.status==='stopping')labelText='正在停止';
-        else if(spec.status==='stopped')labelText='已停止';
-        else if(spec.status==='failed')labelText='本轮失败';
-        else if(spec.status==='completed'||spec.finalRowKey===null||includedKeys.has(spec.finalRowKey)){
-          const duration=formatWorkDuration(spec.durationMs);
-          labelText=duration?`已工作 ${duration}`:'已工作';
-        }else labelText='过程';
+        const hasReasoning=!!(spec.splitReasoning&&spec.finalItem&&reasoningKey);
+        const tailRange=liveTail?selectLiveTailRange(bucket.work,hasReasoning?Math.max(0,TURN_LIVE_TAIL-1):TURN_LIVE_TAIL):null;
         cached.node.dataset.turnKey=spec.key;
         cached.node.dataset.turnStatus=spec.status;
         cached.details.dataset.collapsible=String(collapsible);
         cached.details.dataset.status=spec.status;
         cached.details.dataset.foldKey=JSON.stringify([spec.key,'work']);
-        if(cached.label.textContent!==labelText)cached.label.textContent=labelText;
         cached.summary.setAttribute('aria-disabled',String(!collapsible));
-        cached.source={entries:bucket.work,spec,reasoningKey};
+        cached.source={entries:bucket.work,spec,reasoningKey,totalSteps,liveTail,collapsible,tailRange};
+        cached.syncHeader(open);
         cached.programmaticOpen=open;
         cached.details.open=open;
         cached.summary.setAttribute('aria-expanded',String(open));
-        cached.summary.setAttribute('title',collapsible?'展开或收起本轮过程':'本轮尚未正常完成，过程保持展开');
         const total=bucket.work.length;
-        if(cached.foldStart===undefined){
-          const tailWindow=(spec.status==='running'||spec.status==='stopping')&&total>FOLD_BATCH;
-          cached.foldStart=tailWindow?total-FOLD_BATCH:0;cached.foldEnd=total>FOLD_BATCH&&tailWindow?total:Math.min(total,FOLD_BATCH);
-        }
-        else{
+        if(open&&cached.foldStart!==undefined&&cached.foldEnd!==undefined){
           const previousLength=previousSource?.entries.length??total;
           if(previousSource&&cached.foldEnd===previousLength&&total>previousLength){
             cached.foldEnd=total;
@@ -1674,10 +1870,11 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         if(open){
           renderFoldBody(cached);
           if(!cached.body.children.length)return null;
+        }else if(liveTail){
+          renderFoldTail(cached);
+          if(!cached.tail.children.length)return null;
         }else{
-          if(cached.body.children.length)patchChildren(cached.body,[]);
-          cached.node.dataset.workSteps='0';
-          cached.earlierEdge=cached.laterEdge=null;
+          releaseGroup(cached);
         }
         usedGroupKeys.add(spec.key);
         return cached.node;
@@ -1738,18 +1935,30 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       windowUnitKeys=units.slice(range[0],range[1]).map(unit=>unit.key);
       lastWindow={start:range[0],end:range[1],total:units.length};
       windowShiftDirection=null;
+      const archiveKey=archive?JSON.stringify([archive.before??null,archive.after??null]):null;
+      const archiveSwitched=archiveKey!==lastArchiveKey;
+      lastArchiveKey=archiveKey;
       if(reader&&!scroller.contains(reader))reader=null;
       const appliedJump=pendingJump;
       if(appliedJump==='latest'){
-        pendingJump=null;following=true;scroller.scrollTop=bottom();
+        pendingJump=null;following=true;pinnedRuler=null;scroller.scrollTop=bottom();
+      }else if(appliedJump&&typeof appliedJump==='object'&&appliedJump.turnKey){
+        pendingJump=null;following=false;
+        scrollToTurnKey(appliedJump.turnKey);
       }else if(appliedJump==='earliest'&&timeline.requestDirection!=='earliest'){
-        pendingJump=null;scroller.scrollTop=0;
+        pendingJump=null;pinnedRuler=null;scroller.scrollTop=0;
       }else if(!pendingJump&&!following&&anchors.length){
         const retained=key=>{const entry=rowsByKey.get(rekeyed.get(key)??key);return entry?.node?entry:null;};
-        const anchor=anchors.find(({key,reading})=>retained(key)&&(!reading||scroller.contains(reading)&&disclosureOf(reading)?.open));
-        const top=(anchor?.reading??retained(anchor?.key)?.node)?.getBoundingClientRect?.().top;
+        const anchorNode=item=>{
+          if(item.reading)return scroller.contains(item.reading)&&disclosureOf(item.reading)?.open?item.reading:null;
+          if(item.key!==undefined)return retained(item.key)?.node??null;
+          if(item.groupKey!==undefined)return turnGroupsByKey.get(item.groupKey)?.node??null;
+          return null;
+        };
+        const anchor=anchors.find(item=>anchorNode(item));
+        const top=anchor?anchorNode(anchor)?.getBoundingClientRect?.().top:undefined;
         if(top!==undefined)scroller.scrollTop=Math.max(0,(scroller.scrollTop??0)+top-anchor.top);
-        else scroller.scrollTop=0;
+        else if(archiveSwitched)scroller.scrollTop=0;
       }
       if(activeKey){
         const newKey=rekeyed.get(activeKey)??activeKey;
@@ -1763,6 +1972,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
           finally{restoringFocus=false;}
         }
       }
+      renderTurnRuler(allEntries);
     }
     initialHistory(scroller,transcript,session);
     const archiveView=state.timeline.archive;
@@ -1778,6 +1988,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     syncHistoryControls();
     beforeTail?.({following});
     if(following&&!waiting)scroller.scrollTop=bottom();
+    syncTurnRulerActive();
     rememberScroll();
   }
   function renderConversation(beforeTail){
@@ -1852,38 +2063,6 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     for(const [mid,m] of Object.entries(p?.models??{}))$('model-select').append(option(mid,m.label||mid,m.enabled===false||p.enabled===false));
     $('model-select').value=old;
   }
-  function renderConfiguration() {
-    const configuration = state.data?.configuration ?? state.info?.model_runtime;
-    const source = state.data?.configuration
-      ? 'session.state.configuration（当前会话）'
-      : state.info?.model_runtime
-        ? 'system.info.model_runtime（当前无会话状态或尚未加载）'
-        : '不可得（旧 Core 或尚未读取；本页不会自动发 RPC）';
-    const sourceNode = $('model-config-source');
-    sourceNode.textContent = source;
-    sourceNode.title = configuration ? ['declared','configured','ready','connectivity_verified']
-      .filter(key=>Object.hasOwn(configuration,key)).map(key=>key+'='+diagnosticText(configuration[key])).join(' · ') : '';
-    const view = configurationDiagnostics(configuration);
-    for (const field of view.fields) {
-      const node = $('model-config-' + field.key);
-      const promptSource = field.key==='prompt_source' && field.appears;
-      node.textContent = promptSource ? labelFor(PROMPT_SOURCE_LABELS,configuration.prompt_source,field.text) : field.text;
-      if(field.key==='prompt_source')node.title = promptSource ? field.text : '';
-      node.setAttribute('data-missing', String(!field.appears));
-    }
-    const host = $('model-capabilities');
-    host.replaceChildren();
-    for (const row of view.capabilityRows) {
-      const item = el(document, 'div', 'usage-metric');
-      item.setAttribute('data-capability', row.key);
-      item.setAttribute('data-missing', String(!row.appears));
-      item.append(el(document, 'dt', '', row.key), el(document, 'dd', '', row.text));
-      host.append(item);
-    }
-    $('model-capabilities-note').textContent = view.capabilitiesPresent
-      ? '模型能力来自已解析的配置；未知扩展字段按原始协议名称只读展示。'
-      : '当前 Core 未提供模型能力；不推断图像输入、思考、工具调用或上下文窗口。';
-  }
   function syncRunActions(){
     const session=state.session,d=state.data,e=eligibility(state),blocked=state.busy.has('action');
     const reset=!!$('reset-budget')?.checked;
@@ -1930,7 +2109,6 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     if(approvalChip){approvalChip.hidden=!session;approvalChip.textContent=!session?'':(pending?'待审批':'无待审批');
       approvalChip.className='badge status-chip '+(pending?'is-warn':'is-ok');
       approvalChip.title=pending?'有审批请求待处理；可从聊天顶部跳转到输入框上方的审批卡。':'当前会话没有待审批请求。';}
-    $('model-state').textContent=modelStateText(c);
     $('model-workspace').textContent=d?.session?.workspace_id??'—';
     const legacyBudget=c?.capabilities?.context_window_source==='legacy_harness_budget';
     $('model-context-note').hidden=!legacyBudget;
@@ -2131,7 +2309,6 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     $('restore-btn').disabled=!state.capabilities.has('session.restore')||!e.manage||e.active||blocked;
     $('export-btn').disabled=$('export-btn').disabled||!session||state.busy.has('export');
     $('model-probe-btn').disabled=!state.capabilities.has('provider.test')||!binding||state.busy.has('probe');
-    renderConfiguration();
     sessions(header);
   }
   return {render,renderPreviewFrame,syncRunActions,sessions,search,catalog,models,clearTranscript,focusTitle:()=>titles?.focus()};

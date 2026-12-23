@@ -11,6 +11,7 @@ import {createTranscriptPreview} from './transcript-preview.mjs';
 export const TRANSCRIPT_ROW_LIMIT=800;
 export const TURN_FOLD_BATCH=48;
 export const TURN_FOLD_WINDOW=144;
+export const TURN_LIVE_TAIL=3;
 export const HISTORY_EDGE_THRESHOLD=192;
 const THINKING_SET='session.thinking.set';
 const THINKING_LEVEL_LABELS={none:'关闭',minimal:'最低',low:'低',medium:'中',high:'高',xhigh:'很高',max:'最高',ultra:'极高'};
@@ -658,10 +659,11 @@ function annotateTranscriptTurns(rows,{state,older,canExpand}) {
     if(!isLastSegment&&hasFinal)status='completed';
     else if(!older&&isLastSegment&&isLastTurn&&matchesActiveRun)status=state.data?.controls?.user_stopped?'stopping':'running';
     else status=turnRunOutcome(state,older,runIds,isLastTurn)??(hasFinal?'completed':'stopped');
-    const collapsible=status==='completed';
+    const renderedWorkSteps=work.filter(index=>transcriptRowRenders(rows[index],null,canExpand)).length+(splitReasoning?1:0);
+    const collapsible=status==='completed'||renderedWorkSteps>TURN_LIVE_TAIL;
     // In a tail/history window that starts mid-turn there is no user boundary.
-    // Keep live/failed work flat until it completes; completed work segments
-    // (including those in a tail window) fold below their assistant answer.
+    // Keep short (<=3 step) live/failed work flat; longer live/failed segments
+    // and completed work fold cleanly behind a collapsible summary.
     if(!collapsible&&!hasUserRow)return;
     const durationMs=turnWorkDuration(rows,work,finalIndex);
     const anchorIndex=work.find(index=>isTurnWorkRow(rows[index]))??finalIndex;
@@ -1440,24 +1442,80 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       };
       const releaseGroup=cached=>{
         const source=cached.source;
-        if(!source)return;
-        for(const entry of source.entries)entry.node=null;
-        if(source.reasoningKey)reasoningNodesByKey.delete(source.reasoningKey);
+        if(source){
+          for(const entry of source.entries)entry.node=null;
+          if(source.reasoningKey)reasoningNodesByKey.delete(source.reasoningKey);
+        }
         patchChildren(cached.body,[]);
+        patchChildren(cached.tail,[]);
+        cached.tail.hidden=true;
+        cached.foldStart=cached.foldEnd=undefined;
         cached.node.dataset.workSteps='0';
         cached.earlierEdge=cached.laterEdge=null;
+      };
+      const turnWorkBaseLabel=spec=>{
+        if(spec.status==='running')return '正在工作';
+        if(spec.status==='stopping')return '正在停止';
+        if(spec.status==='stopped')return '已停止';
+        if(spec.status==='failed')return '本轮失败';
+        if(spec.status==='completed'||spec.finalRowKey===null||includedKeys.has(spec.finalRowKey)){
+          const duration=formatWorkDuration(spec.durationMs);
+          return duration?`已工作 ${duration}`:'已工作';
+        }
+        return '过程';
+      };
+      const turnWorkLabel=(spec,totalSteps,liveTail,open)=>{
+        const base=turnWorkBaseLabel(spec);
+        if(!liveTail)return base;
+        if(open)return `${base} · 共 ${totalSteps} 步`;
+        const hidden=Math.max(0,totalSteps-TURN_LIVE_TAIL);
+        return `${base} · 已收起 ${hidden} 步（共 ${totalSteps} 步）`;
+      };
+      const turnWorkTitle=(spec,collapsible,liveTail,open)=>{
+        if(!collapsible)return '本轮当前步骤已全部显示';
+        if(liveTail)return open?`收起更早过程，仅显示最新 ${TURN_LIVE_TAIL} 步`:`展开全部过程（当前仅显示最新 ${TURN_LIVE_TAIL} 步）`;
+        return '展开或收起本轮过程';
+      };
+      const renderFoldTail=cached=>{
+        const source=cached.source;
+        if(!source)return;
+        const entries=source.entries,hasReasoning=!!(source.spec.splitReasoning&&source.spec.finalItem&&source.reasoningKey);
+        const entryKeepCount=hasReasoning?Math.max(0,TURN_LIVE_TAIL-1):TURN_LIVE_TAIL;
+        const tailEntries=entryKeepCount>0?entries.slice(-entryKeepCount):[];
+        const tailSet=new Set(tailEntries);
+        const children=[],steps=[];
+        for(const entry of tailEntries){
+          const node=nodeForEntry(entry);
+          if(node){children.push(node);steps.push(entry);}
+        }
+        if(hasReasoning){
+          const node=makeReasoningNode(source.reasoningKey,source.spec.finalItem);
+          if(node)children.push(node);
+        }
+        for(const entry of entries)if(!tailSet.has(entry)&&entry.node)entry.node=null;
+        patchChildren(cached.body,[]);
+        cached.earlierEdge=cached.laterEdge=null;
+        cached.foldStart=cached.foldEnd=undefined;
+        patchChildren(cached.tail,children);
+        cached.tail.hidden=!children.length;
+        cached.node.dataset.workSteps=String(children.length);
       };
       const renderFoldBody=cached=>{
         const source=cached.source;
         if(!source)return;
         const entries=source.entries,total=entries.length;
-        let start=Math.max(0,Math.min(cached.foldStart??0,total));
-        let end=Math.max(start,Math.min(cached.foldEnd??Math.min(total,FOLD_BATCH),total));
+        if(cached.foldStart===undefined||cached.foldEnd===undefined){
+          const tailWindow=source.spec.status!=='completed'&&total>FOLD_BATCH;
+          cached.foldStart=tailWindow?total-FOLD_BATCH:0;
+          cached.foldEnd=tailWindow?total:Math.min(total,FOLD_BATCH);
+        }
+        let start=Math.max(0,Math.min(cached.foldStart,total));
+        let end=Math.max(start,Math.min(cached.foldEnd,total));
         if(start===end&&total>0){start=0;end=Math.min(total,FOLD_BATCH);}
         cached.foldStart=start;cached.foldEnd=end;
+        patchChildren(cached.tail,[]);
+        cached.tail.hidden=true;
         const windowEntries=entries.slice(start,end),windowSet=new Set(windowEntries);
-        for(const entry of entries)if(!windowSet.has(entry)&&entry.node)entry.node=null;
-        if(source.reasoningKey&&end!==total)reasoningNodesByKey.delete(source.reasoningKey);
         const children=[],steps=[];
         if(start>0){
           const edge=cached.earlierEdge??el(document,'button','turn-work-edge turn-work-earlier');
@@ -1478,6 +1536,8 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
           edge.setAttribute('aria-label','加载更多过程');
           cached.laterEdge=edge;children.push(edge);
         }else cached.laterEdge=null;
+        for(const entry of entries)if(!windowSet.has(entry)&&entry.node)entry.node=null;
+        if(source.reasoningKey&&end!==total)reasoningNodesByKey.delete(source.reasoningKey);
         patchChildren(cached.body,children);
         cached.node.dataset.workSteps=String(steps.length);
       };
@@ -1537,7 +1597,9 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       const buildTurnGroup=(spec,bucket)=>{
         const reasoningKey=spec.splitReasoning&&spec.finalItem?'turn-reasoning:'+spec.finalItem.event_id:null;
         if(!bucket.work.length&&!reasoningKey)return null;
-        const collapsible=spec.collapsible;
+        const totalSteps=bucket.work.length+(reasoningKey?1:0);
+        const liveTail=spec.status!=='completed'&&totalSteps>TURN_LIVE_TAIL;
+        const collapsible=spec.status==='completed'||liveTail;
         const open=collapsible?turnFoldOpen.get(spec.key)===true:true;
         let cached=turnGroupsByKey.get(spec.key);
         if(!cached){
@@ -1551,8 +1613,10 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
           summary.append(label,chevron);
           const body=el(document,'div','turn-work-body');
           details.append(summary,body);
-          node.append(details);
-          cached={node,details,summary,label,body,groupKey:spec.key,source:null,programmaticOpen:false,render:null,shift:null};
+          const tail=el(document,'div','turn-work-tail');
+          tail.hidden=true;
+          node.append(details,tail);
+          cached={node,details,summary,label,body,tail,groupKey:spec.key,source:null,programmaticOpen:false,render:null,renderTail:null,syncHeader:null,shift:null};
           summary.onclick=event=>{if(details.dataset.collapsible!=='true')event.preventDefault?.();};
           details.addEventListener('toggle',()=>{
             if(details.open===cached.programmaticOpen)return;
@@ -1564,12 +1628,23 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
             cached.programmaticOpen=openNow;
             turnFoldOpen.set(cached.groupKey,openNow);
             summary.setAttribute('aria-expanded',String(openNow));
-            if(openNow)cached.render?.();
-            else{
-              const hadFocus=!!cached.source&&cached.source.entries.some(entry=>entry.node?.contains?.(document.activeElement));
-              releaseGroup(cached);
+            cached.syncHeader?.(openNow);
+            if(openNow){
+              cached.render?.();
               lazyPreview.sync();
-              if(hadFocus)summary.focus?.({preventScroll:true});
+            }else{
+              const activeEl=document.activeElement;
+              const hadFocus=!!cached.source&&cached.source.entries.some(entry=>entry.node?.contains?.(activeEl));
+              if(cached.source?.liveTail){
+                cached.renderTail?.();
+                lazyPreview.sync();
+                const keptFocus=!!cached.tail.contains?.(activeEl);
+                if(hadFocus&&!keptFocus)summary.focus?.({preventScroll:true});
+              }else{
+                releaseGroup(cached);
+                lazyPreview.sync();
+                if(hadFocus)summary.focus?.({preventScroll:true});
+              }
             }
           });
           turnGroupsByKey.set(spec.key,cached);
@@ -1578,41 +1653,29 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         // them at this render's closures so late effect/options updates do not
         // reopen a fold using a stale toolEffect or row renderer.
         cached.render=()=>renderFoldBody(cached);
+        cached.renderTail=()=>renderFoldTail(cached);
+        cached.syncHeader=isOpen=>{
+          const src=cached.source;
+          if(!src)return;
+          const nextLabel=turnWorkLabel(src.spec,src.totalSteps,src.liveTail,isOpen);
+          if(cached.label.textContent!==nextLabel)cached.label.textContent=nextLabel;
+          cached.summary.setAttribute('title',turnWorkTitle(src.spec,src.collapsible,src.liveTail,isOpen));
+        };
         cached.shift=direction=>shiftFoldWindow(cached,direction);
         const previousSource=cached.source;
-        if(!open&&previousSource){
-          for(const entry of previousSource.entries)entry.node=null;
-          if(previousSource.reasoningKey)reasoningNodesByKey.delete(previousSource.reasoningKey);
-          patchChildren(cached.body,[]);
-          cached.earlierEdge=cached.laterEdge=null;
-        }
-        let labelText;
-        if(spec.status==='running')labelText='正在工作';
-        else if(spec.status==='stopping')labelText='正在停止';
-        else if(spec.status==='stopped')labelText='已停止';
-        else if(spec.status==='failed')labelText='本轮失败';
-        else if(spec.status==='completed'||spec.finalRowKey===null||includedKeys.has(spec.finalRowKey)){
-          const duration=formatWorkDuration(spec.durationMs);
-          labelText=duration?`已工作 ${duration}`:'已工作';
-        }else labelText='过程';
         cached.node.dataset.turnKey=spec.key;
         cached.node.dataset.turnStatus=spec.status;
         cached.details.dataset.collapsible=String(collapsible);
         cached.details.dataset.status=spec.status;
         cached.details.dataset.foldKey=JSON.stringify([spec.key,'work']);
-        if(cached.label.textContent!==labelText)cached.label.textContent=labelText;
         cached.summary.setAttribute('aria-disabled',String(!collapsible));
-        cached.source={entries:bucket.work,spec,reasoningKey};
+        cached.source={entries:bucket.work,spec,reasoningKey,totalSteps,liveTail,collapsible};
+        cached.syncHeader(open);
         cached.programmaticOpen=open;
         cached.details.open=open;
         cached.summary.setAttribute('aria-expanded',String(open));
-        cached.summary.setAttribute('title',collapsible?'展开或收起本轮过程':'本轮尚未正常完成，过程保持展开');
         const total=bucket.work.length;
-        if(cached.foldStart===undefined){
-          const tailWindow=(spec.status==='running'||spec.status==='stopping')&&total>FOLD_BATCH;
-          cached.foldStart=tailWindow?total-FOLD_BATCH:0;cached.foldEnd=total>FOLD_BATCH&&tailWindow?total:Math.min(total,FOLD_BATCH);
-        }
-        else{
+        if(open&&cached.foldStart!==undefined&&cached.foldEnd!==undefined){
           const previousLength=previousSource?.entries.length??total;
           if(previousSource&&cached.foldEnd===previousLength&&total>previousLength){
             cached.foldEnd=total;
@@ -1625,10 +1688,11 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         if(open){
           renderFoldBody(cached);
           if(!cached.body.children.length)return null;
+        }else if(liveTail){
+          renderFoldTail(cached);
+          if(!cached.tail.children.length)return null;
         }else{
-          if(cached.body.children.length)patchChildren(cached.body,[]);
-          cached.node.dataset.workSteps='0';
-          cached.earlierEdge=cached.laterEdge=null;
+          releaseGroup(cached);
         }
         usedGroupKeys.add(spec.key);
         return cached.node;

@@ -406,8 +406,17 @@ pre{font-family:var(--font-mono);white-space:pre-wrap;overflow-wrap:anywhere;max
 .turn-work-body>.msg-row.msg-tool,.turn-work-body>.msg-row.tool-card{padding:7px 14px}
 .turn-work-body>.message-reasoning{margin:0}
 .turn-work-body>.msg-row.msg-system{padding:9px 12px}
+.turn-work-tail[hidden]{display:none}
+.turn-work-tail{display:flex;flex-direction:column;gap:8px;min-width:0;margin:2px 0 0 6px;padding:2px 0 4px 14px;border-left:2px solid var(--line-soft)}
+.turn-work-tail>.msg-row,.turn-work-tail>.msg-row.msg-assistant,.turn-work-tail>.msg-row.msg-tool,.turn-work-tail>.msg-row.tool-card,.turn-work-tail>.msg-row.msg-system,.turn-work-tail>.message-reasoning{width:100%;max-width:100%;margin:0}
+.turn-work-tail>.msg-row.msg-assistant{padding:2px 0}
+.turn-work-tail>.msg-row.msg-assistant>:not(.message-reasoning){margin-inline:0}
+.turn-work-tail>.msg-row.msg-assistant.has-reasoning{margin:0;padding:0}
+.turn-work-tail>.msg-row.msg-tool,.turn-work-tail>.msg-row.tool-card{padding:7px 14px}
+.turn-work-tail>.message-reasoning{margin:0}
+.turn-work-tail>.msg-row.msg-system{padding:9px 12px}
 @media (max-width:720px){
-  .turn-work-body{margin-left:2px;padding-left:10px}
+  .turn-work-body,.turn-work-tail{margin-left:2px;padding-left:10px}
 }
 @media (prefers-reduced-motion:reduce){
   .turn-work-summary,.turn-work-chevron::before{transition:none}
@@ -2250,6 +2259,9 @@ div.settings-toggle-row{cursor:default}
 /* Turn-work rows use the flex gap for uniform spacing; neutralize card margins
    that would double-space tool/notice rows differently from reasoning rows. */
 :root[data-style="material-design"] .turn-work .turn-work-body > :is(.msg-row,.message-reasoning){
+  margin:0;
+}
+:root[data-style="material-design"] .turn-work .turn-work-tail > :is(.msg-row,.message-reasoning){
   margin:0;
 }
 

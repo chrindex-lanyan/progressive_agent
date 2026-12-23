@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createState,selectSession} from '../../static/state.mjs';
-import {createWorkspaceView,TURN_FOLD_BATCH,TURN_FOLD_WINDOW} from '../../static/views/workspace.mjs';
+import {createWorkspaceView,TURN_FOLD_BATCH,TURN_FOLD_WINDOW,TURN_LIVE_TAIL} from '../../static/views/workspace.mjs';
 import {Node,doc,descendants} from './fake-dom.mjs';
 
 function fixture(t){
@@ -23,7 +23,12 @@ function fixture(t){
   const render=()=>{view.render();return node('transcript-list');};
   const work=transcript=>{
     const groups=descendants(transcript).filter(child=>child.className==='turn-work');
-    return {groups,details:groups.map(group=>descendants(group).find(child=>child.className==='turn-work-details')),body:groups.map(group=>descendants(group).find(child=>child.className==='turn-work-body'))};
+    return {
+      groups,
+      details:groups.map(group=>descendants(group).find(child=>child.className==='turn-work-details')),
+      body:groups.map(group=>descendants(group).find(child=>child.className==='turn-work-body')),
+      tail:groups.map(group=>descendants(group).find(child=>child.className==='turn-work-tail')),
+    };
   };
   return {state,node,view,render,work,set};
 }
@@ -303,4 +308,157 @@ test('earlier completed work segments stay collapsed when a later run starts wit
   assert.equal(details.length, 1);
   assert.equal(details[0].open, false);
   assert.doesNotMatch(details[0].children[0].textContent, /正在工作/);
+});
+
+test('running turns above three steps default collapsed to the latest three and toggle cleanly', t => {
+  const f = fixture(t);
+  f.set('u1', 'user.message', 1, {turn_index: 1, message: {role: 'user', content: '执行多步任务'}});
+  let seq = 2;
+  const addPair = i => {
+    f.set('m' + i, 'model.response', seq++, {run_id: 'run-1', request_duration_ms: 500, message: {
+      role: 'assistant', reasoning_content: '思考 ' + i, content: '',
+      tool_calls: [{id: 'call-' + i, function: {name: 'file_read', arguments: JSON.stringify({path: 'f' + i + '.txt'})}}],
+    }});
+    f.set('r' + i, 'tool.result', seq++, {duration_ms: 500, message: {role: 'tool', tool_call_id: 'call-' + i, content: '结果 ' + i}});
+  };
+  for (let i = 0; i < 3; i++) addPair(i); // 6 work steps total
+  f.state.data = {session: {id: 'turn-session'}, active_run_id: 'run-1', controls: {}, runs: [{id: 'run-1', status: 'active'}]};
+
+  const initial = f.work(f.render());
+  assert.equal(initial.groups.length, 1);
+  assert.equal(initial.details[0].open, false);
+  assert.equal(initial.details[0].dataset.collapsible, 'true');
+  assert.equal(initial.body[0].children.length, 0, 'earlier steps stay unmaterialized while collapsed');
+  assert.equal(initial.tail[0].hidden, false);
+  assert.equal(initial.tail[0].children.length, TURN_LIVE_TAIL);
+  assert.equal(initial.details[0].children[0].textContent, '正在工作 · 已收起 3 步（共 6 步）');
+  assert.doesNotMatch(initial.tail[0].textContent, /思考 0\b/);
+  assert.match(initial.tail[0].textContent, /结果 1\b/);
+  assert.match(initial.tail[0].textContent, /思考 2\b/);
+  assert.match(initial.tail[0].textContent, /结果 2\b/);
+
+  // New step arrives while collapsed: latest-three tail slides and reuses surviving DOM nodes.
+  const keptNode = initial.tail[0].children[2]; // r2
+  addPair(3); // 8 work steps total (m3, r3 added -> tail is r2, m3, r3)
+  const slid = f.work(f.render());
+  assert.equal(slid.tail[0].children.length, TURN_LIVE_TAIL);
+  assert.equal(slid.tail[0].children[0], keptNode, 'surviving tail step reuses DOM node');
+  assert.equal(slid.details[0].children[0].textContent, '正在工作 · 已收起 5 步（共 8 步）');
+  assert.doesNotMatch(slid.tail[0].textContent, /思考 2\b/);
+  assert.match(slid.tail[0].textContent, /结果 3\b/);
+
+  // Manual expand moves into the full sliding body and hides the tail preview.
+  const tailNodeBeforeExpand = slid.tail[0].children[2]; // r3
+  slid.details[0].open = true;
+  slid.details[0].dispatch('toggle');
+  assert.equal(slid.tail[0].hidden, true);
+  assert.equal(slid.tail[0].children.length, 0);
+  assert.equal(slid.body[0].children.length, 8);
+  assert.equal(slid.body[0].children.at(-1), tailNodeBeforeExpand, 'expanding reuses tail DOM nodes');
+  assert.equal(slid.details[0].children[0].textContent, '正在工作 · 共 8 步');
+  assert.match(slid.body[0].textContent, /思考 0\b/);
+
+  // Manual collapse releases earlier DOM and restores the latest-three tail preview.
+  slid.details[0].open = false;
+  slid.details[0].dispatch('toggle');
+  assert.equal(slid.body[0].children.length, 0);
+  assert.equal(slid.tail[0].hidden, false);
+  assert.equal(slid.tail[0].children.length, TURN_LIVE_TAIL);
+  assert.equal(slid.tail[0].children.at(-1), tailNodeBeforeExpand);
+  assert.equal(slid.details[0].children[0].textContent, '正在工作 · 已收起 5 步（共 8 步）');
+});
+
+test('running-to-completed auto-folds untouched turns to zero steps but respects manual expansion', t => {
+  const buildLongRun = () => {
+    const f = fixture(t);
+    f.set('u1', 'user.message', 1, {turn_index: 1, message: {role: 'user', content: '多步检查'}});
+    let seq = 2;
+    for (let i = 0; i < 3; i++) {
+      f.set('m' + i, 'model.response', seq++, {run_id: 'run-1', request_duration_ms: 300, message: {
+        role: 'assistant', reasoning_content: '思考 ' + i, content: '',
+        tool_calls: [{id: 'c-' + i, function: {name: 'file_read', arguments: '{}'}}],
+      }});
+      f.set('r' + i, 'tool.result', seq++, {duration_ms: 300, message: {role: 'tool', tool_call_id: 'c-' + i, content: '结果 ' + i}});
+    }
+    f.state.data = {session: {id: 'turn-session'}, active_run_id: 'run-1', controls: {}, runs: [{id: 'run-1', status: 'active'}]};
+    return {f, nextSeq: seq};
+  };
+
+  // Case A: untouched during run -> folds cleanly to 0 materialized steps when completed.
+  {
+    const {f, nextSeq} = buildLongRun();
+    const live = f.work(f.render());
+    assert.equal(live.tail[0].children.length, TURN_LIVE_TAIL);
+    f.set('a1', 'model.response', nextSeq, {run_id: 'run-1', request_duration_ms: 200, message: {role: 'assistant', content: '全部完成'}});
+    f.state.data = {session: {id: 'turn-session'}, active_run_id: null, controls: {}, runs: [{id: 'run-1', status: 'completed'}]};
+    const done = f.work(f.render());
+    assert.equal(done.details[0].open, false);
+    assert.equal(done.body[0].children.length, 0);
+    assert.equal(done.tail[0].hidden, true);
+    assert.equal(done.tail[0].children.length, 0);
+    assert.match(done.details[0].children[0].textContent, /^已工作/);
+  }
+
+  // Case B: manually expanded during run -> stays expanded when completed.
+  {
+    const {f, nextSeq} = buildLongRun();
+    const live = f.work(f.render());
+    live.details[0].open = true;
+    live.details[0].dispatch('toggle');
+    assert.equal(live.body[0].children.length, 6);
+    f.set('a1', 'model.response', nextSeq, {run_id: 'run-1', request_duration_ms: 200, message: {role: 'assistant', content: '全部完成'}});
+    f.state.data = {session: {id: 'turn-session'}, active_run_id: null, controls: {}, runs: [{id: 'run-1', status: 'completed'}]};
+    const done = f.work(f.render());
+    assert.equal(done.details[0].open, true);
+    assert.equal(done.body[0].children.length, 6);
+    assert.equal(done.tail[0].hidden, true);
+  }
+});
+
+test('long running, failed, stopped, and mid-turn tail windows stay bounded to three steps until expanded', t => {
+  const f = fixture(t);
+  let seq = 1;
+  const pairs = 60; // 120 steps, intentionally without a user row (mid-turn tail window)
+  for (let i = 0; i < pairs; i++) {
+    f.set('m' + i, 'model.response', seq++, {run_id: 'run-1', request_duration_ms: 100, message: {
+      role: 'assistant', reasoning_content: '步骤思考 ' + i, content: '',
+      tool_calls: [{id: 'call-' + i, function: {name: 'file_read', arguments: '{}'}}],
+    }});
+    f.set('r' + i, 'tool.result', seq++, {duration_ms: 100, message: {role: 'tool', tool_call_id: 'call-' + i, content: '步骤结果 ' + i}});
+  }
+  f.state.data = {session: {id: 'turn-session'}, active_run_id: 'run-1', controls: {}, runs: [{id: 'run-1', status: 'active'}]};
+
+  const running = f.work(f.render());
+  assert.equal(running.groups.length, 1);
+  assert.equal(running.details[0].open, false);
+  assert.equal(running.body[0].children.length, 0);
+  assert.equal(running.tail[0].children.length, TURN_LIVE_TAIL);
+  assert.equal(running.details[0].children[0].textContent, '正在工作 · 已收起 117 步（共 120 步）');
+
+  // Expanding a long running turn opens only the latest TURN_FOLD_BATCH (48), never all 120.
+  running.details[0].open = true;
+  running.details[0].dispatch('toggle');
+  assert.ok(running.body[0].children.length <= TURN_FOLD_BATCH + 2);
+  assert.match(running.body[0].textContent, /加载更早过程（还有 72 步）/);
+  assert.match(running.body[0].textContent, /步骤结果 59\b/);
+  assert.doesNotMatch(running.body[0].textContent, /步骤思考 0\b/);
+
+  // Collapsing back releases the batch and shows latest 3; failed/stopped status keeps latest 3 too.
+  running.details[0].open = false;
+  running.details[0].dispatch('toggle');
+  assert.equal(running.body[0].children.length, 0);
+  assert.equal(running.tail[0].children.length, TURN_LIVE_TAIL);
+
+  f.state.data = {session: {id: 'turn-session'}, active_run_id: null, controls: {}, runs: [{id: 'run-1', status: 'failed'}]};
+  const failed = f.work(f.render());
+  assert.equal(failed.details[0].open, false);
+  assert.equal(failed.details[0].dataset.collapsible, 'true');
+  assert.equal(failed.details[0].children[0].textContent, '本轮失败 · 已收起 117 步（共 120 步）');
+  assert.equal(failed.tail[0].children.length, TURN_LIVE_TAIL);
+
+  f.state.data = {session: {id: 'turn-session'}, active_run_id: null, controls: {user_stopped: true}, runs: [{id: 'run-1', status: 'stopped'}]};
+  const stopped = f.work(f.render());
+  assert.equal(stopped.details[0].open, false);
+  assert.equal(stopped.details[0].children[0].textContent, '已停止 · 已收起 117 步（共 120 步）');
+  assert.equal(stopped.tail[0].children.length, TURN_LIVE_TAIL);
 });

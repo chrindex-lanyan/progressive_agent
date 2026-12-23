@@ -1269,28 +1269,28 @@ div.settings-toggle-row{cursor:default}
 /* Soft, unobtrusive scrollbars inside scrolling workspace panes. Standard
    properties cover Firefox/Chromium; WebKitGTK lacks scrollbar-color, so the
    matching -webkit pseudo rules keep AppImage scrollbars compact and themed. */
-:root[data-style="material-design"] :is(.conversation-scroll,#session-sidebar,.inspector,.reasoning-viewport,.markdown pre,.tool-card-content pre,.settings-dialog>.settings-body,.settings-sidebar,.settings-tabs,.pending-approval-dock,.composer-slash-menu,.composer-picker-menu,.wf-tree,.wf-viewer-body,.wf-editor-input,.xterm-viewport,.about-license-text){
+:root[data-style="material-design"] :is(.conversation-scroll,#session-sidebar,.inspector,.reasoning-viewport,.markdown pre,.tool-card-content pre,.settings-dialog>.settings-body,.settings-sidebar,.settings-tabs,.pending-approval-dock,.composer-slash-menu,.composer-picker-menu,.wf-tree,.wf-viewer-body,.wf-editor-input,.wf-pdf-stage,.wf-sheet-wrap,.wf-word-surface,.wf-slide-stage,.xterm-viewport,.about-license-text){
   scrollbar-width:thin;
   scrollbar-color:var(--line-strong) transparent;
 }
-:root[data-style="material-design"] :is(.conversation-scroll,#session-sidebar,.inspector,.reasoning-viewport,.markdown pre,.tool-card-content pre,.settings-dialog>.settings-body,.settings-sidebar,.settings-tabs,.pending-approval-dock,.composer-slash-menu,.composer-picker-menu,.wf-tree,.wf-viewer-body,.wf-editor-input,.xterm-viewport,.about-license-text)::-webkit-scrollbar{
+:root[data-style="material-design"] :is(.conversation-scroll,#session-sidebar,.inspector,.reasoning-viewport,.markdown pre,.tool-card-content pre,.settings-dialog>.settings-body,.settings-sidebar,.settings-tabs,.pending-approval-dock,.composer-slash-menu,.composer-picker-menu,.wf-tree,.wf-viewer-body,.wf-editor-input,.wf-pdf-stage,.wf-sheet-wrap,.wf-word-surface,.wf-slide-stage,.xterm-viewport,.about-license-text)::-webkit-scrollbar{
   width:8px;
   height:8px;
 }
-:root[data-style="material-design"] :is(.conversation-scroll,#session-sidebar,.inspector,.reasoning-viewport,.markdown pre,.tool-card-content pre,.settings-dialog>.settings-body,.settings-sidebar,.settings-tabs,.pending-approval-dock,.composer-slash-menu,.composer-picker-menu,.wf-tree,.wf-viewer-body,.wf-editor-input,.xterm-viewport,.about-license-text)::-webkit-scrollbar-track{
+:root[data-style="material-design"] :is(.conversation-scroll,#session-sidebar,.inspector,.reasoning-viewport,.markdown pre,.tool-card-content pre,.settings-dialog>.settings-body,.settings-sidebar,.settings-tabs,.pending-approval-dock,.composer-slash-menu,.composer-picker-menu,.wf-tree,.wf-viewer-body,.wf-editor-input,.wf-pdf-stage,.wf-sheet-wrap,.wf-word-surface,.wf-slide-stage,.xterm-viewport,.about-license-text)::-webkit-scrollbar-track{
   background:transparent;
 }
-:root[data-style="material-design"] :is(.conversation-scroll,#session-sidebar,.inspector,.reasoning-viewport,.markdown pre,.tool-card-content pre,.settings-dialog>.settings-body,.settings-sidebar,.settings-tabs,.pending-approval-dock,.composer-slash-menu,.composer-picker-menu,.wf-tree,.wf-viewer-body,.wf-editor-input,.xterm-viewport,.about-license-text)::-webkit-scrollbar-thumb{
+:root[data-style="material-design"] :is(.conversation-scroll,#session-sidebar,.inspector,.reasoning-viewport,.markdown pre,.tool-card-content pre,.settings-dialog>.settings-body,.settings-sidebar,.settings-tabs,.pending-approval-dock,.composer-slash-menu,.composer-picker-menu,.wf-tree,.wf-viewer-body,.wf-editor-input,.wf-pdf-stage,.wf-sheet-wrap,.wf-word-surface,.wf-slide-stage,.xterm-viewport,.about-license-text)::-webkit-scrollbar-thumb{
   background:var(--line-strong);
   border-radius:999px;
   border:2px solid transparent;
   background-clip:padding-box;
 }
-:root[data-style="material-design"] :is(.conversation-scroll,#session-sidebar,.inspector,.reasoning-viewport,.markdown pre,.tool-card-content pre,.settings-dialog>.settings-body,.settings-sidebar,.settings-tabs,.pending-approval-dock,.composer-slash-menu,.composer-picker-menu,.wf-tree,.wf-viewer-body,.wf-editor-input,.xterm-viewport,.about-license-text)::-webkit-scrollbar-thumb:hover{
+:root[data-style="material-design"] :is(.conversation-scroll,#session-sidebar,.inspector,.reasoning-viewport,.markdown pre,.tool-card-content pre,.settings-dialog>.settings-body,.settings-sidebar,.settings-tabs,.pending-approval-dock,.composer-slash-menu,.composer-picker-menu,.wf-tree,.wf-viewer-body,.wf-editor-input,.wf-pdf-stage,.wf-sheet-wrap,.wf-word-surface,.wf-slide-stage,.xterm-viewport,.about-license-text)::-webkit-scrollbar-thumb:hover{
   background:var(--muted);
   background-clip:padding-box;
 }
-:root[data-style="material-design"] :is(.conversation-scroll,#session-sidebar,.inspector,.reasoning-viewport,.markdown pre,.tool-card-content pre,.settings-dialog>.settings-body,.settings-sidebar,.settings-tabs,.pending-approval-dock,.composer-slash-menu,.composer-picker-menu,.wf-tree,.wf-viewer-body,.wf-editor-input,.xterm-viewport,.about-license-text)::-webkit-scrollbar-corner{
+:root[data-style="material-design"] :is(.conversation-scroll,#session-sidebar,.inspector,.reasoning-viewport,.markdown pre,.tool-card-content pre,.settings-dialog>.settings-body,.settings-sidebar,.settings-tabs,.pending-approval-dock,.composer-slash-menu,.composer-picker-menu,.wf-tree,.wf-viewer-body,.wf-editor-input,.wf-pdf-stage,.wf-sheet-wrap,.wf-word-surface,.wf-slide-stage,.xterm-viewport,.about-license-text)::-webkit-scrollbar-corner{
   background:transparent;
 }
 
@@ -7846,3 +7846,58 @@ html[data-desktop-shell="true"] #inspector > .section-heading{
   white-space:pre-wrap;
   overflow-x:auto;
 }
+
+/* Read-only PDF & Office document preview surfaces inside workspace viewer */
+.wf-viewer-body.is-doc-surface,:root[data-style="material-design"] .wf-viewer-body.is-doc-surface{display:flex;flex-direction:column;padding:0;overflow:hidden}
+.wf-doc-surface{display:flex;flex-direction:column;flex:1 1 auto;min-height:0;min-width:0;overflow:hidden;background:var(--card-bg);color:var(--text)}
+.wf-doc-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;padding:6px 10px;border-bottom:1px solid var(--line-soft);background:var(--soft);flex:none}
+.wf-doc-bar-group{display:flex;align-items:center;gap:4px}
+.wf-doc-btn,:root[data-style="material-design"] button.wf-doc-btn{min-height:24px;height:auto;padding:2px 8px;font-size:11.5px;line-height:1.25;border-radius:6px;border:1px solid var(--line-soft);background:var(--control-bg);color:var(--text);box-shadow:none}
+.wf-doc-btn:hover:not(:disabled),:root[data-style="material-design"] button.wf-doc-btn:hover:not(:disabled){background:var(--tint);border-color:var(--blue);box-shadow:none}
+.wf-doc-btn.is-active,:root[data-style="material-design"] button.wf-doc-btn.is-active{background:var(--tint);border-color:var(--blue);color:var(--blue);font-weight:600}
+.wf-pdf-page-input,:root[data-style="material-design"] input.wf-pdf-page-input:not([type=checkbox]):not([type=radio]){width:48px;min-height:24px;padding:2px 5px;font-size:11.5px;text-align:center;border:1px solid var(--line);border-radius:6px;background:var(--control-bg);color:var(--text)}
+.wf-doc-counter,.wf-doc-zoom{font-size:11.5px;color:var(--muted);padding:0 3px;white-space:nowrap}
+.wf-doc-warnings{display:flex;flex-direction:column;gap:4px;padding:6px 10px;border-bottom:1px solid var(--line-soft);background:var(--soft);flex:none}
+.wf-doc-warning{margin:0;font-size:11.5px;color:var(--muted-strong)}
+.wf-pdf-stage{flex:1 1 auto;min-height:0;overflow:auto;display:flex;flex-direction:column;align-items:center;padding:12px;background:var(--soft)}
+.wf-pdf-canvas{display:block;max-width:none;background:white;border:1px solid var(--line);border-radius:4px;box-shadow:var(--shadow-sm)}
+.wf-sheet-tabs{display:flex;align-items:center;gap:4px;padding:6px 10px;border-bottom:1px solid var(--line-soft);background:var(--soft);overflow-x:auto;flex:none}
+.wf-sheet-tab,:root[data-style="material-design"] button.wf-sheet-tab{flex:none;min-height:24px;height:auto;padding:2px 10px;font-size:11.5px;border-radius:6px;border:1px solid transparent;background:transparent;color:var(--muted-strong);box-shadow:none}
+.wf-sheet-tab.is-active,:root[data-style="material-design"] button.wf-sheet-tab.is-active{background:var(--card-bg);border-color:var(--line);color:var(--blue);font-weight:600}
+.wf-formula-bar{display:flex;align-items:center;gap:8px;padding:5px 10px;border-bottom:1px solid var(--line-soft);background:var(--card-bg);font-size:11.5px;flex:none;min-width:0}
+.wf-formula-ref{flex:none;min-width:34px;padding:1px 6px;border-radius:4px;background:var(--soft);color:var(--muted-strong);font-family:var(--font-mono);text-align:center}
+.wf-formula-expr{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--font-mono);color:var(--text)}
+.wf-sheet-wrap{flex:1 1 auto;min-height:0;overflow:auto}
+.wf-sheet-table{border-collapse:separate;border-spacing:0;font-size:12px;line-height:1.35;min-width:100%}
+.wf-sheet-corner,.wf-sheet-col-head,.wf-sheet-row-head{position:sticky;background:var(--soft);color:var(--muted);font-weight:600;font-size:11px;border-right:1px solid var(--line-soft);border-bottom:1px solid var(--line-soft);padding:3px 7px;text-align:center;user-select:none}
+.wf-sheet-col-head,.wf-sheet-corner{top:0;z-index:2}
+.wf-sheet-row-head,.wf-sheet-corner{left:0;z-index:1}
+.wf-sheet-corner{z-index:3}
+.wf-sheet-cell{border-right:1px solid var(--line-soft);border-bottom:1px solid var(--line-soft);padding:3px 8px;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}
+.wf-sheet-cell.has-formula{box-shadow:inset 2px 0 0 var(--blue)}
+.wf-sheet-cell.is-selected{background:var(--tint);outline:1px solid var(--blue);outline-offset:-1px}
+.wf-word-surface{overflow:auto}
+.wf-word-page{padding:14px 16px;display:flex;flex-direction:column;gap:8px;min-width:0}
+.wf-word-heading{margin:6px 0 2px;color:var(--text-strong);line-height:1.35}
+.wf-word-heading.is-h1{font-size:16px}
+.wf-word-heading.is-h2{font-size:14.5px}
+.wf-word-heading.is-h3{font-size:13.5px}
+.wf-word-para{margin:0;font-size:13px;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere}
+.wf-word-para.is-list-item{padding-left:14px;position:relative}
+.wf-word-para.is-list-item::before{content:"•";position:absolute;left:2px;color:var(--muted)}
+.wf-doc-table-wrap{overflow-x:auto;border:1px solid var(--line-soft);border-radius:var(--radius-xs)}
+.wf-doc-table{border-collapse:collapse;width:100%;font-size:12px;line-height:1.45}
+.wf-doc-table th,.wf-doc-table td{border:1px solid var(--line-soft);padding:5px 8px;text-align:left;vertical-align:top;white-space:pre-wrap;overflow-wrap:anywhere}
+.wf-doc-table th{background:var(--soft);color:var(--text-strong);font-weight:600}
+.wf-doc-figure{margin:4px 0;padding:6px;border:1px solid var(--line-soft);border-radius:var(--radius-xs);background:var(--soft);display:inline-flex;justify-content:center;max-width:100%}
+.wf-doc-img{display:block;max-width:100%;max-height:360px;height:auto;border-radius:4px}
+.wf-slide-pills{display:flex;align-items:center;gap:4px;padding:6px 10px;border-bottom:1px solid var(--line-soft);overflow-x:auto;flex:none}
+.wf-slide-pill,:root[data-style="material-design"] button.wf-slide-pill{flex:none;min-height:22px;min-width:26px;padding:1px 7px;font-size:11px;border-radius:999px;border:1px solid var(--line-soft);background:transparent;color:var(--muted-strong);box-shadow:none}
+.wf-slide-pill.is-active,:root[data-style="material-design"] button.wf-slide-pill.is-active{background:var(--tint);border-color:var(--blue);color:var(--blue);font-weight:600}
+.wf-slide-stage{flex:1 1 auto;min-height:0;overflow:auto;padding:12px;display:flex;flex-direction:column;gap:10px;background:var(--soft)}
+.wf-slide-card{padding:14px 16px;border:1px solid var(--line);border-radius:var(--radius-sm);background:var(--card-bg);display:flex;flex-direction:column;gap:8px}
+.wf-slide-title{margin:0;font-size:15px;color:var(--text-strong);line-height:1.35}
+.wf-slide-para{margin:0;font-size:13px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}
+.wf-slide-notes{padding:10px 12px;border:1px dashed var(--line);border-radius:var(--radius-sm);background:var(--card-bg)}
+.wf-slide-notes-head{margin:0 0 4px;font-size:11.5px;color:var(--muted-strong)}
+.wf-slide-notes-body{margin:0;font-size:12px;line-height:1.55;color:var(--muted);white-space:pre-wrap;overflow-wrap:anywhere}

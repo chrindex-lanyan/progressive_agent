@@ -345,7 +345,7 @@ test('raster images stream in chunks into blob URLs and SVG toggles safe img pre
   assert.ok(doc.getElementById('wf-viewer-body').textContent.includes('<svg'));
 });
 
-test('binary files can fall back to the host default application', async () => {
+test('unsupported binary files can fall back to the host default application', async () => {
   const {doc, state} = buildFixture(['workspace.files.list', 'workspace.files.read', 'workspace.files.open_external']);
   const calls = [];
   const rpc = {
@@ -356,7 +356,7 @@ test('binary files can fall back to the host default application', async () => {
           path: params.path, bytes: 9, offset: 0, chunk_bytes: 0, next_offset: 0,
           has_more: true, sha256: 'a'.repeat(64), encoding: 'omitted', content: null,
           binary: true, truncated: false, writable: false,
-          media: {extension: 'pdf', kind: 'document', mime: 'application/pdf', display_aware: false},
+          media: {extension: 'bin', kind: 'binary', mime: 'application/octet-stream', display_aware: false},
         };
       }
       if (method === 'workspace.files.open_external') return {opened: true, path: params.path};
@@ -365,8 +365,50 @@ test('binary files can fall back to the host default application', async () => {
     async host() { return {}; },
   };
   const view = createWorkspaceFilesView(state, {document: doc, rpc, confirmDiscard: () => true});
-  assert.equal(await view.openEntry('doc.pdf', {externalFallback: true}), true);
+  assert.equal(await view.openEntry('archive.bin', {externalFallback: true}), true);
   assert.deepEqual(calls.map(call => call[0]), ['workspace.files.read', 'workspace.files.open_external']);
+});
+
+test('office documents render read-only structural preview in-page via inspect_document without opening externally', async () => {
+  const {doc, state} = buildFixture([
+    'workspace.files.list',
+    'workspace.files.read',
+    'workspace.files.open_external',
+    'workspace.files.inspect_document',
+  ]);
+  const calls = [];
+  const rpc = {
+    async call(method, params) {
+      calls.push([method, params]);
+      if (method === 'workspace.files.read') {
+        return {
+          path: params.path, bytes: 120, offset: 0, chunk_bytes: 0, next_offset: 0,
+          has_more: true, sha256: 'b'.repeat(64), encoding: 'omitted', content: null,
+          binary: true, truncated: false, writable: false,
+          media: {extension: 'docx', kind: 'document', mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', display_aware: false},
+        };
+      }
+      if (method === 'workspace.files.inspect_document') {
+        return {
+          path: params.path,
+          bytes: 120,
+          document: {
+            format: 'docx',
+            kind: 'word',
+            blocks: [{type: 'heading', level: 1, text: 'Release Checklist'}],
+            truncated: false,
+            warnings: [],
+          },
+        };
+      }
+      throw new Error('unexpected rpc ' + method);
+    },
+    async host() { return {}; },
+  };
+  const view = createWorkspaceFilesView(state, {document: doc, rpc, confirmDiscard: () => true});
+  assert.equal(await view.openEntry('plan.docx', {externalFallback: true}), true);
+  assert.deepEqual(calls.map(call => call[0]), ['workspace.files.read', 'workspace.files.inspect_document']);
+  assert.match(doc.getElementById('wf-viewer-body').textContent, /Release Checklist/);
 });
 test('workspace files creates folders through the icon form', async () => {
   const {doc, state} = buildFixture(['workspace.files.list', 'workspace.files.read', 'workspace.files.write', 'workspace.files.mkdir']);

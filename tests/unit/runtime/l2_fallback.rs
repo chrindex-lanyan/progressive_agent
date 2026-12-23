@@ -1088,6 +1088,12 @@ async fn cached_l2_candidate_manual_compact_recovers_on_concurrent_skill_switch(
 
 #[tokio::test]
 async fn l1_pins_transforms_inside_l2_prefix_against_larger_tail_outputs() {
+    // Turn 4 stays below soft pressure and takes sticky pv=4 reuse; its usage
+    // seeds a pv=4 anchor above soft pressure (170K >= 166.6K) so Turn 5 exits
+    // sticky pv=4 and exercises full ActivePrefix tier-1 competition (`max_transforms=1`).
+    let mut t4_reused = text("turn4 reused l2");
+    t4_reused.1["__mock_usage"] =
+        json!({"prompt_tokens": 170_000, "completion_tokens": 10, "total_tokens": 170_010});
     let f = fixture(
         vec![
             calls(&[(
@@ -1104,7 +1110,8 @@ async fn l1_pins_transforms_inside_l2_prefix_against_larger_tail_outputs() {
                 json!({"path":"large","limit":256}),
             )]),
             text("large listed"),
-            text("turn4 reused l2"),
+            t4_reused,
+            text("turn5 pinned under pressure"),
         ],
         RuntimeSettings {
             context_budget_tokens: Some(245_000),
@@ -1172,6 +1179,9 @@ async fn l1_pins_transforms_inside_l2_prefix_against_larger_tail_outputs() {
         .await
         .unwrap();
     context_turn(&f, "after-2", false).await;
+    // Turn 5 runs after Turn 4 seeded pv=4 anchor above soft pressure so it
+    // falls through sticky pv=4 into ActivePrefix top-K competition.
+    context_turn(&f, "after-3", false).await;
 
     let history = events(&f).await;
     let summary_snapshots: Vec<_> = history
@@ -2281,4 +2291,194 @@ async fn l1_only_pv3_reuses_pinned_set_without_mutating_new_tail_until_soft_pres
         .map(|t| t.target_event_id)
         .collect();
     assert_eq!(ids_t5, vec![tool_a_id, tool_b_id]);
+}
+
+#[tokio::test]
+async fn l1_pv4_reuses_tail_l1_and_l2_summary_until_soft_pressure_returns() {
+    // Window=256K, reserve=4096 -> hard=204.8K, soft=174_080.
+    // Turn 1 seeds pv=2 anchor above soft pressure (185K).
+    // Turn 2 enters pv=3 with tool A truncated (`L1 = 1`) and seeds pv=3 anchor above soft (180K).
+    // Turn 3 upgrades to pv=4 (1 summary request, `L1 = 1` [tool A]), seeding pv=4 anchor at 100K.
+    // Turn 4 produces larger tool B in the uncovered tail and seeds pv=4 anchor at 110K.
+    // Turn 5 ages tool B outside keep_recent_messages while pv=4 stays below soft pressure:
+    // sticky pv=4 MUST keep L1 pinned to [tool A] (zero new summaries, tool B untouched) so
+    // prompt cache stays intact and usage projection folds all consecutive pv=4 reuses into
+    // the single Turn 3 row.
+    // Turn 5 reports pv=4 prompt_tokens=176K (>= 174K soft limit), so Turn 6 exits sticky pv=4
+    // and compacts tool B (`L1 = [tool A, tool B]`).
+    let mut t1_done = text("a listed");
+    t1_done.1["__mock_usage"] =
+        json!({"prompt_tokens": 185_000, "completion_tokens": 10, "total_tokens": 185_010});
+    let mut t2_pv3 = text("turn 2 pv3");
+    t2_pv3.1["__mock_usage"] =
+        json!({"prompt_tokens": 180_000, "completion_tokens": 10, "total_tokens": 180_010});
+    let mut t3_pv4 = text("turn 3 pv4");
+    t3_pv4.1["__mock_usage"] =
+        json!({"prompt_tokens": 100_000, "completion_tokens": 10, "total_tokens": 100_010});
+    let mut t4_done = text("b listed");
+    t4_done.1["__mock_usage"] =
+        json!({"prompt_tokens": 110_000, "completion_tokens": 10, "total_tokens": 110_010});
+    let mut t5_sticky = text("turn 5 sticky pv4");
+    t5_sticky.1["__mock_usage"] =
+        json!({"prompt_tokens": 176_000, "completion_tokens": 10, "total_tokens": 176_010});
+    let mut t6_expand = text("turn 6 expands after pressure");
+    t6_expand.1["__mock_usage"] =
+        json!({"prompt_tokens": 130_000, "completion_tokens": 10, "total_tokens": 130_010});
+
+    let mut f = fixture(
+        vec![
+            calls(&[("list_a", "file.list", json!({"path":"dir_a","limit":256}))]),
+            t1_done,
+            t2_pv3,
+            l2_reply("initial summary covering tool A"),
+            t3_pv4,
+            calls(&[("list_b", "file.list", json!({"path":"dir_b","limit":256}))]),
+            t4_done,
+            t5_sticky,
+            t6_expand,
+        ],
+        RuntimeSettings {
+            compaction: crate::compaction::CompactionSettings {
+                enabled: true,
+                l1_enabled: true,
+                l2_enabled: true,
+                l1_max_transforms: 16,
+                l1_min_result_bytes: 2_048,
+                l1_preview_bytes: 2_048,
+                l1_min_savings_bytes: 1_024,
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    for (dir_name, count) in [("dir_a", 80usize), ("dir_b", 150usize)] {
+        let dir = f.workspace.join(dir_name);
+        std::fs::create_dir(&dir).unwrap();
+        for idx in 0..count {
+            std::fs::write(dir.join(format!("{idx:04}-{}", "f".repeat(150))), b"").unwrap();
+        }
+    }
+    install_declared_window_with_tools(&mut f, 256_000, 4_096).await;
+    f.runtime.activate();
+
+    context_turn(&f, "list a", false).await;
+    let tool_a_id = events(&f)
+        .await
+        .into_iter()
+        .find(|e| e.kind == "tool.result")
+        .expect("tool A")
+        .event_id;
+    for msg in ["pad-1", "pad-2"] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(msg.into()))
+            .await
+            .unwrap();
+    }
+    context_turn(&f, "turn 2 enters pv3", false).await;
+    context_turn(&f, "turn 3 enters pv4", false).await;
+    let snap_t3 = events(&f)
+        .await
+        .into_iter()
+        .rev()
+        .find(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+        .expect("turn 3 main snapshot");
+    assert_eq!(snap_t3.payload["projection_version"], 4);
+
+    context_turn(&f, "list b", false).await;
+    let tool_b_id = events(&f)
+        .await
+        .into_iter()
+        .filter(|e| e.kind == "tool.result")
+        .nth(1)
+        .expect("tool B")
+        .event_id;
+    for msg in ["after-1", "after-2"] {
+        f.runtime
+            .append(f.session, "user.message", old_user_payload(msg.into()))
+            .await
+            .unwrap();
+    }
+    context_turn(&f, "turn 5 sticky pv4 reuse", false).await;
+
+    let history_t5 = events(&f).await;
+    let summary_requests_t5 = history_t5
+        .iter()
+        .filter(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "context_summary")
+        .count();
+    assert_eq!(
+        summary_requests_t5, 1,
+        "sticky pv=4 must reuse the cached summary without extra summary calls"
+    );
+    let snap_t5 = history_t5
+        .iter()
+        .rev()
+        .find(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+        .expect("turn 5 main snapshot");
+    assert_eq!(snap_t5.payload["projection_version"], 4);
+    let plan_ref_t5: crate::journal::AssetRef =
+        serde_json::from_value(snap_t5.payload["context_plan_asset"].clone()).unwrap();
+    let plan_t5 = crate::compaction::decode_plan(
+        &f.runtime
+            .store
+            .lock()
+            .unwrap()
+            .read_asset(&plan_ref_t5)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        plan_t5.l1.transforms.len(),
+        1,
+        "sticky pv=4 must keep only pinned tool A while below soft pressure"
+    );
+    assert_eq!(plan_t5.l1.transforms[0].target_event_id, tool_a_id);
+
+    // Consecutive sticky pv=4 reuses (Turn 4a, Turn 4b, Turn 5) must fold cleanly
+    // into the single Turn 3 pv=4 row in usage projection.
+    let projected_t5 =
+        crate::runtime::usage::project(&history_t5, &json!({}), &f.runtime.live_settings());
+    let pv4_rows: Vec<_> = projected_t5["compaction"]["history"]
+        .as_array()
+        .expect("compaction history")
+        .iter()
+        .filter(|row| row["projection_version"] == 4)
+        .collect();
+    assert_eq!(
+        pv4_rows.len(),
+        1,
+        "all sticky pv=4 reuses should fold into one history row, got: {pv4_rows:?}"
+    );
+    assert_eq!(pv4_rows[0]["outcome"], "applied");
+    assert_eq!(pv4_rows[0]["reused_steps"], 3);
+
+    // Turn 6: calibrated pv=4 input crosses soft pressure (176K >= 174K), so
+    // sticky pv=4 exits and L1 expands to include tool B.
+    context_turn(&f, "turn 6 pressure returns", false).await;
+    let snap_t6 = events(&f)
+        .await
+        .into_iter()
+        .rev()
+        .find(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+        .expect("turn 6 main snapshot");
+    assert_eq!(snap_t6.payload["projection_version"], 4);
+    let plan_ref_t6: crate::journal::AssetRef =
+        serde_json::from_value(snap_t6.payload["context_plan_asset"].clone()).unwrap();
+    let plan_t6 = crate::compaction::decode_plan(
+        &f.runtime
+            .store
+            .lock()
+            .unwrap()
+            .read_asset(&plan_ref_t6)
+            .unwrap(),
+    )
+    .unwrap();
+    let ids_t6: Vec<_> = plan_t6
+        .l1
+        .transforms
+        .iter()
+        .map(|t| t.target_event_id)
+        .collect();
+    assert_eq!(ids_t6, vec![tool_a_id, tool_b_id]);
 }

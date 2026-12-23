@@ -1680,6 +1680,7 @@ pub(crate) fn plan_l1_with_pinned(
         pinned_replacements,
         oversized_content_bytes,
         false,
+        false,
     )
 }
 
@@ -1706,6 +1707,33 @@ pub(crate) fn plan_l1_pinned_only(
         pinned_replacements,
         None,
         true,
+        false,
+    )
+    .map(|planned| planned.map(|(draft, _)| draft))
+}
+
+/// Like `plan_l1_pinned_only`, but allows an empty transform set so `pv=4`
+/// (L2) sticky reuse can preserve an untouched `L1 = 0` tail while still
+/// validating tool-call pairing and recording protective skips (`recent_window`
+/// and `unknown_effect`) for L2 coverage checks.
+pub(crate) fn plan_l1_pinned_for_l2(
+    messages: &[Value],
+    sources: &[MessageSource],
+    limits: &L1Limits,
+    verified_calls: &BTreeSet<Uuid>,
+    contract: &Contract,
+    pinned_replacements: &BTreeMap<Uuid, String>,
+) -> Result<Option<L1Draft>, PlanError> {
+    plan_l1_inner(
+        messages,
+        sources,
+        limits,
+        verified_calls,
+        contract,
+        pinned_replacements,
+        None,
+        true,
+        true,
     )
     .map(|planned| planned.map(|(draft, _)| draft))
 }
@@ -1720,6 +1748,7 @@ fn plan_l1_inner(
     pinned_replacements: &BTreeMap<Uuid, String>,
     oversized_content_bytes: Option<usize>,
     pinned_only: bool,
+    allow_empty: bool,
 ) -> Result<Option<(L1Draft, bool)>, PlanError> {
     if has_provider_continuation(messages) || !contract.allows(KIND_TOOL_RESULT_REPLACE) {
         return Ok(None);
@@ -1920,7 +1949,7 @@ fn plan_l1_inner(
             content: candidate.truncated.content.into_bytes(),
         });
     }
-    if transforms.is_empty() {
+    if transforms.is_empty() && !allow_empty {
         return Ok(None);
     }
     Ok(Some((

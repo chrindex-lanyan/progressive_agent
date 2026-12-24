@@ -580,8 +580,8 @@ test('terminal font stack separates compact Latin monospace from CJK sans fallba
   await new Promise(r => setTimeout(r, 10));
   assert.equal(instances.length, 1);
   assert.equal(instances[0].options.fontFamily, TERMINAL_FONT_FAMILY);
-  assert.equal(instances[0].options.fontSize, 12.5);
-  assert.equal(instances[0].options.lineHeight, 1.15);
+  assert.equal(instances[0].options.fontSize, 13);
+  assert.equal(instances[0].options.lineHeight, 1.35);
   assert.equal(instances[0].options.letterSpacing, 0);
   view.dispose();
 });

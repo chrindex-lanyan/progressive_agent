@@ -235,3 +235,41 @@ test('IME composition keydown events are ignored so CJK input is never hijacked'
   assert.equal(input.value, '/');
   assert.equal(slash.isOpen(), true);
 });
+
+test('trailing Enter immediately after compositionend is ignored for WebKitGTK IMEs', () => {
+  let clock = 1000;
+  const doc = new FakeNode('document');
+  doc.createElement = tag => new FakeNode(tag);
+  const input = new FakeNode('textarea', 'composer-input');
+  const menu = new FakeNode('div', 'composer-slash-menu');
+  menu.hidden = true;
+  const slash = createComposerSlash({
+    doc,
+    input,
+    menu,
+    state: {authenticated: true, session: {id: 'sess-1'}, capabilities: new Set()},
+    rpc: {call: async () => ({})},
+    hasCapability: () => false,
+    onChange: () => {},
+    now: () => clock,
+  });
+  input.value = '/st';
+  input.selectionStart = 3;
+  slash.sync();
+  assert.equal(slash.isOpen(), true);
+
+  // WebKitGTK IBus/Fcitx5 fires compositionend right before the confirming Enter keydown.
+  input.dispatch('compositionend');
+  clock += 10;
+  assert.equal(slash.handleKeydown({key: 'Enter', isComposing: false}), false);
+  assert.equal(input.value, '/st');
+  assert.equal(slash.isOpen(), true);
+
+  // A deliberate Enter after the 50ms window still accepts the highlighted command.
+  clock += 60;
+  const enter = {key: 'Enter', isComposing: false, preventDefault() { this.p = true; }};
+  assert.equal(slash.handleKeydown(enter), true);
+  assert.equal(enter.p, true);
+  assert.equal(input.value, '/stop');
+  assert.equal(slash.isOpen(), false);
+});

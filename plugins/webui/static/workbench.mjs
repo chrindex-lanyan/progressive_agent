@@ -196,7 +196,7 @@ function createNameTooltip(doc,clock){
   panel.hidden=true;panel.setAttribute('aria-hidden','true');panel.append(content);
   // The unclipped DOM text is already the accessible label of the source.
   let target=null,leaveTimer,resize;
-  const clipped=label=>label.clientWidth>0&&label.scrollWidth>label.clientWidth;
+  const clipped=label=>label.clientWidth>0&&label.scrollWidth>label.clientWidth+1;
   function close(){
     clock.clearTimeout(leaveTimer);resize?.disconnect();
     target=null;panel.hidden=true;
@@ -210,10 +210,11 @@ function createNameTooltip(doc,clock){
     if(content.textContent!==label.textContent){content.textContent=label.textContent;content.scrollTop=0;}
     const {clientWidth:width,clientHeight:height}=doc.documentElement;
     const box=panel.getBoundingClientRect(),edge=8;
+    const boxWidth=panel.offsetWidth||box.width,boxHeight=panel.offsetHeight||box.height;
     // No hover gap between the source and panel. Flip upward near the bottom.
-    const top=bounds.bottom+box.height<=height-edge?bounds.bottom:bounds.top-box.height;
-    panel.style.left=Math.max(edge,Math.min(bounds.left,width-box.width-edge))+'px';
-    panel.style.top=Math.max(edge,Math.min(top,height-box.height-edge))+'px';
+    const top=bounds.bottom+boxHeight<=height-edge?bounds.bottom:bounds.top-boxHeight;
+    panel.style.left=Math.round(Math.max(edge,Math.min(bounds.left,width-boxWidth-edge)))+'px';
+    panel.style.top=Math.round(Math.max(edge,Math.min(top,height-boxHeight-edge)))+'px';
   }
   function show(trigger,label){
     if(!clipped(label))return;
@@ -383,10 +384,12 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     sessionMenu.style.right='auto';
     sessionMenu.style.bottom='auto';
     const box=sessionMenu.getBoundingClientRect?.()??{width:200,height:112};
-    const menuWidth=Math.min(box.width||200,Math.max(160,w-16));
+    const rawWidth=sessionMenu.offsetWidth||box.width||200;
+    const rawHeight=sessionMenu.offsetHeight||box.height||112;
+    const menuWidth=Math.min(rawWidth,Math.max(160,w-16));
     const gap=4,edge=8;
-    const left=Math.max(edge,Math.min(r.right-menuWidth,w-menuWidth-edge));
-    const top=r.bottom+gap+box.height<=h-edge?r.bottom+gap:Math.max(edge,r.top-box.height-gap);
+    const left=Math.round(Math.max(edge,Math.min(r.right-menuWidth,w-menuWidth-edge)));
+    const top=Math.round(r.bottom+gap+rawHeight<=h-edge?r.bottom+gap:Math.max(edge,r.top-rawHeight-gap));
     sessionMenu.style.left=left+'px';
     sessionMenu.style.top=top+'px';
   }
@@ -398,8 +401,8 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
     try{
       const area=doc.createElement('textarea');
       area.value=value;area.setAttribute('readonly','');
-      area.style.position='fixed';area.style.opacity='0';
-      doc.body?.append(area);area.select?.();
+      area.style.position='fixed';area.style.top='0';area.style.left='-9999px';area.style.opacity='0';
+      doc.body?.append(area);area.focus?.({preventScroll:true});area.select?.();
       const ok=!!doc.execCommand?.('copy');area.remove?.();
       return Promise.resolve(ok);
     }catch{return Promise.resolve(false);}

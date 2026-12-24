@@ -707,27 +707,64 @@ function reasoningViewport(doc) {
   body.setAttribute('tabindex','0');body.setAttribute('aria-label','思考内容，可滚动');
   return body;
 }
-export function followReasoningOnOpen(details,body) {
-  details.addEventListener('toggle',()=>{if(details.open&&!details.hidden)body.scrollTop=body.scrollHeight;});
+export function latestReasoningLine(value) {
+  if(typeof value!=='string'||!value.trim())return '';
+  const lines=value.replace(/\r\n?/g,'\n').split('\n');
+  for(let i=lines.length-1;i>=0;i--){
+    const line=lines[i].replace(/\s+/g,' ').trim();
+    if(line)return line.length>240?line.slice(-240):line;
+  }
+  return '';
 }
-export function renderPreview(box,reply,thoughtBox,thinking,meta,frame) {
+export function syncReasoningSummary(details,summaryNode,text) {
+  if(!summaryNode)return;
+  const line=typeof text==='string'?text:summaryNode.dataset?.summaryText??'';
+  if(summaryNode.dataset)summaryNode.dataset.summaryText=line;
+  const visible=!!line&&!details.hidden&&!details.open;
+  summaryNode.hidden=!visible;
+  if(!visible){
+    if(!line&&summaryNode.textContent)summaryNode.textContent='';
+    if(summaryNode.dataset)delete summaryNode.dataset.overflow;
+    return;
+  }
+  if(summaryNode.textContent!==line)summaryNode.textContent=line;
+  const overflowing=(summaryNode.scrollWidth??0)>(summaryNode.clientWidth??0)+1;
+  if(summaryNode.dataset)summaryNode.dataset.overflow=overflowing?'true':'false';
+  if(overflowing)summaryNode.scrollLeft=summaryNode.scrollWidth;
+}
+export function followReasoningOnOpen(details,body,summaryNode=null) {
+  details.addEventListener('toggle',()=>{
+    if(details.open&&!details.hidden)body.scrollTop=body.scrollHeight;
+    if(summaryNode)syncReasoningSummary(details,summaryNode);
+  });
+}
+export function renderPreview(box,reply,thoughtBox,thinking,meta,frame,{summaryNode=null,preferOpen=false}={}) {
   const message=frame?.preview?.message;
   const content=typeof message?.content==='string'?message.content:'';
   const thought=reasoningText(message?.reasoning_content);
-  const active=!!(content.trim()||thought);
+  const hasContent=!!content.trim();
+  const active=hasContent||!!thought;
+  const reasoningOnly=!!thought&&!hasContent;
   box.hidden=!active;
-  reply.hidden=!content.trim();
+  if(box.dataset)box.dataset.reasoningOnly=String(reasoningOnly);
+  reply.hidden=!hasContent;
   thoughtBox.hidden=!thought;
   const key=frame?JSON.stringify([frame.session_id,frame.run_id,frame.step_id,frame.attempt_id]):'';
   const newAttempt=thoughtBox.getAttribute('data-attempt')!==key;
-  // The native disclosure owns the user's choice between frames of this attempt.
-  if(newAttempt){thoughtBox.setAttribute('data-attempt',key);thoughtBox.open=!!key;}
+  // Default live thinking to collapsed single-line with trailing summary so fast
+  // models do not rapidly pop open and collapse between steps; preserve an explicit
+  // user expand preference across steps of the same run via preferOpen.
+  if(newAttempt){thoughtBox.setAttribute('data-attempt',key);thoughtBox.open=!!(key&&preferOpen);}
   const changed=thinking.textContent!==thought;
   const follow=!!thought&&thoughtBox.open&&(newAttempt||!changed||thinking.scrollHeight-thinking.scrollTop-thinking.clientHeight<=8);
   if(changed)thinking.textContent=thought;
   if(thought&&follow&&(changed||newAttempt))thinking.scrollTop=thinking.scrollHeight;
+  syncReasoningSummary(thoughtBox,summaryNode,thought?latestReasoningLine(thought):'');
   const preview=content?clipped(content):'';
   if(reply.textContent!==preview)reply.textContent=preview;
-  const label=active?'实时预览':'';
-  if(meta.textContent!==label)meta.textContent=label;
+  const label=hasContent?'实时预览':'';
+  if(meta){
+    meta.hidden=!label;
+    if(meta.textContent!==label)meta.textContent=label;
+  }
 }

@@ -128,7 +128,7 @@ test('history navigation jumps to earliest and back to latest without page butto
     if(method==='session.state')return {session:{id:'s'}};
     if(method==='session.events')return {events:[],next_seq:'7'};
     if(args.tail)return {messages:[record(7)],next_seq:'7',prev_seq:'7',has_older:true};
-    if(args.before_seq){requests.push(args.before_seq);return args.before_seq==='7'?{messages:dense,prev_seq:'2',has_older:true}:{messages:[record(1)],prev_seq:'1',has_older:false};}
+    if(args.after_seq==='0'){requests.push(args.after_seq);return {messages:[record(1),...dense,record(7)],next_seq:'7',has_more:false};}
     throw Error('unexpected '+JSON.stringify(args));
   }},onChange:()=>view.render(),onError:e=>assert.fail(e)});
   view=createWorkspaceView(state,()=>{},null,null,{loadOlder:controller.loadOlder,loadNewer:controller.loadNewer,loadEarliest:controller.loadEarliest,showLatest:controller.showLatest});
@@ -152,12 +152,21 @@ test('history navigation jumps to earliest and back to latest without page butto
   assert.equal(notice.dataset.level,'quiet');
   await earliest.onclick();
   await new Promise(resolve=>setImmediate(resolve));
-  assert.deepEqual(requests,['7','2']);
+  assert.deepEqual(requests,['0'],'earliest jumps directly via after_seq=0 in one request');
   assert.equal(state.timeline.archive.before,null);
+  assert.equal(state.timeline.archive.after,null,'overlapping live tail closes archive gap cleanly');
   assert.equal(earliest.getAttribute('aria-disabled'),'true');
   assert.equal(latest.hidden,false,'jump to latest appears while viewing earliest');
   assert.match(transcript.textContent,/reply 1/);
   assert.equal(descendants(transcript).filter(row=>row.className.includes('tool-card')).length,0,'folded tool calls stay unmaterialized');
+  // Scrolling down after reaching earliest re-enables "回到最早" for an instant local jump back to top.
+  scroller.scrollHeight=2400;scroller.clientHeight=400;
+  scroller.scrollTop=600;scroller.dispatch('scroll',{target:scroller});
+  assert.equal(earliest.getAttribute('aria-disabled'),'false','scrolling down re-enables earliest jump');
+  earliest.onclick();
+  assert.equal(scroller.scrollTop,0,'local earliest jump returns immediately to top without extra RPC');
+  assert.deepEqual(requests,['0']);
+  assert.equal(earliest.getAttribute('aria-disabled'),'true');
   latest.onclick();
   assert.match(transcript.textContent,/reply 7/);
   assert.doesNotMatch(transcript.textContent,/reply 1/);
@@ -189,11 +198,37 @@ test('completed model steps replace live thinking with a closed, reopenable tran
   }},onChange:()=>view.render(),onError:error=>assert.fail(error)});
   await controller.reconcile();
   assert.ok(acceptPreview(state,frame));view.render();
-  assert.equal(live.open,true);assert.equal(live.hidden,false);assert.equal(thought.textContent,'流式思考');
+  assert.equal(live.open,false);assert.equal(live.hidden,false);assert.equal(thought.textContent,'流式思考');
+  assert.equal(node('preview-reasoning-summary').textContent,'流式思考');
+  assert.equal(node('preview-reasoning-summary').hidden,false);
   assert.equal(node('preview-text').hidden,true,'thinking alone is visible without a reply');
+  // User manual expansion is remembered across steps of the same run even if the next
+  // frame renders before native <details> dispatches its asynchronous toggle event.
+  live.open=true;
+  assert.ok(acceptPreview(state,{...frame,step_id:'step-2',attempt_id:'attempt-2',preview:{message:{reasoning_content:'第二步思考'}}}));view.render();
+  assert.equal(live.open,true,'synchronous user expand survives next-step render before async toggle');
+  live.dispatch('toggle');
+  assert.equal(node('preview-reasoning-summary').hidden,true);
+  // Collapsing manually within the same run stays collapsed on subsequent steps.
+  live.open=false;live.dispatch('toggle');
+  assert.ok(acceptPreview(state,{...frame,step_id:'step-3',attempt_id:'attempt-3',preview:{message:{reasoning_content:'第三步思考'}}}));view.render();
+  assert.equal(live.open,false,'manual collapse preference carries across steps of the same run');
+  // Re-open, then transition directly to run-2 without an intervening clearPreview/null frame:
+  // programmatic close resets open to false and a deferred toggle must not corrupt run-2 preference.
+  live.open=true;live.dispatch('toggle');
+  state.data.active_run_id='run-2';
+  assert.ok(acceptPreview(state,{...frame,run_id:'run-2',step_id:'step-1',attempt_id:'attempt-1',preview:{message:{reasoning_content:'新一轮思考'}}}));view.render();
+  assert.equal(live.open,false,'direct run transition resets live thinking back to collapsed default');
+  live.dispatch('toggle');
+  assert.ok(acceptPreview(state,{...frame,run_id:'run-2',step_id:'step-2',attempt_id:'attempt-2',preview:{message:{reasoning_content:'新一轮第二步'}}}));view.render();
+  assert.equal(live.open,false);
+  // Switch back to run-1 completion verification.
+  state.data.active_run_id='run';
+  assert.ok(acceptPreview(state,{...frame,step_id:'step-4',attempt_id:'attempt-4',preview:{message:{reasoning_content:'流式思考完成前'}}}));view.render();
+  live.open=true;live.dispatch('toggle');
   document.activeElement=summary;
   const durable=record(1,{reasoning_content:'持久思考'});
-  records.push(durable);events.push({seq:durable.seq,event_id:durable.event_id,type:durable.type,payload:{run_id:frame.run_id,step_id:frame.step_id}});
+  records.push(durable);events.push({seq:durable.seq,event_id:durable.event_id,type:durable.type,payload:{run_id:frame.run_id,step_id:'step-4'}});
   await controller.reconcile();
   assert.equal(state.data.active_run_id,'run','the model step ends even if the run continues');
   assert.equal(node('preview-box').hidden,true);assert.equal(live.open,false);assert.equal(thought.textContent,'');
@@ -335,15 +370,15 @@ test('loadNewer refills a trimmed archive gap, retries failures, and showLatest 
   assert.deepEqual(f.errors,[]);
 });
 
-test('loadEarliest walks bounded pages to the true start and keeps the archive bounded',async()=>{
+test('loadEarliest jumps directly to the true start in one request and opens a refill gap when distant',async()=>{
   const f=longFixture();await f.controller.reconcile();
   await f.controller.loadEarliest();
   const archive=f.state.timeline.archive;
   assert.equal(archive.before,null);
-  assert.equal(archive.after,String(HISTORY_MESSAGES.count));
-  assert.equal(archive.messages.size,HISTORY_MESSAGES.count);
+  assert.equal(archive.after,'100');
+  assert.equal(archive.messages.size,100);
   const seqs=[...archive.messages.values()].map(row=>Number(row.seq)).sort((a,b)=>a-b);
-  assert.equal(seqs[0],1);assert.equal(seqs.at(-1),HISTORY_MESSAGES.count);
+  assert.equal(seqs[0],1);assert.equal(seqs.at(-1),100);
   assert.deepEqual(f.errors,[]);
   f.controller.showLatest();
   assert.equal(f.state.timeline.archive,null);
@@ -365,19 +400,144 @@ test('live retention trimming while the first older page is pending opens the ar
 });
 
 test('live retention trimming during loadEarliest also exposes a refill gap',async()=>{
-  const f=fixture();await f.controller.reconcile();
-  const before=f.state.messages.values().next().value.seq;
-  const pending=deferred();f.history.set(before,pending);
-  const loading=f.controller.loadEarliest();
-  f.advance(10_900);await f.controller.reconcile();
-  assert.ok(f.state.timeline.liveBefore!==before);
-  const page=f.oldPage(index(before));page.has_older=false;
-  pending.resolve(page);await loading;
-  const archive=f.state.timeline.archive;
+  const state=createState(),errors=[];
+  state.authenticated=true;state.capabilities.add(TRANSCRIPT_WINDOW);selectSession(state,{id:'s'});
+  const rec=n=>({seq:String(n),event_id:'e'+n,type:'model.response',message:{role:'assistant',content:'msg '+n}});
+  const page=(first,last)=>Array.from({length:last-first+1},(_,i)=>rec(first+i));
+  const pending=deferred();
+  let head=120;
+  const rpc={async call(method,args){
+    if(method==='session.state')return {session:{id:'s'}};
+    if(method==='session.events')return {events:[],next_seq:String(head)};
+    if(args.tail)return {messages:page(101,120),prev_seq:'101',has_older:true,next_seq:String(head)};
+    if(args.after_seq==='0')return pending.promise;
+    if(args.after_seq)return {messages:page(Number(args.after_seq)+1,head),next_seq:String(head),has_more:false};
+    throw Error('unexpected '+JSON.stringify(args));
+  }};
+  const controller=createEvents({state,rpc,onChange(){},onError:e=>errors.push(e)});
+  await controller.reconcile();
+  assert.equal(state.timeline.liveBefore,'101');
+  const loading=controller.loadEarliest();
+  // Live retention moves liveBefore forward beyond the first earliest page while loadEarliest is in flight.
+  state.timeline.liveBefore='500';
+  pending.resolve({messages:page(1,100),next_seq:'100',has_more:true});
+  await loading;
+  const archive=state.timeline.archive;
   assert.ok(archive);
-  assert.equal(archive.after,seq(9995));
-  assert.equal(archive.before,null,'the single page reached the true start');
-  assert.deepEqual(f.errors,[]);
+  assert.equal(archive.before,null,'direct earliest fetch reaches true start');
+  assert.equal(archive.after,'100','live retention advancing during loadEarliest keeps refill gap open');
+  assert.deepEqual(errors,[]);
+});
+
+test('earliest failure does not snap scrollTop to 0 and latest clears orphan history errors',async t=>{
+  const nodes=new Map(),node=id=>{
+    if(!nodes.has(id))nodes.set(id,Object.assign(new Node('div'),{id,scrollTop:0,scrollHeight:1600,clientHeight:400}));
+    return nodes.get(id);
+  };
+  let nav;
+  const scroller=node('conversation-scroll');scroller.parentNode={insertBefore:n=>{nav=n;}};
+  const previous=Object.getOwnPropertyDescriptor(globalThis,'document');
+  Object.defineProperty(globalThis,'document',{configurable:true,value:{...doc,getElementById:node,querySelectorAll:()=>[]}});
+  t.after(()=>{if(previous)Object.defineProperty(globalThis,'document',previous);else delete globalThis.document;});
+  const state=createState();state.authenticated=true;state.capabilities.add(TRANSCRIPT_WINDOW);selectSession(state,{id:'err-nav'});
+  const rec=n=>({seq:String(n),event_id:'m'+n,type:'model.response',message:{role:'assistant',content:'msg '+n}});
+  let view;
+  const controller=createEvents({state,rpc:{async call(method,args){
+    if(method==='session.state')return {session:{id:'err-nav'}};
+    if(method==='session.events')return {events:[],next_seq:'200'};
+    if(args.tail)return {messages:[rec(199),rec(200)],prev_seq:'199',has_older:true,next_seq:'200'};
+    if(args.after_seq==='0')throw Error('network down');
+    throw Error('unexpected '+JSON.stringify(args));
+  }},onChange:()=>view.render(),onError(){}});
+  view=createWorkspaceView(state,()=>{},null,null,{loadOlder:controller.loadOlder,loadNewer:controller.loadNewer,loadEarliest:controller.loadEarliest,showLatest:controller.showLatest});
+  await controller.reconcile();
+  const [earliest,latest]=nav.children;
+  scroller.scrollTop=750;
+  await earliest.onclick();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(state.timeline.errorDirection,'earliest');
+  assert.equal(state.timeline.archive,null);
+  assert.equal(scroller.scrollTop,750,'failed loadEarliest must not jump scrollTop to 0');
+  // Clicking "回到最新" clears the orphan error even when archive is still null.
+  latest.onclick();
+  assert.equal(state.timeline.error,'');
+  assert.equal(state.timeline.errorDirection,null);
+  assert.equal(latest.hidden,true);
+});
+
+test('non-paged scrollable sessions expose earliest button to jump back to top locally',t=>{
+  const nodes=new Map(),node=id=>{
+    if(!nodes.has(id))nodes.set(id,Object.assign(new Node('div'),{id,scrollTop:0,scrollHeight:2400,clientHeight:400}));
+    return nodes.get(id);
+  };
+  let nav;
+  const scroller=node('conversation-scroll');scroller.parentNode={insertBefore:n=>{nav=n;}};
+  const previous=Object.getOwnPropertyDescriptor(globalThis,'document');
+  Object.defineProperty(globalThis,'document',{configurable:true,value:{...doc,getElementById:node,querySelectorAll:()=>[]}});
+  t.after(()=>{if(previous)Object.defineProperty(globalThis,'document',previous);else delete globalThis.document;});
+  const state=createState();state.authenticated=true;selectSession(state,{id:'local-top'});
+  state.data={session:{id:'local-top'},active_run_id:null,controls:{},runs:[]};
+  state.messages.set('m1',{seq:'1',event_id:'m1',type:'model.response',message:{role:'assistant',content:'first'}});
+  state.messages.set('m2',{seq:'2',event_id:'m2',type:'model.response',message:{role:'assistant',content:'second'}});
+  const view=createWorkspaceView(state,()=>{});
+  view.render();
+  const [earliest,latest]=nav.children;
+  // At bottom (scrollTop=2000 > 4): earliest is shown & clickable even without server paging.
+  assert.equal(scroller.scrollTop,2000);
+  assert.equal(earliest.hidden,false);
+  assert.equal(earliest.getAttribute('aria-disabled'),'false');
+  assert.equal(latest.hidden,true);
+  earliest.onclick();
+  assert.equal(scroller.scrollTop,0);
+  assert.equal(earliest.hidden,true,'hides once already at top with no older server pages');
+  assert.equal(latest.hidden,false,'latest button appears after jumping to top');
+  latest.onclick();
+  assert.equal(scroller.scrollTop,2000);
+  assert.equal(latest.hidden,true);
+  assert.equal(earliest.hidden,false);
+});
+
+test('empty archive gap renders above live rows, latest stays visible over open gap, and earliest merge advances after cursor',async t=>{
+  // 1. Empty archive with open gap places history-gap at index 0 (above live messages) and keeps "回到最新" visible at bottom.
+  const nodes=new Map(),node=id=>{
+    if(!nodes.has(id))nodes.set(id,Object.assign(new Node('div'),{id,scrollTop:0,scrollHeight:1200,clientHeight:400}));
+    return nodes.get(id);
+  };
+  let nav;
+  const scroller=node('conversation-scroll');scroller.parentNode={insertBefore:n=>{nav=n;}};
+  const previous=Object.getOwnPropertyDescriptor(globalThis,'document');
+  Object.defineProperty(globalThis,'document',{configurable:true,value:{...doc,getElementById:node,querySelectorAll:()=>[]}});
+  t.after(()=>{if(previous)Object.defineProperty(globalThis,'document',previous);else delete globalThis.document;});
+  const state=createState();state.authenticated=true;state.capabilities.add(TRANSCRIPT_WINDOW);selectSession(state,{id:'empty-gap'});
+  state.data={session:{id:'empty-gap'},active_run_id:null,controls:{},runs:[]};
+  state.messages.set('m500',{seq:'500',event_id:'m500',type:'model.response',message:{role:'assistant',content:'live tail'}});
+  state.timeline.liveBefore='500';
+  state.timeline.archive={messages:new Map(),before:null,after:'100'};
+  const view=createWorkspaceView(state,()=>{});
+  view.render();
+  const transcript=node('transcript-list');
+  assert.equal(transcript.children[0].className,'history-gap','empty archive gap renders above live messages, not at bottom');
+  const latest=nav.children[1];
+  scroller.scrollTop=800;scroller.dispatch('scroll',{target:scroller});
+  assert.equal(latest.hidden,false,'latest button stays visible while archive gap remains open');
+
+  // 2. loadEarliest merging into an existing archive advances archive.after to result.next_seq when after_seq=0 extends past existing.after.
+  const state2=createState();state2.authenticated=true;state2.capabilities.add(TRANSCRIPT_WINDOW);selectSession(state2,{id:'merge-after'});
+  const rec=n=>({seq:String(n),event_id:'e'+n,type:'model.response',message:{role:'assistant',content:'msg '+n}});
+  const page=(first,last)=>Array.from({length:last-first+1},(_,i)=>rec(first+i));
+  const controller=createEvents({state:state2,rpc:{async call(method,args){
+    if(method==='session.state')return {session:{id:'merge-after'}};
+    if(method==='session.events')return {events:[],next_seq:'500'};
+    if(args.tail)return {messages:[rec(500)],prev_seq:'500',has_older:true,next_seq:'500'};
+    if(args.after_seq==='0')return {messages:page(1,100),next_seq:'100',has_more:true};
+    throw Error('unexpected '+JSON.stringify(args));
+  }},onChange(){},onError:e=>assert.fail(e)});
+  await controller.reconcile();
+  state2.timeline.archive={messages:new Map(page(50,80).map(r=>[r.event_id,r])),before:'50',after:'80'};
+  await controller.loadEarliest();
+  assert.equal(state2.timeline.archive.before,null);
+  assert.equal(state2.timeline.archive.after,'100','merged archive advances after cursor to result.next_seq instead of regressing to 80');
+  assert.equal(state2.timeline.archive.messages.size,100);
 });
 
 test('later older pages on an existing contiguous archive do not synthesize a false gap',async()=>{

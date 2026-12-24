@@ -262,7 +262,11 @@ test('late invocation joins an already opened orphan result without collapsing i
 test('programmatic streaming thought scroll remains live; native scrolling inside the thought holds the outer pane',t=>{
   const f=fixture(t),outer=f.scroller;
   f.state.preview={run_id:'run',step_id:'step',attempt_id:'a',preview:{message:{reasoning_content:'thought'}}};
-  f.render();assert.equal(f.thinking.scrollTop,200);
+  f.render();
+  const live=f.thinking.parentElement;
+  assert.equal(live.open,false,'streaming thought starts collapsed to prevent fast-model flicker');
+  live.open=true;live.dispatch('toggle');
+  assert.equal(f.thinking.scrollTop,200);
   outer.dispatch('scroll',{target:f.thinking});
   f.reply(4);f.render();assert.equal(outer.scrollTop,f.end());
   f.thinking.scrollTop=100;outer.dispatch('scroll',{target:f.thinking});

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import {setImmediate as tick} from 'node:timers/promises';
 import {createEvents} from '../../static/events.mjs';
 import {createState,selectSession,TRANSCRIPT_WINDOW,HISTORY_MESSAGES} from '../../static/state.mjs';
@@ -129,4 +130,93 @@ test('scrolling to the top loads older pages continuously, keeps memory bounded,
   assert.doesNotMatch(f.transcript.textContent,/message 1051/);
   assert.match(f.transcript.textContent,/message 1151/);
   assert.match(f.transcript.textContent,/message 1200/);
+});
+
+test('wheel scrolling uses top pull headroom before loading older history and never triggers prematurely mid-pane',async t=>{
+  const f=serverFixture(t);
+  await f.controller.reconcile();
+  const topEdge=f.scroller.children.find(node=>node.className==='history-edge history-edge-top');
+  assert.ok(topEdge,'top pull headroom exists inside scroller');
+  assert.equal(topEdge.hidden,false,'headroom stays mounted while older history exists');
+  assert.equal(topEdge.dataset.level,'idle');
+  // Track inline CSS custom property updates for elastic pull space.
+  const vars=new Map();
+  topEdge.style={setProperty(k,v){vars.set(k,v);}};
+  // Wheeling up at scrollTop=120 must NOT fire loadOlder prematurely.
+  const reqBefore=f.requests.length;
+  f.scroller.scrollTop=120;
+  f.scroller.dispatch('wheel',{deltaY:-120,target:f.scroller});
+  await tick();
+  assert.equal(f.requests.length,reqBefore,'mid-pane wheel up does not trigger older history fetch');
+  // Reached top (scrollTop=0): first gentle wheel notch pulls headroom open without jumping straight to load.
+  f.scroller.scrollTop=0;
+  f.scroller.dispatch('wheel',{deltaY:-100,target:f.scroller});
+  assert.equal(topEdge.dataset.level,'pulling');
+  assert.ok(parseInt(vars.get('--history-pull')||'0',10)>0,'pulling expands top headroom');
+  assert.equal(f.requests.length,reqBefore,'single small pull notch waits for pull threshold');
+  // Second wheel notch crosses pull threshold and starts loading with spinner level, without duplicating bottom-right text.
+  f.scroller.dispatch('wheel',{deltaY:-120,target:f.scroller});
+  assert.equal(topEdge.dataset.level,'loading');
+  assert.equal(f.nav.children[2].textContent,'','bottom-right nav notice does not duplicate top older-loading pill');
+  await tick();await tick();
+  assert.equal(f.requests.length,reqBefore+1,'pull past threshold loads older page once');
+  assert.equal(f.state.timeline.archive.messages.size,100);
+  const earliest=f.nav.children.find(node=>node.className.includes('history-earliest'));
+  assert.equal(earliest.getAttribute('aria-disabled'),'false','earliest button re-enables immediately after older load settles');
+  // Scrolling downward near top (0 -> 3px) must not trigger an older history fetch.
+  const reqAfter=f.requests.length;
+  f.scroller.scrollTop=0;f.scroller.dispatch('scroll',{target:f.scroller});
+  await tick();
+  const reqBeforeDown=f.requests.length;
+  f.scroller.scrollTop=3;f.scroller.dispatch('scroll',{target:f.scroller});
+  await tick();
+  assert.equal(f.requests.length,reqBeforeDown,'scrolling downward near top does not trigger loadOlder');
+  assert.ok(reqAfter>=reqBefore+1);
+  const styles=readFileSync(new URL('../../static/styles.css',import.meta.url),'utf8');
+  assert.match(styles,/\.history-edge\[data-level="loading"\] \.history-edge-icon\{[^}]*animation:operation-spin/);
+});
+
+test('mid-turn loadOlder preserves scroll anchor when prepended steps shift turn-work group key',t=>{
+  const nodes=new Map(),node=id=>{
+    if(!nodes.has(id))nodes.set(id,Object.assign(new Node('div'),{id,scrollTop:0,scrollHeight:1400,clientHeight:400}));
+    return nodes.get(id);
+  };
+  const scroller=node('conversation-scroll'),transcript=node('transcript-list');
+  scroller.parentNode={insertBefore(){}};
+  scroller.getBoundingClientRect=()=>({top:100,bottom:500,height:400});
+  const state=createState();state.authenticated=true;state.capabilities.add(TRANSCRIPT_WINDOW);selectSession(state,{id:'mid-turn'});
+  state.data={session:{id:'mid-turn'},active_run_id:null,controls:{},runs:[{id:'run-1',status:'completed'}]};
+  // Live tail starts mid-turn: step m2 + result r2 + final answer a1.
+  state.messages.set('m2',{seq:'10',event_id:'m2',type:'model.response',run_id:'run-1',message:{role:'assistant',reasoning_content:'later thought',content:'',tool_calls:[{id:'c2',function:{name:'file_read',arguments:'{}'}}]}});
+  state.messages.set('r2',{seq:'11',event_id:'r2',type:'tool.result',duration_ms:100,message:{role:'tool',tool_call_id:'c2',content:'ok2'}});
+  state.messages.set('a1',{seq:'12',event_id:'a1',type:'model.response',run_id:'run-1',message:{role:'assistant',content:'最终回答'}});
+  state.timeline.liveBefore='10';
+  installDocument(t,node);
+  const view=createWorkspaceView(state,()=>{});
+  view.render();
+  const groupBefore=transcript.children.find(c=>c.className==='turn-work');
+  assert.ok(groupBefore);
+  scroller.scrollTop=120;
+  scroller.dispatch('wheel',{deltaY:-40,target:scroller});
+  groupBefore.getBoundingClientRect=()=>({top:180,bottom:214,height:34});
+  // Prepend earlier steps of the SAME turn + an older turn above it; groupKey shifts from m2 to m1!
+  state.timeline.archive={
+    before:null,after:null,
+    messages:new Map([
+      ['u0',{seq:'1',event_id:'u0',type:'user.message',turn_index:1,message:{role:'user',content:'更早提问'}}],
+      ['a0',{seq:'2',event_id:'a0',type:'model.response',run_id:'run-0',message:{role:'assistant',content:'更早回答'}}],
+      ['u1',{seq:'5',event_id:'u1',type:'user.message',turn_index:2,message:{role:'user',content:'当前轮提问'}}],
+      ['m1',{seq:'6',event_id:'m1',type:'model.response',run_id:'run-1',message:{role:'assistant',reasoning_content:'earlier thought',content:'',tool_calls:[{id:'c1',function:{name:'file_read',arguments:'{}'}}]}}],
+      ['r1',{seq:'7',event_id:'r1',type:'tool.result',duration_ms:100,message:{role:'tool',tool_call_id:'c1',content:'ok1'}}],
+    ]),
+  };
+  // Intercept newly created turn-work node measurement via patchChildren timing:
+  // after prepend, the same logical turn-work sits 400px lower (top=580 instead of 180).
+  const origAppend=transcript.append.bind(transcript);
+  transcript.append=(...kids)=>{
+    for(const k of kids)if(k.className==='turn-work')k.getBoundingClientRect=()=>({top:580,bottom:614,height:34});
+    return origAppend(...kids);
+  };
+  view.render();
+  assert.equal(scroller.scrollTop,520,'group anchor survives key shift via finalRowKey fallback instead of snapping to 0');
 });

@@ -138,7 +138,7 @@ test('WebKitGTK fallbacks normalize native select heights without overlaying fie
   assert.doesNotMatch(styles, /\.settings-field:focus-within>\.hint\{[^}]*position:absolute/);
   assert.match(styles, /\.settings-field:focus-within>\.hint\{[^}]*position:static|margin:4px 0 0/);
   assert.match(read('composer-sizing.mjs'), /supportsFieldSizing/);
-  assert.match(read('index.html'), /<textarea id="composer-input" rows="2"/);
+  assert.match(read('index.html'), /<textarea id="composer-input" rows="1"/);
 });
 
 test('WebKitGTK scrollable grids, flex popovers, and SSH/location rows resist item crushing and height drift', () => {

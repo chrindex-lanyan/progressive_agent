@@ -23,6 +23,7 @@ test('textarea fallback grows to content, caps via CSS, keeps scroll offset, and
   const win={...fieldWin(false),getComputedStyle:()=>computed};
   assert.equal(fitComposerTextarea(input,win),true);
   assert.equal(input.style.height,'270px');
+  assert.deepEqual(input.dataset,{},'draft text should not be copied into HTML attributes');
   assert.equal(input.scrollTop,17);
   const before=writes.length;
   assert.equal(fitComposerTextarea(input,win),true);

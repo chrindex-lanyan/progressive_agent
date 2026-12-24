@@ -392,6 +392,8 @@ export function createTerminalView(state, {
     const currentId = shellId;
     const myGen = generation;
     resizeInFlight = true;
+    // The PTY may change size before the reply arrives, even if it times out.
+    lastSentSize = null;
     try {
       await rpc.call('workspace.terminal.resize', {
         shell_id: currentId,

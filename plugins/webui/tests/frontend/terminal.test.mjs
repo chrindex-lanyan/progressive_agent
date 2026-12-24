@@ -291,6 +291,7 @@ test('terminal deduplicates resize, keeps session alive across tab switch, and c
   const {FakeTerminal, FakeFitAddon, instances} = makeFakeXtermEnv();
   const state = {authenticated: true, capabilities: new Set(['workspace.terminal.open'])};
   const resizeCalls = [];
+  let resizeReply;
   const closedIds = [];
   let resolveSecondOpen = null;
   let openCalls = 0;
@@ -304,6 +305,7 @@ test('terminal deduplicates resize, keeps session alive across tab switch, and c
       }
       if (method === 'workspace.terminal.resize') {
         resizeCalls.push({cols: params.cols, rows: params.rows});
+        if (resizeReply) return resizeReply;
         return Promise.resolve({shell_id: params.shell_id, cols: params.cols, rows: params.rows});
       }
       if (method === 'workspace.terminal.output') {
@@ -341,6 +343,26 @@ test('terminal deduplicates resize, keeps session alive across tab switch, and c
   await new Promise(r => setTimeout(r, 10));
   view.fitAndResize();
   assert.deepEqual(resizeCalls, [{cols: 120, rows: 34}]);
+
+  // Return to the original width before the PTY responds to a resize.
+  // Even a timed-out write may have changed the actual PTY size.
+  for (const timeout of [false, true]) {
+    const previous = fitAddon.nextDims;
+    const narrow = {cols: 92, rows: 26};
+    const first = Promise.withResolvers();
+    const before = resizeCalls.length;
+    resizeReply = first.promise;
+    fitAddon.nextDims = narrow;
+    view.fitAndResize();
+    resizeReply = null;
+    fitAddon.nextDims = previous;
+    view.fitAndResize();
+    assert.deepEqual(resizeCalls.slice(before), [narrow]);
+    if (timeout) first.reject(Error('resize timed out'));
+    else first.resolve(narrow);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(resizeCalls.slice(before), [narrow, previous]);
+  }
 
   // Switching to another tab keeps the PTY open.
   view.setVisible(false);

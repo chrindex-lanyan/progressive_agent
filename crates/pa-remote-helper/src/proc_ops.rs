@@ -1442,7 +1442,8 @@ mod tests {
             return;
         };
         let tmp = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
+        // Use the host's /tmp, hidden by the private /tmp even when TMPDIR is in HOME.
+        let outside = tempfile::tempdir_in("/tmp").unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
         fs::write(outside.path().join("host_secret.txt"), "do-not-read").unwrap();
         fs::create_dir_all(root.join("sub")).unwrap();

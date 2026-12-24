@@ -389,7 +389,9 @@ async fn fixture_profile_options(
     effort: Option<&str>,
     anthropic_allow_empty_signature: bool,
 ) -> Fixture {
-    let temp = tempfile::tempdir().unwrap();
+    // host-script.sh must live outside the read-only runtime trees, including
+    // HOME, even when the test runner puts TMPDIR there.
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
     let data = temp.path().join("data");
     let workspace = temp.path().join("workspace");
     std::fs::create_dir(&workspace).unwrap();

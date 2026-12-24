@@ -258,6 +258,8 @@ export function createWorkspaceFilesView(state, {
   let imageLoadError = false;
   let creating = false;
   let draftText = '';
+  let savedEditorText = '';
+  let useCrlf = false;
   let savingToken = 0;
   let loadingMoreToken = 0;
   let conflictActive = false;
@@ -315,8 +317,15 @@ export function createWorkspaceFilesView(state, {
     return !state.workbench || !!state.workspaceId;
   }
 
+  function resetDraft(content) {
+    // A textarea exposes LF even when the source uses CRLF.
+    useCrlf = content.includes('\r\n') && !/[\r\n]/.test(content.replaceAll('\r\n', ''));
+    savedEditorText = content.replace(/\r\n?/g, '\n');
+    draftText = savedEditorText;
+  }
+
   function hasDirty() {
-    return editing && currentFile !== null && draftText !== (currentFile.content ?? '');
+    return editing && currentFile !== null && draftText !== savedEditorText;
   }
 
   function setPaneToggle(button, expanded, collapseLabel, expandLabel) {
@@ -690,12 +699,17 @@ export function createWorkspaceFilesView(state, {
   async function openEntry(path, {force = false, startEdit = false, externalFallback = false} = {}) {
     if (!force && !guardDirty('切换文件')) return false;
     if (!syncCapabilityDom()) return false;
+    const initialDraft = draftText;
     const myEpoch = epoch;
     const myReadToken = ++readToken;
     setStatus(`正在读取 ${path}…`);
     try {
       const res = await rpc.call('workspace.files.read', {path});
       if (myEpoch !== epoch || myReadToken !== readToken) return false;
+      if (draftText !== initialDraft && !guardDirty('切换文件')) {
+        setStatus('');
+        return false;
+      }
       const myToken = ++openToken;
       inspectToken++;
       conflictActive = false;
@@ -711,7 +725,7 @@ export function createWorkspaceFilesView(state, {
       docRichFallback = false;
       revokeImageUrl();
       currentFile = res;
-      draftText = res?.encoding === 'utf8' ? String(res.content ?? '') : '';
+      resetDraft(res?.encoding === 'utf8' ? String(res.content ?? '') : '');
       editing = !!(startEdit && res?.writable && res?.encoding === 'utf8');
       const ext = normalizedDocExt(path, res?.media);
       const isPdf = res?.encoding !== 'utf8' && ext === 'pdf';
@@ -840,7 +854,8 @@ export function createWorkspaceFilesView(state, {
     const myEpoch = epoch;
     const myToken = openToken;
     const targetPath = currentFile.path;
-    const contentToSave = draftText;
+    const submittedDraft = draftText;
+    const contentToSave = useCrlf ? submittedDraft.replaceAll('\n', '\r\n') : submittedDraft;
     savingToken = myToken;
     conflictActive = false;
     setStatus('正在保存…');
@@ -868,6 +883,7 @@ export function createWorkspaceFilesView(state, {
         updated._imageUrl = built.url;
       }
       currentFile = updated;
+      savedEditorText = submittedDraft;
       setStatus('已保存', 'is-ok');
       return true;
     } catch (error) {
@@ -921,6 +937,8 @@ export function createWorkspaceFilesView(state, {
       return false;
     }
     if (!guardDirty(isFolder ? '新建文件夹' : '新建文件')) return false;
+    const initialDraft = draftText;
+    const initialFile = currentFile;
     const myEpoch = epoch;
     setNewBusy(true);
     setStatus(`正在创建 ${clean}…`);
@@ -962,7 +980,8 @@ export function createWorkspaceFilesView(state, {
       await fetchDirectory('', {force: true});
       const parent = parentDirOf(createdPath);
       if (parent) await fetchDirectory(parent, {force: true});
-      await openEntry(createdPath, {force: true, startEdit: true});
+      const unchanged = initialFile === currentFile && initialDraft === draftText;
+      await openEntry(createdPath, {force: unchanged, startEdit: true});
       setStatus(`已创建 ${createdPath}`, 'is-ok');
       return true;
     } catch (error) {
@@ -1165,7 +1184,7 @@ export function createWorkspaceFilesView(state, {
         cancelBtn.disabled = savingHere;
         cancelBtn.onclick = () => {
           if (!guardDirty('退出编辑')) return;
-          draftText = String(currentFile.content ?? '');
+          draftText = savedEditorText;
           editing = false;
           conflictActive = false;
           setStatus('');
@@ -1219,7 +1238,7 @@ export function createWorkspaceFilesView(state, {
           const editBtn = viewerAction('edit', '编辑', '编辑文件');
           editBtn.id = 'wf-edit-btn';
           editBtn.onclick = () => {
-            draftText = String(currentFile.content ?? '');
+            resetDraft(String(currentFile.content ?? ''));
             editing = true;
             conflictActive = false;
             renderViewer();
@@ -1524,7 +1543,7 @@ export function createWorkspaceFilesView(state, {
     docInspected = null;
     docBinaryBytes = null;
     docRichFallback = false;
-    draftText = '';
+    resetDraft('');
     savingToken = 0;
     loadingMoreToken = 0;
     conflictActive = false;

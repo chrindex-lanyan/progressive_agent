@@ -242,6 +242,7 @@ function showWorkspaceManagement(trigger=null){
   dialog.showModal();
   void settings.workspaceLifecycle.refresh();
 }
+let confirmedFileDiscard=null;
 async function switchWorkspace(row,session,{manage=false,record=null,trigger=null}={}){
   checkWorkspaceSwitch();
   if(row.id===state.workspaceId){
@@ -256,7 +257,8 @@ async function switchWorkspace(row,session,{manage=false,record=null,trigger=nul
     }
     return;
   }
-  if(workspaceFiles.hasDirty()&&!window.confirm('当前工作区文件有未保存修改。切换工作区并放弃修改？'))throw new Error('已取消切换工作区，文件草稿仍在。');
+  const fileDraft=workspaceFiles.hasDirty()?workspaceFiles.state():null;
+  if(fileDraft&&!window.confirm('当前工作区文件有未保存修改。切换工作区并放弃修改？'))throw new Error('已取消切换工作区，文件草稿仍在。');
   try{saveWorkspaceDrafts();}catch{throw new Error('浏览器无法保存当前标签页的草稿；保留原工作区，请先保存草稿或清理浏览器储存空间。');}
   // Tree branches may read their own lists; chat stores and its event stream
   // belong to one document and one selected worker for their full lifetime.
@@ -271,6 +273,7 @@ async function switchWorkspace(row,session,{manage=false,record=null,trigger=nul
     ]);
   }
   terminalView.reset();
+  confirmedFileDiscard=fileDraft;
   location.reload();
 }
 function choose(session){
@@ -796,7 +799,15 @@ $('prompt-save-btn').onclick=()=>actions.prompt(false);$('prompt-clear-btn').onc
 $('jobs-refresh-btn').onclick=()=>void jobs.refresh();$('export-btn').onclick=exports.start;
 window.addEventListener('pagehide',()=>{try{saveWorkspaceDrafts();}catch{/* shutdown; no safe retry */}try{terminalView.reset();}catch{/* best-effort close */}events.stop();imageUploads.clear();});
 window.addEventListener('pageshow',event=>{if(event.persisted)location.reload();});
-window.addEventListener('beforeunload',event=>{if(state.promptDirty||settings.hasDirty()||hasUnconfirmedUploadSubmit(state)||imageUploads.hasDraft()){event.preventDefault();event.returnValue='';}});
+window.addEventListener('beforeunload',event=>{
+  const confirmed=confirmedFileDiscard;
+  confirmedFileDiscard=null;
+  const file=workspaceFiles.hasDirty()?workspaceFiles.state():null;
+  const unconfirmed=file&&(file.currentFile!==confirmed?.currentFile||file.draftText!==confirmed?.draftText);
+  if(unconfirmed||state.promptDirty||settings.hasDirty()||hasUnconfirmedUploadSubmit(state)||imageUploads.hasDraft()){
+    event.preventDefault();event.returnValue='';
+  }
+});
 // Cookie re-entry checks the workbench list or standalone system.info; it never
 // probes a provider, creates a session, or submits inference.
 $('login-btn').disabled=true;

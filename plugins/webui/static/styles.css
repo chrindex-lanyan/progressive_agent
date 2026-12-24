@@ -542,9 +542,17 @@ pre{font-family:var(--font-mono);white-space:pre-wrap;overflow-wrap:anywhere;max
 
 /* Streaming preview & interrupted residue */
 .preview,#preview-box{width:100%;max-width:var(--measure-chat);margin:10px auto;padding:12px 15px;border:1px solid var(--line);border-radius:var(--radius-md);background:var(--soft);text-align:start}
+#preview-box[data-reasoning-only="true"]{margin:0 auto 10px;padding:0;border:0;background:transparent;box-shadow:none}
 .preview pre:not(.reasoning-viewport){border:none;background:none;padding:0}
 #preview-box .eyebrow{margin-bottom:4px}
+#preview-box .eyebrow[hidden]{display:none}
 #preview-box .message-reasoning{border-radius:var(--radius-sm)}
+#preview-box[data-reasoning-only="true"] .message-reasoning{border-radius:9px}
+#live-reasoning>summary{flex-wrap:nowrap;gap:8px;min-width:0}
+#live-reasoning .live-reasoning-label{flex:none;white-space:nowrap}
+#live-reasoning .live-reasoning-summary{min-width:0;flex:1 1 auto;overflow:hidden;white-space:nowrap;font-weight:400;color:var(--muted)}
+#live-reasoning .live-reasoning-summary[hidden]{display:none}
+#live-reasoning .live-reasoning-summary[data-overflow="true"]{-webkit-mask-image:linear-gradient(to right,transparent 0,rgb(0,0,0) 20px,rgb(0,0,0) 100%);mask-image:linear-gradient(to right,transparent 0,rgb(0,0,0) 20px,rgb(0,0,0) 100%)}
 #preview-box .reasoning-viewport{max-height:24rem;max-height:min(46dvh,24rem);background:transparent}
 #preview-text{margin:6px 0 0;font-family:inherit;font-size:var(--text-body);line-height:24px}
 .preview-interrupted{border-style:solid}
@@ -7759,6 +7767,21 @@ button.list-fold-toggle.list-fold-toggle-inline{
   position:relative;
   overflow:hidden;
   box-shadow:var(--card-edge-shadow);
+}
+:root[data-style="material-design"] #preview-box[data-reasoning-only="true"]{
+  margin:0 auto 10px;
+  padding:0;
+  border:0;
+  border-radius:0;
+  background:transparent;
+  box-shadow:none;
+  overflow:visible;
+}
+:root[data-style="material-design"] #preview-box[data-reasoning-only="true"]::before{
+  display:none;
+}
+:root[data-style="material-design"] #preview-box[data-reasoning-only="true"] .message-reasoning{
+  border-radius:var(--radius-md);
 }
 :root[data-style="material-design"] #preview-box:not([hidden])::before{
   content:'';

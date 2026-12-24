@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {followReasoningOnOpen,messageNode,renderPreview,toolCard,toolTitle,transcriptRows} from '../../static/renderers/messages.mjs';
+import {followReasoningOnOpen,latestReasoningLine,messageNode,renderPreview,toolCard,toolTitle,transcriptRows} from '../../static/renderers/messages.mjs';
 import {formatDuration,formatTimeRange} from '../../static/time.mjs';
 import {MAX_CHARS} from '../../static/renderers/safe.mjs';
 import {doc,descendants} from './fake-dom.mjs';
@@ -283,29 +283,42 @@ test('reasoning uses the bounded tail, never tool arguments or HTML',()=>{
   assert.equal(descendants(card).some(node=>node.tagName==='SCRIPT'),false);
 });
 
-test('live preview separates reply and reasoning and follows only when at the tail or on a new attempt',()=>{
+test('live preview defaults reasoning collapsed with trailing summary and follows only when opened',()=>{
   const nodes=['section','pre','details','pre','p'].map(tag=>doc.createElement(tag));
-  const [box,reply,thoughtBox,thought]=nodes;
-  followReasoningOnOpen(thoughtBox,thought);
-  const at=(attempt_id,text)=>({session_id:'session',run_id:'r',step_id:'s',attempt_id,preview:{message:{content:'答案',reasoning_content:text}}});
+  const [box,reply,thoughtBox,thought,meta]=nodes;
+  const summaryNode=doc.createElement('span');
+  summaryNode.scrollWidth=320;summaryNode.clientWidth=120;summaryNode.scrollLeft=0;
+  followReasoningOnOpen(thoughtBox,thought,summaryNode);
+  const at=(attempt_id,text,content='答案')=>({session_id:'session',run_id:'r',step_id:'s',attempt_id,preview:{message:{content,reasoning_content:text}}});
   thought.scrollHeight=600;thought.clientHeight=100;thought.scrollTop=0;
-  renderPreview(...nodes,at('a','一\n二'));
-  assert.equal(box.hidden,false);assert.equal(thoughtBox.hidden,false);assert.equal(thoughtBox.open,true);
-  assert.equal(thought.scrollTop,600);assert.equal(reply.textContent,'答案');
-  thought.scrollTop=80;
-  renderPreview(...nodes,at('a','一\n二\n三'));
-  assert.equal(thought.scrollTop,80);
-  thoughtBox.open=false;
-  renderPreview(...nodes,at('a','一\n二\n三\n四'));
-  assert.equal(thoughtBox.open,false);
-  assert.equal(thought.textContent,'一\n二\n三\n四');
+  // Reasoning-only frames stay single-line collapsed without outer preview chrome.
+  renderPreview(...nodes,at('a','第一行\n第二行思考  ',''),{summaryNode});
+  assert.equal(box.hidden,false);assert.equal(box.dataset.reasoningOnly,'true');
+  assert.equal(meta.hidden,true);assert.equal(thoughtBox.hidden,false);assert.equal(thoughtBox.open,false);
+  assert.equal(summaryNode.hidden,false);assert.equal(summaryNode.textContent,'第二行思考');
+  assert.equal(summaryNode.dataset.overflow,'true');assert.equal(summaryNode.scrollLeft,320);
+  // Expanding manually hides the single-line summary and scrolls viewport to tail.
   thoughtBox.open=true;thoughtBox.dispatch('toggle');
-  assert.equal(thought.scrollTop,600);
-  thoughtBox.open=false;
-  renderPreview(...nodes,at('b','新尝试'));
-  assert.equal(thoughtBox.open,true);assert.equal(thought.scrollTop,600);
-  renderPreview(...nodes,{...at('b','   '),preview:{message:{reasoning_content:'   ',tool_calls:[call('t','file_read',{})],encrypted_content:'private data'}}});
-  assert.equal(box.hidden,true);assert.equal(thoughtBox.hidden,true);assert.equal(thought.textContent,'');
+  assert.equal(thought.scrollTop,600);assert.equal(summaryNode.hidden,true);
+  // Scrolling up inside the opened thought viewport holds scrollTop across updates.
+  thought.scrollTop=80;
+  renderPreview(...nodes,at('a','第一行\n第二行思考\n第三行'),{summaryNode});
+  assert.equal(thought.scrollTop,80);assert.equal(reply.textContent,'答案');
+  assert.equal(box.dataset.reasoningOnly,'false');assert.equal(meta.hidden,false);
+  // Collapsing restores the latest-line summary immediately.
+  thoughtBox.open=false;thoughtBox.dispatch('toggle');
+  assert.equal(summaryNode.hidden,false);assert.equal(summaryNode.textContent,'第三行');
+  renderPreview(...nodes,at('a','第一行\n第二行思考\n第三行\n第四行'),{summaryNode});
+  assert.equal(thoughtBox.open,false);assert.equal(thought.textContent,'第一行\n第二行思考\n第三行\n第四行');
+  assert.equal(summaryNode.textContent,'第四行');
+  // A new attempt stays collapsed by default, or opens when caller passes preferOpen.
+  renderPreview(...nodes,at('b','新尝试默认收起'),{summaryNode,preferOpen:false});
+  assert.equal(thoughtBox.open,false);assert.equal(summaryNode.textContent,'新尝试默认收起');
+  renderPreview(...nodes,at('c','保留手动展开'),{summaryNode,preferOpen:true});
+  assert.equal(thoughtBox.open,true);assert.equal(thought.scrollTop,600);assert.equal(summaryNode.hidden,true);
+  renderPreview(...nodes,{...at('c','   ',''),preview:{message:{reasoning_content:'   ',tool_calls:[call('t','file_read',{})],encrypted_content:'private data'}}},{summaryNode});
+  assert.equal(box.hidden,true);assert.equal(thoughtBox.hidden,true);assert.equal(thought.textContent,'');assert.equal(summaryNode.hidden,true);
+  assert.equal(latestReasoningLine('line 1\n\n  last   line \n  '),'last line');
 });
 
 test('human-readable tool view renders by default for commands and edits and toggles to raw JSON', () => {

@@ -625,7 +625,7 @@ test('WebUI audit fixes eliminate undefined CSS tokens, pseudo-element collision
   assert.match(styles, /#inspector:has\([^{]*#inspector-terminal-space:not\(\[hidden\]\)/);
   assert.doesNotMatch(styles, /\.term-viewport \.xterm-screen\{width:100%!important\}/);
   assert.match(styles, /\.blackboard-editor\{[^}]*font-family:var\(--font-mono\)/);
-  assert.match(html, /<details id="live-reasoning" class="message-reasoning" hidden><summary><span class="live-reasoning-dot" aria-hidden="true"><\/span>思考中<\/summary>/);
+  assert.match(html, /<details id="live-reasoning" class="message-reasoning" hidden><summary><span class="live-reasoning-dot" aria-hidden="true"><\/span><span class="live-reasoning-label">思考中<\/span><span id="preview-reasoning-summary" class="live-reasoning-summary" aria-hidden="true" hidden><\/span><\/summary>/);
   assert.doesNotMatch(styles, /#live-reasoning:not\(\[hidden\]\)\s*>\s*summary::before/);
   assert.match(styles, /@keyframes pa-popover-up\{\s*from\{opacity:0;translate:0 5px;scale:\.985\}/);
   assert.match(styles, /\.window-control-btn\.window-close-btn:hover:not\(:disabled\)[^{]*\{[^}]*color:var\(--on-accent\)/);

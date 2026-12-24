@@ -941,14 +941,35 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
   const scroller=$('conversation-scroll');
   const lazyPreview=createTranscriptPreview(state,scroller,{rpc:previewRpc,onUnauthorized:onPreviewUnauthorized});
   const previewBox=$('preview-box'),previewReply=$('preview-text'),previewMeta=$('preview-meta');
-  const previewThought=$('live-reasoning'),thinking=$('preview-reasoning');
+  const previewThought=$('live-reasoning'),previewThoughtSummary=$('preview-reasoning-summary'),thinking=$('preview-reasoning');
   const PULL_TRIGGER_PX=32,PULL_MAX_PX=44,PULL_DECAY_MS=220,OLDER_MIN_SPINNER_MS=320,OLDER_WHEEL_COOLDOWN_MS=320,MAX_FOLDED_OLDER_CHAIN=4;
+  let liveReasoningPref=null,activePreviewRunKey='',programmaticThoughtOpen=false;
   let pullPx=0,pullDecayTimer=null,pullLoadingTimer=null,holdLoadingEdge=false,olderChainActive=false,lastWheelUpAt=0,olderWheelCooldownUntil=0,loadingVisualUntil=0;
-  followReasoningOnOpen(previewThought,thinking);
+  const previewRunKey=frame=>frame?JSON.stringify([frame.session_id??'',frame.run_id??'']):'';
+  followReasoningOnOpen(previewThought,thinking,previewThoughtSummary);
+  previewThought.addEventListener('toggle',()=>{
+    if(previewThought.open&&!previewThought.hidden)liveThinkingTop=thinking.scrollTop;
+    if(programmaticThoughtOpen)return;
+    if(activePreviewRunKey&&!previewThought.hidden)liveReasoningPref={runKey:activePreviewRunKey,open:previewThought.open===true};
+  });
   function renderLivePreview(frame){
     const focusInPreview=previewThought.contains(document.activeElement);
     const thinkingTop=thinking.scrollTop;
-    renderPreview(previewBox,previewReply,previewThought,thinking,previewMeta,frame);
+    const nextRunKey=previewRunKey(frame);
+    if(nextRunKey){
+      activePreviewRunKey=nextRunKey;
+      if(liveReasoningPref&&liveReasoningPref.runKey!==nextRunKey)liveReasoningPref=null;
+    }else if(!state.data?.active_run_id){
+      activePreviewRunKey='';
+      liveReasoningPref=null;
+    }
+    const preferOpen=!!(nextRunKey&&liveReasoningPref?.runKey===nextRunKey&&liveReasoningPref.open);
+    programmaticThoughtOpen=true;
+    try{
+      renderPreview(previewBox,previewReply,previewThought,thinking,previewMeta,frame,{summaryNode:previewThoughtSummary,preferOpen});
+    }finally{
+      programmaticThoughtOpen=false;
+    }
     if(thinkingTop!==thinking.scrollTop)liveThinkingTop=thinking.scrollTop;
     if(focusInPreview&&previewThought.hidden)focusConversation();
   }
@@ -1098,7 +1119,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       previewRaf=0;
     }
   }
-  function clearTranscript(){cancelPendingPreviewFrame();cancelPendingScrollSync();clearHistoryPullTimers();resetHistoryPull();olderChainActive=false;lastWheelUpAt=0;olderWheelCooldownUntil=0;runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();turnGroupsByKey.clear();reasoningNodesByKey.clear();turnFoldOpen.clear();rulerTurns=[];rulerButtons.clear();rulerSignature='';activeRulerKey=null;pinnedRuler=null;lastArchiveKey=null;const ruler=$('turn-ruler');if(ruler){ruler.hidden=true;ruler.replaceChildren();}windowRevision=0;windowUnitKeys=[];lastWindow={start:0,end:0,total:0};pendingJump=null;windowShiftDirection=null;foldOps=null;lastRunsState=null;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
+  function clearTranscript(){cancelPendingPreviewFrame();cancelPendingScrollSync();clearHistoryPullTimers();resetHistoryPull();olderChainActive=false;lastWheelUpAt=0;olderWheelCooldownUntil=0;liveReasoningPref=null;activePreviewRunKey='';runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();turnGroupsByKey.clear();reasoningNodesByKey.clear();turnFoldOpen.clear();rulerTurns=[];rulerButtons.clear();rulerSignature='';activeRulerKey=null;pinnedRuler=null;lastArchiveKey=null;const ruler=$('turn-ruler');if(ruler){ruler.hidden=true;ruler.replaceChildren();}windowRevision=0;windowUnitKeys=[];lastWindow={start:0,end:0,total:0};pendingJump=null;windowShiftDirection=null;foldOps=null;lastRunsState=null;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
   function turnPromptSnippet(item){
     const raw=typeof item?.display_content==='string'?item.display_content:typeof item?.message?.content==='string'?item.message.content:'';
     const compact=raw.replace(/\s+/g,' ').trim();

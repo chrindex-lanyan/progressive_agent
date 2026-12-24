@@ -189,15 +189,27 @@ test('completed model steps replace live thinking with a closed, reopenable tran
   }},onChange:()=>view.render(),onError:error=>assert.fail(error)});
   await controller.reconcile();
   assert.ok(acceptPreview(state,frame));view.render();
-  assert.equal(live.open,true);assert.equal(live.hidden,false);assert.equal(thought.textContent,'流式思考');
+  assert.equal(live.open,false);assert.equal(live.hidden,false);assert.equal(thought.textContent,'流式思考');
+  assert.equal(node('preview-reasoning-summary').textContent,'流式思考');
+  assert.equal(node('preview-reasoning-summary').hidden,false);
   assert.equal(node('preview-text').hidden,true,'thinking alone is visible without a reply');
+  // User manual expansion is remembered across steps of the same run, and resets on a new run.
+  live.open=true;live.dispatch('toggle');
+  assert.equal(node('preview-reasoning-summary').hidden,true);
+  assert.ok(acceptPreview(state,{...frame,step_id:'step-2',attempt_id:'attempt-2',preview:{message:{reasoning_content:'第二步思考'}}}));view.render();
+  assert.equal(live.open,true,'manual expand preference carries across steps of the same run');
   document.activeElement=summary;
   const durable=record(1,{reasoning_content:'持久思考'});
-  records.push(durable);events.push({seq:durable.seq,event_id:durable.event_id,type:durable.type,payload:{run_id:frame.run_id,step_id:frame.step_id}});
+  records.push(durable);events.push({seq:durable.seq,event_id:durable.event_id,type:durable.type,payload:{run_id:frame.run_id,step_id:'step-2'}});
   await controller.reconcile();
   assert.equal(state.data.active_run_id,'run','the model step ends even if the run continues');
   assert.equal(node('preview-box').hidden,true);assert.equal(live.open,false);assert.equal(thought.textContent,'');
   assert.equal(document.activeElement,scroller);
+  // Next run starts collapsed again instead of leaking the previous run's preference.
+  state.data.active_run_id='run-2';
+  assert.ok(acceptPreview(state,{...frame,run_id:'run-2',step_id:'step-1',attempt_id:'attempt-1',preview:{message:{reasoning_content:'新一轮思考'}}}));view.render();
+  assert.equal(live.open,false,'new run resets live thinking back to compact collapsed default');
+  clearPreview(state);state.data.active_run_id='run';view.render();
   const folds=()=>descendants(node('transcript-list')).filter(child=>child.tagName==='DETAILS');
   const [fold]=folds();
   assert.ok(fold);assert.ok(!fold.open);assert.equal(fold.children[0].tagName,'SUMMARY');

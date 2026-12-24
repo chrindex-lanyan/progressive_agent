@@ -520,6 +520,10 @@ test('collapsed live tail CSS applies bottom-to-top mist fade when earlier steps
   assert.match(styles, /\.turn-work-tail\[data-has-earlier="true"\]>:nth-last-child\(3\)\{opacity:\.62\}/);
   assert.match(styles, /\.turn-work-tail\[data-has-earlier="true"\]>:nth-last-child\(2\)\{opacity:\.82\}/);
   assert.match(styles, /\.turn-work-tail\[data-has-earlier="true"\]>:nth-last-child\(1\)\{opacity:1\}/);
+  // Mouse clicks inside the preview or ruler must not lock fade off via :focus-within; only :has(:focus-visible) clears fade for keyboard focus.
+  assert.match(styles, /\.turn-work-tail\[data-has-earlier="true"\]:hover,\.turn-work-tail\[data-has-earlier="true"\]:has\(:focus-visible\)/);
+  assert.doesNotMatch(styles, /\.turn-work-tail\[data-has-earlier="true"\]:focus-within/);
+  assert.doesNotMatch(styles, /\.turn-ruler\[data-fade-top="true"\]:focus-within/);
 });
 
 test('turn ruler shows at most the latest ten turns with tooltips, top fade, and click-to-jump', t => {

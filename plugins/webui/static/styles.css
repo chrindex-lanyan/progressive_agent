@@ -426,8 +426,8 @@ pre{font-family:var(--font-mono);white-space:pre-wrap;overflow-wrap:anywhere;max
 .turn-work-tail[data-has-earlier="true"]>:nth-last-child(3){opacity:.62}
 .turn-work-tail[data-has-earlier="true"]>:nth-last-child(2){opacity:.82}
 .turn-work-tail[data-has-earlier="true"]>:nth-last-child(1){opacity:1}
-.turn-work-tail[data-has-earlier="true"]:hover,.turn-work-tail[data-has-earlier="true"]:focus-within{-webkit-mask-image:none;mask-image:none}
-.turn-work-tail[data-has-earlier="true"]:hover>*,.turn-work-tail[data-has-earlier="true"]:focus-within>*{opacity:1}
+.turn-work-tail[data-has-earlier="true"]:hover,.turn-work-tail[data-has-earlier="true"]:has(:focus-visible){-webkit-mask-image:none;mask-image:none}
+.turn-work-tail[data-has-earlier="true"]:hover>*,.turn-work-tail[data-has-earlier="true"]:has(:focus-visible)>*{opacity:1}
 .turn-work-tail>.msg-row,.turn-work-tail>.msg-row.msg-assistant,.turn-work-tail>.msg-row.msg-tool,.turn-work-tail>.msg-row.tool-card,.turn-work-tail>.msg-row.msg-system,.turn-work-tail>.message-reasoning{width:100%;max-width:100%;margin:0}
 .turn-work-tail>.msg-row.msg-assistant{padding:2px 0}
 .turn-work-tail>.msg-row.msg-assistant>:not(.message-reasoning){margin-inline:0}
@@ -506,9 +506,9 @@ pre{font-family:var(--font-mono);white-space:pre-wrap;overflow-wrap:anywhere;max
 .turn-ruler[data-fade-top="true"] .turn-ruler-item:nth-child(2):not(.is-active) .turn-ruler-tick{opacity:.48}
 .turn-ruler[data-fade-top="true"] .turn-ruler-item:nth-child(3):not(.is-active) .turn-ruler-tick{opacity:.72}
 .turn-ruler[data-fade-top="true"]:hover .turn-ruler-item:nth-child(-n+3):not(.is-active) .turn-ruler-tick,
-.turn-ruler[data-fade-top="true"]:focus-within .turn-ruler-item:nth-child(-n+3):not(.is-active) .turn-ruler-tick{opacity:.82}
+.turn-ruler[data-fade-top="true"]:has(:focus-visible) .turn-ruler-item:nth-child(-n+3):not(.is-active) .turn-ruler-tick{opacity:.82}
 .turn-ruler[data-fade-top="true"]:hover .turn-ruler-item:nth-child(-n+3):hover .turn-ruler-tick,
-.turn-ruler[data-fade-top="true"]:focus-within .turn-ruler-item:nth-child(-n+3):focus-visible .turn-ruler-tick,
+.turn-ruler[data-fade-top="true"]:has(:focus-visible) .turn-ruler-item:nth-child(-n+3):focus-visible .turn-ruler-tick,
 .turn-ruler[data-fade-top="true"] .turn-ruler-item:hover .turn-ruler-tick,
 .turn-ruler[data-fade-top="true"] .turn-ruler-item:focus-visible .turn-ruler-tick,
 .turn-ruler .turn-ruler-item.is-active .turn-ruler-tick{opacity:1}

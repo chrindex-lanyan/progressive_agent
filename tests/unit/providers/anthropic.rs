@@ -1654,6 +1654,39 @@ fn stream_error_events_are_static_non_secret_categories() {
     assert_eq!(untyped.code(), "provider_server_error");
     assert!(untyped.is_retryable());
     assert!(!format!("{untyped} {untyped:?}").contains("secret"));
+
+    let flat_overloaded = collect(vec![raw(
+        None,
+        &json!({"code":"overloaded","message":"secret gateway overload"}).to_string(),
+    )])
+    .unwrap_failure();
+    assert_eq!(flat_overloaded.kind(), "server");
+    assert_eq!(flat_overloaded.code(), "provider_server_error");
+    assert_eq!(flat_overloaded.retry_policy(), RetryPolicy::Bounded);
+    assert!(!format!("{flat_overloaded} {flat_overloaded:?}").contains("secret"));
+
+    let flat_http_429 = collect(vec![raw(
+        None,
+        &json!({"code":429,"msg":"secret throttle"}).to_string(),
+    )])
+    .unwrap_failure();
+    assert_eq!(flat_http_429.kind(), "http");
+    assert_eq!(flat_http_429.http_status(), Some(429));
+    assert_eq!(flat_http_429.retry_policy(), RetryPolicy::Bounded);
+
+    let flat_http_401 = collect(vec![raw(
+        None,
+        &json!({"code":401,"msg":"secret unauthorized"}).to_string(),
+    )])
+    .unwrap_failure();
+    assert_eq!(flat_http_401.kind(), "http");
+    assert_eq!(flat_http_401.http_status(), Some(401));
+    assert_eq!(flat_http_401.retry_policy(), RetryPolicy::Never);
+
+    let missing_type = collect(vec![event(None, json!({"ping": true}))]).unwrap_failure();
+    assert_eq!(missing_type.kind(), "protocol");
+    assert_eq!(missing_type.code(), "missing_event_type");
+    assert_eq!(missing_type.retry_policy(), RetryPolicy::Once);
 }
 
 #[test]

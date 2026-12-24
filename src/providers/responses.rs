@@ -25,9 +25,10 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::chat::{
-    ChatClient, Completion, Profile, ProviderConfig, ProviderError, classify_provider_error, fail,
-    function_name, inference_http_error, nonempty_string, object, project_tools,
-    provider_error_code, sse_error, tool_call_protocol_error, transport_error,
+    ChatClient, Completion, Profile, ProviderConfig, ProviderError, classify_provider_error,
+    classify_untyped_gateway_error, fail, function_name, inference_http_error, nonempty_string,
+    object, project_tools, provider_error_code, sse_error, tool_call_protocol_error,
+    transport_error,
 };
 use super::sse::{Decoder, SseEvent};
 
@@ -1009,12 +1010,17 @@ impl Collector {
             Some(kind) => kind,
             None => match event.event.as_deref() {
                 Some(name) => name,
-                // Empty keepalive objects carry no event semantics; an
-                // untyped error object still uses the shared static classifier
-                // instead of being mislabeled as a missing event type.
+                // Empty keepalive objects carry no event semantics; an untyped
+                // error or flat gateway code object still uses the shared
+                // static classifier instead of being mislabeled as a missing
+                // event type.
                 None if root.is_empty() => return Ok(()),
-                None if root.contains_key("error") => return Err(error_event(root)),
-                None => return Err(fail("protocol", "missing_event_type")),
+                None => {
+                    if let Some(error) = classify_untyped_gateway_error(root) {
+                        return Err(error);
+                    }
+                    return Err(fail("protocol", "missing_event_type"));
+                }
             },
         };
         self.handle(kind, root)
@@ -1423,7 +1429,7 @@ impl Collector {
             if let Some(id) = item_id
                 && !terminal_item_ids.insert(id.to_owned())
             {
-                return Err(fail("protocol", "duplicate_output_item"));
+                return Err(fail("protocol", "duplicate_output_item").retry_once());
             }
             match supported_output_kind(item, self.continuation.is_some())? {
                 "message" => {
@@ -1431,7 +1437,7 @@ impl Collector {
                         let fingerprint = serde_json::to_string(item)
                             .map_err(|_| fail("protocol", "invalid_output"))?;
                         if !terminal_anonymous_messages.insert(fingerprint) {
-                            return Err(fail("protocol", "duplicate_output_item"));
+                            return Err(fail("protocol", "duplicate_output_item").retry_once());
                         }
                     }
                     if append_message_text(&mut self.text_completed, item)? {

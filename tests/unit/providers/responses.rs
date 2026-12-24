@@ -1033,6 +1033,30 @@ fn terminal_incomplete_failed_and_error_categories_are_static() {
     assert_eq!(untyped.code(), "provider_server_error");
     assert!(untyped.is_retryable());
     assert!(!format!("{untyped} {untyped:?}").contains("secret"));
+
+    let flat_rate_limit = collect(vec![event(
+        None,
+        json!({"code":"rate_limit_exceeded","message":"secret-throttle"}),
+    )])
+    .unwrap_failure();
+    assert_eq!(flat_rate_limit.kind(), "rate_limit");
+    assert_eq!(flat_rate_limit.code(), "provider_rate_limit");
+    assert_eq!(flat_rate_limit.retry_policy(), RetryPolicy::Bounded);
+    assert!(!format!("{flat_rate_limit} {flat_rate_limit:?}").contains("secret"));
+
+    let flat_http_503 = collect(vec![event(
+        None,
+        json!({"code":503,"message":"secret-upstream"}),
+    )])
+    .unwrap_failure();
+    assert_eq!(flat_http_503.kind(), "http");
+    assert_eq!(flat_http_503.http_status(), Some(503));
+    assert_eq!(flat_http_503.retry_policy(), RetryPolicy::Bounded);
+
+    let missing_type = collect(vec![event(None, json!({"ping": true}))]).unwrap_failure();
+    assert_eq!(missing_type.kind(), "protocol");
+    assert_eq!(missing_type.code(), "missing_event_type");
+    assert_eq!(missing_type.retry_policy(), RetryPolicy::Once);
 }
 
 #[test]
@@ -1208,6 +1232,7 @@ fn stream_duplicate_terminal_item_ids_fail_closed() {
     .unwrap_failure();
     assert_eq!(duplicate_call.kind(), "protocol");
     assert_eq!(duplicate_call.code(), "duplicate_output_item");
+    assert_eq!(duplicate_call.retry_policy(), RetryPolicy::Once);
 
     let duplicate_message = collect(vec![completed(
         json!([
@@ -1221,6 +1246,7 @@ fn stream_duplicate_terminal_item_ids_fail_closed() {
     .unwrap_failure();
     assert_eq!(duplicate_message.kind(), "protocol");
     assert_eq!(duplicate_message.code(), "duplicate_output_item");
+    assert_eq!(duplicate_message.retry_policy(), RetryPolicy::Once);
 }
 
 #[test]

@@ -69,10 +69,11 @@ function defaultSessionTitle(){
 }
 const workbench=createWorkbenchView({client:workbenchClient,live:()=>state.authenticated&&state.workbench,
   beforeSelect:checkWorkspaceSwitch,onSelect:switchWorkspace,onError:error=>{if(error.status===401)onError(error);},
+  beforeCreate:row=>confirmEditorDiscard('新建会话',{files:row.id!==state.workspaceId}),
   defaultTitle:defaultSessionTitle,onSessionsChange:(workspaceId,sessions)=>{
     if(state.authenticated&&state.workspaceId===workspaceId){state.sessions=sessions;}
   },
-  onSessionArchive:()=>actions.lifecycle('archive'),
+  onSessionArchive:archiveSession,
   onSessionStop:()=>actions.stop('immediate'),
   onSessionFixTitle:openSessionTitleEditor,
   isSessionRunning:(wid,sid)=>state.workspaceId===wid&&state.session?.id===sid&&!!state.data?.active_run_id,
@@ -244,8 +245,23 @@ function showWorkspaceManagement(trigger=null){
   dialog.showModal();
   void settings.workspaceLifecycle.refresh();
 }
-let confirmedFileDiscard=null;
-async function switchWorkspace(row,session,{manage=false,record=null,trigger=null}={}){
+// Reuse consent only for the same edits. Session creation and terminal shutdown
+// can both yield before we actually change sessions or reload the document.
+function editorDrafts({files=false,confirmed}={}){
+  const board=blackboard.dirtyDraft(),epoch=state.epoch;
+  const file=files&&workspaceFiles.hasDirty()?workspaceFiles.state():null;
+  const names=[];
+  if(board!==null&&(board!==confirmed?.board||epoch!==confirmed?.epoch))names.push('大黑板');
+  if(file&&(file.currentFile!==confirmed?.file?.currentFile||file.draftText!==confirmed?.file?.draftText))names.push('工作区文件');
+  return {board,epoch,file,names};
+}
+function confirmEditorDiscard(action,options){
+  const drafts=editorDrafts(options);
+  if(drafts.names.length&&!window.confirm(drafts.names.join('、')+'有未保存修改。确定放弃修改并'+action+'？'))return false;
+  return drafts;
+}
+let confirmedReload=null;
+async function switchWorkspace(row,session,{manage=false,record=null,trigger=null,confirmed}={}){
   checkWorkspaceSwitch();
   if(row.id===state.workspaceId){
     if(manage){
@@ -255,12 +271,12 @@ async function switchWorkspace(row,session,{manage=false,record=null,trigger=nul
     }
     else if(record){
       if(record.id===state.session?.id){team?.closeObservation({restore:false});rememberSession(state.session);}
-      else choose(record);
+      else return choose(record,confirmed);
     }
     return;
   }
-  const fileDraft=workspaceFiles.hasDirty()?workspaceFiles.state():null;
-  if(fileDraft&&!window.confirm('当前工作区文件有未保存修改。切换工作区并放弃修改？'))throw new Error('已取消切换工作区，文件草稿仍在。');
+  const drafts=confirmEditorDiscard('切换工作区',{files:true,confirmed});
+  if(!drafts)return false;
   try{saveWorkspaceDrafts();}catch{throw new Error('浏览器无法保存当前标签页的草稿；保留原工作区，请先保存草稿或清理浏览器储存空间。');}
   // Tree branches may read their own lists; chat stores and its event stream
   // belong to one document and one selected worker for their full lifetime.
@@ -275,11 +291,13 @@ async function switchWorkspace(row,session,{manage=false,record=null,trigger=nul
     ]);
   }
   terminalView.reset();
-  confirmedFileDiscard=fileDraft;
+  confirmedReload=drafts;
   location.reload();
 }
-function choose(session){
+function choose(session,confirmed){
+  if(session.id===state.session?.id&&blackboard.dirtyDraft()!==null)return true;
   if(state.promptDirty&&!window.confirm('当前系统提示尚未保存。切换会话并放弃这份提示草稿？'))return false;
+  if(!confirmEditorDiscard('切换会话',{confirmed}))return false;
   navigation.close();
   rememberInspector();
   const inspector=memberPageFromHash(location.hash)?null:inspectorBySession.get(session.id);
@@ -487,7 +505,7 @@ $('login-form').addEventListener('submit',async event=>{
 });
 async function logout(){
   if(!confirmLogout(state,state.promptDirty||settings.hasDirty(),message=>window.confirm(message)))return;
-  if(workspaceFiles.hasDirty()&&!window.confirm('当前工作区文件有未保存修改。退出并放弃修改？'))return;
+  if(!confirmEditorDiscard('退出',{files:true}))return;
   appMenu.close();logoutLocal();$('login-btn').disabled=true;
   try{
     await rpc.logout();
@@ -496,10 +514,12 @@ async function logout(){
 }
 $('create-session-form').onsubmit=async event=>{
   event.preventDefault();if(!state.authenticated||$('create-session-btn').disabled)return;
+  const confirmed=confirmEditorDiscard('新建会话');
+  if(!confirmed)return;
   const title=$('session-title').value.trim();
   const ctx=context(state);state.busy.add('create');$('create-session-btn').disabled=true;status('sessions-status','正在创建…');
   try{const requested=title||defaultSessionTitle();const params={operation_id:operationId(),...(requested?{title:requested}:{})};if($('create-selection').value)params.selection=JSON.parse($('create-selection').value);
-    const result=await rpc.call('session.create',params);if(!current(state,ctx))return;$('session-title').value='';state.filter='active';$('session-lifecycle-filter').value='active';await loadSessions();if(current(state,ctx))choose(result);
+    const result=await rpc.call('session.create',params);if(!current(state,ctx))return;$('session-title').value='';state.filter='active';$('session-lifecycle-filter').value='active';await loadSessions();if(current(state,ctx))choose(result,confirmed);
   }catch(e){if(current(state,ctx))onError(e,'sessions-status');}finally{if(current(state,ctx)){state.busy.delete('create');render();}}
 };
 $('session-lifecycle-filter').onchange=()=>{state.filter=$('session-lifecycle-filter').value;loadSessions();};
@@ -710,9 +730,10 @@ navigation.bind();sidebar.bind();
 $('composer-input').onkeydown=e=>{if(composerSlash.handleKeydown(e))return;if(e.isComposing||e.keyCode===229)return;if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){e.preventDefault();if(/^\s*\/skill\b/i.test($('composer-input').value))composerSlash.invalidateSkills();composerSlash.close();actions.send();}};
 $('stop-boundary-btn').onclick=()=>{runActionsMenu.close({restoreFocus:true});actions.stop('boundary');};$('stop-immediate-btn').onclick=()=>{runActionsMenu.close({restoreFocus:true});actions.stop('immediate');};$('resume-btn').onclick=()=>{runActionsMenu.close({restoreFocus:true});actions.resume();};$('composer-resume-btn').onclick=actions.resume;
 $('tool-outcome-acknowledge-btn').onclick=actions.acknowledgeUnknown;
-$('archive-btn').onclick=()=>actions.lifecycle('archive');$('restore-btn').onclick=()=>actions.lifecycle('restore');
+function archiveSession(){if(confirmEditorDiscard('归档会话'))return actions.lifecycle('archive');}
+$('archive-btn').onclick=archiveSession;$('restore-btn').onclick=()=>actions.lifecycle('restore');
 $('delete-btn').onclick=()=>{$('delete-confirm').hidden=false;$('delete-confirm-btn').focus();};
-$('delete-cancel-btn').onclick=()=>{$('delete-confirm').hidden=true;$('delete-btn').focus();};$('delete-confirm-btn').onclick=()=>actions.lifecycle('delete');
+$('delete-cancel-btn').onclick=()=>{$('delete-confirm').hidden=true;$('delete-btn').focus();};$('delete-confirm-btn').onclick=()=>{if(confirmEditorDiscard('删除会话'))return actions.lifecycle('delete');};
 $('model-provider').onchange=()=>{state.modelDirty=true;workspace.models();};$('model-select').onchange=()=>{state.modelDirty=true;};
 $('model-refresh-catalog-btn').onclick=loadCatalog;$('model-save-btn').onclick=actions.model;$('model-probe-btn').onclick=actions.probe;
 $('thinking-level').onchange=thinking.change;$('thinking-read-btn').onclick=thinking.read;$('thinking-save-btn').onclick=thinking.save;
@@ -826,11 +847,9 @@ $('jobs-refresh-btn').onclick=()=>void jobs.refresh();$('export-btn').onclick=ex
 window.addEventListener('pagehide',()=>{try{saveWorkspaceDrafts();}catch{/* shutdown; no safe retry */}try{terminalView.reset();}catch{/* best-effort close */}events.stop();imageUploads.clear();});
 window.addEventListener('pageshow',event=>{if(event.persisted)location.reload();});
 window.addEventListener('beforeunload',event=>{
-  const confirmed=confirmedFileDiscard;
-  confirmedFileDiscard=null;
-  const file=workspaceFiles.hasDirty()?workspaceFiles.state():null;
-  const unconfirmed=file&&(file.currentFile!==confirmed?.currentFile||file.draftText!==confirmed?.draftText);
-  if(unconfirmed||state.promptDirty||settings.hasDirty()||hasUnconfirmedUploadSubmit(state)||imageUploads.hasDraft()){
+  const drafts=editorDrafts({files:true,confirmed:confirmedReload});
+  confirmedReload=null;
+  if(drafts.names.length||state.promptDirty||settings.hasDirty()||hasUnconfirmedUploadSubmit(state)||imageUploads.hasDraft()){
     event.preventDefault();event.returnValue='';
   }
 });

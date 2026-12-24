@@ -201,7 +201,7 @@ export function createWorkspaceLifecycle(state, {rpc, onChange = () => {}, canOp
     sync(); const workspace = state.workspaceLifecycle;
     if (!supported() || stale || reading || mutation || !workspace || !['active','archived'].includes(lifecycle) || workspace.lifecycle === lifecycle) return false;
     const message = lifecycle === 'archived'
-      ? '归档当前工作区？项目文件与会话历史会保留，所有活动会话将停止。'
+      ? '归档当前工作区？项目文件与会话历史会保留，所有活动会话将停止。请先保存大黑板草稿。'
       : '恢复当前工作区？会话仍保持停止，需要手动恢复运行。';
     if (typeof globalThis.confirm !== 'function' || !globalThis.confirm(message)) return false;
     const token = {}, epoch = generation, socket = state.connectionEpoch;

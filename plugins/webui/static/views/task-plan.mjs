@@ -234,6 +234,8 @@ export function createBlackboardView(state,{rpc,onUnauthorized,document:doc=glob
   const boardKey=()=>JSON.stringify([available(),canEdit(),state.workspaceId,state.session?.id,state.epoch]);
   const key=()=>boardKey()+':'+state.connectionEpoch;
   let scope, boardScope, request, pending=false, enabled=false, pendingEnabled=null, content='', lineCount=0, saving=false, editing=false, dirtyRefresh=false;
+  let lifecycleBusy=false;
+  const locked=()=>saving || lifecycleBusy;
   function statusSummary() {
     if (!enabled) return lineCount ? '已有 ' + lineCount + ' 行' : '';
     return lineCount ? '@blackboard.md · ' + lineCount + ' 行' : '[空] · @blackboard.md';
@@ -265,12 +267,12 @@ export function createBlackboardView(state,{rpc,onUnauthorized,document:doc=glob
     else fitPreview();
   }
   function syncControls() {
-    if (toggle) { toggle.checked=pendingEnabled??enabled; toggle.disabled=saving || !canEdit(); }
+    if (toggle) { toggle.checked=pendingEnabled??enabled; toggle.disabled=locked() || !canEdit(); }
     const allowWrite=enabled && canEdit();
-    if (editBtn) { editBtn.hidden=!allowWrite || editing; editBtn.disabled=saving; }
-    if (saveBtn) { saveBtn.hidden=!editing; saveBtn.disabled=saving || !!request; }
-    if (cancelBtn) { cancelBtn.hidden=!editing; cancelBtn.disabled=saving; }
-    if (editor) { editor.hidden=!editing; editor.disabled=saving; }
+    if (editBtn) { editBtn.hidden=!allowWrite || editing; editBtn.disabled=locked(); }
+    if (saveBtn) { saveBtn.hidden=!editing; saveBtn.disabled=locked() || !!request; }
+    if (cancelBtn) { cancelBtn.hidden=!editing; cancelBtn.disabled=locked(); }
+    if (editor) { editor.hidden=!editing; editor.disabled=locked(); }
     if (preview) { preview.hidden=editing || !content; }
     scheduleFit();
   }
@@ -329,9 +331,18 @@ export function createBlackboardView(state,{rpc,onUnauthorized,document:doc=glob
       }
     }
   }
+  // Compare the textarea's own values so CRLF normalization isn't an edit.
+  let originalText='';
+  function dirtyDraft() {
+    return editing && editor.value!==originalText ? editor.value : null;
+  }
   async function changeMode() {
-    if (!toggle || saving || !canEdit()) return;
+    if (!toggle || locked() || !canEdit()) return;
     const id=state.session.id, captured=scope, target=!!toggle.checked;
+    if (!target && dirtyDraft()!==null && !doc.defaultView.confirm('大黑板有未保存修改。确定放弃修改并停用大黑板？')) {
+      toggle.checked=enabled;
+      return;
+    }
     saving=true; pendingEnabled=target; syncControls();
     try {
       const result=await rpc.call(setMethod,{session_id:id,enabled:target});
@@ -347,19 +358,19 @@ export function createBlackboardView(state,{rpc,onUnauthorized,document:doc=glob
     }
   }
   function beginEdit() {
-    if (!enabled || !canEdit() || saving || !editor) return;
-    editing=true; dirtyRefresh=false; editor.value=content;
+    if (!enabled || !canEdit() || locked() || !editor) return;
+    editing=true; dirtyRefresh=false; editor.value=content; originalText=editor.value;
     syncControls();
     editor.focus?.();
   }
   function cancelEdit() {
-    if (!editing || saving) return;
+    if (!editing || locked()) return;
     editing=false;
     renderContent();
     if (dirtyRefresh) { dirtyRefresh=false; void read(); }
   }
   async function saveEdit() {
-    if (!editing || saving || request || !canEdit() || !editor) return;
+    if (!editing || locked() || request || !canEdit() || !editor) return;
     const id=state.session.id, captured=scope, nextText=editor.value;
     saving=true; syncControls();
     try {
@@ -391,7 +402,10 @@ export function createBlackboardView(state,{rpc,onUnauthorized,document:doc=glob
     if (panel) observer.observe(panel);
   }
   function sync() {
-    const next=key(); if (next===scope) return;
+    const next=key(), busy=state.busy.has('lifecycle');
+    if (next===scope && busy===lifecycleBusy) return;
+    lifecycleBusy=busy;
+    if (next===scope) return syncControls();
     scope=next; request?.abort(); request=null; pending=false; saving=false; pendingEnabled=null;
     // A new socket invalidates old reads, but the editor still belongs to this board.
     if (editing && canEdit() && boardScope===boardKey()) return read(true);
@@ -405,7 +419,7 @@ export function createBlackboardView(state,{rpc,onUnauthorized,document:doc=glob
     if (!panel.hidden) return read();
   }
   function invalidate(){ if (key()!==scope) return sync(); if (available()) return read(); }
-  return {sync,invalidate};
+  return {sync,invalidate,dirtyDraft};
 }
 
 const AUTO_CONTINUE_SET = 'session.auto_continue.set';

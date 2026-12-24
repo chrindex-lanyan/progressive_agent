@@ -5,7 +5,7 @@ import {Node,doc,descendants} from './fake-dom.mjs';
 
 const method='session.blackboard.list';
 
-function fixture(caps=[method,'session.blackboard.set']){
+function fixture(caps=[method,'session.blackboard.set'],confirm=()=>true){
   const panel=new Node('details'), toggle=new Node('input'), preview=new Node('div'), editor=new Node('textarea');
   const editBtn=new Node('button'), saveBtn=new Node('button'), cancelBtn=new Node('button'), status=new Node('p');
   const inspector=new Node('aside');
@@ -13,7 +13,7 @@ function fixture(caps=[method,'session.blackboard.set']){
   preview.style={};
   preview.getBoundingClientRect=()=>({top:300,width:600,height:400});
   inspector.getBoundingClientRect=()=>({top:100,bottom:1000,width:360,height:900});
-  const state={authenticated:true,workspaceId:'w',session:{id:'a'},epoch:1,connectionEpoch:1,capabilities:new Set(caps)};
+  const state={authenticated:true,workspaceId:'w',session:{id:'a'},epoch:1,connectionEpoch:1,capabilities:new Set(caps),busy:new Set()};
   const reads=[], errors=[];
   const map={
     'inspector':inspector,
@@ -27,7 +27,7 @@ function fixture(caps=[method,'session.blackboard.set']){
     'blackboard-status':status,
   };
   const view=createBlackboardView(state,{
-    document:{...doc,getElementById:id=>map[id]},
+    document:{...doc,defaultView:{confirm},getElementById:id=>map[id]},
     rpc:{call:(...args)=>new Promise((resolve,reject)=>reads.push({args,resolve,reject}))},
     onUnauthorized:e=>errors.push(e),
   });
@@ -118,6 +118,55 @@ test('blackboard toggles enabled and supports inline editing via session.blackbo
   assert.match(preview.textContent,/No legacy baggage/);
 });
 
+test('draft detection handles empty edits, reverting, failed saves and declining to disable the board',async()=>{
+  const {view,toggle,editBtn,saveBtn,editor,reads}=fixture(undefined,()=>false);
+  const ready=view.sync(); reads[0].resolve(board('a','original')); await ready;
+  editBtn.onclick();
+  assert.equal(view.dirtyDraft(),null);
+  editor.value='';
+  assert.equal(view.dirtyDraft(),'');
+  toggle.checked=false; toggle.onchange();
+  assert.equal(toggle.checked,true);
+  assert.equal(reads.length,1);
+  assert.equal(editor.hidden,false);
+  editor.value='original';
+  assert.equal(view.dirtyDraft(),null);
+  editor.value='edit';
+  saveBtn.onclick();
+  reads[1].reject(Error('offline')); await Promise.resolve();
+  assert.equal(view.dirtyDraft(),'edit');
+  saveBtn.onclick();
+  reads[2].resolve(board('a','edit')); await Promise.resolve();
+  assert.equal(view.dirtyDraft(),null);
+});
+
+test('archive in flight locks the board without resetting edits if the request fails',async()=>{
+  const {view,toggle,editor,editBtn,saveBtn,cancelBtn,state,reads}=fixture();
+  const ready=view.sync(); reads[0].resolve(board('a','original')); await ready;
+  editBtn.onclick();
+  for (const text of ['original','draft']) {
+    editor.value=text;
+    state.busy.add('lifecycle'); view.sync();
+    for (const control of [toggle,editBtn,editor,saveBtn,cancelBtn]) assert.equal(control.disabled,true);
+    assert.equal(editor.hidden,false);
+    saveBtn.onclick(); cancelBtn.onclick();
+    state.busy.delete('lifecycle'); view.sync();
+    assert.equal(editor.disabled,false);
+    assert.equal(editor.hidden,false);
+    assert.equal(editor.value,text);
+    assert.equal(saveBtn.disabled,false);
+    assert.equal(reads.length,1);
+  }
+  state.busy.add('lifecycle'); view.sync();
+  state.data={metadata:{lifecycle:'archived'}};
+  state.busy.delete('lifecycle');
+  const archived=view.sync();
+  assert.equal(editor.hidden,true);
+  assert.equal(view.dirtyDraft(),null);
+  reads[1].resolve(board('a','original')); await archived;
+  assert.equal(editBtn.hidden,true);
+});
+
 test('blackboard reconnect retains the editor, ignores old reads and warns about remote changes',async()=>{
   const {view,editor,editBtn,saveBtn,cancelBtn,state,reads,status,preview}=fixture();
   const ready=view.sync(); reads[0].resolve(board('a','original')); await ready;
@@ -133,8 +182,10 @@ test('blackboard reconnect retains the editor, ignores old reads and warns about
   reads[1].resolve(board('a','stale')); await old;
   assert.match(status.textContent,/其他位置更新/);
   assert.equal(editor.value,'unsaved');
+  assert.equal(view.dirtyDraft(),'unsaved');
   assert.equal(saveBtn.disabled,false);
   cancelBtn.onclick();
+  assert.equal(view.dirtyDraft(),null);
   reads[3].resolve(board('a','other edit')); await Promise.resolve();
   assert.equal(preview.textContent,'other edit');
 });

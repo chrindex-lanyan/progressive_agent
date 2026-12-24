@@ -260,7 +260,7 @@ function createNameTooltip(doc,clock){
   return {bind,close,position};
 }
 
-export function createWorkbenchView({document:doc=globalThis.document,client,onSelect,beforeSelect=()=>{},onError=()=>{},live,newOperation=operationId,defaultTitle=()=>'',onSessionsChange=()=>{},onSessionArchive=null,onSessionStop=null,onSessionFixTitle=null,isSessionRunning=null,isSessionPendingApproval=null,clock=globalThis,now=()=>Date.now(),storage=browserTabStorage()}){
+export function createWorkbenchView({document:doc=globalThis.document,client,onSelect,beforeSelect=()=>{},beforeCreate=()=>undefined,onError=()=>{},live,newOperation=operationId,defaultTitle=()=>'',onSessionsChange=()=>{},onSessionArchive=null,onSessionStop=null,onSessionFixTitle=null,isSessionRunning=null,isSessionPendingApproval=null,clock=globalThis,now=()=>Date.now(),storage=browserTabStorage()}){
   const $=id=>doc.getElementById(id);
   const dialog=$('workbench-directory-dialog'),pathInput=$('workbench-directory-path');
   const currentLabel=$('workbench-current'),tooltip=createNameTooltip(doc,clock);
@@ -1717,9 +1717,11 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
         dialog.close();
         const branch=branches.get(row.id);if(branch){setCollapsed(branch,false);branch.opened=row;void load(branch,{force:true});}return true;
       }
-      let created=null,record=null;
+      let created=null,record=null,confirmed;
       if(create){
         beforeSelect();if(isArchivedWorkspace(row))throw new Error('归档工作区不能新建会话。');
+        confirmed=beforeCreate(row);
+        if(confirmed===false){report('');return false;}
         const operation=createOperations.get(row.id)??newOperation();createOperations.set(row.id,operation);
         created=await client.create(row,operation,defaultTitle());
         if(!active()||!wanted())return false;
@@ -1737,7 +1739,12 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
         }
         pumpLoads();
       }
-      try{await onSelect(row,session,{manage,record:created??record,trigger:manage?manageTrigger:null});}
+      try{
+        if(await onSelect(row,session,{manage,record:created??record,trigger:manage?manageTrigger:null,confirmed})===false){
+          if(active()&&wanted())failed();
+          return false;
+        }
+      }
       finally{manageTrigger=null;if(created&&active()&&wanted()&&branch)void load(branch,{force:true});}
       return true;
     }catch(error){if(active()&&wanted()){failed(error);report((create?'无法新建或打开会话：':picker?'无法添加工作区：':WORKSPACE_OPEN_FAILED)+note(error),true);onError(error);}return false;}

@@ -693,3 +693,154 @@ test('turn ruler preserves bottom-clamped jumps, clears off-screen active state,
   f2.render();
   assert.equal(sc2.scrollTop, 650, 'auto-folding live tail on completion must not teleport scrollTop to 0');
 });
+
+test('reasoning-only live preview docks inside active turn-work tail to keep 3 constant rows and returns home on reply or completion', t => {
+  // Simulate real-browser HTMLCollection for .children (iterable + indexed + length, NO Array .at/.includes/.filter)
+  // AND simulate browser reset of scrollTop/scrollLeft & blur on reparenting.
+  const asCollection = arr => new Proxy(arr, {
+    get(target, prop) {
+      if (prop === 'at' || prop === 'includes' || prop === 'filter' || prop === 'map') return undefined;
+      if (prop === Symbol.iterator) return target[Symbol.iterator].bind(target);
+      return target[prop];
+    },
+  });
+  let docActive = null;
+  class DomNode extends Node {
+    append(...kids) { for (const k of kids) this.insertBefore(typeof k === 'string' ? new DomNode('#text', k) : k, null); }
+    insertBefore(child, before) {
+      child.remove();
+      const idx = before == null ? this.childNodes.length : this.childNodes.indexOf(before);
+      this.childNodes.splice(idx < 0 ? this.childNodes.length : idx, 0, child);
+      child.parentElement = this;
+    }
+    remove() {
+      const siblings = this.parentElement?.childNodes;
+      if (siblings) {
+        const idx = siblings.indexOf(this);
+        if (idx >= 0) siblings.splice(idx, 1);
+      }
+      if (docActive && this.contains(docActive)) docActive = null;
+      // Simulate real-browser scroll position reset when detaching a subtree.
+      for (const d of descendants(this)) { d.scrollTop = 0; d.scrollLeft = 0; }
+      this.parentElement = null;
+    }
+    focus() { this.focused = true; docActive = this; }
+    get children() { return asCollection(this.childNodes); }
+    get parentNode() { return this.parentElement ?? null; }
+    get firstElementChild() { return this.childNodes[0] ?? null; }
+    get lastElementChild() { return this.childNodes[this.childNodes.length - 1] ?? null; }
+    get nextElementSibling() {
+      const s = this.parentElement?.childNodes;
+      return s ? (s[s.indexOf(this) + 1] ?? null) : null;
+    }
+  }
+  const nodes = new Map();
+  const node = id => {
+    if (!nodes.has(id)) {
+      const tag = id === 'live-reasoning' ? 'details' : id === 'preview-reasoning' || id === 'preview-text' ? 'pre' : 'div';
+      nodes.set(id, Object.assign(new DomNode(tag), {id, scrollTop: 0, scrollLeft: 0, scrollHeight: 0, clientHeight: 0, scrollWidth: 0, clientWidth: 0}));
+    }
+    return nodes.get(id);
+  };
+  const scroller = node('conversation-scroll'), transcript = node('transcript-list');
+  const previewBox = node('preview-box'), interrupted = node('interrupted-preview');
+  const liveReasoning = node('live-reasoning'), previewSummary = node('preview-reasoning-summary');
+  const previewReasoning = node('preview-reasoning'), previewText = node('preview-text'), previewMeta = node('preview-meta');
+  Object.assign(previewSummary, {scrollWidth: 320, clientWidth: 120});
+  Object.assign(previewReasoning, {scrollHeight: 400, clientHeight: 100});
+  liveReasoning.append(previewSummary, previewReasoning);
+  previewBox.append(previewMeta, liveReasoning, previewText);
+  previewBox.hidden = true;
+  scroller.append(transcript, previewBox, interrupted);
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const fakeDoc = {
+    ...doc,
+    createElement: tag => new DomNode(tag),
+    getElementById: node,
+    querySelectorAll: () => [],
+    get activeElement() { return docActive; },
+    set activeElement(el) { docActive = el; },
+  };
+  Object.defineProperty(globalThis, 'document', {configurable: true, value: fakeDoc});
+  t.after(() => { if (previous) Object.defineProperty(globalThis, 'document', previous); else delete globalThis.document; });
+
+  const state = createState();
+  state.authenticated = true;
+  selectSession(state, {id: 'dock-session'});
+  const set = (id, type, seq, extra = {}) => state.messages.set(id, {
+    event_id: id, seq: String(seq), type,
+    created_at: `2026-11-24T10:00:${String(seq).padStart(2, '0')}.000000Z`, ...extra,
+  });
+  set('u1', 'user.message', 1, {turn_index: 1, message: {role: 'user', content: '对照测试'}});
+  let seq = 2;
+  for (let i = 0; i < 3; i++) {
+    set('m' + i, 'model.response', seq++, {run_id: 'run-1', request_duration_ms: 300, message: {
+      role: 'assistant', reasoning_content: '思考 ' + i, content: '',
+      tool_calls: [{id: 'c-' + i, function: {name: 'file_read', arguments: JSON.stringify({path: `f${i}.cpp`})}}],
+    }});
+    set('r' + i, 'tool.result', seq++, {duration_ms: 200, message: {role: 'tool', tool_call_id: 'c-' + i, content: 'ok ' + i}});
+  }
+  state.data = {session: {id: 'dock-session'}, active_run_id: 'run-1', controls: {}, runs: [{id: 'run-1', status: 'active'}]};
+
+  const view = createWorkspaceView(state, () => {});
+  view.render();
+  const group = descendants(transcript).find(n => n.className === 'turn-work');
+  const details = descendants(group).find(n => n.className === 'turn-work-details');
+  const body = descendants(group).find(n => n.className === 'turn-work-body');
+  const tail = descendants(group).find(n => n.className === 'turn-work-tail');
+  assert.equal(tail.children.length, TURN_LIVE_TAIL);
+  assert.equal(previewBox.parentNode, scroller);
+
+  // 1. Reasoning-only preview docks into slot 3 of .turn-work-tail (HTMLCollection children!) and restores summary scrollLeft.
+  state.preview = {session_id: 'dock-session', run_id: 'run-1', step_id: 's4', attempt_id: 'a1', preview: {message: {reasoning_content: '正在验证构建结果'}}};
+  view.renderPreviewFrame();
+  assert.equal(previewBox.parentNode, tail, 'reasoning-only preview docks inside active .turn-work-tail');
+  assert.equal(tail.children.length, TURN_LIVE_TAIL, 'tail stays locked at 3 rows instead of jumping to 4');
+  assert.equal(tail.lastElementChild, previewBox);
+  assert.equal(previewSummary.scrollLeft, 320, 'reparenting restores trailing summary scrollLeft');
+  assert.equal(tail.dataset.hasEarlier, 'true');
+  assert.equal(details.children[0].textContent, '正在工作 · 已收起 3 步（共 6 步）', 'summary step count does not jitter');
+
+  // 2. Subsequent streaming thinking frames update text in-place without reparenting.
+  const tailSnapshot = [...tail.children];
+  state.preview = {session_id: 'dock-session', run_id: 'run-1', step_id: 's4', attempt_id: 'a1', preview: {message: {reasoning_content: '正在验证构建结果\n准备运行对照测试'}}};
+  view.renderPreviewFrame();
+  assert.deepEqual([...tail.children], tailSnapshot);
+  assert.equal(previewSummary.textContent, '准备运行对照测试');
+
+  // 3. Expanding/collapsing the running turn preserves opened thinking scrollTop and focus across reparenting.
+  liveReasoning.open = true; liveReasoning.dispatch('toggle');
+  previewReasoning.scrollTop = 180;
+  previewReasoning.focus();
+  details.open = true; details.dispatch('toggle');
+  assert.equal(previewBox.parentNode, body, 'expanded running turn keeps live thinking inside .turn-work-body');
+  assert.equal(body.lastElementChild, previewBox);
+  assert.equal(previewReasoning.scrollTop, 180, 'reparenting preserves expanded thinking scrollTop');
+  assert.equal(fakeDoc.activeElement, previewReasoning, 'reparenting preserves focus inside live thinking');
+  details.open = false; details.dispatch('toggle');
+  assert.equal(previewBox.parentNode, tail);
+  assert.equal(tail.children.length, TURN_LIVE_TAIL);
+  assert.equal(tail.lastElementChild, previewBox);
+  assert.equal(previewReasoning.scrollTop, 180);
+  assert.equal(fakeDoc.activeElement, previewReasoning);
+  liveReasoning.open = false; liveReasoning.dispatch('toggle');
+
+  // 4. Transitioning to reply text undocks #preview-box back to #conversation-scroll and restores all 3 settled tail steps.
+  state.preview = {session_id: 'dock-session', run_id: 'run-1', step_id: 's4', attempt_id: 'a1', preview: {message: {reasoning_content: '准备回答', content: '测试已完成'}}};
+  view.renderPreviewFrame();
+  assert.equal(previewBox.parentNode, scroller, 'reply streaming returns #preview-box to main conversation flow');
+  assert.equal([...scroller.children][ [...scroller.children].indexOf(previewBox) + 1 ], interrupted);
+  assert.equal(tail.children.length, TURN_LIVE_TAIL);
+  assert.ok(![...tail.children].includes(previewBox));
+
+  // 5. Re-dock on a reasoning-only step, then commit durable step + complete turn: #preview-box stays connected at home.
+  state.preview = {session_id: 'dock-session', run_id: 'run-1', step_id: 's5', attempt_id: 'a1', preview: {message: {reasoning_content: '最终核对'}}};
+  view.renderPreviewFrame();
+  assert.equal(previewBox.parentNode, tail);
+  state.preview = null;
+  set('a1', 'model.response', seq++, {run_id: 'run-1', request_duration_ms: 200, message: {role: 'assistant', reasoning_content: '最终核对', content: '全部通过'}});
+  state.data = {session: {id: 'dock-session'}, active_run_id: null, controls: {}, runs: [{id: 'run-1', status: 'completed'}]};
+  view.render();
+  assert.equal(previewBox.hidden, true);
+  assert.equal(previewBox.parentNode, scroller, 'completed turn leaves #preview-box cleanly docked back at home');
+});

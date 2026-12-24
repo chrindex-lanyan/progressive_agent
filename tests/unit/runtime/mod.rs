@@ -84,6 +84,7 @@ mod manual_segments;
 mod question_tests;
 #[path = "recall.rs"]
 mod recall_tests;
+mod session_scenarios;
 #[path = "state_window.rs"]
 mod state_window_tests;
 mod team_wake;

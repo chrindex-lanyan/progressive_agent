@@ -1783,7 +1783,8 @@ impl RuntimeService {
                         fields(&l2["covered"], &["count"]);
                     view
                 }
-                "model.response" => fields(
+                "model.failed" if !p["usage"].is_object() => return,
+                "model.response" | "model.failed" => fields(
                     p,
                     &[
                         "run_id",

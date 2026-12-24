@@ -282,16 +282,24 @@ function cacheRate(usage) {
   const rate = decimal(cached * 100 / prompt);
   return {text: rate === null ? '—' : rate + '%'};
 }
+function currentInput(budget) {
+  const compacted = integer(budget.compacted_input_tokens);
+  // An explicit null means the new snapshot has no usable estimate. Older
+  // cores omit the field and only expose the last prompt and checkpoint.
+  if (Object.hasOwn(budget, 'current_input_tokens')) {
+    return {tokens: integer(budget.current_input_tokens), estimated: budget.current_input_estimated === true};
+  }
+  return {tokens: compacted ?? integer(budget.last_prompt_tokens), estimated: compacted !== null};
+}
 function contextUse(usage) {
   const budget = objectValue(usage?.budget) ?? {};
   const configured = integer(budget.context_budget_tokens), window = integer(budget.context_window);
-  const compacted = integer(budget.compacted_input_tokens);
-  const prompt = compacted ?? integer(budget.last_prompt_tokens);
+  const {tokens: prompt, estimated} = currentInput(budget);
   if (configured === null || configured <= 0 || window === null || window <= 0 || prompt === null) return {text: '—'};
   const capacity = Math.min(configured, window), percent = decimal(prompt * 100 / capacity);
   if (percent === null) return {text: '—'};
   const ratio = Math.max(0, Math.min(100, prompt * 100 / capacity));
-  return {text: (compacted === null ? '~' : '估算 ') + percent + '%', ratio};
+  return {text: (estimated ? '估算 ' : '~') + percent + '%', ratio};
 }
 export function sessionPulseView(data) {
   const usage = objectValue(data?.usage) ?? {}, counters = runCounters(data);
@@ -451,9 +459,12 @@ export function createUsageView(state) {
     const lastPrompt = integer(budget.last_prompt_tokens) ??
       (usage.last?.purpose && usage.last.purpose !== 'main' ? null : integer(lastUsage.prompt_tokens));
     setMetric('usage-last-input', tokenText(lastPrompt));
+    const {tokens, estimated} = currentInput(budget);
+    const estimate = estimated || (tokens === null && Object.hasOwn(budget, 'current_input_tokens'))
+      ? tokens : usage.last?.estimated_input_tokens;
     set('usage-estimated-input-label', compacted === null ? '估算输入' : '压缩后估算输入');
-    setMetric('usage-estimated-input', estimatedInputText(compacted ?? usage.last?.estimated_input_tokens));
-    set('usage-remaining-label', compacted === null ? '剩余预算' : '估算剩余预算');
+    setMetric('usage-estimated-input', estimatedInputText(estimate));
+    set('usage-remaining-label', estimated ? '估算剩余预算' : '剩余预算');
     setMetric('usage-remaining', tokenText(budget.remaining_context_tokens));
     setMetric('usage-budget', tokenText(budget.context_budget_tokens));
     setMetric('usage-window', tokenText(budget.context_window));

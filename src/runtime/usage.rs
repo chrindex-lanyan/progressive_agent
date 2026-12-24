@@ -91,6 +91,7 @@ pub(super) fn project_with_checkpoint(
             request_pvs.insert(event.event_id, pv);
             request_checkpoints.insert(event.event_id, checkpoint);
             last_main_snapshot_id = Some(event.event_id);
+            last_main_request_bytes = event.payload["request_body_asset"]["bytes"].as_u64();
             last_main_pv = Some(pv);
             last_main_checkpoint = checkpoint;
             if let Some(reserve) = reserve {
@@ -123,9 +124,6 @@ pub(super) fn project_with_checkpoint(
         }
         if let Some(bytes) = event.payload["request_body_asset"]["bytes"].as_u64() {
             request_sizes.insert(event.event_id, bytes);
-            if is_main {
-                last_main_request_bytes = Some(bytes);
-            }
         }
         if let Some(timestamp) = timestamp_ms(&event.created_at) {
             request_timestamps.insert(event.event_id, timestamp);
@@ -254,13 +252,6 @@ pub(super) fn project_with_checkpoint(
         (Some(cap), Some(window)) if cap <= window as usize => "operator_cap",
         _ => "model_window",
     };
-    let remaining_context_tokens = match (
-        compacted_input_tokens.or(last_prompt_tokens),
-        effective_budget,
-    ) {
-        (Some(prompt), Some(budget)) => Some(budget.saturating_sub(prompt)),
-        _ => None,
-    };
     // The model's output setting can change without changing its selection.
     let output_reserve = checkpoint
         .and_then(|e| e.payload["provider_config"]["max_output_tokens"].as_u64())
@@ -292,6 +283,19 @@ pub(super) fn project_with_checkpoint(
             last_main_request_bytes,
         )
     };
+    // Keep historical metering separate from the input of the current request.
+    // A newer snapshot can be in flight or have completed without prompt usage.
+    let current_is_estimate = compacted_input_tokens.is_some()
+        || (last_main_snapshot_id.is_some()
+            && last_main_snapshot_id != last_main_response_snapshot_id);
+    let current_tokens = if current_is_estimate {
+        current_input.0
+    } else {
+        last_prompt_tokens
+    };
+    let remaining_context_tokens = effective_budget
+        .zip(current_tokens)
+        .map(|(budget, input)| budget.saturating_sub(input));
     json!({
         "requests": requests,
         "missing_usage": missing_usage,
@@ -305,6 +309,8 @@ pub(super) fn project_with_checkpoint(
             "max_output_tokens": max_output_tokens,
             "max_output_source": max_output_source,
             "last_prompt_tokens": last_prompt_tokens,
+            "current_input_tokens": current_tokens,
+            "current_input_estimated": current_is_estimate && current_tokens.is_some(),
             "compacted_input_tokens": compacted_input_tokens,
             "remaining_context_tokens": remaining_context_tokens,
             // Retain the original wire key while the explicit name above makes
@@ -402,7 +408,9 @@ fn resolve_current_input_tokens<'a>(
         let (calibrated, source) = crate::compaction::calibrate_input_tokens(est, matching_anchor);
         return (Some(calibrated), Some(source));
     }
-    if let Some(prompt) = last_prompt_tokens.filter(|&v| v > 0) {
+    if last_main_snapshot_id.is_none()
+        && let Some(prompt) = last_prompt_tokens.filter(|&v| v > 0)
+    {
         return (Some(prompt), Some("protocol"));
     }
     if let Some(bytes) = last_main_request_bytes {

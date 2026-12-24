@@ -141,6 +141,24 @@ test('null usage totals and unavailable budget use 不可得 rather than 0', t =
   assert.equal(f.node('usage-warning').hidden, true);
   assert.equal(f.node('usage-summary-badge').textContent, '2 次');
 });
+test('missing usage after compaction never brings the old input back into current metrics', t => {
+  const usage = clone(fullUsage);
+  Object.assign(usage.budget, {context_window:1000, current_input_tokens:200,
+    current_input_estimated:true, last_prompt_tokens:700, remaining_context_tokens:600});
+  const f = fixture(t, {usage});
+  assert.equal(f.node('pulse-context').textContent, '估算 25.0%');
+  assert.equal(f.node('usage-last-input').textContent, '700');
+  assert.equal(f.node('usage-estimated-input').textContent, '200');
+  assert.equal(f.node('usage-remaining-label').textContent, '估算剩余预算');
+  assert.equal(f.node('usage-remaining').textContent, '600');
+  Object.assign(usage.budget, {current_input_tokens:null, current_input_estimated:false,
+    remaining_context_tokens:null});
+  f.view.render();
+  assert.equal(f.node('pulse-context').textContent, '—');
+  assert.equal(f.node('usage-estimated-input').textContent, '不可得');
+  assert.equal(f.node('usage-remaining').textContent, '不可得');
+});
+
 test('compacted context is an estimate until the next main request reports usage', t => {
   const usage = clone(fullUsage);
   Object.assign(usage.budget, {context_window: 1000, compacted_input_tokens: 200, remaining_context_tokens: 600});

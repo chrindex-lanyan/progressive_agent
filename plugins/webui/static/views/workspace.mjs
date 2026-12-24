@@ -944,7 +944,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
   const previewThought=$('live-reasoning'),previewThoughtSummary=$('preview-reasoning-summary'),thinking=$('preview-reasoning');
   const PULL_TRIGGER_PX=32,PULL_MAX_PX=44,PULL_DECAY_MS=220,OLDER_MIN_SPINNER_MS=320,OLDER_WHEEL_COOLDOWN_MS=320,MAX_FOLDED_OLDER_CHAIN=4;
   let liveReasoningPref=null,activePreviewRunKey='',programmaticThoughtOpen=false;
-  let pullPx=0,pullDecayTimer=null,pullLoadingTimer=null,holdLoadingEdge=false,olderChainActive=false,lastWheelUpAt=0,olderWheelCooldownUntil=0,loadingVisualUntil=0;
+  let pullPx=0,pullDecayTimer=null,pullLoadingTimer=null,holdLoadingEdge=false,olderChainActive=false,olderChainToken=0,lastWheelUpAt=0,olderWheelCooldownUntil=0,loadingVisualUntil=0;
   const previewRunKey=frame=>frame?JSON.stringify([frame.session_id??'',frame.run_id??'']):'';
   followReasoningOnOpen(previewThought,thinking,previewThoughtSummary);
   previewThought.addEventListener('toggle',()=>{
@@ -1119,7 +1119,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       previewRaf=0;
     }
   }
-  function clearTranscript(){cancelPendingPreviewFrame();cancelPendingScrollSync();clearHistoryPullTimers();resetHistoryPull();olderChainActive=false;lastWheelUpAt=0;olderWheelCooldownUntil=0;liveReasoningPref=null;activePreviewRunKey='';runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();turnGroupsByKey.clear();reasoningNodesByKey.clear();turnFoldOpen.clear();rulerTurns=[];rulerButtons.clear();rulerSignature='';activeRulerKey=null;pinnedRuler=null;lastArchiveKey=null;const ruler=$('turn-ruler');if(ruler){ruler.hidden=true;ruler.replaceChildren();}windowRevision=0;windowUnitKeys=[];lastWindow={start:0,end:0,total:0};pendingJump=null;windowShiftDirection=null;foldOps=null;lastRunsState=null;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
+  function clearTranscript(){cancelPendingPreviewFrame();cancelPendingScrollSync();clearHistoryPullTimers();resetHistoryPull();olderChainActive=false;olderChainToken++;lastWheelUpAt=0;olderWheelCooldownUntil=0;liveReasoningPref=null;activePreviewRunKey='';runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();turnGroupsByKey.clear();reasoningNodesByKey.clear();turnFoldOpen.clear();rulerTurns=[];rulerButtons.clear();rulerSignature='';activeRulerKey=null;pinnedRuler=null;lastArchiveKey=null;const ruler=$('turn-ruler');if(ruler){ruler.hidden=true;ruler.replaceChildren();}windowRevision=0;windowUnitKeys=[];lastWindow={start:0,end:0,total:0};pendingJump=null;windowShiftDirection=null;foldOps=null;lastRunsState=null;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
   function turnPromptSnippet(item){
     const raw=typeof item?.display_content==='string'?item.display_content:typeof item?.message?.content==='string'?item.message.content:'';
     const compact=raw.replace(/\s+/g,' ').trim();
@@ -1311,8 +1311,8 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const retry=el(document,'button','history-edge-retry','加载更早');retry.type='button';retry.hidden=true;
     retry.onclick=()=>{
       const dir=state.timeline.errorDirection;
-      if(dir==='earliest'&&loadEarliest){pendingJump='earliest';following=false;reader=null;void loadEarliest();}
-      else if(loadOlder){following=false;reader=null;void triggerOlderLoad({fromWheel:true});}
+      if(dir==='earliest'&&loadEarliest){jumpToEarliest();return;}
+      if(loadOlder){following=false;reader=null;void triggerOlderLoad({fromWheel:true});}
     };
     pill.append(icon,label,retry);
     top.append(pill);
@@ -1360,7 +1360,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
   }
   async function triggerOlderLoad({fromWheel=false}={}){
     if(!loadOlder||olderChainActive||state.timeline.request||!olderAvailable())return;
-    const scopeEpoch=state.epoch,scopeSession=state.session?.id;
+    const scopeEpoch=state.epoch,scopeSession=state.session?.id,chainToken=++olderChainToken;
     olderChainActive=true;
     if(pullDecayTimer!==null){clearTimeout(pullDecayTimer);pullDecayTimer=null;}
     if(fromWheel&&typeof globalThis.setTimeout==='function'){
@@ -1372,40 +1372,42 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     }
     try{
       for(let page=0;page<=MAX_FOLDED_OLDER_CHAIN;page++){
-        if(state.epoch!==scopeEpoch||state.session?.id!==scopeSession||!olderAvailable()||state.timeline.request)break;
+        if(olderChainToken!==chainToken||state.epoch!==scopeEpoch||state.session?.id!==scopeSession||!olderAvailable()||state.timeline.request)break;
         const paneHeight=scroller.getBoundingClientRect?.()?.height??0;
         const beforeHeight=scroller.scrollHeight??0;
         const realLayout=paneHeight>0&&beforeHeight>0;
         await loadOlder();
-        if(state.epoch!==scopeEpoch||state.session?.id!==scopeSession||state.timeline.error||following||!olderAvailable())break;
+        if(olderChainToken!==chainToken||state.epoch!==scopeEpoch||state.session?.id!==scopeSession||state.timeline.error||following||!olderAvailable())break;
         if(!realLayout)break;
         if((scroller.scrollHeight??0)>beforeHeight+4)break;
       }
     }finally{
-      olderChainActive=false;
-      if(fromWheel)olderWheelCooldownUntil=Date.now()+OLDER_WHEEL_COOLDOWN_MS;
-      if(holdLoadingEdge&&state.epoch===scopeEpoch&&state.session?.id===scopeSession){
-        const remaining=Math.max(0,loadingVisualUntil-Date.now());
-        if(remaining>0&&typeof globalThis.setTimeout==='function'){
-          pullLoadingTimer=setTimeout(()=>{
-            pullLoadingTimer=null;
+      if(olderChainToken===chainToken){
+        olderChainActive=false;
+        if(fromWheel)olderWheelCooldownUntil=Date.now()+OLDER_WHEEL_COOLDOWN_MS;
+        if(holdLoadingEdge&&state.epoch===scopeEpoch&&state.session?.id===scopeSession){
+          const remaining=Math.max(0,loadingVisualUntil-Date.now());
+          if(remaining>0&&typeof globalThis.setTimeout==='function'){
+            pullLoadingTimer=setTimeout(()=>{
+              pullLoadingTimer=null;
+              holdLoadingEdge=false;
+              loadingVisualUntil=0;
+              if(state.epoch===scopeEpoch&&state.session?.id===scopeSession){
+                const beforeEdgeH=historyEdges?.top?.getBoundingClientRect?.()?.height??0;
+                syncHistoryEdges();
+                const afterEdgeH=historyEdges?.top?.getBoundingClientRect?.()?.height??0;
+                if(!following&&(scroller.scrollTop??0)>0&&afterEdgeH!==beforeEdgeH){
+                  scroller.scrollTop=Math.max(0,(scroller.scrollTop??0)+(afterEdgeH-beforeEdgeH));
+                  rememberScroll();
+                }
+              }
+            },remaining);
+            pullLoadingTimer?.unref?.();
+          }else{
             holdLoadingEdge=false;
             loadingVisualUntil=0;
-            if(state.epoch===scopeEpoch&&state.session?.id===scopeSession){
-              const beforeEdgeH=historyEdges?.top?.getBoundingClientRect?.()?.height??0;
-              syncHistoryEdges();
-              const afterEdgeH=historyEdges?.top?.getBoundingClientRect?.()?.height??0;
-              if(!following&&(scroller.scrollTop??0)>0&&afterEdgeH!==beforeEdgeH){
-                scroller.scrollTop=Math.max(0,(scroller.scrollTop??0)+(afterEdgeH-beforeEdgeH));
-                rememberScroll();
-              }
-            }
-          },remaining);
-          pullLoadingTimer?.unref?.();
-        }else{
-          holdLoadingEdge=false;
-          loadingVisualUntil=0;
-          syncHistoryEdges();
+            syncHistoryEdges();
+          }
         }
       }
     }
@@ -1510,6 +1512,32 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     if(!pane)return;
     foldOps.slide(pane,direction);
   }
+  function jumpToEarliest(){
+    resetHistoryPull();
+    olderChainToken++;
+    olderChainActive=false;
+    following=false;reader=null;pinnedRuler=null;
+    const needsRemote=olderAvailable()&&windowedHistory()&&(loadEarliest||loadOlder);
+    if(needsRemote){
+      pendingJump='earliest';rememberScroll();
+      const scopeEpoch=state.epoch,scopeSession=state.session?.id;
+      const op=loadEarliest?loadEarliest():loadOlder();
+      Promise.resolve(op).then(()=>{
+        if(state.epoch!==scopeEpoch||state.session?.id!==scopeSession)return;
+        if(pendingJump==='earliest'&&!state.timeline.request){
+          pendingJump=null;
+          syncHistoryControls();
+        }
+      });
+      return;
+    }
+    pendingJump='earliest';
+    windowRevision++;
+    renderConversation();
+    scroller.scrollTop=0;
+    syncHistoryControls();
+    rememberScroll();
+  }
   function syncHistoryControls(){
     const transcript=$('transcript-list');
     if(!historyNavigation&&scroller.parentNode){
@@ -1524,15 +1552,26 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       latest.setAttribute('aria-label','回到最新');latest.setAttribute('title','回到最新');
       earliest.onclick=()=>{
         if(earliest.getAttribute('aria-disabled')==='true')return;
-        pendingJump='earliest';following=false;reader=null;rememberScroll();
-        if(loadEarliest)void loadEarliest();
-        else if(loadOlder)void loadOlder();
+        jumpToEarliest();
       };
       latest.onclick=()=>{
-        pendingJump='latest';following=true;reader=null;
-        if(state.timeline.archive||state.timeline.request){if(showLatest)void showLatest();}
-        else{windowRevision++;renderConversation();}
-        scroller.scrollTop=bottom();rememberScroll();
+        resetHistoryPull();
+        olderChainToken++;
+        olderChainActive=false;
+        pendingJump='latest';following=true;reader=null;pinnedRuler=null;
+        if(state.timeline.archive||state.timeline.request||state.timeline.error){
+          if(showLatest)void showLatest();
+          else{
+            state.timeline.archive=null;state.timeline.request=null;state.timeline.requestDirection=null;
+            state.timeline.error='';state.timeline.errorDirection=null;
+            windowRevision++;renderConversation();
+          }
+        }else{
+          windowRevision++;renderConversation();
+        }
+        scroller.scrollTop=bottom();
+        syncHistoryControls();
+        rememberScroll();
       };
       const notice=el(document,'span','muted');notice.setAttribute('role','status');
       nav.append(earliest,latest,notice);scroller.parentNode.insertBefore(nav,scroller);
@@ -1542,16 +1581,18 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     if(!historyNavigation)return;
     const {nav,earliest,latest,notice}=historyNavigation;
     const timeline=state.timeline,archive=timeline.archive;
-    const paging=windowedHistory(),loading=!!timeline.request,direction=timeline.requestDirection;
+    const paging=windowedHistory(),loading=!!timeline.request||olderChainActive,direction=timeline.requestDirection;
     const focusedEarliest=document.activeElement===earliest;
     const focusedLatest=document.activeElement===latest;
-    const hasOlder=!!(olderAvailable()||direction==='older');
-    const earliestHidden=!state.session||!paging||!loadEarliest&&!loadOlder||!(archive||olderAvailable()||direction==='earliest'||timeline.errorDirection==='earliest');
+    const canFetchOlder=!!(paging&&(loadEarliest||loadOlder)&&olderAvailable());
+    const atEarliestTop=lastWindow.start===0&&(scroller.scrollTop??0)<=4;
+    const canLocalTop=lastWindow.start>0||(scroller.scrollTop??0)>4;
+    const earliestHidden=!state.session||!(canFetchOlder||canLocalTop||(archive&&paging)||direction==='earliest'||timeline.errorDirection==='earliest');
     const latestHidden=!state.session||(following&&!pendingJump);
     earliest.hidden=earliestHidden;
     latest.hidden=latestHidden;
     nav.hidden=earliestHidden&&latestHidden&&!timeline.error&&!direction;
-    earliest.setAttribute('aria-disabled',String(!hasOlder||loading));
+    earliest.setAttribute('aria-disabled',String(loading||(!canFetchOlder&&atEarliestTop)));
     latest.setAttribute('aria-disabled','false');
     const earliestLabel=direction==='earliest'?'正在回到最早…':'回到最早';
     const latestLabel='回到最新';
@@ -1723,7 +1764,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         const unitKey=entryUnitKey.get(pendingJump.turnKey);
         range=unitKey!==undefined?aroundRange(indexByKey.get(unitKey)):tailRange();
       }
-      else if(pendingJump==='earliest'&&timeline.requestDirection!=='earliest')range=headRange();
+      else if(pendingJump==='earliest'&&timeline.requestDirection!=='earliest'&&!(timeline.error&&timeline.errorDirection==='earliest'))range=headRange();
       else if(pendingJump==='earliest'){
         const surviving=windowUnitKeys.map(key=>indexByKey.get(key)).filter(index=>index!==undefined);
         range=surviving.length?[Math.min(...surviving),Math.max(...surviving)+1]:headRange();
@@ -2113,7 +2154,8 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         pendingJump=null;following=false;
         scrollToTurnKey(appliedJump.turnKey);
       }else if(appliedJump==='earliest'&&timeline.requestDirection!=='earliest'){
-        pendingJump=null;pinnedRuler=null;scroller.scrollTop=0;
+        pendingJump=null;pinnedRuler=null;
+        if(!(timeline.error&&timeline.errorDirection==='earliest'))scroller.scrollTop=0;
       }else if(!pendingJump&&!following&&anchors.length){
         const retained=key=>{const entry=rowsByKey.get(rekeyed.get(key)??key);return entry?.node?entry:null;};
         const matchGroup=item=>{
@@ -2170,9 +2212,10 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     return !!(d?.pending_question_id??d?.session?.pending_question_id);
   }
   function finishConversation(waiting,beforeTail){
-    syncHistoryControls();
+    syncHistoryEdges();
     beforeTail?.({following});
     if(following&&!waiting)scroller.scrollTop=bottom();
+    syncHistoryControls();
     syncTurnRulerActive();
     rememberScroll();
   }

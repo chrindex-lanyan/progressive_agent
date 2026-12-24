@@ -290,20 +290,53 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
     if(start===null||start===undefined)return;
     const request={};timeline.request=request;timeline.requestDirection='earliest';timeline.error='';timeline.errorDirection=null;onChange();
     try{
-      for(let guard=0;guard<100000;guard++){
-        const initialArchive=!!timeline.archive;
-        const archive=timeline.archive;
-        const before=archive?archive.before:timeline.liveBefore;
-        if(before===null||before===undefined)break;
-        const result=await rpc.call('session.transcript',{session_id:ctx.session_id,before_seq:before,limit:PAGE_LIMIT});
+      let after='0',applied=false;
+      for(let page=0;page<1000;page++){
+        const result=await rpc.call('session.transcript',{session_id:ctx.session_id,after_seq:after,limit:PAGE_LIMIT});
         if(!observing(ctx)||timeline.request!==request)return;
         if(result.session_id!==undefined&&result.session_id!==ctx.session_id)throw new Error('会话响应不匹配');
-        const boundary=decimal(before);
-        const records=pageRecords(result,'messages',0n,boundary-1n);
-        const next=olderCursor(result,boundary-1n);
-        timeline.archive=applyOlderArchive(timeline.archive,records,next);
-        if(!initialArchive)openArchiveGap(timeline,boundary);
-        if(next===null)break;
+        const low=decimal(after),high=decimal(result.next_seq);
+        if(high<low||(Array.isArray(result.messages)&&result.messages.length&&high===low))throw new Error('分页游标未推进');
+        const records=pageRecords(result,'messages',low,high);
+        const floor=timeline.liveBefore===null?null:decimal(timeline.liveBefore);
+        const incoming=floor===null?records:records.filter(record=>decimal(record.seq)<floor);
+        const reachedLive=floor===null
+          ?result.has_more!==true
+          :records.some(record=>decimal(record.seq)>=floor)||high+1n>=floor;
+        if(!reachedLive&&!incoming.length&&result.has_more===true){
+          if(high<=low)throw new Error('分页游标未推进');
+          after=result.next_seq;
+          continue;
+        }
+        applied=true;
+        if(reachedLive&&!incoming.length&&!timeline.archive){
+          timeline.liveBefore=null;
+          break;
+        }
+        const existing=timeline.archive;
+        const canMergeExisting=!!(existing&&existing.before!==null&&high+1n>=decimal(existing.before));
+        if(canMergeExisting){
+          const exact=mergeHistory(mergeArchive(existing,incoming));
+          const trimmed=trimNewest(exact,HISTORY_MESSAGES);
+          let nextAfter=reachedLive?null:(existing.after??null);
+          if(trimmed.dropped){
+            nextAfter=trimmed.messages.size?[...trimmed.messages.values()].reduce((a,b)=>decimal(a.seq)>decimal(b.seq)?a:b).seq:result.next_seq;
+          }
+          timeline.archive={messages:trimmed.messages,before:null,after:nextAfter};
+        }else{
+          if(!reachedLive&&(typeof result.next_seq!=='string'||high<=0n))throw new Error('分页游标未推进');
+          const trimmed=trimNewest(mergeHistory(incoming),HISTORY_MESSAGES);
+          const nextAfter=reachedLive&&!trimmed.dropped
+            ?null
+            :(trimmed.dropped&&trimmed.messages.size
+              ?[...trimmed.messages.values()].reduce((a,b)=>decimal(a.seq)>decimal(b.seq)?a:b).seq
+              :result.next_seq);
+          timeline.archive={messages:trimmed.messages,before:null,after:nextAfter};
+        }
+        break;
+      }
+      if(!applied&&decimal(after)>0n){
+        timeline.archive={messages:new Map(),before:null,after};
       }
     }catch(error){
       if(observing(ctx)&&timeline.request===request){

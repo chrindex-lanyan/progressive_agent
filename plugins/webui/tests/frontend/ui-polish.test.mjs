@@ -717,18 +717,25 @@ test('WebKitGTK font sharpness, list clipping guards, and bundled font notices s
   assert.match(html, /HarmonyOS Sans SC/);
   assert.match(html, /HarmonyOS Sans Fonts License Agreement/);
   assert.match(html, /Noto Sans Mono/);
+  assert.match(html, /Copyright 2015 Google Inc\. All Rights Reserved\./);
   assert.match(html, /SIL OPEN FONT LICENSE Version 1\.1/);
 
   // Integer prose metrics and opaque scroll surface so WebKitGTK/Skia keeps crisp strokes.
   assert.match(styles, /\.conversation-scroll\{[^}]*background:var\(--paper\);/);
   assert.match(styles, /\.msg-row\.msg-assistant\{[^}]*background:var\(--paper\);[^}]*font-size:var\(--text-body\);[^}]*line-height:24px;/);
+  assert.match(styles, /\.message-text\{[^}]*font-family:inherit;font-size:inherit;line-height:inherit;/);
+  assert.match(styles, /\.markdown\{line-height:inherit;color:var\(--text\)\}/);
   assert.match(theme, /option,\s*optgroup\s*\{\s*background-color:\s*var\(--field-bg\);\s*color:\s*var\(--text\);\s*\}/);
 
-  // List items & badges keep descender headroom and never wrap vertically in WebKitGTK flex rows.
+  // List items & badges keep descender headroom, disclosure chevrons stay visible, and footer menus stay unpolluted.
   assert.match(styles, /\.wf-tree-name\{[^}]*line-height:1\.45;\s*padding-block:1px;[^}]*text-overflow:ellipsis;/);
   assert.match(styles, /\.wf-viewer-title-row \.badge\{[^}]*flex:none;\s*white-space:nowrap[;}]/);
   assert.match(styles, /\.settings-provider-rail-item \.badge\{[^}]*flex:none;\s*white-space:nowrap[;}]/);
   assert.match(styles, /\.settings-compaction-range::-webkit-slider-runnable-track\{[^}]*height:24px;/);
+  assert.match(styles, /\.composer-thinking-range::-webkit-slider-thumb\{[^}]*margin-top:4px;/);
+  assert.match(styles, /\.composer-footer button:not\(\.composer-picker-option\):not\(\.run-action\)\{/);
+  assert.match(styles, /\.tool-artifact-summary::after\{/);
+  assert.match(styles, /\.team-observer-drawer > summary::after\{/);
   assert.match(styles, /\.settings-dialog:not\(\.settings-discovery-dialog,\.team-observer\) details:not\(\.about-license-details\):not\(\.pm-logs-details\)[,\s{]/);
   assert.match(styles, /:root\[data-style="material-design"\] \.subagent-session-page \.team-observer-head\{[^}]*height:auto;[^}]*min-height:var\(--topbar-h\);/);
 });

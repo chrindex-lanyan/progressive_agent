@@ -917,7 +917,7 @@ export function createTitleControls(state,{rpc,refresh,render,onError,document})
   input.addEventListener('input',()=>{draft=input.value===base?undefined:input.value;inform('');sync();});
   form.addEventListener('keydown',event=>{
     if(event.key!=='Escape')return;
-    if(event.isComposing){event.stopPropagation();return;}
+    if(event.isComposing||event.keyCode===229){event.stopPropagation();return;}
     if(draft!==undefined&&!needsRead&&!pending){event.preventDefault();event.stopPropagation();draft=undefined;inform('已放弃标题修改。');sync();}
   });
   reload.addEventListener('click',read);

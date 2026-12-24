@@ -177,6 +177,9 @@ export function createTerminalView(state, {
   let resizeObserver = null;
   let themeObserver = null;
   let stageClickHandler = null;
+  let fontReadyBound = false;
+  let fontLoadHandler = null;
+  let needsFontRefit = false;
   let mounted = false;
 
   function resolveTerminalCtor() {
@@ -326,7 +329,37 @@ export function createTerminalView(state, {
       themeObserver.observe(rootEl, {attributes: true, attributeFilter: ['data-theme']});
     }
 
+    if (doc?.fonts && !fontReadyBound) {
+      fontReadyBound = true;
+      const onFontsReady = () => refreshFontMetrics();
+      if (typeof doc.fonts.ready?.then === 'function') {
+        void doc.fonts.ready.then(onFontsReady).catch(() => {});
+      }
+      if (typeof doc.fonts.addEventListener === 'function') {
+        fontLoadHandler = onFontsReady;
+        doc.fonts.addEventListener('loadingdone', fontLoadHandler);
+      }
+    }
+
     return term;
+  }
+
+  function refreshFontMetrics() {
+    if (!term || !mounted) return;
+    if (!panelVisible) {
+      needsFontRefit = true;
+      return;
+    }
+    needsFontRefit = false;
+    // xterm's OptionsService ignores assigning an identical fontFamily string
+    // and clearTextureAtlas() does not re-measure CharSizeService; toggling
+    // forces a fresh glyph measurement once bundled @font-face webfonts load.
+    if (term.options) {
+      term.options.fontFamily = 'monospace';
+      term.options.fontFamily = TERMINAL_FONT_FAMILY;
+    }
+    term.clearTextureAtlas?.();
+    scheduleFit();
   }
 
   function proposeInitialSize() {
@@ -717,7 +750,11 @@ export function createTerminalView(state, {
         ? win.requestAnimationFrame.bind(win)
         : fn => fn();
       raf(() => {
-        fitAndResize();
+        if (needsFontRefit) {
+          refreshFontMetrics();
+        } else {
+          fitAndResize();
+        }
         if (shellId !== null && !ended) term?.focus?.();
       });
       if (shellId !== null && !ended && !polling) {
@@ -782,6 +819,12 @@ export function createTerminalView(state, {
       stage.removeEventListener?.('click', stageClickHandler);
       stageClickHandler = null;
     }
+    if (doc?.fonts && fontLoadHandler) {
+      doc.fonts.removeEventListener?.('loadingdone', fontLoadHandler);
+      fontLoadHandler = null;
+    }
+    fontReadyBound = false;
+    needsFontRefit = false;
     dataDisposable?.dispose?.();
     dataDisposable = null;
     resizeObserver?.disconnect?.();

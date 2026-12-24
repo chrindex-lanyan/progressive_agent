@@ -1798,7 +1798,11 @@ export function createWorkbenchView({document:doc=globalThis.document,client,onS
         }
       };
       if(ui.root){
+        let rootCompEndAt=-Infinity;
+        ui.root.addEventListener?.('compositionend',()=>{rootCompEndAt=Date.now();});
         ui.root.onkeydown=event=>{
+          if(event.isComposing||event.keyCode===229)return;
+          if(event.key==='Enter'&&(Date.now()-rootCompEndAt)<50)return;
           if(event.key==='Enter'&&sshState.connected&&!sshState.busy&&!sshState.browsing&&!pickerSelecting){
             event.preventDefault();
             void runSshBrowse(ui.root.value);

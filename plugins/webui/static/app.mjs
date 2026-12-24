@@ -678,7 +678,7 @@ $('composer-upload-list-btn').onclick=imageUploads.refreshRecovery;
 $('composer-upload-recovery-close').onclick=imageUploads.closeRecovery;
 
 navigation.bind();sidebar.bind();
-$('composer-input').onkeydown=e=>{if(composerSlash.handleKeydown(e))return;if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){e.preventDefault();if(/^\s*\/skill\b/i.test($('composer-input').value))composerSlash.invalidateSkills();composerSlash.close();actions.send();}};
+$('composer-input').onkeydown=e=>{if(composerSlash.handleKeydown(e))return;if(e.isComposing||e.keyCode===229)return;if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){e.preventDefault();if(/^\s*\/skill\b/i.test($('composer-input').value))composerSlash.invalidateSkills();composerSlash.close();actions.send();}};
 $('stop-boundary-btn').onclick=()=>{runActionsMenu.close({restoreFocus:true});actions.stop('boundary');};$('stop-immediate-btn').onclick=()=>{runActionsMenu.close({restoreFocus:true});actions.stop('immediate');};$('resume-btn').onclick=()=>{runActionsMenu.close({restoreFocus:true});actions.resume();};$('composer-resume-btn').onclick=actions.resume;
 $('tool-outcome-acknowledge-btn').onclick=actions.acknowledgeUnknown;
 $('archive-btn').onclick=()=>actions.lifecycle('archive');$('restore-btn').onclick=()=>actions.lifecycle('restore');

@@ -179,8 +179,11 @@ export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit
   aliasRow.append(aliasLabel,alias,addAlias);
   preset.onchange = () => { setAddNote(''); updateAddState(); };
   alias.oninput = () => { setAddNote(''); updateAddState(); };
+  let aliasCompEndAt = -Infinity;
+  alias.addEventListener?.('compositionend', () => { aliasCompEndAt = Date.now(); });
   alias.onkeydown = event => {
-    if (event.key !== 'Enter') return;
+    if (event.isComposing || event.keyCode === 229) return;
+    if (event.key !== 'Enter' || (Date.now() - aliasCompEndAt) < 50) return;
     event.preventDefault?.();
     addAlias.onclick?.();
   };

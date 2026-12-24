@@ -1052,33 +1052,49 @@ fn reasoning_encrypted_content(item: &Value) -> Option<&str> {
 /// turns in `existing_ids`) so gateway-synthesized constant ids (e.g. `rs_0` /
 /// `msg_0`) do not fail replay validation. Function call `call_id` uniqueness
 /// remains strictly enforced by `project_output`.
-fn sanitize_output_items(mut items: Vec<Value>, existing_ids: &HashSet<String>) -> Vec<Value> {
+fn sanitize_output_items(mut items: Vec<Value>, existing_ids: &mut HashSet<String>) -> Vec<Value> {
     let has_non_empty = items.iter().any(|item| !is_empty_message_item(item));
     if has_non_empty {
         items.retain(|item| !is_empty_message_item(item));
     }
-    let dedup_non_call = |source: Vec<Value>| {
-        let mut deduped: Vec<Value> = Vec::with_capacity(source.len());
-        for item in source {
-            let is_call = item.get("type").and_then(Value::as_str) == Some("function_call");
-            if !is_call && deduped.iter().any(|existing| existing == &item) {
-                continue;
-            }
-            deduped.push(item);
+    // Compare original identities only. Two different messages may become
+    // byte-identical once both of their IDs collide with older turns.
+    let mut deduped = Vec::with_capacity(items.len());
+    let mut anonymous_messages = Vec::new();
+    for item in items {
+        if item["type"] != "function_call" && deduped.contains(&item) {
+            continue;
         }
-        deduped
-    };
-    let mut deduped = dedup_non_call(items);
-    let mut seen_ids = existing_ids.clone();
-    let mut stripped_any = false;
-    for item in &mut deduped {
+        if item["type"] == "message" && item.get("id").is_none() {
+            anonymous_messages.push(deduped.len());
+        }
+        deduped.push(item);
+    }
+    strip_reused_ids(&mut deduped, existing_ids);
+    // Some gateways also echo a colliding message without an ID. Only
+    // discard an originally anonymous copy, never two identified items.
+    for index in anonymous_messages.into_iter().rev() {
+        if deduped
+            .iter()
+            .enumerate()
+            .any(|(i, item)| i != index && item == &deduped[index])
+        {
+            deduped.remove(index);
+        }
+    }
+    deduped
+}
+
+/// Only change the optional envelope ID on the working copy. Historical
+/// carriers have already passed validation and must retain every output item.
+pub(super) fn strip_reused_ids(items: &mut [Value], seen_ids: &mut HashSet<String>) {
+    for item in items {
         let duplicate_id = item
             .get("id")
             .and_then(Value::as_str)
             .is_some_and(|id| !seen_ids.insert(id.to_owned()));
         if duplicate_id && let Some(obj) = item.as_object_mut() {
             obj.remove("id");
-            stripped_any = true;
             if obj.get("type").and_then(Value::as_str) == Some("message")
                 && !obj.contains_key("status")
             {
@@ -1086,10 +1102,6 @@ fn sanitize_output_items(mut items: Vec<Value>, existing_ids: &HashSet<String>) 
             }
         }
     }
-    if stripped_any {
-        deduped = dedup_non_call(deduped);
-    }
-    deduped
 }
 
 struct DoneItem {
@@ -1280,7 +1292,7 @@ impl Stream {
             normalized_output
                 .iter_mut()
                 .for_each(normalize_streamed_item);
-            let sanitized = sanitize_output_items(normalized_output, &self.existing_input_ids);
+            let sanitized = sanitize_output_items(normalized_output, &mut self.existing_input_ids);
             self.verify_done_consistency(&sanitized)?;
             sanitized
         } else if !self.done_items.is_empty() {
@@ -1302,7 +1314,7 @@ impl Stream {
                     item
                 })
                 .collect();
-            let sanitized = sanitize_output_items(hydrated, &self.existing_input_ids);
+            let sanitized = sanitize_output_items(hydrated, &mut self.existing_input_ids);
             validate_output_limit(&sanitized)?;
             sanitized
         } else {

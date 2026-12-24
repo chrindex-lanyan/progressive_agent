@@ -212,6 +212,8 @@ test('provider protocol diagnostics distinguish incomplete streams and continuat
     ['content_block_type','unsupported',/Anthropic Messages.*强制 JSON 回复无关/],
     ['provider_error','protocol',/模型服务商在响应流中返回了错误/],
     ['provider_error_event','protocol',/模型服务商在响应流中返回了错误/],
+    ['duplicate_input_item_id','protocol',/Responses.*历史.*重复.*未发送.*保留原会话/],
+    ['duplicate_output_item','protocol',/Responses.*输出项.*重复.*历史.*响应/],
     ['invalid_function_name','protocol',/协议校验.*未提交.*工具调用.*重试/],
     ['incomplete_or_duplicate_tool_identity','protocol',/协议校验.*重试/],
     ['missing_terminal','incomplete',/结束事件.*SSE/],

@@ -2323,3 +2323,130 @@ fn plan_l1_pinned_only_keeps_verbatim_pins_without_mutating_new_candidates() {
         .is_none()
     );
 }
+
+#[test]
+fn plan_l1_pinned_for_l2_keeps_exact_pins_and_allows_empty_tail_with_skips() {
+    let payload = |n: usize| {
+        format!(
+            "{{\"status\":\"ok\",\"effect\":\"read\",\"result\":{{\"payload\":\"{}\"}},\"artifacts\":[]}}",
+            "x".repeat(n)
+        )
+    };
+    let make_pair = |seq_base: u64, cid: &str, bytes: usize| {
+        let call_uuid = Uuid::new_v4();
+        let call_msg = assistant_call(cid, "file.read");
+        let call_src = source("model.completed", seq_base, None);
+        let res_msg = tool_message(cid, &payload(bytes));
+        let res_src = source(
+            "tool.result",
+            seq_base + 1,
+            Some(facts(call_uuid, cid, "ok", "read")),
+        );
+        (call_msg, call_src, res_msg, res_src)
+    };
+
+    let (c_old, s_c_old, m_old, s_old) = make_pair(1, "call_old", 8_000);
+    let (c_new, s_c_new, m_new, s_new) = make_pair(3, "call_new", 24_000);
+    let (c_rec, s_c_rec, m_rec, s_rec) = make_pair(5, "call_rec", 16_000);
+    let messages = vec![
+        json!({"role": "system", "content": "sys"}),
+        c_old,
+        m_old,
+        c_new,
+        m_new,
+        c_rec,
+        m_rec,
+    ];
+    let sources = vec![
+        s_c_old,
+        s_old.clone(),
+        s_c_new,
+        s_new,
+        s_c_rec,
+        s_rec.clone(),
+    ];
+    let mut lim = limits();
+    lim.max_transforms = 16;
+    lim.keep_recent_messages = 2;
+
+    let full = plan_l1(&messages, &sources, &lim, &BTreeSet::new(), &contract())
+        .unwrap()
+        .unwrap();
+    let old_sha = full
+        .transforms
+        .iter()
+        .find(|t| t.target_event_id == s_old.event_id)
+        .unwrap()
+        .replacement_asset
+        .sha256
+        .clone();
+
+    // Non-empty pin: keeps exact pin without mutating `call_new`, and preserves protective skips.
+    let mut pinned = BTreeMap::new();
+    pinned.insert(s_old.event_id, old_sha);
+    let sticky = plan_l1_pinned_for_l2(
+        &messages,
+        &sources,
+        &lim,
+        &BTreeSet::new(),
+        &contract(),
+        &pinned,
+    )
+    .unwrap()
+    .expect("pinned pv=4 draft");
+    assert_eq!(sticky.transforms.len(), 1);
+    assert_eq!(sticky.transforms[0].target_event_id, s_old.event_id);
+    assert!(
+        sticky
+            .skipped
+            .iter()
+            .any(|s| s.target_event_id == s_rec.event_id && s.reason == SKIP_RECENT_WINDOW)
+    );
+
+    // Empty pin: still succeeds with L1 = 0 while preserving protective skips for L2.
+    let empty_pins = BTreeMap::new();
+    assert!(
+        plan_l1_pinned_only(
+            &messages,
+            &sources,
+            &lim,
+            &BTreeSet::new(),
+            &contract(),
+            &empty_pins,
+        )
+        .unwrap()
+        .is_none()
+    );
+    let empty_l2 = plan_l1_pinned_for_l2(
+        &messages,
+        &sources,
+        &lim,
+        &BTreeSet::new(),
+        &contract(),
+        &empty_pins,
+    )
+    .unwrap()
+    .expect("empty pv=4 draft");
+    assert!(empty_l2.transforms.is_empty());
+    assert_eq!(empty_l2.replaced_bytes, 0);
+    assert!(
+        empty_l2
+            .skipped
+            .iter()
+            .any(|s| s.target_event_id == s_rec.event_id && s.reason == SKIP_RECENT_WINDOW)
+    );
+
+    // Stale pin digest produces 0 matched transforms (caller detects `len() != pinned.len()`).
+    pinned.insert(s_old.event_id, "0".repeat(64));
+    let stale = plan_l1_pinned_for_l2(
+        &messages,
+        &sources,
+        &lim,
+        &BTreeSet::new(),
+        &contract(),
+        &pinned,
+    )
+    .unwrap()
+    .expect("stale hash yields empty draft");
+    assert!(stale.transforms.is_empty());
+}

@@ -181,6 +181,13 @@ struct L1Parts {
     keep_recent_messages: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum L1PinScope {
+    Pv3Only,
+    ActivePrefix { allow_l2_pins: bool },
+    Pv4All,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GateFailure {
     Budget,
@@ -1275,6 +1282,78 @@ impl RuntimeService {
                 }
             }
         }
+        // Sticky L1+L2 fast path: when the previous main step was `pv=4` (L2),
+        // keep ALL previously active L1 transforms (both L2-covered and
+        // uncovered tail) verbatim and reuse the cached L2 summary without
+        // calling the summary model or swapping tail L1 entries while the
+        // reused request stays admissible and below soft pressure.
+        if prev_main_pv == Some(4)
+            && settings.l2_enabled
+            && !manual
+            && !overflow_recovery
+            && let Some((ref sources, ref verified)) = cached_l1_inputs
+            && let Some(sticky_draft) = self
+                .l1_plan_sticky_pv4(
+                    step,
+                    &ids,
+                    &history,
+                    &view,
+                    sources,
+                    verified,
+                    settings,
+                    keep_recent_messages,
+                )
+                .await?
+        {
+            let mut sticky_view = view.clone();
+            let apply_ok = sticky_draft.transforms.is_empty()
+                || sticky_draft.apply(&mut sticky_view, &ids).is_ok();
+            if apply_ok {
+                let sticky_l1 =
+                    Self::l1_parts_from_draft(Some(&sticky_draft), keep_recent_messages);
+                let l2_anchor = Self::scan_protocol_anchor(&history, step, Some(4), checkpoint_id);
+                if let Some(pending) = self
+                    .prepare_l2(
+                        session,
+                        run,
+                        step,
+                        &prefix,
+                        &ids,
+                        history.clone(),
+                        sources,
+                        sticky_view,
+                        &sticky_l1,
+                        auxiliary,
+                        body_bytes,
+                        estimate,
+                        failure,
+                        false,
+                        true,
+                        true,
+                        false,
+                        0,
+                        None,
+                    )
+                    .await?
+                {
+                    let reused = pending
+                        .summary_audit
+                        .as_ref()
+                        .is_some_and(|audit| audit["reused"] == true);
+                    let after_l2_input = Self::body_input_tokens(
+                        &step.model.config,
+                        usize::try_from(pending.plan.gate.after_estimate_tokens)
+                            .unwrap_or(usize::MAX),
+                    );
+                    if reused
+                        && pending.plan.gate.window_fallback.is_none()
+                        && !Self::compaction_pressure(step, after_l2_input, l2_anchor).0
+                    {
+                        return Ok(Some(pending));
+                    }
+                }
+            }
+        }
         let mut use_l1_pins = true;
         let mut prior_l2_failure: Option<DeferredL2Failure> = None;
         let mut pass_history = history;
@@ -1313,34 +1392,7 @@ impl RuntimeService {
                 .and_then(|state| state.owner.as_ref())
                 .map_or(0, |owner| owner.requests.saturating_sub(requests_before));
             let max_new_summaries = 2u8.saturating_sub(u8::try_from(spent).unwrap_or(2));
-            let l1 = L1Parts {
-                applied: draft
-                    .as_ref()
-                    .map_or(0, |draft| draft.transforms.len() as u32),
-                replaced_bytes: draft.as_ref().map_or(0, |draft| draft.replaced_bytes),
-                candidates: draft.as_ref().map_or(0, |draft| draft.candidates),
-                transforms: draft
-                    .as_ref()
-                    .map(|draft| draft.transforms.clone())
-                    .unwrap_or_default(),
-                skipped: draft
-                    .as_ref()
-                    .map(|draft| draft.skipped.clone())
-                    .unwrap_or_default(),
-                replacements: draft
-                    .as_ref()
-                    .map(|draft| {
-                        draft
-                            .replacements
-                            .iter()
-                            .map(|replacement| {
-                                (replacement.target_event_id, replacement.content.clone())
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                keep_recent_messages,
-            };
+            let l1 = Self::l1_parts_from_draft(draft.as_ref(), keep_recent_messages);
             let mut transformed = pass_view;
             let mut pass_pending: Option<PendingCompaction> = None;
             let mut l1_apply_ok = true;
@@ -2569,15 +2621,18 @@ impl RuntimeService {
     /// snapshot for the same model selection and checkpoint so new tail tool
     /// results do not churn the cached prompt prefix or L2 prefix hash.
     ///
-    /// For `pv=4`, pins L1 transforms inside the L2 covered prefix and returns
-    /// the prior summary size (`Some(bytes)`) so L2 oversize preemption stays
-    /// exact. For `pv=3`, pins all active L1 transforms and returns `None`.
+    /// * `L1PinScope::Pv3Only` matches `pv=3` only and pins all L1 transforms.
+    /// * `L1PinScope::ActivePrefix` pins all `pv=3` transforms, or only the
+    ///   L2-covered `pv=4` transforms (returning prior summary bytes) so tail
+    ///   expansion/L2 advance remains possible when pressure returns.
+    /// * `L1PinScope::Pv4All` matches `pv=4` only and pins ALL L1 transforms
+    ///   (both L2-covered and uncovered tail) for cache-stable sticky reuse.
     async fn latest_pinned_l1(
         &self,
         history: &[JournalEvent],
         step: &Step,
         checkpoint_id: Option<Uuid>,
-        allow_l2_pins: bool,
+        scope: L1PinScope,
     ) -> Result<Option<(std::collections::BTreeMap<Uuid, String>, Option<usize>)>, RpcError> {
         let selection = json!(step.model.selection);
         let summary_config = json!(crate::compaction::l2_summary_provider_config(
@@ -2595,8 +2650,16 @@ impl RuntimeService {
         let pv = latest_compacted.payload["projection_version"]
             .as_u64()
             .unwrap_or(0);
+        let allow_pv4 = matches!(
+            scope,
+            L1PinScope::Pv4All
+                | L1PinScope::ActivePrefix {
+                    allow_l2_pins: true
+                }
+        );
+        let allow_pv3 = !matches!(scope, L1PinScope::Pv4All);
         let Some(reference) = (match pv {
-            4 if allow_l2_pins => {
+            4 if allow_pv4 => {
                 if !latest_compacted.payload["context_plan_summary"]["l2"].is_object() {
                     None
                 } else {
@@ -2615,7 +2678,7 @@ impl RuntimeService {
                     })
                 }
             }
-            3 => serde_json::from_value::<crate::journal::AssetRef>(
+            3 if allow_pv3 => serde_json::from_value::<crate::journal::AssetRef>(
                 latest_compacted
                     .payload
                     .get("context_plan_asset")
@@ -2649,15 +2712,19 @@ impl RuntimeService {
             let Some(l2) = plan.l2 else {
                 return Ok(None);
             };
-            let covered: std::collections::BTreeSet<Uuid> = l2
-                .covered
-                .messages
-                .iter()
-                .map(|message| message.event_id)
-                .collect();
+            let include_tail = matches!(scope, L1PinScope::Pv4All);
+            let covered: std::collections::BTreeSet<Uuid> = if include_tail {
+                std::collections::BTreeSet::new()
+            } else {
+                l2.covered
+                    .messages
+                    .iter()
+                    .map(|message| message.event_id)
+                    .collect()
+            };
             let mut pinned = std::collections::BTreeMap::new();
             for transform in plan.l1.transforms {
-                if covered.contains(&transform.target_event_id) {
+                if include_tail || covered.contains(&transform.target_event_id) {
                     pinned.insert(
                         transform.target_event_id,
                         transform.replacement_asset.sha256,
@@ -2675,6 +2742,33 @@ impl RuntimeService {
             );
         }
         Ok(Some((pinned, None)))
+    }
+
+    fn l1_parts_from_draft(
+        draft: Option<&crate::compaction::L1Draft>,
+        keep_recent_messages: usize,
+    ) -> L1Parts {
+        L1Parts {
+            applied: draft.map_or(0, |draft| draft.transforms.len() as u32),
+            replaced_bytes: draft.map_or(0, |draft| draft.replaced_bytes),
+            candidates: draft.map_or(0, |draft| draft.candidates),
+            transforms: draft
+                .map(|draft| draft.transforms.clone())
+                .unwrap_or_default(),
+            skipped: draft.map(|draft| draft.skipped.clone()).unwrap_or_default(),
+            replacements: draft
+                .map(|draft| {
+                    draft
+                        .replacements
+                        .iter()
+                        .map(|replacement| {
+                            (replacement.target_event_id, replacement.content.clone())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            keep_recent_messages,
+        }
     }
 
     fn finalize_l1_only_plan(
@@ -2816,7 +2910,7 @@ impl RuntimeService {
     ) -> Result<Option<crate::compaction::L1Draft>, RpcError> {
         let checkpoint_id = Self::checkpoint_id_for_view(ids, history);
         let Some((pinned, None)) = self
-            .latest_pinned_l1(history, step, checkpoint_id, false)
+            .latest_pinned_l1(history, step, checkpoint_id, L1PinScope::Pv3Only)
             .await?
         else {
             return Ok(None);
@@ -2828,6 +2922,39 @@ impl RuntimeService {
         let mut limits = settings.l1_limits();
         limits.keep_recent_messages = keep_recent_messages;
         let Ok(Some(draft)) = crate::compaction::plan_l1_pinned_only(
+            view, sources, &limits, verified, &contract, &pinned,
+        ) else {
+            return Ok(None);
+        };
+        if draft.transforms.len() != pinned.len() {
+            return Ok(None);
+        }
+        Ok(Some(draft))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn l1_plan_sticky_pv4(
+        &self,
+        step: &Step,
+        ids: &[Uuid],
+        history: &[JournalEvent],
+        view: &[Value],
+        sources: &[crate::compaction::MessageSource],
+        verified: &std::collections::BTreeSet<Uuid>,
+        settings: &crate::compaction::CompactionSettings,
+        keep_recent_messages: usize,
+    ) -> Result<Option<crate::compaction::L1Draft>, RpcError> {
+        let checkpoint_id = Self::checkpoint_id_for_view(ids, history);
+        let Some((pinned, Some(_))) = self
+            .latest_pinned_l1(history, step, checkpoint_id, L1PinScope::Pv4All)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let contract = crate::compaction::chat_completions_v1();
+        let mut limits = settings.l1_limits();
+        limits.keep_recent_messages = keep_recent_messages;
+        let Ok(Some(draft)) = crate::compaction::plan_l1_pinned_for_l2(
             view, sources, &limits, verified, &contract, &pinned,
         ) else {
             return Ok(None);
@@ -2878,7 +3005,12 @@ impl RuntimeService {
             let allow_l2_pins = l2_pin_budget
                 .is_some_and(|summary_budget| summary_budget > ENTRY_WRAPPER_MARGIN_BYTES);
             match self
-                .latest_pinned_l1(history, step, checkpoint_id, allow_l2_pins)
+                .latest_pinned_l1(
+                    history,
+                    step,
+                    checkpoint_id,
+                    L1PinScope::ActivePrefix { allow_l2_pins },
+                )
                 .await?
             {
                 Some((pinned, Some(prior_summary_bytes))) if !pinned.is_empty() => {

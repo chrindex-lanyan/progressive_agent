@@ -48,9 +48,30 @@ fn checkpoint_source(event: &JournalEvent) -> bool {
         && p["context_summary_candidate_event_id"].is_string()
         && (p["manual_compact"] == true || p["context_plan_summary"]["l2"]["insertion_index"] == 0)
 }
-fn compatible(anchor: &JournalEvent, selection: &Value, config: &Value) -> bool {
-    anchor.payload["selection"] == *selection && anchor.payload["provider_config"] == *config
+
+/// Transport deadlines do not change the context represented by a committed
+/// checkpoint. Keep the full frozen configuration for replay and L2 evidence.
+pub(crate) fn checkpoint_config_matches(frozen: &Value, current: &Value) -> bool {
+    let (Some(frozen), Some(current)) = (frozen.as_object(), current.as_object()) else {
+        return false;
+    };
+    frozen.len() == current.len()
+        && frozen.iter().all(|(key, old)| {
+            current.get(key).is_some_and(|new| {
+                old == new
+                    || matches!(
+                        key.as_str(),
+                        "connect_timeout_ms" | "idle_timeout_ms" | "total_timeout_ms"
+                    )
+            })
+        })
 }
+
+fn compatible(anchor: &JournalEvent, selection: &Value, config: &Value) -> bool {
+    anchor.payload["selection"] == *selection
+        && checkpoint_config_matches(&anchor.payload["provider_config"], config)
+}
+
 pub(crate) fn live_checkpoint(
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
     history: &[JournalEvent],

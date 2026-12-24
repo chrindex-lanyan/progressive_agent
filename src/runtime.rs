@@ -1650,7 +1650,12 @@ impl RuntimeService {
                     self.registry()
                         .catalog()
                         .resolve_with_thinking(selection, metadata.thinking_level.as_deref())
-                        .is_ok_and(|model| json!(model.config) == *frozen)
+                        .is_ok_and(|model| {
+                            crate::projection::checkpoint_config_matches(
+                                frozen,
+                                &json!(model.config),
+                            )
+                        })
                 })
             });
         usage["cumulative"] =

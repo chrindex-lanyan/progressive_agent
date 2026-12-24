@@ -68,7 +68,7 @@ fn results(request: &Value) -> Vec<&str> {
 
 #[tokio::test]
 async fn manual_l1_precedes_summary_and_preserves_only_uncovered_replacements_after_restart() {
-    for standalone in [true, false] {
+    for (standalone, change_timeouts) in [(true, false), (false, false), (true, true)] {
         let mut f = tool_history(standalone, l2_reply("listing goal")).await;
         let history = events(&f).await;
         let anchor = history
@@ -103,9 +103,38 @@ async fn manual_l1_precedes_summary_and_preserves_only_uncovered_replacements_af
         }
 
         reopen_fixture(&mut f).await;
+        if change_timeouts {
+            let mut catalog = f.runtime.registry().catalog().clone();
+            let provider = catalog.providers.get_mut("legacy").unwrap();
+            provider.connect_timeout_ms += 100;
+            provider.idle_timeout_ms += 200;
+            provider.total_timeout_ms += 300;
+            let registry =
+                ProviderRegistry::with_test_lookup(catalog, Arc::new(|_| Some("fake".into())))
+                    .unwrap();
+            f.runtime
+                .install_catalog(Arc::new(registry), CatalogSource::Settings);
+            let state = f.runtime.state_window(f.session).await.unwrap();
+            assert!(state["usage"]["budget"]["compacted_input_tokens"].is_number());
+        }
         for _ in 0..2 {
             submit(&f).await;
             done(&f).await;
+        }
+        if change_timeouts {
+            let history = events(&f).await;
+            let latest = history
+                .iter()
+                .rev()
+                .find(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+                .unwrap();
+            assert_eq!(
+                latest.payload["provider_config"]["idle_timeout_ms"],
+                anchor.payload["provider_config"]["idle_timeout_ms"]
+                    .as_u64()
+                    .unwrap()
+                    + 200
+            );
         }
         assert_eq!(
             f.runtime.replay(f.session).await.unwrap()["replayable"],

@@ -2929,7 +2929,11 @@ impl RuntimeService {
                     )
                     .ok()
                     .filter(|cfg| {
-                        json!(crate::compaction::l2_summary_provider_config(cfg)) == summary_config
+                        // live_checkpoint already checked the manual checkpoint
+                        // owning this tail. Other plans require a full match.
+                        checkpoint_tail
+                            || json!(crate::compaction::l2_summary_provider_config(cfg))
+                                == summary_config
                     })
                     .and_then(|_| {
                         serde_json::from_value::<crate::journal::AssetRef>(

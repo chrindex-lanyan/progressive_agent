@@ -349,3 +349,89 @@ async fn stop_during_member_retry_defers_failure_until_leader_resume_after_reope
     assert!(leader.contains(&report.run_id.to_string()));
     assert!(leader.contains(report.error_code.as_deref().unwrap()));
 }
+
+#[tokio::test]
+async fn one_startup_wake_settles_both_messages_when_member_model_is_unavailable() {
+    let mut f = fixture(
+        vec![text("acknowledged"), text("acknowledged again")],
+        RuntimeSettings::default(),
+    )
+    .await;
+    let session = f.session;
+    f.runtime.hydrate(session).await.unwrap();
+    f.runtime.bind_session_model(session).await.unwrap();
+    let (member, a, b) = f
+        .runtime
+        .db(move |store| {
+            store.ensure_team(session)?;
+            // Simulate an existing member pinned to a model removed before restart.
+            let old = crate::storage::ModelSelection {
+                provider_id: "removed".into(),
+                model_id: "stale".into(),
+            };
+            let member = store.create_member(session, "reviewer", Some(&old), "")?.id;
+            let a = store
+                .send_message(session, None, Some(member), "inspect changes")?
+                .id;
+            let b = store
+                .send_message(session, None, Some(member), "also check tests")?
+                .id;
+            Ok((member, a, b))
+        })
+        .await
+        .unwrap();
+    reopen_fixture(&mut f).await;
+    let coordinator = install_coordinator(&f).await;
+    // Mirror Core readiness, which notifies once per pending session.
+    let pending = f
+        .runtime
+        .db(|store| store.pending_member_delivery_sessions())
+        .await
+        .unwrap();
+    assert_eq!(pending, vec![session]);
+    let mut notices = f.runtime.events.subscribe();
+    coordinator.notify(session);
+    // The leader may receive both notices in one turn or in separate turns.
+    // Wait for the two terminal writes, not a particular number of model calls.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut settled = 0;
+        while settled < 2 {
+            let event = notices.recv().await.unwrap();
+            let params = &event["params"];
+            if event["method"] == "team.activity"
+                && params["kind"] == "run"
+                && params["member_id"] == json!(member)
+                && params["status"] == "failed"
+            {
+                settled += 1;
+            }
+        }
+    })
+    .await
+    .expect("one startup wake must settle both queued messages");
+    assert!(coordinator.shutdown(Duration::from_secs(2)).await);
+    done(&f).await;
+    f.runtime
+        .db(move |store| {
+            let mut ids = std::collections::BTreeSet::new();
+            for message in [a, b] {
+                let receipt = store
+                    .member_wait_result(session, crate::team::MemberWaitTarget::Message(message))?;
+                assert_eq!(receipt["status"], "failed");
+                assert_eq!(receipt["error_code"], "member_model_unavailable");
+                assert!(
+                    ids.insert(serde_json::from_value::<Uuid>(receipt["run_id"].clone()).unwrap())
+                );
+            }
+            let completions = store.completion_list(session, 10)?;
+            assert_eq!(completions.len(), 2);
+            for completion in completions {
+                assert!(ids.remove(&completion.run_id));
+            }
+            assert!(store.busy_member_ids(session)?.is_empty());
+            assert!(!store.has_pending_inputs(session)?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}

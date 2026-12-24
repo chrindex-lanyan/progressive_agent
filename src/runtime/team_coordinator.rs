@@ -206,7 +206,6 @@ impl TeamCoordinator {
             };
             let member_id = member.id;
             let Some(model) = model else {
-                excluded.insert(member_id);
                 log::warn!("team message failed: no supported model for member {member_id}");
                 let fallback_selection = selection.unwrap_or(crate::storage::ModelSelection {
                     provider_id: "unavailable".into(),
@@ -242,10 +241,9 @@ impl TeamCoordinator {
                 })
                 .await;
                 match failed {
-                    Ok(Ok(finalized)) => {
+                    Ok(Ok(finalized)) if !finalized.late => {
                         self.runs.notify_changed();
-                        if !finalized.late
-                            && finalized.notice_input_id.is_some()
+                        if finalized.notice_input_id.is_some()
                             && let Err(error) = runtime.notify_team_input(session).await
                         {
                             log::warn!(
@@ -266,6 +264,7 @@ impl TeamCoordinator {
                         }
                         return Ok(true);
                     }
+                    Ok(Ok(_)) => {}
                     Ok(Err(err)) => {
                         log::warn!(
                             "failed to record unavailable member run {failed_run_id}: {err:?}"
@@ -275,6 +274,9 @@ impl TeamCoordinator {
                         log::warn!("member failure recorder task panicked: {err}");
                     }
                 }
+                // A committed failure consumes just its trigger. Skip this member
+                // for the rest of the wake only when we made no progress.
+                excluded.insert(member_id);
                 continue;
             };
             let settings = runtime.live_settings();

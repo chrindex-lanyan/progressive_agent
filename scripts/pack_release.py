@@ -2336,7 +2336,7 @@ python3 scripts/license_inventory.py
 python3 scripts/license_inventory.py --export target/third-party-licenses.tar.gz
 ~~~
 
-Core 与 Rust 预置插件（WebUI、DeepSeek、SSH）的依赖统一由 Cargo.lock 锁定；WebUI 内嵌 `KaTeX v0.16.47`、`@xterm/xterm v5.5.0`、`@xterm/addon-fit v0.10.0`、`pdfjs-dist v4.10.38`、`JSZip v3.10.1`、`docx-preview v0.4.0` 与 `@aiden0z/pptx-renderer v1.2.4`（含打包的 `Apache ECharts v6`、`ZRender`、`pako` 与 `tslib`；源文件见 `plugins/webui/static/vendor/`，各组件适用 MIT / Apache-2.0 / BSD-3-Clause / 0BSD 许可，详见 `THIRD_PARTY_NOTICES.md`）；DeepSeek 插件是原生 Rust 预置插件（`plugins/deepseek/pa-provider-deepseek`），运行时不依赖 Python 3 或虚拟环境。
+Core 与 Rust 预置插件（WebUI、DeepSeek、SSH）的依赖统一由 Cargo.lock 锁定；WebUI 内嵌 `KaTeX v0.16.47`、`@xterm/xterm v5.5.0`、`@xterm/addon-fit v0.10.0`、`pdfjs-dist v4.10.38`、`JSZip v3.10.1`、`docx-preview v0.4.0`、`@aiden0z/pptx-renderer v1.2.4`（含打包的 `Apache ECharts v6`、`ZRender`、`pako` 与 `tslib`；源文件见 `plugins/webui/static/vendor/`）以及未修改的 `HarmonyOS Sans SC` 与 `Noto Sans Mono` 字体（见 `plugins/webui/fonts/`，各组件适用 MIT / Apache-2.0 / BSD-3-Clause / 0BSD / HarmonyOS Sans / SIL OFL 1.1 许可，详见 `THIRD_PARTY_NOTICES.md`）；DeepSeek 插件是原生 Rust 预置插件（`plugins/deepseek/pa-provider-deepseek`），运行时不依赖 Python 3 或虚拟环境。
 
 ## 配置检查
 

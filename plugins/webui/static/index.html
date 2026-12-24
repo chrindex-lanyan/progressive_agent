@@ -481,7 +481,7 @@
   <ul id="settings-archive-list" class="cards" aria-label="已归档工作区搜索结果"></ul>
 </section>
 <section id="settings-panel-system" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-system" hidden><h3>运行与配置状态</h3><dl class="usage-grid settings-system-grid"><div class="usage-metric"><dt>配置来源</dt><dd id="settings-system-source">—</dd></div><div class="usage-metric"><dt>设置文件</dt><dd id="settings-system-file">—</dd></div><div class="usage-metric"><dt>设置修订</dt><dd id="settings-system-revision">—</dd></div><div class="usage-metric"><dt>数据目录</dt><dd id="settings-system-data-dir">—</dd></div><div class="usage-metric"><dt>工作区目录</dt><dd id="settings-system-workspace-dir">—</dd></div><div class="usage-metric"><dt>运行能力</dt><dd id="settings-system-capabilities">—</dd></div><div class="usage-metric"><dt>生效方式</dt><dd id="settings-system-apply">—</dd></div><div class="usage-metric"><dt>需重启</dt><dd id="settings-system-restart">—</dd></div></dl><h3>警告</h3><ul id="settings-system-warnings" class="cards"></ul><p id="settings-system-overridden" class="hint"></p><p id="settings-system-semantics" class="hint"></p></section>
-<section id="settings-panel-about" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-about" hidden><div class="about-hero"><img class="brand-mark about-logo" src="/static/icon.svg" alt="Progressive Agent" width="56" height="56"><div class="about-hero-meta"><h3>Progressive Agent</h3><p class="about-tagline">本地优先的渐进式智能体工作台</p><div class="about-badges"><span id="settings-about-version" class="badge about-badge">Core —</span><span id="settings-about-protocol" class="badge about-badge">协议 —</span><span class="badge about-badge">MIT License</span></div></div></div><h4 class="about-section-title">运行环境</h4><dl class="usage-grid settings-system-grid about-env-grid"><div class="usage-metric"><dt>运行形态</dt><dd id="settings-about-shell">—</dd></div><div class="usage-metric"><dt>Core 版本</dt><dd id="settings-about-core-version">—</dd></div><div class="usage-metric"><dt>协议版本</dt><dd id="settings-about-protocol-detail">—</dd></div><div class="usage-metric" data-about-harness><dt>接入方式</dt><dd id="settings-system-ingress">—</dd></div><div class="usage-metric" data-about-harness><dt>最大客户端数</dt><dd id="settings-system-max-clients">—</dd></div><div class="usage-metric" data-about-harness><dt>配置格式版本</dt><dd id="settings-system-version">—</dd></div></dl><h4 class="about-section-title">开源许可与第三方声明</h4><div class="about-license-card"><p class="about-license-summary"><strong>MIT License</strong> · Copyright (c) 2026 Progressive Agent contributors</p><p class="about-notices">本软件基于 MIT 许可证开源发布。核心服务、插件协议与桌面壳使用 Rust、Tokio、Axum、SQLite、Tauri 等开源组件构建；界面字体内置未修改的 HarmonyOS Sans SC（Copyright 2021 Huawei Device Co., Ltd.，遵循 HarmonyOS Sans Fonts License Agreement）与 Noto Sans Mono（SIL Open Font License 1.1）；全部依赖版本锁定在 <code>Cargo.lock</code>，可在源码仓库中运行 <code>python3 scripts/license_inventory.py</code> 生成与核验完整第三方许可清单。</p><details class="about-license-details"><summary>查看 MIT 许可证全文</summary><pre class="about-license-text">MIT License
+<section id="settings-panel-about" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-about" hidden><div class="about-hero"><img class="brand-mark about-logo" src="/static/icon.svg" alt="Progressive Agent" width="56" height="56"><div class="about-hero-meta"><h3>Progressive Agent</h3><p class="about-tagline">本地优先的渐进式智能体工作台</p><div class="about-badges"><span id="settings-about-version" class="badge about-badge">Core —</span><span id="settings-about-protocol" class="badge about-badge">协议 —</span><span class="badge about-badge">MIT License</span></div></div></div><h4 class="about-section-title">运行环境</h4><dl class="usage-grid settings-system-grid about-env-grid"><div class="usage-metric"><dt>运行形态</dt><dd id="settings-about-shell">—</dd></div><div class="usage-metric"><dt>Core 版本</dt><dd id="settings-about-core-version">—</dd></div><div class="usage-metric"><dt>协议版本</dt><dd id="settings-about-protocol-detail">—</dd></div><div class="usage-metric" data-about-harness><dt>接入方式</dt><dd id="settings-system-ingress">—</dd></div><div class="usage-metric" data-about-harness><dt>最大客户端数</dt><dd id="settings-system-max-clients">—</dd></div><div class="usage-metric" data-about-harness><dt>配置格式版本</dt><dd id="settings-system-version">—</dd></div></dl><h4 class="about-section-title">开源许可与第三方声明</h4><div class="about-license-card"><p class="about-license-summary"><strong>MIT License</strong> · Copyright (c) 2026 Progressive Agent contributors</p><p class="about-notices">本软件基于 MIT 许可证开源发布。核心服务、插件协议与桌面壳使用 Rust、Tokio、Axum、SQLite、Tauri 等开源组件构建；界面字体内置未修改的 HarmonyOS Sans SC（Copyright 2021 Huawei Device Co., Ltd.，遵循 HarmonyOS Sans Fonts License Agreement）与 Noto Sans Mono（Copyright 2015 Google Inc. All Rights Reserved.，SIL Open Font License 1.1）；全部依赖版本锁定在 <code>Cargo.lock</code>，可在源码仓库中运行 <code>python3 scripts/license_inventory.py</code> 生成与核验完整第三方许可清单。</p><details class="about-license-details"><summary>查看 MIT 许可证全文</summary><pre class="about-license-text">MIT License
 
 Copyright (c) 2026 Progressive Agent contributors
 
@@ -531,9 +531,11 @@ YOU AGREE THAT THE HARMONYOS SANS FONTS ARE PROVIDED BY LICENSOR ON AN "AS IS" B
 
 5.NO LIABILITY
 
-IN NO EVENT SHALL LICENSOR BE LIABLE FOR ANY DIRECT, INDIRECT, SPECIAL, INCIDENTAL OR CONSEQUENTIAL DAMAGES (INCLUDING WITHOUT LIMITATION, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) ARISING IN ANY WAY OUT OF THE USE OF OR INABILITY TO USE HARMONYOS SANS FONTS, WHETHER UNDER THEORY OF CONTRACT, TORT (INCLUDING NEGLIGENCE), STRICT LIABILITY OR OTHER LEGAL THEORY, EVEN IF LICENSOR HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+IN NO EVENT SHALL LICENSOR BE LIABLE FOR ANY DIRECT OR INDIRECT, SPECIAL, INCIDENTAL OR CONSEQUENTIAL DAMAGES (INCLUDING WITHOUT LIMITATION, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) ARISING IN ANY WAY OUT OF THE USE OF OR INABILITY TO USE HARMONYOS SANS FONTS, WHETHER UNDER THEORY OF CONTRACT, TORT (INCLUDING NEGLIGENCE), STRICT LIABILITY OR OTHER LEGAL THEORY, EVEN IF LICENSOR HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-YOU EXPRESSLY ASSUME ALL LIABILITIES AND RISKS FOR USE OF HARMONYOS SANS FONTS. SHOULD THE HARMONYOS SANS FONTS PROVE DEFECTIVE, YOU ASSUME THE ENTIRE COST OF ALL NECESSARY SERVICING, REPAIR OR CORRECTION.</pre></details><details class="about-license-details"><summary>查看 Noto Sans Mono 许可协议（SIL OFL 1.1）</summary><pre class="about-license-text">This Font Software is licensed under the SIL Open Font License,
+YOU EXPRESSLY ASSUME ALL LIABILITIES AND RISKS FOR USE OF HARMONYOS SANS FONTS. SHOULD THE HARMONYOS SANS FONTS PROVE DEFECTIVE, YOU ASSUME THE ENTIRE COST OF ALL NECESSARY SERVICING, REPAIR OR CORRECTION.</pre></details><details class="about-license-details"><summary>查看 Noto Sans Mono 许可协议（SIL OFL 1.1）</summary><pre class="about-license-text">Copyright 2015 Google Inc. All Rights Reserved.
+
+This Font Software is licensed under the SIL Open Font License,
 Version 1.1.
 
 This license is copied below, and is also available with a FAQ at:
@@ -578,10 +580,10 @@ the Font Software to a new environment.
 "Author" refers to any designer, engineer, programmer, technical
 writer or other person who contributed to the Font Software.
 
-PERMISSION & CONDITIONS
+PERMISSION &amp; CONDITIONS
 Permission is hereby granted, free of charge, to any person obtaining
 a copy of the Font Software, to use, study, copy, merge, embed,
-modify, redistribute and sell modified and unmodified copies of the
+modify, redistribute, and sell modified and unmodified copies of the
 Font Software, subject to the following conditions:
 
 1) Neither the Font Software nor any of its individual components, in
@@ -621,9 +623,9 @@ EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF
 MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT
 OF COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL THE
 COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
-INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL OR CONSEQUENTIAL
+INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
 DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
-FROM, OUT OF THE USE OF OR INABILITY TO USE THE FONT SOFTWARE OR FROM
+FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.</pre></details></div></section>
 </div>
 <footer class="settings-foot"><button id="settings-reload" type="button">重新读取</button><div class="settings-foot-feedback"><p id="settings-status" class="status" role="status" aria-live="polite"></p><p id="settings-restart-banner" class="settings-foot-restart" role="status" hidden></p><p id="settings-dirty" class="hint"></p></div><div class="actions settings-foot-actions"><button id="settings-reset" type="button" class="danger">恢复服务端配置</button><button id="settings-discard" type="button" hidden>放弃修改</button><button id="settings-cancel" type="button">关闭</button><button id="settings-save" type="button" class="primary">保存设置</button></div></footer></dialog>

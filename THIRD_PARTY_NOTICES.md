@@ -45,8 +45,8 @@ python3 scripts/license_inventory.py --output ./target/licenses-custom --export 
   - `docx-preview v0.4.0`（Apache-2.0，Copyright (c) Volodymyr Baydalka，位于 `plugins/webui/static/vendor/office/docx-preview.min.mjs`）
   - `@aiden0z/pptx-renderer v1.2.4`（Apache-2.0，含其浏览器单文件构建中内嵌的 `Apache ECharts v6`（Apache-2.0）、`ZRender`（BSD-3-Clause，Copyright (c) 2013 Baidu Inc.）、`JSZip v3.10.1` + `pako`（MIT）与 `tslib`（0BSD，Copyright (c) Microsoft Corporation），位于 `plugins/webui/static/vendor/office/pptx-renderer.browser.mjs`，已附加针对 ECharts 气泡图 tooltip 文本转义、外链子资源阻断、图表颜色校验与中止清理的安全补丁）
 - **内嵌字体**：WebUI 静态资源内置以下未修改字体：
-  - `HarmonyOS Sans SC`（Regular / Medium / Bold，Copyright 2021 Huawei Device Co., Ltd.，遵循 HarmonyOS Sans Fonts License Agreement，原始字体与完整许可协议位于 [fonts/HarmonyOS_Sans_SC/LICENSE.txt](fonts/HarmonyOS_Sans_SC/LICENSE.txt)）
-  - `Noto Sans Mono`（Hinted Regular / Bold，SIL Open Font License 1.1，原始字体与完整许可协议位于 [fonts/Noto_Sans_Mono/LICENSE](fonts/Noto_Sans_Mono/LICENSE)）
+  - `HarmonyOS Sans SC`（Regular / Medium / Bold，Copyright 2021 Huawei Device Co., Ltd.，遵循 HarmonyOS Sans Fonts License Agreement，原始字体与完整许可协议位于 [plugins/webui/fonts/HarmonyOS_Sans_SC/LICENSE.txt](plugins/webui/fonts/HarmonyOS_Sans_SC/LICENSE.txt)）
+  - `Noto Sans Mono`（Hinted Regular / Bold，Copyright 2015 Google Inc. All Rights Reserved.，SIL Open Font License 1.1，原始字体与完整许可协议位于 [plugins/webui/fonts/Noto_Sans_Mono/LICENSE](plugins/webui/fonts/Noto_Sans_Mono/LICENSE)）
 - **其他组件**：生成清单覆盖 `Cargo.lock` 中的全部依赖（含 `ring` 等混合许可组件及其原始 `LICENSE` 文本）。若二次分发涉及 Rust 标准库、musl、SQLite、WebKitGTK/GTK 等系统运行库或工具链组件，请结合实际发行方式一并核对。
 
 ## HarmonyOS Sans Fonts License Agreement
@@ -82,7 +82,7 @@ YOU AGREE THAT THE HARMONYOS SANS FONTS ARE PROVIDED BY LICENSOR ON AN "AS IS" B
 
 5.NO LIABILITY
 
-IN NO EVENT SHALL LICENSOR BE LIABLE FOR ANY DIRECT, INDIRECT, SPECIAL, INCIDENTAL OR CONSEQUENTIAL DAMAGES (INCLUDING WITHOUT LIMITATION, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) ARISING IN ANY WAY OUT OF THE USE OF OR INABILITY TO USE HARMONYOS SANS FONTS, WHETHER UNDER THEORY OF CONTRACT, TORT (INCLUDING NEGLIGENCE), STRICT LIABILITY OR OTHER LEGAL THEORY, EVEN IF LICENSOR HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+IN NO EVENT SHALL LICENSOR BE LIABLE FOR ANY DIRECT OR INDIRECT, SPECIAL, INCIDENTAL OR CONSEQUENTIAL DAMAGES (INCLUDING WITHOUT LIMITATION, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) ARISING IN ANY WAY OUT OF THE USE OF OR INABILITY TO USE HARMONYOS SANS FONTS, WHETHER UNDER THEORY OF CONTRACT, TORT (INCLUDING NEGLIGENCE), STRICT LIABILITY OR OTHER LEGAL THEORY, EVEN IF LICENSOR HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 YOU EXPRESSLY ASSUME ALL LIABILITIES AND RISKS FOR USE OF HARMONYOS SANS FONTS. SHOULD THE HARMONYOS SANS FONTS PROVE DEFECTIVE, YOU ASSUME THE ENTIRE COST OF ALL NECESSARY SERVICING, REPAIR OR CORRECTION.
 ```
@@ -90,6 +90,8 @@ YOU EXPRESSLY ASSUME ALL LIABILITIES AND RISKS FOR USE OF HARMONYOS SANS FONTS. 
 ## SIL Open Font License 1.1 (Noto Sans Mono)
 
 ```text
+Copyright 2015 Google Inc. All Rights Reserved.
+
 This Font Software is licensed under the SIL Open Font License,
 Version 1.1.
 
@@ -138,7 +140,7 @@ writer or other person who contributed to the Font Software.
 PERMISSION & CONDITIONS
 Permission is hereby granted, free of charge, to any person obtaining
 a copy of the Font Software, to use, study, copy, merge, embed,
-modify, redistribute and sell modified and unmodified copies of the
+modify, redistribute, and sell modified and unmodified copies of the
 Font Software, subject to the following conditions:
 
 1) Neither the Font Software nor any of its individual components, in
@@ -178,8 +180,8 @@ EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF
 MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT
 OF COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL THE
 COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
-INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL OR CONSEQUENTIAL
+INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
 DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
-FROM, OUT OF THE USE OF OR INABILITY TO USE THE FONT SOFTWARE OR FROM
+FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
 ```

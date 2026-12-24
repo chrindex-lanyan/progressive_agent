@@ -1610,8 +1610,13 @@ fn compiled_asset_response(asset: &PreparedAsset, request: &HeaderMap) -> Respon
     } else {
         StatusCode::NOT_ACCEPTABLE.into_response()
     };
+    let cache_control = if selected.is_some() {
+        asset.cache_control.clone()
+    } else {
+        HeaderValue::from_static("no-cache")
+    };
     let headers = response.headers_mut();
-    headers.insert(header::CACHE_CONTROL, asset.cache_control.clone());
+    headers.insert(header::CACHE_CONTROL, cache_control);
     headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
     response
 }
@@ -1660,34 +1665,28 @@ fn public_router<S: Clone + Send + Sync + 'static>(
             },
         ),
     );
-    static PREPARED_FONTS: std::sync::LazyLock<HashMap<&'static str, PreparedAsset>> =
-        std::sync::LazyLock::new(|| {
-            crate::assets::WEB_FONTS
-                .iter()
-                .filter_map(|asset| {
-                    asset.path.strip_prefix("/static/fonts/").map(|name| {
-                        (
-                            name,
-                            PreparedAsset::from_bytes_raw(
-                                "public, max-age=604800",
-                                asset.content_type,
-                                asset.body,
-                            ),
-                        )
-                    })
-                })
-                .collect()
-        });
+    static PREPARED_FONTS: [std::sync::OnceLock<PreparedAsset>; crate::assets::WEB_FONTS.len()] =
+        [const { std::sync::OnceLock::new() }; crate::assets::WEB_FONTS.len()];
     router =
         router.route(
             "/static/fonts/{name}",
             get(
                 move |axum::extract::Path(name): axum::extract::Path<String>,
                       request: HeaderMap| async move {
-                    match PREPARED_FONTS.get(name.as_str()) {
-                        Some(asset) => compiled_asset_response(asset, &request),
-                        None => StatusCode::NOT_FOUND.into_response(),
-                    }
+                    let Some(index) = crate::assets::WEB_FONTS.iter().position(|asset| {
+                        asset.path.strip_prefix("/static/fonts/") == Some(name.as_str())
+                    }) else {
+                        return StatusCode::NOT_FOUND.into_response();
+                    };
+                    let asset = PREPARED_FONTS[index].get_or_init(|| {
+                        let raw = &crate::assets::WEB_FONTS[index];
+                        PreparedAsset::from_bytes_raw(
+                            "public, max-age=604800",
+                            raw.content_type,
+                            raw.body,
+                        )
+                    });
+                    compiled_asset_response(asset, &request)
                 },
             ),
         );

@@ -318,7 +318,9 @@ export function createEvents({state,rpc,onChange,onPreviewChange=onChange,onErro
         if(canMergeExisting){
           const exact=mergeHistory(mergeArchive(existing,incoming));
           const trimmed=trimNewest(exact,HISTORY_MESSAGES);
-          let nextAfter=reachedLive?null:(existing.after??null);
+          let nextAfter=reachedLive
+            ?null
+            :(existing.after===null?null:(decimal(existing.after)>=high?existing.after:result.next_seq));
           if(trimmed.dropped){
             nextAfter=trimmed.messages.size?[...trimmed.messages.values()].reduce((a,b)=>decimal(a.seq)>decimal(b.seq)?a:b).seq:result.next_seq;
           }

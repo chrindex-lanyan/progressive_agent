@@ -943,19 +943,27 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
   const previewBox=$('preview-box'),previewReply=$('preview-text'),previewMeta=$('preview-meta');
   const previewThought=$('live-reasoning'),previewThoughtSummary=$('preview-reasoning-summary'),thinking=$('preview-reasoning');
   const PULL_TRIGGER_PX=32,PULL_MAX_PX=44,PULL_DECAY_MS=220,OLDER_MIN_SPINNER_MS=320,OLDER_WHEEL_COOLDOWN_MS=320,MAX_FOLDED_OLDER_CHAIN=4;
-  let liveReasoningPref=null,activePreviewRunKey='',programmaticThoughtOpen=false;
+  let liveReasoningPref=null,activePreviewRunKey='',expectedThoughtOpen=previewThought.open===true;
   let pullPx=0,pullDecayTimer=null,pullLoadingTimer=null,holdLoadingEdge=false,olderChainActive=false,olderChainToken=0,lastWheelUpAt=0,olderWheelCooldownUntil=0,loadingVisualUntil=0;
   const previewRunKey=frame=>frame?JSON.stringify([frame.session_id??'',frame.run_id??'']):'';
   followReasoningOnOpen(previewThought,thinking,previewThoughtSummary);
   previewThought.addEventListener('toggle',()=>{
-    if(previewThought.open&&!previewThought.hidden)liveThinkingTop=thinking.scrollTop;
-    if(programmaticThoughtOpen)return;
-    if(activePreviewRunKey&&!previewThought.hidden)liveReasoningPref={runKey:activePreviewRunKey,open:previewThought.open===true};
+    const openNow=previewThought.open===true;
+    if(openNow&&!previewThought.hidden)liveThinkingTop=thinking.scrollTop;
+    if(openNow===expectedThoughtOpen)return;
+    expectedThoughtOpen=openNow;
+    if(activePreviewRunKey&&!previewThought.hidden)liveReasoningPref={runKey:activePreviewRunKey,open:openNow};
   });
   function renderLivePreview(frame){
     const focusInPreview=previewThought.contains(document.activeElement);
     const thinkingTop=thinking.scrollTop;
     const nextRunKey=previewRunKey(frame);
+    // Native <details> dispatches `toggle` asynchronously. Flush any synchronous
+    // user flip on the current run before a rapid next-step frame overwrites it.
+    if(activePreviewRunKey&&nextRunKey===activePreviewRunKey&&!previewThought.hidden&&(previewThought.open===true)!==expectedThoughtOpen){
+      expectedThoughtOpen=previewThought.open===true;
+      liveReasoningPref={runKey:activePreviewRunKey,open:expectedThoughtOpen};
+    }
     if(nextRunKey){
       activePreviewRunKey=nextRunKey;
       if(liveReasoningPref&&liveReasoningPref.runKey!==nextRunKey)liveReasoningPref=null;
@@ -964,12 +972,8 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       liveReasoningPref=null;
     }
     const preferOpen=!!(nextRunKey&&liveReasoningPref?.runKey===nextRunKey&&liveReasoningPref.open);
-    programmaticThoughtOpen=true;
-    try{
-      renderPreview(previewBox,previewReply,previewThought,thinking,previewMeta,frame,{summaryNode:previewThoughtSummary,preferOpen});
-    }finally{
-      programmaticThoughtOpen=false;
-    }
+    renderPreview(previewBox,previewReply,previewThought,thinking,previewMeta,frame,{summaryNode:previewThoughtSummary,preferOpen});
+    expectedThoughtOpen=previewThought.open===true;
     if(thinkingTop!==thinking.scrollTop)liveThinkingTop=thinking.scrollTop;
     if(focusInPreview&&previewThought.hidden)focusConversation();
   }
@@ -1119,7 +1123,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       previewRaf=0;
     }
   }
-  function clearTranscript(){cancelPendingPreviewFrame();cancelPendingScrollSync();clearHistoryPullTimers();resetHistoryPull();olderChainActive=false;olderChainToken++;lastWheelUpAt=0;olderWheelCooldownUntil=0;liveReasoningPref=null;activePreviewRunKey='';runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();turnGroupsByKey.clear();reasoningNodesByKey.clear();turnFoldOpen.clear();rulerTurns=[];rulerButtons.clear();rulerSignature='';activeRulerKey=null;pinnedRuler=null;lastArchiveKey=null;const ruler=$('turn-ruler');if(ruler){ruler.hidden=true;ruler.replaceChildren();}windowRevision=0;windowUnitKeys=[];lastWindow={start:0,end:0,total:0};pendingJump=null;windowShiftDirection=null;foldOps=null;lastRunsState=null;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
+  function clearTranscript(){cancelPendingPreviewFrame();cancelPendingScrollSync();clearHistoryPullTimers();resetHistoryPull();olderChainActive=false;olderChainToken++;lastWheelUpAt=0;olderWheelCooldownUntil=0;liveReasoningPref=null;activePreviewRunKey='';expectedThoughtOpen=false;runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();turnGroupsByKey.clear();reasoningNodesByKey.clear();turnFoldOpen.clear();rulerTurns=[];rulerButtons.clear();rulerSignature='';activeRulerKey=null;pinnedRuler=null;lastArchiveKey=null;const ruler=$('turn-ruler');if(ruler){ruler.hidden=true;ruler.replaceChildren();}windowRevision=0;windowUnitKeys=[];lastWindow={start:0,end:0,total:0};pendingJump=null;windowShiftDirection=null;foldOps=null;lastRunsState=null;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
   function turnPromptSnippet(item){
     const raw=typeof item?.display_content==='string'?item.display_content:typeof item?.message?.content==='string'?item.message.content:'';
     const compact=raw.replace(/\s+/g,' ').trim();
@@ -1354,6 +1358,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       :'继续向上滚动加载更早历史';
     if(edges.label.textContent!==label)edges.label.textContent=label;
     const showAction=errorOlder||(level==='idle'&&!!loadOlder);
+    if(!showAction&&document.activeElement===edges.retry)focusConversation();
     edges.retry.hidden=!showAction;
     const actionText=errorOlder?'重试':'加载更早';
     if(edges.retry.textContent!==actionText)edges.retry.textContent=actionText;
@@ -1361,6 +1366,8 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
   async function triggerOlderLoad({fromWheel=false}={}){
     if(!loadOlder||olderChainActive||state.timeline.request||!olderAvailable())return;
     const scopeEpoch=state.epoch,scopeSession=state.session?.id,chainToken=++olderChainToken;
+    const transcript=$('transcript-list');
+    const measureListHeight=()=>transcript?.getBoundingClientRect?.()?.height??0;
     olderChainActive=true;
     if(pullDecayTimer!==null){clearTimeout(pullDecayTimer);pullDecayTimer=null;}
     if(fromWheel&&typeof globalThis.setTimeout==='function'){
@@ -1374,30 +1381,31 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       for(let page=0;page<=MAX_FOLDED_OLDER_CHAIN;page++){
         if(olderChainToken!==chainToken||state.epoch!==scopeEpoch||state.session?.id!==scopeSession||!olderAvailable()||state.timeline.request)break;
         const paneHeight=scroller.getBoundingClientRect?.()?.height??0;
-        const beforeHeight=scroller.scrollHeight??0;
-        const realLayout=paneHeight>0&&beforeHeight>0;
+        const beforeListH=measureListHeight();
+        const realLayout=paneHeight>0&&beforeListH>0;
         await loadOlder();
         if(olderChainToken!==chainToken||state.epoch!==scopeEpoch||state.session?.id!==scopeSession||state.timeline.error||following||!olderAvailable())break;
         if(!realLayout)break;
-        if((scroller.scrollHeight??0)>beforeHeight+4)break;
+        if(measureListHeight()>beforeListH+4)break;
       }
     }finally{
       if(olderChainToken===chainToken){
         olderChainActive=false;
         if(fromWheel)olderWheelCooldownUntil=Date.now()+OLDER_WHEEL_COOLDOWN_MS;
-        if(holdLoadingEdge&&state.epoch===scopeEpoch&&state.session?.id===scopeSession){
-          const remaining=Math.max(0,loadingVisualUntil-Date.now());
+        const sameScope=state.epoch===scopeEpoch&&state.session?.id===scopeSession;
+        if(holdLoadingEdge&&sameScope){
+          const remaining=state.timeline.error?0:Math.max(0,loadingVisualUntil-Date.now());
           if(remaining>0&&typeof globalThis.setTimeout==='function'){
             pullLoadingTimer=setTimeout(()=>{
               pullLoadingTimer=null;
               holdLoadingEdge=false;
               loadingVisualUntil=0;
               if(state.epoch===scopeEpoch&&state.session?.id===scopeSession){
-                const beforeEdgeH=historyEdges?.top?.getBoundingClientRect?.()?.height??0;
-                syncHistoryEdges();
-                const afterEdgeH=historyEdges?.top?.getBoundingClientRect?.()?.height??0;
-                if(!following&&(scroller.scrollTop??0)>0&&afterEdgeH!==beforeEdgeH){
-                  scroller.scrollTop=Math.max(0,(scroller.scrollTop??0)+(afterEdgeH-beforeEdgeH));
+                const beforeListTop=transcript?.getBoundingClientRect?.()?.top;
+                syncHistoryControls();
+                const afterListTop=transcript?.getBoundingClientRect?.()?.top;
+                if(!following&&(scroller.scrollTop??0)>0&&typeof beforeListTop==='number'&&typeof afterListTop==='number'&&afterListTop!==beforeListTop){
+                  scroller.scrollTop=Math.max(0,(scroller.scrollTop??0)+(afterListTop-beforeListTop));
                   rememberScroll();
                 }
               }
@@ -1406,9 +1414,9 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
           }else{
             holdLoadingEdge=false;
             loadingVisualUntil=0;
-            syncHistoryEdges();
           }
         }
+        if(sameScope)syncHistoryControls();
       }
     }
   }
@@ -1479,9 +1487,9 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
           if(top<=4)pullTopHistory(wheelDeltaY,wheelDeltaMode);
           return;
         }
-        // During active wheel scrolling, let the elastic pull headroom own top loading
-        // so wheel ticks near top never flash-trigger before reaching the headroom.
-        if(Date.now()-lastWheelUpAt<260)return;
+        // During active wheel scrolling or post-wheel cooldown, let the elastic pull
+        // headroom own top loading, and never trigger an older load while scrolling down.
+        if(direction==='down'||Date.now()-lastWheelUpAt<260||Date.now()<olderWheelCooldownUntil)return;
         if(top<=4&&loadOlder)void triggerOlderLoad({fromWheel:false});
         return;
       }
@@ -1588,7 +1596,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const atEarliestTop=lastWindow.start===0&&(scroller.scrollTop??0)<=4;
     const canLocalTop=lastWindow.start>0||(scroller.scrollTop??0)>4;
     const earliestHidden=!state.session||!(canFetchOlder||canLocalTop||(archive&&paging)||direction==='earliest'||timeline.errorDirection==='earliest');
-    const latestHidden=!state.session||(following&&!pendingJump);
+    const latestHidden=!state.session||(following&&!pendingJump&&!gapAvailable()&&!timeline.error);
     earliest.hidden=earliestHidden;
     latest.hidden=latestHidden;
     nav.hidden=earliestHidden&&latestHidden&&!timeline.error&&!direction;
@@ -1614,7 +1622,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const archiveRecords=archive?mergeRecords(archive.messages,[]):[];
     const liveRecords=mergeRecords(state.messages,[]);
     const gap=!!(archive&&archive.after!==null);
-    const records=gap&&archiveRecords.length?[...archiveRecords,...liveRecords]:mergeRecords(new Map([...(archive?.messages??[]),...state.messages]),[]);
+    const records=gap?[...archiveRecords,...liveRecords]:mergeRecords(new Map([...(archive?.messages??[]),...state.messages]),[]);
     const effects=new Map();
     for(const record of records)if(record.type==='tool.result'){
       const event=state.events.get(record.event_id);
@@ -1687,7 +1695,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         return entries;
       };
       const allEntries=[];
-      if(gap&&archiveRecords.length){
+      if(gap){
         allEntries.push(...makeEntries(archiveRecords,0,true),...makeEntries(liveRecords,1,false));
       }else{
         allEntries.push(...makeEntries(records,0,false));
@@ -1757,6 +1765,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         while(start>0&&weight+units[start-1].weight<=rowLimit){weight+=units[start-1].weight;start--;}
         return [start,end];
       };
+      const earliestInFlight=timeline.requestDirection==='earliest'||(!loadEarliest&&timeline.requestDirection==='older');
       let range;
       if(!state.session)range=[0,0];
       else if(pendingJump==='latest')range=tailRange();
@@ -1764,7 +1773,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         const unitKey=entryUnitKey.get(pendingJump.turnKey);
         range=unitKey!==undefined?aroundRange(indexByKey.get(unitKey)):tailRange();
       }
-      else if(pendingJump==='earliest'&&timeline.requestDirection!=='earliest'&&!(timeline.error&&timeline.errorDirection==='earliest'))range=headRange();
+      else if(pendingJump==='earliest'&&!earliestInFlight&&!(timeline.error&&timeline.errorDirection==='earliest'))range=headRange();
       else if(pendingJump==='earliest'){
         const surviving=windowUnitKeys.map(key=>indexByKey.get(key)).filter(index=>index!==undefined);
         range=surviving.length?[Math.min(...surviving),Math.max(...surviving)+1]:headRange();
@@ -2153,7 +2162,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       }else if(appliedJump&&typeof appliedJump==='object'&&appliedJump.turnKey){
         pendingJump=null;following=false;
         scrollToTurnKey(appliedJump.turnKey);
-      }else if(appliedJump==='earliest'&&timeline.requestDirection!=='earliest'){
+      }else if(appliedJump==='earliest'&&!earliestInFlight){
         pendingJump=null;pinnedRuler=null;
         if(!(timeline.error&&timeline.errorDirection==='earliest'))scroller.scrollTop=0;
       }else if(!pendingJump&&!following&&anchors.length){

@@ -161,6 +161,17 @@ test('wheel scrolling uses top pull headroom before loading older history and ne
   await tick();await tick();
   assert.equal(f.requests.length,reqBefore+1,'pull past threshold loads older page once');
   assert.equal(f.state.timeline.archive.messages.size,100);
+  const earliest=f.nav.children.find(node=>node.className.includes('history-earliest'));
+  assert.equal(earliest.getAttribute('aria-disabled'),'false','earliest button re-enables immediately after older load settles');
+  // Scrolling downward near top (0 -> 3px) must not trigger an older history fetch.
+  const reqAfter=f.requests.length;
+  f.scroller.scrollTop=0;f.scroller.dispatch('scroll',{target:f.scroller});
+  await tick();
+  const reqBeforeDown=f.requests.length;
+  f.scroller.scrollTop=3;f.scroller.dispatch('scroll',{target:f.scroller});
+  await tick();
+  assert.equal(f.requests.length,reqBeforeDown,'scrolling downward near top does not trigger loadOlder');
+  assert.ok(reqAfter>=reqBefore+1);
   const styles=readFileSync(new URL('../../static/styles.css',import.meta.url),'utf8');
   assert.match(styles,/\.history-edge\[data-level="loading"\] \.history-edge-icon\{[^}]*animation:operation-spin/);
 });

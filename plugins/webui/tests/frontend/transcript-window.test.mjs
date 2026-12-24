@@ -202,23 +202,37 @@ test('completed model steps replace live thinking with a closed, reopenable tran
   assert.equal(node('preview-reasoning-summary').textContent,'流式思考');
   assert.equal(node('preview-reasoning-summary').hidden,false);
   assert.equal(node('preview-text').hidden,true,'thinking alone is visible without a reply');
-  // User manual expansion is remembered across steps of the same run, and resets on a new run.
-  live.open=true;live.dispatch('toggle');
-  assert.equal(node('preview-reasoning-summary').hidden,true);
+  // User manual expansion is remembered across steps of the same run even if the next
+  // frame renders before native <details> dispatches its asynchronous toggle event.
+  live.open=true;
   assert.ok(acceptPreview(state,{...frame,step_id:'step-2',attempt_id:'attempt-2',preview:{message:{reasoning_content:'第二步思考'}}}));view.render();
-  assert.equal(live.open,true,'manual expand preference carries across steps of the same run');
+  assert.equal(live.open,true,'synchronous user expand survives next-step render before async toggle');
+  live.dispatch('toggle');
+  assert.equal(node('preview-reasoning-summary').hidden,true);
+  // Collapsing manually within the same run stays collapsed on subsequent steps.
+  live.open=false;live.dispatch('toggle');
+  assert.ok(acceptPreview(state,{...frame,step_id:'step-3',attempt_id:'attempt-3',preview:{message:{reasoning_content:'第三步思考'}}}));view.render();
+  assert.equal(live.open,false,'manual collapse preference carries across steps of the same run');
+  // Re-open, then transition directly to run-2 without an intervening clearPreview/null frame:
+  // programmatic close resets open to false and a deferred toggle must not corrupt run-2 preference.
+  live.open=true;live.dispatch('toggle');
+  state.data.active_run_id='run-2';
+  assert.ok(acceptPreview(state,{...frame,run_id:'run-2',step_id:'step-1',attempt_id:'attempt-1',preview:{message:{reasoning_content:'新一轮思考'}}}));view.render();
+  assert.equal(live.open,false,'direct run transition resets live thinking back to collapsed default');
+  live.dispatch('toggle');
+  assert.ok(acceptPreview(state,{...frame,run_id:'run-2',step_id:'step-2',attempt_id:'attempt-2',preview:{message:{reasoning_content:'新一轮第二步'}}}));view.render();
+  assert.equal(live.open,false);
+  // Switch back to run-1 completion verification.
+  state.data.active_run_id='run';
+  assert.ok(acceptPreview(state,{...frame,step_id:'step-4',attempt_id:'attempt-4',preview:{message:{reasoning_content:'流式思考完成前'}}}));view.render();
+  live.open=true;live.dispatch('toggle');
   document.activeElement=summary;
   const durable=record(1,{reasoning_content:'持久思考'});
-  records.push(durable);events.push({seq:durable.seq,event_id:durable.event_id,type:durable.type,payload:{run_id:frame.run_id,step_id:'step-2'}});
+  records.push(durable);events.push({seq:durable.seq,event_id:durable.event_id,type:durable.type,payload:{run_id:frame.run_id,step_id:'step-4'}});
   await controller.reconcile();
   assert.equal(state.data.active_run_id,'run','the model step ends even if the run continues');
   assert.equal(node('preview-box').hidden,true);assert.equal(live.open,false);assert.equal(thought.textContent,'');
   assert.equal(document.activeElement,scroller);
-  // Next run starts collapsed again instead of leaking the previous run's preference.
-  state.data.active_run_id='run-2';
-  assert.ok(acceptPreview(state,{...frame,run_id:'run-2',step_id:'step-1',attempt_id:'attempt-1',preview:{message:{reasoning_content:'新一轮思考'}}}));view.render();
-  assert.equal(live.open,false,'new run resets live thinking back to compact collapsed default');
-  clearPreview(state);state.data.active_run_id='run';view.render();
   const folds=()=>descendants(node('transcript-list')).filter(child=>child.tagName==='DETAILS');
   const [fold]=folds();
   assert.ok(fold);assert.ok(!fold.open);assert.equal(fold.children[0].tagName,'SUMMARY');
@@ -481,6 +495,49 @@ test('non-paged scrollable sessions expose earliest button to jump back to top l
   assert.equal(scroller.scrollTop,2000);
   assert.equal(latest.hidden,true);
   assert.equal(earliest.hidden,false);
+});
+
+test('empty archive gap renders above live rows, latest stays visible over open gap, and earliest merge advances after cursor',async t=>{
+  // 1. Empty archive with open gap places history-gap at index 0 (above live messages) and keeps "回到最新" visible at bottom.
+  const nodes=new Map(),node=id=>{
+    if(!nodes.has(id))nodes.set(id,Object.assign(new Node('div'),{id,scrollTop:0,scrollHeight:1200,clientHeight:400}));
+    return nodes.get(id);
+  };
+  let nav;
+  const scroller=node('conversation-scroll');scroller.parentNode={insertBefore:n=>{nav=n;}};
+  const previous=Object.getOwnPropertyDescriptor(globalThis,'document');
+  Object.defineProperty(globalThis,'document',{configurable:true,value:{...doc,getElementById:node,querySelectorAll:()=>[]}});
+  t.after(()=>{if(previous)Object.defineProperty(globalThis,'document',previous);else delete globalThis.document;});
+  const state=createState();state.authenticated=true;state.capabilities.add(TRANSCRIPT_WINDOW);selectSession(state,{id:'empty-gap'});
+  state.data={session:{id:'empty-gap'},active_run_id:null,controls:{},runs:[]};
+  state.messages.set('m500',{seq:'500',event_id:'m500',type:'model.response',message:{role:'assistant',content:'live tail'}});
+  state.timeline.liveBefore='500';
+  state.timeline.archive={messages:new Map(),before:null,after:'100'};
+  const view=createWorkspaceView(state,()=>{});
+  view.render();
+  const transcript=node('transcript-list');
+  assert.equal(transcript.children[0].className,'history-gap','empty archive gap renders above live messages, not at bottom');
+  const latest=nav.children[1];
+  scroller.scrollTop=800;scroller.dispatch('scroll',{target:scroller});
+  assert.equal(latest.hidden,false,'latest button stays visible while archive gap remains open');
+
+  // 2. loadEarliest merging into an existing archive advances archive.after to result.next_seq when after_seq=0 extends past existing.after.
+  const state2=createState();state2.authenticated=true;state2.capabilities.add(TRANSCRIPT_WINDOW);selectSession(state2,{id:'merge-after'});
+  const rec=n=>({seq:String(n),event_id:'e'+n,type:'model.response',message:{role:'assistant',content:'msg '+n}});
+  const page=(first,last)=>Array.from({length:last-first+1},(_,i)=>rec(first+i));
+  const controller=createEvents({state:state2,rpc:{async call(method,args){
+    if(method==='session.state')return {session:{id:'merge-after'}};
+    if(method==='session.events')return {events:[],next_seq:'500'};
+    if(args.tail)return {messages:[rec(500)],prev_seq:'500',has_older:true,next_seq:'500'};
+    if(args.after_seq==='0')return {messages:page(1,100),next_seq:'100',has_more:true};
+    throw Error('unexpected '+JSON.stringify(args));
+  }},onChange(){},onError:e=>assert.fail(e)});
+  await controller.reconcile();
+  state2.timeline.archive={messages:new Map(page(50,80).map(r=>[r.event_id,r])),before:'50',after:'80'};
+  await controller.loadEarliest();
+  assert.equal(state2.timeline.archive.before,null);
+  assert.equal(state2.timeline.archive.after,'100','merged archive advances after cursor to result.next_seq instead of regressing to 80');
+  assert.equal(state2.timeline.archive.messages.size,100);
 });
 
 test('later older pages on an existing contiguous archive do not synthesize a false gap',async()=>{

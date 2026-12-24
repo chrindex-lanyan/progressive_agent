@@ -82,6 +82,7 @@ mod question_tests;
 mod recall_tests;
 #[path = "state_window.rs"]
 mod state_window_tests;
+mod team_wake;
 #[path = "title_tools.rs"]
 mod title_tool_tests;
 pub(super) mod tool_labels;

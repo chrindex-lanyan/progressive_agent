@@ -347,6 +347,52 @@ fn taskless_completion_and_wait_preserve_200k_report_and_bound_multi_member_snap
 }
 
 #[test]
+fn stopping_a_member_cancels_queued_work_without_blocking_later_archive() {
+    let (_temp, mut storage, session, member) = fixture();
+    let leader = storage.team(session).unwrap().unwrap().leader_member_id;
+    start_tool(&mut storage, session, member.id);
+    storage
+        .send_message(session, Some(leader), Some(member.id), "follow up")
+        .unwrap();
+    storage.stop_member(session, member.id).unwrap();
+    assert!(storage.busy_member_ids(session).unwrap().is_empty());
+
+    let fresh = storage
+        .send_message(session, Some(leader), Some(member.id), "new task")
+        .unwrap();
+    assert!(
+        storage
+            .busy_member_ids(session)
+            .unwrap()
+            .contains(&member.id)
+    );
+    let run = storage
+        .start_member_message_run(
+            session,
+            Uuid::new_v4(),
+            member.id,
+            &selection(),
+            &tool_limits(),
+            fresh.id,
+            4,
+        )
+        .unwrap();
+    storage
+        .complete_member_run_progress(
+            session,
+            run.id,
+            member.id,
+            "done",
+            "stop",
+            None,
+            &MemberRunProgress::default(),
+        )
+        .unwrap();
+    assert!(storage.busy_member_ids(session).unwrap().is_empty());
+    storage.archive_idle_member(session, member.id).unwrap();
+}
+
+#[test]
 fn stopped_member_releases_active_quota() {
     let (_temp, mut storage, session, member) = fixture();
     let error = storage

@@ -739,10 +739,12 @@ impl RuntimeService {
             }
         }
         match source {
-            ResumeSource::Operator | ResumeSource::AutoContinue => {}
-            // This resume did not come through the Core RPC that normally
-            // rechecks members after the session stop gate clears.
-            ResumeSource::TeamMessage(_) => self.notify_member_inbox(session),
+            ResumeSource::Operator => {}
+            // These paths bypass session.resume, which normally rechecks
+            // queued member deliveries after clearing the session stop.
+            ResumeSource::TeamMessage(_) | ResumeSource::AutoContinue => {
+                self.notify_member_inbox(session);
+            }
             // A direct input already cancelled pending wakes. This retry does
             // not change the session's explicit stop or job policy.
             ResumeSource::ContextInput(_) => {}

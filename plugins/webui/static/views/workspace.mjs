@@ -2644,7 +2644,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         else if(!d)noteText='';
         else if(!e.active)noteText='当前会话不可写，消息不会发送。';
         else if(!modelReady)noteText=(c?.configured===true?'模型未就绪（草稿已保留）':'未配置模型，请到「设置 → 服务商与模型」配置');
-        else if(!e.send){
+        else if(!e.send&&!e.modelPending){
           // A normal permission write disables send for a moment; keep the
           // composer quiet while it is in flight. Ambiguous or stale CAS
           // outcomes still surface a durable warning.
@@ -2658,7 +2658,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       }
       composerBlocked.textContent=noteText;composerBlocked.hidden=!noteText;
       const sendNode=$('send-btn');
-      if(sendNode)sendNode.title=noteText||'Ctrl / ⌘ + Enter 发送';
+      if(sendNode)sendNode.title=noteText||(e.modelPending?'模型切换确认后可发送':'Ctrl / ⌘ + Enter 发送');
     }
     const composerResume=$('composer-resume-btn');
     if(composerResume){

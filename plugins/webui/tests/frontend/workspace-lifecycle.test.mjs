@@ -458,7 +458,8 @@ test('session setting saves keep the composer usable while global actions stay s
     state.busy.add(key);workspace.render();
     assert.equal(note().hidden,true,key+' save must not show the blocked warning');
     assert.equal(input().disabled,false,key+' save keeps the draft editable');
-    assert.equal(send().disabled,false,key+' save keeps send available');
+    assert.equal(send().disabled,key==='model','only a pending model destination holds sending');
+    if(key==='model')assert.match(send().title,/模型切换确认/);
     state.busy.delete(key);
   }
   state.busy.add('action');workspace.render();

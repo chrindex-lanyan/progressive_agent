@@ -172,8 +172,10 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
           state.pendingSubmissions.delete(state.session.id);
           if($('composer-input').value===text){$('composer-input').value='';state.drafts.set(state.session.id,'');fitComposerTextarea($('composer-input'),undefined,{force:true});}
           if($('composer-images')?.value===paths){$('composer-images').value='';state.imageDrafts.set(state.session.id,'');}
-          if(/^\/stop\b/.test(text.trim()))retainInterruptedPreview(state);
-          clearPreview(state);
+          if(/^\/stop\b/.test(text.trim())){
+            retainInterruptedPreview(state);
+            clearPreview(state);
+          }
           $('composer-input').focus?.();
         }});
       }

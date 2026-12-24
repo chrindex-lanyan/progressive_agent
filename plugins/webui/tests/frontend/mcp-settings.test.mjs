@@ -318,6 +318,39 @@ test('MCP saving an unrelated edit preserves millisecond timeout values', async 
   assert.deepEqual(f.calls.at(-1).params.servers.map(s => s.timeout_ms), [1250, 1001, undefined]);
 });
 
+for (const value of ['LANGUAGE=zh', 'LANGUAGE=zh\nSTYLE=short', ' prefix ']) {
+  test('MCP timeout edit preserves arguments and environment ' + JSON.stringify(value), async t => {
+    const initial = {id:'notes', transport:'stdio', enabled:false, command:'notes-server',
+      args:['--prefix', '', '--format', 'short'], env:{OPTIONS:value}, timeout_ms:30000};
+    const f = setup(t, {handler: () => ({revision:1, servers:[initial]})});
+    assert.equal(await f.view.load(), true);
+    const [row] = f.view.draft();
+    const input = f.doc.getElementById(row.key + '-timeout');
+    input.value = '45';
+    input.oninput();
+    assert.equal(await f.view.save(), true);
+    const saved = f.calls.at(-1).params.servers[0];
+    assert.equal(saved.timeout_ms, 45000);
+    assert.deepEqual(saved.args, initial.args);
+    assert.deepEqual(saved.env, initial.env);
+  });
+}
+
+test('MCP multiline values stay editable without silently splitting variables', async t => {
+  const server = {id:'notes',transport:'stdio',command:'notes-server',env:{OPTIONS:'x\ny'}};
+  const f = setup(t, {handler: () => ({revision:1, servers:[server]})});
+  await f.view.load();
+  const env = f.doc.getElementById(f.view.draft()[0].key + '-env');
+  env.value = 'invalid';
+  env.oninput();
+  assert.equal(await f.view.save(), false);
+  assert.equal(f.calls.length, 1);
+  env.value = JSON.stringify({OPTIONS:'a\nb=c',OTHER:'1'});
+  env.oninput();
+  assert.equal(await f.view.save(), true);
+  assert.deepEqual(f.calls.at(-1).params.servers[0].env, {OPTIONS:'a\nb=c',OTHER:'1'});
+});
+
 test('toolTitle formats mcp__<server>__<tool> cleanly', () => {
   assert.equal(toolTitle({function: {name: 'mcp__devbox__run_make'}}), 'MCP（devbox）：run_make');
   assert.equal(toolTitle({function: {name: 'mcp__ohos__list_devices'}}), 'MCP（ohos）：list_devices');

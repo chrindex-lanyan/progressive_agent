@@ -357,6 +357,110 @@ function thinkingFixture(t, catalog, adapterCapabilities = thinkingMatrix) {
   return {f,field,select,model:()=>catalog.providers.legacy.models.default};
 }
 
+test('manual model entry focuses the request name and only suggests IDs for untouched new models', async t => {
+  const {f,field}=thinkingFixture(t,clone(editable)); await f.view.load();
+  const provider=f.view.draft().providers[0], current=provider.models[0];
+  const credential=field('api-key');
+  f.view.addModel(provider.key);
+  const added=provider.models.at(-1);
+  const input=name=>field('model-'+added.key+'-'+name);
+  function type(name,value) {
+    const node=input(name); node.value=value; node.oninput({target:node});
+  }
+  assert.equal(field('api-key'),credential);
+  assert.equal(input('wire_model').focused,true);
+  assert.equal(input('vision_enabled').disabled,true);
+  assert.equal(input('output_tokens').value,'');
+  type('wire_model','default');
+  assert.equal(added.id,'default-2');
+  assert.equal(input('id').value,'default-2');
+  type('wire_model','org/custom:latest');
+  assert.equal(added.id,'org-custom-latest');
+  assert.equal(added.wire_model,'org/custom:latest');
+  type('id','pinned');
+  type('wire_model','org/renamed');
+  assert.equal(added.id,'pinned');
+  type('label','本地名称');
+  assert.match(input('summary').textContent,/本地名称.*pinned/);
+  f.view.updateModelField(provider.key,current.key,'wire_model','other-server-name');
+  assert.equal(current.id,'default');
+  assert.equal(f.view.draft().default.model_id,'default');
+  assert.equal(f.calls.length,1);
+});
+
+test('disabling thinking preserves aliases and manual budgets until saved, including across a provider redraw', async t => {
+  const catalog=anthropicCatalog({type:'enabled',budget_tokens:1800});
+  const model=catalog.providers.legacy.models.default;
+  model.thinking_levels=['custom'];
+  model.thinking_level_map={custom:model.thinking_level_map.high};
+  model.default_thinking_level='custom';
+  const a=thinkingFixture(t,catalog); await a.f.view.load();
+  const setThinking=checked=>{
+    const box=a.field('reasoning-thinking');box.checked=checked;box.onchange({target:box});
+  };
+  setThinking(false);
+  const disabled=toEditableCatalog(a.f.view.draft()).providers.legacy.models.default;
+  assert.equal(disabled.thinking,false);
+  assert.deepEqual(disabled.thinking_level_map,{});
+  assert.equal(disabled.default_thinking_level,null);
+  a.select('profile','open_ai_responses');
+  a.select('profile','anthropic_messages');
+  setThinking(true);
+  assert.deepEqual(toEditableCatalog(a.f.view.draft()).providers.legacy.models.default,model);
+  assert.equal(a.field('budget-custom').value,'1800');
+  assert.equal(a.f.view.hasDirty(),false);
+});
+
+test('a protocol change exposes model conflicts without rewriting mappings or enabling incompatible controls', async t => {
+  const catalog=dynamicCatalog(true);
+  const a=thinkingFixture(t,catalog); await a.f.view.load();
+  const original=toEditableCatalog(a.f.view.draft()).providers.legacy.models.default;
+  a.select('profile','anthropic_messages');
+  assert.deepEqual(toEditableCatalog(a.f.view.draft()).providers.legacy.models.default,original);
+  const issue=a.field('check-thinking');
+  assert.equal(issue.hidden,false);
+  issue.onclick();
+  assert.equal(a.field('pane-thinking').getAttribute('aria-selected'),'true');
+  a.field('check-advanced').onclick();
+  assert.equal(a.field('pane-advanced').getAttribute('aria-selected'),'true');
+  assert.equal(a.field('responses_dynamic_tools').checked,true);
+  a.select('profile','open_ai_responses');
+  assert.deepEqual(toEditableCatalog(a.f.view.draft()).providers.legacy.models.default,original);
+  a.select('profile','open_ai');
+  assert.match(a.field('check-thinking').textContent,/不支持/);
+  a.field('reasoning-clear').onclick();
+  assert.equal(a.field('check-thinking').hidden,true);
+  a.field('reasoning-clear').onclick();
+  assert.deepEqual(toEditableCatalog(a.f.view.draft()).providers.legacy.models.default,original);
+  const flag=a.field('responses_dynamic_tools'); flag.checked=false; flag.onchange({target:flag});
+  assert.equal(a.field('responses_dynamic_tools'),undefined);
+  assert.equal(a.field('check-advanced'),undefined);
+  assert.equal(a.f.calls.length,1);
+});
+
+test('editing the output budget immediately updates the thinking warning without rewriting the budget',async t=>{
+  const a=thinkingFixture(t,anthropicCatalog({type:'enabled',budget_tokens:1800})); await a.f.view.load();
+  const output=a.field('output_tokens');
+  output.value='1800'; output.oninput({target:output});
+  assert.match(a.field('reasoning-status').textContent,/小于当前输出预算 1800/);
+  assert.equal(a.field('check-thinking').hidden,false);
+  output.value='3000'; output.oninput({target:output});
+  assert.equal(a.field('check-thinking').hidden,true);
+  assert.equal(a.field('budget-high').value,'1800');
+});
+
+test('cancelling a protocol change preserves configured DeepSeek services',async t=>{
+  const catalog=clone(editable);
+  Object.assign(catalog.providers.legacy,{plugin:'deepseek',web_search:true});
+  const a=thinkingFixture(t,catalog); await a.f.view.load();
+  globalThis.confirm=()=>false;
+  a.select('profile','open_ai_responses');
+  assert.equal(a.field('profile').value,'deep_seek');
+  assert.equal(a.f.view.draft().providers[0].web_search,true);
+  assert.equal(a.f.view.draft().providers[0].plugin,'deepseek');
+  assert.equal(a.f.view.hasDirty(),false);
+});
+
 test('Responses repairs invalid legacy booleans and adds same-name effort without editing JSON', async t => {
   const catalog=dynamicCatalog(false), original=catalog.providers.legacy.models.default;
   original.thinking_levels=['careful','high'];

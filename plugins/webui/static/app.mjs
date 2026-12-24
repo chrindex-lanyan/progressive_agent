@@ -36,7 +36,6 @@ import {bindDialogFocusTrap} from './dialog-focus.mjs';
 import {MISSING_WORKSPACE_ID,WORKSPACE_OPEN_FAILED} from './workspace-copy.mjs';
 installFieldHelp();
 const desktopWindow=installDesktopWindowChrome();
-if(desktopWindow)$('logout-btn').textContent='退出登录';
 const paneResizers=installPaneResizers();
 const state=createState(),rpc=createRpc(undefined,{workspace:()=>state.workbench?state.workspaceId:undefined});
 const composerPickers=createComposerPickers(document);
@@ -492,9 +491,7 @@ async function logout(){
   appMenu.close();logoutLocal();$('login-btn').disabled=true;
   try{
     await rpc.logout();
-    status('login-message',desktopWindow
-      ?'已退出登录。要重新登录，请从系统托盘选择「退出」，再启动应用。没有托盘时，请关闭窗口并确认退出后再启动。退出应用会停止正在运行的任务。'
-      :'已退出');
+    status('login-message','已退出');
   }catch(e){onError(e,'login-message');}finally{$('login-btn').disabled=false;}
 }
 $('create-session-form').onsubmit=async event=>{
@@ -814,7 +811,7 @@ const appMenu=createAppMenu({onSettings:()=>settings.open(),onReconnect:()=>{
     void workbench.reconnect?.(state.workspaceId);
   }
   settings.pluginStatusView?.clear?.();events.reconnect();
-},onLogout:logout}).bind();
+},onLogout:desktopWindow ? null : logout}).bind();
 $('settings-close').onclick=()=>settings.close();$('settings-cancel').onclick=()=>settings.close();$('settings-discard').onclick=()=>settings.discardChanges();$('settings-add-provider').onclick=()=>settings.addProvider();$('settings-save').onclick=()=>settings.save();$('settings-reset').onclick=()=>settings.reset();$('settings-reload').onclick=()=>settings.load();$('settings-default-provider').onchange=()=>settings.defaultProviderChanged();$('settings-default-model').onchange=()=>settings.defaultModelChanged();
 const settingsTabButtons=[...$('settings-tabs').querySelectorAll('.settings-tab')];
 for(const button of settingsTabButtons)button.onclick=()=>settings.selectTab(button.id.slice('settings-tab-'.length));

@@ -44,9 +44,11 @@ Progressive Agent 的桌面壳（支持 **Linux x86_64** 与 **Windows x64**）�
   `org.kde.StatusNotifierWatcher` / `org.freedesktop.StatusNotifierWatcher` 的
   `IsStatusNotifierHostRegistered`（以及 `StatusNotifierHost-*` 名称回退）确认系统托盘宿主存在，
   避免启动阶段与 GNOME AppIndicator 扩展竞态；Windows 使用系统托盘图标；菜单提供显示主窗口、
-  打开日志目录、版本信息、退出（Linux AppIndicator 点击通常展开菜单，菜单首项可唤起主窗口）；
+  打开日志目录、版本信息和「退出应用（停止运行中的任务）」。Linux AppIndicator 点击通常展开菜单，菜单首项可唤起主窗口。
+  桌面端启动时自动登录，工作台菜单不单独提供注销。浏览器仍可退出登录。
   仅在检测到托盘宿主且 Core 未陷入致命错误时关闭窗口隐藏到托盘；若启动或恢复已彻底失败且无活动 Core，
   关闭窗口会直接退出进程，避免残留空壳阻塞后续单实例启动；无托盘宿主时弹出原生退出确认对话框。
+  GNOME 可通过 [AppIndicator and KStatusNotifierItem Support](https://extensions.gnome.org/extension/615/appindicator-support/) 提供托盘。每次关窗都会重新检测宿主。若窗口隐藏后扩展被禁用，可再次启动应用，单实例回调会尝试唤起原窗口。
 - Core 运行期意外退出时按 1s/2s/4s 重启，最多 3 次；耗尽后自动唤起主窗口并弹出
   包含日志目录复制入口的原生错误对话框，不静默丢弃。
 - 轮询 `GET /healthz`（仅 2xx 才解析就绪状态，忽略启动期 503）就绪后 `POST /api/login`，

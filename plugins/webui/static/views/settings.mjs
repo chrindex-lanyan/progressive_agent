@@ -63,7 +63,7 @@ export function settingsSupported(state) {
 }
 
 // Top-right workbench menu; tested without importing app.mjs.
-export function createAppMenu({onSettings=()=>{},onReconnect=()=>{},onLogout=()=>{}}={}) {
+export function createAppMenu({onSettings=()=>{},onReconnect=()=>{},onLogout}={}) {
   const button=$('app-menu-btn'), menu=$('app-menu'), root=$('app-menu-root');
   if (menu) menu.hidden = true;
   button?.setAttribute?.('aria-expanded','false');
@@ -78,7 +78,10 @@ export function createAppMenu({onSettings=()=>{},onReconnect=()=>{},onLogout=()=
   function item(id, callback){ const node=$(id); if(!node) return; node.onclick=()=>{ close(); callback(); }; }
   function bind(){
     if(button){ button.onclick=event=>{ event?.stopPropagation?.(); toggle(); }; }
-    item('settings-btn', onSettings); item('reconnect-btn', onReconnect); item('logout-btn', onLogout);
+    item('settings-btn', onSettings); item('reconnect-btn', onReconnect);
+    // Desktop signs in at launch and has no interactive sign-in flow.
+    if (onLogout) item('logout-btn', onLogout);
+    else $('logout-btn').hidden = true;
     document.addEventListener?.('click', handleDocumentClick);
     document.addEventListener?.('keydown', handleKeydown);
     return controller;

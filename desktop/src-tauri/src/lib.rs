@@ -1089,7 +1089,13 @@ fn setup_tray(
         false,
         None::<&str>,
     )?;
-    let quit = MenuItem::with_id(app, "tray-quit", "退出", true, None::<&str>)?;
+    let quit = MenuItem::with_id(
+        app,
+        "tray-quit",
+        "退出应用（停止运行中的任务）",
+        true,
+        None::<&str>,
+    )?;
     let menu = Menu::with_items(
         app,
         &[

@@ -294,6 +294,7 @@ test('app.mjs loads cleanly and auto-reenters on refresh when cookie session is 
     assert.equal(typeof byId.get('settings-save').onclick, 'function', 'post-line-609 settings handler must be bound');
 
     // Exercise logout flow (including logoutLocal) to verify no null DOM dereferences.
+    assert.equal(byId.get('logout-btn').hidden, false);
     byId.get('logout-btn').click();
     for (let i = 0; i < 10; i++) {
       await new Promise(r => setTimeout(r, 5));
@@ -325,7 +326,9 @@ test('rpc.version retries once on transient HTTP 503 during page refresh', async
   assert.equal(info.workbench, true);
 });
 
-test('app.mjs automatically loads workspace files when inspector is opened during cold workbench boot', async () => {
+test('app.mjs automatically loads workspace files when inspector is opened during cold workbench boot', async t => {
+  // Desktop has no logout action to stop the workbench polling timers.
+  t.mock.timers.enable({apis: ['setInterval']});
   const byId = new Map();
   const byClass = new Map();
   const doc = {
@@ -455,17 +458,20 @@ test('app.mjs automatically loads workspace files when inspector is opened durin
       clear: () => map.clear(),
     };
   };
-  let beforeUnload, hashChange;
+  let beforeUnload, hashChange, pageHide;
   const win = {
     document: doc,
     webkit: {messageHandlers: {paDesktopWindow: {postMessage() {}}}},
     location: {hash: '#workspace=' + wid, pathname: '/', search: '', protocol: 'http:', host: '127.0.0.1:8787', reload() {}},
-    history: {state: null, pushState() {}, replaceState() {}},
+    history: {state: null, pushState() {}, replaceState(_state, _title, url) {
+      if (url) win.location.hash = new URL(url, 'http://localhost/').hash;
+    }},
     localStorage: storage(),
     sessionStorage: storage(),
     matchMedia: () => ({matches: false, addEventListener() {}, removeEventListener() {}}),
     addEventListener(type, handler) {
       if (type === 'beforeunload') beforeUnload = handler;
+      if (type === 'pagehide') pageHide = handler;
       if (type === 'hashchange') hashChange = handler;
     },
     removeEventListener() {},
@@ -577,15 +583,16 @@ test('app.mjs automatically loads workspace files when inspector is opened durin
     assert.equal(blockedOnSwitch, false, 'confirmed workspace change does not ask twice');
     assert.equal(unloadBlocked(), true, 'exception is limited to that one reload');
 
-    assert.equal(byId.get('logout-btn').textContent, '退出登录');
+    byId.get('app-menu-btn').click();
+    assert.equal(byId.get('logout-btn').hidden, true);
+    assert.equal(byId.get('reconnect-btn').hidden, false);
     byId.get('logout-btn').click();
-    for (let i = 0; i < 20 && !calls.includes('POST /api/logout'); i++) await new Promise(r => setTimeout(r, 5));
-    await new Promise(r => setTimeout(r, 0));
-    assert.match(byId.get('login-message').textContent, /托盘.*退出.*再启动.*没有托盘.*确认退出/);
+    assert.equal(calls.includes('POST /api/logout'), false);
+    assert.equal(byId.get('app-view').hidden, false);
 
   } finally {
     // Cleanly stop timers/sockets created by events.start() even if an assertion fails.
-    if (!calls.includes('POST /api/logout')) try { byId.get('logout-btn')?.click(); } catch {}
+    pageHide?.();
     await new Promise(r => setTimeout(r, 10));
     for (const [k, desc] of Object.entries(prev)) {
       if (desc) Object.defineProperty(globalThis, k, desc);

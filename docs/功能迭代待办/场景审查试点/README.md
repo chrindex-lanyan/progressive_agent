@@ -2,7 +2,7 @@
 
 2026-12-24 · `fix/manual-compaction-progress` · 首轮基线 `bee68b1`
 
-R1–R7 已修复并纳入回归。第二轮覆盖团队、跨协议长会话和 Linux 桌面，确认 5 项可复现的问题，详见[结果与建议](#next)。优先处理 [R11 终端粘贴错投](#r11)。抽样结果只适用于已走过的路径。
+R1–R12 已修复并纳入回归。第二轮覆盖团队、跨协议长会话和 Linux 桌面，详见[修复前的证据](#next)和[修复与复测](#resolution)。抽样结果只适用于已走过的路径。
 
 [首轮证据](#findings) · [修复与复测](#run) · [工具恢复](#recovery) · [文件编辑](#r7) · [第二轮结果](#next)
 
@@ -160,7 +160,7 @@ cargo test --locked --offline -p progressive_agent --lib -- tool_recovery:: team
 
 ## 第二轮结论
 
-基线为 `78b6911`，团队与长会话回归分别在 `9992d55`、`48e95c4`。本轮只修复 R7。下列五项均已复现，尚未改动相关产品逻辑。优先级按用户可能承担的后果排列，复现次数不代表发生概率。
+第二轮审查基线为 `78b6911`，团队与长会话回归分别在 `9992d55`、`48e95c4`。以下保留五项问题修复前的现象和定位，按用户可能承担的后果排列。复现次数不代表发生概率。
 
 | 优先级 | 场景 | 能观察到的结果 |
 |---|---|---|
@@ -251,14 +251,30 @@ cargo test --locked --offline -p progressive_agent --lib -- tool_recovery:: team
 
 **证据与建议**　终端视图第 383–406、429 行在请求未完成时仍与旧的已确认尺寸比较。10 组正常、延迟及超时对照中 4 组出现错位。隔离实验在发出调整时暂时清空旧确认值，成功后再记录新值，10 组均通过。保留现有队列和出队去重。实际 PTY 基础调整另有 Linux 单测，时序实验使用可控 RPC。
 
-## 回归与下一步
+<a id="resolution"></a>
 
-- 正式回归通过 Windows 工作区 1,097 项，另有 3 项忽略。WebUI 1,335 项、Debian 运行时专项 73 项、桌面壳核心库 84 项通过。另以单线程重跑 7 项团队及跨协议测试。Windows 与 Debian Clippy 均通过。未跑 Debian 全仓库测试。
-- R8–R12 的复现用例另存为[独立测试补丁](PA-R8-R12-repro.patch)，未加入常规测试。应用到临时检出后运行下列命令，当前实现预期 3 项 Rust 和 2 项 JavaScript 断言失败。修复时将对应测试转入正常回归。
-- 建议先处理 R11，再处理 R8、R10、R9、R12。修复时对照正常路径，尤其要保留旧会话可回放、手动停止和正常尺寸去重行为。
+## 第二轮修复与复测
+
+在 `671a9b4` 上应用当时的复现补丁，3 项运行时测试和 2 项终端测试均能暴露原问题。修复后已把相应场景纳入常规测试。下表记录修复后的观察结果。
+
+| 问题与提交 | 复测结果 | 回归用例 |
+|---|---|---|
+| R8 · `08fb4af` | 成员模型已移除时，一次启动通知结算两条消息，各有唯一的失败回执，队列清空。下一条仍须满足原来的派发条件 | [团队唤醒](../../../tests/unit/runtime/team_wake.rs) |
+| R9 · `b065696` | 重启后只改连接、空闲和总超时，面板保留估算，后续两轮带摘要及原工具预览，新请求使用更新的超时，历史可回放。更换实际模型仍会停用旧检查点 | [工具预览](../../../tests/unit/runtime/manual_l1.rs)、[检查点](../../../tests/unit/runtime/manual_checkpoint.rs) |
+| R10 · `114dd47` | 同键改协议及实际模型，与切换到新键的对照相同。首次缺报时用本次估算，随后由新模型实测用量接管。两组都只发出一次手动摘要请求 | [跨协议长会话](../../../tests/unit/runtime/context_scenario_review.rs)、[用量校准](../../../tests/unit/runtime/usage.rs) |
+| R11 · `e715177` | 粘贴只交给发起读取时的活动终端。重启后旧粘贴被丢弃，新输入正常 | [终端粘贴与重启](../../../plugins/webui/tests/frontend/terminal.test.mjs) |
+| R12 · `e3949ea` | 调整尺寸期间不再用上次确认值去重。延迟成功和超时两种情况下都能发出最终尺寸，已确认的相同尺寸仍去重 | [终端尺寸往返](../../../plugins/webui/tests/frontend/terminal.test.mjs) |
+
+独立复核发现，若只改检查点匹配条件，手动摘要之外已经缩短的工具结果仍会恢复成长原文。Debian 用例复现后，修正了这部分预览的恢复逻辑。未提交摘要候选仍按完整冻结配置校验。自动压缩的触发阈值、迟滞和覆盖条件保持不变。R10 的 27% 软阈值只在测试会话生效。
+
+终端独立复测使用仓内 xterm、模拟键位和可控的异步回执。30 组粘贴操作中的错投由 18 组降至 0 组，12 组尺寸往返中的错位由 6 组降至 0 组。未使用系统剪贴板或真实 SSH 网络。上文桌面验收记录对应修复前的版本，本轮未重新打包。
+
+Windows 工作区 Rust 测试通过 1,098 项，忽略 3 项。WebUI 全套 Node 测试通过 1,335 项。Debian 在隔离副本中运行 252 项专项测试，另从中选取 10 项单线程复跑，均通过。两端 Clippy 均通过。本轮未跑 Debian 全仓库测试。
+
+在仓库根目录可用以下命令复测。运行时场景使用 Linux 测试夹具。
 
 ```sh
-git apply docs/功能迭代待办/场景审查试点/PA-R8-R12-repro.patch
-cargo test --locked --offline -p progressive_agent --lib -- team_wake::review_r context_scenario_review::review_r --test-threads=1
-node --test --test-name-pattern=review_r plugins/webui/tests/frontend/terminal.test.mjs
+node --test plugins/webui/tests/frontend/terminal.test.mjs
+cargo test --locked --offline -p progressive_agent --lib -- team_ team_coordinator:: context_scenario_review:: manual_ checkpoint usage:: calibration protocol_anchor session_scenarios:: tool_recovery:: l2_ compaction local_terminal:: --test-threads=4
+cargo test --locked --offline -p progressive_agent --lib -- team_wake:: context_scenario_review:: manual_l1_precedes_summary --test-threads=1
 ```

@@ -4,7 +4,7 @@
 
 R1–R12 已修复并纳入回归。第二轮覆盖团队、跨协议长会话和 Linux 桌面，详见[修复前的证据](#next)和[修复与复测](#resolution)。抽样结果只适用于已走过的路径。
 
-[首轮证据](#findings) · [修复与复测](#run) · [工具恢复](#recovery) · [文件编辑](#r7) · [第二轮结果](#next)
+[首轮证据](#findings) · [修复与复测](#run) · [工具恢复](#recovery) · [文件编辑](#r7) · [第二轮结果](#next) · [Debian 与检索验收](#linux-validation)
 
 ## 以后怎么审
 
@@ -278,3 +278,37 @@ node --test plugins/webui/tests/frontend/terminal.test.mjs
 cargo test --locked --offline -p progressive_agent --lib -- team_ team_coordinator:: context_scenario_review:: manual_ checkpoint usage:: calibration protocol_anchor session_scenarios:: tool_recovery:: l2_ compaction local_terminal:: --test-threads=4
 cargo test --locked --offline -p progressive_agent --lib -- team_wake:: context_scenario_review:: manual_l1_precedes_summary --test-threads=1
 ```
+
+<a id="linux-validation"></a>
+
+## 专项六 · Debian 运行环境与远端检索
+
+以 `5633308` 为修复前基线，在 Debian 开发虚拟机的临时副本中复核了[前次审查的 6 项失败](../v0.2.16-功能全景与独立审核.md#validation)。使用 Rust 1.95.0 和 Bubblewrap 0.12.0。开发工作区把 `TMPDIR` 设在用户主目录下，此时原用例全部失败。仅取消这个变量，同样的代码通过 5 项，只有前台产物用例仍失败。
+
+| 场景 | 实际原因 | 复测检查 |
+|---|---|---|
+| [前台任务转交](../../../src/jobs.rs) | 20,000 字节的文本可以完整放入默认 65,536 字节预览，取第一份独立产物时列表为空 | 输出比预览上限多 1 字节。检查预览截断、产物数量、重新读取的完整内容，以及写入失败时的存储错误 |
+| [Bash 环境变量](../../../tests/unit/tools/bash_sandbox.rs) | 普通变量用例提前允许继承保留变量 `TMPDIR`。即使显式设成 `/tmp`，审批分类仍与只传普通变量不同 | 分开准备两个用例，保留对普通变量和保留变量各自的分类断言 |
+| [Bash 外部链接和 Git 目录](../../../tests/unit/tools/bash_sandbox.rs)、[远端助手](../../../crates/pa-remote-helper/src/proc_ops.rs) | 三个用例把预期不可见的样本放入可只读访问的主目录 | 将外部样本放在宿主机的 `/tmp`。沙箱有自己的临时目录，仍逐项检查外部样本不可见及工作区内的执行结果 |
+| [团队成员工具](../../../tests/team_tools.rs) | 测试脚本落入只读挂载的主目录，实际成为允许在沙箱内执行的工具 | 将宿主脚本置于挂载范围外。确认成员收到拒绝结果，没有审批记录，也没有执行副作用 |
+
+修正后，主目录下的 `TMPDIR` 和未设置 `TMPDIR` 两种环境各通过 6 项。指定 `TMPDIR=/tmp` 单独复测环境变量分类也通过。所有预期都保留，产品的执行权限、挂载范围和输出预览上限未改。
+
+### 完整工作区复测
+
+全量测试还发现[示例配置检查](../../../tests/configuration_env.rs)依赖检出路径。子进程清空了 `HOME`，默认数据目录回退到配置所在目录下。在本次临时副本中，数据目录占 93 字节，加套接字后缀共 120 字节，超过 Linux 的 107 字节上限。给测试子进程配置独立的临时主目录后，相同长度的检出路径通过检查。[套接字长度边界测试](../../../tests/unit/common/config.rs)仍按原限制验证。
+
+修正后在 Debian 的同类深目录中构建工作区二进制文件，再运行 `cargo test --locked --offline --workspace --no-fail-fast -j 4 -- --test-threads=4`，通过 1,977 项，忽略 7 项。Windows 工作区通过 1,098 项，忽略 3 项。两端工作区 Clippy 均通过。以上统计不含独立的桌面壳。
+
+### S3 配套版本验收
+
+用[现有 SSH 服务夹具](../../../plugins/ssh/tests/ssh_fs.rs)在 Debian 回环地址建立 SSH 连接。在隔离副本中把 Core 的工作区后端接到实际 `pa-workspace-ssh` 进程，经 SSH 通道安装并启动同版 `pa-helper`（协议 1.1）。通过 Core 的 `prepare_remote_tool` 和 `execute_remote_tool` 发起只读检索。临时联调代码只用于本次验收，未给插件引入对 Core 的长期依赖。
+
+| 测试数据 | 观察结果 |
+|---|---|
+| 3 个文件分别有 250、5、3 行命中，每行出现两次检索词 | 按文件和计数模式每页 2 项，依次返回前两个文件、第三个文件和空页。计数合计 258 行 |
+| 按行从偏移 249 读取 2 条 | 上下文设为 0 行或 2 行，均得到首文件第 250 行和第二个文件的命中，下页偏移 251 |
+| 260 个普通文件之后的目录 | 限制 1 项、只查目录时返回目标目录，无后续页 |
+| 105 行长中文文本，前后各带 2 行上下文，请求每页 100 条 | 首次返回 68 条，按返回偏移 68 获取剩余 37 条。逐行核对内容、行号和末页标记，无跳行或重复 |
+
+本次覆盖 Core 到远端助手的调用链。未使用外部 SSH 主机，未模拟广域网延迟。分层回归分别见 [Core 远端工具](../../../src/workspace_backend/remote_tools.rs)、[SSH 插件](../../../plugins/ssh/tests/ssh_fs.rs)和[助手响应大小限制](../../../crates/pa-remote-helper/src/linux.rs)。

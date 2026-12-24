@@ -289,8 +289,11 @@ export function createTerminalView(state, {
         // newline normalization (\r?\n -> \r) and bracketed paste stay intact.
         if (primaryMod && event.shiftKey && !event.altKey && key === 'v') {
           if (win?.navigator?.clipboard?.readText) {
+            // xterm is reused when a shell restarts during the clipboard read.
+            const currentId = shellId;
+            const myGen = generation;
             void win.navigator.clipboard.readText().then(text => {
-              if (!text) return;
+              if (!text || myGen !== generation || shellId !== currentId || !shellId || ended) return;
               if (typeof term?.paste === 'function') {
                 term.paste(text);
               } else {

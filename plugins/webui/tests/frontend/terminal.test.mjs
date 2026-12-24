@@ -444,15 +444,13 @@ test('terminal drains has_more chunks on exit, guards stale input flushes, and r
   };
 
   let prevented = false;
+  const clipboard = {readText: async () => 'line1\nline2'};
   const view = createTerminalView(state, {
     rpc,
     document: doc,
     window: {
       requestAnimationFrame: fn => fn(),
-      navigator: {
-        platform: 'Win32',
-        clipboard: {readText: async () => 'line1\nline2'},
-      },
+      navigator: {platform: 'Win32', clipboard},
     },
     TerminalCtor: PasteFakeTerminal,
     FitAddonCtor: FakeFitAddon,
@@ -494,7 +492,7 @@ test('terminal drains has_more chunks on exit, guards stale input flushes, and r
   );
   assert.equal(prevented, false, 'plain Ctrl+V must not call preventDefault');
 
-  keyHandler({
+  const paste = () => keyHandler({
     type: 'keydown',
     ctrlKey: true,
     metaKey: false,
@@ -503,9 +501,21 @@ test('terminal drains has_more chunks on exit, guards stale input flushes, and r
     key: 'V',
     preventDefault() { prevented = true; },
   });
-  await new Promise(r => setTimeout(r, 15));
+  paste();
+  await Promise.resolve();
   assert.deepEqual(pasted, ['line1\nline2']);
   assert.ok(sentInputs.some(x => x.shell_id === 'sh-2' && x.data === 'line1\nline2'));
+
+  // The same xterm instance serves the next shell after a restart.
+  const pendingRead = Promise.withResolvers();
+  clipboard.readText = () => pendingRead.promise;
+  paste();
+  assert.equal(await view.restart(), true);
+  pendingRead.resolve('for sh-2');
+  await Promise.resolve();
+  assert.deepEqual(pasted, ['line1\nline2']);
+  await view.sendData('for sh-3');
+  assert.deepEqual(sentInputs.filter(x => x.shell_id === 'sh-3'), [{shell_id: 'sh-3', data: 'for sh-3'}]);
 
   // Resolve any leftover promise if created.
   if (resolveFirstInput) resolveFirstInput();

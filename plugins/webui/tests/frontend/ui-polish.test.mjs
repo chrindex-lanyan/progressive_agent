@@ -179,7 +179,7 @@ test('settings explanatory copy stays available through hidden help panels', () 
   const visibleHints = [...html.matchAll(/<p[^>]*class="[^"]*hint[^"]*"[^>]*>([\s\S]*?)<\/p>/g)]
     .map(match => match[1]);
   for (const [id, text] of [
-    ['settings-default-help', '仅影响新会话，留空不指定。'],
+    ['settings-default-help', '仅影响新会话；留空时保存将自动选择首个可用模型。'],
     ['settings-runtime-budget-help', '下一步生效。'],
     ['settings-cumulative-price-help', '每项含 selection、version、currency、input_per_million、output_per_million、cached_input_per_million（无则 null）。缺价格或用量时费用未知。'],
     ['settings-tools-executors-help', '未显式配置时使用自动检测结果；显式配置优先。不读取密钥值。'],

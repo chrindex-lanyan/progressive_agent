@@ -1763,6 +1763,41 @@ test('saving without a default model automatically selects the first enabled pro
   await fEmpty.view.save();
   assert.equal(emptySaved.default, null);
   assert.deepEqual(emptySaved.providers['provider-1'].models, {});
+
+  // Auto-default skips an enabled-but-unrunnable deep_seek vision_enabled model and picks the next runnable one.
+  let runnableSaved = null;
+  let runnableCurrent = {
+    default: null,
+    providers: {
+      ds_vision: {
+        name: 'DS Vision', enabled: true, profile: 'deep_seek', base_url: 'https://api.deepseek.com',
+        api_key_env: 'DS_KEY', api_key_file: '', connect_timeout_ms: 10000, idle_timeout_ms: 30000, total_timeout_ms: 120000,
+        headers: {}, proxy: null,
+        models: {
+          bad_vision: {wire_model: 'deepseek-chat', label: 'Bad Vision', enabled: true, context_window: 32768,
+            max_output_tokens: 4096, vision: true, vision_enabled: true, thinking: false, thinking_levels: [],
+            default_thinking_level: null, thinking_level_map: {}, tools: true},
+          good_chat: {wire_model: 'deepseek-chat', label: 'Good Chat', enabled: true, context_window: 32768,
+            max_output_tokens: 4096, vision: false, vision_enabled: false, thinking: false, thinking_levels: [],
+            default_thinking_level: null, thinking_level_map: {}, tools: true},
+        },
+      },
+    },
+  };
+  const fRun = fixture(t, (method, params) => {
+    if (method === 'provider.settings.get') {
+      return {catalog: clone(runnableCurrent), source: 'settings', defaults: clone(providerDefaults), limits: clone(providerLimits)};
+    }
+    if (method === 'provider.settings.save') {
+      runnableSaved = clone(params.catalog);
+      runnableCurrent = clone(params.catalog);
+      return {catalog: clone(sanitized), source: 'settings', defaults: clone(providerDefaults), limits: clone(providerLimits)};
+    }
+    throw new Error('unexpected ' + method);
+  });
+  await fRun.view.load();
+  await fRun.view.save();
+  assert.deepEqual(runnableSaved.default, {provider_id: 'ds_vision', model_id: 'good_chat'});
 });
 
 test('provider expected_revision is sent when the server supplies a content revision', async t => {

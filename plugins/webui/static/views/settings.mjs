@@ -17,12 +17,12 @@ export const SETTINGS_CAPABILITIES = Object.freeze([
 // only disables the discovery control, leaving provider settings fully usable.
 export const MODEL_DISCOVERY_CAPABILITY = 'provider.models.discover';
 export const PROVIDER_PRESETS = Object.freeze([
-  {key: 'deepseek', id: 'deepseek', name: 'DeepSeek', profile: 'deep_seek', base_url: 'https://api.deepseek.com', model_id: 'deepseek-chat', model_label: 'DeepSeek Chat'},
-  {key: 'openai', id: 'openai', name: 'OpenAI', profile: 'open_ai', base_url: 'https://api.openai.com/v1', model_id: 'gpt-4o', model_label: 'GPT-4o'},
-  {key: 'openai_responses', id: 'openai-responses', name: 'OpenAI Responses', profile: 'open_ai_responses', base_url: 'https://api.openai.com/v1', model_id: 'gpt-4.1', model_label: 'GPT-4.1'},
-  {key: 'anthropic', id: 'anthropic', name: 'Anthropic', profile: 'anthropic_messages', base_url: 'https://api.anthropic.com', model_id: 'claude-sonnet-4-5', model_label: 'Claude Sonnet 4.5'},
-  {key: 'openrouter', id: 'openrouter', name: 'OpenRouter', profile: 'open_ai', base_url: 'https://openrouter.ai/api/v1', model_id: 'openai/gpt-4o', model_label: 'GPT-4o'},
-  {key: 'ollama', id: 'ollama', name: 'Ollama (本地)', profile: 'open_ai', base_url: 'http://127.0.0.1:11434/v1', model_id: 'qwen2.5:14b', model_label: 'Qwen 2.5 14B', local: true},
+  {key: 'deepseek', id: 'deepseek', name: 'DeepSeek', profile: 'deep_seek', base_url: 'https://api.deepseek.com'},
+  {key: 'openai', id: 'openai', name: 'OpenAI', profile: 'open_ai', base_url: 'https://api.openai.com/v1'},
+  {key: 'openai_responses', id: 'openai-responses', name: 'OpenAI Responses', profile: 'open_ai_responses', base_url: 'https://api.openai.com/v1'},
+  {key: 'anthropic', id: 'anthropic', name: 'Anthropic', profile: 'anthropic_messages', base_url: 'https://api.anthropic.com'},
+  {key: 'openrouter', id: 'openrouter', name: 'OpenRouter', profile: 'open_ai', base_url: 'https://openrouter.ai/api/v1'},
+  {key: 'ollama', id: 'ollama', name: 'Ollama (本地)', profile: 'open_ai', base_url: 'http://127.0.0.1:11434/v1', local: true},
 ]);
 const PROFILE_SHORT_LABELS = Object.freeze({
   deep_seek: 'DeepSeek',
@@ -609,7 +609,7 @@ export function emptyModelDraft(defaults = {}, id = 'model-1', key = 'm-new') {
     thinking_level_mapText: formatJson(d.thinking_level_map ?? {}),
     tools: boolOf(d.tools, true), extra: emptyExtra(d)};
 }
-export function emptyProviderDraft(providerDefaults = {}, _modelDefaults = {}, id = 'provider-1', _modelId = null, key = 'p-new') {
+export function emptyProviderDraft(providerDefaults = {}, id = 'provider-1', key = 'p-new') {
   const p = plain(providerDefaults) ? providerDefaults : {};
   return {key, id, name: textOf(p.name), enabled: boolOf(p.enabled, true), profile: textOf(p.profile), plugin: textOf(p.plugin), web_search: p.web_search === true,
     base_url: textOf(p.base_url), api_key_env: textOf(p.api_key_env), api_key_file: textOf(p.api_key_file),
@@ -619,10 +619,37 @@ export function emptyProviderDraft(providerDefaults = {}, _modelDefaults = {}, i
     headersText: formatJson(p.headers ?? {}), proxyText: formatJson(p.proxy ?? null),
     models: []};
 }
-function firstEnabledDefault(currentDraft) {
+function defaultThinkingError(provider, model, adapters) {
+  const level = textOf(model.default_thinking_level).trim();
+  if (!level || !model.thinking || !levelList(model.thinking_levels).includes(level)) return null;
+  let map;
+  try { map = parseThinkingMap(model.thinking_level_mapText); } catch { return null; }
+  const mapping = Object.hasOwn(map, level) ? map[level] : null;
+  const policy = adapterThinkingPolicy(adapters, provider.profile);
+  if (provider.profile === 'open_ai' && policy?.mode !== 'chat_effort') {
+    return '当前 Core 的 OpenAI Chat Completions 不支持配置思考挡位；请清空默认思考挡位或升级 Core。';
+  }
+  if (provider.profile === 'open_ai_responses' && policy?.mode !== 'responses_effort'
+      && !responsesContinuationEffort(mapping, level, policy)) {
+    return 'Responses 默认模型的挡位「' + shown(level)
+      + '」缺少有效的 reasoning_effort。请在该模型的「Responses 推理强度」表单中修正，不能用 thinking 布尔值或 anthropic_thinking。';
+  }
+  if (provider.profile === 'deep_seek') {
+    const builtins = ['none', 'low', 'high', 'max'];
+    if (!mapping && !builtins.includes(level)) return 'DeepSeek 默认模型的自定义思考挡位须在高级模型配置中添加映射。';
+    if (mapping?.reasoning_effort != null && !builtins.includes(mapping.reasoning_effort)) {
+      return 'DeepSeek 默认模型的 reasoning_effort 仅支持 none、low、high、max。';
+    }
+  }
+  return null;
+}
+function firstEnabledDefault(currentDraft, adapters) {
   for (const provider of currentDraft?.providers ?? []) {
     if (provider.enabled === false || !textOf(provider.id).trim()) continue;
-    const model = (provider.models ?? []).find(item => item.enabled !== false && textOf(item.id).trim());
+    const model = (provider.models ?? []).find(item => item.enabled !== false
+      && textOf(item.id).trim()
+      && !(provider.profile === 'deep_seek' && item.extra?.vision_enabled === true)
+      && !defaultThinkingError(provider, item, adapters));
     if (model) return {provider_id: provider.id, model_id: model.id};
   }
   return null;
@@ -933,26 +960,8 @@ export function validateDraft(draft, limits = null, adapters = null) {
         if (!provider || !model) errors.push('默认模型引用了不存在的服务商 / 模型');
         else if (!provider.enabled || !model.enabled) errors.push('默认模型必须指向启用的服务商和模型');
         else {
-          const level = textOf(model.default_thinking_level).trim();
-          let map;
-          try { map = parseThinkingMap(model.thinking_level_mapText); } catch { /* Already reported above. */ }
-          if (level && model.thinking && map && levelList(model.thinking_levels).includes(level)) {
-            const mapping = Object.hasOwn(map, level) ? map[level] : null;
-            const policy = adapterThinkingPolicy(adapters, provider.profile);
-            if (provider.profile === 'open_ai' && policy?.mode !== 'chat_effort') {
-              errors.push('当前 Core 的 OpenAI Chat Completions 不支持配置思考挡位；请清空默认思考挡位或升级 Core。');
-            } else if (provider.profile === 'open_ai_responses' && policy?.mode !== 'responses_effort'
-                && !responsesContinuationEffort(mapping, level, policy)) {
-              errors.push('Responses 默认模型的挡位「' + shown(level)
-                + '」缺少有效的 reasoning_effort。请在该模型的「Responses 推理强度」表单中修正，不能用 thinking 布尔值或 anthropic_thinking。');
-            } else if (provider.profile === 'deep_seek') {
-              const builtins = ['none', 'low', 'high', 'max'];
-              if (!mapping && !builtins.includes(level)) errors.push('DeepSeek 默认模型的自定义思考挡位须在高级模型配置中添加映射。');
-              else if (mapping?.reasoning_effort != null && !builtins.includes(mapping.reasoning_effort)) {
-                errors.push('DeepSeek 默认模型的 reasoning_effort 仅支持 none、low、high、max。');
-              }
-            }
-          }
+          const thinkingError = defaultThinkingError(provider, model, adapters);
+          if (thinkingError) errors.push(thinkingError);
         }
       }
     }
@@ -1423,6 +1432,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     const provider = draft.providers.find(item => item.key === providerKey);
     const dialog = $('settings-discovery-dialog');
     if (!provider || !dialog) return false;
+    cancelAutoDiscovery();
     discoveryGeneration += 1;
     clearDiscoveryKey();
     const needsKey = providerNeedsDiscoveryKey(provider);
@@ -1573,12 +1583,29 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       }
     }
   }
-  function cancelAutoDiscovery() { autoDiscoveryGeneration += 1; }
+  const AUTO_DISCOVERING_STATUS = '已粘贴 API 密钥，正在自动检测可用模型…';
+  const pasteTimers = new Set();
+  function clearPasteTimers() {
+    for (const timer of pasteTimers) clearTimeout(timer);
+    pasteTimers.clear();
+  }
+  function cancelAutoDiscovery({clearStatus = false} = {}) {
+    autoDiscoveryGeneration += 1;
+    clearPasteTimers();
+    if (clearStatus && $('settings-status')?.textContent === AUTO_DISCOVERING_STATUS) {
+      status('settings-status', '');
+    }
+  }
   async function autoDiscoverFirstModel(providerKey, pastedKey) {
-    if (busy !== null || !draft || !state.authenticated) return false;
+    if (busy !== null || providerRefreshRequired || !draft || !state.authenticated) return false;
+    if (activeTab !== 'provider' || discovery) return false;
     if (!modelDiscoverySupported(state) || !plain(providerDefaults?.model)) return false;
     const provider = draft.providers.find(item => item.key === providerKey);
     if (!provider || provider.models.length > 0) return false;
+    if (newProviderKeys.get(providerKey)?.unconfirmedBaseUrl) {
+      status('settings-status', '请先确认接口地址，再点击「发现模型」或手动「添加模型」。');
+      return false;
+    }
     if (!provider.id || !ID_PATTERN.test(provider.id) || !textOf(provider.profile).trim()) return false;
     if (!validBaseUrl(provider.base_url, limitValue(providerLimits, 'max_base_url_bytes'))) return false;
     const key = String(pastedKey ?? '').trim();
@@ -1589,17 +1616,21 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     const profile = provider.profile;
     const targetKey = discoveryTargetKey(provider.profile, provider.base_url);
     const stillCurrent = () => generation === autoDiscoveryGeneration && state.authenticated
-      && epoch === providerEpoch() && busy === null && modelDiscoverySupported(state)
+      && epoch === providerEpoch() && busy === null && !providerRefreshRequired
+      && activeTab === 'provider' && !discovery && modelDiscoverySupported(state)
       && !!draft?.providers?.some(item => item.key === providerKey && item.id === providerId
         && discoveryTargetKey(item.profile, item.base_url) === targetKey && item.models.length === 0);
-    status('settings-status', '已粘贴 API 密钥，正在自动检测可用模型…');
+    status('settings-status', AUTO_DISCOVERING_STATUS);
     try {
       const result = await callGlobalOrScopedRpc(state, rpc, 'provider.models.discover',
         {provider_id: providerId, profile, base_url: provider.base_url, api_key: key}, DISCOVERY_RPC_TIMEOUT_MS);
       if (!stillCurrent()) return false;
       const maxIdBytes = limitValue(providerLimits, 'max_id_bytes');
       const normalized = normalizeDiscoveryResult(result, {maxIdBytes: maxIdBytes ?? 128});
-      if (normalized.provider_id !== providerId || normalized.profile !== profile) return false;
+      if (normalized.provider_id !== providerId || normalized.profile !== profile) {
+        status('settings-status', '自动检测结果与当前服务商不匹配，可点击「发现模型」或手动「添加模型」。');
+        return false;
+      }
       const targetProvider = draft.providers.find(item => item.key === providerKey);
       if (!targetProvider || targetProvider.models.length > 0 || !plain(providerDefaults?.model)) return false;
       const usedIds = new Set(targetProvider.models.map(model => textOf(model.id)));
@@ -1620,14 +1651,28 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
         status('settings-status', '未检测到可用模型，可点击「发现模型」或手动「添加模型」。');
         return false;
       }
-      collapsedProviders.delete(targetProvider.key);
-      railProviderKey = targetProvider.key; railModelKey = null;
-      recomputeDirty(); renderProviders(); renderDefaults();
+      const view = providerViews.get(targetProvider.key);
+      if (view) {
+        view.setCollapsed(false);
+        view.refreshModels();
+        selectRailProvider(targetProvider.key, null);
+        renderProviderRail();
+      } else {
+        collapsedProviders.delete(targetProvider.key);
+        railProviderKey = targetProvider.key; railModelKey = null;
+        renderProviders();
+      }
+      recomputeDirty(); renderDefaults();
       status('settings-status', '已自动检测到 ' + normalized.models.length + ' 个模型，并添加了第一个「'
         + (addedModel.label || addedModel.id) + '」（点「发现模型」可添加更多）。', 'is-ok');
       return true;
     } catch (error) {
-      if (error?.status === 401) { onError(error, 'settings-status'); return false; }
+      if (error?.status === 401) {
+        if (epoch === providerEpoch() && state.authenticated) {
+          onError({status: 401, message: '登录已失效，请重新登录'}, 'settings-status');
+        }
+        return false;
+      }
       if (!stillCurrent()) return false;
       status('settings-status', '自动检测模型未成功：' + redactedDiscoveryError(error, key).slice(0, 300)
         + '（可修正接口地址后点「发现模型」或手动「添加模型」）。');
@@ -1832,7 +1877,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     if (min !== null) input.min = String(min);
     if (max !== null) input.max = String(max);
     if (maxLength !== null) input.maxLength = maxLength;
-    input.oninput = event => onInput(event.target.value);
+    input.oninput = event => onInput(event.target.value, event);
     wrap.append(label, input);
     if (hint) { wrap.append(el(doc, 'p', 'hint', hint)); input.title = hint; }
     parent.append(wrap); return input;
@@ -1960,8 +2005,12 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       if (savedSearchReview?.key === provider.key) savedSearchReview = null;
       syncSearchPolicyControl(provider);
     }
+    if (field === 'base_url') {
+      const meta = newProviderKeys.get(providerKey);
+      if (meta?.unconfirmedBaseUrl) meta.unconfirmedBaseUrl = false;
+    }
     if (field === 'id' || field === 'profile' || field === 'base_url') {
-      cancelAutoDiscovery();
+      cancelAutoDiscovery({clearStatus: true});
       if (discovery && discovery.providerKey === providerKey) {
         closeDiscovery({silent: true});
         status('settings-status', '服务商目标已编辑；请重新打开“发现模型”。', 'is-ok');
@@ -2035,7 +2084,8 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     const profileTag = PROFILE_SHORT_LABELS[provider.profile];
     if (profileTag) badges.append(el(doc, 'span', 'badge', profileTag));
     const enabledModels = provider.models.filter(m => m.enabled !== false).length;
-    badges.append(el(doc, 'span', 'badge', `${enabledModels}/${provider.models.length} 模型`));
+    const modelsBadge = el(doc, 'span', 'badge', `${enabledModels}/${provider.models.length} 模型`);
+    badges.append(modelsBadge);
     const probeInfo = probeStates.get(provider.key);
     if (probeInfo?.text) badges.append(el(doc, 'span', 'badge ' + (probeInfo.kind || ''), probeInfo.text));
     identity.append(badges);
@@ -2123,14 +2173,21 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       {placeholder: 'https://api.example.com/v1', maxLength: limitValue(providerLimits, 'max_base_url_bytes'),
        hint: 'Anthropic 可只填域名；自定义网关填完整路径。'});
     let pastePending = false, pasteTimer = null;
+    const clearOwnPasteTimer = () => {
+      if (pasteTimer !== null) {
+        clearTimeout(pasteTimer);
+        pasteTimers.delete(pasteTimer);
+        pasteTimer = null;
+      }
+    };
     const apiKey = textField(grid, fieldId(provider, 'api-key'), 'API 密钥（直填）', '',
-      value => {
+      (value, event) => {
         if (!credentialsAvailable()) return;
-        const fromPaste = pastePending;
+        const fromPaste = pastePending || event?.inputType === 'insertFromPaste';
         pastePending = false;
-        if (pasteTimer !== null) { clearTimeout(pasteTimer); pasteTimer = null; }
+        clearOwnPasteTimer();
         if (value) { pendingKeys.set(provider.key, value); clearCredentialKeys.delete(provider.key); }
-        else { pendingKeys.delete(provider.key); cancelAutoDiscovery(); }
+        else { pendingKeys.delete(provider.key); cancelAutoDiscovery({clearStatus: true}); }
         syncCredentialDot(provider);
         recomputeDirty();
         if (fromPaste && value && provider.models.length === 0) {
@@ -2148,25 +2205,25 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     apiKey.disabled = !canEditCredentials;
     apiKey.value = '';
     if (canEditCredentials && canDiscoverModels && typeof apiKey.addEventListener === 'function') {
-      apiKey.addEventListener('paste', event => {
+      apiKey.addEventListener('paste', () => {
         pastePending = true;
-        const pastedText = typeof event?.clipboardData?.getData === 'function'
-          ? event.clipboardData.getData('text') : '';
-        if (pasteTimer !== null) clearTimeout(pasteTimer);
+        clearOwnPasteTimer();
         pasteTimer = setTimeout(() => {
+          pasteTimers.delete(pasteTimer);
           pasteTimer = null;
           if (!pastePending) return;
           pastePending = false;
-          const candidate = apiKey.value || pastedText;
-          if (!candidate || provider.models.length > 0) return;
-          if (!pendingKeys.has(provider.key)) {
-            pendingKeys.set(provider.key, candidate);
-            clearCredentialKeys.delete(provider.key);
-            syncCredentialDot(provider);
-            recomputeDirty();
-          }
+          if (!credentialsAvailable() || busy !== null || !isOpen()
+              || !draft?.providers?.includes(provider)) return;
+          const candidate = apiKey.value;
+          if (!candidate || !candidate.trim() || provider.models.length > 0) return;
+          pendingKeys.set(provider.key, candidate);
+          clearCredentialKeys.delete(provider.key);
+          syncCredentialDot(provider);
+          recomputeDirty();
           void autoDiscoverFirstModel(provider.key, candidate);
         }, 0);
+        pasteTimers.add(pasteTimer);
       });
     }
     // Provider switches are one coherent block instead of loose grid cells.
@@ -2233,8 +2290,15 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     addModelBtn.title = addModelBtn.disabled ? 'Core 未提供默认模型模板' : '';
     modelsHead.append(addModelBtn); modelsColumn.append(modelsHead);
     const modelsHost = el(doc, 'div', 'settings-models');
-    if (!provider.models.length) modelsHost.append(el(doc, 'p', 'empty', '[空]'));
-    for (const model of provider.models) modelsHost.append(modelNode(provider, model));
+    function refreshModels() {
+      const enabledCount = provider.models.filter(m => m.enabled !== false).length;
+      modelsBadge.textContent = `${enabledCount}/${provider.models.length} 模型`;
+      const nodes = provider.models.length
+        ? provider.models.map(model => modelNode(provider, model))
+        : [el(doc, 'p', 'empty', '[空]')];
+      modelsHost.replaceChildren(...nodes);
+    }
+    refreshModels();
     const footer = el(doc, 'footer', 'settings-provider-footer');
     const collapse = el(doc, 'button', 'settings-provider-toggle', '收起此服务商');
     collapse.type = 'button';
@@ -2244,7 +2308,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     footer.append(collapse);
     modelsColumn.append(modelsHost);
     body.append(setup, modelsColumn, footer);
-    providerViews.set(provider.key, {card, body, toggle, setCollapsed});
+    providerViews.set(provider.key, {card, body, toggle, setCollapsed, refreshModels});
     card.append(body);
     return card;
   }
@@ -2458,6 +2522,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
   }
   function clearProviderCredentials(providerKey) {
     if (busy || !credentialsAvailable()) return;
+    cancelAutoDiscovery();
     pendingKeys.delete(providerKey);
     clearCredentialKeys.add(providerKey);
     recomputeDirty();
@@ -2545,6 +2610,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     list.replaceChildren(...rows);
   }
   function renderProviders() {
+    clearPasteTimers();
     const host = $('settings-providers');
     providerViews.clear(); modelViews.clear();
     if (!host) { syncProviderRail(); return; }
@@ -2642,7 +2708,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       return;
     }
     const providerId = uniqueId(preset.id, new Set(draft.providers.map(provider => provider.id)));
-    const provider = emptyProviderDraft(providerDefaults.provider, providerDefaults.model, providerId, null, nextKey('p'));
+    const provider = emptyProviderDraft(providerDefaults.provider, providerId, nextKey('p'));
     provider.name = preset.name;
     provider.profile = preset.profile;
     provider.base_url = preset.base_url;
@@ -2668,8 +2734,8 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
       return;
     }
     const providerId = uniqueId('provider-1', new Set(draft.providers.map(provider => provider.id)));
-    const provider = emptyProviderDraft(providerDefaults.provider, providerDefaults.model, providerId, null, nextKey('p'));
-    newProviderKeys.set(provider.key, {defaultBefore: draft.default ? {...draft.default} : null});
+    const provider = emptyProviderDraft(providerDefaults.provider, providerId, nextKey('p'));
+    newProviderKeys.set(provider.key, {defaultBefore: draft.default ? {...draft.default} : null, unconfirmedBaseUrl: true});
     collapsedProviders.delete(provider.key);
     railProviderKey = provider.key; railModelKey = null;
     draft.providers.push(provider);
@@ -2679,6 +2745,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
   }
   function addModel(providerKey) {
     if (busy || !draft) return;
+    cancelAutoDiscovery({clearStatus: true});
     if (!plain(providerDefaults?.model)) {
       status('settings-status', 'Core 未提供默认模型模板；禁止新增模型，请升级 Core 或重新读取。', 'is-error');
       return;
@@ -2888,7 +2955,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     if (providerRefreshRequired) { status('settings-status', '服务商保存结果或目录尚未确认；请先“重新读取”再写入。', 'is-error'); return; }
     if (!loaded || !draft) { status('settings-status', '请先读取服务商设置再保存。', 'is-error'); return; }
     const hasDefault = Boolean(textOf(draft.default?.provider_id).trim() || textOf(draft.default?.model_id).trim());
-    const autoDefault = hasDefault ? null : firstEnabledDefault(draft);
+    const autoDefault = hasDefault ? null : firstEnabledDefault(draft, adapterCapabilities);
     const draftToSave = autoDefault ? {...draft, default: autoDefault} : draft;
     const errors = validateDraft(draftToSave, providerLimits, adapterCapabilities);
     if (errors.length) {
@@ -3254,6 +3321,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
   }
   function selectTab(tab) {
     if (tab === activeTab || !availableTabs().includes(tab)) return;
+    if (activeTab === 'provider') cancelAutoDiscovery();
     activeTab = tab;
     status('settings-status', '');
     renderTabs();
@@ -3313,6 +3381,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     if (lastDiscoveryCapability !== null && lastDiscoveryCapability !== discoveryCapability) {
       discoveryCapabilityChanged = true;
       if (!discoveryCapability) {
+        cancelAutoDiscovery({clearStatus: true});
         const hadDiscovery = !!discovery;
         closeDiscovery({silent: true});
         if (hadDiscovery) status('settings-status', '服务端不再声明 provider.models.discover；发现功能已禁用，服务商设置仍可保存。', 'is-ok', {autoClearMs: 0});
@@ -3340,6 +3409,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
     lastConnectionEpoch = connectionEpoch;
     const tabs = availableTabs();
     if (!tabs.length) {
+      cancelAutoDiscovery();
       if (isOpen()) close(true);
       // Capabilities can disappear after a Core restart/upgrade. Invalidate any
       // in-flight provider get as well as clearing the current generation.

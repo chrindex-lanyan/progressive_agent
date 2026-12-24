@@ -23,6 +23,19 @@ function fixture(t){
     tick(ms=1000){time+=ms;for(const fn of [...callbacks.values()])fn();}};
 }
 
+test('manual compaction keeps a stopped conversation distinct from a stopping run',t=>{
+  const {state,view,node}=fixture(t);
+  state.data.controls.user_stopped=true;
+  state.data.usage={compaction:{manual_running:true}};
+  view.render();
+  assert.equal(node('run-activity').dataset.state,'compacting');
+  assert.match(node('run-activity-label').textContent,/压缩上下文/);
+  state.data.usage.compaction.manual_running=false;
+  state.data.active_run_id=null;
+  view.render();
+  assert.equal(node('run-activity').dataset.state,'stopped');
+});
+
 test('run activity uses the matching durable run, ticks locally and retains one spinner/timer',t=>{
   const f=fixture(t),{state,view,node}=f;
   state.data.runs.push({id:'old-run',status:'completed',created_at:new Date(NOW-86400000).toISOString()});

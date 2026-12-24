@@ -231,8 +231,11 @@ export function createBlackboardView(state,{rpc,onUnauthorized,document:doc=glob
     (state.sessionLifecycleRevocation?.lifecycle==='archived' && currentSession(state,state.sessionLifecycleRevocation));
   const available=()=>!!(state.authenticated && state.session?.id && state.capabilities.has(method) && !removed());
   const canEdit=()=>available() && state.capabilities.has(setMethod) && !archived();
-  const key=()=>JSON.stringify([available(),canEdit(),state.workspaceId,state.session?.id,state.epoch,state.connectionEpoch]);
-  let scope, request, pending=false, enabled=false, pendingEnabled=null, content='', lineCount=0, saving=false, editing=false, dirtyRefresh=false;
+  const boardKey=()=>JSON.stringify([available(),canEdit(),state.workspaceId,state.session?.id,state.epoch]);
+  const key=()=>boardKey()+':'+state.connectionEpoch;
+  let scope, boardScope, request, pending=false, enabled=false, pendingEnabled=null, content='', lineCount=0, saving=false, editing=false, dirtyRefresh=false;
+  let lifecycleBusy=false;
+  const locked=()=>saving || lifecycleBusy;
   function statusSummary() {
     if (!enabled) return lineCount ? '已有 ' + lineCount + ' 行' : '';
     return lineCount ? '@blackboard.md · ' + lineCount + ' 行' : '[空] · @blackboard.md';
@@ -264,12 +267,12 @@ export function createBlackboardView(state,{rpc,onUnauthorized,document:doc=glob
     else fitPreview();
   }
   function syncControls() {
-    if (toggle) { toggle.checked=pendingEnabled??enabled; toggle.disabled=saving || !canEdit(); }
+    if (toggle) { toggle.checked=pendingEnabled??enabled; toggle.disabled=locked() || !canEdit(); }
     const allowWrite=enabled && canEdit();
-    if (editBtn) { editBtn.hidden=!allowWrite || editing; editBtn.disabled=saving; }
-    if (saveBtn) { saveBtn.hidden=!editing; saveBtn.disabled=saving; }
-    if (cancelBtn) { cancelBtn.hidden=!editing; cancelBtn.disabled=saving; }
-    if (editor) { editor.hidden=!editing; editor.disabled=saving; }
+    if (editBtn) { editBtn.hidden=!allowWrite || editing; editBtn.disabled=locked(); }
+    if (saveBtn) { saveBtn.hidden=!editing; saveBtn.disabled=locked() || !!request; }
+    if (cancelBtn) { cancelBtn.hidden=!editing; cancelBtn.disabled=locked(); }
+    if (editor) { editor.hidden=!editing; editor.disabled=locked(); }
     if (preview) { preview.hidden=editing || !content; }
     scheduleFit();
   }
@@ -288,31 +291,58 @@ export function createBlackboardView(state,{rpc,onUnauthorized,document:doc=glob
     if (!enabled) editing=false;
     renderContent();
   }
-  async function read() {
-    if (editing) { dirtyRefresh=true; return; }
+  async function read(reconnecting=false) {
+    if (editing && !reconnecting) { dirtyRefresh=true; return; }
     if (request) { pending=true; return; }
     const id=state.session.id, controller=new AbortController(); request=controller;
+    if (editing) syncControls();
     const current=()=>request===controller && key()===scope;
     try {
       const result=await rpc.call(method,{session_id:id},undefined,controller.signal);
       if (!current()) return;
       if (result?.session_id!==id || typeof result.content!=='string') throw Error('invalid board');
+      if (editing) {
+        dirtyRefresh=true;
+        status.textContent=result.content!==content || result.enabled!==enabled
+          ? '大黑板已在其他位置更新。保存会覆盖原文，取消编辑可查看最新内容。' : statusSummary();
+        return;
+      }
       applyBoard(result);
     } catch(error) {
       if (!current()) return;
-      content=''; lineCount=0; editing=false;
-      if (preview) preview.replaceChildren();
-      syncControls();
-      status.textContent='当前无法读取会话大黑板。';
-      if ([401,403,404].includes(error?.status)) pending=false;
+      const accessLost=[401,403,404].includes(error?.status);
+      if (editing && !accessLost) {
+        dirtyRefresh=true;
+        status.textContent='暂时无法核对大黑板最新内容，已保留草稿。';
+      } else {
+        content=''; lineCount=0; editing=false; enabled=false;
+        if (editor) editor.value='';
+        if (preview) preview.replaceChildren();
+        syncControls();
+        status.textContent='当前无法读取会话大黑板。';
+      }
+      if (accessLost) pending=false;
       if (error?.status===401) onUnauthorized?.(error);
     } finally {
-      if (current()) { request=null; if (pending) { pending=false; void read(); } }
+      if (current()) {
+        request=null;
+        if (editing) syncControls();
+        if (pending) { pending=false; void read(); }
+      }
     }
   }
+  // Compare the textarea's own values so CRLF normalization isn't an edit.
+  let originalText='';
+  function dirtyDraft() {
+    return editing && editor.value!==originalText ? editor.value : null;
+  }
   async function changeMode() {
-    if (!toggle || saving || !canEdit()) return;
+    if (!toggle || locked() || !canEdit()) return;
     const id=state.session.id, captured=scope, target=!!toggle.checked;
+    if (!target && dirtyDraft()!==null && !doc.defaultView.confirm('大黑板有未保存修改。确定放弃修改并停用大黑板？')) {
+      toggle.checked=enabled;
+      return;
+    }
     saving=true; pendingEnabled=target; syncControls();
     try {
       const result=await rpc.call(setMethod,{session_id:id,enabled:target});
@@ -328,19 +358,19 @@ export function createBlackboardView(state,{rpc,onUnauthorized,document:doc=glob
     }
   }
   function beginEdit() {
-    if (!enabled || !canEdit() || saving || !editor) return;
-    editing=true; dirtyRefresh=false; editor.value=content;
+    if (!enabled || !canEdit() || locked() || !editor) return;
+    editing=true; dirtyRefresh=false; editor.value=content; originalText=editor.value;
     syncControls();
     editor.focus?.();
   }
   function cancelEdit() {
-    if (!editing || saving) return;
+    if (!editing || locked()) return;
     editing=false;
     renderContent();
     if (dirtyRefresh) { dirtyRefresh=false; void read(); }
   }
   async function saveEdit() {
-    if (!editing || saving || !canEdit() || !editor) return;
+    if (!editing || locked() || request || !canEdit() || !editor) return;
     const id=state.session.id, captured=scope, nextText=editor.value;
     saving=true; syncControls();
     try {
@@ -372,8 +402,15 @@ export function createBlackboardView(state,{rpc,onUnauthorized,document:doc=glob
     if (panel) observer.observe(panel);
   }
   function sync() {
-    const next=key(); if (next===scope) return;
-    scope=next; request?.abort(); request=null; pending=false; saving=false; enabled=false; pendingEnabled=null; content=''; lineCount=0; editing=false; dirtyRefresh=false;
+    const next=key(), busy=state.busy.has('lifecycle');
+    if (next===scope && busy===lifecycleBusy) return;
+    lifecycleBusy=busy;
+    if (next===scope) return syncControls();
+    scope=next; request?.abort(); request=null; pending=false; saving=false; pendingEnabled=null;
+    // A new socket invalidates old reads, but the editor still belongs to this board.
+    if (editing && canEdit() && boardScope===boardKey()) return read(true);
+    boardScope=boardKey();
+    enabled=false; content=''; lineCount=0; editing=false; dirtyRefresh=false;
     panel.hidden=!available();
     if (preview) preview.replaceChildren();
     if (editor) editor.value='';
@@ -382,7 +419,7 @@ export function createBlackboardView(state,{rpc,onUnauthorized,document:doc=glob
     if (!panel.hidden) return read();
   }
   function invalidate(){ if (key()!==scope) return sync(); if (available()) return read(); }
-  return {sync,invalidate};
+  return {sync,invalidate,dirtyDraft};
 }
 
 const AUTO_CONTINUE_SET = 'session.auto_continue.set';
@@ -393,6 +430,23 @@ const AUTO_CONTINUE_LABELS = new Map([
   ['blocked', '已阻塞'],
   ['exhausted', '已达上限'],
 ]);
+
+function autoContinueActivity(data) {
+  if (data.pending_question_id) return {label: '等待回答'};
+  if (data.pending_approval_id) return {label: '等待审批'};
+  if (data.active_run_id) return {label: '主控运行中'};
+  const members = Array.isArray(data.auto_continue_waiting_members)
+    ? data.auto_continue_waiting_members.filter(name => typeof name === 'string' && name.trim()) : [];
+  if (members.length) {
+    const first = Array.from(members[0]);
+    const name = first.length > 8 ? first.slice(0, 8).join('') + '…' : members[0];
+    return {
+      label: '等待成员 ' + name + (members.length > 1 ? ` 等 ${members.length} 人` : ''),
+      title: '等待成员：' + members.join('、'),
+    };
+  }
+  return {label: data.active_run_id === null ? '主控空闲' : ''};
+}
 
 // Single pinned control row at the top of the Tasks tab; hidden whenever idle.
 export function createAutoContinueView(state, {rpc, onUnauthorized, onError, onRefresh, document: doc = globalThis.document}) {
@@ -425,14 +479,15 @@ export function createAutoContinueView(state, {rpc, onUnauthorized, onError, onR
     const used = Number.isSafeInteger(ac.rounds_used) ? ac.rounds_used : 0;
     const max = Number.isSafeInteger(ac.max_rounds) ? ac.max_rounds : 0;
     const reason = typeof ac.reason === 'string' ? ac.reason : '';
+    const activity = status === 'active' ? autoContinueActivity(state.data) : null;
     if (badge) {
       badge.textContent = AUTO_CONTINUE_LABELS.get(status);
       badge.dataset.state = status;
     }
     if (meta) {
-      meta.textContent = max > 0 ? `${used}/${max} 轮` : '';
+      meta.textContent = [max > 0 ? `${used}/${max} 轮` : '', activity?.label].filter(Boolean).join(' · ');
     }
-    bar.title = reason;
+    bar.title = activity?.title ?? reason;
     const controllable = canControl();
     if (pauseBtn) {
       if (status === 'active') {

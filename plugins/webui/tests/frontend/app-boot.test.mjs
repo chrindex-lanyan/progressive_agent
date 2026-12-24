@@ -294,6 +294,7 @@ test('app.mjs loads cleanly and auto-reenters on refresh when cookie session is 
     assert.equal(typeof byId.get('settings-save').onclick, 'function', 'post-line-609 settings handler must be bound');
 
     // Exercise logout flow (including logoutLocal) to verify no null DOM dereferences.
+    assert.equal(byId.get('logout-btn').hidden, false);
     byId.get('logout-btn').click();
     for (let i = 0; i < 10; i++) {
       await new Promise(r => setTimeout(r, 5));
@@ -302,6 +303,7 @@ test('app.mjs loads cleanly and auto-reenters on refresh when cookie session is 
     assert.equal(byId.get('login-view').hidden, false, 'logout must reveal login view');
     assert.equal(byId.get('app-view').hidden, true, 'logout must hide app view');
     assert.ok(calls.includes('POST /api/logout'), 'logout must post /api/logout');
+    assert.equal(byId.get('login-message').textContent, '已退出');
   } finally {
     for (const [k, desc] of Object.entries(prev)) {
       if (desc) Object.defineProperty(globalThis, k, desc);
@@ -324,7 +326,9 @@ test('rpc.version retries once on transient HTTP 503 during page refresh', async
   assert.equal(info.workbench, true);
 });
 
-test('app.mjs automatically loads workspace files when inspector is opened during cold workbench boot', async () => {
+for (const desktop of [true, false]) test('workbench boot loads files and guards editor drafts on ' + (desktop ? 'desktop' : 'web'), async t => {
+  // Desktop has no logout action to stop the workbench polling timers.
+  t.mock.timers.enable({apis: ['setInterval']});
   const byId = new Map();
   const byClass = new Map();
   const doc = {
@@ -381,7 +385,7 @@ test('app.mjs automatically loads workspace files when inspector is opened durin
     default: true,
   };
   const calls = [];
-  let releaseOpen;
+  let releaseOpen, onCreate;
   const openGate = new Promise(resolve => { releaseOpen = resolve; });
   const rpcJson = (body, id) => ({
     ok: true,
@@ -401,13 +405,23 @@ test('app.mjs automatically loads workspace files when inspector is opened durin
       if (payload.method === 'workbench.info') return rpcJson({capabilities: ['workbench.list', 'workbench.info', 'workbench.open']}, payload.id);
       if (payload.method === 'workbench.open') {
         await openGate;
-        return rpcJson({workspace: row}, payload.id);
+        return rpcJson({workspace: {...row, id: payload.params.workspace_id}}, payload.id);
       }
       if (payload.method === 'system.info') {
         return rpcJson({
           version: '0.1.0',
-          capabilities: ['workspace.files.list', 'workspace.files.read', 'workspace.get'],
+          capabilities: ['workspace.files.list', 'workspace.files.read', 'workspace.files.write', 'workspace.get', 'session.get',
+            'session.blackboard.list', 'session.blackboard.set', 'session.create'],
         }, payload.id);
+      }
+      if (payload.method === 'session.get') {
+        return rpcJson({id: payload.params.session_id, title: 'Session'}, payload.id);
+      }
+      if (payload.method === 'session.blackboard.list') {
+        return rpcJson({session_id: payload.params.session_id, enabled: true, content: 'saved'}, payload.id);
+      }
+      if (payload.method === 'session.create') {
+        return rpcJson(await onCreate(), payload.id);
       }
       if (payload.method === 'workspace.files.list') {
         return rpcJson({
@@ -419,6 +433,12 @@ test('app.mjs automatically loads workspace files when inspector is opened durin
           truncated: false,
           total_seen: 2,
         }, payload.id);
+      }
+      if (payload.method === 'workspace.files.read') {
+        return rpcJson({path: 'README.md', encoding: 'utf8', content: 'hello', writable: true, sha256: 'a'.repeat(64)}, payload.id);
+      }
+      if (payload.method === 'workspace.files.write') {
+        return rpcJson({bytes: 5, sha256: 'b'.repeat(64)}, payload.id);
       }
       if (payload.method === 'workspace.get') {
         return rpcJson({workspace: {workspace_id: wid, lifecycle: 'active'}, running_session_ids: [], pending_approval_session_ids: []}, payload.id);
@@ -445,14 +465,22 @@ test('app.mjs automatically loads workspace files when inspector is opened durin
       clear: () => map.clear(),
     };
   };
+  let beforeUnload, hashChange, pageHide;
   const win = {
     document: doc,
+    webkit: desktop ? {messageHandlers: {paDesktopWindow: {postMessage() {}}}} : undefined,
     location: {hash: '#workspace=' + wid, pathname: '/', search: '', protocol: 'http:', host: '127.0.0.1:8787', reload() {}},
-    history: {state: null, pushState() {}, replaceState() {}},
+    history: {state: null, pushState() {}, replaceState(_state, _title, url) {
+      if (url) win.location.hash = new URL(url, 'http://localhost/').hash;
+    }},
     localStorage: storage(),
     sessionStorage: storage(),
     matchMedia: () => ({matches: false, addEventListener() {}, removeEventListener() {}}),
-    addEventListener() {},
+    addEventListener(type, handler) {
+      if (type === 'beforeunload') beforeUnload = handler;
+      if (type === 'pagehide') pageHide = handler;
+      if (type === 'hashchange') hashChange = handler;
+    },
     removeEventListener() {},
     confirm: () => true,
     innerWidth: 1280,
@@ -512,9 +540,130 @@ test('app.mjs automatically loads workspace files when inspector is opened durin
     const treeText = collectText(byId.get('wf-tree'));
     assert.ok(treeText.includes('src') && treeText.includes('README.md'), 'file tree should render entries without manual refresh, got: ' + treeText);
 
+    const switchSession = async id => {
+      win.location.hash = '#workspace=' + wid + '&session=' + id;
+      hashChange();
+      await new Promise(resolve => setTimeout(resolve, 0));
+    };
+    const first = '59bd3cb2-fa29-405a-b50c-7e784b8960d9';
+    const second = '7809361e-2735-4115-bde6-9631e3392d22';
+    await switchSession(first);
+    await switchSession(second);
+    byId.get('inspector-toggle').click();
+    assert.equal(byId.get('inspector').hidden, true);
+    await switchSession(first);
+    assert.equal(byId.get('inspector').hidden, false, 'restore expanded inspector');
+    await switchSession(second);
+    assert.equal(byId.get('inspector').hidden, true, 'restore collapsed inspector');
+    await switchSession(first);
+    assert.equal(byId.get('wf-shell').hidden, false);
+
+    const descendants = node => [node, ...node.children.flatMap(descendants)];
+    const unloadBlocked = () => {
+      let blocked = false;
+      beforeUnload({preventDefault() { blocked = true; }});
+      return blocked;
+    };
+    const board = byId.get('blackboard-editor');
+    const prompts = [];
+    win.confirm = message => { prompts.push(message); return false; };
+    byId.get('blackboard-edit-btn').click();
+    assert.equal(board.value, 'saved');
+    assert.equal(unloadBlocked(), false);
+    await switchSession(second);
+    assert.equal(prompts.length, 0, 'opening an editor alone is not an edit');
+    byId.get('blackboard-edit-btn').click();
+    board.value = '';
+    assert.equal(unloadBlocked(), true);
+    await switchSession(first);
+    assert.equal(prompts.length, 1);
+    assert.match(prompts[0], /大黑板/);
+    assert.ok(win.location.hash.endsWith(second), 'cancelled session change restores the link');
+    assert.equal(board.hidden, false);
+    assert.equal(board.value, '');
+    const create = () => descendants(byId.get('workbench-list')).find(n => 'workspaceNewSession' in n.dataset).click();
+    create();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(prompts.length, 2);
+    assert.ok(!calls.includes('RPC session.create'), 'cancel before creating a session');
+    win.confirm = message => { prompts.push(message); return !message.includes('切换会话'); };
+    onCreate = () => { board.value = 'new edit'; return {id: first}; };
+    create();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(prompts.length, 4, 'editing during creation needs another confirmation');
+    assert.equal(board.value, 'new edit');
+    assert.ok(win.location.hash.endsWith(second));
+    onCreate = () => ({id: first});
+    create();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(prompts.length, 5, 'unchanged draft is confirmed only once');
+    assert.ok(win.location.hash.endsWith(first));
+    assert.equal(unloadBlocked(), false);
+
+    const actions = () => descendants(byId.get('wf-viewer-actions'));
+    descendants(byId.get('wf-tree')).find(n => n.dataset.path === 'README.md').click();
+    for (let i = 0; i < 20 && !actions().some(n => n.id === 'wf-edit-btn'); i++) {
+      await new Promise(r => setTimeout(r, 5));
+    }
+    actions().find(n => n.id === 'wf-edit-btn').click();
+    assert.equal(unloadBlocked(), false);
+    const editor = byId.get('wf-editor');
+    editor.value = 'draft'; editor.oninput();
+    assert.equal(unloadBlocked(), true);
+    assert.equal(unloadBlocked(), true, 'cancelled leave keeps the prompt active');
+    actions().find(n => n.id === 'wf-save-btn').click();
+    for (let i = 0; i < 20 && unloadBlocked(); i++) await new Promise(r => setTimeout(r, 5));
+    assert.equal(unloadBlocked(), false, 'saving clears the unload prompt');
+
+    editor.value = 'new text'; editor.oninput();
+    win.confirm = message => { prompts.push(message); return false; };
+    await switchSession(second);
+    assert.ok(win.location.hash.endsWith(second), 'file edits do not prevent switching sessions in this workspace');
+    assert.equal(editor.value, 'new text');
+    byId.get('blackboard-edit-btn').click();
+    board.value = 'board draft';
+    const otherWorkspace = '#workspace=ec6d3066-28ad-4650-b22a-cb87569a906b';
+    win.location.hash = otherWorkspace;
+    hashChange();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.ok(win.location.hash.endsWith(second), 'cancelled workspace change restores the link');
+    assert.match(prompts.at(-1), /大黑板、工作区文件/);
+    assert.equal(board.value, 'board draft');
+    assert.equal(editor.value, 'new text');
+    if (!desktop) {
+      byId.get('app-menu-btn').click();
+      byId.get('logout-btn').click();
+      assert.match(prompts.at(-1), /大黑板、工作区文件.*退出/);
+      assert.equal(calls.includes('POST /api/logout'), false);
+      assert.equal(board.value, 'board draft');
+      assert.equal(unloadBlocked(), true);
+      win.confirm = () => true;
+      byId.get('app-menu-btn').click();
+      byId.get('logout-btn').click();
+      assert.equal(calls.includes('POST /api/logout'), true);
+      assert.equal(unloadBlocked(), false);
+      return;
+    }
+    let confirmations = 0, blockedOnSwitch;
+    win.confirm = () => { confirmations++; return true; };
+    win.location.reload = () => { blockedOnSwitch = unloadBlocked(); };
+    win.location.hash = otherWorkspace;
+    hashChange();
+    for (let i = 0; i < 20 && blockedOnSwitch === undefined; i++) await new Promise(r => setTimeout(r, 5));
+    assert.equal(confirmations, 1);
+    assert.equal(blockedOnSwitch, false, 'confirmed workspace change does not ask twice');
+    assert.equal(unloadBlocked(), true, 'exception is limited to that one reload');
+
+    byId.get('app-menu-btn').click();
+    assert.equal(byId.get('logout-btn').hidden, true);
+    assert.equal(byId.get('reconnect-btn').hidden, false);
+    byId.get('logout-btn').click();
+    assert.equal(calls.includes('POST /api/logout'), false);
+    assert.equal(byId.get('app-view').hidden, false);
+
   } finally {
     // Cleanly stop timers/sockets created by events.start() even if an assertion fails.
-    try { byId.get('logout-btn')?.click(); } catch {}
+    pageHide?.();
     await new Promise(r => setTimeout(r, 10));
     for (const [k, desc] of Object.entries(prev)) {
       if (desc) Object.defineProperty(globalThis, k, desc);

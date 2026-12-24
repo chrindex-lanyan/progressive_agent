@@ -164,7 +164,11 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
         spec.params.images=Object.freeze(images.map(source=>Object.freeze(source)));
       }
       if(spec.method==='session.command'){
-        return action(spec.method,spec.params,{message:'命令已处理',accept(){
+        return action(spec.method,spec.params,{message:result=>{
+          if(result?.command!=='/compact')return '命令已处理';
+          if(result.running)return result.already_queued?'上下文正在压缩，无需重复提交。':'已开始压缩上下文。';
+          return (result.already_queued?'压缩已在队列中':'已安排压缩')+'，当前步骤结束后处理。';
+        },accept(){
           state.pendingSubmissions.delete(state.session.id);
           if($('composer-input').value===text){$('composer-input').value='';state.drafts.set(state.session.id,'');fitComposerTextarea($('composer-input'),undefined,{force:true});}
           if($('composer-images')?.value===paths){$('composer-images').value='';state.imageDrafts.set(state.session.id,'');}

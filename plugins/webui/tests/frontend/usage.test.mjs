@@ -568,6 +568,43 @@ test('compaction history stays collapsed by default, paginates 5 at a time, and 
   assert.equal(f.node('usage-compaction-history-list').children.length, 7);
 });
 
+test('only fresh manual results appear near the composer, including quick skips between refreshes', t => {
+  const f = fixture(t, {usage:{compaction:{history:[]}}});
+  const feedback = f.node('manual-compact-feedback');
+  const history = f.state.data.usage.compaction.history;
+  history.unshift({seq:'1', mode:'manual', outcome:'skipped', reason:'l2_no_legal_coverage'});
+  f.view.render();
+  assert.match(feedback.textContent, /手动压缩已跳过.*暂无可压缩的历史/);
+  history.unshift({seq:'2', mode:'manual', outcome:'applied', before_bytes:900, after_bytes:300, unit:'tokens'});
+  f.view.render();
+  assert.match(feedback.textContent, /压缩完成.*900 → 300 tok/);
+  feedback.textContent = '';
+  history[0].reused_steps = 1;
+  f.view.render();
+  assert.equal(feedback.textContent, '');
+  history.unshift({seq:'3', mode:'automatic', outcome:'applied'});
+  f.view.render();
+  assert.equal(feedback.textContent, '');
+  history.unshift({seq:'5', mode:'automatic', outcome:'applied', l1_transforms:1},
+    {seq:'4', mode:'manual', outcome:'skipped', reason:'l2_disabled'});
+  f.view.render();
+  assert.match(feedback.textContent, /手动压缩已跳过.*L2 摘要压缩已关闭/);
+  selectSession(f.state, {id:'b'});
+  f.state.data = {usage:{compaction:{history:history.slice(1)}}};
+  f.view.render();
+  assert.equal(feedback.textContent, '');
+});
+
+test('manual compaction shows the pending request and protected history reason', t => {
+  const f = fixture(t, {usage: {
+    requests: 2, missing_usage: 0, totals: null, budget: {},
+    compaction: {manual_pending:true,history:[{seq:'8',mode:'manual',outcome:'skipped',reason:'provider_continuation_protected'}]},
+  }});
+  f.view.render();
+  assert.match(f.node('usage-compaction-trigger').textContent,/当前步骤结束后处理/);
+  assert.match(f.node('usage-compaction-history-list').children[0].textContent,/必须保留的模型续接信息/);
+});
+
 test('compaction predicted trigger renders token units with protocol provenance and token history rows', t => {
   const f = fixture(t, {usage: {
     requests: 2, missing_usage: 0, totals: null, budget: {},

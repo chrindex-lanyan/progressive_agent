@@ -19,7 +19,7 @@ export const SLASH_COMMANDS = Object.freeze([
     label: '/compact',
     argHint: '',
     insert: '/compact',
-    description: '下次发送前压缩上下文',
+    description: '立即压缩历史，运行中等到步骤结束',
     keepOpen: false,
   }),
   Object.freeze({

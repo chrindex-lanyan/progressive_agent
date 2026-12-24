@@ -19,6 +19,12 @@ pub(super) struct MainPrefix {
     title_version: TitleVersion,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct MainViewFlags {
+    pre_stripped_continuation: bool,
+    checkpoint_blackboard_hint: bool,
+}
+
 pub(super) struct PrefixLayout {
     pub(super) title_version: TitleVersion,
     follow_user_language: bool,
@@ -571,7 +577,7 @@ impl RuntimeService {
         &self,
         session: Uuid,
         boundary: Option<(Uuid, &Step)>,
-    ) -> Result<(Vec<Uuid>, Vec<Value>, Vec<JournalEvent>, bool), RpcError> {
+    ) -> Result<(Vec<Uuid>, Vec<Value>, Vec<JournalEvent>, MainViewFlags), RpcError> {
         let checkpoint_config = boundary.and_then(|(_, step)| {
             (step.settings.compaction.enabled && step.settings.compaction.l2_enabled)
                 .then(|| (json!(step.model.selection), step.model.config.clone()))
@@ -582,6 +588,8 @@ impl RuntimeService {
             (!crate::providers::continuation::enabled(&step.model.config))
                 .then(|| step.model.config.clone())
         });
+        let standalone =
+            boundary.is_some_and(|(run, _)| self.is_standalone_compaction(session, run));
         let boundary = boundary.map(|(run, step)| (run, step.id, step.clock.clone()));
         let has_dependencies = false;
         self.db(move |s| {
@@ -605,14 +613,28 @@ impl RuntimeService {
                 |base: Option<&crate::projection::ContextCheckpoint>| -> Result<_, RpcError> {
                     let mut ids = Vec::new();
                     let mut messages = Vec::new();
+                    let mut flags = MainViewFlags::default();
                     let cutoff = base
                         .map(|b| b.last_seq.parse::<u64>())
                         .transpose()
                         .map_err(|_| problem("invalid checkpoint sequence"))?
                         .unwrap_or(0);
                     if let (Some(base), Some((_, config))) = (base, &checkpoint_config) {
+                        let mut hint = if standalone {
+                            None
+                        } else {
+                            base.pending_blackboard_hint(&|r| s.read_asset(r), &history)?
+                        };
+                        if hint.is_some() && !s.blackboard_mode(session)? {
+                            hint = None;
+                        }
+                        flags.checkpoint_blackboard_hint = hint.is_some();
                         ids.push(base.snapshot_id);
-                        messages.push(crate::compaction::l2_summary_message(&base.summary, config));
+                        messages.push(crate::compaction::l2_summary_message_with_hint(
+                            &base.summary,
+                            hint.as_deref(),
+                            config,
+                        ));
                     }
                     for event in history.iter().filter(|e| {
                         (cutoff == 0 || e.seq.parse::<u64>().is_ok_and(|n| n > cutoff))
@@ -626,9 +648,8 @@ impl RuntimeService {
                         ids.push(event.event_id);
                         messages.push(message_from(s, event)?);
                     }
-                    Ok((ids, messages))
+                    Ok((ids, messages, flags))
                 };
-            let mut pre_stripped_continuation = false;
             let strip_for_non_continuation = |msgs: &mut [Value]| -> bool {
                 let Some(config) = &non_continuation_config else {
                     return false;
@@ -642,16 +663,14 @@ impl RuntimeService {
                 crate::providers::continuation::strip_carriers(msgs, config);
                 true
             };
-            let (mut ids, mut messages) = collect(checkpoint.as_ref())?;
-            if strip_for_non_continuation(&mut messages) {
-                pre_stripped_continuation = true;
-            }
+            let (mut ids, mut messages, mut flags) = collect(checkpoint.as_ref())?;
+            flags.pre_stripped_continuation = strip_for_non_continuation(&mut messages);
             if checkpoint.is_some() && crate::compaction::has_provider_continuation(&messages) {
-                (ids, messages) = collect(None)?;
-                pre_stripped_continuation = strip_for_non_continuation(&mut messages);
+                (ids, messages, flags) = collect(None)?;
+                flags.pre_stripped_continuation = strip_for_non_continuation(&mut messages);
             }
             drop(live_history);
-            Ok((ids, messages, history, pre_stripped_continuation))
+            Ok((ids, messages, history, flags))
         })
         .await
     }
@@ -804,7 +823,12 @@ impl RuntimeService {
         history
             .iter()
             .find(|e| e.event_id == id)
-            .filter(|e| e.kind == "request.snapshot")
+            .filter(|e| {
+                matches!(
+                    e.kind.as_str(),
+                    "request.snapshot" | crate::projection::CHECKPOINT_KIND
+                )
+            })
             .map(|_| id)
     }
 
@@ -1048,6 +1072,102 @@ impl RuntimeService {
         (under_pressure, threshold, calibrated, source)
     }
 
+    pub(super) fn is_standalone_compaction(&self, session: Uuid, run: Uuid) -> bool {
+        self.lock().sessions.get(&session).is_some_and(|s| {
+            s.manual_compact.standalone() && s.owner.as_ref().is_some_and(|o| o.run == run)
+        })
+    }
+
+    /// Use the ordinary, budgeted L2 path without taking inputs or starting a
+    /// conversation turn. Only a fully validated plan becomes a checkpoint.
+    async fn compact_history(self: &Arc<Self>, session: Uuid, run: Uuid) -> Result<(), RpcError> {
+        let settings = self.live_settings().compaction;
+        let skip = if !settings.enabled {
+            Some("compaction_disabled")
+        } else if !settings.l2_enabled {
+            Some("l2_disabled")
+        } else if !self
+            .db(move |store| {
+                let mut found = false;
+                store.visit_observed_journal(session, |event| {
+                    found |= is_history(event);
+                    Ok(())
+                })?;
+                Ok(found)
+            })
+            .await?
+        {
+            Some("l2_no_legal_coverage")
+        } else {
+            None
+        };
+        if let Some(reason) = skip {
+            return self.manual_compact_failed(session, reason, json!({})).await;
+        }
+        self.bind_session_model(session).await?;
+        let step = self.begin_step(session, run).await?;
+        let mut manual = false;
+        if let Some(plan) = self
+            .prepare_main_request_plan(session, run, &step, &[], &mut manual, None)
+            .await?
+        {
+            self.snapshot_with(
+                session,
+                run,
+                &step,
+                "main",
+                Vec::new(),
+                None,
+                None,
+                Some(&plan),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn run_manual_compaction(self: &Arc<Self>, session: Uuid, run: Uuid) {
+        if let Ok(state) = self.state_window(session).await {
+            self.emit("session.state", state);
+        }
+        if let Err(error) = self.compact_history(session, run).await {
+            let reason = if self
+                .lock()
+                .sessions
+                .get(&session)
+                .is_some_and(|s| s.controls.budget_exhausted)
+            {
+                "budget_exhausted"
+            } else if self.token(session, run).is_ok_and(|t| t.is_cancelled()) {
+                "cancelled"
+            } else {
+                "manual_compact_error"
+            };
+            let _ = self
+                .manual_compact_failed(session, reason, json!({"code":error.code}))
+                .await;
+        }
+        let wake = {
+            let mut coordinator = self.lock();
+            let s = coordinator
+                .sessions
+                .get_mut(&session)
+                .expect("owned session");
+            s.owner = None;
+            matches!(
+                std::mem::take(&mut s.manual_compact),
+                ManualCompact::Standalone { wake: true }
+            )
+        };
+        self.changed.notify_waiters();
+        if let Ok(state) = self.state_window(session).await {
+            self.emit("session.state", state);
+        }
+        if wake {
+            self.kick(session);
+        }
+    }
+
     /// Try compaction under soft pressure or hard admission failure. A queued
     /// manual request still forces L2, independently of pressure.
     async fn prepare_main_request_plan(
@@ -1073,13 +1193,19 @@ impl RuntimeService {
         };
         // A rejected precheck must not consume a queued /compact. In
         // particular, a second racing selection can end the bounded retry.
-        let manual = if overflow_recovery {
+        let standalone = self.is_standalone_compaction(session, run);
+        let manual = if standalone {
+            true
+        } else if overflow_recovery {
             false
         } else {
-            self.lock()
-                .sessions
-                .get_mut(&session)
-                .is_some_and(|state| std::mem::take(&mut state.manual_compact))
+            self.lock().sessions.get_mut(&session).is_some_and(|state| {
+                if state.manual_compact != ManualCompact::Queued {
+                    return false;
+                }
+                state.manual_compact = ManualCompact::InStep;
+                true
+            })
         };
         *manual_consumed = manual;
         let Some((ids, context, history, _)) = main_view else {
@@ -1091,9 +1217,6 @@ impl RuntimeService {
             // snapshot itself gates, flags and returns the legacy M1 error.
             return Ok(None);
         };
-        let prefix = self
-            .main_prefix_from_history(session, step, &history)
-            .await?;
         if history
             .iter()
             .any(|event| event.payload.get("root_image").is_some())
@@ -1104,6 +1227,17 @@ impl RuntimeService {
             }
             return Ok(None);
         }
+        // An idle Anthropic thinking conversation can end with an assistant
+        // message. Check the protected history before measuring a main body
+        // that would require a new user boundary.
+        if standalone && crate::compaction::has_provider_continuation(&context) {
+            self.manual_compact_failed(session, "provider_continuation_protected", json!({}))
+                .await?;
+            return Ok(None);
+        }
+        let prefix = self
+            .main_prefix_from_history(session, step, &history)
+            .await?;
         let mut view = Vec::with_capacity(context.len() + 1);
         view.push(crate::projection::stable_system_message(&prefix.system));
         view.extend(context);
@@ -1115,7 +1249,7 @@ impl RuntimeService {
         let body_input_tokens = Self::body_input_tokens(&step.model.config, estimate);
         let gate = Self::gate_failure(step, body_bytes, body_input_tokens, raw_anchor);
         let raw_fits = gate.is_none();
-        let non_blocking = raw_fits || overflow_recovery;
+        let non_blocking = raw_fits || overflow_recovery || standalone;
         let budget = Self::context_budget(step);
         let (under_pressure, threshold, calibrated_input, calibrated_source) =
             Self::compaction_pressure(step, body_input_tokens, raw_anchor);
@@ -1142,13 +1276,14 @@ impl RuntimeService {
             "model_input_window_tokens": step.model.capabilities.context_window,
             "l1": {"applied": 0, "candidates": 0},
         });
-        if raw_fits && manual && !settings.l2_enabled {
-            // A fitting request must not secretly call the summary model when
-            // automatic L2 is disabled. The manual command falls back to the
-            // untouched raw request and records the static reason.
+        if manual && !settings.l2_enabled {
+            // Report the manual outcome even if the ordinary request still
+            // needs automatic L1 to fit.
             self.manual_compact_failed(session, "l2_disabled", json!({"stage":"disabled"}))
                 .await?;
-            return Ok(None);
+            if raw_fits || standalone {
+                return Ok(None);
+            }
         }
         if !settings.l1_enabled && !settings.l2_enabled {
             // Neither mechanical nor summary compression is enabled. Automatic
@@ -1171,7 +1306,7 @@ impl RuntimeService {
             settings.l1_keep_recent_messages,
             budget.recent_keep_budget(),
         );
-        if (raw_fits && manual) || !settings.l1_enabled {
+        if ((raw_fits || standalone) && manual) || !settings.l1_enabled {
             // Manual compaction with a fitting raw request (or L1 disabled)
             // skips L1 and asks L2 to summarize the oldest legal prefix. If L2
             // cannot be produced, the untouched raw request is the fallback.
@@ -2056,11 +2191,28 @@ impl RuntimeService {
         ) {
             Ok(Some(coverage)) => coverage,
             Ok(None) => {
+                // A manual request may quietly fall back to the original input.
+                // Explain the exact protection that prevented the rewrite.
+                let reason = if fail_manual
+                    && fallback_raw
+                    && crate::compaction::has_provider_continuation(&l1_view)
+                {
+                    if l1_view
+                        .iter()
+                        .any(|m| m.get(crate::images::MESSAGE_FIELD).is_some())
+                    {
+                        "root_image_context_protected"
+                    } else {
+                        "provider_continuation_protected"
+                    }
+                } else {
+                    "l2_no_legal_coverage"
+                };
                 return self
                     .l2_failure(
                         session,
                         failure,
-                        "l2_no_legal_coverage",
+                        reason,
                         base_detail,
                         fail_non_blocking,
                         fail_manual,
@@ -2155,6 +2307,20 @@ impl RuntimeService {
             request_sha256,
             extension,
         } = advanced.unwrap_or(initial);
+        // Wire fitting can shorten the prefix to the previous checkpoint alone.
+        if manual && checkpoint_id.is_some() && coverage.covered.len() == 1 {
+            return self
+                .l2_failure(
+                    session,
+                    failure,
+                    "l2_no_legal_coverage",
+                    base_detail,
+                    fail_non_blocking,
+                    fail_manual,
+                    deferred_failure.filter(|_| defer_block),
+                )
+                .await;
+        }
         let config = crate::compaction::l2_summary_provider_config(&step.model.config);
         let transport_instance_id = step.model.client.transport_instance_id();
         let frozen_config = json!(config);
@@ -2860,7 +3026,10 @@ impl RuntimeService {
             } else {
                 None
             };
-            let (seq, kind) = if event.kind == "request.snapshot" {
+            let (seq, kind) = if matches!(
+                event.kind.as_str(),
+                "request.snapshot" | crate::projection::CHECKPOINT_KIND
+            ) {
                 let last: Uuid = serde_json::from_value(
                     event.payload["context_plan_summary"]["l2"]["covered"]["last_event_id"].clone(),
                 )
@@ -3076,13 +3245,12 @@ impl RuntimeService {
         loop {
             let mut manual_consumed = false;
             let prepared = self
-                .prepare_main_request_plan(
+                .prepare_main_request(
                     session,
                     run,
                     step,
                     auxiliary.as_deref().unwrap_or_default(),
                     &mut manual_consumed,
-                    None,
                 )
                 .await;
             #[cfg(all(test, target_os = "linux"))]
@@ -3128,7 +3296,7 @@ impl RuntimeService {
                     // was discarded by the skill switch; Ok(None) already
                     // recorded manual_compact_failed.
                     if manual_consumed && prepared_some {
-                        state.manual_compact = true;
+                        state.manual_compact = ManualCompact::Queued;
                     }
                     true
                 } else {
@@ -3238,8 +3406,6 @@ impl RuntimeService {
         Ok(Some(recovery))
     }
 
-    #[cfg(test)]
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(super) async fn prepare_main_request(
         &self,
         session: Uuid,
@@ -3248,8 +3414,16 @@ impl RuntimeService {
         auxiliary: &[Value],
         manual_started: &mut bool,
     ) -> Result<Option<PendingCompaction>, RpcError> {
-        self.prepare_main_request_plan(session, run, step, auxiliary, manual_started, None)
-            .await
+        let result = self
+            .prepare_main_request_plan(session, run, step, auxiliary, manual_started, None)
+            .await;
+        if *manual_started
+            && let Some(state) = self.lock().sessions.get_mut(&session)
+            && state.manual_compact == ManualCompact::InStep
+        {
+            state.manual_compact = ManualCompact::Idle;
+        }
+        result
     }
 
     #[cfg(test)]
@@ -3378,9 +3552,7 @@ impl RuntimeService {
         } else {
             None
         };
-        let pre_stripped_continuation = main_view
-            .as_ref()
-            .is_some_and(|(_, _, _, stripped)| *stripped);
+        let flags = main_view.as_ref().map(|view| view.3).unwrap_or_default();
         let (context_ids, mut messages) = if let Some((ids, context, _history, _)) = main_view {
             let mut messages = vec![crate::projection::stable_system_message(&prefix.system)];
             messages.extend(context);
@@ -3434,7 +3606,7 @@ impl RuntimeService {
         let hydrated = self.hydrate_tool_images(&config, &messages).await?;
         let (body, body_bytes, estimate, body_reset) =
             Self::build_body_with_config(&config, &hydrated, &prefix.tools)?;
-        let continuation_reset = body_reset || pre_stripped_continuation;
+        let continuation_reset = body_reset || flags.pre_stripped_continuation;
         if let Some(pending) = compaction {
             if pending.plan.gate.after_body_bytes != body_bytes.len() as u64
                 || pending.plan.gate.after_estimate_tokens != estimate as u64
@@ -3485,6 +3657,9 @@ impl RuntimeService {
             "request_sha256":request_sha256,"context_estimate_tokens":estimate,"context_estimator":crate::compaction::ESTIMATOR});
         if let Some(id) = checkpoint_id {
             payload[crate::projection::CHECKPOINT_FIELD] = json!(id);
+            if flags.checkpoint_blackboard_hint {
+                payload[crate::projection::CHECKPOINT_HINT_FIELD] = json!(true);
+            }
         }
         payload["request_body_asset"] = json!(request_asset);
         if purpose == "main" {
@@ -3560,6 +3735,9 @@ impl RuntimeService {
             payload["context_plan_summary"] = crate::compaction::plan_summary(&pending.plan);
             if let Some(audit) = &pending.summary_audit {
                 payload["context_summary_candidate_event_id"] = audit["candidate_event_id"].clone();
+                if audit["mode"] == "manual" {
+                    payload["manual_compact"] = json!(true);
+                }
             }
             payload["context_estimate_before_tokens"] =
                 json!(pending.plan.gate.before_estimate_tokens);
@@ -3575,7 +3753,19 @@ impl RuntimeService {
         if continuation_reset {
             payload["continuation_reset"] = json!(true);
         }
-        let snapshot = if purpose == "main" {
+        let snapshot = if purpose == "main" && self.is_standalone_compaction(session, run) {
+            self.wait_control(session, run, step.id).await?;
+            self.append_id_guarded(
+                session,
+                Uuid::new_v4(),
+                crate::projection::CHECKPOINT_KIND,
+                payload,
+                Some(AppendGuard::SnapshotSkillSelection(
+                    step.skills.latest_selection_event_id,
+                )),
+            )
+            .await?
+        } else if purpose == "main" {
             self.append_main_snapshot(session, payload, step.skills.latest_selection_event_id)
                 .await?
         } else {
@@ -3670,7 +3860,9 @@ impl RuntimeService {
             }
             self.append(session,"model.request.started",json!({"run_id":run,"step_id":step.id,"snapshot_event_id":snapshot.0,
                 "attempt_id":attempt_id,"attempt":attempt,"generation":self.generation,"meaning":"durable_admission_may_send"})).await?;
-            self.save_run(session, run, "active", None).await?;
+            if !self.is_standalone_compaction(session, run) {
+                self.save_run(session, run, "active", None).await?;
+            }
             #[cfg(test)]
             {
                 let gate = self.model_admission_gate.lock().unwrap().clone();

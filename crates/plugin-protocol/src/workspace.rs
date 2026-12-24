@@ -16,7 +16,7 @@ pub const WORKSPACE_PROTOCOL_MAJOR: u16 = 1;
 pub const WORKSPACE_PROTOCOL_MINOR: u16 = 0;
 
 pub const HELPER_PROTOCOL_MAJOR: u16 = 1;
-pub const HELPER_PROTOCOL_MINOR: u16 = 0;
+pub const HELPER_PROTOCOL_MINOR: u16 = 1;
 
 pub const VALID_WORKSPACE_CAPABILITIES: &[&str] =
     &["fs", "search", "exec", "job", "sandbox", "shell"];
@@ -564,7 +564,9 @@ impl HelperHandshakeResult {
         if self.protocol.major != HELPER_PROTOCOL_MAJOR {
             return Err("unsupported_helper_protocol");
         }
-        if self.helper_version != expected_version {
+        // Same-version development builds can predate paged fs.search.
+        // A 1.0 helper rejects the page field even when the app version matches.
+        if self.helper_version != expected_version || self.protocol.minor < HELPER_PROTOCOL_MINOR {
             return Err("helper_version_mismatch");
         }
         if self.os != "linux" || normalize_linux_arch(&self.arch).is_none() {
@@ -802,10 +804,26 @@ pub struct FsRenameResult {
     pub effect: RemoteEffect,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FsGlobKind {
+    File,
+    Directory,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FsGlobPage {
+    pub kind: FsGlobKind,
+    pub offset: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FsGlobParams {
     pub pattern: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<FsGlobPage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -829,6 +847,29 @@ pub struct FsGlobResult {
     pub pattern: String,
     pub matches: Vec<FsGlobEntry>,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_more: Option<bool>,
+}
+
+// The local backends and helper apply these limits before paginating.
+pub const MAX_GLOB_MATCHES: usize = 10_000;
+pub const MAX_SEARCH_MATCHES: usize = 10_000;
+pub const MAX_SEARCH_FILES: usize = 2_000;
+pub const MAX_SEARCH_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FsSearchOutput {
+    Matches,
+    Files,
+    Count,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FsSearchPage {
+    pub output: FsSearchOutput,
+    pub offset: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -849,6 +890,9 @@ pub struct FsSearchParams {
     pub context_lines: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
+    /// Omitted by v1.0 callers, who expect a bounded prefix of matching lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<FsSearchPage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -866,12 +910,32 @@ pub struct FsSearchMatch {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+pub struct FsSearchFile {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FsSearchPageResult {
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<FsSearchFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_matches: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct FsSearchResult {
     pub path: String,
     pub query: String,
     pub engine: String,
     pub matches: Vec<FsSearchMatch>,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<FsSearchPageResult>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1167,6 +1231,11 @@ mod tests {
         };
         assert!(ok_bwrap.validate("0.1.0").is_ok());
         assert_eq!(ok_bwrap.validate("0.2.0"), Err("helper_version_mismatch"));
+        let mut old_helper = ok_bwrap.clone();
+        old_helper.protocol.minor = 0;
+        assert_eq!(old_helper.validate("0.1.0"), Err("helper_version_mismatch"));
+        old_helper.protocol.minor = HELPER_PROTOCOL_MINOR + 1;
+        assert!(old_helper.validate("0.1.0").is_ok());
 
         let ok_no_bwrap = HelperHandshakeResult {
             bwrap_available: false,

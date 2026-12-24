@@ -7,20 +7,22 @@ export function supportsFieldSizing(win = globalThis) {
   catch { return false; }
 }
 
+// Keep measurements off the live DOM. Long drafts should not be copied into
+// multiple data attributes on every keystroke.
+const measurements = new WeakMap();
 export function fitComposerTextarea(input, win = globalThis, {force = false} = {}) {
   if (!input?.style || supportsFieldSizing(win)) return false;
   const value = typeof input.value === 'string' ? input.value : '';
   const clientWidth = Number(input.clientWidth) || 0;
+  const last = measurements.get(input);
   if (!force && clientWidth > 0 && input.style.height
-      && input.dataset?.fitComposerVal === value
-      && input.dataset?.fitComposerW === String(clientWidth)) return true;
+      && last?.value === value && last.width === clientWidth) return true;
   const styleOf = win?.getComputedStyle?.bind?.(win);
   const rect = input.getBoundingClientRect?.();
   if (!styleOf || !rect || !(rect.width > 0)) return false;
   const computed = styleOf(input);
   if (!computed || computed.display === 'none' || computed.visibility === 'hidden') return false;
   const key = [
-    value,
     Math.round(rect.width * 100) / 100,
     computed.minHeight,
     computed.maxHeight,
@@ -31,11 +33,8 @@ export function fitComposerTextarea(input, win = globalThis, {force = false} = {
     computed.borderTopWidth,
     computed.borderBottomWidth,
   ].join('\0');
-  if (!force && input.dataset?.fitComposerKey === key && input.style.height) {
-    if (clientWidth > 0 && input.dataset) {
-      input.dataset.fitComposerVal = value;
-      input.dataset.fitComposerW = String(clientWidth);
-    }
+  if (!force && last?.value === value && last.key === key && input.style.height) {
+    last.width = clientWidth;
     return true;
   }
   const border = (parseFloat(computed.borderTopWidth) || 0) + (parseFloat(computed.borderBottomWidth) || 0);
@@ -48,12 +47,6 @@ export function fitComposerTextarea(input, win = globalThis, {force = false} = {
   }
   input.style.height = Math.ceil(content + border) + 'px';
   input.scrollTop = scrollTop;
-  if (input.dataset) {
-    input.dataset.fitComposerKey = key;
-    if (clientWidth > 0) {
-      input.dataset.fitComposerVal = value;
-      input.dataset.fitComposerW = String(clientWidth);
-    }
-  }
+  measurements.set(input, {value, width:clientWidth, key});
   return true;
 }

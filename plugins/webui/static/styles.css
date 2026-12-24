@@ -247,6 +247,7 @@ body[data-resizing="true"]{cursor:col-resize;-webkit-user-select:none;user-selec
 .chat-header button{white-space:nowrap}
 #sidebar-toggle,#inspector-toggle{position:relative;display:inline-flex;align-items:center;justify-content:center;flex:none;width:30px;height:30px;min-height:30px;padding:0;border:1px solid transparent;border-radius:8px;background:transparent;color:var(--muted-strong);box-shadow:none;line-height:1}
 #sidebar-toggle:hover:not(:disabled),#inspector-toggle:hover:not(:disabled){background:var(--state-hover);border-color:transparent;color:var(--text-strong)}
+#inspector-toggle[aria-expanded="true"]{background:var(--tint);color:var(--blue);border-color:var(--line)}
 #sidebar-toggle .sidebar-toggle-icon,#inspector-toggle .inspector-toggle-icon{display:block;width:16px;height:16px}
 #inspector-toggle #attention-count{position:absolute;top:-5px;right:-5px;min-width:16px;height:16px;padding:0 4px;border:0;border-radius:999px;background:var(--warn);color:var(--on-accent);font-size:10px;font-weight:600;line-height:1;justify-content:center;text-align:center;box-shadow:0 0 0 2px var(--paper)}
 .badge{display:inline-flex;align-items:center;gap:4px;border:1px solid var(--line);border-radius:6px;padding:2px 7px;font-size:var(--text-xs);line-height:1.35;font-weight:500;color:var(--muted-strong);background:var(--soft);overflow-wrap:anywhere}
@@ -986,7 +987,17 @@ details[open]>summary{margin-bottom:8px}
 .settings-models-head button{min-height:30px;padding:4px 10px;font-size:12px}
 .settings-model{border:1px solid var(--line-soft);border-radius:9px;padding:9px 11px;margin-top:8px;background:var(--soft);min-width:0}
 .settings-model-head{margin-bottom:0}
-.settings-model-head h4{margin:0;font-size:13px}
+.settings-model-head h4{margin:0;font-size:13px;overflow-wrap:anywhere}
+.settings-model-empty{margin:8px 0 0;padding:14px;border:1px dashed var(--line-strong);border-radius:9px;color:var(--muted-strong);font-size:12px;line-height:1.6}
+.settings-model-notices{display:flex;flex-wrap:wrap;gap:4px 6px}
+.settings-dialog .settings-model-notices button.settings-model-notice{margin-top:4px;min-height:26px;padding:3px 8px;border:1px solid currentColor;border-radius:6px;color:var(--warn);background:var(--warn-bg);font-size:11.5px;text-align:left;white-space:normal;box-shadow:none}
+.settings-model-notice::after{content:' ›';font-weight:700}
+.settings-model-notice:hover{text-decoration:underline}
+.settings-model-names>.settings-field-wide{grid-column:1/-1}
+.settings-model-names+.settings-grid{margin-top:10px;border-top:1px solid var(--line-soft);padding-top:8px}
+.settings-model-advanced .settings-check-field:not(:first-child){margin-top:10px;border-top:1px solid var(--line-soft);padding-top:10px}
+.settings-model-advanced .settings-note{margin:3px 0;color:var(--muted-strong);font-size:12px;line-height:1.5}
+.settings-model-warning{margin:6px 0 0;padding:6px 9px;border-radius:6px;background:var(--warn-bg);color:var(--warn);font-size:12px;line-height:1.5}
 .settings-model-identity{min-width:0}
 .settings-model-summary{margin:1px 0 0;padding-block:1px;font-size:11px;line-height:1.45;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .settings-model-actions{display:flex;align-items:center;gap:6px;flex:none}
@@ -1019,6 +1030,9 @@ details[open]>summary{margin-bottom:8px}
 .settings-thinking-mapping:has(>.check)>.check{grid-column:2;justify-self:end;margin:0;min-height:22px}
 .settings-thinking-mapping:has(>.check)>div{grid-column:1/-1;min-width:0}
 .settings-thinking-mapping .hint{margin:0}
+.settings-thinking-mapping .settings-thinking-note{grid-column:1/-1;font-size:11.5px;line-height:1.45}
+.settings-thinking-mapping .settings-thinking-pane>.settings-thinking-bar{border-top:0;padding:4px 0 0}
+.settings-thinking-mapping fieldset:has(.badge:not([hidden])) .settings-thinking-level{color:var(--warn)}
 .settings-thinking-mapping fieldset{min-inline-size:0;margin:6px 0 0;padding:5px 0 0;border:0;border-top:1px solid var(--line);border-radius:0;display:grid;grid-template-columns:var(--thinking-label-col) minmax(0,1fr);gap:4px 10px;align-items:end}
 .settings-thinking-row-head{display:flex;flex-direction:column;align-items:flex-start;justify-content:flex-end;gap:4px;min-width:0;min-height:0;padding-bottom:7px}
 .settings-thinking-row-title{display:flex;align-items:center;flex-wrap:wrap;gap:2px 6px;min-width:0}
@@ -1296,7 +1310,7 @@ div.settings-toggle-row{cursor:default}
   .settings-dialog>.settings-body{grid-column:1;grid-row:3;padding:16px 14px}
   .settings-dialog>.settings-foot{grid-column:1;grid-row:4;flex-wrap:wrap;gap:8px;padding:10px 14px}
   .settings-foot-feedback{order:-1;flex:1 1 100%}
-  .settings-foot>.actions,.settings-foot-actions{gap:6px;flex-wrap:wrap}
+  .settings-foot>.actions,.settings-foot-actions{max-width:100%;gap:6px;flex-wrap:wrap}
   .settings-foot button{min-height:32px;padding:5px 9px;font-size:12px}
   .settings-panel>h3,.settings-panel>section:not(.settings-default):not(.settings-detected)>h3{font-size:14.5px}
   .settings-grid,.settings-provider-setup .settings-grid,.settings-model .settings-grid,.settings-default>.settings-grid{grid-template-columns:minmax(0,1fr);gap:8px}
@@ -1341,6 +1355,9 @@ div.settings-toggle-row{cursor:default}
   #settings-close{grid-column:2;grid-row:1;justify-self:end}
   #settings-dialog .theme-preference{grid-column:1;grid-row:2;justify-self:start}
   #settings-collapse-all{grid-column:2;grid-row:2;white-space:nowrap}
+  #settings-dialog .settings-foot-feedback{flex:1 1 0}
+  #settings-dialog .settings-foot-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));width:100%;margin:0}
+  #settings-dialog .settings-foot-actions button{white-space:normal}
 }
 @media(max-width:420px){
   .composer-attachments,#composer-upload-pending{grid-column:1/-1}

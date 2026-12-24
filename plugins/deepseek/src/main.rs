@@ -38,6 +38,8 @@ const SEARCH_CONCURRENCY: usize = 2;
 struct PluginError {
     code: &'static str,
     http_status: Option<u16>,
+    retry_after_ms: Option<u64>,
+    inference_code: Option<&'static str>,
 }
 
 impl PluginError {
@@ -45,13 +47,15 @@ impl PluginError {
         Self {
             code,
             http_status: None,
+            retry_after_ms: None,
+            inference_code: None,
         }
     }
 
     fn http_status(status: u16) -> Self {
         Self {
-            code: "http_status",
             http_status: Some(status),
+            ..Self::code("http_status")
         }
     }
 }
@@ -81,6 +85,8 @@ async fn main() -> ExitCode {
                     "data": {
                         "code": problem.code,
                         "http_status": problem.http_status,
+                        "retry_after_ms": problem.retry_after_ms,
+                        "inference_code": problem.inference_code,
                     },
                 },
             });
@@ -401,10 +407,65 @@ async fn send_post(
         .send()
         .await
         .map_err(|error| map_reqwest_error(&error))?;
-    if response.status() != reqwest::StatusCode::OK {
-        return Err(PluginError::http_status(response.status().as_u16()));
-    }
     Ok(response)
+}
+
+// Only pass numeric delay and recognized identifiers across stdio. Never
+// forward supplier text, arbitrary response headers or the original body.
+async fn inference_error(
+    mut response: reqwest::Response,
+    deadline: tokio::time::Instant,
+) -> PluginError {
+    const MAX_BYTES: usize = 4096;
+    let status = response.status().as_u16();
+    let mut error = PluginError::http_status(status);
+    if let Some(raw) = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+    {
+        let delay = raw
+            .parse::<u64>()
+            .ok()
+            .map(Duration::from_secs)
+            .or_else(|| {
+                httpdate::parse_http_date(raw).ok().map(|date| {
+                    date.duration_since(std::time::SystemTime::now())
+                        .unwrap_or_default()
+                })
+            });
+        error.retry_after_ms = delay.map(|d| d.as_millis().min(60_000) as u64);
+    }
+    if !matches!(status, 400 | 413 | 429)
+        || response
+            .content_length()
+            .is_some_and(|len| len > MAX_BYTES as u64)
+    {
+        return error;
+    }
+    let mut bytes = Vec::new();
+    loop {
+        match tokio::time::timeout_at(deadline, response.chunk()).await {
+            Ok(Ok(Some(chunk))) if chunk.len() <= MAX_BYTES - bytes.len() => {
+                bytes.extend_from_slice(&chunk)
+            }
+            Ok(Ok(None)) => break,
+            _ => return error,
+        }
+    }
+    if let Ok(body) = serde_json::from_slice::<Value>(&bytes) {
+        let detail = body.get("error").unwrap_or(&body);
+        let code = detail["code"].as_str().or_else(|| detail["type"].as_str());
+        error.inference_code = match (status, code) {
+            (429, Some("quota_exceeded" | "insufficient_quota")) => Some("insufficient_quota"),
+            (400 | 413, Some("context_length_exceeded" | "model_context_window_exceeded")) => {
+                Some("context_length_exceeded")
+            }
+            _ => None,
+        };
+    }
+    error
 }
 
 async fn complete<W: AsyncWrite + Unpin>(
@@ -421,7 +482,14 @@ async fn complete<W: AsyncWrite + Unpin>(
     }
     let transport = parse_transport(params)?;
     let encoded = serde_json::to_vec(body).map_err(|_| PluginError::code("invalid_request"))?;
+    // Optional error classification must not consume the Core's first-frame
+    // timeout: a slow error body must not turn a known 400 into a retry.
+    let deadline =
+        tokio::time::Instant::now() + (transport.idle_timeout / 2).min(Duration::from_secs(1));
     let response = send_post(&transport, encoded).await?;
+    if response.status() != reqwest::StatusCode::OK {
+        return Err(inference_error(response, deadline).await);
+    }
 
     let mut stream = response.bytes_stream();
     let mut total = 0usize;
@@ -479,6 +547,9 @@ async fn fetch_search_page(
     }))
     .map_err(|_| PluginError::code("invalid_search_request"))?;
     let response = send_post(transport, encoded).await?;
+    if response.status() != reqwest::StatusCode::OK {
+        return Err(PluginError::http_status(response.status().as_u16()));
+    }
 
     let mut stream = response.bytes_stream();
     let mut payload = Vec::new();

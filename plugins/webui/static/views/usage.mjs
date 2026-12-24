@@ -1,6 +1,6 @@
 // Read-only context/usage projection. It never calls RPC, mutates controls,
 // compacts, stops or resumes anything; unavailable numbers stay "不可得".
-import {$} from './dom.mjs';
+import {$,status,STATUS_AUTO_CLEAR_MS} from './dom.mjs';
 import {formatLocalTime, formatDuration} from '../time.mjs';
 
 export function tokenText(value) {
@@ -196,6 +196,8 @@ export function compactionView(usage) {
   }
   const history = Array.isArray(compaction.history) ? compaction.history.filter(objectValue) : [];
   const historyTotal = firstInteger(compaction.history_total) ?? history.length;
+  if (compaction.manual_running) predictedTrigger = '正在压缩上下文…';
+  else if (compaction.manual_pending) predictedTrigger = '手动压缩已排队，当前步骤结束后处理。';
   return {
     visible: meaningful || (requests !== null && requests > 0) || history.length > 0,
     ...fields,
@@ -319,8 +321,34 @@ function compactionClock(raw) {
   const match = label.match(/\b(\d{2}:\d{2}(?::\d{2})?)\b/);
   return match ? match[1] : label;
 }
+const COMPACTION_REASONS = {
+  cancelled: '已取消压缩，保留原上下文',
+  budget_exhausted: '模型调用预算已耗尽',
+  manual_compact_error: '手动压缩未完成，请核对模型配置及会话状态',
+  l2_disabled: 'L2 摘要压缩已关闭',
+  compaction_disabled: '上下文压缩已关闭',
+  root_image_context_protected: '当前图片上下文需要保留',
+  provider_continuation_protected: '当前历史包含必须保留的模型续接信息',
+  l2_no_legal_coverage: '保留近期消息和完整工具调用后，暂无可压缩的历史',
+  l2_plan_invalid: '摘要未满足压缩要求，已保留原文',
+  l2_summary_request_failed: '摘要模型请求失败',
+  l2_summary_invalid_output: '摘要模型返回内容无效',
+  l2_summary_insufficient: '压缩后仍超过上下文限制',
+  l2_summary_request_invalid: '无法构造有效的摘要请求',
+};
+function compactionReason(row) {
+  const reason = safeText(row.reason, 64);
+  return reason ? COMPACTION_REASONS[reason] ?? reason : '';
+}
+function compactionSize(row) {
+  const before = firstInteger(row.before_bytes), after = firstInteger(row.after_bytes);
+  if (before === null || after === null) return '';
+  const pct = before > 0 && before >= after ? ` (-${Math.round(((before - after) / before) * 100)}%)` : '';
+  return `${compactTokens(before)} → ${compactTokens(after)} ${row.unit === 'tokens' ? 'tok' : 'B'}${pct}`;
+}
 export function createUsageView(state) {
   let historyEpoch = -1, historyLimit = COMPACTION_HISTORY_INITIAL, historySig = '';
+  let lastManualSeq;
   function set(id, value) { const node = $(id); if (node) node.textContent = value; }
   // Only validated numeric projections use this renderer, never asset references or currency.
   function setMetric(id, value) {
@@ -352,6 +380,8 @@ export function createUsageView(state) {
       historyEpoch = state.epoch;
       historyLimit = COMPACTION_HISTORY_INITIAL;
       historySig = '';
+      lastManualSeq = undefined;
+      status('manual-compact-feedback', '');
       const box = $('usage-compaction-history');
       if (box) box.open = false;
     }
@@ -492,6 +522,14 @@ export function createUsageView(state) {
     const histList = $('usage-compaction-history-list');
     const histMore = $('usage-compaction-history-more');
     const histRows = compaction.history ?? [];
+    // The first projection after switching sessions is a baseline, not a new result.
+    const latest = histRows.find(row => row.mode === 'manual');
+    if (lastManualSeq !== undefined && latest && latest.seq !== lastManualSeq) {
+      const label = latest.outcome === 'applied' ? '上下文压缩完成' : '手动压缩' + compactionOutcomeLabel(latest, latest.outcome);
+      const message = [label, compactionReason(latest) || compactionSize(latest)].filter(Boolean).join(' · ');
+      status('manual-compact-feedback', message, OUTCOME_TONES[latest.outcome], {autoClearMs: STATUS_AUTO_CLEAR_MS});
+    }
+    lastManualSeq = latest?.seq ?? null;
     if (histBox && histList) {
       histBox.hidden = !histRows.length;
       if (histRows.length) {
@@ -533,19 +571,15 @@ export function createUsageView(state) {
             }
             li.append(top);
             const detailParts = [];
-            const b = firstInteger(row.before_bytes), a = firstInteger(row.after_bytes);
-            if (b !== null && a !== null) {
-              const pct = b > 0 && b >= a ? ` (-${Math.round(((b - a) / b) * 100)}%)` : '';
-              const rowUnit = row.unit === 'tokens' ? 'tok' : 'B';
-              detailParts.push(`${compactTokens(b)} → ${compactTokens(a)} ${rowUnit}${pct}`);
-            }
+            const size = compactionSize(row);
+            if (size) detailParts.push(size);
             const l1 = firstInteger(row.l1_transforms);
             if (l1 !== null && l1 > 0) detailParts.push(`L1 ${l1}`);
             const l2 = firstInteger(row.l2_covered_count);
             if (l2 !== null && l2 > 0) detailParts.push(`L2 ${l2} 条`);
             const reusedSteps = firstInteger(row.reused_steps);
             if (reusedSteps !== null && reusedSteps > 0) detailParts.push(`后续沿用 ${reusedSteps} 步`);
-            const reason = safeText(row.reason, 64);
+            const reason = compactionReason(row);
             if (reason) detailParts.push(reason);
             if (detailParts.length) {
               const meta = document.createElement('p');

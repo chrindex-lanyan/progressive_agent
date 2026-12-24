@@ -117,6 +117,27 @@ pub(super) struct Owner {
     /// True when this run was admitted specifically as an auto-continue round.
     pub(super) auto_continue_candidate: bool,
 }
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum ManualCompact {
+    #[default]
+    Idle,
+    Queued,
+    InStep,
+    // An explicit maintenance request owns the session but never runs a turn.
+    Standalone {
+        wake: bool,
+    },
+}
+
+impl ManualCompact {
+    pub(super) fn standalone(self) -> bool {
+        matches!(self, Self::Standalone { .. })
+    }
+    pub(super) fn running(self) -> bool {
+        self.standalone() || self == Self::InStep
+    }
+}
 #[derive(Clone, Debug)]
 pub(super) struct RepeatToolState {
     pub(super) tool: String,
@@ -173,10 +194,11 @@ pub(super) struct Session {
     pub(super) history_len: Option<usize>,
     #[cfg(test)]
     pub(super) history_scans: u64,
-    /// A /compact command waiting for the next prepare_main_request.
-    pub(super) manual_compact: bool,
+    pub(super) manual_compact: ManualCompact,
     /// Process-local automatic continuation state (disarmed across restarts).
     pub(super) auto_continue: AutoContinueState,
+    /// Observation only. Set when a continuation actually yielded to the team.
+    pub(super) auto_continue_yielded_to_team: bool,
     /// Consecutive identical main-agent tool calls, advisory only.
     pub(super) repeat_tool: Option<RepeatToolState>,
     /// Reminders earned during the current tool batch, flushed before the next
@@ -189,6 +211,13 @@ pub(super) struct Session {
     pub(super) title_infer_lock: Arc<tokio::sync::Mutex<()>>,
 }
 impl Session {
+    pub(super) fn waiting_for_team(&self) -> bool {
+        self.auto_continue_yielded_to_team
+            && self.auto_continue.status == AutoContinueStatus::Active
+            && self.owner.is_none()
+            && self.is_active()
+    }
+
     pub(super) fn is_active(&self) -> bool {
         self.metadata
             .as_ref()

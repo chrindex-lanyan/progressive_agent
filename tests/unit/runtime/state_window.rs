@@ -258,6 +258,9 @@ async fn state_window_matches_legacy_projections_and_counts_all_durable_rows() {
     assert_eq!(window["usage"]["requests"], 1);
     let settings = f.runtime.live_settings();
     let mut usage = usage::project(&full, &window["configuration"], &settings);
+    // The pending command belongs to live session state, outside the journal.
+    usage["compaction"]["manual_pending"] = json!(false);
+    usage["compaction"]["manual_running"] = json!(false);
     usage["cumulative"] = f
         .runtime
         .budget_projection(session, &full, &settings.cumulative)

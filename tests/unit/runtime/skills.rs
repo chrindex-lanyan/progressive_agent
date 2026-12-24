@@ -412,7 +412,7 @@ async fn skill_precheck_conflicts_do_not_consume_a_queued_manual_compaction() {
     .await;
     let (run, mut step) = admission_owner(&f).await;
     assert_eq!(
-        f.runtime.request_compact(f.session).await.unwrap()["already_queued"],
+        f.runtime.queue_compact(f.session).await.unwrap()["already_queued"],
         false
     );
     for _ in 0..2 {
@@ -433,7 +433,7 @@ async fn skill_precheck_conflicts_do_not_consume_a_queued_manual_compaction() {
             .unwrap();
     }
     assert_eq!(
-        f.runtime.request_compact(f.session).await.unwrap()["already_queued"],
+        f.runtime.queue_compact(f.session).await.unwrap()["already_queued"],
         true
     );
     assert!(main_snapshots(&events(&f).await).is_empty());

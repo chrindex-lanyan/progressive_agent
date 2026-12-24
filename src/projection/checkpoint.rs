@@ -2,16 +2,46 @@ use super::*;
 
 pub(crate) const CHECKPOINT_FIELD: &str = "context_checkpoint_snapshot_id";
 pub(crate) const CHECKPOINT_KIND: &str = "context.checkpoint";
+pub(crate) const CHECKPOINT_HINT_FIELD: &str = "context_checkpoint_blackboard_hint";
 pub(crate) struct ContextCheckpoint {
     pub(crate) snapshot_id: Uuid,
     pub(crate) last_seq: String,
     pub(crate) summary: String,
 }
 
+impl ContextCheckpoint {
+    /// Only the first main request after a standalone compaction inherits
+    /// its unsent reminder. Auxiliary snapshots do not consume the reminder.
+    pub(crate) fn pending_blackboard_hint(
+        &self,
+        read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
+        prior: &[JournalEvent],
+    ) -> Result<Option<String>, RpcError> {
+        let Some(source) = prior.iter().rev().find(|e| is_main_projection(e)) else {
+            return Ok(None);
+        };
+        if source.kind != CHECKPOINT_KIND || source.event_id != self.snapshot_id {
+            return Ok(None);
+        }
+        Ok(checked_context_plan(read, &source.payload, 4)?
+            .l2
+            .and_then(|l2| l2.blackboard_hint))
+    }
+}
+
+// A standalone compaction freezes the same projection as a main request,
+// but never delivers notices, consumes inputs or counts as a model request.
+pub(crate) fn is_main_projection(event: &JournalEvent) -> bool {
+    matches!(event.kind.as_str(), "request.snapshot" | CHECKPOINT_KIND)
+        && event.payload["purpose"] == "main"
+}
+
 fn checkpoint_source(event: &JournalEvent) -> bool {
     let p = &event.payload;
-    event.kind == "request.snapshot"
-        && p["purpose"] == "main"
+    is_main_projection(event)
+        && (event.kind != CHECKPOINT_KIND
+            || (p["manual_compact"] == true
+                && p["input_ids"].as_array().is_some_and(Vec::is_empty)))
         && p["projection_version"] == 4
         && p["context_summary_candidate_event_id"].is_string()
         && p["context_plan_summary"]["l2"]["insertion_index"] == 0
@@ -26,24 +56,22 @@ pub(crate) fn live_checkpoint(
     config: &ProviderConfig,
     committed_body: bool,
 ) -> Result<Option<ContextCheckpoint>, RpcError> {
-    if history.len() < crate::compaction::MAX_L2_COVERED_MESSAGES / 2 {
-        return Ok(None);
-    }
-    let Some(index) = history
-        .iter()
-        .rposition(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
-    else {
+    let Some(index) = history.iter().rposition(is_main_projection) else {
         return Ok(None);
     };
     let last = &history[index];
     if !compatible(last, selection, &json!(config)) {
         return Ok(None);
     }
+    // Only an explicitly committed manual operation bypasses the automatic
+    // rollover threshold. Legacy v4 requests keep their original semantics.
     let anchor = if checkpoint_source(last)
-        && last.payload["context_plan_summary"]["l2"]["covered"]["count"]
-            .as_u64()
-            .is_some_and(|count| count >= (crate::compaction::MAX_L2_COVERED_MESSAGES / 2) as u64)
-    {
+        && (last.payload["manual_compact"] == true
+            || last.payload["context_plan_summary"]["l2"]["covered"]["count"]
+                .as_u64()
+                .is_some_and(|count| {
+                    count >= (crate::compaction::MAX_L2_COVERED_MESSAGES / 2) as u64
+                })) {
         index
     } else if let Some(value) = last.payload.get(CHECKPOINT_FIELD) {
         let id: Uuid = parse(value.clone())?;
@@ -172,7 +200,7 @@ fn stored_summary(
 }
 
 /// Reconstruct every preceding frozen proof iteratively. Only one summary is carried to the next link.
-fn resolve(
+pub(super) fn resolve(
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
     history: &[JournalEvent],
     mut index: usize,
@@ -216,7 +244,9 @@ fn resolve(
         }
         // A changed or unavailable optional request body can still be rebuilt
         // from the authoritative sources. Explicit replay always does so.
-        let saved = if committed_body {
+        // A standalone manual plan did not send a main request. Rebuild it
+        // from the frozen plan and its L2 candidate, even with a debug copy.
+        let saved = if committed_body && row.kind != CHECKPOINT_KIND {
             stored_summary(read, p).ok().flatten()
         } else {
             None

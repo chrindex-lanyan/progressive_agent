@@ -43,7 +43,7 @@ export function usableThinkingLevel(policy, id, mapping, maxOutput) {
 }
 
 function thinkingHint(policy) {
-  const seed = '开启时预填最多 5 个可用挡位，并默认设为 high。';
+  const seed = '首次开启时预填最多 5 个挡位。如果 high 可用，会设为默认。';
   if (policy.mode !== 'chat_effort' && policy.mode !== 'responses_effort') {
     return '仅添加端点和模型实际支持的选项。' + seed + '保存后由 Core 校验。';
   }
@@ -87,7 +87,7 @@ function defaultLevelSeed(policy, maxLevels) {
   }));
 }
 
-export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit, update, maxLevels, maxOutput}) {
+export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit, update, maxLevels, maxOutput, report}) {
   function el(tag, className, text) {
     const node = doc.createElement(tag);
     if (className) node.className = className;
@@ -100,15 +100,25 @@ export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit
   section.append(heading);
   const status = el('p','hint'); status.id = prefix+'-status'; status.setAttribute('role','status');
   if (!policy || policy.mode === 'unsupported') {
-    section.append(el('p','hint', policy ? '所选协议不提供可配置的思考或推理挡位。' : '当前 Core 未提供该协议的可视配置数据；原有设置不变。'));
-    if (policy && (initial.enabled || initial.levels.length || Object.keys(initial.map).length || initial.defaultLevel)) {
-      section.append(button(prefix+'-clear', '移除此模型旧的思考设置', () => {
-        update({enabled:false,levels:[],map:{},defaultLevel:''});
-        status.textContent = '已清除草稿中的思考设置，保存后生效。';
-      }));
+    section.append(el('p','hint', policy ? '当前协议不支持配置思考挡位。'
+      : '当前 Core 未提供该协议的思考选项。已有设置会保留，升级 Core 后可编辑。'));
+    if (initial.enabled || initial.levels.length || Object.keys(initial.map).length || initial.defaultLevel) {
+      let enabled = initial.enabled;
+      const clear = button(prefix+'-clear', '', () => {
+        enabled = !enabled;
+        update({...initial, enabled});
+        refresh();
+      });
+      function refresh() {
+        clear.textContent = enabled ? '移除该模型的思考设置' : '恢复原设置';
+        status.textContent = enabled ? '已保留：' + (initial.levels.join('、') || '思考开关') + '。可切回原协议或移除设置。' : '保存后将移除原设置。';
+        report(enabled && policy ? '当前协议不支持原思考设置' : '');
+      }
+      refresh();
+      section.append(clear);
       section.append(status);
     }
-    return section;
+    return {section};
   }
 
   const helpId = prefix + '-thinking-help';
@@ -129,14 +139,15 @@ export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit
   let enabled = initial.enabled, levels = [...initial.levels], defaultLevel = initial.defaultLevel;
   const mappings = new Map(Object.entries(initial.map));
   const pendingBudgets = new Map();
-  const incompleteBadges = new Map();
+  const rowStates = new Map();
   const rows = el('div');
   rows.id = prefix+'-rows';
   rows.className = 'settings-thinking-rows'
     + ((policy.mode === 'chat_effort' || policy.mode === 'responses_effort') ? ' is-single-control' : '');
   const checkbox = el('input','settings-toggle-input'); checkbox.type = 'checkbox'; checkbox.setAttribute('role','switch'); checkbox.id = prefix+'-thinking'; checkbox.checked = enabled;
   const enableLabel = el('label','check'); enableLabel.setAttribute('for',checkbox.id);
-  enableLabel.append(checkbox, doc.createTextNode('声明模型支持配置思考挡位'));
+  enableLabel.append(checkbox, doc.createTextNode('启用思考挡位'));
+  const note = el('p','hint settings-thinking-note');
   const pane = el('div', 'settings-thinking-pane');
   const addPanel = el('div', 'settings-thinking-add-panel');
   addPanel.id = prefix+'-add-panel';
@@ -204,13 +215,12 @@ export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit
   }
   barControls.append(defaultSelect, addToggle);
   bar.append(defaultLabel, barControls);
-  pane.append(rows,bar,addPanel,status);
-  section.append(enableLabel,pane);
+  pane.append(bar,addPanel,rows,status);
+  section.append(enableLabel,note,pane);
   checkbox.onchange = event => {
     if (!canEdit()) { checkbox.checked = enabled; return; }
     enabled = !!event.target.checked;
-    if (!enabled) { levels = []; mappings.clear(); pendingBudgets.clear(); defaultLevel = ''; }
-    else if (!levels.length) {
+    if (enabled && !levels.length) {
       levels = []; mappings.clear(); pendingBudgets.clear(); defaultLevel = '';
       for (const seed of defaultLevelSeed(policy, maxLevels)) {
         if (!ELIGIBLE.test(seed.id) || levels.includes(seed.id) || levels.length >= maxLevels) continue;
@@ -258,7 +268,8 @@ export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit
     levels.push(id); if (mapping) mappings.set(id,mapping);
     if (manualBudget) pendingBudgets.set(id,'');
     publish(); render();
-    if (manualBudget) doc.getElementById(prefix+'-budget-'+id)?.focus();
+    const target=manualBudget?'budget':policy.mode==='anthropic_thinking'?'mode':'effort';
+    doc.getElementById(prefix+'-'+target+'-'+id)?.focus();
     return true;
   }
   function updateAddState() {
@@ -290,7 +301,7 @@ export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit
     input.value = existing; return input;
   }
   function render() {
-    incompleteBadges.clear();
+    rowStates.clear();
     rows.replaceChildren(...levels.map((id,index) => {
       const row = el('fieldset');
       const header = el('div','settings-thinking-row-head');
@@ -303,7 +314,6 @@ export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit
       const incomplete = el('span','badge is-warn','待补配置');
       incomplete.hidden = true;
       heading.append(incomplete);
-      incompleteBadges.set(id, incomplete);
       header.append(heading);
       const effort = selectFor(id,'effort',policy.efforts,existing?.reasoning_effort,value=>value,
         implicit ? id+'（协议默认）' : '未指定');
@@ -311,7 +321,7 @@ export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit
         const neighbor = levels[index+1] ?? levels[index-1];
         levels = levels.filter(value=>value!==id); mappings.delete(id); pendingBudgets.delete(id);
         if (defaultLevel===id) defaultLevel=''; publish(); render();
-        (neighbor ? doc.getElementById(prefix+'-effort-'+neighbor) ?? alias : alias).focus();
+        (neighbor ? doc.getElementById(prefix+'-effort-'+neighbor) : addToggle).focus();
       });
       remove.setAttribute('aria-label','移除挡位 '+id);
       if (policy.mode === 'anthropic_thinking') {
@@ -360,12 +370,11 @@ export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit
         };
         controls.append(field('推理强度',effort));
       }
-      if (existing && !usableThinkingLevel(policy,id,existing,maxOutput())) {
-        actions.append(button(prefix+'-repair-'+id,'按当前字段修正',()=>{
-          // Existing values for another protocol are shown as invalid, not silently discarded.
-          if (canEdit()) effort.onchange(); render();
-        }));
-      }
+      const legacy = policy.mode !== 'anthropic_thinking' && existing?.anthropic_thinking != null
+        ? 'anthropic_thinking' : policy.mode !== 'deepseek' && existing?.thinking != null ? 'thinking' : null;
+      const repair = legacy && button(prefix+'-repair-'+id, legacy==='thinking'?'移除旧开关':'移除旧模式',()=>effort.onchange());
+      if (repair) actions.append(repair);
+      rowStates.set(id,{incomplete,repair,legacy});
       actions.append(remove);
       header.append(actions);
       row.setAttribute('aria-label','思考挡位 '+id);
@@ -377,10 +386,15 @@ export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit
   function sync() {
     pane.hidden = !enabled;
     const available = usable(), missing = levels.filter(id=>!available.includes(id));
-    for (const [id,badge] of incompleteBadges) {
+    note.textContent = enabled
+      ? '请只保留模型支持的挡位。默认挡位用于新会话。'
+      : levels.length ? '保存后将移除这组挡位。保存前重新开启可恢复。' : '开启后可选择会话中的思考强度。请先确认模型支持。';
+    report(enabled && missing.length ? missing.length+' 个思考挡位待配置' : '');
+    for (const [id,{incomplete,repair,legacy}] of rowStates) {
       const valid = available.includes(id);
-      badge.hidden = valid;
-      badge.textContent = valid ? '' : '待补配置';
+      incomplete.hidden = valid;
+      incomplete.textContent = valid ? '' : '待补配置';
+      if (repair) repair.hidden = mappings.get(id)?.[legacy] == null;
     }
     const addable = choices.filter(value=>!levels.includes(value));
     const selected = preset.value;
@@ -394,7 +408,14 @@ export function createModelThinkingEditor(doc, {prefix, policy, initial, canEdit
     updateAddState();
     status.textContent = '已配为会话挡位：'+(available.join('、')||'无')
       +(missing.length?'。待补配置：'+missing.join('、'):'')+'。';
+    if (missing.length) {
+      if (policy.mode === 'anthropic_thinking') {
+        status.textContent += '请为每个挡位选择思考模式。手动预算至少 '+policy.budgetMin+'，且须小于当前输出预算 '+maxOutput()+'。';
+      } else {
+        status.textContent += '请重新选择当前协议支持的推理强度，或移除不用的挡位。';
+      }
+    }
   }
   render();
-  return section;
+  return {section,sync};
 }

@@ -128,6 +128,9 @@ for line in sys.stdin:
         args = params.get("arguments") or {}
         if name == "read_info":
             tag = os.environ.get("PA_TEST_MCP_TAG", "default")
+            if tag == "live":
+                send({"jsonrpc": "2.0", "id": "ping-live", "method": "ping"})
+                assert json.loads(sys.stdin.readline()) == {"jsonrpc": "2.0", "id": "ping-live", "result": {}}
             send({
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -1069,9 +1072,12 @@ fn mcp_relative_data_dir_persists_absolute_bearer_token_file() {
 }
 
 #[tokio::test]
-async fn mcp_sse_split_utf8_ignores_server_ping_and_blocks_cross_origin_endpoint() {
+async fn mcp_sse_split_utf8_handles_ping_id_collision_and_blocks_cross_origin_endpoint() {
     // 1. Streamable HTTP server sending split multi-byte Chinese UTF-8 across chunks + server ping id collision
     async fn handle_split_utf8(Json(body): Json<Value>) -> Response {
+        if body.get("method").is_none() && body["result"] == json!({}) {
+            return StatusCode::ACCEPTED.into_response();
+        }
         let method = body.get("method").and_then(Value::as_str).unwrap_or("");
         let Some(id) = body.get("id").cloned() else {
             return StatusCode::ACCEPTED.into_response();

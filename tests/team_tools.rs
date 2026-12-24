@@ -1968,6 +1968,72 @@ async fn anthropic_thinking_member_invalid_signature_never_dispatches_tool() {
 }
 
 #[tokio::test]
+async fn single_turn_member_retries_empty_stop_within_both_limits() {
+    let fixture = fixture_with(RuntimeSettings {
+        model_retry_limit: 1,
+        empty_reply_limit: 2,
+        ..RuntimeSettings::default()
+    })
+    .await;
+    fixture.start_team().await;
+    let session = fixture.session().await;
+    let member = fixture.member(session, "alpha", "tools", "alpha").await;
+    let params = json!({"session_id":session,"member_id":member,"input":"summarize","tools":false});
+    fixture.mock.push(text_message(" "));
+    fixture.mock.push(text_message("recovered"));
+    let reply = fixture
+        .call("team.member.invoke", params.clone())
+        .await
+        .unwrap();
+    assert_eq!(reply["content"], "recovered");
+    assert_eq!(fixture.mock.count(), 2);
+    assert_eq!(fixture.mock.request(0), fixture.mock.request(1));
+
+    // A transient failure already used the only retry. The empty stop
+    // must not restart the attempt counter or change the terminal error.
+    fixture.mock.push_status(503);
+    fixture.mock.push(text_message(""));
+    let error = fixture
+        .call("team.member.invoke", params)
+        .await
+        .unwrap_err();
+    assert_eq!(error.data.unwrap()["code"], "member_no_text");
+    assert_eq!(fixture.mock.count(), 4);
+}
+
+#[tokio::test]
+async fn member_retry_after_tool_reuses_result_without_rerunning_tool() {
+    let fixture = fixture_with(RuntimeSettings {
+        model_retry_limit: 1,
+        ..RuntimeSettings::default()
+    })
+    .await;
+    fixture.start_team().await;
+    let session = fixture.session().await;
+    let member = fixture.member(session, "alpha", "tools", "alpha").await;
+    fixture.mock.push(calls_message(vec![call(
+        "list-first",
+        "file_list",
+        json!({}),
+    )]));
+    fixture.mock.push_status(503);
+    fixture.mock.push(text_message("recovered"));
+    let reply = fixture
+        .call(
+            "team.member.invoke",
+            json!({"session_id":session,"member_id":member,"input":"list files","tools":true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["content"], "recovered");
+    assert_eq!(fixture.mock.count(), 3);
+    assert_eq!(fixture.mock.request(1), fixture.mock.request(2));
+    let run_id = serde_json::from_value(reply["run"]["id"].clone()).unwrap();
+    assert_eq!(fixture.run_evidence(run_id)["tools_used"], 1);
+    assert_eq!(fixture.tool_rows(run_id).len(), 1);
+}
+
+#[tokio::test]
 async fn transient_provider_failure_retries_same_frozen_request_and_completes() {
     let fixture = fixture_with(RuntimeSettings {
         model_retry_limit: 1,

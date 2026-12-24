@@ -201,6 +201,47 @@ impl fmt::Debug for CoreProcess {
     }
 }
 
+// AppRun prepends paths for its bundled GUI libraries and interpreters.
+// Host tools launched by the Core must not search that private runtime.
+#[cfg(target_os = "linux")]
+fn use_host_tool_paths(command: &mut Command, env: impl Fn(&str) -> Option<std::ffi::OsString>) {
+    let Some(appdir) = env("APPDIR").filter(|s| !s.is_empty()).map(PathBuf::from) else {
+        return;
+    };
+    for key in [
+        "PATH",
+        "LD_LIBRARY_PATH",
+        "PYTHONHOME",
+        "PYTHONPATH",
+        "PERLLIB",
+        "XDG_DATA_DIRS",
+        "GIO_MODULE_DIR",
+        "GI_TYPELIB_PATH",
+        "GSETTINGS_SCHEMA_DIR",
+        "GDK_PIXBUF_MODULE_FILE",
+        "GTK_EXE_PREFIX",
+        "GTK_DATA_PREFIX",
+        "GTK_PATH",
+        "GTK_IM_MODULE_FILE",
+        "GST_PLUGIN_SYSTEM_PATH",
+        "GST_PLUGIN_SYSTEM_PATH_1_0",
+        "QT_PLUGIN_PATH",
+    ] {
+        let Some(value) = env(key) else { continue };
+        if !std::env::split_paths(&value).any(|path| path.starts_with(&appdir)) {
+            continue;
+        }
+        let external = std::env::split_paths(&value).filter(|path| !path.starts_with(&appdir));
+        if let Ok(rest) = std::env::join_paths(external) {
+            if rest.is_empty() {
+                command.env_remove(key);
+            } else {
+                command.env(key, rest);
+            }
+        }
+    }
+}
+
 impl CoreProcess {
     pub fn spawn(spec: CoreSpec<'_>) -> Result<Self> {
         ensure_private_dir(&spec.data_dir)?;
@@ -208,6 +249,8 @@ impl CoreProcess {
         let stderr = core_log(&spec.data_dir, "core.stderr.log")?;
         let ingress = build_ingress_json(spec.port, spec.idle_timeout_seconds);
         let mut command = Command::new(&spec.executable);
+        #[cfg(target_os = "linux")]
+        use_host_tool_paths(&mut command, |name| std::env::var_os(name));
         command
             .args(&spec.args)
             .current_dir(&spec.current_dir)
@@ -484,6 +527,48 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn appimage_does_not_override_host_python_in_core_shells() {
+        let mut command = Command::new("core");
+        use_host_tool_paths(&mut command, |name| {
+            Some(match name {
+                "APPDIR" => "/tmp/.mount_pa".into(),
+                "PYTHONHOME" => "/tmp/.mount_pa/usr/".into(),
+                "PYTHONPATH" => "/tmp/.mount_pa/usr/share/pyshared/:".into(),
+                _ => return None,
+            })
+        });
+        let changes: Vec<_> = command.get_envs().collect();
+        assert_eq!(changes.len(), 2);
+        assert!(changes.iter().all(|(_, value)| value.is_none()));
+
+        let mut command = Command::new("core");
+        use_host_tool_paths(&mut command, |name| {
+            Some(match name {
+                "APPDIR" => "/tmp/.mount_pa".into(),
+                "PATH" => "/tmp/.mount_pa/usr/bin/:/home/me/bin:/usr/bin".into(),
+                "LD_LIBRARY_PATH" => "/tmp/.mount_pa/usr/lib/:/opt/lib".into(),
+                "PYTHONHOME" => "/opt/python".into(),
+                "PYTHONPATH" => {
+                    "/opt/user:/tmp/.mount_pa/usr/share/pyshared/:/tmp/.mount_pa2".into()
+                }
+                _ => return None,
+            })
+        });
+        let changes = command
+            .get_envs()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(changes.len(), 3);
+        for (key, value) in [
+            ("PYTHONPATH", "/opt/user:/tmp/.mount_pa2"),
+            ("PATH", "/home/me/bin:/usr/bin"),
+            ("LD_LIBRARY_PATH", "/opt/lib"),
+        ] {
+            assert_eq!(changes[std::ffi::OsStr::new(key)].unwrap(), value);
+        }
+    }
 
     fn test_spec<'a>(token: &'a SecretToken, data_dir: &std::path::Path) -> CoreSpec<'a> {
         #[cfg(unix)]

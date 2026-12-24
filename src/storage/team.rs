@@ -1437,6 +1437,7 @@ impl Storage {
                                   JOIN team_messages m ON m.id=d.message_id
                                   WHERE m.team_id=?1 AND m.member_id=?2
                                     AND m.recipient_member_id=m.member_id
+                                    AND m.role='user' AND m.status='delivered'
                                     AND d.run_id IS NULL AND d.injected_at IS NULL)
                      )",
                     params![team.id.to_string(), member_id.to_string()],
@@ -1484,6 +1485,7 @@ impl Storage {
                  SELECT m.member_id FROM team_member_deliveries d
                  JOIN team_messages m ON m.id=d.message_id
                  WHERE m.team_id=?1 AND m.member_id IS NOT NULL AND m.recipient_member_id=m.member_id
+                   AND m.role='user' AND m.status='delivered'
                    AND d.run_id IS NULL AND d.injected_at IS NULL",
             )
             .map_err(storage_error)?;

@@ -51,7 +51,10 @@ pub(super) fn project(
     let mut last_main_pv: Option<u64> = None;
     let mut last_main_checkpoint: Option<Uuid> = None;
     for event in history {
-        if event.kind != "request.snapshot" {
+        if !matches!(
+            event.kind.as_str(),
+            "request.snapshot" | crate::projection::CHECKPOINT_KIND
+        ) {
             continue;
         }
         let is_main = event
@@ -507,6 +510,27 @@ fn compaction_projection(history: &[JournalEvent], predicted: Option<(u64, Value
     let mut history_rows: Vec<Value> = Vec::new();
     let mut last_compaction_sig: Option<CompactionRunSig> = None;
     for event in history {
+        if event.kind == "audit.note" && event.payload["action"] == "manual_compact_failed" {
+            let reason = event.payload["reason"].as_str();
+            let skipped = matches!(
+                reason,
+                Some(
+                    "l2_disabled"
+                        | "compaction_disabled"
+                        | "root_image_context_protected"
+                        | "provider_continuation_protected"
+                        | "l2_no_legal_coverage"
+                )
+            );
+            history_rows.push(json!({
+                "seq": event.seq, "created_at": event.created_at,
+                "mode": "manual", "trigger": "manual",
+                "outcome": if skipped { "skipped" } else { "failed" },
+                "reason": reason,
+            }));
+            last_compaction_sig = None;
+            continue;
+        }
         if event.kind == "context.summary" && event.payload["status"] != "ok" {
             let status = event.payload["status"].as_str().unwrap_or("unknown");
             let mode = match event.payload["mode"].as_str() {
@@ -530,7 +554,10 @@ fn compaction_projection(history: &[JournalEvent], predicted: Option<(u64, Value
         if event.kind == "request.snapshot" && event.payload["purpose"] == "context_summary" {
             summary_requests = summary_requests.saturating_add(1);
         }
-        if event.kind != "request.snapshot" {
+        if !matches!(
+            event.kind.as_str(),
+            "request.snapshot" | crate::projection::CHECKPOINT_KIND
+        ) {
             continue;
         }
         let is_main = event

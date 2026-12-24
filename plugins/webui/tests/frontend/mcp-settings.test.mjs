@@ -253,6 +253,71 @@ test('minimal card keeps advanced and tools collapsed, clears write-only secrets
   assert.equal(f.doc.getElementById('mcp-empty').hidden, false);
 });
 
+test('MCP edits retire stale results for just the changed card and preserve saved runtime status', async t => {
+  const pending = [];
+  const f = setup(t, {handler(method) {
+    if (method === 'mcp.settings.get') return {revision: 1, servers: [{
+      id: 'saved', transport: 'http', enabled: true, url: 'https://saved.test/',
+      status: 'ready', tools: [{name: 'saved_tool'}],
+    }]};
+    assert.equal(method, 'mcp.server.refresh');
+    return new Promise((resolve, reject) => pending.push({resolve, reject}));
+  }});
+  await f.view.load();
+  const [first] = f.view.draft();
+  const second = f.view.addServer();
+  const input = (row, value) => {
+    const node = f.doc.getElementById(row.key + '-url');
+    node.value = value; node.oninput();
+    return node;
+  };
+  const result = name => ({ok: true, status: 'ready', tools: [{name}]});
+  const host = f.doc.getElementById('mcp-servers');
+  input(second, 'https://other.test/');
+  const other = f.view.probeServer(second);
+  input(first, 'https://first.test/');
+  const stale = f.view.probeServer(first);
+  input(first, 'https://new.test/');
+  pending[0].resolve(result('other_tool'));
+  pending[1].resolve(result('stale_tool'));
+  assert.equal(await other, true);
+  assert.equal(await stale, false);
+  assert.match(host.textContent, /other_tool/);
+  assert.doesNotMatch(host.textContent, /stale_tool/);
+  assert.match(host.textContent, /已保存配置：已连接/);
+  const lateFailure = f.view.probeServer(first);
+  input(first, 'https://another.test/');
+  const fresh = f.view.probeServer(first);
+  pending[2].reject(new Error('stale failure'));
+  assert.equal(await lateFailure, false);
+  pending[3].resolve(result('fresh_tool'));
+  assert.equal(await fresh, true);
+  assert.match(host.textContent, /fresh_tool/);
+  assert.match(host.textContent, /saved_tool/);
+  const url = input(first, 'https://after.test/');
+  assert.equal(url, f.doc.getElementById(first.key + '-url'), 'typing must not replace the focused input');
+  assert.doesNotMatch(host.textContent, /fresh_tool|stale failure/);
+  assert.equal(first.probe, null);
+  assert.match(host.textContent, /other_tool/);
+  assert.match(host.textContent, /saved_tool/);
+});
+
+test('MCP saving an unrelated edit preserves millisecond timeout values', async t => {
+  const servers = [1250, 1001, 30000].map((timeout_ms, i) => ({
+    id: 'service' + i, enabled: true, transport: 'http', url: 'https://example.test/', timeout_ms,
+  }));
+  const f = setup(t, {handler: () => ({revision: 1, servers})});
+  await f.view.load();
+  const [first] = f.view.draft();
+  const timeout = f.doc.getElementById(first.key + '-timeout');
+  assert.equal(timeout.value, '1.25');
+  assert.equal(timeout.step, '0.001');
+  const url = f.doc.getElementById(first.key + '-url');
+  url.value = 'https://changed.test/'; url.oninput();
+  assert.equal(await f.view.save(), true);
+  assert.deepEqual(f.calls.at(-1).params.servers.map(s => s.timeout_ms), [1250, 1001, undefined]);
+});
+
 test('toolTitle formats mcp__<server>__<tool> cleanly', () => {
   assert.equal(toolTitle({function: {name: 'mcp__devbox__run_make'}}), 'MCP（devbox）：run_make');
   assert.equal(toolTitle({function: {name: 'mcp__ohos__list_devices'}}), 'MCP（ohos）：list_devices');

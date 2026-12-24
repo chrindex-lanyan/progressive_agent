@@ -35,7 +35,7 @@ import {createTerminalView} from './views/terminal.mjs';
 import {bindDialogFocusTrap} from './dialog-focus.mjs';
 import {MISSING_WORKSPACE_ID,WORKSPACE_OPEN_FAILED} from './workspace-copy.mjs';
 installFieldHelp();
-installDesktopWindowChrome();
+const desktopWindow=installDesktopWindowChrome();
 const paneResizers=installPaneResizers();
 const state=createState(),rpc=createRpc(undefined,{workspace:()=>state.workbench?state.workspaceId:undefined});
 const composerPickers=createComposerPickers(document);
@@ -53,6 +53,7 @@ const diskUsageRefresh=$('session-disk-refresh');
 let diskUsageEpoch, diskUsageRequest;
 const workbenchClient=createWorkbenchClient(rpc);
 const tabDrafts=browserTabWorkspaceDrafts();
+let inspectorBySession=new Map();
 const feedback=createOperationFeedback(state,document,$('operation-feedback'));
 let workbenchHydrating=false,workbenchSocketSeen=false;
 let untitledSequence=0;
@@ -68,17 +69,18 @@ function defaultSessionTitle(){
 }
 const workbench=createWorkbenchView({client:workbenchClient,live:()=>state.authenticated&&state.workbench,
   beforeSelect:checkWorkspaceSwitch,onSelect:switchWorkspace,onError:error=>{if(error.status===401)onError(error);},
+  beforeCreate:row=>confirmEditorDiscard('新建会话',{files:row.id!==state.workspaceId}),
   defaultTitle:defaultSessionTitle,onSessionsChange:(workspaceId,sessions)=>{
     if(state.authenticated&&state.workspaceId===workspaceId){state.sessions=sessions;}
   },
-  onSessionArchive:()=>actions.lifecycle('archive'),
+  onSessionArchive:archiveSession,
   onSessionStop:()=>actions.stop('immediate'),
   onSessionFixTitle:openSessionTitleEditor,
   isSessionRunning:(wid,sid)=>state.workspaceId===wid&&state.session?.id===sid&&!!state.data?.active_run_id,
   isSessionPendingApproval:(wid,sid)=>state.workspaceId===wid&&state.session?.id===sid&&!!pendingApprovalId(state)}).bind();
 let rendering=false,lastWorkbenchRunId,lastWorkbenchPendingApprovalId;
 function renderTimelineAdjuncts({following}){actions.reconcileLocalInput();feedback.render();questions({autoScroll:following});}
-function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});runActionsMenu.sync();syncSessionManagement();auditExport.render();thinking.sync();renderImageUploads();renderUploadSubmission();composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();jobs.render();autoContinue.sync();plan.sync();blackboard.sync();usage.render();syncComposerModelBar();composerPickers.sync();fitComposerTextarea($('composer-input'));settings.sync();syncTeam();syncInspectorHint();workspaceFiles.syncCapabilities({visible:filesPaneVisible()});terminalView.sync({visible:terminalPaneVisible()});reviews();navigation.sync();
+function render(){if(rendering)return;rendering=true;try{settings.workspaceLifecycle.sync();if(state.workbench)workbench.noteCurrentLifecycle(state.workspaceLifecycle?.lifecycle);$('workbench-management').hidden=state.workbench||$('workspace-lifecycle').hidden;imageUploads.sync();permission.sync();workspace.render({beforeTail:renderTimelineAdjuncts});runActionsMenu.sync();syncSessionManagement();auditExport.render();thinking.sync();renderImageUploads();renderUploadSubmission();composerAttachments.sync(state.session?.id,state.imageDrafts.get(state.session?.id));imageViews.sync();artifactViews.sync();sessionList.render();sessionHistory.render();jobs.render();autoContinue.sync();plan.sync();blackboard.sync();usage.render();syncComposerModelBar();composerPickers.sync();if(typeof ResizeObserver!=='function')fitComposerTextarea($('composer-input'));settings.sync();syncTeam();syncInspectorHint();workspaceFiles.syncCapabilities({visible:filesPaneVisible()});terminalView.sync({visible:terminalPaneVisible()});reviews();navigation.sync();
     const workbenchRunId=state.data?.active_run_id??null;
     const workbenchPendingApprovalId=pendingApprovalId(state)??null;
     if(workbenchRunId!==lastWorkbenchRunId||workbenchPendingApprovalId!==lastWorkbenchPendingApprovalId){
@@ -220,8 +222,9 @@ function checkWorkspaceSwitch(){
 }
 function saveWorkspaceDrafts(){
   if(!state.workbench||!state.workspaceId)return;
+  rememberInspector();
   if(state.session){state.drafts.set(state.session.id,$('composer-input').value);state.imageDrafts.set(state.session.id,$('composer-images').value);}
-  tabDrafts.save(state.workspaceId,{session:state.session?.id,messages:state.drafts,images:state.imageDrafts,title:$('session-title').value,retries:state.pendingSubmissions});
+  tabDrafts.save(state.workspaceId,{session:state.session?.id,messages:state.drafts,images:state.imageDrafts,title:$('session-title').value,retries:state.pendingSubmissions,inspectors:inspectorBySession});
 }
 let managementFocus=null;
 function mountWorkspaceManagement(){
@@ -242,7 +245,23 @@ function showWorkspaceManagement(trigger=null){
   dialog.showModal();
   void settings.workspaceLifecycle.refresh();
 }
-async function switchWorkspace(row,session,{manage=false,record=null,trigger=null}={}){
+// Reuse consent only for the same edits. Session creation and terminal shutdown
+// can both yield before we actually change sessions or reload the document.
+function editorDrafts({files=false,confirmed}={}){
+  const board=blackboard.dirtyDraft(),epoch=state.epoch;
+  const file=files&&workspaceFiles.hasDirty()?workspaceFiles.state():null;
+  const names=[];
+  if(board!==null&&(board!==confirmed?.board||epoch!==confirmed?.epoch))names.push('大黑板');
+  if(file&&(file.currentFile!==confirmed?.file?.currentFile||file.draftText!==confirmed?.file?.draftText))names.push('工作区文件');
+  return {board,epoch,file,names};
+}
+function confirmEditorDiscard(action,options){
+  const drafts=editorDrafts(options);
+  if(drafts.names.length&&!window.confirm(drafts.names.join('、')+'有未保存修改。确定放弃修改并'+action+'？'))return false;
+  return drafts;
+}
+let confirmedReload=null;
+async function switchWorkspace(row,session,{manage=false,record=null,trigger=null,confirmed}={}){
   checkWorkspaceSwitch();
   if(row.id===state.workspaceId){
     if(manage){
@@ -252,11 +271,12 @@ async function switchWorkspace(row,session,{manage=false,record=null,trigger=nul
     }
     else if(record){
       if(record.id===state.session?.id){team?.closeObservation({restore:false});rememberSession(state.session);}
-      else choose(record);
+      else return choose(record,confirmed);
     }
     return;
   }
-  if(workspaceFiles.hasDirty()&&!window.confirm('当前工作区文件有未保存修改。切换工作区并放弃修改？'))throw new Error('已取消切换工作区，文件草稿仍在。');
+  const drafts=confirmEditorDiscard('切换工作区',{files:true,confirmed});
+  if(!drafts)return false;
   try{saveWorkspaceDrafts();}catch{throw new Error('浏览器无法保存当前标签页的草稿；保留原工作区，请先保存草稿或清理浏览器储存空间。');}
   // Tree branches may read their own lists; chat stores and its event stream
   // belong to one document and one selected worker for their full lifetime.
@@ -271,13 +291,25 @@ async function switchWorkspace(row,session,{manage=false,record=null,trigger=nul
     ]);
   }
   terminalView.reset();
+  confirmedReload=drafts;
   location.reload();
 }
-function choose(session){
+function choose(session,confirmed){
+  if(session.id===state.session?.id&&blackboard.dirtyDraft()!==null)return true;
   if(state.promptDirty&&!window.confirm('当前系统提示尚未保存。切换会话并放弃这份提示草稿？'))return false;
+  if(!confirmEditorDiscard('切换会话',{confirmed}))return false;
   navigation.close();
+  rememberInspector();
+  const inspector=memberPageFromHash(location.hash)?null:inspectorBySession.get(session.id);
+  if(inspector){
+    if(inspector.open===$('inspector').hidden)toggleInspector(inspector.open,{focus:false});
+    // Restore the view, never start a new shell just to reproduce a layout.
+    const space=inspector.space==='terminal'&&!terminalView.isOpen()?'files':inspector.space;
+    inspectorSpace.select(space,{notify:false});
+  }
   if(state.session){state.drafts.set(state.session.id,$('composer-input').value);state.imageDrafts.set(state.session.id,$('composer-images').value);}
   selectSession(state,session);composerSlash.reset();rememberSession(session);render();$('composer-input').value=state.drafts.get(session.id)??'';$('composer-images').value=state.imageDrafts.get(session.id)??'';fitComposerTextarea($('composer-input'),undefined,{force:true});
+  if(inspector)inspectorTabs.select(inspector.tab);
   sidebar.afterSelection();
   events.reconcile();
   return true;
@@ -435,6 +467,7 @@ async function bootstrap(){
       ]);
       if(!wanted())return;
       state.workspaceId=row.id;state.workbenchArchived=row.archived===true||row.status==='archived';state.drafts=draft.messages;state.imageDrafts=draft.images;state.pendingSubmissions=draft.retries;
+      inspectorBySession=draft.inspectors;
       $('session-title').value=draft.title;
       workbench.setCurrent(row);
       const openManagement=history.state?.manageWorkspace===row.id;
@@ -454,6 +487,7 @@ async function bootstrap(){
 }
 function logoutLocal(){
   hostInfoRequest++;
+  inspectorBySession.clear();
   terminalView.reset();
   window.__paAuthBoot?.clear();state.workspaceLifecycleLoading=false;
   $('workbench-management-dialog').close();events.stop();state.authenticated=false;state.approvalChecks=new Map();workbench.reset();tabDrafts.clear();settings.clear();team?.clear();workspace.clearTranscript();imageUploads.clear();imageViews.clear();artifactViews.clear();selectSession(state,null);rememberSession(null);state.capabilities.clear();state.hostCapabilities.clear();state.info=null;state.coreVersion=null;state.protocolVersion=null;state.catalog=null;state.sessions=[];state.workspaceId=null;syncSessionManagement();auditExport.render();state.drafts.clear();state.imageDrafts.clear();state.pendingSubmissions.clear();state.interruptedPreviews=[];$('composer-images').value='';$('composer-image-files').value='';
@@ -469,13 +503,23 @@ $('login-form').addEventListener('submit',async event=>{
   try{const result=await rpc.login(token);token='';if(result?.ok===false)throw new Error('登录失败');try{await bootstrap();status('login-message','');}catch(e){onError(e,'login-message');}}
   catch(e){token='';onError(e,'login-message',{login:true});}finally{$('login-btn').disabled=false;}
 });
-async function logout(){if(!confirmLogout(state,state.promptDirty||settings.hasDirty(),message=>window.confirm(message)))return;if(workspaceFiles.hasDirty()&&!window.confirm('当前工作区文件有未保存修改。退出并放弃修改？'))return;appMenu.close();logoutLocal();$('login-btn').disabled=true;try{await rpc.logout();status('login-message','已退出');}catch(e){onError(e,'login-message');}finally{$('login-btn').disabled=false;}}
+async function logout(){
+  if(!confirmLogout(state,state.promptDirty||settings.hasDirty(),message=>window.confirm(message)))return;
+  if(!confirmEditorDiscard('退出',{files:true}))return;
+  appMenu.close();logoutLocal();$('login-btn').disabled=true;
+  try{
+    await rpc.logout();
+    status('login-message','已退出');
+  }catch(e){onError(e,'login-message');}finally{$('login-btn').disabled=false;}
+}
 $('create-session-form').onsubmit=async event=>{
   event.preventDefault();if(!state.authenticated||$('create-session-btn').disabled)return;
+  const confirmed=confirmEditorDiscard('新建会话');
+  if(!confirmed)return;
   const title=$('session-title').value.trim();
   const ctx=context(state);state.busy.add('create');$('create-session-btn').disabled=true;status('sessions-status','正在创建…');
   try{const requested=title||defaultSessionTitle();const params={operation_id:operationId(),...(requested?{title:requested}:{})};if($('create-selection').value)params.selection=JSON.parse($('create-selection').value);
-    const result=await rpc.call('session.create',params);if(!current(state,ctx))return;$('session-title').value='';state.filter='active';$('session-lifecycle-filter').value='active';await loadSessions();if(current(state,ctx))choose(result);
+    const result=await rpc.call('session.create',params);if(!current(state,ctx))return;$('session-title').value='';state.filter='active';$('session-lifecycle-filter').value='active';await loadSessions();if(current(state,ctx))choose(result,confirmed);
   }catch(e){if(current(state,ctx))onError(e,'sessions-status');}finally{if(current(state,ctx)){state.busy.delete('create');render();}}
 };
 $('session-lifecycle-filter').onchange=()=>{state.filter=$('session-lifecycle-filter').value;loadSessions();};
@@ -483,6 +527,11 @@ $('session-search').oninput=()=>sessionList.search($('session-search').value);
 $('sessions-more').onclick=()=>void sessionList.load(true);
 $('refresh-sessions-btn').onclick=loadSessions;
 let inspectorTrigger=$('inspector-toggle');
+function rememberInspector(){
+  if(state.session)inspectorBySession.set(state.session.id,{
+    open:!$('inspector').hidden,space:inspectorSpace.current(),tab:inspectorTabs.selected()??'usage-panel',
+  });
+}
 function closeInspector(){
   toggleInspector(false);terminalView.setVisible(false);syncTeam();
   if(!inspectorTrigger.hidden)inspectorTrigger.focus();
@@ -615,7 +664,7 @@ async function readSessionDiskUsage(){
       +' · 日志 '+diskMiB(usage.journal_bytes)
       +' · 附件与工具成果 '+diskMiB(usage.referenced_asset_bytes)+'（'+usage.referenced_asset_count+' 个文件）';
     if(hasRuntime)text+=' · 模型与运行资产 '+diskMiB(usage.runtime_asset_bytes)+'（'+usage.runtime_asset_count+' 个文件）';
-    if(usage.referenced_assets_complete===false)text+='。本次只统计了部分附件，运行资产尚未统计。';
+    if(usage.referenced_assets_complete===false)text+='。扫描未完成，附件、工具成果和运行资产可能未计全。';
     else if(partial)text+='。本次已扫描 '+diskMiB(usage.scanned_journal_bytes)+' / '+diskMiB(usage.journal_bytes)+' 日志，仍有运行资产未统计。';
     status('session-disk-status',text);
   }catch(error){
@@ -663,7 +712,7 @@ const composerAttachments=bindComposerAttachments($);
 $('composer-form').onsubmit=e=>{e.preventDefault();if(/^\s*\/skill\b/i.test($('composer-input').value))composerSlash.invalidateSkills();composerSlash.close();actions.send();};
 $('composer-permission-mode').onchange=permission.change;
 $('composer-input').oninput=()=>{if(state.session)state.drafts.set(state.session.id,$('composer-input').value);fitComposerTextarea($('composer-input'),undefined,{force:true});composerSlash.sync();};
-window.addEventListener('resize',()=>{const input=$('composer-input');if(input?.dataset)delete input.dataset.fitComposerW;fitComposerTextarea(input);composerPickers.refit();});
+window.addEventListener('resize',()=>{const input=$('composer-input');fitComposerTextarea(input,window,{force:true});composerPickers.refit();});
 if(typeof ResizeObserver==='function'){const input=$('composer-input');let fitRaf=0;new ResizeObserver(()=>{if(fitRaf)return;fitRaf=requestAnimationFrame(()=>{fitRaf=0;fitComposerTextarea(input);});}).observe(input);}
 $('composer-images').oninput=()=>{const paths=$('composer-images').value;if(state.session)state.imageDrafts.set(state.session.id,paths);composerAttachments.summarize(paths);};
 $('composer-image-files').onchange=event=>{
@@ -681,9 +730,10 @@ navigation.bind();sidebar.bind();
 $('composer-input').onkeydown=e=>{if(composerSlash.handleKeydown(e))return;if(e.isComposing||e.keyCode===229)return;if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){e.preventDefault();if(/^\s*\/skill\b/i.test($('composer-input').value))composerSlash.invalidateSkills();composerSlash.close();actions.send();}};
 $('stop-boundary-btn').onclick=()=>{runActionsMenu.close({restoreFocus:true});actions.stop('boundary');};$('stop-immediate-btn').onclick=()=>{runActionsMenu.close({restoreFocus:true});actions.stop('immediate');};$('resume-btn').onclick=()=>{runActionsMenu.close({restoreFocus:true});actions.resume();};$('composer-resume-btn').onclick=actions.resume;
 $('tool-outcome-acknowledge-btn').onclick=actions.acknowledgeUnknown;
-$('archive-btn').onclick=()=>actions.lifecycle('archive');$('restore-btn').onclick=()=>actions.lifecycle('restore');
+function archiveSession(){if(confirmEditorDiscard('归档会话'))return actions.lifecycle('archive');}
+$('archive-btn').onclick=archiveSession;$('restore-btn').onclick=()=>actions.lifecycle('restore');
 $('delete-btn').onclick=()=>{$('delete-confirm').hidden=false;$('delete-confirm-btn').focus();};
-$('delete-cancel-btn').onclick=()=>{$('delete-confirm').hidden=true;$('delete-btn').focus();};$('delete-confirm-btn').onclick=()=>actions.lifecycle('delete');
+$('delete-cancel-btn').onclick=()=>{$('delete-confirm').hidden=true;$('delete-btn').focus();};$('delete-confirm-btn').onclick=()=>{if(confirmEditorDiscard('删除会话'))return actions.lifecycle('delete');};
 $('model-provider').onchange=()=>{state.modelDirty=true;workspace.models();};$('model-select').onchange=()=>{state.modelDirty=true;};
 $('model-refresh-catalog-btn').onclick=loadCatalog;$('model-save-btn').onclick=actions.model;$('model-probe-btn').onclick=actions.probe;
 $('thinking-level').onchange=thinking.change;$('thinking-read-btn').onclick=thinking.read;$('thinking-save-btn').onclick=thinking.save;
@@ -782,7 +832,7 @@ const appMenu=createAppMenu({onSettings:()=>settings.open(),onReconnect:()=>{
     void workbench.reconnect?.(state.workspaceId);
   }
   settings.pluginStatusView?.clear?.();events.reconnect();
-},onLogout:logout}).bind();
+},onLogout:desktopWindow ? null : logout}).bind();
 $('settings-close').onclick=()=>settings.close();$('settings-cancel').onclick=()=>settings.close();$('settings-discard').onclick=()=>settings.discardChanges();$('settings-add-provider').onclick=()=>settings.addProvider();$('settings-save').onclick=()=>settings.save();$('settings-reset').onclick=()=>settings.reset();$('settings-reload').onclick=()=>settings.load();$('settings-default-provider').onchange=()=>settings.defaultProviderChanged();$('settings-default-model').onchange=()=>settings.defaultModelChanged();
 const settingsTabButtons=[...$('settings-tabs').querySelectorAll('.settings-tab')];
 for(const button of settingsTabButtons)button.onclick=()=>settings.selectTab(button.id.slice('settings-tab-'.length));
@@ -796,7 +846,13 @@ $('prompt-save-btn').onclick=()=>actions.prompt(false);$('prompt-clear-btn').onc
 $('jobs-refresh-btn').onclick=()=>void jobs.refresh();$('export-btn').onclick=exports.start;
 window.addEventListener('pagehide',()=>{try{saveWorkspaceDrafts();}catch{/* shutdown; no safe retry */}try{terminalView.reset();}catch{/* best-effort close */}events.stop();imageUploads.clear();});
 window.addEventListener('pageshow',event=>{if(event.persisted)location.reload();});
-window.addEventListener('beforeunload',event=>{if(state.promptDirty||settings.hasDirty()||hasUnconfirmedUploadSubmit(state)||imageUploads.hasDraft()){event.preventDefault();event.returnValue='';}});
+window.addEventListener('beforeunload',event=>{
+  const drafts=editorDrafts({files:true,confirmed:confirmedReload});
+  confirmedReload=null;
+  if(drafts.names.length||state.promptDirty||settings.hasDirty()||hasUnconfirmedUploadSubmit(state)||imageUploads.hasDraft()){
+    event.preventDefault();event.returnValue='';
+  }
+});
 // Cookie re-entry checks the workbench list or standalone system.info; it never
 // probes a provider, creates a session, or submits inference.
 $('login-btn').disabled=true;

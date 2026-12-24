@@ -14,7 +14,7 @@ from unittest.mock import ANY, Mock, call, patch
 import browser_smoke_usage as usage
 
 
-class DefaultCompactQueueTests(unittest.TestCase):
+class DefaultCompactTests(unittest.TestCase):
     session_id = 'second-session'
 
     def setUp(self) -> None:
@@ -29,9 +29,11 @@ class DefaultCompactQueueTests(unittest.TestCase):
         self.event = {'event_id': 'previous', **self.scope, 'type': 'run.finished'}
         self.audit = {'event_id': 'new', **self.scope, 'type': 'audit.note',
                       'payload': {'action': 'manual_compact_requested'}}
+        self.outcome = {'event_id': 'result', **self.scope, 'type': 'audit.note',
+                        'payload': {'action': 'manual_compact_failed', 'reason': 'l2_no_legal_coverage'}}
         self.receipt = {
             'id': 9, 'method': 'session.command', 'http': 200, 'params': {**self.scope, 'command': '/compact'},
-            'result': {'command': '/compact', 'control_only': True, 'queued': True,
+            'result': {'command': '/compact', 'control_only': True, 'queued': False, 'running': True,
                        'pending': True, 'already_queued': False},
         }
 
@@ -46,7 +48,7 @@ class DefaultCompactQueueTests(unittest.TestCase):
         ui.js.side_effect = [11, True, (list(early), writes)]
         fixture = SimpleNamespace(lock=Lock(), attempts=5, count=5, probes=1, probe_rejected=0)
         before = {'events': [self.event], 'has_more': False}
-        after = {'events': [self.event, self.audit], 'has_more': False} if event_page is None else event_page
+        after = {'events': [self.event, self.audit, self.outcome], 'has_more': False} if event_page is None else event_page
 
         def readbacks() -> Iterator[dict[str, Any]]:
             yield self.state
@@ -84,7 +86,7 @@ class DefaultCompactQueueTests(unittest.TestCase):
         self.assertEqual((compact['session_id'], compact['rpc_id'], compact['audit_event_id']),
                          (self.session_id, self.receipt['id'], self.audit['event_id']))
         self.assertEqual((compact['writes_before_click'], compact['writes_through_readback']), (0, 1))
-        self.assertEqual((compact['journal_events_before'], compact['journal_events_after']), (1, 2))
+        self.assertEqual((compact['journal_events_before'], compact['journal_events_after']), (1, 3))
         self.assertEqual((compact['unchanged_input_count'], compact['unchanged_run_count']), (1, 1))
         self.assertIs(compact['control_state_unchanged'], True)
 
@@ -106,17 +108,19 @@ class DefaultCompactQueueTests(unittest.TestCase):
             with self.subTest(receipt=receipt):
                 self.exercise(calls=[receipt], error='successful new pending receipt')
 
-    def test_the_only_journal_delta_is_a_fresh_scoped_requested_audit(self) -> None:
-        for events in ([self.event], [self.event, self.audit, self.audit],
-                       [dict(self.event, type='run.started'), self.audit]):
+    def test_the_journal_needs_a_fresh_request_and_result(self) -> None:
+        for events in ([self.event], [self.event, self.audit],
+                       [dict(self.event, type='run.started'), self.audit, self.outcome]):
             with self.subTest(events=events):
-                self.exercise(event_page={'events': events, 'has_more': False}, error='exactly one event')
+                self.exercise(event_page={'events': events, 'has_more': False}, error='append request and result')
+        self.exercise(event_page={'events': [self.event, self.audit, self.audit], 'has_more': False},
+                      error='why this short history was skipped')
         self.exercise(event_page={'events': [self.event, self.audit], 'has_more': True}, error='complete journal')
         for audit in (dict(self.audit, session_id='first-session'), dict(self.audit, event_id='previous'),
                       dict(self.audit, payload={'action': 'manual_compact_failed'}),
                       dict(self.audit, type='context.summary')):
             with self.subTest(audit=audit):
-                self.exercise(event_page={'events': [self.event, audit], 'has_more': False},
+                self.exercise(event_page={'events': [self.event, audit, self.outcome], 'has_more': False},
                               error='new manual_compact_requested')
 
     def test_new_input_run_control_or_even_rejected_provider_traffic_does_not_pass(self) -> None:

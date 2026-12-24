@@ -22,6 +22,19 @@ impl RuntimeService {
         session: Uuid,
         auto_continue: bool,
     ) -> bool {
+        self.start_owner(session, auto_continue, false)
+    }
+
+    pub(super) fn start_manual_compaction(self: &Arc<Self>, session: Uuid) -> bool {
+        self.start_owner(session, false, true)
+    }
+
+    fn start_owner(
+        self: &Arc<Self>,
+        session: Uuid,
+        auto_continue: bool,
+        compact_only: bool,
+    ) -> bool {
         if !self.available() {
             return false;
         }
@@ -32,12 +45,22 @@ impl RuntimeService {
         {
             let mut c = self.lock();
             let s = c.sessions.entry(session).or_default();
+            if compact_only && s.manual_compact != ManualCompact::Queued {
+                return false;
+            }
+            if let ManualCompact::Standalone { wake } = &mut s.manual_compact {
+                // A submit racing the summary must still get its own turn.
+                if !s.controls.user_stopped {
+                    *wake = true;
+                }
+                return false;
+            }
             if !s.hydrated
                 || s.owner.is_some()
                 || s.control_pending
                 || s.management.is_some()
                 || !s.is_active()
-                || s.controls.user_stopped
+                || (s.controls.user_stopped && !compact_only)
                 || s.controls.budget_exhausted
                 || s.controls.needs_review
             {
@@ -51,8 +74,13 @@ impl RuntimeService {
             {
                 return false;
             }
-            s.repeat_tool = None;
-            s.pending_repeat_reminders.clear();
+            if compact_only {
+                s.manual_compact = ManualCompact::Standalone { wake: false };
+            } else {
+                s.repeat_tool = None;
+                s.pending_repeat_reminders.clear();
+                s.auto_continue_yielded_to_team = false;
+            }
             s.owner = Some(Owner {
                 _workspace: workspace_lease,
                 run,
@@ -73,11 +101,11 @@ impl RuntimeService {
                 auto_continue_candidate: auto_continue,
             });
         }
-        self.spawn_runner(session, run);
+        self.spawn_runner(session, run, compact_only);
         true
     }
 
-    pub(super) fn spawn_runner(self: &Arc<Self>, session: Uuid, run: Uuid) {
+    fn spawn_runner(self: &Arc<Self>, session: Uuid, run: Uuid, compact_only: bool) {
         self.leaders.fetch_add(1, Ordering::SeqCst);
         let service = self.clone();
         tokio::spawn(async move {
@@ -87,7 +115,11 @@ impl RuntimeService {
                 run,
                 finished: false,
             };
-            service.runner(session, run).await;
+            if compact_only {
+                service.run_manual_compaction(session, run).await;
+            } else {
+                service.runner(session, run).await;
+            }
             guard.finished = true;
         });
     }
@@ -113,6 +145,7 @@ impl RuntimeService {
             || s.controls.budget_exhausted
             || s.controls.needs_review
             || (s.controls.user_stopped
+                && !s.manual_compact.standalone()
                 && !(s.stop == Some(StopMode::Boundary) && s.stop_after == Some(step)))
         {
             return Err(problem("step admission revoked"));
@@ -401,21 +434,26 @@ impl RuntimeService {
                 .db(move |s| Ok(!s.busy_member_ids(session)?.is_empty()))
                 .await
                 .unwrap_or(false);
-            if !team_busy {
-                let (should_kick, state_changed) = {
-                    let mut c = self.lock();
-                    if let Some(s) = c.sessions.get_mut(&session)
-                        && s.auto_continue.status == state::AutoContinueStatus::Active
-                        && s.owner.is_none()
-                        && s.is_active()
-                        && !s.team_read_only
-                        && !s.noninteractive
-                        && !s.control_pending
-                        && s.management.is_none()
-                        && !s.controls.user_stopped
-                        && !s.controls.budget_exhausted
-                        && !s.controls.needs_review
-                    {
+            let (should_kick, state_changed) = {
+                let mut c = self.lock();
+                if let Some(s) = c.sessions.get_mut(&session)
+                    && s.auto_continue.status == state::AutoContinueStatus::Active
+                    && s.owner.is_none()
+                    && s.is_active()
+                    && !s.team_read_only
+                    && !s.noninteractive
+                    && !s.control_pending
+                    && s.management.is_none()
+                    && !s.controls.user_stopped
+                    && !s.controls.budget_exhausted
+                    && !s.controls.needs_review
+                {
+                    if team_busy {
+                        // Owner release was published before the team check.
+                        // Publish this wait without charging a round or a stall.
+                        s.auto_continue_yielded_to_team = true;
+                        (false, true)
+                    } else {
                         if work_tools == 0 && !auto_started_here {
                             s.auto_continue.no_progress_streak =
                                 s.auto_continue.no_progress_streak.saturating_add(1);
@@ -441,18 +479,20 @@ impl RuntimeService {
                         } else {
                             (true, false)
                         }
-                    } else {
-                        (false, false)
                     }
-                };
-                if state_changed && let Ok(state) = self.state_window(session).await {
-                    self.emit("session.state", state);
+                } else {
+                    (false, false)
                 }
-                if should_kick {
-                    let _ = self.kick_with_auto_continue(session, true);
-                }
+            };
+            if state_changed && let Ok(state) = self.state_window(session).await {
+                self.emit("session.state", state);
+            }
+            if should_kick {
+                let _ = self.kick_with_auto_continue(session, true);
             }
         }
+        // A command received during the final model response has no next step.
+        self.start_manual_compaction(session);
     }
 
     /// Return an auto-continue round that was injected but preempted before the
@@ -515,7 +555,7 @@ impl RuntimeService {
                 .ok_or_else(|| problem("missing session"))?;
             let o = s.owner.as_ref().ok_or_else(|| problem("missing owner"))?;
             if o.run != run
-                || s.controls.user_stopped
+                || (s.controls.user_stopped && !s.manual_compact.standalone())
                 || s.control_pending
                 || s.management.is_some()
                 || !s.is_active()
@@ -561,7 +601,13 @@ impl RuntimeService {
         let mut c = self.lock();
         let s = c.sessions.get_mut(&session).unwrap();
         // Recheck after any prior lock release; stop linearizes in this domain.
-        if s.controls.user_stopped || s.control_pending || s.management.is_some() || !s.is_active()
+        if (s.controls.user_stopped && !s.manual_compact.standalone())
+            || s.control_pending
+            || s.management.is_some()
+            || !s.is_active()
+            || s.owner
+                .as_ref()
+                .is_none_or(|owner| owner.run != run || owner.cancel.is_cancelled())
         {
             return Err(problem("cannot start stopped step"));
         }
@@ -589,7 +635,9 @@ impl RuntimeService {
             id: step_id,
             clock: json!({"utc":now(),"elapsed_since_previous_step_ms":elapsed,"elapsed_unavailable_reason":reason,"generation":self.generation}),
         };
-        s.previous_step = Some(instant);
+        if !s.manual_compact.standalone() {
+            s.previous_step = Some(instant);
+        }
         let o = s.owner.as_mut().unwrap();
         o.step = Some(step.id);
         o.steps += 1;

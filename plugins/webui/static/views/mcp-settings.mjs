@@ -114,8 +114,7 @@ function docOf() {
 
 function timeoutMsToSecText(ms, defaultMs) {
   if (!Number.isFinite(ms) || ms <= 0 || ms === defaultMs) return '';
-  const sec = ms / 1000;
-  return Number.isInteger(sec) ? String(sec) : String(Number(sec.toFixed(1)));
+  return String(ms / 1000);
 }
 
 function parseTimeoutSec(text, limits) {
@@ -227,7 +226,7 @@ export function createMcpSettingsView(state, {
   let rowSeq = 0;
   let revisionRejected = false;
   const pendingTokens = new Map();
-  const probingKeys = new Set();
+  const probes = new Map();
   const baselineBySavedId = new Map();
 
   function walkControls(node, fn) {
@@ -244,7 +243,7 @@ export function createMcpSettingsView(state, {
     if (!listHost) return;
     for (const card of listHost.children ?? []) {
       const rowKey = card?.dataset?.rowKey;
-      const isProbing = rowKey ? probingKeys.has(rowKey) : false;
+      const isProbing = rowKey ? probes.has(rowKey) : false;
       walkControls(card, ctrl => {
         const cls = String(ctrl.className ?? '');
         if (cls.includes('mcp-probe-btn')) {
@@ -316,7 +315,7 @@ export function createMcpSettingsView(state, {
       tools: Array.isArray(item?.tools) ? item.tools : [],
       serverName: typeof item?.server_name === 'string' ? item.server_name : null,
       serverVersion: typeof item?.server_version === 'string' ? item.server_version : null,
-      probeNote: null,
+      probe: null,
       advancedOpen: false,
       toolsOpen: false,
     };
@@ -359,9 +358,10 @@ export function createMcpSettingsView(state, {
     }
     if (refs.badge) {
       const count = row.tools.length;
-      refs.badge.textContent = row.status === 'ready' && count > 0
+      const summary = row.status === 'ready' && count > 0
         ? `已连接 · ${count} 个工具`
         : meta.label;
+      refs.badge.textContent = row.savedId && isRowDirty(row) ? '已保存配置：' + summary : summary;
       refs.badge.className = 'badge mcp-status-badge ' + meta.cls;
     }
   }
@@ -370,6 +370,21 @@ export function createMcpSettingsView(state, {
     const card = el(document, 'article', 'card mcp-server-card');
     card.dataset.rowKey = row.key;
     const refs = {};
+
+    // An edit retires only this card's test. Keep the input node and caret.
+    function edited() {
+      if (probes.delete(row.key)) {
+        probeBtn.disabled = busy !== null;
+        probeBtn.textContent = '测试 / 刷新';
+      }
+      row.probe = null;
+      if (refs.result) {
+        refs.result.replaceChildren();
+        refs.result.hidden = true;
+      }
+      updateCardHeader(row, refs);
+      notifyChange();
+    }
 
     // Header row: status dot + title + transport pill + status/tool count + toggle + test + delete
     const head = el(document, 'div', 'mcp-card-head');
@@ -392,14 +407,14 @@ export function createMcpSettingsView(state, {
     enableInput.setAttribute('aria-label', '启用 MCP 服务');
     enableInput.onchange = () => {
       row.enabled = !!enableInput.checked;
-      notifyChange();
+      edited();
     };
     enableLabel.append(enableInput, ' 启用');
 
-    const probeBtn = el(document, 'button', 'secondary mcp-probe-btn', probingKeys.has(row.key) ? '测试中…' : '测试 / 刷新');
+    const probeBtn = el(document, 'button', 'secondary mcp-probe-btn', probes.has(row.key) ? '测试中…' : '测试 / 刷新');
     probeBtn.type = 'button';
     probeBtn.hidden = !mcpRefreshSupported(state);
-    probeBtn.disabled = busy !== null || probingKeys.has(row.key);
+    probeBtn.disabled = busy !== null || probes.has(row.key);
     probeBtn.onclick = () => { void probeServer(row); };
 
     const deleteBtn = el(document, 'button', 'danger mcp-delete-btn', '删除');
@@ -408,7 +423,7 @@ export function createMcpSettingsView(state, {
     deleteBtn.onclick = () => {
       rows = rows.filter(item => item.key !== row.key);
       pendingTokens.delete(row.key);
-      probingKeys.delete(row.key);
+      probes.delete(row.key);
       render();
       notifyChange();
     };
@@ -418,13 +433,17 @@ export function createMcpSettingsView(state, {
     card.append(head);
 
     if (row.lastError) {
-      const errNode = el(document, 'p', 'mcp-card-error', row.lastError);
+      const errNode = el(document, 'p', 'mcp-card-error', '已保存服务：' + row.lastError);
       errNode.setAttribute('role', 'status');
       card.append(errNode);
-    } else if (row.probeNote) {
-      const noteNode = el(document, 'p', 'hint mcp-card-note', row.probeNote);
+    }
+    if (row.probe) {
+      refs.result = el(document, 'div', '');
+      const noteNode = el(document, 'p', row.probe.error ? 'mcp-card-error' : 'hint mcp-card-note', row.probe.note);
       noteNode.setAttribute('role', 'status');
-      card.append(noteNode);
+      refs.result.append(noteNode);
+      if (row.probe.tools?.length) appendTools(document, refs.result, row.probe, '草稿测试工具');
+      card.append(refs.result);
     }
 
     // Primary fields (strictly essential 2 rows)
@@ -444,8 +463,7 @@ export function createMcpSettingsView(state, {
     idInput.disabled = busy !== null;
     idInput.oninput = () => {
       row.id = idInput.value;
-      updateCardHeader(row, refs);
-      notifyChange();
+      edited();
     };
     idField.append(idLabel, idInput);
 
@@ -467,8 +485,8 @@ export function createMcpSettingsView(state, {
         pendingTokens.delete(row.key);
         row.clearBearerToken = false;
       }
+      edited();
       render();
-      notifyChange();
     };
     transportField.append(transportLabel, transportSelect);
     grid.append(idField, transportField);
@@ -488,7 +506,7 @@ export function createMcpSettingsView(state, {
       cmdInput.disabled = busy !== null;
       cmdInput.oninput = () => {
         row.command = cmdInput.value;
-        notifyChange();
+        edited();
       };
       cmdField.append(cmdLabel, cmdInput);
 
@@ -506,7 +524,7 @@ export function createMcpSettingsView(state, {
       argsInput.disabled = busy !== null;
       argsInput.oninput = () => {
         row.argsText = argsInput.value;
-        notifyChange();
+        edited();
       };
       argsField.append(argsLabel, argsInput);
       grid.append(cmdField, argsField);
@@ -525,7 +543,7 @@ export function createMcpSettingsView(state, {
       urlInput.disabled = busy !== null;
       urlInput.oninput = () => {
         row.url = urlInput.value;
-        notifyChange();
+        edited();
       };
       urlField.append(urlLabel, urlInput);
 
@@ -553,7 +571,7 @@ export function createMcpSettingsView(state, {
         } else {
           pendingTokens.delete(row.key);
         }
-        notifyChange();
+        edited();
       };
       tokenField.append(tokenLabel, tokenInput);
 
@@ -569,7 +587,7 @@ export function createMcpSettingsView(state, {
             pendingTokens.delete(row.key);
             tokenInput.value = '';
           }
-          notifyChange();
+          edited();
         };
         clearLabel.append(clearInput, ' 清除已保存密钥');
         tokenField.append(clearLabel);
@@ -603,7 +621,7 @@ export function createMcpSettingsView(state, {
       cwdInput.disabled = busy !== null;
       cwdInput.oninput = () => {
         row.cwd = cwdInput.value;
-        notifyChange();
+        edited();
       };
       cwdField.append(cwdLabel, cwdInput);
       advGrid.append(cwdField);
@@ -622,7 +640,7 @@ export function createMcpSettingsView(state, {
       envTokenInput.disabled = busy !== null;
       envTokenInput.oninput = () => {
         row.bearerTokenEnv = envTokenInput.value;
-        notifyChange();
+        edited();
       };
       envTokenField.append(envTokenLabel, envTokenInput);
       advGrid.append(envTokenField);
@@ -635,6 +653,7 @@ export function createMcpSettingsView(state, {
     const timeoutInput = el(document, 'input', '');
     timeoutInput.id = timeoutId;
     timeoutInput.type = 'number';
+    timeoutInput.step = '0.001';
     timeoutInput.min = String(Math.round((limits?.min_timeout_ms ?? MIN_TIMEOUT_MS) / 1000));
     timeoutInput.max = String(Math.round((limits?.max_timeout_ms ?? MAX_TIMEOUT_MS) / 1000));
     timeoutInput.placeholder = String(Math.round((limits?.default_timeout_ms ?? DEFAULT_TIMEOUT_MS) / 1000));
@@ -642,7 +661,7 @@ export function createMcpSettingsView(state, {
     timeoutInput.disabled = busy !== null;
     timeoutInput.oninput = () => {
       row.timeoutSec = timeoutInput.value;
-      notifyChange();
+      edited();
     };
     timeoutField.append(timeoutLabel, timeoutInput);
     advGrid.append(timeoutField);
@@ -663,7 +682,7 @@ export function createMcpSettingsView(state, {
       envArea.disabled = busy !== null;
       envArea.oninput = () => {
         row.envText = envArea.value;
-        notifyChange();
+        edited();
       };
       envField.append(envLabel, envArea);
       adv.append(envField);
@@ -682,20 +701,24 @@ export function createMcpSettingsView(state, {
       hdrArea.disabled = busy !== null;
       hdrArea.oninput = () => {
         row.headersText = hdrArea.value;
-        notifyChange();
+        edited();
       };
       hdrField.append(hdrLabel, hdrArea);
       adv.append(hdrField);
     }
 
     card.append(adv);
+    appendTools(document, card, row, '已保存服务工具');
+    return card;
+  }
 
+  function appendTools(document, card, row, label) {
     // Discovered tools list (collapsed by default, only shown when tools exist)
     if (row.tools.length > 0) {
       const toolsDetails = el(document, 'details', 'settings-advanced mcp-tools-details');
       toolsDetails.open = !!row.toolsOpen;
       toolsDetails.ontoggle = () => { row.toolsOpen = !!toolsDetails.open; };
-      toolsDetails.append(el(document, 'summary', '', `已发现工具（${row.tools.length}）`));
+      toolsDetails.append(el(document, 'summary', '', `${label}（${row.tools.length}）`));
       const list = el(document, 'ul', 'mcp-tools-list');
       for (const tool of row.tools) {
         const li = el(document, 'li', 'mcp-tool-item');
@@ -716,8 +739,6 @@ export function createMcpSettingsView(state, {
       toolsDetails.append(list);
       card.append(toolsDetails);
     }
-
-    return card;
   }
 
   function render() {
@@ -871,7 +892,7 @@ export function createMcpSettingsView(state, {
   }
 
   async function probeServer(row) {
-    if (!row || busy !== null || probingKeys.has(row.key)) return false;
+    if (!row || busy !== null || probes.has(row.key)) return false;
     const useSaved = !!row.savedId && !isRowDirty(row);
     let params;
     if (useSaved) {
@@ -879,7 +900,7 @@ export function createMcpSettingsView(state, {
     } else {
       const checked = validateAndBuildInput(row, pendingTokens.get(row.key), limits, {allowEmptyId: true});
       if (!checked.ok) {
-        row.lastError = checked.error;
+        row.probe = {note: checked.error, error: true};
         render();
         onStatus(checked.error, 'is-error');
         return false;
@@ -888,9 +909,10 @@ export function createMcpSettingsView(state, {
     }
     const seq = requestSeq;
     const epoch = state?.connectionEpoch;
-    probingKeys.add(row.key);
-    row.lastError = null;
-    row.probeNote = null;
+    const ticket = {};
+    probes.set(row.key, ticket);
+    const current = () => probes.get(row.key) === ticket && isCurrentRequest(seq, epoch);
+    row.probe = null;
     render();
     try {
       const res = await callGlobalOrScopedRpc(
@@ -901,32 +923,31 @@ export function createMcpSettingsView(state, {
         REFRESH_RPC_TIMEOUT_MS,
         [MCP_REFRESH_CAPABILITY],
       );
-      if (!isCurrentRequest(seq, epoch)) return false;
-      const serverObj = res?.server ?? res;
-      row.status = typeof serverObj?.status === 'string'
-        ? serverObj.status
-        : (res?.ok ? 'ready' : 'error');
-      row.lastError = typeof serverObj?.last_error === 'string' && serverObj.last_error
-        ? serverObj.last_error
-        : null;
-      row.tools = Array.isArray(serverObj?.tools) ? serverObj.tools : [];
-      if (res?.ok) {
-        row.probeNote = useSaved
-          ? `刷新成功，共发现 ${row.tools.length} 个工具。`
-          : `测试通过，共发现 ${row.tools.length} 个工具（点击「保存 MCP 服务」生效）。`;
+      if (!current()) return false;
+      const server = res?.server ?? res;
+      const tools = Array.isArray(server?.tools) ? server.tools : [];
+      const error = typeof server?.last_error === 'string' ? server.last_error : null;
+      if (useSaved) {
+        row.status = typeof server?.status === 'string' ? server.status : (res?.ok ? 'ready' : 'error');
+        row.lastError = error;
+        row.tools = tools;
+        if (res?.ok) row.probe = {note: `刷新成功，共发现 ${tools.length} 个工具。`};
+      } else {
+        row.probe = res?.ok
+          ? {note: `测试通过，共发现 ${tools.length} 个工具（点击「保存 MCP 服务」生效）。`, tools}
+          : {note: error || '测试失败。', error: true};
       }
-      render();
       return !!res?.ok;
     } catch (error) {
-      if (!isCurrentRequest(seq, epoch)) return false;
-      row.status = 'error';
-      row.lastError = humanizeError(error);
+      if (!current()) return false;
+      row.probe = {note: humanizeError(error), error: true};
       handleUnauthorized(error);
-      render();
       return false;
     } finally {
-      probingKeys.delete(row.key);
-      if (isCurrentRequest(seq, epoch)) render();
+      if (probes.get(row.key) === ticket) {
+        probes.delete(row.key);
+        if (isCurrentRequest(seq, epoch)) render();
+      }
     }
   }
 
@@ -956,7 +977,7 @@ export function createMcpSettingsView(state, {
       tools: [],
       serverName: null,
       serverVersion: null,
-      probeNote: null,
+      probe: null,
       advancedOpen: false,
       toolsOpen: false,
     };
@@ -969,15 +990,18 @@ export function createMcpSettingsView(state, {
 
   function clearSecrets() {
     let changed = pendingTokens.size > 0;
-    pendingTokens.clear();
     for (const row of rows) {
+      if (pendingTokens.delete(row.key)) {
+        row.probe = null;
+        probes.delete(row.key);
+      }
       const input = $(`${row.key}-token`);
       if (input && input.value) {
         input.value = '';
         changed = true;
       }
     }
-    if (changed) notifyChange();
+    if (changed) { render(); notifyChange(); }
   }
 
   function clear() {
@@ -991,7 +1015,7 @@ export function createMcpSettingsView(state, {
     baseline = '[]';
     revisionRejected = false;
     pendingTokens.clear();
-    probingKeys.clear();
+    probes.clear();
     baselineBySavedId.clear();
     $('mcp-servers')?.replaceChildren();
     const warnNode = $('mcp-warning');
@@ -1012,7 +1036,7 @@ export function createMcpSettingsView(state, {
 
   function invalidate() {
     requestSeq += 1;
-    probingKeys.clear();
+    probes.clear();
     if (busy !== null) setBusy(null);
     else syncControlDisabled();
   }

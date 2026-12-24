@@ -366,7 +366,7 @@ impl McpClient {
         let fut = async {
             match &self.transport {
                 Transport::Stdio(stdio) => stdio.request(id, payload).await,
-                Transport::Http(http) => http.request(id, method, payload).await,
+                Transport::Http(http) => http.request(id, method, payload, timeout).await,
             }
         };
         tokio::select! {
@@ -498,17 +498,7 @@ impl StdioTransport {
                             continue;
                         };
                         // Handle server-to-client requests so compliant servers do not stall.
-                        if msg.get("method").is_some() && msg.get("id").is_some() {
-                            let resp = if msg.get("method").and_then(Value::as_str) == Some("ping")
-                            {
-                                json!({ "jsonrpc": "2.0", "id": msg["id"], "result": {} })
-                            } else {
-                                json!({
-                                    "jsonrpc": "2.0",
-                                    "id": msg["id"],
-                                    "error": { "code": -32601, "message": "method not supported" }
-                                })
-                            };
+                        if let Some(resp) = server_request_reply(&msg) {
                             let _ = write_json_line(&stdin_bg, &resp).await;
                             continue;
                         }
@@ -665,13 +655,18 @@ impl HttpTransport {
         })
     }
 
-    async fn build_post(&self, url: &Url, payload: &Value) -> reqwest::RequestBuilder {
+    fn post_headers(&self) -> HeaderMap {
         let mut headers = self.base_headers.clone();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         headers.insert(
             ACCEPT,
             HeaderValue::from_static("application/json, text/event-stream"),
         );
+        headers
+    }
+
+    async fn build_post(&self, url: &Url, payload: &Value) -> reqwest::RequestBuilder {
+        let mut headers = self.post_headers();
         let ver = self.protocol_version.lock().await.clone();
         if let Ok(hv) = HeaderValue::from_str(&ver) {
             headers.insert(HeaderName::from_static("mcp-protocol-version"), hv);
@@ -689,6 +684,7 @@ impl HttpTransport {
         id: u64,
         method: &str,
         payload: Value,
+        timeout: Duration,
     ) -> Result<Value, McpTransportError> {
         if self.legacy_sse.lock().await.is_some() {
             return self.legacy_sse_request(id, payload).await;
@@ -714,7 +710,7 @@ impl HttpTransport {
                     | reqwest::StatusCode::METHOD_NOT_ALLOWED
             )
         {
-            self.start_legacy_sse().await?;
+            self.start_legacy_sse(timeout).await?;
             return self.legacy_sse_request(id, payload).await;
         }
 
@@ -756,12 +752,17 @@ impl HttpTransport {
             .and_then(|v| v.to_str().ok())
             .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
         if is_sse {
-            read_sse_jsonrpc_response(resp, id).await
+            read_sse_jsonrpc_response(self, resp, id).await
         } else {
             let bytes = read_bounded_bytes(resp, MAX_HTTP_BODY_BYTES).await?;
             let msg: Value = serde_json::from_slice(&bytes).map_err(|err| {
                 McpTransportError::Protocol(format!("invalid JSON-RPC response body: {err}"))
             })?;
+            if msg.get("id").and_then(Value::as_u64) != Some(id) {
+                return Err(McpTransportError::Protocol(
+                    "JSON-RPC response ID does not match the request".into(),
+                ));
+            }
             extract_jsonrpc_result(msg)
         }
     }
@@ -791,7 +792,7 @@ impl HttpTransport {
         }
     }
 
-    async fn start_legacy_sse(&self) -> Result<(), McpTransportError> {
+    async fn start_legacy_sse(&self, timeout: Duration) -> Result<(), McpTransportError> {
         let mut headers = self.base_headers.clone();
         headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
         let resp = self
@@ -825,9 +826,12 @@ impl HttpTransport {
         let pending_bg = Arc::clone(&pending);
         let closed_bg = Arc::clone(&closed);
         let base_url = self.url.clone();
+        let client = self.client.clone();
+        let post_headers = self.post_headers();
         let (endpoint_tx, endpoint_rx) = oneshot::channel::<Result<Url, McpTransportError>>();
         let task_guard = AbortOnDrop::new(tokio::spawn(async move {
             let mut endpoint_tx = Some(endpoint_tx);
+            let mut post_url = None;
             let mut stream = resp.bytes_stream();
             let mut parser = SseParser::default();
             let mut close_reason = "SSE stream closed".to_owned();
@@ -861,16 +865,27 @@ impl HttpTransport {
                                 }
                             });
                         if let Some(tx) = endpoint_tx.take() {
+                            post_url = resolved.as_ref().ok().cloned();
                             let _ = tx.send(resolved);
                         }
                     } else if matches!(event.event.as_deref(), None | Some("message"))
                         && let Ok(msg) = serde_json::from_str::<Value>(&event.data)
-                        && msg.get("method").is_none()
-                        && let Some(id) = msg.get("id").and_then(Value::as_u64)
                     {
-                        let tx = pending_bg.lock().ok().and_then(|mut m| m.remove(&id));
-                        if let Some(tx) = tx {
-                            let _ = tx.send(extract_jsonrpc_result(msg));
+                        if let (Some(url), Some(reply)) = (&post_url, server_request_reply(&msg)) {
+                            let _ = client
+                                .post(url.clone())
+                                .headers(post_headers.clone())
+                                .json(&reply)
+                                .timeout(timeout)
+                                .send()
+                                .await;
+                        } else if msg.get("method").is_none()
+                            && let Some(id) = msg.get("id").and_then(Value::as_u64)
+                        {
+                            let tx = pending_bg.lock().ok().and_then(|mut m| m.remove(&id));
+                            if let Some(tx) = tx {
+                                let _ = tx.send(extract_jsonrpc_result(msg));
+                            }
                         }
                     }
                 }
@@ -1052,6 +1067,7 @@ impl SseParser {
 }
 
 async fn read_sse_jsonrpc_response(
+    http: &HttpTransport,
     resp: reqwest::Response,
     expected_id: u64,
 ) -> Result<Value, McpTransportError> {
@@ -1070,8 +1086,14 @@ async fn read_sse_jsonrpc_response(
             ));
         }
         for event in parser.push(&bytes)? {
-            if let Ok(msg) = serde_json::from_str::<Value>(&event.data)
-                && msg.get("method").is_none()
+            let Ok(msg) = serde_json::from_str::<Value>(&event.data) else {
+                continue;
+            };
+            if let Some(reply) = server_request_reply(&msg) {
+                // A ping can share the outstanding call's ID. Its reply is a
+                // separate POST and must not consume that call's result.
+                let _ = http.notify(reply).await;
+            } else if msg.get("method").is_none()
                 && msg.get("id").and_then(Value::as_u64) == Some(expected_id)
             {
                 return extract_jsonrpc_result(msg);
@@ -1214,6 +1236,17 @@ fn mark_closed_and_fail_pending(
     } else {
         closed.store(true, Ordering::Release);
     }
+}
+
+fn server_request_reply(msg: &Value) -> Option<Value> {
+    let id = msg.get("id")?;
+    Some(match msg.get("method")?.as_str()? {
+        "ping" => json!({"jsonrpc":"2.0","id":id,"result":{}}),
+        _ => json!({
+            "jsonrpc":"2.0", "id":id,
+            "error":{"code":-32601,"message":"method not supported"}
+        }),
+    })
 }
 
 fn extract_jsonrpc_result(msg: Value) -> Result<Value, McpTransportError> {

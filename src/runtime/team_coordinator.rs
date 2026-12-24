@@ -242,8 +242,16 @@ impl TeamCoordinator {
                 })
                 .await;
                 match failed {
-                    Ok(Ok(_)) => {
+                    Ok(Ok(finalized)) => {
                         self.runs.notify_changed();
+                        if !finalized.late
+                            && finalized.notice_input_id.is_some()
+                            && let Err(error) = runtime.notify_team_input(session).await
+                        {
+                            log::warn!(
+                                "member model failure committed but leader notify failed for run {failed_run_id}: {error}"
+                            );
+                        }
                         if self.activity_ready.load(Ordering::SeqCst) {
                             let _ = self.events.send(wire::notification(
                                 "team.activity",

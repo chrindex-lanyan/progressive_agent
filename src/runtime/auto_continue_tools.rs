@@ -361,6 +361,9 @@ impl RuntimeService {
                     }
                 }
                 ControlAction::Resume => {
+                    if s.manual_compact.standalone() {
+                        return Err(RpcError::new(BUSY, "请等待上下文压缩完成后再恢复自动续跑"));
+                    }
                     if s.auto_continue.status != AutoContinueStatus::Paused {
                         return Err(RpcError::new(CONFLICT, "auto_continue is not paused"));
                     }
@@ -376,6 +379,7 @@ impl RuntimeService {
                     s.auto_continue.status = AutoContinueStatus::Active;
                     s.auto_continue.no_progress_streak = 0;
                     s.auto_continue.reason = None;
+                    s.auto_continue_yielded_to_team = false;
                     if s.owner.is_none()
                         && !s.controls.budget_exhausted
                         && !s.controls.needs_review
@@ -386,6 +390,8 @@ impl RuntimeService {
                             kick_mode = Some(false);
                         } else if !team_busy {
                             kick_mode = Some(true);
+                        } else {
+                            s.auto_continue_yielded_to_team = true;
                         }
                     }
                 }

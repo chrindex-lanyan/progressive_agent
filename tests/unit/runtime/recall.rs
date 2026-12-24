@@ -66,7 +66,7 @@ async fn seeded() -> (Fixture, Uuid, Step, Uuid) {
         .sessions
         .get_mut(&f.session)
         .unwrap()
-        .manual_compact = true;
+        .manual_compact = ManualCompact::Queued;
     let (snapshot, _) = f
         .runtime
         .snapshot_main(f.session, run, &mut step, Vec::new(), None, None)
@@ -134,7 +134,7 @@ async fn recall_real_l2_search_get_loop_replays_and_exports_without_new_scan_or_
             .unwrap();
     }
     f.runtime.activate();
-    f.runtime.request_compact(f.session).await.unwrap();
+    f.runtime.queue_compact(f.session).await.unwrap();
     submit(&f).await;
     done(&f).await;
     let bodies = f.mock.requests.lock().unwrap().clone();

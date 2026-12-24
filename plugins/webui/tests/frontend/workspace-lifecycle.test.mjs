@@ -71,8 +71,10 @@ test('archive and restore use fresh revisions, explicit confirmation and distinc
 });
 
 test('declined confirmation and unsupported Core cannot mutate or load',async t=>{
-  const f=fixture(t);await f.view.refresh();globalThis.confirm=()=>false;
+  const f=fixture(t);await f.view.refresh();const prompts=[];
+  globalThis.confirm=message=>{prompts.push(message);return false;};
   assert.equal(await f.view.change('archived'),false);assert.equal(f.calls.length,1);
+  assert.equal(prompts.length,1);assert.match(prompts[0],/保存大黑板/);
   f.state.capabilities.clear();f.view.sync();assert.equal(await f.view.refresh(),false);
   assert.equal(f.node('workspace-lifecycle').hidden,true);assert.equal(f.state.workspaceLifecycle,null);
 });

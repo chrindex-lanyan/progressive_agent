@@ -809,6 +809,77 @@ test('switching to another file while saveEntry is in flight does not corrupt th
   assert.equal(view.state().conflictActive, false);
 });
 
+test('a pending file read checks only edits made since the last discard confirmation', async () => {
+  const {doc, state} = buildFixture();
+  const reads = new Map();
+  let confirmations = 0, allow = false;
+  const rpc = {async call(method, {path}) {
+    assert.equal(method, 'workspace.files.read');
+    const file = {path, encoding: 'utf8', content: path, writable: true, sha256: 'a'.repeat(64)};
+    if (path === 'a.txt') return file;
+    return new Promise(resolve => reads.set(path, () => resolve(file)));
+  }};
+  const view = createWorkspaceFilesView(state, {document: doc, rpc,
+    confirmDiscard: () => { confirmations++; return allow; }});
+  await view.openEntry('a.txt', {startEdit: true});
+  const editor = doc.getElementById('wf-editor');
+  const b = view.openEntry('b.txt');
+  const c = view.openEntry('c.txt');
+  editor.value = 'new edits'; editor.oninput();
+  reads.get('b.txt')();
+  assert.equal(await b, false);
+  assert.equal(confirmations, 0, 'superseded read cannot ask to discard edits');
+  reads.get('c.txt')();
+  assert.equal(await c, false);
+  assert.equal(confirmations, 1);
+  assert.equal(view.state().currentFile.path, 'a.txt');
+  assert.equal(view.state().draftText, 'new edits');
+  assert.equal(view.hasDirty(), true);
+  allow = true;
+  const retry = view.openEntry('b.txt');
+  reads.get('b.txt')();
+  assert.equal(await retry, true);
+  assert.equal(confirmations, 2, 'unchanged draft was already confirmed before reading');
+  assert.equal(view.state().currentFile.path, 'b.txt');
+  await view.openEntry('a.txt', {startEdit: true});
+  const next = view.openEntry('c.txt');
+  editor.value = 'more edits'; editor.oninput();
+  reads.get('c.txt')();
+  assert.equal(await next, true);
+  assert.equal(confirmations, 3);
+  assert.equal(view.state().currentFile.path, 'c.txt');
+});
+
+for (const eol of ['\r\n', '\n']) test('editor preserves uniform ' + JSON.stringify(eol) + ' and tracks undo', async () => {
+  const {doc, state} = buildFixture();
+  const original = ['first', 'second', ''].join(eol);
+  const writes = [];
+  const rpc = {async call(method, params) {
+    if (method === 'workspace.files.read') return {
+      path: params.path, encoding: 'utf8', content: original, writable: true, sha256: 'a'.repeat(64),
+    };
+    assert.equal(method, 'workspace.files.write');
+    writes.push(params.content);
+    return {bytes: params.content.length, sha256: 'b'.repeat(64)};
+  }};
+  const view = createWorkspaceFilesView(state, {document: doc, rpc});
+  await view.openEntry('file.txt');
+  doc.getElementById('wf-edit-btn').onclick();
+  const editor = doc.getElementById('wf-editor');
+  assert.equal(editor.value, 'first\nsecond\n');
+  editor.value += 'x'; editor.oninput();
+  assert.equal(view.hasDirty(), true);
+  editor.value = 'first\nsecond\n'; editor.oninput();
+  assert.equal(view.hasDirty(), false);
+  editor.value = 'first\nchanged\n'; editor.oninput();
+  assert.equal(await view.saveEntry(), true);
+  assert.equal(view.hasDirty(), false);
+  assert.equal(view.state().currentFile.content, original.replace('second', 'changed'));
+  editor.value = 'first\nchanged'; editor.oninput();
+  assert.equal(await view.saveEntry(), true);
+  assert.deepEqual(writes, [original.replace('second', 'changed'), 'first' + eol + 'changed']);
+});
+
 test('opening files pane before workspace capabilities arrive auto-loads once ready without infinite error retry', async () => {
   const {doc, state} = buildFixture([]);
   state.workbench = true;

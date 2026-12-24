@@ -35,7 +35,7 @@ fn trim_observation(event: &mut JournalEvent, notices: &HashSet<Uuid>) -> bool {
             .as_object_mut()
             .is_some_and(|p| p.remove("covered_event_ids").is_some());
     }
-    if event.kind != "request.snapshot" || event.payload["purpose"] != "main" {
+    if !crate::projection::is_main_projection(event) {
         return false;
     }
     let Some(ids) = event
@@ -126,9 +126,10 @@ impl Storage {
                     break;
                 }
                 let event = &history[index];
-                let main = event.kind == "request.snapshot" && event.payload["purpose"] == "main";
+                let main = crate::projection::is_main_projection(event);
                 let current = main && std::mem::take(&mut latest);
                 let recalled = main
+                    && event.kind == "request.snapshot"
                     && !recall_runs.is_empty()
                     && event.payload["run_id"]
                         .as_str()

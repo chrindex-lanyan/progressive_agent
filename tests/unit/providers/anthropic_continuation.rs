@@ -101,6 +101,33 @@ fn collect(config: &ProviderConfig, body: &Value, content: Vec<Value>) -> Comple
 }
 
 #[test]
+fn anthropic_signed_stream_keeps_usage_cumulative_across_updates_and_pings() {
+    let config = config();
+    let body = build_request(&config, &history(), &tools()).unwrap();
+    let blocks = vec![thinking("reason", "sig"), tool()];
+    let mut events = stream(&blocks);
+    change_event(&mut events, 0, |e| {
+        e["message"]["stop_details"] = Value::Null;
+        e["message"]["usage"]["output_tokens"] = json!(1);
+    });
+    events.insert(2, event(json!({"type":"ping"})));
+    events.insert(3, event(json!({"type":"diagnostics","latency_ms":10})));
+    events.insert(
+        events.len() - 2,
+        event(json!({
+            "type":"message_delta","delta":{"stop_reason":null, "stop_details":null},
+            "usage":{"output_tokens":3}
+        })),
+    );
+    let mut collector = Collector::for_request(&config, &body).unwrap();
+    consume_events(&mut collector, events, None).unwrap();
+    let reply = collector.complete().unwrap();
+    assert_eq!(reply.message[FIELD]["content"], json!(blocks));
+    assert_eq!(reply.usage.unwrap()["completion_tokens"], 4);
+    validate_source(&reply.message, &config, &body).unwrap();
+}
+
+#[test]
 fn anthropic_direct_caller_metadata_keeps_normal_tool_replay() {
     let plain = ProviderConfig {
         anthropic_thinking: None,

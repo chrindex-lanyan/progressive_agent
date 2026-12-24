@@ -109,7 +109,7 @@ async fn locally_oversized_summary(recent_text: String, manual: bool) -> Fixture
     f.runtime.activate();
     if manual {
         assert_eq!(
-            f.runtime.request_compact(f.session).await.unwrap()["queued"],
+            f.runtime.queue_compact(f.session).await.unwrap()["queued"],
             true,
         );
     }
@@ -241,16 +241,20 @@ async fn local_summary_wire_over_window_shrinks_to_the_longest_fitting_prefix() 
     context_turn(&f, "use the same bounded summary", true).await;
     assert!(!controls(&f).await.budget_exhausted);
     let history = events(&f).await;
-    let reused = context_events(&history, "context.summary").last().unwrap();
-    assert_eq!(reused.payload["reused"], true);
+    // The quote-heavy next entry cannot fit another summary. Reuse the
+    // committed manual checkpoint directly, without a second application.
+    assert_eq!(context_events(&history, "context.summary").count(), 1);
+    let main = context_events(&history, "request.snapshot").last().unwrap();
     assert_eq!(
-        reused.payload["candidate_event_id"],
-        summary.payload["candidate_event_id"]
+        main.payload[crate::projection::CHECKPOINT_FIELD],
+        summary.payload["main_snapshot_event_id"]
     );
+    assert!(main.payload[crate::projection::CHECKPOINT_FIELD].is_string());
     {
         let requests = f.mock.requests.lock().unwrap();
         assert_eq!(requests.len(), 3, "one summary and two main requests");
         assert!(requests[0]["tools"].is_null());
+        assert!(requests[2].to_string().contains("shortened prefix"));
         assert!(req_tokens(&requests[0]) + 256 <= WINDOW as usize);
         assert!(
             requests[1]["messages"]
@@ -677,7 +681,7 @@ async fn deepseek_fixture_with_sizes(
 async fn context_turn(f: &Fixture, message: &str, manual: bool) {
     if manual {
         assert_eq!(
-            f.runtime.request_compact(f.session).await.unwrap()["queued"],
+            f.runtime.queue_compact(f.session).await.unwrap()["queued"],
             true
         );
     }
@@ -891,7 +895,7 @@ async fn ctx01_responses_l2_summary_and_replay_clear_continuation_flags() {
     }
     runtime.activate();
     assert_eq!(
-        runtime.request_compact(session).await.unwrap()["queued"],
+        runtime.queue_compact(session).await.unwrap()["queued"],
         true
     );
     runtime
@@ -995,7 +999,7 @@ async fn cached_l2_candidate_manual_compact_recovers_on_concurrent_skill_switch(
 
     // Step 1: Produce and persist the L2Candidate using 1 auxiliary request.
     assert_eq!(
-        f.runtime.request_compact(f.session).await.unwrap()["already_queued"],
+        f.runtime.queue_compact(f.session).await.unwrap()["already_queued"],
         false
     );
     let mut manual_started = false;
@@ -1019,7 +1023,7 @@ async fn cached_l2_candidate_manual_compact_recovers_on_concurrent_skill_switch(
     // Step 2: Queue /compact again and pause right after prepare_main_request_plan
     // consumes manual_compact using the cached L2Candidate (0 new HTTP requests).
     assert_eq!(
-        f.runtime.request_compact(f.session).await.unwrap()["already_queued"],
+        f.runtime.queue_compact(f.session).await.unwrap()["already_queued"],
         false
     );
     let gate = install_notify_race_gate(&f.runtime, NotifyRaceSite::PostPrepareMain);
@@ -1039,7 +1043,8 @@ async fn cached_l2_candidate_manual_compact_recovers_on_concurrent_skill_switch(
             .sessions
             .get(&f.session)
             .unwrap()
-            .manual_compact,
+            .manual_compact
+            .eq(&ManualCompact::Queued),
         "manual_compact must have been consumed by prepare_main_request_plan"
     );
     assert_eq!(

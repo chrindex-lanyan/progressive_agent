@@ -193,7 +193,16 @@ fn plugin_error(error: &Value) -> ProviderError {
         .as_u64()
         .filter(|v| (100..=599).contains(v))
     {
-        return http_error(status as u16);
+        let mut failure = http_error(status as u16);
+        if failure.is_retryable()
+            && let Some(ms) = error["data"]["retry_after_ms"].as_u64()
+        {
+            failure = failure.with_retry_after(Duration::from_millis(ms));
+        }
+        return super::chat::refine_inference_error(
+            failure,
+            error["data"]["inference_code"].as_str(),
+        );
     }
     match error["data"]["code"].as_str() {
         Some("unsupported_proxy_scheme") => fail("unsupported", "preset_proxy_scheme"),

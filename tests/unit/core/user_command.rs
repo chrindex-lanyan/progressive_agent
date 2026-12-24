@@ -99,7 +99,7 @@ async fn slash_stop_is_control_only_and_does_not_consume_or_wake_queued_input() 
 }
 
 #[tokio::test]
-async fn slash_compact_queues_idempotently_without_a_model_request() {
+async fn slash_compact_skips_empty_history_without_consuming_queued_input() {
     let temp = tempfile::tempdir().unwrap();
     let store = Storage::open(&temp.path().join("data"), temp.path()).unwrap();
     let core = Core::new(store, 1);
@@ -143,9 +143,14 @@ async fn slash_compact_queues_idempotently_without_a_model_request() {
     .await;
     assert_eq!(first["result"]["command"], "/compact");
     assert_eq!(first["result"]["control_only"], true);
-    assert_eq!(first["result"]["queued"], true);
+    assert_eq!(first["result"]["running"], true);
+    assert_eq!(first["result"]["queued"], false);
     assert_eq!(first["result"]["pending"], true);
     assert_eq!(first["result"]["already_queued"], false);
+    core.runtime()
+        .unwrap()
+        .drain(std::time::Duration::from_secs(3))
+        .await;
     let after_first = core
         .storage
         .lock()
@@ -160,16 +165,12 @@ async fn slash_compact_queues_idempotently_without_a_model_request() {
             .count(),
         1
     );
-    let second = rpc(
-        &core,
-        owner,
-        &client,
-        "session.command",
-        json!({"session_id":session,"command":"/compact"}),
-    )
-    .await;
-    assert_eq!(second["result"]["queued"], true);
-    assert_eq!(second["result"]["already_queued"], true);
+    assert!(
+        after_first
+            .iter()
+            .any(|e| e.payload["action"] == "manual_compact_failed"
+                && e.payload["reason"] == "l2_no_legal_coverage")
+    );
     {
         let store = core.storage.lock().unwrap();
         let history = store.events(session, 0, 100).unwrap();

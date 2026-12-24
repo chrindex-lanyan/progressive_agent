@@ -4,7 +4,8 @@ use crate::journal::{AssetRef, JournalEvent};
 use crate::providers::chat::{self, ProviderConfig};
 use crate::wire::{CONFLICT, RpcError};
 pub(crate) use checkpoint::{
-    CHECKPOINT_FIELD, CHECKPOINT_KIND, ContextCheckpoint, context_checkpoint, live_checkpoint,
+    CHECKPOINT_FIELD, CHECKPOINT_HINT_FIELD, CHECKPOINT_KIND, ContextCheckpoint,
+    context_checkpoint, is_main_projection, live_checkpoint,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -1297,8 +1298,16 @@ fn project_snapshot_inner(
     let mut frozen_history = Vec::new();
     let mut remaining = history.iter();
     if let Some(base) = checkpoint {
-        messages.push(crate::compaction::l2_summary_message(
+        // The board may have been disabled or edited since this request.
+        // Reproduce the decision from the receipt and the text from the plan.
+        let hint = if p[CHECKPOINT_HINT_FIELD] == true {
+            base.pending_blackboard_hint(read, &history[..before_snapshot])?
+        } else {
+            None
+        };
+        messages.push(crate::compaction::l2_summary_message_with_hint(
             &base.summary,
+            hint.as_deref(),
             &config,
         ));
         if version == 4 {
@@ -1769,10 +1778,17 @@ pub(crate) fn replay_events(
     for (index, snapshot) in history
         .iter()
         .enumerate()
-        .filter(|(_, e)| e.kind == "request.snapshot")
+        .filter(|(_, e)| matches!(e.kind.as_str(), "request.snapshot" | CHECKPOINT_KIND))
     {
         if snapshot.session_id != session {
             return Err(problem("replay contains another session"));
+        }
+        // A standalone checkpoint can be the last event before shutdown.
+        // Verify its proof even without a subsequent request that cites it.
+        if snapshot.kind == CHECKPOINT_KIND {
+            checkpoint::resolve(read, &history[..=index], index, false)?
+                .ok_or_else(|| problem("context checkpoint history changed"))?;
+            continue;
         }
         let version = snapshot.payload["projection_version"]
             .as_u64()

@@ -14,12 +14,12 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use pa_plugin_protocol::{
     RpcError,
     workspace::{
-        FsGlobParams, FsGlobResult, FsListParams, FsListResult, FsReadEncoding, FsReadParams,
-        FsReadResult, FsSearchParams, FsSearchResult, FsWriteEncoding, FsWriteParams,
-        FsWriteResult, HandshakeResult, JobReadParams, JobReadResult, JobStartParams,
-        JobStartResult, METHOD_FS_GLOB, METHOD_FS_LIST, METHOD_FS_READ, METHOD_FS_SEARCH,
-        METHOD_FS_WRITE, METHOD_JOB_READ, METHOD_JOB_START, METHOD_PROC_CANCEL, METHOD_PROC_EXEC,
-        ProcCancelParams, ProcExecParams, ProcExecResult, RemoteEffect,
+        FsGlobPage, FsGlobParams, FsGlobResult, FsListParams, FsListResult, FsReadEncoding,
+        FsReadParams, FsReadResult, FsSearchPage, FsSearchParams, FsSearchResult, FsWriteEncoding,
+        FsWriteParams, FsWriteResult, HandshakeResult, JobReadParams, JobReadResult,
+        JobStartParams, JobStartResult, METHOD_FS_GLOB, METHOD_FS_LIST, METHOD_FS_READ,
+        METHOD_FS_SEARCH, METHOD_FS_WRITE, METHOD_JOB_READ, METHOD_JOB_START, METHOD_PROC_CANCEL,
+        METHOD_PROC_EXEC, ProcCancelParams, ProcExecParams, ProcExecResult, RemoteEffect,
     },
 };
 use serde::Deserialize;
@@ -30,7 +30,7 @@ use uuid::Uuid;
 
 use crate::{
     permission::PermissionMode,
-    tools::{Risk, SYSTEM_TIME_TOOL, StartFn, ToolError, ToolOutcome},
+    tools::{GlobKind, Risk, SYSTEM_TIME_TOOL, SearchOutput, StartFn, ToolError, ToolOutcome},
     workspace_backend::{PluginWorkspaceBackend, WorkspaceLocation},
 };
 
@@ -208,13 +208,6 @@ struct ListArgs {
     limit: Option<usize>,
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum GlobKind {
-    File,
-    Directory,
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GlobArgs {
@@ -234,14 +227,6 @@ struct GlobArgs {
 enum CaseMode {
     Sensitive,
     Insensitive,
-}
-
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum SearchOutput {
-    Matches,
-    Files,
-    Count,
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -1874,14 +1859,11 @@ pub async fn execute_remote_tool(
             offset,
             limit,
         } => {
-            let fetch_limit = offset
-                .saturating_add(limit)
-                .saturating_mul(4)
-                .clamp(256, 2_000);
             let params = FsGlobParams {
                 pattern,
                 path,
-                limit: Some(fetch_limit),
+                limit: Some(limit),
+                page: Some(FsGlobPage { kind, offset }),
                 include_hidden: false,
             };
             match await_remote_rpc(
@@ -1896,34 +1878,37 @@ pub async fn execute_remote_tool(
             .await
             {
                 Ok(raw) => match serde_json::from_value::<FsGlobResult>(raw) {
-                    Ok(res) => {
-                        let want_kind = match kind {
-                            GlobKind::File => "file",
-                            GlobKind::Directory => "dir",
-                        };
-                        let filtered: Vec<_> = res
-                            .matches
-                            .into_iter()
-                            .filter(|e| e.kind == want_kind)
+                    Ok(FsGlobResult {
+                        path,
+                        pattern,
+                        matches,
+                        truncated,
+                        has_more: Some(has_more),
+                    }) => {
+                        let next_offset = offset + matches.len();
+                        let entries: Vec<_> = matches.into_iter()
+                            .map(|entry| json!({"path":entry.path, "kind":kind, "bytes":entry.bytes}))
                             .collect();
-                        let total = filtered.len();
-                        let page: Vec<_> = filtered.into_iter().skip(offset).take(limit).collect();
-                        let next_offset = offset.saturating_add(page.len());
                         ToolOutcome {
                             status: "completed".into(),
                             effect: "read".into(),
                             result: json!({
-                                "path": res.path,
-                                "pattern": res.pattern,
-                                "entries": page,
+                                "path": path,
+                                "pattern": pattern,
+                                "kind": kind,
+                                "entries": entries,
                                 "offset": offset,
-                                "next_offset": next_offset,
-                                "truncated": res.truncated || next_offset < total,
+                                "limit": limit,
+                                "next_offset": has_more.then_some(next_offset),
+                                "has_more": has_more,
+                                "truncated": truncated,
+                                "ordering": "path",
+                                "snapshot": false,
                             }),
                             artifacts: Vec::new(),
                         }
                     }
-                    Err(_) => ToolOutcome {
+                    _ => ToolOutcome {
                         status: "failed".into(),
                         effect: "none".into(),
                         result: json!({"code": "malformed_remote_response", "format_error": false}),
@@ -1945,14 +1930,6 @@ pub async fn execute_remote_tool(
             offset,
             limit,
         } => {
-            let fetch_limit = if !matches!(output, SearchOutput::Matches) {
-                offset
-                    .saturating_add(limit)
-                    .saturating_mul(10)
-                    .clamp(200, 2_000)
-            } else {
-                offset.saturating_add(limit).saturating_add(1).min(2_000)
-            };
             let glob_for_result = glob.clone();
             let params = FsSearchParams {
                 query,
@@ -1963,7 +1940,8 @@ pub async fn execute_remote_tool(
                 exclude_globs,
                 context_lines: (matches!(output, SearchOutput::Matches) && context_lines > 0)
                     .then_some(context_lines),
-                limit: Some(fetch_limit),
+                limit: Some(limit),
+                page: Some(FsSearchPage { output, offset }),
             };
             match await_remote_rpc(
                 backend,
@@ -1977,94 +1955,52 @@ pub async fn execute_remote_tool(
             .await
             {
                 Ok(raw) => match serde_json::from_value::<FsSearchResult>(raw) {
-                    Ok(res) => {
-                        let matches = res.matches;
-                        let result = match output {
+                    Ok(FsSearchResult {
+                        path,
+                        query,
+                        engine,
+                        matches,
+                        truncated,
+                        page: Some(page),
+                    }) => {
+                        let by_line = output == SearchOutput::Matches;
+                        let rows = if by_line {
+                            matches.len()
+                        } else {
+                            page.files.len()
+                        };
+                        let mut result = json!({
+                            "path": path,
+                            "query": query,
+                            "glob": glob_for_result,
+                            "output": output,
+                            "offset": offset,
+                            "limit": limit,
+                            "next_offset": page.has_more.then_some(offset + rows),
+                            "has_more": page.has_more,
+                            "truncated": truncated,
+                            "ordering": if by_line { "path,line" } else { "path" },
+                            "snapshot": false,
+                            "engine": engine,
+                        });
+                        match output {
                             SearchOutput::Matches => {
-                                let total = matches.len();
-                                let page: Vec<_> =
-                                    matches.into_iter().skip(offset).take(limit).collect();
-                                let end = offset.saturating_add(page.len());
-                                let has_more = end < total;
-                                json!({
-                                    "path": res.path,
-                                    "query": res.query,
-                                    "glob": glob_for_result,
-                                    "output": "matches",
-                                    "context_lines": context_lines,
-                                    "offset": offset,
-                                    "limit": limit,
-                                    "matches": page,
-                                    "next_offset": if has_more { Some(end) } else { None },
-                                    "has_more": has_more,
-                                    "truncated": res.truncated,
-                                    "ordering": "path,line",
-                                    "snapshot": false,
-                                    "engine": res.engine,
-                                })
+                                result["context_lines"] = json!(context_lines);
+                                result["matches"] = json!(matches);
                             }
                             SearchOutput::Files => {
-                                let mut files = Vec::new();
-                                for m in matches {
-                                    if files.last() != Some(&m.path) && !files.contains(&m.path) {
-                                        files.push(m.path);
-                                    }
-                                }
-                                let total = files.len();
-                                let page: Vec<_> =
-                                    files.into_iter().skip(offset).take(limit).collect();
-                                let end = offset.saturating_add(page.len());
-                                let has_more = end < total;
-                                json!({
-                                    "path": res.path,
-                                    "query": res.query,
-                                    "glob": glob_for_result,
-                                    "output": "files",
-                                    "offset": offset,
-                                    "limit": limit,
-                                    "files": page,
-                                    "next_offset": if has_more { Some(end) } else { None },
-                                    "has_more": has_more,
-                                    "truncated": res.truncated,
-                                    "ordering": "path",
-                                    "snapshot": false,
-                                    "engine": res.engine,
-                                })
+                                result["files"] = Value::Array(
+                                    page.files
+                                        .into_iter()
+                                        .map(|f| Value::String(f.path))
+                                        .collect(),
+                                );
                             }
                             SearchOutput::Count => {
-                                let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-                                let mut total_matches = 0usize;
-                                for m in matches {
-                                    *counts.entry(m.path).or_insert(0) += 1;
-                                    total_matches = total_matches.saturating_add(1);
-                                }
-                                let rows: Vec<_> = counts
-                                    .into_iter()
-                                    .map(|(p, c)| json!({"path": p, "count": c}))
-                                    .collect();
-                                let total = rows.len();
-                                let page: Vec<_> =
-                                    rows.into_iter().skip(offset).take(limit).collect();
-                                let end = offset.saturating_add(page.len());
-                                let has_more = end < total;
-                                json!({
-                                    "path": res.path,
-                                    "query": res.query,
-                                    "glob": glob_for_result,
-                                    "output": "count",
-                                    "offset": offset,
-                                    "limit": limit,
-                                    "files": page,
-                                    "total_matches": total_matches,
-                                    "next_offset": if has_more { Some(end) } else { None },
-                                    "has_more": has_more,
-                                    "truncated": res.truncated,
-                                    "ordering": "path",
-                                    "snapshot": false,
-                                    "engine": res.engine,
-                                })
+                                result["files"] = json!(page.files);
+                                result["total_matches"] = json!(page.total_matches);
                             }
-                        };
+                        }
                         ToolOutcome {
                             status: "completed".into(),
                             effect: "read".into(),
@@ -2072,7 +2008,7 @@ pub async fn execute_remote_tool(
                             artifacts: Vec::new(),
                         }
                     }
-                    Err(_) => ToolOutcome {
+                    _ => ToolOutcome {
                         status: "failed".into(),
                         effect: "none".into(),
                         result: json!({"code": "malformed_remote_response", "format_error": false}),
@@ -2699,7 +2635,15 @@ for raw in sys.stdin:
         })
     elif method == "fs.glob":
         matches = [{"path": k, "kind": "file", "bytes": len(v)} for k, v in sorted(files.items())]
-        reply(rid, {"path": ".", "pattern": p["pattern"], "matches": matches, "truncated": False})
+        matches.insert(0, {"path":"archive.txt", "kind":"dir", "bytes":0})
+        if p["pattern"] == "*":
+            matches = [{"path":f"a{i:03d}.txt", "kind":"file", "bytes":0} for i in range(256)]
+            matches.append({"path":"z", "kind":"dir", "bytes":0})
+        page = p["page"]
+        kind = "dir" if page["kind"] == "directory" else "file"
+        matches = [m for m in matches if m["kind"] == kind]
+        end = page["offset"] + p["limit"]
+        reply(rid, {"path": ".", "pattern": p["pattern"], "matches": matches[page["offset"]:end], "has_more": end < len(matches), "truncated": False})
     elif method == "fs.search":
         q = p["query"]
         excludes = set(p.get("exclude_globs") or [])
@@ -2716,7 +2660,20 @@ for raw in sys.stdin:
                         entry["context_before"] = lines[max(0, idx - ctx):idx]
                         entry["context_after"] = lines[idx + 1:idx + 1 + ctx]
                     matches.append(entry)
-        reply(rid, {"path": ".", "query": q, "engine": "builtin", "matches": matches, "truncated": False})
+        page = p["page"]
+        offset, limit, mode = page["offset"], p["limit"], page["output"]
+        rows = matches
+        if mode != "matches":
+            counts = {}
+            for m in matches:
+                counts[m["path"]] = counts.get(m["path"], 0) + 1
+            rows = [{"path": k, "count": n} for k, n in counts.items()]
+        info = {"has_more": offset + limit < len(rows)}
+        if mode == "count":
+            info["total_matches"] = len(matches)
+        if mode != "matches":
+            info["files"] = rows[offset:offset+limit]
+        reply(rid, {"path": ".", "query": q, "engine": "builtin", "matches": matches[offset:offset+limit] if mode == "matches" else [], "page": info, "truncated": False})
     elif method == "proc.exec":
         prog = p["program"]
         if prog == "exit-nonzero":
@@ -2922,6 +2879,42 @@ for raw in sys.stdin:
         assert_eq!(unknown_write.effect, "unknown");
         assert_eq!(unknown_write.result["code"], "remote_effect_unknown");
 
+        for (offset, more) in [(0, true), (1, false), (2, false)] {
+            let page = run_tool(
+                "file.glob",
+                json!({"pattern":"*.txt","offset":offset,"limit":1}),
+                PermissionMode::WorkspaceWrite,
+            )
+            .await;
+            assert_eq!(page.status, "completed");
+            assert_eq!(page.result["has_more"], more);
+            assert_eq!(page.result["next_offset"], json!(more.then_some(1)));
+            assert_eq!(page.result["truncated"], false);
+            assert_eq!(
+                page.result["entries"].as_array().unwrap().len(),
+                usize::from(offset < 2)
+            );
+        }
+        let dirs = run_tool(
+            "file.glob",
+            json!({"pattern":"*.txt","kind":"directory","limit":1}),
+            PermissionMode::WorkspaceWrite,
+        )
+        .await;
+        assert_eq!(dirs.result["entries"][0]["path"], "archive.txt");
+        assert_eq!(dirs.result["entries"][0]["kind"], "directory");
+        assert_eq!(dirs.result["kind"], "directory");
+        assert_eq!(dirs.result["limit"], 1);
+        assert_eq!(dirs.result["has_more"], false);
+        assert!(dirs.result["next_offset"].is_null());
+        let late_dir = run_tool(
+            "file.glob",
+            json!({"pattern":"*","kind":"directory","limit":64}),
+            PermissionMode::WorkspaceWrite,
+        )
+        .await;
+        assert_eq!(late_dir.result["entries"][0]["path"], "z");
+
         // 4. file.search with exclude_globs, count output (v2 schema), and context_lines
         let searched = run_tool(
             "file.search",
@@ -2953,6 +2946,55 @@ for raw in sys.stdin:
             with_ctx.result["matches"][0]["context_after"],
             json!(["gamma"])
         );
+
+        for (path, text) in [
+            ("a.txt", "hit hit\n".repeat(250)),
+            ("b.txt", "hit\n".repeat(5)),
+            ("c.txt", "hit\n".repeat(3)),
+        ] {
+            let written = run_tool(
+                "file.write",
+                json!({"path":path,"content":text,"create_new":true}),
+                PermissionMode::WorkspaceWrite,
+            )
+            .await;
+            assert_eq!(written.status, "completed");
+        }
+        for mode in ["files", "count"] {
+            for offset in [0, 2, 3] {
+                let result = run_tool(
+                    "file.search",
+                    json!({"query":"hit","output":mode,"offset":offset,"limit":2}),
+                    PermissionMode::WorkspaceWrite,
+                )
+                .await
+                .result;
+                assert_eq!(result["has_more"], offset == 0);
+                assert_eq!(result["next_offset"], json!((offset == 0).then_some(2)));
+                assert_eq!(result["truncated"], false);
+                let expected = if mode == "files" {
+                    json!(["a.txt", "b.txt", "c.txt"])
+                } else {
+                    assert_eq!(result["total_matches"], 258);
+                    json!([{"path":"a.txt","count":250},{"path":"b.txt","count":5},{"path":"c.txt","count":3}])
+                };
+                assert_eq!(
+                    result["files"],
+                    json!(&expected.as_array().unwrap()[offset..(offset + 2).min(3)])
+                );
+            }
+        }
+        let line_page = run_tool(
+            "file.search",
+            json!({"query":"hit","limit":2,"offset":249}),
+            PermissionMode::WorkspaceWrite,
+        )
+        .await
+        .result;
+        assert_eq!(line_page["matches"][0]["line"], 250);
+        assert_eq!(line_page["matches"][1]["path"], "b.txt");
+        assert_eq!(line_page["next_offset"], 251);
+        assert_eq!(line_page["truncated"], false);
 
         // 4b. F7-2 approval inspection plan fields + F7-4 non-zero exit status=completed
         let cmd_plan = backend

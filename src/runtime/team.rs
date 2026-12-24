@@ -810,7 +810,9 @@ impl RuntimeService {
         // Non-tool members use the same bounded retry policy as the main
         // conversation path. Every replay keeps the frozen body, is freshly
         // admitted, and can be interrupted while waiting for backoff.
-        let attempts = self.live_settings().model_retry_limit.saturating_add(1);
+        let settings = self.live_settings();
+        let attempts = settings.model_retry_limit.saturating_add(1);
+        let mut empty_replies = 0u32;
         let mut protocol_retry_used = false;
         let mut attempt = 0u32;
         loop {
@@ -856,7 +858,22 @@ impl RuntimeService {
                 },
             )
             .await?;
-            match result {
+            let retry_after = match result {
+                // No assistant message has been committed. Share the attempt
+                // budget with transport retries and preserve the existing
+                // member_no_text finalization when either limit is reached.
+                Ok(completion)
+                    if completion.finish_reason == "stop"
+                        && completion.message["content"]
+                            .as_str()
+                            .is_none_or(|text| text.trim().is_empty()) =>
+                {
+                    empty_replies += 1;
+                    if empty_replies >= settings.empty_reply_limit || attempt + 1 >= attempts {
+                        return Ok((model.selection.clone(), completion));
+                    }
+                    None
+                }
                 Ok(completion) => return Ok((model.selection.clone(), completion)),
                 Err(error) => {
                     let retryable = super::retry::should_retry_provider(
@@ -865,7 +882,6 @@ impl RuntimeService {
                         attempts,
                         &mut protocol_retry_used,
                     );
-                    let retry_after = error.retry_after();
                     if !retryable {
                         return Err(
                             RpcError::new(NOT_READY, "member provider invocation failed")
@@ -876,15 +892,16 @@ impl RuntimeService {
                                 })),
                         );
                     }
-                    if super::retry::wait_retry_backoff(&cancel, attempt, retry_after)
-                        .await
-                        .is_err()
-                    {
-                        return Err(problem("member invocation stopped"));
-                    }
-                    attempt = attempt.saturating_add(1);
+                    error.retry_after()
                 }
+            };
+            if super::retry::wait_retry_backoff(&cancel, attempt, retry_after)
+                .await
+                .is_err()
+            {
+                return Err(problem("member invocation stopped"));
             }
+            attempt = attempt.saturating_add(1);
         }
     }
 }

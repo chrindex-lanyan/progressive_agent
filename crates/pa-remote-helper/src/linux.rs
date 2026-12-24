@@ -213,10 +213,12 @@ impl HelperState {
             }),
             METHOD_FS_GLOB => dispatch_typed(id, params, |p: FsGlobParams| {
                 search::glob(&self.canonical_root, p)
-            }),
+            })
+            .map(fit_search_page),
             METHOD_FS_SEARCH => dispatch_typed(id, params, |p: FsSearchParams| {
                 search::search(&self.canonical_root, p)
-            }),
+            })
+            .map(fit_search_page),
             METHOD_PROC_EXEC => dispatch_typed(id, params, |p: ProcExecParams| {
                 self.procs.exec(&self.canonical_root, p)
             }),
@@ -270,6 +272,49 @@ where
         Ok(res) => Some(success(id, json!(res))),
         Err(err) => Some(failure(id, err)),
     }
+}
+
+// Only paged searches can resume from a shortened response. Count encoded
+// bytes (including JSON escapes and LF), allowing for the SSH plugin to
+// replace the helper's numeric request ID with a different u64.
+fn fit_search_page(mut frame: Value) -> Value {
+    let glob = frame["result"]["has_more"].is_boolean();
+    if !glob && !frame["result"]["page"].is_object() {
+        return frame;
+    }
+    let id_padding = 20usize.saturating_sub(frame["id"].to_string().len());
+    let mut bytes = frame.to_string().len() + 1 + id_padding;
+    if bytes <= MAX_FRAME_BYTES {
+        return frame;
+    }
+    let result = &mut frame["result"];
+    let entries = if result["page"]["files"].is_array() {
+        &mut result["page"]["files"]
+    } else {
+        &mut result["matches"]
+    };
+    if let Some(rows) = entries.as_array_mut() {
+        // Each removed tail row costs its own encoded size plus a comma.
+        // Never return an empty page that would repeat the same offset.
+        while bytes > MAX_FRAME_BYTES && rows.len() > 1 {
+            if let Some(row) = rows.pop() {
+                bytes -= row.to_string().len() + 1;
+            }
+        }
+    }
+    if bytes > MAX_FRAME_BYTES {
+        return failure(
+            frame["id"].take(),
+            RpcError::new(RESPONSE_TOO_LARGE, "helper response exceeds frame limit"),
+        );
+    }
+    if glob {
+        result["has_more"] = json!(true);
+    } else {
+        result["page"]["has_more"] = json!(true);
+    }
+    result["truncated"] = json!(true);
+    frame
 }
 
 fn write_bounded_frame(writer: &Mutex<io::Stdout>, frame: &Value) -> bool {
@@ -510,6 +555,83 @@ pub(crate) fn run() {
 mod tests {
     use super::*;
     use pa_plugin_protocol::ProtocolVersion;
+
+    #[test]
+    fn large_utf8_search_pages_fit_the_frame_and_resume_without_skipping_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let line = format!("hit{}\n", "中".repeat(1020));
+        fs::write(dir.path().join("long.txt"), line.repeat(105)).unwrap();
+        let state = HelperState {
+            canonical_root: dir.path().canonicalize().unwrap(),
+            bwrap_available: false,
+            procs: ProcManager::new(None),
+            shells: ShellManager::new(SHELL_IDLE_TIMEOUT),
+            inflight_execs: AtomicUsize::new(0),
+        };
+        let mut offset = 0;
+        loop {
+            let request = pa_plugin_protocol::request(
+                7,
+                METHOD_FS_SEARCH,
+                json!({
+                    "query":"hit", "limit":100, "context_lines":2,
+                    "page":{"output":"matches", "offset":offset}
+                }),
+            );
+            let reply = state.handle_frame(&request.to_string()).unwrap();
+            assert_eq!(reply["id"], 7);
+            assert!(reply.get("error").is_none());
+            let forwarded = success(json!(u64::MAX), reply["result"].clone());
+            assert!(forwarded.to_string().len() < MAX_FRAME_BYTES);
+            let result = &reply["result"];
+            let rows = result["matches"].as_array().unwrap();
+            assert!(!rows.is_empty());
+            assert!(rows.len() < 100);
+            for row in rows {
+                offset += 1;
+                assert_eq!(row["line"], offset);
+                assert_eq!(row["text"], line.trim_end());
+            }
+            let more = offset < 105;
+            assert_eq!(result["page"]["has_more"], more);
+            assert_eq!(result["truncated"], more);
+            if !more {
+                break;
+            }
+        }
+        assert_eq!(offset, 105);
+    }
+
+    #[test]
+    fn search_frame_limit_preserves_counts_and_rejects_an_unpageable_row() {
+        let path = "\"".repeat(MAX_FRAME_BYTES / 3);
+        let reply = fit_search_page(success(
+            json!(8),
+            json!({
+                "matches":[], "truncated":false,
+                "page":{"has_more":false,"total_matches":9,"files":[
+                    {"path":path,"count":4},{"path":path,"count":5}
+                ]}
+            }),
+        ));
+        assert!(reply.to_string().len() < MAX_FRAME_BYTES);
+        assert_eq!(
+            reply["result"]["page"]["files"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(reply["result"]["page"]["total_matches"], 9);
+        assert_eq!(reply["result"]["page"]["has_more"], true);
+        assert_eq!(reply["result"]["truncated"], true);
+
+        let oversized = json!({"matches":[{"text":path.repeat(2)}],"truncated":false});
+        let legacy = success(json!(9), oversized.clone());
+        assert_eq!(fit_search_page(legacy.clone()), legacy);
+        let mut paged = oversized;
+        paged["page"] = json!({"has_more":false});
+        let error = fit_search_page(success(json!(9), paged));
+        assert_eq!(error["id"], 9);
+        assert_eq!(error["error"]["code"], RESPONSE_TOO_LARGE);
+    }
 
     #[test]
     fn handshake_and_ping_enforce_version_protocol_and_bwrap_gate() {

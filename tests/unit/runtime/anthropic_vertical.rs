@@ -1849,8 +1849,26 @@ async fn anthropic_streaming_overflow_never_rewrites_signed_thinking_history() {
     .await;
     submit(&f, &"u".repeat(4_000)).await;
     done(&f).await;
+    f.runtime.request_compact(f.session).await.unwrap();
+    done(&f).await;
+    let idle = f.runtime.state_window(f.session).await.unwrap();
+    assert_eq!(
+        idle["usage"]["compaction"]["history"][0]["reason"],
+        "provider_continuation_protected"
+    );
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 1);
+    f.runtime.queue_compact(f.session).await.unwrap();
+    let pending = f.runtime.state_window(f.session).await.unwrap();
+    assert_eq!(pending["usage"]["compaction"]["manual_pending"], true);
     submit(&f, &"v".repeat(4_000)).await;
     done(&f).await;
+    let state = f.runtime.state_window(f.session).await.unwrap();
+    let compact = &state["usage"]["compaction"];
+    assert_eq!(compact["manual_pending"], false);
+    assert_eq!(
+        compact["history"][0]["reason"],
+        "provider_continuation_protected"
+    );
     submit(&f, "overflow with signed thinking").await;
     done(&f).await;
 

@@ -302,6 +302,7 @@ test('app.mjs loads cleanly and auto-reenters on refresh when cookie session is 
     assert.equal(byId.get('login-view').hidden, false, 'logout must reveal login view');
     assert.equal(byId.get('app-view').hidden, true, 'logout must hide app view');
     assert.ok(calls.includes('POST /api/logout'), 'logout must post /api/logout');
+    assert.equal(byId.get('login-message').textContent, '已退出');
   } finally {
     for (const [k, desc] of Object.entries(prev)) {
       if (desc) Object.defineProperty(globalThis, k, desc);
@@ -401,13 +402,16 @@ test('app.mjs automatically loads workspace files when inspector is opened durin
       if (payload.method === 'workbench.info') return rpcJson({capabilities: ['workbench.list', 'workbench.info', 'workbench.open']}, payload.id);
       if (payload.method === 'workbench.open') {
         await openGate;
-        return rpcJson({workspace: row}, payload.id);
+        return rpcJson({workspace: {...row, id: payload.params.workspace_id}}, payload.id);
       }
       if (payload.method === 'system.info') {
         return rpcJson({
           version: '0.1.0',
-          capabilities: ['workspace.files.list', 'workspace.files.read', 'workspace.get'],
+          capabilities: ['workspace.files.list', 'workspace.files.read', 'workspace.files.write', 'workspace.get', 'session.get'],
         }, payload.id);
+      }
+      if (payload.method === 'session.get') {
+        return rpcJson({id: payload.params.session_id, title: 'Session'}, payload.id);
       }
       if (payload.method === 'workspace.files.list') {
         return rpcJson({
@@ -419,6 +423,12 @@ test('app.mjs automatically loads workspace files when inspector is opened durin
           truncated: false,
           total_seen: 2,
         }, payload.id);
+      }
+      if (payload.method === 'workspace.files.read') {
+        return rpcJson({path: 'README.md', encoding: 'utf8', content: 'hello', writable: true, sha256: 'a'.repeat(64)}, payload.id);
+      }
+      if (payload.method === 'workspace.files.write') {
+        return rpcJson({bytes: 5, sha256: 'b'.repeat(64)}, payload.id);
       }
       if (payload.method === 'workspace.get') {
         return rpcJson({workspace: {workspace_id: wid, lifecycle: 'active'}, running_session_ids: [], pending_approval_session_ids: []}, payload.id);
@@ -445,14 +455,19 @@ test('app.mjs automatically loads workspace files when inspector is opened durin
       clear: () => map.clear(),
     };
   };
+  let beforeUnload, hashChange;
   const win = {
     document: doc,
+    webkit: {messageHandlers: {paDesktopWindow: {postMessage() {}}}},
     location: {hash: '#workspace=' + wid, pathname: '/', search: '', protocol: 'http:', host: '127.0.0.1:8787', reload() {}},
     history: {state: null, pushState() {}, replaceState() {}},
     localStorage: storage(),
     sessionStorage: storage(),
     matchMedia: () => ({matches: false, addEventListener() {}, removeEventListener() {}}),
-    addEventListener() {},
+    addEventListener(type, handler) {
+      if (type === 'beforeunload') beforeUnload = handler;
+      if (type === 'hashchange') hashChange = handler;
+    },
     removeEventListener() {},
     confirm: () => true,
     innerWidth: 1280,
@@ -512,9 +527,65 @@ test('app.mjs automatically loads workspace files when inspector is opened durin
     const treeText = collectText(byId.get('wf-tree'));
     assert.ok(treeText.includes('src') && treeText.includes('README.md'), 'file tree should render entries without manual refresh, got: ' + treeText);
 
+    const switchSession = async id => {
+      win.location.hash = '#workspace=' + wid + '&session=' + id;
+      hashChange();
+      await new Promise(resolve => setTimeout(resolve, 0));
+    };
+    const first = '59bd3cb2-fa29-405a-b50c-7e784b8960d9';
+    const second = '7809361e-2735-4115-bde6-9631e3392d22';
+    await switchSession(first);
+    await switchSession(second);
+    byId.get('inspector-toggle').click();
+    assert.equal(byId.get('inspector').hidden, true);
+    await switchSession(first);
+    assert.equal(byId.get('inspector').hidden, false, 'restore expanded inspector');
+    await switchSession(second);
+    assert.equal(byId.get('inspector').hidden, true, 'restore collapsed inspector');
+    await switchSession(first);
+    assert.equal(byId.get('wf-shell').hidden, false);
+
+    const descendants = node => [node, ...node.children.flatMap(descendants)];
+    const unloadBlocked = () => {
+      let blocked = false;
+      beforeUnload({preventDefault() { blocked = true; }});
+      return blocked;
+    };
+    const actions = () => descendants(byId.get('wf-viewer-actions'));
+    descendants(byId.get('wf-tree')).find(n => n.dataset.path === 'README.md').click();
+    for (let i = 0; i < 20 && !actions().some(n => n.id === 'wf-edit-btn'); i++) {
+      await new Promise(r => setTimeout(r, 5));
+    }
+    actions().find(n => n.id === 'wf-edit-btn').click();
+    assert.equal(unloadBlocked(), false);
+    const editor = byId.get('wf-editor');
+    editor.value = 'draft'; editor.oninput();
+    assert.equal(unloadBlocked(), true);
+    assert.equal(unloadBlocked(), true, 'cancelled leave keeps the prompt active');
+    actions().find(n => n.id === 'wf-save-btn').click();
+    for (let i = 0; i < 20 && unloadBlocked(); i++) await new Promise(r => setTimeout(r, 5));
+    assert.equal(unloadBlocked(), false, 'saving clears the unload prompt');
+
+    editor.value = 'new text'; editor.oninput();
+    let confirmations = 0, blockedOnSwitch;
+    win.confirm = () => { confirmations++; return true; };
+    win.location.reload = () => { blockedOnSwitch = unloadBlocked(); };
+    win.location.hash = '#workspace=ec6d3066-28ad-4650-b22a-cb87569a906b';
+    hashChange();
+    for (let i = 0; i < 20 && blockedOnSwitch === undefined; i++) await new Promise(r => setTimeout(r, 5));
+    assert.equal(confirmations, 1);
+    assert.equal(blockedOnSwitch, false, 'confirmed workspace change does not ask twice');
+    assert.equal(unloadBlocked(), true, 'exception is limited to that one reload');
+
+    assert.equal(byId.get('logout-btn').textContent, '退出登录');
+    byId.get('logout-btn').click();
+    for (let i = 0; i < 20 && !calls.includes('POST /api/logout'); i++) await new Promise(r => setTimeout(r, 5));
+    await new Promise(r => setTimeout(r, 0));
+    assert.match(byId.get('login-message').textContent, /托盘.*退出.*再启动.*没有托盘.*确认退出/);
+
   } finally {
     // Cleanly stop timers/sockets created by events.start() even if an assertion fails.
-    try { byId.get('logout-btn')?.click(); } catch {}
+    if (!calls.includes('POST /api/logout')) try { byId.get('logout-btn')?.click(); } catch {}
     await new Promise(r => setTimeout(r, 10));
     for (const [k, desc] of Object.entries(prev)) {
       if (desc) Object.defineProperty(globalThis, k, desc);

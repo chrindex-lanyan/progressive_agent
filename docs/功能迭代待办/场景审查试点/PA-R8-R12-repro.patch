@@ -1,0 +1,302 @@
+diff --git a/tests/unit/runtime/team_wake.rs b/tests/unit/runtime/team_wake.rs
+--- a/tests/unit/runtime/team_wake.rs
++++ b/tests/unit/runtime/team_wake.rs
+@@ -349,3 +349,84 @@
+     assert!(leader.contains(&report.run_id.to_string()));
+     assert!(leader.contains(report.error_code.as_deref().unwrap()));
+ }
++
++#[tokio::test]
++async fn review_r8_pending_pair_after_restart_without_member_model() {
++    let mut f = fixture(
++        vec![text("acknowledged"), text("acknowledged again")],
++        RuntimeSettings::default(),
++    )
++    .await;
++    let session = f.session;
++    f.runtime.hydrate(session).await.unwrap();
++    f.runtime.bind_session_model(session).await.unwrap();
++    let (member, a, b) = f
++        .runtime
++        .db(move |store| {
++            store.ensure_team(session)?;
++            // Model was present when the member was created, but is absent on startup.
++            let old = crate::storage::ModelSelection {
++                provider_id: "removed".into(),
++                model_id: "stale".into(),
++            };
++            let member = store.create_member(session, "reviewer", Some(&old), "")?.id;
++            let a = store
++                .send_message(session, None, Some(member), "inspect changes")?
++                .id;
++            let b = store
++                .send_message(session, None, Some(member), "also check tests")?
++                .id;
++            Ok((member, a, b))
++        })
++        .await
++        .unwrap();
++    reopen_fixture(&mut f).await;
++    let coordinator = install_coordinator(&f).await;
++    // Mirror Core readiness, which notifies once per pending session.
++    let pending = f
++        .runtime
++        .db(|store| store.pending_member_delivery_sessions())
++        .await
++        .unwrap();
++    assert_eq!(pending, vec![session]);
++    for id in pending {
++        coordinator.notify(id);
++    }
++    wait_for_requests(&f, 1).await;
++    let inspect = move |store: &mut crate::storage::Storage| {
++        let mut statuses = Vec::new();
++        for mid in [a, b] {
++            let reply =
++                store.member_wait_result(session, crate::team::MemberWaitTarget::Message(mid))?;
++            statuses.push(reply["status"].as_str().unwrap().to_owned());
++        }
++        let busy = store.busy_member_ids(session)?.contains(&member);
++        let next = store
++            .pending_member_delivery(session, &Default::default())?
++            .is_some();
++        let count = store.completion_list(session, 10)?.len();
++        Ok((statuses, busy, next, count))
++    };
++    let initial = f.runtime.db(inspect).await.unwrap();
++    eprintln!("After startup and leader reply: {initial:?}");
++    if initial.3 == 1 {
++        coordinator.notify(session);
++        wait_for_requests(&f, 2).await;
++    }
++    let later = f.runtime.db(inspect).await.unwrap();
++    eprintln!("After a redundant notification: {later:?}");
++    assert!(coordinator.shutdown(Duration::from_secs(2)).await);
++    assert_eq!(
++        later,
++        (
++            vec!["failed".to_owned(), "failed".to_owned()],
++            false,
++            false,
++            2
++        )
++    );
++    assert_eq!(
++        initial, later,
++        "the second delivery must not depend on an unrelated wake"
++    );
++}
+diff --git a/tests/unit/runtime/context_scenario_review.rs b/tests/unit/runtime/context_scenario_review.rs
+--- a/tests/unit/runtime/context_scenario_review.rs
++++ b/tests/unit/runtime/context_scenario_review.rs
+@@ -286,3 +286,153 @@
+             .contains("first reply after switch")
+     );
+ }
++
++#[tokio::test]
++async fn review_r9_timeout_only() {
++    for delta in [0_u64, 200] {
++        let mut f = fixture(
++            vec![
++                text("first"),
++                text("second"),
++                l2_reply("pinned-goal"),
++                text("final"),
++            ],
++            settings(),
++        )
++        .await;
++        f.runtime.activate();
++        let session = f.session;
++        f.runtime
++            .submit(session, Uuid::new_v4(), "old-working-notes ".repeat(2300))
++            .await
++            .unwrap();
++        done(&f).await;
++        submit(&f).await;
++        done(&f).await;
++        f.runtime.request_compact(session).await.unwrap();
++        done(&f).await;
++        let before = f.runtime.state_window(session).await.unwrap();
++        assert!(before["usage"]["budget"]["compacted_input_tokens"].is_number());
++        let mut catalog = f.runtime.registry().catalog().clone();
++        catalog.providers.get_mut("legacy").unwrap().idle_timeout_ms += delta;
++        f.runtime.install_catalog(
++            Arc::new(
++                ProviderRegistry::with_test_lookup(catalog, Arc::new(|_| Some("fake".into())))
++                    .unwrap(),
++            ),
++            CatalogSource::Settings,
++        );
++        reopen_with_catalog(&mut f).await;
++        let after = f.runtime.state_window(session).await.unwrap();
++        submit(&f).await;
++        done(&f).await;
++        let history = events(&f).await;
++        let checkpoint = history
++            .iter()
++            .find(|e| e.kind == "context.checkpoint")
++            .unwrap();
++        let main = history
++            .iter()
++            .rev()
++            .find(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
++            .unwrap();
++        let mut expected_config = checkpoint.payload["provider_config"].clone();
++        expected_config["idle_timeout_ms"] =
++            json!(expected_config["idle_timeout_ms"].as_u64().unwrap() + delta);
++        assert_eq!(main.payload["provider_config"], expected_config);
++        assert_eq!(main.payload["selection"], checkpoint.payload["selection"]);
++        let reqs = f.mock.requests.lock().unwrap();
++        assert_eq!(reqs.len(), 4);
++        let body = reqs[3].to_string();
++        println!(
++            "delta={delta} before={} after={} raw={} memo={} bytes={}",
++            before["usage"]["budget"]["compacted_input_tokens"],
++            after["usage"]["budget"]["compacted_input_tokens"],
++            body.contains("old-working-notes"),
++            body.contains("pinned-goal"),
++            body.len()
++        );
++        assert!(body.contains("pinned-goal") && !body.contains("old-working-notes"));
++    }
++}
++
++async fn replace_provider_protocol(f: &Fixture) -> (ModelSelection, tokio::task::JoinHandle<()>) {
++    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++    let mut catalog = f.runtime.registry().catalog().clone();
++    let mut provider = catalog.providers["legacy"].clone();
++    provider.profile = Profile::OpenAiResponses;
++    provider.base_url = format!("http://{}", listener.local_addr().unwrap());
++    provider.models.get_mut("default").unwrap().wire_model = "responses-wire".into();
++    catalog.providers.insert("legacy".into(), provider);
++    let registry = Arc::new(
++        ProviderRegistry::with_test_lookup(catalog, Arc::new(|_| Some("fake".into()))).unwrap(),
++    );
++    let app = Router::new()
++        .route("/responses", post(responses))
++        .with_state(f.mock.clone());
++    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
++    f.runtime.install_catalog(registry, CatalogSource::Config);
++    let target = ModelSelection {
++        provider_id: "legacy".into(),
++        model_id: "default".into(),
++    };
++    (target, server)
++}
++
++#[tokio::test]
++async fn review_r10_previous_protocol_should_not_trigger_a_second_summary() {
++    let mut second = text("prior answer");
++    second.1["__mock_usage"] =
++        json!({"prompt_tokens":30_000,"completion_tokens":3,"total_tokens":30_003});
++    let mut f = fixture(
++        vec![
++            text("first answer"),
++            second,
++            l2_reply("old provider summary"),
++            text("first reply after switch"),
++            metered_reply("final answer", 23_000),
++        ],
++        {
++            let mut cfg = settings();
++            cfg.compaction.soft_trigger_pct = Some(27);
++            cfg
++        },
++    )
++    .await;
++    let session = f.session;
++    f.runtime.activate();
++    f.runtime
++        .submit(
++            session,
++            Uuid::new_v4(),
++            format!("original task {}", "long notes ".repeat(4200)),
++        )
++        .await
++        .unwrap();
++    done(&f).await;
++    submit(&f).await;
++    done(&f).await;
++    f.runtime.request_compact(session).await.unwrap();
++    done(&f).await;
++    let before = f.runtime.state_window(session).await.unwrap();
++    assert!(before["usage"]["budget"]["compacted_input_tokens"].is_number());
++
++    let (target, server) = replace_provider_protocol(&f).await;
++    f.runtime
++        .select_model(session, Uuid::new_v4(), target)
++        .await
++        .unwrap();
++    reopen_with_catalog(&mut f).await;
++    let after = f.runtime.state_window(session).await.unwrap();
++    assert!(after["usage"]["budget"]["compacted_input_tokens"].is_null());
++    submit(&f).await;
++    done(&f).await;
++    server.abort();
++    let history = events(&f).await;
++    let summaries = history
++        .iter()
++        .filter(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "context_summary")
++        .count();
++    assert_eq!(summaries, 1, "only the requested manual summary should have run");
++    assert_eq!(f.mock.requests.lock().unwrap().len(), 4);
++}
+diff --git a/plugins/webui/tests/frontend/terminal.test.mjs b/plugins/webui/tests/frontend/terminal.test.mjs
+--- a/plugins/webui/tests/frontend/terminal.test.mjs
++++ b/plugins/webui/tests/frontend/terminal.test.mjs
+@@ -627,3 +627,53 @@
+   view.dispose();
+   assert.equal(fontListeners.has('loadingdone'), false, 'dispose removes font loadingdone listener');
+ });
++
++for (const scenario of ['r11_delayed_paste', 'r12_resize_back']) {
++  test('review_' + scenario, async t => {
++    const {FakeTerminal, FakeFitAddon, instances} = makeFakeXtermEnv();
++    const state = {authenticated:true, capabilities:new Set(['workspace.terminal.open'])};
++    let resolveRead, releaseResize, shell = 0;
++    const inputs = [], sizes = [];
++    const tick = () => new Promise(resolve => setImmediate(resolve));
++    const clipboard = {readText: () => new Promise(resolve => { resolveRead = resolve; })};
++    const rpc = {async call(method, params) {
++      if (method === 'workspace.terminal.open') {
++        return {shell_id:'sh-' + ++shell, cols:params.cols, rows:params.rows};
++      }
++      if (method === 'workspace.terminal.input') inputs.push([params.shell_id, params.data]);
++      if (method === 'workspace.terminal.resize') {
++        sizes.push(params.cols);
++        if (sizes.length === 1) await new Promise(resolve => { releaseResize = resolve; });
++      }
++      return {};
++    }};
++    const view = createTerminalView(state, {
++      rpc, document:makeDoc(), TerminalCtor:FakeTerminal, FitAddonCtor:FakeFitAddon,
++      window:{requestAnimationFrame:fn => fn(), navigator:{platform:'Linux x86_64', clipboard}},
++      setTimeoutFn:() => 1, clearTimeoutFn:() => {},
++    });
++    t.after(() => view.dispose());
++    view.bind();
++    view.setVisible(true);
++    await tick();
++    const term = instances[0];
++    if (scenario === 'r11_delayed_paste') {
++      term.paste = value => term.emitData(value);
++      term.keyHandler({type:'keydown',key:'v',ctrlKey:true,shiftKey:true,preventDefault() {}});
++      await view.restart();
++      resolveRead('for first shell');
++      await tick();
++      await view.sendData('new shell');
++      assert.deepEqual(inputs, [['sh-2','new shell']]);
++    } else {
++      const initial = term.cols;
++      for (const cols of [120,initial]) {
++        term.addons[0].nextDims = {cols, rows:term.rows};
++        view.fitAndResize();
++      }
++      releaseResize();
++      await tick();
++      assert.deepEqual(sizes, [120,initial]);
++    }
++  });
++}

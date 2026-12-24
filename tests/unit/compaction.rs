@@ -1201,6 +1201,44 @@ fn l2_summary_output_is_strict_bounded_and_deterministic() {
 }
 
 #[test]
+fn manual_keeps_oversized_and_uncertain_groups_and_finds_later_history() {
+    let view = selectable_view(&big_content());
+    let mut messages = view.messages.clone();
+    let mut sources = view.sources.clone();
+    sources[0].kind = crate::projection::CHECKPOINT_KIND.into();
+    let keep = sources.len() - 3;
+    assert_eq!(
+        manual_l2_start(&messages, &sources, keep, 1200),
+        Err("l2_input_limit")
+    );
+    sources[2].tool_result.as_mut().unwrap().effect = "unknown".into();
+    assert_eq!(
+        manual_l2_start(&messages, &sources, keep, L2_SUMMARY_INPUT_MAX_BYTES),
+        Err("l2_protected_tool")
+    );
+    messages.insert(4, json!({"role":"user","content":"later history"}));
+    sources.insert(3, source("user.message", 4, None));
+    // A short instruction before an unresolved group cannot pay for
+    // even the fixed summary marker. Do not let it starve the suffix.
+    sources[0].kind = "user.message".into();
+    assert_eq!(
+        manual_l2_start(&messages, &sources, keep, L2_SUMMARY_INPUT_MAX_BYTES),
+        Ok(3)
+    );
+    sources[0].kind = crate::projection::CHECKPOINT_KIND.into();
+    assert_eq!(
+        manual_l2_start(&messages, &sources, keep, L2_SUMMARY_INPUT_MAX_BYTES),
+        Ok(3)
+    );
+    sources[2].tool_result.as_mut().unwrap().effect = "none".into();
+    assert_eq!(manual_l2_start(&messages, &sources, keep, 1200), Ok(3));
+    assert_eq!(
+        manual_l2_start(&messages, &sources, keep, L2_SUMMARY_INPUT_MAX_BYTES),
+        Ok(0)
+    );
+}
+
+#[test]
 fn l2_coverage_keeps_protected_pairs_recent_window_and_input_bound() {
     let view = selectable_view(&big_content());
     let messages = view.messages.clone();

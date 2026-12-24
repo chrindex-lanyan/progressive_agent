@@ -6,7 +6,9 @@ pub(crate) const CHECKPOINT_HINT_FIELD: &str = "context_checkpoint_blackboard_hi
 pub(crate) struct ContextCheckpoint {
     pub(crate) snapshot_id: Uuid,
     pub(crate) last_seq: String,
-    pub(crate) summary: String,
+    // Frozen order through last_seq. A protected group may separate summaries.
+    pub(crate) prefix: Vec<Uuid>,
+    pub(crate) summaries: HashMap<Uuid, (String, String)>,
 }
 
 impl ContextCheckpoint {
@@ -44,7 +46,7 @@ fn checkpoint_source(event: &JournalEvent) -> bool {
                 && p["input_ids"].as_array().is_some_and(Vec::is_empty)))
         && p["projection_version"] == 4
         && p["context_summary_candidate_event_id"].is_string()
-        && p["context_plan_summary"]["l2"]["insertion_index"] == 0
+        && (p["manual_compact"] == true || p["context_plan_summary"]["l2"]["insertion_index"] == 0)
 }
 fn compatible(anchor: &JournalEvent, selection: &Value, config: &Value) -> bool {
     anchor.payload["selection"] == *selection && anchor.payload["provider_config"] == *config
@@ -103,7 +105,6 @@ pub(crate) fn context_checkpoint(
         .parse()
         .map_err(|_| problem("invalid checkpoint snapshot sequence"))?;
     if p["purpose"] != "main"
-        || p["context_event_ids"].get(0) != Some(value)
         || p.get("root_image_projection").is_some()
         || p.get("shared_image_projection").is_some()
     {
@@ -145,9 +146,13 @@ fn verify_suffix(
         e.seq.parse::<u64>().is_ok_and(|n| n > cutoff)
             && (live(e) || is_pending_periodic_notice(e, run, step, &p["step_clock"]))
     });
-    if !expected
-        .map(|e| json!(e.event_id))
-        .eq(selected.iter().skip(1).cloned())
+    if !base
+        .prefix
+        .iter()
+        .copied()
+        .chain(expected.map(|e| e.event_id))
+        .map(|id| json!(id))
+        .eq(selected.iter().cloned())
     {
         return Err(problem("context checkpoint suffix does not match history"));
     }
@@ -199,7 +204,7 @@ fn stored_summary(
     Ok(matches.then_some(summary))
 }
 
-/// Reconstruct every preceding frozen proof iteratively. Only one summary is carried to the next link.
+/// Rebuild each frozen interval in order, retaining events outside its coverage.
 pub(super) fn resolve(
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
     history: &[JournalEvent],
@@ -217,9 +222,6 @@ pub(super) fn resolve(
             break;
         };
         let id: Uuid = parse(parent.clone())?;
-        if row.payload["context_event_ids"].get(0) != Some(parent) {
-            return Err(problem("context checkpoint identity mismatch"));
-        }
         index = history[..index]
             .iter()
             .rposition(|e| {
@@ -246,7 +248,10 @@ pub(super) fn resolve(
         // from the authoritative sources. Explicit replay always does so.
         // A standalone manual plan did not send a main request. Rebuild it
         // from the frozen plan and its L2 candidate, even with a debug copy.
-        let saved = if committed_body && row.kind != CHECKPOINT_KIND {
+        let saved = if committed_body
+            && row.kind != CHECKPOINT_KIND
+            && p["context_plan_summary"]["l2"]["insertion_index"] == 0
+        {
             stored_summary(read, p).ok().flatten()
         } else {
             None
@@ -265,14 +270,22 @@ pub(super) fn resolve(
             .map(|pos| pos + after)
             .ok_or_else(|| problem("context checkpoint cutoff is missing"))?;
         let count = summary["covered"]["count"].as_u64().unwrap_or(0) as usize;
+        let start: usize = parse(summary["insertion_index"].clone())?;
         let ids = p["context_event_ids"]
             .as_array()
-            .and_then(|v| v.get(usize::from(checkpoint.is_some())..count))
+            .and_then(|v| v.get(..start.checked_add(count)?))
             .ok_or_else(|| problem("context checkpoint coverage is incomplete"))?;
-        if !history[after..=last_pos]
+        let previous = checkpoint
+            .as_ref()
+            .into_iter()
+            .flat_map(|base| base.prefix.iter().copied());
+        let additional = history[after..=last_pos]
             .iter()
             .filter(|e| live(e))
-            .map(|e| json!(e.event_id))
+            .map(|e| e.event_id);
+        if !previous
+            .chain(additional)
+            .map(|id| json!(id))
             .eq(ids.iter().cloned())
         {
             return Ok(None);
@@ -281,10 +294,23 @@ pub(super) fn resolve(
             Some(text) => text,
             None => checkpoint_text(read, p)?,
         };
+        let mut prefix = ids[..start]
+            .iter()
+            .map(|id| parse(id.clone()))
+            .collect::<Result<Vec<Uuid>, _>>()?;
+        let mut summaries = checkpoint
+            .take()
+            .map(|base| base.summaries)
+            .unwrap_or_default();
+        summaries.retain(|id, _| prefix.contains(id));
+        prefix.push(row.event_id);
+        let last_seq = history[last_pos].seq.clone();
+        summaries.insert(row.event_id, (last_seq.clone(), text));
         checkpoint = Some(ContextCheckpoint {
             snapshot_id: row.event_id,
-            last_seq: history[last_pos].seq.clone(),
-            summary: text,
+            last_seq,
+            prefix,
+            summaries,
         });
         after = last_pos + 1;
     }

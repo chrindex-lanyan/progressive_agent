@@ -364,6 +364,33 @@ async fn l2_extension_retry_fixture(replies: Vec<(u16, Value)>, sizes: &[usize])
 }
 
 #[tokio::test]
+async fn manual_extends_under_soft_pressure_while_automatic_keeps_the_first_fitting_summary() {
+    for manual in [false, true] {
+        let mut replies = vec![l2_reply("narrow")];
+        if manual {
+            replies.push(l2_reply("wider"));
+        }
+        replies.push(text("main"));
+        let f =
+            l2_extension_retry_fixture(replies, &[132_000, 102_000, 48_000, 1_000, 1_000]).await;
+        context_turn(&f, "continue", manual).await;
+        let history = events(&f).await;
+        let applied = context_events(&history, "context.summary")
+            .last()
+            .expect("applied summary");
+        assert_eq!(applied.payload["covered_count"], if manual { 4 } else { 1 });
+        assert_eq!(
+            f.mock.requests.lock().unwrap().len(),
+            if manual { 3 } else { 2 }
+        );
+        assert_eq!(
+            f.runtime.replay(f.session).await.unwrap()["replayable"],
+            true
+        );
+    }
+}
+
+#[tokio::test]
 async fn ctx04_strict_overflow_spends_one_extension_and_grows_coverage() {
     let f = l2_extension_retry_fixture(
         vec![

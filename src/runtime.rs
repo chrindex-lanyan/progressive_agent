@@ -1644,7 +1644,15 @@ impl RuntimeService {
         approval_state["evaluations"] = evaluations.into();
         let project_instructions = instructions::projection(self, &snapshots).await?;
         let skills = skills::projection(self, &snapshots).await?;
-        let mut usage = usage::project(&history, &configuration, &live.settings);
+        let mut usage =
+            usage::project_with_checkpoint(&history, &configuration, &live.settings, |frozen| {
+                metadata.selection.as_ref().is_some_and(|selection| {
+                    self.registry()
+                        .catalog()
+                        .resolve_with_thinking(selection, metadata.thinking_level.as_deref())
+                        .is_ok_and(|model| json!(model.config) == *frozen)
+                })
+            });
         usage["cumulative"] =
             self.budget_projection(session, &history, &live.settings.cumulative)?;
         let c = self.lock();
@@ -1748,12 +1756,23 @@ impl RuntimeService {
                             "context_estimator",
                             "context_estimate_before_tokens",
                             "context_estimate_tokens",
+                            "manual_compact",
+                            "manual_l1_reuse",
                             "selection",
                             crate::projection::CHECKPOINT_FIELD,
                         ],
                     );
                     view["request_body_asset"] = fields(&p["request_body_asset"], &["bytes"]);
-                    view["provider_config"] = fields(&p["provider_config"], &["max_output_tokens"]);
+                    view["provider_config"] = if event.kind == crate::projection::CHECKPOINT_KIND {
+                        p["provider_config"].clone()
+                    } else {
+                        fields(&p["provider_config"], &["max_output_tokens"])
+                    };
+                    if p["projection_version"] == 4
+                        && let Some(ids) = p["context_event_ids"].as_array()
+                    {
+                        view["context_event_count"] = json!(ids.len());
+                    }
                     let plan = &p["context_plan_summary"];
                     let l2 = &plan["l2"];
                     view["context_plan_summary"] = json!({

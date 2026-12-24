@@ -1332,6 +1332,82 @@ pub fn plan_l2_coverage(
     .map(|draft| draft.map(|(coverage, _)| coverage))
 }
 
+/// A manual pass can leave a whole tool group verbatim and start a later
+/// interval. Keep every earlier summary in place unless this interval extends it.
+pub(crate) fn manual_l2_start(
+    messages: &[Value],
+    sources: &[MessageSource],
+    keep: usize,
+    max_input: usize,
+) -> Result<usize, &'static str> {
+    let checkpoint = sources
+        .iter()
+        .rposition(|s| s.kind == crate::projection::CHECKPOINT_KIND);
+    let limit = sources.len().saturating_sub(keep);
+    let mut start = checkpoint.map_or(0, |i| i + 1);
+    if start >= limit {
+        return Err(if checkpoint.is_some() {
+            "l2_no_new_history"
+        } else {
+            "l2_recent_window"
+        });
+    }
+    let mut reason = "l2_recent_window";
+    let mut candidate = None;
+    while start < limit {
+        let end = start
+            + 1
+            + messages[start + 1]["tool_calls"]
+                .as_array()
+                .map_or(0, Vec::len);
+        if end > limit {
+            break;
+        }
+        let group = &sources[start..end];
+        if group.iter().any(|s| {
+            s.tool_result
+                .as_ref()
+                .is_some_and(|t| !l2_outcome_is_resolved(&t.status, &t.effect))
+        }) {
+            reason = "l2_protected_tool";
+        } else {
+            let fits = |from: usize| {
+                let entries = l2_summary_entries(&messages[from + 1..=end], &sources[from..end]);
+                encode_l2_summary_entries(&entries, None)
+                    .map(|input| input.len() <= max_input)
+                    .map_err(|_| "l2_planning_failed")
+            };
+            if fits(start)? {
+                let first = *candidate.get_or_insert(start);
+                // A short instruction just before a protected call can be
+                // smaller than the summary marker alone. Keep it verbatim
+                // if the following group forces a new interval.
+                if end == start + 1
+                    && messages[first + 1..=end]
+                        .iter()
+                        .map(|m| m.to_string().len())
+                        .sum::<usize>()
+                        < L2_SUMMARY_PREFIX.len()
+                {
+                    start = end;
+                    continue;
+                }
+                if let Some(i) = checkpoint
+                    && first == i + 1
+                    && fits(i)?
+                {
+                    return Ok(i);
+                }
+                return Ok(first);
+            }
+            reason = "l2_input_limit";
+        }
+        candidate = None;
+        start = end;
+    }
+    candidate.ok_or(reason)
+}
+
 /// Return the maximal canonical coverage and the ordered legal ends for a
 /// new summary request. An already covered prefix is not itself a new end.
 pub(crate) fn plan_l2_coverage_after(
@@ -1535,7 +1611,7 @@ pub(crate) fn l2_summary_input_after(
         return Err(PlanError::Structure);
     }
     let prior_count = prior.map_or(0, |(count, _)| count);
-    if prior_count >= coverage.covered.len() || (prior.is_some() && start != 0) {
+    if prior_count >= coverage.covered.len() {
         return Err(PlanError::Structure);
     }
     if sources[start..end]

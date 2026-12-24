@@ -1297,29 +1297,32 @@ fn project_snapshot_inner(
     let mut messages = vec![frozen_system_message(&system, p, &config)];
     let mut frozen_history = Vec::new();
     let mut remaining = history.iter();
-    if let Some(base) = checkpoint {
-        // The board may have been disabled or edited since this request.
-        // Reproduce the decision from the receipt and the text from the plan.
-        let hint = if p[CHECKPOINT_HINT_FIELD] == true {
-            base.pending_blackboard_hint(read, &history[..before_snapshot])?
-        } else {
-            None
-        };
-        messages.push(crate::compaction::l2_summary_message_with_hint(
-            &base.summary,
-            hint.as_deref(),
-            &config,
-        ));
-        if version == 4 {
-            frozen_history.push(
-                history
-                    .iter()
-                    .find(|e| e.event_id == base.snapshot_id)
-                    .ok_or_else(|| problem("missing context checkpoint source"))?,
-            );
+    for id in &ids {
+        if let Some(base) = checkpoint
+            && let Some((_, summary)) = base.summaries.get(id)
+        {
+            // The board may have been disabled or edited since this request.
+            // Reproduce the decision from the receipt and the text from the plan.
+            let hint = if *id == base.snapshot_id && p[CHECKPOINT_HINT_FIELD] == true {
+                base.pending_blackboard_hint(read, &history[..before_snapshot])?
+            } else {
+                None
+            };
+            messages.push(crate::compaction::l2_summary_message_with_hint(
+                summary,
+                hint.as_deref(),
+                &config,
+            ));
+            if version == 4 {
+                frozen_history.push(
+                    history
+                        .iter()
+                        .find(|e| e.event_id == *id)
+                        .ok_or_else(|| problem("missing context checkpoint source"))?,
+                );
+            }
+            continue;
         }
-    }
-    for id in ids.iter().skip(usize::from(checkpoint.is_some())) {
         let matches = |e: &&JournalEvent| {
             e.event_id == *id
                 && if is_gated_periodic_notice(e) {
@@ -1650,9 +1653,6 @@ fn apply_l2_context(
     let covered = &l2.covered;
     let count = covered.messages.len();
     let start = l2.insertion_index as usize;
-    if start != 0 && source.is_some_and(|chain| chain.len() > 1) {
-        return Err(problem("L2 extension is not a history prefix"));
-    }
     let end = start
         .checked_add(count)
         .filter(|end| *end <= ids.len())
@@ -1670,13 +1670,14 @@ fn apply_l2_context(
             return Err(problem("L2 coverage interval mismatch"));
         }
         let event = frozen[start + offset];
-        let (seq, kind) = if let Some(base) = checkpoint.filter(|b| b.snapshot_id == id) {
-            (base.last_seq.as_str(), CHECKPOINT_KIND)
-        } else if is_history(event) {
-            (event.seq.as_str(), event.kind.as_str())
-        } else {
-            return Err(problem("L2 coverage references missing history"));
-        };
+        let (seq, kind) =
+            if let Some((cutoff, _)) = checkpoint.and_then(|base| base.summaries.get(&id)) {
+                (cutoff.as_str(), CHECKPOINT_KIND)
+            } else if is_history(event) {
+                (event.seq.as_str(), event.kind.as_str())
+            } else {
+                return Err(problem("L2 coverage references missing history"));
+            };
         if seq != expected.seq {
             return Err(problem("L2 coverage sequence mismatch"));
         }

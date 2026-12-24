@@ -78,6 +78,8 @@ mod l2_fallback;
 mod m3_combination_tests;
 mod manual_checkpoint;
 mod manual_compaction;
+mod manual_l1;
+mod manual_segments;
 #[path = "questions.rs"]
 mod question_tests;
 #[path = "recall.rs"]
@@ -4412,7 +4414,11 @@ async fn manual_compact_forces_l2_on_a_fitting_request_and_replays_v4() {
         .unwrap()
         .unwrap();
     assert_eq!(proof.snapshot_id, anchor.event_id);
-    assert!(proof.summary.contains("manual summary"));
+    assert!(
+        proof.summaries[&proof.snapshot_id]
+            .1
+            .contains("manual summary")
+    );
     next.payload["context_event_ids"]
         .as_array_mut()
         .unwrap()

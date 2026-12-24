@@ -4,7 +4,7 @@
 
 R1–R12 已修复并纳入回归。第二轮覆盖团队、跨协议长会话和 Linux 桌面，详见[修复前的证据](#next)和[修复与复测](#resolution)。抽样结果只适用于已走过的路径。
 
-[首轮证据](#findings) · [修复与复测](#run) · [工具恢复](#recovery) · [文件编辑](#r7) · [第二轮结果](#next) · [Debian 与检索验收](#linux-validation)
+[首轮证据](#findings) · [修复与复测](#run) · [工具恢复](#recovery) · [文件编辑](#r7) · [第二轮结果](#next) · [Debian 与检索验收](#linux-validation) · [Provider 兼容基线](#provider-compatibility)
 
 ## 以后怎么审
 
@@ -312,3 +312,22 @@ cargo test --locked --offline -p progressive_agent --lib -- team_wake:: context_
 | 105 行长中文文本，前后各带 2 行上下文，请求每页 100 条 | 首次返回 68 条，按返回偏移 68 获取剩余 37 条。逐行核对内容、行号和末页标记，无跳行或重复 |
 
 本次覆盖 Core 到远端助手的调用链。未使用外部 SSH 主机，未模拟广域网延迟。分层回归分别见 [Core 远端工具](../../../src/workspace_backend/remote_tools.rs)、[SSH 插件](../../../plugins/ssh/tests/ssh_fs.rs)和[助手响应大小限制](../../../crates/pa-remote-helper/src/linux.rs)。
+
+<a id="provider-compatibility"></a>
+
+## 专项七 · DeepSeek 旧版配置与请求回放
+
+为 Provider 重构保留 [v0.2.17 配置](../../../tests/unit/runtime/fixtures/deepseek-v0.2.17/provider-catalog.json)和[最小请求快照](../../../tests/unit/runtime/fixtures/deepseek-v0.2.17/request.json)。两份样本均由 `332d875` 的代码在隔离副本中生成，使用合成消息和测试用的环境变量名。没有使用真实凭据或用户会话。
+
+- **历史回放**　快照记录 `deep_seek`、`max` 思考档位、用户消息、带推理内容的工具调用和一条工具结果。样本保留冻结的提示词和工具定义。当前版本必须根据这些输入重建请求，并与旧版生成的 `request_sha256` 完全一致。样本里没有现成的请求体可供读取。
+- **停止后续跑**　从磁盘载入旧版配置，仅在内存中把服务地址改为回环模型。审批写入后在本步结束时停止，手动编辑文件，重开存储并恢复。检查模型和思考档位、推理内容、工具调用及唯一回执，核对人工编辑和磁盘上的模型配置保持原样。
+
+在 Linux 仓库根目录执行 `cargo test --locked --offline -p progressive_agent --lib -- deepseek_v017` 可复测以上两项。[测试代码](../../../tests/unit/runtime/deepseek_compat.rs)只使用回环服务。
+
+### 跨版本复核
+
+在临时副本中额外做了一次实际存储交接。旧版 `332d875` 运行到文件写入完成且主会话停止，核对回放后退出。当前版 `2b6aabb` 用原来的工作区路径、数据目录和会话 ID 重新打开存储，先验证停止状态和历史回放，再显式恢复。旧版和当前版各发出一次模型请求。两次运行合计只有一次工具启动和一条回执。恢复时 `max` 档位和推理内容均保留，人工改动没有被覆盖。
+
+复测两个版本时使用不同的 Cargo 构建目录，并分别确认写入和恢复阶段的日志。首次共用构建目录时，两次都运行了旧版测试程序，已排除该次结果。跨版本交接使用临时测试代码，常规回归保留固定样本和单版本重开测试。
+
+合入两项 Linux 回归后，移除临时交接代码，使用正常工作区重新构建。Debian 全部工作区测试通过 1,979 项，忽略 7 项，Clippy 通过。

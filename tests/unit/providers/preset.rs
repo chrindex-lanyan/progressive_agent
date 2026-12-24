@@ -257,6 +257,61 @@ async fn preset_cancel_reaps_child_and_closes_inflight_socket() {
 }
 
 #[tokio::test]
+async fn preset_inference_preserves_only_actionable_http_hints() {
+    for (status, body, retry, code) in [
+        (
+            429,
+            r#"{"error":{"type":"rate_limit_error","message":"private"}}"#,
+            true,
+            "http_status",
+        ),
+        (
+            429,
+            r#"{"error":{"code":"insufficient_quota","message":"private"}}"#,
+            false,
+            "http_status",
+        ),
+        (429, "private, not json", true, "http_status"),
+        (
+            413,
+            r#"{"error":{"code":"context_length_exceeded"}}"#,
+            false,
+            "context_window_exceeded",
+        ),
+    ] {
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || async move {
+                (
+                    axum::http::StatusCode::from_u16(status).unwrap(),
+                    [("retry-after", "12")],
+                    body,
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = plugin(format!("http://{}/v1", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let req = client
+            .build_request(&[json!({"role":"user","content":"hello"})], &[])
+            .unwrap();
+        let error = client
+            .complete(req, CancellationToken::new(), None)
+            .await
+            .err()
+            .unwrap();
+        server.abort();
+        assert_eq!(error.http_status(), Some(status));
+        assert_eq!(error.is_retryable(), retry);
+        assert_eq!(error.code(), code);
+        if retry {
+            assert_eq!(error.retry_after(), Some(Duration::from_secs(12)));
+        }
+        assert!(!format!("{error:?}").contains("private"));
+    }
+}
+
+#[tokio::test]
 async fn preset_http_errors_never_echo_supplier_body() {
     let app = Router::new().route(
         "/v1/chat/completions",

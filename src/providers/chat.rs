@@ -776,16 +776,16 @@ pub(super) async fn inference_http_error(
         return fallback;
     };
     let code = provider_error_code(value.get("error").unwrap_or(&value));
-    if status == reqwest::StatusCode::TOO_MANY_REQUESTS && code.is_some_and(is_quota_exhaustion) {
+    refine_inference_error(fallback, code)
+}
+
+pub(super) fn refine_inference_error(fallback: ProviderError, code: Option<&str>) -> ProviderError {
+    if fallback.status == Some(429) && code.is_some_and(is_quota_exhaustion) {
         return fallback.without_retry();
     }
-    if matches!(
-        status,
-        reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::PAYLOAD_TOO_LARGE
-    ) && code.is_some_and(is_context_window_exceeded)
-    {
+    if matches!(fallback.status, Some(400 | 413)) && code.is_some_and(is_context_window_exceeded) {
         return ProviderError {
-            status: Some(status.as_u16()),
+            status: fallback.status,
             retry: RetryPolicy::Never,
             ..fail("context", "context_window_exceeded")
         };

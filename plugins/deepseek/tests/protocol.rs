@@ -451,8 +451,9 @@ async fn invalid_queries_and_credential_fail_before_network() {
     assert!(server.requests.lock().expect("lock").is_empty());
 }
 
-#[tokio::test]
-async fn stalled_server_response_fails_with_timeout_code() {
+async fn stalled_response(
+    status: &'static str,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind stalled server");
@@ -491,14 +492,34 @@ async fn stalled_server_response_fails_with_timeout_code() {
         }
         socket
             .write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1024\r\n\r\n",
+                format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: 1024\r\n\r\n").as_bytes(),
             )
             .await
             .expect("write stalled headers");
         socket.flush().await.expect("flush stalled headers");
         tokio::time::sleep(Duration::from_secs(10)).await;
     });
+    (addr, stalled)
+}
 
+#[tokio::test]
+async fn stalled_error_body_preserves_known_inference_status() {
+    let (addr, stalled) = stalled_response("400 Bad Request").await;
+    let (_, frames, _, _) = stdio_call(
+        "provider.complete",
+        json!({
+            "endpoint":format!("http://{addr}/v1/chat/completions"),
+            "api_key":SECRET, "idle_timeout_ms":500, "body":{"stream":true}
+        }),
+    )
+    .await;
+    stalled.abort();
+    assert_eq!(frames.last().unwrap()["error"]["data"]["http_status"], 400);
+}
+
+#[tokio::test]
+async fn stalled_server_response_fails_with_timeout_code() {
+    let (addr, stalled) = stalled_response("200 OK").await;
     let (code, frames, stdout, stderr) = stdio_call(
         "web.search",
         json!({

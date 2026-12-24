@@ -20,6 +20,13 @@ const MAX_STEPS: usize = 20;
 /// Maximum number of compaction history entries returned (newest first).
 const MAX_COMPACTION_HISTORY: usize = 50;
 
+/// A catalog edit can change the protocol or wire model behind a local selection.
+/// Compare the same frozen fields for admission and for the usage panel.
+pub(super) fn calibration_model(snapshot: &Value) -> (&Value, &Value, &Value) {
+    let config = &snapshot["provider_config"];
+    (&snapshot["selection"], &config["profile"], &config["model"])
+}
+
 #[cfg(test)]
 pub(super) fn project(
     history: &[JournalEvent],
@@ -59,7 +66,7 @@ pub(super) fn project_with_checkpoint(
     let mut request_sizes: HashMap<Uuid, u64> = HashMap::new();
     let mut request_input_estimates: HashMap<Uuid, u64> = HashMap::new();
     let mut request_estimators: HashMap<Uuid, &str> = HashMap::new();
-    let mut request_selections: HashMap<Uuid, &Value> = HashMap::new();
+    let mut main_snapshots: HashMap<Uuid, &Value> = HashMap::new();
     let mut request_pvs: HashMap<Uuid, u64> = HashMap::new();
     let mut request_checkpoints: HashMap<Uuid, Option<Uuid>> = HashMap::new();
     let mut request_timestamps: HashMap<Uuid, i64> = HashMap::new();
@@ -68,7 +75,7 @@ pub(super) fn project_with_checkpoint(
     let mut last_main_snapshot_id: Option<Uuid> = None;
     let mut last_main_input_estimate: Option<u64> = None;
     let mut last_main_estimator: Option<&str> = None;
-    let mut last_main_selection: Option<&Value> = None;
+    let mut last_main_snapshot: Option<&Value> = None;
     let mut last_main_pv: Option<u64> = None;
     let mut last_main_checkpoint: Option<Uuid> = None;
     for event in history {
@@ -97,11 +104,9 @@ pub(super) fn project_with_checkpoint(
             if let Some(reserve) = reserve {
                 last_main_output_reserve = Some(reserve);
             }
-            if let Some(selection) = event.payload.get("selection") {
-                request_selections.insert(event.event_id, selection);
-                last_main_selection = Some(selection);
-            } else {
-                last_main_selection = None;
+            last_main_snapshot = Some(&event.payload);
+            if event.payload.get("selection").is_some() {
+                main_snapshots.insert(event.event_id, &event.payload);
             }
         }
         if let Some(estimator) = event.payload["context_estimator"]
@@ -185,8 +190,8 @@ pub(super) fn project_with_checkpoint(
                     .and_then(|raw| Uuid::parse_str(raw).ok())
             {
                 last_main_response_snapshot_id = Some(snap_id);
-                if let (Some(&selection), Some(&estimator), Some(&body_est)) = (
-                    request_selections.get(&snap_id),
+                if let (Some(&snapshot), Some(&estimator), Some(&body_est)) = (
+                    main_snapshots.get(&snap_id),
                     request_estimators.get(&snap_id),
                     request_input_estimates.get(&snap_id),
                 ) && body_est > 0
@@ -195,7 +200,7 @@ pub(super) fn project_with_checkpoint(
                     let pv = request_pvs.get(&snap_id).copied().unwrap_or(2);
                     main_anchors.push((
                         pv,
-                        selection,
+                        snapshot,
                         estimator,
                         checkpoint,
                         crate::compaction::ProtocolTokenAnchor {
@@ -261,7 +266,7 @@ pub(super) fn project_with_checkpoint(
                 max_output_tokens,
                 max_output_source,
                 last_main_output_reserve,
-                last_main_selection,
+                last_main_snapshot.and_then(|p| p.get("selection")),
                 configuration
                     .get("selection")
                     .filter(|value| !value.is_null()),
@@ -276,7 +281,7 @@ pub(super) fn project_with_checkpoint(
             last_main_response_snapshot_id,
             last_main_input_estimate,
             last_main_estimator,
-            last_main_selection,
+            last_main_snapshot,
             last_main_pv,
             last_main_checkpoint,
             &main_anchors,
@@ -353,7 +358,7 @@ fn resolve_current_input_tokens<'a>(
     last_main_response_snapshot_id: Option<Uuid>,
     last_main_input_estimate: Option<u64>,
     last_main_estimator: Option<&str>,
-    last_main_selection: Option<&Value>,
+    last_main_snapshot: Option<&Value>,
     last_main_pv: Option<u64>,
     last_main_checkpoint: Option<Uuid>,
     main_anchors: &[(
@@ -382,6 +387,7 @@ fn resolve_current_input_tokens<'a>(
         return (Some(prompt), Some("protocol"));
     }
     if let Some(est) = last_main_input_estimate {
+        let current_model = last_main_snapshot.map(calibration_model);
         let matches_regime = |entry: &(
             u64,
             &Value,
@@ -389,7 +395,7 @@ fn resolve_current_input_tokens<'a>(
             Option<Uuid>,
             crate::compaction::ProtocolTokenAnchor,
         )| {
-            last_main_selection == Some(entry.1)
+            current_model == Some(calibration_model(entry.1))
                 && last_main_estimator == Some(entry.2)
                 && last_main_checkpoint == entry.3
         };

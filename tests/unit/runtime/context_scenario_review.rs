@@ -40,14 +40,17 @@ fn metered_reply(content: &str, tokens: u64) -> (u16, Value) {
     reply
 }
 
-async fn add_responses(f: &Fixture) -> (ModelSelection, tokio::task::JoinHandle<()>) {
+async fn add_responses(
+    f: &Fixture,
+    provider_id: &str,
+) -> (ModelSelection, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut catalog = f.runtime.registry().catalog().clone();
     let mut provider = catalog.providers["legacy"].clone();
     provider.profile = Profile::OpenAiResponses;
     provider.base_url = format!("http://{}", listener.local_addr().unwrap());
     provider.models.get_mut("default").unwrap().wire_model = "responses-wire".into();
-    catalog.providers.insert("responses".into(), provider);
+    catalog.providers.insert(provider_id.into(), provider);
     let registry = Arc::new(
         ProviderRegistry::with_test_lookup(catalog, Arc::new(|_| Some("fake".into()))).unwrap(),
     );
@@ -57,7 +60,7 @@ async fn add_responses(f: &Fixture) -> (ModelSelection, tokio::task::JoinHandle<
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     f.runtime.install_catalog(registry, CatalogSource::Config);
     let target = ModelSelection {
-        provider_id: "responses".into(),
+        provider_id: provider_id.into(),
         model_id: "default".into(),
     };
     (target, server)
@@ -100,7 +103,7 @@ async fn switch_protocol_compact_reopen_and_continue_with_a_protected_tool_pair(
         .await
         .unwrap();
     reopen_fixture(&mut f).await;
-    let (target, server) = add_responses(&f).await;
+    let (target, server) = add_responses(&f, "responses").await;
     f.runtime.activate();
     assert!(controls(&f).await.needs_review);
     assert!(
@@ -207,6 +210,18 @@ async fn switch_protocol_compact_reopen_and_continue_with_a_protected_tool_pair(
 
 #[tokio::test]
 async fn switching_after_compaction_restores_full_history_and_uses_the_new_protocol_budget() {
+    verify_protocol_switch_after_compaction("responses").await;
+}
+
+#[tokio::test]
+async fn editing_the_provider_in_place_after_compaction_resets_calibration() {
+    verify_protocol_switch_after_compaction("legacy").await;
+}
+
+async fn verify_protocol_switch_after_compaction(provider_id: &str) {
+    // The old 30k reading exceeds the new request's estimate and the 27k soft limit.
+    let mut cfg = settings();
+    cfg.compaction.soft_trigger_pct = Some(27);
     let mut second = text("prior answer");
     second.1["__mock_usage"] =
         json!({"prompt_tokens":30_000,"completion_tokens":3,"total_tokens":30_003});
@@ -218,7 +233,7 @@ async fn switching_after_compaction_restores_full_history_and_uses_the_new_proto
             text("first reply after switch"),
             metered_reply("final answer", 23_000),
         ],
-        settings(),
+        cfg,
     )
     .await;
     let session = f.session;
@@ -239,11 +254,14 @@ async fn switching_after_compaction_restores_full_history_and_uses_the_new_proto
     let before = f.runtime.state_window(session).await.unwrap();
     assert!(before["usage"]["budget"]["compacted_input_tokens"].is_number());
 
-    let (target, server) = add_responses(&f).await;
-    f.runtime
-        .select_model(session, Uuid::new_v4(), target)
-        .await
-        .unwrap();
+    // An in-place catalog edit leaves the session binding untouched.
+    let (target, server) = add_responses(&f, provider_id).await;
+    if provider_id != "legacy" {
+        f.runtime
+            .select_model(session, Uuid::new_v4(), target)
+            .await
+            .unwrap();
+    }
     reopen_with_catalog(&mut f).await;
     let after = f.runtime.state_window(session).await.unwrap();
     assert!(after["usage"]["budget"]["compacted_input_tokens"].is_null());
@@ -252,6 +270,11 @@ async fn switching_after_compaction_restores_full_history_and_uses_the_new_proto
     let missing = f.runtime.state_window(session).await.unwrap();
     let usage = &missing["usage"];
     let current = usage["budget"]["current_input_tokens"].as_u64().unwrap();
+    assert!(current < 27_000);
+    assert_eq!(
+        usage["compaction"]["predicted_trigger"]["soft_pressure_tokens"],
+        27_000
+    );
     assert_eq!(usage["budget"]["last_prompt_tokens"], 30_000);
     assert_eq!(usage["budget"]["current_input_estimated"], true);
     assert_eq!(
@@ -270,6 +293,15 @@ async fn switching_after_compaction_restores_full_history_and_uses_the_new_proto
     let budget = &final_state["usage"]["budget"];
     assert_eq!(budget["current_input_estimated"], false);
     assert_eq!(budget["remaining_context_tokens"], 77_000);
+    let summaries = events(&f)
+        .await
+        .iter()
+        .filter(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "context_summary")
+        .count();
+    assert_eq!(
+        summaries, 1,
+        "only the requested manual summary should have run"
+    );
     assert_eq!(f.runtime.replay(session).await.unwrap()["replayable"], true);
     let requests = f.mock.requests.lock().unwrap();
     assert_eq!(requests.len(), 5);

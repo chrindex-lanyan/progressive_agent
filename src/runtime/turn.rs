@@ -853,19 +853,26 @@ impl RuntimeService {
             .and_then(|raw| Uuid::parse_str(raw).ok())
     }
 
+    fn matches_calibration_model(step: &Step) -> impl Fn(&Value) -> bool {
+        let selection = json!(step.model.selection);
+        let profile = json!(step.model.config.profile);
+        let model = json!(step.model.config.model);
+        move |snapshot| usage::calibration_model(snapshot) == (&selection, &profile, &model)
+    }
+
     fn last_main_snapshot_pv(
         history: &[JournalEvent],
         step: &Step,
         checkpoint_id: Option<Uuid>,
     ) -> Option<u64> {
-        let selection = json!(step.model.selection);
+        let matches_model = Self::matches_calibration_model(step);
         history
             .iter()
             .rev()
             .find(|e| {
                 e.kind == "request.snapshot"
                     && e.payload["purpose"] == "main"
-                    && e.payload["selection"] == selection
+                    && matches_model(&e.payload)
                     && Self::snapshot_checkpoint_id(e) == checkpoint_id
             })
             .map(|snap| snap.payload["projection_version"].as_u64().unwrap_or(2))
@@ -873,19 +880,19 @@ impl RuntimeService {
 
     /// Pure synchronous lookup of the newest matching main-model protocol anchor.
     ///
-    /// Anchors are scoped by `(selection, checkpoint_id, projection_version)` so a
+    /// Anchors are scoped by model, protocol, checkpoint and projection version so a
     /// compacted `pv=3`/`pv=4` response (whose stripped tool outputs have a very
     /// different tokenization density) cannot poison calibration of raw `pv=2`
     /// requests and cause compaction ping-pong. When no anchor exists yet for
     /// `target_projection_version`, falls back to the newest anchor with the same
-    /// `selection` and `checkpoint_id`.
+    /// model, protocol and checkpoint.
     fn scan_protocol_anchor(
         history: &[JournalEvent],
         step: &Step,
         target_projection_version: Option<u64>,
         checkpoint_id: Option<Uuid>,
     ) -> Option<crate::compaction::ProtocolTokenAnchor> {
-        let selection = json!(step.model.selection);
+        let matches_model = Self::matches_calibration_model(step);
         let mut fallback: Option<crate::compaction::ProtocolTokenAnchor> = None;
         for event in history.iter().rev() {
             if event.kind != "model.response" || event.payload["purpose"] != "main" {
@@ -913,7 +920,7 @@ impl RuntimeService {
             else {
                 continue;
             };
-            if snapshot.payload["selection"] != selection
+            if !matches_model(&snapshot.payload)
                 || Self::snapshot_checkpoint_id(snapshot) != checkpoint_id
                 || snapshot.payload["context_estimator"].as_str()
                     != Some(crate::compaction::ESTIMATOR)

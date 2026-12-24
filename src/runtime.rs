@@ -1766,7 +1766,7 @@ impl RuntimeService {
                     view["provider_config"] = if event.kind == crate::projection::CHECKPOINT_KIND {
                         p["provider_config"].clone()
                     } else {
-                        fields(&p["provider_config"], &["max_output_tokens"])
+                        fields(&p["provider_config"], &["profile", "model", "max_output_tokens"])
                     };
                     if p["projection_version"] == 4
                         && let Some(ids) = p["context_event_ids"].as_array()

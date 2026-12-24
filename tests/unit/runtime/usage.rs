@@ -923,6 +923,45 @@ fn predicted_trigger_prefers_protocol_prompt_tokens_and_calibrates() {
 }
 
 #[test]
+fn calibration_follows_the_wire_model_and_protocol_behind_a_catalog_entry() {
+    let mut first = snapshot(1, None);
+    first.payload = json!({
+        "purpose":"main","selection":{"provider_id":"gateway","model_id":"default"},
+        "provider_config":{"profile":"open_ai","model":"alpha","idle_timeout_ms":2000},
+        "context_estimator":crate::compaction::ESTIMATOR,"context_estimate_tokens":28_000+256
+    });
+    let reply = event(
+        2,
+        "model.response",
+        json!({
+            "purpose":"main","snapshot_event_id":first.event_id,"usage":{"prompt_tokens":31_000}
+        }),
+    );
+    for (profile, model, expected) in [
+        ("open_ai", "alpha", 41_000),
+        ("open_ai", "beta", 38_000),
+        ("open_ai_responses", "alpha", 38_000),
+    ] {
+        let mut next = snapshot(3, None);
+        next.payload = first.payload.clone();
+        next.payload["context_estimate_tokens"] = json!(38_000 + 256);
+        next.payload["provider_config"] =
+            json!({"profile":profile,"model":model,"idle_timeout_ms":2200});
+        let usage = project(
+            &[first.clone(), reply.clone(), next],
+            &configuration(Some(100_000), "declared"),
+            &RuntimeSettings::default(),
+        );
+        assert_eq!(usage["budget"]["current_input_tokens"], expected);
+        assert_eq!(
+            usage["compaction"]["predicted_trigger"]["current_input_tokens"],
+            expected
+        );
+        assert_eq!(usage["budget"]["last_prompt_tokens"], 31_000);
+    }
+}
+
+#[test]
 fn predicted_trigger_scopes_anchors_by_projection_version() {
     let selection = json!({"provider_id": "deepseek", "model_id": "deepseek-chat"});
     let mut s1 = snapshot(1, Some(2_600_000));

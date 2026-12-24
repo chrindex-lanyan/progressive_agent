@@ -1466,6 +1466,20 @@ impl PreparedAsset {
             gzip,
         }
     }
+
+    fn from_bytes_raw(
+        cache_control: &'static str,
+        content_type: &'static str,
+        raw: &'static [u8],
+    ) -> Self {
+        let body = Bytes::from_static(raw);
+        Self {
+            content_type,
+            cache_control: HeaderValue::from_static(cache_control),
+            identity: AssetRepresentation::new(body, true),
+            gzip: None,
+        }
+    }
 }
 
 /// RFC 9110 qvalue is a decimal in [0, 1] with at most three fractional digits.
@@ -1646,6 +1660,37 @@ fn public_router<S: Clone + Send + Sync + 'static>(
             },
         ),
     );
+    static PREPARED_FONTS: std::sync::LazyLock<HashMap<&'static str, PreparedAsset>> =
+        std::sync::LazyLock::new(|| {
+            crate::assets::WEB_FONTS
+                .iter()
+                .filter_map(|asset| {
+                    asset.path.strip_prefix("/static/fonts/").map(|name| {
+                        (
+                            name,
+                            PreparedAsset::from_bytes_raw(
+                                "public, max-age=604800",
+                                asset.content_type,
+                                asset.body,
+                            ),
+                        )
+                    })
+                })
+                .collect()
+        });
+    router =
+        router.route(
+            "/static/fonts/{name}",
+            get(
+                move |axum::extract::Path(name): axum::extract::Path<String>,
+                      request: HeaderMap| async move {
+                    match PREPARED_FONTS.get(name.as_str()) {
+                        Some(asset) => compiled_asset_response(asset, &request),
+                        None => StatusCode::NOT_FOUND.into_response(),
+                    }
+                },
+            ),
+        );
     router
         .layer(axum::middleware::map_response(response_headers))
         .layer(DefaultBodyLimit::max(wire::MAX_FRAME_BYTES))

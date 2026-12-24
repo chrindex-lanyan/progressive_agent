@@ -244,3 +244,62 @@ async fn conditional_and_head_requests_select_the_same_variant_as_get() {
     assert_eq!(decode(&html.bytes().await.unwrap()), ASSETS[1].body);
     serving.abort();
 }
+
+#[tokio::test]
+async fn bundled_web_fonts_serve_raw_with_etag_and_404_on_unknown() {
+    let (client, base, serving) = fixture().await;
+    let url = format!("{base}/static/fonts/HarmonyOS_Sans_SC_Regular.ttf");
+    let response = client
+        .get(&url)
+        .header(header::ACCEPT_ENCODING, "gzip, deflate, br")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "font/ttf");
+    assert_eq!(
+        response.headers()[header::CACHE_CONTROL],
+        "public, max-age=604800"
+    );
+    assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
+    let etag = response.headers()[header::ETAG].clone();
+    let payload = response.bytes().await.unwrap();
+    assert!(
+        payload.len() > 1_000_000,
+        "font payload should be unmodified TTF"
+    );
+    assert_eq!(
+        &payload[..4],
+        b"\x00\x01\x00\x00",
+        "TTF sfnt header must be intact"
+    );
+    assert_eq!(etag, format!("\"{:x}\"", Sha256::digest(&payload)));
+
+    let cached = client
+        .get(&url)
+        .header(header::IF_NONE_MATCH, etag.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(cached.headers()[header::ETAG], etag);
+
+    let mono = client
+        .get(format!("{base}/static/fonts/NotoSansMono-Regular.ttf"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mono.status(), StatusCode::OK);
+    assert_eq!(mono.headers()[header::CONTENT_TYPE], "font/ttf");
+    let mono_bytes = mono.bytes().await.unwrap();
+    assert!(mono_bytes.len() > 100_000);
+    assert_eq!(&mono_bytes[..4], b"\x00\x01\x00\x00");
+
+    let missing = client
+        .get(format!("{base}/static/fonts/does-not-exist.ttf"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    serving.abort();
+}

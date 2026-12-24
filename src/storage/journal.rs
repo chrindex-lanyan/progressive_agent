@@ -1096,6 +1096,7 @@ impl Storage {
                 | "budget.opened"
                 | "budget.admitted"
                 | "request.snapshot"
+                | crate::projection::CHECKPOINT_KIND
                 | "model.request.started"
                 | "run.started"
                 | "goal.changed"

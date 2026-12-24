@@ -350,7 +350,10 @@ impl RuntimeService {
             };
             s.stop = Some(mode);
             s.stop_after = s.owner.as_ref().and_then(|o| o.step);
-            if mode == StopMode::Immediate
+            if s.manual_compact == ManualCompact::Queued {
+                s.manual_compact = ManualCompact::Idle;
+            }
+            if (mode == StopMode::Immediate || s.manual_compact.standalone())
                 && let Some(o) = &s.owner
             {
                 o.cancel.cancel();

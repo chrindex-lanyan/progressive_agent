@@ -341,7 +341,7 @@ def enter_default_approval_session(ui, api, first_session_id, fixture):
       const note=document.querySelector('#composer-note')?.textContent||'';
       return !document.querySelector('#compact-btn') && !document.querySelector('#compact-status')
         && composer?.getAttribute('aria-describedby')?.split(/\\s+/).includes('composer-note')
-        && note.includes('/compact') && note.includes('下一次发送前执行');
+        && note.includes('/compact') && note.includes('立即压缩');
     })()""")
     base.require(isinstance(session_id, str) and bool(session_id) and session_id != first_session_id,
                  'second session id not distinct')

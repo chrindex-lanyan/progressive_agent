@@ -146,6 +146,8 @@ impl RuntimeService {
             .get(&session)
             .cloned()
             .unwrap_or_default();
+        let explicit_summary =
+            purpose == "context_summary" && self.is_standalone_compaction(session, run);
         let admission = Admission {
             request_id,
             run_id: run,
@@ -170,8 +172,8 @@ impl RuntimeService {
                 let controls = store.controls(session)?;
                 // Main requests retain the existing finite-step boundary-stop
                 // rule enforced before and after this admission by current().
-                // A stop never authorizes a new auxiliary/member request.
-                if (controls.user_stopped && admission.purpose != "main")
+                // Only a separate user-requested summary can run while stopped.
+                if (controls.user_stopped && admission.purpose != "main" && !explicit_summary)
                     || controls.needs_review
                     || controls.budget_exhausted
                 {

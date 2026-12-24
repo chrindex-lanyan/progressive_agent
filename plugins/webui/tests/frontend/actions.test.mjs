@@ -71,7 +71,18 @@ test('/compact distinguishes queued and repeated commands from immediate complet
     await f.actions.send();
     assert.equal(f.calls.at(-1).method,'session.command');
     assert.ok(f.node('chat-status').textContent.startsWith(label));
-    assert.match(f.node('chat-status').textContent,/下次请求主模型前执行/);
+    assert.match(f.node('chat-status').textContent,/当前步骤结束后处理/);
+    repeated=true;
+  }
+});
+test('/compact starts immediately when idle and deduplicates during the summary',async()=>{
+  let repeated=false;
+  const f=fixture(async()=>({command:'/compact',running:true,queued:false,already_queued:repeated}));
+  for(const text of ['已开始压缩上下文','无需重复提交']){
+    f.node('composer-input').value='/compact';
+    await f.actions.send();
+    assert.equal(f.calls.at(-1).method,'session.command');
+    assert.ok(f.node('chat-status').textContent.includes(text));
     repeated=true;
   }
 });

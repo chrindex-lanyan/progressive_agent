@@ -76,6 +76,8 @@ pub(super) mod image_tests;
 mod l2_fallback;
 #[path = "m3_combination.rs"]
 mod m3_combination_tests;
+mod manual_checkpoint;
+mod manual_compaction;
 #[path = "questions.rs"]
 mod question_tests;
 #[path = "recall.rs"]
@@ -4337,11 +4339,11 @@ async fn manual_compact_forces_l2_on_a_fitting_request_and_replays_v4() {
             .unwrap();
     }
     f.runtime.activate();
-    let queued = f.runtime.request_compact(f.session).await.unwrap();
+    let queued = f.runtime.queue_compact(f.session).await.unwrap();
     assert_eq!(queued["queued"], true);
     assert_eq!(queued["pending"], true);
     assert_eq!(queued["already_queued"], false);
-    let repeated = f.runtime.request_compact(f.session).await.unwrap();
+    let repeated = f.runtime.queue_compact(f.session).await.unwrap();
     assert_eq!(repeated["queued"], true);
     assert_eq!(repeated["already_queued"], true);
 
@@ -4446,7 +4448,7 @@ async fn manual_compact_failure_falls_back_uncompressed_without_budget_exhaustio
             .unwrap();
     }
     f.runtime.activate();
-    f.runtime.request_compact(f.session).await.unwrap();
+    f.runtime.queue_compact(f.session).await.unwrap();
     f.runtime
         .submit(f.session, Uuid::new_v4(), "newest small".into())
         .await
@@ -4499,7 +4501,7 @@ async fn manual_compact_over_budget_failure_keeps_automatic_blocked_semantics() 
             .unwrap();
     }
     f.runtime.activate();
-    f.runtime.request_compact(f.session).await.unwrap();
+    f.runtime.queue_compact(f.session).await.unwrap();
     f.runtime
         .submit(f.session, Uuid::new_v4(), "newest small".into())
         .await
@@ -4669,7 +4671,7 @@ async fn manual_compact_with_l2_disabled_falls_back_without_a_summary_request() 
             .unwrap();
     }
     f.runtime.activate();
-    f.runtime.request_compact(f.session).await.unwrap();
+    f.runtime.queue_compact(f.session).await.unwrap();
     f.runtime
         .submit(f.session, Uuid::new_v4(), "newest small".into())
         .await
@@ -4730,7 +4732,7 @@ async fn manual_compact_over_budget_with_l2_disabled_blocks_without_a_summary_ca
             .unwrap();
     }
     f.runtime.activate();
-    f.runtime.request_compact(f.session).await.unwrap();
+    f.runtime.queue_compact(f.session).await.unwrap();
     f.runtime
         .submit(f.session, Uuid::new_v4(), "newest small".into())
         .await
@@ -4748,6 +4750,11 @@ async fn manual_compact_over_budget_with_l2_disabled_blocks_without_a_summary_ca
         .find(|event| event.kind == "audit.note" && event.payload["action"] == "context_blocked")
         .unwrap();
     assert_eq!(blocked.payload["reason"], "l2_disabled");
+    assert!(history.iter().any(|event| {
+        event.kind == "audit.note"
+            && event.payload["action"] == "manual_compact_failed"
+            && event.payload["reason"] == "l2_disabled"
+    }));
 }
 
 #[path = "plan_tools.rs"]
@@ -8631,7 +8638,7 @@ async fn disabled_compaction_with_queued_compact_and_skill_switch_recovers_witho
     .await;
     let (run, mut step) = admission_owner(&f).await;
     assert_eq!(
-        f.runtime.request_compact(f.session).await.unwrap()["already_queued"],
+        f.runtime.queue_compact(f.session).await.unwrap()["already_queued"],
         false
     );
     // Concurrent skill selection changes before prepare_main_request runs.
@@ -8648,7 +8655,7 @@ async fn disabled_compaction_with_queued_compact_and_skill_switch_recovers_witho
     assert!(!manual_started);
     // The queued /compact must NOT have been consumed by the rejected precheck.
     assert_eq!(
-        f.runtime.request_compact(f.session).await.unwrap()["already_queued"],
+        f.runtime.queue_compact(f.session).await.unwrap()["already_queued"],
         true
     );
 
@@ -8700,7 +8707,7 @@ async fn manual_compact_without_l2_request_recovers_on_concurrent_skill_switch()
     .await;
     let (run, mut step) = admission_owner(&f).await;
     assert_eq!(
-        f.runtime.request_compact(f.session).await.unwrap()["already_queued"],
+        f.runtime.queue_compact(f.session).await.unwrap()["already_queued"],
         false
     );
     let gate = install_notify_race_gate(&f.runtime, NotifyRaceSite::PostPrepareMain);
@@ -8720,7 +8727,8 @@ async fn manual_compact_without_l2_request_recovers_on_concurrent_skill_switch()
             .sessions
             .get(&f.session)
             .unwrap()
-            .manual_compact,
+            .manual_compact
+            .eq(&ManualCompact::Queued),
         "manual_compact must already be consumed before the racing skill switch"
     );
     f.runtime.select_skill(f.session, None).await.unwrap();

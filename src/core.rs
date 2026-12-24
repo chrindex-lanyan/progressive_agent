@@ -3053,14 +3053,7 @@ impl Core {
                         )
                     }
                     crate::commands::UserCommand::Compact => {
-                        let queued = self.runtime()?.request_compact(args.session_id).await?;
-                        Ok(json!({
-                            "command":"/compact",
-                            "control_only":true,
-                            "queued":queued["queued"],
-                            "pending":queued["pending"],
-                            "already_queued":queued["already_queued"],
-                        }))
+                        self.runtime()?.request_compact(args.session_id).await
                     }
                     crate::commands::UserCommand::Skill { selector } => {
                         let runtime = self.runtime()?;

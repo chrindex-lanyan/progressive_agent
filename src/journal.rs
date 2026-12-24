@@ -155,6 +155,7 @@ pub(crate) fn event_impact(kind: &str) -> Option<&'static str> {
         | "goal.round"
         | "tool.repeat.reminder"
         | "request.snapshot"
+        | crate::projection::CHECKPOINT_KIND
         | "model.request.started"
         | "model.response"
         | "model.failed" => "model_history",

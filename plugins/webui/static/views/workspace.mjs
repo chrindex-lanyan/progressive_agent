@@ -719,6 +719,7 @@ export function activityStatus(data, life = 'active', pendingApproval = data?.pe
   if (life === 'deleted') return {state: 'deleted', label: '已删除', warning: true,
     title: title + ' · 会话在回收站，仅可查看历史；可在「会话工具 → 会话管理」中恢复。'};
   if (life !== 'active') return {state: life === 'archived' ? life : 'unavailable', label: lifecycleText(life), warning: false, title};
+  if (data.usage?.compaction?.manual_running) return {state:'compacting',label:'正在压缩上下文',warning:false,title};
   if (controls.user_stopped&&data.active_run_id) return {state: 'stopping', label: '正在停止', warning: true, title};
   if (data.pending_question_id ?? data.session?.pending_question_id) return {state: 'waiting-answer', label: '等待回答', warning: true, title: title + ' · 会话滚动区有结构化问题'};
   if (pendingApproval) return {state: 'waiting-approval', label: '等待审批', warning: true, title};
@@ -763,7 +764,7 @@ const headerText = header => header.stale?header.label+'（待同步）':header.
 // A visible, read-only run signal: ticks never poll Core or re-render the transcript.
 export function createRunActivityView(state,{clock=globalThis.window,now=()=>Date.now()}={}) {
   const root=$('run-activity'),icon=$('run-activity-icon'),label=$('run-activity-label'),elapsed=$('run-activity-elapsed'),sync=$('run-activity-sync');
-  const labels={running:'正在处理请求…',queued:'请求已排队，等待运行…',
+  const labels={running:'正在处理请求…',queued:'请求已排队，等待运行…',compacting:'正在压缩上下文…',
     'waiting-approval':'等待审批，确认后继续','waiting-answer':'等待你的回答，回答后继续',
     paused:'运行已暂停',stopped:'运行已停止',stopping:'正在停止，等待当前步骤结束…',
     'needs-review':'工具结果待确认，请先核对',failed:'运行失败，请查看错误提示',
@@ -781,10 +782,10 @@ export function createRunActivityView(state,{clock=globalThis.window,now=()=>Dat
     const runId=d?.active_run_id,key=JSON.stringify([state.workspaceId,session.id,state.epoch,runId]);
     if(key!==scope){stopTimer();scope=key;observedAt=null;}
     const time=now();if(runId&&observedAt===null)observedAt=time;
-    const stale=statusStale(state),running=mode==='running'&&!stale;
+    const stale=statusStale(state),running=(mode==='running'||mode==='compacting')&&!stale;
     // A stale read must not turn a previously running turn into the paused glyph.
     // Keep the last stable mode glyph and show the separate "状态待同步" marker.
-    const kind=mode==='running'?'running':['stopped','failed'].includes(mode)?'stopped':'paused';
+    const kind=['running','compacting'].includes(mode)?'running':['stopped','failed'].includes(mode)?'stopped':'paused';
     root.hidden=false;root.dataset.state=mode;root.dataset.stale=String(stale);
     if(sync)sync.hidden=!stale;
     text(label,(stale&&d?'上次确认：':'')+labels[mode]);

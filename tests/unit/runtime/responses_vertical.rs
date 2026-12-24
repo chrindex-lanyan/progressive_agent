@@ -600,7 +600,7 @@ async fn responses_text_l2_projects_only_assistant_text_and_replays_v4() {
     submit(&f, &OLD.repeat(200)).await;
     done(&f).await;
     assert_eq!(
-        f.runtime.request_compact(f.session).await.unwrap()["queued"],
+        f.runtime.queue_compact(f.session).await.unwrap()["queued"],
         true,
     );
     submit(&f, NEW).await;

@@ -361,6 +361,9 @@ impl RuntimeService {
                     }
                 }
                 ControlAction::Resume => {
+                    if s.manual_compact.standalone() {
+                        return Err(RpcError::new(BUSY, "请等待上下文压缩完成后再恢复自动续跑"));
+                    }
                     if s.auto_continue.status != AutoContinueStatus::Paused {
                         return Err(RpcError::new(CONFLICT, "auto_continue is not paused"));
                     }

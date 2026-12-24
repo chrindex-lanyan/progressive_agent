@@ -65,7 +65,7 @@ async fn fixture_with_question() -> Fixture {
         .sessions
         .get_mut(&f.session)
         .unwrap()
-        .manual_compact = true;
+        .manual_compact = ManualCompact::Queued;
     f
 }
 

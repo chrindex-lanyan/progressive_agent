@@ -156,7 +156,7 @@ impl DiskUsage {
 fn direct_assets(event: &JournalEvent, add: &mut impl FnMut(&Value) -> Result<()>) -> Result<()> {
     let p = &event.payload;
     let names: &[&str] = match event.kind.as_str() {
-        "request.snapshot" => &[
+        "request.snapshot" | crate::projection::CHECKPOINT_KIND => &[
             "system_asset",
             "tools_asset",
             "tool_registry_asset",
@@ -188,10 +188,12 @@ fn direct_assets(event: &JournalEvent, add: &mut impl FnMut(&Value) -> Result<()
             add(v)?;
         }
     }
-    if event.kind == "request.snapshot"
-        && let Some(v) = p
-            .pointer("/context_plan_summary/l2/summary_asset")
-            .filter(|asset| !asset.is_null())
+    if matches!(
+        event.kind.as_str(),
+        "request.snapshot" | crate::projection::CHECKPOINT_KIND
+    ) && let Some(v) = p
+        .pointer("/context_plan_summary/l2/summary_asset")
+        .filter(|asset| !asset.is_null())
     {
         add(v)?;
     }

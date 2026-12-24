@@ -51,7 +51,10 @@ pub(super) fn project(
     let mut last_main_pv: Option<u64> = None;
     let mut last_main_checkpoint: Option<Uuid> = None;
     for event in history {
-        if event.kind != "request.snapshot" {
+        if !matches!(
+            event.kind.as_str(),
+            "request.snapshot" | crate::projection::CHECKPOINT_KIND
+        ) {
             continue;
         }
         let is_main = event
@@ -551,7 +554,10 @@ fn compaction_projection(history: &[JournalEvent], predicted: Option<(u64, Value
         if event.kind == "request.snapshot" && event.payload["purpose"] == "context_summary" {
             summary_requests = summary_requests.saturating_add(1);
         }
-        if event.kind != "request.snapshot" {
+        if !matches!(
+            event.kind.as_str(),
+            "request.snapshot" | crate::projection::CHECKPOINT_KIND
+        ) {
             continue;
         }
         let is_main = event

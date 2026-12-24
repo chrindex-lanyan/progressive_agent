@@ -1,0 +1,228 @@
+use super::*;
+use crate::projection::{CHECKPOINT_FIELD, CHECKPOINT_KIND, live_checkpoint};
+
+async fn send(f: &Fixture, content: &str) {
+    f.runtime
+        .submit(f.session, Uuid::new_v4(), content.into())
+        .await
+        .unwrap();
+    done(f).await;
+}
+
+async fn compacted(standalone: bool, notes: Option<&'static str>) -> Fixture {
+    let mut replies = vec![
+        text("first reply"),
+        text("second reply"),
+        l2_reply("persistent goal"),
+    ];
+    if !standalone {
+        replies.push(text("queued request done"));
+    }
+    replies.extend([text("after restart"), text("second followup")]);
+    let f = fixture(
+        replies,
+        RuntimeSettings {
+            context_budget_tokens: Some(60_000),
+            compaction: crate::compaction::CompactionSettings {
+                enabled: true,
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..RuntimeSettings::default()
+        },
+    )
+    .await;
+    f.runtime.activate();
+    send(&f, &format!("early-raw-history {}", "work ".repeat(1600))).await;
+    send(&f, "second turn").await;
+    if let Some(notes) = notes {
+        let session = f.session;
+        f.runtime
+            .db(move |store| {
+                store.set_blackboard_mode(session, true)?;
+                store.write_blackboard_file(session, notes)
+            })
+            .await
+            .unwrap();
+    }
+    if standalone {
+        f.runtime.request_compact(f.session).await.unwrap();
+        done(&f).await;
+    } else {
+        f.runtime.queue_compact(f.session).await.unwrap();
+        send(&f, "queued turn").await;
+    }
+    f
+}
+
+#[tokio::test]
+async fn manual_checkpoint_survives_reopen_and_multiple_fitting_main_requests() {
+    for standalone in [true, false] {
+        let mut f = compacted(standalone, None).await;
+        let history = events(&f).await;
+        let anchor = history
+            .iter()
+            .find(|e| e.payload["manual_compact"] == true && e.payload["projection_version"] == 4)
+            .unwrap();
+        assert_eq!(
+            anchor.kind,
+            if standalone {
+                CHECKPOINT_KIND
+            } else {
+                "request.snapshot"
+            }
+        );
+        let actual_requests = if standalone { 3 } else { 4 };
+        let replay = f.runtime.replay(f.session).await.unwrap();
+        assert_eq!(replay["replayable"], true);
+        assert_eq!(
+            replay["requests"].as_array().unwrap().len(),
+            actual_requests
+        );
+        assert_eq!(f.mock.requests.lock().unwrap().len(), actual_requests);
+
+        reopen_fixture(&mut f).await;
+        f.runtime.activate();
+        send(&f, "retain this suffix").await;
+        send(&f, "last turn").await;
+        let later = events(&f).await;
+        let mains: Vec<_> = later[history.len()..]
+            .iter()
+            .filter(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+            .collect();
+        assert_eq!(mains.len(), 2);
+        for main in mains {
+            assert_eq!(main.payload[CHECKPOINT_FIELD], json!(anchor.event_id));
+            assert_eq!(main.payload["context_event_ids"][0], json!(anchor.event_id));
+        }
+        assert_eq!(
+            f.runtime.replay(f.session).await.unwrap()["replayable"],
+            true
+        );
+        let requests = f.mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), actual_requests + 2);
+        for request in &requests[actual_requests..] {
+            let messages = request["messages"].to_string();
+            assert!(messages.contains("persistent goal"));
+            assert!(messages.contains("retain this suffix"));
+            assert!(!messages.contains("early-raw-history"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn standalone_checkpoint_delivers_blackboard_hint_once_and_replays_after_mode_change() {
+    const NOTES: &str = "private pinned notes";
+    let hint = crate::blackboard::l2_compaction_hint(true, 1, NOTES.len()).unwrap();
+    for enabled in [true, false] {
+        let mut f = compacted(true, Some(NOTES)).await;
+        reopen_fixture(&mut f).await;
+        f.runtime.activate();
+        let session = f.session;
+        f.runtime
+            .db(move |store| store.set_blackboard_mode(session, enabled))
+            .await
+            .unwrap();
+        send(&f, "resume after compaction").await;
+        send(&f, "another turn").await;
+        f.runtime
+            .db(move |store| store.set_blackboard_mode(session, !enabled))
+            .await
+            .unwrap();
+        assert_eq!(f.runtime.replay(session).await.unwrap()["replayable"], true);
+
+        let history = events(&f).await;
+        let mut mains = history
+            .iter()
+            .filter(|e| e.kind == "request.snapshot" && e.payload.get(CHECKPOINT_FIELD).is_some());
+        let requests = f.mock.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 5);
+        let store = f.runtime.store.lock().unwrap();
+        for (n, request) in requests[3..].iter().enumerate() {
+            let summary = request["messages"][1]["content"].as_str().unwrap();
+            assert!(summary.contains("persistent goal"));
+            assert!(!summary.contains(NOTES));
+            assert_eq!(summary.contains(&hint), enabled && n == 0);
+            let snapshot = mains.next().unwrap();
+            let rebuilt =
+                crate::projection::project_snapshot(&|r| store.read_asset(r), snapshot, &history)
+                    .unwrap();
+            assert_eq!(&rebuilt, request);
+        }
+    }
+}
+
+#[tokio::test]
+async fn newer_manual_checkpoint_keeps_the_original_cutoff_chain_after_reopen() {
+    let mut f = compacted(true, None).await;
+    f.mock
+        .replies
+        .lock()
+        .unwrap()
+        .extend([l2_reply("combined goal"), text("done")]);
+    send(&f, &format!("later-raw-history {}", "details ".repeat(800))).await;
+    send(&f, "retain latest turn").await;
+    f.runtime.request_compact(f.session).await.unwrap();
+    done(&f).await;
+    let history = events(&f).await;
+    let anchors: Vec<_> = history
+        .iter()
+        .filter(|e| e.kind == CHECKPOINT_KIND)
+        .collect();
+    assert_eq!(anchors.len(), 2);
+    assert_eq!(
+        anchors[1].payload[CHECKPOINT_FIELD],
+        json!(anchors[0].event_id)
+    );
+    reopen_fixture(&mut f).await;
+    f.runtime.activate();
+    send(&f, "after second checkpoint").await;
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+    let requests = f.mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 7);
+    let messages = requests[6]["messages"].to_string();
+    assert!(messages.contains("combined goal"));
+    assert!(messages.contains("retain latest turn"));
+    assert!(!messages.contains("early-raw-history"));
+    assert!(!messages.contains("later-raw-history"));
+}
+
+#[tokio::test]
+async fn manual_checkpoint_respects_legacy_threshold_selection_and_candidate_proof() {
+    let f = compacted(true, None).await;
+    let mut history = events(&f).await;
+    let index = history
+        .iter()
+        .position(|e| e.kind == CHECKPOINT_KIND)
+        .unwrap();
+    let p = &history[index].payload;
+    let config: ProviderConfig = serde_json::from_value(p["provider_config"].clone()).unwrap();
+    let selection = p["selection"].clone();
+    let store = f.runtime.store.lock().unwrap();
+    let read = |r: &crate::journal::AssetRef| store.read_asset(r);
+    assert!(
+        live_checkpoint(&read, &history, &json!({"model_id":"other"}), &config, true)
+            .unwrap()
+            .is_none()
+    );
+    // Even a matching stored request copy is not evidence of a standalone summary.
+    let mut bad = history.clone();
+    bad[index].payload["context_summary_candidate_event_id"] = json!(Uuid::new_v4());
+    assert!(live_checkpoint(&read, &bad, &selection, &config, true).is_err());
+    assert!(crate::projection::replay_events(f.session, &bad, &read).is_err());
+    // An old, unmarked v4 snapshot with a short prefix still follows the automatic threshold.
+    history[index].kind = "request.snapshot".into();
+    history[index]
+        .payload
+        .as_object_mut()
+        .unwrap()
+        .remove("manual_compact");
+    assert!(
+        live_checkpoint(&read, &history, &selection, &config, true)
+            .unwrap()
+            .is_none()
+    );
+}

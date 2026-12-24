@@ -14,7 +14,9 @@ use crate::providers::catalog::ModelDefinition;
 use crate::providers::chat::{self, ChatClient, Completion, ProviderConfig};
 use crate::providers::registry::{ActiveModel, ProviderRegistry};
 mod state;
-use state::{CallSlot, Coordinator, Owner, RunnerGuard, Session, Step, TurnOutcome, Waiting};
+use state::{
+    CallSlot, Coordinator, ManualCompact, Owner, RunnerGuard, Session, Step, TurnOutcome, Waiting,
+};
 #[cfg(test)]
 #[path = "../tests/unit/runtime/support.rs"]
 mod test_support;
@@ -1647,7 +1649,10 @@ impl RuntimeService {
             self.budget_projection(session, &history, &live.settings.cumulative)?;
         let c = self.lock();
         let live = c.sessions.get(&session);
-        usage["compaction"]["manual_pending"] = json!(live.is_some_and(|s| s.manual_compact));
+        usage["compaction"]["manual_pending"] =
+            json!(live.is_some_and(|s| s.manual_compact == ManualCompact::Queued));
+        usage["compaction"]["manual_running"] =
+            json!(live.is_some_and(|s| s.manual_compact.running()));
         let mut result = json!({"session":info,"controls":controls,"inputs":inputs,"runs":runs,"metadata":metadata,
             "management_pending":live.is_some_and(|s|s.management.is_some()),
             "stop_mode":live.and_then(|s| s.stop),"stop_after_step_id":live.and_then(|s| s.stop_after),
@@ -1714,8 +1719,8 @@ impl RuntimeService {
             seq += 1; // the verified sequence is contiguous and one-based
             let p = &event.payload;
             let payload = match event.kind.as_str() {
-                "request.snapshot" => {
-                    if p["purpose"] == "main" {
+                "request.snapshot" | crate::projection::CHECKPOINT_KIND => {
+                    if event.kind == "request.snapshot" && p["purpose"] == "main" {
                         last_main = Some((seq, fact(event, fields(p, &[
                                 "purpose",
                                 "projection_version",
@@ -1900,9 +1905,22 @@ impl RuntimeService {
         }
         Ok(facts)
     }
-    /// Queues one manual compaction for the next prepare_main_request. This is
-    /// control-only: no model call, no summary text, no synthetic success.
-    pub async fn request_compact(&self, session: Uuid) -> Result<Value, RpcError> {
+    pub async fn request_compact(self: &Arc<Self>, session: Uuid) -> Result<Value, RpcError> {
+        let queued = self.queue_compact(session).await?;
+        let started = self.start_manual_compaction(session);
+        let running = started
+            || self
+                .lock()
+                .sessions
+                .get(&session)
+                .is_some_and(|state| state.manual_compact.running());
+        Ok(
+            json!({"command":"/compact","control_only":true,"queued":!running,
+            "pending":true,"running":running,"already_queued":queued["already_queued"]}),
+        )
+    }
+
+    async fn queue_compact(&self, session: Uuid) -> Result<Value, RpcError> {
         let _workspace = self.workspace_gate.execute()?;
         if !self.available() {
             return Err(RpcError::new(NOT_READY, "runtime is not available"));
@@ -1917,8 +1935,16 @@ impl RuntimeService {
             if !state.is_active() {
                 return Err(problem("session is not active"));
             }
-            let already = state.manual_compact;
-            state.manual_compact = true;
+            if state.controls.needs_review || state.controls.budget_exhausted {
+                return Err(problem("请先处理待核验操作或已耗尽的预算，再压缩上下文"));
+            }
+            if state.management.is_some() || state.control_pending || state.stop_drains != 0 {
+                return Err(RpcError::new(BUSY, "会话正在切换状态，请稍后重试"));
+            }
+            let already = state.manual_compact != ManualCompact::Idle;
+            if !already {
+                state.manual_compact = ManualCompact::Queued;
+            }
             already
         };
         if !already_queued
@@ -1931,7 +1957,7 @@ impl RuntimeService {
                 .await
         {
             if let Some(state) = self.lock().sessions.get_mut(&session) {
-                state.manual_compact = false;
+                state.manual_compact = ManualCompact::Idle;
             }
             return Err(error);
         }
@@ -1987,7 +2013,7 @@ impl RuntimeService {
                 state.controls = snapshot.controls;
                 state.revision = snapshot.revision;
                 state.continue_requested = false;
-                state.manual_compact = false;
+                state.manual_compact = ManualCompact::Idle;
                 state.stop_after = None;
             }
         }

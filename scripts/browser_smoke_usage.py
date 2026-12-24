@@ -112,14 +112,14 @@ def exercise_history_usage(ui: Browser, fixture: base.Fixture, report: dict[str,
 
 
 def _exercise_typed_compact(ui: Browser, api: Api, session_id: str, fixture: base.Fixture) -> None:
-    """Require one newly queued control command without consuming it."""
+    """The short fixture has no legal old prefix, so the command must finish locally."""
     def provider_counts() -> tuple[int, int, int, int]:
         with fixture.lock:
             return fixture.attempts, fixture.count, fixture.probes, fixture.probe_rejected
 
     scope = {'session_id': session_id}
     journal = {**scope, 'window': True, 'limit': 100}
-    label = 'typed /compact queues control-only without auto-send or model request'
+    label = 'typed /compact immediately checks history without auto-send'
     requests = provider_counts()
     observed_from = ui.js('return window.smokeObservations.rpc.length;')
     before = api.rpc('session.state', scope)
@@ -137,7 +137,14 @@ def _exercise_typed_compact(ui: Browser, api: Api, session_id: str, fixture: bas
         && document.querySelector('#composer-input').value==='' && !document.querySelector('#compact-btn')
         && window.smokeObservations.errors===0;
     """, session_id))
-    after = api.rpc('session.state', scope)
+    def settled() -> bool:
+        nonlocal after
+        after = api.rpc('session.state', scope)
+        compact = after.get('usage', {}).get('compaction', {})
+        return not compact.get('manual_running') and not compact.get('manual_pending')
+
+    after: dict[str, Any] = {}
+    base.wait_for('manual compaction finishes', settled)
     after_events = api.rpc('session.events', journal)
     early, calls = ui.js("""
       const [start,click]=arguments, rpc=window.smokeObservations.rpc;
@@ -151,14 +158,18 @@ def _exercise_typed_compact(ui: Browser, api: Api, session_id: str, fixture: bas
     base.require(call['method'] == 'session.command' and call.get('http') == 200
                  and call.get('error') is None and call.get('transportError') is None
                  and call.get('params') == {**scope, 'command': command} and reply.get('command') == command
-                 and reply.get('control_only') is True and reply.get('queued') is True
+                 and reply.get('control_only') is True and reply.get('queued') is False and reply.get('running') is True
                  and reply.get('pending') is True and reply.get('already_queued') is False,
                  'native /compact needs a successful new pending receipt for this session')
 
     events, previous = after_events['events'], before_events['events']
-    base.require(after_events.get('has_more') is False and len(events) == len(previous) + 1 and events[:-1] == previous,
-                 'typed /compact must append exactly one event to the same complete journal')
-    audit = events[-1]
+    base.require(after_events.get('has_more') is False and len(events) == len(previous) + 2 and events[:-2] == previous,
+                 'typed /compact must append request and result to the same complete journal')
+    audit, outcome = events[-2:]
+    base.require(outcome.get('type') == 'audit.note' and outcome.get('session_id') == session_id
+                 and outcome['payload'].get('action') == 'manual_compact_failed'
+                 and outcome['payload'].get('reason') == 'l2_no_legal_coverage',
+                 'typed /compact must report why this short history was skipped')
     event_id = audit.get('event_id')
     base.require(audit.get('session_id') == session_id and audit.get('type') == 'audit.note'
                  and (audit.get('payload') or {}).get('action') == 'manual_compact_requested'
@@ -171,7 +182,7 @@ def _exercise_typed_compact(ui: Browser, api: Api, session_id: str, fixture: bas
                  'typed /compact changed session state, input, or run history')
     base.require(provider_counts() == requests, 'typed /compact sent a model/probe request')
     ui.report['compact'] = {
-        'path': 'typed /compact', 'status': 'queued', 'session_id': session_id, 'rpc_id': call['id'], 'http': call['http'],
+        'path': 'typed /compact', 'status': 'skipped', 'session_id': session_id, 'rpc_id': call['id'], 'http': call['http'],
         'control_only': reply['control_only'], 'queued': reply['queued'], 'pending': reply['pending'],
         'already_queued': reply['already_queued'], 'writes_before_click': len(early), 'writes_through_readback': len(calls),
         'audit_event_id': event_id, 'journal_events_before': len(previous), 'journal_events_after': len(events),

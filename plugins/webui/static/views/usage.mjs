@@ -196,6 +196,7 @@ export function compactionView(usage) {
   }
   const history = Array.isArray(compaction.history) ? compaction.history.filter(objectValue) : [];
   const historyTotal = firstInteger(compaction.history_total) ?? history.length;
+  if (compaction.manual_pending) predictedTrigger = '手动压缩已排队，等待下一次主模型请求。';
   return {
     visible: meaningful || (requests !== null && requests > 0) || history.length > 0,
     ...fields,
@@ -546,7 +547,17 @@ export function createUsageView(state) {
             const reusedSteps = firstInteger(row.reused_steps);
             if (reusedSteps !== null && reusedSteps > 0) detailParts.push(`后续沿用 ${reusedSteps} 步`);
             const reason = safeText(row.reason, 64);
-            if (reason) detailParts.push(reason);
+            if (reason) detailParts.push(({
+              l2_disabled: 'L2 摘要压缩已关闭',
+              compaction_disabled: '上下文压缩已关闭',
+              root_image_context_protected: '当前图片上下文需要保留',
+              provider_continuation_protected: '当前历史包含必须保留的模型续接信息',
+              l2_no_legal_coverage: '保留近期消息和完整工具调用后，暂无可压缩的历史',
+              l2_plan_invalid: '摘要未满足压缩要求，已保留原文',
+              l2_summary_request_failed: '摘要模型请求失败',
+              l2_summary_invalid_output: '摘要模型返回内容无效',
+              l2_summary_insufficient: '压缩后仍超过上下文限制',
+            })[reason] ?? reason);
             if (detailParts.length) {
               const meta = document.createElement('p');
               meta.className = 'compaction-history-meta';

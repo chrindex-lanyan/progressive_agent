@@ -63,6 +63,18 @@ test('resume without resetting reports a preserved budget stop and keeps context
     }
   }
 });
+test('/compact distinguishes queued and repeated commands from immediate completion',async()=>{
+  let repeated=false;
+  const f=fixture(async()=>({command:'/compact',queued:true,already_queued:repeated}));
+  for(const label of ['已安排压缩','压缩已在队列中']){
+    f.node('composer-input').value='/compact';
+    await f.actions.send();
+    assert.equal(f.calls.at(-1).method,'session.command');
+    assert.ok(f.node('chat-status').textContent.startsWith(label));
+    assert.match(f.node('chat-status').textContent,/下次请求主模型前执行/);
+    repeated=true;
+  }
+});
 test('resume, stop and slash command banners auto-clear after 4s without wiping newer status or persistent notices',async()=>{
   const timers=[];
   const fakeClock={

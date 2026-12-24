@@ -507,6 +507,27 @@ fn compaction_projection(history: &[JournalEvent], predicted: Option<(u64, Value
     let mut history_rows: Vec<Value> = Vec::new();
     let mut last_compaction_sig: Option<CompactionRunSig> = None;
     for event in history {
+        if event.kind == "audit.note" && event.payload["action"] == "manual_compact_failed" {
+            let reason = event.payload["reason"].as_str();
+            let skipped = matches!(
+                reason,
+                Some(
+                    "l2_disabled"
+                        | "compaction_disabled"
+                        | "root_image_context_protected"
+                        | "provider_continuation_protected"
+                        | "l2_no_legal_coverage"
+                )
+            );
+            history_rows.push(json!({
+                "seq": event.seq, "created_at": event.created_at,
+                "mode": "manual", "trigger": "manual",
+                "outcome": if skipped { "skipped" } else { "failed" },
+                "reason": reason,
+            }));
+            last_compaction_sig = None;
+            continue;
+        }
         if event.kind == "context.summary" && event.payload["status"] != "ok" {
             let status = event.payload["status"].as_str().unwrap_or("unknown");
             let mode = match event.payload["mode"].as_str() {

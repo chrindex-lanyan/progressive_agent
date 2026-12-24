@@ -2056,11 +2056,28 @@ impl RuntimeService {
         ) {
             Ok(Some(coverage)) => coverage,
             Ok(None) => {
+                // A manual request may quietly fall back to the original input.
+                // Explain the exact protection that prevented the rewrite.
+                let reason = if fail_manual
+                    && fallback_raw
+                    && crate::compaction::has_provider_continuation(&l1_view)
+                {
+                    if l1_view
+                        .iter()
+                        .any(|m| m.get(crate::images::MESSAGE_FIELD).is_some())
+                    {
+                        "root_image_context_protected"
+                    } else {
+                        "provider_continuation_protected"
+                    }
+                } else {
+                    "l2_no_legal_coverage"
+                };
                 return self
                     .l2_failure(
                         session,
                         failure,
-                        "l2_no_legal_coverage",
+                        reason,
                         base_detail,
                         fail_non_blocking,
                         fail_manual,

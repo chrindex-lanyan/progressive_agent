@@ -1629,6 +1629,7 @@ impl RuntimeService {
             self.budget_projection(session, &history, &live.settings.cumulative)?;
         let c = self.lock();
         let live = c.sessions.get(&session);
+        usage["compaction"]["manual_pending"] = json!(live.is_some_and(|s| s.manual_compact));
         let mut result = json!({"session":info,"controls":controls,"inputs":inputs,"runs":runs,"metadata":metadata,
             "management_pending":live.is_some_and(|s|s.management.is_some()),
             "stop_mode":live.and_then(|s| s.stop),"stop_after_step_id":live.and_then(|s| s.stop_after),
@@ -1796,6 +1797,9 @@ impl RuntimeService {
                         "tool_call_count",
                     ],
                 ),
+                "audit.note" if p["action"] == "manual_compact_failed" => {
+                    fields(p, &["action", "reason"])
+                }
                 "audit.note" if p["action"] == "project_instructions_unavailable" => {
                     last_instruction_error = Some((
                         seq,

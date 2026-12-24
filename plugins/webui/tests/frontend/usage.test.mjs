@@ -568,6 +568,16 @@ test('compaction history stays collapsed by default, paginates 5 at a time, and 
   assert.equal(f.node('usage-compaction-history-list').children.length, 7);
 });
 
+test('manual compaction shows the pending request and protected history reason', t => {
+  const f = fixture(t, {usage: {
+    requests: 2, missing_usage: 0, totals: null, budget: {},
+    compaction: {manual_pending:true,history:[{seq:'8',mode:'manual',outcome:'skipped',reason:'provider_continuation_protected'}]},
+  }});
+  f.view.render();
+  assert.match(f.node('usage-compaction-trigger').textContent,/等待下一次主模型请求/);
+  assert.match(f.node('usage-compaction-history-list').children[0].textContent,/必须保留的模型续接信息/);
+});
+
 test('compaction predicted trigger renders token units with protocol provenance and token history rows', t => {
   const f = fixture(t, {usage: {
     requests: 2, missing_usage: 0, totals: null, budget: {},

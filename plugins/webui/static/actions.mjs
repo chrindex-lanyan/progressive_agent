@@ -164,7 +164,9 @@ export function createActions({state,rpc,render,refresh,loadSessions,onError,ima
         spec.params.images=Object.freeze(images.map(source=>Object.freeze(source)));
       }
       if(spec.method==='session.command'){
-        return action(spec.method,spec.params,{message:'命令已处理',accept(){
+        return action(spec.method,spec.params,{message:result=>result?.command==='/compact'&&result.queued
+          ? (result.already_queued?'压缩已在队列中':'已安排压缩')+'，下次请求主模型前执行。可在「用量与运行」查看结果。'
+          : '命令已处理',accept(){
           state.pendingSubmissions.delete(state.session.id);
           if($('composer-input').value===text){$('composer-input').value='';state.drafts.set(state.session.id,'');fitComposerTextarea($('composer-input'),undefined,{force:true});}
           if($('composer-images')?.value===paths){$('composer-images').value='';state.imageDrafts.set(state.session.id,'');}

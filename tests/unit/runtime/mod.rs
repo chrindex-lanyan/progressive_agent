@@ -4689,6 +4689,11 @@ async fn manual_compact_with_l2_disabled_falls_back_without_a_summary_request() 
         })
         .unwrap();
     assert_eq!(failed.payload["reason"], "l2_disabled");
+    let state = f.runtime.state_window(f.session).await.unwrap();
+    let compaction = &state["usage"]["compaction"];
+    assert_eq!(compaction["manual_pending"], false);
+    assert_eq!(compaction["history"][0]["reason"], "l2_disabled");
+    assert_eq!(compaction["history"][0]["outcome"], "skipped");
     let main = history
         .iter()
         .find(|event| event.kind == "request.snapshot" && event.payload["purpose"] == "main")

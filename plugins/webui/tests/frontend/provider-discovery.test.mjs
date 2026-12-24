@@ -360,8 +360,152 @@ test('a new unsaved provider requires an explicit key and works without saved mo
   assert.equal(f.view.addDiscoverySelection(), true);
   const model = f.view.draft().providers[1].models.at(-1);
   assert.equal(model.wire_model, 'new-target-model');
-  assert.equal(f.view.draft().providers[1].models.length, 2);
+  assert.equal(f.view.draft().providers[1].models.length, 1);
   assert.equal(f.calls.some(call => call.method === 'provider.settings.save'), false);
+});
+
+test('pasting an API key into a 0-model provider auto-discovers and adds only the first model without saving', async t => {
+  let seen = null;
+  const f = fixture(t, {
+    capabilities: [...SETTINGS_CAPABILITIES, MODEL_DISCOVERY_CAPABILITY, 'provider.settings.credentials'],
+    discover: params => {
+      seen = clone(params);
+      return success(params.provider_id, [
+        row('first-detected', 'First Detected'),
+        row('second-detected', 'Second Detected'),
+      ]);
+    },
+  });
+  await f.view.load();
+  f.view.addProvider();
+  const added = f.view.draft().providers[1];
+  assert.equal(added.models.length, 0);
+  const apiKeyInput = descendants(f.node('settings-providers'))
+    .find(item => item.id === 'settings-provider-' + added.key + '-api-key');
+  assert.ok(apiKeyInput);
+
+  // Security: custom provider must not send pasted secrets to Core's default base_url
+  // before the user explicitly confirms/edits base_url.
+  apiKeyInput.dispatch('paste', {clipboardData: {getData: () => oneTimeSecret}});
+  apiKeyInput.value = oneTimeSecret;
+  apiKeyInput.oninput({target: apiKeyInput});
+  await flush();
+  assert.equal(discoverCalls(f).length, 0);
+  assert.match(f.node('settings-status').textContent, /先确认接口地址/);
+
+  // Confirm base_url; manual typing (without paste) must still not trigger auto-discovery.
+  f.view.updateProviderField(added.key, 'base_url', 'https://gateway.example.com/v1');
+  apiKeyInput.value = 'sk-typed-only';
+  apiKeyInput.oninput({target: apiKeyInput});
+  await flush();
+  assert.equal(discoverCalls(f).length, 0);
+
+  // Pasting after confirming base_url triggers auto-discovery and patches models in-place
+  // without rebuilding/wiping the password input element.
+  apiKeyInput.dispatch('paste', {clipboardData: {getData: () => oneTimeSecret}});
+  apiKeyInput.value = oneTimeSecret;
+  apiKeyInput.oninput({target: apiKeyInput});
+  await flush();
+  assert.equal(discoverCalls(f).length, 1);
+  assert.deepEqual(seen, {
+    provider_id: 'provider-1',
+    profile: 'open_ai',
+    base_url: 'https://gateway.example.com/v1',
+    api_key: oneTimeSecret,
+  });
+  assert.equal(added.models.length, 1);
+  assert.equal(added.models[0].wire_model, 'first-detected');
+  assert.equal(added.models[0].label, 'First Detected');
+  assert.match(f.node('settings-status').textContent, /自动检测到 2 个模型.*First Detected/);
+  assert.equal(JSON.stringify(f.view.draft()).includes(oneTimeSecret), false);
+  assert.equal(f.calls.some(call => call.method === 'provider.settings.save'), false);
+  const sameInput = descendants(f.node('settings-providers'))
+    .find(item => item.id === 'settings-provider-' + added.key + '-api-key');
+  assert.equal(sameInput, apiKeyInput, 'auto-discovery patches models in-place without rebuilding card');
+  assert.equal(sameInput.value, oneTimeSecret, 'pasted password bullets remain visible');
+
+  // Pasting again once a model already exists must not re-run auto-discovery.
+  sameInput.dispatch('paste', {clipboardData: {getData: () => 'sk-second-key'}});
+  sameInput.value = 'sk-second-key';
+  sameInput.oninput({target: sameInput});
+  await flush();
+  assert.equal(discoverCalls(f).length, 1);
+});
+
+test('paste auto-discovery redacts errors, ignores stale replies/401, and cleans up paste timers safely', async t => {
+  const pending = deferred();
+  const f = fixture(t, {
+    capabilities: [...SETTINGS_CAPABILITIES, MODEL_DISCOVERY_CAPABILITY, 'provider.settings.credentials'],
+    discover: () => pending.promise,
+  });
+  await f.view.load();
+  f.view.addProviderPreset('openai');
+  const added = f.view.draft().providers[1];
+  const apiKeyInput = descendants(f.node('settings-providers'))
+    .find(item => item.id === 'settings-provider-' + added.key + '-api-key');
+
+  // Newline-only paste leaves password value empty and must never pollute pendingKeys.
+  apiKeyInput.value = '';
+  apiKeyInput.dispatch('paste', {clipboardData: {getData: () => '\r\n'}});
+  await new Promise(resolve => setTimeout(resolve, 15));
+  assert.equal(discoverCalls(f).length, 0);
+
+  // Preset has explicit base_url, so pasting immediately starts auto-discovery.
+  apiKeyInput.dispatch('paste', {clipboardData: {getData: () => oneTimeSecret}});
+  apiKeyInput.value = oneTimeSecret;
+  apiKeyInput.oninput({target: apiKeyInput});
+  assert.equal(discoverCalls(f).length, 1);
+  // Editing base_url invalidates the in-flight auto-discovery reply.
+  f.view.updateProviderField(added.key, 'base_url', 'https://api.example.com/v2');
+  pending.resolve(success('openai', [row('stale-model', 'Stale')]));
+  await flush();
+  assert.equal(added.models.length, 0);
+
+  // Pending paste timer cancelled on close() cannot resurrect secrets or call discover.
+  const apiKeyAfter = descendants(f.node('settings-providers'))
+    .find(item => item.id === 'settings-provider-' + added.key + '-api-key');
+  apiKeyAfter.value = 'sk-should-not-leak';
+  apiKeyAfter.dispatch('paste', {clipboardData: {getData: () => 'sk-should-not-leak'}});
+  f.view.close(true);
+  await new Promise(resolve => setTimeout(resolve, 15));
+  assert.equal(discoverCalls(f).length, 1);
+
+  // Stale 401 from a previous connection epoch must not call onError / log out active session.
+  const stale401 = deferred();
+  const f401 = fixture(t, {
+    capabilities: [...SETTINGS_CAPABILITIES, MODEL_DISCOVERY_CAPABILITY, 'provider.settings.credentials'],
+    discover: () => stale401.promise,
+  });
+  await f401.view.load();
+  f401.view.addProviderPreset('openai');
+  const p401 = f401.view.draft().providers[1];
+  const in401 = descendants(f401.node('settings-providers'))
+    .find(item => item.id === 'settings-provider-' + p401.key + '-api-key');
+  in401.value = oneTimeSecret;
+  in401.oninput({target: in401, inputType: 'insertFromPaste'});
+  f401.state.connectionEpoch += 1;
+  const err401 = new Error('raw-secret-401-body'); err401.status = 401;
+  stale401.reject(err401);
+  await flush();
+  assert.equal(f401.errors.length, 0, 'stale 401 must not trigger logout/onError');
+
+  // Error redaction keeps the pasted key out of status text while leaving save available.
+  const fErr = fixture(t, {
+    capabilities: [...SETTINGS_CAPABILITIES, MODEL_DISCOVERY_CAPABILITY, 'provider.settings.credentials'],
+    discover: params => { throw new Error('rejected ' + params.api_key); },
+  });
+  await fErr.view.load();
+  fErr.view.addProviderPreset('openai');
+  const addedErr = fErr.view.draft().providers[1];
+  const errInput = descendants(fErr.node('settings-providers'))
+    .find(item => item.id === 'settings-provider-' + addedErr.key + '-api-key');
+  errInput.dispatch('paste', {clipboardData: {getData: () => oneTimeSecret}});
+  errInput.value = oneTimeSecret;
+  errInput.oninput({target: errInput});
+  await flush();
+  assert.equal(addedErr.models.length, 0);
+  assert.match(fErr.node('settings-status').textContent, /自动检测模型未成功/);
+  assert.equal(fErr.node('settings-status').textContent.includes(oneTimeSecret), false);
 });
 
 test('one-time key local validation rejects empty, blank, control and oversized values before RPC', async t => {

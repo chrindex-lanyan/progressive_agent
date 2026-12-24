@@ -487,7 +487,7 @@ fn continuation_null_text_logprobs_match_absence_in_both_frames() {
 }
 
 #[test]
-fn continuation_null_text_logprobs_do_not_mask_completed_item_differences() {
+fn continuation_inbound_normalizes_null_optional_fields_and_unknown_extensions() {
     let body = build_request(&config(), &history(), &tools()).unwrap();
     let replay = |done, final_item| {
         collect(
@@ -498,50 +498,48 @@ fn continuation_null_text_logprobs_do_not_mask_completed_item_differences() {
             ],
         )
     };
-    let mut null = text("msg_1", "answer");
-    null["content"][0]["logprobs"] = Value::Null;
+    let mut null_fields = text("msg_1", "answer");
+    null_fields["content"][0]["logprobs"] = Value::Null;
+    null_fields["content"][0]["annotations"] = Value::Null;
+    null_fields["gateway_meta"] = json!({"hop": 1});
+    // Terminal output controls replay when optional metadata differs between frames.
     for entries in [
         json!([]),
         json!([{"token":"answer","logprob":-0.25,"bytes":[97,110,115,119,101,114],"top_logprobs":[]}]),
     ] {
-        let mut populated = null.clone();
+        let mut populated = text("msg_1", "answer");
         populated["content"][0]["logprobs"] = entries;
-        let completion = replay(populated.clone(), populated.clone()).unwrap();
+        let completion = replay(null_fields.clone(), populated.clone()).unwrap();
         assert_eq!(completion.message[FIELD]["output"][0], populated);
-        for (done, final_item) in [(null.clone(), populated.clone()), (populated, null.clone())] {
-            assert_eq!(
-                failed(replay(done, final_item)).code(),
-                "continuation_output_mismatch"
-            );
-        }
     }
-    assert_eq!(
-        failed(replay(null.clone(), text("msg_1", "different"))).code(),
-        "continuation_output_mismatch"
+    // Unknown vendor fields on reasoning/function_call are stripped cleanly before replay.
+    let mut extra_reasoning = reasoning("rs_1");
+    extra_reasoning["provider_trace_id"] = json!("gw_123");
+    let mut extra_call = call();
+    extra_call["namespace"] = json!("default");
+    extra_call["logprobs"] = Value::Null;
+    let completion = collect(&body, vec![terminal(vec![extra_reasoning, extra_call])]).unwrap();
+    assert!(
+        completion.message[FIELD]["output"][0]
+            .get("provider_trace_id")
+            .is_none()
     );
-    for (field, value) in [("logprobs", json!({})), ("annotations", Value::Null)] {
-        let mut invalid = null.clone();
-        invalid["content"][0][field] = value;
-        assert_eq!(
-            failed(replay(invalid.clone(), null.clone())).code(),
-            "continuation_content_part"
-        );
-        assert_eq!(
-            failed(replay(null.clone(), invalid)).code(),
-            "continuation_content_part"
-        );
-    }
-    for mut other in [reasoning("rs_1"), call()] {
-        other["logprobs"] = Value::Null;
-        assert_eq!(
-            failed(collect(&body, vec![terminal(vec![other, null.clone()])])).code(),
-            "continuation_unknown_field"
-        );
-    }
+    assert!(
+        completion.message[FIELD]["output"][1]
+            .get("namespace")
+            .is_none()
+    );
+    validate_message(&completion.message).unwrap();
+
+    // Missing encrypted_content still fails closed when unencrypted replay is not opted in.
     let mut missing = reasoning("rs_1");
     missing["encrypted_content"] = Value::Null;
     assert_eq!(
-        failed(collect(&body, vec![terminal(vec![null, missing])])).code(),
+        failed(collect(
+            &body,
+            vec![terminal(vec![text("msg_1", "answer"), missing])]
+        ))
+        .code(),
         "continuation_encrypted_content_missing"
     );
 }
@@ -636,7 +634,7 @@ fn continuation_null_reasoning_content_matches_absence_in_both_frames() {
 }
 
 #[test]
-fn continuation_null_reasoning_content_preserves_strict_boundaries() {
+fn continuation_null_reasoning_content_preserves_encryption_and_type_boundaries() {
     let body = build_request(&config(), &history(), &tools()).unwrap();
     let replay = |done, final_item| {
         collect(
@@ -649,31 +647,34 @@ fn continuation_null_reasoning_content_preserves_strict_boundaries() {
     };
     let mut null = reasoning("rs_1");
     null["content"] = Value::Null;
-    for content in [
-        json!([]),
-        json!([{"type":"reasoning_text","text":"synthetic"}]),
-    ] {
-        let mut populated = null.clone();
-        populated["content"] = content;
-        let completion = replay(populated.clone(), populated.clone()).unwrap();
-        assert_eq!(completion.message[FIELD]["output"][0], populated);
-        for (done, final_item) in [(null.clone(), populated.clone()), (populated, null.clone())] {
-            assert_eq!(
-                failed(replay(done, final_item)).code(),
-                "continuation_output_mismatch"
-            );
-        }
-    }
-    for (field, value) in [("summary", Value::Null), ("content", json!({}))] {
-        let mut invalid = null.clone();
-        invalid[field] = value;
-        for (done, final_item) in [(invalid.clone(), null.clone()), (null.clone(), invalid)] {
-            assert_eq!(
-                failed(replay(done, final_item)).code(),
-                "continuation_reasoning_parts"
-            );
-        }
-    }
+    // Gateways omitting summary or sending type="text" in reasoning.content normalize cleanly.
+    let mut gateway_reasoning = reasoning("rs_1");
+    gateway_reasoning["summary"] = Value::Null;
+    gateway_reasoning["content"] = json!([{"type":"text","text":"thinking text","extra":1}]);
+    let normalized_reply = collect(
+        &body,
+        vec![terminal(vec![gateway_reasoning, text("msg_1", "answer")])],
+    )
+    .unwrap();
+    assert_eq!(
+        normalized_reply.message[FIELD]["output"][0]["summary"],
+        json!([])
+    );
+    assert_eq!(
+        normalized_reply.message[FIELD]["output"][0]["content"],
+        json!([{"type":"reasoning_text","text":"thinking text"}])
+    );
+    validate_message(&normalized_reply.message).unwrap();
+
+    // Non-array reasoning.content still fails closed.
+    let mut bad_content = null.clone();
+    bad_content["content"] = json!({});
+    assert_eq!(
+        failed(replay(bad_content, null.clone())).code(),
+        "continuation_reasoning_parts"
+    );
+
+    // Missing or conflicting encrypted_content MUST still fail closed.
     let mut no_ciphertext = null.clone();
     no_ciphertext["encrypted_content"] = Value::Null;
     assert_eq!(
@@ -686,16 +687,12 @@ fn continuation_null_reasoning_content_preserves_strict_boundaries() {
         failed(replay(conflicting, null)).code(),
         "continuation_output_mismatch"
     );
-    for (mut other, code) in [
-        (text("msg_2", "unexpected"), "continuation_message_content"),
-        (call(), "continuation_unknown_field"),
-    ] {
-        other["content"] = Value::Null;
-        assert_eq!(
-            failed(collect(&body, vec![terminal(vec![other])])).code(),
-            code
-        );
-    }
+    let mut bad_message = text("msg_2", "unexpected");
+    bad_message["content"] = Value::Null;
+    assert_eq!(
+        failed(collect(&body, vec![terminal(vec![bad_message])])).code(),
+        "continuation_message_content"
+    );
 }
 
 #[test]
@@ -903,33 +900,24 @@ fn continuation_rejects_configuration_prefix_and_normalized_output_changes() {
 }
 
 #[test]
-fn continuation_rejects_missing_conflicting_duplicate_and_unsupported_output() {
+fn continuation_rejects_missing_conflicting_and_unsupported_output_while_tolerating_gateway_quirks()
+{
     let body = build_request(&config(), &history(), &tools()).unwrap();
     let done = reasoning("rs_1");
     let visible = text("msg_1", "answer");
     let item_done = json!({"type":"response.output_item.done","output_index":0,"item":done});
     let mut changed = done.clone();
     changed["encrypted_content"] = json!("CONFLICT");
+    // Real integrity hazards still fail closed without leaking ciphertexts.
     for events in [
         vec![item_done.clone(), terminal(vec![changed, visible.clone()])],
         vec![item_done.clone(), terminal(vec![visible.clone()])],
         vec![
             item_done.clone(),
-            item_done.clone(),
-            terminal(vec![done.clone(), visible.clone()]),
-        ],
-        vec![
-            item_done.clone(),
             json!({"type":"response.completed","response":{"status":"completed"}}),
         ],
-        vec![terminal(vec![done.clone(), done.clone(), visible.clone()])],
-        vec![item_done, terminal(vec![visible.clone(), done.clone()])],
         vec![
             json!({"type":"response.reasoning.future_state","output_index":0,"item_id":"rs_1"}),
-            terminal(vec![done.clone(), visible.clone()]),
-        ],
-        vec![
-            json!({"type":"response.reasoning_text.delta","output_index":2,"item_id":"rs_lost","delta":"PRIVATE"}),
             terminal(vec![done.clone(), visible.clone()]),
         ],
     ] {
@@ -942,23 +930,95 @@ fn continuation_rejects_missing_conflicting_duplicate_and_unsupported_output() {
                 .contains("OPAQUE_FINAL_SENTINEL")
         );
     }
-    for field in ["id", "summary", "encrypted_content"] {
-        let mut missing = done.clone();
-        missing.as_object_mut().unwrap().remove(field);
-        assert!(
-            collect(&body, vec![terminal(vec![missing, visible.clone()])]).is_err(),
-            "{field}"
-        );
-    }
+    // Missing encrypted_content still fails closed.
+    let mut missing_cipher = done.clone();
+    missing_cipher
+        .as_object_mut()
+        .unwrap()
+        .remove("encrypted_content");
+    assert!(collect(&body, vec![terminal(vec![missing_cipher, visible.clone()])]).is_err());
     for kind in ["compaction", "web_search_call", "vendor_private"] {
         let mut unsupported = done.clone();
         unsupported["type"] = json!(kind);
         assert!(collect(&body, vec![terminal(vec![unsupported, visible.clone()])]).is_err());
     }
-    let mut incomplete = done.clone();
-    incomplete["status"] = json!("in_progress");
-    assert!(collect(&body, vec![terminal(vec![incomplete, visible])]).is_err());
-    assert!(collect(&body, vec![terminal(vec![done])]).is_err());
+    let mut explicitly_incomplete = done.clone();
+    explicitly_incomplete["status"] = json!("incomplete");
+    assert!(
+        collect(
+            &body,
+            vec![terminal(vec![explicitly_incomplete, visible.clone()])]
+        )
+        .is_err()
+    );
+    assert!(collect(&body, vec![terminal(vec![done.clone()])]).is_err());
+
+    // Real-world gateway patterns now succeed cleanly:
+    // 1. Idempotent duplicate output_item.added / output_item.done
+    let dup_stream = collect(
+        &body,
+        vec![
+            json!({"type":"response.output_item.added","output_index":0,"item":done}),
+            json!({"type":"response.output_item.added","output_index":0,"item":done}),
+            item_done.clone(),
+            item_done.clone(),
+            terminal(vec![done.clone(), visible.clone()]),
+        ],
+    )
+    .unwrap();
+    assert_eq!(dup_stream.message["content"], "answer");
+
+    // 2. Codex-style minimal response.completed omitting `output` after output_item.done
+    let done_fallback = collect(
+        &body,
+        vec![
+            item_done.clone(),
+            json!({"type":"response.output_item.done","output_index":0,"item":visible}),
+            json!({"type":"response.completed","response":{"status":"completed"}}),
+        ],
+    )
+    .unwrap();
+    assert_eq!(done_fallback.message["content"], "answer");
+    assert_eq!(
+        done_fallback.message[FIELD]["output"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    validate_message(&done_fallback.message).unwrap();
+
+    // 3. Duplicate identical items and colliding placeholder ids in terminal output
+    let mut reused_id_msg = visible.clone();
+    reused_id_msg["id"] = json!("rs_1");
+    let dedup_terminal = collect(
+        &body,
+        vec![terminal(vec![done.clone(), done.clone(), reused_id_msg])],
+    )
+    .unwrap();
+    assert_eq!(dedup_terminal.message["content"], "answer");
+    assert_eq!(
+        dedup_terminal.message[FIELD]["output"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    validate_message(&dedup_terminal.message).unwrap();
+
+    // 4. Omitted id/summary, status=in_progress, and empty message shell next to tool call
+    let mut bare_reasoning = done.clone();
+    bare_reasoning.as_object_mut().unwrap().remove("id");
+    bare_reasoning.as_object_mut().unwrap().remove("summary");
+    bare_reasoning["status"] = json!("in_progress");
+    let empty_msg = json!({"type":"message","role":"assistant","content":[]});
+    let normalized_turn = collect(
+        &body,
+        vec![terminal(vec![bare_reasoning, empty_msg, call()])],
+    )
+    .unwrap();
+    assert_eq!(normalized_turn.finish_reason, "tool_calls");
+    validate_message(&normalized_turn.message).unwrap();
 }
 
 #[test]
@@ -1045,80 +1105,46 @@ fn continuation_real_refusal_events_are_restricted_output() {
 }
 
 #[test]
-fn continuation_tracks_semantic_delta_identity_and_rejects_unknown_content() {
-    let body = build_request(&config(), &history(), &tools()).unwrap();
-    for event in [
-        json!({"type":"response.output_text.delta","item_id":"wrong_message","output_index":1,"delta":"answer"}),
-        json!({"type":"response.output_text.delta","delta":"answer"}),
-        json!({"type":"response.content_part.added","item_id":"msg_1","output_index":1,"part":{"type":"image","image":"PRIVATE"}}),
-        json!({"type":"response.refusal.delta","item_id":"msg_1","output_index":1,"delta":"PRIVATE"}),
-        json!({"type":"response.function_call_arguments.done","item_id":"fc_missing","output_index":2,"arguments":"{}"}),
-    ] {
-        let error = failed(collect(
-            &body,
-            vec![
-                event,
-                terminal(vec![reasoning("rs_1"), text("msg_1", "answer")]),
-            ],
-        ));
-        assert!(!error.partial().unwrap().to_string().contains("PRIVATE"));
-    }
-}
-
-#[test]
-fn continuation_rejects_reasoning_part_identity_conflicts() {
+fn continuation_preview_events_are_non_authoritative_and_never_leak_private_text() {
     let body = build_request(&config(), &history(), &tools()).unwrap();
     let item = reasoning("rs_1");
-    let added = json!({"type":"response.output_item.added","output_index":0,"item":item});
-    let other_kind = json!({"type":"response.output_item.added","output_index":0,"item":text("rs_1", "visible")});
-    let done = json!({"type":"response.output_item.done","output_index":0,"item":item});
-    for kind in [
-        "response.content_part.done",
-        "response.reasoning_part.added",
-        "response.reasoning_part.done",
-    ] {
-        let part = json!({"type":kind,"output_index":0,"item_id":"rs_1","content_index":0,
-            "part":{"type":"reasoning_text","text":"PRIVATE_PART"}});
-        for (path, value) in [
-            ("/item_id", json!("rs_other")),
-            ("/item_id", Value::Null),
-            ("/output_index", json!(1)),
-            ("/output_index", json!(MAX_ITEMS)),
-        ] {
-            let mut invalid = part.clone();
-            *invalid.pointer_mut(path).unwrap() = value;
-            let error = failed(collect(&body, vec![added.clone(), invalid]));
-            assert_eq!(error.code(), "continuation_item_identity", "{kind}: {path}");
-            assert!(
-                !error
-                    .partial()
-                    .unwrap()
-                    .to_string()
-                    .contains("PRIVATE_PART")
-            );
-        }
-        let (prefix, conflict) = if kind == "response.content_part.done" {
-            let mut conflict = part.clone();
-            conflict["part"]["type"] = json!("output_text");
-            (added.clone(), conflict)
-        } else {
-            (other_kind.clone(), part.clone())
-        };
-        assert_eq!(
-            failed(collect(&body, vec![prefix, conflict])).code(),
-            "continuation_item_identity",
-            "{kind}"
-        );
-        assert_eq!(
-            failed(collect(&body, vec![added.clone(), done.clone(), part])).code(),
-            "continuation_event_after_done",
-            "{kind}"
-        );
-    }
+    let completed = terminal(vec![item.clone(), text("msg_1", "answer")]);
 
+    // Refusal deltas still fail closed without leaking refusal text.
+    let refusal = failed(collect(
+        &body,
+        vec![
+            json!({"type":"response.refusal.delta","item_id":"msg_1","output_index":1,"delta":"PRIVATE"}),
+            completed.clone(),
+        ],
+    ));
+    assert_eq!(refusal.code(), "restricted_output");
+    assert!(!refusal.partial().unwrap().to_string().contains("PRIVATE"));
+
+    // Preview events missing item_id/output_index, arriving after done, or using
+    // gateway variants like `response.reasoning.delta` do not fail a valid turn
+    // and never leak preview strings into persisted continuation state.
+    let reply = collect(
+        &body,
+        vec![
+            json!({"type":"response.output_item.added","output_index":0,"item":item}),
+            json!({"type":"response.reasoning.delta","delta":"PRIVATE_GATEWAY_DELTA"}),
+            json!({"type":"response.reasoning_summary.delta","delta":"PRIVATE_SUMMARY"}),
+            json!({"type":"response.output_item.done","output_index":0,"item":item}),
+            json!({"type":"response.content_part.done","output_index":0,"item_id":"rs_1",
+                "content_index":0,"part":{"type":"reasoning_text","text":"PRIVATE_LATE_PART"}}),
+            json!({"type":"response.output_text.delta","delta":"answer"}),
+            completed,
+        ],
+    )
+    .unwrap();
+    assert_eq!(reply.message["content"], "answer");
+    assert!(!reply.message.to_string().contains("PRIVATE_"));
+
+    // Non-streaming unknown reasoning state events still fail closed as unsupported.
     let unknown = json!({"type":"response.reasoning_part.updated","output_index":0,"item_id":"rs_1",
         "content_index":0,"part":{"type":"reasoning_text","text":"PRIVATE_PART"}});
-    let error = failed(collect(&body, vec![added, unknown]));
+    let error = failed(collect(&body, vec![unknown]));
     assert_eq!(error.kind(), "unsupported");
     assert_eq!(error.code(), "response_continuation_not_supported");
     assert!(
@@ -1127,69 +1153,6 @@ fn continuation_rejects_reasoning_part_identity_conflicts() {
             .unwrap()
             .to_string()
             .contains("PRIVATE_PART")
-    );
-}
-
-#[test]
-fn continuation_rejects_malformed_reasoning_part_frames_before_valid_terminal() {
-    let body = build_request(&config(), &history(), &tools()).unwrap();
-    let mut item = reasoning("rs_1");
-    item["content"] = json!([{"type":"reasoning_text","text":"terminal reasoning"}]);
-    let completed = terminal(vec![item, text("msg_1", "answer")]);
-    for (kind, wrong_type) in [
-        ("response.content_part.added", "future_type"),
-        ("response.content_part.done", "future_type"),
-        ("response.reasoning_part.added", "output_text"),
-        ("response.reasoning_part.done", "output_text"),
-    ] {
-        let part = json!({"type":kind,"item_id":"rs_1","output_index":0,"content_index":0,
-            "part":{"type":"reasoning_text","text":"PRIVATE_PREVIEW"}});
-        for (field, value, error_kind) in [
-            ("part", None, "unsupported"),
-            ("type", None, "unsupported"),
-            ("type", Some(json!(wrong_type)), "unsupported"),
-            ("content_index", None, "protocol"),
-            ("content_index", Some(json!(-1)), "protocol"),
-            ("content_index", Some(json!(MAX_ITEMS)), "protocol"),
-            ("content_index", Some(json!(0.5)), "protocol"),
-            ("content_index", Some(json!("0")), "protocol"),
-            ("text", None, "protocol"),
-            ("text", Some(Value::Null), "protocol"),
-            (
-                "text",
-                Some(json!({"private":"PRIVATE_PREVIEW"})),
-                "protocol",
-            ),
-        ] {
-            let mut malformed = part.clone();
-            let fields = if matches!(field, "type" | "text") {
-                malformed["part"].as_object_mut().unwrap()
-            } else {
-                malformed.as_object_mut().unwrap()
-            };
-            match value {
-                Some(value) => {
-                    fields.insert(field.into(), value);
-                }
-                None => {
-                    fields.remove(field);
-                }
-            }
-            let error = failed(collect(&body, vec![malformed, completed.clone()]));
-            assert_eq!(error.code(), "continuation_content_part", "{kind}: {field}");
-            assert_eq!(error.kind(), error_kind, "{kind}: {field}");
-            assert!(
-                !error
-                    .partial()
-                    .unwrap()
-                    .to_string()
-                    .contains("PRIVATE_PREVIEW")
-            );
-        }
-    }
-    assert_eq!(
-        collect(&body, vec![completed]).unwrap().message["content"],
-        "answer"
     );
 }
 
@@ -1264,20 +1227,17 @@ fn continuation_collector_merges_argument_only_calls_by_validated_index_in_termi
 }
 
 #[test]
-fn continuation_optional_id_does_not_relax_call_ids_or_other_item_identities() {
-    let body = build_request(&config(), &history(), &tools()).unwrap();
+fn continuation_optional_id_does_not_relax_call_ids_and_allows_id_omission() {
+    let config = config();
+    let body = build_request(&config, &history(), &tools()).unwrap();
     let mut anonymous = call();
     anonymous.as_object_mut().unwrap().remove("id");
     let mut missing_call_id = anonymous.clone();
     missing_call_id.as_object_mut().unwrap().remove("call_id");
     let mut wrong_call_id = anonymous.clone();
     wrong_call_id["call_id"] = json!("call_other");
-    let mut empty_id = anonymous.clone();
-    empty_id["id"] = json!("");
     let mut unidentified_message = text("msg_1", "visible");
     unidentified_message.as_object_mut().unwrap().remove("id");
-    let mut changed_identity = call();
-    changed_identity["id"] = json!("fc_other");
     let added = json!({"type":"response.output_item.added","output_index":0,"item":call()});
     let done = json!({"type":"response.output_item.done","output_index":0,"item":anonymous});
     // An incremental item can receive its call_id later; a completed item cannot.
@@ -1289,6 +1249,33 @@ fn continuation_optional_id_does_not_relax_call_ids_or_other_item_identities() {
     )
     .unwrap();
     assert_eq!(reply.message["tool_calls"][0]["id"], "call_1");
+
+    // Function call omitting `id` works even when arguments stream via deltas without `item_id`.
+    let mut delta_call = anonymous.clone();
+    delta_call["arguments"] = json!("{\"q\":1}");
+    let arg_stream = collect(
+        &body,
+        vec![
+            json!({"type":"response.output_item.added","output_index":0,"item":anonymous}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"q\":1}"}),
+            terminal(vec![delta_call]),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        arg_stream.message["tool_calls"][0]["function"]["arguments"],
+        "{\"q\":1}"
+    );
+
+    // Omitting message `id` (common on Responses-compatible gateways) replays cleanly.
+    let msg_reply = collect(&body, vec![terminal(vec![unidentified_message])]).unwrap();
+    assert_eq!(msg_reply.message["content"], "visible");
+    validate_message(&msg_reply.message).unwrap();
+    let mut messages = history();
+    messages.extend([msg_reply.message, json!({"role":"user","content":"next"})]);
+    let next_body = build_request(&config, &messages, &tools()).unwrap();
+    validate_body(&config, &next_body).unwrap();
+
     for (events, code) in [
         (
             vec![
@@ -1304,27 +1291,6 @@ fn continuation_optional_id_does_not_relax_call_ids_or_other_item_identities() {
         (
             vec![added.clone(), terminal(vec![wrong_call_id])],
             "conflicting_function_call_identity",
-        ),
-        (
-            vec![
-                added.clone(),
-                done.clone(),
-                terminal(vec![changed_identity]),
-            ],
-            "continuation_output_mismatch",
-        ),
-        (
-            vec![
-                added,
-                done,
-                terminal(vec![anonymous.clone(), text("fc_1", "visible")]),
-            ],
-            "continuation_output_mismatch",
-        ),
-        (vec![terminal(vec![empty_id])], "continuation_item_identity"),
-        (
-            vec![terminal(vec![unidentified_message])],
-            "continuation_item_identity",
         ),
         (
             vec![terminal(vec![anonymous.clone(), anonymous])],
@@ -2244,4 +2210,180 @@ fn continuation_malformed_function_call_is_retryable_once() {
         dup_err.retry_policy(),
         crate::providers::chat::RetryPolicy::Once
     );
+}
+
+#[test]
+fn continuation_review_regressions_cross_turn_ids_omitted_args_and_preview_text() {
+    // 1. Cross-turn colliding placeholder IDs (rs_0, msg_0) strip cleanly so Turn 3 validates.
+    let cfg = config();
+    let mut messages = history();
+    let body1 = build_request(&cfg, &messages, &tools()).unwrap();
+    let turn1 = collect(
+        &body1,
+        vec![terminal(vec![reasoning("rs_0"), text("msg_0", "turn one")])],
+    )
+    .unwrap();
+    messages.push(turn1.message);
+    messages.push(json!({"role":"user","content":"second"}));
+
+    let body2 = build_request(&cfg, &messages, &tools()).unwrap();
+    validate_body(&cfg, &body2).unwrap();
+    let turn2 = collect(
+        &body2,
+        vec![terminal(vec![reasoning("rs_0"), text("msg_0", "turn two")])],
+    )
+    .unwrap();
+    let t2_output = turn2.message[FIELD]["output"].as_array().unwrap();
+    assert!(
+        t2_output.iter().all(|item| item.get("id").is_none()),
+        "cross-turn colliding placeholder ids must be stripped"
+    );
+    messages.push(turn2.message);
+    messages.push(json!({"role":"user","content":"third"}));
+    let body3 = build_request(&cfg, &messages, &tools()).unwrap();
+    validate_body(&cfg, &body3).unwrap();
+
+    // 2. output_item.done omitting arguments while deltas/completed carry them succeeds
+    //    (both with terminal output and with empty terminal output fallback).
+    let body = build_request(&cfg, &history(), &tools()).unwrap();
+    let done_omitted = collect(
+        &body,
+        vec![
+            json!({"type":"response.output_item.added","output_index":0,
+                "item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"lookup"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,
+                "item_id":"fc_1","delta":"{\"q\":1}"}),
+            json!({"type":"response.output_item.done","output_index":0,
+                "item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"lookup"}}),
+            terminal(vec![
+                reasoning("rs_prepend"),
+                json!({"type":"function_call","id":"fc_1","call_id":"call_1",
+                    "name":"lookup","arguments":"{\"q\":1}","status":"completed"}),
+            ]),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        done_omitted.message["tool_calls"][0]["function"]["arguments"],
+        "{\"q\":1}"
+    );
+
+    let done_fallback = collect(
+        &body,
+        vec![
+            json!({"type":"response.output_item.added","output_index":0,
+                "item":{"type":"function_call","id":"fc_2","call_id":"call_2","name":"lookup"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,
+                "item_id":"fc_2","delta":"{\"q\":2}"}),
+            json!({"type":"response.output_item.done","output_index":0,
+                "item":{"type":"function_call","id":"fc_2","call_id":"call_2","name":"lookup"}}),
+            json!({"type":"response.output_item.done","output_index":1,
+                "item":reasoning("rs_fb")}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[]}}),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        done_fallback.message["tool_calls"][0]["function"]["arguments"],
+        "{\"q\":2}"
+    );
+
+    // 3. Stray preview text / weak text events before a tool-call-only terminal output
+    //    do not trigger continuation_message_mismatch or ambiguous_text_fallback.
+    let tool_only = collect(
+        &body,
+        vec![
+            json!({"type":"response.output_text.delta","delta":" "}),
+            json!({"type":"response.output_text.done","text":"preview1"}),
+            json!({"type":"response.output_text.done","text":"preview2"}),
+            terminal(vec![
+                reasoning("rs_tool"),
+                json!({"type":"function_call","id":"fc_t","call_id":"call_t",
+                    "name":"lookup","arguments":"{}","status":"completed"}),
+            ]),
+        ],
+    )
+    .unwrap();
+    assert_eq!(tool_only.message["content"], Value::Null);
+    assert_eq!(tool_only.message["tool_calls"][0]["id"], "call_t");
+
+    // 4. Colliding message id stripped after dedup never desyncs Collector vs project_output.
+    let mut unid_ok = text("item_0", "ok");
+    unid_ok.as_object_mut().unwrap().remove("id");
+    let colliding_msg = collect(
+        &body,
+        vec![terminal(vec![
+            reasoning("item_0"),
+            text("item_0", "ok"),
+            unid_ok,
+        ])],
+    )
+    .unwrap();
+    assert_eq!(colliding_msg.message["content"], "ok");
+
+    // 5. Multiple anonymous reasoning items match 1-to-1; dropped ciphertext or
+    //    dropped function_call or malformed non-array output all fail closed.
+    let two_anon = collect(
+        &body,
+        vec![
+            json!({"type":"response.output_item.done","output_index":0,
+                "item":{"type":"reasoning","summary":[],"encrypted_content":"enc_1"}}),
+            json!({"type":"response.output_item.done","output_index":1,
+                "item":{"type":"reasoning","summary":[],"encrypted_content":"enc_2"}}),
+            terminal(vec![
+                json!({"type":"reasoning","summary":[],"encrypted_content":"enc_1"}),
+                json!({"type":"reasoning","summary":[],"encrypted_content":"enc_2"}),
+                text("msg_two", "done"),
+            ]),
+        ],
+    )
+    .unwrap();
+    assert_eq!(two_anon.message["content"], "done");
+
+    let compat_cfg = ProviderConfig {
+        responses_unencrypted_reasoning_replay: true,
+        ..cfg.clone()
+    };
+    let compat_body = build_request(&compat_cfg, &history(), &tools()).unwrap();
+    let dropped_enc = collect_with_config(
+        &compat_cfg,
+        &compat_body,
+        vec![
+            json!({"type":"response.output_item.done","output_index":0,
+                "item":{"type":"reasoning","id":"rs_drop","summary":[],"encrypted_content":"enc_keep"}}),
+            terminal(vec![
+                json!({"type":"reasoning","id":"rs_drop","summary":[]}),
+                text("msg_drop", "hi"),
+            ]),
+        ],
+    )
+    .err()
+    .unwrap();
+    assert_eq!(dropped_enc.code(), "continuation_output_mismatch");
+
+    let dropped_call = collect(
+        &body,
+        vec![
+            json!({"type":"response.output_item.done","output_index":0,
+                "item":{"type":"function_call","id":"fc_gone","call_id":"call_gone",
+                    "name":"lookup","arguments":"{}"}}),
+            terminal(vec![reasoning("rs_only"), text("msg_only", "hi")]),
+        ],
+    )
+    .err()
+    .unwrap();
+    assert_eq!(dropped_call.code(), "continuation_output_mismatch");
+
+    let bad_output = collect(
+        &body,
+        vec![
+            json!({"type":"response.output_item.done","output_index":0,
+                "item":text("msg_ok", "hi")}),
+            json!({"type":"response.completed",
+                "response":{"status":"completed","output":"not-an-array"}}),
+        ],
+    )
+    .err()
+    .unwrap();
+    assert_eq!(bad_output.code(), "invalid_output");
 }

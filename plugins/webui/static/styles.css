@@ -262,7 +262,7 @@ body[data-resizing="true"]{cursor:col-resize;-webkit-user-select:none;user-selec
 .run-failure-notice{overflow-wrap:anywhere}
 
 /* Conversation transcript & editorial reading flow */
-.conversation-stage{position:relative;flex:1;min-height:0;display:flex;flex-direction:column}
+.conversation-stage{position:relative;isolation:isolate;flex:1;min-height:0;display:flex;flex-direction:column}
 .conversation-scroll{flex:1;min-height:0;overflow-x:hidden;overflow-y:auto;overflow-anchor:none;padding:18px var(--pad-x) 28px;background:var(--paper);scrollbar-gutter:stable}
 #transcript-list{max-width:var(--measure-chat);margin:0 auto;width:100%}
 .conversation-empty{max-width:34rem;margin:0 auto;text-align:center;padding:84px 16px;color:var(--muted);font-size:15px}
@@ -503,7 +503,7 @@ pre{font-family:var(--font-mono);white-space:pre-wrap;overflow-wrap:anywhere;max
 .turn-work-edge:focus-visible{outline:2px solid var(--focus,var(--blue));outline-offset:2px}
 
 /* Right-edge turn ruler: latest 10 turns with top-edge fade, hover index tooltip & click-to-jump. */
-.turn-ruler{position:absolute;right:16px;top:calc(50% - 20px);transform:translateY(-50%);z-index:3;display:flex;flex-direction:column;align-items:flex-end;gap:2px;padding:6px 2px;pointer-events:auto;-webkit-user-select:none;user-select:none}
+.turn-ruler{position:absolute;right:16px;top:calc(50% - 20px);transform:translate3d(0,-50%,0);z-index:4;display:flex;flex-direction:column;align-items:flex-end;gap:2px;padding:6px 2px;pointer-events:auto;-webkit-user-select:none;user-select:none}
 .turn-ruler[hidden]{display:none}
 @media (min-width:721px){
   .conversation-stage:has(>.turn-ruler:not([hidden])) .conversation-scroll{padding-inline-end:max(var(--pad-x),48px)}
@@ -532,6 +532,12 @@ pre{font-family:var(--font-mono);white-space:pre-wrap;overflow-wrap:anywhere;max
 .turn-ruler-item.is-active .turn-ruler-tip-num{color:var(--blue)}
 .turn-ruler-tip-text{min-width:0;overflow:hidden;text-overflow:ellipsis;padding-block:1px;color:var(--muted-strong)}
 .turn-ruler-item:hover .turn-ruler-tip,.turn-ruler-item:focus-visible .turn-ruler-tip{opacity:1;visibility:visible;transform:translateY(-50%) translateX(0);transition:opacity var(--duration,140ms) var(--ease,ease),transform var(--duration,140ms) var(--ease,ease),visibility 0s}
+@media (min-width:961px) and (max-width:1150px){
+  .workspace:has(>#inspector:not([hidden])) .turn-ruler{right:376px}
+}
+@media (max-width:960px){
+  .workspace:has(>#inspector:not([hidden])) .turn-ruler{display:none}
+}
 @media (max-width:720px){
   .turn-ruler{display:none}
 }
@@ -4720,6 +4726,7 @@ div.settings-toggle-row{cursor:default}
 }
 :root[data-style="material-design"] .conversation-scroll{
   position:relative;
+  z-index:0;
   overscroll-behavior:contain;
 }
 @media(min-width:1151px){

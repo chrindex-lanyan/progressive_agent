@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use reqwest::header::{ACCEPT, AUTHORIZATION};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc::Sender;
 use tokio::time::Instant;
@@ -775,28 +775,85 @@ fn validate_flat_tools(tools: &[Value]) -> Result<(), ProviderError> {
 // Bounded streaming collector
 // ---------------------------------------------------------------------------
 
+/// Compare two serialized tool-call argument strings by JSON semantics so a
+/// gateway that re-marshals final arguments (whitespace, key order, escaping)
+/// is accepted while genuine argument truncation or conflict still fails closed.
+pub(super) fn arguments_match(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    let left_trimmed = left.trim();
+    let right_trimmed = right.trim();
+    if left_trimmed == right_trimmed {
+        return true;
+    }
+    let parse_or_empty = |trimmed: &str| {
+        if trimmed.is_empty() {
+            Ok(Value::Object(Map::new()))
+        } else {
+            serde_json::from_str::<Value>(trimmed)
+        }
+    };
+    match (parse_or_empty(left_trimmed), parse_or_empty(right_trimmed)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn is_plain_keepalive(data: &str) -> bool {
+    data.eq_ignore_ascii_case("ping")
+        || data.eq_ignore_ascii_case("keep-alive")
+        || data.eq_ignore_ascii_case("keepalive")
+        || data.eq_ignore_ascii_case("heartbeat")
+        || data.eq_ignore_ascii_case("ok")
+}
+
+fn is_json_keepalive(root: &Map<String, Value>) -> bool {
+    root.keys().all(|k| {
+        matches!(
+            k.as_str(),
+            "ping" | "keepalive" | "keep_alive" | "heartbeat"
+        )
+    })
+}
+
+fn extract_arguments_string(item: &Map<String, Value>) -> Result<Option<String>, ProviderError> {
+    match item.get("arguments") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(value @ (Value::Object(_) | Value::Array(_))) => serde_json::to_string(value)
+            .map(Some)
+            .map_err(|_| fail("protocol", "invalid_event_field")),
+        Some(_) => Err(fail("protocol", "invalid_event_field")),
+    }
+}
+
 #[derive(Default)]
 struct Call {
     item_id: Option<String>,
     output_index: Option<u64>,
+    terminal_order: Option<usize>,
     call_id: Option<String>,
     name: Option<String>,
     deltas: String,
+    added_arguments: Option<String>,
     done_arguments: Option<String>,
     arguments_seen: bool,
     done: bool,
 }
 
 impl Call {
-    /// Deltas win over a done fallback so a provider that echoes the complete
-    /// arguments after streaming them is never counted twice.
+    /// Prefer the authoritative completed arguments (validated to match any
+    /// streamed deltas semantically) so continuation replay matches verbatim.
     fn arguments(&self) -> String {
-        let raw = if self.arguments_seen {
+        let raw = if let Some(done) = self.done_arguments.as_deref() {
+            done
+        } else if self.arguments_seen {
             self.deltas.as_str()
         } else {
-            self.done_arguments.as_deref().unwrap_or("")
+            self.added_arguments.as_deref().unwrap_or("")
         };
-        if raw.is_empty() {
+        if raw.trim().is_empty() {
             "{}".to_owned()
         } else {
             raw.to_owned()
@@ -804,59 +861,53 @@ impl Call {
     }
 
     fn partial_arguments(&self) -> Option<String> {
-        if self.arguments_seen {
+        if let Some(done) = &self.done_arguments {
+            Some(done.clone())
+        } else if self.arguments_seen {
             Some(self.deltas.clone())
         } else {
-            self.done_arguments.clone()
+            self.added_arguments.clone()
         }
     }
 
     fn push_delta(&mut self, delta: &str) -> Result<(), ProviderError> {
         // Empty deltas carry no content and must not hide a later full done
-        // fallback. Nonempty deltas remain authoritative only while they agree
-        // with any complete arguments already carried by the item envelope.
+        // fallback. Non-authoritative `added_arguments` placeholders (e.g. `{}`)
+        // never lock subsequent streamed deltas.
         if delta.is_empty() {
             return Ok(());
         }
         self.deltas.push_str(delta);
         self.arguments_seen = true;
-        if self
-            .done_arguments
-            .as_deref()
-            .is_some_and(|expected| !expected.starts_with(self.deltas.as_str()))
-        {
-            return Err(tool_call_protocol_error("conflicting_function_arguments"));
-        }
         Ok(())
     }
 
     fn record_done_arguments(&mut self, arguments: &str) -> Result<(), ProviderError> {
-        if self.arguments_seen {
-            if self.deltas != arguments {
-                return Err(tool_call_protocol_error("conflicting_function_arguments"));
-            }
-        } else {
-            if self
-                .done_arguments
-                .as_deref()
-                .is_some_and(|previous| previous != arguments)
-            {
-                return Err(tool_call_protocol_error("conflicting_function_arguments"));
-            }
-            self.done_arguments = Some(arguments.to_owned());
+        if self.arguments_seen && !arguments_match(self.deltas.as_str(), arguments) {
+            return Err(tool_call_protocol_error("conflicting_function_arguments"));
         }
+        if self
+            .done_arguments
+            .as_deref()
+            .is_some_and(|previous| !arguments_match(previous, arguments))
+        {
+            return Err(tool_call_protocol_error("conflicting_function_arguments"));
+        }
+        self.done_arguments = Some(arguments.to_owned());
         Ok(())
     }
 }
+
+type TextDoneKey = (Option<String>, Option<u64>, Option<u64>);
 
 struct Collector {
     text_delta: String,
     text_done: String,
     text_item: String,
     text_completed: String,
-    text_done_events: HashSet<(Option<String>, Option<u64>, Option<u64>)>,
-    item_done_ids: HashSet<String>,
-    item_done_output_indices: HashSet<u64>,
+    text_done_events: HashMap<TextDoneKey, String>,
+    item_done_messages: HashSet<String>,
+    item_done_message_ids: HashMap<String, String>,
     weak_text_events: usize,
     refused: bool,
     calls: Vec<Call>,
@@ -876,9 +927,9 @@ impl Collector {
             text_done: String::new(),
             text_item: String::new(),
             text_completed: String::new(),
-            text_done_events: HashSet::new(),
-            item_done_ids: HashSet::new(),
-            item_done_output_indices: HashSet::new(),
+            text_done_events: HashMap::new(),
+            item_done_messages: HashSet::new(),
+            item_done_message_ids: HashMap::new(),
             weak_text_events: 0,
             refused: false,
             calls: Vec::new(),
@@ -906,34 +957,19 @@ impl Collector {
         Ok(collector)
     }
 
+    /// Authoritative completed representations win over streaming preview
+    /// buffers so gateways that skip partial deltas or omit `output_text.done`
+    /// on multi-item turns never lose text or fail spuriously.
     fn final_text(&self) -> String {
-        if !self.text_delta.is_empty() {
-            self.text_delta.clone()
-        } else if !self.text_done.is_empty() {
-            self.text_done.clone()
+        if !self.text_completed.is_empty() {
+            self.text_completed.clone()
         } else if !self.text_item.is_empty() {
             self.text_item.clone()
+        } else if !self.text_done.is_empty() {
+            self.text_done.clone()
         } else {
-            self.text_completed.clone()
+            self.text_delta.clone()
         }
-    }
-
-    fn validated_text(&self) -> Result<String, ProviderError> {
-        let text = self.final_text();
-        // Every available full-text representation must describe the same
-        // complete output. Otherwise choosing the most detailed source could
-        // silently drop another message item or save corrupted stream text.
-        for fallback in [
-            &self.text_delta,
-            &self.text_done,
-            &self.text_item,
-            &self.text_completed,
-        ] {
-            if !fallback.is_empty() && fallback != &text {
-                return Err(fail("protocol", "conflicting_text_fallback"));
-            }
-        }
-        Ok(text)
     }
 
     fn message(&self) -> Value {
@@ -990,8 +1026,8 @@ impl Collector {
 
     fn event_inner(&mut self, event: &SseEvent) -> Result<(), ProviderError> {
         let data = event.data.trim();
-        // [DONE] is optional and never a terminal marker for Responses.
-        if data.is_empty() || data == "[DONE]" {
+        // [DONE] and plain-text keepalive frames are optional and never terminal.
+        if data.is_empty() || data == "[DONE]" || is_plain_keepalive(data) {
             return Ok(());
         }
         self.data_bytes = self
@@ -1001,8 +1037,8 @@ impl Collector {
         if self.data_bytes > MAX_RESPONSE_BYTES {
             return Err(fail("protocol", "response_too_large"));
         }
-        let value: Value =
-            serde_json::from_str(data).map_err(|_| fail("protocol", "invalid_json"))?;
+        let value: Value = serde_json::from_str(data)
+            .map_err(|_| fail("protocol", "invalid_json").retry_once())?;
         let root = object(&value)?;
         // Accept the event name from event: and/or the JSON data.type. The JSON
         // payload wins when both are present because it carries the envelope.
@@ -1010,11 +1046,11 @@ impl Collector {
             Some(kind) => kind,
             None => match event.event.as_deref() {
                 Some(name) => name,
-                // Empty keepalive objects carry no event semantics; an untyped
-                // error or flat gateway code object still uses the shared
-                // static classifier instead of being mislabeled as a missing
-                // event type.
-                None if root.is_empty() => return Ok(()),
+                // Empty and pure-keepalive objects carry no event semantics; an
+                // untyped error or flat gateway code object still uses the
+                // shared static classifier instead of being mislabeled as a
+                // missing event type.
+                None if is_json_keepalive(root) => return Ok(()),
                 None => {
                     if let Some(error) = classify_untyped_gateway_error(root) {
                         return Err(error);
@@ -1027,9 +1063,6 @@ impl Collector {
     }
 
     fn handle(&mut self, kind: &str, root: &Map<String, Value>) -> Result<(), ProviderError> {
-        if let Some(stream) = &mut self.continuation {
-            stream.content_event(kind, root)?;
-        }
         match kind {
             "response.created" | "response.in_progress" | "response.queued" => {
                 // Non-terminal envelopes often carry an explicit null usage;
@@ -1051,8 +1084,9 @@ impl Collector {
                     stream.item(root, false)?;
                 }
                 if kind == "function_call" {
-                    let item_id = optional_string(item, "id")?;
-                    let index = self.ensure_call(item_id, output_index)?;
+                    let call_id = optional_string(item, "call_id")?.filter(|s| !s.is_empty());
+                    let item_id = optional_string(item, "id")?.filter(|s| !s.is_empty());
+                    let index = self.ensure_call(call_id, item_id, output_index)?;
                     self.fill_call(index, item, false)?;
                 }
                 Ok(())
@@ -1072,17 +1106,21 @@ impl Collector {
                 );
                 let complete_identity =
                     identity.0.is_some() && identity.1.is_some() && identity.2.is_some();
-                // Without all three fields, repeated weak identities may be
-                // distinct content parts/messages. Preserve their order rather
-                // than rejecting legitimate text; the terminal full output is
-                // still cross-checked when available.
-                if complete_identity && !self.text_done_events.insert(identity) {
-                    return Err(fail("protocol", "duplicate_text_fallback"));
-                }
-                if !complete_identity {
+                let text = optional_string(root, "text")?.unwrap_or("");
+                // Idempotent duplicate `output_text.done` frames with identical
+                // identity and text are ignored instead of failing the turn.
+                if complete_identity {
+                    if let Some(previous) = self.text_done_events.get(&identity) {
+                        if previous == text {
+                            return Ok(());
+                        }
+                        return Err(fail("protocol", "duplicate_text_fallback"));
+                    }
+                    self.text_done_events.insert(identity, text.to_owned());
+                } else {
                     self.weak_text_events += 1;
                 }
-                if let Some(text) = optional_string(root, "text")? {
+                if !text.is_empty() {
                     self.text_done.push_str(text);
                 }
                 Ok(())
@@ -1100,20 +1138,22 @@ impl Collector {
                 Ok(())
             }
             "response.function_call_arguments.delta" => {
-                let item_id = optional_string(root, "item_id")?;
+                let call_id = optional_string(root, "call_id")?.filter(|s| !s.is_empty());
+                let item_id = optional_string(root, "item_id")?.filter(|s| !s.is_empty());
                 let output_index = root.get("output_index").and_then(Value::as_u64);
-                let index = self.ensure_call(item_id, output_index)?;
+                let index = self.ensure_call(call_id, item_id, output_index)?;
                 if let Some(delta) = optional_string(root, "delta")? {
                     self.calls[index].push_delta(delta)?;
                 }
                 Ok(())
             }
             "response.function_call_arguments.done" => {
-                let item_id = optional_string(root, "item_id")?;
+                let call_id = optional_string(root, "call_id")?.filter(|s| !s.is_empty());
+                let item_id = optional_string(root, "item_id")?.filter(|s| !s.is_empty());
                 let output_index = root.get("output_index").and_then(Value::as_u64);
-                let index = self.ensure_call(item_id, output_index)?;
-                if let Some(arguments) = optional_string(root, "arguments")? {
-                    self.calls[index].record_done_arguments(arguments)?;
+                let index = self.ensure_call(call_id, item_id, output_index)?;
+                if let Some(arguments) = extract_arguments_string(root)? {
+                    self.calls[index].record_done_arguments(&arguments)?;
                 }
                 self.calls[index].done = true;
                 Ok(())
@@ -1128,22 +1168,43 @@ impl Collector {
                 if let Some(stream) = &mut self.continuation {
                     stream.item(root, true)?;
                 }
-                self.mark_item_done(item, output_index)?;
                 match item_kind {
                     "function_call" => {
-                        let item_id = optional_string(item, "id")?;
-                        let index = self.ensure_call(item_id, output_index)?;
+                        let call_id = optional_string(item, "call_id")?.filter(|s| !s.is_empty());
+                        let item_id = optional_string(item, "id")?.filter(|s| !s.is_empty());
+                        let index = self.ensure_call(call_id, item_id, output_index)?;
                         self.fill_call(index, item, true)?;
                         self.calls[index].done = true;
                         Ok(())
                     }
                     "message" => {
-                        if optional_string(item, "id")?.is_none() && output_index.is_none() {
-                            self.weak_text_events += 1;
-                        }
-                        if append_message_text(&mut self.text_item, item)? {
+                        let item_id = optional_string(item, "id")?.filter(|s| !s.is_empty());
+                        let mut message_text = String::new();
+                        if append_message_text(&mut message_text, item)? {
                             self.refused = true;
                         }
+                        if item_id.is_none() && output_index.is_none() {
+                            self.weak_text_events += 1;
+                        }
+                        // Ignore idempotent duplicate `output_item.done` frames
+                        // carrying the same message id and text.
+                        if let Some(id) = item_id {
+                            if let Some(prior) = self.item_done_message_ids.get(id)
+                                && prior == &message_text
+                            {
+                                return Ok(());
+                            }
+                            self.item_done_message_ids
+                                .insert(id.to_owned(), message_text.clone());
+                        } else {
+                            let fingerprint = serde_json::to_string(item).unwrap_or_default();
+                            if !fingerprint.is_empty()
+                                && !self.item_done_messages.insert(fingerprint)
+                            {
+                                return Ok(());
+                            }
+                        }
+                        self.text_item.push_str(&message_text);
                         Ok(())
                     }
                     _ => Ok(()),
@@ -1154,7 +1215,7 @@ impl Collector {
             "response.failed" => self.failed(root),
             "error" => Err(error_event(root)),
             kind if kind.starts_with("response.reasoning") => match &mut self.continuation {
-                Some(stream) => stream.reasoning_event(kind, root),
+                Some(stream) => stream.reasoning_event(kind),
                 None => Err(fail("unsupported", "response_continuation_not_supported")),
             },
             // Unknown response.* events and vendor extensions are ignored
@@ -1163,64 +1224,32 @@ impl Collector {
         }
     }
 
-    fn mark_item_done(
-        &mut self,
-        item: &Map<String, Value>,
-        output_index: Option<u64>,
-    ) -> Result<(), ProviderError> {
-        let function_call = item.get("type").and_then(Value::as_str) == Some("function_call");
-        // Item ids and output indexes are independently unique when present.
-        // Missing both is tolerated as separate vendor-specific items because
-        // there is no sound identity with which to declare a duplicate.
-        let duplicate = || {
-            if function_call {
-                tool_call_protocol_error("duplicate_tool_call_item")
-            } else {
-                fail("protocol", "duplicate_text_fallback")
-            }
-        };
-        if let Some(id) = optional_string(item, "id")?
-            && !self.item_done_ids.insert(id.to_owned())
-        {
-            return Err(duplicate());
-        }
-        if let Some(output) = output_index
-            && !self.item_done_output_indices.insert(output)
-        {
-            return Err(duplicate());
-        }
-        Ok(())
-    }
-
     fn ensure_call(
         &mut self,
+        call_id: Option<&str>,
         item_id: Option<&str>,
         output_index: Option<u64>,
     ) -> Result<usize, ProviderError> {
+        let call_match = call_id.and_then(|cid| {
+            self.calls
+                .iter()
+                .position(|call| call.call_id.as_deref() == Some(cid))
+        });
         let item_match = item_id.and_then(|id| self.by_item.get(id).copied());
         let output_match = output_index.and_then(|index| self.by_output.get(&index).copied());
-        if let (Some(item), Some(output)) = (item_match, output_match)
-            && item != output
-        {
-            return Err(tool_call_protocol_error(
-                "conflicting_function_call_identity",
-            ));
-        }
-        if let Some(index) = item_match.or(output_match) {
-            if let (Some(existing), Some(provided)) =
+
+        if let Some(index) = call_match {
+            if let (Some(existing_item), Some(provided_item)) =
                 (self.calls[index].item_id.as_deref(), item_id)
-                && existing != provided
+                && existing_item != provided_item
             {
-                return Err(tool_call_protocol_error(
-                    "conflicting_function_call_identity",
-                ));
+                return Err(tool_call_protocol_error("duplicate_tool_call_id"));
             }
-            if let (Some(existing), Some(provided)) = (self.calls[index].output_index, output_index)
-                && existing != provided
+            if let (Some(existing_out), Some(provided_out)) =
+                (self.calls[index].output_index, output_index)
+                && existing_out != provided_out
             {
-                return Err(tool_call_protocol_error(
-                    "conflicting_function_call_identity",
-                ));
+                return Err(tool_call_protocol_error("duplicate_tool_call_id"));
             }
             if let Some(id) = item_id
                 && self.calls[index].item_id.is_none()
@@ -1236,13 +1265,103 @@ impl Collector {
             }
             return Ok(index);
         }
-        // A provider may emit the item id only on the first delta. Adopt the
-        // single anonymous item instead of creating a duplicate call.
-        if (item_id.is_some() || output_index.is_some())
+
+        if let (Some(item), Some(output)) = (item_match, output_match)
+            && item != output
+            && !self.calls[output].done
+        {
+            return Err(tool_call_protocol_error(
+                "conflicting_function_call_identity",
+            ));
+        }
+
+        if let Some(index) = item_match {
+            let distinct_new_call = self.calls[index].done
+                && call_id.is_some_and(|cid| {
+                    self.calls[index]
+                        .call_id
+                        .as_deref()
+                        .is_some_and(|existing| existing != cid)
+                });
+            if !distinct_new_call {
+                if let Some(cid) = call_id {
+                    if self.calls[index]
+                        .call_id
+                        .as_deref()
+                        .is_some_and(|existing| existing != cid)
+                    {
+                        return Err(tool_call_protocol_error(
+                            "conflicting_function_call_identity",
+                        ));
+                    }
+                    if self.calls[index].call_id.is_none() {
+                        self.calls[index].call_id = Some(cid.to_owned());
+                    }
+                }
+                if let Some(output) = output_index
+                    && self.calls[index].output_index.is_none()
+                {
+                    self.calls[index].output_index = Some(output);
+                    self.by_output.insert(output, index);
+                }
+                return Ok(index);
+            }
+        } else if let Some(index) = output_match {
+            let distinct_new_call = self.calls[index].done
+                && (call_id.is_some_and(|cid| {
+                    self.calls[index]
+                        .call_id
+                        .as_deref()
+                        .is_some_and(|existing| existing != cid)
+                }) || item_id.is_some_and(|iid| {
+                    self.calls[index]
+                        .item_id
+                        .as_deref()
+                        .is_some_and(|existing| existing != iid)
+                }));
+            if !distinct_new_call {
+                if let (Some(existing), Some(provided)) =
+                    (self.calls[index].item_id.as_deref(), item_id)
+                    && existing != provided
+                {
+                    return Err(tool_call_protocol_error(
+                        "conflicting_function_call_identity",
+                    ));
+                }
+                if let (Some(existing), Some(provided)) =
+                    (self.calls[index].call_id.as_deref(), call_id)
+                    && existing != provided
+                {
+                    return Err(tool_call_protocol_error(
+                        "conflicting_function_call_identity",
+                    ));
+                }
+                if let Some(cid) = call_id
+                    && self.calls[index].call_id.is_none()
+                {
+                    self.calls[index].call_id = Some(cid.to_owned());
+                }
+                if let Some(id) = item_id
+                    && self.calls[index].item_id.is_none()
+                {
+                    self.calls[index].item_id = Some(id.to_owned());
+                    self.by_item.insert(id.to_owned(), index);
+                }
+                return Ok(index);
+            }
+        }
+
+        // A provider may emit the call/item id only on the first delta. Adopt
+        // the single anonymous item instead of creating a duplicate call.
+        if (call_id.is_some() || item_id.is_some() || output_index.is_some())
             && self.calls.len() == 1
+            && self.calls[0].call_id.is_none()
             && self.calls[0].item_id.is_none()
             && self.calls[0].output_index.is_none()
         {
+            if let Some(cid) = call_id {
+                self.calls[0].call_id = Some(cid.to_owned());
+            }
             if let Some(id) = item_id {
                 self.calls[0].item_id = Some(id.to_owned());
                 self.by_item.insert(id.to_owned(), 0);
@@ -1253,16 +1372,29 @@ impl Collector {
             }
             return Ok(0);
         }
-        if item_id.is_none() && output_index.is_none() {
+        if call_id.is_none() && item_id.is_none() && output_index.is_none() {
             return match self.calls.len() {
                 1 => Ok(0),
-                _ => Err(fail("protocol", "ambiguous_function_call")),
+                _ => {
+                    let mut open = self
+                        .calls
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, call)| (!call.done).then_some(idx));
+                    match (open.next(), open.next()) {
+                        (Some(index), None) => Ok(index),
+                        _ => Err(fail("protocol", "ambiguous_function_call")),
+                    }
+                }
             };
         }
         if self.calls.len() >= MAX_TOOL_CALLS {
             return Err(fail("protocol", "too_many_tool_calls"));
         }
         let mut call = Call::default();
+        if let Some(cid) = call_id {
+            call.call_id = Some(cid.to_owned());
+        }
         if let Some(id) = item_id {
             call.item_id = Some(id.to_owned());
         }
@@ -1286,48 +1418,30 @@ impl Collector {
         item: &Map<String, Value>,
         final_item: bool,
     ) -> Result<(), ProviderError> {
-        let item_id = optional_string(item, "id")?;
+        let item_id = optional_string(item, "id")?.filter(|s| !s.is_empty());
+        let call_id = optional_string(item, "call_id")?.filter(|s| !s.is_empty());
         if let Some(id) = item_id {
-            if self
-                .by_item
-                .get(id)
-                .is_some_and(|existing| *existing != index)
-            {
+            if self.calls[index].item_id.is_none() {
+                self.calls[index].item_id = Some(id.to_owned());
+                self.by_item.insert(id.to_owned(), index);
+            } else if self.calls[index].item_id.as_deref() != Some(id) {
                 return Err(tool_call_protocol_error(
                     "conflicting_function_call_identity",
                 ));
             }
-            match self.calls[index].item_id.as_deref() {
-                None => {
-                    self.calls[index].item_id = Some(id.to_owned());
-                    self.by_item.insert(id.to_owned(), index);
-                }
-                Some(existing) if existing != id => {
-                    return Err(tool_call_protocol_error(
-                        "conflicting_function_call_identity",
-                    ));
-                }
-                Some(_) => {}
-            }
         }
-        let call_id = optional_string(item, "call_id")?;
         let name = optional_string(item, "name")?;
-        let arguments = optional_string(item, "arguments")?;
+        let arguments = extract_arguments_string(item)?;
         let call = &mut self.calls[index];
         set_identity(&mut call.call_id, call_id)?;
         set_identity(&mut call.name, name)?;
         if let Some(arguments) = arguments {
             if final_item {
-                call.record_done_arguments(arguments)?;
-            } else if !call.arguments_seen && !arguments.is_empty() {
-                if call
-                    .done_arguments
-                    .as_deref()
-                    .is_some_and(|previous| previous != arguments)
-                {
-                    return Err(tool_call_protocol_error("conflicting_function_arguments"));
-                }
-                call.done_arguments = Some(arguments.to_owned());
+                call.record_done_arguments(&arguments)?;
+            } else if !arguments.is_empty() {
+                // `output_item.added` arguments (often `{}`) are non-authoritative
+                // placeholders and only serve as fallback if no deltas/done arrive.
+                call.added_arguments = Some(arguments);
             }
         }
         Ok(())
@@ -1380,10 +1494,25 @@ impl Collector {
         if response.get("error").is_some_and(|value| !value.is_null()) {
             return Err(failed_reason(Some(response), root));
         }
-        if let Some(stream) = &mut self.continuation {
-            stream.completed(response)?;
+        if self.continuation.is_some() {
+            let streamed_args: HashMap<String, String> = self
+                .calls
+                .iter()
+                .filter_map(|call| {
+                    let cid = call.call_id.as_ref()?;
+                    let args = call.partial_arguments()?;
+                    Some((cid.clone(), args))
+                })
+                .collect();
+            if let Some(stream) = &mut self.continuation {
+                stream.completed(response, &streamed_args)?;
+                if let Some(items) = stream.output().map(|slice| slice.to_vec()) {
+                    self.absorb_output_slice(&items)?;
+                }
+            }
+        } else {
+            self.absorb_output(response.get("output"))?;
         }
-        self.absorb_output(response.get("output"))?;
         self.terminal = true;
         Ok(())
     }
@@ -1408,8 +1537,6 @@ impl Collector {
 
     /// Terminal output is an independent full representation: it closes items
     /// missing from the incremental stream and cross-checks those already seen.
-    /// The protected stream has already bound item identities to output indexes.
-    /// Outside that contract, retain the existing call_id/item id matching.
     fn absorb_output(&mut self, output: Option<&Value>) -> Result<(), ProviderError> {
         let Some(output) = output else {
             return Ok(());
@@ -1420,24 +1547,25 @@ impl Collector {
         let items = output
             .as_array()
             .ok_or_else(|| fail("protocol", "invalid_output"))?;
+        self.absorb_output_slice(items)
+    }
+
+    fn absorb_output_slice(&mut self, items: &[Value]) -> Result<(), ProviderError> {
+        let continuation_enabled = self.continuation.is_some();
         let mut terminal_call_ids = HashSet::new();
-        let mut terminal_item_ids = HashSet::new();
-        let mut terminal_anonymous_messages = HashSet::new();
+        let mut seen_messages = HashSet::new();
         for (output_index, item) in items.iter().enumerate() {
             let item = object(item)?;
-            let item_id = optional_string(item, "id")?;
-            if let Some(id) = item_id
-                && !terminal_item_ids.insert(id.to_owned())
-            {
-                return Err(fail("protocol", "duplicate_output_item").retry_once());
-            }
-            match supported_output_kind(item, self.continuation.is_some())? {
+            let item_id = optional_string(item, "id")?.filter(|s| !s.is_empty());
+            match supported_output_kind(item, continuation_enabled)? {
                 "message" => {
-                    if item_id.is_none() {
+                    // In continuation mode `items` is already the canonicalized
+                    // `stream.output()` and must project 1:1 with `project_output`.
+                    if !continuation_enabled {
                         let fingerprint = serde_json::to_string(item)
                             .map_err(|_| fail("protocol", "invalid_output"))?;
-                        if !terminal_anonymous_messages.insert(fingerprint) {
-                            return Err(fail("protocol", "duplicate_output_item").retry_once());
+                        if !seen_messages.insert(fingerprint) {
+                            continue;
                         }
                     }
                     if append_message_text(&mut self.text_completed, item)? {
@@ -1445,33 +1573,63 @@ impl Collector {
                     }
                 }
                 "function_call" => {
-                    let call_id = optional_string(item, "call_id")?;
+                    let call_id = optional_string(item, "call_id")?.filter(|s| !s.is_empty());
                     if let Some(id) = call_id
                         && !terminal_call_ids.insert(id.to_owned())
                     {
                         return Err(tool_call_protocol_error("duplicate_tool_call_id"));
                     }
-                    let index = if self.continuation.is_some() {
-                        self.ensure_call(item_id, Some(output_index as u64))?
-                    } else {
-                        let existing = call_id
-                            .and_then(|id| {
-                                self.calls
-                                    .iter()
-                                    .position(|call| call.call_id.as_deref() == Some(id))
-                            })
-                            .or_else(|| item_id.and_then(|id| self.by_item.get(id).copied()));
-                        match existing {
-                            Some(index) => index,
-                            None => {
-                                if self.calls.len() >= MAX_TOOL_CALLS {
-                                    return Err(fail("protocol", "too_many_tool_calls"));
-                                }
-                                self.calls.push(Call::default());
-                                self.calls.len() - 1
+                    // Match terminal items by call_id, then by item_id (without
+                    // letting a missing call_id steal a streamed call_id, and
+                    // without feeding terminal array offsets into stream index
+                    // matching where prepended reasoning items shift positions).
+                    let existing = call_id
+                        .and_then(|id| {
+                            self.calls
+                                .iter()
+                                .position(|call| call.call_id.as_deref() == Some(id))
+                        })
+                        .or_else(|| {
+                            item_id
+                                .and_then(|id| self.by_item.get(id).copied())
+                                .filter(|&idx| match call_id {
+                                    Some(cid) => self.calls[idx]
+                                        .call_id
+                                        .as_deref()
+                                        .is_none_or(|prior| prior == cid),
+                                    None => self.calls[idx].call_id.is_none(),
+                                })
+                        })
+                        .or_else(|| {
+                            continuation_enabled
+                                .then(|| self.by_output.get(&(output_index as u64)).copied())
+                                .flatten()
+                                .filter(|&idx| {
+                                    item_id.is_none_or(|iid| {
+                                        self.calls[idx]
+                                            .item_id
+                                            .as_deref()
+                                            .is_none_or(|prior| prior == iid)
+                                    })
+                                })
+                        })
+                        .or_else(|| {
+                            (self.calls.len() == 1
+                                && self.calls[0].call_id.is_none()
+                                && self.calls[0].item_id.is_none())
+                            .then_some(0)
+                        });
+                    let index = match existing {
+                        Some(index) => index,
+                        None => {
+                            if self.calls.len() >= MAX_TOOL_CALLS {
+                                return Err(fail("protocol", "too_many_tool_calls"));
                             }
+                            self.calls.push(Call::default());
+                            self.calls.len() - 1
                         }
                     };
+                    self.calls[index].terminal_order = Some(output_index);
                     self.fill_call(index, item, true)?;
                     self.calls[index].done = true;
                 }
@@ -1488,23 +1646,36 @@ impl Collector {
         if self.refused {
             return Err(self.attach(fail("incomplete", "restricted_output")));
         }
-        if self.weak_text_events > 1 && self.text_completed.is_empty() {
-            // Multiple weakly identified full-text events are ambiguous without
-            // an independent terminal representation: they may be legitimate
-            // parts or duplicates. Never persist a potentially doubled answer.
+        if self.continuation.is_none()
+            && self.weak_text_events > 1
+            && self.text_completed.is_empty()
+            && self.text_item.is_empty()
+        {
+            // Multiple weakly identified `output_text.done` events without an
+            // authoritative item/terminal representation may be duplicates.
             return Err(self.attach(fail("protocol", "ambiguous_text_fallback")));
         }
-        let text = match self.validated_text() {
-            Ok(text) => text,
-            Err(error) => return Err(self.attach(error)),
+        // In continuation mode `stream.output()` is the sole projection
+        // authority, so non-authoritative preview deltas never leak into
+        // tool-call-only turns.
+        let text = if self.continuation.is_some() {
+            self.text_completed.clone()
+        } else {
+            self.final_text()
         };
         let mut ids = HashSet::new();
         let mut calls = Vec::new();
-        let mut by_order: Vec<_> = self.calls.iter().collect();
+        let mut by_order: Vec<_> = self.calls.iter().enumerate().collect();
         if self.continuation.is_some() {
-            by_order.sort_by_key(|call| call.output_index);
+            by_order.sort_by_key(|(pos, call)| {
+                (
+                    call.terminal_order.unwrap_or(usize::MAX),
+                    call.output_index.unwrap_or(u64::MAX),
+                    *pos,
+                )
+            });
         }
-        for call in by_order {
+        for (_, call) in by_order {
             let Some(id) = call.call_id.as_deref().filter(|id| !id.is_empty()) else {
                 return Err(self.attach(tool_call_protocol_error("missing_tool_call_id")));
             };
@@ -1524,7 +1695,7 @@ impl Collector {
                 && call
                     .done_arguments
                     .as_deref()
-                    .is_some_and(|done| done != call.deltas.as_str())
+                    .is_some_and(|done| !arguments_match(call.deltas.as_str(), done))
             {
                 return Err(self.attach(tool_call_protocol_error("conflicting_function_arguments")));
             }
@@ -1603,13 +1774,15 @@ fn append_message_text(
     for part in parts {
         let part = object(part)?;
         match part.get("type").and_then(Value::as_str) {
-            Some("output_text") => {
+            Some("output_text" | "text") => {
                 if let Some(text) = optional_string(part, "text")? {
                     target.push_str(text);
                 }
             }
             Some("refusal") => refused = true,
-            _ => return Err(fail("unsupported", "content_part_type")),
+            // Ignore unknown non-refusal content part extensions safely.
+            Some(_) => {}
+            None => return Err(fail("unsupported", "content_part_type")),
         }
     }
     Ok(refused)
@@ -1728,8 +1901,77 @@ pub(super) async fn complete(
     if !response.status().is_success() {
         return Err(inference_http_error(response, &cancel, deadline, idle).await);
     }
+    let is_json_response = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            let media = ct.split(';').next().unwrap_or("").trim();
+            media.eq_ignore_ascii_case("application/json")
+                || media.to_ascii_lowercase().ends_with("+json")
+        });
     let mut stream = response.bytes_stream();
     let mut collector = Collector::for_request(config, &body)?;
+    if is_json_response {
+        let mut raw = Vec::new();
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(collector.attach(fail("cancelled", "cancelled"))),
+                _ = tokio::time::sleep_until(deadline) => return Err(collector.attach(fail("timeout", "total_deadline"))),
+                result = tokio::time::timeout(idle, stream.next()) => {
+                    match result {
+                        Err(_) => return Err(collector.attach(fail("timeout", "stream_idle"))),
+                        Ok(Some(Err(error))) => return Err(collector.attach(transport_error(error))),
+                        Ok(chunk) => chunk,
+                    }
+                }
+            };
+            match chunk {
+                Some(Ok(bytes)) => {
+                    let next = raw
+                        .len()
+                        .checked_add(bytes.len())
+                        .ok_or_else(|| collector.attach(fail("protocol", "response_too_large")))?;
+                    if next > MAX_RESPONSE_BYTES {
+                        return Err(collector.attach(fail("protocol", "response_too_large")));
+                    }
+                    raw.extend_from_slice(&bytes);
+                }
+                None => break,
+                Some(Err(_)) => unreachable!("transport errors handled in select"),
+            }
+        }
+        if cancel.is_cancelled() {
+            return Err(collector.attach(fail("cancelled", "cancelled")));
+        }
+        if Instant::now() >= deadline {
+            return Err(collector.attach(fail("timeout", "total_deadline")));
+        }
+        let value: Value = serde_json::from_slice(&raw)
+            .map_err(|_| collector.attach(fail("protocol", "invalid_json").retry_once()))?;
+        let root = object(&value).map_err(|e| collector.attach(e))?;
+        if let Some(error) = classify_untyped_gateway_error(root) {
+            return Err(collector.attach(error));
+        }
+        let is_response_object = root.get("object").and_then(Value::as_str) == Some("response")
+            || root.get("output").is_some()
+            || root.get("status").is_some();
+        if !is_response_object {
+            return Err(collector.attach(fail("protocol", "missing_event_type")));
+        }
+        let terminal_type = match root.get("status").and_then(Value::as_str) {
+            Some("failed") => "response.failed",
+            Some("incomplete") => "response.incomplete",
+            _ => "response.completed",
+        };
+        let synthetic = SseEvent {
+            event: Some(terminal_type.to_owned()),
+            data: json!({ "type": terminal_type, "response": value }).to_string(),
+        };
+        collector.event(&synthetic)?;
+        return collector.complete();
+    }
     let mut decoder = Decoder::new(MAX_EVENT_BYTES);
     let mut total = 0usize;
     loop {

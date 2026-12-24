@@ -1053,7 +1053,18 @@ fn terminal_incomplete_failed_and_error_categories_are_static() {
     assert_eq!(flat_http_503.http_status(), Some(503));
     assert_eq!(flat_http_503.retry_policy(), RetryPolicy::Bounded);
 
-    let missing_type = collect(vec![event(None, json!({"ping": true}))]).unwrap_failure();
+    let keepalive_ping = collect(vec![
+        event(None, json!({"ping": true})),
+        SseEvent {
+            event: None,
+            data: "keep-alive".into(),
+        },
+        completed(json!([message_output("alive")]), usage()),
+    ])
+    .unwrap();
+    assert_eq!(keepalive_ping.message["content"], "alive");
+
+    let missing_type = collect(vec![event(None, json!({"unexpected": true}))]).unwrap_failure();
     assert_eq!(missing_type.kind(), "protocol");
     assert_eq!(missing_type.code(), "missing_event_type");
     assert_eq!(missing_type.retry_policy(), RetryPolicy::Once);
@@ -1124,7 +1135,7 @@ fn missing_terminal_and_malformed_calls_fail_closed() {
 }
 
 #[test]
-fn stream_conflicting_text_fallbacks_fail_closed() {
+fn stream_authoritative_terminal_output_wins_over_partial_text_previews() {
     let mixed_items = collect(vec![
         event(
             None,
@@ -1141,11 +1152,10 @@ fn stream_conflicting_text_fallbacks_fail_closed() {
             usage(),
         ),
     ])
-    .unwrap_failure();
-    assert_eq!(mixed_items.kind(), "protocol");
-    assert_eq!(mixed_items.code(), "conflicting_text_fallback");
+    .unwrap();
+    assert_eq!(mixed_items.message["content"], "AB");
 
-    let mismatched_done = collect(vec![
+    let authoritative_done = collect(vec![
         event(
             None,
             json!({ "type": "response.output_text.delta", "item_id": "msg_a",
@@ -1154,13 +1164,12 @@ fn stream_conflicting_text_fallbacks_fail_closed() {
         event(
             None,
             json!({ "type": "response.output_text.done", "item_id": "msg_a",
-                "output_index": 0, "text": "different" }),
+                "output_index": 0, "text": "complete answer" }),
         ),
-        completed(json!([message_output("different")]), usage()),
+        completed(json!([message_output("complete answer")]), usage()),
     ])
-    .unwrap_failure();
-    assert_eq!(mismatched_done.kind(), "protocol");
-    assert_eq!(mismatched_done.code(), "conflicting_text_fallback");
+    .unwrap();
+    assert_eq!(authoritative_done.message["content"], "complete answer");
 }
 
 #[test]
@@ -1221,8 +1230,9 @@ fn stream_duplicate_terminal_call_ids_fail_closed() {
 }
 
 #[test]
-fn stream_duplicate_terminal_item_ids_fail_closed() {
-    let duplicate_call = collect(vec![completed(
+fn stream_duplicate_terminal_items_deduplicate_idempotently_while_calls_stay_strict() {
+    // Missing call_id still fails closed even if placeholder item.id is repeated.
+    let missing_call_id = collect(vec![completed(
         json!([
             { "type": "function_call", "id": "fc_dup", "name": "lookup", "arguments": "{}" },
             { "type": "function_call", "id": "fc_dup", "name": "lookup", "arguments": "{}" }
@@ -1230,10 +1240,28 @@ fn stream_duplicate_terminal_item_ids_fail_closed() {
         usage(),
     )])
     .unwrap_failure();
-    assert_eq!(duplicate_call.kind(), "protocol");
-    assert_eq!(duplicate_call.code(), "duplicate_output_item");
-    assert_eq!(duplicate_call.retry_policy(), RetryPolicy::Once);
+    assert_eq!(missing_call_id.kind(), "protocol");
+    assert_eq!(missing_call_id.code(), "missing_tool_call_id");
+    assert_eq!(missing_call_id.retry_policy(), RetryPolicy::Once);
 
+    // Distinct function calls sharing a gateway placeholder item.id both succeed.
+    let reused_item_id = collect(vec![completed(
+        json!([
+            { "type": "function_call", "id": "fc_0", "call_id": "call_1", "name": "lookup", "arguments": "{\"q\":1}" },
+            { "type": "function_call", "id": "fc_0", "call_id": "call_2", "name": "lookup", "arguments": "{\"q\":2}" }
+        ]),
+        usage(),
+    )])
+    .unwrap();
+    assert_eq!(
+        reused_item_id.message["tool_calls"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Identical duplicate message items in terminal output deduplicate instead of failing or doubling.
     let duplicate_message = collect(vec![completed(
         json!([
             { "type": "message", "id": "msg_dup", "role": "assistant",
@@ -1243,17 +1271,15 @@ fn stream_duplicate_terminal_item_ids_fail_closed() {
         ]),
         usage(),
     )])
-    .unwrap_failure();
-    assert_eq!(duplicate_message.kind(), "protocol");
-    assert_eq!(duplicate_message.code(), "duplicate_output_item");
-    assert_eq!(duplicate_message.retry_policy(), RetryPolicy::Once);
+    .unwrap();
+    assert_eq!(duplicate_message.message["content"], "A");
 }
 
 #[test]
-fn stream_duplicate_function_item_done_fails_closed() {
+fn stream_idempotent_duplicate_function_item_done_succeeds_and_conflicts_fail() {
     let item = json!({ "type": "function_call", "id": "fc_a", "call_id": "call_a",
-        "name": "lookup", "arguments": "{}" });
-    let error = collect(vec![
+        "name": "lookup", "arguments": "{\"q\": 1}" });
+    let completion = collect(vec![
         event(
             None,
             json!({ "type": "response.output_item.done", "output_index": 0, "item": item }),
@@ -1262,14 +1288,37 @@ fn stream_duplicate_function_item_done_fails_closed() {
             None,
             json!({ "type": "response.output_item.done", "output_index": 0,
                 "item": { "type": "function_call", "id": "fc_a", "call_id": "call_a",
-                    "name": "lookup", "arguments": "{}" } }),
+                    "name": "lookup", "arguments": "{\"q\":1}" } }),
         ),
         completed(json!([]), usage()),
     ])
+    .unwrap();
+    assert_eq!(
+        completion.message["tool_calls"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        completion.message["tool_calls"][0]["function"]["arguments"],
+        "{\"q\":1}"
+    );
+
+    let conflicting = collect(vec![
+        event(
+            None,
+            json!({ "type": "response.output_item.done", "output_index": 0,
+                "item": { "type": "function_call", "id": "fc_a", "call_id": "call_a",
+                    "name": "lookup", "arguments": "{\"q\":1}" } }),
+        ),
+        event(
+            None,
+            json!({ "type": "response.output_item.done", "output_index": 0,
+                "item": { "type": "function_call", "id": "fc_a", "call_id": "call_a",
+                    "name": "lookup", "arguments": "{\"q\":2}" } }),
+        ),
+    ])
     .unwrap_failure();
-    assert_eq!(error.kind(), "protocol");
-    assert_eq!(error.code(), "duplicate_tool_call_item");
-    assert_eq!(error.retry_policy(), RetryPolicy::Once);
+    assert_eq!(conflicting.kind(), "protocol");
+    assert_eq!(conflicting.code(), "conflicting_function_arguments");
 }
 
 #[test]
@@ -1343,7 +1392,8 @@ fn stream_weak_duplicate_text_without_terminal_is_rejected() {
     assert_eq!(weak_done.kind(), "protocol");
     assert_eq!(weak_done.code(), "ambiguous_text_fallback");
 
-    let weak_items = collect(vec![
+    // Identical anonymous `output_item.done` frames deduplicate safely without doubling text.
+    let deduped_items = collect(vec![
         event(
             None,
             json!({ "type": "response.output_item.done",
@@ -1358,13 +1408,12 @@ fn stream_weak_duplicate_text_without_terminal_is_rejected() {
         ),
         completed(json!([]), usage()),
     ])
-    .unwrap_failure();
-    assert_eq!(weak_items.kind(), "protocol");
-    assert_eq!(weak_items.code(), "ambiguous_text_fallback");
+    .unwrap();
+    assert_eq!(deduped_items.message["content"], "A");
 }
 
 #[test]
-fn stream_duplicate_anonymous_terminal_messages_fail_closed() {
+fn stream_duplicate_anonymous_terminal_messages_deduplicate_without_doubling() {
     let duplicate = collect(vec![completed(
         json!([
             { "type": "message", "role": "assistant",
@@ -1374,9 +1423,8 @@ fn stream_duplicate_anonymous_terminal_messages_fail_closed() {
         ]),
         usage(),
     )])
-    .unwrap_failure();
-    assert_eq!(duplicate.kind(), "protocol");
-    assert_eq!(duplicate.code(), "duplicate_output_item");
+    .unwrap();
+    assert_eq!(duplicate.message["content"], "A");
 
     let distinct = collect(vec![completed(
         json!([
@@ -1418,7 +1466,7 @@ fn stream_done_before_delta_cannot_complete_with_prefix_arguments() {
 }
 
 #[test]
-fn stream_duplicate_text_done_events_fail_closed() {
+fn stream_duplicate_text_done_events_deduplicate_idempotently_and_reject_conflicts() {
     let duplicate_done = collect(vec![
         event(
             None,
@@ -1432,9 +1480,25 @@ fn stream_duplicate_text_done_events_fail_closed() {
         ),
         completed(json!([]), usage()),
     ])
+    .unwrap();
+    assert_eq!(duplicate_done.message["content"], "A");
+
+    let conflicting_done = collect(vec![
+        event(
+            None,
+            json!({ "type": "response.output_text.done", "item_id": "msg_a",
+                "output_index": 0, "content_index": 0, "text": "A" }),
+        ),
+        event(
+            None,
+            json!({ "type": "response.output_text.done", "item_id": "msg_a",
+                "output_index": 0, "content_index": 0, "text": "B" }),
+        ),
+        completed(json!([]), usage()),
+    ])
     .unwrap_failure();
-    assert_eq!(duplicate_done.kind(), "protocol");
-    assert_eq!(duplicate_done.code(), "duplicate_text_fallback");
+    assert_eq!(conflicting_done.kind(), "protocol");
+    assert_eq!(conflicting_done.code(), "duplicate_text_fallback");
 
     let item = json!({ "type": "message", "id": "msg_a", "role": "assistant",
         "content": [{ "type": "output_text", "text": "A" }] });
@@ -1451,9 +1515,177 @@ fn stream_duplicate_text_done_events_fail_closed() {
         ),
         completed(json!([]), usage()),
     ])
-    .unwrap_failure();
-    assert_eq!(duplicate_item.kind(), "protocol");
-    assert_eq!(duplicate_item.code(), "duplicate_text_fallback");
+    .unwrap();
+    assert_eq!(duplicate_item.message["content"], "A");
+}
+
+#[test]
+fn stream_added_placeholder_arguments_and_remarshaled_json_succeed() {
+    // Gateways often initialize `output_item.added` with `{}` before streaming
+    // real deltas, and re-marshal JSON keys/whitespace in `output_item.done`.
+    let completion = collect(vec![
+        event(
+            None,
+            json!({ "type": "response.output_item.added", "output_index": 0,
+                "item": { "type": "function_call", "id": "fc_a", "call_id": "call_a",
+                    "name": "lookup", "arguments": "{}" } }),
+        ),
+        event(
+            None,
+            json!({ "type": "response.function_call_arguments.delta", "item_id": "fc_a",
+                "output_index": 0, "delta": "{\"b\": 2, \"a\": 1}" }),
+        ),
+        event(
+            None,
+            json!({ "type": "response.output_item.done", "output_index": 0,
+                "item": { "type": "function_call", "id": "fc_a", "call_id": "call_a",
+                    "name": "lookup", "arguments": "{\"a\":1,\"b\":2}" } }),
+        ),
+        completed(json!([]), usage()),
+    ])
+    .unwrap();
+    assert_eq!(
+        completion.message["tool_calls"][0]["function"]["arguments"],
+        "{\"a\":1,\"b\":2}"
+    );
+}
+
+#[test]
+fn stream_constant_output_index_zero_for_sequential_tool_calls_succeeds() {
+    let completion = collect(vec![
+        event(
+            None,
+            json!({ "type": "response.output_item.added", "output_index": 0,
+                "item": { "type": "function_call", "id": "fc_1", "call_id": "call_1",
+                    "name": "lookup", "arguments": "" } }),
+        ),
+        event(
+            None,
+            json!({ "type": "response.function_call_arguments.delta", "item_id": "fc_1",
+                "output_index": 0, "delta": "{\"q\":1}" }),
+        ),
+        event(
+            None,
+            json!({ "type": "response.output_item.done", "output_index": 0,
+                "item": { "type": "function_call", "id": "fc_1", "call_id": "call_1",
+                    "name": "lookup", "arguments": "{\"q\":1}" } }),
+        ),
+        event(
+            None,
+            json!({ "type": "response.output_item.added", "output_index": 0,
+                "item": { "type": "function_call", "id": "fc_2", "call_id": "call_2",
+                    "name": "write_value", "arguments": "" } }),
+        ),
+        event(
+            None,
+            json!({ "type": "response.function_call_arguments.delta", "item_id": "fc_2",
+                "output_index": 0, "delta": "{\"v\":2}" }),
+        ),
+        event(
+            None,
+            json!({ "type": "response.output_item.done", "output_index": 0,
+                "item": { "type": "function_call", "id": "fc_2", "call_id": "call_2",
+                    "name": "write_value", "arguments": "{\"v\":2}" } }),
+        ),
+        completed(json!([]), usage()),
+    ])
+    .unwrap();
+    let calls = completion.message["tool_calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["id"], "call_1");
+    assert_eq!(calls[1]["id"], "call_2");
+}
+
+#[tokio::test]
+async fn loopback_non_stream_json_response_and_gateway_error_are_handled() {
+    let json_reply = json!({
+        "id": "resp_json_1",
+        "object": "response",
+        "status": "completed",
+        "error": null,
+        "output": [message_output("non-stream reply")],
+        "usage": usage(),
+    });
+    let (base, server) = serve_once(
+        200,
+        serde_json::to_vec(&json_reply).unwrap(),
+        "application/json",
+        "",
+    )
+    .await;
+    let adapter = local_client(base);
+    let body = adapter.build_request(&[system(), user("hi")], &[]).unwrap();
+    let completion = adapter
+        .complete(body, CancellationToken::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(completion.message["content"], "non-stream reply");
+    server.await.unwrap();
+
+    // Standard incomplete JSON payload with `"error": null` preserves incomplete classification.
+    let incomplete_reply = json!({
+        "id": "resp_json_2",
+        "object": "response",
+        "status": "incomplete",
+        "error": null,
+        "incomplete_details": { "reason": "max_output_tokens" },
+        "output": [],
+    });
+    let (base, server) = serve_once(
+        200,
+        serde_json::to_vec(&incomplete_reply).unwrap(),
+        "application/json",
+        "",
+    )
+    .await;
+    let adapter = local_client(base);
+    let body = adapter.build_request(&[system(), user("hi")], &[]).unwrap();
+    let err = adapter
+        .complete(body, CancellationToken::new(), None)
+        .await
+        .unwrap_failure();
+    assert_eq!(err.kind(), "incomplete");
+    assert_eq!(err.code(), "output_length");
+    server.await.unwrap();
+
+    // HTTP 200 application/json flat gateway error is classified as retryable rate limit.
+    let (base, server) = serve_once(
+        200,
+        br#"{"code":"rate_limited","message":"secret-gateway-detail"}"#.to_vec(),
+        "application/json",
+        "",
+    )
+    .await;
+    let adapter = local_client(base);
+    let body = adapter.build_request(&[system(), user("hi")], &[]).unwrap();
+    let err = adapter
+        .complete(body, CancellationToken::new(), None)
+        .await
+        .unwrap_failure();
+    assert_eq!(err.kind(), "rate_limit");
+    assert_eq!(err.retry_policy(), RetryPolicy::Bounded);
+    assert!(!format!("{err}").contains("secret"));
+    server.await.unwrap();
+
+    // Nested numeric gateway error code (e.g. `{"error":{"code":503}}`) is retryable HTTP 503.
+    let (base, server) = serve_once(
+        200,
+        br#"{"error":{"code":503,"message":"secret-upstream-overload"}}"#.to_vec(),
+        "application/json",
+        "",
+    )
+    .await;
+    let adapter = local_client(base);
+    let body = adapter.build_request(&[system(), user("hi")], &[]).unwrap();
+    let err = adapter
+        .complete(body, CancellationToken::new(), None)
+        .await
+        .unwrap_failure();
+    assert_eq!(err.kind(), "http");
+    assert_eq!(err.http_status(), Some(503));
+    assert_eq!(err.retry_policy(), RetryPolicy::Bounded);
+    assert!(!format!("{err}").contains("secret"));
+    server.await.unwrap();
 }
 
 #[test]
@@ -1906,4 +2138,128 @@ async fn loopback_stream_idle_timeout_preserves_partial_audit() {
     assert_eq!(error.code(), "stream_idle");
     assert_eq!(error.partial().unwrap()["message"]["content"], "partial");
     server.await.unwrap();
+}
+
+#[test]
+fn ensure_call_persists_call_id_enforces_duplicates_and_strict_anonymous_routing() {
+    // Parallel calls streamed via arguments.delta keyed solely by call_id stay isolated.
+    let parallel = collect(vec![
+        event(
+            None,
+            json!({ "type": "response.function_call_arguments.delta",
+                "call_id": "call_1", "delta": "{\"a\":1}" }),
+        ),
+        event(
+            None,
+            json!({ "type": "response.function_call_arguments.delta",
+                "call_id": "call_2", "delta": "{\"b\":2}" }),
+        ),
+        event(
+            None,
+            json!({ "type": "response.output_item.done",
+                "item": { "type": "function_call", "call_id": "call_1", "name": "read_a" } }),
+        ),
+        event(
+            None,
+            json!({ "type": "response.output_item.done",
+                "item": { "type": "function_call", "call_id": "call_2", "name": "read_b" } }),
+        ),
+        completed(json!([]), usage()),
+    ])
+    .unwrap();
+    let calls = parallel.message["tool_calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["id"], "call_1");
+    assert_eq!(calls[0]["function"]["arguments"], "{\"a\":1}");
+    assert_eq!(calls[1]["id"], "call_2");
+    assert_eq!(calls[1]["function"]["arguments"], "{\"b\":2}");
+
+    // Duplicate call_id across distinct output_index (even without id) fails closed.
+    let dup_out = collect(vec![
+        event(
+            None,
+            json!({ "type": "response.output_item.done", "output_index": 0,
+                "item": { "type": "function_call", "call_id": "call_dup",
+                    "name": "read_a", "arguments": "{}" } }),
+        ),
+        event(
+            None,
+            json!({ "type": "response.output_item.done", "output_index": 1,
+                "item": { "type": "function_call", "call_id": "call_dup",
+                    "name": "read_a", "arguments": "{}" } }),
+        ),
+        completed(json!([]), usage()),
+    ])
+    .unwrap_failure();
+    assert_eq!(dup_out.code(), "duplicate_tool_call_id");
+
+    // Duplicate call_id with distinct item ids sharing output_index: 0 fails closed.
+    let dup_item = collect(vec![
+        event(
+            None,
+            json!({ "type": "response.output_item.done", "output_index": 0,
+                "item": { "type": "function_call", "id": "fc_a", "call_id": "call_dup",
+                    "name": "read_a", "arguments": "{}" } }),
+        ),
+        event(
+            None,
+            json!({ "type": "response.output_item.done", "output_index": 0,
+                "item": { "type": "function_call", "id": "fc_b", "call_id": "call_dup",
+                    "name": "read_a", "arguments": "{}" } }),
+        ),
+        completed(json!([]), usage()),
+    ])
+    .unwrap_failure();
+    assert_eq!(dup_item.code(), "duplicate_tool_call_id");
+
+    // Anonymous delta when two calls are open rejects ambiguously instead of guessing.
+    let ambiguous = collect(vec![
+        event(
+            None,
+            json!({ "type": "response.output_item.added", "output_index": 0,
+                "item": { "type": "function_call", "id": "fc_1", "call_id": "c1", "name": "a" } }),
+        ),
+        event(
+            None,
+            json!({ "type": "response.output_item.added", "output_index": 1,
+                "item": { "type": "function_call", "id": "fc_2", "call_id": "c2", "name": "b" } }),
+        ),
+        event(
+            None,
+            json!({ "type": "response.function_call_arguments.delta", "delta": "{}" }),
+        ),
+    ])
+    .unwrap_failure();
+    assert_eq!(ambiguous.code(), "ambiguous_function_call");
+
+    // Terminal item missing call_id must not steal a streamed call_id via item_id.
+    let stolen = collect(vec![
+        event(
+            None,
+            json!({ "type": "response.output_item.done", "output_index": 0,
+                "item": { "type": "function_call", "id": "fc_1", "call_id": "c1",
+                    "name": "a", "arguments": "{}" } }),
+        ),
+        completed(
+            json!([{ "type": "function_call", "id": "fc_1", "name": "a", "arguments": "{}" }]),
+            usage(),
+        ),
+    ])
+    .unwrap_failure();
+    assert_eq!(stolen.code(), "missing_tool_call_id");
+
+    // Whitespace-only arguments match "{ }" and normalize to "{}" in emitted tool_calls.
+    assert!(arguments_match("{ }", ""));
+    assert!(arguments_match("{}", "   "));
+    let ws = collect(vec![
+        event(
+            None,
+            json!({ "type": "response.output_item.done", "output_index": 0,
+                "item": { "type": "function_call", "id": "fc_ws", "call_id": "c_ws",
+                    "name": "ping", "arguments": "   " } }),
+        ),
+        completed(json!([]), usage()),
+    ])
+    .unwrap();
+    assert_eq!(ws.message["tool_calls"][0]["function"]["arguments"], "{}");
 }

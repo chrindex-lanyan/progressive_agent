@@ -580,8 +580,11 @@ test('turn ruler shows at most the latest ten turns with tooltips, top fade, and
   assert.equal(ruler.hidden, true);
   assert.equal(ruler.children.length, 0);
 
-  // CSS rules define top-3 progressive tick fade and Material button reset with zero hex.
+  // CSS rules define top-3 progressive tick fade, WebKitGTK stacking isolation, and fixed-inspector clearance.
   const styles = readFileSync(new URL('../../static/styles.css', import.meta.url), 'utf8');
+  assert.match(styles, /\.conversation-stage\{[^}]*isolation:isolate/);
+  assert.match(styles, /\.turn-ruler\{[^}]*transform:translate3d\(0,-50%,0\);z-index:4/);
+  assert.match(styles, /@media \(min-width:961px\) and \(max-width:1150px\)\{\s*\.workspace:has\(>#inspector:not\(\[hidden\]\)\) \.turn-ruler\{right:376px\}\s*\}/);
   assert.match(styles, /\.turn-ruler\[data-fade-top="true"\] \.turn-ruler-item:nth-child\(1\):not\(\.is-active\) \.turn-ruler-tick\{opacity:\.26\}/);
   assert.match(styles, /\.turn-ruler\[data-fade-top="true"\] \.turn-ruler-item:nth-child\(2\):not\(\.is-active\) \.turn-ruler-tick\{opacity:\.48\}/);
   assert.match(styles, /\.turn-ruler\[data-fade-top="true"\] \.turn-ruler-item:nth-child\(3\):not\(\.is-active\) \.turn-ruler-tick\{opacity:\.72\}/);

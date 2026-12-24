@@ -487,7 +487,7 @@ impl ProviderError {
         self.retry
     }
 
-    fn retry_once(mut self) -> Self {
+    pub(super) fn retry_once(mut self) -> Self {
         self.retry = RetryPolicy::Once;
         self
     }
@@ -558,7 +558,8 @@ pub(super) fn fail(kind: &'static str, code: &'static str) -> ProviderError {
                 | "unterminated_sse_event"
                 | "provider_aborted"
                 | "plugin_exited",
-            ) => RetryPolicy::Once,
+            )
+            | ("protocol", "missing_event_type") => RetryPolicy::Once,
             _ => RetryPolicy::Never,
         },
         retry_after: None,
@@ -636,6 +637,31 @@ pub(super) fn classify_provider_error(code: Option<&str>, fallback: &'static str
             | "temporarily_unavailable",
         ) => fail("server", "provider_server_error"),
         _ => fail("protocol", fallback),
+    }
+}
+
+/// Classify an untyped SSE JSON object that carries an explicit `"error"` field
+/// or a top-level gateway `"code"` (e.g. `{"code":"overloaded"}` or `{"code":503}`
+/// injected mid-stream on HTTP 200 by rate-limiting AI gateways). Returns `None`
+/// for arbitrary non-error objects so callers can report `missing_event_type`.
+pub(super) fn classify_untyped_gateway_error(root: &Map<String, Value>) -> Option<ProviderError> {
+    if let Some(error) = root.get("error") {
+        let code = provider_error_code(error)
+            .or_else(|| root.get("code").and_then(Value::as_str))
+            .or_else(|| root.get("type").and_then(Value::as_str));
+        return Some(classify_provider_error(code, "provider_error"));
+    }
+    match root.get("code") {
+        Some(Value::String(code)) => {
+            let classified = classify_provider_error(Some(code.as_str()), "provider_error");
+            (classified.kind() != "protocol").then_some(classified)
+        }
+        Some(Value::Number(num)) => num
+            .as_u64()
+            .and_then(|status| u16::try_from(status).ok())
+            .filter(|status| (400..=599).contains(status))
+            .map(http_error),
+        _ => None,
     }
 }
 

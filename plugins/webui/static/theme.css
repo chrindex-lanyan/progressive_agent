@@ -19,11 +19,11 @@
   --shimmer-highlight: rgba(255, 255, 255, 0.86);
   --ambient-glow: radial-gradient(960px 420px at 50% -120px, rgba(250, 249, 247, 0.52), transparent 70%);
 
-  /* Clean warm-neutral charcoal ink (body ~13.3:1 on paper, muted >= 5.9:1 on every surface). */
-  --text-strong: #1f1e1c;
-  --text: #312f2c;
-  --muted-strong: #4d4b47;
-  --muted: #63605b;
+  /* Clean warm-neutral charcoal ink (deepened for crisp WebKitGTK Skia legibility). */
+  --text-strong: #151413;
+  --text: #211f1d;
+  --muted-strong: #464440;
+  --muted: #5e5b56;
 
   /* Crisp neutral-stone hairline borders + tactile pane seams & inner specular edge tokens. */
   --line-soft: rgba(36, 33, 29, 0.075);
@@ -380,6 +380,10 @@ input, select, textarea, #session-search,
   background-color: var(--field-bg);
   color: var(--text);
   border-color: var(--field-line);
+}
+option, optgroup {
+  background-color: var(--field-bg);
+  color: var(--text);
 }
 button {
   background: var(--control-bg);

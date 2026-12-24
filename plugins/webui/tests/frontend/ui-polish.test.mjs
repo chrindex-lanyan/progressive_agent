@@ -538,8 +538,8 @@ test('session tool lists align card padding and keep embedded disclosures inline
 
 test('settings and session tools share a centered measure and consistent disclosure cards', () => {
   assert.match(styles, /\.settings-dialog\[open\]:not\(\.settings-discovery-dialog,\.team-observer\) \.settings-body > \*\{[^}]*max-width:900px/);
-  assert.match(styles, /:root\[data-style="material-design"\] \.settings-dialog details,\s*:root\[data-style="material-design"\] #inspector-session-space details\{[^}]*border-radius:12px/);
-  assert.match(styles, /:root\[data-style="material-design"\] \.settings-dialog details > summary,\s*:root\[data-style="material-design"\] #inspector-session-space details > summary\{[^}]*display:flex[^}]*list-style:none/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.settings-dialog:not\(\.settings-discovery-dialog,\.team-observer\) details:not\(\.about-license-details\):not\(\.pm-logs-details\),\s*:root\[data-style="material-design"\] #inspector-session-space details\{[^}]*border-radius:12px/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.settings-dialog:not\(\.settings-discovery-dialog,\.team-observer\) details:not\(\.about-license-details\):not\(\.pm-logs-details\) > summary,\s*:root\[data-style="material-design"\] #inspector-session-space details > summary\{[^}]*display:flex[^}]*list-style:none/);
   assert.match(styles, /:root\[data-style="material-design"\] \.inspector-nav\{[^}]*display:flex;[^}]*flex-wrap:nowrap/);
   assert.match(styles, /#inspector-session-space \.actions button:not\(\.field-help-trigger\):not\(\.icon-button\):not\(\.list-fold-toggle\),\s*:root\[data-style="material-design"\] #inspector-session-space > details button:not\(\.field-help-trigger\):not\(\.icon-button\):not\(\.list-fold-toggle\)\{[^}]*min-height:32px/);
   assert.match(styles, /:root\[data-style="material-design"\] \.field-help-trigger\{[^}]*width:18px;\s*height:18px;/);
@@ -663,7 +663,7 @@ test('unified 3-column header reclaims topbar height, About panel ships logo/lic
   const workspacePos = html.indexOf('<div class="workspace">');
   assert.ok(workspacePos > 0 && sidebarOpen > workspacePos && topbarPos > sidebarOpen,
     '#app-topbar must sit inside #session-sidebar so the chat & inspector columns reach y=0');
-  assert.match(styles, /\.workspace\{\s*height:100dvh;/);
+  assert.match(styles, /\.workspace\{\s*height:100vh;\s*height:100dvh;/);
   assert.match(styles, /html\[data-desktop-shell="true"\] \.workspace:has\(> #inspector\[hidden\]\) \.chat-header/);
   assert.match(styles, /:root\[data-style="material-design"\] #session-sidebar\{[^}]*overflow-x:hidden;\s*overflow-y:auto;/);
   assert.match(styles, /:root\[data-style="material-design"\] #inspector\{[^}]*overflow-x:hidden;\s*overflow-y:auto;/);
@@ -703,4 +703,39 @@ test('cross-engine CSS normalizes search inputs, unified scrollbars, and vertica
       `${sel} should share WebKitGTK thin scrollbar styling`);
   }
   assert.match(styles, /\.about-license-details summary\{[^}]*-webkit-user-select:none;\s*user-select:none;/);
+});
+
+test('WebKitGTK font sharpness, list clipping guards, and bundled font notices stay intact', () => {
+  // Bundled HarmonyOS Sans SC & Noto Sans Mono @font-face declarations + license notices in About panel.
+  assert.match(styles, /@font-face\{font-family:"PA HarmonyOS Sans SC";src:url\("\/static\/fonts\/HarmonyOS_Sans_SC_Regular\.ttf"\)/);
+  assert.match(styles, /@font-face\{font-family:"PA HarmonyOS Sans SC";src:url\("\/static\/fonts\/HarmonyOS_Sans_SC_Medium\.ttf"\)/);
+  assert.match(styles, /@font-face\{font-family:"PA HarmonyOS Sans SC";src:url\("\/static\/fonts\/HarmonyOS_Sans_SC_Bold\.ttf"\)/);
+  assert.match(styles, /@font-face\{font-family:"PA Noto Sans Mono";src:url\("\/static\/fonts\/NotoSansMono-Regular\.ttf"\)/);
+  assert.match(styles, /@font-face\{font-family:"PA Noto Sans Mono";src:url\("\/static\/fonts\/NotoSansMono-Bold\.ttf"\)/);
+  assert.match(styles, /--font-sans:"PA HarmonyOS Sans SC",/);
+  assert.match(styles, /--font-mono:"PA Noto Sans Mono",/);
+  assert.match(html, /HarmonyOS Sans SC/);
+  assert.match(html, /HarmonyOS Sans Fonts License Agreement/);
+  assert.match(html, /Noto Sans Mono/);
+  assert.match(html, /Copyright 2015 Google Inc\. All Rights Reserved\./);
+  assert.match(html, /SIL OPEN FONT LICENSE Version 1\.1/);
+
+  // Integer prose metrics and opaque scroll surface so WebKitGTK/Skia keeps crisp strokes.
+  assert.match(styles, /\.conversation-scroll\{[^}]*background:var\(--paper\);/);
+  assert.match(styles, /\.msg-row\.msg-assistant\{[^}]*background:var\(--paper\);[^}]*font-size:var\(--text-body\);[^}]*line-height:24px;/);
+  assert.match(styles, /\.message-text\{[^}]*font-family:inherit;font-size:inherit;line-height:inherit;/);
+  assert.match(styles, /\.markdown\{line-height:inherit;color:var\(--text\)\}/);
+  assert.match(theme, /option,\s*optgroup\s*\{\s*background-color:\s*var\(--field-bg\);\s*color:\s*var\(--text\);\s*\}/);
+
+  // List items & badges keep descender headroom, disclosure chevrons stay visible, and footer menus stay unpolluted.
+  assert.match(styles, /\.wf-tree-name\{[^}]*line-height:1\.45;\s*padding-block:1px;[^}]*text-overflow:ellipsis;/);
+  assert.match(styles, /\.wf-viewer-title-row \.badge\{[^}]*flex:none;\s*white-space:nowrap[;}]/);
+  assert.match(styles, /\.settings-provider-rail-item \.badge\{[^}]*flex:none;\s*white-space:nowrap[;}]/);
+  assert.match(styles, /\.settings-compaction-range::-webkit-slider-runnable-track\{[^}]*height:24px;/);
+  assert.match(styles, /\.composer-thinking-range::-webkit-slider-thumb\{[^}]*margin-top:4px;/);
+  assert.match(styles, /\.composer-footer button:not\(\.composer-picker-option\):not\(\.run-action\)\{/);
+  assert.match(styles, /\.tool-artifact-summary::after\{/);
+  assert.match(styles, /\.team-observer-drawer > summary::after\{/);
+  assert.match(styles, /\.settings-dialog:not\(\.settings-discovery-dialog,\.team-observer\) details:not\(\.about-license-details\):not\(\.pm-logs-details\)[,\s{]/);
+  assert.match(styles, /:root\[data-style="material-design"\] \.subagent-session-page \.team-observer-head\{[^}]*height:auto;[^}]*min-height:var\(--topbar-h\);/);
 });

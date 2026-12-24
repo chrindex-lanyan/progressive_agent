@@ -46,8 +46,20 @@ fn main() -> ExitCode {
                 // SAFETY: Called at process entry before any threads or GTK/fontconfig
                 // subsystems are initialized so AppImage inherits host FreeType hinting.
                 unsafe {
-                    std::env::set_var(key, value);
+                    match value {
+                        Some(path) => std::env::set_var(key, path),
+                        None => std::env::remove_var(key),
+                    }
                 }
+            }
+        }
+        if let Some(props) = shell::default_linux_freetype_properties(|name| std::env::var_os(name))
+        {
+            // SAFETY: Called at process entry before any threads or GTK/FreeType
+            // subsystems are initialized so WebKitGTK 2.46+ Skia renders CFF CJK
+            // fonts (e.g. Noto Sans CJK SC) with crisp stem darkening.
+            unsafe {
+                std::env::set_var(shell::FREETYPE_PROPERTIES, props);
             }
         }
         if let Err(error) = shell::sync_appimage_desktop_entry(

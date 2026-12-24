@@ -107,11 +107,14 @@ function fitFloatingToViewport(doc, menu) {
   if (menu?.style) menu.style.transform = '';
   const rect = menu?.getBoundingClientRect?.();
   const viewportWidth = doc?.defaultView?.innerWidth ?? 0;
-  if (!rect?.width || !viewportWidth) return;
+  const width = menu?.offsetWidth || rect?.width || 0;
+  if (!rect || !width || !viewportWidth) return;
   const margin = 8;
+  const left = rect.left;
+  const right = left + width;
   let delta = 0;
-  if (rect.left < margin) delta = margin - rect.left;
-  else if (rect.right > viewportWidth - margin) delta = viewportWidth - margin - rect.right;
+  if (left < margin) delta = Math.round(margin - left);
+  else if (right > viewportWidth - margin) delta = Math.round(viewportWidth - margin - right);
   if (delta && menu.style) menu.style.transform = `translateX(${delta}px)`;
 }
 

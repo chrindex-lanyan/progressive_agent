@@ -244,3 +244,78 @@ async fn conditional_and_head_requests_select_the_same_variant_as_get() {
     assert_eq!(decode(&html.bytes().await.unwrap()), ASSETS[1].body);
     serving.abort();
 }
+
+#[tokio::test]
+async fn bundled_web_fonts_serve_raw_with_etag_and_404_on_unknown() {
+    let (client, base, serving) = fixture().await;
+    for (name, min_len) in [
+        ("HarmonyOS_Sans_SC_Regular.ttf", 1_000_000usize),
+        ("HarmonyOS_Sans_SC_Medium.ttf", 1_000_000),
+        ("HarmonyOS_Sans_SC_Bold.ttf", 1_000_000),
+        ("NotoSansMono-Regular.ttf", 100_000),
+        ("NotoSansMono-Bold.ttf", 100_000),
+    ] {
+        let url = format!("{base}/static/fonts/{name}");
+        let response = client
+            .get(&url)
+            .header(header::ACCEPT_ENCODING, "gzip, deflate, br")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{name}");
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "font/ttf");
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "public, max-age=604800"
+        );
+        assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
+        let etag = response.headers()[header::ETAG].clone();
+        let len: usize = response.headers()[header::CONTENT_LENGTH]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let payload = response.bytes().await.unwrap();
+        assert_eq!(len, payload.len());
+        assert!(payload.len() > min_len, "{name} should be unmodified TTF");
+        assert_eq!(
+            &payload[..4],
+            b"\x00\x01\x00\x00",
+            "{name} TTF sfnt header must be intact"
+        );
+        assert_eq!(etag, format!("\"{:x}\"", Sha256::digest(&payload)));
+
+        let head = client.head(&url).send().await.unwrap();
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(head.headers()[header::ETAG], etag);
+        assert_eq!(head.headers()[header::CONTENT_LENGTH], len.to_string());
+        assert!(head.bytes().await.unwrap().is_empty());
+
+        let cached = client
+            .get(&url)
+            .header(header::IF_NONE_MATCH, etag.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(cached.headers()[header::ETAG], etag);
+    }
+
+    let unacceptable = client
+        .get(format!("{base}/static/fonts/NotoSansMono-Regular.ttf"))
+        .header(header::ACCEPT_ENCODING, "gzip, identity;q=0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unacceptable.status(), StatusCode::NOT_ACCEPTABLE);
+    assert_eq!(unacceptable.headers()[header::CACHE_CONTROL], "no-cache");
+    assert_eq!(unacceptable.headers()[header::VARY], "Accept-Encoding");
+
+    let missing = client
+        .get(format!("{base}/static/fonts/does-not-exist.ttf"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    serving.abort();
+}

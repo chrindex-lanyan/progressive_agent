@@ -39,7 +39,8 @@ pub use external::{
     run_open_command,
 };
 pub use graphics::{
-    FONTCONFIG_FILE, FONTCONFIG_PATH, WEBKIT_DISABLE_DMABUF_RENDERER, missing_host_fontconfig_env,
+    FONTCONFIG_FILE, FONTCONFIG_PATH, FREETYPE_PROPERTIES, LINUX_DEFAULT_FREETYPE_PROPERTIES,
+    WEBKIT_DISABLE_DMABUF_RENDERER, default_linux_freetype_properties, missing_host_fontconfig_env,
     nvidia_drm_active, should_disable_dmabuf_renderer,
 };
 pub use ingress::{DEFAULT_IDLE_TIMEOUT_SECONDS, build_ingress_json};

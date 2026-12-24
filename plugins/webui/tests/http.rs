@@ -383,6 +383,26 @@ async fn embedded_assets_headers_and_auth_recovery_work_in_a_foreign_directory()
         .await
         .unwrap();
     assert_eq!(cmap_missing.status(), 404);
+    let font_ok = client
+        .get(format!("{endpoint}/static/fonts/NotoSansMono-Regular.ttf"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(font_ok.status(), 200);
+    assert_eq!(font_ok.headers()["content-type"], "font/ttf");
+    assert_eq!(font_ok.headers()["cache-control"], "public, max-age=604800");
+    assert!(font_ok.headers().get("etag").is_some());
+    assert!(
+        header(&font_ok, "content-security-policy").contains("font-src 'self'"),
+        "font asset must keep font-src 'self' CSP"
+    );
+    assert_eq!(&font_ok.bytes().await.unwrap()[..4], b"\x00\x01\x00\x00");
+    let font_missing = client
+        .get(format!("{endpoint}/static/fonts/nonexistent.ttf"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(font_missing.status(), 404);
     let version_response = client
         .get(format!("{endpoint}/version"))
         .header("Accept-Encoding", "gzip, identity;q=0")

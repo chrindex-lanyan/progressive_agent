@@ -633,3 +633,36 @@ pub const PDFJS_CMAPS: &[BinaryAsset] = &[
         body: include_bytes!("../static/vendor/pdfjs/cmaps/UniKS-UTF16-V.bcmap"),
     },
 ];
+
+/// Bundled unmodified TrueType fonts served under `/static/fonts/{name}` so
+/// Linux AppImage (WebKitGTK) and desktop browsers share consistent, crisp CJK/Latin
+/// and monospace metrics:
+/// - `HarmonyOS Sans SC` (Copyright 2021 Huawei Device Co., Ltd., `plugins/webui/fonts/HarmonyOS_Sans_SC/LICENSE.txt`)
+/// - `Noto Sans Mono` (Copyright 2015 Google Inc. All Rights Reserved., SIL OFL 1.1, `plugins/webui/fonts/Noto_Sans_Mono/LICENSE`)
+pub const WEB_FONTS: &[BinaryAsset] = &[
+    BinaryAsset {
+        path: "/static/fonts/HarmonyOS_Sans_SC_Regular.ttf",
+        content_type: "font/ttf",
+        body: include_bytes!("../fonts/HarmonyOS_Sans_SC/HarmonyOS_Sans_SC_Regular.ttf"),
+    },
+    BinaryAsset {
+        path: "/static/fonts/HarmonyOS_Sans_SC_Medium.ttf",
+        content_type: "font/ttf",
+        body: include_bytes!("../fonts/HarmonyOS_Sans_SC/HarmonyOS_Sans_SC_Medium.ttf"),
+    },
+    BinaryAsset {
+        path: "/static/fonts/HarmonyOS_Sans_SC_Bold.ttf",
+        content_type: "font/ttf",
+        body: include_bytes!("../fonts/HarmonyOS_Sans_SC/HarmonyOS_Sans_SC_Bold.ttf"),
+    },
+    BinaryAsset {
+        path: "/static/fonts/NotoSansMono-Regular.ttf",
+        content_type: "font/ttf",
+        body: include_bytes!("../fonts/Noto_Sans_Mono/NotoSansMono-Regular.ttf"),
+    },
+    BinaryAsset {
+        path: "/static/fonts/NotoSansMono-Bold.ttf",
+        content_type: "font/ttf",
+        body: include_bytes!("../fonts/Noto_Sans_Mono/NotoSansMono-Bold.ttf"),
+    },
+];

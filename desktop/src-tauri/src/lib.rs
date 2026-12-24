@@ -364,7 +364,12 @@ pub fn run(launch: LaunchOptions) {
         })
         .setup(move |app| {
             #[cfg(target_os = "linux")]
-            gtk::Window::set_default_icon_name(shell::APP_DESKTOP_ID);
+            let font_diag = {
+                gtk::Window::set_default_icon_name(shell::APP_DESKTOP_ID);
+                configure_linux_font_rendering()
+            };
+            #[cfg(not(target_os = "linux"))]
+            let font_diag: Option<String> = None;
 
             let nav_state = setup_state.clone();
             let nav_handle = app.handle().clone();
@@ -554,7 +559,7 @@ pub fn run(launch: LaunchOptions) {
             std::thread::Builder::new()
                 .name("desktop-supervisor".into())
                 .spawn(move || {
-                    start_backend(handle, startup_state);
+                    start_backend(handle, startup_state, font_diag);
                     // Linux PR_SET_PDEATHSIG is tied to the thread that
                     // created Core, not to the whole process. If this thread
                     // exits after startup, Core would receive SIGTERM even
@@ -576,41 +581,66 @@ pub fn run(launch: LaunchOptions) {
 }
 
 #[cfg(target_os = "linux")]
-fn configure_linux_font_rendering(window: &tauri::WebviewWindow) {
-    use gtk::prelude::GtkSettingsExt;
+fn configure_linux_font_rendering() -> Option<String> {
+    use gtk::prelude::{GtkSettingsExt, MonitorExt};
 
-    if std::env::var_os("PA_DESKTOP_PRESERVE_GTK_XFT").is_some_and(|v| !v.is_empty() && v != "0") {
-        return;
-    }
-    let Some(settings) = gtk::Settings::default() else {
-        return;
-    };
-    if settings.gtk_xft_antialias() <= 0 {
-        settings.set_gtk_xft_antialias(1);
-    }
-    if settings.gtk_xft_hinting() <= 0 {
-        settings.set_gtk_xft_hinting(1);
-    }
-    let hintstyle = settings
-        .gtk_xft_hintstyle()
-        .map(|s| s.to_string())
-        .unwrap_or_default();
-    if hintstyle.is_empty() || hintstyle.eq_ignore_ascii_case("hintnone") {
-        settings.set_gtk_xft_hintstyle(Some("hintslight"));
-    }
-    let scale = window.scale_factor().unwrap_or(1.0);
-    if scale <= 1.5 {
+    let display = gdk::Display::default();
+    let display_name = display
+        .as_ref()
+        .map(|d| d.name().to_string())
+        .unwrap_or_else(|| "unknown".to_owned());
+    let scale = display
+        .as_ref()
+        .and_then(|d| d.primary_monitor().or_else(|| d.monitor(0)))
+        .map(|m| m.scale_factor())
+        .unwrap_or(1);
+
+    let preserved =
+        std::env::var_os("PA_DESKTOP_PRESERVE_GTK_XFT").is_some_and(|v| !v.is_empty() && v != "0");
+    let settings = gtk::Settings::default()?;
+    if !preserved {
+        if settings.gtk_xft_antialias() <= 0 {
+            settings.set_gtk_xft_antialias(1);
+        }
+        if settings.gtk_xft_hinting() <= 0 {
+            settings.set_gtk_xft_hinting(1);
+        }
+        let hintstyle = settings
+            .gtk_xft_hintstyle()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        if hintstyle.is_empty() || hintstyle.eq_ignore_ascii_case("hintnone") {
+            settings.set_gtk_xft_hintstyle(Some("hintslight"));
+        }
         let rgba = settings
             .gtk_xft_rgba()
             .map(|s| s.to_string())
             .unwrap_or_default();
         if rgba.is_empty() || rgba.eq_ignore_ascii_case("none") {
-            // GNOME defaults to grayscale antialiasing, which softens WebKitGTK
-            // text on 1x/1.25x/1.5x displays; enable RGB subpixel rendering unless
-            // the user configured a specific subpixel order (bgr/vrgb/vbgr).
+            // GNOME defaults to grayscale antialiasing, which softens
+            // WebKitGTK text on 1x and Wayland fractional-scaled displays;
+            // enable RGB subpixel rendering unless the user configured a
+            // specific subpixel order (bgr/vrgb/vbgr).
             settings.set_gtk_xft_rgba(Some("rgb"));
         }
     }
+    Some(format!(
+        "linux font/display: display={display_name} scale={scale} xft_aa={} xft_hint={} xft_hintstyle={} xft_rgba={} gdk_backend={} wayland={} dmabuf_disabled={} freetype_props={}",
+        settings.gtk_xft_antialias(),
+        settings.gtk_xft_hinting(),
+        settings
+            .gtk_xft_hintstyle()
+            .map(|s| s.to_string())
+            .unwrap_or_default(),
+        settings
+            .gtk_xft_rgba()
+            .map(|s| s.to_string())
+            .unwrap_or_default(),
+        std::env::var("GDK_BACKEND").unwrap_or_default(),
+        std::env::var("WAYLAND_DISPLAY").unwrap_or_default(),
+        std::env::var(shell::WEBKIT_DISABLE_DMABUF_RENDERER).unwrap_or_default(),
+        std::env::var(shell::FREETYPE_PROPERTIES).unwrap_or_default(),
+    ))
 }
 
 /// Minimal Win32-style window controls for the frameless Linux shell.
@@ -623,7 +653,6 @@ fn attach_linux_window_controls(window: &tauri::WebviewWindow) {
     use javascriptcore::ValueExt;
     use webkit2gtk::{SettingsExt, UserContentManagerExt, WebViewExt};
 
-    configure_linux_font_rendering(window);
     const HANDLER: &str = "paDesktopWindow";
     let control_window = window.clone();
     let fallback_window = window.clone();
@@ -1344,7 +1373,7 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
-fn start_backend(handle: AppHandle, state: Arc<ShellState>) {
+fn start_backend(handle: AppHandle, state: Arc<ShellState>, startup_note: Option<String>) {
     let paths = match DesktopPaths::from_launch_options(&state.launch) {
         Ok(paths) => paths,
         Err(error) => {
@@ -1360,6 +1389,9 @@ fn start_backend(handle: AppHandle, state: Arc<ShellState>) {
     match DesktopLogger::open(&paths.log_file) {
         Ok(logger) => state.set_logger(Arc::new(logger)),
         Err(error) => eprintln!("desktop: cannot open desktop.log: {error}"),
+    }
+    if let Some(note) = startup_note {
+        state.log("info", &note);
     }
     let config_note = state
         .launch

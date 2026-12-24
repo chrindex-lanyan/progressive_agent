@@ -1466,6 +1466,20 @@ impl PreparedAsset {
             gzip,
         }
     }
+
+    fn from_bytes_raw(
+        cache_control: &'static str,
+        content_type: &'static str,
+        raw: &'static [u8],
+    ) -> Self {
+        let body = Bytes::from_static(raw);
+        Self {
+            content_type,
+            cache_control: HeaderValue::from_static(cache_control),
+            identity: AssetRepresentation::new(body, true),
+            gzip: None,
+        }
+    }
 }
 
 /// RFC 9110 qvalue is a decimal in [0, 1] with at most three fractional digits.
@@ -1596,8 +1610,13 @@ fn compiled_asset_response(asset: &PreparedAsset, request: &HeaderMap) -> Respon
     } else {
         StatusCode::NOT_ACCEPTABLE.into_response()
     };
+    let cache_control = if selected.is_some() {
+        asset.cache_control.clone()
+    } else {
+        HeaderValue::from_static("no-cache")
+    };
     let headers = response.headers_mut();
-    headers.insert(header::CACHE_CONTROL, asset.cache_control.clone());
+    headers.insert(header::CACHE_CONTROL, cache_control);
     headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
     response
 }
@@ -1646,6 +1665,31 @@ fn public_router<S: Clone + Send + Sync + 'static>(
             },
         ),
     );
+    static PREPARED_FONTS: [std::sync::OnceLock<PreparedAsset>; crate::assets::WEB_FONTS.len()] =
+        [const { std::sync::OnceLock::new() }; crate::assets::WEB_FONTS.len()];
+    router =
+        router.route(
+            "/static/fonts/{name}",
+            get(
+                move |axum::extract::Path(name): axum::extract::Path<String>,
+                      request: HeaderMap| async move {
+                    let Some(index) = crate::assets::WEB_FONTS.iter().position(|asset| {
+                        asset.path.strip_prefix("/static/fonts/") == Some(name.as_str())
+                    }) else {
+                        return StatusCode::NOT_FOUND.into_response();
+                    };
+                    let asset = PREPARED_FONTS[index].get_or_init(|| {
+                        let raw = &crate::assets::WEB_FONTS[index];
+                        PreparedAsset::from_bytes_raw(
+                            "public, max-age=604800",
+                            raw.content_type,
+                            raw.body,
+                        )
+                    });
+                    compiled_asset_response(asset, &request)
+                },
+            ),
+        );
     router
         .layer(axum::middleware::map_response(response_headers))
         .layer(DefaultBodyLimit::max(wire::MAX_FRAME_BYTES))

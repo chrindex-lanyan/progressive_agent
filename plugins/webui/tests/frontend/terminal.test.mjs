@@ -547,14 +547,44 @@ test('terminal font stack separates compact Latin monospace from CJK sans fallba
   assert.equal(families.includes('Noto Sans Mono CJK SC'), false, 'avoid wide CJK-mono metrics in terminal chain');
 
   const firstLatinIdx = families.indexOf('JetBrains Mono');
+  const bundledMonoIdx = families.indexOf('PA Noto Sans Mono');
+  const bundledCjkIdx = families.indexOf('PA HarmonyOS Sans SC');
   const firstCjkIdx = families.indexOf('PingFang SC');
   const genericMonoIdx = families.indexOf('monospace');
   assert.ok(firstLatinIdx === 0);
+  assert.ok(bundledMonoIdx > firstLatinIdx && bundledMonoIdx < bundledCjkIdx);
+  assert.ok(bundledCjkIdx < firstCjkIdx);
   assert.ok(firstCjkIdx > firstLatinIdx, 'Latin monospace fonts must precede CJK fallbacks');
   assert.ok(genericMonoIdx > firstCjkIdx, 'generic monospace must come last');
 
   const doc = makeDoc('light');
+  let resolveFonts;
+  const fontListeners = new Map();
+  doc.fonts = {
+    ready: new Promise(r => { resolveFonts = r; }),
+    addEventListener(type, fn) { fontListeners.set(type, fn); },
+    removeEventListener(type, fn) { if (fontListeners.get(type) === fn) fontListeners.delete(type); },
+  };
   const {FakeTerminal, FakeFitAddon, instances} = makeFakeXtermEnv();
+  const fontAssignments = [];
+  let clearAtlasCalls = 0;
+  let fitCalls = 0;
+  class TrackingTerminal extends FakeTerminal {
+    constructor(options) {
+      super(options);
+      let family = options.fontFamily;
+      Object.defineProperty(this.options, 'fontFamily', {
+        get: () => family,
+        set: v => { family = v; fontAssignments.push(v); },
+        enumerable: true,
+        configurable: true,
+      });
+    }
+    clearTextureAtlas() { clearAtlasCalls += 1; }
+  }
+  class TrackingFitAddon extends FakeFitAddon {
+    fit() { fitCalls += 1; }
+  }
   const state = {authenticated: true, workbench: true, workspaceId: 'ws-1', capabilities: new Set(['workspace.terminal.open'])};
   const rpc = {
     async call(method) {
@@ -570,9 +600,9 @@ test('terminal font stack separates compact Latin monospace from CJK sans fallba
       navigator: {platform: 'Linux'},
       getComputedStyle: () => ({getPropertyValue: () => ''}),
     },
-    TerminalCtor: FakeTerminal,
-    FitAddonCtor: FakeFitAddon,
-    setTimeoutFn: () => 1,
+    TerminalCtor: TrackingTerminal,
+    FitAddonCtor: TrackingFitAddon,
+    setTimeoutFn: fn => { fn(); return 1; },
     clearTimeoutFn: () => {},
   });
   view.bind();
@@ -580,8 +610,20 @@ test('terminal font stack separates compact Latin monospace from CJK sans fallba
   await new Promise(r => setTimeout(r, 10));
   assert.equal(instances.length, 1);
   assert.equal(instances[0].options.fontFamily, TERMINAL_FONT_FAMILY);
-  assert.equal(instances[0].options.fontSize, 12.5);
-  assert.equal(instances[0].options.lineHeight, 1.15);
+  assert.equal(instances[0].options.fontSize, 13);
+  assert.equal(instances[0].options.lineHeight, 1.35);
   assert.equal(instances[0].options.letterSpacing, 0);
+
+  // When bundled @font-face webfonts finish loading, xterm toggles fontFamily
+  // to re-measure CharSizeService, clears the glyph atlas, and re-fits.
+  const fitsBefore = fitCalls;
+  resolveFonts();
+  await new Promise(r => setTimeout(r, 10));
+  assert.deepEqual(fontAssignments, ['monospace', TERMINAL_FONT_FAMILY]);
+  assert.equal(clearAtlasCalls, 1);
+  assert.ok(fitCalls > fitsBefore);
+  assert.equal(fontListeners.has('loadingdone'), true);
+
   view.dispose();
+  assert.equal(fontListeners.has('loadingdone'), false, 'dispose removes font loadingdone listener');
 });

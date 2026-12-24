@@ -460,7 +460,7 @@ export function createWorkspaceFilesView(state, {
           btn.classList.add('is-selected');
           btn.setAttribute('aria-current', 'true');
         }
-        const icon = el(doc, 'span', 'wf-tree-icon', isDir ? '' : '·');
+        const icon = el(doc, 'span', 'wf-tree-icon', '');
         icon.setAttribute('aria-hidden', 'true');
         if (isDir) icon.dataset.state = isOpen ? 'open' : 'closed';
         const name = el(doc, 'span', 'wf-tree-name', entry.name);

@@ -22,7 +22,7 @@ const DEFAULT_ROWS = 28;
 // Compact Latin monospace fonts precede CJK sans fallbacks so Latin cells stay
 // narrow while CJK glyphs render cleanly in xterm's 2-column cells without
 // inheriting wide CJK-mono metrics or OS ui-monospace short-circuiting.
-export const TERMINAL_FONT_FAMILY = "'JetBrains Mono', 'Cascadia Mono', 'Fira Code', 'SF Mono', Consolas, 'Ubuntu Mono', 'Liberation Mono', Menlo, 'DejaVu Sans Mono', 'PingFang SC', 'Microsoft YaHei UI', 'Noto Sans CJK SC', 'Source Han Sans SC', 'WenQuanYi Micro Hei', monospace";
+export const TERMINAL_FONT_FAMILY = "'JetBrains Mono', 'Cascadia Mono', 'Fira Code', 'SF Mono', Consolas, 'PA Noto Sans Mono', 'Ubuntu Mono', 'Liberation Mono', Menlo, 'DejaVu Sans Mono', 'PA HarmonyOS Sans SC', 'PingFang SC', 'Microsoft YaHei UI', 'Noto Sans CJK SC', 'Source Han Sans SC', 'WenQuanYi Micro Hei', monospace";
 
 const LIGHT_FALLBACK_THEME = {
   background: '#faf9f7',
@@ -177,6 +177,9 @@ export function createTerminalView(state, {
   let resizeObserver = null;
   let themeObserver = null;
   let stageClickHandler = null;
+  let fontReadyBound = false;
+  let fontLoadHandler = null;
+  let needsFontRefit = false;
   let mounted = false;
 
   function resolveTerminalCtor() {
@@ -230,8 +233,8 @@ export function createTerminalView(state, {
       cursorBlink: true,
       cursorStyle: 'bar',
       fontFamily: TERMINAL_FONT_FAMILY,
-      fontSize: 12.5,
-      lineHeight: 1.15,
+      fontSize: 13,
+      lineHeight: 1.35,
       letterSpacing: 0,
       scrollback: 5000,
       convertEol: false,
@@ -326,7 +329,37 @@ export function createTerminalView(state, {
       themeObserver.observe(rootEl, {attributes: true, attributeFilter: ['data-theme']});
     }
 
+    if (doc?.fonts && !fontReadyBound) {
+      fontReadyBound = true;
+      const onFontsReady = () => refreshFontMetrics();
+      if (typeof doc.fonts.ready?.then === 'function') {
+        void doc.fonts.ready.then(onFontsReady).catch(() => {});
+      }
+      if (typeof doc.fonts.addEventListener === 'function') {
+        fontLoadHandler = onFontsReady;
+        doc.fonts.addEventListener('loadingdone', fontLoadHandler);
+      }
+    }
+
     return term;
+  }
+
+  function refreshFontMetrics() {
+    if (!term || !mounted) return;
+    if (!panelVisible) {
+      needsFontRefit = true;
+      return;
+    }
+    needsFontRefit = false;
+    // xterm's OptionsService ignores assigning an identical fontFamily string
+    // and clearTextureAtlas() does not re-measure CharSizeService; toggling
+    // forces a fresh glyph measurement once bundled @font-face webfonts load.
+    if (term.options) {
+      term.options.fontFamily = 'monospace';
+      term.options.fontFamily = TERMINAL_FONT_FAMILY;
+    }
+    term.clearTextureAtlas?.();
+    scheduleFit();
   }
 
   function proposeInitialSize() {
@@ -717,7 +750,11 @@ export function createTerminalView(state, {
         ? win.requestAnimationFrame.bind(win)
         : fn => fn();
       raf(() => {
-        fitAndResize();
+        if (needsFontRefit) {
+          refreshFontMetrics();
+        } else {
+          fitAndResize();
+        }
         if (shellId !== null && !ended) term?.focus?.();
       });
       if (shellId !== null && !ended && !polling) {
@@ -782,6 +819,12 @@ export function createTerminalView(state, {
       stage.removeEventListener?.('click', stageClickHandler);
       stageClickHandler = null;
     }
+    if (doc?.fonts && fontLoadHandler) {
+      doc.fonts.removeEventListener?.('loadingdone', fontLoadHandler);
+      fontLoadHandler = null;
+    }
+    fontReadyBound = false;
+    needsFontRefit = false;
     dataDisposable?.dispose?.();
     dataDisposable = null;
     resizeObserver?.disconnect?.();

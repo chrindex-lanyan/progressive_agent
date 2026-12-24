@@ -2423,8 +2423,9 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onCha
         modelButton.type = 'button';
         modelButton.dataset.providerKey = provider.key;
         modelButton.dataset.modelKey = model.key;
-        modelButton.textContent = model.label || model.id || '未命名模型';
-        modelButton.title = '定位到模型 ' + (model.label || model.id || '未命名模型');
+        const modelLabel = model.label || model.id || '未命名模型';
+        modelButton.append(el(doc, 'span', 'settings-provider-rail-model-name', modelLabel));
+        modelButton.title = '定位到模型 ' + modelLabel;
         modelButton.onclick = () => {
           const providerView = providerViews.get(provider.key);
           const modelView = modelViews.get(provider.key + '\u0000' + model.key);

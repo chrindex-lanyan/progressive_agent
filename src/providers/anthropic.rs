@@ -30,9 +30,10 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::chat::{
-    ChatClient, Completion, Profile, ProviderConfig, ProviderError, classify_provider_error, fail,
-    function_name, inference_http_error, nonempty_string, object, project_tools,
-    provider_error_code, sse_error, tool_call_protocol_error, transport_error,
+    ChatClient, Completion, Profile, ProviderConfig, ProviderError, classify_provider_error,
+    classify_untyped_gateway_error, fail, function_name, inference_http_error, nonempty_string,
+    object, project_tools, provider_error_code, sse_error, tool_call_protocol_error,
+    transport_error,
 };
 use super::sse::{Decoder, SseEvent};
 use crate::compaction::{L2_SUMMARY_PREFIX, L2_SYNTHETIC_REASONING};
@@ -1234,14 +1235,16 @@ impl Collector {
             (Some(name), _) => name,
             (None, Some(kind)) => kind,
             // Empty JSON keepalives from compatible gateways carry no event
-            // semantics. An untyped error object is still classified through
-            // the shared provider-error whitelist instead of being mislabeled
-            // as a missing event type.
+            // semantics. An untyped error or flat gateway code object is still
+            // classified through the shared provider-error whitelist instead of
+            // being mislabeled as a missing event type.
             (None, None) if root.is_empty() => return Ok(()),
-            (None, None) if root.contains_key("error") => {
-                return Err(provider_error_map(root));
+            (None, None) => {
+                if let Some(error) = classify_untyped_gateway_error(root) {
+                    return Err(error);
+                }
+                return Err(fail("protocol", "missing_event_type"));
             }
-            (None, None) => return Err(fail("protocol", "missing_event_type")),
         };
         if self.continuation.is_some() {
             match kind {
@@ -1785,6 +1788,7 @@ fn provider_error_map(root: &Map<String, Value>) -> ProviderError {
     let code = root
         .get("error")
         .and_then(provider_error_code)
+        .or_else(|| root.get("code").and_then(Value::as_str))
         .or_else(|| root.get("type").and_then(Value::as_str));
     classify_provider_error(code, "provider_error")
 }

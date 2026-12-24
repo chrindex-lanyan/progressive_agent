@@ -265,7 +265,7 @@ fn project_output(output: &[Value], accept_unencrypted: bool) -> Result<Value, P
         if let Some(id) = item["id"].as_str()
             && !ids.insert(id)
         {
-            return Err(fail("protocol", "duplicate_output_item"));
+            return Err(fail("protocol", "duplicate_output_item").retry_once());
         }
         match item["type"].as_str().unwrap() {
             "message" if append_message_text(&mut text, item.as_object().unwrap())? => {
@@ -1053,12 +1053,12 @@ impl Stream {
             normalize_streamed_item(&mut item);
             validate_item_shape(&item, false)?;
             if state.done.is_some() {
-                return Err(fail("protocol", "duplicate_output_item"));
+                return Err(fail("protocol", "duplicate_output_item").retry_once());
             }
             state.done = Some(item);
         } else {
             if state.added || state.done.is_some() {
-                return Err(fail("protocol", "duplicate_output_item"));
+                return Err(fail("protocol", "duplicate_output_item").retry_once());
             }
             state.added = true;
         }

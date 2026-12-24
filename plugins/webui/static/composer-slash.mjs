@@ -100,6 +100,7 @@ export function createComposerSlash({
   let dismissedValue = null;
   let skillsCache = null; // {sessionId, entries, selectedId, fetchedAt, loading, failed}
   let skillsRequestId = 0;
+  let lastCompositionEndAt = -Infinity;
 
   function sessionId() {
     const id = state?.session?.id;
@@ -396,6 +397,9 @@ export function createComposerSlash({
 
   function handleKeydown(event) {
     if (!event || event.isComposing || event.keyCode === 229) return false;
+    // WebKitGTK (IBus/Fcitx5) fires compositionend right before the confirming
+    // Enter keydown with isComposing already false; ignore that trailing Enter.
+    if (event.key === 'Enter' && (now() - lastCompositionEndAt) < 50) return false;
     if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
       if (open) close();
       return false;
@@ -437,6 +441,12 @@ export function createComposerSlash({
     activeIndex = 0;
     invalidateSkills();
     close();
+  }
+
+  if (input?.addEventListener) {
+    input.addEventListener('compositionend', () => {
+      lastCompositionEndAt = now();
+    });
   }
 
   if (doc?.addEventListener) {

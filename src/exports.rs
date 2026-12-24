@@ -455,6 +455,7 @@ fn extract_user_text(
 
 fn collect_markdown_entries(store: &Storage, events: &[JournalEvent]) -> Vec<MarkdownEntry> {
     let mut entries = Vec::new();
+    let mut tool_names = HashMap::new();
     let mut budget = MAX_EXPORT_BYTES;
     for event in events {
         match event.kind.as_str() {
@@ -482,8 +483,23 @@ fn collect_markdown_entries(store: &Storage, events: &[JournalEvent]) -> Vec<Mar
                     });
                 }
             }
+            "tool.intent" => {
+                if let (Some(call), Some(name)) = (
+                    event.payload["call_id"].as_str(),
+                    event.payload["plan"]["name"].as_str(),
+                ) {
+                    tool_names.insert(call, name);
+                }
+            }
             "tool.result" => {
-                let name = event.payload["tool"].as_str().unwrap_or("tool").to_owned();
+                let intent_name = event.payload["call_id"]
+                    .as_str()
+                    .and_then(|call| tool_names.remove(call));
+                let name = event.payload["tool"]
+                    .as_str()
+                    .or(intent_name)
+                    .unwrap_or("tool")
+                    .to_owned();
                 let content = extract_message_text(store, &event.payload, &mut budget);
                 entries.push(MarkdownEntry::Tool {
                     seq: event.seq.clone(),
@@ -721,7 +737,66 @@ mod tests {
         let md = String::from_utf8(bytes).unwrap();
         assert!(md.contains("Prompt with image attachment"));
         assert!(md.contains("Anthropic thinking final answer"));
+        assert!(md.contains("### Tool `file.read`"));
         assert!(md.contains("````text\noutput with ```fence``` inside\n````"));
+    }
+
+    #[test]
+    fn markdown_export_matches_out_of_order_tool_results_to_their_intents() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("workspace");
+        std::fs::create_dir(&ws).unwrap();
+        let mut store = Storage::open(&dir.path().join("data"), &ws).unwrap();
+        let session = store.create_session(Uuid::new_v4(), "tools").unwrap().id;
+        let read = Uuid::new_v4();
+        let command = Uuid::new_v4();
+        let message = json!({"role":"tool","content":"file body"});
+        let asset = store.put_asset(message.to_string().as_bytes()).unwrap();
+        for (kind, payload) in [
+            (
+                "tool.intent",
+                json!({"call_id":read,"plan":{"name":"file.read"}}),
+            ),
+            (
+                "tool.intent",
+                json!({"call_id":command,"plan":{"name":"command.execute"}}),
+            ),
+            (
+                "tool.result",
+                json!({"call_id":command,"message":{"role":"tool","content":"done"}}),
+            ),
+            ("tool.result", json!({"call_id":read,"message_asset":asset})),
+            (
+                "tool.result",
+                json!({"call_id":Uuid::new_v4(),"message":message}),
+            ),
+        ] {
+            assert!(matches!(
+                store.append(EventDraft {
+                    event_id: Uuid::new_v4(),
+                    session_id: session,
+                    kind: kind.into(),
+                    created_at: Utc::now().to_rfc3339(),
+                    payload,
+                }),
+                AppendOutcome::Committed(_)
+            ));
+        }
+        let bytes = build_export(
+            &Arc::new(Mutex::new(store)),
+            session,
+            ExportFormat::Markdown,
+        )
+        .unwrap();
+        let md = String::from_utf8(bytes).unwrap();
+        let titles: Vec<_> = md
+            .lines()
+            .filter(|line| line.starts_with("### Tool"))
+            .collect();
+        assert_eq!(titles.len(), 3);
+        assert!(titles[0].starts_with("### Tool `command.execute`"));
+        assert!(titles[1].starts_with("### Tool `file.read`"));
+        assert!(titles[2].starts_with("### Tool `tool`"));
     }
 
     #[test]

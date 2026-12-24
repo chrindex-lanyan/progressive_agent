@@ -1,0 +1,111 @@
+{
+  "assets": [
+    "Use the workspace listing.",
+    "[{\"function\":{\"description\":\"List files\",\"name\":\"file_list\",\"parameters\":{\"properties\":{\"path\":{\"type\":\"string\"}},\"type\":\"object\"}},\"type\":\"function\"}]"
+  ],
+  "history": [
+    {
+      "created_at": "2026-12-24T00:00:00Z",
+      "event_id": "00000000-0000-0000-0000-000000000001",
+      "payload": {
+        "message": {
+          "content": "List the files.",
+          "role": "user"
+        }
+      },
+      "schema_version": 2,
+      "seq": "1",
+      "session_id": "00000000-0000-0000-0000-000000000032",
+      "type": "user.message"
+    },
+    {
+      "created_at": "2026-12-24T00:00:00Z",
+      "event_id": "00000000-0000-0000-0000-000000000002",
+      "payload": {
+        "message": {
+          "content": null,
+          "reasoning_content": "synthetic reasoning",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "function": {
+                "arguments": "{\"path\":\".\"}",
+                "name": "file_list"
+              },
+              "id": "list-1",
+              "type": "function"
+            }
+          ]
+        },
+        "purpose": "main"
+      },
+      "schema_version": 2,
+      "seq": "2",
+      "session_id": "00000000-0000-0000-0000-000000000032",
+      "type": "model.response"
+    },
+    {
+      "created_at": "2026-12-24T00:00:00Z",
+      "event_id": "00000000-0000-0000-0000-000000000003",
+      "payload": {
+        "message": {
+          "content": "{\"entries\":[]}",
+          "role": "tool",
+          "tool_call_id": "list-1"
+        },
+        "provider_tool_id": "list-1"
+      },
+      "schema_version": 2,
+      "seq": "3",
+      "session_id": "00000000-0000-0000-0000-000000000032",
+      "type": "tool.result"
+    }
+  ],
+  "snapshot": {
+    "created_at": "2026-12-24T00:00:00Z",
+    "event_id": "00000000-0000-0000-0000-000000000004",
+    "payload": {
+      "context_event_ids": [
+        "00000000-0000-0000-0000-000000000001",
+        "00000000-0000-0000-0000-000000000002",
+        "00000000-0000-0000-0000-000000000003"
+      ],
+      "projection_version": 2,
+      "prompt_asset": {
+        "bytes": 26,
+        "sha256": "b509dc264240a42e7ebf25e3f0f777acc50035aa7ae94ee94d7417bb5cb80d2d"
+      },
+      "provider_config": {
+        "api_key_env": "PA_SYNTHETIC_TEST_KEY",
+        "base_url": "http://127.0.0.1:9",
+        "connect_timeout_ms": 10000,
+        "idle_timeout_ms": 120000,
+        "max_output_tokens": 2048,
+        "model": "deepseek-flash",
+        "profile": "deep_seek",
+        "reasoning_effort": "max",
+        "thinking": true,
+        "total_timeout_ms": 600000
+      },
+      "purpose": "main",
+      "request_sha256": "dbfb174642b922061b3d5b18c53080592ee84b54b2c470f23e3246a83fa05cd4",
+      "selection": {
+        "model_id": "default",
+        "provider_id": "legacy"
+      },
+      "system_asset": {
+        "bytes": 26,
+        "sha256": "b509dc264240a42e7ebf25e3f0f777acc50035aa7ae94ee94d7417bb5cb80d2d"
+      },
+      "system_context_version": 2,
+      "tools_asset": {
+        "bytes": 151,
+        "sha256": "f8f3d7ea804e09910832106e580759d9e2d1b3d434f0cf032c74a49402a6e663"
+      }
+    },
+    "schema_version": 2,
+    "seq": "4",
+    "session_id": "00000000-0000-0000-0000-000000000032",
+    "type": "request.snapshot"
+  }
+}

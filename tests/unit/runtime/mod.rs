@@ -72,6 +72,7 @@ mod budget_tests;
 #[path = "context_policy.rs"]
 mod context_policy_tests;
 mod context_scenario_review;
+mod deepseek_compat;
 #[path = "images.rs"]
 pub(super) mod image_tests;
 mod l2_fallback;

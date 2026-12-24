@@ -1,0 +1,47 @@
+{
+  "default": {
+    "model_id": "default",
+    "provider_id": "legacy"
+  },
+  "providers": {
+    "legacy": {
+      "api_key_env": "PA_SYNTHETIC_TEST_KEY",
+      "api_key_file": "",
+      "base_url": "http://127.0.0.1:9",
+      "connect_timeout_ms": 10000,
+      "enabled": true,
+      "headers": {},
+      "idle_timeout_ms": 120000,
+      "models": {
+        "default": {
+          "anthropic_allow_empty_signature": false,
+          "context_window": 128000,
+          "default_thinking_level": "max",
+          "enabled": true,
+          "label": "",
+          "max_output_tokens": 2048,
+          "output_tokens": 2048,
+          "responses_configuration_updates": false,
+          "responses_dynamic_tools": false,
+          "responses_unencrypted_reasoning_replay": false,
+          "thinking": true,
+          "thinking_level_map": {},
+          "thinking_levels": [
+            "none",
+            "low",
+            "high",
+            "max"
+          ],
+          "tools": true,
+          "vision": false,
+          "vision_enabled": false,
+          "wire_model": "deepseek-flash"
+        }
+      },
+      "name": "Legacy provider",
+      "profile": "deep_seek",
+      "proxy": null,
+      "total_timeout_ms": 600000
+    }
+  }
+}

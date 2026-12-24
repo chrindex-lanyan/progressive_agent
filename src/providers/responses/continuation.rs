@@ -100,13 +100,14 @@ fn identity<'a>(value: &'a Map<String, Value>, name: &str) -> Result<&'a str, Pr
     Ok(id)
 }
 
-// Only the function output envelope's id is optional. The call_id and the
-// identities of other items and their content events are independent.
+// Item envelope ids are optional across output kinds (matching OpenAI Codex's
+// ResponseItem). When present, an id must still be a bounded, control-free
+// string. Function call pairing remains strictly governed by `call_id`.
 fn output_item_id<'a>(
     item: &'a Map<String, Value>,
-    kind: &str,
+    _kind: &str,
 ) -> Result<Option<&'a str>, ProviderError> {
-    if kind == "function_call" && item.get("id").is_none_or(Value::is_null) {
+    if item.get("id").is_none_or(Value::is_null) {
         Ok(None)
     } else {
         identity(item, "id").map(Some)
@@ -901,80 +902,192 @@ pub(crate) fn validate_response(
     Ok(())
 }
 
-// Only these optional placeholders in streamed completed items mean absence.
-// Validate stored carriers and raw replay requests without this normalization.
-fn normalize_streamed_item(item: &mut Value) {
-    let Some(item) = item.as_object_mut() else {
+/// Project an inbound streamed/completed Responses item onto the canonical
+/// replay subset. Unknown gateway/extension fields are ignored rather than
+/// failing validation, and common gateway null/alias quirks are normalized
+/// before `validate_item_shape` runs. Stored carriers and raw replay requests
+/// are never run through this normalizer.
+pub(super) fn normalize_streamed_item(item: &mut Value) {
+    let Some(obj) = item.as_object_mut() else {
         return;
     };
-    match item.get("type").and_then(Value::as_str) {
-        Some("reasoning") if item.get("content").is_some_and(Value::is_null) => {
-            item.remove("content");
-            return;
-        }
-        Some("message") => {}
-        _ => return,
-    }
-    let Some(parts) = item.get_mut("content").and_then(Value::as_array_mut) else {
+    let Some(kind) = obj.get("type").and_then(Value::as_str).map(str::to_owned) else {
         return;
     };
-    for part in parts.iter_mut().filter_map(Value::as_object_mut) {
-        if part.get("type").and_then(Value::as_str) == Some("output_text")
-            && part.get("logprobs").is_some_and(Value::is_null)
-        {
-            part.remove("logprobs");
+    // Treat empty string ids as omitted while preserving explicit `null`
+    // (already accepted by `output_item_id`) and non-empty invalid ids (still
+    // rejected for control chars or oversized strings).
+    if obj.get("id").and_then(Value::as_str) == Some("") {
+        obj.remove("id");
+    }
+    // Gateways bridging Chat streams often leave status=null or "in_progress"
+    // on completed items. Keep explicit "incomplete"/"failed" so they still
+    // fail closed.
+    match obj.get("status") {
+        Some(Value::Null) => {
+            obj.remove("status");
+        }
+        Some(Value::String(status)) if status == "in_progress" => {
+            obj.insert("status".into(), json!("completed"));
+        }
+        _ => {}
+    }
+    match kind.as_str() {
+        "reasoning" => {
+            obj.retain(|k, _| {
+                matches!(
+                    k.as_str(),
+                    "type" | "id" | "summary" | "content" | "encrypted_content" | "status"
+                )
+            });
+            if obj.get("summary").is_none_or(Value::is_null) {
+                obj.insert("summary".into(), json!([]));
+            }
+            if let Some(parts) = obj.get_mut("summary").and_then(Value::as_array_mut) {
+                for part in parts.iter_mut().filter_map(Value::as_object_mut) {
+                    if part.get("type").and_then(Value::as_str) == Some("text") {
+                        part.insert("type".into(), json!("summary_text"));
+                    }
+                    part.retain(|k, _| matches!(k.as_str(), "type" | "text"));
+                }
+            }
+            if obj.get("content").is_some_and(Value::is_null) {
+                obj.remove("content");
+            } else if let Some(parts) = obj.get_mut("content").and_then(Value::as_array_mut) {
+                for part in parts.iter_mut().filter_map(Value::as_object_mut) {
+                    if part.get("type").and_then(Value::as_str) == Some("text") {
+                        part.insert("type".into(), json!("reasoning_text"));
+                    }
+                    part.retain(|k, _| matches!(k.as_str(), "type" | "text"));
+                }
+            }
+        }
+        "message" => {
+            obj.retain(|k, _| {
+                matches!(
+                    k.as_str(),
+                    "type" | "id" | "role" | "content" | "status" | "phase"
+                )
+            });
+            if obj.get("role").is_none_or(Value::is_null) {
+                obj.insert("role".into(), json!("assistant"));
+            }
+            if obj.get("phase").is_some_and(|p| {
+                p.is_null() || !matches!(p.as_str(), Some("commentary" | "final_answer"))
+            }) {
+                obj.remove("phase");
+            }
+            if let Some(parts) = obj.get_mut("content").and_then(Value::as_array_mut) {
+                parts.retain_mut(|part| {
+                    let Some(part_obj) = part.as_object_mut() else {
+                        return true;
+                    };
+                    match part_obj.get("type").and_then(Value::as_str) {
+                        Some("output_text" | "text") => {
+                            part_obj.insert("type".into(), json!("output_text"));
+                            part_obj.retain(|k, _| {
+                                matches!(k.as_str(), "type" | "text" | "annotations" | "logprobs")
+                            });
+                            for optional in ["annotations", "logprobs"] {
+                                if part_obj.get(optional).is_some_and(|v| !v.is_array()) {
+                                    part_obj.remove(optional);
+                                }
+                            }
+                            true
+                        }
+                        Some("refusal") => {
+                            part_obj.retain(|k, _| matches!(k.as_str(), "type" | "refusal"));
+                            true
+                        }
+                        Some(_) => false,
+                        None => true,
+                    }
+                });
+            }
+            // Ensure assistant message items with extra metadata (e.g. phase
+            // or annotations) still route through `continuation::validate_item`
+            // on replay even when the gateway omitted `id`.
+            if !obj.contains_key("id") && !obj.contains_key("status") {
+                obj.insert("status".into(), json!("completed"));
+            }
+        }
+        "function_call" => {
+            obj.retain(|k, _| {
+                matches!(
+                    k.as_str(),
+                    "type" | "id" | "call_id" | "name" | "arguments" | "status"
+                )
+            });
+            match obj.get("arguments") {
+                None | Some(Value::Null) => {
+                    obj.insert("arguments".into(), json!(""));
+                }
+                Some(Value::Object(_) | Value::Array(_)) => {
+                    if let Some(raw) = obj.get("arguments")
+                        && let Ok(serialized) = serde_json::to_string(raw)
+                    {
+                        obj.insert("arguments".into(), Value::String(serialized));
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_empty_message_item(item: &Value) -> bool {
+    item.get("type").and_then(Value::as_str) == Some("message")
+        && item
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+}
+
+fn reasoning_encrypted_content(item: &Value) -> Option<&str> {
+    item.get("encrypted_content")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+}
+
+/// Deduplicate exact duplicate non-call items and strip colliding placeholder
+/// `id`s on distinct items so gateway-synthesized constant ids (e.g. `msg_0`
+/// or `resp_xxx` reused across items) do not fail replay validation. Function
+/// call `call_id` uniqueness remains strictly enforced by `project_output`.
+fn sanitize_output_items(mut items: Vec<Value>) -> Vec<Value> {
+    let has_non_empty = items.iter().any(|item| !is_empty_message_item(item));
+    if has_non_empty {
+        items.retain(|item| !is_empty_message_item(item));
+    }
+    let mut deduped: Vec<Value> = Vec::with_capacity(items.len());
+    for item in items {
+        let is_call = item.get("type").and_then(Value::as_str) == Some("function_call");
+        if !is_call && deduped.iter().any(|existing| existing == &item) {
+            continue;
+        }
+        deduped.push(item);
+    }
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    for item in &mut deduped {
+        let duplicate_id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !seen_ids.insert(id.to_owned()));
+        if duplicate_id && let Some(obj) = item.as_object_mut() {
+            obj.remove("id");
+            if obj.get("type").and_then(Value::as_str) == Some("message")
+                && !obj.contains_key("status")
+            {
+                obj.insert("status".into(), json!("completed"));
+            }
         }
     }
-}
-
-// The terminal item controls replay. Some endpoints supply encryption only
-// there, and a function item id may be absent from either envelope. No
-// other field or mutually present identity can change.
-fn same_completed_item(done: &Value, final_item: &Value) -> bool {
-    if done == final_item {
-        return true;
-    }
-    let optional_field = match done["type"].as_str() {
-        Some("reasoning") if done["encrypted_content"].is_null() => "encrypted_content",
-        Some("function_call") if done["id"].is_null() || final_item["id"].is_null() => "id",
-        _ => return false,
-    };
-    let done = done.as_object().unwrap();
-    let final_item = final_item.as_object().unwrap();
-    let len_without =
-        |item: &Map<String, Value>| item.len() - usize::from(item.contains_key(optional_field));
-    len_without(done) == len_without(final_item)
-        && done
-            .iter()
-            .all(|(name, value)| name == optional_field || final_item.get(name) == Some(value))
-}
-
-fn validate_reasoning_preview_part(
-    root: &Map<String, Value>,
-    part: &Map<String, Value>,
-) -> Result<(), ProviderError> {
-    if root
-        .get("content_index")
-        .and_then(Value::as_u64)
-        .is_none_or(|index| index >= MAX_ITEMS as u64)
-        || !part.get("text").is_some_and(Value::is_string)
-    {
-        return Err(fail("protocol", "continuation_content_part"));
-    }
-    Ok(())
-}
-
-struct ItemState {
-    id: Option<String>,
-    kind: String,
-    added: bool,
-    done: Option<Value>,
+    deduped
 }
 
 pub(super) struct Stream {
     carrier: Value,
-    items: BTreeMap<u64, ItemState>,
-    ids: HashMap<String, u64>,
+    done_items: Vec<Value>,
     output: Option<Vec<Value>>,
 }
 
@@ -995,41 +1108,13 @@ impl Stream {
         }
         Ok(Self {
             carrier,
-            items: BTreeMap::new(),
-            ids: HashMap::new(),
+            done_items: Vec::new(),
             output: None,
         })
     }
 
-    fn observe(
-        &mut self,
-        index: u64,
-        id: Option<&str>,
-        kind: &str,
-    ) -> Result<&mut ItemState, ProviderError> {
-        if index >= MAX_ITEMS as u64
-            || id
-                .and_then(|id| self.ids.get(id))
-                .is_some_and(|prior| *prior != index)
-        {
-            return Err(fail("protocol", "continuation_item_identity"));
-        }
-        let item = self.items.entry(index).or_insert_with(|| ItemState {
-            id: None,
-            kind: kind.into(),
-            added: false,
-            done: None,
-        });
-        if item.kind != kind || item.id.as_deref().zip(id).is_some_and(|(a, b)| a != b) {
-            return Err(fail("protocol", "continuation_item_identity"));
-        }
-        if let Some(id) = id
-            && item.id.is_none()
-        {
-            self.ids.insert(id.to_owned(), index);
-            item.id = Some(id.to_owned());
-        }
-        Ok(item)
+    pub(super) fn output(&self) -> Option<&[Value]> {
+        self.output.as_deref()
     }
 
     pub(super) fn item(
@@ -1040,154 +1125,206 @@ impl Stream {
         let value = root
             .get("item")
             .ok_or_else(|| fail("protocol", "missing_output_item"))?;
-        let item = object(value)?;
-        let kind = supported_output_kind(item, true)?;
-        let id = output_item_id(item, kind)?;
-        let index = root
-            .get("output_index")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| fail("protocol", "continuation_item_identity"))?;
-        let state = self.observe(index, id, kind)?;
-        if done {
-            let mut item = value.clone();
-            normalize_streamed_item(&mut item);
-            validate_item_shape(&item, false)?;
-            if state.done.is_some() {
-                return Err(fail("protocol", "duplicate_output_item").retry_once());
-            }
-            state.done = Some(item);
-        } else {
-            if state.added || state.done.is_some() {
-                return Err(fail("protocol", "duplicate_output_item").retry_once());
-            }
-            state.added = true;
+        let raw_item = object(value)?;
+        supported_output_kind(raw_item, true)?;
+        if !done {
+            // `output_item.added` is a non-authoritative preview envelope;
+            // idempotent repeats or reused output_index values are harmless.
+            return Ok(());
         }
+        let mut item = value.clone();
+        normalize_streamed_item(&mut item);
+        if is_empty_message_item(&item) {
+            return Ok(());
+        }
+        validate_item_shape(&item, false)?;
+        let kind = item["type"].as_str().unwrap_or("");
+        match kind {
+            "function_call" => {
+                let call_id = item["call_id"].as_str().unwrap_or("");
+                if let Some(existing) = self.done_items.iter_mut().find(|prior| {
+                    prior["type"] == "function_call" && prior["call_id"].as_str() == Some(call_id)
+                }) {
+                    if existing["name"] != item["name"] {
+                        return Err(tool_call_protocol_error(
+                            "conflicting_function_call_identity",
+                        ));
+                    }
+                    let prior_args = existing["arguments"].as_str().unwrap_or("");
+                    let next_args = item["arguments"].as_str().unwrap_or("");
+                    if !arguments_match(prior_args, next_args) {
+                        return Err(tool_call_protocol_error("conflicting_function_arguments"));
+                    }
+                    if existing.get("id").is_none() && item.get("id").is_some() {
+                        *existing = item;
+                    }
+                    return Ok(());
+                }
+            }
+            "reasoning" => {
+                if self.done_items.iter().any(|prior| prior == &item) {
+                    return Ok(());
+                }
+                if let Some(id) = item.get("id").and_then(Value::as_str)
+                    && let Some(existing) = self.done_items.iter_mut().find(|prior| {
+                        prior["type"] == "reasoning"
+                            && prior.get("id").and_then(Value::as_str) == Some(id)
+                    })
+                {
+                    if let (Some(a), Some(b)) = (
+                        reasoning_encrypted_content(existing),
+                        reasoning_encrypted_content(&item),
+                    ) && a != b
+                    {
+                        return Err(fail("protocol", "continuation_output_mismatch"));
+                    }
+                    if reasoning_encrypted_content(existing).is_none()
+                        && reasoning_encrypted_content(&item).is_some()
+                    {
+                        *existing = item;
+                    }
+                    return Ok(());
+                }
+            }
+            "message"
+                if self.done_items.iter().any(|prior| {
+                    prior == &item
+                        || (prior["type"] == "message"
+                            && prior.get("id").is_some()
+                            && prior.get("id") == item.get("id")
+                            && prior.get("content") == item.get("content"))
+                }) =>
+            {
+                return Ok(());
+            }
+            _ => {}
+        }
+        if self.done_items.len() >= MAX_ITEMS {
+            return Err(fail("protocol", "continuation_limit"));
+        }
+        self.done_items.push(item);
         Ok(())
     }
 
     pub(super) fn reasoning_event(
         &mut self,
         kind: &str,
-        root: &Map<String, Value>,
+        _root: &Map<String, Value>,
     ) -> Result<(), ProviderError> {
-        match kind {
-            "response.reasoning_part.added" | "response.reasoning_part.done" => {
-                let part = root
-                    .get("part")
-                    .and_then(Value::as_object)
-                    .filter(|part| {
-                        part.get("type").and_then(Value::as_str) == Some("reasoning_text")
-                    })
-                    .ok_or_else(|| fail("unsupported", "continuation_content_part"))?;
-                validate_reasoning_preview_part(root, part)?;
-            }
-            "response.reasoning_summary_part.added"
-            | "response.reasoning_summary_part.done"
-            | "response.reasoning_summary_text.delta"
-            | "response.reasoning_summary_text.done"
-            | "response.reasoning_text.delta"
-            | "response.reasoning_text.done" => {}
-            _ => return Err(fail("unsupported", "response_continuation_not_supported")),
+        // Streaming reasoning deltas/parts are preview-only and never become
+        // replay authority. Accept standard and common gateway variants (e.g.
+        // `response.reasoning.delta`, `response.reasoning_summary.delta`) while
+        // still rejecting non-streaming unknown state events.
+        if kind.ends_with(".delta") || kind.ends_with(".done") || kind.ends_with(".added") {
+            return Ok(());
         }
-        self.observe_preview(root, "reasoning")
+        Err(fail("unsupported", "response_continuation_not_supported"))
     }
 
     pub(super) fn content_event(
         &mut self,
-        kind: &str,
-        root: &Map<String, Value>,
+        _kind: &str,
+        _root: &Map<String, Value>,
     ) -> Result<(), ProviderError> {
-        let item_kind = match kind {
-            "response.output_text.delta" | "response.output_text.done" => "message",
-            "response.content_part.added" | "response.content_part.done" => {
-                let part = root
-                    .get("part")
-                    .and_then(Value::as_object)
-                    .ok_or_else(|| fail("unsupported", "continuation_content_part"))?;
-                match part.get("type").and_then(Value::as_str) {
-                    Some("output_text") => "message",
-                    Some("reasoning_text") => {
-                        validate_reasoning_preview_part(root, part)?;
-                        "reasoning"
-                    }
-                    // A refusal part is a terminal semantic outcome. The
-                    // collector marks it and fails the completion; the stream
-                    // validator must not reject the real event before that.
-                    Some("refusal") => return Ok(()),
-                    _ => return Err(fail("unsupported", "continuation_content_part")),
-                }
-            }
-            "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
-                "function_call"
-            }
-            // Refusal is a terminal semantic outcome handled by the collector,
-            // not an unsupported continuation content event.
-            kind if kind.starts_with("response.refusal") => return Ok(()),
-            kind if kind.starts_with("response.content_part")
-                || kind.starts_with("response.output_text")
-                || kind.starts_with("response.function_call_arguments") =>
-            {
-                return Err(fail("unsupported", "continuation_content_event"));
-            }
-            _ => return Ok(()),
-        };
-        self.observe_preview(root, item_kind)
-    }
-
-    // The complete item, never a streamed preview, is replay authority.
-    fn observe_preview(
-        &mut self,
-        root: &Map<String, Value>,
-        item_kind: &str,
-    ) -> Result<(), ProviderError> {
-        let id = identity(root, "item_id")?;
-        let index = root
-            .get("output_index")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| fail("protocol", "continuation_item_identity"))?;
-        let state = self.observe(index, Some(id), item_kind)?;
-        if state.done.is_some() {
-            return Err(fail("protocol", "continuation_event_after_done"));
-        }
+        // Preview/content events are non-authoritative. Replay authority comes
+        // solely from validated complete items in `output_item.done` /
+        // `response.completed.response.output`. Refusals remain enforced by
+        // `Collector::handle`.
         Ok(())
     }
 
     pub(super) fn completed(&mut self, response: &Map<String, Value>) -> Result<(), ProviderError> {
-        let output = response
+        let raw_output = response
             .get("output")
             .and_then(Value::as_array)
-            .ok_or_else(|| fail("incomplete", "continuation_output_missing"))?;
-        // Bound the incoming output before discarding optional placeholders.
-        validate_output_limit(output)?;
-        let mut output = output.clone();
-        output.iter_mut().for_each(normalize_streamed_item);
+            .filter(|items| !items.is_empty());
+        let output = if let Some(raw) = raw_output {
+            // Bound the incoming raw output before discarding unknown/null fields.
+            validate_output_limit(raw)?;
+            let mut normalized_output = raw.clone();
+            normalized_output
+                .iter_mut()
+                .for_each(normalize_streamed_item);
+            let sanitized = sanitize_output_items(normalized_output);
+            self.verify_done_consistency(&sanitized)?;
+            sanitized
+        } else if !self.done_items.is_empty() {
+            // Match OpenAI Codex: gateways that omit `response.completed.output`
+            // after emitting complete `response.output_item.done` frames still
+            // carry the complete authoritative sequence.
+            let sanitized = sanitize_output_items(self.done_items.clone());
+            validate_output_limit(&sanitized)?;
+            sanitized
+        } else {
+            return Err(fail("incomplete", "continuation_output_missing"));
+        };
         project_output(&output, carrier_accepts_unencrypted_output(&self.carrier))?;
-        for (index, item) in output.iter().enumerate() {
-            if let Some(id) = item["id"].as_str()
-                && self.ids.get(id).is_some_and(|prior| *prior != index as u64)
-            {
-                return Err(fail("protocol", "continuation_output_mismatch"));
-            }
-        }
-        for (index, state) in &self.items {
-            let final_item = output
-                .get(*index as usize)
-                .ok_or_else(|| fail("incomplete", "continuation_output_missing"))?;
-            if final_item["type"] != state.kind
-                || state
-                    .id
-                    .as_deref()
-                    .zip(final_item["id"].as_str())
-                    .is_some_and(|(a, b)| a != b)
-                || state
-                    .done
-                    .as_ref()
-                    .is_some_and(|done| !same_completed_item(done, final_item))
-            {
-                return Err(fail("protocol", "continuation_output_mismatch"));
-            }
-        }
         self.output = Some(output);
+        Ok(())
+    }
+
+    /// Guard against genuine silent state loss or ciphertext/tool corruption
+    /// between `output_item.done` and `response.completed.response.output`
+    /// without failing on harmless formatting, field-presence, or index diffs.
+    fn verify_done_consistency(&self, terminal_output: &[Value]) -> Result<(), ProviderError> {
+        for done in &self.done_items {
+            match done["type"].as_str() {
+                Some("reasoning") => {
+                    let done_id = done.get("id").and_then(Value::as_str);
+                    let matching = if let Some(id) = done_id {
+                        terminal_output.iter().find(|item| {
+                            item["type"] == "reasoning"
+                                && item.get("id").and_then(Value::as_str) == Some(id)
+                        })
+                    } else {
+                        terminal_output
+                            .iter()
+                            .find(|item| item["type"] == "reasoning")
+                    };
+                    let Some(final_item) = matching.or_else(|| {
+                        (terminal_output
+                            .iter()
+                            .filter(|item| item["type"] == "reasoning")
+                            .count()
+                            == 1)
+                            .then(|| {
+                                terminal_output
+                                    .iter()
+                                    .find(|item| item["type"] == "reasoning")
+                            })
+                            .flatten()
+                    }) else {
+                        return Err(fail("protocol", "continuation_output_mismatch"));
+                    };
+                    if let (Some(a), Some(b)) = (
+                        reasoning_encrypted_content(done),
+                        reasoning_encrypted_content(final_item),
+                    ) && a != b
+                    {
+                        return Err(fail("protocol", "continuation_output_mismatch"));
+                    }
+                }
+                Some("function_call") => {
+                    let call_id = done["call_id"].as_str().unwrap_or("");
+                    if let Some(final_call) = terminal_output.iter().find(|item| {
+                        item["type"] == "function_call" && item["call_id"].as_str() == Some(call_id)
+                    }) {
+                        if final_call["name"] != done["name"] {
+                            return Err(tool_call_protocol_error(
+                                "conflicting_function_call_identity",
+                            ));
+                        }
+                        if !arguments_match(
+                            done["arguments"].as_str().unwrap_or(""),
+                            final_call["arguments"].as_str().unwrap_or(""),
+                        ) {
+                            return Err(tool_call_protocol_error("conflicting_function_arguments"));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         Ok(())
     }
 

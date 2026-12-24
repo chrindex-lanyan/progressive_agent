@@ -605,12 +605,15 @@ pub(super) fn classify_provider_error(code: Option<&str>, fallback: &'static str
             "rate_limit_exceeded"
             | "rate_limit_error"
             | "rate_limit"
+            | "rate_limited"
+            | "upstream_rate_limit"
             | "too_many_requests"
             | "throttled"
             | "throttling"
             | "concurrency_limit_exceeded"
             | "too_many_concurrent_requests"
-            | "requests_limit_exceeded",
+            | "requests_limit_exceeded"
+            | "429",
         ) => fail("rate_limit", "provider_rate_limit"),
         Some(
             "server_error"
@@ -625,16 +628,23 @@ pub(super) fn classify_provider_error(code: Option<&str>, fallback: &'static str
             | "engine_overloaded"
             | "server_busy"
             | "api_error"
+            | "model_error"
             | "timeout"
             | "timeout_error"
             | "gateway_timeout"
             | "upstream_error"
+            | "upstream_server_error"
             | "upstream_timeout"
             | "bad_gateway"
             | "gateway_error"
             | "connection_error"
             | "capacity_exceeded"
-            | "temporarily_unavailable",
+            | "insufficient_capacity"
+            | "temporarily_unavailable"
+            | "500"
+            | "502"
+            | "503"
+            | "504",
         ) => fail("server", "provider_server_error"),
         _ => fail("protocol", fallback),
     }

@@ -91,6 +91,7 @@ mod team_wake;
 #[path = "title_tools.rs"]
 mod title_tool_tests;
 pub(super) mod tool_labels;
+mod tool_recovery;
 mod wire_help;
 
 // The estimator charges script-weighted tokens for request JSON bytes. This test-only

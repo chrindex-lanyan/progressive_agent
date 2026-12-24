@@ -1984,6 +1984,8 @@ async fn malformed_tool_call_retries_once_with_frozen_request() {
     assert_eq!(failure.payload["kind"], "protocol");
     assert_eq!(failure.payload["code"], "invalid_function_name");
     assert_eq!(failure.payload["retryable"], true);
+    assert_eq!(failure.payload["attempt"], 0);
+    assert_eq!(failure.payload["max_attempts"], 2);
     assert!(
         !history
             .iter()
@@ -2022,6 +2024,8 @@ async fn malformed_tool_call_recovery_is_consumed_once() {
     assert_eq!(failures.len(), 2);
     assert_eq!(failures[0].payload["retryable"], true);
     assert_eq!(failures[1].payload["retryable"], false);
+    assert_eq!(failures[1].payload["attempt"], 1);
+    assert_eq!(failures[1].payload["max_attempts"], 3);
     assert!(
         !history
             .iter()

@@ -4078,7 +4078,8 @@ impl RuntimeService {
                     };
                     self.append(session,"model.failed",json!({"run_id":run,"step_id":step.id,"purpose":purpose,"attempt_id":attempt_id,
                         "snapshot_event_id":snapshot.0,"kind":error.kind(),"code":error.code(),"http_status":error.http_status(),
-                        "usage":usage,"partial_audit_asset":partial,"retryable":retryable})).await?;
+                        "usage":usage,"partial_audit_asset":partial,"retryable":retryable,
+                        "attempt":attempt,"max_attempts":attempts})).await?;
                     if !retryable {
                         let mut data = json!({"model_failure_attempt_id": attempt_id});
                         if error.code() == "context_window_exceeded" {

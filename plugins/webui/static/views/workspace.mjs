@@ -8,6 +8,7 @@ import {imageInputAvailable,imageMetadataNodes} from '../images.mjs';
 import {artifactDeliveryAvailable} from '../artifacts.mjs';
 import {imageUploadSupported} from '../image-uploads.mjs';
 import {createTranscriptPreview} from './transcript-preview.mjs';
+import {modelFailureTags,runNotices} from './run-notices.mjs';
 export const TRANSCRIPT_ROW_LIMIT=800;
 export const TURN_FOLD_BATCH=48;
 export const TURN_FOLD_WINDOW=144;
@@ -456,11 +457,10 @@ function latestModelFailure(events, runId) {
   for(const event of relevant)if((event.type==='model.failed'||event.type==='model.response')&&event.payload.snapshot_event_id===snapshot.event_id&&newer(event,latest))latest=event;
   return latest?.type==='model.failed' ? latest.payload : null;
 }
-function modelFailureTags(failure) {
-  if (!failure) return '';
-  const {http_status,kind,code}=failure;
-  const tag=value=>typeof value==='string'&&/^[a-z][a-z0-9_]{0,79}$/.test(value)?value:'';
-  return [Number.isInteger(http_status)&&http_status>=400&&http_status<=599?'HTTP '+http_status:'',tag(kind),tag(code)].filter(Boolean).join(' · ');
+function runNoticeNode(doc,item) {
+  const node=el(doc,'p','run-notice'+(item.tone?' is-'+item.tone:''),item.text);
+  if(item.tone==='pending')node.setAttribute('role','status');
+  return node;
 }
 function latestRunFinished(events, runId) {
   if (!runId || !events) return null;
@@ -648,6 +648,7 @@ function annotateTranscriptTurns(rows,{state,older,canExpand}) {
     open=null;
   };
   rows.forEach((row,index)=>{
+    if(row.item?.type==='runtime.notice'&&row.item.tone==='error'){closeSegment(-1);return;}
     if(isDirectUserRow(row)){closeSegment(-1);return;}
     if(isAnswerRow(row)){
       if(!open&&hasReasoningContent(row.item,canExpand))open={work:[]};
@@ -1722,6 +1723,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const transcript=$('transcript-list');
     const timeline=state.timeline,archive=timeline.archive;
     const archiveRecords=archive?mergeRecords(archive.messages,[]):[];
+    const notices=runNotices(state);
     const liveRecords=mergeRecords(state.messages,[]);
     const gap=!!(archive&&archive.after!==null);
     const records=gap?[...archiveRecords,...liveRecords]:mergeRecords(new Map([...(archive?.messages??[]),...state.messages]),[]);
@@ -1738,7 +1740,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       (Array.isArray(state.data?.runs)?state.data.runs:[]).map(run=>[run?.id??null,run?.status??null,run?.reason??null,run?.finished_at??null])]);
     const renderDir=timeline.requestDirection==='older'&&pendingJump!=='earliest'?null:timeline.requestDirection;
     const signature=JSON.stringify([state.epoch,state.connectionEpoch,gap,archive?.before??null,archive?.after??null,archiveRecords.length,windowRevision,pendingJump,
-      renderDir,timeline.error,timeline.errorDirection,variant,canExpand,turnState,
+      renderDir,timeline.error,timeline.errorDirection,variant,canExpand,turnState,notices,
       records.map(record=>[record.event_id,effects.get(record.event_id),record.request_duration_ms??null,record.duration_ms??null])]);
     if(signature!==transcriptSignature){
       const active=document.activeElement,focusSelector='button,summary,a[href],[tabindex]';
@@ -1774,7 +1776,9 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       }
       const options={imageNodes:imageViews?.nodes,artifactNodes:artifactViews?.nodes,toolEffect:id=>effects.get(id),expandTranscript:canExpand?lazyPreview.bind:null,fileLink:typeof openFile==='function'?(path=>void openFile(path)):null};
       const makeEntries=(segmentRecords,segmentIndex,historical)=>{
-        const rows=transcriptRows(segmentRecords);
+        const visibleRecords=historical||!notices.length?segmentRecords:
+          mergeRecords(new Map(segmentRecords.map(record=>[record.event_id,record])),notices);
+        const rows=transcriptRows(visibleRecords);
         const annotations=annotateTranscriptTurns(rows,{state,older:historical,canExpand});
         const entries=[];
         for(let i=0;i<rows.length;i++){
@@ -1784,7 +1788,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
           const key=transcriptRowKey(row);
           const omitReasoning=annotation?.omitReasoning===true;
           const attachments=item?.images?.length||item?.documents?.length||item?.artifact_display?.items?.length;
-          const token=JSON.stringify([row.result?.event_id,effects.get(row.result?.event_id),row.item?.request_duration_ms??null,row.result?.duration_ms??null,attachments?variant:null,attachments?state.connectionEpoch:null,canExpand,omitReasoning]);
+          const token=JSON.stringify([row.result?.event_id,effects.get(row.result?.event_id),row.item?.request_duration_ms??null,row.result?.duration_ms??null,attachments?variant:null,attachments?state.connectionEpoch:null,canExpand,omitReasoning,item?.type==='runtime.notice'?item.text:null]);
           const resultId=row.result?.event_id;
           const orphanKey=resultId&&JSON.stringify(['result',resultId,null]);
           const priorResultKey=oldByResult.get(resultId);
@@ -1900,7 +1904,8 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         const row=entry.row,old=entry.old;
         const rowOptions=entry.annotation?.omitReasoning===true?{...options,omitReasoning:true}:options;
         const reuse=entry.oldKey===entry.key&&!!old?.node&&old.token===entry.token;
-        const node=reuse?old.node:row.item?messageNode(document,row.item,rowOptions):toolCard(document,row,options,old?.node??undefined);
+        const node=reuse?old.node:row.item?.type==='runtime.notice'?runNoticeNode(document,row.item)
+          :row.item?messageNode(document,row.item,rowOptions):toolCard(document,row,options,old?.node??undefined);
         if(!node)return null;
         if(old?.node&&node!==old.node){
           const open=new Set([...old.node.querySelectorAll?.('details[data-fold-key][open]')??[]].map(fold=>fold.dataset.foldKey));

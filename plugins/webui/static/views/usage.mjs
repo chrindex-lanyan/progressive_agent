@@ -344,11 +344,11 @@ const COMPACTION_REASONS = {
   l2_summary_insufficient: '压缩后仍超过上下文限制',
   l2_summary_request_invalid: '无法构造有效的摘要请求',
 };
-function compactionReason(row) {
+export function compactionReason(row) {
   const reason = safeText(row.reason, 64);
   return reason ? COMPACTION_REASONS[reason] ?? reason : '';
 }
-function compactionSize(row) {
+export function compactionSize(row) {
   const before = firstInteger(row.before_bytes), after = firstInteger(row.after_bytes);
   if (before === null || after === null) return '';
   const reduction = before > after ? Math.round(((before - after) / before) * 100) : 0;

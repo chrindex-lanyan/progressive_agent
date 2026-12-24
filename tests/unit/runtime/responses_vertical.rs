@@ -2385,6 +2385,89 @@ async fn responses_mid_session_team_blackboard_and_thinking_toggles_reset_contin
 }
 
 #[tokio::test]
+async fn responses_replay_preserves_rejected_snapshots_and_repaired_prefixes() {
+    let mut f = fixture_with_effort(
+        vec![
+            continuation_reply("same", false, "ONE"),
+            continuation_reply("same", false, "TWO"),
+            continuation_reply("third", false, "THREE"),
+            continuation_reply("fourth", false, "FOUR"),
+        ],
+        RuntimeSettings {
+            compaction: crate::compaction::CompactionSettings {
+                enabled: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        Some("medium"),
+    )
+    .await;
+    for input in ["first", "second"] {
+        submit(&f, input).await;
+        done(&f).await;
+    }
+    reopen_continuation_fixture(&mut f).await;
+    for input in ["continue", "again"] {
+        submit(&f, input).await;
+        done(&f).await;
+    }
+    let mut events = history(&f);
+    assert_eq!(model_responses(&events).len(), 4);
+    // Recreate the second carrier as stored before the cross-turn fix. The
+    // third and fourth request digests must still bind the repaired prefix.
+    let second = events
+        .iter_mut()
+        .filter(|e| e.kind == "model.response")
+        .nth(1)
+        .unwrap();
+    let mut message = message_from(&f.runtime.store.lock().unwrap(), second).unwrap();
+    let output = &mut message["provider_continuation"]["output"];
+    assert!(output[0].get("id").is_none() && output[1].get("id").is_none());
+    output[0]["id"] = json!("rs_same");
+    output[1]["id"] = json!("msg_same");
+    second
+        .payload
+        .as_object_mut()
+        .unwrap()
+        .remove("message_asset");
+    second.payload["message"] = message;
+    let read = |reference: &AssetRef| f.runtime.store.lock().unwrap().read_asset(reference);
+    assert_eq!(
+        replay_events(f.session, &events, &read).unwrap()["replayable"],
+        true
+    );
+
+    // An old failed third request already had both duplicate IDs frozen.
+    // Reconstruct exactly those bytes from the original history.
+    let mut snapshot = events
+        .iter()
+        .filter(|e| e.kind == "request.snapshot" && e.payload["purpose"] == "main")
+        .nth(2)
+        .unwrap()
+        .clone();
+    let mut legacy = f.mock.requests.lock().unwrap()[2].clone();
+    assert_eq!(legacy["input"][4]["encrypted_content"], "TWO");
+    legacy["input"][4]["id"] = json!("rs_same");
+    legacy["input"][5]["id"] = json!("msg_same");
+    let bytes = encode(&legacy).unwrap();
+    let asset = f.runtime.store.lock().unwrap().put_asset(&bytes).unwrap();
+    snapshot.payload["request_body_asset"] = json!(asset);
+    snapshot.payload["request_sha256"] = json!(digest(&bytes));
+    let rebuilt = project_snapshot(&read, &snapshot, &events).unwrap();
+    assert_eq!(encode(&rebuilt).unwrap(), bytes);
+    snapshot
+        .payload
+        .as_object_mut()
+        .unwrap()
+        .remove("request_body_asset");
+    assert_eq!(project_snapshot(&read, &snapshot, &events).unwrap(), legacy);
+    snapshot.payload["request_sha256"] = json!("unrelated digest");
+    assert_ne!(project_snapshot(&read, &snapshot, &events).unwrap(), legacy);
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
 async fn responses_projection_keeps_legacy_parallel_tool_calls_flag() {
     let settings = RuntimeSettings {
         compaction: crate::compaction::CompactionSettings {

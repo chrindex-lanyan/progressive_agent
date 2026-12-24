@@ -514,6 +514,8 @@ export function explainRunFailure(run, events) {
     else if (failure.code==='context_window_exceeded') message='模型服务商判定主请求超出上下文窗口。请缩短输入或换用更大的上下文窗口。';
     else if (status===413) message='模型服务商拒绝了主请求的大小。请缩短输入后重试。';
     else if (status===400||status===422) message='模型服务商不接受本次请求。请核对模型协议、输入和模型能力。';
+    else if (failure.code==='duplicate_input_item_id') message='Responses 会话历史中仍有重复的输出项 ID，本次请求未发送。请保留原会话，可先在新会话中继续。不要重复执行已完成的工具。';
+    else if (failure.code==='duplicate_output_item') message='Responses 输出项 ID 重复。冲突可能来自会话历史或本次响应。请保留原会话，确认 Core 已更新后再继续。';
     else if (failure.code==='response_continuation_not_supported') message='Responses 返回了当前模式无法续接的思考或压缩状态。若该模型支持思考，请在模型设置中声明思考能力、选定端点支持的默认思考挡位后开启新会话。接口必须返回可用于续接的加密思考状态。';
     else if (failure.code==='continuation_encrypted_content_missing') message='Responses 未返回续接所需的有效加密推理状态。若需要加密续接，请让服务商确认当前模型、端点和推理挡位能返回 reasoning.encrypted_content。若已验证该端点接受原样回放，可在对应模型的高级配置开启「允许 Responses 回放未加密推理」，保存后新开会话；这不等同于加密续接。若已开启仍报错，请核对当前会话所选模型及运行版本。不要重复执行已完成的工具。';
     else if (['continuation_thinking_signature','continuation_thinking_signature_start','continuation_thinking_signature_delta','continuation_thinking_signature_missing','continuation_duplicate_signature'].includes(failure.code)) {

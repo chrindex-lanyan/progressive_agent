@@ -2213,6 +2213,110 @@ fn continuation_malformed_function_call_is_retryable_once() {
 }
 
 #[test]
+fn legacy_output_ids_are_repaired_only_in_new_requests_across_reopen() {
+    let cfg = config();
+    let mut messages = history();
+    for step in 1..=2 {
+        let body = build_request(&cfg, &messages, &tools()).unwrap();
+        let mut rs = reasoning("rs_0");
+        rs["encrypted_content"] = json!(format!("opaque-{step}"));
+        let mut msg = text("msg_0", &format!("step {step}"));
+        msg.as_object_mut().unwrap().remove("status");
+        let mut fc = call();
+        fc["call_id"] = json!(format!("call_{step}"));
+        fc["arguments"] = json!(format!(r#"{{"step":{step}}}"#));
+        let items = vec![rs, msg, fc];
+        let mut reply = collect(&body, vec![terminal(items.clone())])
+            .unwrap()
+            .message;
+        // Pre-v0.2.15 persisted the original output IDs even across turns.
+        reply[FIELD]["output"] = json!(items);
+        validate_response(&reply, &cfg, &digest(&body).unwrap()).unwrap();
+        messages.push(reply);
+        messages.push(json!({"role":"tool","tool_call_id":format!("call_{step}"),"content":"ok"}));
+    }
+    let stored = serde_json::to_vec(&messages).unwrap();
+    let third = build_request(&cfg, &messages, &tools()).unwrap();
+    validate_body(&cfg, &third).unwrap();
+    assert_eq!(serde_json::to_vec(&messages).unwrap(), stored);
+    let input = third["input"].as_array().unwrap();
+    assert_eq!(input.len(), 9);
+    assert_eq!(input[1]["id"], "rs_0");
+    assert_eq!(input[2]["id"], "msg_0");
+    assert_eq!(input[3]["id"], "fc_1");
+    assert!(input[5..8].iter().all(|item| item.get("id").is_none()));
+    assert_eq!(input[5]["encrypted_content"], "opaque-2");
+    assert_eq!(input[6]["phase"], "final_answer");
+    assert_eq!(input[6]["status"], "completed");
+    assert_eq!(input[7]["arguments"], r#"{"step":2}"#);
+    assert_eq!(input[7]["call_id"], "call_2");
+    assert_eq!(input[8]["call_id"], "call_2");
+
+    let mut duplicate = third.clone();
+    duplicate["input"][7]["call_id"] = json!("call_1");
+    assert_eq!(
+        failed(validate_body(&cfg, &duplicate)).code(),
+        "duplicate_tool_call_id"
+    );
+    let mut stale = third.clone();
+    stale["input"][5]["id"] = json!("rs_0");
+    let error = failed(validate_body(&cfg, &stale));
+    assert_eq!(error.code(), "duplicate_input_item_id");
+    assert!(!error.is_retryable());
+
+    let next = collect(&third, vec![terminal(vec![text("msg_0", "ready")])]).unwrap();
+    messages.push(next.message);
+    messages.push(json!({"role":"user","content":"continue"}));
+    let reopened: Vec<Value> =
+        serde_json::from_slice(&serde_json::to_vec(&messages).unwrap()).unwrap();
+    let fourth = build_request(&cfg, &reopened, &tools()).unwrap();
+    validate_body(&cfg, &fourth).unwrap();
+    assert_eq!(&fourth["input"].as_array().unwrap()[..9], input);
+}
+
+#[test]
+fn distinct_equal_messages_survive_id_stripping_and_event_retransmission() {
+    let cfg = config();
+    let mut messages = history();
+    let first = build_request(&cfg, &messages, &tools()).unwrap();
+    let reply = collect(
+        &first,
+        vec![terminal(vec![text("m0", "one"), text("m1", "two")])],
+    )
+    .unwrap();
+    messages.push(reply.message);
+    messages.push(json!({"role":"user","content":"repeat"}));
+    let second = build_request(&cfg, &messages, &tools()).unwrap();
+    let a = text("m0", "A");
+    let b = text("m1", "A");
+    let mut echo = a.clone();
+    echo.as_object_mut().unwrap().remove("id");
+    let done_a = json!({"type":"response.output_item.done","output_index":0,"item":a});
+    let done_b = json!({"type":"response.output_item.done","output_index":1,"item":b});
+    for output in [
+        vec![a.clone(), a.clone(), b.clone()],
+        vec![echo, a, b],
+        vec![],
+    ] {
+        let reply = collect(
+            &second,
+            vec![
+                done_a.clone(),
+                done_a.clone(),
+                done_b.clone(),
+                terminal(output),
+            ],
+        )
+        .unwrap();
+        assert_eq!(reply.message["content"], "AA");
+        let items = reply.message[FIELD]["output"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|item| item.get("id").is_none()));
+        validate_message(&reply.message).unwrap();
+    }
+}
+
+#[test]
 fn continuation_review_regressions_cross_turn_ids_omitted_args_and_preview_text() {
     // 1. Cross-turn colliding placeholder IDs (rs_0, msg_0) strip cleanly so Turn 3 validates.
     let cfg = config();

@@ -1227,18 +1227,15 @@ fn checked_context_plan(
     Ok(plan)
 }
 
-/// Older Responses snapshots were written while the wire contract still used
-/// `parallel_tool_calls=true`. The request builder now emits `false`, so a
-/// frozen request rebuilt from authoritative sources would no longer match its
-/// stored `request_sha256`. Preserve only that one compatibility bit from the
-/// stored body; every other field remains rebuilt and verified.
+/// Older Responses snapshots used `parallel_tool_calls=true`. Preserve only
+/// that flag from the copy. All content and IDs come from recorded history.
 fn stored_parallel_tool_calls(
     read: &dyn Fn(&AssetRef) -> Result<Vec<u8>, RpcError>,
     p: &Value,
 ) -> Option<bool> {
     let reference = p.get("request_body_asset")?;
     let reference = serde_json::from_value::<AssetRef>(reference.clone()).ok()?;
-    let bytes = read(&reference).ok()?;
+    let bytes = verified_asset(read, &reference).ok()?;
     let stored = serde_json::from_slice::<Value>(&bytes).ok()?;
     stored.get("parallel_tool_calls").and_then(Value::as_bool)
 }
@@ -1434,16 +1431,33 @@ fn project_snapshot_inner(
     if p.get("shared_image_projection").is_some() || p.get("root_image_projection").is_some() {
         return Err(problem("legacy root image snapshot cannot be projected"));
     }
-    let legacy_parallel = stored_parallel_tool_calls(read, p).unwrap_or(false);
+    let parallel_tool_calls = config.profile == chat::Profile::OpenAiResponses
+        && stored_parallel_tool_calls(read, p).unwrap_or(false);
     let hydrated = hydrate_tool_images(&config, &messages, read)?;
-    let body = chat::build_request_for_snapshot(
-        &config,
-        &hydrated,
-        &tools,
-        continuation_reset,
-        legacy_parallel,
-    )
-    .map_err(|_| problem("frozen request projection failed"))?;
+    let project = |preserve_duplicate_ids| {
+        chat::build_request_for_snapshot(
+            &config,
+            &hydrated,
+            &tools,
+            continuation_reset,
+            crate::providers::responses::ProjectionOptions {
+                parallel_tool_calls,
+                preserve_duplicate_ids,
+            },
+        )
+    };
+    let mut body = project(false).map_err(|_| problem("frozen request projection failed"))?;
+    // A rejected request may have been frozen before the cross-turn ID repair.
+    // Only replay the old representation if its exact digest matches, even
+    // when no request-body copy is available. Never send this fallback.
+    if crate::providers::responses::continuation::enabled(&config)
+        && let Some(expected) = p["request_sha256"].as_str()
+        && digest(&encode(&body)?) != expected
+        && let Ok(legacy) = project(true)
+        && digest(&encode(&legacy)?) == expected
+    {
+        body = legacy;
+    }
     if let Some(plan) = plan {
         let bytes = encode(&body)?;
         if plan.gate.estimator != crate::compaction::ESTIMATOR {

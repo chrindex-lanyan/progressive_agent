@@ -58,6 +58,14 @@ const REQUEST_KEYS: [&str; 11] = [
 // Deterministic request projection
 // ---------------------------------------------------------------------------
 
+/// Only offline replay may opt into older wire representations. A rejected
+/// preflight still has a frozen request whose bytes must remain reproducible.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ProjectionOptions {
+    pub(crate) parallel_tool_calls: bool,
+    pub(crate) preserve_duplicate_ids: bool,
+}
+
 /// Pure, credential-free projection of internal Chat-shaped history into a
 /// Responses request body. The same frozen input always produces the same body.
 #[cfg(test)]
@@ -76,7 +84,13 @@ pub(super) fn build_request_with_fallback(
     tools: &[Value],
     allow_canonical_fallback: bool,
 ) -> Result<Value, ProviderError> {
-    build_request_with_options(config, messages, tools, allow_canonical_fallback, false)
+    build_request_with_options(
+        config,
+        messages,
+        tools,
+        allow_canonical_fallback,
+        ProjectionOptions::default(),
+    )
 }
 
 pub(super) fn build_request_with_options(
@@ -84,7 +98,7 @@ pub(super) fn build_request_with_options(
     messages: &[Value],
     tools: &[Value],
     allow_canonical_fallback: bool,
-    parallel_tool_calls: bool,
+    options: ProjectionOptions,
 ) -> Result<Value, ProviderError> {
     config.validate()?;
     let history_config = if allow_canonical_fallback {
@@ -103,7 +117,7 @@ pub(super) fn build_request_with_options(
         &history_config,
         &original_tools,
         allow_canonical_fallback,
-        parallel_tool_calls,
+        options,
     )?;
     if input.is_empty() {
         return Err(fail("protocol", "empty_input"));
@@ -113,10 +127,10 @@ pub(super) fn build_request_with_options(
         &instructions,
         input,
         &original_tools,
-        parallel_tool_calls,
+        options.parallel_tool_calls,
     );
     if config.responses_dynamic_tools {
-        continuation::append_tools(&mut body, &tools, parallel_tool_calls)?;
+        continuation::append_tools(&mut body, &tools, options.parallel_tool_calls)?;
     }
     if config.responses_configuration_updates {
         continuation::append_configuration(config, &mut body)?;
@@ -197,7 +211,7 @@ fn project_messages(
     config: &ProviderConfig,
     tools: &[Value],
     allow_canonical_fallback: bool,
-    parallel_tool_calls: bool,
+    options: ProjectionOptions,
 ) -> Result<(String, Vec<Value>), ProviderError> {
     let Some((system, rest)) = messages.split_first() else {
         return Err(fail("configuration", "empty_messages"));
@@ -224,6 +238,7 @@ fn project_messages(
     let mut input = Vec::new();
     let mut pending: HashSet<String> = HashSet::new();
     let mut seen_calls: HashSet<String> = HashSet::new();
+    let mut output_ids = HashSet::new();
     let mut image_budget = super::images::ImageBudget::default();
     for message in rest {
         let message = object(message)?;
@@ -282,16 +297,21 @@ fn project_messages(
                         &instructions,
                         input.clone(),
                         tools,
-                        parallel_tool_calls,
+                        options.parallel_tool_calls,
                     );
                     match continuation::project_with_parallel(
                         &Value::Object(message.clone()),
                         config,
                         &mut prefix,
-                        parallel_tool_calls,
+                        options.parallel_tool_calls,
                     ) {
-                        Ok(output) => {
+                        Ok(mut output) => {
                             input = prefix["input"].as_array().unwrap().clone();
+                            // Pre-v0.2.15 carriers could reuse IDs across responses.
+                            // Repair the projected copy before binding the next prefix.
+                            if !options.preserve_duplicate_ids {
+                                continuation::strip_reused_ids(&mut output, &mut output_ids);
+                            }
                             for item in &output {
                                 if item["type"] == "function_call" {
                                     let id = item["call_id"].as_str().unwrap();
@@ -574,7 +594,7 @@ fn validate_input<'a>(
     let mut seen: HashSet<String> = HashSet::new();
     let mut output_ids = HashSet::new();
     let mut image_budget = super::images::ImageBudget::default();
-    for value in input {
+    for (position, value) in input.iter().enumerate() {
         let item = object(value)?;
         let kind = item
             .get("type")
@@ -594,9 +614,12 @@ fn validate_input<'a>(
                 continuation::accepts_unencrypted_at_effort(unencrypted_authorized, effort),
             )?;
             if let Some(id) = item.get("id").and_then(Value::as_str)
-                && !output_ids.insert(id.to_owned())
+                && !output_ids.insert(id)
             {
-                return Err(fail("protocol", "duplicate_output_item"));
+                log::warn!(
+                    "Responses preflight duplicate_input_item_id kind={kind} input_index={position}"
+                );
+                return Err(fail("protocol", "duplicate_input_item_id"));
             }
             if kind == "function_call" {
                 let id = item["call_id"].as_str().unwrap();

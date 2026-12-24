@@ -1170,7 +1170,13 @@ pub(crate) fn build_request_with_fallback(
     tools: &[Value],
     allow_canonical_fallback: bool,
 ) -> Result<Value, ProviderError> {
-    build_request_for_snapshot(config, messages, tools, allow_canonical_fallback, false)
+    build_request_for_snapshot(
+        config,
+        messages,
+        tools,
+        allow_canonical_fallback,
+        Default::default(),
+    )
 }
 
 pub(crate) fn build_request_for_snapshot(
@@ -1178,7 +1184,7 @@ pub(crate) fn build_request_for_snapshot(
     messages: &[Value],
     tools: &[Value],
     allow_canonical_fallback: bool,
-    legacy_parallel_tool_calls: bool,
+    responses_options: super::responses::ProjectionOptions,
 ) -> Result<Value, ProviderError> {
     if config.profile == Profile::OpenAiResponses {
         return super::responses::build_request_with_options(
@@ -1186,7 +1192,7 @@ pub(crate) fn build_request_for_snapshot(
             messages,
             tools,
             allow_canonical_fallback,
-            legacy_parallel_tool_calls,
+            responses_options,
         );
     }
     if config.profile == Profile::AnthropicMessages {

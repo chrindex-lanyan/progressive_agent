@@ -46,7 +46,10 @@ fn main() -> ExitCode {
                 // SAFETY: Called at process entry before any threads or GTK/fontconfig
                 // subsystems are initialized so AppImage inherits host FreeType hinting.
                 unsafe {
-                    std::env::set_var(key, value);
+                    match value {
+                        Some(path) => std::env::set_var(key, path),
+                        None => std::env::remove_var(key),
+                    }
                 }
             }
         }

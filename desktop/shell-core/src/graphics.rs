@@ -30,34 +30,63 @@ fn path_within_appdir(value: &OsString, appdir: Option<&Path>) -> bool {
     Path::new(value).starts_with(appdir)
 }
 
-/// Decide which host fontconfig variables should be exported on Linux so
+fn fontconfig_path_all_within_appdir(value: &OsString, appdir: Option<&Path>) -> bool {
+    let Some(appdir) = appdir.filter(|dir| !dir.as_os_str().is_empty()) else {
+        return false;
+    };
+    let Some(text) = value.to_str() else {
+        return Path::new(value).starts_with(appdir);
+    };
+    let mut saw_entry = false;
+    for entry in text.split(':').filter(|entry| !entry.is_empty()) {
+        saw_entry = true;
+        if !Path::new(entry).starts_with(appdir) {
+            return false;
+        }
+    }
+    saw_entry
+}
+
+/// Decide which host fontconfig variables should be updated on Linux so
 /// bundled AppImage libraries read the host's FreeType hinting and CJK
 /// fontconfig rules instead of falling back to unhinted defaults.
 ///
 /// Explicit caller overrides outside `$APPDIR` always win; paths pointing
-/// inside `$APPDIR` (injected by AppRun/linuxdeploy hooks) are replaced with
-/// host `/etc/fonts` so AppImage builds inherit the host's fontconfig rules.
+/// exclusively inside `$APPDIR` (injected by AppRun/linuxdeploy hooks) are
+/// replaced with host `/etc/fonts`, or unset (`None`) when paired with an
+/// external `FONTCONFIG_PATH` so an AppDir `FONTCONFIG_FILE` cannot mask it.
 pub fn missing_host_fontconfig_env(
     env: impl Fn(&str) -> Option<OsString>,
     etc_fonts_dir: &Path,
-) -> Vec<(&'static str, PathBuf)> {
+) -> Vec<(&'static str, Option<PathBuf>)> {
     let appdir = env("APPDIR").filter(|v| !v.is_empty()).map(PathBuf::from);
-    let has_external_path = env(FONTCONFIG_PATH)
-        .filter(|v| !v.is_empty())
-        .is_some_and(|v| !path_within_appdir(&v, appdir.as_deref()));
-    let has_external_file = env(FONTCONFIG_FILE)
-        .filter(|v| !v.is_empty())
-        .is_some_and(|v| !path_within_appdir(&v, appdir.as_deref()));
-    if has_external_path || has_external_file {
+    let raw_path = env(FONTCONFIG_PATH).filter(|v| !v.is_empty());
+    let raw_file = env(FONTCONFIG_FILE).filter(|v| !v.is_empty());
+    let has_external_path = raw_path
+        .as_ref()
+        .is_some_and(|v| !fontconfig_path_all_within_appdir(v, appdir.as_deref()));
+    let has_external_file = raw_file
+        .as_ref()
+        .is_some_and(|v| !path_within_appdir(v, appdir.as_deref()));
+    if has_external_file {
+        return Vec::new();
+    }
+    if has_external_path {
+        if raw_file
+            .as_ref()
+            .is_some_and(|v| path_within_appdir(v, appdir.as_deref()))
+        {
+            return vec![(FONTCONFIG_FILE, None)];
+        }
         return Vec::new();
     }
     let mut exports = Vec::new();
     if etc_fonts_dir.is_dir() {
-        exports.push((FONTCONFIG_PATH, etc_fonts_dir.to_path_buf()));
+        exports.push((FONTCONFIG_PATH, Some(etc_fonts_dir.to_path_buf())));
     }
     let conf = etc_fonts_dir.join("fonts.conf");
     if conf.is_file() {
-        exports.push((FONTCONFIG_FILE, conf));
+        exports.push((FONTCONFIG_FILE, Some(conf)));
     }
     exports
 }
@@ -253,8 +282,8 @@ mod tests {
         assert_eq!(
             all,
             vec![
-                (super::FONTCONFIG_PATH, fonts.clone()),
-                (super::FONTCONFIG_FILE, fonts.join("fonts.conf")),
+                (super::FONTCONFIG_PATH, Some(fonts.clone())),
+                (super::FONTCONFIG_FILE, Some(fonts.join("fonts.conf"))),
             ]
         );
 
@@ -269,6 +298,31 @@ mod tests {
             &fonts,
         );
         assert!(preserved_path.is_empty());
+
+        let colon_mixed_path = super::missing_host_fontconfig_env(
+            env(&[
+                ("APPDIR", "/tmp/.mount_pa123"),
+                (
+                    "FONTCONFIG_PATH",
+                    "/tmp/.mount_pa123/etc/fonts:/home/user/.config/myfonts",
+                ),
+            ]),
+            &fonts,
+        );
+        assert!(colon_mixed_path.is_empty());
+
+        let external_path_with_appdir_file = super::missing_host_fontconfig_env(
+            env(&[
+                ("APPDIR", "/tmp/.mount_pa123"),
+                ("FONTCONFIG_PATH", "/home/user/.config/myfonts"),
+                ("FONTCONFIG_FILE", "/tmp/.mount_pa123/etc/fonts/fonts.conf"),
+            ]),
+            &fonts,
+        );
+        assert_eq!(
+            external_path_with_appdir_file,
+            vec![(super::FONTCONFIG_FILE, None)]
+        );
 
         let appdir_internal = super::missing_host_fontconfig_env(
             env(&[

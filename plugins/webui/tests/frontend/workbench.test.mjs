@@ -93,9 +93,13 @@ test('scoped history links and tab-scoped draft persistence do not reuse session
   const storage=()=>{const data=new Map();return {getItem:key=>data.get(key)??null,setItem:(key,value)=>data.set(key,value),removeItem:key=>data.delete(key),data};};
   const tab=storage(),otherTab=storage(),drafts=tabWorkspaceDrafts(tab);
   drafts.save(A,{session:S,messages:new Map([[S,'仅 A 草稿']]),images:new Map([[S,'relative/path.png']]),title:'A draft title',
+    inspectors:new Map([[S,{open:true,space:'session',tab:'task-panel'}],[B,{open:false,space:'files',tab:'usage-panel'}]]),
     retries:new Map([[S,{hasUploads:false,operation:A,signature:'text operation'}],[B,{hasUploads:true,operation:S,signature:'SECRET UPLOAD ID'}]])});
   drafts.save(B,{session:S,messages:new Map([[S,'仅 B 草稿']]),images:new Map(),title:''});
   const reloaded=tabWorkspaceDrafts(tab);
+  assert.deepEqual(reloaded.get(A).inspectors.get(S),{open:true,space:'session',tab:'task-panel'});
+  assert.equal(reloaded.get(A).inspectors.get(B).open,false);
+  assert.equal(reloaded.get(B).inspectors.size,0);
   assert.equal(reloaded.get(A).messages.get(S),'仅 A 草稿');assert.equal(reloaded.get(A).images.get(S),'relative/path.png');
   assert.equal(reloaded.get(B).messages.get(S),'仅 B 草稿');assert.equal(reloaded.get(A).title,'A draft title');
   assert.deepEqual(reloaded.get(A).retries.get(S),{operation:A,signature:'text operation',hasUploads:false});

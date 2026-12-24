@@ -233,6 +233,7 @@ test('sidebar and inspector toggles share the chat header and ghost style', () =
   assert.ok(header.indexOf('id="sidebar-toggle"') < header.indexOf('id="chat-title"'));
   assert.ok(header.indexOf('id="inspector-toggle"') > header.indexOf('id="chat-title"'));
   assert.match(styles, /#sidebar-toggle,#inspector-toggle\{[^}]*width:30px;height:30px;min-height:30px/);
+  assert.match(styles, /#inspector-toggle\[aria-expanded="true"\]/);
   assert.match(styles, /\.app-menu-root \.app-menu-btn\{width:30px;height:30px;min-height:30px;padding:0;/);
   assert.match(styles, /\.sidebar-footer #theme-toggle \.ui-icon,\.app-menu-root \.app-menu-btn \.ui-icon\{width:15px;height:15px\}/);
   assert.doesNotMatch(html, /id="sidebar-close"|id="inspector-close"|inspector-head-actions/);

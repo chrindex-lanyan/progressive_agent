@@ -247,6 +247,7 @@ body[data-resizing="true"]{cursor:col-resize;-webkit-user-select:none;user-selec
 .chat-header button{white-space:nowrap}
 #sidebar-toggle,#inspector-toggle{position:relative;display:inline-flex;align-items:center;justify-content:center;flex:none;width:30px;height:30px;min-height:30px;padding:0;border:1px solid transparent;border-radius:8px;background:transparent;color:var(--muted-strong);box-shadow:none;line-height:1}
 #sidebar-toggle:hover:not(:disabled),#inspector-toggle:hover:not(:disabled){background:var(--state-hover);border-color:transparent;color:var(--text-strong)}
+#inspector-toggle[aria-expanded="true"]{background:var(--tint);color:var(--blue);border-color:var(--line)}
 #sidebar-toggle .sidebar-toggle-icon,#inspector-toggle .inspector-toggle-icon{display:block;width:16px;height:16px}
 #inspector-toggle #attention-count{position:absolute;top:-5px;right:-5px;min-width:16px;height:16px;padding:0 4px;border:0;border-radius:999px;background:var(--warn);color:var(--on-accent);font-size:10px;font-weight:600;line-height:1;justify-content:center;text-align:center;box-shadow:0 0 0 2px var(--paper)}
 .badge{display:inline-flex;align-items:center;gap:4px;border:1px solid var(--line);border-radius:6px;padding:2px 7px;font-size:var(--text-xs);line-height:1.35;font-weight:500;color:var(--muted-strong);background:var(--soft);overflow-wrap:anywhere}

@@ -54,6 +54,7 @@ const diskUsageRefresh=$('session-disk-refresh');
 let diskUsageEpoch, diskUsageRequest;
 const workbenchClient=createWorkbenchClient(rpc);
 const tabDrafts=browserTabWorkspaceDrafts();
+let inspectorBySession=new Map();
 const feedback=createOperationFeedback(state,document,$('operation-feedback'));
 let workbenchHydrating=false,workbenchSocketSeen=false;
 let untitledSequence=0;
@@ -221,8 +222,9 @@ function checkWorkspaceSwitch(){
 }
 function saveWorkspaceDrafts(){
   if(!state.workbench||!state.workspaceId)return;
+  rememberInspector();
   if(state.session){state.drafts.set(state.session.id,$('composer-input').value);state.imageDrafts.set(state.session.id,$('composer-images').value);}
-  tabDrafts.save(state.workspaceId,{session:state.session?.id,messages:state.drafts,images:state.imageDrafts,title:$('session-title').value,retries:state.pendingSubmissions});
+  tabDrafts.save(state.workspaceId,{session:state.session?.id,messages:state.drafts,images:state.imageDrafts,title:$('session-title').value,retries:state.pendingSubmissions,inspectors:inspectorBySession});
 }
 let managementFocus=null;
 function mountWorkspaceManagement(){
@@ -280,8 +282,17 @@ async function switchWorkspace(row,session,{manage=false,record=null,trigger=nul
 function choose(session){
   if(state.promptDirty&&!window.confirm('当前系统提示尚未保存。切换会话并放弃这份提示草稿？'))return false;
   navigation.close();
+  rememberInspector();
+  const inspector=memberPageFromHash(location.hash)?null:inspectorBySession.get(session.id);
+  if(inspector){
+    if(inspector.open===$('inspector').hidden)toggleInspector(inspector.open,{focus:false});
+    // Restore the view, never start a new shell just to reproduce a layout.
+    const space=inspector.space==='terminal'&&!terminalView.isOpen()?'files':inspector.space;
+    inspectorSpace.select(space,{notify:false});
+  }
   if(state.session){state.drafts.set(state.session.id,$('composer-input').value);state.imageDrafts.set(state.session.id,$('composer-images').value);}
   selectSession(state,session);composerSlash.reset();rememberSession(session);render();$('composer-input').value=state.drafts.get(session.id)??'';$('composer-images').value=state.imageDrafts.get(session.id)??'';fitComposerTextarea($('composer-input'),undefined,{force:true});
+  if(inspector)inspectorTabs.select(inspector.tab);
   sidebar.afterSelection();
   events.reconcile();
   return true;
@@ -439,6 +450,7 @@ async function bootstrap(){
       ]);
       if(!wanted())return;
       state.workspaceId=row.id;state.workbenchArchived=row.archived===true||row.status==='archived';state.drafts=draft.messages;state.imageDrafts=draft.images;state.pendingSubmissions=draft.retries;
+      inspectorBySession=draft.inspectors;
       $('session-title').value=draft.title;
       workbench.setCurrent(row);
       const openManagement=history.state?.manageWorkspace===row.id;
@@ -458,6 +470,7 @@ async function bootstrap(){
 }
 function logoutLocal(){
   hostInfoRequest++;
+  inspectorBySession.clear();
   terminalView.reset();
   window.__paAuthBoot?.clear();state.workspaceLifecycleLoading=false;
   $('workbench-management-dialog').close();events.stop();state.authenticated=false;state.approvalChecks=new Map();workbench.reset();tabDrafts.clear();settings.clear();team?.clear();workspace.clearTranscript();imageUploads.clear();imageViews.clear();artifactViews.clear();selectSession(state,null);rememberSession(null);state.capabilities.clear();state.hostCapabilities.clear();state.info=null;state.coreVersion=null;state.protocolVersion=null;state.catalog=null;state.sessions=[];state.workspaceId=null;syncSessionManagement();auditExport.render();state.drafts.clear();state.imageDrafts.clear();state.pendingSubmissions.clear();state.interruptedPreviews=[];$('composer-images').value='';$('composer-image-files').value='';
@@ -497,6 +510,11 @@ $('session-search').oninput=()=>sessionList.search($('session-search').value);
 $('sessions-more').onclick=()=>void sessionList.load(true);
 $('refresh-sessions-btn').onclick=loadSessions;
 let inspectorTrigger=$('inspector-toggle');
+function rememberInspector(){
+  if(state.session)inspectorBySession.set(state.session.id,{
+    open:!$('inspector').hidden,space:inspectorSpace.current(),tab:inspectorTabs.selected()??'usage-panel',
+  });
+}
 function closeInspector(){
   toggleInspector(false);terminalView.setVisible(false);syncTeam();
   if(!inspectorTrigger.hidden)inspectorTrigger.focus();

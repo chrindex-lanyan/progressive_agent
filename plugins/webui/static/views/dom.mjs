@@ -44,7 +44,15 @@ export function status(id,message,kind='',options=null) {
   else cancelStatusAutoClear(n);
 }
 export function option(value,label,disabled=false){const o=el(document,'option','',label);o.value=value;o.disabled=disabled;return o;}
-export function toggleInspector(open) {$('inspector').hidden=!open;const resizer=$('inspector-resizer');if(resizer)resizer.hidden=!open;$('inspector-toggle').setAttribute('aria-expanded',String(open));if(!open)$('inspector-toggle').focus();}
+export function toggleInspector(open,{focus=true}={}) {
+  $('inspector').hidden=!open;
+  const resizer=$('inspector-resizer');
+  if(resizer)resizer.hidden=!open;
+  const button=$('inspector-toggle');
+  button.setAttribute('aria-expanded',String(open));
+  button.title=open?'收起会话工具':'展开会话工具';
+  if(!open&&focus)button.focus();
+}
 export function capabilityControls(state) {
   const support = new Map();
   for (const n of document.querySelectorAll('[data-cap]')) {

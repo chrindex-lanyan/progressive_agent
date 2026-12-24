@@ -15,21 +15,40 @@ use std::path::{Path, PathBuf};
 pub const WEBKIT_DISABLE_DMABUF_RENDERER: &str = "WEBKIT_DISABLE_DMABUF_RENDERER";
 pub const FONTCONFIG_PATH: &str = "FONTCONFIG_PATH";
 pub const FONTCONFIG_FILE: &str = "FONTCONFIG_FILE";
+pub const FREETYPE_PROPERTIES: &str = "FREETYPE_PROPERTIES";
+
+/// Enable FreeType stem darkening for OpenType CFF (`Noto Sans CJK SC`,
+/// `Source Han Sans`) and autofitted glyphs on Linux so WebKitGTK 2.46+ Skia
+/// does not render CJK body prose overly thin or washed-out on light themes.
+pub const LINUX_DEFAULT_FREETYPE_PROPERTIES: &str =
+    "cff:no-stem-darkening=0 autofitter:no-stem-darkening=0";
+
+fn path_within_appdir(value: &OsString, appdir: Option<&Path>) -> bool {
+    let Some(appdir) = appdir.filter(|dir| !dir.as_os_str().is_empty()) else {
+        return false;
+    };
+    Path::new(value).starts_with(appdir)
+}
 
 /// Decide which host fontconfig variables should be exported on Linux so
 /// bundled AppImage libraries read the host's FreeType hinting and CJK
 /// fontconfig rules instead of falling back to unhinted defaults.
 ///
-/// Explicit caller overrides always win: if either variable is already set,
-/// we avoid injecting the other (an absolute `FONTCONFIG_FILE` overrides a
-/// caller's `FONTCONFIG_PATH` in Fontconfig).
+/// Explicit caller overrides outside `$APPDIR` always win; paths pointing
+/// inside `$APPDIR` (injected by AppRun/linuxdeploy hooks) are replaced with
+/// host `/etc/fonts` so AppImage builds inherit the host's fontconfig rules.
 pub fn missing_host_fontconfig_env(
     env: impl Fn(&str) -> Option<OsString>,
     etc_fonts_dir: &Path,
 ) -> Vec<(&'static str, PathBuf)> {
-    let has_path = env(FONTCONFIG_PATH).is_some_and(|v| !v.is_empty());
-    let has_file = env(FONTCONFIG_FILE).is_some_and(|v| !v.is_empty());
-    if has_path || has_file {
+    let appdir = env("APPDIR").filter(|v| !v.is_empty()).map(PathBuf::from);
+    let has_external_path = env(FONTCONFIG_PATH)
+        .filter(|v| !v.is_empty())
+        .is_some_and(|v| !path_within_appdir(&v, appdir.as_deref()));
+    let has_external_file = env(FONTCONFIG_FILE)
+        .filter(|v| !v.is_empty())
+        .is_some_and(|v| !path_within_appdir(&v, appdir.as_deref()));
+    if has_external_path || has_external_file {
         return Vec::new();
     }
     let mut exports = Vec::new();
@@ -41,6 +60,16 @@ pub fn missing_host_fontconfig_env(
         exports.push((FONTCONFIG_FILE, conf));
     }
     exports
+}
+
+/// Return the default Linux `FREETYPE_PROPERTIES` value when unset by the user.
+pub fn default_linux_freetype_properties(
+    env: impl Fn(&str) -> Option<OsString>,
+) -> Option<&'static str> {
+    if env(FREETYPE_PROPERTIES).is_some() {
+        return None;
+    }
+    Some(LINUX_DEFAULT_FREETYPE_PROPERTIES)
 }
 
 /// Decide whether the shell should export `WEBKIT_DISABLE_DMABUF_RENDERER=1`.
@@ -240,5 +269,34 @@ mod tests {
             &fonts,
         );
         assert!(preserved_path.is_empty());
+
+        let appdir_internal = super::missing_host_fontconfig_env(
+            env(&[
+                ("APPDIR", "/tmp/.mount_pa123"),
+                ("FONTCONFIG_PATH", "/tmp/.mount_pa123/etc/fonts"),
+                ("FONTCONFIG_FILE", "/tmp/.mount_pa123/etc/fonts/fonts.conf"),
+            ]),
+            &fonts,
+        );
+        assert_eq!(appdir_internal, all);
+    }
+
+    #[test]
+    fn default_freetype_properties_respects_user_override() {
+        assert_eq!(
+            super::default_linux_freetype_properties(env(&[])),
+            Some(super::LINUX_DEFAULT_FREETYPE_PROPERTIES)
+        );
+        assert_eq!(
+            super::default_linux_freetype_properties(env(&[("FREETYPE_PROPERTIES", "")])),
+            None
+        );
+        assert_eq!(
+            super::default_linux_freetype_properties(env(&[(
+                "FREETYPE_PROPERTIES",
+                "cff:no-stem-darkening=1",
+            )])),
+            None
+        );
     }
 }

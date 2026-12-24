@@ -35,7 +35,8 @@ import {createTerminalView} from './views/terminal.mjs';
 import {bindDialogFocusTrap} from './dialog-focus.mjs';
 import {MISSING_WORKSPACE_ID,WORKSPACE_OPEN_FAILED} from './workspace-copy.mjs';
 installFieldHelp();
-installDesktopWindowChrome();
+const desktopWindow=installDesktopWindowChrome();
+if(desktopWindow)$('logout-btn').textContent='退出登录';
 const paneResizers=installPaneResizers();
 const state=createState(),rpc=createRpc(undefined,{workspace:()=>state.workbench?state.workspaceId:undefined});
 const composerPickers=createComposerPickers(document);
@@ -472,7 +473,17 @@ $('login-form').addEventListener('submit',async event=>{
   try{const result=await rpc.login(token);token='';if(result?.ok===false)throw new Error('登录失败');try{await bootstrap();status('login-message','');}catch(e){onError(e,'login-message');}}
   catch(e){token='';onError(e,'login-message',{login:true});}finally{$('login-btn').disabled=false;}
 });
-async function logout(){if(!confirmLogout(state,state.promptDirty||settings.hasDirty(),message=>window.confirm(message)))return;if(workspaceFiles.hasDirty()&&!window.confirm('当前工作区文件有未保存修改。退出并放弃修改？'))return;appMenu.close();logoutLocal();$('login-btn').disabled=true;try{await rpc.logout();status('login-message','已退出');}catch(e){onError(e,'login-message');}finally{$('login-btn').disabled=false;}}
+async function logout(){
+  if(!confirmLogout(state,state.promptDirty||settings.hasDirty(),message=>window.confirm(message)))return;
+  if(workspaceFiles.hasDirty()&&!window.confirm('当前工作区文件有未保存修改。退出并放弃修改？'))return;
+  appMenu.close();logoutLocal();$('login-btn').disabled=true;
+  try{
+    await rpc.logout();
+    status('login-message',desktopWindow
+      ?'已退出登录。要重新登录，请从系统托盘选择「退出」，再启动应用。没有托盘时，请关闭窗口并确认退出后再启动。退出应用会停止正在运行的任务。'
+      :'已退出');
+  }catch(e){onError(e,'login-message');}finally{$('login-btn').disabled=false;}
+}
 $('create-session-form').onsubmit=async event=>{
   event.preventDefault();if(!state.authenticated||$('create-session-btn').disabled)return;
   const title=$('session-title').value.trim();

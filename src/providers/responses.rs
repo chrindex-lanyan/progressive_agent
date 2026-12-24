@@ -784,16 +784,17 @@ pub(super) fn arguments_match(left: &str, right: &str) -> bool {
     }
     let left_trimmed = left.trim();
     let right_trimmed = right.trim();
-    if left_trimmed == right_trimmed
-        || (left_trimmed.is_empty() && right_trimmed == "{}")
-        || (left_trimmed == "{}" && right_trimmed.is_empty())
-    {
+    if left_trimmed == right_trimmed {
         return true;
     }
-    match (
-        serde_json::from_str::<Value>(left_trimmed),
-        serde_json::from_str::<Value>(right_trimmed),
-    ) {
+    let parse_or_empty = |trimmed: &str| {
+        if trimmed.is_empty() {
+            Ok(Value::Object(Map::new()))
+        } else {
+            serde_json::from_str::<Value>(trimmed)
+        }
+    };
+    match (parse_or_empty(left_trimmed), parse_or_empty(right_trimmed)) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     }
@@ -808,15 +809,12 @@ fn is_plain_keepalive(data: &str) -> bool {
 }
 
 fn is_json_keepalive(root: &Map<String, Value>) -> bool {
-    root.is_empty()
-        || (!root.contains_key("error")
-            && !root.contains_key("code")
-            && root.keys().all(|k| {
-                matches!(
-                    k.as_str(),
-                    "ping" | "keepalive" | "keep_alive" | "heartbeat"
-                )
-            }))
+    root.keys().all(|k| {
+        matches!(
+            k.as_str(),
+            "ping" | "keepalive" | "keep_alive" | "heartbeat"
+        )
+    })
 }
 
 fn extract_arguments_string(item: &Map<String, Value>) -> Result<Option<String>, ProviderError> {
@@ -855,7 +853,7 @@ impl Call {
         } else {
             self.added_arguments.as_deref().unwrap_or("")
         };
-        if raw.is_empty() {
+        if raw.trim().is_empty() {
             "{}".to_owned()
         } else {
             raw.to_owned()
@@ -974,10 +972,6 @@ impl Collector {
         }
     }
 
-    fn validated_text(&self) -> Result<String, ProviderError> {
-        Ok(self.final_text())
-    }
-
     fn message(&self) -> Value {
         let text = self.final_text();
         let mut message = json!({
@@ -1069,9 +1063,6 @@ impl Collector {
     }
 
     fn handle(&mut self, kind: &str, root: &Map<String, Value>) -> Result<(), ProviderError> {
-        if let Some(stream) = &mut self.continuation {
-            stream.content_event(kind, root)?;
-        }
         match kind {
             "response.created" | "response.in_progress" | "response.queued" => {
                 // Non-terminal envelopes often carry an explicit null usage;
@@ -1224,7 +1215,7 @@ impl Collector {
             "response.failed" => self.failed(root),
             "error" => Err(error_event(root)),
             kind if kind.starts_with("response.reasoning") => match &mut self.continuation {
-                Some(stream) => stream.reasoning_event(kind, root),
+                Some(stream) => stream.reasoning_event(kind),
                 None => Err(fail("unsupported", "response_continuation_not_supported")),
             },
             // Unknown response.* events and vendor extensions are ignored
@@ -1251,8 +1242,11 @@ impl Collector {
             if let (Some(existing_item), Some(provided_item)) =
                 (self.calls[index].item_id.as_deref(), item_id)
                 && existing_item != provided_item
-                && let (Some(existing_out), Some(provided_out)) =
-                    (self.calls[index].output_index, output_index)
+            {
+                return Err(tool_call_protocol_error("duplicate_tool_call_id"));
+            }
+            if let (Some(existing_out), Some(provided_out)) =
+                (self.calls[index].output_index, output_index)
                 && existing_out != provided_out
             {
                 return Err(tool_call_protocol_error("duplicate_tool_call_id"));
@@ -1290,15 +1284,19 @@ impl Collector {
                         .is_some_and(|existing| existing != cid)
                 });
             if !distinct_new_call {
-                if let Some(cid) = call_id
-                    && self.calls[index]
+                if let Some(cid) = call_id {
+                    if self.calls[index]
                         .call_id
                         .as_deref()
                         .is_some_and(|existing| existing != cid)
-                {
-                    return Err(tool_call_protocol_error(
-                        "conflicting_function_call_identity",
-                    ));
+                    {
+                        return Err(tool_call_protocol_error(
+                            "conflicting_function_call_identity",
+                        ));
+                    }
+                    if self.calls[index].call_id.is_none() {
+                        self.calls[index].call_id = Some(cid.to_owned());
+                    }
                 }
                 if let Some(output) = output_index
                     && self.calls[index].output_index.is_none()
@@ -1338,6 +1336,11 @@ impl Collector {
                         "conflicting_function_call_identity",
                     ));
                 }
+                if let Some(cid) = call_id
+                    && self.calls[index].call_id.is_none()
+                {
+                    self.calls[index].call_id = Some(cid.to_owned());
+                }
                 if let Some(id) = item_id
                     && self.calls[index].item_id.is_none()
                 {
@@ -1348,14 +1351,17 @@ impl Collector {
             }
         }
 
-        // A provider may emit the item id only on the first delta. Adopt the
-        // single anonymous item instead of creating a duplicate call.
+        // A provider may emit the call/item id only on the first delta. Adopt
+        // the single anonymous item instead of creating a duplicate call.
         if (call_id.is_some() || item_id.is_some() || output_index.is_some())
             && self.calls.len() == 1
             && self.calls[0].call_id.is_none()
             && self.calls[0].item_id.is_none()
             && self.calls[0].output_index.is_none()
         {
+            if let Some(cid) = call_id {
+                self.calls[0].call_id = Some(cid.to_owned());
+            }
             if let Some(id) = item_id {
                 self.calls[0].item_id = Some(id.to_owned());
                 self.by_item.insert(id.to_owned(), 0);
@@ -1370,10 +1376,14 @@ impl Collector {
             return match self.calls.len() {
                 1 => Ok(0),
                 _ => {
-                    if let Some(index) = self.calls.iter().rposition(|call| !call.done) {
-                        Ok(index)
-                    } else {
-                        Err(fail("protocol", "ambiguous_function_call"))
+                    let mut open = self
+                        .calls
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, call)| (!call.done).then_some(idx));
+                    match (open.next(), open.next()) {
+                        (Some(index), None) => Ok(index),
+                        _ => Err(fail("protocol", "ambiguous_function_call")),
                     }
                 }
             };
@@ -1382,6 +1392,9 @@ impl Collector {
             return Err(fail("protocol", "too_many_tool_calls"));
         }
         let mut call = Call::default();
+        if let Some(cid) = call_id {
+            call.call_id = Some(cid.to_owned());
+        }
         if let Some(id) = item_id {
             call.item_id = Some(id.to_owned());
         }
@@ -1411,9 +1424,7 @@ impl Collector {
             if self.calls[index].item_id.is_none() {
                 self.calls[index].item_id = Some(id.to_owned());
                 self.by_item.insert(id.to_owned(), index);
-            } else if self.calls[index].item_id.as_deref() != Some(id)
-                && call_id.is_none_or(|cid| self.calls[index].call_id.as_deref() != Some(cid))
-            {
+            } else if self.calls[index].item_id.as_deref() != Some(id) {
                 return Err(tool_call_protocol_error(
                     "conflicting_function_call_identity",
                 ));
@@ -1483,10 +1494,21 @@ impl Collector {
         if response.get("error").is_some_and(|value| !value.is_null()) {
             return Err(failed_reason(Some(response), root));
         }
-        if let Some(stream) = &mut self.continuation {
-            stream.completed(response)?;
-            if let Some(items) = stream.output().map(|slice| slice.to_vec()) {
-                self.absorb_output_slice(&items)?;
+        if self.continuation.is_some() {
+            let streamed_args: HashMap<String, String> = self
+                .calls
+                .iter()
+                .filter_map(|call| {
+                    let cid = call.call_id.as_ref()?;
+                    let args = call.partial_arguments()?;
+                    Some((cid.clone(), args))
+                })
+                .collect();
+            if let Some(stream) = &mut self.continuation {
+                stream.completed(response, &streamed_args)?;
+                if let Some(items) = stream.output().map(|slice| slice.to_vec()) {
+                    self.absorb_output_slice(&items)?;
+                }
             }
         } else {
             self.absorb_output(response.get("output"))?;
@@ -1529,17 +1551,22 @@ impl Collector {
     }
 
     fn absorb_output_slice(&mut self, items: &[Value]) -> Result<(), ProviderError> {
+        let continuation_enabled = self.continuation.is_some();
         let mut terminal_call_ids = HashSet::new();
         let mut seen_messages = HashSet::new();
         for (output_index, item) in items.iter().enumerate() {
             let item = object(item)?;
             let item_id = optional_string(item, "id")?.filter(|s| !s.is_empty());
-            match supported_output_kind(item, self.continuation.is_some())? {
+            match supported_output_kind(item, continuation_enabled)? {
                 "message" => {
-                    let fingerprint = serde_json::to_string(item)
-                        .map_err(|_| fail("protocol", "invalid_output"))?;
-                    if !seen_messages.insert(fingerprint) {
-                        continue;
+                    // In continuation mode `items` is already the canonicalized
+                    // `stream.output()` and must project 1:1 with `project_output`.
+                    if !continuation_enabled {
+                        let fingerprint = serde_json::to_string(item)
+                            .map_err(|_| fail("protocol", "invalid_output"))?;
+                        if !seen_messages.insert(fingerprint) {
+                            continue;
+                        }
                     }
                     if append_message_text(&mut self.text_completed, item)? {
                         self.refused = true;
@@ -1552,36 +1579,54 @@ impl Collector {
                     {
                         return Err(tool_call_protocol_error("duplicate_tool_call_id"));
                     }
-                    let index = if self.continuation.is_some() {
-                        self.ensure_call(call_id, item_id, Some(output_index as u64))?
-                    } else {
-                        let existing = call_id
-                            .and_then(|id| {
-                                self.calls
-                                    .iter()
-                                    .position(|call| call.call_id.as_deref() == Some(id))
-                            })
-                            .or_else(|| {
-                                item_id.and_then(|id| self.by_item.get(id).copied()).filter(
-                                    |&idx| {
-                                        call_id.is_none_or(|cid| {
-                                            self.calls[idx]
-                                                .call_id
-                                                .as_deref()
-                                                .is_none_or(|prior| prior == cid)
-                                        })
-                                    },
-                                )
-                            });
-                        match existing {
-                            Some(index) => index,
-                            None => {
-                                if self.calls.len() >= MAX_TOOL_CALLS {
-                                    return Err(fail("protocol", "too_many_tool_calls"));
-                                }
-                                self.calls.push(Call::default());
-                                self.calls.len() - 1
+                    // Match terminal items by call_id, then by item_id (without
+                    // letting a missing call_id steal a streamed call_id, and
+                    // without feeding terminal array offsets into stream index
+                    // matching where prepended reasoning items shift positions).
+                    let existing = call_id
+                        .and_then(|id| {
+                            self.calls
+                                .iter()
+                                .position(|call| call.call_id.as_deref() == Some(id))
+                        })
+                        .or_else(|| {
+                            item_id
+                                .and_then(|id| self.by_item.get(id).copied())
+                                .filter(|&idx| match call_id {
+                                    Some(cid) => self.calls[idx]
+                                        .call_id
+                                        .as_deref()
+                                        .is_none_or(|prior| prior == cid),
+                                    None => self.calls[idx].call_id.is_none(),
+                                })
+                        })
+                        .or_else(|| {
+                            continuation_enabled
+                                .then(|| self.by_output.get(&(output_index as u64)).copied())
+                                .flatten()
+                                .filter(|&idx| {
+                                    item_id.is_none_or(|iid| {
+                                        self.calls[idx]
+                                            .item_id
+                                            .as_deref()
+                                            .is_none_or(|prior| prior == iid)
+                                    })
+                                })
+                        })
+                        .or_else(|| {
+                            (self.calls.len() == 1
+                                && self.calls[0].call_id.is_none()
+                                && self.calls[0].item_id.is_none())
+                            .then_some(0)
+                        });
+                    let index = match existing {
+                        Some(index) => index,
+                        None => {
+                            if self.calls.len() >= MAX_TOOL_CALLS {
+                                return Err(fail("protocol", "too_many_tool_calls"));
                             }
+                            self.calls.push(Call::default());
+                            self.calls.len() - 1
                         }
                     };
                     self.calls[index].terminal_order = Some(output_index);
@@ -1601,15 +1646,22 @@ impl Collector {
         if self.refused {
             return Err(self.attach(fail("incomplete", "restricted_output")));
         }
-        if self.weak_text_events > 1 && self.text_completed.is_empty() && self.text_item.is_empty()
+        if self.continuation.is_none()
+            && self.weak_text_events > 1
+            && self.text_completed.is_empty()
+            && self.text_item.is_empty()
         {
             // Multiple weakly identified `output_text.done` events without an
             // authoritative item/terminal representation may be duplicates.
             return Err(self.attach(fail("protocol", "ambiguous_text_fallback")));
         }
-        let text = match self.validated_text() {
-            Ok(text) => text,
-            Err(error) => return Err(self.attach(error)),
+        // In continuation mode `stream.output()` is the sole projection
+        // authority, so non-authoritative preview deltas never leak into
+        // tool-call-only turns.
+        let text = if self.continuation.is_some() {
+            self.text_completed.clone()
+        } else {
+            self.final_text()
         };
         let mut ids = HashSet::new();
         let mut calls = Vec::new();

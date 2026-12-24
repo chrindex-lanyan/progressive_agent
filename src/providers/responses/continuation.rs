@@ -103,10 +103,7 @@ fn identity<'a>(value: &'a Map<String, Value>, name: &str) -> Result<&'a str, Pr
 // Item envelope ids are optional across output kinds (matching OpenAI Codex's
 // ResponseItem). When present, an id must still be a bounded, control-free
 // string. Function call pairing remains strictly governed by `call_id`.
-fn output_item_id<'a>(
-    item: &'a Map<String, Value>,
-    _kind: &str,
-) -> Result<Option<&'a str>, ProviderError> {
+fn output_item_id(item: &Map<String, Value>) -> Result<Option<&str>, ProviderError> {
     if item.get("id").is_none_or(Value::is_null) {
         Ok(None)
     } else {
@@ -155,7 +152,7 @@ fn validate_message_parts(parts: &[Value]) -> Result<(), ProviderError> {
 fn validate_item_shape(item: &Value, require_encryption: bool) -> Result<(), ProviderError> {
     let item = object(item)?;
     let kind = supported_output_kind(item, true)?;
-    output_item_id(item, kind)?;
+    output_item_id(item)?;
     completed_status(item)?;
     match kind {
         "reasoning" => {
@@ -278,7 +275,7 @@ fn project_output(output: &[Value], accept_unencrypted: bool) -> Result<Value, P
                 }
                 let arguments = item["arguments"].as_str().unwrap();
                 calls.push(json!({"id":item["call_id"],"type":"function", "function":{
-                    "name":item["name"],"arguments":if arguments.is_empty() {"{}"} else {arguments}}}));
+                    "name":item["name"],"arguments":if arguments.trim().is_empty() {"{}"} else {arguments}}}));
             }
             _ => {}
         }
@@ -1051,23 +1048,29 @@ fn reasoning_encrypted_content(item: &Value) -> Option<&str> {
 }
 
 /// Deduplicate exact duplicate non-call items and strip colliding placeholder
-/// `id`s on distinct items so gateway-synthesized constant ids (e.g. `msg_0`
-/// or `resp_xxx` reused across items) do not fail replay validation. Function
-/// call `call_id` uniqueness remains strictly enforced by `project_output`.
-fn sanitize_output_items(mut items: Vec<Value>) -> Vec<Value> {
+/// `id`s on distinct items (both within this turn and against replayed earlier
+/// turns in `existing_ids`) so gateway-synthesized constant ids (e.g. `rs_0` /
+/// `msg_0`) do not fail replay validation. Function call `call_id` uniqueness
+/// remains strictly enforced by `project_output`.
+fn sanitize_output_items(mut items: Vec<Value>, existing_ids: &HashSet<String>) -> Vec<Value> {
     let has_non_empty = items.iter().any(|item| !is_empty_message_item(item));
     if has_non_empty {
         items.retain(|item| !is_empty_message_item(item));
     }
-    let mut deduped: Vec<Value> = Vec::with_capacity(items.len());
-    for item in items {
-        let is_call = item.get("type").and_then(Value::as_str) == Some("function_call");
-        if !is_call && deduped.iter().any(|existing| existing == &item) {
-            continue;
+    let dedup_non_call = |source: Vec<Value>| {
+        let mut deduped: Vec<Value> = Vec::with_capacity(source.len());
+        for item in source {
+            let is_call = item.get("type").and_then(Value::as_str) == Some("function_call");
+            if !is_call && deduped.iter().any(|existing| existing == &item) {
+                continue;
+            }
+            deduped.push(item);
         }
-        deduped.push(item);
-    }
-    let mut seen_ids: HashSet<String> = HashSet::new();
+        deduped
+    };
+    let mut deduped = dedup_non_call(items);
+    let mut seen_ids = existing_ids.clone();
+    let mut stripped_any = false;
     for item in &mut deduped {
         let duplicate_id = item
             .get("id")
@@ -1075,6 +1078,7 @@ fn sanitize_output_items(mut items: Vec<Value>) -> Vec<Value> {
             .is_some_and(|id| !seen_ids.insert(id.to_owned()));
         if duplicate_id && let Some(obj) = item.as_object_mut() {
             obj.remove("id");
+            stripped_any = true;
             if obj.get("type").and_then(Value::as_str) == Some("message")
                 && !obj.contains_key("status")
             {
@@ -1082,20 +1086,38 @@ fn sanitize_output_items(mut items: Vec<Value>) -> Vec<Value> {
             }
         }
     }
+    if stripped_any {
+        deduped = dedup_non_call(deduped);
+    }
     deduped
+}
+
+struct DoneItem {
+    item: Value,
+    omitted_arguments: bool,
 }
 
 pub(super) struct Stream {
     carrier: Value,
-    done_items: Vec<Value>,
+    existing_input_ids: HashSet<String>,
+    done_items: Vec<DoneItem>,
     output: Option<Vec<Value>>,
 }
 
 impl Stream {
     pub(super) fn new(config: &ProviderConfig, body: &Value) -> Result<Self, ProviderError> {
+        let input = body["input"]
+            .as_array()
+            .ok_or_else(|| fail("protocol", "continuation_binding"))?;
+        let existing_input_ids: HashSet<String> = input
+            .iter()
+            .filter_map(|item| item.get("id").and_then(Value::as_str))
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .collect();
         let mut carrier = json!({"contract":CONTRACT, "endpoint_sha256":endpoint_digest(config)?,
             "model":config.model,"reasoning_effort":config.reasoning_effort,"request_sha256":digest(body)?,
-            "input_count":body["input"].as_array().ok_or_else(|| fail("protocol", "continuation_binding"))?.len()});
+            "input_count":input.len()});
         if unencrypted_replay_authorized(config) {
             carrier[COMPAT_FIELD] = Value::Bool(true);
         }
@@ -1108,6 +1130,7 @@ impl Stream {
         }
         Ok(Self {
             carrier,
+            existing_input_ids,
             done_items: Vec::new(),
             output: None,
         })
@@ -1132,6 +1155,9 @@ impl Stream {
             // idempotent repeats or reused output_index values are harmless.
             return Ok(());
         }
+        let omitted_arguments = raw_item.get("type").and_then(Value::as_str)
+            == Some("function_call")
+            && raw_item.get("arguments").is_none_or(Value::is_null);
         let mut item = value.clone();
         normalize_streamed_item(&mut item);
         if is_empty_message_item(&item) {
@@ -1143,56 +1169,72 @@ impl Stream {
             "function_call" => {
                 let call_id = item["call_id"].as_str().unwrap_or("");
                 if let Some(existing) = self.done_items.iter_mut().find(|prior| {
-                    prior["type"] == "function_call" && prior["call_id"].as_str() == Some(call_id)
+                    prior.item["type"] == "function_call"
+                        && prior.item["call_id"].as_str() == Some(call_id)
                 }) {
-                    if existing["name"] != item["name"] {
+                    if let (Some(prior_id), Some(next_id)) = (
+                        existing.item.get("id").and_then(Value::as_str),
+                        item.get("id").and_then(Value::as_str),
+                    ) && prior_id != next_id
+                    {
+                        return Err(tool_call_protocol_error("duplicate_tool_call_id"));
+                    }
+                    if existing.item["name"] != item["name"] {
                         return Err(tool_call_protocol_error(
                             "conflicting_function_call_identity",
                         ));
                     }
-                    let prior_args = existing["arguments"].as_str().unwrap_or("");
-                    let next_args = item["arguments"].as_str().unwrap_or("");
-                    if !arguments_match(prior_args, next_args) {
-                        return Err(tool_call_protocol_error("conflicting_function_arguments"));
+                    if !existing.omitted_arguments && !omitted_arguments {
+                        let prior_args = existing.item["arguments"].as_str().unwrap_or("");
+                        let next_args = item["arguments"].as_str().unwrap_or("");
+                        if !arguments_match(prior_args, next_args) {
+                            return Err(tool_call_protocol_error("conflicting_function_arguments"));
+                        }
+                    } else if existing.omitted_arguments && !omitted_arguments {
+                        existing.item["arguments"] = item["arguments"].clone();
+                        existing.omitted_arguments = false;
                     }
-                    if existing.get("id").is_none() && item.get("id").is_some() {
-                        *existing = item;
+                    if existing.item.get("id").is_none()
+                        && let Some(id) = item.get("id")
+                        && let Some(obj) = existing.item.as_object_mut()
+                    {
+                        obj.insert("id".into(), id.clone());
                     }
                     return Ok(());
                 }
             }
             "reasoning" => {
-                if self.done_items.iter().any(|prior| prior == &item) {
+                if self.done_items.iter().any(|prior| prior.item == item) {
                     return Ok(());
                 }
                 if let Some(id) = item.get("id").and_then(Value::as_str)
                     && let Some(existing) = self.done_items.iter_mut().find(|prior| {
-                        prior["type"] == "reasoning"
-                            && prior.get("id").and_then(Value::as_str) == Some(id)
+                        prior.item["type"] == "reasoning"
+                            && prior.item.get("id").and_then(Value::as_str) == Some(id)
                     })
                 {
                     if let (Some(a), Some(b)) = (
-                        reasoning_encrypted_content(existing),
+                        reasoning_encrypted_content(&existing.item),
                         reasoning_encrypted_content(&item),
                     ) && a != b
                     {
                         return Err(fail("protocol", "continuation_output_mismatch"));
                     }
-                    if reasoning_encrypted_content(existing).is_none()
+                    if reasoning_encrypted_content(&existing.item).is_none()
                         && reasoning_encrypted_content(&item).is_some()
                     {
-                        *existing = item;
+                        existing.item = item;
                     }
                     return Ok(());
                 }
             }
             "message"
                 if self.done_items.iter().any(|prior| {
-                    prior == &item
-                        || (prior["type"] == "message"
-                            && prior.get("id").is_some()
-                            && prior.get("id") == item.get("id")
-                            && prior.get("content") == item.get("content"))
+                    prior.item == item
+                        || (prior.item["type"] == "message"
+                            && prior.item.get("id").is_some()
+                            && prior.item.get("id") == item.get("id")
+                            && prior.item.get("content") == item.get("content"))
                 }) =>
             {
                 return Ok(());
@@ -1202,15 +1244,14 @@ impl Stream {
         if self.done_items.len() >= MAX_ITEMS {
             return Err(fail("protocol", "continuation_limit"));
         }
-        self.done_items.push(item);
+        self.done_items.push(DoneItem {
+            item,
+            omitted_arguments,
+        });
         Ok(())
     }
 
-    pub(super) fn reasoning_event(
-        &mut self,
-        kind: &str,
-        _root: &Map<String, Value>,
-    ) -> Result<(), ProviderError> {
+    pub(super) fn reasoning_event(&mut self, kind: &str) -> Result<(), ProviderError> {
         // Streaming reasoning deltas/parts are preview-only and never become
         // replay authority. Accept standard and common gateway variants (e.g.
         // `response.reasoning.delta`, `response.reasoning_summary.delta`) while
@@ -1221,23 +1262,17 @@ impl Stream {
         Err(fail("unsupported", "response_continuation_not_supported"))
     }
 
-    pub(super) fn content_event(
+    pub(super) fn completed(
         &mut self,
-        _kind: &str,
-        _root: &Map<String, Value>,
+        response: &Map<String, Value>,
+        streamed_call_args: &HashMap<String, String>,
     ) -> Result<(), ProviderError> {
-        // Preview/content events are non-authoritative. Replay authority comes
-        // solely from validated complete items in `output_item.done` /
-        // `response.completed.response.output`. Refusals remain enforced by
-        // `Collector::handle`.
-        Ok(())
-    }
-
-    pub(super) fn completed(&mut self, response: &Map<String, Value>) -> Result<(), ProviderError> {
-        let raw_output = response
-            .get("output")
-            .and_then(Value::as_array)
-            .filter(|items| !items.is_empty());
+        let raw_output = match response.get("output") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(items)) if items.is_empty() => None,
+            Some(Value::Array(items)) => Some(items),
+            Some(_) => return Err(fail("protocol", "invalid_output")),
+        };
         let output = if let Some(raw) = raw_output {
             // Bound the incoming raw output before discarding unknown/null fields.
             validate_output_limit(raw)?;
@@ -1245,14 +1280,29 @@ impl Stream {
             normalized_output
                 .iter_mut()
                 .for_each(normalize_streamed_item);
-            let sanitized = sanitize_output_items(normalized_output);
+            let sanitized = sanitize_output_items(normalized_output, &self.existing_input_ids);
             self.verify_done_consistency(&sanitized)?;
             sanitized
         } else if !self.done_items.is_empty() {
             // Match OpenAI Codex: gateways that omit `response.completed.output`
             // after emitting complete `response.output_item.done` frames still
             // carry the complete authoritative sequence.
-            let sanitized = sanitize_output_items(self.done_items.clone());
+            let hydrated: Vec<Value> = self
+                .done_items
+                .iter()
+                .map(|done| {
+                    let mut item = done.item.clone();
+                    if done.omitted_arguments
+                        && let Some(call_id) = item.get("call_id").and_then(Value::as_str)
+                        && let Some(args) = streamed_call_args.get(call_id)
+                        && let Some(obj) = item.as_object_mut()
+                    {
+                        obj.insert("arguments".into(), Value::String(args.clone()));
+                    }
+                    item
+                })
+                .collect();
+            let sanitized = sanitize_output_items(hydrated, &self.existing_input_ids);
             validate_output_limit(&sanitized)?;
             sanitized
         } else {
@@ -1267,59 +1317,70 @@ impl Stream {
     /// between `output_item.done` and `response.completed.response.output`
     /// without failing on harmless formatting, field-presence, or index diffs.
     fn verify_done_consistency(&self, terminal_output: &[Value]) -> Result<(), ProviderError> {
+        let mut matched_reasoning = vec![false; terminal_output.len()];
         for done in &self.done_items {
-            match done["type"].as_str() {
+            match done.item["type"].as_str() {
                 Some("reasoning") => {
-                    let done_id = done.get("id").and_then(Value::as_str);
-                    let matching = if let Some(id) = done_id {
-                        terminal_output.iter().find(|item| {
-                            item["type"] == "reasoning"
-                                && item.get("id").and_then(Value::as_str) == Some(id)
-                        })
-                    } else {
-                        terminal_output
-                            .iter()
-                            .find(|item| item["type"] == "reasoning")
-                    };
-                    let Some(final_item) = matching.or_else(|| {
-                        (terminal_output
-                            .iter()
-                            .filter(|item| item["type"] == "reasoning")
-                            .count()
-                            == 1)
-                            .then(|| {
-                                terminal_output
-                                    .iter()
-                                    .find(|item| item["type"] == "reasoning")
+                    let done_id = done.item.get("id").and_then(Value::as_str);
+                    let done_enc = reasoning_encrypted_content(&done.item);
+                    let slot = done_id
+                        .and_then(|id| {
+                            terminal_output.iter().enumerate().position(|(idx, item)| {
+                                !matched_reasoning[idx]
+                                    && item["type"] == "reasoning"
+                                    && item.get("id").and_then(Value::as_str) == Some(id)
                             })
-                            .flatten()
-                    }) else {
+                        })
+                        .or_else(|| {
+                            done_enc.and_then(|enc| {
+                                terminal_output.iter().enumerate().position(|(idx, item)| {
+                                    !matched_reasoning[idx]
+                                        && item["type"] == "reasoning"
+                                        && reasoning_encrypted_content(item) == Some(enc)
+                                })
+                            })
+                        })
+                        .or_else(|| {
+                            terminal_output.iter().enumerate().position(|(idx, item)| {
+                                !matched_reasoning[idx] && item["type"] == "reasoning"
+                            })
+                        });
+                    let Some(slot) = slot else {
                         return Err(fail("protocol", "continuation_output_mismatch"));
                     };
-                    if let (Some(a), Some(b)) = (
-                        reasoning_encrypted_content(done),
-                        reasoning_encrypted_content(final_item),
-                    ) && a != b
-                    {
-                        return Err(fail("protocol", "continuation_output_mismatch"));
+                    matched_reasoning[slot] = true;
+                    match (
+                        done_enc,
+                        reasoning_encrypted_content(&terminal_output[slot]),
+                    ) {
+                        (Some(a), Some(b)) if a != b => {
+                            return Err(fail("protocol", "continuation_output_mismatch"));
+                        }
+                        (Some(_), None) => {
+                            return Err(fail("protocol", "continuation_output_mismatch"));
+                        }
+                        _ => {}
                     }
                 }
                 Some("function_call") => {
-                    let call_id = done["call_id"].as_str().unwrap_or("");
-                    if let Some(final_call) = terminal_output.iter().find(|item| {
+                    let call_id = done.item["call_id"].as_str().unwrap_or("");
+                    let Some(final_call) = terminal_output.iter().find(|item| {
                         item["type"] == "function_call" && item["call_id"].as_str() == Some(call_id)
-                    }) {
-                        if final_call["name"] != done["name"] {
-                            return Err(tool_call_protocol_error(
-                                "conflicting_function_call_identity",
-                            ));
-                        }
-                        if !arguments_match(
-                            done["arguments"].as_str().unwrap_or(""),
+                    }) else {
+                        return Err(fail("protocol", "continuation_output_mismatch"));
+                    };
+                    if final_call["name"] != done.item["name"] {
+                        return Err(tool_call_protocol_error(
+                            "conflicting_function_call_identity",
+                        ));
+                    }
+                    if !done.omitted_arguments
+                        && !arguments_match(
+                            done.item["arguments"].as_str().unwrap_or(""),
                             final_call["arguments"].as_str().unwrap_or(""),
-                        ) {
-                            return Err(tool_call_protocol_error("conflicting_function_arguments"));
-                        }
+                        )
+                    {
+                        return Err(tool_call_protocol_error("conflicting_function_arguments"));
                     }
                 }
                 _ => {}

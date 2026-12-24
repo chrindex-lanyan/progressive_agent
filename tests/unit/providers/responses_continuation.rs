@@ -2211,3 +2211,179 @@ fn continuation_malformed_function_call_is_retryable_once() {
         crate::providers::chat::RetryPolicy::Once
     );
 }
+
+#[test]
+fn continuation_review_regressions_cross_turn_ids_omitted_args_and_preview_text() {
+    // 1. Cross-turn colliding placeholder IDs (rs_0, msg_0) strip cleanly so Turn 3 validates.
+    let cfg = config();
+    let mut messages = history();
+    let body1 = build_request(&cfg, &messages, &tools()).unwrap();
+    let turn1 = collect(
+        &body1,
+        vec![terminal(vec![reasoning("rs_0"), text("msg_0", "turn one")])],
+    )
+    .unwrap();
+    messages.push(turn1.message);
+    messages.push(json!({"role":"user","content":"second"}));
+
+    let body2 = build_request(&cfg, &messages, &tools()).unwrap();
+    validate_body(&cfg, &body2).unwrap();
+    let turn2 = collect(
+        &body2,
+        vec![terminal(vec![reasoning("rs_0"), text("msg_0", "turn two")])],
+    )
+    .unwrap();
+    let t2_output = turn2.message[FIELD]["output"].as_array().unwrap();
+    assert!(
+        t2_output.iter().all(|item| item.get("id").is_none()),
+        "cross-turn colliding placeholder ids must be stripped"
+    );
+    messages.push(turn2.message);
+    messages.push(json!({"role":"user","content":"third"}));
+    let body3 = build_request(&cfg, &messages, &tools()).unwrap();
+    validate_body(&cfg, &body3).unwrap();
+
+    // 2. output_item.done omitting arguments while deltas/completed carry them succeeds
+    //    (both with terminal output and with empty terminal output fallback).
+    let body = build_request(&cfg, &history(), &tools()).unwrap();
+    let done_omitted = collect(
+        &body,
+        vec![
+            json!({"type":"response.output_item.added","output_index":0,
+                "item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"lookup"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,
+                "item_id":"fc_1","delta":"{\"q\":1}"}),
+            json!({"type":"response.output_item.done","output_index":0,
+                "item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"lookup"}}),
+            terminal(vec![
+                reasoning("rs_prepend"),
+                json!({"type":"function_call","id":"fc_1","call_id":"call_1",
+                    "name":"lookup","arguments":"{\"q\":1}","status":"completed"}),
+            ]),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        done_omitted.message["tool_calls"][0]["function"]["arguments"],
+        "{\"q\":1}"
+    );
+
+    let done_fallback = collect(
+        &body,
+        vec![
+            json!({"type":"response.output_item.added","output_index":0,
+                "item":{"type":"function_call","id":"fc_2","call_id":"call_2","name":"lookup"}}),
+            json!({"type":"response.function_call_arguments.delta","output_index":0,
+                "item_id":"fc_2","delta":"{\"q\":2}"}),
+            json!({"type":"response.output_item.done","output_index":0,
+                "item":{"type":"function_call","id":"fc_2","call_id":"call_2","name":"lookup"}}),
+            json!({"type":"response.output_item.done","output_index":1,
+                "item":reasoning("rs_fb")}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[]}}),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        done_fallback.message["tool_calls"][0]["function"]["arguments"],
+        "{\"q\":2}"
+    );
+
+    // 3. Stray preview text / weak text events before a tool-call-only terminal output
+    //    do not trigger continuation_message_mismatch or ambiguous_text_fallback.
+    let tool_only = collect(
+        &body,
+        vec![
+            json!({"type":"response.output_text.delta","delta":" "}),
+            json!({"type":"response.output_text.done","text":"preview1"}),
+            json!({"type":"response.output_text.done","text":"preview2"}),
+            terminal(vec![
+                reasoning("rs_tool"),
+                json!({"type":"function_call","id":"fc_t","call_id":"call_t",
+                    "name":"lookup","arguments":"{}","status":"completed"}),
+            ]),
+        ],
+    )
+    .unwrap();
+    assert_eq!(tool_only.message["content"], Value::Null);
+    assert_eq!(tool_only.message["tool_calls"][0]["id"], "call_t");
+
+    // 4. Colliding message id stripped after dedup never desyncs Collector vs project_output.
+    let mut unid_ok = text("item_0", "ok");
+    unid_ok.as_object_mut().unwrap().remove("id");
+    let colliding_msg = collect(
+        &body,
+        vec![terminal(vec![
+            reasoning("item_0"),
+            text("item_0", "ok"),
+            unid_ok,
+        ])],
+    )
+    .unwrap();
+    assert_eq!(colliding_msg.message["content"], "ok");
+
+    // 5. Multiple anonymous reasoning items match 1-to-1; dropped ciphertext or
+    //    dropped function_call or malformed non-array output all fail closed.
+    let two_anon = collect(
+        &body,
+        vec![
+            json!({"type":"response.output_item.done","output_index":0,
+                "item":{"type":"reasoning","summary":[],"encrypted_content":"enc_1"}}),
+            json!({"type":"response.output_item.done","output_index":1,
+                "item":{"type":"reasoning","summary":[],"encrypted_content":"enc_2"}}),
+            terminal(vec![
+                json!({"type":"reasoning","summary":[],"encrypted_content":"enc_1"}),
+                json!({"type":"reasoning","summary":[],"encrypted_content":"enc_2"}),
+                text("msg_two", "done"),
+            ]),
+        ],
+    )
+    .unwrap();
+    assert_eq!(two_anon.message["content"], "done");
+
+    let compat_cfg = ProviderConfig {
+        responses_unencrypted_reasoning_replay: true,
+        ..cfg.clone()
+    };
+    let compat_body = build_request(&compat_cfg, &history(), &tools()).unwrap();
+    let dropped_enc = collect_with_config(
+        &compat_cfg,
+        &compat_body,
+        vec![
+            json!({"type":"response.output_item.done","output_index":0,
+                "item":{"type":"reasoning","id":"rs_drop","summary":[],"encrypted_content":"enc_keep"}}),
+            terminal(vec![
+                json!({"type":"reasoning","id":"rs_drop","summary":[]}),
+                text("msg_drop", "hi"),
+            ]),
+        ],
+    )
+    .err()
+    .unwrap();
+    assert_eq!(dropped_enc.code(), "continuation_output_mismatch");
+
+    let dropped_call = collect(
+        &body,
+        vec![
+            json!({"type":"response.output_item.done","output_index":0,
+                "item":{"type":"function_call","id":"fc_gone","call_id":"call_gone",
+                    "name":"lookup","arguments":"{}"}}),
+            terminal(vec![reasoning("rs_only"), text("msg_only", "hi")]),
+        ],
+    )
+    .err()
+    .unwrap();
+    assert_eq!(dropped_call.code(), "continuation_output_mismatch");
+
+    let bad_output = collect(
+        &body,
+        vec![
+            json!({"type":"response.output_item.done","output_index":0,
+                "item":text("msg_ok", "hi")}),
+            json!({"type":"response.completed",
+                "response":{"status":"completed","output":"not-an-array"}}),
+        ],
+    )
+    .err()
+    .unwrap();
+    assert_eq!(bad_output.code(), "invalid_output");
+}

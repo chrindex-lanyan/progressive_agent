@@ -655,11 +655,25 @@ pub(super) fn classify_provider_error(code: Option<&str>, fallback: &'static str
 /// injected mid-stream on HTTP 200 by rate-limiting AI gateways). Returns `None`
 /// for arbitrary non-error objects so callers can report `missing_event_type`.
 pub(super) fn classify_untyped_gateway_error(root: &Map<String, Value>) -> Option<ProviderError> {
-    if let Some(error) = root.get("error") {
-        let code = provider_error_code(error)
+    if let Some(error) = root
+        .get("error")
+        .filter(|value| !value.is_null() && **value != Value::Bool(false))
+    {
+        if let Some(code) = provider_error_code(error)
             .or_else(|| root.get("code").and_then(Value::as_str))
-            .or_else(|| root.get("type").and_then(Value::as_str));
-        return Some(classify_provider_error(code, "provider_error"));
+            .or_else(|| root.get("type").and_then(Value::as_str))
+        {
+            return Some(classify_provider_error(Some(code), "provider_error"));
+        }
+        if let Some(status) = error
+            .get("code")
+            .and_then(Value::as_u64)
+            .and_then(|status| u16::try_from(status).ok())
+            .filter(|status| (400..=599).contains(status))
+        {
+            return Some(http_error(status));
+        }
+        return Some(classify_provider_error(None, "provider_error"));
     }
     match root.get("code") {
         Some(Value::String(code)) => {

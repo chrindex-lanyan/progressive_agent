@@ -809,6 +809,53 @@ test('switching to another file while saveEntry is in flight does not corrupt th
   assert.equal(view.state().conflictActive, false);
 });
 
+for (const lost of [false, true]) {
+  test('draft survives a delayed file write ' + (lost ? 'with a lost receipt' : 'until the next save'), async () => {
+    const {doc, state} = buildFixture();
+    state.session = {id:'original'};
+    const disk = {content:'before', sha256:'a'.repeat(64)};
+    let release;
+    const ack = new Promise(resolve => { release = resolve; });
+    const rpc = {async call(method, params) {
+      if (method === 'workspace.files.read') {
+        return {...disk, path:params.path, encoding:'utf8', writable:true};
+      }
+      assert.equal(method, 'workspace.files.write');
+      if (params.expected_sha256 !== disk.sha256) {
+        throw Object.assign(Error('file changed'), {data:{code:'workspace_file_conflict'}});
+      }
+      disk.content = params.content;
+      disk.sha256 = (disk.content === 'saved' ? 'b' : 'c').repeat(64);
+      await ack;
+      if (lost) throw Error('connection closed');
+      return {bytes:disk.content.length, sha256:disk.sha256};
+    }};
+    const view = createWorkspaceFilesView(state, {document:doc, rpc, confirmDiscard:() => false});
+    await view.openEntry('note.txt', {startEdit:true});
+    const editor = doc.getElementById('wf-editor');
+    editor.value = 'saved';
+    editor.oninput();
+    const first = view.saveEntry();
+    editor.value = 'newer';
+    editor.oninput();
+    state.session = {id:'other'};
+    view.syncCapabilities({visible:false});
+    release();
+    assert.equal(await first, !lost);
+    state.session = {id:'original'};
+    view.syncCapabilities();
+    assert.equal(disk.content, 'saved');
+    assert.equal(editor.value, 'newer');
+    assert.equal(view.hasDirty(), true);
+    assert.equal(doc.getElementById('wf-viewer-dirty').hidden, false);
+    assert.equal(await view.saveEntry(), !lost);
+    assert.equal(view.state().conflictActive, lost);
+    assert.equal(view.hasDirty(), lost);
+    assert.equal(view.state().draftText, 'newer');
+    assert.equal(disk.content, lost ? 'saved' : 'newer');
+  });
+}
+
 test('a pending file read checks only edits made since the last discard confirmation', async () => {
   const {doc, state} = buildFixture();
   const reads = new Map();

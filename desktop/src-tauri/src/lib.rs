@@ -1157,7 +1157,18 @@ fn setup_tray(
 fn tray_host_visible() -> bool {
     use gtk::gio::{BusType, Cancellable, DBusCallFlags, bus_get_sync};
     use gtk::glib::{Variant, prelude::ToVariant};
+    use gtk::prelude::{ObjectExt, WidgetExt};
 
+    // With no StatusNotifierWatcher, AppIndicator can fall back to a GTK
+    // status icon. Its X11 GtkTrayIcon is a GtkPlug: only an embedded icon
+    // gives the user a way back, even if no D-Bus tray service exists.
+    if gtk::Window::list_toplevels().iter().any(|widget| {
+        widget.type_().name() == "GtkTrayIcon"
+            && widget.is_visible()
+            && widget.property::<bool>("embedded")
+    }) {
+        return true;
+    }
     let Ok(bus) = bus_get_sync(BusType::Session, None::<&Cancellable>) else {
         return false;
     };
@@ -1207,6 +1218,36 @@ fn tray_host_visible() -> bool {
 #[cfg(not(target_os = "linux"))]
 fn tray_host_visible() -> bool {
     true
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "needs an X11 tray and a private session bus (dbus-run-session)"]
+fn xembed_icon_without_status_notifier_watcher() {
+    use gtk::prelude::{BuilderExtManual, ObjectExt};
+
+    gtk::init().unwrap();
+    assert!(!tray_host_visible(), "run under dbus-run-session");
+
+    // Exercise the same GtkStatusIcon fallback used by AppIndicator.
+    let builder = gtk::Builder::from_string(
+        r#"<interface><object class="GtkStatusIcon" id="icon">
+            <property name="icon-name">dialog-information</property>
+            <property name="visible">True</property>
+        </object></interface>"#,
+    );
+    let icon = builder.object::<gtk::glib::Object>("icon").unwrap();
+    let context = gtk::glib::MainContext::default();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !icon.property::<bool>("embedded") && Instant::now() < deadline {
+        context.iteration(false);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(icon.property::<bool>("embedded"), "needs an X11 tray");
+    assert!(tray_host_visible());
+
+    icon.set_property("visible", false);
+    assert!(!tray_host_visible());
 }
 
 #[cfg(target_os = "linux")]

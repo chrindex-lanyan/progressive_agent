@@ -40,15 +40,16 @@ Progressive Agent 的桌面壳（支持 **Linux x86_64** 与 **Windows x64**）�
 - 单实例：第二次启动只恢复并聚焦已有窗口，不启动第二个 Core
   （`tauri-plugin-single-instance`；Linux 依赖 DBus，Windows 使用命名互斥体）；若二次启动传入了与当前实例不同的
   `--config` / `--data-dir`，会弹出明确提示，避免静默忽略参数。
-- 托盘菜单与可见性探测：Linux 在窗口关闭时实时通过会话 DBus 探测
-  `org.kde.StatusNotifierWatcher` / `org.freedesktop.StatusNotifierWatcher` 的
-  `IsStatusNotifierHostRegistered`（以及 `StatusNotifierHost-*` 名称回退）确认系统托盘宿主存在，
-  避免启动阶段与 GNOME AppIndicator 扩展竞态；Windows 使用系统托盘图标；菜单提供显示主窗口、
+- Linux 在每次关窗时先检查本进程的 GTK 托盘图标是否可见且已嵌入 X11 托盘。
+  未检测到嵌入图标时，再通过会话 D-Bus 查询 `org.kde.StatusNotifierWatcher` 或
+  `org.freedesktop.StatusNotifierWatcher` 的 `IsStatusNotifierHostRegistered` 属性，
+  并以 `StatusNotifierHost-*` 名称作为回退。Windows 使用系统托盘图标。菜单提供显示主窗口、
   打开日志目录、版本信息和「退出应用（停止运行中的任务）」。Linux AppIndicator 点击通常展开菜单，菜单首项可唤起主窗口。
   桌面端启动时自动登录，工作台菜单不单独提供注销。浏览器仍可退出登录。
   仅在检测到托盘宿主且 Core 未陷入致命错误时关闭窗口隐藏到托盘；若启动或恢复已彻底失败且无活动 Core，
   关闭窗口会直接退出进程，避免残留空壳阻塞后续单实例启动；无托盘宿主时弹出原生退出确认对话框。
-  GNOME 可通过 [AppIndicator and KStatusNotifierItem Support](https://extensions.gnome.org/extension/615/appindicator-support/) 提供托盘。每次关窗都会重新检测宿主。若窗口隐藏后扩展被禁用，可再次启动应用，单实例回调会尝试唤起原窗口。
+  GNOME X11 上的 [Status Icons](https://extensions.gnome.org/extension/7332/status-icons/) 可接收传统托盘图标，无需额外安装 [AppIndicator](https://extensions.gnome.org/extension/615/appindicator-support/)。
+  若窗口隐藏后扩展被禁用，可再次启动应用，单实例回调会尝试唤起原窗口。
 - Core 运行期意外退出时按 1s/2s/4s 重启，最多 3 次；耗尽后自动唤起主窗口并弹出
   包含日志目录复制入口的原生错误对话框，不静默丢弃。
 - 轮询 `GET /healthz`（仅 2xx 才解析就绪状态，忽略启动期 503）就绪后 `POST /api/login`，
@@ -87,8 +88,16 @@ Progressive Agent 的桌面壳（支持 **Linux x86_64** 与 **Windows x64**）�
 ## 实机验收关注项
 
 - Linux AppImage 与 Windows 便携版 / NSIS 安装包在目标桌面环境上的实机交互核对：
-  登录 cookie 写入与回退路径、托盘可见性（含 GNOME 装有/未装 AppIndicator 扩展时的关闭行为）、
+  登录 cookie 写入与回退路径、托盘可见性、
   单实例恢复与冲突提示、原生下载/拖拽/剪贴板、无边框窗口控制与进程回收。
+- GNOME 分别在 X11 仅启用 Status Icons、启用 AppIndicator 和无托盘三种环境验收。
+  有托盘时，标题栏或任务栏关闭窗口后任务继续运行，托盘「显示主窗口」能恢复原窗口。
+  无托盘时应询问是否退出，取消后窗口保留。托盘「退出应用」应停止 Core。
+  在有 X11 托盘的 Linux 桌面上，从仓库根目录运行以下命令可单独验证无 D-Bus 宿主时的图标检测。
+
+  ```sh
+  GDK_BACKEND=x11 dbus-run-session -- cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --lib xembed_icon -- --ignored
+  ```
 - Ubuntu 22.04 较低 glibc 基线 AppImage 兼容构建复核。
 
 ## 构建

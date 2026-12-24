@@ -1,9 +1,8 @@
 #![forbid(unsafe_code)]
 //! Workspace-confined remote `fs.glob` and `fs.search` for `pa-helper`.
 //!
-//! `fs.search` prefers remote `rg` (`--json --no-follow`) when available and
-//! transparently falls back to a bounded pure-Rust walker/matcher when `rg` is
-//! not installed. Never spawns a shell and never follows escaping symlinks.
+//! Paged searches share one file order and scan budget across all output modes.
+//! Legacy prefix requests can still use `rg` when available.
 
 use std::{
     fs::{self, File},
@@ -15,7 +14,9 @@ use std::{
 use pa_plugin_protocol::{
     RpcError,
     workspace::{
-        FsGlobEntry, FsGlobParams, FsGlobResult, FsSearchMatch, FsSearchParams, FsSearchResult,
+        FsGlobEntry, FsGlobKind, FsGlobParams, FsGlobResult, FsSearchFile, FsSearchMatch,
+        FsSearchOutput, FsSearchPage, FsSearchPageResult, FsSearchParams, FsSearchResult,
+        MAX_GLOB_MATCHES, MAX_SEARCH_BYTES, MAX_SEARCH_FILES, MAX_SEARCH_MATCHES,
     },
 };
 use regex::{Regex, RegexBuilder};
@@ -191,6 +192,11 @@ pub fn glob(root_canon: &Path, params: FsGlobParams) -> Result<FsGlobResult, Rpc
         .limit
         .unwrap_or(DEFAULT_GLOB_LIMIT)
         .clamp(1, MAX_GLOB_LIMIT);
+    let scan_limit = if params.page.is_some() {
+        MAX_GLOB_MATCHES
+    } else {
+        MAX_GLOB_LIMIT
+    };
 
     let mut matches = Vec::new();
     let mut truncated = false;
@@ -255,13 +261,20 @@ pub fn glob(root_canon: &Path, params: FsGlobParams) -> Result<FsGlobResult, Rpc
             if !is_dir && !meta.is_file() {
                 continue;
             }
+            // Keep traversing directories even when the caller requests files.
+            if params
+                .page
+                .is_some_and(|p| (p.kind == FsGlobKind::Directory) != is_dir)
+            {
+                continue;
+            }
             let matched = if match_basename_only {
                 regex.is_match(&name) || regex.is_match(&rel_under_base)
             } else {
                 regex.is_match(&rel_under_base)
             };
             if matched {
-                if matches.len() >= MAX_GLOB_LIMIT {
+                if matches.len() >= scan_limit {
                     truncated = true;
                     break;
                 }
@@ -280,16 +293,20 @@ pub fn glob(root_canon: &Path, params: FsGlobParams) -> Result<FsGlobResult, Rpc
         }
     }
 
-    // Core requests growing prefixes. Sorting page-sized batches would move
-    // earlier files behind newly discovered entries in nested directories.
+    // Apply offsets only after filtering and sorting the scanned paths.
     matches.sort_by(|a, b| a.path.cmp(&b.path));
-    truncated |= matches.len() > limit;
+    let has_more = params.page.map(|p| {
+        matches.drain(..p.offset.min(matches.len()));
+        matches.len() > limit
+    });
+    truncated |= has_more.is_none() && matches.len() > limit;
     matches.truncate(limit);
     Ok(FsGlobResult {
         path: norm,
         pattern,
         matches,
         truncated,
+        has_more,
     })
 }
 
@@ -339,40 +356,37 @@ pub fn search(root_canon: &Path, params: FsSearchParams) -> Result<FsSearchResul
         exclude_filters.push((trimmed.to_string(), re));
     }
 
-    // When context_lines is requested, use builtin scanner so before/after context
-    // lines are extracted deterministically without complex rg JSON state stitching.
-    let mut result = if context_lines == 0
-        && let Some(rg_res) = try_rg_search(
+    // The rg JSON stream has its own byte limit and ignore rules. Using it for
+    // just zero-context pages could change the results when requesting context.
+    if params.page.is_none()
+        && context_lines == 0
+        && let Some(mut result) = try_rg_search(
             root_canon,
             &base_canon,
             &norm,
             &params,
             glob_filter.as_ref().map(|(raw, _)| raw.as_str()),
             &exclude_filters,
-            MAX_SEARCH_LIMIT,
-        )? {
-        rg_res
-    } else {
-        search_builtin(
-            root_canon,
-            &base_canon,
-            &norm,
-            &params.query,
-            &matcher,
-            glob_filter.as_ref().map(|(raw, re)| (raw.as_str(), re)),
-            &exclude_filters,
-            context_lines,
-            MAX_SEARCH_LIMIT,
+            MAX_SEARCH_MATCHES,
         )?
-    };
-    // Keep the bounded scan independent of page size, but transmit only the
-    // requested prefix (context lines can be much larger than the match).
-    result
-        .matches
-        .sort_by(|a, b| a.path.cmp(&b.path).then(a.line.cmp(&b.line)));
-    result.truncated |= result.matches.len() > limit;
-    result.matches.truncate(limit);
-    Ok(result)
+    {
+        result
+            .matches
+            .sort_by(|a, b| a.path.cmp(&b.path).then(a.line.cmp(&b.line)));
+        result.truncated |= result.matches.len() > limit;
+        result.matches.truncate(limit);
+        return Ok(result);
+    }
+    let (files, truncated) = search_files(
+        root_canon,
+        &base_canon,
+        &norm,
+        glob_filter.as_ref().map(|(raw, re)| (raw.as_str(), re)),
+        &exclude_filters,
+    );
+    Ok(search_builtin(
+        &norm, &params, &matcher, limit, files, truncated,
+    ))
 }
 
 fn build_search_regex(
@@ -575,45 +589,35 @@ fn try_rg_search(
         engine: "rg".to_string(),
         matches,
         truncated,
+        page: None,
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn search_builtin(
+struct SearchFile {
+    path: String,
+    canonical: std::path::PathBuf,
+    size: usize,
+}
+
+fn search_files(
     root_canon: &Path,
     base_canon: &Path,
     norm_base: &str,
-    query: &str,
-    matcher: &Regex,
     glob_filter: Option<(&str, &Regex)>,
     exclude_filters: &[(String, Regex)],
-    context_lines: usize,
-    limit: usize,
-) -> Result<FsSearchResult, RpcError> {
-    let mut matches = Vec::new();
+) -> (Vec<SearchFile>, bool) {
+    let mut files = Vec::new();
     let mut truncated = false;
-
     if base_canon.is_file() {
         if !is_sensitive_rel_path(norm_base) {
-            scan_file(
-                base_canon,
-                norm_base,
-                matcher,
-                context_lines,
-                limit,
-                &mut matches,
-                &mut truncated,
-            );
+            files.push(SearchFile {
+                path: norm_base.to_owned(),
+                canonical: base_canon.to_path_buf(),
+                size: 0,
+            });
         }
-        return Ok(FsSearchResult {
-            path: norm_base.to_string(),
-            query: query.to_string(),
-            engine: "builtin".to_string(),
-            matches,
-            truncated,
-        });
+        return (files, false);
     }
-
     let mut visited = 0usize;
     let mut stack: Vec<(std::path::PathBuf, String)> =
         vec![(base_canon.to_path_buf(), String::new())];
@@ -687,100 +691,286 @@ pub(crate) fn search_builtin(
             } else {
                 format!("{norm_base}/{rel_under_base}")
             };
-            scan_file(
-                &canon,
-                &rel_under_root,
-                matcher,
-                context_lines,
-                limit,
-                &mut matches,
-                &mut truncated,
-            );
-            if truncated {
+            if files.len() >= MAX_SEARCH_FILES {
+                truncated = true;
                 break;
             }
+            files.push(SearchFile {
+                path: rel_under_root,
+                canonical: canon,
+                size: meta.len() as usize,
+            });
         }
         for sub in subdirs.into_iter().rev() {
             stack.push(sub);
         }
     }
-
-    Ok(FsSearchResult {
-        path: norm_base.to_string(),
-        query: query.to_string(),
-        engine: "builtin".to_string(),
-        matches,
-        truncated,
-    })
+    // Sort before applying offsets and the byte/match budgets.
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    (files, truncated)
 }
 
-fn scan_file(
-    path: &Path,
-    rel_path: &str,
+fn search_builtin(
+    norm_base: &str,
+    params: &FsSearchParams,
     matcher: &Regex,
-    context_lines: usize,
     limit: usize,
-    matches: &mut Vec<FsSearchMatch>,
-    truncated: &mut bool,
-) {
-    let Ok(mut file) = File::open(path) else {
-        return;
-    };
-    let mut bytes = Vec::new();
-    if file
-        .by_ref()
-        .take(MAX_SEARCH_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .is_err()
+    files: Vec<SearchFile>,
+    mut truncated: bool,
+) -> FsSearchResult {
+    let FsSearchPage { output, offset } = params.page.unwrap_or(FsSearchPage {
+        output: FsSearchOutput::Matches,
+        offset: 0,
+    });
+    let context = params.context_lines.unwrap_or(0).min(MAX_SEARCH_CONTEXT);
+    let mut bytes = 0;
+    let mut total_matches = 0;
+    let mut matches = Vec::new();
+    let mut page = FsSearchPageResult::default();
+    let mut matching_files = 0;
+    'scan: for SearchFile {
+        path,
+        canonical,
+        size,
+    } in files
     {
-        return;
-    }
-    if bytes.len() as u64 > MAX_SEARCH_FILE_BYTES || bytes.contains(&0) {
-        return;
-    }
-    let Ok(text) = std::str::from_utf8(&bytes) else {
-        return;
-    };
-    let lines: Vec<&str> = text.lines().collect();
-    for (idx, line) in lines.iter().enumerate() {
-        if let Some(found) = matcher.find(line) {
-            if matches.len() >= limit {
-                *truncated = true;
-                return;
+        bytes += size;
+        if bytes > MAX_SEARCH_BYTES {
+            truncated = true;
+            break;
+        }
+        let Some(text) = read_search_file(&canonical) else {
+            continue;
+        };
+        if output != FsSearchOutput::Matches {
+            let remaining = if output == FsSearchOutput::Files {
+                1
+            } else {
+                MAX_SEARCH_MATCHES - total_matches
+            };
+            let count = text
+                .lines()
+                .filter(|line| matcher.is_match(line))
+                .take(remaining)
+                .count();
+            if count == 0 {
+                continue;
             }
-            let context_before = if context_lines > 0 {
-                let start = idx.saturating_sub(context_lines);
-                lines[start..idx]
-                    .iter()
-                    .map(|l| truncate_preview(l))
-                    .collect()
-            } else {
-                Vec::new()
+            matching_files += 1;
+            if matching_files > offset {
+                if page.files.len() < limit {
+                    page.files.push(FsSearchFile {
+                        path,
+                        count: (output == FsSearchOutput::Count).then_some(count),
+                    });
+                } else {
+                    page.has_more = true;
+                }
+            }
+            if output == FsSearchOutput::Count {
+                total_matches += count;
+                if total_matches == MAX_SEARCH_MATCHES {
+                    truncated = true;
+                    break;
+                }
+            }
+            continue;
+        }
+
+        let lines: Vec<_> = text.lines().collect();
+        for (idx, line) in lines.iter().enumerate() {
+            let Some(found) = matcher.find(line) else {
+                continue;
             };
-            let context_after = if context_lines > 0 {
-                let end = (idx + 1 + context_lines).min(lines.len());
-                lines[(idx + 1)..end]
-                    .iter()
-                    .map(|l| truncate_preview(l))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            matches.push(FsSearchMatch {
-                path: rel_path.to_string(),
-                line: (idx + 1) as u64,
-                column: (found.start() + 1) as u64,
-                text: truncate_preview(line),
-                context_before,
-                context_after,
-            });
+            total_matches += 1;
+            if total_matches > offset {
+                if matches.len() == limit {
+                    page.has_more = true;
+                    truncated |= total_matches == MAX_SEARCH_MATCHES;
+                    break 'scan;
+                }
+                matches.push(FsSearchMatch {
+                    path: path.clone(),
+                    line: (idx + 1) as u64,
+                    column: (found.start() + 1) as u64,
+                    text: truncate_preview(line),
+                    context_before: lines[idx.saturating_sub(context)..idx]
+                        .iter()
+                        .map(|l| truncate_preview(l))
+                        .collect(),
+                    context_after: lines[idx + 1..(idx + 1 + context).min(lines.len())]
+                        .iter()
+                        .map(|l| truncate_preview(l))
+                        .collect(),
+                });
+            }
+            if total_matches == MAX_SEARCH_MATCHES {
+                truncated = true;
+                break 'scan;
+            }
         }
     }
+    page.total_matches = (output == FsSearchOutput::Count).then_some(total_matches);
+    FsSearchResult {
+        path: norm_base.to_string(),
+        query: params.query.clone(),
+        engine: "builtin".to_string(),
+        matches,
+        truncated: truncated || (params.page.is_none() && page.has_more),
+        page: params.page.map(|_| page),
+    }
+}
+
+fn read_search_file(path: &Path) -> Option<String> {
+    let mut bytes = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(MAX_SEARCH_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_SEARCH_FILE_BYTES || bytes.contains(&0) {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn paged(root: &Path, output: FsSearchOutput, offset: usize, context: usize) -> FsSearchResult {
+        search(
+            root,
+            FsSearchParams {
+                query: "hit".into(),
+                path: None,
+                regex: false,
+                case_sensitive: true,
+                glob: None,
+                exclude_globs: Vec::new(),
+                context_lines: Some(context),
+                limit: Some(2),
+                page: Some(FsSearchPage { output, offset }),
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn search_pages_files_before_counting_or_slicing_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::write(root.join("a.txt"), "hit hit\n".repeat(250)).unwrap();
+        fs::write(root.join("b.txt"), "hit\n".repeat(5)).unwrap();
+        fs::write(root.join("c.txt"), "hit\n".repeat(3)).unwrap();
+        for output in [FsSearchOutput::Files, FsSearchOutput::Count] {
+            let counting = output == FsSearchOutput::Count;
+            for (offset, expected) in [
+                (0, vec![("a.txt", 250), ("b.txt", 5)]),
+                (2, vec![("c.txt", 3)]),
+                (3, vec![]),
+            ] {
+                let result = paged(&root, output, offset, 0);
+                assert!(!result.truncated);
+                assert!(result.matches.is_empty());
+                let page = result.page.unwrap();
+                assert_eq!(page.has_more, offset == 0);
+                assert_eq!(page.total_matches, counting.then_some(258));
+                assert_eq!(
+                    page.files,
+                    expected
+                        .into_iter()
+                        .map(|(path, count)| FsSearchFile {
+                            path: path.to_owned(),
+                            count: counting.then_some(count),
+                        })
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+        for context in [0, 1] {
+            let result = paged(&root, FsSearchOutput::Matches, 249, context);
+            assert!(!result.truncated);
+            assert!(result.page.unwrap().has_more);
+            assert_eq!(result.matches.len(), 2);
+            assert_eq!(result.matches[0].path, "a.txt");
+            assert_eq!(result.matches[0].line, 250);
+            assert_eq!(result.matches[1].path, "b.txt");
+            assert_eq!(result.matches[1].line, 1);
+            let tail = paged(&root, FsSearchOutput::Matches, 257, context);
+            assert!(!tail.truncated);
+            assert!(!tail.page.unwrap().has_more);
+            assert_eq!(tail.matches.len(), 1);
+        }
+    }
+
+    #[test]
+    fn late_search_page_is_independent_of_context_and_rg_output_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let line = format!("hit hit hit {}\n", "x".repeat(200));
+        fs::write(root.join("many.txt"), line.repeat(9_000)).unwrap();
+        for context in [0, 1] {
+            let page = paged(&root, FsSearchOutput::Matches, 8_900, context);
+            assert!(!page.truncated);
+            assert!(page.page.unwrap().has_more);
+            assert_eq!(page.matches[0].line, 8_901);
+            assert_eq!(page.matches[0].context_before.len(), context);
+        }
+    }
+
+    #[test]
+    fn search_count_stops_at_scan_budget_but_files_needs_only_one_hit_per_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::write(root.join("a.txt"), "hit\n".repeat(MAX_SEARCH_MATCHES + 1)).unwrap();
+        fs::write(root.join("b.txt"), "hit\n").unwrap();
+        let count = paged(&root, FsSearchOutput::Count, 0, 0);
+        assert!(count.truncated);
+        let page = count.page.unwrap();
+        assert!(!page.has_more);
+        assert_eq!(page.total_matches, Some(MAX_SEARCH_MATCHES));
+        assert_eq!(page.files.len(), 1);
+        assert_eq!(page.files[0].count, Some(MAX_SEARCH_MATCHES));
+        let files = paged(&root, FsSearchOutput::Files, 0, 0);
+        assert!(!files.truncated);
+        let page = files.page.unwrap();
+        assert!(!page.has_more);
+        assert_eq!(page.files.len(), 2);
+        assert_eq!(page.files[1].path, "b.txt");
+    }
+
+    #[test]
+    fn glob_page_selects_directories_before_applying_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for entry in ["a.txt", "b.txt"] {
+            fs::write(root.join(entry), "").unwrap();
+        }
+        for entry in ["z", "y"] {
+            fs::create_dir(root.join(entry)).unwrap();
+        }
+        for (offset, name) in ["y", "z"].iter().enumerate() {
+            let result = glob(
+                &root,
+                FsGlobParams {
+                    pattern: "*".into(),
+                    path: None,
+                    include_hidden: false,
+                    limit: Some(1),
+                    page: Some(pa_plugin_protocol::workspace::FsGlobPage {
+                        kind: FsGlobKind::Directory,
+                        offset,
+                    }),
+                },
+            )
+            .unwrap();
+            assert_eq!(result.has_more, Some(offset == 0));
+            assert!(!result.truncated);
+            assert_eq!(result.matches.len(), 1);
+            assert_eq!(&result.matches[0].path, name);
+        }
+    }
 
     #[test]
     fn glob_growing_prefixes_page_nested_files_without_gaps_or_duplicates() {
@@ -798,6 +988,7 @@ mod tests {
                 &root,
                 FsGlobParams {
                     pattern: "*.txt".into(),
+                    page: None,
                     path: None,
                     limit: Some((offset + 64) * 4),
                     include_hidden: false,
@@ -831,6 +1022,7 @@ mod tests {
                     &root,
                     FsSearchParams {
                         query: "hit".into(),
+                        page: None,
                         path: None,
                         regex: false,
                         case_sensitive: true,
@@ -848,6 +1040,7 @@ mod tests {
                     .collect();
                 assert_eq!(actual, expected[..limit]);
                 assert_eq!(result.truncated, limit < expected.len());
+                assert!(serde_json::to_value(&result).unwrap().get("page").is_none());
             }
         }
     }
@@ -872,6 +1065,7 @@ mod tests {
             &root,
             FsGlobParams {
                 pattern: "**/*.rs".into(),
+                page: None,
                 path: None,
                 limit: None,
                 include_hidden: false,
@@ -898,6 +1092,7 @@ mod tests {
             &root,
             FsSearchParams {
                 query: "needle".into(),
+                page: None,
                 path: None,
                 regex: false,
                 case_sensitive: false,
@@ -913,9 +1108,17 @@ mod tests {
         assert!(searched.matches.iter().all(|m| !m.path.contains("esc.rs")));
 
         // Explicitly exercise builtin fallback path too, including hidden/secret filtering & context.
-        let re_all = build_search_regex("needle", false, false).unwrap();
-        let builtin_all =
-            search_builtin(&root, &root, "", "needle", &re_all, None, &[], 0, 50).unwrap();
+        let builtin_query = |query: &str| {
+            search(
+                &root,
+                serde_json::from_value(serde_json::json!({
+                    "query": query, "context_lines": 1, "limit": 50
+                }))
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let builtin_all = builtin_query("needle");
         assert_eq!(builtin_all.engine, "builtin");
         assert!(
             builtin_all
@@ -926,9 +1129,7 @@ mod tests {
             builtin_all.matches
         );
 
-        let re = build_search_regex("needle_beta", false, false).unwrap();
-        let builtin =
-            search_builtin(&root, &root, "", "needle_beta", &re, None, &[], 0, 50).unwrap();
+        let builtin = builtin_query("needle_beta");
         assert_eq!(builtin.engine, "builtin");
         assert_eq!(builtin.matches.len(), 1);
         assert_eq!(builtin.matches[0].path, "src/nested/mod.rs");
@@ -938,6 +1139,7 @@ mod tests {
             &root,
             FsGlobParams {
                 pattern: "**/*.rs".into(),
+                page: None,
                 path: None,
                 limit: Some(1),
                 include_hidden: false,

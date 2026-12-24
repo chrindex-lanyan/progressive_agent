@@ -7,6 +7,12 @@
 //! editors. Unsupported platforms fail closed rather than weaken these contracts.
 #![forbid(unsafe_code)]
 
+pub(crate) use pa_plugin_protocol::workspace::{
+    FsGlobKind as GlobKind, FsSearchOutput as SearchOutput,
+};
+use pa_plugin_protocol::workspace::{
+    MAX_GLOB_MATCHES, MAX_SEARCH_BYTES, MAX_SEARCH_FILES, MAX_SEARCH_MATCHES,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -451,12 +457,8 @@ const NAMES: [&str; 11] = [
 ];
 const MAX_LIST_ENTRIES: usize = 256;
 const MAX_LIST_SCAN: usize = 10_000;
-const MAX_GLOB_MATCHES: usize = 10_000;
 const MAX_GLOB_ENTRIES: usize = 256;
-const MAX_SEARCH_MATCHES: usize = 10_000;
 const MAX_SEARCH_ENTRIES: usize = 10_000;
-const MAX_SEARCH_FILES: usize = 2_000;
-const MAX_SEARCH_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SEARCH_DEPTH: usize = 64;
 const MAX_SEARCH_OFFSET: usize = 10_000;
 const MAX_SEARCH_QUERY_BYTES: usize = 1_024;
@@ -540,22 +542,9 @@ struct ListArgs {
 }
 #[derive(Clone, Copy, Deserialize, Serialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum GlobKind {
-    File,
-    Directory,
-}
-#[derive(Clone, Copy, Deserialize, Serialize, Debug, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
 pub(crate) enum CaseMode {
     Sensitive,
     Insensitive,
-}
-#[derive(Clone, Copy, Deserialize, Serialize, Debug, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum SearchOutput {
-    Matches,
-    Files,
-    Count,
 }
 #[derive(Clone, Copy, Deserialize, Serialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

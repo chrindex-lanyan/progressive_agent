@@ -559,6 +559,7 @@ async fn end_to_end_ssh_remote_fs_search_and_disconnect_unknown_semantics() {
             &workspace,
             FsGlobParams {
                 pattern: "**/*.rs".into(),
+                page: None,
                 path: None,
                 limit: None,
                 include_hidden: false,
@@ -577,6 +578,7 @@ async fn end_to_end_ssh_remote_fs_search_and_disconnect_unknown_semantics() {
             &workspace,
             FsSearchParams {
                 query: "phase4".into(),
+                page: None,
                 path: None,
                 regex: false,
                 case_sensitive: true,
@@ -590,6 +592,31 @@ async fn end_to_end_ssh_remote_fs_search_and_disconnect_unknown_semantics() {
     .await;
     assert_eq!(searched["result"]["matches"].as_array().unwrap().len(), 1);
     assert_eq!(searched["result"]["matches"][0]["path"], "src/app.rs");
+    assert!(searched["result"].get("page").is_none());
+
+    fs::write(workspace.join("a.txt"), "hit hit\n".repeat(250)).unwrap();
+    fs::write(workspace.join("b.txt"), "hit\n".repeat(5)).unwrap();
+    fs::write(workspace.join("c.txt"), "hit\n".repeat(3)).unwrap();
+    let counted = rpc(
+        &rt,
+        160,
+        METHOD_FS_SEARCH,
+        env_params(
+            "fs-box",
+            &workspace,
+            json!({
+                "query":"hit","glob":"*.txt","page":{"output":"count","offset":2},"limit":2
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(counted["result"]["page"]["total_matches"], 258);
+    assert_eq!(
+        counted["result"]["page"]["files"],
+        json!([{"path":"c.txt","count":3}])
+    );
+    assert_eq!(counted["result"]["page"]["has_more"], false);
+    assert_eq!(counted["result"]["truncated"], false);
 
     // 7. Rename & remove.
     let renamed = rpc(

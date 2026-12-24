@@ -697,7 +697,8 @@ export function createWorkspaceFilesView(state, {
   }
 
   async function openEntry(path, {force = false, startEdit = false, externalFallback = false} = {}) {
-    if (!force && !guardDirty('切换文件')) return false;
+    const reason = path === currentFile?.path ? '重读磁盘版本' : '切换文件';
+    if (!force && !guardDirty(reason)) return false;
     if (!syncCapabilityDom()) return false;
     const initialDraft = draftText;
     const myEpoch = epoch;
@@ -706,7 +707,7 @@ export function createWorkspaceFilesView(state, {
     try {
       const res = await rpc.call('workspace.files.read', {path});
       if (myEpoch !== epoch || myReadToken !== readToken) return false;
-      if (draftText !== initialDraft && !guardDirty('切换文件')) {
+      if (draftText !== initialDraft && !guardDirty(reason)) {
         setStatus('');
         return false;
       }
@@ -1247,7 +1248,7 @@ export function createWorkspaceFilesView(state, {
           btns.push(editBtn);
         }
         const reloadBtn = viewerAction('reload', '重读', '重新读取磁盘文件');
-        reloadBtn.onclick = () => void openEntry(currentFile.path, {force: true});
+        reloadBtn.onclick = () => openEntry(currentFile.path);
         btns.push(reloadBtn);
       }
       refs.viewerActions.replaceChildren(...btns);
@@ -1456,9 +1457,7 @@ export function createWorkspaceFilesView(state, {
     if (refs.copyBtn) refs.copyBtn.onclick = () => void copyCurrentFile();
     if (refs.downloadBtn) refs.downloadBtn.onclick = () => void downloadCurrentFile();
     if (refs.conflictReload) {
-      refs.conflictReload.onclick = () => {
-        if (currentFile) void openEntry(currentFile.path, {force: true});
-      };
+      refs.conflictReload.onclick = () => currentFile && openEntry(currentFile.path);
     }
     if (refs.editor) {
       const updateEditorState = () => {

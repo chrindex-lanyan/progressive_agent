@@ -230,7 +230,10 @@ test('workspace files lists, filters, edits with SHA-256 CAS, handles conflict, 
     },
   };
 
-  const view = createWorkspaceFilesView(state, {document: doc, rpc, confirmDiscard: () => false});
+  let allowDiscard = false;
+  const prompts = [];
+  const view = createWorkspaceFilesView(state, {document: doc, rpc,
+    confirmDiscard: message => { prompts.push(message); return allowDiscard; }});
   await view.fetchDirectory('');
   await view.toggleDir('src');
   assert.equal(findButtons(doc.getElementById('wf-tree'), b => b.dataset.path === 'src/main.rs').length, 1);
@@ -273,9 +276,29 @@ test('workspace files lists, filters, edits with SHA-256 CAS, handles conflict, 
   doc.getElementById('wf-editor').value = 'fn main() { /* local draft */ }\n';
   doc.getElementById('wf-editor').oninput();
   triggerConflict = true;
+  diskContent = 'fn main() { /* external */ }\n';
+  diskSha = 'd'.repeat(64);
   assert.equal(await view.saveEntry(), false);
   assert.equal(doc.getElementById('wf-conflict-banner').hidden, false);
   assert.equal(view.state().draftText, 'fn main() { /* local draft */ }\n');
+  const reloadConflict = doc.getElementById('wf-conflict-reload');
+  const reads = () => calls.filter(([method]) => method === 'workspace.files.read').length;
+  const before = reads();
+  prompts.length = 0;
+  await reloadConflict.onclick();
+  assert.equal(reads(), before);
+  assert.match(prompts[0], /放弃并重读磁盘版本/);
+  assert.equal(view.state().conflictActive, true);
+  assert.equal(view.hasDirty(), true);
+  assert.equal(doc.getElementById('wf-editor').value, 'fn main() { /* local draft */ }\n');
+  allowDiscard = true;
+  await reloadConflict.onclick();
+  assert.equal(prompts.length, 2);
+  assert.equal(reads(), before + 1);
+  assert.equal(view.state().currentFile.content, diskContent);
+  assert.equal(view.state().currentFile.sha256, diskSha);
+  assert.equal(view.hasDirty(), false);
+  assert.equal(doc.getElementById('wf-conflict-banner').hidden, true);
   assert.equal(hostCalls.length, 0, 'normal edit/save must never touch python venv');
 });
 
@@ -853,6 +876,11 @@ for (const lost of [false, true]) {
     assert.equal(view.hasDirty(), lost);
     assert.equal(view.state().draftText, 'newer');
     assert.equal(disk.content, lost ? 'saved' : 'newer');
+    if (lost) {
+      await doc.getElementById('wf-conflict-reload').onclick();
+      assert.equal(view.state().draftText, 'newer');
+      assert.equal(view.hasDirty(), true);
+    }
   });
 }
 

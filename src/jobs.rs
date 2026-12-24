@@ -1345,6 +1345,10 @@ mod tests {
 
     #[tokio::test]
     async fn foreground_unacknowledged_durable_completion_preserves_assets_or_storage_error() {
+        // Exceed the text preview limit so the full stream is stored as an artifact.
+        let size = ToolSettings::default().preview_bytes + 1;
+        let script = format!("head -c {size} /dev/zero | tr '\\000' x");
+        let expected = vec![b'x'; size];
         for output_write_failed in [false, true] {
             let f = fixture();
             let id = Uuid::new_v4();
@@ -1359,13 +1363,18 @@ mod tests {
             let outcome = f
                 .tools
                 .execute(
-                    foreground_plan(&f, id, "head -c 20000 /dev/zero | tr '\\000' x", 3000),
+                    foreground_plan(&f, id, &script, 3000),
                     cancel.clone(),
                     Box::new(|| Ok(())),
                 )
                 .await;
             assert_eq!(outcome.status, "completed", "{}", outcome.result);
-            assert_eq!(outcome.artifacts[0].bytes, vec![b'x'; 20_000]);
+            assert_eq!(
+                outcome.result["scripts"][0]["stdout"]["preview_truncated"],
+                true
+            );
+            assert_eq!(outcome.artifacts.len(), 1);
+            assert_eq!(outcome.artifacts[0].bytes, expected);
             // Exercise reconciliation after the process wins the race with
             // acknowledgement of the already-durable handoff.
             let writer = tokio::spawn(async move {
@@ -1383,7 +1392,7 @@ mod tests {
                 assert!(matches!(reconciled, Err(error) if error.code == STORAGE_ERROR));
             } else {
                 let outcome = reconciled.unwrap().unwrap();
-                assert_eq!(outcome.artifacts[0].bytes, vec![b'x'; 20_000]);
+                assert_eq!(outcome.artifacts[0].bytes, expected);
                 let store = f.store.lock().unwrap();
                 let job = store.background_job(f.session, id).unwrap();
                 assert_eq!(job.status, "completed");

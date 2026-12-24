@@ -53,6 +53,7 @@ impl RuntimeService {
             }
             s.repeat_tool = None;
             s.pending_repeat_reminders.clear();
+            s.auto_continue_yielded_to_team = false;
             s.owner = Some(Owner {
                 _workspace: workspace_lease,
                 run,
@@ -401,21 +402,26 @@ impl RuntimeService {
                 .db(move |s| Ok(!s.busy_member_ids(session)?.is_empty()))
                 .await
                 .unwrap_or(false);
-            if !team_busy {
-                let (should_kick, state_changed) = {
-                    let mut c = self.lock();
-                    if let Some(s) = c.sessions.get_mut(&session)
-                        && s.auto_continue.status == state::AutoContinueStatus::Active
-                        && s.owner.is_none()
-                        && s.is_active()
-                        && !s.team_read_only
-                        && !s.noninteractive
-                        && !s.control_pending
-                        && s.management.is_none()
-                        && !s.controls.user_stopped
-                        && !s.controls.budget_exhausted
-                        && !s.controls.needs_review
-                    {
+            let (should_kick, state_changed) = {
+                let mut c = self.lock();
+                if let Some(s) = c.sessions.get_mut(&session)
+                    && s.auto_continue.status == state::AutoContinueStatus::Active
+                    && s.owner.is_none()
+                    && s.is_active()
+                    && !s.team_read_only
+                    && !s.noninteractive
+                    && !s.control_pending
+                    && s.management.is_none()
+                    && !s.controls.user_stopped
+                    && !s.controls.budget_exhausted
+                    && !s.controls.needs_review
+                {
+                    if team_busy {
+                        // Owner release was published before the team check.
+                        // Publish this wait without charging a round or a stall.
+                        s.auto_continue_yielded_to_team = true;
+                        (false, true)
+                    } else {
                         if work_tools == 0 && !auto_started_here {
                             s.auto_continue.no_progress_streak =
                                 s.auto_continue.no_progress_streak.saturating_add(1);
@@ -441,16 +447,16 @@ impl RuntimeService {
                         } else {
                             (true, false)
                         }
-                    } else {
-                        (false, false)
                     }
-                };
-                if state_changed && let Ok(state) = self.state_window(session).await {
-                    self.emit("session.state", state);
+                } else {
+                    (false, false)
                 }
-                if should_kick {
-                    let _ = self.kick_with_auto_continue(session, true);
-                }
+            };
+            if state_changed && let Ok(state) = self.state_window(session).await {
+                self.emit("session.state", state);
+            }
+            if should_kick {
+                let _ = self.kick_with_auto_continue(session, true);
             }
         }
     }

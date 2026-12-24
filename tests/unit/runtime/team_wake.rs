@@ -35,6 +35,74 @@ async fn wait_for_requests(f: &Fixture, count: usize) {
 }
 
 #[tokio::test]
+async fn auto_continue_wait_is_reported_only_after_yield_and_tracks_busy_members() {
+    let f = fixture(
+        vec![
+            calls(&[("start", "auto.continue", json!({"action":"start"}))]),
+            text("waiting for workers"),
+        ],
+        RuntimeSettings::default(),
+    )
+    .await;
+    let session = f.session;
+    // No coordinator: deliveries remain pending until explicitly settled.
+    let worker = f
+        .runtime
+        .db(move |store| {
+            store.ensure_team(session)?;
+            let worker = store.create_member(session, "worker", None, "")?;
+            store.create_member(session, "idle", None, "")?;
+            store.send_message(session, None, Some(worker.id), "queued")?;
+            Ok(worker.id)
+        })
+        .await
+        .unwrap();
+    let mut notices = f.runtime.events.subscribe();
+    submit(&f).await;
+    done(&f).await;
+    let mut saw_running = false;
+    let mut saw_wait = false;
+    while let Ok(event) = notices.try_recv() {
+        let state = &event["params"];
+        if event["method"] == "session.state" && state["auto_continue"]["status"] == "active" {
+            if !state["active_run_id"].is_null() {
+                assert!(state["auto_continue_waiting_members"].is_null());
+                saw_running = true;
+            } else if state["auto_continue_waiting_members"] == json!(["worker"]) {
+                saw_wait = true;
+            }
+        }
+    }
+    assert!(saw_running && saw_wait);
+    assert_eq!(
+        f.runtime.state(session).await.unwrap()["auto_continue_waiting_members"],
+        json!(["worker"])
+    );
+    f.runtime
+        .set_auto_continue(session, ControlAction::Pause)
+        .await
+        .unwrap();
+    assert!(
+        f.runtime.state_window(session).await.unwrap()["auto_continue_waiting_members"].is_null()
+    );
+    f.runtime
+        .set_auto_continue(session, ControlAction::Resume)
+        .await
+        .unwrap();
+    let waiting = f.runtime.state_window(session).await.unwrap();
+    assert_eq!(waiting["auto_continue_waiting_members"], json!(["worker"]));
+    assert_eq!(waiting["auto_continue"]["rounds_used"], 0);
+    f.runtime
+        .db(move |store| store.stop_member(session, worker))
+        .await
+        .unwrap();
+    let cleared = f.runtime.state_window(session).await.unwrap();
+    assert!(cleared["auto_continue_waiting_members"].is_null());
+    assert_eq!(cleared["auto_continue"]["status"], "active");
+    assert_eq!(f.mock.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn auto_continue_resume_rechecks_member_delivery_blocked_by_user_stop() {
     let f = fixture(
         vec![text("member report"), text("received report")],

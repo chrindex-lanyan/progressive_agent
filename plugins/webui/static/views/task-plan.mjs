@@ -431,6 +431,23 @@ const AUTO_CONTINUE_LABELS = new Map([
   ['exhausted', '已达上限'],
 ]);
 
+function autoContinueActivity(data) {
+  if (data.pending_question_id) return {label: '等待回答'};
+  if (data.pending_approval_id) return {label: '等待审批'};
+  if (data.active_run_id) return {label: '主控运行中'};
+  const members = Array.isArray(data.auto_continue_waiting_members)
+    ? data.auto_continue_waiting_members.filter(name => typeof name === 'string' && name.trim()) : [];
+  if (members.length) {
+    const first = Array.from(members[0]);
+    const name = first.length > 8 ? first.slice(0, 8).join('') + '…' : members[0];
+    return {
+      label: '等待成员 ' + name + (members.length > 1 ? ` 等 ${members.length} 人` : ''),
+      title: '等待成员：' + members.join('、'),
+    };
+  }
+  return {label: data.active_run_id === null ? '主控空闲' : ''};
+}
+
 // Single pinned control row at the top of the Tasks tab; hidden whenever idle.
 export function createAutoContinueView(state, {rpc, onUnauthorized, onError, onRefresh, document: doc = globalThis.document}) {
   const bar = doc.getElementById('auto-continue-bar');
@@ -462,14 +479,15 @@ export function createAutoContinueView(state, {rpc, onUnauthorized, onError, onR
     const used = Number.isSafeInteger(ac.rounds_used) ? ac.rounds_used : 0;
     const max = Number.isSafeInteger(ac.max_rounds) ? ac.max_rounds : 0;
     const reason = typeof ac.reason === 'string' ? ac.reason : '';
+    const activity = status === 'active' ? autoContinueActivity(state.data) : null;
     if (badge) {
       badge.textContent = AUTO_CONTINUE_LABELS.get(status);
       badge.dataset.state = status;
     }
     if (meta) {
-      meta.textContent = max > 0 ? `${used}/${max} 轮` : '';
+      meta.textContent = [max > 0 ? `${used}/${max} 轮` : '', activity?.label].filter(Boolean).join(' · ');
     }
-    bar.title = reason;
+    bar.title = activity?.title ?? reason;
     const controllable = canControl();
     if (pauseBtn) {
       if (status === 'active') {

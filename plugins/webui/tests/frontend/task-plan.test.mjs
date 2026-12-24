@@ -126,6 +126,43 @@ test('job_completion is machine context in both transcript and activity, not a u
 });
 
 
+test('auto-continue keeps its policy and rounds separate from live leader and team activity', async t => {
+  const {createAutoContinueView} = await import('../../static/views/task-plan.mjs');
+  const $ = installFakeDocument(t);
+  const state = createState();
+  state.authenticated = true;
+  state.capabilities.add('session.auto_continue.set');
+  selectSession(state, {id: 'session-ac'});
+  const policy = {status: 'active', rounds_used: 3, max_rounds: 32};
+  state.data = {auto_continue: policy, active_run_id: null};
+  const view = createAutoContinueView(state, {});
+  const meta = $('auto-continue-meta');
+  const bar = $('auto-continue-bar');
+  view.sync();
+  assert.equal(meta.textContent, '3/32 轮 · 主控空闲');
+  state.data.auto_continue_waiting_members = ['校对', '审阅'];
+  view.sync();
+  assert.equal(meta.textContent, '3/32 轮 · 等待成员 校对 等 2 人');
+  assert.equal(bar.title, '等待成员：校对、审阅');
+  assert.equal($('auto-continue-pause-btn').textContent, '暂停');
+  state.data.auto_continue = {...policy, status: 'paused'};
+  view.sync();
+  assert.equal(meta.textContent, '3/32 轮');
+  assert.equal(bar.title, '');
+  state.data.auto_continue = policy;
+  state.data.active_run_id = 'leader-run';
+  view.sync();
+  assert.equal(meta.textContent, '3/32 轮 · 主控运行中');
+  state.data.pending_approval_id = 'approval';
+  view.sync();
+  assert.equal(meta.textContent, '3/32 轮 · 等待审批');
+  state.data.pending_approval_id = null;
+  state.data.pending_question_id = 'question';
+  view.sync();
+  assert.equal(meta.textContent, '3/32 轮 · 等待回答');
+  assert.equal($('auto-continue-badge').textContent, '自动续跑');
+});
+
 test('pinned auto-continue bar stays hidden when idle and supports pause, resume, and off', async t => {
   const {createAutoContinueView} = await import('../../static/views/task-plan.mjs');
   const $ = installFakeDocument(t);

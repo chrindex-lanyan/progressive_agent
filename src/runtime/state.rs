@@ -177,6 +177,8 @@ pub(super) struct Session {
     pub(super) manual_compact: bool,
     /// Process-local automatic continuation state (disarmed across restarts).
     pub(super) auto_continue: AutoContinueState,
+    /// Observation only. Set when a continuation actually yielded to the team.
+    pub(super) auto_continue_yielded_to_team: bool,
     /// Consecutive identical main-agent tool calls, advisory only.
     pub(super) repeat_tool: Option<RepeatToolState>,
     /// Reminders earned during the current tool batch, flushed before the next
@@ -189,6 +191,13 @@ pub(super) struct Session {
     pub(super) title_infer_lock: Arc<tokio::sync::Mutex<()>>,
 }
 impl Session {
+    pub(super) fn waiting_for_team(&self) -> bool {
+        self.auto_continue_yielded_to_team
+            && self.auto_continue.status == AutoContinueStatus::Active
+            && self.owner.is_none()
+            && self.is_active()
+    }
+
     pub(super) fn is_active(&self) -> bool {
         self.metadata
             .as_ref()

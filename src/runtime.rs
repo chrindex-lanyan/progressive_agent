@@ -1564,11 +1564,14 @@ impl RuntimeService {
         _operator: bool,
     ) -> Result<Value, RpcError> {
         const LIMIT: u32 = 50;
-        let active = self
-            .lock()
-            .sessions
-            .get(&session)
-            .and_then(|state| state.owner.as_ref().map(|owner| owner.run));
+        let (active, waiting_for_team) = {
+            let c = self.lock();
+            let live = c.sessions.get(&session);
+            (
+                live.and_then(|s| s.owner.as_ref().map(|owner| owner.run)),
+                live.is_some_and(|s| s.waiting_for_team()),
+            )
+        };
         let (
             info,
             controls,
@@ -1580,6 +1583,7 @@ impl RuntimeService {
             history,
             snapshots,
             evaluations,
+            waiting_members,
         ) = self
             .db(move |s| {
                 let info = s.get_session(session)?;
@@ -1602,6 +1606,19 @@ impl RuntimeService {
                 };
                 let (history, snapshots) = Self::state_history(s, session, window.is_some())?;
                 let evaluations = approval::approval_evaluations(&history);
+                // Recheck the same busy predicate as the scheduler. A member
+                // may have settled while its peers still have work.
+                let waiting_members =
+                    if waiting_for_team && !inputs.iter().any(|i| i.consumed_by.is_none()) {
+                        let busy = s.busy_member_ids(session)?;
+                        s.members(session)?
+                            .into_iter()
+                            .filter(|m| busy.contains(&m.id))
+                            .map(|m| m.name)
+                            .collect::<Vec<_>>()
+                    } else {
+                        Vec::new()
+                    };
                 Ok((
                     info,
                     controls,
@@ -1613,6 +1630,7 @@ impl RuntimeService {
                     history,
                     snapshots,
                     evaluations,
+                    waiting_members,
                 ))
             })
             .await?;
@@ -1643,6 +1661,9 @@ impl RuntimeService {
             "configuration":configuration,"approval_state":approval_state,"project_instructions":project_instructions,"skills":skills,"usage":usage});
         if let Some(window) = window {
             result["window"] = window;
+        }
+        if !waiting_members.is_empty() && live.is_some_and(|s| s.waiting_for_team()) {
+            result["auto_continue_waiting_members"] = json!(waiting_members);
         }
         Ok(result)
     }

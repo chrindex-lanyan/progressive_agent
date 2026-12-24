@@ -261,7 +261,7 @@ pub fn glob(root_canon: &Path, params: FsGlobParams) -> Result<FsGlobResult, Rpc
                 regex.is_match(&rel_under_base)
             };
             if matched {
-                if matches.len() >= limit {
+                if matches.len() >= MAX_GLOB_LIMIT {
                     truncated = true;
                     break;
                 }
@@ -280,7 +280,11 @@ pub fn glob(root_canon: &Path, params: FsGlobParams) -> Result<FsGlobResult, Rpc
         }
     }
 
+    // Core requests growing prefixes. Sorting page-sized batches would move
+    // earlier files behind newly discovered entries in nested directories.
     matches.sort_by(|a, b| a.path.cmp(&b.path));
+    truncated |= matches.len() > limit;
+    matches.truncate(limit);
     Ok(FsGlobResult {
         path: norm,
         pattern,
@@ -337,7 +341,7 @@ pub fn search(root_canon: &Path, params: FsSearchParams) -> Result<FsSearchResul
 
     // When context_lines is requested, use builtin scanner so before/after context
     // lines are extracted deterministically without complex rg JSON state stitching.
-    if context_lines == 0
+    let mut result = if context_lines == 0
         && let Some(rg_res) = try_rg_search(
             root_canon,
             &base_canon,
@@ -345,23 +349,30 @@ pub fn search(root_canon: &Path, params: FsSearchParams) -> Result<FsSearchResul
             &params,
             glob_filter.as_ref().map(|(raw, _)| raw.as_str()),
             &exclude_filters,
-            limit,
+            MAX_SEARCH_LIMIT,
+        )? {
+        rg_res
+    } else {
+        search_builtin(
+            root_canon,
+            &base_canon,
+            &norm,
+            &params.query,
+            &matcher,
+            glob_filter.as_ref().map(|(raw, re)| (raw.as_str(), re)),
+            &exclude_filters,
+            context_lines,
+            MAX_SEARCH_LIMIT,
         )?
-    {
-        return Ok(rg_res);
-    }
-
-    search_builtin(
-        root_canon,
-        &base_canon,
-        &norm,
-        &params.query,
-        &matcher,
-        glob_filter.as_ref().map(|(raw, re)| (raw.as_str(), re)),
-        &exclude_filters,
-        context_lines,
-        limit,
-    )
+    };
+    // Keep the bounded scan independent of page size, but transmit only the
+    // requested prefix (context lines can be much larger than the match).
+    result
+        .matches
+        .sort_by(|a, b| a.path.cmp(&b.path).then(a.line.cmp(&b.line)));
+    result.truncated |= result.matches.len() > limit;
+    result.matches.truncate(limit);
+    Ok(result)
 }
 
 fn build_search_regex(
@@ -406,6 +417,9 @@ fn try_rg_search(
 
     let mut cmd = Command::new("rg");
     cmd.arg("--json")
+        // A parallel traversal can select a different subset at the scan cap.
+        .arg("--sort")
+        .arg("path")
         .arg("--no-follow")
         .arg("--color")
         .arg("never")
@@ -767,6 +781,76 @@ fn scan_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glob_growing_prefixes_page_nested_files_without_gaps_or_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir(root.join("a")).unwrap();
+        let mut expected = vec!["a/a.txt".to_string()];
+        expected.extend((1..=256).map(|n| format!("z{n:03}.txt")));
+        for path in &expected {
+            fs::write(root.join(path), "text").unwrap();
+        }
+        let mut actual = Vec::new();
+        for offset in (0..=256).step_by(64) {
+            let result = glob(
+                &root,
+                FsGlobParams {
+                    pattern: "*.txt".into(),
+                    path: None,
+                    limit: Some((offset + 64) * 4),
+                    include_hidden: false,
+                },
+            )
+            .unwrap();
+            assert_eq!(result.truncated, offset == 0);
+            actual.extend(
+                result
+                    .matches
+                    .into_iter()
+                    .skip(offset)
+                    .take(64)
+                    .map(|m| m.path),
+            );
+        }
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn search_prefixes_keep_path_and_line_order_with_or_without_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir(root.join("a")).unwrap();
+        fs::write(root.join("a/a.txt"), "hit\nother\nhit\n").unwrap();
+        fs::write(root.join("z.txt"), "hit\n").unwrap();
+        let expected = [("a/a.txt", 1), ("a/a.txt", 3), ("z.txt", 1)];
+        for context in [0, 1] {
+            for limit in 1..=3 {
+                let result = search(
+                    &root,
+                    FsSearchParams {
+                        query: "hit".into(),
+                        path: None,
+                        regex: false,
+                        case_sensitive: true,
+                        glob: None,
+                        exclude_globs: vec![],
+                        context_lines: Some(context),
+                        limit: Some(limit),
+                    },
+                )
+                .unwrap();
+                let actual: Vec<_> = result
+                    .matches
+                    .iter()
+                    .map(|m| (m.path.as_str(), m.line))
+                    .collect();
+                assert_eq!(actual, expected[..limit]);
+                assert_eq!(result.truncated, limit < expected.len());
+            }
+        }
+    }
 
     #[test]
     fn glob_and_search_respect_confinement_and_builtin_fallback() {

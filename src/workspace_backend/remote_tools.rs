@@ -1874,14 +1874,12 @@ pub async fn execute_remote_tool(
             offset,
             limit,
         } => {
-            let fetch_limit = offset
-                .saturating_add(limit)
-                .saturating_mul(4)
-                .clamp(256, 2_000);
+            // The helper includes both files and directories. A page-sized
+            // prefix can contain no entries of the requested kind.
             let params = FsGlobParams {
                 pattern,
                 path,
-                limit: Some(fetch_limit),
+                limit: Some(2_000),
                 include_hidden: false,
             };
             match await_remote_rpc(
@@ -1909,6 +1907,7 @@ pub async fn execute_remote_tool(
                         let total = filtered.len();
                         let page: Vec<_> = filtered.into_iter().skip(offset).take(limit).collect();
                         let next_offset = offset.saturating_add(page.len());
+                        let has_more = next_offset < total;
                         ToolOutcome {
                             status: "completed".into(),
                             effect: "read".into(),
@@ -1917,8 +1916,11 @@ pub async fn execute_remote_tool(
                                 "pattern": res.pattern,
                                 "entries": page,
                                 "offset": offset,
-                                "next_offset": next_offset,
-                                "truncated": res.truncated || next_offset < total,
+                                "next_offset": has_more.then_some(next_offset),
+                                "has_more": has_more,
+                                "truncated": res.truncated,
+                                "ordering": "path",
+                                "snapshot": false,
                             }),
                             artifacts: Vec::new(),
                         }
@@ -2699,7 +2701,11 @@ for raw in sys.stdin:
         })
     elif method == "fs.glob":
         matches = [{"path": k, "kind": "file", "bytes": len(v)} for k, v in sorted(files.items())]
-        reply(rid, {"path": ".", "pattern": p["pattern"], "matches": matches, "truncated": False})
+        matches.insert(0, {"path":"archive.txt", "kind":"dir", "bytes":0})
+        if p["pattern"] == "*":
+            matches = [{"path":f"a{i:03d}.txt", "kind":"file", "bytes":0} for i in range(256)]
+            matches.append({"path":"z", "kind":"dir", "bytes":0})
+        reply(rid, {"path": ".", "pattern": p["pattern"], "matches": matches[:p["limit"]], "truncated": len(matches) > p["limit"]})
     elif method == "fs.search":
         q = p["query"]
         excludes = set(p.get("exclude_globs") or [])
@@ -2921,6 +2927,39 @@ for raw in sys.stdin:
         assert_eq!(unknown_write.status, "failed");
         assert_eq!(unknown_write.effect, "unknown");
         assert_eq!(unknown_write.result["code"], "remote_effect_unknown");
+
+        for (offset, more) in [(0, true), (1, false), (2, false)] {
+            let page = run_tool(
+                "file.glob",
+                json!({"pattern":"*.txt","offset":offset,"limit":1}),
+                PermissionMode::WorkspaceWrite,
+            )
+            .await;
+            assert_eq!(page.status, "completed");
+            assert_eq!(page.result["has_more"], more);
+            assert_eq!(page.result["next_offset"], json!(more.then_some(1)));
+            assert_eq!(page.result["truncated"], false);
+            assert_eq!(
+                page.result["entries"].as_array().unwrap().len(),
+                usize::from(offset < 2)
+            );
+        }
+        let dirs = run_tool(
+            "file.glob",
+            json!({"pattern":"*.txt","kind":"directory","limit":1}),
+            PermissionMode::WorkspaceWrite,
+        )
+        .await;
+        assert_eq!(dirs.result["entries"][0]["path"], "archive.txt");
+        assert_eq!(dirs.result["has_more"], false);
+        assert!(dirs.result["next_offset"].is_null());
+        let late_dir = run_tool(
+            "file.glob",
+            json!({"pattern":"*","kind":"directory","limit":64}),
+            PermissionMode::WorkspaceWrite,
+        )
+        .await;
+        assert_eq!(late_dir.result["entries"][0]["path"], "z");
 
         // 4. file.search with exclude_globs, count output (v2 schema), and context_lines
         let searched = run_tool(

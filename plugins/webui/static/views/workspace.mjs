@@ -942,6 +942,8 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
   const lazyPreview=createTranscriptPreview(state,scroller,{rpc:previewRpc,onUnauthorized:onPreviewUnauthorized});
   const previewBox=$('preview-box'),previewReply=$('preview-text'),previewMeta=$('preview-meta');
   const previewThought=$('live-reasoning'),thinking=$('preview-reasoning');
+  const PULL_TRIGGER_PX=32,PULL_MAX_PX=44,PULL_DECAY_MS=220,OLDER_MIN_SPINNER_MS=320,OLDER_WHEEL_COOLDOWN_MS=320,MAX_FOLDED_OLDER_CHAIN=4;
+  let pullPx=0,pullDecayTimer=null,pullLoadingTimer=null,holdLoadingEdge=false,olderChainActive=false,lastWheelUpAt=0,olderWheelCooldownUntil=0,loadingVisualUntil=0;
   followReasoningOnOpen(previewThought,thinking);
   function renderLivePreview(frame){
     const focusInPreview=previewThought.contains(document.activeElement);
@@ -1027,16 +1029,36 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       observeOuterScroll();syncHistoryControls();syncTurnRulerActive();
     });
   }
+  function clearHistoryPullTimers(){
+    if(pullDecayTimer!==null){clearTimeout(pullDecayTimer);pullDecayTimer=null;}
+    if(pullLoadingTimer!==null){clearTimeout(pullLoadingTimer);pullLoadingTimer=null;}
+  }
+  function resetHistoryPull({keepLoadingHold=false}={}){
+    if(pullDecayTimer!==null){clearTimeout(pullDecayTimer);pullDecayTimer=null;}
+    pullPx=0;
+    if(!keepLoadingHold){
+      if(pullLoadingTimer!==null){clearTimeout(pullLoadingTimer);pullLoadingTimer=null;}
+      holdLoadingEdge=false;
+      loadingVisualUntil=0;
+    }
+    if(historyEdges){
+      historyEdges.top.style?.setProperty?.('--history-pull','0px');
+      historyEdges.top.style?.setProperty?.('--history-pull-progress','0');
+      delete historyEdges.top.dataset.pulling;
+    }
+  }
   scroller.addEventListener('wheel',event=>{
     if(event.ctrlKey||!(event.deltaY||event.deltaX))return;
     const box=nestedViewport(event.target);
     if(box&&(box.scrollHeight>box.clientHeight||box.scrollWidth>box.clientWidth)){
       hold(box);
     }else if(event.deltaY<0){
+      lastWheelUpAt=Date.now();
       hold();
-      maybeScrollLoad('up');
+      maybeScrollLoad('up',{fromWheel:true,wheelDeltaY:event.deltaY,wheelDeltaMode:event.deltaMode??0});
       maybeSlideFoldWindows('up');
     }else if(event.deltaY>0){
+      if(pullPx>0){resetHistoryPull({keepLoadingHold:true});syncHistoryEdges();}
       if(atBottom()&&atDataTail())follow();
       else{maybeScrollLoad('down');maybeSlideFoldWindows('down');}
     }else return;
@@ -1076,7 +1098,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       previewRaf=0;
     }
   }
-  function clearTranscript(){cancelPendingPreviewFrame();cancelPendingScrollSync();runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();turnGroupsByKey.clear();reasoningNodesByKey.clear();turnFoldOpen.clear();rulerTurns=[];rulerButtons.clear();rulerSignature='';activeRulerKey=null;pinnedRuler=null;lastArchiveKey=null;const ruler=$('turn-ruler');if(ruler){ruler.hidden=true;ruler.replaceChildren();}windowRevision=0;windowUnitKeys=[];lastWindow={start:0,end:0,total:0};pendingJump=null;windowShiftDirection=null;foldOps=null;lastRunsState=null;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
+  function clearTranscript(){cancelPendingPreviewFrame();cancelPendingScrollSync();clearHistoryPullTimers();resetHistoryPull();olderChainActive=false;lastWheelUpAt=0;olderWheelCooldownUntil=0;runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();turnGroupsByKey.clear();reasoningNodesByKey.clear();turnFoldOpen.clear();rulerTurns=[];rulerButtons.clear();rulerSignature='';activeRulerKey=null;pinnedRuler=null;lastArchiveKey=null;const ruler=$('turn-ruler');if(ruler){ruler.hidden=true;ruler.replaceChildren();}windowRevision=0;windowUnitKeys=[];lastWindow={start:0,end:0,total:0};pendingJump=null;windowShiftDirection=null;foldOps=null;lastRunsState=null;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
   function turnPromptSnippet(item){
     const raw=typeof item?.display_content==='string'?item.display_content:typeof item?.message?.content==='string'?item.message.content:'';
     const compact=raw.replace(/\s+/g,' ').trim();
@@ -1261,31 +1283,138 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     if(historyEdges)return historyEdges;
     const top=el(document,'div','history-edge history-edge-top');
     top.setAttribute('role','status');top.hidden=true;
+    const pill=el(document,'div','history-edge-pill');
+    const icon=el(document,'span','history-edge-icon');
+    icon.setAttribute('aria-hidden','true');
     const label=el(document,'span','history-edge-label');
-    const retry=el(document,'button','history-edge-retry','重试');retry.type='button';retry.hidden=true;
+    const retry=el(document,'button','history-edge-retry','加载更早');retry.type='button';retry.hidden=true;
     retry.onclick=()=>{
       const dir=state.timeline.errorDirection;
       if(dir==='earliest'&&loadEarliest){pendingJump='earliest';following=false;reader=null;void loadEarliest();}
-      else if(loadOlder)void loadOlder();
+      else if(loadOlder){following=false;reader=null;void triggerOlderLoad({fromWheel:true});}
     };
-    top.append(label,retry);
+    pill.append(icon,label,retry);
+    top.append(pill);
     const transcript=$('transcript-list');
     if(typeof scroller.insertBefore==='function')scroller.insertBefore(top,transcript);
     else if(typeof scroller.append==='function')scroller.append(top);
-    historyEdges={top,label,retry};
+    historyEdges={top,pill,icon,label,retry};
     return historyEdges;
   }
   function syncHistoryEdges(){
     if(!scroller.parentNode)return;
     const edges=ensureHistoryEdges(),timeline=state.timeline,dir=timeline.requestDirection;
     const errorOlder=!!timeline.error&&(timeline.errorDirection==='older'||timeline.errorDirection==='earliest');
-    const show=!!state.session&&windowedHistory()&&(dir==='older'||dir==='earliest'||errorOlder);
+    const loading=dir==='older'||dir==='earliest'||holdLoadingEdge;
+    const hasOlder=olderAvailable();
+    const show=!!state.session&&windowedHistory()&&(hasOlder||loading||errorOlder);
     edges.top.hidden=!show;
-    if(!show)return;
-    const label=errorOlder?timeline.error:dir==='earliest'?'正在回到最早…':'正在加载更早的消息…';
+    if(!show){
+      edges.top.style?.setProperty?.('--history-pull','0px');
+      edges.top.style?.setProperty?.('--history-pull-progress','0');
+      delete edges.top.dataset.pulling;
+      return;
+    }
+    const level=errorOlder?'error':loading?'loading':pullPx>0?'pulling':'idle';
+    edges.top.dataset.level=level;
+    if(level==='pulling'){
+      edges.top.dataset.pulling='true';
+      edges.top.style?.setProperty?.('--history-pull',`${Math.round(pullPx)}px`);
+      edges.top.style?.setProperty?.('--history-pull-progress',String(Math.min(1,pullPx/PULL_TRIGGER_PX).toFixed(3)));
+    }else{
+      delete edges.top.dataset.pulling;
+      edges.top.style?.setProperty?.('--history-pull',level==='loading'?'12px':'0px');
+      edges.top.style?.setProperty?.('--history-pull-progress',level==='loading'?'1':'0');
+    }
+    const label=errorOlder?timeline.error
+      :dir==='earliest'?'正在回到最早…'
+      :loading?'正在加载更早的历史…'
+      :level==='pulling'?(pullPx>=PULL_TRIGGER_PX*0.7?'继续上滚即可加载更早历史…':'继续上滚加载更早历史')
+      :'继续向上滚动加载更早历史';
     if(edges.label.textContent!==label)edges.label.textContent=label;
-    edges.retry.hidden=!errorOlder;
-    edges.top.dataset.level=errorOlder?'error':'loading';
+    const showAction=errorOlder||(level==='idle'&&!!loadOlder);
+    edges.retry.hidden=!showAction;
+    const actionText=errorOlder?'重试':'加载更早';
+    if(edges.retry.textContent!==actionText)edges.retry.textContent=actionText;
+  }
+  async function triggerOlderLoad({fromWheel=false}={}){
+    if(!loadOlder||olderChainActive||state.timeline.request||!olderAvailable())return;
+    const scopeEpoch=state.epoch,scopeSession=state.session?.id;
+    olderChainActive=true;
+    if(pullDecayTimer!==null){clearTimeout(pullDecayTimer);pullDecayTimer=null;}
+    if(fromWheel&&typeof globalThis.setTimeout==='function'){
+      if(pullLoadingTimer!==null){clearTimeout(pullLoadingTimer);pullLoadingTimer=null;}
+      holdLoadingEdge=true;
+      loadingVisualUntil=Date.now()+OLDER_MIN_SPINNER_MS;
+      pullPx=0;
+      syncHistoryEdges();
+    }
+    try{
+      for(let page=0;page<=MAX_FOLDED_OLDER_CHAIN;page++){
+        if(state.epoch!==scopeEpoch||state.session?.id!==scopeSession||!olderAvailable()||state.timeline.request)break;
+        const paneHeight=scroller.getBoundingClientRect?.()?.height??0;
+        const beforeHeight=scroller.scrollHeight??0;
+        const realLayout=paneHeight>0&&beforeHeight>0;
+        await loadOlder();
+        if(state.epoch!==scopeEpoch||state.session?.id!==scopeSession||state.timeline.error||following||!olderAvailable())break;
+        if(!realLayout)break;
+        if((scroller.scrollHeight??0)>beforeHeight+4)break;
+      }
+    }finally{
+      olderChainActive=false;
+      if(fromWheel)olderWheelCooldownUntil=Date.now()+OLDER_WHEEL_COOLDOWN_MS;
+      if(holdLoadingEdge&&state.epoch===scopeEpoch&&state.session?.id===scopeSession){
+        const remaining=Math.max(0,loadingVisualUntil-Date.now());
+        if(remaining>0&&typeof globalThis.setTimeout==='function'){
+          pullLoadingTimer=setTimeout(()=>{
+            pullLoadingTimer=null;
+            holdLoadingEdge=false;
+            loadingVisualUntil=0;
+            if(state.epoch===scopeEpoch&&state.session?.id===scopeSession){
+              const beforeEdgeH=historyEdges?.top?.getBoundingClientRect?.()?.height??0;
+              syncHistoryEdges();
+              const afterEdgeH=historyEdges?.top?.getBoundingClientRect?.()?.height??0;
+              if(!following&&(scroller.scrollTop??0)>0&&afterEdgeH!==beforeEdgeH){
+                scroller.scrollTop=Math.max(0,(scroller.scrollTop??0)+(afterEdgeH-beforeEdgeH));
+                rememberScroll();
+              }
+            }
+          },remaining);
+          pullLoadingTimer?.unref?.();
+        }else{
+          holdLoadingEdge=false;
+          loadingVisualUntil=0;
+          syncHistoryEdges();
+        }
+      }
+    }
+  }
+  function pullTopHistory(wheelDeltaY,wheelDeltaMode=0){
+    const timeline=state.timeline;
+    if(!olderAvailable()||olderChainActive||timeline.request||Date.now()<olderWheelCooldownUntil
+      ||(timeline.error&&(timeline.errorDirection==='older'||timeline.errorDirection==='earliest')))return;
+    const scale=wheelDeltaMode===1?16:wheelDeltaMode===2?120:1;
+    const raw=Math.min(180,Math.abs(wheelDeltaY||0)*scale);
+    const resistance=1-Math.min(0.65,pullPx/(PULL_MAX_PX*1.4));
+    pullPx=Math.min(PULL_MAX_PX,pullPx+Math.max(8,raw*0.18*resistance));
+    syncHistoryEdges();
+    if(pullDecayTimer!==null){clearTimeout(pullDecayTimer);pullDecayTimer=null;}
+    if(pullPx>=PULL_TRIGGER_PX){
+      void triggerOlderLoad({fromWheel:true});
+      return;
+    }
+    if(typeof globalThis.setTimeout==='function'){
+      const scopeEpoch=state.epoch,scopeSession=state.session?.id;
+      pullDecayTimer=setTimeout(()=>{
+        pullDecayTimer=null;
+        if(state.epoch!==scopeEpoch||state.session?.id!==scopeSession)return;
+        if(!olderChainActive&&!state.timeline.request){
+          pullPx=0;
+          syncHistoryEdges();
+        }
+      },PULL_DECAY_MS);
+      pullDecayTimer?.unref?.();
+    }
   }
   function ensureGapNode(){
     if(historyGapNode)return historyGapNode;
@@ -1311,7 +1440,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     action.hidden=loading;
     action.setAttribute('aria-disabled',String(loading));
   }
-  function maybeScrollLoad(direction){
+  function maybeScrollLoad(direction,{fromWheel=false,wheelDeltaY=0,wheelDeltaMode=0}={}){
     if(!state.session)return;
     const view=scroller.clientHeight??0,height=scroller.scrollHeight??0;
     if(!(view>0||height>0))return;
@@ -1322,8 +1451,15 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         windowShiftDirection=direction==='down'?'down':'up';
         windowRevision++;renderConversation();return;
       }
-      if(olderAvailable()&&!timeline.request&&!(timeline.error&&(timeline.errorDirection==='older'||timeline.errorDirection==='earliest'))){
-        if(loadOlder)void loadOlder();
+      if(olderAvailable()&&!timeline.request&&!olderChainActive&&!(timeline.error&&(timeline.errorDirection==='older'||timeline.errorDirection==='earliest'))){
+        if(fromWheel){
+          if(top<=4)pullTopHistory(wheelDeltaY,wheelDeltaMode);
+          return;
+        }
+        // During active wheel scrolling, let the elastic pull headroom own top loading
+        // so wheel ticks near top never flash-trigger before reaching the headroom.
+        if(Date.now()-lastWheelUpAt<260)return;
+        if(top<=4&&loadOlder)void triggerOlderLoad({fromWheel:false});
         return;
       }
     }
@@ -1400,7 +1536,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const latestLabel='回到最新';
     earliest.setAttribute('aria-label',earliestLabel);earliest.setAttribute('title',earliestLabel);
     latest.setAttribute('aria-label',latestLabel);latest.setAttribute('title',latestLabel);
-    const loadingLabel=direction==='earliest'?'正在回到最早…':direction==='older'?'正在加载更早的消息…':direction==='newer'?'正在加载较新的消息…':'';
+    const loadingLabel=direction==='earliest'?'正在回到最早…':direction==='newer'?'正在加载较新的消息…':'';
     const text=timeline.error||loadingLabel;
     if(notice.textContent!==text)notice.textContent=text;
     notice.dataset.level=timeline.error?'error':loadingLabel?'info':'quiet';
@@ -1428,8 +1564,9 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     lazyPreview.sync();
     const turnState=JSON.stringify([state.data?.active_run_id??null,state.data?.controls?.user_stopped===true,
       (Array.isArray(state.data?.runs)?state.data.runs:[]).map(run=>[run?.id??null,run?.status??null,run?.reason??null,run?.finished_at??null])]);
+    const renderDir=timeline.requestDirection==='older'&&pendingJump!=='earliest'?null:timeline.requestDirection;
     const signature=JSON.stringify([state.epoch,state.connectionEpoch,gap,archive?.before??null,archive?.after??null,archiveRecords.length,windowRevision,pendingJump,
-      timeline.requestDirection,timeline.error,timeline.errorDirection,variant,canExpand,turnState,
+      renderDir,timeline.error,timeline.errorDirection,variant,canExpand,turnState,
       records.map(record=>[record.event_id,effects.get(record.event_id),record.request_duration_ms??null,record.duration_ms??null])]);
     if(signature!==transcriptSignature){
       const active=document.activeElement,focusSelector='button,summary,a[href],[tabindex]';
@@ -1455,7 +1592,12 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       if(!pendingJump&&(!following||awaitingQuestion)){
         for(const [groupKey,group] of turnGroupsByKey){
           const rect=group.node?.getBoundingClientRect?.();
-          if(visible(rect))anchors.push({groupKey,top:rect.top});
+          if(visible(rect))anchors.push({
+            groupKey,
+            finalRowKey:group.source?.spec?.finalRowKey??null,
+            tailEntryKey:group.source?.entries?.at(-1)?.key??null,
+            top:rect.top,
+          });
         }
       }
       const options={imageNodes:imageViews?.nodes,artifactNodes:artifactViews?.nodes,toolEffect:id=>effects.get(id),expandTranscript:canExpand?lazyPreview.bind:null,fileLink:typeof openFile==='function'?(path=>void openFile(path)):null};
@@ -1938,6 +2080,10 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       const archiveKey=archive?JSON.stringify([archive.before??null,archive.after??null]):null;
       const archiveSwitched=archiveKey!==lastArchiveKey;
       lastArchiveKey=archiveKey;
+      if(archiveSwitched&&!pendingJump&&!following){
+        if(pullPx>0)resetHistoryPull({keepLoadingHold:true});
+        syncHistoryEdges();
+      }
       if(reader&&!scroller.contains(reader))reader=null;
       const appliedJump=pendingJump;
       if(appliedJump==='latest'){
@@ -1949,15 +2095,33 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         pendingJump=null;pinnedRuler=null;scroller.scrollTop=0;
       }else if(!pendingJump&&!following&&anchors.length){
         const retained=key=>{const entry=rowsByKey.get(rekeyed.get(key)??key);return entry?.node?entry:null;};
+        const matchGroup=item=>{
+          const exact=turnGroupsByKey.get(item.groupKey)?.node;
+          if(exact)return exact;
+          for(const group of turnGroupsByKey.values()){
+            if(item.finalRowKey&&group.source?.spec?.finalRowKey===item.finalRowKey)return group.node;
+            if(item.tailEntryKey&&group.source?.entries?.some(entry=>entry.key===item.tailEntryKey))return group.node;
+          }
+          return null;
+        };
         const anchorNode=item=>{
           if(item.reading)return scroller.contains(item.reading)&&disclosureOf(item.reading)?.open?item.reading:null;
           if(item.key!==undefined)return retained(item.key)?.node??null;
-          if(item.groupKey!==undefined)return turnGroupsByKey.get(item.groupKey)?.node??null;
+          if(item.groupKey!==undefined)return matchGroup(item);
           return null;
         };
         const anchor=anchors.find(item=>anchorNode(item));
         const top=anchor?anchorNode(anchor)?.getBoundingClientRect?.().top:undefined;
-        if(top!==undefined)scroller.scrollTop=Math.max(0,(scroller.scrollTop??0)+top-anchor.top);
+        if(top!==undefined){
+          const nextTop=Math.max(0,(scroller.scrollTop??0)+top-anchor.top);
+          scroller.scrollTop=nextTop;
+          if(archiveSwitched&&holdLoadingEdge&&nextTop>80&&!state.timeline.request){
+            resetHistoryPull();
+            syncHistoryEdges();
+            const settledTop=anchorNode(anchor)?.getBoundingClientRect?.().top;
+            if(settledTop!==undefined)scroller.scrollTop=Math.max(0,(scroller.scrollTop??0)+settledTop-anchor.top);
+          }
+        }
         else if(archiveSwitched)scroller.scrollTop=0;
       }
       if(activeKey){

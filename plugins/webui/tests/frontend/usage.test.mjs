@@ -141,6 +141,43 @@ test('null usage totals and unavailable budget use 不可得 rather than 0', t =
   assert.equal(f.node('usage-warning').hidden, true);
   assert.equal(f.node('usage-summary-badge').textContent, '2 次');
 });
+test('compacted context is an estimate until the next main request reports usage', t => {
+  const usage = clone(fullUsage);
+  Object.assign(usage.budget, {context_window: 1000, compacted_input_tokens: 200, remaining_context_tokens: 600});
+  usage.compaction = {predicted_trigger: {unit: 'tokens', current_source: 'checkpoint_estimate',
+    current_input_tokens: 200, soft_pressure_tokens: 500, soft_pressure_percent: 40}};
+  const f = fixture(t, {usage});
+  assert.match(f.node('usage-predicted-trigger').textContent, /当前 200 tok（压缩后估算，40.0%）/);
+  assert.equal(f.node('pulse-context').textContent, '估算 25.0%');
+  assert.equal(sessionPulseView({usage}).contextRatio, 25);
+  assert.equal(f.node('usage-last-input').textContent, '700');
+  assert.equal(f.node('usage-estimated-input-label').textContent, '压缩后估算输入');
+  assert.equal(f.node('usage-estimated-input').textContent, '200');
+  assert.equal(f.node('usage-remaining-label').textContent, '估算剩余预算');
+  assert.equal(f.node('usage-remaining').textContent, '600');
+  assert.equal(f.node('usage-warning').hidden, true);
+
+  Object.assign(usage.budget, {compacted_input_tokens: null, last_prompt_tokens: 270, remaining_context_tokens: 530});
+  delete usage.compaction;
+  f.view.render();
+  assert.equal(f.node('pulse-context').textContent, '~33.8%');
+  assert.equal(f.node('usage-last-input').textContent, '270');
+  assert.equal(f.node('usage-estimated-input-label').textContent, '估算输入');
+  assert.equal(f.node('usage-estimated-input').textContent, '321');
+  assert.equal(f.node('usage-remaining-label').textContent, '剩余预算');
+  assert.equal(f.node('usage-remaining').textContent, '530');
+});
+
+test('a summary request cannot stand in for missing main usage', t => {
+  const usage = clone(fullUsage);
+  usage.last.purpose = 'compaction';
+  Object.assign(usage.budget, {last_prompt_tokens: null, compacted_input_tokens: 0, remaining_context_tokens: 800});
+  const f = fixture(t, {usage});
+  assert.equal(f.node('usage-last-input').textContent, '不可得');
+  assert.equal(f.node('pulse-context').textContent, '估算 0.0%');
+  assert.equal(f.node('usage-estimated-input').textContent, '0');
+});
+
 test('zero remaining context is an exhausted, non-blocking warning', t => {
   const usage = clone(fullUsage);
   usage.budget.remaining_context_tokens = 0;
@@ -263,6 +300,27 @@ test('compaction projection matches task-34 last_summary/plan shape', () => {
   assert.match(view.summaryRef, new RegExp('^' + hash + '$'));
   assert.equal(view.requests, '1 次');
   assert.equal(compactionView({compaction: {plan: {projection_version: 3, l1: {applied: []}, l2: null}}}).l2, '0');
+});
+
+test('a fresh checkpoint shows actual uncovered history even before its summary audit arrives', t => {
+  const l2 = {covered_count: 7, remaining_count: 11, keep_recent_messages: 8, summary_asset: {sha256: 'new'}};
+  const plan = {l2, before_estimate_tokens: 800, after_estimate_tokens: 200};
+  const last_summary = {covered_count: 5, before_estimate_tokens: 1000, after_estimate_tokens: 300,
+    summary_asset: {sha256: 'old'}};
+  const f = fixture(t, {usage: {compaction: {plan, last_summary}}});
+  assert.equal(f.node('usage-compaction-before').textContent, '800');
+  assert.equal(f.node('usage-compaction-after').textContent, '200');
+  assert.match(f.node('usage-compaction-summary').textContent, /new/);
+  assert.equal(f.node('usage-compaction-covered').textContent, '7 条');
+  assert.equal(f.node('usage-compaction-remaining').textContent, '11 条');
+  assert.equal(f.node('usage-compaction-keep').textContent, '8 条');
+  l2.remaining_count = 0;
+  f.view.render();
+  assert.equal(f.node('usage-compaction-remaining-card').hidden, false);
+  assert.equal(f.node('usage-compaction-remaining').textContent, '0 条');
+  delete l2.remaining_count;
+  f.view.render();
+  assert.equal(f.node('usage-compaction-remaining-card').hidden, true);
 });
 
 test('compaction use of a saved summary does not claim a new request', () => {
@@ -577,7 +635,7 @@ test('only fresh manual results appear near the composer, including quick skips 
   assert.match(feedback.textContent, /手动压缩已跳过.*暂无可压缩的历史/);
   history.unshift({seq:'2', mode:'manual', outcome:'applied', before_bytes:900, after_bytes:300, unit:'tokens'});
   f.view.render();
-  assert.match(feedback.textContent, /压缩完成.*900 → 300 tok/);
+  assert.match(feedback.textContent, /压缩完成.*估算 900 → 300 tok/);
   feedback.textContent = '';
   history[0].reused_steps = 1;
   f.view.render();
@@ -593,6 +651,22 @@ test('only fresh manual results appear near the composer, including quick skips 
   f.state.data = {usage:{compaction:{history:history.slice(1)}}};
   f.view.render();
   assert.equal(feedback.textContent, '');
+});
+
+test('manual compaction explains the same skip reason in feedback and history', t => {
+  const history = [];
+  const f = fixture(t, {usage: {compaction: {history}}});
+  for (const [reason, label] of [
+    ['l2_protected_tool', '完整的工具调用和结果'],
+    ['l2_input_limit', '摘要模型的输入上限'],
+    ['l2_recent_window', '近期保护窗口'],
+    ['l2_no_new_history', '没有新增可摘要的历史'],
+  ]) {
+    history.unshift({seq: String(history.length + 1), mode: 'manual', outcome: 'skipped', reason});
+    f.view.render();
+    assert.ok(f.node('manual-compact-feedback').textContent.includes(label));
+    assert.ok(f.node('usage-compaction-history-list').children[0].textContent.includes(label));
+  }
 });
 
 test('manual compaction shows the pending request and protected history reason', t => {

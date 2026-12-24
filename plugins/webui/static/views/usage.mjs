@@ -107,9 +107,9 @@ function summaryRef(compaction, summary, latest, plan) {
   const planAsset = objectValue(plan.l2?.summary_asset) ?? {};
   const candidates = [
     compaction.summary_asset_ref, compaction.summary_asset_id, compaction.summary_ref,
+    planAsset.asset_ref, planAsset.asset_id, planAsset.sha256,
     compaction.summary_sha256, summary.asset_ref, summary.asset_id, summary.sha256,
     summaryAsset.asset_ref, summaryAsset.asset_id, summaryAsset.sha256,
-    planAsset.asset_ref, planAsset.asset_id, planAsset.sha256,
     asset.asset_ref, asset.asset_id, asset.sha256, latest.summary_asset_ref,
   ];
   for (const value of candidates) {
@@ -133,15 +133,17 @@ export function compactionView(usage) {
   const plan = objectValue(compaction.plan) ?? objectValue(latest.plan) ?? {};
   const mode = modeText(compaction.mode, latest.mode, summary.mode, plan.mode,
     compaction.latest_mode, compaction.last_mode);
-  const covered = firstInteger(compaction.covered_count, summary.covered_count,
-    latest.covered_count, plan.covered_count, plan.l2?.covered_count,
+  // The current checkpoint can arrive before its summary audit.
+  const covered = firstInteger(compaction.covered_count, plan.l2?.covered_count,
+    latest.covered_count, plan.covered_count, summary.covered_count,
     compaction.covered_messages, compaction.covered);
+  const remaining = integer(plan.l2?.remaining_count);
   const before = amountText(compaction.before ?? summary.before ?? latest.before ?? plan.before
     ?? compaction.before_tokens ?? summary.before_tokens
-    ?? summary.before_estimate_tokens ?? plan.before_estimate_tokens);
+    ?? plan.before_estimate_tokens ?? summary.before_estimate_tokens);
   const after = amountText(compaction.after ?? summary.after ?? latest.after ?? plan.after
     ?? compaction.after_tokens ?? summary.after_tokens
-    ?? summary.after_estimate_tokens ?? plan.after_estimate_tokens);
+    ?? plan.after_estimate_tokens ?? summary.after_estimate_tokens);
   const l1 = l1Count(compaction, latest, plan);
   const l2 = l2Count(compaction, latest, plan);
   const keep = keepOf(compaction.keep ?? latest.keep ?? plan.keep ?? plan.l2?.keep_recent_messages
@@ -150,6 +152,7 @@ export function compactionView(usage) {
   const requests = summaryRequests(compaction, summary, latest);
   const fields = {mode,
     covered: covered === null ? '不可得' : covered + ' 条',
+    remaining: remaining === null ? null : remaining + ' 条',
     before,
     after,
     l1: l1 === null ? '不可得' : String(l1),
@@ -282,12 +285,13 @@ function cacheRate(usage) {
 function contextUse(usage) {
   const budget = objectValue(usage?.budget) ?? {};
   const configured = integer(budget.context_budget_tokens), window = integer(budget.context_window);
-  const prompt = integer(budget.last_prompt_tokens);
+  const compacted = integer(budget.compacted_input_tokens);
+  const prompt = compacted ?? integer(budget.last_prompt_tokens);
   if (configured === null || configured <= 0 || window === null || window <= 0 || prompt === null) return {text: '—'};
   const capacity = Math.min(configured, window), percent = decimal(prompt * 100 / capacity);
   if (percent === null) return {text: '—'};
   const ratio = Math.max(0, Math.min(100, prompt * 100 / capacity));
-  return {text: '~' + percent + '%', ratio};
+  return {text: (compacted === null ? '~' : '估算 ') + percent + '%', ratio};
 }
 export function sessionPulseView(data) {
   const usage = objectValue(data?.usage) ?? {}, counters = runCounters(data);
@@ -305,7 +309,7 @@ const compactAmount = new Intl.NumberFormat('zh-CN', {notation: 'compact', maxim
 const COMPACTION_HISTORY_INITIAL = 5;
 const COMPACTION_HISTORY_STEP = 10;
 const TRIGGER_LABELS = {manual: '手动', hard_gate: '硬上限', soft_pressure: '软压力', overflow_recovery: '溢出恢复', automatic: '自动'};
-const SOURCE_LABELS = {protocol: '协议回传', protocol_calibrated: '协议校准', script_heuristic: '分语种估算', byte_heuristic: '字节估算'};
+const SOURCE_LABELS = {protocol: '协议回传', protocol_calibrated: '协议校准', script_heuristic: '分语种估算', byte_heuristic: '字节估算', checkpoint_estimate: '压缩后估算'};
 const OUTCOME_LABELS = {applied: '已应用', reused: '复用摘要', skipped: '已跳过', failed: '失败', rejected: '已拒绝'};
 const OUTCOME_TONES = {applied: 'is-ok', reused: 'is-ok', skipped: 'is-warn', failed: 'is-error', rejected: 'is-error'};
 function compactionOutcomeLabel(row, outKey) {
@@ -330,6 +334,10 @@ const COMPACTION_REASONS = {
   root_image_context_protected: '当前图片上下文需要保留',
   provider_continuation_protected: '当前历史包含必须保留的模型续接信息',
   l2_no_legal_coverage: '保留近期消息和完整工具调用后，暂无可压缩的历史',
+  l2_protected_tool: '工具执行结果尚未确定，需保留完整的工具调用和结果',
+  l2_input_limit: '待压缩的历史超出摘要模型的输入上限',
+  l2_recent_window: '需保留近期保护窗口内的消息及配对的工具调用',
+  l2_no_new_history: '上次压缩后没有新增可摘要的历史',
   l2_plan_invalid: '摘要未满足压缩要求，已保留原文',
   l2_summary_request_failed: '摘要模型请求失败',
   l2_summary_invalid_output: '摘要模型返回内容无效',
@@ -343,8 +351,10 @@ function compactionReason(row) {
 function compactionSize(row) {
   const before = firstInteger(row.before_bytes), after = firstInteger(row.after_bytes);
   if (before === null || after === null) return '';
-  const pct = before > 0 && before >= after ? ` (-${Math.round(((before - after) / before) * 100)}%)` : '';
-  return `${compactTokens(before)} → ${compactTokens(after)} ${row.unit === 'tokens' ? 'tok' : 'B'}${pct}`;
+  const reduction = before > after ? Math.round(((before - after) / before) * 100) : 0;
+  const pct = reduction > 0 ? ` (-${reduction}%)` : '';
+  const tokens = row.unit === 'tokens';
+  return `${tokens ? '估算 ' : ''}${compactTokens(before)} → ${compactTokens(after)} ${tokens ? 'tok' : 'B'}${pct}`;
 }
 export function createUsageView(state) {
   let historyEpoch = -1, historyLimit = COMPACTION_HISTORY_INITIAL, historySig = '';
@@ -437,10 +447,13 @@ export function createUsageView(state) {
     const budget = usage.budget && typeof usage.budget === 'object' && !Array.isArray(usage.budget) ? usage.budget : {};
     const lastUsage = usage.last && typeof usage.last === 'object' && usage.last.usage && typeof usage.last.usage === 'object' ? usage.last.usage : {};
     // estimated_input_tokens is an approximate script-aware heuristic and may be null; never fake a value.
-    const lastPrompt = Number.isSafeInteger(budget.last_prompt_tokens) ? budget.last_prompt_tokens
-      : (Number.isSafeInteger(lastUsage.prompt_tokens) ? lastUsage.prompt_tokens : null);
+    const compacted = integer(budget.compacted_input_tokens);
+    const lastPrompt = integer(budget.last_prompt_tokens) ??
+      (usage.last?.purpose && usage.last.purpose !== 'main' ? null : integer(lastUsage.prompt_tokens));
     setMetric('usage-last-input', tokenText(lastPrompt));
-    setMetric('usage-estimated-input', estimatedInputText(usage.last?.estimated_input_tokens));
+    set('usage-estimated-input-label', compacted === null ? '估算输入' : '压缩后估算输入');
+    setMetric('usage-estimated-input', estimatedInputText(compacted ?? usage.last?.estimated_input_tokens));
+    set('usage-remaining-label', compacted === null ? '剩余预算' : '估算剩余预算');
     setMetric('usage-remaining', tokenText(budget.remaining_context_tokens));
     setMetric('usage-budget', tokenText(budget.context_budget_tokens));
     setMetric('usage-window', tokenText(budget.context_window));
@@ -506,6 +519,8 @@ export function createUsageView(state) {
     setHidden('usage-compaction', !compaction.visible);
     set('usage-compaction-mode', compaction.mode);
     setMetric('usage-compaction-covered', compaction.covered);
+    setHidden('usage-compaction-remaining-card', compaction.remaining == null);
+    setMetric('usage-compaction-remaining', compaction.remaining ?? '不可得');
     setMetric('usage-compaction-before', compaction.before);
     setMetric('usage-compaction-after', compaction.after);
     setMetric('usage-compaction-l1', compaction.l1);

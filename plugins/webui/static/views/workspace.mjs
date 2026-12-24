@@ -1,5 +1,5 @@
 import {el,boundedPre,clipped,patchChildren} from '../renderers/safe.mjs';
-import {messageNode,messageReasoningNode,renderPreview,followReasoningOnOpen,transcriptRows,toolCard} from '../renderers/messages.mjs';
+import {messageNode,messageReasoningNode,renderPreview,followReasoningOnOpen,syncReasoningSummary,transcriptRows,toolCard} from '../renderers/messages.mjs';
 import {decimal,mergeRecords,TRANSCRIPT_WINDOW,eligibility,workspaceWritable,context,current,operationId,activeSession,pendingApprovalId,permissionScope,outcomeAcknowledgementSupported,outcomeAcknowledgementEligible,sessionSettingBlock,LIVE_SESSION_SETTINGS,SESSION_PERMISSION_SET,currentModelSelection,settleModelOptimistic} from '../state.mjs';
 import {$,status,option,capabilityControls,STATUS_AUTO_CLEAR_MS} from './dom.mjs';
 import {formatLocalTime,formatTimeRange} from '../time.mjs';
@@ -942,10 +942,107 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
   const lazyPreview=createTranscriptPreview(state,scroller,{rpc:previewRpc,onUnauthorized:onPreviewUnauthorized});
   const previewBox=$('preview-box'),previewReply=$('preview-text'),previewMeta=$('preview-meta');
   const previewThought=$('live-reasoning'),previewThoughtSummary=$('preview-reasoning-summary'),thinking=$('preview-reasoning');
+  const previewHomeParent=previewBox.parentNode??null,previewHomeBefore=$('interrupted-preview')??null;
   const PULL_TRIGGER_PX=32,PULL_MAX_PX=44,PULL_DECAY_MS=220,OLDER_MIN_SPINNER_MS=320,OLDER_WHEEL_COOLDOWN_MS=320,MAX_FOLDED_OLDER_CHAIN=4;
-  let liveReasoningPref=null,activePreviewRunKey='',expectedThoughtOpen=previewThought.open===true;
+  let liveReasoningPref=null,activePreviewRunKey='',expectedThoughtOpen=previewThought.open===true,dockedPreviewGroup=null;
   let pullPx=0,pullDecayTimer=null,pullLoadingTimer=null,holdLoadingEdge=false,olderChainActive=false,olderChainToken=0,lastWheelUpAt=0,olderWheelCooldownUntil=0,loadingVisualUntil=0;
   const previewRunKey=frame=>frame?JSON.stringify([frame.session_id??'',frame.run_id??'']):'';
+  const isReasoningOnlyFrame=frame=>{
+    const m=frame?.preview?.message;
+    const content=typeof m?.content==='string'?m.content:'';
+    const thought=typeof m?.reasoning_content==='string'?m.reasoning_content:'';
+    return !!thought.trim()&&!content.trim();
+  };
+  const lastChild=node=>node?.lastElementChild??(node?.children?.length?node.children[node.children.length-1]:null);
+  function preservePreviewState(fn){
+    const prevParent=previewBox.parentNode??null;
+    const activeEl=document.activeElement;
+    const keepFocus=!!(activeEl&&previewBox.contains?.(activeEl));
+    const wasOpen=previewThought.open===true&&!previewThought.hidden;
+    const oldTop=thinking.scrollTop??0;
+    const wasAtBottom=wasOpen&&((thinking.scrollHeight??0)-oldTop-(thinking.clientHeight??0)<=8);
+    fn();
+    if((previewBox.parentNode??null)!==prevParent){
+      if(wasOpen){
+        thinking.scrollTop=wasAtBottom?(thinking.scrollHeight??oldTop):oldTop;
+        liveThinkingTop=thinking.scrollTop;
+      }
+      syncReasoningSummary(previewThought,previewThoughtSummary);
+      if(keepFocus&&!previewBox.hidden&&document.activeElement!==activeEl){
+        restoringFocus=true;
+        try{activeEl.focus?.({preventScroll:true});}finally{restoringFocus=false;}
+      }
+    }
+  }
+  function attachPreviewHome(){
+    if(previewHomeParent&&previewBox.parentNode!==previewHomeParent){
+      if(typeof previewHomeParent.insertBefore==='function'){
+        const ref=previewHomeBefore&&previewHomeBefore.parentNode===previewHomeParent?previewHomeBefore:null;
+        previewHomeParent.insertBefore(previewBox,ref);
+      }
+    }
+  }
+  function restorePreviewHome(){
+    const prev=dockedPreviewGroup;
+    dockedPreviewGroup=null;
+    if(!prev&&(!previewHomeParent||previewBox.parentNode===previewHomeParent))return;
+    preservePreviewState(()=>{
+      if(prev&&prev.source){
+        if(prev.details.open)prev.render?.();
+        else if(prev.source.liveTail)prev.renderTail?.();
+        else{
+          const tailKids=[...(prev.tail?.children??[])];
+          const bodyKids=[...(prev.body?.children??[])];
+          if(tailKids.includes(previewBox))patchChildren(prev.tail,tailKids.filter(c=>c!==previewBox));
+          if(bodyKids.includes(previewBox))patchChildren(prev.body,bodyKids.filter(c=>c!==previewBox));
+        }
+      }
+      attachPreviewHome();
+    });
+  }
+  function findLivePreviewDockTarget(){
+    if(!isReasoningOnlyFrame(state.preview)||previewBox.hidden||!atDataTail())return null;
+    const transcript=$('transcript-list');
+    const last=lastChild(transcript);
+    const turnKey=last?.dataset?.turnKey;
+    if(!turnKey)return null;
+    const cached=turnGroupsByKey.get(turnKey);
+    if(!cached||cached.node!==last)return null;
+    const status=cached.source?.spec?.status;
+    if(status!=='running'&&status!=='stopping')return null;
+    if(cached.details.open){
+      const total=cached.source?.entries?.length??0;
+      if(cached.foldEnd!==undefined&&cached.foldEnd<total)return null;
+    }else if(!cached.source?.liveTail){
+      return null;
+    }
+    return cached;
+  }
+  function syncPreviewDock(){
+    const target=findLivePreviewDockTarget();
+    if(target===dockedPreviewGroup){
+      if(!target){
+        if(previewHomeParent&&previewBox.parentNode!==previewHomeParent)restorePreviewHome();
+        return;
+      }
+      const host=target.details.open?target.body:target.tail;
+      if(lastChild(host)===previewBox)return;
+    }
+    preservePreviewState(()=>{
+      const prev=dockedPreviewGroup;
+      dockedPreviewGroup=target;
+      if(prev&&prev!==target&&prev.source){
+        if(prev.details.open)prev.render?.();
+        else if(prev.source.liveTail)prev.renderTail?.();
+      }
+      if(target){
+        if(target.details.open)target.render?.();
+        else if(target.source?.liveTail)target.renderTail?.();
+      }else{
+        attachPreviewHome();
+      }
+    });
+  }
   followReasoningOnOpen(previewThought,thinking,previewThoughtSummary);
   previewThought.addEventListener('toggle',()=>{
     const openNow=previewThought.open===true;
@@ -974,6 +1071,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     const preferOpen=!!(nextRunKey&&liveReasoningPref?.runKey===nextRunKey&&liveReasoningPref.open);
     renderPreview(previewBox,previewReply,previewThought,thinking,previewMeta,frame,{summaryNode:previewThoughtSummary,preferOpen});
     expectedThoughtOpen=previewThought.open===true;
+    syncPreviewDock();
     if(thinkingTop!==thinking.scrollTop)liveThinkingTop=thinking.scrollTop;
     if(focusInPreview&&previewThought.hidden)focusConversation();
   }
@@ -1123,7 +1221,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
       previewRaf=0;
     }
   }
-  function clearTranscript(){cancelPendingPreviewFrame();cancelPendingScrollSync();clearHistoryPullTimers();resetHistoryPull();olderChainActive=false;olderChainToken++;lastWheelUpAt=0;olderWheelCooldownUntil=0;liveReasoningPref=null;activePreviewRunKey='';expectedThoughtOpen=false;runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();turnGroupsByKey.clear();reasoningNodesByKey.clear();turnFoldOpen.clear();rulerTurns=[];rulerButtons.clear();rulerSignature='';activeRulerKey=null;pinnedRuler=null;lastArchiveKey=null;const ruler=$('turn-ruler');if(ruler){ruler.hidden=true;ruler.replaceChildren();}windowRevision=0;windowUnitKeys=[];lastWindow={start:0,end:0,total:0};pendingJump=null;windowShiftDirection=null;foldOps=null;lastRunsState=null;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
+  function clearTranscript(){cancelPendingPreviewFrame();cancelPendingScrollSync();clearHistoryPullTimers();resetHistoryPull();restorePreviewHome();olderChainActive=false;olderChainToken++;lastWheelUpAt=0;olderWheelCooldownUntil=0;liveReasoningPref=null;activePreviewRunKey='';expectedThoughtOpen=false;runActivity.clear();lazyPreview.release();rowsByKey.clear();dividersByKey.clear();turnGroupsByKey.clear();reasoningNodesByKey.clear();turnFoldOpen.clear();rulerTurns=[];rulerButtons.clear();rulerSignature='';activeRulerKey=null;pinnedRuler=null;lastArchiveKey=null;const ruler=$('turn-ruler');if(ruler){ruler.hidden=true;ruler.replaceChildren();}windowRevision=0;windowUnitKeys=[];lastWindow={start:0,end:0,total:0};pendingJump=null;windowShiftDirection=null;foldOps=null;lastRunsState=null;transcriptSignature='';follow();lastTop=lastBottom=liveThinkingTop=undefined;renderLivePreview(null);}
   function turnPromptSnippet(item){
     const raw=typeof item?.display_content==='string'?item.display_content:typeof item?.message?.content==='string'?item.message.content:'';
     const compact=raw.replace(/\s+/g,' ').trim();
@@ -1823,6 +1921,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         return node;
       };
       const releaseGroup=cached=>{
+        if(dockedPreviewGroup===cached)restorePreviewHome();
         const source=cached.source;
         if(source){
           for(const entry of source.entries)entry.node=null;
@@ -1868,8 +1967,10 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         const source=cached.source;
         if(!source)return;
         const entries=source.entries,hasReasoning=!!(source.spec.splitReasoning&&source.spec.finalItem&&source.reasoningKey);
-        const entryKeepCount=hasReasoning?Math.max(0,TURN_LIVE_TAIL-1):TURN_LIVE_TAIL;
-        const tailRange=source.tailRange??selectLiveTailRange(entries,entryKeepCount);
+        const dockPreview=dockedPreviewGroup===cached&&isReasoningOnlyFrame(state.preview)&&(source.spec.status==='running'||source.spec.status==='stopping');
+        const reserved=(hasReasoning?1:0)+(dockPreview?1:0);
+        const entryKeepCount=Math.max(0,TURN_LIVE_TAIL-reserved);
+        const tailRange=dockPreview?selectLiveTailRange(entries,entryKeepCount):(source.tailRange??selectLiveTailRange(entries,entryKeepCount));
         const tailEntries=entryKeepCount>0?entries.slice(tailRange.start,tailRange.end):[];
         const tailSet=new Set(tailEntries);
         const children=[],steps=[];
@@ -1881,11 +1982,16 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
           const node=makeReasoningNode(source.reasoningKey,source.spec.finalItem);
           if(node)children.push(node);
         }
+        if(dockPreview)children.push(previewBox);
         for(const entry of entries)if(!tailSet.has(entry)&&entry.node)entry.node=null;
-        patchChildren(cached.body,[]);
-        cached.earlierEdge=cached.laterEdge=null;
-        cached.foldStart=cached.foldEnd=undefined;
-        patchChildren(cached.tail,children);
+        const applyTail=()=>{
+          patchChildren(cached.body,[]);
+          cached.earlierEdge=cached.laterEdge=null;
+          cached.foldStart=cached.foldEnd=undefined;
+          patchChildren(cached.tail,children);
+        };
+        if(dockedPreviewGroup===cached||cached.body.contains?.(previewBox)||cached.tail.contains?.(previewBox))preservePreviewState(applyTail);
+        else applyTail();
         cached.tail.hidden=!children.length;
         cached.tail.dataset.hasEarlier=String(tailRange.start>0);
         cached.tail.dataset.hasQueued=String(tailRange.end<entries.length);
@@ -1904,10 +2010,6 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         let end=Math.max(start,Math.min(cached.foldEnd,total));
         if(start===end&&total>0){start=0;end=Math.min(total,FOLD_BATCH);}
         cached.foldStart=start;cached.foldEnd=end;
-        patchChildren(cached.tail,[]);
-        cached.tail.hidden=true;
-        delete cached.tail.dataset.hasEarlier;
-        delete cached.tail.dataset.hasQueued;
         const windowEntries=entries.slice(start,end),windowSet=new Set(windowEntries);
         const children=[],steps=[];
         if(start>0){
@@ -1922,6 +2024,9 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
           const node=makeReasoningNode(source.reasoningKey,source.spec.finalItem);
           if(node)children.push(node);
         }
+        if(dockedPreviewGroup===cached&&isReasoningOnlyFrame(state.preview)&&(source.spec.status==='running'||source.spec.status==='stopping')&&end===total){
+          children.push(previewBox);
+        }
         if(end<total){
           const edge=cached.laterEdge??el(document,'button','turn-work-edge turn-work-later');
           edge.type='button';edge.onclick=()=>cached.shift?.('later');
@@ -1931,7 +2036,15 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         }else cached.laterEdge=null;
         for(const entry of entries)if(!windowSet.has(entry)&&entry.node)entry.node=null;
         if(source.reasoningKey&&end!==total)reasoningNodesByKey.delete(source.reasoningKey);
-        patchChildren(cached.body,children);
+        const applyBody=()=>{
+          patchChildren(cached.tail,[]);
+          cached.tail.hidden=true;
+          delete cached.tail.dataset.hasEarlier;
+          delete cached.tail.dataset.hasQueued;
+          patchChildren(cached.body,children);
+        };
+        if(dockedPreviewGroup===cached||cached.body.contains?.(previewBox)||cached.tail.contains?.(previewBox))preservePreviewState(applyBody);
+        else applyBody();
         cached.node.dataset.workSteps=String(steps.length);
       };
       const shiftFoldWindow=(cached,direction)=>{
@@ -1965,7 +2078,9 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         }
         const anchorTop=anchor?.node?.getBoundingClientRect?.()?.top;
         cached.foldStart=nextStart;cached.foldEnd=nextEnd;
+        if(dockedPreviewGroup===cached&&nextEnd<total)restorePreviewHome();
         renderFoldBody(cached);
+        syncPreviewDock();
         if(foldPane&&anchor?.node&&typeof anchorTop==='number'){
           const nextTop=anchor.node.getBoundingClientRect?.()?.top;
           if(typeof nextTop==='number')scroller.scrollTop=Math.max(0,scroller.scrollTop+(nextTop-anchorTop));
@@ -2024,17 +2139,20 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
             cached.syncHeader?.(openNow);
             if(openNow){
               cached.render?.();
+              syncPreviewDock();
               lazyPreview.sync();
             }else{
               const activeEl=document.activeElement;
               const hadFocus=!!cached.source&&cached.source.entries.some(entry=>entry.node?.contains?.(activeEl));
               if(cached.source?.liveTail){
                 cached.renderTail?.();
+                syncPreviewDock();
                 lazyPreview.sync();
                 const keptFocus=!!cached.tail.contains?.(activeEl);
                 if(hadFocus&&!keptFocus)summary.focus?.({preventScroll:true});
               }else{
                 releaseGroup(cached);
+                syncPreviewDock();
                 lazyPreview.sync();
                 if(hadFocus)summary.focus?.({preventScroll:true});
               }
@@ -2092,6 +2210,7 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
         usedGroupKeys.add(spec.key);
         return cached.node;
       };
+      if(dockedPreviewGroup&&!isReasoningOnlyFrame(state.preview))restorePreviewHome();
       const shortClock=raw=>{
         const label=formatLocalTime(raw);
         const m=label&&label.match(/\b(\d{2}:\d{2})(?::\d{2})?\b/);

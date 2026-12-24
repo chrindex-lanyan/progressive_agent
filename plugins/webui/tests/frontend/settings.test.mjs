@@ -1476,7 +1476,7 @@ test('save posts the exact editable catalog and refreshes selectors with the san
   assert.equal(f.view.draft().providers.length, 2);
   const added = f.view.draft().providers[1];
   assert.equal(added.enabled, true);
-  assert.equal(added.models.length, 1);
+  assert.equal(added.models.length, 0);
   await f.view.save();
   const save = f.calls.find(call => call.method === 'provider.settings.save');
   assert.ok(save);
@@ -1686,12 +1686,83 @@ test('default selection handlers track renamed and deleted providers', async t =
   f.view.addProvider();
   const draft = f.view.draft();
   const added = draft.providers[1];
+  f.view.addModel(added.key);
   f.node('settings-default-provider').value = added.id;
   f.node('settings-default-model').value = added.models[0].id;
   f.view.defaultProviderChanged();
   assert.deepEqual(draft.default, {provider_id: added.id, model_id: added.models[0].id});
   f.view.deleteProvider(added.key);
   assert.equal(draft.default, null);
+});
+
+test('saving without a default model automatically selects the first enabled provider and model', async t => {
+  let savedCatalog = null;
+  const catalog = {
+    default: null,
+    providers: {
+      disabled_first: {
+        name: 'Disabled', enabled: false, profile: 'open_ai', base_url: 'https://disabled.example/v1',
+        api_key_env: '', api_key_file: '', connect_timeout_ms: 10000, idle_timeout_ms: 30000, total_timeout_ms: 120000,
+        headers: {}, proxy: null,
+        models: {m0: {wire_model: 'disabled-m', label: 'Disabled M', enabled: true, context_window: 32768,
+          max_output_tokens: 4096, vision: false, thinking: false, thinking_levels: [], default_thinking_level: null,
+          thinking_level_map: {}, tools: true}},
+      },
+      primary: {
+        name: 'Primary', enabled: true, profile: 'open_ai', base_url: 'https://primary.example/v1',
+        api_key_env: 'PRIMARY_KEY', api_key_file: '', connect_timeout_ms: 10000, idle_timeout_ms: 30000, total_timeout_ms: 120000,
+        headers: {}, proxy: null,
+        models: {
+          off: {wire_model: 'off-m', label: 'Off', enabled: false, context_window: 32768,
+            max_output_tokens: 4096, vision: false, thinking: false, thinking_levels: [], default_thinking_level: null,
+            thinking_level_map: {}, tools: true},
+          first_on: {wire_model: 'gpt-4o', label: 'GPT-4o', enabled: true, context_window: 32768,
+            max_output_tokens: 4096, vision: false, thinking: false, thinking_levels: [], default_thinking_level: null,
+            thinking_level_map: {}, tools: true},
+        },
+      },
+    },
+  };
+  let current = clone(catalog);
+  const f = fixture(t, (method, params) => {
+    if (method === 'provider.settings.get') {
+      return {catalog: clone(current), source: 'settings', defaults: clone(providerDefaults), limits: clone(providerLimits)};
+    }
+    if (method === 'provider.settings.save') {
+      savedCatalog = clone(params.catalog);
+      current = clone(params.catalog);
+      return {catalog: clone(sanitized), source: 'settings', defaults: clone(providerDefaults), limits: clone(providerLimits)};
+    }
+    throw new Error('unexpected ' + method);
+  });
+  await f.view.load();
+  assert.equal(f.view.draft().default, null);
+  f.view.updateProviderField(f.view.draft().providers[1].key, 'name', 'Primary Renamed');
+  await f.view.save();
+  assert.deepEqual(savedCatalog.default, {provider_id: 'primary', model_id: 'first_on'});
+  assert.deepEqual(f.view.draft().default, {provider_id: 'primary', model_id: 'first_on'});
+  assert.match(f.node('settings-status').textContent, /自动将「primary \/ first_on」设为默认模型/);
+
+  // A catalog with zero models saves cleanly with default=null instead of blocking.
+  let emptySaved = null;
+  const emptyStart = {default: null, providers: {}};
+  let emptyCurrent = clone(emptyStart);
+  const fEmpty = fixture(t, (method, params) => {
+    if (method === 'provider.settings.get') {
+      return {catalog: clone(emptyCurrent), source: 'config', defaults: clone(providerDefaults), limits: clone(providerLimits)};
+    }
+    if (method === 'provider.settings.save') {
+      emptySaved = clone(params.catalog);
+      emptyCurrent = clone(params.catalog);
+      return {catalog: clone(sanitized), source: 'settings', defaults: clone(providerDefaults), limits: clone(providerLimits)};
+    }
+    throw new Error('unexpected ' + method);
+  });
+  await fEmpty.view.load();
+  fEmpty.view.addProvider();
+  await fEmpty.view.save();
+  assert.equal(emptySaved.default, null);
+  assert.deepEqual(emptySaved.providers['provider-1'].models, {});
 });
 
 test('provider expected_revision is sent when the server supplies a content revision', async t => {
@@ -2215,9 +2286,10 @@ test('provider add/model templates come only from Core defaults and limits can w
   assert.equal(added.name, providerDefaults.provider.name);
   assert.equal(added.profile, providerDefaults.provider.profile);
   assert.equal(added.base_url, providerDefaults.provider.base_url);
+  assert.equal(added.models.length, 0);
+  f.view.addModel(added.key);
   assert.equal(added.models[0].wire_model, providerDefaults.model.wire_model);
   assert.equal(added.models[0].context_window, String(providerDefaults.model.context_window));
-  const model = f.view.draft().providers[0].models[0];
   f.view.addModel(f.view.draft().providers[0].key);
   assert.equal(f.view.draft().providers[0].models.at(-1).wire_model, providerDefaults.model.wire_model);
 
@@ -3091,7 +3163,7 @@ test('quick-add presets prefill provider templates and deleting a saved provider
   assert.equal(f.view.draft().providers.length, beforeCount + 1);
   assert.equal(added.profile, 'deep_seek');
   assert.equal(added.base_url, 'https://api.deepseek.com');
-  assert.equal(added.models[0].id, 'deepseek-chat');
+  assert.equal(added.models.length, 0);
   assert.match(f.node('settings-status').textContent, /DeepSeek/);
 
   const saved = f.view.draft().providers[0];

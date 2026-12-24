@@ -615,7 +615,7 @@ async function readSessionDiskUsage(){
       +' · 日志 '+diskMiB(usage.journal_bytes)
       +' · 附件与工具成果 '+diskMiB(usage.referenced_asset_bytes)+'（'+usage.referenced_asset_count+' 个文件）';
     if(hasRuntime)text+=' · 模型与运行资产 '+diskMiB(usage.runtime_asset_bytes)+'（'+usage.runtime_asset_count+' 个文件）';
-    if(usage.referenced_assets_complete===false)text+='。本次只统计了部分附件，运行资产尚未统计。';
+    if(usage.referenced_assets_complete===false)text+='。扫描未完成，附件、工具成果和运行资产可能未计全。';
     else if(partial)text+='。本次已扫描 '+diskMiB(usage.scanned_journal_bytes)+' / '+diskMiB(usage.journal_bytes)+' 日志，仍有运行资产未统计。';
     status('session-disk-status',text);
   }catch(error){

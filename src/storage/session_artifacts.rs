@@ -254,23 +254,23 @@ pub(crate) fn transcript_artifact_origins(
     projection.results
 }
 
-fn normalized_envelope(payload: &Value, message: &Value) -> Option<Value> {
-    if message["role"] != "tool" {
+pub(super) fn artifact_envelope(
+    event: &JournalEvent,
+    message: &Value,
+    max_content_bytes: usize,
+) -> Option<Value> {
+    if event.kind != "tool.result" || message["role"] != "tool" {
         return None;
     }
     let text = message["content"]
         .as_str()
-        .filter(|text| text.len() <= 1024 * 1024)?;
+        .filter(|text| text.len() <= max_content_bytes)?;
     let value: Value = serde_json::from_str(text).ok()?;
+    let payload = &event.payload;
     (value["status"] == payload["status"] && value["effect"] == payload["effect"]).then_some(value)
 }
-fn artifact_envelope(event: &JournalEvent, message: &Value) -> Option<Value> {
-    (event.kind == "tool.result")
-        .then(|| normalized_envelope(&event.payload, message))
-        .flatten()
-}
 pub(crate) fn transcript_artifacts(tool: &str, event: &JournalEvent, message: &Value) -> Value {
-    artifact_envelope(event, message).map_or_else(
+    artifact_envelope(event, message, 1024 * 1024).map_or_else(
         || json!({"version":1,"tool":tool,"items":[]}),
         |value| projected_artifacts(tool, &value),
     )

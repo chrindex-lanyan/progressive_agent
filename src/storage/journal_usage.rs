@@ -7,6 +7,7 @@ pub(crate) struct DiskUsage {
     file: File,
     journal_bytes: u64,
     assets: PathBuf,
+    messages: assets::WorkspaceAssets,
     db: Connection,
 }
 
@@ -31,6 +32,7 @@ impl Storage {
                 journal_bytes: metadata.len(),
                 file,
                 assets: self.asset_directory(),
+                messages: self.workspace_assets(),
                 db,
             })
         })()
@@ -52,9 +54,9 @@ impl DiskUsage {
         // workspace remains read-only, including when multiple sessions share a hash.
         self.db.execute_batch(
             "PRAGMA temp_store=FILE; PRAGMA temp.cache_size=-1024;
-             CREATE TEMP TABLE disk_usage_seen (sha TEXT PRIMARY KEY, size INTEGER NOT NULL) WITHOUT ROWID;",
+             CREATE TEMP TABLE disk_usage_seen (sha TEXT PRIMARY KEY, size INTEGER, attachment INTEGER NOT NULL) WITHOUT ROWID;",
         )?;
-        let mut referenced_assets_complete = true;
+        let mut inputs_complete = true;
         {
             let mut sources = self.db.prepare(
                 "SELECT j.value->>'$.asset.sha256', j.value->>'$.asset.bytes'
@@ -63,12 +65,12 @@ impl DiskUsage {
             )?;
             let mut rows = sources.query([&id])?;
             let mut register = self.db.prepare(
-                "INSERT INTO temp.disk_usage_seen VALUES(?1,?2)
+                "INSERT INTO temp.disk_usage_seen VALUES(?1,?2,1)
                           ON CONFLICT(sha) DO UPDATE SET size=MAX(size,excluded.size)",
             )?;
             while let Some(row) = rows.next()? {
                 if stop() {
-                    referenced_assets_complete = false;
+                    inputs_complete = false;
                     break;
                 }
                 if let (Ok(sha), Ok(size)) = (row.get::<_, String>(0), row.get::<_, u64>(1)) {
@@ -76,23 +78,22 @@ impl DiskUsage {
                 }
             }
         }
-        let (attachment_count, attachment_bytes): (u64, u64) = self.db.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(size),0) FROM temp.disk_usage_seen",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+        // A later tool result can promote a previously observed runtime asset.
+        // Missing files keep a NULL size and do not contribute to either total.
+        let mut seen = self.db.prepare(
+            "INSERT INTO temp.disk_usage_seen VALUES(?1,NULL,?2)
+             ON CONFLICT(sha) DO UPDATE SET attachment=1 WHERE excluded.attachment > attachment",
         )?;
-        let mut seen = self
+        let mut measure = self
             .db
-            .prepare("INSERT OR IGNORE INTO temp.disk_usage_seen VALUES(?1,?2)")?;
-        let mut runtime_bytes = 0u64;
-        let mut runtime_count = 0u64;
-        let mut account = |v: &Value| -> Result<()> {
+            .prepare("UPDATE temp.disk_usage_seen SET size=?2 WHERE sha=?1")?;
+        let mut account = |v: &Value, attachment: bool| -> Result<()> {
             let asset: AssetRef = serde_json::from_value(v.clone())?;
             ensure!(
                 Storage::validate_asset_reference(&asset).is_ok(),
                 "invalid stored asset reference"
             );
-            if seen.execute(params![&asset.sha256, asset.bytes])? == 0 {
+            if seen.execute(params![&asset.sha256, attachment])? == 0 {
                 return Ok(());
             }
             let path = self.assets.join(&asset.sha256);
@@ -102,8 +103,7 @@ impl DiskUsage {
                 Err(err) => return Err(err.into()),
             };
             crate::storage::assets::check_asset_metadata(&path, &named)?;
-            runtime_bytes += named.len();
-            runtime_count += 1;
+            measure.execute(params![&asset.sha256, named.len()])?;
             Ok(())
         };
 
@@ -111,7 +111,7 @@ impl DiskUsage {
         let mut line = Vec::new();
         let mut scanned = 0u64;
         let mut next_seq = 1u64;
-        while referenced_assets_complete && scanned < self.journal_bytes && !stop() {
+        while inputs_complete && scanned < self.journal_bytes && !stop() {
             line.clear();
             let n = (&mut reader)
                 .take((MAX_LINE_BYTES + 1) as u64)
@@ -126,16 +126,26 @@ impl DiskUsage {
                 event.session_id == self.session && event.seq.parse::<u64>()? == next_seq,
                 "unexpected journal session or sequence at byte {scanned}"
             );
-            direct_assets(&event, &mut account)?;
+            direct_assets(&event, &mut |asset| account(asset, false))?;
+            tool_artifacts(&event, &self.messages, &mut |asset| account(asset, true))?;
             next_seq += 1;
             scanned += n as u64;
         }
-        let complete = referenced_assets_complete && scanned == self.journal_bytes;
+        let complete = inputs_complete && scanned == self.journal_bytes;
+        let totals = |attachment: bool| -> rusqlite::Result<(u64, u64)> {
+            self.db.query_row(
+                "SELECT COUNT(size), COALESCE(SUM(size),0) FROM temp.disk_usage_seen WHERE attachment=?1",
+                [attachment],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        };
+        let (attachment_count, attachment_bytes) = totals(true)?;
+        let (runtime_count, runtime_bytes) = totals(false)?;
         Ok(json!({
             "session_id":self.session, "journal_bytes":self.journal_bytes,
             "referenced_asset_bytes":attachment_bytes,"referenced_asset_count":attachment_count,
             "runtime_asset_bytes":runtime_bytes,"runtime_asset_count":runtime_count,
-            "referenced_assets_complete":referenced_assets_complete, "runtime_assets_complete":complete,"scanned_journal_bytes":scanned,
+            "referenced_assets_complete":complete, "runtime_assets_complete":complete,"scanned_journal_bytes":scanned,
             "estimated_bytes":self.journal_bytes+attachment_bytes+runtime_bytes
         }))
     }
@@ -185,9 +195,40 @@ fn direct_assets(event: &JournalEvent, add: &mut impl FnMut(&Value) -> Result<()
     {
         add(v)?;
     }
-    if event.kind == "job.finished"
-        && let Some(values) = p.pointer("/result/artifacts").and_then(Value::as_array)
-    {
+    Ok(())
+}
+
+fn tool_artifacts(
+    event: &JournalEvent,
+    messages: &assets::WorkspaceAssets,
+    add: &mut impl FnMut(&Value) -> Result<()>,
+) -> Result<()> {
+    let p = &event.payload;
+    let envelope;
+    let result = match event.kind.as_str() {
+        "job.finished" => &p["result"],
+        "tool.result" => {
+            let loaded;
+            let message = if let Some(message) = p.get("message") {
+                message
+            } else if let Some(reference) = p.get("message_asset").filter(|v| !v.is_null()) {
+                let asset: AssetRef = serde_json::from_value(reference.clone())?;
+                loaded = serde_json::from_slice(&messages.read(&asset)?)?;
+                &loaded
+            } else {
+                return Ok(());
+            };
+            // A stored tool preview may exceed the transcript display limit.
+            let Some(value) = session_artifacts::artifact_envelope(event, message, MAX_ASSET_BYTES)
+            else {
+                return Ok(());
+            };
+            envelope = value;
+            &envelope
+        }
+        _ => return Ok(()),
+    };
+    if let Some(values) = result["artifacts"].as_array() {
         for entry in values {
             if let Some(v) = entry.get("asset") {
                 add(v)?;

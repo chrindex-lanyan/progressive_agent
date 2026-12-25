@@ -58,6 +58,147 @@ fn recording_registry(catalog: ProviderCatalog) -> (ProviderRegistry, Arc<Mutex<
     (registry, calls)
 }
 
+fn v2_provider() -> ProviderDefinition {
+    ProviderDefinition {
+        profile: Profile::OpenAi,
+        base_url: "https://example.org/private".into(),
+        plugin: Some("fixture".into()),
+        provider_version: Some(2),
+        account_ref: Some("demo".into()),
+        models: BTreeMap::from([("small".into(), ModelDefinition::default())]),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn account_requires_an_explicit_semantic_route_and_cannot_enable_key_only_tools() {
+    for invalid in [
+        ProviderDefinition {
+            provider_version: None,
+            ..v2_provider()
+        },
+        ProviderDefinition {
+            provider_version: Some(9),
+            ..v2_provider()
+        },
+        ProviderDefinition {
+            plugin: None,
+            ..v2_provider()
+        },
+        ProviderDefinition {
+            profile: Profile::DeepSeek,
+            plugin: Some("deepseek".into()),
+            ..v2_provider()
+        },
+        ProviderDefinition {
+            account_ref: Some("bad alias".into()),
+            ..v2_provider()
+        },
+        ProviderDefinition {
+            api_key_file: std::env::temp_dir().join("test").display().to_string(),
+            ..v2_provider()
+        },
+        ProviderDefinition {
+            web_search: true,
+            ..v2_provider()
+        },
+    ] {
+        let mut catalog = catalog();
+        catalog.providers.insert("first".into(), invalid);
+        assert!(catalog.validate().is_err());
+    }
+}
+
+#[tokio::test]
+async fn v2_account_lives_on_the_plugin_route_and_skips_http_management() {
+    let mut plugin: PluginProviderDeclaration = serde_json::from_value(json!({
+        "id":"fixture","protocol":"open_ai"
+    }))
+    .unwrap();
+    plugin.program = Some(crate::plugin_registry::ProviderProgram {
+        id: "fixture".into(),
+        directory: Default::default(),
+        command: "never_launched".into(),
+        args: vec![],
+    });
+    let mut saved = catalog();
+    saved.providers.insert("first".into(), v2_provider());
+    let selected = selection("first", "small");
+    let (registry, calls) = recording_registry(saved.clone());
+    assert!(registry.resolve(&selected).is_err());
+    registry.set_provider_plugins(std::slice::from_ref(&plugin));
+    let described = &registry.describe()["providers"]["first"];
+    assert_eq!(described["provider_version"], 2);
+    assert_eq!(described["api_key_env"], "");
+    assert!(described.get("account_ref").is_none());
+    let active = registry.resolve(&selected).unwrap();
+    let alias = active.config.provider_v2.as_ref().unwrap();
+    assert_eq!(alias.account_ref.as_deref(), Some("demo"));
+    assert!(alias.key_ref_sha256.is_none());
+    assert!(active.config.api_key_env.is_empty());
+    assert!(active.client.plugin_transport.get("api_key").is_none());
+    assert_eq!(active.client.plugin_transport["account_ref"], "demo");
+    assert_eq!(active.client.endpoint.path(), "/private");
+    assert_eq!(
+        registry.compatible_selections(&active.config).as_slice(),
+        std::slice::from_ref(&selected)
+    );
+    let mut other = active.config.clone();
+    other.provider_v2.as_mut().unwrap().account_ref = Some("replacement".into());
+    assert!(registry.compatible_selections(&other).is_empty());
+    assert!(
+        registry
+            .probe(&selected, CancellationToken::new())
+            .await
+            .is_err()
+    );
+    let params = DiscoverModelsParams {
+        provider_id: "first".into(),
+        profile: None,
+        base_url: None,
+        api_key: None,
+    };
+    assert!(
+        registry
+            .discover(params, CancellationToken::new())
+            .await
+            .is_err()
+    );
+    assert!(calls.lock().unwrap().is_empty());
+
+    saved.providers.get_mut("first").unwrap().account_ref = None;
+    let (api, calls) = recording_registry(saved.clone());
+    api.set_provider_plugins(&[plugin]);
+    let keyed = api.resolve(&selected).unwrap();
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    assert_eq!(keyed.client.plugin_transport["api_key"], SECRET);
+    assert!(keyed.client.plugin_transport.get("account_ref").is_none());
+    assert!(api.compatible_selections(&active.config).is_empty());
+    let route = keyed.config.provider_v2.as_ref().unwrap();
+    assert_eq!(route.key_ref_sha256.as_ref().unwrap().len(), 64);
+    assert!(
+        !serde_json::to_string(&keyed.config)
+            .unwrap()
+            .contains(SECRET)
+    );
+    let old_env = saved.providers["first"].api_key_env.clone();
+    for file in [
+        None,
+        Some(std::env::temp_dir().join("ref-test").display().to_string()),
+    ] {
+        let mut changed = saved.clone();
+        let provider = changed.providers.get_mut("first").unwrap();
+        if let Some(path) = file {
+            provider.api_key_file = path;
+        } else {
+            provider.api_key_env = format!("{old_env}_NEW");
+        }
+        let (changed, calls) = recording_registry(changed);
+        assert!(changed.compatible_selections(&keyed.config).is_empty());
+        assert!(calls.lock().unwrap().is_empty());
+    }
+}
+
 #[test]
 fn construction_description_and_compatibility_are_pure() {
     let (registry, calls) = recording_registry(catalog());

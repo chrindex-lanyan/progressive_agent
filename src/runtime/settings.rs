@@ -222,6 +222,9 @@ fn settings_file_warning(settings: &ProviderSettings) -> Option<&'static str> {
 /// wins, otherwise the 0600 key file is inspected, otherwise the provider is
 /// considered unreferenced.
 fn credential_state(provider: &ProviderDefinition) -> &'static str {
+    if provider.account_ref.is_some() {
+        return "plugin_account";
+    }
     if !provider.api_key_env.is_empty()
         && std::env::var(&provider.api_key_env).is_ok_and(|value| !value.trim().is_empty())
     {

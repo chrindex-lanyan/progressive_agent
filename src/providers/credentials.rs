@@ -55,8 +55,9 @@ impl Ord for FileIdentity {
 }
 
 /// Credential identity participating in the client cache key.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum CredentialFingerprint {
+    PluginAccount,
     /// An environment reference. The secret value is deliberately not part of
     /// the identity: a live client keeps the credential it was built with, as
     /// before, while a file reference has its own observable identity.
@@ -68,37 +69,9 @@ pub(crate) enum CredentialFingerprint {
 impl fmt::Debug for CredentialFingerprint {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::PluginAccount => formatter.write_str("CredentialFingerprint::PluginAccount"),
             Self::Environment => formatter.write_str("CredentialFingerprint::Environment"),
             Self::File(_) => formatter.write_str("CredentialFingerprint::File { .. }"),
-        }
-    }
-}
-
-impl PartialEq for CredentialFingerprint {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Environment, Self::Environment) => true,
-            (Self::File(left), Self::File(right)) => left == right,
-            _ => false,
-        }
-    }
-}
-
-impl Eq for CredentialFingerprint {}
-
-impl PartialOrd for CredentialFingerprint {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for CredentialFingerprint {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        match (self, other) {
-            (Self::Environment, Self::Environment) => std::cmp::Ordering::Equal,
-            (Self::Environment, Self::File(_)) => std::cmp::Ordering::Less,
-            (Self::File(_), Self::Environment) => std::cmp::Ordering::Greater,
-            (Self::File(left), Self::File(right)) => left.cmp(right),
         }
     }
 }
@@ -106,6 +79,8 @@ impl Ord for CredentialFingerprint {
 /// One selected credential source after precedence has been applied. Inspection
 /// performs metadata checks only; the secret is materialized on a cache miss.
 pub(crate) enum CredentialSource {
+    /// The account alias belongs to the immutable catalog, no secret lookup in Core.
+    PluginAccount,
     Environment {
         value: String,
     },
@@ -118,6 +93,7 @@ pub(crate) enum CredentialSource {
 impl fmt::Debug for CredentialSource {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::PluginAccount => formatter.write_str("CredentialSource::PluginAccount"),
             Self::Environment { .. } => formatter.write_str("CredentialSource::Environment { .. }"),
             Self::File { .. } => formatter.write_str("CredentialSource::File { .. }"),
         }
@@ -149,6 +125,7 @@ impl CredentialSource {
 
     pub(crate) fn fingerprint(&self) -> CredentialFingerprint {
         match self {
+            Self::PluginAccount => CredentialFingerprint::PluginAccount,
             Self::Environment { .. } => CredentialFingerprint::Environment,
             Self::File { identity, .. } => CredentialFingerprint::File(*identity),
         }
@@ -158,6 +135,10 @@ impl CredentialSource {
     /// a validation or description path.
     pub(crate) fn materialize(self) -> Result<Credential, RpcError> {
         match self {
+            Self::PluginAccount => Ok(Credential {
+                value: String::new(),
+                fingerprint: CredentialFingerprint::PluginAccount,
+            }),
             Self::Environment { value } => Ok(Credential {
                 value,
                 fingerprint: CredentialFingerprint::Environment,

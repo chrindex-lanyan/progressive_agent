@@ -14,6 +14,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 pub use super::chat::{HeaderValueSource, ProxyConfig, TransportConfig};
 use super::chat::{Profile, ProviderConfig, ProviderError, fail};
@@ -63,6 +64,12 @@ pub struct ProviderDefinition {
     pub profile: Profile,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plugin: Option<String>,
+    /// Explicit protocol opt-in. Unversioned catalogs keep v1 and their original digest.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_version: Option<u16>,
+    /// Non-secret alias of a plugin-managed account, never an API credential.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_ref: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub web_search: bool,
     #[serde(
@@ -95,6 +102,8 @@ impl Default for ProviderDefinition {
             enabled: true,
             profile: c.profile,
             plugin: None,
+            provider_version: None,
+            account_ref: None,
             web_search: false,
             web_search_policy: None,
             base_url: c.base_url,
@@ -369,7 +378,29 @@ impl ProviderDefinition {
             profile: self.profile,
             base_url: self.base_url.clone(),
             model: model.wire_model.clone(),
-            api_key_env: self.api_key_env.clone(),
+            provider_v2: self
+                .plugin
+                .as_ref()
+                .filter(|_| self.provider_version == Some(2))
+                .map(|plugin| pa_plugin_protocol::provider::v2::Route {
+                    plugin: plugin.clone(),
+                    account_ref: self.account_ref.clone(),
+                    // Bind replay to configured references, never to secret bytes or to the
+                    // current availability of an environment variable during offline replay.
+                    key_ref_sha256: self.account_ref.is_none().then(|| {
+                        let digest = Sha256::new()
+                            .chain_update(self.api_key_env.as_bytes())
+                            .chain_update([0])
+                            .chain_update(self.api_key_file.as_bytes())
+                            .finalize();
+                        format!("{digest:x}")
+                    }),
+                }),
+            api_key_env: if self.account_ref.is_some() {
+                String::new()
+            } else {
+                self.api_key_env.clone()
+            },
             max_output_tokens: model.output_tokens.unwrap_or_else(|| {
                 let fallback = model.max_output_tokens.min(DEFAULT_OUTPUT_TOKENS);
                 if model.max_output_source == MaxOutputSource::DefaultFallback {
@@ -418,13 +449,20 @@ impl ProviderDefinition {
             .iter()
             .map(|(id, model)| (id, model.sanitized()))
             .collect();
-        json!({ "name": self.name, "enabled": self.enabled, "profile": self.profile,
+        let mut value = json!({ "name": self.name, "enabled": self.enabled, "profile": self.profile,
             "plugin":self.plugin,"web_search":self.web_search,
             "base_url": "[redacted; use configured endpoint]", "api_key_env": self.api_key_env,
             "api_key_file_configured": !self.api_key_file.is_empty(),
             "connect_timeout_ms": self.connect_timeout_ms, "idle_timeout_ms": self.idle_timeout_ms,
             "total_timeout_ms": self.total_timeout_ms,
-            "transport": self.transport().sanitized(), "models": models })
+            "transport": self.transport().sanitized(), "models": models });
+        if let Some(version) = self.provider_version {
+            value["provider_version"] = json!(version);
+        }
+        if self.account_ref.is_some() {
+            value["api_key_env"] = json!("");
+        }
+        value
     }
 }
 
@@ -593,6 +631,21 @@ impl ProviderCatalog {
             };
             if !valid_route {
                 return Err(fail("configuration", "invalid_preset_plugin"));
+            }
+            if let Some(version) = provider.provider_version
+                && (version != 2
+                    || provider.profile != Profile::OpenAi
+                    || provider.plugin.is_none())
+            {
+                return Err(fail("configuration", "invalid_provider_version"));
+            }
+            if let Some(alias) = &provider.account_ref
+                && (provider.provider_version != Some(2)
+                    || !valid_id(alias)
+                    || !provider.api_key_file.is_empty()
+                    || provider.web_search)
+            {
+                return Err(fail("configuration", "invalid_provider_account"));
             }
             let config = provider.config(&ModelDefinition::default());
             config.validate()?;
@@ -917,6 +970,12 @@ impl ProviderCatalog {
         }
         let provider = ProviderDefinition {
             name: "Legacy provider".into(),
+            plugin: config
+                .provider_v2
+                .as_ref()
+                .map(|route| route.plugin.clone()),
+            provider_version: config.provider_v2.as_ref().map(|_| 2),
+            account_ref: config.provider_v2.and_then(|route| route.account_ref),
             profile: config.profile,
             base_url: config.base_url,
             api_key_env: config.api_key_env,

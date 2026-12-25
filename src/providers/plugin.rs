@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use futures_util::StreamExt;
-use pa_plugin_protocol::provider::{Event, InferenceRequest, VERSION};
+use pa_plugin_protocol::provider::{Event, InferenceRequest, VERSION, v2};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -99,14 +99,19 @@ pub(super) enum Operation<'a> {
 pub(super) enum Chunk<'a> {
     Legacy(&'a [u8]),
     Semantic(Event),
+    Ordered(v2::Event),
     End,
 }
 
 impl Operation<'_> {
     fn initialize(&self) -> Value {
         let mut params = json!({"protocol_version":1});
-        if matches!(self, Self::Inference { .. }) {
-            params["provider_versions"] = json!([VERSION]);
+        if let Self::Inference { config, .. } = self {
+            params["provider_versions"] = if config.provider_v2.is_some() {
+                json!([v2::VERSION])
+            } else {
+                json!([VERSION])
+            };
         }
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":params})
     }
@@ -139,6 +144,20 @@ impl Operation<'_> {
             };
             return has(method).then_some(method).ok_or_else(invalid);
         };
+        if let Some(binding) = &config.provider_v2 {
+            if result["provider_version"] != v2::VERSION
+                || !has("provider.infer")
+                || route.id() != binding.plugin
+            {
+                return Err(invalid());
+            }
+            // Local route binding is part of the snapshot, not the plugin payload.
+            body.as_object_mut()
+                .ok_or_else(invalid)?
+                .remove("scope_sha256");
+            params["request"] = body;
+            return Ok("provider.infer");
+        }
         match result.get("provider_version") {
             None if *route == Route::DeepSeek && has("provider.complete") => {
                 params["body"] = body;
@@ -218,6 +237,7 @@ where
             .map_err(|_| fail("transport", "plugin_write"))?;
         let hello = next_frame(&mut lines, idle).await?;
         let method = operation.prepare(route, &hello, &mut params)?;
+        let ordered = hello["result"]["provider_version"] == v2::VERSION;
         let request =
             serde_json::to_vec(&json!({"jsonrpc":"2.0","id":2,"method":method,"params":params}))
                 .map_err(|_| fail("configuration", "plugin_request_encoding"))?;
@@ -250,9 +270,14 @@ where
                 && frame["params"]["request_id"] == 2
                 && frame.get("id").is_none()
             {
-                let event = serde_json::from_value(frame["params"]["event"].take())
-                    .map_err(|_| fail("protocol", "plugin_event"))?;
-                on_chunk(Chunk::Semantic(event))?;
+                let value = frame["params"]["event"].take();
+                let chunk = if ordered {
+                    serde_json::from_value(value).map(Chunk::Ordered)
+                } else {
+                    serde_json::from_value(value).map(Chunk::Semantic)
+                }
+                .map_err(|_| fail("protocol", "plugin_event"))?;
+                on_chunk(chunk)?;
             } else if frame["method"] == "provider.stream"
                 && method == "provider.complete"
                 && frame["params"]["request_id"] == 2

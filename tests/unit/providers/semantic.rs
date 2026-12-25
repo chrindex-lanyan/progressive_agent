@@ -4,6 +4,9 @@ use super::*;
 use axum::{Json, Router, body::Body, routing::post};
 use futures_util::stream;
 
+#[path = "subscription.rs"]
+mod subscription;
+
 async fn fixture(sse: String, keep_open: bool) -> (ChatClient, Value, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client = ChatClient::new(

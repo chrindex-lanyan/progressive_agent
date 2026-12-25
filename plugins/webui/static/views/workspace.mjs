@@ -528,6 +528,7 @@ export function explainRunFailure(run, events) {
     else if (failure.code==='context_window_exceeded') message='模型服务商判定主请求超出上下文窗口。请缩短输入或换用更大的上下文窗口。';
     else if (status===413) message='模型服务商拒绝了主请求的大小。请缩短输入后重试。';
     else if (status===400||status===422) message='模型服务商不接受本次请求。请核对模型协议、输入和模型能力。';
+    else if (failure.code==='plugin_session_expired') message='服务商的远程会话已过期，本地历史已保留。请新建会话或切换模型继续。';
     else if (failure.code==='responses_empty_output') message='Responses 请求已结束，未收到正文或工具调用。请核对输出用量和思考挡位，或切换模型后恢复。';
     else if (failure.code==='continuation_missing_visible_output') message='模型续接缺少完整的正文或工具调用。已保留原会话，请检查网关转发的输出项是否完整。';
     else if (failure.code==='duplicate_input_item_id') message='Responses 会话历史中仍有重复的输出项 ID，本次请求未发送。请保留原会话，可先在新会话中继续。不要重复执行已完成的工具。';
@@ -2693,7 +2694,8 @@ export function createWorkspaceView(state,onSelect,imageViews=null,artifactViews
     $('delete-btn').disabled=!state.capabilities.has('session.delete')||!e.manage||e.life==='deleted'||blocked;
     $('restore-btn').disabled=!state.capabilities.has('session.restore')||!e.manage||e.active||blocked;
     $('export-btn').disabled=$('export-btn').disabled||!session||state.busy.has('export');
-    $('model-probe-btn').disabled=!state.capabilities.has('provider.test')||!binding||state.busy.has('probe');
+    $('model-probe-btn').disabled=!state.capabilities.has('provider.test')||!binding
+      ||bindingProvider?.provider_version===2||state.busy.has('probe');
     sessions(header);
   }
   return {render,renderPreviewFrame,syncRunActions,sessions,search,catalog,models,clearTranscript,focusTitle:()=>titles?.focus()};

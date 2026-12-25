@@ -1,0 +1,336 @@
+//! Exercise a real child process with no HTTP endpoint, key or account.
+use super::*;
+use crate::journal::ModelSelection;
+use crate::plugin_registry::PluginRegistry;
+use crate::providers::{
+    catalog::{ModelDefinition, ProviderCatalog, ProviderDefinition},
+    continuation,
+    registry::ProviderRegistry,
+};
+use std::sync::Arc;
+
+use crate::providers::subscription_fixture::install;
+
+fn client(plugins: &PluginRegistry, account: &str) -> Arc<ChatClient> {
+    let selection = ModelSelection {
+        provider_id: "alias".into(),
+        model_id: "default".into(),
+    };
+    let mut catalog = ProviderCatalog::default();
+    catalog.providers.insert(
+        selection.provider_id.clone(),
+        ProviderDefinition {
+            profile: Profile::OpenAi,
+            base_url: "https://example.org/api".into(),
+            plugin: Some("fixture".into()),
+            provider_version: Some(2),
+            account_ref: Some(account.into()),
+            api_key_env: String::new(),
+            models: BTreeMap::from([(
+                selection.model_id.clone(),
+                ModelDefinition {
+                    wire_model: "alpha".into(),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        },
+    );
+    let registry = ProviderRegistry::with_test_lookup(
+        catalog,
+        Arc::new(|_| panic!("subscription attempted API key lookup")),
+    )
+    .unwrap();
+    let rows = plugins.enabled_provider_plugins();
+    registry
+        .validate_plugin_changes(&ProviderCatalog::default(), &rows)
+        .unwrap();
+    registry.set_provider_plugins(&rows);
+    registry.resolve(&selection).unwrap().client
+}
+
+fn tools() -> [Value; 1] {
+    [json!({"type":"function","function":{"name":"read","parameters":{"type":"object"}}})]
+}
+
+fn subscription(account: &str) -> ProviderConfig {
+    ProviderConfig {
+        profile: Profile::OpenAi,
+        base_url: "https://example.org/api".into(),
+        model: "alpha".into(),
+        api_key_env: String::new(),
+        provider_v2: Some(v2::Route {
+            plugin: "fixture".into(),
+            account_ref: Some(account.into()),
+            key_ref_sha256: None,
+        }),
+        ..Default::default()
+    }
+}
+
+fn assistant(body: &Value, cursor: &str, call: bool) -> Value {
+    let mut view = Collector::new(Profile::OpenAi);
+    let mut output = semantic_v2::Output::new(body).unwrap();
+    let reply = if call {
+        v2::Block::ToolCall {
+            id: "call1".into(),
+            name: "read".into(),
+            arguments: "{}".into(),
+        }
+    } else {
+        v2::Block::Text {
+            text: "previous answer".into(),
+        }
+    };
+    for block in [
+        reply,
+        v2::Block::Continuation {
+            data: json!(cursor),
+        },
+    ] {
+        output
+            .event(&mut view, v2::Event::Block { block }, None)
+            .unwrap();
+    }
+    view.apply_finish(if call { "tool_calls" } else { "stop" })
+        .unwrap();
+    view.done = true;
+    let mut response = view.complete().unwrap();
+    output.bind(&mut response).unwrap();
+    response.message
+}
+
+fn follow_up(config: &ProviderConfig, mut history: Vec<Value>, checkpoint_history: usize) {
+    let project = |messages: &[Value]| {
+        build_request_for_snapshot(
+            config,
+            messages,
+            &tools(),
+            true,
+            crate::providers::responses::ProjectionOptions {
+                checkpoint_history,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    history.push(json!({"role":"user","content":"read"}));
+    let first = project(&history);
+    assert!(!first.to_string().contains("old-cursor"));
+    history.push(assistant(&first, "new-cursor", true));
+    history.push(json!({"role":"tool","tool_call_id":"call1","content":"file data"}));
+    let next = project(&history);
+    let messages = next["messages"].as_array().unwrap();
+    assert_eq!(
+        messages[..history.len() - 2],
+        first["messages"].as_array().unwrap()[..]
+    );
+    assert_eq!(
+        messages[history.len() - 2]["blocks"][1],
+        json!({"type":"continuation","data":"new-cursor"})
+    );
+    assert_eq!(messages.last().unwrap()["blocks"][0]["id"], "call1");
+}
+
+#[test]
+fn switching_accounts_keeps_subsequent_tool_continuation() {
+    let mut history = vec![json!({"role":"user","content":"hello"})];
+    let first = build_request(&subscription("account-a"), &history, &tools()).unwrap();
+    history.push(assistant(&first, "old-cursor", false));
+    follow_up(&subscription("account-b"), history, 0);
+}
+
+#[test]
+fn checkpoint_excludes_system_and_preserves_new_tool_continuation() {
+    let config = subscription("demo");
+    let mut history = vec![
+        json!({"role":"system","content":"assistant"}),
+        json!({"role":"user","content":"first"}),
+        json!({"role":"assistant","content":"earlier reply"}),
+        json!({"role":"user","content":"next"}),
+    ];
+    let first = build_request(&config, &history, &tools()).unwrap();
+    history.push(assistant(&first, "old-cursor", false));
+    let view = crate::compaction::view_with_l2_summary(&history, 2, "summary", None, &config);
+    let checkpoint_history = view.len() - 1;
+    follow_up(&config, view, checkpoint_history);
+}
+
+async fn first_turn(client: &ChatClient, prompt: &str) -> Vec<Value> {
+    let user = json!({"role":"user","content":prompt});
+    let body = client
+        .build_request(std::slice::from_ref(&user), &tools())
+        .unwrap();
+    let digest = crate::compaction::digest(&serde_json::to_vec(&body).unwrap());
+    let response = client
+        .complete(body, CancellationToken::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(response.finish_reason, "tool_calls");
+    assert_eq!(response.usage.unwrap()["total_tokens"], 17);
+    let message = response.message;
+    assert_eq!(message["content"], "Reading now.");
+    assert_eq!(message["reasoning_content"], "Checked the file name.");
+    assert_eq!(message["tool_calls"].as_array().unwrap().len(), 1);
+    assert_eq!(message["tool_calls"][0]["id"], "call1");
+    continuation::validate_message(&message).unwrap();
+    continuation::validate_metadata(&message, &response.metadata).unwrap();
+    continuation::validate_response(&message, &client.config, &digest).unwrap();
+    vec![
+        user,
+        message,
+        json!({"role":"tool","tool_call_id":"call1","content":"file data"}),
+    ]
+}
+
+#[tokio::test]
+#[ignore = "requires Node.js for the independent subscription plugin"]
+async fn ordered_blocks_survive_reopen_and_account_change_drops_private_state() {
+    let (_tmp, plugins) = install("v2");
+    let original = client(&plugins, "demo");
+    let history = first_turn(&original, "read").await;
+    let request = original.build_request(&history, &tools()).unwrap();
+    let saved = serde_json::to_vec(&history).unwrap();
+    drop(original);
+    let messages: Vec<Value> = serde_json::from_slice(&saved).unwrap();
+    let reopened = client(&plugins, "demo");
+    let rebuilt = reopened.build_request(&messages, &tools()).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&request).unwrap(),
+        serde_json::to_vec(&rebuilt).unwrap()
+    );
+    let second = reopened
+        .complete(rebuilt, CancellationToken::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(second.message["content"], "received");
+    assert!(!crate::compaction::has_provider_continuation(
+        std::slice::from_ref(&second.message)
+    ));
+    continuation::validate_metadata(&second.message, &second.metadata).unwrap();
+    let changed = client(&plugins, "replacement");
+    assert!(
+        changed
+            .complete_with_admission(
+                request,
+                CancellationToken::new(),
+                None,
+                Some(&|| panic!("an earlier account's request reached admission")),
+            )
+            .await
+            .is_err()
+    );
+    let err = changed.build_request(&messages, &tools()).unwrap_err();
+    assert_eq!(err.code(), "continuation_configuration_changed");
+    let mut switched = reopened.config.clone();
+    switched.model = "beta".into();
+    assert_eq!(
+        build_request(&switched, &messages, &tools())
+            .unwrap_err()
+            .code(),
+        "continuation_configuration_changed"
+    );
+    let clean = build_request_with_fallback(&changed.config, &messages, &tools(), true).unwrap();
+    assert!(!clean.to_string().contains("private-channel"));
+    let response = changed
+        .complete(clean, CancellationToken::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(response.message["content"], "received");
+    assert_eq!(serde_json::to_vec(&messages).unwrap(), saved);
+}
+
+#[tokio::test]
+#[ignore = "requires Node.js for the independent subscription plugin"]
+async fn summary_replaces_the_completed_turn_without_replaying_its_cursor() {
+    let (_tmp, plugins) = install("v2");
+    let client = client(&plugins, "demo");
+    let mut history = first_turn(&client, "read").await;
+    let entry = crate::compaction::l2_summary_entry(
+        &history[1],
+        uuid::Uuid::new_v4(),
+        "2",
+        "model.response",
+    );
+    assert!(entry["message"].get(continuation::FIELD).is_none());
+    assert_eq!(entry["message"]["tool_calls"][0]["id"], "call1");
+    let request = client.build_request(&history, &tools()).unwrap();
+    let response = client
+        .complete(request, CancellationToken::new(), None)
+        .await
+        .unwrap();
+    history.push(response.message);
+    history.insert(0, json!({"role":"system","content":"assistant"}));
+    history.push(json!({"role":"user","content":"continue"}));
+    let view = crate::compaction::view_with_l2_summary(
+        &history,
+        4,
+        "summary of read",
+        None,
+        &client.config,
+    );
+    let request = client.build_request(&view, &tools()).unwrap();
+    let next = client
+        .complete(request, CancellationToken::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(next.message["content"], "resumed");
+}
+
+#[tokio::test]
+#[ignore = "requires Node.js for the independent subscription plugin"]
+async fn expired_private_session_is_not_retried() {
+    let (_tmp, plugins) = install("v2");
+    let client = client(&plugins, "demo");
+    let messages = first_turn(&client, "expired").await;
+    let request = client.build_request(&messages, &tools()).unwrap();
+    let error = client
+        .complete(request, CancellationToken::new(), None)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.code(), "plugin_session_expired");
+    assert_eq!(error.retry_policy(), RetryPolicy::Never);
+}
+
+#[tokio::test]
+#[ignore = "requires Node.js for the independent subscription plugin"]
+async fn cancellation_during_preview_stops_one_shot_plugin() {
+    let (_tmp, plugins) = install("v2");
+    let client = client(&plugins, "demo");
+    let request = client
+        .build_request(&[json!({"role":"user","content":"wait"})], &[])
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let (result, ()) = tokio::join!(client.complete(request, cancel.clone(), Some(tx)), async {
+        let preview = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(preview["message"]["content"], "partial");
+        cancel.cancel();
+    });
+    assert_eq!(result.err().unwrap().code(), "cancelled");
+}
+
+#[tokio::test]
+#[ignore = "requires Node.js for the independent subscription plugin"]
+async fn subscription_refuses_v1_before_admission() {
+    let (_tmp, plugins) = install("old");
+    let client = client(&plugins, "demo");
+    let request = client
+        .build_request(&[json!({"role":"user","content":"read"})], &tools())
+        .unwrap();
+    let error = client
+        .complete_with_admission(
+            request,
+            CancellationToken::new(),
+            None,
+            Some(&|| panic!("v1 unexpectedly admitted an account request")),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.code(), "plugin_handshake");
+}

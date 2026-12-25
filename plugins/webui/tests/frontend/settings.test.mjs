@@ -287,6 +287,15 @@ function profileSelect(f) {
 test('editable catalog round trip preserves all contract and transport fields', () => {
   assert.deepEqual(toEditableCatalog(fromEditableCatalog(clone(editable))), editable);
 });
+test('editing a saved v2 provider retains its plugin route and account alias', () => {
+  const catalog = clone(editable);
+  Object.assign(catalog.providers.legacy, {profile:'open_ai', plugin:'fixture',
+    provider_version:2, account_ref:'dev', api_key_env:'', api_key_file:''});
+  const draft = fromEditableCatalog(catalog);
+  draft.providers[0].name = 'Renamed';
+  catalog.providers.legacy.name = 'Renamed';
+  assert.deepEqual(toEditableCatalog(draft), catalog);
+});
 test('default catalog passes local validation', () => {
   assert.deepEqual(validateDraft(fromEditableCatalog(clone(editable)), providerLimits), []);
 });
@@ -367,6 +376,21 @@ function manifestMatrix(levels = ['high', 'low']) {
     thinking:{mode:levels.length ? 'deepseek' : 'unsupported', efforts:levels, mapping:{implicit_efforts:levels}}};
   return {...thinkingMatrix, unsupported_behavior:'reject', profiles:[profile], plugins:[plugin]};
 }
+
+test('plugin account settings keep model editing but hide API credentials and HTTP actions', async t => {
+  const catalog = clone(editable), matrix = clone(thinkingMatrix);
+  matrix.plugins = [{id:'fixture',profile:'open_ai',web_search:true,web_extract:true,
+    thinking:{mode:'unsupported',efforts:[]}}];
+  Object.assign(catalog.providers.legacy, {profile:'open_ai', plugin:'fixture',
+    provider_version:2, account_ref:'demo', api_key_env:'', api_key_file:''});
+  const {f,field} = thinkingFixture(t,catalog,matrix);
+  await f.view.load();
+  assert.match(f.node('settings-providers').textContent,/插件账号 · demo/);
+  assert.ok(field('wire_model'));
+  for (const id of ['api-key','api_key_env','api_key_file','web_search','discover','test']) {
+    assert.equal(field(id),undefined,id);
+  }
+});
 
 test('a second semantic provider gets its own preset, search and effort choices', async t => {
   const matrix = clone(thinkingMatrix);

@@ -14,9 +14,7 @@ use super::catalog::{
     ModelCapabilities, ProviderCatalog, ProviderDefinition, ResolvedModel, valid_id,
 };
 use super::chat::fail;
-use super::chat::{
-    ChatClient, Profile, ProviderConfig, ProviderError, TransportConfig, endpoint_path,
-};
+use super::chat::{ChatClient, Profile, ProviderConfig, ProviderError, TransportConfig};
 use super::credentials::{CredentialFingerprint, CredentialSource};
 use super::discovery::{self, DiscoverModelsParams, DiscoveryReport};
 use super::plugin::Route;
@@ -325,7 +323,11 @@ impl ProviderRegistry {
             let Some(plugin) = &provider.plugin else {
                 continue;
             };
-            let old = old.filter(|old| old.plugin == provider.plugin);
+            let old = old.filter(|old| {
+                old.plugin == provider.plugin
+                    && old.provider_version == provider.provider_version
+                    && old.account_ref == provider.account_ref
+            });
             let caps = plugins
                 .iter()
                 .find(|row| &row.id == plugin && row.profile == provider.profile);
@@ -496,12 +498,17 @@ impl ProviderRegistry {
         // reference wins when it currently resolves to a non-blank value,
         // otherwise the key file's identity decides whether the cached client is
         // still valid. Inspection never reads the secret.
-        let source = CredentialSource::select(
-            &resolved.config.api_key_env,
-            &resolved.api_key_file,
-            self.key_lookup.as_ref(),
-        )?;
-        let route = self.plugin_route(&self.catalog.providers[&selection.provider_id])?;
+        let provider = &self.catalog.providers[&selection.provider_id];
+        let route = self.plugin_route(provider)?;
+        let source = if provider.account_ref.is_some() {
+            CredentialSource::PluginAccount
+        } else {
+            CredentialSource::select(
+                &resolved.config.api_key_env,
+                &resolved.api_key_file,
+                self.key_lookup.as_ref(),
+            )?
+        };
         let mut key = cache_key(selection, source.fingerprint());
         key.route = route.clone();
         if let Some(client) = self.cached(&key)? {
@@ -639,6 +646,7 @@ impl ProviderRegistry {
                     continue;
                 };
                 if resolved.config.profile == previous.profile
+                    && resolved.config.provider_v2 == previous.provider_v2
                     && resolved.config.model == previous.model
                     && normalized_endpoint(&resolved.config).as_ref() == Some(&previous_endpoint)
                 {
@@ -655,6 +663,17 @@ impl ProviderRegistry {
         selection: &ModelSelection,
         cancel: CancellationToken,
     ) -> Result<Value, RpcError> {
+        if self
+            .catalog
+            .providers
+            .get(&selection.provider_id)
+            .is_some_and(|p| p.provider_version == Some(2))
+        {
+            return Err(configuration_error(fail(
+                "unsupported",
+                "plugin_probe_unavailable",
+            )));
+        }
         let active = self.resolve(selection)?;
         let report = active
             .client
@@ -690,6 +709,12 @@ impl ProviderRegistry {
             return Err(discovery_parameter_error("invalid_provider_id"));
         }
         let saved = self.catalog.providers.get(&provider_id);
+        if saved.is_some_and(|provider| provider.provider_version == Some(2)) {
+            return Err(configuration_error(fail(
+                "unsupported",
+                "plugin_discovery_unavailable",
+            )));
+        }
         let draft = match (profile, base_url) {
             (None, None) => None,
             (Some(profile), Some(base_url)) => {
@@ -852,15 +877,9 @@ fn provider_error(code: i64, message: &'static str, error: ProviderError) -> Rpc
 }
 
 fn normalized_endpoint(config: &ProviderConfig) -> Option<reqwest::Url> {
-    // Validate even unknown historic URLs, including scheme/userinfo/query and
-    // fragment restrictions. Then reuse the wire client's exact path rule so a
-    // migration candidate can never be computed from a different endpoint than
-    // the one an inference request would use (PC-001: a bare Anthropic origin).
+    // Migration must use exactly the endpoint the selected adapter will send to.
     config.validate().ok()?;
-    let mut url = reqwest::Url::parse(&config.base_url).ok()?;
-    let path = endpoint_path(config.profile, url.path());
-    url.set_path(&path);
-    Some(url)
+    config.endpoint().ok()
 }
 
 #[cfg(test)]

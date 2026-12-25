@@ -174,6 +174,16 @@ fn collect_inline_image_part(part: &Value, count: &mut u64, b64_ascii_bytes: &mu
 fn collect_inline_image_base64(body: &Value, count: &mut u64, b64_ascii_bytes: &mut u64) {
     if let Some(messages) = body.get("messages").and_then(Value::as_array) {
         for msg in messages {
+            if let Some(blocks) = msg.get("blocks").and_then(Value::as_array) {
+                for block in blocks {
+                    if block["type"] == "image"
+                        && let Some(data) = block["data_base64"].as_str()
+                    {
+                        *count = count.saturating_add(1);
+                        *b64_ascii_bytes = b64_ascii_bytes.saturating_add(data.len() as u64);
+                    }
+                }
+            }
             if let Some(parts) = msg.get("content").and_then(Value::as_array) {
                 for part in parts {
                     if part.get("type").and_then(Value::as_str) == Some("tool_result") {

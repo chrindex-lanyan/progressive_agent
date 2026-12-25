@@ -692,6 +692,7 @@ export function fromEditableCatalog(catalog, defaults = {}) {
       enabled: boolOf(rawProvider.enabled, boolOf(providerDefaults.enabled, true)),
       profile: textOf(rawProvider.profile, textOf(providerDefaults.profile)),
       plugin: textOf(rawProvider.plugin), web_search: rawProvider.web_search === true,
+      provider_version: rawProvider.provider_version, account_ref: rawProvider.account_ref,
       web_search_policy: searchPolicy(rawProvider.web_search_policy),
       base_url: textOf(rawProvider.base_url, textOf(providerDefaults.base_url)),
       api_key_env: textOf(rawProvider.api_key_env, textOf(providerDefaults.api_key_env)),
@@ -777,7 +778,10 @@ export function toEditableCatalog(draft) {
       total_timeout_ms: Number(provider.total_timeout_ms),
       headers: parseHeadersText(provider.headersText), proxy: parseProxyText(provider.proxyText),
       models};
-    if (provider.plugin) catalog.providers[textOf(provider.id)].plugin = provider.plugin;
+    const entry = catalog.providers[textOf(provider.id)];
+    if (provider.plugin) entry.plugin = provider.plugin;
+    if (provider.provider_version != null) entry.provider_version = provider.provider_version;
+    if (provider.account_ref != null) entry.account_ref = provider.account_ref;
     if (provider.web_search) catalog.providers[textOf(provider.id)].web_search = true;
     const policy = searchPolicy(provider.web_search_policy);
     if (provider.enabled && provider.web_search && policy) catalog.providers[textOf(provider.id)].web_search_policy = policy;
@@ -1492,7 +1496,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     }
     const provider = draft.providers.find(item => item.key === providerKey);
     const dialog = $('settings-discovery-dialog');
-    if (!provider || !dialog) return false;
+    if (!provider || provider.provider_version === 2 || !dialog) return false;
     cancelAutoDiscovery();
     discoveryGeneration += 1;
     clearDiscoveryKey();
@@ -1662,7 +1666,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     if (activeTab !== 'provider' || discovery) return false;
     if (!modelDiscoverySupported(state) || !plain(providerDefaults?.model)) return false;
     const provider = draft.providers.find(item => item.key === providerKey);
-    if (!provider || provider.models.length > 0) return false;
+    if (!provider || provider.provider_version === 2 || provider.models.length > 0) return false;
     if (newProviderKeys.get(providerKey)?.unconfirmedBaseUrl) {
       status('settings-status', '请先确认接口地址，再点击「发现模型」或手动「添加模型」。');
       return false;
@@ -1894,6 +1898,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     } catch { return false; }
   }
   function credentialIndicator(provider) {
+    if (provider.account_ref) return {tone:'is-ok',label:'插件账号 · ' + provider.account_ref};
     const env = typeof provider.api_key_env === 'string' ? provider.api_key_env.trim() : '';
     const file = typeof provider.api_key_file === 'string' ? provider.api_key_file.trim() : '';
     const saved = savedProviderTargets.get(provider.id);
@@ -2154,133 +2159,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     if (['id','wire_model','label'].includes(field)) providerViews.get(provider.key)?.updateCount();
     recomputeDirty();
   }
-  function providerNode(provider, {canEditCredentials, canDiscoverModels}) {
-    const card = el(doc, 'section', 'settings-provider' + (provider.key === railProviderKey ? ' is-active' : ''));
-    card.dataset.providerKey = provider.key;
-    const collapsed = collapsedProviders.has(provider.key);
-    const head = el(doc, 'header', 'settings-provider-head');
-    const identity = el(doc, 'div', 'settings-provider-identity');
-    const title = el(doc, 'h3');
-    const toggle = el(doc, 'button', 'settings-provider-toggle');
-    const nameLabel = el(doc, 'span');
-    toggle.append(nameLabel);
-    title.append(toggle);
-    const dot = el(doc, 'span', 'settings-credential-dot');
-    dot.id = 'settings-provider-' + provider.key + '-credential-summary';
-    dot.setAttribute?.('role', 'img');
-    syncCredentialDot(provider, dot);
-    const titleRow = el(doc, 'div', 'settings-provider-title');
-    titleRow.append(title, dot);
-    identity.append(titleRow);
-    const badges = el(doc, 'div', 'settings-provider-badges');
-    const disabledBadge = el(doc, 'span', 'badge is-warn', '已停用');
-    badges.append(disabledBadge);
-    const profileTag = PROFILE_SHORT_LABELS[provider.profile];
-    const profileBadge = el(doc, 'span', 'badge', profileTag);
-    const modelJump = el(doc, 'select', 'settings-model-jump');
-    modelJump.setAttribute('aria-label','定位模型');
-    modelJump.title = '定位模型';
-    modelJump.onchange = () => {
-      const target = modelViews.get(provider.key + '\u0000' + modelJump.value);
-      modelJump.value = '';
-      if (!target) return;
-      setCollapsed(false);
-      target.setCollapsed(false);
-      target.toggle.focus({preventScroll:true});
-      target.card.scrollIntoView?.({block:'start'});
-    };
-    badges.append(profileBadge, modelJump);
-    const probeInfo = probeStates.get(provider.key);
-    if (probeInfo?.text) badges.append(el(doc, 'span', 'badge ' + (probeInfo.kind || ''), probeInfo.text));
-    identity.append(badges);
-    const actions = el(doc, 'div', 'settings-provider-actions');
-    toggle.type = 'button';
-    toggle.id = fieldId(provider, 'toggle');
-    toggle.setAttribute('aria-expanded', String(!collapsed));
-    toggle.setAttribute('aria-controls', 'settings-provider-body-' + provider.key);
-    function updateTitle() {
-      const name = provider.name || provider.id || '未命名服务商';
-      nameLabel.textContent = name;
-      toggle.title = name;
-      toggle.setAttribute('aria-label', (collapsedProviders.has(provider.key) ? '展开服务商 ' : '收起服务商 ') + name);
-      profileBadge.hidden = !profileTag || profileTag === name;
-      disabledBadge.hidden = provider.enabled !== false;
-    }
-    updateTitle();
-    function setCollapsed(next) {
-      if (next) collapsedProviders.add(provider.key);
-      else collapsedProviders.delete(provider.key);
-      updateTitle();
-      toggle.setAttribute('aria-expanded', String(!next));
-      body.hidden = next;
-    }
-    toggle.onclick = () => {
-      const next = !body.hidden;
-      setCollapsed(next);
-      if (!next) selectRailProvider(provider.key);
-    };
-    const discover = el(doc, 'button', 'settings-discovery-open', '发现模型');
-    discover.type = 'button';
-    discover.id = fieldId(provider, 'discover');
-    discover.setAttribute('aria-haspopup', 'dialog');
-    discover.setAttribute('aria-controls', 'settings-discovery-dialog');
-    discover.disabled = !canDiscoverModels;
-    discover.title = discover.disabled
-      ? '服务端不支持发现模型；服务商设置仍可保存'
-      : '显式向该服务商请求模型列表（仅管理 GET；不推理、不自动重试、不自动保存）';
-    discover.onclick = () => { openDiscovery(provider.key); };
-    actions.append(discover);
-    if (probeProvider && canProbeProvider() && !newProviderKeys.has(provider.key)) {
-      const targetModel = provider.models.find(m => m.enabled !== false && m.id) ?? provider.models.find(m => m.id);
-      const probe = el(doc, 'button', 'settings-provider-test', probeStates.get(provider.key)?.busy ? '测试中…' : '测试连接');
-      probe.type = 'button';
-      probe.id = fieldId(provider, 'test');
-      probe.disabled = !targetModel || !!probeStates.get(provider.key)?.busy || busy !== null;
-      probe.title = targetModel ? '使用已保存配置测试该服务商连通性（不调用推理）' : '请先添加并保存至少一个模型';
-      probe.onclick = () => { void testSavedProvider(provider.key); };
-      actions.append(probe);
-    }
-    if (newProviderKeys.has(provider.key)) {
-      const cancel = el(doc, 'button', 'settings-cancel-new', '取消新增');
-      cancel.type = 'button'; cancel.id = fieldId(provider, 'cancel');
-      cancel.setAttribute('aria-label', '取消新增服务商 ' + (provider.name || provider.id || '未命名'));
-      cancel.onclick = () => cancelNewProvider(provider.key);
-      actions.append(cancel);
-    } else {
-      const remove = el(doc, 'button', 'danger settings-delete', '删除服务商');
-      remove.type = 'button'; remove.id = fieldId(provider, 'delete');
-      remove.setAttribute('aria-label', '删除服务商 ' + (provider.name || provider.id || '未命名'));
-      remove.onclick = () => deleteProvider(provider.key);
-      actions.append(remove);
-    }
-    if (canEditCredentials) {
-      const clear = el(doc, 'button', 'settings-clear-credentials', clearCredentialKeys.has(provider.key) ? '保存时清除密钥' : '清除已保存密钥');
-      clear.type = 'button'; clear.id = fieldId(provider, 'clear-credentials');
-      clear.onclick = () => clearProviderCredentials(provider.key);
-      actions.append(clear);
-    }
-    head.append(identity, actions); card.append(head);
-    const body = el(doc, 'div', 'settings-provider-body');
-    body.id = 'settings-provider-body-' + provider.key;
-    body.hidden = collapsed;
-    const setup = el(doc, 'div', 'settings-provider-setup');
-    const modelsColumn = el(doc, 'div', 'settings-provider-models');
-    const grid = el(doc, 'div', 'settings-grid');
-    textField(grid, fieldId(provider, 'id'), '服务商 ID', provider.id,
-      value => updateProviderField(provider.key, 'id', value), {hint: '字母、数字、点、下划线或连字符。', maxLength: limitValue(providerLimits, 'max_id_bytes')});
-    textField(grid, fieldId(provider, 'name'), '显示名称', provider.name,
-      value => updateProviderField(provider.key, 'name', value), {maxLength: limitValue(providerLimits, 'max_label_bytes')});
-    const profileChoices = [['deep_seek', 'DeepSeek 原生'], ['open_ai', 'OpenAI 兼容'],
-      ['open_ai_responses', 'OpenAI Responses'], ['anthropic_messages', 'Anthropic Messages']];
-    if (provider.profile && !profileChoices.some(([value]) => value === provider.profile)) {
-      profileChoices.push([provider.profile, '未知协议（原值：' + provider.profile + '）']);
-    }
-    selectField(grid, fieldId(provider, 'profile'), '协议类型', provider.profile,
-      profileChoices, value => updateProviderField(provider.key, 'profile', value));
-    textField(grid, fieldId(provider, 'base_url'), '接口地址', provider.base_url,
-      value => updateProviderField(provider.key, 'base_url', value),
-      {placeholder: 'https://api.example.com/v1', maxLength: limitValue(providerLimits, 'max_base_url_bytes'),
-       hint: 'Anthropic 可只填域名；自定义网关填完整路径。'});
+  function renderApiKey(grid, provider, canEditCredentials, canDiscoverModels) {
     let pastePending = false, pasteTimer = null;
     const clearOwnPasteTimer = () => {
       if (pasteTimer !== null) {
@@ -2335,6 +2214,141 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
         pasteTimers.add(pasteTimer);
       });
     }
+  }
+  function providerNode(provider, {canEditCredentials, canDiscoverModels}) {
+    const protocolV2 = provider.provider_version === 2;
+    canDiscoverModels = canDiscoverModels && !protocolV2;
+    const card = el(doc, 'section', 'settings-provider' + (provider.key === railProviderKey ? ' is-active' : ''));
+    card.dataset.providerKey = provider.key;
+    const collapsed = collapsedProviders.has(provider.key);
+    const head = el(doc, 'header', 'settings-provider-head');
+    const identity = el(doc, 'div', 'settings-provider-identity');
+    const title = el(doc, 'h3');
+    const toggle = el(doc, 'button', 'settings-provider-toggle');
+    const nameLabel = el(doc, 'span');
+    toggle.append(nameLabel);
+    title.append(toggle);
+    const dot = el(doc, 'span', 'settings-credential-dot');
+    dot.id = 'settings-provider-' + provider.key + '-credential-summary';
+    dot.setAttribute?.('role', 'img');
+    syncCredentialDot(provider, dot);
+    const titleRow = el(doc, 'div', 'settings-provider-title');
+    titleRow.append(title, dot);
+    identity.append(titleRow);
+    const badges = el(doc, 'div', 'settings-provider-badges');
+    const disabledBadge = el(doc, 'span', 'badge is-warn', '已停用');
+    badges.append(disabledBadge);
+    const profileTag = protocolV2 ? 'PA v2' : PROFILE_SHORT_LABELS[provider.profile];
+    const profileBadge = el(doc, 'span', 'badge', profileTag);
+    const modelJump = el(doc, 'select', 'settings-model-jump');
+    modelJump.setAttribute('aria-label','定位模型');
+    modelJump.title = '定位模型';
+    modelJump.onchange = () => {
+      const target = modelViews.get(provider.key + '\u0000' + modelJump.value);
+      modelJump.value = '';
+      if (!target) return;
+      setCollapsed(false);
+      target.setCollapsed(false);
+      target.toggle.focus({preventScroll:true});
+      target.card.scrollIntoView?.({block:'start'});
+    };
+    badges.append(profileBadge, modelJump);
+    const probeInfo = probeStates.get(provider.key);
+    if (probeInfo?.text) badges.append(el(doc, 'span', 'badge ' + (probeInfo.kind || ''), probeInfo.text));
+    identity.append(badges);
+    const actions = el(doc, 'div', 'settings-provider-actions');
+    toggle.type = 'button';
+    toggle.id = fieldId(provider, 'toggle');
+    toggle.setAttribute('aria-expanded', String(!collapsed));
+    toggle.setAttribute('aria-controls', 'settings-provider-body-' + provider.key);
+    function updateTitle() {
+      const name = provider.name || provider.id || '未命名服务商';
+      nameLabel.textContent = name;
+      toggle.title = name;
+      toggle.setAttribute('aria-label', (collapsedProviders.has(provider.key) ? '展开服务商 ' : '收起服务商 ') + name);
+      profileBadge.hidden = !profileTag || profileTag === name;
+      disabledBadge.hidden = provider.enabled !== false;
+    }
+    updateTitle();
+    function setCollapsed(next) {
+      if (next) collapsedProviders.add(provider.key);
+      else collapsedProviders.delete(provider.key);
+      updateTitle();
+      toggle.setAttribute('aria-expanded', String(!next));
+      body.hidden = next;
+    }
+    toggle.onclick = () => {
+      const next = !body.hidden;
+      setCollapsed(next);
+      if (!next) selectRailProvider(provider.key);
+    };
+    const discover = el(doc, 'button', 'settings-discovery-open', '发现模型');
+    discover.type = 'button';
+    discover.id = fieldId(provider, 'discover');
+    discover.setAttribute('aria-haspopup', 'dialog');
+    discover.setAttribute('aria-controls', 'settings-discovery-dialog');
+    discover.disabled = !canDiscoverModels;
+    discover.title = discover.disabled
+      ? '服务端不支持发现模型；服务商设置仍可保存'
+      : '显式向该服务商请求模型列表（仅管理 GET；不推理、不自动重试、不自动保存）';
+    discover.onclick = () => { openDiscovery(provider.key); };
+    if (!protocolV2) actions.append(discover);
+    if (!protocolV2 && probeProvider && canProbeProvider() && !newProviderKeys.has(provider.key)) {
+      const targetModel = provider.models.find(m => m.enabled !== false && m.id) ?? provider.models.find(m => m.id);
+      const probe = el(doc, 'button', 'settings-provider-test', probeStates.get(provider.key)?.busy ? '测试中…' : '测试连接');
+      probe.type = 'button';
+      probe.id = fieldId(provider, 'test');
+      probe.disabled = !targetModel || !!probeStates.get(provider.key)?.busy || busy !== null;
+      probe.title = targetModel ? '使用已保存配置测试该服务商连通性（不调用推理）' : '请先添加并保存至少一个模型';
+      probe.onclick = () => { void testSavedProvider(provider.key); };
+      actions.append(probe);
+    }
+    if (newProviderKeys.has(provider.key)) {
+      const cancel = el(doc, 'button', 'settings-cancel-new', '取消新增');
+      cancel.type = 'button'; cancel.id = fieldId(provider, 'cancel');
+      cancel.setAttribute('aria-label', '取消新增服务商 ' + (provider.name || provider.id || '未命名'));
+      cancel.onclick = () => cancelNewProvider(provider.key);
+      actions.append(cancel);
+    } else {
+      const remove = el(doc, 'button', 'danger settings-delete', '删除服务商');
+      remove.type = 'button'; remove.id = fieldId(provider, 'delete');
+      remove.setAttribute('aria-label', '删除服务商 ' + (provider.name || provider.id || '未命名'));
+      remove.onclick = () => deleteProvider(provider.key);
+      actions.append(remove);
+    }
+    if (canEditCredentials && !provider.account_ref) {
+      const clear = el(doc, 'button', 'settings-clear-credentials', clearCredentialKeys.has(provider.key) ? '保存时清除密钥' : '清除已保存密钥');
+      clear.type = 'button'; clear.id = fieldId(provider, 'clear-credentials');
+      clear.onclick = () => clearProviderCredentials(provider.key);
+      actions.append(clear);
+    }
+    head.append(identity, actions); card.append(head);
+    const body = el(doc, 'div', 'settings-provider-body');
+    body.id = 'settings-provider-body-' + provider.key;
+    body.hidden = collapsed;
+    const setup = el(doc, 'div', 'settings-provider-setup');
+    const modelsColumn = el(doc, 'div', 'settings-provider-models');
+    const grid = el(doc, 'div', 'settings-grid');
+    textField(grid, fieldId(provider, 'id'), '服务商 ID', provider.id,
+      value => updateProviderField(provider.key, 'id', value), {hint: '字母、数字、点、下划线或连字符。', maxLength: limitValue(providerLimits, 'max_id_bytes')});
+    textField(grid, fieldId(provider, 'name'), '显示名称', provider.name,
+      value => updateProviderField(provider.key, 'name', value), {maxLength: limitValue(providerLimits, 'max_label_bytes')});
+    const profileChoices = [['deep_seek', 'DeepSeek 原生'], ['open_ai', 'OpenAI 兼容'],
+      ['open_ai_responses', 'OpenAI Responses'], ['anthropic_messages', 'Anthropic Messages']];
+    if (provider.profile && !profileChoices.some(([value]) => value === provider.profile)) {
+      profileChoices.push([provider.profile, '未知协议（原值：' + provider.profile + '）']);
+    }
+    if (protocolV2) {
+      grid.append(el(doc, 'span', 'badge', 'PA v2 · ' + provider.plugin));
+    } else selectField(grid, fieldId(provider, 'profile'), '协议类型', provider.profile,
+      profileChoices, value => updateProviderField(provider.key, 'profile', value));
+    textField(grid, fieldId(provider, 'base_url'), '接口地址', provider.base_url,
+      value => updateProviderField(provider.key, 'base_url', value),
+      {placeholder: 'https://api.example.com/v1', maxLength: limitValue(providerLimits, 'max_base_url_bytes'),
+       hint: 'Anthropic 可只填域名；自定义网关填完整路径。'});
+    if (provider.account_ref) {
+      grid.append(el(doc, 'span', 'badge', '插件账号 · ' + provider.account_ref));
+    } else renderApiKey(grid, provider, canEditCredentials, canDiscoverModels);
     // Provider switches are one coherent block instead of loose grid cells.
     const behaviors = el(doc, 'div', 'settings-toggle-group');
     const behaviorsTitle = el(doc, 'p', 'settings-toggle-group-title', '行为与开关');
@@ -2345,7 +2359,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     const plugins = adapterPlugins(adapterCapabilities, provider.profile);
     const routes = plugins ?? (provider.profile === 'deep_seek' && providerDefaults?.preset_plugins?.includes('deepseek')
       ? [{id:'deepseek', web_search:true}] : []);
-    if (routes.length || provider.plugin) {
+    if (!protocolV2 && (routes.length || provider.plugin)) {
       const pluginLabel = id => id === 'deepseek' ? 'DeepSeek 预置插件' : id + ' 插件';
       const choices = [['', '内置 Chat 适配'], ...routes.map(row => [row.id, pluginLabel(row.id)])];
       if (provider.plugin && !routes.some(row => row.id === provider.plugin)) {
@@ -2356,7 +2370,7 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     }
     const searchPlugins = searchRoutes(routes, provider.profile, provider.plugin);
     const searchable = searchPlugins.some(row => row.web_search === true);
-    if (searchable || provider.web_search) {
+    if (!provider.account_ref && (searchable || provider.web_search)) {
       const extract = searchPlugins.some(row => row.web_search === true && row.web_extract === true);
       const help = extract ? '搜索和网页提取共用该服务商。提取时将完整网址交给该服务商，每次单独审批。搜索授权仅适用于搜索。'
         : '允许通过该服务商搜索网页。';
@@ -2385,13 +2399,15 @@ export function createSettingsView(state, {rpc, refreshCatalog = () => {}, onPro
     advanced.append(timeoutGrid);
     const credentialAdvanced = el(doc, 'details', 'settings-advanced settings-subadvanced');
     credentialAdvanced.append(el(doc, 'summary', '', '环境变量/文件来源与代理'));
-    textField(credentialAdvanced, fieldId(provider, 'api_key_env'), 'API 密钥 环境变量名', provider.api_key_env,
-      value => updateProviderField(provider.key, 'api_key_env', value),
-      {hint: '只存变量名；直填密钥优先。'});
-    textField(credentialAdvanced, fieldId(provider, 'api_key_file'), 'API 密钥 文件', provider.api_key_file,
-      value => updateProviderField(provider.key, 'api_key_file', value),
-      {placeholder: '/run/secrets/provider.key', maxLength: limitValue(providerLimits, 'max_api_key_file_bytes'),
-       hint: '只存绝对路径，权限须为 0600；直填密钥优先。'});
+    if (!provider.account_ref) {
+      textField(credentialAdvanced, fieldId(provider, 'api_key_env'), 'API 密钥 环境变量名', provider.api_key_env,
+        value => updateProviderField(provider.key, 'api_key_env', value),
+        {hint: '只存变量名；直填密钥优先。'});
+      textField(credentialAdvanced, fieldId(provider, 'api_key_file'), 'API 密钥 文件', provider.api_key_file,
+        value => updateProviderField(provider.key, 'api_key_file', value),
+        {placeholder: '/run/secrets/provider.key', maxLength: limitValue(providerLimits, 'max_api_key_file_bytes'),
+         hint: '只存绝对路径，权限须为 0600；直填密钥优先。'});
+    }
     textareaField(credentialAdvanced, fieldId(provider, 'headersText'), '请求头 JSON', provider.headersText,
       value => updateProviderField(provider.key, 'headersText', value),
       '仅支持 { "value_env": "变量名" }。');

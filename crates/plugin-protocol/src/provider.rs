@@ -6,6 +6,8 @@ use serde_json::{Map, Value};
 
 use crate::inference_error::StreamError;
 
+pub mod v2;
+
 pub const VERSION: u16 = 1;
 pub const MAX_EVENT_BYTES: usize = 1024 * 1024;
 

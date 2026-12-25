@@ -3,9 +3,11 @@
 //! Native Rust preset DeepSeek provider and web search plugin.
 //!
 //! Speaks the bounded stdio JSON-RPC 2.0 protocol expected by Core:
-//! one managed process handles `initialize` followed by one `provider.complete`
-//! or `web.search` operation. Core retains retries, approvals, credentials,
+//! one managed process handles `initialize` followed by one `provider.infer`,
+//! legacy `provider.complete` or `web.search` operation. Core retains retries, approvals, credentials,
 //! total deadlines, and process cancellation.
+
+mod inference;
 
 use std::collections::HashSet;
 use std::process::ExitCode;
@@ -16,6 +18,7 @@ use futures_util::StreamExt;
 use pa_plugin_protocol::inference_error::{
     InferenceCode, InferenceErrorBody, error_body_timeout, retry_after,
 };
+use pa_plugin_protocol::provider::{Event, VERSION};
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -120,16 +123,27 @@ where
     if init_method != Some("initialize") || protocol_version != Some(1) {
         return Err(PluginError::code("protocol_version"));
     }
+    let semantic = init["params"]["provider_versions"]
+        .as_array()
+        .is_some_and(|versions| versions.iter().any(|v| v == VERSION));
+    let mut capabilities = vec!["provider.complete", "web.search"];
+    if semantic {
+        capabilities.push("provider.infer");
+    }
+    let mut result = json!({
+        "protocol_version": 1,
+        "name": "deepseek",
+        "capabilities": capabilities,
+    });
+    if semantic {
+        result["provider_version"] = VERSION.into();
+    }
     emit(
         writer,
         &json!({
             "jsonrpc": "2.0",
             "id": init_id,
-            "result": {
-                "protocol_version": 1,
-                "name": "deepseek",
-                "capabilities": ["provider.complete", "web.search"],
-            },
+            "result": result,
         }),
     )
     .await?;
@@ -142,7 +156,8 @@ where
         .and_then(Value::as_object)
         .ok_or_else(|| PluginError::code("invalid_request"))?;
     let result = match request.get("method").and_then(Value::as_str) {
-        Some("provider.complete") => complete(params, id, writer).await?,
+        Some("provider.infer") if semantic => complete(params, id, writer, true).await?,
+        Some("provider.complete") => complete(params, id, writer, false).await?,
         Some("web.search") => search(params).await?,
         _ => return Err(PluginError::code("unknown_method")),
     };
@@ -445,22 +460,37 @@ async fn complete<W: AsyncWrite + Unpin>(
     params: &Map<String, Value>,
     request_id: i64,
     writer: &mut W,
+    semantic: bool,
 ) -> Result<Value, PluginError> {
-    let body = params
-        .get("body")
-        .and_then(Value::as_object)
-        .ok_or_else(|| PluginError::code("invalid_request"))?;
-    if body.get("stream") != Some(&Value::Bool(true)) {
-        return Err(PluginError::code("invalid_request"));
-    }
+    let encoded = if semantic {
+        inference::encode_request(params)?
+    } else {
+        let body = params
+            .get("body")
+            .filter(|body| body["stream"] == true)
+            .ok_or_else(|| PluginError::code("invalid_request"))?;
+        serde_json::to_vec(body).map_err(|_| PluginError::code("invalid_request"))?
+    };
     let transport = parse_transport(params)?;
-    let encoded = serde_json::to_vec(body).map_err(|_| PluginError::code("invalid_request"))?;
-    // Optional error classification must not consume the Core's first-frame
-    // timeout: a slow error body must not turn a known 400 into a retry.
-    let deadline = tokio::time::Instant::now() + error_body_timeout(transport.idle_timeout);
+    let mut events = semantic.then(|| inference::Stream::new(request_id));
+    let started = tokio::time::Instant::now();
     let response = send_post(&transport, encoded).await?;
-    if response.status() != reqwest::StatusCode::OK {
-        return Err(inference_error(response, deadline).await);
+    if !response.status().is_success()
+        || (!semantic && response.status() != reqwest::StatusCode::OK)
+    {
+        // The gateway may queue the request before returning headers. Only
+        // v1 can refresh Core's idle window before reading the error body.
+        let probe_start = if let Some(events) = &events {
+            events.send(writer, Event::Progress).await?;
+            tokio::time::Instant::now()
+        } else {
+            started
+        };
+        return Err(inference_error(
+            response,
+            probe_start + error_body_timeout(transport.idle_timeout),
+        )
+        .await);
     }
 
     let mut stream = response.bytes_stream();
@@ -477,6 +507,12 @@ async fn complete<W: AsyncWrite + Unpin>(
         if total > MAX_BODY {
             return Err(PluginError::code("response_too_large"));
         }
+        if let Some(events) = &mut events {
+            if events.push(writer, &chunk).await? {
+                break;
+            }
+            continue;
+        }
         for piece in chunk.chunks(STREAM_CHUNK_BYTES) {
             let encoded_chunk = base64::engine::general_purpose::STANDARD.encode(piece);
             emit(
@@ -492,6 +528,9 @@ async fn complete<W: AsyncWrite + Unpin>(
             )
             .await?;
         }
+    }
+    if let Some(events) = events {
+        events.finish(writer).await?;
     }
     Ok(json!({ "stream_end": true }))
 }

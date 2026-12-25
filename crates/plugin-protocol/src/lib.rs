@@ -3,6 +3,8 @@
 pub mod inference_error;
 #[cfg(feature = "loopback")]
 pub mod loopback;
+pub mod provider;
+pub mod sse;
 pub mod workspace;
 
 use serde::{Deserialize, Serialize};

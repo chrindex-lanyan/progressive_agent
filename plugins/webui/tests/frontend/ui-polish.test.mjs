@@ -402,6 +402,9 @@ test('inspector uses an icon toggle and workspace files precede session tools', 
   assert.match(toggle, /inspector-toggle-icon/);
   assert.doesNotMatch(toggle, />会话工具/);
   assert.ok(html.indexOf('id="inspector-space-files"') < html.indexOf('id="inspector-space-session"'));
+  assert.match(styles, /:root\[data-style="material-design"\]\[data-desktop-shell="true"\] #inspector > \.section-heading\{[^}]*padding-right:calc\(var\(--window-controls-w\)/);
+  assert.match(html, /id="inspector-space-files"[^>]*aria-label="工作区文件"/);
+  assert.match(html, /id="inspector-space-session"[^>]*aria-label="会话工具"/);
   assert.match(styles, /#inspector-toggle\{[^}]*width:30px;height:30px;min-height:30px;/);
   assert.match(styles, /#inspector-toggle #attention-count\{[^}]*position:absolute/);
   assert.match(styles, /workbench-project-name::before\{[^}]*mask:url\("data:image\/svg\+xml/);
@@ -441,7 +444,8 @@ test('workspace file panes expose symmetric collapse toggles with matching style
   assert.match(treeToggle, /<path d="m4 10 4-4 4 4"\/>/);
   assert.match(viewerToggle, /<path d="m4 10 4-4 4 4"\/>/);
   assert.match(styles, /\.wf-pane-toggle\[aria-expanded="false"\] \.wf-icon\{[^}]*transform:rotate\(180deg\)/);
-  assert.match(styles, /\.wf-toolbar \.icon-button\{[^}]*width:24px;[^}]*height:24px;[^}]*border-radius:6px/);
+  assert.match(styles, /\.wf-toolbar input\[type="search"\]\{[^}]*height:var\(--wf-control-size\)/);
+  assert.match(styles, /\.wf-toolbar \.icon-button\{[^}]*width:var\(--wf-control-size\);[^}]*height:var\(--wf-control-size\)/);
   assert.match(styles, /\.wf-toolbar \.wf-icon\{[^}]*width:12px;[^}]*height:12px/);
   assert.match(styles, /\.wf-viewer-title-row \.wf-pane-toggle\{[^}]*width:24px;[^}]*height:24px;[^}]*border-radius:6px/);
   assert.match(styles, /\.wf-viewer-head\{[^}]*gap:4px;[^}]*padding:0;[^}]*border:0;[^}]*background:transparent/);

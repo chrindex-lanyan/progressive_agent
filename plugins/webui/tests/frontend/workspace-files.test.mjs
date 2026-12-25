@@ -368,7 +368,7 @@ test('raster images stream in chunks into blob URLs and SVG toggles safe img pre
   assert.ok(doc.getElementById('wf-viewer-body').textContent.includes('<svg'));
 });
 
-test('unsupported binary files can fall back to the host default application', async () => {
+test('a binary preview never launches the default application without an explicit click', async () => {
   const {doc, state} = buildFixture(['workspace.files.list', 'workspace.files.read', 'workspace.files.open_external']);
   const calls = [];
   const rpc = {
@@ -379,7 +379,7 @@ test('unsupported binary files can fall back to the host default application', a
           path: params.path, bytes: 9, offset: 0, chunk_bytes: 0, next_offset: 0,
           has_more: true, sha256: 'a'.repeat(64), encoding: 'omitted', content: null,
           binary: true, truncated: false, writable: false,
-          media: {extension: 'bin', kind: 'binary', mime: 'application/octet-stream', display_aware: false},
+          media: {extension: 'exe', kind: 'binary', mime: 'application/octet-stream', display_aware: false},
         };
       }
       if (method === 'workspace.files.open_external') return {opened: true, path: params.path};
@@ -388,8 +388,41 @@ test('unsupported binary files can fall back to the host default application', a
     async host() { return {}; },
   };
   const view = createWorkspaceFilesView(state, {document: doc, rpc, confirmDiscard: () => true});
-  assert.equal(await view.openEntry('archive.bin', {externalFallback: true}), true);
+  assert.equal(await view.openEntry('build/parse_http.exe'), true);
+  assert.deepEqual(calls, [['workspace.files.read', {path:'build/parse_http.exe'}]]);
+  assert.equal(doc.getElementById('wf-viewer-path').textContent, 'build/parse_http.exe');
+  assert.match(doc.getElementById('wf-viewer-body').textContent, /二进制文件.*不支持预览/);
+  assert.equal(doc.getElementById('wf-viewer-body').hidden, false);
+  assert.equal(doc.getElementById('wf-copy').disabled, true);
+  assert.equal(doc.getElementById('wf-download').disabled, false);
+  assert.match(doc.getElementById('wf-viewer-meta').textContent, /^EXE · /);
+  findButtons(doc.getElementById('wf-viewer-actions'), b=>b.textContent==='外部打开')[0].onclick();
   assert.deepEqual(calls.map(call => call[0]), ['workspace.files.read', 'workspace.files.open_external']);
+});
+
+test('read failures explain the selected file in the viewer and leave an active draft alone', async () => {
+  const {doc,state}=buildFixture();
+  const rpc={async call(method,{path}){
+    if(path==='note.txt')return {path,encoding:'utf8',content:'hello',writable:true,bytes:5};
+    throw new Error('path not found in workspace');
+  }};
+  const view=createWorkspaceFilesView(state,{document:doc,rpc,confirmDiscard:()=>true});
+  const node=id=>doc.getElementById('wf-'+id);
+  assert.equal(await view.openEntry('missing.exe'),false);
+  assert.equal(view.state().viewerCollapsed,false);
+  assert.equal(node('viewer-path').textContent,'missing.exe');
+  assert.equal(node('viewer-empty').hidden,true);
+  assert.equal(node('viewer-body').hidden,false);
+  assert.match(node('viewer-body').textContent,/未找到/);
+  assert.equal(node('download').disabled,true);
+  assert.equal(node('status').textContent,'');
+  assert.equal(await view.openEntry('note.txt',{startEdit:true}),true);
+  node('editor').value='draft';node('editor').oninput();
+  assert.equal(await view.openEntry('missing.exe'),false);
+  assert.equal(node('viewer-path').textContent,'note.txt');
+  assert.equal(node('editor').value,'draft');
+  assert.equal(node('editor-wrap').hidden,false);
+  assert.match(node('status').textContent,/未找到/);
 });
 
 test('office documents render high-fidelity docx/pptx preview in-page and fall back to inspect_document on error', async () => {
@@ -479,14 +512,14 @@ test('office documents render high-fidelity docx/pptx preview in-page and fall b
   });
 
   // 1) High-fidelity DOCX renders without calling inspect_document or open_external.
-  assert.equal(await view.openEntry('plan.docx', {externalFallback: true}), true);
+  assert.equal(await view.openEntry('plan.docx'), true);
   await new Promise(r => setTimeout(r, 10));
   assert.deepEqual(calls.map(call => call[0]), ['workspace.files.read', 'workspace.files.read']);
   assert.match(doc.getElementById('wf-viewer-body').textContent, /Rich Word Body/);
 
   // 2) High-fidelity PPTX renders without calling inspect_document or open_external.
   calls.length = 0;
-  assert.equal(await view.openEntry('deck.pptx', {externalFallback: true}), true);
+  assert.equal(await view.openEntry('deck.pptx'), true);
   await new Promise(r => setTimeout(r, 10));
   assert.equal(pptxMounted, true);
   assert.deepEqual(calls.map(call => call[0]), ['workspace.files.read', 'workspace.files.read']);
@@ -495,7 +528,7 @@ test('office documents render high-fidelity docx/pptx preview in-page and fall b
   // 3) When high-fidelity DOCX rendering fails, falls back to inspect_document automatically.
   calls.length = 0;
   failDocx = true;
-  assert.equal(await view.openEntry('broken.docx', {externalFallback: true}), true);
+  assert.equal(await view.openEntry('broken.docx'), true);
   await new Promise(r => setTimeout(r, 15));
   assert.deepEqual(
     calls.map(call => call[0]),

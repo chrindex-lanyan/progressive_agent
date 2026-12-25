@@ -577,7 +577,7 @@ async function openWorkspacePath(path){
   if($('inspector').hidden)toggleInspector(true);
   inspectorSpace.select('files');
   workspaceFiles.ensureLoaded();
-  return workspaceFiles.openEntry(path,{externalFallback:true});
+  return workspaceFiles.openEntry(path);
 }
 $('inspector-toggle').onclick=()=>{
   if(!$('inspector').hidden){closeInspector();return;}

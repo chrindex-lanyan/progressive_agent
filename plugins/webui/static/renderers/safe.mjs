@@ -7,8 +7,9 @@ export const HIGHLIGHT_MAX_TOKENS=32768;
 const FILE_REFERENCE=/^(?![a-z][a-z0-9+.-]*:\/\/)(?:\.\/)?(?:[^\s/]+\/)*[^\s/]+\.[A-Za-z0-9][A-Za-z0-9._-]{0,15}(?::L?\d+(?:-L?\d+)?)?$/i;
 export function fileReferencePath(value){
   if(typeof value!=='string'||value.length>512)return null;
-  const text=value.trim();
-  if(!FILE_REFERENCE.test(text))return null;
+  // Inline code can use Windows separators. The workspace RPC accepts relative slash paths.
+  const text=value.trim().replaceAll('\\','/');
+  if(!FILE_REFERENCE.test(text)||/^[a-z]:/i.test(text)||text.split('/').includes('..'))return null;
   return text.replace(/:L?\d+(?:-L?\d+)?$/i,'');
 }
 export function text(value) { return typeof value==='string'?value:JSON.stringify(value,null,2) ?? ''; }

@@ -179,6 +179,16 @@ test('V2 deterministic titles show file paths but hide sensitive queries and lab
   assert.equal(toolTitle(call('old','command_execute',{description:'旧用途'})),'运行命令：旧用途');
 });
 
+test('Windows inline references preserve their spelling but open as relative workspace paths',()=>{
+  const row=message('refs','assistant',{content:'`build\\parse_http.exe` `.\\src\\main.c:13` `C:\\tmp\\x.exe` `..\\other.txt` `\\\\host\\file.txt`'});
+  const opened=[];
+  const card=messageNode(doc,row,{fileLink:path=>opened.push(path)});
+  const buttons=descendants(card).filter(node=>node.className==='file-reference');
+  assert.deepEqual(buttons.map(b=>b.textContent),['build\\parse_http.exe','.\\src\\main.c:13']);
+  buttons.forEach(b=>b.onclick());
+  assert.deepEqual(opened,['build/parse_http.exe','./src/main.c']);
+});
+
 test('inline file references become accessible workspace-open actions',()=>{
   const row=message('refs','assistant',{content:'查看 `docs/功能迭代/第一次功能迭代.md` 与 `src/main.rs:12`，命令 `cargo test` 不是文件。'});
   const opened=[];

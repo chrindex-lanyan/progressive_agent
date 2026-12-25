@@ -113,7 +113,6 @@ fn reasoning_part(kind: &str, text: &str) -> Value {
 #[test]
 fn stream_unsupported_output_items_never_become_successful_completions() {
     for (kind, code) in [
-        ("reasoning", "response_continuation_not_supported"),
         ("compaction", "response_continuation_not_supported"),
         ("image_generation_call", "output_item_type"),
         ("vendor_private_state", "output_item_type"),
@@ -150,7 +149,7 @@ fn stream_unsupported_output_items_never_become_successful_completions() {
 }
 
 #[test]
-fn stream_reasoning_events_fail_closed_but_extension_heartbeats_remain_compatible() {
+fn stream_reasoning_previews_and_extension_heartbeats_do_not_affect_text() {
     let private = "PRIVATE_REASONING_SENTINEL";
     let other_reasoning = [
         "response.reasoning_summary_part.added",
@@ -164,28 +163,67 @@ fn stream_reasoning_events_fail_closed_but_extension_heartbeats_remain_compatibl
     for frame in other_reasoning.chain([
         reasoning_part("response.reasoning_part.added", private),
         reasoning_part("response.reasoning_part.done", private),
+        json!({"type":"response.output_item.added","item":{"type":"reasoning","summary":[]}}),
+        json!({"type":"vendor.heartbeat","counter":1}),
     ]) {
-        let error = collect(vec![
+        let reply = collect(vec![
             event(None, frame),
             completed(json!([message_output("visible")]), usage()),
         ])
-        .unwrap_failure();
-        assert_eq!(error.code(), "response_continuation_not_supported");
-        assert_eq!(error.kind(), "unsupported");
-        assert!(
-            !error
-                .partial()
-                .unwrap()
-                .to_string()
-                .contains("PRIVATE_REASONING_SENTINEL")
+        .unwrap();
+        assert_eq!(
+            reply.message,
+            json!({"role":"assistant","content":"visible"})
         );
+        assert!(!reply.metadata.to_string().contains(private));
     }
+}
+
+#[test]
+fn text_mode_distinguishes_previews_from_completed_reasoning_before_tool_dispatch() {
+    let reasoning =
+        json!({"type":"reasoning","id":"rs","summary":[],"encrypted_content":"PRIVATE"});
+    let call = json!({"type":"function_call","name":"lookup","call_id":"c","arguments":"{}"});
     let completion = collect(vec![
-        event(None, json!({"type":"vendor.heartbeat","counter":1})),
-        completed(json!([message_output("visible")]), usage()),
+        event(
+            None,
+            json!({"type":"response.output_item.added","item":reasoning}),
+        ),
+        event(
+            None,
+            json!({"type":"response.reasoning_text.delta","delta":"PRIVATE"}),
+        ),
+        completed(json!([call]), usage()),
     ])
     .unwrap();
-    assert_eq!(completion.message["content"], "visible");
+    assert_eq!(completion.message["tool_calls"][0]["id"], "c");
+    assert!(!completion.message.to_string().contains("PRIVATE"));
+
+    let error = collect(vec![
+        event(
+            None,
+            json!({"type":"response.output_item.done","item":reasoning}),
+        ),
+        completed(json!([call]), usage()),
+    ])
+    .unwrap_failure();
+    assert_eq!(error.code(), "response_continuation_not_supported");
+    assert!(!error.partial().unwrap().to_string().contains("PRIVATE"));
+
+    let preview = collect(vec![
+        event(
+            None,
+            json!({"type":"response.output_text.delta","delta":"partial"}),
+        ),
+        completed(json!([reasoning]), usage()),
+    ])
+    .unwrap_failure();
+    assert_eq!(preview.code(), "continuation_missing_visible_output");
+    assert!(!preview.is_retryable());
+    let empty = collect(vec![completed(json!([reasoning]), usage())]).unwrap_failure();
+    assert_eq!(empty.code(), "responses_empty_output");
+    assert!(empty.is_retryable());
+    assert!(!empty.partial().unwrap().to_string().contains("PRIVATE"));
 }
 
 #[test]
@@ -863,6 +901,26 @@ fn stream_function_calls_preserve_order_ids_and_empty_arguments() {
         fallback.message["tool_calls"][0]["function"]["arguments"],
         "{\"q\":2}"
     );
+}
+
+#[test]
+fn completed_envelopes_cannot_finish_explicitly_unsuccessful_calls() {
+    for status in ["incomplete", "failed"] {
+        let call = json!({"type":"function_call","id":"fc","call_id":"call",
+            "name":"lookup","arguments":"{}","status":status});
+        let done = event(
+            None,
+            json!({"type":"response.output_item.done","output_index":0,"item":call}),
+        );
+        for frames in [
+            vec![done, completed(json!([]), usage())],
+            vec![completed(json!([call]), usage())],
+        ] {
+            let error = collect(frames).unwrap_failure();
+            assert_eq!(error.code(), "incomplete_tool_call");
+            assert_eq!(error.partial().unwrap()["audit_only"], true);
+        }
+    }
 }
 
 #[test]
@@ -1919,7 +1977,7 @@ async fn probe_uses_base_models_for_responses_and_legacy_suffixes() {
 }
 
 #[tokio::test]
-async fn only_standalone_text_discards_unrequested_reasoning_from_json() {
+async fn text_completions_discard_unrequested_reasoning_from_json() {
     let response = json!({"status":"completed","usage":usage(),"output":[
         {"type":"reasoning","id":"rs_aux","summary":[{"type":"summary_text","text":"PRIVATE_TRACE"}]},
         message_output("visible")
@@ -1940,20 +1998,13 @@ async fn only_standalone_text_discards_unrequested_reasoning_from_json() {
             .complete_for(mode, body, CancellationToken::new(), None, None)
             .await;
         server.await.unwrap();
-        if mode == CompletionMode::Conversation {
-            assert_eq!(
-                result.unwrap_failure().code(),
-                "response_continuation_not_supported"
-            );
-        } else {
-            let reply = result.unwrap();
-            assert_eq!(
-                reply.message,
-                json!({"role":"assistant","content":"visible"})
-            );
-            assert_eq!(reply.usage.unwrap()["prompt_tokens"], 10);
-            assert!(!reply.metadata.to_string().contains("PRIVATE_TRACE"));
-        }
+        let reply = result.unwrap();
+        assert_eq!(
+            reply.message,
+            json!({"role":"assistant","content":"visible"})
+        );
+        assert_eq!(reply.usage.unwrap()["prompt_tokens"], 10);
+        assert!(!reply.metadata.to_string().contains("PRIVATE_TRACE"));
     }
 }
 

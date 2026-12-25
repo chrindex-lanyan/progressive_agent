@@ -120,7 +120,17 @@ fn completed_status(item: &Map<String, Value>) -> Result<(), ProviderError> {
 
 /// Validate complete output items, retaining every supported field verbatim.
 pub(super) fn validate_item(item: &Value, accept_unencrypted: bool) -> Result<(), ProviderError> {
-    validate_item_shape(item, !accept_unencrypted)
+    validate_item_shape(item)?;
+    // An empty string may be a placeholder on output_item.done, but it is
+    // never valid replay state, including when done items are the fallback.
+    if item["type"] == "reasoning" && (!accept_unencrypted || !item["encrypted_content"].is_null())
+    {
+        nonempty_string(
+            item.get("encrypted_content"),
+            "continuation_encrypted_content_missing",
+        )?;
+    }
+    Ok(())
 }
 
 fn validate_message_parts(parts: &[Value]) -> Result<(), ProviderError> {
@@ -149,9 +159,9 @@ fn validate_message_parts(parts: &[Value]) -> Result<(), ProviderError> {
     Ok(())
 }
 
-fn validate_item_shape(item: &Value, require_encryption: bool) -> Result<(), ProviderError> {
+fn validate_item_shape(item: &Value) -> Result<(), ProviderError> {
     let item = object(item)?;
-    let kind = supported_output_kind(item, true)?;
+    let kind = supported_output_kind(item)?;
     output_item_id(item)?;
     completed_status(item)?;
     match kind {
@@ -167,15 +177,11 @@ fn validate_item_shape(item: &Value, require_encryption: bool) -> Result<(), Pro
                     "status",
                 ],
             )?;
-            if require_encryption
-                || item
-                    .get("encrypted_content")
-                    .is_some_and(|value| !value.is_null())
+            if item
+                .get("encrypted_content")
+                .is_some_and(|value| !value.is_null() && !value.is_string())
             {
-                nonempty_string(
-                    item.get("encrypted_content"),
-                    "continuation_encrypted_content_missing",
-                )?;
+                return Err(fail("protocol", "continuation_encrypted_content_missing"));
             }
             for (field, kind, required) in [
                 ("summary", "summary_text", true),
@@ -1162,7 +1168,7 @@ impl Stream {
             .get("item")
             .ok_or_else(|| fail("protocol", "missing_output_item"))?;
         let raw_item = object(value)?;
-        supported_output_kind(raw_item, true)?;
+        supported_output_kind(raw_item)?;
         if !done {
             // `output_item.added` is a non-authoritative preview envelope;
             // idempotent repeats or reused output_index values are harmless.
@@ -1176,7 +1182,7 @@ impl Stream {
         if is_empty_message_item(&item) {
             return Ok(());
         }
-        validate_item_shape(&item, false)?;
+        validate_item_shape(&item)?;
         let kind = item["type"].as_str().unwrap_or("");
         match kind {
             "function_call" => {
@@ -1276,10 +1282,43 @@ impl Stream {
         Err(fail("unsupported", "response_continuation_not_supported"))
     }
 
+    // A gateway may send the final arguments only on arguments.done or
+    // output_item.done. A preview or a matching array offset is insufficient.
+    fn restore_done_arguments(output: &mut [Value], calls: &[Call]) -> Result<(), ProviderError> {
+        for call in calls {
+            let Some(args) = call.done_arguments.as_deref() else {
+                continue;
+            };
+            let mut matches = output.iter_mut().filter(|item| {
+                item["type"] == "function_call"
+                    && match call.call_id.as_deref() {
+                        Some(id) => item["call_id"] == id,
+                        None => call.item_id.as_deref().is_some_and(|id| item["id"] == id),
+                    }
+            });
+            let Some(item) = matches.next() else { continue };
+            // Before ID normalization a reused item_id may refer to several
+            // parallel calls. Never assign an anonymous completion by position.
+            if call.call_id.is_none()
+                && let Some(other) = matches.next()
+            {
+                if item["arguments"].is_null()
+                    || other["arguments"].is_null()
+                    || matches.any(|next| next["arguments"].is_null())
+                {
+                    return Err(tool_call_protocol_error("ambiguous_function_call"));
+                }
+            } else if item["arguments"].is_null() {
+                item["arguments"] = args.into();
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn completed(
         &mut self,
         response: &Map<String, Value>,
-        streamed_call_args: &HashMap<String, String>,
+        calls: &[Call],
         allow_message_recovery: bool,
     ) -> Result<(), ProviderError> {
         let raw_output = match response.get("output") {
@@ -1292,9 +1331,12 @@ impl Stream {
             // Bound the incoming raw output before discarding unknown/null fields.
             validate_output_limit(raw)?;
             let mut normalized_output = raw.clone();
+            Self::restore_done_arguments(&mut normalized_output, calls)?;
             normalized_output
                 .iter_mut()
                 .for_each(normalize_streamed_item);
+            self.restore_done_ciphertext(&mut normalized_output);
+            validate_output_limit(&normalized_output)?;
             let mut sanitized =
                 sanitize_output_items(normalized_output, &mut self.existing_input_ids);
             self.verify_done_consistency(&sanitized)?;
@@ -1313,10 +1355,12 @@ impl Stream {
                     let mut item = done.item.clone();
                     if done.omitted_arguments
                         && let Some(call_id) = item.get("call_id").and_then(Value::as_str)
-                        && let Some(args) = streamed_call_args.get(call_id)
-                        && let Some(obj) = item.as_object_mut()
+                        && let Some(call) = calls
+                            .iter()
+                            .find(|call| call.call_id.as_deref() == Some(call_id))
+                        && let Some(args) = call.partial_arguments()
                     {
-                        obj.insert("arguments".into(), Value::String(args.clone()));
+                        item["arguments"] = Value::String(args);
                     }
                     item
                 })
@@ -1330,6 +1374,28 @@ impl Stream {
         project_output(&output, carrier_accepts_unencrypted_output(&self.carrier))?;
         self.output = Some(output);
         Ok(())
+    }
+
+    /// Match before stripping reused IDs. Only a unique reasoning ID can bind
+    /// missing ciphertext to a completed item. Never infer this from position.
+    fn restore_done_ciphertext(&self, output: &mut [Value]) {
+        for done in &self.done_items {
+            let Some(ciphertext) = reasoning_encrypted_content(&done.item) else {
+                continue;
+            };
+            let Some(id) = done.item["id"].as_str() else {
+                continue;
+            };
+            let mut matches = output
+                .iter_mut()
+                .filter(|item| item["type"] == "reasoning" && item["id"].as_str() == Some(id));
+            if let Some(item) = matches.next()
+                && matches.next().is_none()
+                && item["encrypted_content"].is_null()
+            {
+                item["encrypted_content"] = Value::String(ciphertext.to_owned());
+            }
+        }
     }
 
     /// Some gateways send the completed assistant message but only repeat the

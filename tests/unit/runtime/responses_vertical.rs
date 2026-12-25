@@ -502,6 +502,50 @@ async fn responses_unsupported_continuation_blocks_tool_dispatch_without_retry_a
 }
 
 #[tokio::test]
+async fn responses_thinking_off_keeps_only_visible_text_on_follow_up_and_replay() {
+    let reasoning = reasoning_output("unsolicited", "PRIVATE_UNREQUESTED_CIPHER");
+    let reply = sse(&[
+        json!({"type":"response.output_item.added","output_index":0,"item":reasoning}),
+        json!({"type":"response.reasoning_text.delta","delta":"PRIVATE_UNREQUESTED_TEXT"}),
+        json!({"type":"response.output_item.done","output_index":0,"item":reasoning}),
+        json!({"type":"response.completed","response":{"status":"completed","output":[reasoning,
+            {"type":"message","role":"assistant","content":[{"type":"output_text","text":"visible reply"}]}]}}),
+    ]);
+    let f = fixture_with_modes(
+        vec![reply, text_reply("continued")],
+        RuntimeSettings {
+            context_budget_tokens: Some(1_048_576),
+            ..RuntimeSettings::default()
+        },
+        None,
+        false,
+        Some(false),
+        false,
+    )
+    .await;
+    for prompt in ["answer", "continue"] {
+        submit(&f, prompt).await;
+        done(&f).await;
+    }
+    let requests = f.mock.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["reasoning"]["effort"], "none");
+    assert!(requests[1]["input"].to_string().contains("visible reply"));
+    assert!(!requests[1].to_string().contains("PRIVATE_UNREQUESTED"));
+    let events = history(&f);
+    assert_eq!(model_responses(&events).len(), 2);
+    assert!(
+        events
+            .iter()
+            .all(|event| !event.payload.to_string().contains("PRIVATE_UNREQUESTED"))
+    );
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+}
+
+#[tokio::test]
 async fn responses_text_turn_persists_usage_and_replays() {
     let f = fixture(
         vec![text_reply("Hello from Responses")],
@@ -680,6 +724,43 @@ fn responses_text_l2_does_not_allow_reasoning_in_ordinary_history() {
         let error = crate::providers::chat::build_request(&config, &messages, &[]).unwrap_err();
         assert_eq!(error.code(), "incompatible_history_reasoning_content");
     }
+}
+
+#[tokio::test]
+async fn responses_incomplete_call_is_not_dispatched_before_retry() {
+    let call = json!({"type":"function_call","id":"fc","call_id":"call","name":"file_read",
+        "arguments":"{\"description\":\"Read test file\",\"path\":\"source.txt\"}"});
+    let mut incomplete = call.clone();
+    incomplete["status"] = json!("incomplete");
+    let reply = sse(&[
+        json!({"type":"response.output_item.done","output_index":0,"item":call}),
+        json!({"type":"response.completed","response":{"status":"completed",
+            "output":[incomplete],"usage":usage()}}),
+    ]);
+    let f = fixture(
+        vec![reply, text_reply("recovered")],
+        RuntimeSettings {
+            model_retry_limit: 1,
+            ..RuntimeSettings::default()
+        },
+    )
+    .await;
+    std::fs::write(f.workspace.join("source.txt"), "must not be read").unwrap();
+    submit(&f, "read the file").await;
+    done(&f).await;
+    let events = history(&f);
+    assert!(!events.iter().any(|e| matches!(
+        e.kind.as_str(),
+        "tool.started" | "tool.result" | "approval.requested"
+    )));
+    let failure = events.iter().find(|e| e.kind == "model.failed").unwrap();
+    assert_eq!(failure.payload["code"], "incomplete_tool_call");
+    let responses = model_responses(&events);
+    assert_eq!(responses.len(), 1);
+    assert_eq!(responses[0].payload["message"]["content"], "recovered");
+    let requests = f.mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0], requests[1]);
 }
 
 #[tokio::test]
@@ -2420,6 +2501,56 @@ async fn responses_empty_reasoning_retries_without_committing_a_phantom_turn() {
         f.runtime.replay(f.session).await.unwrap()["replayable"],
         true
     );
+}
+
+#[tokio::test]
+async fn responses_finished_text_without_replay_item_gets_one_protocol_retry() {
+    let missing = sse(&[
+        json!({"type":"response.output_text.done","item_id":"m","output_index":1,
+            "content_index":0,"text":"UNCOMMITTED_TEXT"}),
+        json!({"type":"response.completed","response":{"status":"completed",
+            "output":[reasoning_output("only","UNCOMMITTED_STATE")],"usage":usage()}}),
+    ]);
+    for recover in [true, false] {
+        let second = if recover {
+            continuation_reply("ok", false, "FINAL")
+        } else {
+            missing.clone()
+        };
+        let f = fixture_with_effort(
+            vec![missing.clone(), second],
+            RuntimeSettings {
+                model_retry_limit: 5,
+                ..Default::default()
+            },
+            Some("high"),
+        )
+        .await;
+        let wire = f.mock.retry_bodies.get_or_init(Default::default);
+        submit(&f, "begin").await;
+        done(&f).await;
+        {
+            let attempts = wire.lock().unwrap();
+            assert_eq!(attempts.len(), 2);
+            assert_eq!(attempts[0], attempts[1]);
+        }
+        let events = history(&f);
+        let failures: Vec<_> = events.iter().filter(|e| e.kind == "model.failed").collect();
+        assert_eq!(failures.len(), if recover { 1 } else { 2 });
+        for (i, failure) in failures.iter().enumerate() {
+            assert_eq!(
+                failure.payload["code"],
+                "continuation_missing_visible_output"
+            );
+            assert_eq!(failure.payload["retryable"], i == 0);
+        }
+        assert_eq!(model_responses(&events).len(), usize::from(recover));
+        assert!(!events.iter().any(|e| e.kind == "tool.started"));
+        assert_eq!(
+            f.runtime.replay(f.session).await.unwrap()["replayable"],
+            true
+        );
+    }
 }
 
 #[tokio::test]

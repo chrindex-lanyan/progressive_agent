@@ -428,7 +428,7 @@ pub(crate) enum RetryPolicy {
     Bounded,
     /// No assistant turn was committed. Both attempt and empty reply limits apply.
     Empty,
-    /// A malformed tool-call response that never became a committed `Completion`.
+    /// A protocol error before an assistant message or tool call was committed.
     /// It may be replayed at most once per step, within the configured attempt budget.
     Once,
 }

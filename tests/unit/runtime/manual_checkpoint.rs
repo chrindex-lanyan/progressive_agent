@@ -56,6 +56,48 @@ async fn compacted(standalone: bool, notes: Option<&'static str>) -> Fixture {
 }
 
 #[tokio::test]
+async fn manual_summary_retries_invalid_json_once_and_replays_the_corrected_candidate() {
+    let f = fixture(
+        vec![
+            text("first"),
+            text("second"),
+            text("{"),
+            l2_reply("recovered goal"),
+            text("continued"),
+        ],
+        RuntimeSettings {
+            context_budget_tokens: Some(60_000),
+            compaction: crate::compaction::CompactionSettings {
+                l1_keep_recent_messages: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    f.runtime.activate();
+    send(&f, &"work ".repeat(1600)).await;
+    send(&f, "second turn").await;
+    f.runtime.request_compact(f.session).await.unwrap();
+    done(&f).await;
+    let state = f.runtime.state_window(f.session).await.unwrap();
+    assert_eq!(state["usage"]["compaction"]["summary_requests"], 2);
+    assert_eq!(
+        state["usage"]["compaction"]["history"][0]["outcome"],
+        "applied"
+    );
+    send(&f, "continue").await;
+    assert_eq!(
+        f.runtime.replay(f.session).await.unwrap()["replayable"],
+        true
+    );
+    let requests = f.mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    assert_eq!(requests[2], requests[3]);
+    assert!(requests[4].to_string().contains("recovered goal"));
+}
+
+#[tokio::test]
 async fn manual_checkpoint_survives_reopen_and_multiple_fitting_main_requests() {
     for standalone in [true, false] {
         let mut f = compacted(standalone, None).await;

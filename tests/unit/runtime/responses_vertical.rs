@@ -978,6 +978,7 @@ async fn responses_protected_checkpoint_resumes_at_the_local_limit_and_replays()
         ];
         if manual {
             frames.push(text_reply("malformed summary"));
+            frames.push(text_reply("still malformed"));
         }
         // Some routes emit reasoning even though the single-use summary
         // request has disabled reasoning and never needs to replay it.
@@ -1019,7 +1020,7 @@ async fn responses_protected_checkpoint_resumes_at_the_local_limit_and_replays()
                 && e.payload["context_block_reason"] == "l2_summary_invalid_output"));
             f.runtime.request_compact(f.session).await.unwrap();
             done(&f).await;
-            assert_eq!(f.mock.requests.lock().unwrap().len(), 4);
+            assert_eq!(f.mock.requests.lock().unwrap().len(), 5);
             f.runtime.resume(f.session, false).await.unwrap();
             done(&f).await;
         }
@@ -1031,7 +1032,7 @@ async fn responses_protected_checkpoint_resumes_at_the_local_limit_and_replays()
         submit(&f, "verify continuation").await;
         done(&f).await;
         let requests = f.mock.requests.lock().unwrap().clone();
-        assert_eq!(requests.len(), if manual { 6 } else { 5 });
+        assert_eq!(requests.len(), if manual { 7 } else { 5 });
         let input = requests[requests.len() - 3].to_string();
         assert!(input.contains("older context details"));
         assert!(!input.contains("OPAQUE_TEST"));

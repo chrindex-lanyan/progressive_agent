@@ -28,7 +28,11 @@ fn deepseek_v017_snapshot_rebuilds_the_original_request() {
 #[tokio::test]
 async fn deepseek_manual_summary_uses_selected_model_and_surfaces_failure() {
     let f = fixture_profile(
-        vec![(503, Value::Null), l2_reply("summary after switching")],
+        vec![
+            (503, Value::Null),
+            text("{"),
+            l2_reply("summary after switching"),
+        ],
         RuntimeSettings {
             compaction: crate::compaction::CompactionSettings {
                 l1_keep_recent_messages: 2,
@@ -102,6 +106,8 @@ async fn deepseek_manual_summary_uses_selected_model_and_surfaces_failure() {
     let requests = f.mock.requests.lock().unwrap();
     assert_eq!(requests[0]["model"], "deepseek-flash");
     assert_eq!(requests[1]["model"], "deepseek-v4.1-flash");
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1], requests[2]);
     assert_eq!(requests[1]["max_tokens"], 128_000);
     assert!(
         requests

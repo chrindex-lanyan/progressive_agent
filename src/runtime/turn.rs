@@ -2188,11 +2188,7 @@ impl RuntimeService {
             completion.message["content"]
                 .as_str()
                 .ok_or("missing_content")
-                .and_then(|raw| {
-                    crate::compaction::parse_l2_summary(raw.as_bytes())
-                        .map(|(_, rendered)| (raw, rendered))
-                        .map_err(|_| "invalid_json")
-                })
+                .and_then(crate::compaction::parse_l2_reply)
         };
         let (raw, summary) = match output {
             Ok(output) => output,
@@ -2231,7 +2227,7 @@ impl RuntimeService {
 
     /// One L2 attempt at a pressure, admission, or manual boundary. It freezes
     /// the step model/settings, sends at most two tool-free summary requests
-    /// (one bounded extension retry), and only publishes a plan after the
+    /// (one format retry or extension), and only publishes a plan after the
     /// rebuilt main request is admitted.
     #[allow(clippy::too_many_arguments)]
     async fn prepare_l2(
@@ -2259,7 +2255,7 @@ impl RuntimeService {
     ) -> Result<Option<PendingCompaction>, RpcError> {
         let keep = l1.keep_recent_messages;
         let standalone = manual && self.is_standalone_compaction(session, run);
-        let max_new_summaries = if standalone {
+        let mut max_new_summaries = if standalone {
             let spent = self.lock().sessions[&session]
                 .owner
                 .as_ref()
@@ -2512,19 +2508,37 @@ impl RuntimeService {
                 self.wait_control(session, run, step.id).await?;
                 (summary, candidate_id, candidate.snapshot_event_id, None)
             } else {
-                // New auxiliary calls use their own immutable, tool-free snapshot.
-                match self
-                    .request_l2_summary(
+                // Each attempt is admitted, charged and journaled independently.
+                // A format retry spends the slot otherwise available for extension.
+                let send = |user| {
+                    self.request_l2_summary(
                         session,
                         run,
                         step,
-                        summary_user,
+                        user,
                         &request_sha256,
                         extension,
                         transport_instance_id,
                     )
-                    .await?
-                {
+                };
+                let result = if max_new_summaries >= 2 && step.settings.model_retry_limit > 0 {
+                    match send(summary_user.clone()).await? {
+                        Err(failed)
+                            if matches!(
+                                failed.reason,
+                                "invalid_json" | "invalid_summary_fields"
+                            ) =>
+                        {
+                            self.wait_control(session, run, step.id).await?;
+                            max_new_summaries -= 1;
+                            send(summary_user).await?
+                        }
+                        result => result,
+                    }
+                } else {
+                    send(summary_user).await?
+                };
+                match result {
                     Ok(created) => (
                         created.summary,
                         created.candidate_id,

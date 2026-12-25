@@ -1276,13 +1276,39 @@ fn render_summary(output: &L2SummaryOutput) -> Result<String, PlanError> {
 /// Strictly parses one bounded JSON object and returns the deterministic
 /// summary text that may be persisted as an immutable asset.
 pub fn parse_l2_summary(bytes: &[u8]) -> Result<(L2SummaryOutput, String), PlanError> {
-    if bytes.is_empty() || bytes.len() > L2_SUMMARY_OUTPUT_MAX_BYTES {
-        return Err(PlanError::InvalidPlan);
+    decode_l2_summary(bytes).map_err(|_| PlanError::InvalidPlan)
+}
+
+// Accept one fenced JSON document only on the live path. Persist just the JSON
+// so older readers can still validate the immutable candidate verbatim.
+pub(crate) fn parse_l2_reply(raw: &str) -> Result<(&str, String), &'static str> {
+    if raw.len() > L2_SUMMARY_OUTPUT_MAX_BYTES {
+        return Err("summary_too_large");
     }
-    let output: L2SummaryOutput =
-        serde_json::from_slice(bytes).map_err(|_| PlanError::InvalidPlan)?;
-    validate_summary(&output)?;
-    let rendered = render_summary(&output)?;
+    let mut document = raw.trim();
+    if let Some((opening, body)) = document.split_once('\n')
+        && (opening.trim_end() == "```" || opening.trim_end().eq_ignore_ascii_case("```json"))
+        && let Some(body) = body.strip_suffix("\n```")
+    {
+        document = body.trim();
+    }
+    let (_, rendered) = decode_l2_summary(document.as_bytes())?;
+    Ok((document, rendered))
+}
+
+fn decode_l2_summary(bytes: &[u8]) -> Result<(L2SummaryOutput, String), &'static str> {
+    if bytes.len() > L2_SUMMARY_OUTPUT_MAX_BYTES {
+        return Err("summary_too_large");
+    }
+    let output: L2SummaryOutput = serde_json::from_slice(bytes).map_err(|error| {
+        if error.is_data() {
+            "invalid_summary_fields"
+        } else {
+            "invalid_json"
+        }
+    })?;
+    validate_summary(&output).map_err(|_| "invalid_summary_fields")?;
+    let rendered = render_summary(&output).map_err(|_| "summary_too_large")?;
     Ok((output, rendered))
 }
 

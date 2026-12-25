@@ -385,7 +385,10 @@ export function compactionReason(row) {
   const failure = row.summary_failure;
   const model = safeText(failure?.wire_model) || safeText(failure?.selection?.model_id);
   const detail = modelFailureTags(failure?.error) || tag(failure?.reason);
-  return [COMPACTION_REASONS[reason], model, detail].filter(Boolean).join(' · ');
+  const message = reason === 'l2_summary_invalid_output' && detail === 'invalid_summary_fields'
+    ? '摘要字段不符合要求' : reason === 'l2_summary_invalid_output' && detail === 'summary_too_large'
+      ? '摘要内容过长' : COMPACTION_REASONS[reason];
+  return [message, model, detail].filter(Boolean).join(' · ');
 }
 export function compactionSize(row) {
   const before = firstInteger(row.before_bytes), after = firstInteger(row.after_bytes);

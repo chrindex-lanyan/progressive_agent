@@ -1177,6 +1177,19 @@ fn l2_summary_output_is_strict_bounded_and_deterministic() {
     let bytes = serde_json::to_vec(&valid).unwrap();
     let (parsed, rendered) = parse_l2_summary(&bytes).unwrap();
     assert_eq!(parsed.goal, "ship the bounded fix");
+    let fenced = format!("```json\r\n{valid}\r\n```");
+    let (stored, text) = parse_l2_reply(&fenced).unwrap();
+    assert_eq!(stored, valid.to_string());
+    assert_eq!(text, rendered);
+    assert!(parse_l2_summary(fenced.as_bytes()).is_err());
+    assert!(parse_l2_reply(&format!("prefix {fenced}")).is_err());
+    assert!(parse_l2_reply(&format!("{fenced}\n{fenced}")).is_err());
+    assert_eq!(parse_l2_reply("{").unwrap_err(), "invalid_json");
+    assert_eq!(parse_l2_reply("{}").unwrap_err(), "invalid_summary_fields");
+    assert_eq!(
+        parse_l2_reply(&" ".repeat(L2_SUMMARY_OUTPUT_MAX_BYTES + 1)).unwrap_err(),
+        "summary_too_large"
+    );
     assert_eq!(rendered, parse_l2_summary(&bytes).unwrap().1);
     assert!(rendered.contains("result_ref: event:abc"));
     assert!(rendered.contains("outcome: unknown"));

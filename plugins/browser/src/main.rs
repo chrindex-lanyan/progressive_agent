@@ -307,7 +307,7 @@ async fn main() -> std::io::Result<()> {
             Queue::start(
                 Session {
                     dir: PathBuf::from(dir),
-                    headless: bootstrap["config"]["headless"] == true,
+                    headless: bootstrap["config"]["headless"] != false,
                     page: None,
                 },
                 output.clone(),

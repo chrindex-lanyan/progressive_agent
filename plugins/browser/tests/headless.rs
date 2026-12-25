@@ -101,9 +101,8 @@ async fn isolated_loopback_browser() {
             response["result"].take()
         }};
     }
-    let ready = rpc!(
-        json!({"type":"plugin.bootstrap","id":"browser","data_dir":dir.path(),"config":{"headless":true}})
-    );
+    let ready =
+        rpc!(json!({"type":"plugin.bootstrap","id":"browser","data_dir":dir.path(),"config":{}}));
     assert_eq!(ready["type"], "plugin.ready");
     assert_eq!(ok!(ui("frame"))["active"], false);
     ok!(tool(json!({"action":"navigate","url":origin})));
@@ -120,9 +119,15 @@ async fn isolated_loopback_browser() {
     ok!(tool(
         json!({"action":"type","url":origin,"node_id":node("textbox"),"text":"hello"})
     ));
+    assert_eq!(ok!(ui("frame"))["pointer"]["action"], "type");
     ok!(tool(
         json!({"action":"click","url":origin,"node_id":node("button")})
     ));
+    let view = ok!(ui("frame"));
+    assert_eq!(view["desktop"], false);
+    assert_eq!(view["pointer"]["action"], "click");
+    assert!(view["pointer"]["x"].is_number());
+    assert!(view["pointer"]["y"].is_number());
     let snapshot = ok!(tool(json!({"action":"snapshot","url":origin})));
     assert!(snapshot.to_string().contains("hello"), "{snapshot}");
     let console = ok!(tool(json!({"action":"console","url":origin})));
@@ -146,6 +151,7 @@ async fn isolated_loopback_browser() {
     );
     let view = ok!(ui("frame"));
     assert_eq!(view["takeover"], true);
+    assert!(view["pointer"].is_null());
     assert!(view["image_base64"].as_str().unwrap().starts_with("/9j/"));
     assert_eq!(view["origin"], origin);
     let mut click = ui("click");

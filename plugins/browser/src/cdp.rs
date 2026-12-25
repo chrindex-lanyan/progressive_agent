@@ -23,6 +23,8 @@ use crate::{CLOSED, DENIED, INVALID, Result, address, launch};
 
 const TIMEOUT: &str = "browser_timeout";
 const COMMAND: &str = "browser_command_failed";
+const PREVIEW_LIMIT: usize = pa_plugin_protocol::MAX_FRAME_BYTES - 8192;
+const PREVIEW_QUALITY: u8 = 90;
 const WIDTH: u32 = 1280;
 const HEIGHT: u32 = 800;
 
@@ -128,6 +130,7 @@ struct Tab {
     console: VecDeque<Value>,
     network: VecDeque<Value>,
     frame: Option<String>,
+    model_pointer: Option<Value>,
     last_preview: Option<Instant>,
 }
 
@@ -154,6 +157,7 @@ impl Tab {
             console: VecDeque::new(),
             network: VecDeque::new(),
             frame: None,
+            model_pointer: None,
             last_preview: None,
         };
         let pages = tab.call("Target.getTargets", json!({})).await?;
@@ -285,6 +289,7 @@ impl Tab {
             }
             "Page.frameNavigated" if p["frame"].get("parentId").is_none() => {
                 self.ready = self.allowed(&p["frame"]["url"]);
+                self.model_pointer = None;
                 self.frame = None;
             }
             "Page.domContentEventFired" => self.loaded = true,
@@ -308,9 +313,9 @@ impl Tab {
                 } else if self.ready
                     && self.last_preview.is_some()
                     && let Value::String(data) = frame["params"]["data"].take()
-                    && data.len() <= 800_000
                 {
-                    self.frame = Some(data);
+                    // Never keep showing an older frame when a detailed image exceeds the RPC limit.
+                    self.frame = (data.len() <= PREVIEW_LIMIT).then_some(data);
                 }
             }
             "Runtime.consoleAPICalled" if self.ready && !self.takeover => {

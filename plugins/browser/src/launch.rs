@@ -31,14 +31,13 @@ fn executable() -> Option<PathBuf> {
         {
             roots.push(parent.join("Program Files (x86)"));
         }
-        for root in roots {
-            for path in [
-                "Google/Chrome/Application/chrome.exe",
-                "Microsoft/Edge/Application/msedge.exe",
-                "Chromium/Application/chrome.exe",
-            ] {
-                candidates.push(root.join(path));
-            }
+        // Prefer the browser across all installation roots, including x86 Edge.
+        for path in [
+            "Microsoft/Edge/Application/msedge.exe",
+            "Chromium/Application/chrome.exe",
+            "Google/Chrome/Application/chrome.exe",
+        ] {
+            candidates.extend(roots.iter().map(|root| root.join(path)));
         }
     }
     #[cfg(target_os = "macos")]
@@ -52,17 +51,18 @@ fn executable() -> Option<PathBuf> {
     #[cfg(unix)]
     {
         let path = std::env::var_os("PATH").unwrap_or_default();
-        for dir in std::env::split_paths(&path).filter(|dir| dir.is_absolute()) {
-            for name in [
-                "google-chrome",
-                "google-chrome-stable",
-                "chromium",
-                "chromium-browser",
-                "microsoft-edge",
-                "microsoft-edge-stable",
-            ] {
-                candidates.push(dir.join(name));
-            }
+        let dirs: Vec<_> = std::env::split_paths(&path)
+            .filter(|dir| dir.is_absolute())
+            .collect();
+        for name in [
+            "chromium",
+            "chromium-browser",
+            "google-chrome",
+            "google-chrome-stable",
+            "microsoft-edge",
+            "microsoft-edge-stable",
+        ] {
+            candidates.extend(dirs.iter().map(|dir| dir.join(name)));
         }
     }
     candidates.into_iter().find(|p| p.is_file())

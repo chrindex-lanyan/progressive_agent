@@ -25,6 +25,7 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
   const tab = doc.getElementById('inspector-space-browser');
   const node = id => doc.getElementById('browser-' + id);
   const canvas = node('frame'), text = node('text'), address = node('url');
+  const surface = node('surface'), pointer = node('pointer'), zoom = node('zoom');
   const commands = ['control', 'show', 'close', 'open', 'type', 'enter', 'refresh'].map(node);
   let pane = null;
   let capabilityRequest = 0;
@@ -66,12 +67,34 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
     text.disabled = node('type').disabled = node('enter').disabled = busy || !interactive;
     address.disabled = busy;
     node('actions').hidden = !pane?.active;
+    node('show').hidden = !pane?.desktop;
+    zoom.hidden = canvas.hidden;
     node('inputs').hidden = !interactive;
     node('control').textContent = pane?.takeover ? '交还模型' : '接管交互';
     node('control').title = pane?.takeover ? '交还前请确认页面没有敏感内容' : '接管后关闭面板仍由你控制';
     canvas.tabIndex = interactive ? 0 : -1;
   }
+  function setNative(enabled) {
+    surface.dataset.native = String(enabled);
+    zoom.setAttribute('aria-pressed', String(enabled));
+    zoom.title = enabled ? '适应宽度' : '原始尺寸';
+    zoom.setAttribute('aria-label', zoom.title);
+    zoom.textContent = enabled ? '适应' : '1:1';
+  }
+  zoom.onclick = () => setNative(surface.dataset.native !== 'true');
+
+  function drawPointer(frame) {
+    const p = frame.pointer;
+    pointer.hidden = frame.takeover || !p || !Number.isFinite(p.x) || !Number.isFinite(p.y)
+      || p.x < 0 || p.y < 0 || p.x >= frame.width || p.y >= frame.height;
+    if (pointer.hidden) return;
+    pointer.style.left = (100 * p.x / frame.width) + '%';
+    pointer.style.top = (100 * p.y / frame.height) + '%';
+    pointer.dataset.action = p.action;
+  }
   function clearPreview(hint) {
+    if (pane) pane.lastImage = null;
+    surface.hidden = pointer.hidden = true;
     text.value = '';
     canvas.hidden = true;
     canvas.width = 0;
@@ -84,6 +107,7 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
       pane.controller.abort();
       pane = null;
     }
+    setNative(false);
     clearPreview('请先打开会话');
     address.value = '';
     node('state').textContent = '未连接';
@@ -103,20 +127,26 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
     try {
       const frame = await request(owner, 'frame');
       if (!live(owner) || owner.version !== version) return;
-      const image = frame.active && !frame.blocked && frame.image_base64 ? await decode(frame.image_base64) : null;
+      const hasImage = frame.active && !frame.blocked && frame.image_base64 && frame.width > 0 && frame.height > 0;
+      const image = hasImage && owner.lastImage !== frame.image_base64 ? await decode(frame.image_base64) : null;
       if (!live(owner) || owner.version !== version) return;
       owner.active = frame.active === true;
+      owner.desktop = frame.desktop === true;
       owner.takeover = owner.active && frame.takeover === true;
       if (!owner.takeover || frame.origin !== owner.origin) text.value = '';
       owner.origin = frame.origin;
       node('state').textContent = owner.takeover ? '已接管' : owner.active ? '实时预览' : '未打开';
-      if (image && frame.width > 0 && frame.height > 0) {
-        if (canvas.width !== image.naturalWidth) canvas.width = image.naturalWidth;
-        if (canvas.height !== image.naturalHeight) canvas.height = image.naturalHeight;
-        canvas.getContext('2d').drawImage(image, 0, 0);
+      if (hasImage) {
+        if (image) {
+          if (canvas.width !== image.naturalWidth) canvas.width = image.naturalWidth;
+          if (canvas.height !== image.naturalHeight) canvas.height = image.naturalHeight;
+          canvas.getContext('2d').drawImage(image, 0, 0);
+          owner.lastImage = frame.image_base64;
+        }
         owner.width = frame.width;
         owner.height = frame.height;
-        canvas.hidden = false;
+        canvas.hidden = surface.hidden = false;
+        drawPointer(frame);
         node('origin').textContent = frame.origin ?? '';
       } else if (owner.active && frame.blocked) {
         node('state').textContent = owner.takeover ? '已接管' : '访问受限';
@@ -129,40 +159,65 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
     } catch (error) {
       if (!live(owner) || owner.version !== version) return;
       refresh = false;
-      owner.takeover = false;
-      owner.active = false;
+      // A failed preview does not release the browser on the server. Keep
+      // release and close available without accepting more blind input.
       clearPreview('已断开');
-      node('state').textContent = '已断开';
+      node('state').textContent = owner.takeover ? '已接管 · 画面中断' : '已断开';
       controls();
       showError(error);
     } finally {
       owner.polling = false;
       if (live(owner) && refresh && !owner.busy) {
-        owner.timer = clock.setTimeout(() => void poll(owner), owner.version !== version ? 0 : owner.active ? 250 : 1800);
+        owner.timer = clock.setTimeout(() => void poll(owner), owner.version !== version ? 0 : owner.active ? 180 : 1800);
       }
     }
   }
 
   async function send(action, params) {
     const owner = pane;
-    if (!live(owner) || owner.busy) return;
+    if (!live(owner)) return;
     const input = ['click','scroll','type','key'].includes(action);
     if (input && (!owner.takeover || canvas.hidden || !owner.origin)) return;
+    if (owner.busy) {
+      if (!input || !owner.pending) return;
+      const last = owner.pending.at(-1);
+      if (action === 'scroll' && last?.action === 'scroll') {
+        params.delta_x += last.params.delta_x;
+        params.delta_y += last.params.delta_y;
+        last.params = params;
+      } else if (action === 'type' && last?.action === 'type' && last.params.text.length + params.text.length <= 4096) {
+        last.params.text += params.text;
+      } else owner.pending.push({action,params});
+      return;
+    }
     owner.busy = true;
+    if (input) owner.pending = [];
     owner.version++;
     clock.clearTimeout(owner.timer);
     message('');
     controls();
     try {
-      if (action !== 'frame') await request(owner, action, input ? {origin:owner.origin, ...params} : params);
+      if (input) {
+        // Serialize quick keystrokes and wheel events behind the active input.
+        let next = {action,params};
+        while (live(owner) && next) {
+          await request(owner, next.action, {origin:owner.origin, ...next.params});
+          next = owner.pending.shift();
+        }
+      } else if (action !== 'frame') await request(owner, action, params);
+      if (live(owner) && ['navigate','takeover','release','show','close'].includes(action)) {
+        owner.active = action !== 'close';
+        owner.takeover = owner.active && action !== 'release';
+        if (owner.takeover) pointer.hidden = true;
+      }
       if (live(owner) && ['release', 'navigate', 'close'].includes(action)) {
-        owner.takeover = false;
         clearPreview('正在获取画面…');
       }
     } catch (error) {
       if (live(owner)) showError(error);
     } finally {
       if (live(owner)) {
+        owner.pending = null;
         owner.busy = false;
         controls();
         await poll(owner);
@@ -224,7 +279,12 @@ export function createBrowserView(state, {rpc, document: doc = document, clock =
     void send('scroll', {...mapPoint(event), delta_x:Math.round(event.deltaX * unit), delta_y:Math.round(event.deltaY * unit)});
   }, {passive:false});
   canvas.onkeydown = event => {
-    if (!pane?.takeover || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
+    if (!pane?.takeover || event.ctrlKey || event.altKey || event.metaKey || event.isComposing) return;
+    if (event.key?.length === 1) {
+      event.preventDefault();
+      return send('type', {text:event.key});
+    }
+    if (event.shiftKey) return;
     if (!['Enter','Tab','Backspace','Escape','Delete','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Home','End','PageUp','PageDown'].includes(event.key)) return;
     event.preventDefault();
     return send('key', {key:event.key});

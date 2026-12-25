@@ -36,6 +36,7 @@ function setup(t, frame = {active:false}) {
     return {ok:true};
   }};
   const decode = async jpeg => ({jpeg,naturalWidth:640,naturalHeight:360});
+  node('pointer').style = {};
   node('frame').getContext = () => ({drawImage:image=>drawn.push(image.jpeg)});
   node('frame').getBoundingClientRect = () => ({left:32,top:20,width:320,height:180});
   const view = createBrowserView(state,{rpc,clock,decode});
@@ -252,4 +253,85 @@ test('a frame failure stops polling and never displays the raw service response'
   assert.equal(node('error').textContent,'');
   assert.equal(node('wait').textContent,'已断开');
   assert.equal(node('refresh').disabled,false);
+});
+
+test('model pointer scales with the preview and clears on takeover, blocking and reset', async t => {
+  const frame={active:true,takeover:false,desktop:false,origin:'https://example.org',image_base64:'jpeg',
+    width:1280,height:800,pointer:{action:'click',x:320,y:400}};
+  const {view,node,tick}=setup(t,frame);
+  view.sync(true);
+  await settle();
+  assert.equal(node('show').hidden,true);
+  assert.equal(node('pointer').hidden,false);
+  assert.equal(node('pointer').style.left,'25%');
+  assert.equal(node('pointer').style.top,'50%');
+  node('zoom').onclick();
+  assert.equal(node('surface').dataset.native,'true');
+  await node('control').onclick();
+  assert.equal(node('pointer').hidden,true);
+  frame.desktop=true;
+  frame.pointer=null;
+  await node('control').onclick();
+  assert.equal(node('show').hidden,false);
+  assert.equal(node('pointer').hidden,true);
+  frame.pointer={action:'type',x:960,y:10};
+  tick(); await settle();
+  assert.equal(node('pointer').dataset.action,'type');
+  frame.blocked=true;
+  tick(); await settle();
+  assert.equal(node('pointer').hidden,true);
+  view.reset();
+  assert.equal(node('surface').dataset.native,'false');
+});
+
+test('concurrent input keeps ordering, coalesces wheel events and drops pending input when hidden',async t=>{
+  const frame={active:true,takeover:true,origin:'https://example.org',width:1280,height:800,image_base64:'jpeg'};
+  const {view,node,rpc,calls}=setup(t,frame);
+  view.sync(true);
+  await settle();
+  const canvas=node('frame');
+  const key=key=>canvas.onkeydown({key,preventDefault(){}});
+  const wheel=y=>canvas.dispatch('wheel',{clientX:192,clientY:110,deltaX:0,deltaY:y,deltaMode:0,preventDefault(){}});
+  const original=rpc.call;
+  let resume;
+  rpc.call=async (...args)=>{
+    const result=await original(...args);
+    if (args[1].action==='click') await new Promise(resolve=>{resume=resolve;});
+    return result;
+  };
+  const click=()=>canvas.onclick({clientX:192,clientY:110});
+  const first=click();
+  key('a');key('B');key('Enter');wheel(3);wheel(4);
+  await settle();resume();await first;
+  assert.deepEqual(calls.map(c=>c.params.action),['frame','click','type','key','scroll','frame']);
+  assert.equal(calls[2].params.text,'aB');
+  assert.equal(calls[4].params.delta_y,7);
+  const second=click();
+  key('x');
+  await settle();
+  view.sync(false);
+  resume();
+  await second;
+  assert.equal(calls.at(-1).params.action,'click');
+});
+
+test('loss of preview during takeover leaves release and close usable without blind input', async t => {
+  const frame={active:true,takeover:true,origin:'https://example.org',width:1280,height:800,image_base64:'jpeg'};
+  const {view,node,rpc,calls,tick,drawn}=setup(t,frame);
+  view.sync(true); await settle();
+  tick(); await settle();
+  assert.deepEqual(drawn,['jpeg']);
+  const original=rpc.call;
+  rpc.call=async (...args)=>{
+    if(args[1].action==='frame') throw new Error('frame failed');
+    return original(...args);
+  };
+  tick(); await settle();
+  assert.equal(node('frame').hidden,true);
+  assert.equal(node('inputs').hidden,true);
+  assert.equal(node('actions').hidden,false);
+  assert.equal(node('control').textContent,'交还模型');
+  await node('control').onclick();
+  assert.equal(calls.at(-1).params.action,'release');
+  assert.equal(node('control').textContent,'接管交互');
 });

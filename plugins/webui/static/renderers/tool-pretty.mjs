@@ -350,6 +350,11 @@ export function renderToolPretty(doc,{call,args,resultValue,hasResult,callLazy,r
     renderListing(doc,box,key,activeArgs,env);
   }else if(['task_plan_set','task_plan_get'].includes(key)){
     renderTaskPlan(doc,box,activeArgs,env);
+  }else if(key==='web_extract'&&env.ok!==false&&typeof env.payload?.content==='string'){
+    const page=env.payload;
+    appendKvTable(doc,box,'网页来源',{网址:page.url??activeArgs?.url,服务商:page.provider,标题:page.title||undefined});
+    appendSectionLabel(doc,box,'提取正文',[chip(doc,'外部内容，未经验证','is-warn'),page.truncated&&chip(doc,'已截断','is-warn')]);
+    box.append(boundedPre(doc,page.content,'tool-pretty-pre'));
   }else{
     if(env.ok===false)appendErrorCallout(doc,box,env.error,env.obj);
     renderGenericKv(doc,box,activeArgs,env.ok===false&&!isObject(env.obj?.result)?null:env.payload);

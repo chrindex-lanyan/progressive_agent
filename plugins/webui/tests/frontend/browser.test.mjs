@@ -1,0 +1,224 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {createState, selectSession} from '../../static/state.mjs';
+import {createBrowserView, previewUrl} from '../../static/views/browser.mjs';
+import {createInspectorSpaceController} from '../../static/views/workspace-files.mjs';
+import {installFakeDocument} from './fake-document.mjs';
+
+const settle = () => new Promise(resolve => setImmediate(resolve));
+
+function setup(t, frame = {active:false}) {
+  const byId = installFakeDocument(t);
+  const node = key => byId('browser-' + key);
+  const state = createState();
+  state.authenticated = true;
+  state.capabilities.add('browser.control');
+  selectSession(state, {id:'session-a'});
+  state.data = {metadata:{lifecycle:'active'}};
+  const calls = [], drawn = [], timers = new Set();
+  const clock = {
+    setTimeout(callback) {timers.add(callback); return callback;},
+    clearTimeout(callback) {timers.delete(callback);},
+  };
+  function tick() {
+    const pending = [...timers]; timers.clear();
+    for (const callback of pending) callback();
+  }
+  const rpc = {async call(method, params, _timeout, signal) {
+    assert.equal(method, 'browser.control');
+    calls.push({params,signal});
+    switch (params.action) {
+      case 'frame': return typeof frame === 'function' ? frame() : frame;
+      case 'takeover': case 'show': frame.takeover = true; break;
+      case 'release': frame.takeover = false; break;
+      case 'close': frame.active = false; break;
+    }
+    return {ok:true};
+  }};
+  const decode = async jpeg => ({jpeg,naturalWidth:640,naturalHeight:360});
+  node('frame').getContext = () => ({drawImage:image=>drawn.push(image.jpeg)});
+  node('frame').getBoundingClientRect = () => ({left:32,top:20,width:320,height:180});
+  const view = createBrowserView(state,{rpc,clock,decode});
+  t.after(view.reset);
+  return {state,view,byId,node,calls,drawn,timers,tick,rpc};
+}
+
+test('browser tab follows workspace capability and keyboard navigation', t => {
+  const {state, view, byId, calls} = setup(t);
+  const tab = byId('inspector-space-browser');
+  const session = byId('inspector-space-session');
+  for (const element of [tab,session]) element.classList = {toggle(){}};
+  const controller = createInspectorSpaceController({sessionBtn:session,browserBtn:tab,
+    browserSpace:byId('inspector-browser-space'),onChange:space=>view.sync(space==='browser')});
+  state.capabilities.clear();
+  view.sync(true);
+  assert.equal(tab.hidden,true);
+  assert.equal(controller.select('browser'),'session');
+  state.capabilities.add('browser.control');
+  view.sync(false);
+  assert.equal(tab.hidden,false);
+  assert.equal(calls.length,0);
+  session.dispatch('keydown',{key:'End',preventDefault(){}});
+  assert.equal(controller.current(),'browser');
+  assert.equal(byId('inspector-browser-space').hidden,false);
+  assert.deepEqual(calls[0].params,{session_id:'session-a',action:'frame'});
+});
+
+test('plugin changes refresh browser access from the current Core and clear revoked frames', async t => {
+  const {state,view,rpc,byId,node,timers} = setup(t,{
+    active:true,takeover:true,origin:'http://localhost',image_base64:'jpeg',width:800,height:450,
+  });
+  state.capabilities.add('session.list');
+  view.sync(true);
+  await settle();
+  assert.equal(node('frame').hidden,false);
+  const requests = [];
+  rpc.call = method => {
+    assert.equal(method,'system.info');
+    return new Promise(resolve=>requests.push(resolve));
+  };
+  const stale = view.refreshCapability(), active = view.refreshCapability();
+  requests[1]({capabilities:[]});
+  requests[0]({capabilities:['browser.control']});
+  await Promise.all([active,stale]);
+  view.sync(true);
+  assert.equal(byId('inspector-space-browser').hidden,true);
+  assert.equal(node('frame').hidden,true);
+  assert.equal(timers.size,0);
+  assert.equal(state.capabilities.has('session.list'),true);
+  const previousWorkspace = view.refreshCapability();
+  state.workspaceId = 'another';
+  requests[2]({capabilities:['browser.control']});
+  await previousWorkspace;
+  assert.equal(state.capabilities.has('browser.control'),false);
+  const enabled = view.refreshCapability();
+  requests[3]({capabilities:['browser.control']});
+  await enabled;
+  view.sync(false);
+  assert.equal(byId('inspector-space-browser').hidden,false);
+});
+
+test('developer preview opens only explicit local HTTP origins, without navigation on view', async t => {
+  for (const invalid of ['file:///tmp/a','javascript:test','https://localhost.example','http://localhost@external.test',
+    'http://user:pwd@127.0.0.1:8000','http://127.0.0.2:80','https://example.org']) assert.equal(previewUrl(invalid),null);
+  for (const valid of ['http://localhost:8000/','http://127.0.0.1:1234/a','https://[::1]/'])
+    assert.equal(previewUrl(valid),valid);
+  const {view,node,calls} = setup(t);
+  view.sync(true);
+  await settle();
+  assert.equal(calls.length,1);
+  node('url').value = 'https://example.org';
+  await node('open').onclick();
+  assert.equal(calls.length,1);
+  assert.match(node('error').textContent,/localhost/);
+  node('url').value = 'http://localhost:8080';
+  await node('open').onclick();
+  assert.deepEqual(calls[1].params,{session_id:'session-a',action:'navigate',url:'http://localhost:8080/'});
+  assert.equal(node('error').hidden,true);
+});
+
+test('model views are read-only until takeover, then map coordinates and input to the presented origin', async t => {
+  const frame = {active:true,takeover:false,origin:'https://example.org',image_base64:'jpeg',width:1280,height:720};
+  const {view,node,calls,drawn,tick,timers} = setup(t,frame);
+  const canvas = node('frame');
+  view.sync(true);
+  await settle();
+  assert.deepEqual(drawn,['jpeg']);
+  await canvas.onclick({clientX:192,clientY:110});
+  assert.equal(calls.length,1);
+  await node('control').onclick();
+  assert.equal(calls[1].params.action,'takeover');
+  assert.equal(node('inputs').hidden,false);
+  await canvas.onclick({clientX:192,clientY:110});
+  const scope = {origin:'https://example.org',session_id:'session-a'};
+  assert.deepEqual(calls.at(-2).params,{...scope,action:'click',x:640,y:360});
+  node('text').value = '本地输入';
+  await node('type').onclick();
+  assert.deepEqual(calls.at(-2).params,{...scope,action:'type',text:'本地输入'});
+  assert.equal(node('text').value,'');
+  await canvas.onkeydown({key:'Enter',preventDefault(){}});
+  assert.deepEqual(calls.at(-2).params,{...scope,action:'key',key:'Enter'});
+  canvas.dispatch('wheel',{clientX:192,clientY:110,deltaX:0,deltaY:50,deltaMode:0,preventDefault(){}});
+  await settle();
+  assert.deepEqual(calls.at(-2).params,{...scope,action:'scroll',x:640,y:360,delta_x:0,delta_y:50});
+  node('text').value = 'draft';
+  frame.origin = 'https://second.example';
+  tick();
+  await settle();
+  assert.equal(node('text').value,'');
+  await node('control').onclick();
+  assert.equal(calls.at(-2).params.action,'release');
+  assert.equal(node('inputs').hidden,true);
+  await node('show').onclick();
+  assert.equal(node('inputs').hidden,false);
+  node('text').value = 'clear-on-hide';
+  view.sync(false);
+  assert.equal(timers.size,0);
+  assert.equal(node('text').value,'');
+  assert.equal(canvas.hidden,true);
+  assert.equal(frame.takeover,true);
+});
+
+test('blocked navigation hides the frame and inputs without trapping a human takeover', async t => {
+  const frame = {active:true,takeover:true,origin:'https://example.org',image_base64:'jpeg',width:1280,height:720};
+  const {view,node,calls,tick,drawn} = setup(t,frame);
+  view.sync(true);
+  await settle();
+  node('text').value = 'draft input';
+  delete frame.image_base64;
+  frame.blocked = true;
+  tick();
+  await settle();
+  assert.equal(node('frame').hidden,true);
+  assert.equal(node('text').value,'');
+  assert.equal(node('text').disabled,true);
+  assert.equal(node('inputs').hidden,true);
+  assert.equal(node('enter').disabled,true);
+  assert.equal(node('actions').hidden,false);
+  assert.match(node('wait').textContent,/授权站点/);
+  assert.equal(node('control').textContent,'交还模型');
+  assert.equal(node('control').disabled,false);
+  assert.equal(node('close').disabled,false);
+  await node('frame').onclick({clientX:72,clientY:61});
+  assert.ok(calls.every(c=>c.params.action==='frame'));
+  await node('control').onclick();
+  assert.equal(calls.at(-2).params.action,'release');
+  assert.equal(node('actions').hidden,false);
+  assert.equal(node('close').disabled,false);
+  await node('close').onclick();
+  assert.equal(calls.at(-2).params.action,'close');
+  assert.equal(node('actions').hidden,true);
+  assert.deepEqual(drawn,['jpeg']);
+});
+
+test('only the current session draws frames, with no overlap or timer after hide', async t => {
+  const frames = [];
+  const {view,state,drawn,calls,timers} = setup(t,()=>new Promise(resolve=>frames.push(resolve)));
+  view.sync(true);
+  view.sync(true);
+  assert.equal(calls.length,1);
+  selectSession(state,{id:'session-b'});
+  state.data = {metadata:{lifecycle:'active'}};
+  view.sync(true);
+  assert.equal(calls[0].signal.aborted,true);
+  assert.equal(calls[1].params.session_id,'session-b');
+  const frame = {active:true,width:800,height:400,origin:'http://localhost:8080'};
+  frames[1]({...frame,image_base64:'b'});
+  frames[0]({...frame,image_base64:'a'});
+  await settle();
+  assert.deepEqual(drawn,['b']);
+  assert.equal(timers.size,1);
+  state.data.metadata.lifecycle = 'archived';
+  view.sync(true);
+  assert.equal(timers.size,0);
+});
+
+test('a frame failure stops polling and never displays the raw service response',async t=>{
+  const {view,node,timers} = setup(t,()=>{throw new Error('private details');});
+  view.sync(true);
+  await settle();
+  assert.equal(timers.size,0);
+  assert.equal(node('error').hidden,false);
+  assert.doesNotMatch(node('error').textContent,/private/);
+  assert.equal(node('refresh').disabled,false);
+});

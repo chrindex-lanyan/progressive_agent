@@ -89,57 +89,43 @@ function textToSvgBlobUrl(svgText, urlApi = globalThis.URL) {
 
 /**
  * In-memory segmented Space switcher for the right pane (`#inspector`).
- * Keeps `#inspector-session-space` and `#inspector-files-space` mutually exclusive.
+ * Only the selected panel is visible, including capability-gated panels.
  */
 export function createInspectorSpaceController({
   sessionBtn,
   filesBtn,
   terminalBtn = null,
+  browserBtn = null,
   sessionSpace,
   filesSpace,
   terminalSpace = null,
+  browserSpace = null,
   onChange = () => {},
 } = {}) {
   let active = 'files';
+  const spaces = [
+    ['files', filesBtn, filesSpace], ['session', sessionBtn, sessionSpace],
+    ['terminal', terminalBtn, terminalSpace], ['browser', browserBtn, browserSpace],
+  ];
 
   function visibleSpaces() {
-    const list = ['files', 'session'];
-    if (terminalBtn && !terminalBtn.hidden) list.push('terminal');
-    return list;
+    return spaces.filter(([,btn]) => btn && !btn.hidden).map(([name]) => name);
   }
 
   function apply({focus = false, notify = true} = {}) {
-    if (active === 'terminal' && (!terminalBtn || terminalBtn.hidden)) active = 'files';
-    const isFiles = active === 'files';
-    const isSession = active === 'session';
-    const isTerminal = active === 'terminal';
-    if (sessionBtn) {
-      sessionBtn.setAttribute('aria-selected', String(isSession));
-      sessionBtn.classList.toggle('is-active', isSession);
-      if (focus && isSession) sessionBtn.focus?.();
+    for (const [name, btn, panel] of spaces) {
+      const selected = name === active;
+      if (panel) panel.hidden = !selected;
+      if (!btn) continue;
+      btn.setAttribute('aria-selected', String(selected));
+      btn.classList.toggle('is-active', selected);
+      if (focus && selected) btn.focus?.();
     }
-    if (filesBtn) {
-      filesBtn.setAttribute('aria-selected', String(isFiles));
-      filesBtn.classList.toggle('is-active', isFiles);
-      if (focus && isFiles) filesBtn.focus?.();
-    }
-    if (terminalBtn) {
-      terminalBtn.setAttribute('aria-selected', String(isTerminal));
-      terminalBtn.classList.toggle('is-active', isTerminal);
-      if (focus && isTerminal) terminalBtn.focus?.();
-    }
-    if (sessionSpace) sessionSpace.hidden = !isSession;
-    if (filesSpace) filesSpace.hidden = !isFiles;
-    if (terminalSpace) terminalSpace.hidden = !isTerminal;
     if (notify) onChange(active);
   }
 
   function select(space, opts = {}) {
-    const next = space === 'files'
-      ? 'files'
-      : space === 'terminal' && terminalBtn && !terminalBtn.hidden
-        ? 'terminal'
-        : 'session';
+    const next = visibleSpaces().includes(space) ? space : 'session';
     if (next === active && !opts.force) return active;
     active = next;
     apply(opts);
@@ -167,12 +153,10 @@ export function createInspectorSpaceController({
     });
   }
 
-  if (sessionBtn) sessionBtn.onclick = () => select('session');
-  if (filesBtn) filesBtn.onclick = () => select('files');
-  if (terminalBtn) terminalBtn.onclick = () => select('terminal');
-  bindKeys(sessionBtn);
-  bindKeys(filesBtn);
-  bindKeys(terminalBtn);
+  for (const [name, btn] of spaces) {
+    if (btn) btn.onclick = () => select(name);
+    bindKeys(btn);
+  }
   apply({notify: false});
 
   return {

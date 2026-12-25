@@ -15,6 +15,7 @@ const formats=new Map([
 function toolLabel(tool){
   if(tools.has(tool))return tools.get(tool);
   if(typeof tool==='string'&&tool.startsWith('mcp__')&&tool.length>5)return 'MCP 工具成果';
+  if(typeof tool==='string'&&tool.startsWith('plugin_')&&tool.includes('__'))return '插件工具成果';
   return null;
 }
 function isImageMediaType(mediaType){
